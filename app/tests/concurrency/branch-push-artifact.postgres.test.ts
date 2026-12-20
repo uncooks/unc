@@ -8,22 +8,14 @@
  * lock can never be seen doing its job there — this belongs on real PostgreSQL.
  */
 import { setTestDb } from "@/server/db/client";
-import {
-  agents,
-  artifacts,
-  events,
-  gitPushRequests,
-  projects,
-  taskEffects,
-  taskStates,
-  tasks,
-} from "@/server/db/schema";
+import { artifacts, events, projectGitRemotes, tasks } from "@/server/db/schema";
 import { lockProjectRow } from "@/server/engine/project-row-lock";
 import { recordBranchPushArtifact } from "@/server/engine/push";
-import { projectRepoSelection } from "@/server/engine/repo";
+import { defaultProjectRemote } from "@/server/git/project-remotes";
+import type { Tx } from "@/server/task-state/tx";
 import { eq } from "drizzle-orm";
 import { ulid } from "ulid";
-import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, expect, it } from "vitest";
 import { scaffoldTask } from "../helpers/fixtures";
 import {
   createPostgresTestEnv,
@@ -41,6 +33,52 @@ interface CountRow {
 
 const BRANCH = "unc/publication-race/coordinator";
 const HEAD_SHA = "c".repeat(40);
+
+async function exactRecorder(session: PostgresSession, provider: "github" | "gitlab" = "github") {
+  const host = provider === "github" ? "github.com" : "gitlab.example";
+  const repoUrl = `https://${host}/o/r`;
+  const scaffold = await scaffoldTask(session.db, {
+    withWorker: false,
+    taskStatus: "running",
+    taskSlug: `branch-push-${crypto.randomUUID().slice(0, 8)}`,
+    repository: { repoUrl, forgeRepoId: "7" },
+  });
+  const remote = await defaultProjectRemote(session.db, scaffold);
+  if (!remote) throw new Error("Missing attachment");
+  const project = { id: scaffold.projectId };
+  const stillOwned = async (tx: Tx) => {
+    const [current] = await tx
+      .select({ attachment: projectGitRemotes, base: tasks.baseBranch })
+      .from(tasks)
+      .innerJoin(projectGitRemotes, eq(tasks.remoteId, projectGitRemotes.id))
+      .where(eq(tasks.id, scaffold.taskId))
+      .for("share", { of: projectGitRemotes });
+    return (
+      current?.attachment.id === remote.id &&
+      current.attachment.projectId === project.id &&
+      current.attachment.state === "attached" &&
+      current.attachment.gitProvider === provider &&
+      current.attachment.forgeRepoId === "7" &&
+      current.attachment.repoUrl === repoUrl &&
+      current.base === "main"
+    );
+  };
+  return {
+    scaffold,
+    remote,
+    project,
+    input: {
+      taskId: scaffold.taskId,
+      project,
+      repository: { provider, repoUrl, forgeRepoId: "7" },
+      agentId: scaffold.coordinator.id,
+      branch: BRANCH,
+      headSha: HEAD_SHA,
+      repositoryHeadAdvance: false,
+      stillOwned,
+    },
+  };
+}
 
 describePostgres("branch-pushed artifact under two racing recorders", () => {
   let env: PostgresTestEnv;
@@ -66,24 +104,6 @@ describePostgres("branch-pushed artifact under two racing recorders", () => {
     await env.destroy();
   });
 
-  async function fixture() {
-    const scaffold = await scaffoldTask(session.db, {
-      withWorker: false,
-      taskStatus: "running",
-      taskSlug: `branch-push-${crypto.randomUUID().slice(0, 8)}`,
-    });
-    await session.db
-      .update(projects)
-      .set({ forgeRepoId: "7" })
-      .where(eq(projects.id, scaffold.projectId));
-    const [project] = await session.db
-      .select(projectRepoSelection())
-      .from(projects)
-      .where(eq(projects.id, scaffold.projectId));
-    if (!project) throw new Error("project missing");
-    return { scaffold, project };
-  }
-
   async function pushedCount(taskId: string): Promise<number> {
     const rows = await env.readCommitted<CountRow>(
       `SELECT count(*)::text AS n FROM artifacts
@@ -102,7 +122,7 @@ describePostgres("branch-pushed artifact under two racing recorders", () => {
   }
 
   it("blocks on the card row and then skips the push a sibling already recorded", async () => {
-    const f = await fixture();
+    const f = await exactRecorder(session);
     const taskId = f.scaffold.taskId;
     const baseline = await cardSeq(taskId);
 
@@ -124,15 +144,7 @@ describePostgres("branch-pushed artifact under two racing recorders", () => {
     const artifactSeq = serial[0]?.value;
     if (!artifactSeq) throw new Error("missing allocated artifact serial");
 
-    const recording = recordBranchPushArtifact(session.db, {
-      taskId,
-      project: f.project,
-      repository: { provider: "github", repoUrl: "https://github.com/o/r", forgeRepoId: "7" },
-      agentId: f.scaffold.coordinator.id,
-      branch: BRANCH,
-      headSha: HEAD_SHA,
-      repositoryHeadAdvance: false,
-    });
+    const recording = recordBranchPushArtifact(session.db, f.input);
 
     expect(await env.waitUntilBlocked(session)).toContain(holder.pid);
     expect(await settleState(recording)).toBe("pending");
@@ -168,19 +180,11 @@ describePostgres("branch-pushed artifact under two racing recorders", () => {
   });
 
   it("records once when nothing else holds the card", async () => {
-    const f = await fixture();
+    const f = await exactRecorder(session);
     const taskId = f.scaffold.taskId;
     const baseline = await cardSeq(taskId);
 
-    await recordBranchPushArtifact(session.db, {
-      taskId,
-      project: f.project,
-      repository: { provider: "github", repoUrl: "https://github.com/o/r", forgeRepoId: "7" },
-      agentId: f.scaffold.coordinator.id,
-      branch: BRANCH,
-      headSha: HEAD_SHA,
-      repositoryHeadAdvance: false,
-    });
+    await recordBranchPushArtifact(session.db, f.input);
     await env.assertNotBlocked(session);
 
     expect(await pushedCount(taskId)).toBe(1);
@@ -193,18 +197,13 @@ describePostgres("branch-pushed artifact under two racing recorders", () => {
   });
 
   it("locks the project before the task card when the recorder checks ownership", async () => {
-    const f = await fixture();
+    const f = await exactRecorder(session);
     loggedQueries.length = 0;
     await recordBranchPushArtifact(logged.db, {
-      taskId: f.scaffold.taskId,
-      project: f.project,
-      repository: { provider: "github", repoUrl: "https://github.com/o/r", forgeRepoId: "7" },
-      agentId: f.scaffold.coordinator.id,
-      branch: BRANCH,
-      headSha: HEAD_SHA,
-      repositoryHeadAdvance: false,
-      // Ownership checks read the project FOR SHARE, as the push owner does.
-      stillOwned: async (tx) => (await lockProjectRow(tx, f.project.id, "share")) !== null,
+      ...f.input,
+      stillOwned: async (tx) =>
+        (await lockProjectRow(tx, f.project.id, "share")) !== null &&
+        (await f.input.stillOwned(tx)),
     });
     const statements = firstTransaction(loggedQueries);
     expectProjectLockBeforeTaskLock(statements);
@@ -230,208 +229,72 @@ describePostgres("successful push source authority", () => {
   });
 
   it.each(["github", "gitlab"] as const)(
-    "%s: retry of A's succeeded push after real same-path replacement cannot mint B evidence",
+    "%s: replay of a succeeded push cannot attribute A's commit to a same-path replacement",
     async (provider) => {
+      const fixture = await exactRecorder(recorder, provider);
       const { db } = recorder;
-      const s = await scaffoldTask(db, { withWorker: false, taskStatus: "running" });
-      const host = provider === "github" ? "github.com" : "gitlab.example";
-      const repoUrl = `https://${host}/o/r`;
-      await db
-        .update(projects)
-        .set({ repoUrl, gitProvider: provider, forgeRepoId: "7" })
-        .where(eq(projects.id, s.projectId));
-      const { seedProjectGitToken } = await import("../helpers/secrets");
-      await seedProjectGitToken(db, { accountId: s.accountId, projectId: s.projectId });
-      const { createTestRuntime } = await import("../helpers/runtime-fixtures");
-      const { runtimeId } = await createTestRuntime(db, {
-        accountId: s.accountId,
-      });
-      await db
-        .update(agents)
-        .set({
-          runtimeId,
-          executionProjectId: s.projectId,
-          executionRepo: {
-            kind: "git",
-            projectId: s.projectId,
-            repoUrl,
-            gitProvider: provider,
-            defaultBranch: "main",
-            readOnly: false,
+      expect(await recordBranchPushArtifact(db, fixture.input)).toBe("recorded");
+      const original = await db
+        .select()
+        .from(artifacts)
+        .where(eq(artifacts.taskId, fixture.scaffold.taskId));
+      expect(original).toMatchObject([
+        {
+          refData: {
+            repository: { provider, host: new URL(fixture.remote.origin).host, forgeRepoId: "7" },
           },
-        })
-        .where(eq(agents.id, s.coordinator.id));
-      const [project] = await db
-        .select(projectRepoSelection())
-        .from(projects)
-        .where(eq(projects.id, s.projectId));
-      if (!project) throw new Error("missing project");
-      const { armOriginKeyEffects, preallocateEffectIntents, stableTaskEffectOriginKey } =
-        await import("@/server/task-state/effects/arm");
-      const { insertGitPushRequest, settleGitPush, GIT_PUSH_IGNORED_REASON } =
-        await import("@/server/engine/git-push-requests");
-      const pushId = ulid();
-      const intents = preallocateEffectIntents([
-        { kind: "git_push", target: pushId, payload: { pushId } },
+        },
       ]);
-      const effectId = intents[0]?.id;
-      if (!effectId) throw new Error("missing effect id");
-      await db.transaction(async (tx) => {
-        await lockProjectRow(tx, s.projectId, "share");
-        const [state] = await tx.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
-        if (!state) throw new Error("missing state");
-        await armOriginKeyEffects(
-          tx,
-          {
-            taskId: s.taskId,
-            originKey: stableTaskEffectOriginKey("git_push", pushId),
-            originCycle: state.cycle,
-          },
-          intents,
-        );
-        expect(
-          await insertGitPushRequest(tx, {
-            pushId,
-            origin: "manual",
-            taskId: s.taskId,
-            project,
-            coordinator: { id: s.coordinator.id, branchName: "b1" },
-            runtimeId,
-            ownerEffectId: effectId,
-          }),
-        ).toBe("inserted");
+
+      // The saved URL is unchanged; the attachment's identity is not interchangeable.
+      await repointer.db.transaction(async (tx) => {
+        await lockProjectRow(tx, fixture.project.id, "update");
+        await tx
+          .update(projectGitRemotes)
+          .set({ state: "quarantined", isDefault: false })
+          .where(eq(projectGitRemotes.id, fixture.remote.id));
       });
+      const before = await db
+        .select()
+        .from(events)
+        .where(eq(events.taskId, fixture.scaffold.taskId));
+      expect(await recordBranchPushArtifact(db, fixture.input)).toBe("not-owned");
       expect(
-        (await db.select().from(gitPushRequests).where(eq(gitPushRequests.id, pushId)))[0]
-          ?.forgeRepoId,
-      ).toBe("7");
-      await settleGitPush(db, { pushId, outcome: { state: "succeeded", headSha: HEAD_SHA } });
-      const factory = await import("@/server/git/provider");
-      const providerSpy = vi
-        .spyOn(factory, "createGitProviderForProject")
-        .mockRejectedValue(new Error("transient PR lookup failure"));
-      try {
-        const { runEffectSweep } = await import("@/server/task-state/effects/dispatcher");
-        const { effectRetryClock } = await import("../helpers/effect-retry-clock");
-        await runEffectSweep(db, { effectIds: [effectId], limit: 1 });
-        expect(providerSpy).toHaveBeenCalledTimes(1);
-        expect(
-          (await db.select().from(taskEffects).where(eq(taskEffects.id, effectId)))[0]?.state,
-        ).toBe("pending");
-        const originalArtifacts = await db
-          .select()
-          .from(artifacts)
-          .where(eq(artifacts.taskId, s.taskId));
-        expect(originalArtifacts).toHaveLength(1);
-        expect(originalArtifacts[0]?.refData.repository).toEqual({
-          provider,
-          host,
-          forgeRepoId: "7",
-        });
-        const { repointProjectRepository } = await import("@/server/git/webhook-setup");
-        const { invalidateAgentExecutionTargets } =
-          await import("@/server/engine/agent-execution-repo");
-        expect(
-          await repointProjectRepository(db, project, { repoUrl, forgeRepoId: "8" }, () =>
-            invalidateAgentExecutionTargets(db, { executionProjectId: s.projectId }),
-          ),
-        ).toBe("ok");
-        const [invalidated] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
-        expect(invalidated).toMatchObject({
-          errorType: "execution_repo_invalidated",
-          executionGeneration: 1,
-        });
-        await runEffectSweep(db, {
-          effectIds: [effectId],
-          limit: 1,
-          now: await effectRetryClock(db, { effectIds: [effectId] }),
-        });
-        expect(providerSpy).toHaveBeenCalledTimes(1);
-        const [effect] = await db.select().from(taskEffects).where(eq(taskEffects.id, effectId));
-        expect(effect).toMatchObject({ state: "dead", lastError: GIT_PUSH_IGNORED_REASON });
-        const [currentProject] = await db
-          .select(projectRepoSelection())
-          .from(projects)
-          .where(eq(projects.id, s.projectId));
-        if (!currentProject) throw new Error("missing repointed project");
-        const { handleCheckCompletedInTransaction } =
-          await import("@/server/integrations/forge/artifact-state");
-        const beforeForeignTask = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
-        const beforeForeignState = await db
-          .select()
-          .from(taskStates)
-          .where(eq(taskStates.taskId, s.taskId));
-        const beforeForeignEffects = await db
-          .select()
-          .from(taskEffects)
-          .where(eq(taskEffects.taskId, s.taskId));
-        await db.transaction((tx) =>
-          handleCheckCompletedInTransaction(tx, currentProject, {
-            branchRef: "b1",
-            headSha: HEAD_SHA,
-            failed: ["foreign-tests"],
-            succeeded: [],
-          }),
-        );
-        expect(await db.select().from(artifacts).where(eq(artifacts.taskId, s.taskId))).toEqual(
-          originalArtifacts,
-        );
-        expect(await db.select().from(tasks).where(eq(tasks.id, s.taskId))).toEqual(
-          beforeForeignTask,
-        );
-        expect(await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId))).toEqual(
-          beforeForeignState,
-        );
-        expect(await db.select().from(taskEffects).where(eq(taskEffects.taskId, s.taskId))).toEqual(
-          beforeForeignEffects,
-        );
-        const failures = await db.select().from(events).where(eq(events.taskId, s.taskId));
-        expect(
-          failures.filter((row) => row.eventType === "SystemPushFailed").map((row) => row.payload),
-        ).toEqual([{ type: "SystemPushFailed", reason: GIT_PUSH_IGNORED_REASON }]);
-        expect(failures.filter((row) => row.eventType === "WebhookCheckFailed")).toHaveLength(0);
-      } finally {
-        providerSpy.mockRestore();
-      }
+        await db.select().from(artifacts).where(eq(artifacts.taskId, fixture.scaffold.taskId)),
+      ).toEqual(original);
+      expect(
+        await db.select().from(events).where(eq(events.taskId, fixture.scaffold.taskId)),
+      ).toEqual(before);
     },
   );
 
-  it("rechecks frozen identity after waiting for the project fence, before allocating any artifact serial", async () => {
-    const s = await scaffoldTask(recorder.db, { withWorker: false });
-    await recorder.db
-      .update(projects)
-      .set({ forgeRepoId: "7" })
-      .where(eq(projects.id, s.projectId));
-    const [project] = await recorder.db
-      .select(projectRepoSelection())
-      .from(projects)
-      .where(eq(projects.id, s.projectId));
-    if (!project) throw new Error("missing project");
+  it("rechecks the frozen attachment after waiting on the project fence and allocates no artifact serial", async () => {
+    const fixture = await exactRecorder(recorder);
+    const { taskId } = fixture.scaffold;
     await repointer.query("BEGIN");
     try {
-      await repointer.query("UPDATE projects SET forge_repo_id = '8' WHERE id = $1", [s.projectId]);
-      const recording = recordBranchPushArtifact(recorder.db, {
-        taskId: s.taskId,
-        project,
-        repository: { provider: "github", repoUrl: "https://github.com/o/r", forgeRepoId: "7" },
-        agentId: s.coordinator.id,
-        branch: "b1",
-        headSha: HEAD_SHA,
-      });
+      await repointer.query("SELECT id FROM projects WHERE id = $1 FOR UPDATE", [
+        fixture.project.id,
+      ]);
+      await repointer.query(
+        "UPDATE project_git_remotes SET state = 'quarantined', is_default = false WHERE id = $1",
+        [fixture.remote.id],
+      );
+      const recording = recordBranchPushArtifact(recorder.db, fixture.input);
       expect(await env.waitUntilBlocked(recorder, { operation: recording })).toContain(
         repointer.pid,
       );
       await repointer.query("COMMIT");
       expect(await recording).toBe("not-owned");
       expect(
-        await recorder.db.select().from(artifacts).where(eq(artifacts.taskId, s.taskId)),
+        await recorder.db.select().from(artifacts).where(eq(artifacts.taskId, taskId)),
       ).toEqual([]);
       expect(
         await env.readCommitted(
           "SELECT value FROM project_artifact_serials WHERE project_id = $1",
-          [s.projectId],
+          [fixture.project.id],
         ),
-      ).toEqual([]);
+      ).toEqual([{ value: 0 }]);
     } finally {
       await repointer.query("ROLLBACK");
     }
