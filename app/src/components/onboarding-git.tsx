@@ -147,6 +147,7 @@ function GithubPanel({
   refresh,
   coveredIntegrationId,
   installationGone,
+  onConnected,
   beforeRedirect,
 }: {
   accountId: string;
@@ -155,6 +156,7 @@ function GithubPanel({
   refresh: () => Promise<void>;
   coveredIntegrationId: string | null;
   installationGone: boolean;
+  onConnected: () => void;
   beforeRedirect: () => Promise<boolean>;
 }) {
   const requestErrorMessage = useRequestErrorMessage();
@@ -233,6 +235,7 @@ function GithubPanel({
         accountId={accountId}
         installationHint={params.get("installationId") ?? undefined}
         onDone={() => {
+          onConnected();
           setConnecting(false);
           router.replace(clearGithubConnectParams(params));
           void refresh();
@@ -709,18 +712,24 @@ export function OnboardingGit({
   // A failed sync removes the installation from coverage. Keep the retry on
   // this form, not in the permission notice or the eligible credential.
   const appSync = trpc.accountGithubApp.refreshCoverage.useMutation({ onSettled: coverageRefresh });
+  const refreshError =
+    appSync.isError &&
+    (!coverage.appRefreshIntegrationId ||
+      coverage.appRefreshIntegrationId === appSync.variables.integrationId)
+      ? appSync.error
+      : null;
   const installationGone =
-    appSync.error?.message === "uninstalled" || trpcErrorCode(appSync.error) === "NOT_FOUND";
+    refreshError?.message === "uninstalled" || trpcErrorCode(refreshError) === "NOT_FOUND";
   const retryIntegrationId =
-    appSync.isPending || (appSync.isError && !installationGone)
-      ? appSync.variables.integrationId
+    appSync.isPending || (refreshError && !installationGone)
+      ? appSync.variables?.integrationId
       : undefined;
   const refreshIntegrationId =
     !connectReturn && !installationGone && activeSource === "github" && coveredKind !== "github_app"
       ? (retryIntegrationId ?? coverage.appRefreshIntegrationId)
       : undefined;
-  const refreshFailure = requestErrorMessage(appSync.error, () =>
-    githubAppRefreshErrorMessage(appSync.error?.message ?? ""),
+  const refreshFailure = requestErrorMessage(refreshError, () =>
+    githubAppRefreshErrorMessage(refreshError?.message ?? ""),
   );
   const ready =
     activeSource === "pat"
@@ -1252,9 +1261,7 @@ export function OnboardingGit({
                             }}
                           >
                             <RefreshCw width={14} height={14} />
-                            {appSync.isError
-                              ? "Retry installation refresh"
-                              : "Refresh installation"}
+                            {refreshError ? "Retry installation refresh" : "Refresh installation"}
                           </button>
                         </div>
                       ) : coverage.pending && !connectReturn ? (
@@ -1263,6 +1270,7 @@ export function OnboardingGit({
                         <GithubPanel
                           accountId={accountId}
                           installationGone={installationGone && activeSource === "github"}
+                          onConnected={appSync.reset}
                           outcome={outcome}
                           expiryStep={expiryStep}
                           coveredIntegrationId={

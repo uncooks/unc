@@ -3359,6 +3359,29 @@ describe("onboarding repository choice", () => {
       expect(git.nodes().some((node) => node.props.children === copy)).toBe(true);
     },
   );
+  it("shows a replacement's missing grant instead of the prior installation's refusal", () => {
+    mocks.appConfigured = true;
+    mocks.githubLinked = true;
+    mocks.appRefreshError = new Error("uninstalled");
+    mocks.remotesCoverage = {
+      at: 1,
+      data: {
+        ready: false,
+        kind: null,
+        integrationId: null,
+        label: "Not connected",
+        problems: [],
+        warnings: [],
+        missingAppPermissions: ["Workflows write"],
+        appRefreshIntegrationId: "replacement",
+      },
+    };
+    const html = gitHtml();
+    expect(html).toContain("Workflows write");
+    expect(html).toContain("Refresh installation");
+    expect(html).not.toContain("installation is no longer available");
+    expect(html).toMatch(/data-testid="onboarding-git-continue"[^>]*disabled/);
+  });
   it("offers setup instead of retry when refresh cannot find the installation", () => {
     mocks.appConfigured = true;
     mocks.githubLinked = true;

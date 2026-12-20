@@ -668,6 +668,7 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
   const createProject = page.getByTestId("new-project-save");
   const tokenInput = page.getByTestId("onboarding-token");
   const resumeRepo = "https://github.com/e2e-owner/resume-project";
+  const otherRepo = "https://github.com/e2e-other/web-app";
   const coveredRepo = "https://github.com/e2e-owner/web-app";
   const patRepo = "https://github.com/pat-owner/web-app";
   const secretMarker = "url-secret-must-not-persist";
@@ -909,11 +910,13 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
             gitProvider: new URL(command.repoUrl).hostname === "github.com" ? "github" : "gitlab",
             defaultBranch: "main",
             repoId:
-              command.repoUrl === patRepo
-                ? "3"
-                : new URL(command.repoUrl).pathname.endsWith("/api")
-                  ? "2"
-                  : "1",
+              command.repoUrl === otherRepo
+                ? "4"
+                : command.repoUrl === patRepo
+                  ? "3"
+                  : new URL(command.repoUrl).pathname.endsWith("/api")
+                    ? "2"
+                    : "1",
           },
         }),
       },
@@ -1072,7 +1075,7 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     await scriptForgeIdentity(page, {
       ...identity,
       login: "onboarding-owner",
-      additionalInstallationId: 43,
+      additionalInstallationIds: [43, 44],
     });
     await page.getByRole("button", { name: "Reconnect GitHub", exact: true }).click();
     await expect(
@@ -1118,7 +1121,7 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     await client.accountGithubApp.refreshCoverage.mutate({ integrationId: original.id });
     const otherInstallation = {
       installationId: 43,
-      repositories: [{ id: 3, fullName: "e2e-other/other" }],
+      repositories: [{ id: 4, fullName: "e2e-other/web-app" }],
       permissions: { contents: "write", metadata: "read" } as const,
     };
     await registerGithubInstallation(otherInstallation);
@@ -1175,7 +1178,7 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
 
     const other = (await installed()).find((row) => row.id !== original.id);
     if (!other) throw new Error("Missing second GitHub installation");
-    await repoInput.fill("https://github.com/e2e-other/other");
+    await repoInput.fill(otherRepo);
     await expect(page.getByRole("alert").filter({ hasText: "Workflows write" })).toBeVisible();
     await registerGithubInstallation({ ...otherInstallation, failureStatus: 404 });
     const removed = await refreshInstallation("Refresh installation", other.id);
@@ -1189,12 +1192,33 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     await expect(
       page.getByRole("button", { name: "Install on GitHub", exact: true }),
     ).toBeEnabled();
-    await expect(
-      page.getByRole("button", { name: "Connect existing installation", exact: true }),
-    ).toBeEnabled();
+    const connectExisting = page.getByRole("button", {
+      name: "Connect existing installation",
+      exact: true,
+    });
+    await expect(connectExisting).toBeEnabled();
     await expect(gitContinue).toBeDisabled();
-    await repoInput.fill(resumeRepo);
+
+    const replacement = { ...otherInstallation, installationId: 44 };
+    await registerGithubInstallation(replacement);
+    await connectExisting.click();
+    await connect.locator('input[value="44"]').check();
+    await page.getByTestId("settings-github-app-connect-submit").click();
+    await expect(connect).toHaveCount(0);
+    await expect(repoInput).toHaveValue(otherRepo);
     await expect(unavailable).toHaveCount(0);
+    await expect(page.getByRole("alert").filter({ hasText: "Workflows write" })).toBeVisible();
+    await expect(gitContinue).toBeDisabled();
+    const bound = (await installed()).find((row) => row.id !== original.id && row.id !== other.id);
+    if (!bound) throw new Error("Missing replacement GitHub installation");
+    await registerGithubInstallation({ ...replacement, permissions: corrected.permissions });
+    expect((await refreshInstallation("Refresh installation", bound.id)).ok()).toBe(true);
+    await expect(gitContinue).toBeEnabled();
+    await gitContinue.click();
+    await expect(projectHeading).toBeVisible();
+    await projectBack.click();
+    await expect(repoInput).toHaveValue(otherRepo);
+    await repoInput.fill(resumeRepo);
     await expect(
       page.getByRole("button", { name: "Install on GitHub", exact: true }),
     ).toBeVisible();
