@@ -6,7 +6,6 @@ import {
 import { useRequestErrorMessage } from "@/hooks/use-request-error-message";
 import type { OnboardingDraft, OnboardingDraftPatch } from "@/lib/onboarding";
 import { type SealedSecretInput } from "@/lib/sealed-secret";
-import type { ConnectionInput } from "@/server/git/select-validation-credential";
 
 import { RepositoryRuntimeRequired } from "@/components/repository-runtime-required";
 import { useEffect, useRef, useState } from "react";
@@ -58,7 +57,7 @@ import { readAuthoritative } from "@/lib/authoritative-read";
 export interface OnboardingProjectRepository {
   repoUrl: string;
   // A selected repository can have an incomplete connection after a reload.
-  connection: ConnectionInput | null;
+  connection: { kind: "pat" } | { kind: "github_app" | "gitlab_bot"; integrationId: string } | null;
   gitToken?: SealedSecretInput;
 }
 

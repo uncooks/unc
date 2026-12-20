@@ -1,5 +1,6 @@
-import { sql } from "drizzle-orm";
 import * as providerModule from "@/server/git/provider";
+import { sql } from "drizzle-orm";
+import * as credentials from "@/server/git/remote-credentials";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import { useFakeContentionClock, LOCK_TIMEOUT_POLICY_ATTEMPTS } from "../helpers/contention-clock";
 import { sealTestSecret } from "../helpers/secrets";
@@ -37,7 +38,7 @@ import superjson from "superjson";
 import { repositoryAccessKey, repositoryAccessLedger } from "@/lib/repository-access-ledger";
 import { appRouter } from "@/server/trpc/router";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
-import { signUpAndCreateOrganization } from "../helpers/fixtures";
+import { attachFixtureRepository, signUpAndCreateOrganization } from "../helpers/fixtures";
 import { GitProviderError } from "@/server/git/errors";
 import {
   accountIntegrationProjects,
@@ -83,29 +84,45 @@ vi.mock("@/server/runtime/commands", async (original) => {
   };
 });
 
-vi.mock("@/server/git/validate-project-credentials", async () => {
-  const actual = await vi.importActual<typeof import("@/server/git/validate-project-credentials")>(
-    "@/server/git/validate-project-credentials",
+const checkBranch = vi.fn<providerModule.RuntimeGitProvider["checkBranch"]>();
+const listFiles = vi.fn<providerModule.RuntimeGitProvider["listFiles"]>();
+async function scopedProject(
+  db: TestDb,
+  caller: ReturnType<typeof appRouter.createCaller>,
+  accountId: string,
+  slug: string,
+) {
+  const project = await caller.projectRemotes.createForAccount({ accountId, slug });
+  const remote = await attachFixtureRepository(
+    db,
+    { accountId, projectId: project.id },
+    {
+      repoUrl: "https://github.com/o/r",
+      defaultBranch: "main",
+      forgeRepoId: "42",
+    },
   );
-  return {
-    ...actual,
-    checkBranchExists: vi.fn(),
-  };
-});
-
-import { checkBranchExists } from "@/server/git/validate-project-credentials";
-
-beforeEach(() => {
-  vi.mocked(checkBranchExists).mockReset();
-});
+  return { ...project, remote };
+}
 
 describe("project.checkBranchExists", () => {
+  let createProvider: MockInstance<typeof credentials.createRemoteProvider>;
+  beforeEach(() => {
+    checkBranch.mockReset();
+    listFiles.mockReset();
+    createProvider = vi.spyOn(credentials, "createRemoteProvider").mockResolvedValue({
+      checkBranch,
+      listFiles,
+      branchRules: () => Promise.resolve({ requiresSignedCommits: null }),
+    } as Awaited<ReturnType<typeof credentials.createRemoteProvider>>);
+  });
+  afterEach(() => createProvider.mockRestore());
+
   it.each(["branch", "files"] as const)(
     "retries raw and relayed unsent contention for %s, maps exhaustion to CONFLICT",
     async (operation) => {
       const { db, pglite } = await createTestDatabase();
       const clock = useFakeContentionClock();
-      let restoreProvider: (() => void) | undefined;
       try {
         const auth = await getAuth();
         const { headers, organizationId } = await signUpAndCreateOrganization({
@@ -118,24 +135,8 @@ describe("project.checkBranchExists", () => {
         const ctx = await createTRPCContext(headers);
         ctx.db = db;
         const caller = appRouter.createCaller(ctx);
-        const project = await caller.project.createForAccount({
-          accountId: organizationId,
-          slug: `contention-${operation}`,
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
-        });
-        if (!project) throw new Error("project not created");
-        const check = operation === "branch" ? vi.mocked(checkBranchExists) : vi.fn();
-        if (operation === "files") {
-          const provider = vi
-            .spyOn(providerModule, "createGitProviderForProject")
-            .mockResolvedValue({ listFiles: check } as never);
-          restoreProvider = () => {
-            provider.mockRestore();
-          };
-        }
+        const project = await scopedProject(db, caller, organizationId, `contention-${operation}`);
+        const check = operation === "branch" ? checkBranch : listFiles;
         const invoke = (ref: string) =>
           operation === "branch"
             ? caller.project.checkBranchExists({ projectId: project.id, branch: ref })
@@ -145,8 +146,12 @@ describe("project.checkBranchExists", () => {
         check
           .mockRejectedValueOnce(Object.assign(new Error("lock timeout"), { code: "55P03" }))
           .mockRejectedValueOnce(proof)
-          .mockResolvedValue(result);
-        await expect(invoke("eventual")).resolves.toEqual(result);
+          .mockResolvedValue(result as never);
+        await expect(invoke("eventual")).resolves.toMatchObject({
+          ...result,
+          remoteId: project.remote.id,
+          baseBranch: "eventual",
+        });
         expect(check).toHaveBeenCalledTimes(3);
         check.mockClear().mockRejectedValue(proof);
         await expect(invoke("busy")).rejects.toMatchObject({
@@ -155,7 +160,6 @@ describe("project.checkBranchExists", () => {
         });
         expect(check).toHaveBeenCalledTimes(LOCK_TIMEOUT_POLICY_ATTEMPTS);
       } finally {
-        restoreProvider?.();
         clock.restore();
         await destroyTestDatabase(pglite);
       }
@@ -166,7 +170,7 @@ describe("project.checkBranchExists", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const auth = await getAuth();
-      const { headers, organizationId, userId } = await signUpAndCreateOrganization({
+      const { headers, organizationId } = await signUpAndCreateOrganization({
         auth,
         email: "cbe1@example.com",
         password: "password12345",
@@ -178,28 +182,20 @@ describe("project.checkBranchExists", () => {
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
 
-      const gitToken = await sealTestSecret(db, organizationId, "tok");
-      const project = await caller.project.createForAccount({
-        accountId: organizationId,
-        slug: "cbe-p1",
-        repoUrl: "https://github.com/o/r",
-        defaultBranch: "main",
-        gitProvider: "github",
-        gitToken,
-      });
-      if (!project) throw new Error("project not created");
+      const project = await scopedProject(db, caller, organizationId, "cbe-p1");
 
-      vi.mocked(checkBranchExists).mockResolvedValue({ exists: true });
+      checkBranch.mockResolvedValue({ exists: true });
 
       const result = await caller.project.checkBranchExists({
         projectId: project.id,
         branch: "feature-base",
       });
-      expect(result).toEqual({ exists: true });
-      expect(checkBranchExists).toHaveBeenCalledWith(
-        { projectId: project.id, actor: { userId }, branch: "feature-base" },
-        db,
-      );
+      expect(result).toMatchObject({
+        exists: true,
+        remoteId: project.remote.id,
+        baseBranch: "feature-base",
+      });
+      expect(checkBranch).toHaveBeenCalledExactlyOnceWith("feature-base");
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -221,23 +217,19 @@ describe("project.checkBranchExists", () => {
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
 
-      const project = await caller.project.createForAccount({
-        accountId: organizationId,
-        slug: "cbe-p2",
-        repoUrl: "https://github.com/o/r",
-        defaultBranch: "main",
-        gitProvider: "github",
-        gitToken: await sealTestSecret(db, organizationId, "tok"),
-      });
-      if (!project) throw new Error("project not created");
+      const project = await scopedProject(db, caller, organizationId, "cbe-p2");
 
-      vi.mocked(checkBranchExists).mockResolvedValue({ exists: false });
+      checkBranch.mockResolvedValue({ exists: false });
 
       const result = await caller.project.checkBranchExists({
         projectId: project.id,
         branch: "no-such-branch",
       });
-      expect(result).toEqual({ exists: false });
+      expect(result).toMatchObject({
+        exists: false,
+        remoteId: project.remote.id,
+        baseBranch: "no-such-branch",
+      });
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -259,17 +251,9 @@ describe("project.checkBranchExists", () => {
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
 
-      const project = await caller.project.createForAccount({
-        accountId: organizationId,
-        slug: "cbe-p3",
-        repoUrl: "https://github.com/o/r",
-        defaultBranch: "main",
-        gitProvider: "github",
-        gitToken: await sealTestSecret(db, organizationId, "tok"),
-      });
-      if (!project) throw new Error("project not created");
+      const project = await scopedProject(db, caller, organizationId, "cbe-p3");
 
-      vi.mocked(checkBranchExists).mockRejectedValue(
+      checkBranch.mockRejectedValue(
         new GitProviderError("GitHub rejected the token or it cannot access this repository.", 401),
       );
 
@@ -295,15 +279,7 @@ describe("project.checkBranchExists", () => {
       const ctxOwner = await createTRPCContext(ownerHeaders);
       ctxOwner.db = db;
       const callerOwner = appRouter.createCaller(ctxOwner);
-      const project = await callerOwner.project.createForAccount({
-        accountId: organizationId,
-        slug: "cbe-p4",
-        repoUrl: "https://github.com/o/r",
-        defaultBranch: "main",
-        gitProvider: "github",
-        gitToken: await sealTestSecret(db, organizationId, "tok"),
-      });
-      if (!project) throw new Error("project not created");
+      const project = await scopedProject(db, callerOwner, organizationId, "cbe-p4");
 
       const { headers: outsiderHeaders } = await signUpAndCreateOrganization({
         auth,
@@ -319,7 +295,7 @@ describe("project.checkBranchExists", () => {
       await expect(
         callerB.project.checkBranchExists({ projectId: project.id, branch: "feature-base" }),
       ).rejects.toMatchObject({ code: "NOT_FOUND" });
-      expect(checkBranchExists).not.toHaveBeenCalled();
+      expect(createProvider).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(pglite);
     }

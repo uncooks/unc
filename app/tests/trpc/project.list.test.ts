@@ -1,22 +1,18 @@
-import { sealTestSecret, seedAccount, seedProjectGitToken } from "../helpers/secrets";
+import { seedAccount, seedTestGitPat } from "../helpers/secrets";
 import { describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { getAuth } from "@/server/auth/auth";
-import { members, projects, secrets, users } from "@/server/db/schema";
+import { members, projectGitRemotes, projects, secrets, users } from "@/server/db/schema";
 import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
 import { must } from "../helpers/assert";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
-import { signUpAndCreateOrganization } from "../helpers/fixtures";
+import { attachFixtureRepository, signUpAndCreateOrganization } from "../helpers/fixtures";
 
 function expectNoProjectCredentials(value: object): void {
-  expect(value).not.toHaveProperty("hasGitToken");
-  expect(JSON.stringify(value)).not.toContain("synthetic-test-token");
-  expect(JSON.stringify(value)).not.toContain("synthetic-replacement-token");
-  if ("gitToken" in value && value.gitToken !== null) {
-    expect(Object.keys(value.gitToken as object)).toEqual(["last4"]);
-  }
-  expect(value).not.toHaveProperty("webhookSecret");
+  for (const key of ["gitToken", "hasGitToken", "webhookSecret", "webhookRegistrarKind"])
+    expect(value).not.toHaveProperty(key);
+  expect(JSON.stringify(value)).not.toContain("synthetic-test-webhook-secret");
 }
 
 describe("project.list — cross-org", () => {
@@ -44,13 +40,9 @@ describe("project.list — cross-org", () => {
 
       // Create a project in solo-org (active org for this session).
       const proj1 = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: soloOrgId,
           slug: "proj-a",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, soloOrgId, "tok"),
         }),
         "proj1",
       );
@@ -94,15 +86,8 @@ describe("project.list — cross-org", () => {
         id: proj2Id,
         slug: "proj-b",
         accountId: multiOrgId,
-        repoUrl: "https://github.com/o/r2",
-        defaultBranch: "main",
-        gitProvider: "github",
+
         createdAt: new Date(),
-      });
-      await seedProjectGitToken(db, {
-        accountId: multiOrgId,
-        projectId: proj2Id,
-        plaintext: "tok",
       });
 
       // List all projects for alice.
@@ -145,13 +130,9 @@ describe("project.list — cross-org", () => {
 
       // Alice's project in her org.
       const proj1 = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: aliceOrgId,
           slug: "alice-proj",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, aliceOrgId, "tok"),
         }),
         "alice-proj",
       );
@@ -184,15 +165,8 @@ describe("project.list — cross-org", () => {
         id: secretProjectId,
         slug: "other-proj",
         accountId: otherOrgId,
-        repoUrl: "https://github.com/o/r3",
-        defaultBranch: "main",
-        gitProvider: "github",
+
         createdAt: new Date(),
-      });
-      await seedProjectGitToken(db, {
-        accountId: otherOrgId,
-        projectId: secretProjectId,
-        plaintext: "tok",
       });
 
       const list = await caller.project.list();
@@ -219,67 +193,58 @@ describe("project.list — cross-org", () => {
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
 
-      const created = must(
-        await caller.project.createForAccount({
-          accountId: organizationId,
-          slug: "credential-projection",
-          repoUrl: "https://github.com/example/repository",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "synthetic-test-token"),
-        }),
-        "credential-projection",
-      );
-      expectNoProjectCredentials(created);
-      expect(created.gitToken).toEqual({ last4: "oken" });
-      const [stored] = await db.select().from(secrets).where(eq(secrets.scopeId, created.id));
-      expect(stored).toMatchObject({
-        accountId: organizationId,
-        scope: "project",
-        name: "git_token",
-        last4: "oken",
+      const accountId = organizationId;
+      const created = await caller.projectRemotes.createForAccount({
+        accountId,
+        slug: "credential-projection",
       });
-      expect(stored?.ciphertext).toMatch(/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
-      expect(JSON.stringify(stored)).not.toContain("synthetic-test-token");
-
+      const repoUrl = "https://github.com/example/repository";
+      const remote = await attachFixtureRepository(
+        db,
+        { accountId, projectId: created.id },
+        {
+          repoUrl,
+          defaultBranch: "main",
+          forgeRepoId: "42",
+        },
+      );
+      const integrationId = await seedTestGitPat(db, {
+        accountId,
+        origin: remote.origin,
+        gitProvider: remote.gitProvider,
+        projectIds: [created.id],
+        repositories: [remote],
+      });
+      const [stored] = await db.select().from(secrets).where(eq(secrets.scopeId, integrationId));
+      expect(stored?.ciphertext).toBeTruthy();
       await db
-        .update(projects)
+        .update(projectGitRemotes)
         .set({ webhookSecret: "synthetic-test-webhook-secret" })
-        .where(eq(projects.id, created.id));
-
-      const fetched = await caller.project.get({ id: created.id });
-      expectNoProjectCredentials(fetched);
-      expect(fetched.gitToken).toEqual({ last4: "oken" });
-
-      const listed = must(
-        (await caller.project.list()).find((project) => project.id === created.id),
-        "listed project",
-      );
-      expectNoProjectCredentials(listed);
-
-      const updated = must(
-        await caller.project.update({
-          id: created.id,
-          gitToken: await sealTestSecret(db, organizationId, "synthetic-replacement-token"),
-        }),
-        "updated project",
-      );
-      expectNoProjectCredentials(updated);
-      expect(updated.gitToken).toEqual({ last4: "oken" });
-      const [rotated] = await db.select().from(secrets).where(eq(secrets.scopeId, created.id));
-      expect(rotated?.ciphertext).not.toBe(stored?.ciphertext);
-      expect(JSON.stringify(rotated)).not.toContain("synthetic-replacement-token");
-
-      const repoLess = must(
-        await caller.project.createForAccount({
-          accountId: organizationId,
-          slug: "repo-less-projection",
-        }),
-        "repo-less project",
-      );
-      expectNoProjectCredentials(repoLess);
-      expect(repoLess.gitToken).toBeNull();
-      expect((await caller.project.get({ id: repoLess.id })).gitToken).toBeNull();
+        .where(eq(projectGitRemotes.id, remote.id));
+      for (const response of [
+        await caller.project.get({ id: created.id }),
+        must(
+          (await caller.project.list()).find(({ id }) => id === created.id),
+          "listed project",
+        ),
+        must((await caller.project.listForAccount({ accountId })).at(0), "project in account"),
+        await caller.project.update({ id: created.id, description: "Non-Git setting" }),
+      ]) {
+        expect(response).toMatchObject({
+          repoUrl,
+          defaultBranch: "main",
+          connection: { ready: true },
+        });
+        expectNoProjectCredentials(response);
+        expect(JSON.stringify(response)).not.toContain(stored?.ciphertext ?? "missing");
+      }
+      const repoLess = await caller.projectRemotes.createForAccount({
+        accountId,
+        slug: "repo-less-projection",
+      });
+      const empty = await caller.project.get({ id: repoLess.id });
+      expect(empty).toMatchObject({ repoUrl: null, connection: null });
+      expectNoProjectCredentials(empty);
     } finally {
       await destroyTestDatabase(pglite);
     }
