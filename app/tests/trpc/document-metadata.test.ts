@@ -27,7 +27,6 @@ import {
 import { type TRPCError } from "@trpc/server";
 import { ulid } from "ulid";
 import { insertDocumentFixtures } from "../helpers/document-fixtures";
-import { sealTestSecret } from "../helpers/secrets";
 import { getDb } from "@/server/db/client";
 import { must } from "../helpers/assert";
 
@@ -364,13 +363,9 @@ describe("document-kinds", () => {
     slug: string,
   ) {
     return must(
-      await caller.project.createForAccount({
+      await caller.projectRemotes.createForAccount({
         accountId,
         slug,
-        repoUrl: "https://github.com/o/r",
-        defaultBranch: "main",
-        gitProvider: "github",
-        gitToken: await sealTestSecret(getDb(), accountId, "tok"),
         defaultKinds: false,
       }),
       "project",
