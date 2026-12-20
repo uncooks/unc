@@ -2218,7 +2218,8 @@ test.describe("historical branch links — desktop lifecycle", () => {
       await expect(sidebarBranch(page)).toContainText(BRANCH);
       await expect(page.getByRole("heading", { name: "Git", exact: true })).toBeVisible();
       await expect(page.getByRole("button", { name: "Git actions" })).toHaveCount(0);
-      await expect(prRow).toHaveCount(0);
+      await expect(prRow).toContainText("#77");
+      await expect(prRow.getByRole("link")).toHaveCount(0);
       await expectDenied(page, tabs, () => sidebarBranch(page).click(), calls);
       expect(calls.at(-1)?.body).toEqual(
         superjson.serialize({ taskId: s.taskId, artifactId: pushed.artifactId }),

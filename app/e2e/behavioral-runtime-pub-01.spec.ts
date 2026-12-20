@@ -471,6 +471,7 @@ test("PUB-01 Publication recovers and CI sends the Result back", async ({ page }
 });
 
 test("ordinary Start publishes and settles CI on the saved non-default repository", async ({
+  browser,
   page,
   request,
 }, info) => {
@@ -484,10 +485,14 @@ test("ordinary Start publishes and settles CI on the saved non-default repositor
       handle: "start-instance-admin",
       organizationHandle: "start-instance-org",
     });
-    await loginViaApi(page, admin);
-    await page.goto("/onboarding");
-    await skipEmptyWelcome(page);
-    await page.context().clearCookies();
+    const welcome = await browser.newPage({ baseURL });
+    try {
+      await loginViaApi(welcome, admin);
+      await welcome.goto("/onboarding");
+      await skipEmptyWelcome(welcome);
+    } finally {
+      await welcome.close();
+    }
   }
   await withBehavioralRuntime(
     page,
@@ -559,7 +564,7 @@ test("ordinary Start publishes and settles CI on the saved non-default repositor
       );
 
       try {
-        await fixture.boot();
+        await fixture.boot({ deferNavigation: true });
         sibling.setMemberAccessLevel("1", 40);
         await client.accountGitPat.create.mutate({
           accountId: owner.accountId,
@@ -587,7 +592,7 @@ test("ordinary Start publishes and settles CI on the saved non-default repositor
           version: (await client.projectRemotes.get.query(owner)).version,
         });
         await fixture.restartRuntime();
-        await page.reload();
+        await fixture.navigate();
         expect((await client.projectRemotes.get.query(owner)).defaultRemoteId).toBe(alternative.id);
         expect(await setup()).toMatchObject({ remoteId: repository.id, baseBranch: "main" });
 
