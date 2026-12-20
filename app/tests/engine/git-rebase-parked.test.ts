@@ -1,4 +1,3 @@
-import { saveStableBranch } from "../helpers/remote-branch-edit";
 import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
 import { commitGitSync } from "@/server/engine/git-sync-action";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -14,6 +13,7 @@ import {
   agents,
   events,
   pendingAgentInputs,
+  projectGitRemotes,
   projects,
   tasks,
 } from "@/server/db/schema";
@@ -36,11 +36,7 @@ import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtur
 import * as spawnRepair from "@/server/engine/spawn-repair";
 import type { AppDb } from "@/server/db/client";
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/runtime/connection")>();
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(actual, { runtimeHasCapability: vi.fn(() => true) });
-});
+vi.mock("@/server/runtime/connection", { spy: true });
 vi.mock("@/server/runtime/commands", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
   const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
@@ -74,14 +70,15 @@ import { isRuntimeConnected } from "@/server/runtime/connection";
 
 beforeEach(() => {
   process.env.VITEST = "true";
-  vi.mocked(sendRuntimeCommand).mockClear();
+  vi.mocked(sendRuntimeCommand).mockReset();
   vi.mocked(checkSelectedBaseBranch).mockReset().mockResolvedValue({ exists: true });
-  vi.mocked(isRuntimeConnected).mockReturnValue(true);
+  vi.mocked(isRuntimeConnected).mockReset();
 });
 
 async function parked(db: AppDb, kind: "regular" | "goal" = "regular") {
   const s = await scaffoldVerifiedGitTask(db, { withWorker: false, taskStatus: "running" });
   const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+  await connectTestRuntime(db, runtimeId);
   await updateTaskPolicy(db, s.taskId, { runtimeId, kind, baseBranch: "old-base" });
   await db
     .update(agents)
@@ -279,7 +276,12 @@ describe("git actions for a parked coordinator", () => {
           requestId: ulid(),
           ...(blank ? { proposedBaseBranch: null } : {}),
         };
-        const save = () => saveStableBranch(db, s.userId, remote);
+        // Change just the locked owner field that the queued fetch witnesses.
+        const save = () =>
+          db
+            .update(projectGitRemotes)
+            .set({ defaultBranch: "stable/v2" })
+            .where(eq(projectGitRemotes.id, remote.id));
         const sent: string[] = [];
         const expectFetch = (edit: boolean) =>
           vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
@@ -415,7 +417,6 @@ describe("git actions for a parked coordinator", () => {
       const input = await queuedChat(db, s);
       expect(input?.payload).toContain("origin/new-base");
       expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command.type)).toEqual([
-        "ProviderOp",
         "FetchRepo",
       ]);
       expect((await db.select().from(tasks).where(eq(tasks.id, s.taskId)))[0]?.baseBranch).toBe(
@@ -531,7 +532,6 @@ describe("git actions for a parked coordinator", () => {
         "old-base",
       );
       expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command.type)).toEqual([
-        "ProviderOp",
         "FetchRepo",
       ]);
     } finally {
