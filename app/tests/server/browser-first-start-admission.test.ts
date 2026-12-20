@@ -6,6 +6,7 @@ import {
   REPOSITORY_BOUND_PROVISION_CAPABILITIES,
   type RuntimeCommandBody,
 } from "@/server/runtime/protocol";
+import { must } from "../helpers/assert";
 import { saveStableBranch } from "../helpers/remote-branch-edit";
 import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import * as commands from "@/server/runtime/commands";
@@ -825,15 +826,14 @@ describe("first-start durable admission", () => {
       expect(ensureSelectedBaseBranchAvailable).not.toHaveBeenCalled();
       const spawn = effects.find((effect) => effect.effectKind === "runtime_spawn");
       await runEffectSweep(db, { effectIds: [spawn?.id ?? ""], limit: 1 });
-      expect(ensureSelectedBaseBranchAvailable).toHaveBeenCalledWith(
-        db,
-        expect.objectContaining({ baseBranch: "goal-release" }),
-        expect.objectContaining({
-          defaultBranch: "main",
-          branch: "goal-release",
-          bound: expect.any(Object),
-        }),
+      const [effectDb, provisionTask, request] = must(
+        vi.mocked(ensureSelectedBaseBranchAvailable).mock.calls.at(-1),
+        "branch provision request",
       );
+      expect(effectDb).toBe(db);
+      expect(provisionTask).toMatchObject({ baseBranch: "goal-release" });
+      expect(request).toMatchObject({ branch: "goal-release", defaultBranch: "main" });
+      expect(request.bound).toBeDefined();
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -1664,19 +1664,13 @@ describe("goal base consent and branch policy", () => {
       await deferredPostCommitWork.run([], async () =>
         executeCanonicalFirstStart(db, p.startInput(await p.read(goal.id))),
       );
-      expect(await p.effectsOf(goal)).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            effectKind: "base_branch_provision",
-            payload: expect.objectContaining({
-              branch: "feat/x-y",
-              defaultBranch: "main",
-              bound: expect.objectContaining({ remoteId: b.id }),
-            }),
-          }),
-          expect.objectContaining({ effectKind: "runtime_spawn" }),
-        ]),
+      const effects = await p.effectsOf(goal);
+      expect(effects.find((effect) => effect.effectKind === "base_branch_provision")).toMatchObject(
+        {
+          payload: { branch: "feat/x-y", defaultBranch: "main", bound: { remoteId: b.id } },
+        },
       );
+      expect(effects.some((effect) => effect.effectKind === "runtime_spawn")).toBe(true);
     } finally {
       await destroyTestDatabase(pglite);
     }

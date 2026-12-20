@@ -1,3 +1,5 @@
+import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 /**
  * Integration tests for the worktree retention sweeper's IO-touching paths and
@@ -720,10 +722,16 @@ describe("sweepWorktrees: scoped agent workspace", () => {
         id: targetId,
         accountId: s.accountId,
         slug: "sweep-target",
-        repoUrl: "https://github.com/target/sweep",
-        defaultBranch: "target-main",
-        gitProvider: "github",
       });
+      await attachFixtureRepository(
+        db,
+        { accountId: s.accountId, projectId: targetId },
+        {
+          repoUrl: "https://github.com/target/sweep",
+          defaultBranch: "target-main",
+          forgeRepoId: "123",
+        },
+      );
       const repository = {
         repoUrl: "https://www.github.com/target/sweep",
         verifiedOwner: {
@@ -2848,16 +2856,21 @@ describe("branch prune keep set", () => {
 
 describe("sweepWorktrees: branch prune", () => {
   it.each(["changed", "missing"] as const)(
-    "skips a parked unproven branch with %s scalar URL but does not skip proven scratch",
-    async (scalar) => {
+    "skips a parked unproven branch with %s default attachment but does not skip proven scratch",
+    async (mode) => {
       const { db, pglite } = await createTestDatabase();
       try {
         const { runtimeId } = await createTestRuntime(db, { accountId: "acct-prune-unproven" });
         const task = await scaffoldBranchTask(db, "parked", { coordinator: runtimeId });
-        await db
-          .update(projects)
-          .set({ repoUrl: scalar === "changed" ? "https://github.com/different/repo" : null })
-          .where(eq(projects.id, task.projectId));
+        const remote = await defaultProjectRemote(db, task);
+        if (!remote) throw new Error("Missing fixture attachment");
+        await db.transaction((tx) => retireProjectRemote(tx, remote, "retiring"));
+        await db.transaction((tx) => retireProjectRemote(tx, remote, "retired"));
+        if (mode === "changed")
+          await attachFixtureRepository(db, task, {
+            repoUrl: "https://github.com/different/repo",
+            forgeRepoId: "456",
+          });
         await db
           .update(agents)
           .set({ executionRepo: null, worktreePath: "" })
