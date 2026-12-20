@@ -254,8 +254,7 @@ export async function armProviderMergeRepair(
 ): Promise<void> {
   if ("$client" in tx)
     return tx.transaction((ownerTx) => armProviderMergeRepair(ownerTx, target, options));
-  const { forgeDueObservationSql, gateForgeDueDemand } = await import("@/server/git/forge-retry");
-  const updated = await armLocked(
+  await armLocked(
     tx,
     providerEventReceipts,
     // An exact receipt arms whatever its kind; task-wide binding repair covers matched merges.
@@ -267,24 +266,7 @@ export async function armProviderMergeRepair(
           eq(providerEventReceipts.resolution, "matched"),
         ),
     [merge(providerEventReceipts.repairDueAt, clock(options.now))],
-    false,
-    {
-      idColumn: providerEventReceipts.id,
-      observation: forgeDueObservationSql(
-        "provider_event_receipts",
-        sql`${providerEventReceipts.id}`,
-        true,
-      ),
-    },
   );
-  for (const row of updated)
-    await gateForgeDueDemand(
-      tx,
-      "provider_event_receipts",
-      row.id,
-      undefined,
-      row.external_observation,
-    );
 }
 
 /** Owner writers collect demand in their transaction; uncollected handles arm immediately. */

@@ -187,11 +187,6 @@ export {
 export { dueWorkTime } from "./due-work-time";
 
 export const providerMergeRepairColumns = {
-  externalAdmission: (
-    db: AppDbOrTx,
-    row: typeof providerEventReceipts.$inferSelect,
-    options: { now: Date },
-  ) => forgeDueAdmission(db, "provider_event_receipts", row.id, options.now),
   table: providerEventReceipts,
   idColumn: providerEventReceipts.id,
   dueColumn: providerEventReceipts.repairDueAt,
