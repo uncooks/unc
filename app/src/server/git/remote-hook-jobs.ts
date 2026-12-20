@@ -5,6 +5,7 @@ import { and, asc, eq, gt, inArray, isNull, or, sql, type SQL } from "drizzle-or
 import type { AppDb } from "@/server/db/client";
 import { AccountDeletionStartedError } from "@/server/db/account-deletion-authority";
 import { describeDbError } from "@/server/db/error";
+import { withoutJit } from "@/server/db/jit";
 import {
   accounts,
   integrationChangeEvents,
@@ -21,6 +22,7 @@ import type { Tx } from "@/server/task-state/tx";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import type { DueWorkJob, DueWorkOutcome, DueWorkPassJob } from "@/server/scheduler/due-work";
 import { remoteHookReachRanges } from "./remote-hook-reach-sql";
+import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { RETRY_GIVE_UP_MS, retryAfterFailure } from "@/server/retry-policy";
 import {
@@ -415,7 +417,7 @@ interface ClaimItem<Row> {
 function dueAt(
   due: typeof reconciles.dueAt | typeof cleanups.dueAt,
   retry: typeof reconciles.retryNotBefore | typeof cleanups.retryNotBefore,
-  at: Date,
+  at: Date | SQL,
 ) {
   return sql`${due} IS NOT NULL AND greatest(${due}, coalesce(${retry}, ${due})) <= ${at}::timestamptz`;
 }
@@ -479,8 +481,14 @@ async function claimReconciles(db: AppDb, limit: number, now?: Date) {
   });
 }
 
-function remoteHookCleanupCandidates(db: AppDbOrTx, limit: number, at: Date, target?: RemoteRef) {
-  return db
+function remoteHookCleanupCandidates(
+  db: AppDbOrTx,
+  limit: number,
+  at: Date | SQL,
+  target?: RemoteRef,
+  lock = true,
+) {
+  const query = db
     .select({
       id: cleanups.id,
       interrupted: sql<boolean>`${cleanups.registrationId} is null and ${cleanups.claimToken} is not null and ${cleanups.providerDispatchStartedAt} is not null`,
@@ -510,15 +518,22 @@ function remoteHookCleanupCandidates(db: AppDbOrTx, limit: number, at: Date, tar
       ),
     )
     .orderBy(asc(cleanups.dueAt), asc(cleanups.id))
-    .limit(limit)
-    .for("update", { of: cleanups, skipLocked: true });
+    .limit(limit);
+  return lock ? query.for("update", { of: cleanups, skipLocked: true }) : query;
 }
 
 export async function claimRemoteHookCleanups(
   db: AppDb,
   { limit, now, target }: { limit: number; now?: Date; target?: RemoteRef },
 ) {
-  return db.transaction(async (tx) => {
+  // An idle miss is read-only. A hit grants no authority; claim against fresh
+  // eligibility under the row lock, including interrupted dispatch recovery.
+  if (
+    idleClaimProbe(db) &&
+    !(await remoteHookCleanupCandidates(db, 1, now ?? dbNow(), target, false)).length
+  )
+    return [];
+  return withoutJit(db, async (tx) => {
     const at = await dueWorkTime(tx, now);
     const rows = await remoteHookCleanupCandidates(tx, limit, at, target);
     if (!rows.length) return [];
@@ -1089,6 +1104,11 @@ export function createRemoteHookCleanupJob(
         key: "remote-hook-cleanup:claim",
         selectiveOn: ["project_hook_cleanups.due_at", "project_hook_cleanups.claim_until"],
         build: (db) => remoteHookCleanupCandidates(db, 2, new Date()).getSQL(),
+      },
+      {
+        key: "remote-hook-cleanup:candidate",
+        selectiveOn: ["project_hook_cleanups.due_at", "project_hook_cleanups.claim_until"],
+        build: (db) => remoteHookCleanupCandidates(db, 1, new Date(), undefined, false).getSQL(),
       },
     ],
     claim: claimRemoteHookCleanups,

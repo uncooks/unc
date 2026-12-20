@@ -247,9 +247,9 @@ async function dueCatalog(backgroundRefresh: boolean): Promise<Map<string, DueDe
 
 /**
  * Jobs whose claim does not go through `claimDueRows`, mapped to the special
- * queue the inventory reads for them (`specialQueues`) or, for
- * `project-hook-cleanup`, to its cataloged descriptor. Every special queue is
- * read by its real deadline/claim columns and drained like the catalog.
+ * queue the inventory reads for them (`specialQueues`) or to a cataloged
+ * descriptor. Every special queue is read by its real deadline/claim columns
+ * and drained like the catalog.
  */
 const FORGE_LANES = [
   "direct",
@@ -283,6 +283,8 @@ const SPECIAL_DUE_JOBS: Record<string, string> = {
   "git-push-deadline": "git_push_requests",
   "integration-outbox-dispatch": "integration_outbox",
   "integration-outbox-reconcile": "integration_outbox",
+  "staged-forge-outbox-dispatch": "integration_outbox",
+  "staged-forge-outbox-reconcile": "integration_outbox",
   "integration-delivery-failures": "integration_delivery_failures",
   "task-handoff-return": "task_handoffs",
   "remote-hook-cleanup": "project_hook_cleanups.remote",
@@ -1434,12 +1436,29 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
             .select()
             .from(integrationOutbox)
             .where(
-              or(isNotNull(integrationOutbox.dueAt), isNotNull(integrationOutbox.reconcileDueAt)),
+              or(
+                and(eq(integrationOutbox.status, "pending"), isNotNull(integrationOutbox.dueAt)),
+                and(
+                  inArray(integrationOutbox.status, ["pending", "sending"]),
+                  isNotNull(integrationOutbox.claimExpiresAt),
+                ),
+                and(
+                  eq(integrationOutbox.status, "unconfirmed"),
+                  sql`${integrationOutbox.resolution} IS DISTINCT FROM 'dismissed'`,
+                  or(
+                    isNotNull(integrationOutbox.reconcileDueAt),
+                    isNotNull(integrationOutbox.reconcileClaimExpiresAt),
+                  ),
+                ),
+              ),
             )
         ).map((row) => ({
           id: row.id,
-          deadline: earliest(row.dueAt, row.reconcileDueAt),
-          detail: `${row.op} due=${iso(row.dueAt)} reconcile=${iso(row.reconcileDueAt)}`,
+          deadline:
+            row.status === "unconfirmed"
+              ? (row.reconcileClaimExpiresAt ?? latest(row.reconcileDueAt, row.reconcileRetryAfter))
+              : (row.claimExpiresAt ?? latest(row.dueAt, row.retryAfter)),
+          detail: `${row.op} ${row.status} due=${iso(row.dueAt)} claim=${iso(row.claimExpiresAt)} reconcile=${iso(row.reconcileDueAt)} reconcileClaim=${iso(row.reconcileClaimExpiresAt)}`,
         })),
     },
     {
@@ -3132,8 +3151,13 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
         "task-notification-conditions",
         "review-ready-notification",
         "effect-lease-recovery",
+        "remote-hook-change-consumer",
+        "staged-forge-outbox-dispatch",
+        "staged-forge-outbox-reconcile",
       ]),
     );
+    expect(registered).not.toContain("gitlab-bot-change-consumer");
+    expect(registered).not.toContain("github-app-cutover-consumer");
     // Each job claims a cataloged queue or is a listed special protocol.
     expect(registered.filter((job) => !claimsByJob.has(job) && !(job in SPECIAL_DUE_JOBS))).toEqual(
       [],
@@ -3174,7 +3198,7 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
     // Idle polls of the 1-2 s claim-only jobs: autocommit reads only, no explicit transaction.
     for (const [job, statements] of [
       ["integration-schedule-tick", 1],
-      ["gitlab-bot-change-consumer", 1],
+      ["remote-hook-change-consumer", 1],
       ["effect-lease-recovery", 2],
     ] as const) {
       const poll = must(emptyPolls.get(job), `${job} idle poll`);
@@ -3188,6 +3212,13 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
         checkouts: statements,
       });
     }
+    const changePoll = must(
+      emptyPolls.get("remote-hook-change-consumer"),
+      "remote hook change discovery",
+    );
+    expect(changePoll.queries[0]?.sql).toMatch(
+      /^select .* from "integration_change_events" where .*"provider" in .*"consumed_at" is null.* limit /,
+    );
     const sweep = idleSweepPhases().map(([, poll]) => poll);
     assertSqlBudget(
       "idleSweep",
