@@ -1317,6 +1317,8 @@ export async function startFakeGitLabProvider(
             requiredCommitSigning === null
               ? { message: "Signing policy is not visible" }
               : { reject_unsigned_commits: requiredCommitSigning },
+            false,
+            requiredCommitSigning === null ? "push-rule-not-visible" : undefined,
           );
           return;
         }

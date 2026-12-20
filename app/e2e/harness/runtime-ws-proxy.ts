@@ -45,6 +45,7 @@ export interface ProxyMessage {
     spawnIncarnationId?: string;
   };
   accepted?: boolean;
+  result?: unknown;
 }
 
 function inspectFrames(
