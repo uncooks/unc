@@ -1800,6 +1800,15 @@ export async function recoverHookAttempt(tx: Tx, remote: Remote, attemptId?: str
 }
 
 /** A browser action may have no reconcile row. Scan durable journal demand directly. */
+export function remoteHookJournalEndQuery(db: AppDb) {
+  return db
+    .select({ stamp: sql<string>`${registrations.createdAt}::text`, id: registrations.id })
+    .from(registrations)
+    .where(and(isNotNull(registrations.remoteId), expiredAttempt))
+    .orderBy(sql`${registrations.createdAt} desc,${registrations.id} desc`)
+    .limit(1);
+}
+
 export async function recoverHookJournals(db: AppDb, limit: number) {
   if (limit <= 0) return false;
   const stamp = sql<string>`${registrations.createdAt}::text`;
@@ -1821,12 +1830,7 @@ export async function recoverHookJournals(db: AppDb, limit: number) {
         and s.id=${w}#>>'{slot,secretId}' and s.kid=${w}#>>'{slot,kid}'
         and to_char(s.updated_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')=${w}#>>'{slot,updatedAt}'))`;
   const position = sql`(${registrations.createdAt},${registrations.id})`;
-  const [last] = await db
-    .select({ stamp, id: registrations.id })
-    .from(registrations)
-    .where(and(isNotNull(registrations.remoteId), expiredAttempt))
-    .orderBy(sql`${registrations.createdAt} desc,${registrations.id} desc`)
-    .limit(1);
+  const [last] = await remoteHookJournalEndQuery(db);
   if (!last) return false;
   let cursor: typeof last | undefined;
   const pageSize = Math.max(limit, 32);
