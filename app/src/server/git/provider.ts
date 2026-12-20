@@ -58,12 +58,6 @@ import {
   assertProviderDispatchLease,
   providerDispatchSignal,
 } from "@/server/db/provider-dispatch-lease";
-export {
-  registerGitProviderHooks,
-  notifyCiObserved,
-  type CiObservedInput,
-  type GitProviderHooks,
-} from "./ci-observation";
 import { forgeWireIdSchema } from "@/server/git/forge-schemas";
 import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
@@ -152,7 +146,6 @@ import type { AppDbOrTx } from "@/server/runtime/session-authority";
 /** Budget of one GitHub branch-policy evidence read, inventory included. */
 export const BRANCH_POLICY_EVIDENCE_BUDGET_MS = 8_000;
 
-export type { GitProvider } from "@/server/git/provider-types";
 export { RuntimeRequiredError } from "@/server/git/runtime-required";
 
 type ProviderError = z.infer<typeof providerOpErrorSchema>;

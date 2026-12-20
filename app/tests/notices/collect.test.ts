@@ -1,12 +1,5 @@
 import type { WebhookSetupFailureCode } from "@/server/db/json-types";
-import {
-  coverRepository,
-  installFakeCoverage,
-  revokeFakeCoverage,
-  seedFakeIntegration,
-  uninstallFakeCoverage,
-} from "../helpers/fake-coverage";
-import { provisionTestAccountKeys, seedProjectGitToken, seedTestGitPat } from "../helpers/secrets";
+import { seedTestGitPat } from "../helpers/secrets";
 /**
  * `collectNotices` — the whole server-side surface of the global-notice system.
  * SSR, the socket publisher and the `/ws/user` connect frame all go through it,
@@ -23,6 +16,7 @@ import {
   members,
   noticeDismissals,
   projectMembers,
+  projectGitRemotes,
   projects,
   users,
 } from "@/server/db/schema";
@@ -104,40 +98,38 @@ describe("collectNotices — webhookRegistrationFailed", () => {
         handle: "outsider",
         organizationHandle: "outsider-org",
       });
-      await installFakeCoverage(db);
-      await provisionTestAccountKeys(db, accountId);
       const projectId = await seedSharedProject(db, accountId, "hook-test");
-      const repoUrl = "https://x-access-token:private@example.com/org/repo.git?secret=hidden";
-      const setProject = (patch: Partial<typeof projects.$inferInsert>) =>
-        db.update(projects).set(patch).where(eq(projects.id, projectId));
+      const repository = {
+        repoUrl: "https://github.com/org/repo",
+        forgeRepoId: "7",
+        name: "origin",
+      };
+      const remote = await attachFixtureRepository(db, { accountId, projectId }, repository);
+      const setRemote = (patch: Partial<typeof projectGitRemotes.$inferInsert>) =>
+        db.update(projectGitRemotes).set(patch).where(eq(projectGitRemotes.id, remote.id));
       const notices = async (viewer = userId, active: string | null = accountId) =>
         (await collectNotices({ db, userId: viewer, accountId: active, now })).filter(
           ({ kind }) => kind === "webhookRegistrationFailed",
         );
-      const key = `webhookRegistrationFailed:${accountId}:${projectId}`;
+      const key = `webhookRegistrationFailed:${accountId}:${projectId}:${remote.id}`;
       const expectedCopy: Record<WebhookSetupFailureCode, string> = {
-        token_invalid: "Save a new token in Repository & Git",
-        token_permission: "classic: repo or admin:repo_hook",
-        repo_not_found: "the token can't see it",
+        token_invalid: "Verify a replacement",
+        token_permission: "does not have permission",
+        repo_not_found: "the token cannot see it",
         provider_rejected: "GitHub rejected the webhook",
-        rate_limited: "Click Register in a few minutes",
-        token_missing: "Add a personal access token with webhook permission",
-        bot_denied:
-          "Make the GitLab bot a Maintainer of the project, click Refresh on the GitLab bot integration in Organization settings → Integrations, then click Register — or add a project token in Repository & Git.",
-        connection_problem: "Fix the problem shown in Repository & Git",
-        runtime_unavailable: "Connect a runtime that can reach example.com",
-        public_origin: "Set UNC_PUBLIC_URL",
-        unknown: "Click Register to retry",
+        rate_limited: "Try again in a few minutes",
+        token_missing: "No token is available",
+        bot_denied: "The GitLab bot needs Maintainer",
+        connection_problem: "The repository connection is not ready",
+        runtime_unavailable: "No eligible runtime can reach github.com",
+        public_origin: "UNC_PUBLIC_URL",
+        unknown: "Webhook registration failed",
       };
-      const cleanRepoUrl = "https://example.com/org/repo.git";
-      await setProject({ repoUrl: cleanRepoUrl, defaultBranch: "main", gitProvider: "github" });
-      await seedProjectGitToken(db, { projectId, accountId, plaintext: "fixture-pat" });
-      await setProject({ repoUrl });
       for (const [code, copy] of Object.entries(expectedCopy) as [
         WebhookSetupFailureCode,
         string,
       ][]) {
-        await setProject({ webhookSetupFailure: { code, at: now.toISOString() } });
+        await setRemote({ webhookSetupFailure: { code, at: now.toISOString() } });
         const [notice] = await notices();
         expect(notice).toMatchObject({
           key,
@@ -146,40 +138,82 @@ describe("collectNotices — webhookRegistrationFailed", () => {
           action: {
             type: "projectSettings",
             projectId,
+            remoteId: remote.id,
             tab: "general",
             focus: "webhook",
             label: "Open webhook settings",
           },
         });
         expect(notice?.message).toContain(copy);
-        expect(notice?.message).toContain("hook-test (org/repo)");
-        expect(notice?.message).toContain("CI/deployment/release follow-ups");
-        expect(notice?.message).not.toMatch(/x-access-token|private|hidden/);
+        expect(notice?.message).toContain("hook-test (origin)");
+        expect(notice?.message).not.toContain(repository.repoUrl);
       }
       expect(await notices(teammate)).toHaveLength(1);
       expect(await notices(outsider.userId)).toEqual([]);
       expect(await notices(userId, null)).toEqual([]);
       expect(await notices(userId, outsider.organizationId)).toEqual([]);
 
-      await setProject({
-        gitProvider: "gitlab",
-        webhookSetupFailure: { code: "token_permission", at: now.toISOString() },
-      });
-      expect((await notices())[0]?.message).toContain("Use a token with the api scope");
-      expect((await notices())[0]?.message).toContain("GitLab events won't reach unc");
+      const gitlab = await attachFixtureRepository(
+        db,
+        { accountId, projectId },
+        {
+          repoUrl: "https://gitlab.com/group/repo",
+          forgeRepoId: "8",
+          name: "sibling",
+        },
+      );
+      const setGitLabFailure = (code: WebhookSetupFailureCode) =>
+        db
+          .update(projectGitRemotes)
+          .set({ webhookSetupFailure: { code, at: now.toISOString() } })
+          .where(eq(projectGitRemotes.id, gitlab.id));
+      await setGitLabFailure("provider_rejected");
+      const siblingKey = `webhookRegistrationFailed:${accountId}:${projectId}:${gitlab.id}`;
+      const both = await notices();
+      expect(both.map((notice) => notice.key)).toEqual([key, siblingKey]);
+      expect(both[1]?.message).toContain("GitLab rejected the webhook");
+      expect(both[1]?.action).toMatchObject({ remoteId: gitlab.id });
 
-      const integrationId = await seedFakeIntegration(db, { accountId });
-      await setProject({ gitProvider: "github", webhookCutoverIntegrationId: integrationId });
-      await coverRepository(db, { integrationId, accountId, repoUrl });
-      expect(await notices()).toEqual([]);
-      await revokeFakeCoverage(db, { integrationId });
+      const integrationId = crypto.randomUUID();
+      await db.insert(accountIntegrations).values({
+        id: integrationId,
+        accountId,
+        provider: "github_app",
+        externalId: "42",
+        accessMode: "all_projects",
+        displayName: "GitHub App",
+        config: {
+          targetLogin: "org",
+          targetType: "Organization",
+          repositorySelection: "selected",
+          suspendedAt: null,
+          boundByUserId: userId,
+          coverageSyncedAt: new Date().toISOString(),
+          capabilities: {
+            events: null,
+            appPermissions: null,
+            permissions: { contents: "write", workflows: "write", metadata: "read" },
+            checkedAt: new Date().toISOString(),
+          },
+        },
+        coverage: [{ repoId: "7", fullName: "org/repo", key: "org/repo" }],
+      });
+      expect((await notices()).map((notice) => notice.key)).toEqual([siblingKey]);
+      await db
+        .update(accountIntegrations)
+        .set({ coverage: [] })
+        .where(eq(accountIntegrations.id, integrationId));
+      expect(await notices()).toHaveLength(2);
+      await setRemote({ webhookId: "42" });
       expect(await notices()).toHaveLength(1);
-      await setProject({ webhookId: "present" });
-      expect(await notices()).toEqual([]);
-      await setProject({ webhookId: null, webhookSetupFailure: null });
+      await setRemote({ webhookId: null, webhookSetupFailure: null });
+      expect(await notices()).toHaveLength(1);
+      await db
+        .update(projectGitRemotes)
+        .set({ webhookSetupFailure: null })
+        .where(eq(projectGitRemotes.id, gitlab.id));
       expect(await notices()).toEqual([]);
     } finally {
-      uninstallFakeCoverage();
       await destroyTestDatabase(pglite);
     }
   });
