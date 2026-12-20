@@ -278,8 +278,7 @@ const reviewChecksPendingCase = sql<boolean>`CASE
   WHEN machine.status IS NOT NULL THEN machine.status<>'mergeable' OR NOT COALESCE(
    ci_head.covered_demand_revision=ci_head.demand_revision
    AND ci_head.inventory_status IN ('passed','empty','failed','cancelled'),false)
-  WHEN pr.ref_data IS NOT NULL AND (tasks.remote_id IS NOT NULL
-      OR EXISTS (SELECT 1 FROM projects p WHERE p.id = tasks.project_id AND p.repo_url IS NOT NULL))
+  WHEN pr.ref_data IS NOT NULL AND tasks.remote_id IS NOT NULL
     AND NOT COALESCE(ci_head.covered_demand_revision = ci_head.demand_revision
       AND ci_head.inventory_status IN ('passed', 'empty', 'failed', 'cancelled'), false) THEN true
   WHEN open_result.attempt_id IS NULL THEN false
