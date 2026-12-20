@@ -59,6 +59,7 @@ import {
 } from "./source-channel";
 import {
   lockOriginalSubject,
+  withOwnerReopenAuthority,
   handoffOriginalSubject,
   lockOriginalDestination,
   readOriginalSubjectProjection,
@@ -907,12 +908,10 @@ async function routeToOwnerInternal(
       });
       return true;
     }
-    context.inbox = {
-      ...context.inbox,
-      reopenAuthority: await db.transaction((tx) =>
-        isAuthorizedAddress(tx, profile.task.projectId, context.inbox),
-      ),
-    };
+    context.inbox = withOwnerReopenAuthority(
+      context.inbox,
+      await db.transaction((tx) => isAuthorizedAddress(tx, profile.task.projectId, context.inbox)),
+    );
   }
   if (await tryRecordOwnedSourceContext(db, context, profile)) return true;
   context.delivery.destinationProjectId = profile.task.projectId;
