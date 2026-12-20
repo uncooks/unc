@@ -1124,6 +1124,7 @@ describe("item 4 dispositions", () => {
       ).userId,
       withWorker: false,
       taskNumber: 2,
+      repository: false,
     });
     await updateTaskPolicy(db, goal.taskId, { kind: "goal", projectId: task.projectId });
     await updateTaskPolicy(db, task.id, { goalTaskId: goal.taskId, relatedTaskId: goal.taskId });
@@ -2004,9 +2005,9 @@ describe("repository reach claim gates", () => {
         coverageSyncedAt: now.toISOString(),
         capabilities: {
           events: ["push"],
-          permissions: { contents: "write", metadata: "read" },
+          permissions: { contents: "write", workflows: "write", metadata: "read" },
           appPermissions: null,
-          checkedAt: now.toISOString(),
+          checkedAt: new Date().toISOString(),
         },
       },
       coverage: [{ repoId: target.forgeRepoId, key: "o/r", fullName: "o/r" }],
