@@ -19,6 +19,7 @@ import {
 import { repositoryIdle } from "@/server/runtime/idle";
 import { createGithubAppInstallationReconcileJob } from "@/server/scheduler/due-work-jobs";
 import type { DueWorkPassJob } from "@/server/scheduler/due-work";
+import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { createProjectRemotesRouter } from "@/server/trpc/routers/project-remotes";
 import { bumpInstallationReconcile } from "./github-app/reconcile-pending";
@@ -49,7 +50,7 @@ const journal: DueWorkPassJob = {
     return { worked: await recoverHookJournals(db, limit) };
   },
 };
-function permissionRefreshSql(limit: number) {
+function permissionRefreshSql(limit: number, lock = true) {
   return sql`
       select i.external_id id from account_integrations i join accounts a on a.id=i.account_id
       left join github_app_installation_reconciles r on r.installation_id=i.external_id
@@ -57,7 +58,8 @@ function permissionRefreshSql(limit: number) {
         and (r.installation_id is null or (r.generation=r.reconciled_generation and r.due_at is null
           and r.claim_token is null and r.retry_gave_up_at is null and r.updated_at < now()-interval '10 minutes'))
         and coalesce(i.config#>>'{capabilities,permissionsCheckedAt}',i.config#>>'{capabilities,checkedAt}','-infinity')::timestamptz < now()-interval '16 hours'
-      order by i.external_id limit ${limit} for no key update of a skip locked for update of i skip locked`;
+      order by i.external_id limit ${limit}
+      ${lock ? sql`for no key update of a skip locked for update of i skip locked` : sql.empty()}`;
 }
 
 const permissions: DueWorkPassJob = {
@@ -71,13 +73,16 @@ const permissions: DueWorkPassJob = {
       build: () => permissionRefreshSql(1),
     },
   ],
-  claim: (db, { limit }) =>
-    db.transaction(async (tx) => {
+  async claim(db, { limit }) {
+    if (idleClaimProbe(db) && !(await db.execute(permissionRefreshSql(1, false))).rows.length)
+      return { worked: false };
+    return db.transaction(async (tx) => {
       const rows = await tx.execute<{ id: string }>(permissionRefreshSql(limit));
       for (const row of rows.rows)
         await bumpInstallationReconcile(tx, row.id, { inlineReconcile: false });
       return { worked: rows.rows.length > 0 };
-    }),
+    });
+  },
 };
 
 /** @public Construct only at the joint switch. Does not install any job or route. */

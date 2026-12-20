@@ -38,6 +38,13 @@ function hookDemandRows(clock: SQL, quiet: boolean) {
   return sql.join(sources, sql` UNION ALL `);
 }
 
+// Do not walk an account's attachment catalog to discover a known remote.
+const exactRemoteOwnerSql = sql`LATERAL (
+  SELECT r.account_id, r.project_id, r.id FROM project_git_remotes r
+  WHERE r.account_id = sender.account_id AND r.id = d.remote_id
+  LIMIT 1
+) owner`;
+
 /** A negative skips credential and deletion-proof reads on ordinary hosted polls. */
 export function remoteHookCandidateSql(
   runtimeId: string | SQL,
@@ -47,7 +54,7 @@ export function remoteHookCandidateSql(
   const clock = now === undefined ? dbNow() : timestamptzArg(now);
   return sql<boolean>`EXISTS (SELECT 1 FROM runtimes sender WHERE sender.id = ${runtimeId}
     AND ((${capability} = ANY(sender.capabilities) AND EXISTS (SELECT 1 FROM (${hookDemandRows(clock, quiet)}) d
-      JOIN project_git_remotes r ON r.id = d.remote_id AND r.account_id = sender.account_id))
+      CROSS JOIN ${exactRemoteOwnerSql}))
       OR EXISTS (SELECT 1 FROM hard_deletion_requests d
         WHERE d.blocked_reason IS NULL AND d.account_id = sender.account_id)))`;
 }
@@ -64,18 +71,16 @@ export async function remoteHookDemand(tx: Tx, runtimeId: string, now: Date, qui
     WITH sender AS MATERIALIZED (
       SELECT account_id FROM runtimes WHERE id = ${runtimeId} AND ${capability} = ANY(capabilities)
     ), owners AS (
-      SELECT r.account_id, r.project_id, r.id, d.request, bool_or(d.busy) AS busy
-      FROM (${hookDemandRows(clock, quiet)}) d
-      JOIN project_git_remotes r ON r.id = d.remote_id
-      JOIN sender ON sender.account_id = r.account_id
-      GROUP BY r.account_id, r.project_id, r.id, d.request
+      SELECT remote_id, request, bool_or(busy) AS busy
+      FROM (${hookDemandRows(clock, quiet)}) work
+      GROUP BY remote_id, request
     )
-    SELECT owners.account_id AS "accountId", owners.project_id AS "projectId",
-      owners.id AS "remoteId", owners.request, owners.busy
-    FROM owners
-    WHERE (${quiet} AND owners.busy)
+    SELECT owner.account_id AS "accountId", owner.project_id AS "projectId",
+      owner.id AS "remoteId", d.request, d.busy
+    FROM sender CROSS JOIN owners d CROSS JOIN ${exactRemoteOwnerSql}
+    WHERE (${quiet} AND d.busy)
       OR ${repositoryServingRuntimeSql(sql`(SELECT account_id FROM sender)`, null, now, capability)} = ${runtimeId}
-    ORDER BY owners.busy DESC
+    ORDER BY d.busy DESC
   `);
   for (const { accountId, projectId, remoteId, request, busy } of candidates.rows) {
     if (quiet && busy) return true;
