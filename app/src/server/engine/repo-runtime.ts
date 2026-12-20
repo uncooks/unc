@@ -237,7 +237,7 @@ async function assertRepositoryAccess(
     !pinnedRepositoryMatchesSnapshot(pinned, snapshot)
   )
     throw new ProjectRepositoryMismatchError();
-  if (pinnedAccess?.credential) {
+  if (pinnedAccess.credential) {
     const { witness, envelope } = pinnedAccess.credential;
     return restoreExecutionFetchCredential(pinned, witness, envelope, access.repoUrl);
   }

@@ -1554,7 +1554,7 @@ const taskCrudRouter = router({
             input,
             deliverable === "code" ? "required" : "not_required",
           );
-          if (pair && pair.remoteId !== task.remoteId)
+          if (pair.remoteId !== task.remoteId)
             await assertTaskSetupRepositoryReady(tx, {
               ...task,
               ...pair,
@@ -1673,8 +1673,8 @@ const taskCrudRouter = router({
           if (
             task.kind === "goal" &&
             (input.kind !== task.kind ||
-              (pair && pair.remoteId !== task.remoteId) ||
-              (pair.baseBranch !== undefined && pair.baseBranch !== task.baseBranch))
+              pair.remoteId !== task.remoteId ||
+              pair.baseBranch !== task.baseBranch)
           )
             await revokeGoalBaseProvisionIntent(tx, task.id, ctx.session.user.id);
           await recordHumanTaskAction(tx, { taskId: input.taskId, userId: ctx.session.user.id });

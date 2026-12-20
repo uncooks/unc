@@ -1,9 +1,7 @@
-import type { projects, GitProvider } from "@/server/db/schema";
+import type { GitProvider } from "@/server/db/schema";
 import type { VerifiedRepositoryOwner } from "@/server/git/verified-repository-owner";
 
 export { isRepoNotReadyError, RepoNotReadyError } from "@/server/git/repo-not-ready";
-
-export type RepoProject = typeof projects.$inferSelect;
 
 export function gitOwnersMatch(
   left: VerifiedRepositoryOwner | undefined,

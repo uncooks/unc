@@ -2379,44 +2379,41 @@ export const taskOrchestrationRouter = router({
             }),
             participantUserId: ctx.session.user.id,
           },
-          selected.kind === "pinned"
-            ? {
-                archiveTaskPin: {
-                  repository: selected,
-                  assertRequestEvidence,
-                  // Explicit Archive holds the revalidated task, branch and journal locks
-                  // through close. A later branch can have a reservation but no send.
-                  afterClose: async (tx) => {
-                    for (const row of journal) {
-                      const ev = row.prEvidence;
-                      if (row.ownerKey !== pinnedKey("reserved", row.id) || ev?.knownUnsent)
-                        continue;
-                      if (
-                        !ev ||
-                        ev.projectId !== selected.ref.projectId ||
-                        row.accountId !== selected.ref.accountId ||
-                        row.provider !== selected.verifiedOwner.provider ||
-                        row.repoId !== selected.verifiedOwner.repositoryId ||
-                        row.host !== new URL(selected.repoUrl).host ||
-                        ev.repoUrl !== selected.savedUrl ||
-                        row.target !== ev.headBranch ||
-                        !(await releasePinnedAttempt(tx, row.id, "reserved"))
-                      )
-                        throw archiveRepositoryChanged();
-                    }
-                  },
-                  ...(verification.fence
-                    ? {
-                        request: {
-                          journalId: reference?.kind === "journal" ? reference.operationId : null,
-                          url: mergedStatus.webUrl,
-                          baseBranch: mergedStatus.targetBranch,
-                        },
-                      }
-                    : {}),
-                },
-              }
-            : { assertLockedTask: assertRequestEvidence },
+          {
+            archiveTaskPin: {
+              repository: selected,
+              assertRequestEvidence,
+              // Explicit Archive holds the revalidated task, branch and journal locks
+              // through close. A later branch can have a reservation but no send.
+              afterClose: async (tx) => {
+                for (const row of journal) {
+                  const ev = row.prEvidence;
+                  if (row.ownerKey !== pinnedKey("reserved", row.id) || ev?.knownUnsent) continue;
+                  if (
+                    !ev ||
+                    ev.projectId !== selected.ref.projectId ||
+                    row.accountId !== selected.ref.accountId ||
+                    row.provider !== selected.verifiedOwner.provider ||
+                    row.repoId !== selected.verifiedOwner.repositoryId ||
+                    row.host !== new URL(selected.repoUrl).host ||
+                    ev.repoUrl !== selected.savedUrl ||
+                    row.target !== ev.headBranch ||
+                    !(await releasePinnedAttempt(tx, row.id, "reserved"))
+                  )
+                    throw archiveRepositoryChanged();
+                }
+              },
+              ...(verification.fence
+                ? {
+                    request: {
+                      journalId: reference?.kind === "journal" ? reference.operationId : null,
+                      url: mergedStatus.webUrl,
+                      baseBranch: mergedStatus.targetBranch,
+                    },
+                  }
+                : {}),
+            },
+          },
         );
         // The merge fact must close this task through this command; a task
         // closed meanwhile, or a receipt the reducer ignored, is not a completion
