@@ -12,8 +12,12 @@ import { must } from "../helpers/assert";
 import { updateTaskPolicy } from "../helpers/fixtures";
 
 import { flushBackgroundWork } from "@/server/engine/background";
-import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
-import { connectTestRuntime } from "../helpers/runtime-fixtures";
+import {
+  HOST_RUNTIME_CAPABILITIES,
+  REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+  RUNTIME_PROTOCOL_VERSION,
+} from "@/server/runtime/protocol";
+import { connectTestRuntime as connectRuntimeFixture } from "../helpers/runtime-fixtures";
 import {
   projectGitEnvelope as envelopeForProject,
   seedAccount,
@@ -70,23 +74,7 @@ import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 
 import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 
-vi.mock("@/server/runtime/connection", async () => {
-  const actual = await vi.importActual<typeof import("@/server/runtime/connection")>(
-    "@/server/runtime/connection",
-  );
-  return {
-    ...actual,
-    isRuntimeConnected: vi.fn(() => true),
-    authorityForRuntime: vi.fn((runtimeId: string) => ({
-      runtimeId,
-      connectionId: "00000000-0000-4000-8000-000000000002",
-      activeConnectionSeq: 1,
-      assertHeld: () => Promise.resolve(),
-      runFenced: <T>(db: TestDb, fn: (tx: import("@/server/task-state/tx").Tx) => Promise<T>) =>
-        db.transaction(fn),
-    })),
-  };
-});
+vi.mock("@/server/runtime/connection", { spy: true });
 
 vi.mock("@/server/runtime/commands", async () => {
   const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
@@ -177,8 +165,9 @@ vi.mock("@/server/engine/delivery", async () => {
 import { executeSpawnWorker, respawnAgent } from "@/server/engine/lifecycle";
 import { selectUnpinnedRuntime } from "@/server/engine/runtime-pinning";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
-import { isRuntimeConnected } from "@/server/runtime/connection";
+import { isRuntimeConnected, registerStubRuntimeSocket } from "@/server/runtime/connection";
 import { projectRouter, setupAccountProject } from "@/server/trpc/routers/project";
+import { RuntimeGitProvider } from "@/server/git/provider";
 import { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
 import { defaultProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { attachFixtureRepository } from "../helpers/fixtures";
@@ -190,9 +179,21 @@ beforeAll(() => {
   process.env.VITEST = "true";
 });
 
+function connectTestRuntime(db: TestDb, runtimeId: string) {
+  const session = registerStubRuntimeSocket(runtimeId, [
+    ...HOST_RUNTIME_CAPABILITIES,
+    ...REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+  ]);
+  return connectRuntimeFixture(db, runtimeId, { session });
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(isRuntimeConnected).mockReturnValue(true);
+  vi.spyOn(RuntimeGitProvider.prototype, "branchRules").mockResolvedValue({
+    requiresSignedCommits: false,
+  });
+  vi.spyOn(RuntimeGitProvider.prototype, "checkBranch").mockResolvedValue({ exists: true });
 });
 
 interface Seeded {
@@ -1261,6 +1262,7 @@ describe("the two waves' invariants together — repo-less AND conversational", 
           kind: "collab",
           origin: "channel",
           deliveryCode,
+          ...(deliveryCode === "not_required" && { remoteId: null, baseBranch: null }),
           resultRequirement: "optional",
         });
         const { runtimeId } = await createTestRuntime(db, {
