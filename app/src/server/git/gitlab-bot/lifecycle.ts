@@ -8,7 +8,7 @@ import {
   lockAccountDeletionAuthority,
   lockAccountNotDeleting,
 } from "@/server/db/account-deletion-authority";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { ulid } from "ulid";
 import { gitlabAccessCanPush } from "@/lib/gitlab-bot";
 import { gitTokenBinding, type SealedEnvelope, type SealedSecretInput } from "@/lib/sealed-secret";

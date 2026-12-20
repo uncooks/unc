@@ -10,7 +10,17 @@ function migrationSql(suffix: string): string {
   return readFileSync(path.join(migrations, name, "migration.sql"), "utf8");
 }
 
+const retentionPolicyTrigger = "CREATE TRIGGER task_retention_project_policy ";
+const policySql = migrationSql("_retire_scalar_repository_seed_triggers")
+  .split("--> statement-breakpoint")
+  .find((statement) => statement.trimStart().startsWith(retentionPolicyTrigger));
+if (!policySql) throw new Error("Missing final task retention project policy trigger");
+
 export const TASK_RETENTION_GUARD_BOOTSTRAP_SQL = `BEGIN;
-${migrationSql("_task_retention_cleanup_invalidation")}
+${migrationSql("_task_retention_cleanup_invalidation")
+  .split("--> statement-breakpoint")
+  .filter((statement) => !statement.trimStart().startsWith(retentionPolicyTrigger))
+  .join("\n")}
+${policySql}
 ${migrationSql("_task_retention_point_guard_locks")}
 COMMIT;`;
