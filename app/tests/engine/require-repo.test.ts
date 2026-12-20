@@ -1,3 +1,4 @@
+import { eq } from "drizzle-orm";
 import { repositoryRepairResetSelector } from "@/server/external-failure/cause";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { projectGitRemotes, projectLinks, projects } from "@/server/db/schema";
