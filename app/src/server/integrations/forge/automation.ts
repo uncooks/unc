@@ -18,7 +18,14 @@ import {
   ForgeAutomationChoicesError,
 } from "@/lib/forge-automation";
 import type { AppDb } from "@/server/db/client";
-import { members, projectGitRemotes, runtimes, users, workflows } from "@/server/db/schema";
+import {
+  members,
+  projectGitRemotes,
+  projects,
+  runtimes,
+  users,
+  workflows,
+} from "@/server/db/schema";
 import { dbNow } from "@/server/db/sql-clock";
 import { digest } from "@/server/git/legacy-authority";
 import {

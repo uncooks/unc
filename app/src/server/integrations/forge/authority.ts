@@ -255,8 +255,8 @@ export function createForgeRepositoryAuthority(provider: ForgeProvider): Authori
       );
     },
     // Only the verified remote intake can supply the frozen destination set.
-    async admit() {
-      return { refused: "connection_changed" };
+    admit() {
+      return Promise.resolve({ refused: "connection_changed" });
     },
     async lockForDestination(tx, input) {
       const remote = forgeRoutingEvidenceSchema.safeParse(input.frozen).data;
@@ -280,8 +280,10 @@ export function createForgeRepositoryAuthority(provider: ForgeProvider): Authori
         ? { ok: true }
         : { refused: "destination_access_revoked" };
     },
-    async validateSubscriptionConfig(tx, input) {
-      return checkForgeRemotePublication(tx, provider, input) ?? { refused: "connection_unbound" };
+    validateSubscriptionConfig(tx, input) {
+      return Promise.resolve(
+        checkForgeRemotePublication(tx, provider, input) ?? { refused: "connection_unbound" },
+      );
     },
     redactConfig(config) {
       return forgeRemoteSubscriptionConfigSchema.safeParse(config).data ?? {};
