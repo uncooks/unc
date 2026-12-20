@@ -176,51 +176,6 @@ export async function isRepositoryRuntimeWaitable(
 /** Re-arm delay after a send found no serving runtime socket. */
 export const REPOSITORY_RUNTIME_WAIT_MS = 5_000;
 
-/** Parked heads re-armed per sweep; the rest follow on later sweeps. */
-const CI_PARKED_WAKE_BATCH = 100;
-
-/**
- * Re-arm parked heads whose account became placeable. The update uses `ctid`
- * to address the locked rows, so each wake costs one heap page regardless of
- * table size. A row updated after the snapshot remains for the next sweep.
- */
-export function wakePlaceableParkedCiHeadsSql(now?: Date, probe = false): SQL {
-  const clock = clockSql(now);
-  const ownersClosed = dueOwnersClosedSql("forge_ci_head_states");
-  return sql`WITH ready AS MATERIALIZED (
-      SELECT reach_rt.account_id FROM runtimes reach_rt
-      WHERE ${connectedSql(now)}
-      UNION
-      (SELECT reach_rt.account_id FROM runtimes reach_rt WHERE ${asleepSql()}
-       ORDER BY reach_rt.status, reach_rt.account_id OFFSET 0)),
-    woken AS (
-      SELECT picked.row_ctid FROM ready CROSS JOIN LATERAL (
-        SELECT forge_ci_head_states.ctid AS row_ctid FROM forge_ci_head_states
-        -- Keep the account on the ordered index path. Equality can let the
-        -- planner satisfy ORDER BY id with a global ID walk and filter by
-        -- account only after reading unrelated parked rows.
-        WHERE forge_ci_head_states.account_id >= ready.account_id
-          AND forge_ci_head_states.account_id <= ready.account_id
-          AND forge_ci_head_states.runtime_unplaceable_since IS NOT NULL
-          AND forge_ci_head_states.due_at IS NULL
-          AND forge_ci_head_states.claim_token IS NULL
-          AND forge_ci_head_states.retry_gave_up_at IS NULL
-          ${ownersClosed ? sql`AND NOT ${ownersClosed}` : sql``}
-        ORDER BY forge_ci_head_states.account_id, forge_ci_head_states.id
-        LIMIT ${CI_PARKED_WAKE_BATCH}
-        ${probe ? sql`` : sql`FOR UPDATE OF forge_ci_head_states SKIP LOCKED`}) picked
-      LIMIT ${CI_PARKED_WAKE_BATCH})
-    ${
-      probe
-        ? sql`SELECT 1 FROM woken LIMIT 1`
-        : sql`UPDATE forge_ci_head_states SET due_at = ${clock}
-    WHERE forge_ci_head_states.ctid = ANY(ARRAY(SELECT row_ctid FROM woken))
-    RETURNING forge_ci_head_states.id, forge_ci_head_states.terminal_demand,
-      forge_ci_head_states.demand_revision, forge_ci_head_states.covered_demand_revision,
-      forge_ci_head_states.inventory_status`
-    }`;
-}
-
 // Owner-row accounts and pins, written against each owner table's own name.
 const projectAccount = (projectId: SQL): SQL =>
   sql`(SELECT reach_p.account_id FROM projects reach_p WHERE reach_p.id = ${projectId})`;
