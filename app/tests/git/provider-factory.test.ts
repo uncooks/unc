@@ -5,9 +5,11 @@ import { repositoryServingRuntimeSql } from "@/server/runtime/repository-reach";
 import { selectRuntimeForProviderOp } from "@/server/engine/runtime-pinning";
 import { runtimeDispatchRefusal } from "@/server/git/runtime-required";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
+import { UserCredentialChangedError } from "@/server/git/user-credential-fence";
 import {
   accountIntegrationProjects,
   accountIntegrations,
+  credentialAccounts,
   externalFailureCauses,
   projects,
   runtimes,
@@ -15,7 +17,13 @@ import {
   tasks,
   users,
 } from "@/server/db/schema";
-import { createRemoteProvider } from "@/server/git/remote-credentials";
+import {
+  assertRemoteCredential,
+  createRemoteProvider,
+  prepareRemoteCredential,
+} from "@/server/git/remote-credentials";
+import { encryptAppSecret } from "@/server/app-secrets";
+import { credentialAccountTokenRef } from "@/server/app-secrets/credential-accounts";
 import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
 import { requireRemoteSelection, type RemoteRef } from "@/server/git/remote-connection";
 import {
@@ -43,7 +51,7 @@ import {
   instrumentPgliteStatements,
   type TestDb,
 } from "../helpers/db";
-import { seedAccount, seedTestGitPat, sealTestSecret } from "../helpers/secrets";
+import { openTestSecret, seedAccount, seedTestGitPat, sealTestSecret } from "../helpers/secrets";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
 import { attachFixtureRepository } from "../helpers/fixtures";
@@ -416,6 +424,73 @@ describe("forge item provider operations", () => {
     );
     expect(sendRuntimeCommand).not.toHaveBeenCalled();
   });
+});
+
+describe("linked-user exact push credentials", () => {
+  it.each(["relink", "revoke"] as const)(
+    "separates the user transport token from the automation probe and fences %s",
+    async (change) => {
+      const link = { userId: "provider-user", providerId: "github", accountId: "42" };
+      const id = randomUUID();
+      const grant = { accountId: ACCOUNT, accountIntegrationId: pat, projectId: PROJECT };
+      await db.insert(credentialAccounts).values({
+        ...link,
+        id,
+        forgeLogin: "writer",
+        oauthClientId: "fixture-client",
+        accessToken: encryptAppSecret(
+          credentialAccountTokenRef("access_token_ciphertext", link),
+          "fixture-linked-user-token",
+        ),
+        accessTokenExpiresAt: new Date(Date.now() + 3600_000),
+      });
+      vi.spyOn(getForgeTokenMinter(), "resolveOAuthClient").mockResolvedValue({
+        provider: "github",
+        clientId: "fixture-client",
+      });
+      try {
+        result = { ok: true, value: { allowed: true } };
+        const prepared = await prepareRemoteCredential(db, ref, "push", { userId: link.userId });
+        expect(prepared.credential.principal).toBe(`user:${id}`);
+        expect(prepared.anchor.integrationId).toBe(pat);
+        expect(prepared.credential.envelope.bind).toEqual(gitTokenBinding(REPO));
+        expect(await openTestSecret(db, ACCOUNT, prepared.credential.envelope)).toBe(
+          "fixture-linked-user-token",
+        );
+        const command = vi.mocked(sendRuntimeCommand).mock.lastCall?.[1];
+        expect(command).toMatchObject({
+          type: "ProviderOp",
+          repoUrl: REPO,
+          op: {
+            type: "checkUserPushAccess",
+            userId: "42",
+            login: "writer",
+            expectedRepositoryId: "7",
+          },
+        });
+        if (command?.type !== "ProviderOp") throw new Error("Missing automation permission probe");
+        expect(await openTestSecret(db, ACCOUNT, command.token)).toBe("fixture-repo-token");
+        const fetched = await prepareRemoteCredential(db, ref, "fetch", { userId: link.userId });
+        expect(fetched.credential.principal).toBe("pat");
+        if (change === "relink")
+          await db
+            .update(credentialAccounts)
+            .set({ forgeLogin: "other" })
+            .where(eq(credentialAccounts.id, id));
+        else
+          await db
+            .delete(accountIntegrationProjects)
+            .where(eq(accountIntegrationProjects.accountIntegrationId, pat));
+        await expect(db.transaction((tx) => assertRemoteCredential(tx, prepared))).rejects.toThrow(
+          change === "relink" ? UserCredentialChangedError : CoverageChangedError,
+        );
+        expect(sendRuntimeCommand).toHaveBeenCalledTimes(1);
+      } finally {
+        await db.delete(credentialAccounts).where(eq(credentialAccounts.id, id));
+        await db.insert(accountIntegrationProjects).values(grant).onConflictDoNothing();
+      }
+    },
+  );
 });
 
 async function withNativeClock(
