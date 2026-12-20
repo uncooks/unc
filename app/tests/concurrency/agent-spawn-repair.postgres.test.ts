@@ -212,15 +212,18 @@ describePostgres("agent spawn claim uniqueness", () => {
     await env.destroy();
   });
 
-  async function fixture(): Promise<ScaffoldResult> {
+  async function fixture({
+    repository = true,
+  }: { repository?: boolean } = {}): Promise<ScaffoldResult> {
     taskNumber += 1;
     const task = await scaffoldTask(first.db, {
+      ...(repository ? {} : { repository: false }),
       withWorker: true,
       workerState: "unknown",
       taskNumber,
       taskSlug: `agent-spawn-repair-${String(taskNumber)}`,
     });
-    await seedVerifiedGitTaskAgents(first.db, task);
+    if (repository) await seedVerifiedGitTaskAgents(first.db, task);
     await first.db.insert(runtimes).values({
       id: `spawn-repair-runtime-${String(taskNumber)}`,
       accountId: task.accountId,
@@ -249,9 +252,10 @@ describePostgres("agent spawn claim uniqueness", () => {
   }
 
   it("reads a sibling park consistently when the sibling commits its wake before history replay", async () => {
-    const f = await fixture();
+    const f = await fixture({ repository: false });
     const runtimeId = "spawn-repair-runtime-" + String(taskNumber);
     const other = await scaffoldTask(first.db, {
+      repository: false,
       accountId: f.accountId,
       userId: f.userId,
       taskNumber: ++taskNumber,
