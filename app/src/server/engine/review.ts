@@ -1940,6 +1940,7 @@ async function reopenCompletedTaskForAgentInOutboxBoundary(
   const projectRows = await db
     .select({
       id: projects.id,
+      accountId: projects.accountId,
       branchNameTemplate: projects.branchNameTemplate,
       autoResumeOnQuota: projects.autoResumeOnQuota,
     })
@@ -2569,6 +2570,7 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
   const projectRows = await db
     .select({
       id: projects.id,
+      accountId: projects.accountId,
       branchNameTemplate: projects.branchNameTemplate,
       autoResumeOnQuota: projects.autoResumeOnQuota,
     })
