@@ -16,7 +16,7 @@ import {
   publicRoutingRetryReason,
 } from "./runtime-wait";
 import { deliveryClaimClass, runnableDeliverySql } from "./delivery-claim";
-import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
+import { explicitBatchClaimProbe, idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import { onCollectorDiscard, runAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
 import { describeDbError } from "@/server/db/error";
 import {
@@ -1325,6 +1325,7 @@ function createRoutingDeliveryJob(
     concurrency: 4,
     drainBacklog: true,
     claimUsesWatchdog: lane === "staged-forge",
+    probeExplicitBatch: lane === "staged-forge" ? true : undefined,
     claim: (owner, { limit, now }, signal) =>
       routingWorkerBoundary(async () => {
         if (lane === "staged-forge") {
@@ -1337,6 +1338,7 @@ function createRoutingDeliveryJob(
           signal: lane === "staged-forge" ? signal : undefined,
           handleSettlements: (settle, hasLeases) => settleSuppressed(owner, hasLeases, settle),
         });
+        if (lane === "staged-forge") signal?.throwIfAborted();
         // Expired-lease completion can exhaust the retry budget. Never make
         // committed leases wait for the sweep's separate watchdog or publication.
         await sweep(owner, claimed.length > 0, (root) =>
@@ -1549,7 +1551,11 @@ async function settleRoutingLaneExhaustion(
   const cursors = exhaustedSweepCursors[lane];
   const after = cursors.get(db);
   const page = { after, limit: pageSize };
-  if (idleClaimProbe(db) && !(await db.execute(exhaustedRoutingProbe(after))).rows.length) {
+  if (
+    idleClaimProbe(db) &&
+    !explicitBatchClaimProbe(db) &&
+    !(await db.execute(exhaustedRoutingProbe(after))).rows.length
+  ) {
     cursors.delete(db);
     return;
   }
