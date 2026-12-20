@@ -952,15 +952,14 @@ describePostgres("forge comment command commit order", () => {
       });
       expect(started.commandOutcome).toMatchObject({ state: "accepted", replayed: false });
       expect(await spawns()).toMatchObject([{ agentId: String(started.agentId) }]);
+      expect(await seed.db.select().from(pendingAgentInputs)).toMatchObject([
+        { taskId, kind: "task_assignment", targetAgentId: started.agentId },
+      ]);
       expect(await selectedAgents()).toMatchObject([
         { id: started.agentId, runtimeId: choices.runtimeId, wireName: "coordinator" },
         { wireName: "dev", runtimeId: null },
       ]);
     }
-    const initialInputs = await seed.db.select().from(pendingAgentInputs);
-    expect(initialInputs.map(({ taskId, kind }) => ({ taskId, kind }))).toEqual(
-      createWins ? [{ taskId: settled.taskId, kind: "task_assignment" }] : [],
-    );
     expect(
       vi.mocked(sendRuntimeCommand).mock.calls.filter((c) => c[1].type === "SendInput"),
     ).toEqual([]);
