@@ -1,3 +1,4 @@
+import { projectGitRemotes } from "@/server/db/schema";
 import { toTaskAvailableAction } from "@/lib/task-state/presentation-dto";
 import { GitProviderError } from "@/server/git/errors";
 import { flushBackgroundWork } from "@/server/engine/background";
@@ -31,7 +32,6 @@ import {
   agents,
   members,
   events,
-  projects,
   taskChannels,
   projectLinks,
   tasks,
@@ -1408,7 +1408,10 @@ describe("request_channel_attachment", () => {
           expect((await questionRows(db, s.taskId))[0]?.completed).toBe(true);
         } else {
           const action = await rendered("answer_question");
-          await db.update(projects).set({ forgeRepoId: "8" }).where(eq(projects.id, s.projectId));
+          await db
+            .update(projectGitRemotes)
+            .set({ forgeRepoId: "8" })
+            .where(eq(projectGitRemotes.projectId, s.projectId));
           await expect(
             caller.answerUserQuestion({
               ...action,

@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 /* eslint-disable @typescript-eslint/no-restricted-types -- The fake registrar erases per-tool Zod input types to store callable handlers. */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq, inArray } from "drizzle-orm";
@@ -292,10 +293,12 @@ describe("memory writers commit graph demand with chunk changes", () => {
       id: targetId,
       accountId: scaffold.accountId,
       slug: "graph-import-target",
-      repoUrl: "https://github.com/o/r",
-      gitProvider: "github",
-      defaultBranch: "main",
     });
+    await attachFixtureRepository(
+      db,
+      { accountId: scaffold.accountId, projectId: targetId },
+      { repoUrl: "https://github.com/o/r", defaultBranch: "main", forgeRepoId: "123" },
+    );
     failAfterArming();
     const summary = await caller.import({ projectId: targetId, zipBase64 });
     expect(recordMemoryGraphChunkRemoval).toHaveBeenCalledTimes(1);

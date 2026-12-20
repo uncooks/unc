@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { projectGitRemotes, projects } from "@/server/db/schema";
+import { projectGitRemotes } from "@/server/db/schema";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { getEnvelope, SECRET_NAMES } from "@/server/kbs/secrets-store";
@@ -473,10 +473,6 @@ it("refreshes both live pinned histories across a default switch without waiting
           .update(projectGitRemotes)
           .set({ defaultBranch: "new-base" })
           .where(eq(projectGitRemotes.projectId, projectId));
-        await db
-          .update(projects)
-          .set({ repoUrl: null, defaultBranch: null, gitProvider: null, forgeRepoId: null })
-          .where(eq(projects.id, projectId));
         a.local.advance();
         b.local.advance();
         b.local.advance();

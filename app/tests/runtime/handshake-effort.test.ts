@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { completeTestHandshake as handleHandshakeSignal } from "../helpers/runtime-admission";
 import { TEST_CONNECTION_ID, testSignalContext } from "../helpers/runtime-signal";
 /**
@@ -62,10 +63,12 @@ async function seedAccountProjectRole(
     id: projectId,
     slug: `p-${projectId.slice(0, 8)}`,
     accountId,
-    repoUrl: "https://github.com/o/r",
-    defaultBranch: "main",
-    gitProvider: "github",
   });
+  await attachFixtureRepository(
+    db,
+    { accountId: accountId, projectId: projectId },
+    { repoUrl: "https://github.com/o/r", defaultBranch: "main", forgeRepoId: "123" },
+  );
   const roleId = ulid();
   await db.insert(roles).values({
     id: roleId,

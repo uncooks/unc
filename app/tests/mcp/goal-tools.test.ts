@@ -1,3 +1,4 @@
+import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
 import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import {
@@ -122,7 +123,6 @@ import { readTaskLifecycleState } from "@/server/engine/task-lifecycle-state";
 import { observeCreation } from "../helpers/creation-publication";
 import { publicErrorMessage } from "@/server/public-error";
 import { withTaskExecutionPolicy, taskPolicyForIdentity } from "@/lib/task-policy";
-import { deleteSecrets, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import {
   runSendBoundary,
@@ -1122,7 +1122,6 @@ describe("create_child", () => {
           projectId: s.projectId,
           taskId: current.taskDbId,
           baseBranch: "elsewhere",
-          projectSupportsDeliverable: () => true,
         }),
       ).rejects.toThrow("Goal children use the goal branch");
       expect(
@@ -2288,11 +2287,12 @@ describe("create_child", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { s, session } = await makeGoal(db);
-      await db
-        .update(projects)
-        .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
-        .where(eq(projects.id, s.projectId));
-      await deleteSecrets(db, "project", s.projectId, [SECRET_NAMES.gitToken]);
+      await db.transaction(async (tx) => {
+        const remote = await defaultProjectRemote(tx, s);
+        if (!remote) throw new Error("Missing Git fixture repository");
+        await retireProjectRemote(tx, remote, "retiring");
+        await retireProjectRemote(tx, remote, "retired");
+      });
       const before = await db.select().from(tasks).where(eq(tasks.projectId, s.projectId));
 
       await expect(
@@ -8586,7 +8586,6 @@ describe("collab child creation and setup", () => {
         projectId: f.target.projectId,
         taskId: created.taskDbId,
         deliverable: "answer",
-        projectSupportsDeliverable: () => true,
       });
       expect(await read()).toMatchObject({
         userManaged: false,
@@ -8653,10 +8652,12 @@ describe("collab child creation and setup", () => {
         .update(workflows)
         .set({ isGoalWorkflow: false })
         .where(eq(workflows.id, f.target.workflowId));
-      await db
-        .update(projects)
-        .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
-        .where(eq(projects.id, f.target.projectId));
+      await db.transaction(async (tx) => {
+        const remote = await defaultProjectRemote(tx, f.target);
+        if (!remote) throw new Error("Missing Git fixture repository");
+        await retireProjectRemote(tx, remote, "retiring");
+        await retireProjectRemote(tx, remote, "retired");
+      });
       await db
         .update(workflows)
         .set({ isGoalWorkflow: true })

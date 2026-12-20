@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -79,10 +80,12 @@ async function seedFirstHandshakeFixture(db: TestDb) {
     id: projectId,
     slug: `publication-${projectId.slice(0, 8)}`,
     accountId,
-    repoUrl: "https://github.com/example/repo",
-    defaultBranch: "main",
-    gitProvider: "github",
   });
+  await attachFixtureRepository(
+    db,
+    { accountId: accountId, projectId: projectId },
+    { repoUrl: "https://github.com/example/repo", defaultBranch: "main", forgeRepoId: "123" },
+  );
   await db.insert(roles).values({
     id: ulid(),
     projectId,

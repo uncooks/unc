@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { isTaskVisibleToUser } from "@/lib/manager-task";
 import * as goalBridge from "@/server/engine/goal-bridge";
 import { scaffoldTask, seedTaskOwners, updateTaskPolicy } from "../helpers/fixtures";
@@ -157,10 +158,12 @@ async function scaffoldManager(db: TestDb): Promise<ManagerScaffold> {
     id: projectId,
     slug: `proj-${accountId.slice(0, 6).toLowerCase()}`,
     accountId,
-    repoUrl: "https://github.com/o/r",
-    defaultBranch: "main",
-    gitProvider: "github",
   });
+  await attachFixtureRepository(
+    db,
+    { accountId: accountId, projectId: projectId },
+    { repoUrl: "https://github.com/o/r", defaultBranch: "main", forgeRepoId: "123" },
+  );
   await provisionTestAccountKeys(db, accountId);
   await seedProjectGitToken(db, { accountId: accountId, projectId: projectId, plaintext: "t" });
   // Manager role — present so list_roles can exclude it.
@@ -217,13 +220,19 @@ describe("manager MCP — roles by name", () => {
           id: targetA,
           accountId: m.accountId,
           slug: "advice-a",
-          repoUrl: "https://github.com/acme/advice-a",
-          defaultBranch: "a-main",
-          gitProvider: "github",
         },
         // Repo-less linked targets remain valid for projected memory + scratch execution.
         { id: targetB, accountId: m.accountId, slug: "advice-b" },
       ]);
+      await attachFixtureRepository(
+        db,
+        { accountId: m.accountId, projectId: targetA },
+        {
+          repoUrl: "https://github.com/acme/advice-a",
+          defaultBranch: "a-main",
+          forgeRepoId: "123",
+        },
+      );
       await seedProjectGitToken(db, {
         accountId: m.accountId,
         projectId: targetA,
