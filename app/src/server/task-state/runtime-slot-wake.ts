@@ -29,11 +29,11 @@ export function runtimeSlotWakeCandidatesSql(input: {
   });
   // Fence the 64 eligible rows so the windows plan against the bounded prefix,
   // not repeatedly against the three correlated discovery arms.
-  return sql`WITH wake_fifo AS MATERIALIZED (${demand}), demand AS (
-    SELECT d.*, greatest(0, d."weightedSlots" - d."processUnconfirmed"::integer) AS wake_slots
+  return sql`WITH wake_fifo AS MATERIALIZED (${demand}), candidates AS (
+    SELECT "effectId",kind,"demandAt","demandOrderId",
+      sum(greatest(0,"weightedSlots"-"processUnconfirmed"::integer))
+        OVER (ORDER BY "demandAt","demandOrderId") AS weighted
     FROM (${weightedRuntimeDemandSql(sql`SELECT * FROM wake_fifo`)}) d
-  ), candidates AS (
-    SELECT demand.*,sum(wake_slots) OVER (ORDER BY "demandAt","demandOrderId") AS weighted FROM demand
   ) SELECT "effectId",kind,weighted::integer AS weighted FROM candidates WHERE weighted <= ${free}
     ORDER BY "demandAt","demandOrderId" LIMIT 64`;
 }
