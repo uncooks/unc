@@ -107,7 +107,7 @@ test.describe("quick-create draft persistence", () => {
 
     // A second project in the org turns on project-row drag-to-reorder, which
     // is what a press inside the quick-create popover must not trigger.
-    const sibling = await client.e2e.seedRepositoryProject.mutate({
+    await client.e2e.seedRepositoryProject.mutate({
       accountId: seed.organizationId,
       slug: `qcdraft-sibling-${unique}`,
       repo: {
