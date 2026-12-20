@@ -8403,6 +8403,63 @@ describe("member merge effect admission and recovery", () => {
     },
   );
 
+  it.each(["ambiguous", "dispatched"] as const)(
+    "keeps a winning merge receipt over a delayed open status response (%s)",
+    async (mutation) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const f = await seedPublishedResult(db, 1118);
+        const first = await db.transaction((tx) =>
+          acceptAndMergeResultInTransaction(tx, memberMergeInput(f, "delayed-open-read")),
+        );
+        assertReservedMemberMerge(first);
+        const [effect] = await claimEffects(db, { effectIds: [first.effectId ?? ""], limit: 1 });
+        if (!effect?.leaseToken) throw new Error("missing effect");
+        const dispatched = new Date();
+        await db
+          .update(resultMemberMergeCommands)
+          .set({
+            providerMutationState: mutation,
+            providerMutationDispatchedAt: dispatched,
+            providerMutationAmbiguousAt: mutation === "ambiguous" ? dispatched : null,
+          })
+          .where(eq(resultMemberMergeCommands.id, first.command.id));
+        const open = statusFor(f, "open");
+        await insertPrArtifact(db, f, open.number, f.submittedHeadSha);
+        const mergePullRequest = vi.fn();
+        const getPullRequestStatus = vi.fn(async () => {
+          await applyProviderPrTerminal(f.project, terminal(f, "merged"));
+          expect(await memberCommand(db, f.attempt.attemptId)).toMatchObject({
+            state: "reconciling",
+          });
+          return open;
+        });
+        vi.mocked(pinnedProvider).mockReturnValue({
+          getPullRequestStatus,
+          mergePullRequest,
+        } as never);
+        const outcome = await handleResultMemberMergeEffect(db, effect);
+        expect(getPullRequestStatus).toHaveBeenCalledOnce();
+        expect(mergePullRequest).not.toHaveBeenCalled();
+        expect(
+          (
+            await db.select().from(resultAttempts).where(eq(resultAttempts.id, f.attempt.attemptId))
+          )[0]?.state,
+        ).toBe("accepted");
+        expect({ outcome, command: await memberCommand(db, f.attempt.attemptId) }).toMatchObject({
+          outcome: { outcome: "succeeded" },
+          command: {
+            state: "committed",
+            acceptedHeadSha: f.submittedHeadSha,
+            mergeSha: "c".repeat(40),
+          },
+        });
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
   it.each([
     ["dispatched", "untracked"],
     ["ambiguous", "untracked"],

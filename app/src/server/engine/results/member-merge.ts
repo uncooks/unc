@@ -1425,44 +1425,95 @@ export const MEMBER_MERGE_CLOSED_UNMERGED = "reconcile_closed_unmerged";
  * Abandon a pending or reconciling command of a closed task that no live merge
  * effect owns. Nothing can settle it any more: its task is closed and no retry
  * runs. Its group's retention settles it; the closed task records no decision.
- * `owner` names the leased effect whose own read ends the command.
  */
-export async function abandonOrphanedMemberMerge(
-  db: AppDb,
-  commandId: string,
-  owner?: { effectId: string; code: string },
-): Promise<boolean> {
-  const { value } = await commitOptionalTaskCardMutation(
+export async function abandonOrphanedMemberMerge(db: AppDb, commandId: string): Promise<boolean> {
+  return (await resolveClosedMemberMerge(db, commandId)) === true;
+}
+
+interface ClosedMergeReview {
+  reviewId: string;
+  acceptedHeadSha: string;
+  mergeSha: string;
+}
+
+/** A recovery read can lose to a receipt while the provider request is in flight. */
+async function resolveClosedMemberMerge(db: AppDb, commandId: string, owner?: EffectLeaseRef) {
+  const target = await memberMergeMutationTarget(db, commandId);
+  const { value } = await commitOptionalTaskCardMutation<boolean | ClosedMergeReview>(
     db,
     {
-      ...(await memberMergeMutationTarget(db, commandId)),
+      ...target,
       entitySources: ["result_member_merge_commands"],
     },
     async (tx) => {
-      const [command] = await tx
-        .select({ taskId: resultMemberMergeCommands.taskId })
-        .from(resultMemberMergeCommands)
-        .where(eq(resultMemberMergeCommands.id, commandId))
-        .limit(1);
-      if (!command) return { changed: false, value: false };
-      await lockMemberMergeTask(tx, command.taskId);
+      await lockMemberMergeTask(tx, target.taskId);
       const [closed] = await tx
         .select({ taskId: taskStates.taskId })
         .from(taskStates)
-        .where(and(eq(taskStates.taskId, command.taskId), eq(taskStates.phase, "closed")))
+        .where(and(eq(taskStates.taskId, target.taskId), eq(taskStates.phase, "closed")))
         .limit(1);
       if (!closed) return { changed: false, value: false };
+      if (owner) {
+        const [current] = await tx
+          .select()
+          .from(resultMemberMergeCommands)
+          .where(eq(resultMemberMergeCommands.id, commandId))
+          .for("update");
+        if (
+          !current ||
+          current.taskId !== target.taskId ||
+          (await lockActiveEffectLeaseForCommit(tx, owner)).outcome !== "applied"
+        )
+          throw new McpToolError(RESULT_MERGE_RETRY_MESSAGE);
+        // The receipt can release the claim before this read returns. A
+        // committed review owns settlement, including any document hold.
+        if (current.state === "reconciling" || current.state === "committed") {
+          const [proof] = await tx
+            .select({ review: resultReviews, receipt: providerMergeReceiptSelection() })
+            .from(resultReviews)
+            .innerJoin(
+              providerEventReceipts,
+              eq(providerEventReceipts.id, resultReviews.providerEventReceiptId),
+            )
+            .where(
+              and(
+                eq(resultReviews.attemptId, current.attemptId),
+                eq(resultReviews.resultPublicationId, current.resultPublicationId ?? ""),
+                eq(resultReviews.decision, "provider_merge"),
+                eq(resultReviews.state, "committed"),
+                eq(providerEventReceipts.resolution, "matched"),
+              ),
+            )
+            .limit(1);
+          if (
+            !proof ||
+            proof.review.acceptedHeadSha !== current.submittedHeadSha ||
+            !proof.review.goalMergeSha ||
+            !(await providerReviewHasExactBinding(tx, proof.receipt, proof.review))
+          )
+            throw new McpToolError(RESULT_MERGE_UNRESOLVED_MESSAGE);
+          return {
+            changed: false,
+            value: {
+              reviewId: proof.review.id,
+              acceptedHeadSha: proof.review.acceptedHeadSha,
+              mergeSha: proof.review.goalMergeSha,
+            },
+          };
+        }
+      }
       const rows = await tx
         .update(resultMemberMergeCommands)
         .set({
           state: "abandoned",
           ...RELEASED_CLAIM,
-          lastErrorCode: owner?.code ?? MEMBER_MERGE_OWNER_MISSING,
+          lastErrorCode: owner ? MEMBER_MERGE_CLOSED_UNMERGED : MEMBER_MERGE_OWNER_MISSING,
           lastErrorAt: new Date(),
         })
         .where(
           and(
             eq(resultMemberMergeCommands.id, commandId),
+            eq(resultMemberMergeCommands.taskId, target.taskId),
             inArray(resultMemberMergeCommands.state, ["pending", "reconciling"]),
             notExists(
               tx
@@ -1470,11 +1521,11 @@ export async function abandonOrphanedMemberMerge(
                 .from(taskEffects)
                 .where(
                   and(
-                    eq(taskEffects.taskId, command.taskId),
+                    eq(taskEffects.taskId, target.taskId),
                     eq(taskEffects.effectKind, "result_member_merge"),
                     eq(taskEffects.target, commandId),
                     inArray(taskEffects.state, ["pending", "leased", "ambiguous"]),
-                    ...(owner ? [ne(taskEffects.id, owner.effectId)] : []),
+                    ...(owner ? [ne(taskEffects.id, owner.id)] : []),
                   ),
                 ),
             ),
@@ -2409,15 +2460,20 @@ async function executeReservedMemberMerge(
   }
   // A closed task permits this exact status read, not a mergeability write.
   // End the command before touching a tracked PR; a later merge arrives by receipt.
-  if (
-    claim.outcome === "reconcile_only" &&
-    status.state !== "merged" &&
-    (await abandonOrphanedMemberMerge(db, freshCommand.id, {
-      effectId: ref.id,
-      code: MEMBER_MERGE_CLOSED_UNMERGED,
-    }))
-  )
-    throw new McpToolError(RESULT_MERGE_AUTHORITY_LOST_MESSAGE);
+  if (claim.outcome === "reconcile_only" && status.state !== "merged") {
+    const closed = await resolveClosedMemberMerge(db, freshCommand.id, ref);
+    if (closed === true) throw new McpToolError(RESULT_MERGE_AUTHORITY_LOST_MESSAGE);
+    if (closed) {
+      const settled = await settleMemberMergeFromProviderReview(db, {
+        command: freshCommand,
+        reviewId: closed.reviewId,
+        fallback: { acceptedHeadSha: closed.acceptedHeadSha, mergeSha: closed.mergeSha },
+      });
+      if (settled === "application_pending") return settled;
+      if (settled !== "committed") throw new McpToolError(RESULT_MERGE_UNRESOLVED_MESSAGE);
+      return loadCommittedMemberMergeResult(db, freshCommand.id);
+    }
+  }
   const conflict = conflictSnapshot
     ? {
         project: {
