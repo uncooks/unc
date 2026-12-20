@@ -9,7 +9,10 @@ import {
   ValidationCancellationConflictError,
 } from "@/server/engine/validation-cancellation-errors";
 import { requestPendingInputDrain, deliverOrQueueToAgent } from "@/server/engine/delivery";
-import { armMergeabilityProbe } from "@/server/engine/mergeability-probe";
+import {
+  armMergeabilityProbe,
+  type MergeabilityRepository,
+} from "@/server/engine/mergeability-probe";
 import {
   hasPriorMergeabilityChecking,
   mergeabilityEpisode,
@@ -665,18 +668,13 @@ export async function handleCheckClearedInTransaction(
 
 export async function applyMergeabilityStatusInTransaction(
   tx: Tx,
-  project: Pick<
-    ProjectRow,
-    "id" | "accountId" | "nudgeOnMergeConflict" | "repoUrl" | "gitProvider" | "forgeRepoId"
-  >,
+  project: MergeabilityRepository & Pick<ProjectRow, "accountId" | "nudgeOnMergeConflict">,
   initial: ArtifactRow & { adoptedFromHost?: string },
   status: "checking" | "mergeable" | "conflict",
   payload: MergeConflictEventPayload,
   claim?: MergeabilityClaim,
   boundary = productionTaskEntityMutationBoundary(getDb()),
 ): Promise<MergeabilityCoreResult> {
-  if (!project.repoUrl || !project.gitProvider)
-    return { ...emptyWebhookCoreResult(), outcome: "skipped" };
   const identity = frozenForgeSource({
     repoUrl: project.repoUrl,
     provider: project.gitProvider,
