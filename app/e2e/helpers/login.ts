@@ -24,9 +24,10 @@ const ORIGIN = resolveBaseURL();
 export async function loginViaApi(
   page: Page,
   opts: { email: string; password: string },
+  origin = ORIGIN,
 ): Promise<void> {
-  const headers = { "content-type": "application/json", Origin: ORIGIN };
-  const auth = await request.newContext({ baseURL: ORIGIN });
+  const headers = { "content-type": "application/json", Origin: origin };
+  const auth = await request.newContext({ baseURL: origin });
   try {
     const signIn = await auth.post("/api/auth/sign-in/email", {
       headers,

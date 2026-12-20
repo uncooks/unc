@@ -88,7 +88,6 @@ for (const externalMove of [false, true]) {
           try {
             await hooks.ensureRegistered(client, projectId);
             const forgeAuthorityConfig = await configureNativeForgeAutomation(inbox);
-            await client.project.update.mutate({ id: projectId, defaultBranch: "main" });
             await expect
               .poll(
                 async () =>

@@ -78,6 +78,7 @@ import {
 import {
   clearFilterField,
   connectionOptionKey,
+  connectionOptionValue,
   loopEventAvailability,
   loopConnectionOptions,
   filterFieldValue,
@@ -887,9 +888,14 @@ function LoopEditorForm({
                     placeholder="Choose connection"
                     value={connectionOptionKey(state.authorityConfig, connectionOptions)}
                     disabled={disabled || connections.isFetching}
-                    options={connectionOptions.map((o) => ({ value: o.key, label: o.label }))}
+                    options={connectionOptions.map((o) => ({
+                      value: connectionOptionValue(o),
+                      label: o.label,
+                    }))}
                     onChange={(value) => {
-                      const option = connectionOptions.find((o) => o.key === value);
+                      const option = connectionOptions.find(
+                        (o) => connectionOptionValue(o) === value,
+                      );
                       if (option && isJsonObject(option.authorityConfig))
                         updateField("authorityConfig", option.authorityConfig);
                     }}

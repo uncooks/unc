@@ -86,7 +86,6 @@ for (const kind of ["github", "gitlab"] as const) {
           });
           writerUserId = writer.userId;
           provider.setMemberAccessLevel("2", 40);
-          await client.project.update.mutate({ id: projectId, defaultBranch: "main" });
           await configureNativeForgeAutomation(inbox);
           await expect
             .poll(

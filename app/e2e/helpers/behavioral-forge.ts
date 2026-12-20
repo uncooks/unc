@@ -972,21 +972,32 @@ export async function connectForge<T extends ForgeExecutionRuntime | undefined =
     isCollabWorkflow: true,
   });
   const self = await client.user.getSelf.query();
-  const { status } = await client.project.forgeAutomation.query({ projectId: input.projectId });
-  if (!converse || !self || !status?.repositoryId)
+  const { accountId } = await client.project.get.query({ id: input.projectId });
+  const automationRef = { accountId, projectId: input.projectId, remoteId: seed.remoteId };
+  const readAutomation = () => client.projectRemotes.forgeAutomation.query(automationRef);
+  const { status } = await readAutomation();
+  if (!converse || !self || !status.connectionKey || !status.repositoryId)
     throw new Error("Forge automation prerequisites missing");
   const automationInput = {
-    projectId: input.projectId,
     connectionKey: status.connectionKey,
     host: status.host,
     repositoryId: status.repositoryId,
-    runtimeId: input.executionRuntime?.runtimeId ?? runtime.runtimeId,
-    implementWorkflowId: input.workflowId,
-    converseWorkflowId: converse.id,
-    runAsUserId: self.id,
   };
-  if (input.activateAutomation !== false)
-    await client.project.connectForgeAutomation.mutate(automationInput);
+  const connectAutomation = async (expectedAuthorityVersion?: string) => {
+    const { status: current } = await readAutomation();
+    const version = expectedAuthorityVersion ?? current.authorityVersion;
+    if (!version) throw new Error("Forge automation authority unavailable");
+    return client.projectRemotes.connectForgeAutomation.mutate({
+      ...automationRef,
+      expectedEpoch: current.epoch,
+      expectedAuthorityVersion: version,
+      runtimeId: input.executionRuntime?.runtimeId ?? runtime.runtimeId,
+      implementWorkflowId: input.workflowId,
+      converseWorkflowId: converse.id,
+      runAsUserId: self.id,
+    });
+  };
+  if (input.activateAutomation !== false) await connectAutomation();
   if (seed.appSlug) rest.setBotLogin(`${seed.appSlug}[bot]`);
   const actor = (id = writerId): JsonObject =>
     input.provider === "github"
@@ -1107,6 +1118,8 @@ export async function connectForge<T extends ForgeExecutionRuntime | undefined =
         };
   return {
     automationInput,
+    connectAutomation,
+    readAutomation,
     seed,
     rest,
     runtime: (input.executionRuntime ?? runtime) as T extends undefined

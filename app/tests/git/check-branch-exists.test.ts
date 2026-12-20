@@ -4,12 +4,9 @@ import {
   gitTransportTokenBinding,
   type SealedEnvelope,
 } from "@/lib/sealed-secret";
-import {
-  checkBranchExists,
-  validateProjectGitCredentials,
-} from "@/server/git/validate-project-credentials";
 import { verifyGitTransportOwner } from "@/server/git/credentials";
 import { repoUrlInputSchema } from "@/server/git/repo-url";
+import { createGitProviderForSnapshot } from "@/server/git/provider";
 import { probeProjectRepository } from "@/server/git/probe-repository";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { providerOpResultSchemas, type ProviderOpResult } from "@/server/runtime/protocol";
@@ -56,46 +53,32 @@ beforeEach(() => {
     return { ...ack, result: providerOpResultSchemas[args[1].op.type].parse(result) };
   });
 });
-function input() {
-  return {
-    gitProvider: "github" as const,
-    repoUrl: REPO,
-    accountId: "branch-account",
-    gitToken: token,
-  };
-}
-
-describe("runtime repository setup", () => {
-  it.each([true, false])("returns the runtime branch existence result %s", async (exists) => {
-    result = { ok: true, value: { exists } };
-    expect(await checkBranchExists({ ...input(), branch: " feature " }, db)).toEqual({ exists });
-    expect(vi.mocked(sendRuntimeCommand).mock.calls[0]?.[1]).toMatchObject({
-      authScheme: "github_token",
-      type: "ProviderOp",
-      op: { type: "checkBranch", branch: "feature" },
-    });
-  });
+describe("first-run repository probe", () => {
+  it.each([true, false])(
+    "probes with the supplied PAT even when real-git E2E is %s",
+    async (realGit) => {
+      vi.stubEnv("UNC_E2E_REAL_GIT", realGit ? "1" : "");
+      result = { ok: true, value: { gitProvider: "github", defaultBranch: "trunk", repoId: "7" } };
+      expect(await probeProjectRepository("branch-account", REPO, token, db)).toEqual(result.value);
+      expect(sendRuntimeCommand).toHaveBeenCalledOnce();
+      expect(vi.mocked(sendRuntimeCommand).mock.calls[0]?.[1]).toMatchObject({
+        type: "ProviderOp",
+        repoUrl: REPO,
+        token,
+        authScheme: "github_token",
+        op: { type: "probe" },
+      });
+    },
+  );
   it.each(["unauthorized", "forbidden", "transient"] as const)(
-    "propagates %s branch failures",
+    "propagates %s probe failures",
     async (errorClass) => {
       result = { ok: false, error: { class: errorClass, message: "provider failed" } };
-      await expect(checkBranchExists({ ...input(), branch: "main" }, db)).rejects.toThrow(
+      await expect(probeProjectRepository("branch-account", REPO, token, db)).rejects.toThrow(
         "provider failed",
       );
     },
   );
-  it("probes and validates through runtime commands with real-git E2E enabled", async () => {
-    result = { ok: true, value: { gitProvider: "github", defaultBranch: "trunk" } };
-    expect(await probeProjectRepository("branch-account", REPO, token, db)).toEqual(result.value);
-    result = { ok: true, value: { login: "member", email: null, repoId: "7" } };
-    expect(
-      await validateProjectGitCredentials({ ...input(), defaultBranch: " trunk " }, db),
-    ).toEqual(result.value);
-    expect(vi.mocked(sendRuntimeCommand).mock.calls.map((args) => args[1])).toMatchObject([
-      { op: { type: "probe" } },
-      { op: { type: "validateCredentials", defaultBranch: "trunk" } },
-    ]);
-  });
   it.each(["", ":80", ":8443", ":443"])(
     "keeps the explicit HTTP port %j through TLS validation and the verified owner",
     async (port) => {
@@ -167,59 +150,21 @@ describe("runtime repository setup", () => {
     expect(sendRuntimeCommand).not.toHaveBeenCalled();
   });
 
-  it.each(["7", null])(
-    "resolves a missing validation repository id via probe (%s)",
-    async (repoId) => {
-      result = { ok: true, value: { gitProvider: "github", defaultBranch: "main", repoId } };
-      vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => ({
-        ...(await acceptRuntimeCommand(...args)),
-        result: { ok: true, value: { login: "member", email: null } },
-      }));
-      const promise = validateProjectGitCredentials({ ...input(), defaultBranch: "main" }, db);
-      if (repoId) await expect(promise).resolves.toEqual({ login: "member", email: null, repoId });
-      else
-        await expect(promise).rejects.toMatchObject({ name: "RepositoryIdLookupUnavailableError" });
-      expect(vi.mocked(sendRuntimeCommand).mock.calls.map((args) => args[1])).toMatchObject([
-        { op: { type: "validateCredentials" } },
-        { op: { type: "probe" } },
-      ]);
-    },
-  );
-  it("skips every repository setup dispatch with ordinary E2E settings", async () => {
-    vi.stubEnv("UNC_E2E_REAL_GIT", "");
-    expect(await probeProjectRepository("branch-account", REPO, token, db)).toEqual({
-      gitProvider: "github",
-      defaultBranch: "main",
+  it("does not grant an unattached PAT access to ordinary provider operations", async () => {
+    const client = await createGitProviderForSnapshot(db, {
+      accountId: "branch-account",
+      provider: "github",
+      repoUrl: REPO,
+      envelope: token,
     });
-    expect(await validateProjectGitCredentials({ ...input(), defaultBranch: "main" }, db)).toEqual({
-      login: null,
-      email: null,
-    });
-    expect(await checkBranchExists({ ...input(), branch: "main" }, db)).toEqual({ exists: true });
-    const glToken = (
-      await sealTestSecret(
-        db,
-        "branch-account",
-        "gitlab-token",
-        gitTokenBinding("https://gitlab.com"),
-      )
-    ).envelope;
-    expect(
-      await probeProjectRepository("branch-account", "https://gitlab.com/o/r", glToken, db),
-    ).toEqual({ gitProvider: "gitlab", defaultBranch: "main" });
+    expect(Object.keys(client).sort()).toEqual(["probe", "verifyGitPatRepository"]);
     expect(sendRuntimeCommand).not.toHaveBeenCalled();
   });
-  it("dispatches outside E2E mode", async () => {
-    vi.stubEnv("E2E_DB", "");
-    vi.stubEnv("UNC_E2E_REAL_GIT", "");
-    result = { ok: true, value: { exists: true } };
-    await checkBranchExists({ ...input(), branch: "main" }, db);
-    expect(sendRuntimeCommand).toHaveBeenCalledOnce();
-  });
-  it("rejects a blank branch without a dispatch", async () => {
-    await expect(checkBranchExists({ ...input(), branch: " " }, db)).rejects.toThrow(
-      "Branch is required",
-    );
-    expect(sendRuntimeCommand).not.toHaveBeenCalled();
+
+  it("rejects a provider identity mismatch", async () => {
+    result = { ok: true, value: { gitProvider: "gitlab", defaultBranch: "main", repoId: "7" } };
+    await expect(probeProjectRepository("branch-account", REPO, token, db)).rejects.toMatchObject({
+      name: "ProjectRepositoryMismatchError",
+    });
   });
 });

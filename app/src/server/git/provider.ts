@@ -1353,12 +1353,12 @@ export async function createGitProviderForSnapshot(
     envelope: SealedEnvelope;
     setupActor?: SetupActor;
   },
-): Promise<RuntimeGitProvider> {
+) {
   const { accountId, provider, repoUrl, envelope, setupActor } = snapshot;
   await validateGitCredentialEnvelope(db, { accountId, repoUrl, envelope });
   if (provider === "github") parseGitHubRepoUrl(repoUrl);
   else parseGitLabRepoUrl(repoUrl);
-  return new RuntimeGitProvider(db, {
+  const client = new RuntimeGitProvider(db, {
     accountId,
     provider,
     repoUrl,
@@ -1374,6 +1374,11 @@ export async function createGitProviderForSnapshot(
         authority: null,
       }),
   });
+  return {
+    probe: () => client.probe(),
+    verifyGitPatRepository: (expectedRepositoryId?: string) =>
+      client.verifyGitPatRepository(expectedRepositoryId),
+  };
 }
 
 /**
