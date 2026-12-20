@@ -177,7 +177,6 @@ import {
   assertGoalChildResultReviewAuthority,
   findGoalCompletionReviewReplay,
   goalCompletionReviewRequestHash,
-  preflightGoalChildResultAcceptance,
   requestGoalChildResultChanges,
   reserveGoalCompletionReviewCommand,
   GOAL_CHILD_RESULT_ATTEMPT_CAP,
@@ -2372,14 +2371,6 @@ export async function mcpAcceptResult(
     if (safetyBlocker !== null) {
       throw new McpToolError(resultAssessmentSafetyMessage(safetyBlocker));
     }
-    await preflightGoalChildResultAcceptance(db, {
-      taskId: child.id,
-      resultId: attempt.resultId,
-      attemptId: attempt.attemptId,
-      goalTaskId,
-      goalieAgentId: session.agentId,
-      goalieProcess,
-    });
     const reserved = await reserveGoalCompletionReviewCommand(db, {
       taskId: child.id,
       resultId: attempt.resultId,
@@ -2408,7 +2399,9 @@ export async function mcpAcceptResult(
       ? hooks.freezeWriter(freezeInput)
       : freezeGoalChildWriter(db, freezeInput));
     await hooks?.beforeLineageIo?.();
-    await assertGoalChildResultReviewAuthority(db, reviewAuthority);
+    if (hooks?.verifyResultLineage) {
+      await assertGoalChildResultReviewAuthority(db, reviewAuthority);
+    }
     lineage = await (
       hooks?.verifyResultLineage ??
       ((verifyInput) =>

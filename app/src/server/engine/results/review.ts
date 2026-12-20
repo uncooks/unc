@@ -755,6 +755,8 @@ export async function reserveGoalCompletionReviewCommand(
         projectId: tasks.projectId,
         goalTaskId: tasks.goalTaskId,
         relatedTaskId: tasks.relatedTaskId,
+        parentTaskId: tasks.parentTaskId,
+        userManaged: tasks.userManaged,
       })
       .from(tasks)
       .where(eq(tasks.id, input.taskId))
@@ -768,6 +770,8 @@ export async function reserveGoalCompletionReviewCommand(
       .for("update")
       .limit(1);
     await loadLockedAttempt(tx, input);
+    await assertNoLiveReplacementForAttempt(tx, input.attemptId);
+    await assertGoalChildMemberApproval(tx, task, input.attemptId);
     if (
       task.goalTaskId !== input.goalTaskId ||
       task.relatedTaskId !== input.goalTaskId ||
@@ -831,57 +835,6 @@ async function assertNoPendingFindingDecisions(db: AppDb, taskId: string): Promi
       `accept_pending_finding_decisions:${(await findingRefs(db, pending)).join(",")}`,
     );
   }
-}
-
-export async function preflightGoalChildResultAcceptance(
-  db: AppDb,
-  input: GoalChildResultReviewAuthority & {},
-): Promise<void> {
-  await db.transaction(async (rawTx) => {
-    // eslint-disable-next-line @typescript-eslint/no-restricted-types -- Drizzle transactions intentionally omit only the root handle marker.
-    const tx = rawTx as unknown as AppDb;
-    const { goalie } = await lockGoalChildParentRows(rawTx, {
-      goalTaskId: input.goalTaskId,
-      goalieAgentId: input.goalieAgentId,
-    });
-    const [relation] = await tx
-      .select({
-        goalTaskId: tasks.goalTaskId,
-        relatedTaskId: tasks.relatedTaskId,
-        parentTaskId: tasks.parentTaskId,
-        userManaged: tasks.userManaged,
-      })
-      .from(tasks)
-      .where(eq(tasks.id, input.taskId))
-      .for(TASK_ROW_LOCK)
-      .limit(1);
-    const [state] = await tx
-      .select({
-        phase: taskStates.phase,
-        assessMode: taskStates.assessMode,
-      })
-      .from(taskStates)
-      .where(eq(taskStates.taskId, input.taskId))
-      .for("update")
-      .limit(1);
-    await loadLockedAttempt(tx, input);
-    await assertNoLiveReplacementForAttempt(tx, input.attemptId);
-    if (relation) await assertGoalChildMemberApproval(tx, relation, input.attemptId);
-    if (
-      relation?.goalTaskId !== input.goalTaskId ||
-      relation.relatedTaskId !== input.goalTaskId ||
-      state?.phase !== "assess" ||
-      !(await assessModeAdmitsResultDecision(tx, input.taskId, state.assessMode)) ||
-      !goalie ||
-      goalie.taskId !== input.goalTaskId ||
-      goalie.wireName !== "coordinator" ||
-      goalie.executionGeneration !== input.goalieProcess.executionGeneration ||
-      goalie.turnIncarnationId !== input.goalieProcess.spawnIncarnationId ||
-      !LIVE_AGENT_STATES.includes(goalie.state as never)
-    ) {
-      throw new McpToolError("goal-child Result review authority is stale");
-    }
-  });
 }
 
 export async function assertGoalChildResultReviewAuthority(
