@@ -31,6 +31,7 @@ import {
   type PostgresTestEnv,
 } from "../helpers/postgres";
 import { seedProjectFixture, type ProjectFixture } from "../helpers/postgres-task-state";
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { must } from "../helpers/assert";
 
 const OLD = `old:${"56".repeat(32)}`;
@@ -72,6 +73,7 @@ describePostgres("online app-secret rotation", () => {
   let writer: PostgresSession;
   let f: ProjectFixture;
   let webhookSubscriptionId: string;
+  let hookRemoteId: string;
   let webhookSecret: string;
   beforeEach(async () => {
     env = await createPostgresTestEnv({ label: "app_secret_rotation", schema: { kind: "app" } });
@@ -130,12 +132,17 @@ describePostgres("online app-secret rotation", () => {
         ],
       );
     }
-    await writer.query("UPDATE projects SET webhook_secret_ciphertext=$1 WHERE id=$2", [
+    const remote = await attachFixtureRepository(writer.db, f, {
+      repoUrl: "https://github.com/acme/rotation",
+      forgeRepoId: "7",
+    });
+    hookRemoteId = remote.id;
+    await writer.query("UPDATE project_git_remotes SET webhook_secret_ciphertext=$1 WHERE id=$2", [
       encryptAppSecret(
-        { table: "projects", column: "webhook_secret_ciphertext", rowId: f.projectId },
+        { table: "project_git_remotes", column: "webhook_secret_ciphertext", rowId: hookRemoteId },
         SECRET,
       ),
-      f.projectId,
+      hookRemoteId,
     ]);
     await writer.query(
       "INSERT INTO credential_accounts (id,user_id,provider_id,account_id,access_token_ciphertext,refresh_token_ciphertext,id_token_ciphertext) VALUES ('credential',$1,'synthetic','external',$2,$3,$4)",
@@ -218,7 +225,7 @@ describePostgres("online app-secret rotation", () => {
     return env.readCommitted(`SELECT jsonb_build_object(
       'slack',(SELECT jsonb_agg(to_jsonb(x) ORDER BY account_integration_id) FROM slack_installation_secrets x),
       'subscriptions',(SELECT jsonb_agg(to_jsonb(x)) FROM project_subscriptions x),
-      'project',(SELECT jsonb_agg(to_jsonb(x)) FROM projects x),
+      'remote',(SELECT jsonb_agg(to_jsonb(x)) FROM project_git_remotes x),
       'credential',(SELECT jsonb_agg(to_jsonb(x)) FROM credential_accounts x),
       'push',(SELECT jsonb_agg(to_jsonb(x)) FROM user_push_subscriptions x),
       'pending',(SELECT jsonb_agg(to_jsonb(x)) FROM mcp_oauth_pending x),
@@ -256,7 +263,7 @@ describePostgres("online app-secret rotation", () => {
     }
     const credentialIdentity = JSON.stringify([f.userId, "synthetic", "external"]);
     const fields = [
-      { table: "projects", column: "webhook_secret_ciphertext", id: f.projectId },
+      { table: "project_git_remotes", column: "webhook_secret_ciphertext", id: hookRemoteId },
       ...Object.values(CREDENTIAL_ACCOUNT_TOKEN_COLUMNS).map((column) => ({
         table: "credential_accounts",
         column,
@@ -388,10 +395,12 @@ describePostgres("online app-secret rotation", () => {
     const converged = await snapshot();
     expect((await cli(env.url, ["--check"])).code).toBe(0);
     expect(await snapshot()).toEqual(converged);
-    await writer.query("UPDATE projects SET webhook_secret_ciphertext='as1.old.AAAA'");
+    await writer.query("UPDATE project_git_remotes SET webhook_secret_ciphertext='as1.old.AAAA'");
     const failed = await cli(env.url, []);
     expect(failed.code).toBe(1);
-    expect(failed.output).toContain(`projects row ${f.projectId} column webhook_secret_ciphertext`);
+    expect(failed.output).toContain(
+      `project_git_remotes row ${hookRemoteId} column webhook_secret_ciphertext`,
+    );
     expect(failed.output).not.toContain(SECRET);
     expect(failed.output).not.toContain("as1.old.AAAA");
     expect((await cli(env.url, ["--invalid"])).code).toBe(1);
