@@ -80,7 +80,6 @@ import {
   pendingAgentInputs,
   taskStates,
   credentialAccounts,
-  projects,
   runtimes,
   resultAttempts,
   secrets,
@@ -228,7 +227,6 @@ import {
   prepareGitPushCredentialRenewal,
   sendGitPushCredentialRenewal,
   settleGitPush,
-  insertGitPushRequest,
   startCoordinatorPush,
   sweepGitPushDeadlines,
 } from "@/server/engine/git-push-requests";
@@ -1293,52 +1291,20 @@ describe("git push requests", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await setup(db);
-      const project = await defaultProjectRemote(db, s);
-      if (!project?.repoUrl) throw new Error("missing repository");
+      const { target } = await installTestCodeTarget(db, s.taskId, { remoteHeadSha: null });
+      const start = () => startCoordinatorPush(db, { taskId: s.taskId, origin: "manual" });
+      expect(await start()).toEqual({ started: false, reason: "code_target_push_blocked" });
       await db
         .update(tasks)
         .set({
+          codeTargetRemoteHeadSha: HEAD,
           codeTarget: {
-            kind: "trigger_pr_head",
-            repository: {
-              forgeRepoId: project.forgeRepoId,
-              repoUrl: project.repoUrl,
-              provider: project.gitProvider,
-            },
-            branch: "b1",
-            baseBranch: "main",
-            initialHeadSha: HEAD,
+            ...target,
+            repository: { ...target.repository, repoUrl: "https://github.com/o/another" },
           },
         })
         .where(eq(tasks.id, s.taskId));
-      const [owner] = await db.select().from(projects).where(eq(projects.id, s.projectId));
-      if (!owner) throw new Error("Missing push policy");
-      const input = {
-        pushId: newWireCommandId(),
-        origin: "manual" as const,
-        taskId: s.taskId,
-        project: owner,
-        coordinator: { id: s.coordinator.id, branchName: "b1" },
-        runtimeId: s.runtimeId,
-        ownerEffectId: null,
-      };
-      expect(await db.transaction((tx) => insertGitPushRequest(tx, input))).toBe(
-        "code_target_repository_mismatch",
-      );
-      const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
-      if (!task?.codeTarget) throw new Error("Missing code target");
-      await db
-        .update(tasks)
-        .set({
-          codeTarget: {
-            ...task.codeTarget,
-            repository: { ...task.codeTarget.repository, repoUrl: "https://github.com/o/another" },
-          },
-        })
-        .where(eq(tasks.id, s.taskId));
-      expect(await db.transaction((tx) => insertGitPushRequest(tx, input))).toBe(
-        "code_target_repository_mismatch",
-      );
+      expect(await start()).toEqual({ started: false, reason: "code_target_repository_mismatch" });
       expect(await db.select().from(gitPushRequests)).toHaveLength(0);
     } finally {
       await destroyTestDatabase(pglite);

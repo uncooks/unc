@@ -157,7 +157,6 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
         gitToken: "test-placeholder-token",
       },
     });
-    if (!project) throw new Error("Failed to create project");
     projectId = project.id;
 
     const coordinator = await client.role.create.mutate({

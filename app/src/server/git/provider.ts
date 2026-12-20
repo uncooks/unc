@@ -1886,7 +1886,11 @@ const remoteDispatchPolicy = defineDispatchPolicy(
           }),
         ),
       dispatch,
-      historicalRead || restartRead ? true : nonWaiting,
+      historicalRead && credentialOp(op) === "provider_read" && !restartRead
+        ? "nowait_read"
+        : historicalRead || restartRead
+          ? true
+          : nonWaiting,
     );
   },
 );

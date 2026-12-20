@@ -33,7 +33,6 @@ async function seedComposer(
     accountId: seed.organizationId,
     slug: `wireframe-${suffix}`,
   });
-  if (!project) throw new Error("Missing project");
   const task = await client.task.create.mutate({
     projectId: project.id,
     slug: `wireframe-${suffix}`,

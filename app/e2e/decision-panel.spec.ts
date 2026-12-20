@@ -68,7 +68,6 @@ test.describe("Finding decision panel", () => {
       accountId: seed.organizationId,
       slug: `decisions-${unique}`,
     });
-    if (!project) throw new Error("Project creation failed");
     projectId = project.id;
     const role = await client.role.create.mutate({
       projectId,

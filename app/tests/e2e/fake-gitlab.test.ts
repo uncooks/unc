@@ -926,6 +926,15 @@ describe("fake GitLab provider", () => {
     expect(mr.json).toMatchObject({
       head_pipeline: { id: 31, sha: repo.sha, status: "failed" },
     });
+    const immutablePath = "/api/v4/projects/1";
+    expect(await api(`${immutablePath}/pipelines/31`, { authenticated: true })).toMatchObject({
+      status: 200,
+      json: { id: 31, sha: repo.sha, status: "failed", tag: false },
+    });
+    const parent = await runGit(["-C", repo.clone, "rev-parse", "HEAD^"]);
+    expect(
+      await api(`${immutablePath}/repository/commits/${repo.sha}`, { authenticated: true }),
+    ).toMatchObject({ status: 200, json: { id: repo.sha, parent_ids: [parent] } });
     const listedJobs = await api(`${PROJECT_PATH}/pipelines/31/jobs?per_page=100&page=1`, {
       authenticated: true,
     });
@@ -960,6 +969,12 @@ describe("fake GitLab provider", () => {
     expect(() => {
       repo.live.assertNoErrors();
     }).not.toThrow();
+    expect(
+      await api(`${immutablePath}/repository/commits/${"0".repeat(40)}`, { authenticated: true }),
+    ).toMatchObject({ status: 404, json: { message: "404 Commit Not Found" } });
+    expect(() => {
+      repo.live.assertNoErrors();
+    }).toThrow("Fake GitLab returned 404");
   });
 
   it("serves the seeded main branch over smart HTTPS Git", async () => {

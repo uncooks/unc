@@ -80,7 +80,6 @@ test.describe("mobile top-bar layout", () => {
         accountId: seed.organizationId,
         slug: `topbar-${unique}`,
       });
-      if (!projectResult) throw new Error("Failed to create project");
       projectId = projectResult.id;
 
       const role = await client.role.create.mutate({

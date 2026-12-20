@@ -48,7 +48,6 @@ async function seedProject() {
       gitToken: "test-placeholder-token",
     },
   });
-  if (!project) throw new Error("Failed to create project");
   const coordinator = await client.role.create.mutate({
     projectId: project.id,
     name: "Coordinator-E2E",
@@ -445,7 +444,6 @@ test.describe("Left sidebar: remembered folds", () => {
       accountId: seed.organizationId,
       slug: `sources-${uniqueSuffix()}`,
     });
-    if (!project) throw new Error("Missing source project");
     const projectId = project.id;
     const role = await client.role.create.mutate({
       projectId,

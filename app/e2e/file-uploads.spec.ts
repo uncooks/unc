@@ -62,7 +62,6 @@ test.describe("File uploads", () => {
         gitToken: "test-placeholder-token",
       },
     });
-    if (!projectResult) throw new Error("Failed to create project");
     projectId = projectResult.id;
 
     // Create coordinator role

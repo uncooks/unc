@@ -1,5 +1,4 @@
-import { sealTestSecret } from "../helpers/secrets";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { and, eq, inArray } from "drizzle-orm";
 import { getAuth } from "@/server/auth/auth";
 import { memories, memoryConnections, memoryKinds } from "@/server/db/schema";
@@ -9,11 +8,6 @@ import { UNC_KIND_NAME, UNC_SEED_MEMORIES } from "@/server/engine/prompts/unc";
 import { must } from "../helpers/assert";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { signUpAndCreateOrganization } from "../helpers/fixtures";
-
-vi.mock("@/server/git/webhook-setup", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/git/webhook-setup")>()),
-  setupProjectWebhook: vi.fn(() => Promise.resolve("no_public_origin" as const)),
-}));
 
 async function adminCaller() {
   const auth = await getAuth();
@@ -34,13 +28,9 @@ describe("project.create seeds unc kind and guidance memories", () => {
     try {
       const { caller, organizationId } = await adminCaller();
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "seed-proj",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
@@ -86,17 +76,13 @@ describe("project.create seeds unc kind and guidance memories", () => {
   });
 
   it("does not let UI createKind reserve the unc name", async () => {
-    const { db, pglite } = await createTestDatabase();
+    const { pglite } = await createTestDatabase();
     try {
       const { caller, organizationId } = await adminCaller();
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "seed-proj-2",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
@@ -117,13 +103,9 @@ describe("project.create seeds unc kind and guidance memories", () => {
     try {
       const { caller, organizationId } = await adminCaller();
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "seed-proj-3",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );

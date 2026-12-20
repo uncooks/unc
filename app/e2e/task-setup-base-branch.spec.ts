@@ -208,7 +208,6 @@ test.describe("task setup: base branch auto-save", () => {
         gitToken: "test-placeholder-token",
       },
     });
-    if (!project) throw new Error("Failed to create project");
     projectId = project.id;
 
     const role = await client.role.create.mutate({
@@ -1122,7 +1121,6 @@ test.describe("task setup: base branch with several remotes", () => {
         accountId: seed.organizationId,
         slug,
       });
-      if (!project) throw new Error("Failed to create project");
       return project.id;
     };
     projectId = await createProject(`pair-${unique}`);
@@ -1132,7 +1130,6 @@ test.describe("task setup: base branch with several remotes", () => {
       accountId: seed.organizationId,
       slug: `bare-${unique}`,
     });
-    if (!bare) throw new Error("Failed to create project");
     bareProjectId = bare.id;
     const attach = (target: string, name: string, repo: string, forgeRepoId: string) =>
       client.e2e.attachProjectRemote.mutate({
@@ -3269,7 +3266,6 @@ test.describe("task setup: a goal's new base branch through the real router", ()
         accountId: seed.organizationId,
         slug: `policy-${name}-${unique}`,
       });
-      if (!project) throw new Error("Failed to create project");
       const attach = (remote: string, repoUrl: string, branch: string, forgeRepoId: string) =>
         client.e2e.attachProjectRemote.mutate({
           projectId: project.id,

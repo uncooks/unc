@@ -140,7 +140,6 @@ test.describe("Composer hydration stability", () => {
       accountId: seed.organizationId,
       slug: `hydration-${uniqueSuffix()}`,
     });
-    if (!project) throw new Error("Failed to create project");
     projectId = project.id;
 
     const coordinatorRole = await client.role.create.mutate({

@@ -430,6 +430,27 @@ describe("proven-unsent contention", () => {
     },
   );
 
+  it("retries historical NOWAIT reads only before the socket send", async () => {
+    const { withUnsentDispatchContentionRetry } =
+      await import("@/server/task-state/effects/lock-contention");
+    const { contentionRetryClock } = await import("@/server/db/retry");
+    using sleep = vi.spyOn(contentionRetryClock, "sleep").mockResolvedValue(undefined);
+    const busy = Object.assign(new Error("row lock busy"), { code: "55P03" });
+    const send = vi.fn();
+    const run = vi
+      .fn((dispatch: (() => void) | undefined) => {
+        dispatch?.();
+        return Promise.reject(busy);
+      })
+      .mockRejectedValueOnce(busy);
+    await expect(
+      withUnsentDispatchContentionRetry("historical read", run, send, "nowait_read"),
+    ).rejects.toBe(busy);
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenCalledOnce();
+    expect(sleep).toHaveBeenCalledOnce();
+  });
+
   it("names the innermost explicit lock site only for expected retry diagnostics", async () => {
     const { withLockSite } = await import("@/server/db/error");
     const busy = Object.assign(new Error("canceling statement due to lock timeout"), {

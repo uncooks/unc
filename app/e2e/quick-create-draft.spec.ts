@@ -68,7 +68,6 @@ test.describe("quick-create draft persistence", () => {
         gitToken: "test-placeholder-token",
       },
     });
-    if (!projectResult) throw new Error("Failed to create project");
     projectId = projectResult.id;
 
     const coordinatorResult = await client.role.create.mutate({
@@ -119,7 +118,6 @@ test.describe("quick-create draft persistence", () => {
         gitToken: "test-placeholder-token",
       },
     });
-    if (!sibling) throw new Error("Failed to create sibling project");
   });
 
   test("workflow and Type controls stay distinct and keyboard reachable", async ({

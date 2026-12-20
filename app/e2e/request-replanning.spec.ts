@@ -25,7 +25,6 @@ test("Return to planning from the task panel preserves the draft and final keyst
     accountId: seed.organizationId,
     slug: `replan-${unique}`,
   });
-  if (!project) throw new Error("project missing");
   const role = await client.role.create.mutate({
     projectId: project.id,
     name: "Coordinator",

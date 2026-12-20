@@ -84,7 +84,6 @@ test.describe("plan Reject dialog", () => {
       accountId: seed.organizationId,
       slug: projectSlug,
     });
-    if (!project) throw new Error("project missing");
     projectId = project.id;
     const role = await client.role.create.mutate({
       projectId,

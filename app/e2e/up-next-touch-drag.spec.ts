@@ -118,7 +118,6 @@ test.describe("Up next: touch drag and the drawer", () => {
           gitToken: "test-placeholder-token",
         },
       });
-      if (!project) throw new Error("Failed to create project");
       // Archive the onboarding Manager tasks so each project's rows are this fixture's alone.
       for (const onboarding of await client.task.list.query({
         projectId: project.id,

@@ -398,6 +398,7 @@ let scaffoldSeq = 0;
 export const scaffoldTask = sqlProfileFixture("scaffoldTask", scaffoldTaskImpl);
 
 async function scaffoldTaskImpl(db: AppDb, opts?: ScaffoldOpts): Promise<ScaffoldResult> {
+  const legacyResultAuthoritySchema = opts?.legacyResultAuthoritySchema ?? false;
   const withWorker = opts?.withWorker ?? true;
   const taskStatus = opts?.taskStatus ?? "running";
   const taskNumber = opts?.taskNumber ?? 1;
@@ -419,7 +420,7 @@ async function scaffoldTaskImpl(db: AppDb, opts?: ScaffoldOpts): Promise<Scaffol
       slug: `acct-${accountId.slice(0, 6)}-${seq}`,
       createdAt: new Date(),
     };
-    if (opts?.legacyResultAuthoritySchema) {
+    if (legacyResultAuthoritySchema) {
       // Historical-prefix fixtures have no account_keys table.
       await db.insert(accounts).values(account);
     } else {
@@ -449,7 +450,7 @@ async function scaffoldTaskImpl(db: AppDb, opts?: ScaffoldOpts): Promise<Scaffol
   const projectSlug = `proj-${accountId.slice(0, 6).toLowerCase()}-${seq}`;
   const projectId = ulid();
   const repository = opts?.repository;
-  if (opts?.legacyResultAuthoritySchema) {
+  if (legacyResultAuthoritySchema) {
     await db.execute(sql`
       INSERT INTO projects (
         id, slug, account_id, repo_url, default_branch, git_provider, git_token
@@ -501,7 +502,7 @@ async function scaffoldTaskImpl(db: AppDb, opts?: ScaffoldOpts): Promise<Scaffol
 
   const taskId = ulid();
   const remote =
-    repository === false || opts.legacyResultAuthoritySchema
+    repository === false || legacyResultAuthoritySchema
       ? null
       : await attachFixtureRepository(
           db,
@@ -560,7 +561,7 @@ async function scaffoldTaskImpl(db: AppDb, opts?: ScaffoldOpts): Promise<Scaffol
     branchName: string;
     wireName: string;
   }): Promise<{ id: number; wireName: string } | undefined> => {
-    if (!opts?.legacyResultAuthoritySchema) {
+    if (!legacyResultAuthoritySchema) {
       const [row] = await db
         .insert(agents)
         .values({

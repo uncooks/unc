@@ -813,7 +813,6 @@ export async function slackHub(fixture: BehavioralRuntime, unique: string) {
     accountId: user.accountId,
     slug: `hub-${slugSuffix}`,
   });
-  if (!hub) throw new Error("Hub project was not created");
   const hubRole = await client.role.create.mutate({
     projectId: hub.id,
     name: SLACK_ROLE.name,
@@ -842,7 +841,6 @@ export async function slackHub(fixture: BehavioralRuntime, unique: string) {
       gitToken: "loopback-fixture-token",
     },
   });
-  if (!frontend) throw new Error("Frontend project was not created");
   const frontendRole = await client.role.create.mutate({
     projectId: frontend.id,
     name: "Coordinator",

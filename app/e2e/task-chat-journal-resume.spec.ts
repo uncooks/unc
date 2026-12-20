@@ -75,7 +75,6 @@ test.describe("Task chat resume via IndexedDB journal cursor", () => {
       accountId: seed.organizationId,
       slug: `journal-resume-${unique}`,
     });
-    if (!project) throw new Error("Failed to create project");
     projectId = project.id;
 
     const role = await client.role.create.mutate({

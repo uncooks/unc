@@ -44,7 +44,6 @@ import { acceptResultAttempt } from "@/server/engine/results/review";
 import { resetServerEnvCache } from "@/env/server";
 import { reclaimStoredFiles, readUploadText } from "../helpers/upload-storage";
 import { writeUpload } from "@/server/storage/uploads";
-import { deleteSecrets, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { SLACK_DUE_WORK_LANES } from "@/server/integrations/slack/due-work";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
@@ -251,12 +250,6 @@ async function seedRetentionExecution(db: TestDb, s: ScaffoldResult, kind: "git"
   const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
   await connectTestRuntime(db, runtimeId);
   const route = FIXTURE_GIT_ROUTE;
-  if (kind === "git") {
-    await db
-      .update(projects)
-      .set({ forgeRepoId: route.verifiedOwner.repositoryId })
-      .where(eq(projects.id, s.projectId));
-  }
   const rows = await db.select({ id: agents.id }).from(agents).where(eq(agents.taskId, s.taskId));
   const executions = [];
   for (const { id } of rows) {
@@ -659,7 +652,7 @@ describe("drainRetentionJobs", () => {
     ] as const) {
       await db
         .update(projects)
-        .set({ taskDataRetentionDays: days, repoUrl: `https://example.com/${member.projectId}` })
+        .set({ taskDataRetentionDays: days })
         .where(eq(projects.id, member.projectId));
       await db
         .update(taskStates)
@@ -3359,13 +3352,12 @@ describe("drainRetentionJobs — resting conversations", () => {
 
   // Scratch cleanup uses the frozen execution path and never needs a Git route.
   it("reaps on a REPO-LESS project, addressing the runtime commands without a repo", async () => {
-    const s = await scaffoldTask(db, { taskStatus: "running", withWorker: false });
+    const s = await scaffoldTask(db, {
+      taskStatus: "running",
+      withWorker: false,
+      repository: false,
+    });
     const memoryId = await addSharedMemory(db, s);
-    await db
-      .update(projects)
-      .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
-      .where(eq(projects.id, s.projectId));
-    await deleteSecrets(db, "project", s.projectId, [SECRET_NAMES.gitToken]);
     const execution = await parkConversation(db, s, 100);
 
     const summary = await drainRetentionJobs(db);

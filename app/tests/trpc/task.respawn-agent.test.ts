@@ -1,3 +1,5 @@
+import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { sweepExpiredLeases } from "@/server/task-state/effects/recovery";
 import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
 import { freezeCodeTargetLaunch } from "@/server/engine/code-target-launch";
@@ -25,7 +27,7 @@ import {
 } from "../helpers/runtime-signal";
 import { expectTaskParticipation } from "../helpers/task-participation";
 import { updateTaskPolicy } from "../helpers/fixtures";
-import { sealTestSecret, seedAccount, seedSecret } from "../helpers/secrets";
+import { seedProjectGitToken, seedAccount, seedSecret } from "../helpers/secrets";
 import { recordRecoveryContinue } from "@/server/engine/recovery-continue";
 import { GOALIE_RESUME_CONTINUE_NUDGE, RESUME_CONTINUE_NUDGE } from "@/server/engine/messages";
 import { flushBackgroundWork } from "@/server/engine/background";
@@ -69,7 +71,7 @@ import {
   sessions,
   agents,
   events,
-  projects,
+  projectGitRemotes,
   roles,
   pendingAgentInputs,
   runtimes,
@@ -104,7 +106,7 @@ vi.mock("@/server/runtime/connection", async () => {
   return {
     ...actual,
     isRuntimeConnected: vi.fn(() => true),
-    authorityForRuntime: vi.fn(() => null),
+    authorityForRuntime: vi.fn(actual.authorityForRuntime),
     runtimeHasCapability: vi.fn(() => true),
   };
 });
@@ -125,6 +127,8 @@ import {
   authorityForRuntime,
   CommandAckLostError,
   isRuntimeConnected,
+  registerStubRuntimeSocket,
+  resetRuntimeConnectionsForTests,
 } from "@/server/runtime/connection";
 import { sendRuntimeCommand, CommandAckRejectedError } from "@/server/runtime/commands";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
@@ -137,13 +141,16 @@ import { armAgentSpawnRepairInTransaction } from "@/server/engine/spawn-repair";
 import { invalidateAgentExecutionTargets } from "@/server/engine/agent-execution-repo";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 
-beforeEach(() => {
+beforeEach(async () => {
   process.env.VITEST = "true";
   process.env.DEV_SEED = "1";
   process.env.MCP_SESSION_JWT_SECRET = "test-mcp-jwt-secret-min-16-chars!!";
   process.env.UNC_PUBLIC_URL = "http://127.0.0.1:3000";
   vi.mocked(isRuntimeConnected).mockReturnValue(true);
-  vi.mocked(authorityForRuntime).mockReturnValue(null);
+  const actual = await vi.importActual<typeof import("@/server/runtime/connection")>(
+    "@/server/runtime/connection",
+  );
+  vi.mocked(authorityForRuntime).mockImplementation(actual.authorityForRuntime);
   vi.mocked(sendRuntimeCommand).mockReset();
   vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
 });
@@ -190,19 +197,11 @@ async function adminCaller(db: TestDb) {
   return { caller: appRouter.createCaller(ctx), accountId: organizationId };
 }
 
-async function setupProject(
-  db: TestDb,
-  caller: ReturnType<typeof appRouter.createCaller>,
-  accountId: string,
-) {
+async function setupProject(caller: ReturnType<typeof appRouter.createCaller>, accountId: string) {
   const project = must(
-    await caller.project.createForAccount({
+    await caller.projectRemotes.createForAccount({
       accountId,
       slug: `p-${Date.now()}`,
-      repoUrl: "https://github.com/o/r",
-      defaultBranch: "main",
-      gitProvider: "github",
-      gitToken: await sealTestSecret(db, accountId, "tok"),
     }),
     "project",
   );
@@ -238,18 +237,40 @@ async function setupProject(
   return { project, role, workflow, task };
 }
 
-async function setupVerifiedProject(...args: Parameters<typeof setupProject>) {
-  const [db] = args;
-  const fixture = await setupProject(...args);
-  await db
-    .update(projects)
-    .set({ forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId })
-    .where(eq(projects.id, fixture.project.id));
-  const probe = vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(fixtureGitProbe);
+async function setupVerifiedProject(
+  db: TestDb,
+  caller: ReturnType<typeof appRouter.createCaller>,
+  accountId: string,
+  probedBranch = "main",
+) {
+  const fixture = await setupProject(caller, accountId);
+  const remote = await attachFixtureRepository(
+    db,
+    { accountId, projectId: fixture.project.id },
+    {
+      repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+      forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+    },
+  );
+  await seedProjectGitToken(db, {
+    accountId,
+    projectId: fixture.project.id,
+    plaintext: "tok",
+  });
+  await updateTaskPolicy(db, fixture.task.id, {
+    deliveryCode: "required",
+    remoteId: remote.id,
+    baseBranch: remote.defaultBranch,
+  });
+  const probe = vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(async function (
+    this: RuntimeGitProvider,
+  ) {
+    return { ...(await fixtureGitProbe.call(this)), defaultBranch: probedBranch };
+  });
   onTestFinished(() => {
     probe.mockRestore();
   });
-  return fixture;
+  return { ...fixture, remote };
 }
 
 async function respawnAgentFromBrowser(
@@ -305,19 +326,15 @@ async function setupLiveReplacement(db: TestDb) {
   const { caller, accountId } = await adminCaller(db);
   const { project, role, task } = await setupVerifiedProject(db, caller, accountId);
   const runtimeId = crypto.randomUUID();
-  const connectionId = crypto.randomUUID();
   await db.insert(runtimes).values({
     id: runtimeId,
     accountId: accountId,
     name: "manual-replacement-runtime",
     apiKeyHash: "x",
     status: "connected",
-    activeConnectionId: connectionId,
-    activeConnectionSeq: 1,
     availableAdapters: [{ id: "claude", name: "Claude", models: [{ efforts: [], id: "sonnet" }] }],
   });
   await connectTestRuntime(db, runtimeId);
-  vi.mocked(authorityForRuntime).mockReturnValue(sessionAuthority(runtimeId, connectionId, 1));
   const [agent] = await db
     .insert(agents)
     .values({
@@ -354,17 +371,19 @@ async function setupPendingInvalidation(
   accountId: string,
   incarnation: string | null = crypto.randomUUID(),
 ) {
-  const { project, role, task } = await setupVerifiedProject(db, caller, accountId);
+  const { project, role, task, remote } = await setupVerifiedProject(
+    db,
+    caller,
+    accountId,
+    "replacement",
+  );
   const runtimeId = crypto.randomUUID();
-  const connectionId = crypto.randomUUID();
   await db.insert(runtimes).values({
     id: runtimeId,
     accountId: accountId,
     name: "rt-invalidation",
     apiKeyHash: "x",
-    status: "connected",
-    activeConnectionId: connectionId,
-    activeConnectionSeq: 0,
+    status: "disconnected",
     availableAdapters: [
       {
         id: "claude",
@@ -376,7 +395,6 @@ async function setupPendingInvalidation(
       },
     ],
   });
-  await connectTestRuntime(db, runtimeId);
   const [agent] = await db
     .insert(agents)
     .values({
@@ -397,16 +415,17 @@ async function setupPendingInvalidation(
     .returning();
   if (!agent) throw new Error("agent insert failed");
   await db
-    .update(projects)
+    .update(projectGitRemotes)
     .set({ defaultBranch: "replacement" })
-    .where(eq(projects.id, project.id));
+    .where(eq(projectGitRemotes.id, remote.id));
+  await db.update(tasks).set({ baseBranch: "replacement" }).where(eq(tasks.id, task.id));
   await invalidateAgentExecutionTargets(db, { executionProjectId: project.id });
+  await flushBackgroundWork();
   return {
     project,
     task,
     agent,
     runtimeId,
-    authority: sessionAuthority(runtimeId, connectionId, 0),
   };
 }
 
@@ -742,7 +761,7 @@ describe("task.respawnAgent", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, accountId } = await adminCaller(db);
-      const { project, role, task } = await setupProject(db, caller, accountId);
+      const { project, role, task } = await setupProject(caller, accountId);
 
       // Seed a connected runtime advertising the role's adapter+model.
       const runtimeId = crypto.randomUUID();
@@ -855,7 +874,7 @@ describe("task.respawnAgent", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, accountId } = await adminCaller(db);
-      const { project, role, task } = await setupProject(db, caller, accountId);
+      const { project, role, task } = await setupProject(caller, accountId);
       await installTaskStateFixturePreset(db, { taskId: task.id, preset: "executing" });
 
       const runtimeId = crypto.randomUUID();
@@ -933,6 +952,7 @@ describe("task.respawnAgent", () => {
         .from(taskEffects)
         .where(eq(taskEffects.taskId, task.id));
 
+      vi.mocked(sendRuntimeCommand).mockClear();
       await expect(
         caller.task.respawnAgent({
           commandId,
@@ -976,18 +996,15 @@ describe("task.respawnAgent", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, accountId } = await adminCaller(db);
-      const { project, role, task } = await setupProject(db, caller, accountId);
+      const { project, role, task } = await setupProject(caller, accountId);
 
       const runtimeId = crypto.randomUUID();
-      const connectionId = crypto.randomUUID();
       await db.insert(runtimes).values({
         id: runtimeId,
         accountId: accountId,
         name: "rt",
         apiKeyHash: "x",
         status: "connected",
-        activeConnectionId: connectionId,
-        activeConnectionSeq: 1,
         availableAdapters: [
           {
             id: "claude",
@@ -1000,9 +1017,6 @@ describe("task.respawnAgent", () => {
         ],
       });
       await connectTestRuntime(db, runtimeId);
-      vi.mocked(authorityForRuntime).mockImplementation((candidate) =>
-        candidate === runtimeId ? sessionAuthority(runtimeId, connectionId, 1) : null,
-      );
 
       const [agent] = await db
         .insert(agents)
@@ -1177,7 +1191,7 @@ describe("task.respawnAgent", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, accountId } = await adminCaller(db);
-      const { project, role, task } = await setupProject(db, caller, accountId);
+      const { project, role, task } = await setupProject(caller, accountId);
 
       // Seed a connected runtime advertising the role's adapter+model.
       const runtimeId = crypto.randomUUID();
@@ -1237,7 +1251,7 @@ describe("task.respawnAgent", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, accountId } = await adminCaller(db);
-      const { project, role, task } = await setupProject(db, caller, accountId);
+      const { project, role, task } = await setupProject(caller, accountId);
 
       // Seed a connected runtime advertising the role's adapter+model.
       const runtimeId = crypto.randomUUID();
@@ -1301,15 +1315,12 @@ describe("task.respawnAgent", () => {
       const { project, role, task } = await setupVerifiedProject(db, caller, accountId);
 
       const runtimeId = crypto.randomUUID();
-      const connectionId = crypto.randomUUID();
       await db.insert(runtimes).values({
         id: runtimeId,
         accountId: accountId,
         name: "rt",
         apiKeyHash: "x",
         status: "connected",
-        activeConnectionId: connectionId,
-        activeConnectionSeq: 1,
         availableAdapters: [
           {
             id: "claude",
@@ -1322,7 +1333,6 @@ describe("task.respawnAgent", () => {
         ],
       });
       await connectTestRuntime(db, runtimeId);
-      vi.mocked(authorityForRuntime).mockReturnValue(sessionAuthority(runtimeId, connectionId, 1));
 
       // A live-but-errored agent: the row is `errored` (e.g. Codex auth failure
       // mid-turn) but its process is still tracked live on the runtime (pid set).
@@ -1893,14 +1903,12 @@ describe("task.respawnAgent", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, accountId } = await adminCaller(db);
-      const { project, task, agent, runtimeId, authority } = await setupPendingInvalidation(
+      const { project, task, agent, runtimeId } = await setupPendingInvalidation(
         db,
         caller,
         accountId,
       );
-      vi.mocked(authorityForRuntime).mockImplementation((id) =>
-        id === runtimeId ? authority : null,
-      );
+      await connectTestRuntime(db, runtimeId);
       vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
         await runSendBoundary(args);
         if (args[1].type === "StopAgent")
@@ -1940,14 +1948,12 @@ describe("task.respawnAgent", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, accountId } = await adminCaller(db);
-      const { project, task, agent, runtimeId, authority } = await setupPendingInvalidation(
+      const { project, task, agent, runtimeId } = await setupPendingInvalidation(
         db,
         caller,
         accountId,
       );
-      vi.mocked(authorityForRuntime).mockImplementation((id) =>
-        id === runtimeId ? authority : null,
-      );
+      await connectTestRuntime(db, runtimeId);
       vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
         await runSendBoundary(args);
         if (args[1].type === "RemoveWorktree") throw new Error("worktree cleanup failed");
@@ -1985,7 +1991,7 @@ describe("task.respawnAgent", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, accountId } = await adminCaller(db);
-      const { project, role, task } = await setupProject(db, caller, accountId);
+      const { project, role, task } = await setupProject(caller, accountId);
       const runtimeId = crypto.randomUUID();
       await db.insert(runtimes).values({
         id: runtimeId,
@@ -2044,7 +2050,7 @@ describe("task.respawnAgent", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, accountId } = await adminCaller(db);
-      const { project, role, task } = await setupProject(db, caller, accountId);
+      const { project, role, task } = await setupProject(caller, accountId);
 
       const runtimeId = crypto.randomUUID();
       await db.insert(runtimes).values({
@@ -2064,7 +2070,7 @@ describe("task.respawnAgent", () => {
           },
         ],
       });
-      await connectTestRuntime(db, runtimeId);
+      await connectTestRuntime(db, runtimeId, { localReady: false });
 
       const [agent] = await db
         .insert(agents)
@@ -2104,7 +2110,7 @@ describe("task.respawnAgent", () => {
 
   async function dormantInvalidation(db: TestDb, worker: boolean) {
     const { caller, accountId } = await adminCaller(db);
-    const { project, task, agent, runtimeId, authority } = await setupPendingInvalidation(
+    const { project, task, agent, runtimeId } = await setupPendingInvalidation(
       db,
       caller,
       accountId,
@@ -2161,14 +2167,15 @@ describe("task.respawnAgent", () => {
       expect(result.ok).toBe(true);
     };
     const connect = async () => {
-      await connectTestRuntime(db, runtimeId);
+      const session = registerStubRuntimeSocket(runtimeId);
+      await connectTestRuntime(db, runtimeId, { session });
       vi.mocked(isRuntimeConnected).mockReturnValue(true);
-      vi.mocked(authorityForRuntime).mockReturnValue(authority);
     };
     const effects = () => db.select().from(taskEffects).where(eq(taskEffects.taskId, task.id));
     const current = async () =>
       must((await db.select().from(agents).where(eq(agents.id, agent.id)))[0], "coordinator");
     const offline = async () => {
+      resetRuntimeConnectionsForTests();
       vi.mocked(isRuntimeConnected).mockReturnValue(false);
       await db.update(runtimes).set({ status: "disconnected" }).where(eq(runtimes.id, runtimeId));
     };
@@ -2183,6 +2190,7 @@ describe("task.respawnAgent", () => {
     };
     const confirmWake = async () => {
       const replacement = await current();
+      const authority = must(authorityForRuntime(runtimeId), "wake authority");
       await setRuntimeStateStream(db, runtimeId, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
       await handleRuntimeSignal(
         identifiedRuntimeSignal({
@@ -2214,7 +2222,9 @@ describe("task.respawnAgent", () => {
       project,
       offline,
       sweep,
-      authority,
+      get authority() {
+        return must(authorityForRuntime(runtimeId), "wake authority");
+      },
     };
   }
 
@@ -2316,10 +2326,14 @@ describe("task.respawnAgent", () => {
           });
           await f.offline();
           if (scenario === "checkout")
-            await db
-              .update(projects)
-              .set({ forgeRepoId: "456" })
-              .where(eq(projects.id, f.project.id));
+            await db.transaction(async (tx) => {
+              const remote = await defaultProjectRemote(tx, {
+                projectId: f.project.id,
+                accountId: f.project.accountId,
+              });
+              if (!remote) throw new Error("Missing exact fixture repository");
+              await retireProjectRemote(tx, remote, "retiring");
+            });
           if (scenario === "incarnation")
             await db
               .update(agents)
@@ -2548,7 +2562,7 @@ describe("task.respawnAgent", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, accountId } = await adminCaller(db);
-      const { project, role, task } = await setupProject(db, caller, accountId);
+      const { project, role, task } = await setupProject(caller, accountId);
 
       const runtimeId = crypto.randomUUID();
       await db.insert(runtimes).values({
@@ -2649,6 +2663,7 @@ describe("task.respawnAgent", () => {
         )[0],
         "runtime wake",
       );
+      expect(wake.payload).toMatchObject({ restartBudget: "charge" });
       expect(repair.state).toBe("succeeded");
       expect(repair.result).toEqual({
         childEffectId: wake.id,
@@ -2656,13 +2671,14 @@ describe("task.respawnAgent", () => {
         executionGeneration: wake.executionGeneration,
       });
       expect(await resolveTaskState(db, task.id)).toMatchObject({ phase: "execute" });
-      // The wake resurrects the coordinator, so its park marker must not survive.
+      // Start resets the loop; only the admitted conversation wake charges it.
+      // Its stale park marker must not survive the new process.
       expect(
         (await db.select().from(agents).where(eq(agents.id, agent.id)).limit(1))[0],
       ).toMatchObject({
         intentionalStopAt: null,
         stopReason: null,
-        autoStartCount: 0,
+        autoStartCount: 1,
         errorType: null,
       });
 
@@ -2686,7 +2702,7 @@ describe("task.respawnAgent", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, accountId } = await adminCaller(db);
-      const { project, role, task } = await setupProject(db, caller, accountId);
+      const { project, role, task } = await setupProject(caller, accountId);
       // No connected runtime: the eager wake run waits, so its evidence stays pending.
       const runtimeId = crypto.randomUUID();
       await db.insert(runtimes).values({
@@ -2799,7 +2815,7 @@ describe("task.respawnAgent", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, accountId } = await adminCaller(db);
-      const { project, role, task } = await setupProject(db, caller, accountId);
+      const { project, role, task } = await setupProject(caller, accountId);
       const runtimeId = crypto.randomUUID();
       await db.insert(runtimes).values({
         id: runtimeId,
@@ -2807,16 +2823,11 @@ describe("task.respawnAgent", () => {
         name: "rt",
         apiKeyHash: "x",
         status: "connected",
-        activeConnectionId: "worker-start-connection",
-        activeConnectionSeq: 1,
         availableAdapters: [
           { id: "claude", name: "Claude", models: [{ efforts: [], id: "opus" }] },
         ],
       });
       await connectTestRuntime(db, runtimeId);
-      vi.mocked(authorityForRuntime).mockReturnValue(
-        sessionAuthority(runtimeId, "worker-start-connection", 1),
-      );
       await updateTaskPolicy(db, task.id, {
         kind: "collab",
         deliveryCode: "not_required",
@@ -2929,7 +2940,7 @@ describe("task.respawnAgent", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, accountId } = await adminCaller(db);
-      const { project, role, task } = await setupProject(db, caller, accountId);
+      const { project, role, task } = await setupProject(caller, accountId);
       const runtimeId = crypto.randomUUID();
       await db.insert(runtimes).values({
         id: runtimeId,
@@ -2937,16 +2948,11 @@ describe("task.respawnAgent", () => {
         name: "rt",
         apiKeyHash: "x",
         status: "connected",
-        activeConnectionId: "park-race-connection",
-        activeConnectionSeq: 1,
         availableAdapters: [
           { id: "claude", name: "Claude", models: [{ efforts: [], id: "opus" }] },
         ],
       });
       await connectTestRuntime(db, runtimeId);
-      vi.mocked(authorityForRuntime).mockReturnValue(
-        sessionAuthority(runtimeId, "park-race-connection", 1),
-      );
       await updateTaskPolicy(db, task.id, {
         kind: "collab",
         deliveryCode: "not_required",
@@ -3039,7 +3045,7 @@ describe("task.respawnAgent", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, accountId } = await adminCaller(db);
-      const { project, role, task } = await setupProject(db, caller, accountId);
+      const { project, role, task } = await setupProject(caller, accountId);
       const runtimeId = crypto.randomUUID();
       await db.insert(runtimes).values({
         id: runtimeId,
@@ -3133,7 +3139,7 @@ describe("task.respawnAgent", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, accountId } = await adminCaller(db);
-      const { project, role, task } = await setupProject(db, caller, accountId);
+      const { project, role, task } = await setupProject(caller, accountId);
       const [agent] = await db
         .insert(agents)
         .values({
@@ -3167,7 +3173,7 @@ describe("task.respawnAgent", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, accountId } = await adminCaller(db);
-      const { project, role, task } = await setupProject(db, caller, accountId);
+      const { project, role, task } = await setupProject(caller, accountId);
       const [agent] = await db
         .insert(agents)
         .values({
@@ -3201,7 +3207,7 @@ describe("task.respawnAgent", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, accountId } = await adminCaller(db);
-      const { project, role, task } = await setupProject(db, caller, accountId);
+      const { project, role, task } = await setupProject(caller, accountId);
       const [agent] = await db
         .insert(agents)
         .values({
@@ -3235,7 +3241,7 @@ describe("task.respawnAgent", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, accountId } = await adminCaller(db);
-      const { project, role, task } = await setupProject(db, caller, accountId);
+      const { project, role, task } = await setupProject(caller, accountId);
       const otherTask = must(
         await caller.task.create({
           projectId: project.id,
@@ -3280,7 +3286,7 @@ describe("task.respawnAgent", () => {
     try {
       // Create first user + org
       const { caller, accountId } = await adminCaller(db);
-      const { project, role, task } = await setupProject(db, caller, accountId);
+      const { project, role, task } = await setupProject(caller, accountId);
 
       // Create a second user without account membership
       const auth = await getAuth();
@@ -3333,7 +3339,7 @@ describe("task.respawnAgent", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const { caller, accountId } = await adminCaller(db);
-        const { project, role, task } = await setupProject(db, caller, accountId);
+        const { project, role, task } = await setupProject(caller, accountId);
 
         const runtimeId = crypto.randomUUID();
         await db.insert(runtimes).values({
@@ -3427,7 +3433,7 @@ describe("task.respawnAgent", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, accountId } = await adminCaller(db);
-      const { project, role, task } = await setupProject(db, caller, accountId);
+      const { project, role, task } = await setupProject(caller, accountId);
 
       const runtimeId = crypto.randomUUID();
       await db.insert(runtimes).values({
@@ -3497,7 +3503,7 @@ describe("task.respawnAgent", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, accountId } = await adminCaller(db);
-      const { project, role, task } = await setupProject(db, caller, accountId);
+      const { project, role, task } = await setupProject(caller, accountId);
 
       const runtimeId = crypto.randomUUID();
       await db.insert(runtimes).values({

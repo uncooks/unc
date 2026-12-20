@@ -101,7 +101,6 @@ test.describe("@-mentions", () => {
       accountId: seed.organizationId,
       slug: `mentions-test-${unique}`,
     });
-    if (!projectResult) throw new Error("Failed to create project");
     projectId = projectResult.id;
 
     // Create coordinator role

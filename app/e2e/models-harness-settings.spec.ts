@@ -30,7 +30,6 @@ test("edits a text model matcher and project harness settings without a runtime"
     accountId: user.organizationId,
     slug: `models-${unique}`,
   });
-  if (!project) throw new Error("Project was not created");
 
   await page.goto("/home");
   await openProjectSettings(page, project.id, "models");
@@ -106,7 +105,6 @@ test("previews matching models from every Dedicated runtime in all model filter 
     accountId: user.organizationId,
     slug: `csv-${unique}`,
   });
-  if (!project) throw new Error("Project was not created");
   const self = await client.user.getSelf.query();
   if (!self) throw new Error("Missing runtime assignee");
   const connected: FakeRuntime[] = [];

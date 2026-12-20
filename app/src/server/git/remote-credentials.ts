@@ -1,3 +1,4 @@
+import { withDbRetry } from "@/server/db/retry";
 import type { PinnedCall } from "@/server/engine/results/pinned-publication-fence";
 import { lockBranchTarget } from "./remote-settings-lock";
 import {
@@ -1290,32 +1291,36 @@ export async function currentHistoricalRepositorySource(
     const handle = await prepareRemoteProbe(db, request, { history });
     const proof = proofs.get(handle);
     if (!proof) return null;
-    return await db.transaction(async (tx) => {
-      // Admit the displayed commit while the reader, pin and winning grant are
-      // still fenced. All provider I/O finishes before this transaction.
-      await confirmRemoteProbe(
-        tx,
-        request,
-        handle,
-        admitCommit
-          ? () =>
-              lockHistoricalRead(tx, proof.anchor, {
-                ...history,
-                appGeneration: proof.appGeneration,
-              })
-          : undefined,
-        { nonWaiting: true },
-      );
-      const current = await readTaskPinnedRepository(tx, target, { lock: "nowait" });
-      if (
-        current?.id !== remote.id ||
-        (admitCommit && !(await admitCommit(tx))) ||
-        (await wallClockMs(tx)) >= proof.deadline ||
-        performance.now() - proof.started >= SETUP_PROOF_TTL_MS
-      )
-        return null;
-      return historicalRepositoryCoordinates(current, frozen, proof.observation);
-    });
+    return await withDbRetry(
+      () =>
+        db.transaction(async (tx) => {
+          // Admit the displayed commit while the reader, pin and winning grant are
+          // still fenced. All provider I/O finishes before this transaction.
+          await confirmRemoteProbe(
+            tx,
+            request,
+            handle,
+            admitCommit
+              ? () =>
+                  lockHistoricalRead(tx, proof.anchor, {
+                    ...history,
+                    appGeneration: proof.appGeneration,
+                  })
+              : undefined,
+            { nonWaiting: true },
+          );
+          const current = await readTaskPinnedRepository(tx, target, { lock: "nowait" });
+          if (
+            current?.id !== remote.id ||
+            (admitCommit && !(await admitCommit(tx))) ||
+            (await wallClockMs(tx)) >= proof.deadline ||
+            performance.now() - proof.started >= SETUP_PROOF_TTL_MS
+          )
+            return null;
+          return historicalRepositoryCoordinates(current, frozen, proof.observation);
+        }),
+      { extraRetryableCodes: new Set(["55P03"]) },
+    );
   } catch {
     // Refusal, unavailable proof and contention all leave history intact.
     return null;

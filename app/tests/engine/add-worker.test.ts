@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import type { RawData } from "ws";
 import { projectGitEnvelope as envelopeForProject } from "../helpers/secrets";
 import { seedProjectGitToken } from "../helpers/secrets";
@@ -430,10 +431,16 @@ describe("add_worker coordinator tool", () => {
         id: targetProjectId,
         accountId: scaffold.accountId,
         slug: "dynamic-advisory-target",
-        repoUrl: "https://github.com/target/dynamic-advisory",
-        defaultBranch: "target-main",
-        gitProvider: "github",
       });
+      await attachFixtureRepository(
+        db,
+        { accountId: scaffold.accountId, projectId: targetProjectId },
+        {
+          repoUrl: "https://github.com/target/dynamic-advisory",
+          defaultBranch: "target-main",
+          forgeRepoId: "123",
+        },
+      );
       await seedProjectGitToken(db, {
         accountId: scaffold.accountId,
         projectId: targetProjectId,

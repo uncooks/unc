@@ -91,7 +91,6 @@ async function seedProject(page: Page, request: APIRequestContext) {
     accountId: seed.organizationId,
     slug: projectSlug,
   });
-  if (!project) throw new Error("failed to create project");
   const coordinator = await client.role.create.mutate({
     projectId: project.id,
     name: "doc-comments-coordinator",

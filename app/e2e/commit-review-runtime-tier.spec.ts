@@ -82,7 +82,6 @@ test.describe("Commit review — durable snapshots", () => {
         gitToken: "test-placeholder-token",
       },
     });
-    if (!project) throw new Error("Failed to create project");
     projectId = project.id;
 
     const role = await client.role.create.mutate({

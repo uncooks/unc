@@ -44,7 +44,6 @@ async function seedWireframes(
     accountId: seed.organizationId,
     slug: `wireframe-viewer-${suffix}`,
   });
-  if (!project) throw new Error("Missing project");
 
   const firstDocument = createWireframeDocument();
   firstDocument.title = "Settings form, first revision";

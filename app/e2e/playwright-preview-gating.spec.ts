@@ -66,7 +66,6 @@ test.describe("playwright preview button gating", () => {
         gitToken: "test-placeholder-token",
       },
     });
-    if (!projectResult) throw new Error("Failed to create project");
     projectId = projectResult.id;
 
     const coordinatorRole = await client.role.create.mutate({

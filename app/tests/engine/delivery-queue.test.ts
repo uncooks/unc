@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { seedTaskOwners } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { seedAccount, seedProjectGitToken } from "../helpers/secrets";
@@ -58,10 +59,12 @@ describe("delivery-queue", () => {
           id: projectId,
           slug: "dq-proj",
           accountId,
-          repoUrl: "https://x/y",
-          defaultBranch: "main",
-          gitProvider: "github",
         });
+        await attachFixtureRepository(
+          db,
+          { accountId: accountId, projectId: projectId },
+          { repoUrl: "https://github.com/x/y", defaultBranch: "main", forgeRepoId: "123" },
+        );
         await seedProjectGitToken(db, {
           accountId,
           projectId: projectId,
