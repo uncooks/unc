@@ -1732,10 +1732,7 @@ async function driveGitPushInner(
       const writeCommand = liftLegacy || current.command === null;
       const { probeAuthority: frozenProbe, ...stored } = current.command ?? {};
       const probeAuthority = writeCommand ? preparedProbe : frozenProbe;
-      if (
-        probeAuthority &&
-        (!expectedProbe || !probeAuthorityMatches(expectedProbe, probeAuthority))
-      )
+      if (probeAuthority && (!expectedProbe || !isDeepStrictEqual(expectedProbe, probeAuthority)))
         return null;
       const command = writeCommand ? candidate : (stored as TokenCommand);
       if (!command) return null;
@@ -4038,7 +4035,7 @@ async function resolveGitPushRenewal(
   if (
     linkedGitLab &&
     (!row.command?.probeAuthority ||
-      !probeAuthorityMatches(row.command.probeAuthority, binding.probeAuthority ?? null))
+      !isDeepStrictEqual(row.command.probeAuthority, binding.probeAuthority ?? null))
   )
     return null;
   const reply: NonNullable<GitPushRequestRow["renewalCommand"]> = {

@@ -37,7 +37,15 @@ function coordinates(input: ChannelReadInput) {
 
 /** Frozen authority is rechecked on both sides of transaction-free provider I/O. */
 export function createForgeChannelRead(
-  clientFactory: ForgeClientFactory = (db, frozen, options) => {
+  clientFactory: (
+    ...args: Parameters<ForgeClientFactory>
+  ) =>
+    | Pick<Awaited<ReturnType<ForgeClientFactory>>, "readForgeItem">
+    | Promise<Pick<Awaited<ReturnType<ForgeClientFactory>>, "readForgeItem">> = (
+    db,
+    frozen,
+    options,
+  ) => {
     const authority = forgeRemoteAuthoritySchema.parse(frozen);
     return createRemoteProvider(db, forgeRemoteRef(authority), authority.anchor, {
       ...options,
