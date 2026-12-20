@@ -640,6 +640,13 @@ type CapturedPendingInput = Pick<
   "id" | "deliveryAttemptId" | "sentSpawnIncarnationId"
 >;
 
+const validationRemovalLocksBrand = Symbol("ValidationRemovalLocks");
+export interface ValidationRemovalLocks {
+  readonly [validationRemovalLocksBrand]: true;
+  holdsInput(tx: Tx, inputId: string): boolean;
+  holdsAgent(tx: Tx, agentId: number): boolean;
+}
+
 export interface LockedValidationCancellation {
   request: ValidationCancellationRequest;
   round: typeof validationRounds.$inferSelect;
@@ -650,6 +657,7 @@ export interface LockedValidationCancellation {
   validatorOwnerPhases: ReadonlyMap<string, (typeof taskStates.$inferSelect)["phase"]>;
   assignmentTodos: readonly (typeof todos.$inferSelect)[];
   pendingInputs: readonly CapturedPendingInput[];
+  removalLocks?: ValidationRemovalLocks;
   findings: readonly (typeof validationFindings.$inferSelect)[];
   lineageRoots: readonly (typeof validationFindings.$inferSelect)[];
   decisions: readonly (typeof findingDecisions.$inferSelect)[];
@@ -662,6 +670,7 @@ export interface ValidationCancellationPrelock {
   prefixTaskIds: readonly string[];
   validatorAgents: readonly (typeof agents.$inferSelect)[];
 }
+const terminalValidationPrelockTransactions = new WeakMap<ValidationCancellationPrelock, Tx>();
 
 export interface ValidationCancellationResult extends ValidationRoundSettlement {
   replayed: boolean;
@@ -1065,6 +1074,11 @@ export async function prelockValidationCancellationOwners(
   const lock = noWait ? { noWait: true as const } : undefined;
   const targetTaskAgentIds = new Set(targetTaskValidatorAgentIds);
   const prefixAgentIds = hintedAgentIds.filter((agentId) => !targetTaskAgentIds.has(agentId));
+  const retain = (validatorAgents: ValidationCancellationPrelock["validatorAgents"]) => {
+    const prelock = { request, prefixTaskIds, validatorAgents };
+    if (targetAlreadyLocked) terminalValidationPrelockTransactions.set(prelock, tx);
+    return prelock;
+  };
   try {
     if (prefixTaskIds.length > 0) {
       await tx
@@ -1090,7 +1104,7 @@ export async function prelockValidationCancellationOwners(
             .orderBy(agents.id)
             .for("update", lock);
     if (targetTaskValidatorAgentIds.length === 0) {
-      return { request, prefixTaskIds, validatorAgents: prefixAgents };
+      return retain(prefixAgents);
     }
     if (!targetAlreadyLocked)
       await tx
@@ -1104,7 +1118,7 @@ export async function prelockValidationCancellationOwners(
       .where(inArray(agents.id, targetTaskValidatorAgentIds))
       .orderBy(agents.id)
       .for("update");
-    return { request, prefixTaskIds, validatorAgents: [...prefixAgents, ...targetTaskAgents] };
+    return retain([...prefixAgents, ...targetTaskAgents]);
   } catch (error) {
     if (noWait && describeDbError(error)?.code === LOCK_NOT_AVAILABLE) {
       throw new ValidationCancellationConflictError(
@@ -1260,7 +1274,7 @@ export async function discoverAndLockValidationCancellation(
             notificationDecisionIds: targetAlreadyLocked
               ? sql<string[]>`ARRAY(SELECT ${ownerNotificationIntents.decisionId}
                   FROM ${ownerNotificationIntents}
-                  WHERE ${ownerNotificationIntents.findingId} = ${validationFindings.id})`
+                  WHERE ${ownerNotificationIntents.findingId} = "validation_findings"."id")`
               : sql<null>`NULL`,
           })
           .from(validationFindings)
@@ -1363,6 +1377,9 @@ export async function discoverAndLockValidationCancellation(
           .orderBy(ownerNotificationIntents.id)
           .for("update");
 
+  const inputIds = targetAlreadyLocked ? new Set(pendingInputs.map((input) => input.id)) : null;
+  const validatorIds =
+    terminalValidationPrelockTransactions.get(prelock) === tx ? new Set(lockedAgentIds) : null;
   return {
     request,
     round,
@@ -1373,6 +1390,13 @@ export async function discoverAndLockValidationCancellation(
     validatorOwnerPhases: new Map(ownerStates.map((state) => [state.taskId, state.phase])),
     assignmentTodos,
     pendingInputs,
+    removalLocks: inputIds
+      ? {
+          [validationRemovalLocksBrand]: true,
+          holdsInput: (owner, id) => owner === tx && inputIds.has(id),
+          holdsAgent: (owner, id) => owner === tx && (validatorIds?.has(id) ?? false),
+        }
+      : undefined,
     findings,
     lineageRoots,
     decisions,
@@ -1484,6 +1508,7 @@ export async function applyLockedValidationCancellation(
     identities: locked.pendingInputs.map(pendingInputIdentity),
     reason: "dropped",
     cause: "refused",
+    validationLocks: locked.removalLocks,
   });
   if (locked.findings.length > 0) {
     const updated = await tx
@@ -3115,7 +3140,12 @@ export async function prelockCancelRoundOwnerTasks(tx: Tx, taskId: string): Prom
 }
 
 export async function readCancelRoundOwnerTaskIds(tx: Tx, taskId: string): Promise<string[]> {
-  const owners = await tx
+  const owners = await cancelRoundOwnerTaskIdsQuery(tx, taskId);
+  return [...new Set(owners.map((owner) => owner.taskId))].sort();
+}
+
+function cancelRoundOwnerTaskIdsQuery(tx: Tx, taskId: string) {
+  return tx
     .selectDistinct({ taskId: agents.taskId })
     .from(validations)
     .innerJoin(validationRounds, eq(validationRounds.id, validations.roundId))
@@ -3128,7 +3158,32 @@ export async function readCancelRoundOwnerTaskIds(tx: Tx, taskId: string): Promi
         ne(agents.taskId, taskId),
       ),
     );
-  return [...new Set(owners.map((owner) => owner.taskId))].sort();
+}
+
+/**
+ * No external validator owners means there is no prefix wait. In that case the
+ * replacement hint can share the discovery statement; otherwise read it anew.
+ */
+export async function prelockCancelRoundOwnersWithReplacementHint(tx: Tx, taskId: string) {
+  const [discovered] = await tx
+    .select({
+      taskId: tasks.id,
+      goalTaskId: tasks.goalTaskId,
+      parentTaskId: tasks.parentTaskId,
+      replacementSourceAttemptId: tasks.replacementSourceAttemptId,
+      prefixTaskIds: sql<string[]>`ARRAY(${cancelRoundOwnerTaskIdsQuery(tx, taskId)})`,
+    })
+    .from(tasks)
+    .where(eq(tasks.id, taskId))
+    .limit(1);
+  if (!discovered) {
+    await prelockCancelRoundOwnerTasks(tx, taskId);
+    return undefined;
+  }
+  const { prefixTaskIds, ...replacement } = discovered;
+  if (prefixTaskIds.length === 0) return replacement;
+  await lockCancelRoundOwnerTasks(tx, prefixTaskIds.sort());
+  return undefined;
 }
 
 export async function lockCancelRoundOwnerTasks(tx: Tx, taskIds: readonly string[]): Promise<void> {

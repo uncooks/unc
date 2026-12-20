@@ -111,7 +111,10 @@ import {
   publishCommittedTaskMutationWithoutPreImage,
   publishTaskEntitySources,
 } from "@/server/engine/user-signals";
-import { readLifecycleOwnerIds } from "@/server/engine/task-owner-state";
+import {
+  readLifecycleOwnerIds,
+  readLifecycleOwnerIdsAndCommandEvent,
+} from "@/server/engine/task-owner-state";
 import { prepareUnconsumedReplacementRelease } from "@/server/engine/goal-child-replacement-release";
 import { requestCanvasSyncForTasks } from "@/server/integrations/slack/canvas-sync-requests";
 
@@ -137,6 +140,7 @@ export interface TaskLifecycleCommandResult {
   replayed: boolean;
   applied: boolean;
   effectIds: readonly string[];
+  memberMergeReceiptEffectId?: string;
 }
 
 export function lifecycleCommandDedupeKey(commandId: string): string {
@@ -149,6 +153,13 @@ async function taskStateWithExactOwners(
 ): Promise<TaskState> {
   const state = taskStateFromRow(stateRow);
   const owners = await readLifecycleOwnerIds(tx, stateRow.taskId, stateRow.cycle);
+  return stateWithOwners(state, owners);
+}
+
+function stateWithOwners(
+  state: ReturnType<typeof taskStateFromRow>,
+  owners: Awaited<ReturnType<typeof readLifecycleOwnerIds>>,
+): TaskState {
   return taskStateFromProjection(state, {
     attention: [],
     activity: [],
@@ -509,6 +520,8 @@ export type ReopenProposal =
   | { type: "success_followup"; toPhase: "execute" };
 
 export interface GuardedTerminalCommandInput {
+  /** The member ingress asks for the effect actually armed for its receipt. */
+  memberMergeReceiptId?: string;
   /** Explicit admitted human; never inferred from lifecycle ingress. */
   participantUserId?: string;
   /** Fence ingress authority before any task-owner locks; held through commit. */
@@ -740,23 +753,31 @@ async function runGuardedTerminalCommandInTransaction(
     .for("update")
     .limit(1);
   if (stateRow === undefined) throw new Error("task state not found");
-  const state = await taskStateWithExactOwners(tx, stateRow);
+  const lockedTaskPrefix = lifecycleTaskPrefixFromLockedRows(tx, task, stateRow);
+  const baseState = taskStateFromRow(stateRow);
+  const dedupeKey = lifecycleCommandDedupeKey(input.commandId);
+  const projected = input.memberMergeReceiptId
+    ? await readLifecycleOwnerIdsAndCommandEvent(tx, lockedTaskPrefix, dedupeKey)
+    : undefined;
+  const state = stateWithOwners(
+    baseState,
+    projected?.owners ?? (await readLifecycleOwnerIds(tx, stateRow.taskId, stateRow.cycle)),
+  );
   const arrivalOrderedAuthority =
     lifecycleSource(input.ingress) === "user" ||
     (input.proposal.closure.outcome === "success" &&
       input.proposal.closure.cause === "pr_merged") ||
     (input.proposal.closure.outcome === "abandoned" &&
       input.proposal.closure.cause === "pr_closed");
-  const [recorded] = await tx
-    .select()
-    .from(events)
-    .where(
-      and(
-        eq(events.taskId, input.taskId),
-        eq(events.dedupeKey, lifecycleCommandDedupeKey(input.commandId)),
-      ),
-    )
-    .limit(1);
+  const recorded = projected
+    ? projected.recorded
+    : (
+        await tx
+          .select()
+          .from(events)
+          .where(and(eq(events.taskId, input.taskId), eq(events.dedupeKey, dedupeKey)))
+          .limit(1)
+      )[0];
   if (recorded) {
     assertExactTerminalReplay(recorded, input);
     return {
@@ -1290,7 +1311,8 @@ async function runGuardedTerminalCommandInTransaction(
   const effectIntents = preallocateEffectIntents(effects);
   const appended = await appendAndProjectTaskLifecycle(tx, {
     taskId: input.taskId,
-    lockedTaskPrefix: lifecycleTaskPrefixFromLockedRows(tx, task, stateRow),
+    lockedTaskPrefix,
+    useTerminalTaskPrefixForHooks: input.memberMergeReceiptId ? true : undefined,
     dedupeKey: lifecycleCommandDedupeKey(input.commandId),
     previousLifecycleEventId: stateRow.lastLifecycleEventId,
     source: lifecycleSource(input.ingress),
@@ -1415,13 +1437,25 @@ async function runGuardedTerminalCommandInTransaction(
         .set({ lifecycleVersion: parsedState.revision })
         .where(eq(taskStates.taskId, task.id));
       registerTaskCardUpsert(ownerTx, { projectId: task.projectId, taskId: task.id });
-      await armLifecycleEffects(
+      const armed = await armLifecycleEffects(
         ownerTx,
         { taskId: task.id, lifecycleEventId: event.id, originCycle: state.cycle },
         effectIntents,
       );
       await requestDispatch(ownerTx, dispatchRuntimeIds);
-      return { value: parsedState, taskViewsChanged: true };
+      return {
+        value: {
+          state: parsedState,
+          memberMergeReceiptEffectId: input.memberMergeReceiptId
+            ? armed.find(
+                (row) =>
+                  row.effectKind === "provider_merge_reconcile" &&
+                  row.target === input.memberMergeReceiptId,
+              )?.id
+            : undefined,
+        },
+        taskViewsChanged: true,
+      };
     },
   });
   if (!appended.applied) {
@@ -1454,23 +1488,25 @@ async function runGuardedTerminalCommandInTransaction(
   await armTerminalTransactionHooks(
     tx,
     task,
-    appliedResult,
+    appliedResult.state,
     appended.event.id,
     appended.event.createdAt,
     terminalFailureReason ?? undefined,
     effects.find((effect) => effect.kind === "provider_merge_reconcile")?.target,
     input.closingResult,
     reclaimFailedWorktrees,
+    input.memberMergeReceiptId !== undefined,
   );
   return {
     id: appended.event.id,
     taskId: task.id,
     eventId: appended.event.id,
-    revision: appliedResult.revision,
-    state: appliedResult,
+    revision: appliedResult.state.revision,
+    state: appliedResult.state,
     replayed: false,
     applied: true,
     effectIds: effectIntents.map((effect) => effect.id),
+    memberMergeReceiptEffectId: appliedResult.memberMergeReceiptEffectId,
   };
 }
 

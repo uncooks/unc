@@ -451,9 +451,13 @@ export async function reopenPinnedCi(tx: Tx, taskId: string) {
   await retirePinnedRequests(tx, taskId);
 }
 
-export async function retirePinnedRequests(tx: Tx, taskId: string) {
+export async function retirePinnedRequests(
+  tx: Tx,
+  taskId: string,
+  taskPrefix?: import("@/server/lifecycle/owner-locks").LockedLifecycleTaskPrefix,
+) {
   const { retireSupersededRequests } = await import("./request-work");
-  await retireSupersededRequests(tx, taskId);
+  await retireSupersededRequests(tx, taskId, undefined, taskPrefix);
 }
 
 /** Isolated producer composition only. Restart from committed evidence, not publication leases.

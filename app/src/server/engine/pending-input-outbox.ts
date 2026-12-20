@@ -35,6 +35,7 @@ import { armTaskQuiescence, armTaskDataRetention } from "@/server/scheduler/due-
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { CLOSED_SUCCESS_INPUT_KINDS } from "@/server/engine/closed-task-input-admission";
 import { lockGoalResultReviewConsumption } from "./goal-result-review";
+import type { ValidationRemovalLocks } from "./validation-rounds";
 
 import type { RuntimeStageResult } from "@/server/scheduler/types";
 import { waitOnlyRecipientSql } from "@/server/engine/agent-input-capability";
@@ -772,6 +773,7 @@ export async function terminallyRemovePendingInputs(
       "dropped" | "task_terminal" | "deliberate_stop"
     >;
     cause?: ChatDeliveryFailureCause;
+    validationLocks?: ValidationRemovalLocks;
   },
 ): Promise<string[]> {
   if (input.identities.length === 0) return [];
@@ -796,12 +798,17 @@ export async function terminallyRemovePendingInputs(
   }
   if (plain.length === 0) return removedIds;
   const where = terminalIdentitiesWhere(plain);
-  await tx
-    .select({ id: pendingAgentInputs.id })
-    .from(pendingAgentInputs)
-    .where(where)
-    .orderBy(asc(pendingAgentInputs.id))
-    .for("update");
+  if (
+    !input.validationLocks ||
+    !plain.every(({ id }) => input.validationLocks?.holdsInput(tx, id))
+  ) {
+    await tx
+      .select({ id: pendingAgentInputs.id })
+      .from(pendingAgentInputs)
+      .where(where)
+      .orderBy(asc(pendingAgentInputs.id))
+      .for("update");
+  }
   const removed = (await tx.delete(pendingAgentInputs).where(where).returning()).sort((a, b) =>
     a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
   );
@@ -877,6 +884,7 @@ export async function terminallyRemovePendingInputs(
           ]
         : [],
     ),
+    input.validationLocks,
   );
   for (const childId of [
     ...new Set(removed.flatMap((row) => (row.sourceChildTaskId ? [row.sourceChildTaskId] : []))),

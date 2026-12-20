@@ -114,6 +114,21 @@ export async function readLifecycleOwnerIds(db: AppDb | Tx, taskId: string, cycl
     .select(lifecycleOwnerIdsSelect(db, taskId, cycle))
     .from(tasks)
     .where(eq(tasks.id, taskId));
+  return lifecycleOwnersFromRow(row);
+}
+
+function lifecycleOwnersFromRow(
+  row:
+    | {
+        followupReopenedEventId: string | null;
+        currentPlanId: string | null;
+        activePlanValidationRoundId: string | null;
+        currentResultId: string | null;
+        currentResultAttemptId: string | null;
+        activeResultValidationRoundId: string | null;
+      }
+    | undefined,
+) {
   return {
     followupReopenedEventId: row?.followupReopenedEventId ?? null,
     currentPlanId: row?.currentPlanId ?? null,
@@ -123,6 +138,26 @@ export async function readLifecycleOwnerIds(db: AppDb | Tx, taskId: string, cycl
     activeResultValidationRoundId: row?.activeResultValidationRoundId ?? null,
     currentRepositoryHead: null,
   };
+}
+
+/** A terminal command that already owns the task/state can read its optional exact replay together. */
+export async function readLifecycleOwnerIdsAndCommandEvent(
+  tx: Tx,
+  prefix: import("@/server/lifecycle/owner-locks").LockedLifecycleTaskPrefix,
+  dedupeKey: string,
+) {
+  if (prefix.transaction !== tx || prefix.taskCycle === undefined)
+    throw new Error("Terminal command replay requires its exact locked task prefix");
+  const [row] = await tx
+    .select({
+      owners: lifecycleOwnerIdsSelect(tx, prefix.taskId, prefix.taskCycle),
+      recorded: events,
+    })
+    .from(tasks)
+    .leftJoin(events, and(eq(events.taskId, prefix.taskId), eq(events.dedupeKey, dedupeKey)))
+    .where(eq(tasks.id, prefix.taskId))
+    .limit(1);
+  return { owners: lifecycleOwnersFromRow(row?.owners), recorded: row?.recorded ?? null };
 }
 
 /** One statement with the exact scalar owner predicates, after the complete task locks. */

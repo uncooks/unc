@@ -39,6 +39,8 @@ import { readTaskExecutionRepository } from "@/server/git/task-repository";
 import { publishProjectWebhookResult } from "@/server/git/webhook-ingest";
 import { armTaskDueWork } from "@/server/scheduler/due-work-producers";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
+import { dbNow } from "@/server/db/sql-clock";
+import type { LockedLifecycleTaskPrefix } from "@/server/lifecycle/owner-locks";
 import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import type { Tx } from "@/server/task-state/tx";
@@ -77,7 +79,10 @@ export async function retireSupersededRequests(
   tx: Tx,
   taskId: string,
   selected?: { id: string; inboxId: string; token?: string },
+  taskPrefix?: LockedLifecycleTaskPrefix,
 ) {
+  const memberCloseOwner =
+    !selected && taskPrefix?.transaction === tx && taskPrefix.taskId === taskId;
   if (restarting()) {
     const [scope] = await tx
       .select({ account: projects.accountId, project: projects.id })
@@ -87,11 +92,12 @@ export async function retireSupersededRequests(
     if (!scope) throw new RetiredOwner();
     await lockLiveProjects(tx, scope.account, [scope.project]);
   }
-  await tx
-    .select({ id: tasks.id })
-    .from(tasks)
-    .where(eq(tasks.id, taskId))
-    .for(TASK_ROW_LOCK, restarting() ? { noWait: true } : undefined);
+  if (!memberCloseOwner)
+    await tx
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(eq(tasks.id, taskId))
+      .for(TASK_ROW_LOCK, restarting() ? { noWait: true } : undefined);
   // Only a task lifecycle handoff owns retained proof outside the selected poll.
   if (!selected) {
     // A PR can own proof without a poll or Result. Closure ends that ownership,
@@ -117,7 +123,7 @@ export async function retireSupersededRequests(
     .set({
       status: "settled",
       decision: "ignored",
-      settledAt: await dueWorkTime(tx),
+      settledAt: memberCloseOwner ? dbNow() : await dueWorkTime(tx),
       claimToken: null,
       claimUntil: null,
       dueAt: null,

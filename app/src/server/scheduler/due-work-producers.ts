@@ -28,6 +28,7 @@ import { dbNow } from "@/server/db/sql-clock";
 import type { Tx } from "@/server/task-state/tx";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { OwnerContext } from "@/server/task-state/owner-context";
+import type { LockedLifecycleTaskPrefix } from "@/server/lifecycle/owner-locks";
 
 export interface DueProducerOptions {
   taskAlreadyLocked?: boolean;
@@ -137,7 +138,11 @@ export async function armTaskRowDeadlines(
   db: AppDbOrTx,
   taskId: string,
   deadlines: readonly TaskRowDeadline[],
-  options: { now?: Date; owners?: RuntimeSignalLifecycleOwnerRows } = {},
+  options: {
+    now?: Date;
+    owners?: RuntimeSignalLifecycleOwnerRows;
+    taskPrefix?: LockedLifecycleTaskPrefix;
+  } = {},
 ): Promise<void> {
   const at = clock(options.now);
   const heldTask = OwnerContext.bound(db)?.held(db, "task", taskId, {
@@ -150,6 +155,7 @@ export async function armTaskRowDeadlines(
     eq(tasks.id, taskId),
     deadlines.map((deadline) => merge(TASK_DEADLINE_COLUMNS[deadline], at)),
     (usableRuntimeSignalOwners(db as Tx, options.owners) && options.owners.task.id === taskId) ||
+      (options.taskPrefix?.transaction === db && options.taskPrefix.taskId === taskId) ||
       heldTask != null,
   );
 }
@@ -193,6 +199,25 @@ export async function armProviderMergeRepair(
         ),
     [merge(providerEventReceipts.repairDueAt, clock(options.now))],
   );
+}
+
+/** Bind a member close's receipt and arm its existing retry policy in the same owner write. */
+export async function bindMemberMergeRepairReceipt(
+  tx: Tx,
+  input: { receiptId: string; taskId: string; eventId: string; ignored: boolean },
+): Promise<void> {
+  // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Binds only the exact ingress receipt and its scheduler deadline.
+  await tx
+    .update(providerEventReceipts)
+    .set({
+      taskId: input.taskId,
+      ingressLifecycleSubjectKind: "task",
+      ingressLifecycleEventId: input.eventId,
+      ...(input.ignored ? { resolution: "ignored" as const, resolvedAt: new Date() } : {}),
+      repairDueAt: mergeDueDemandForColumn(providerEventReceipts.repairDueAt, dbNow()),
+    })
+    .where(eq(providerEventReceipts.id, input.receiptId));
+  wakeDueWorkColumns([providerEventReceipts.repairDueAt]);
 }
 
 /** Reconciliation locks this receipt before changing its owner. The armer retains only that lock's identity. */

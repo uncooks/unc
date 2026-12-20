@@ -618,15 +618,20 @@ export async function leaseEffects(
 export async function leaseArmedEffectInTransaction(
   tx: Tx,
   effectId: string,
+  knownKind?: TaskEffectKind,
 ): Promise<ClaimedTaskEffect | null> {
-  const [armed] = await tx
-    .select({ kind: taskEffects.effectKind })
-    .from(taskEffects)
-    .where(and(eq(taskEffects.id, effectId), eq(taskEffects.state, "pending")))
-    .limit(1);
-  if (!armed) return null;
+  const kind =
+    knownKind ??
+    (
+      await tx
+        .select({ kind: taskEffects.effectKind })
+        .from(taskEffects)
+        .where(and(eq(taskEffects.id, effectId), eq(taskEffects.state, "pending")))
+        .limit(1)
+    )[0]?.kind;
+  if (!kind) return null;
   const { clock, stamp, lane, externalAllowed, chatHoldFilter, publicationHoldFilter } =
-    claimFilters({ lane: "db", effectIds: [effectId], limit: 1 }, [armed.kind], true);
+    claimFilters({ lane: "db", effectIds: [effectId], limit: 1 }, [kind], true);
   const token = ulid();
   const [row] = await tx
     .update(taskEffects)
@@ -644,6 +649,7 @@ export async function leaseArmedEffectInTransaction(
       SELECT id
       FROM task_effects
       WHERE id = ${effectId}
+        ${knownKind ? sql`AND effect_kind = ${knownKind}` : sql``}
         AND state = 'pending'
         AND available_at <= ${clock}
         AND ${effectiveEffectDueSql()} <= ${clock}
