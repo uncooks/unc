@@ -1403,16 +1403,13 @@ async fn legacy_wake(kind: ParkedWake) {
                         "exec tail -f /dev/null".to_string()
                     }
                     _ => {
-                        let input = serde_json::json!({"hook_event_name":"SessionStart","source":"resume","session_id":if reply==Some(ParkedReply::Accept) {"sess-1"} else {"wrong"},"cwd":path,"transcript_path":transcript});
-                        format!(
-                            r#"set -e
-while [[ "$1" != "--resume" ]]; do shift; done
-[[ "$2" = "sess-1" ]]
-while [[ "$1" != "--settings" ]]; do shift; done
-cmd=$(node -p "require(process.argv[1]).hooks.SessionStart[0].hooks[0].command" "$2")
-echo '{input}' | sh -c "$cmd"
-exec tail -f /dev/null"#
-                        )
+                        let peer = include_str!("../../tests/support/claude_resume_cli.sh");
+                        let wrong = if reply == Some(ParkedReply::WrongThread) {
+                            "export WRONG_SESSION=wrong"
+                        } else {
+                            ""
+                        };
+                        format!("export EXPECT_RESUME=sess-1\n{wrong}\n{peer}")
                     }
                 };
                 *engine.http_review_script.lock().unwrap() = Some(script);

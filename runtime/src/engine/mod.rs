@@ -14128,7 +14128,9 @@ async fn perform_spawn(params: SpawnParams, launched: &AtomicBool) -> Result<Spa
         )
     });
     let result = repo_preparation::with_reporter(
-        perform_spawn_inner(params, tx, launched),
+        // Keep the checkout and launch state out of the nested progress,
+        // deadline and unwind futures on the runtime worker stack.
+        Box::pin(perform_spawn_inner(params, tx, launched)),
         rx,
         sender,
         agent,
@@ -17510,7 +17512,7 @@ mod tests {
         );
         let hook = wt.join("pre-push");
         std::fs::write(&hook, format!(
-            "#!/bin/sh\n{project_checks}\n[ -z \"$GIT_DIR\" ] || exit 82\ngit init -q . && git rev-parse --git-dir && printf hook-ok\n"
+            "#!/bin/sh\n{project_checks}\n[ -z \"$GIT_DIR\" ] || exit 82\ngit init -q hook-repo && git -C hook-repo rev-parse --git-dir && printf hook-ok\n"
         )).unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         let output = crate::pre_push_hook::run(
@@ -18966,13 +18968,19 @@ esac
     /// Wait for the detached cleanup task to release its reservation.
     async fn await_clean_finished(engine: &RuntimeEngine, agent: &str) {
         let id = AgentId::new(agent.to_string());
-        for _ in 0..200 {
-            if !engine.cleaning.read().await.contains_key(&id) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+        // Subscribe under the read guard so removal and notify_waiters
+        // cannot race the reservation lookup.
+        let done = engine
+            .cleaning
+            .read()
+            .await
+            .get(&id)
+            .map(|reservation| reservation.done.clone().notified_owned());
+        if let Some(done) = done {
+            tokio::time::timeout(Duration::from_secs(5), done)
+                .await
+                .expect("cleanup reservation never released");
         }
-        panic!("cleanup reservation never released");
     }
 
     /// The cleanup command runs with the worktree as its cwd and leaves the
@@ -19266,36 +19274,56 @@ esac
         );
     }
 
-    /// The reservation is per agent and no global lock is held for the length of
-    /// the command, so everyone else carries on.
+    /// CleanWorktree serializes mutations in one store for the entire child
+    /// lifetime, without stalling agents in unrelated stores.
     #[tokio::test]
     async fn a_running_cleanup_does_not_block_another_agent() {
         let repos = tempfile::tempdir().unwrap();
         let (engine, wt) = clean_worktree_fixture(&repos, "77");
-        let other = repos.path().join("worktrees").join("repo").join("78");
-        std::fs::create_dir_all(other.join("target")).unwrap();
+        let sibling = repos.path().join("worktrees/repo/78");
+        let other = repos.path().join("worktrees/another/79");
+        for path in [&sibling, &other] {
+            std::fs::create_dir_all(path.join("target")).unwrap();
+        }
 
         engine
-            .handle_command(clean_command(&wt, "77", "sleep 60", 300))
-            .await
-            .expect("clean should be accepted");
-
-        // Another agent's clean, and another agent's spawn, both while agent
-        // 77's command is still running.
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            engine.handle_command(clean_command(&other, "78", "rm -rf target", 30)),
-        )
-        .await
-        .expect("an unrelated clean must not wait on a running one")
-        .expect("an unrelated clean must be accepted");
-        await_clean_finished(&engine, "78").await;
-        assert!(!other.join("target").exists());
-
-        engine
-            .cancel_cleanup_for_agent(&AgentId::new("77".to_string()))
+            .handle_command(clean_command(&wt, "77", "exec tail -f /dev/null", 300))
             .await
             .unwrap();
+        let lock = engine.repo_locks.try_lock_normalized("repo").await;
+        assert!(lock.try_lock().is_err());
+        let held = Arc::strong_count(&lock);
+        let competing = tokio::spawn({
+            let engine = engine.clone();
+            let command = clean_command(&sibling, "78", "rm -rf target", 30);
+            async move { engine.handle_command(command).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // lock_owned takes a reference before suspending. Wait until the
+            // competitor reaches this bucket, not just until it is scheduled.
+            while Arc::strong_count(&lock) == held {
+                assert!(!competing.is_finished());
+                tokio::task::yield_now().await;
+            }
+            engine
+                .handle_command(clean_command(&other, "79", "rm -rf target", 30))
+                .await
+                .unwrap();
+            await_clean_finished(&engine, "79").await;
+            assert!(!other.join("target").exists());
+            assert!(!competing.is_finished());
+            assert!(sibling.join("target").exists());
+
+            engine
+                .cancel_cleanup_for_agent(&AgentId::new("77"))
+                .await
+                .unwrap();
+            competing.await.unwrap().unwrap();
+            await_clean_finished(&engine, "78").await;
+            assert!(!sibling.join("target").exists());
+        })
+        .await
+        .expect("only the same-bucket command should wait for cancellation");
     }
 
     /// `RemoveWorktree` reclaims an orphaned worktree directory — one git can
@@ -20098,12 +20126,15 @@ esac
             .await
             .expect_err("the injected artifact failure stops after the worktree");
 
+        let mut signals = engine.subscribe_signals();
         let error = engine
             .handle_command(exact_remove_worktree(&other, &agent_id, 2, incarnation))
             .await
             .expect_err("another git workspace is not this record's remaining work");
         assert!(
-            error.to_string().contains("cleanup evidence mismatch"),
+            error
+                .to_string()
+                .contains("cleanup receipt identity mismatch"),
             "{error}"
         );
         assert!(other.exists());
@@ -20125,10 +20156,16 @@ esac
             .await
             .expect_err("a pending record still owes its own worktree");
         assert!(
-            error.to_string().contains("cleanup evidence mismatch"),
+            error
+                .to_string()
+                .contains("cleanup receipt identity mismatch"),
             "{error}"
         );
         assert!(scratch.exists());
+        assert!(matches!(
+            signals.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
     }
 
     fn remove_worktree_command(wt: &std::path::Path, agent_id: &AgentId, exact: bool) -> Command {
@@ -23036,7 +23073,8 @@ esac
         std::fs::write(scratch.join("owned"), b"owned").unwrap();
         let other = roots.worktrees.path().join("other/9");
         std::fs::create_dir_all(&other).unwrap();
-        engine
+        let mut signals = engine.subscribe_signals();
+        let error = engine
             .handle_command(Command::RemoveWorktree {
                 repo_url: Some("https://example.com/o/elsewhere".into()),
                 verified_owner: Some(crate::types::VerifiedRepoOwner {
@@ -23049,6 +23087,24 @@ esac
                 expected_execution_generation: None,
                 expected_spawn_incarnation_id: None,
             })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "RemoveWorktree scratch is not a Git checkout"
+        );
+        assert_eq!(std::fs::read(scratch.join("owned")).unwrap(), b"owned");
+        assert!(other.exists());
+        assert!(matches!(
+            signals.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        engine
+            .handle_command(remove_worktree_command(
+                &scratch,
+                &AgentId::new("42"),
+                false,
+            ))
             .await
             .unwrap();
         assert!(!scratch.exists());
@@ -30542,7 +30598,8 @@ esac
             .unwrap(),
         );
         engine.install_durable_signal_store(reopened).await.unwrap();
-        engine
+        let mut signals = engine.subscribe_signals();
+        let error = engine
             .handle_command(Command::StopAgent {
                 agent_id: AgentId::new("corrupt-path-agent"),
                 reason: Some("terminal safe recovery".into()),
@@ -30551,12 +30608,20 @@ esac
                 expected_spawn_incarnation_id: None,
             })
             .await
-            .unwrap();
-        assert!(!safe_workspace.exists());
+            .expect_err("corrupt cleanup does not prove a session cwd");
         assert!(
-            marker.is_file(),
-            "corrupt payload must not authorize outside deletion"
+            error.to_string().contains("session cwd cannot be proven"),
+            "{error}"
         );
+        assert_eq!(
+            std::fs::metadata(&safe_workspace).unwrap().ino(),
+            workspace_metadata.ino()
+        );
+        assert_eq!(std::fs::read(&marker).unwrap(), b"safe");
+        assert!(matches!(
+            signals.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]
