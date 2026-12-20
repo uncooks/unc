@@ -805,6 +805,20 @@ export async function prepareOriginalSubject(
   return false;
 }
 
+const originalReopenPolicies = new WeakMap<InboxOccurrence, boolean>();
+
+/** Bot address policy is a routing decision, not a change to the signed subject. */
+export function withOwnerReopenAuthority(inbox: InboxOccurrence, reopenAuthority: boolean) {
+  const routed = { ...inbox, reopenAuthority };
+  if (remoteRoutingEvidence(inbox)) {
+    originalReopenPolicies.set(routed, originalReopenPolicies.get(inbox) ?? inbox.reopenAuthority);
+    const staged = stagedRoutingSource(inbox);
+    if (staged) rememberStagedRoutingSource(routed, staged);
+    inheritPrivateAccessPreparation(inbox, routed);
+  }
+  return routed;
+}
+
 const preparedOriginalSubjects = new WeakMap<Tx, Map<string, Subject>>();
 
 /** Caller holds routing keys, before acquiring any pending-input owner lock. */
@@ -826,7 +840,8 @@ export async function lockOriginalSubject(
     if (
       projection.alreadyRouted ||
       projection.inbox.subjectRevision !== inbox.subjectRevision ||
-      projection.inbox.reopenAuthority !== inbox.reopenAuthority ||
+      projection.inbox.reopenAuthority !==
+        (originalReopenPolicies.get(inbox) ?? inbox.reopenAuthority) ||
       !isDeepStrictEqual(content(projection.inbox), content(inbox)) ||
       !isDeepStrictEqual(projection.staged?.accessTarget, staged?.inbox.accessTarget) ||
       !isDeepStrictEqual(projection.staged?.actor, staged?.inbox.actor) ||
