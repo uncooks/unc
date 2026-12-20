@@ -2,6 +2,7 @@ import { runtimeReservationCountSql } from "@/server/task-state/runtime-capacity
 import { MAX_RUNTIME_AGENTS } from "@/lib/runtime-limits";
 import { runtimeSlotWakeCandidatesSql } from "@/server/task-state/runtime-slot-wake";
 import { createPostgresTestEnv } from "../helpers/postgres";
+import { seedCompletedResultPublication } from "../helpers/completed-result-publication";
 import {
   seedProjectFixture,
   insertTaskWithBaselineState,
@@ -70,12 +71,12 @@ import {
   appRelations,
   artifacts,
   events,
+  integrationChangeEvents,
   memories,
   memoryKinds,
   pendingAgentInputs,
   runtimes,
   runtimeSignalReceipts,
-  resultAttemptPublications,
   resultItems,
   taskEffects,
   taskEffectOrigins,
@@ -1368,15 +1369,11 @@ describePostgres("product SQL budgets", () => {
         ),
       );
     const primary = must(item, "primary item");
-    // Publication is not under test: settle its effect and record the PR.
-    await h.db
-      .update(taskEffects)
-      .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
-      .where(and(eq(taskEffects.taskId, s.taskId), eq(taskEffects.effectKind, "result_publish")));
+    // Merge measurement begins from a completed, journal-backed publication.
     const publicationId = ulid();
     const prId = `provider-pr-${s.taskId}`;
     const prNumber = 4242;
-    await h.db.insert(resultAttemptPublications).values({
+    await seedCompletedResultPublication(h.db, {
       id: publicationId,
       projectId: s.projectId,
       taskId: s.taskId,
@@ -1390,7 +1387,6 @@ describePostgres("product SQL budgets", () => {
       baseBranch: "main",
       headBranch: branch,
       submittedHeadSha: head,
-      publicationCommandId: `publish-${s.taskId}`,
     });
     const opened = await openRound(h.db, {
       target: {
@@ -1417,6 +1413,8 @@ describePostgres("product SQL budgets", () => {
       targetBranch: "main",
       headBranch: branch,
       headSha: head,
+      sourceRepositoryId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+      targetRepositoryId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
       mergeCommitSha: state === "merged" ? MERGE_SHA : null,
       mergeable: true,
     });
@@ -2814,9 +2812,10 @@ describePostgres("product SQL budgets", () => {
         // Empty integration-change-event and runtime-effect inventory polls are
         // counted independently as idle overhead, not as acceptance work.
         const idle = must(m.buckets.idle, "recycle idle polls");
-        const cutover = idle.queries.filter((q) => q.label === "idle:github-app-cutover-consumer");
-        // An idle cutover tick is its claim select alone: no transaction.
-        const ticks = cutover.length;
+        const changeLabel = "idle:remote-hook-change-consumer";
+        const changes = idle.queries.filter((q) => q.label === changeLabel);
+        // An idle change-consumer tick is its discovery select alone: no transaction.
+        const ticks = changes.length;
         expect(ticks).toBeGreaterThanOrEqual(1);
         // The harness admits at most twelve deadline frontiers, one poll per job.
         expect(ticks).toBeLessThanOrEqual(12);
@@ -2835,8 +2834,8 @@ describePostgres("product SQL budgets", () => {
         });
         expect(
           sqlCounts(
-            cutover,
-            idle.checkouts.filter((c) => c.label === "idle:github-app-cutover-consumer"),
+            changes,
+            idle.checkouts.filter((c) => c.label === changeLabel),
           ),
         ).toMatchObject({
           statements: ticks,
@@ -2973,6 +2972,49 @@ describePostgres("product SQL budgets", () => {
 
   it("inventories every registered due-work queue, background refresh included", async () => {
     await h.assertInventoryCoverage(SQL_BUDGETS.idleSweepBackgroundRefresh);
+  });
+
+  it("claims only pending Forge integration changes through the registered worker", async () => {
+    const { accountId } = await h.createAccount();
+    const consumedAt = new Date(0);
+    const seeded = await h.observer
+      .insert(integrationChangeEvents)
+      .values(
+        (
+          [
+            { provider: "github_app" },
+            { provider: "gitlab_bot" },
+            { provider: "git_pat" },
+            { provider: "slack" },
+            { provider: "github_app", consumedAt },
+          ] as const
+        ).map((event) => ({
+          accountId,
+          integrationId: ulid(),
+          kind: "lifecycle" as const,
+          lifecycleRevision: 1,
+          ...event,
+        })),
+      )
+      .returning();
+    const ids = seeded.map(({ id }) => id);
+    try {
+      await runDueWorkJobBatch(h.db, "remote-hook-change-consumer", { limit: seeded.length });
+      const observed = await h.observer
+        .select({ id: integrationChangeEvents.id, consumedAt: integrationChangeEvents.consumedAt })
+        .from(integrationChangeEvents)
+        .where(inArray(integrationChangeEvents.id, ids))
+        .orderBy(integrationChangeEvents.id);
+      expect(observed.map(({ id }) => id)).toEqual(ids);
+      for (const row of observed.slice(0, 3)) {
+        expect(row.consumedAt).toBeInstanceOf(Date);
+      }
+      expect(observed.slice(3).map((row) => row.consumedAt)).toEqual([null, consumedAt]);
+    } finally {
+      await h.observer
+        .delete(integrationChangeEvents)
+        .where(inArray(integrationChangeEvents.id, ids));
+    }
   });
 
   it("keeps a safety heartbeat due mid-measurement outside owned assign costs", async () => {

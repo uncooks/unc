@@ -247,9 +247,9 @@ async function dueCatalog(backgroundRefresh: boolean): Promise<Map<string, DueDe
 
 /**
  * Jobs whose claim does not go through `claimDueRows`, mapped to the special
- * queue the inventory reads for them (`specialQueues`) or, for
- * `project-hook-cleanup`, to its cataloged descriptor. Every special queue is
- * read by its real deadline/claim columns and drained like the catalog.
+ * queue the inventory reads for them (`specialQueues`) or to a cataloged
+ * descriptor. Every special queue is read by its real deadline/claim columns
+ * and drained like the catalog.
  */
 const FORGE_LANES = [
   "direct",
@@ -3132,8 +3132,11 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
         "task-notification-conditions",
         "review-ready-notification",
         "effect-lease-recovery",
+        "remote-hook-change-consumer",
       ]),
     );
+    expect(registered).not.toContain("gitlab-bot-change-consumer");
+    expect(registered).not.toContain("github-app-cutover-consumer");
     // Each job claims a cataloged queue or is a listed special protocol.
     expect(registered.filter((job) => !claimsByJob.has(job) && !(job in SPECIAL_DUE_JOBS))).toEqual(
       [],
@@ -3174,7 +3177,7 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
     // Idle polls of the 1-2 s claim-only jobs: autocommit reads only, no explicit transaction.
     for (const [job, statements] of [
       ["integration-schedule-tick", 1],
-      ["gitlab-bot-change-consumer", 1],
+      ["remote-hook-change-consumer", 1],
       ["effect-lease-recovery", 2],
     ] as const) {
       const poll = must(emptyPolls.get(job), `${job} idle poll`);
@@ -3188,6 +3191,13 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
         checkouts: statements,
       });
     }
+    const changePoll = must(
+      emptyPolls.get("remote-hook-change-consumer"),
+      "remote hook change discovery",
+    );
+    expect(changePoll.queries[0]?.sql).toMatch(
+      /^select .* from "integration_change_events" where .*"provider" in .*"consumed_at" is null.* limit /,
+    );
     const sweep = idleSweepPhases().map(([, poll]) => poll);
     assertSqlBudget(
       "idleSweep",
