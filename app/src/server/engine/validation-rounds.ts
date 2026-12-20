@@ -29,6 +29,7 @@ import {
 import { armTaskQuiescence } from "@/server/scheduler/due-work-producers";
 import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import type { ProviderTerminalTaskLock } from "@/server/engine/results/provider-terminal";
 import { readLifecycleOwnerIds } from "@/server/engine/task-owner-state";
 import { strandedRepairEpisodeValues } from "@/server/scheduler/stranded-retry";
 import { assertChatRoutingActive } from "@/server/engine/chat-routing-context";
@@ -735,44 +736,75 @@ export interface ValidationCancellationOwnerHints {
 async function tryReadValidationCancellationOwnerHints(
   tx: AppDb | Tx,
   request: ValidationCancellationRequest,
+  projectOwners = false,
 ): Promise<{ owners: ValidationCancellationOwnerHints } | { refusal: string }> {
   const invalidRequest = cancellationRequestShapeError(request);
   if (invalidRequest !== null) return { refusal: invalidRequest };
-  const [roundHint] = await tx
-    .select()
-    .from(validationRounds)
-    .where(eq(validationRounds.id, request.roundId))
-    .limit(1);
+  const projection = projectOwners
+    ? await tx
+        .select({
+          round: validationRounds,
+          target: { id: tasks.id, goalTaskId: tasks.goalTaskId },
+          validatorAgentId: validations.validatorAgentId,
+          agent: { id: agents.id, taskId: agents.taskId, runtimeId: agents.runtimeId },
+        })
+        .from(validationRounds)
+        .leftJoin(tasks, eq(tasks.id, request.target.taskId))
+        .leftJoin(
+          validations,
+          and(
+            eq(validations.roundId, validationRounds.id),
+            inArray(validations.status, ["queued", "running"]),
+          ),
+        )
+        .leftJoin(agents, eq(agents.id, validations.validatorAgentId))
+        .where(eq(validationRounds.id, request.roundId))
+    : undefined;
+  const roundHint = projection
+    ? projection[0]?.round
+    : (
+        await tx
+          .select()
+          .from(validationRounds)
+          .where(eq(validationRounds.id, request.roundId))
+          .limit(1)
+      )[0];
   const hintMismatch = cancellationTargetMismatch(request, roundHint);
   if (hintMismatch !== null || !roundHint) {
     return { refusal: hintMismatch ?? `Validation round ${request.roundId} not found` };
   }
-  const hintedRoundPasses = await tx
-    .select({
-      id: validations.id,
-      status: validations.status,
-      validatorAgentId: validations.validatorAgentId,
-    })
-    .from(validations)
-    .where(eq(validations.roundId, roundHint.id));
-  const hintedLivePasses = hintedRoundPasses.filter(
-    (pass) => pass.status === "queued" || pass.status === "running",
-  );
+  const hintedLivePasses =
+    projection ??
+    (
+      await tx
+        .select({ status: validations.status, validatorAgentId: validations.validatorAgentId })
+        .from(validations)
+        .where(eq(validations.roundId, roundHint.id))
+    ).filter((pass) => pass.status === "queued" || pass.status === "running");
   const hintedAgentIds = [
     ...new Set(hintedLivePasses.flatMap((pass) => pass.validatorAgentId ?? [])),
   ].sort((left, right) => left - right);
-  const hintedAgents =
-    hintedAgentIds.length === 0
+  const hintedAgents = projection
+    ? [
+        ...new Map(
+          projection.flatMap(({ agent }) => (agent ? [[agent.id, agent] as const] : [])),
+        ).values(),
+      ]
+    : hintedAgentIds.length === 0
       ? []
       : await tx
           .select({ id: agents.id, taskId: agents.taskId, runtimeId: agents.runtimeId })
           .from(agents)
           .where(inArray(agents.id, hintedAgentIds));
-  const [targetTaskHint] = await tx
-    .select({ goalTaskId: tasks.goalTaskId })
-    .from(tasks)
-    .where(eq(tasks.id, request.target.taskId))
-    .limit(1);
+  const targetTaskHint = projection
+    ? projection[0]?.target
+    : (
+        await tx
+          .select({ goalTaskId: tasks.goalTaskId })
+          .from(tasks)
+          .where(eq(tasks.id, request.target.taskId))
+          .limit(1)
+      )[0];
   if (!targetTaskHint) return { refusal: "validation task not found" };
 
   const prefixTaskIds = [
@@ -1009,17 +1041,22 @@ export async function prelockValidationCancellationOwners(
      * as unlocked as a fresh read; the post-lock recheck catches a change.
      */
     hints?: ReadValidationCancellationOwnerHints;
+    terminalTaskLock?: ProviderTerminalTaskLock;
     /** A root batch already fixed the task set; never acquire a newly discovered owner late. */
     heldTaskIds?: readonly string[];
   } = {},
 ): Promise<ValidationCancellationPrelock> {
+  const targetAlreadyLocked = options.terminalTaskLock?.holds(tx, request.target.taskId);
+  const discovery =
+    options.hints?.request === request
+      ? { owners: options.hints.owners }
+      : await tryReadValidationCancellationOwnerHints(tx, request, targetAlreadyLocked);
+  if ("refusal" in discovery) throw new ValidationCancellationConflictError(discovery.refusal);
   const {
     prefixTaskIds,
     validatorAgentIds: hintedAgentIds,
     targetTaskValidatorAgentIds,
-  } = options.hints?.request === request
-    ? options.hints.owners
-    : await readValidationCancellationOwnerHints(tx, request);
+  } = discovery.owners;
   if (options.heldTaskIds && prefixTaskIds.some((id) => !options.heldTaskIds?.includes(id)))
     throw new ValidationCancellationConflictError("Validation cancellation owner set grew; retry");
   // `noWait` serves a caller whose enclosing transaction may already hold the
@@ -1055,11 +1092,12 @@ export async function prelockValidationCancellationOwners(
     if (targetTaskValidatorAgentIds.length === 0) {
       return { request, prefixTaskIds, validatorAgents: prefixAgents };
     }
-    await tx
-      .select({ id: tasks.id })
-      .from(tasks)
-      .where(eq(tasks.id, request.target.taskId))
-      .for(TASK_ROW_LOCK);
+    if (!targetAlreadyLocked)
+      await tx
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(eq(tasks.id, request.target.taskId))
+        .for(TASK_ROW_LOCK);
     const targetTaskAgents = await tx
       .select()
       .from(agents)
@@ -1086,6 +1124,7 @@ export async function discoverAndLockValidationCancellation(
   tx: Tx,
   request: ValidationCancellationRequest,
   existingPrelock?: ValidationCancellationPrelock,
+  terminalTaskLock?: ProviderTerminalTaskLock,
 ): Promise<LockedValidationCancellation> {
   assertCancellationRequestShape(request);
   const prelock = existingPrelock ?? (await prelockValidationCancellationOwners(tx, request));
@@ -1105,11 +1144,13 @@ export async function discoverAndLockValidationCancellation(
     );
   }
   const { prefixTaskIds, validatorAgents } = prelock;
-  await tx
-    .select({ id: tasks.id })
-    .from(tasks)
-    .where(eq(tasks.id, request.target.taskId))
-    .for(TASK_ROW_LOCK);
+  const targetAlreadyLocked = terminalTaskLock?.holds(tx, request.target.taskId);
+  if (!targetAlreadyLocked)
+    await tx
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(eq(tasks.id, request.target.taskId))
+      .for(TASK_ROW_LOCK);
   const ownerStates = await tx
     .select({ taskId: taskStates.taskId, cycle: taskStates.cycle, phase: taskStates.phase })
     .from(taskStates)
@@ -1216,6 +1257,11 @@ export async function discoverAndLockValidationCancellation(
           .select({
             id: validationFindings.id,
             lineageRootFindingId: validationFindings.lineageRootFindingId,
+            notificationDecisionIds: targetAlreadyLocked
+              ? sql<string[]>`ARRAY(SELECT ${ownerNotificationIntents.decisionId}
+                  FROM ${ownerNotificationIntents}
+                  WHERE ${ownerNotificationIntents.findingId} = ${validationFindings.id})`
+              : sql<null>`NULL`,
           })
           .from(validationFindings)
           .where(
@@ -1233,8 +1279,11 @@ export async function discoverAndLockValidationCancellation(
   const lineageRootFindingIds = [
     ...new Set(findingHints.map((finding) => finding.lineageRootFindingId)),
   ].sort();
-  const notificationIntentHints =
-    findingIds.length === 0
+  const notificationIntentHints = targetAlreadyLocked
+    ? findingHints.flatMap((finding) =>
+        (finding.notificationDecisionIds ?? []).map((decisionId) => ({ decisionId })),
+      )
+    : findingIds.length === 0
       ? []
       : await tx
           .select({ decisionId: ownerNotificationIntents.decisionId })

@@ -1,6 +1,7 @@
 import type { AppDb } from "@/server/db/client";
 import { acquireRowLocks } from "./row-lock-busy";
 import { isDeepStrictEqual } from "node:util";
+import { holdsProjectWriteLock } from "@/server/engine/project-row-lock";
 import { asc, eq, inArray, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { accounts, projects } from "./schema";
 import type { Tx } from "@/server/task-state/tx";
@@ -277,8 +278,13 @@ export async function assertHeldNormalDispatchAuthority(
   tx: Tx,
   accountId: string,
   projectId: string,
+  options: { terminalProjectWriteLock?: true } = {},
 ): Promise<boolean> {
-  if (normalWorkProjectAccount(tx, projectId) !== accountId) return false;
+  const projectWriteLock =
+    options.terminalProjectWriteLock &&
+    !normalParticipants.has(tx) &&
+    holdsProjectWriteLock(tx, projectId);
+  if (!projectWriteLock && normalWorkProjectAccount(tx, projectId) !== accountId) return false;
   assertAccountDeletionAuthorityHeldSync(tx, accountId);
   const [authority] = await tx
     .select({
@@ -302,6 +308,11 @@ export async function assertHeldNormalDispatchAuthority(
     authority.project.flags?.providerReportDeletionToken
   )
     throw new ProjectDeletionStartedError();
+  if (projectWriteLock) {
+    const held = normalProjects.get(tx) ?? new Map<string, string>();
+    held.set(projectId, accountId);
+    normalProjects.set(tx, held);
+  }
   return true;
 }
 

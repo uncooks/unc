@@ -1802,14 +1802,15 @@ async function settleMemberMergeFromProviderStatus(
       archiveTaskPin: {
         repository: pin.selected,
         memberCommandId: command.id,
-        assertRequestEvidence: async (tx) => {
+        assertRequestEvidence: async (tx, task, lock) => {
           const o = pin.fence.owner;
           if (!("terminal" in o) || o.producer.kind !== "member")
             throw new McpToolError(RESULT_MERGE_AUTHORITY_LOST_MESSAGE);
-          await lockPinnedPublication(tx, {
-            ...pin.fence,
-            owner: { ...o, producer: { ...o.producer, claim: null } },
-          });
+          await lockPinnedPublication(
+            tx,
+            { ...pin.fence, owner: { ...o, producer: { ...o.producer, claim: null } } },
+            { terminalTask: { task, lock }, usePostLockClock: true },
+          );
         },
       },
     },

@@ -110,7 +110,11 @@ interface ProviderTerminalIngressOptions {
     memberCommandId?: string;
     request?: import("@/server/git/pinned-archive-provenance").PinnedArchiveProvenance["request"];
     repository: PinnedExecutionRepository;
-    assertRequestEvidence: (tx: Tx, task: typeof tasks.$inferSelect) => Promise<void>;
+    assertRequestEvidence: (
+      tx: Tx,
+      task: typeof tasks.$inferSelect,
+      taskLock: ProviderTerminalTaskLock,
+    ) => Promise<void>;
   };
 }
 
@@ -148,6 +152,12 @@ async function lockPinnedArchiveProject(
   return { accountId: project.accountId, projectId: input.projectId, repository };
 }
 
+const providerTerminalTaskLock = Symbol("ProviderTerminalTaskLock");
+export interface ProviderTerminalTaskLock {
+  readonly [providerTerminalTaskLock]: true;
+  holds(tx: Tx, taskId: string): boolean;
+}
+
 async function lockTerminalTask(tx: Tx, taskId: string) {
   const [task] = await tx
     .select()
@@ -155,7 +165,12 @@ async function lockTerminalTask(tx: Tx, taskId: string) {
     .where(eq(tasks.id, taskId))
     .for(TASK_ROW_LOCK)
     .limit(1);
-  return task;
+  if (!task) return null;
+  const taskLock: ProviderTerminalTaskLock = {
+    [providerTerminalTaskLock]: true,
+    holds: (ownerTx, id) => tx === ownerTx && taskId === id,
+  };
+  return { task, taskLock };
 }
 
 export interface ProviderTerminalIngressResult {
@@ -295,6 +310,7 @@ async function cancelValidationForMemberMerge(
   input: {
     receipt: typeof providerEventReceipts.$inferSelect;
     payload: ProviderEventPayload;
+    taskLock?: ProviderTerminalTaskLock;
   },
 ): Promise<MemberMergeValidationCancellation | null> {
   const { receipt, payload } = input;
@@ -303,7 +319,9 @@ async function cancelValidationForMemberMerge(
 
   const sameHead = (left: string, right: string) => left.toLowerCase() === right.toLowerCase();
   const prove = async (lock: boolean) => {
-    const publication = await exactHeadPublicationForReceipt(tx, receipt);
+    const publication = await exactHeadPublicationForReceipt(tx, receipt, {
+      projectIntentEvidence: input.taskLock?.holds(tx, taskId) === true,
+    });
     if (!publication || publication.taskId !== taskId) return null;
     const commandPredicate = and(
       eq(resultMemberMergeCommands.resultPublicationId, publication.id),
@@ -386,13 +404,17 @@ async function cancelValidationForMemberMerge(
   }
   // The ingress transaction already holds the receipt row, which orders after
   // the validators, so it must not wait on them.
-  const prelock = await prelockValidationCancellationOwners(tx, request, { noWait: true });
-  await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, taskId)).for(TASK_ROW_LOCK);
+  const prelock = await prelockValidationCancellationOwners(tx, request, {
+    noWait: true,
+    terminalTaskLock: input.taskLock,
+  });
+  if (!input.taskLock?.holds(tx, taskId))
+    await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, taskId)).for(TASK_ROW_LOCK);
   const proven = await prove(true);
   if (proven?.attemptId !== hinted.attemptId || proven.commandId !== hinted.commandId) {
     return null;
   }
-  const locked = await discoverAndLockValidationCancellation(tx, request, prelock);
+  const locked = await discoverAndLockValidationCancellation(tx, request, prelock, input.taskLock);
   if (locked.round.status !== "running") return null;
   await applyLockedValidationCancellation(tx, locked);
   return {
@@ -526,9 +548,10 @@ export async function ingestInTransaction(
 
   await acquireGoalChildEntry(tx, resolved.taskId, resolved.parentTaskId);
 
-  const archiveTask = await lockTerminalTask(tx, resolved.taskId);
+  const terminalOwner = await lockTerminalTask(tx, resolved.taskId);
+  const archiveTask = terminalOwner?.task;
   {
-    if (!archiveTask || archiveTask.projectId !== input.projectId)
+    if (!terminalOwner || !archiveTask || archiveTask.projectId !== input.projectId)
       throw new McpToolError("provider terminal archive task changed; retry");
     if (
       !isDeepStrictEqual(
@@ -545,7 +568,7 @@ export async function ingestInTransaction(
         code: "CONFLICT",
         message: "Task repository changed; reload and retry",
       });
-    await archive.assertRequestEvidence(tx, archiveTask);
+    await archive.assertRequestEvidence(tx, archiveTask, terminalOwner.taskLock);
   }
 
   const duplicate = await repeatedMergeReceipt(
@@ -749,6 +772,7 @@ export async function ingestInTransaction(
       ? await cancelValidationForMemberMerge(tx, {
           receipt: { ...receiptRow, taskId: resolved.taskId },
           payload,
+          taskLock: archive.memberCommandId ? terminalOwner.taskLock : undefined,
         })
       : null;
   const terminalIdentity = {

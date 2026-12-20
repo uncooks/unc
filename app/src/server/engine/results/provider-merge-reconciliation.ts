@@ -35,7 +35,7 @@ import {
   resolveNotificationSubjects,
 } from "@/server/notifications/notifications";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
-import { and, desc, eq, inArray, lte, sql } from "drizzle-orm";
+import { and, desc, eq, exists, inArray, lte, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { taskLifecycleEventPayloadSchema } from "@/lib/lifecycle-events";
 import { parseProviderEventPayload } from "@/lib/provider-event-receipts";
@@ -285,11 +285,19 @@ function exactHeadCandidate(
 export async function exactHeadPublicationForReceipt(
   db: AppDb | Tx,
   receipt: Receipt,
+  options: { projectIntentEvidence?: boolean } = {},
 ): Promise<Publication | null> {
   if (receipt.eventKind !== "pull_request_merged" || !receipt.taskId) return null;
   const candidates = await candidatePublications(db, receipt);
   for (const candidate of candidates) {
-    const intent = await loadCurrentPublicationIntent(db, receipt, candidate);
+    const intent = await loadCurrentPublicationIntent(
+      db,
+      receipt,
+      candidate,
+      false,
+      false,
+      options.projectIntentEvidence,
+    );
     if (intent.kind === "live" || intent.kind === "recoverable") return null;
   }
   const payload = parseProviderEventPayload(receipt.eventKind, receipt.eventPayload);
@@ -871,9 +879,25 @@ export async function loadCurrentPublicationIntent(
   sourcePublication: Publication,
   lock = false,
   pinnedLineage = false,
+  projectEvidence = false,
 ): Promise<CurrentPublicationIntent> {
   if (receipt.eventKind !== "pull_request_merged" || !receipt.taskId) return { kind: "none" };
   const terminal = parseProviderEventPayload(receipt.eventKind, receipt.eventPayload);
+  const project = projectEvidence && !lock;
+  const designationQuery = (
+    attempt: string | typeof resultAttempts.id,
+    item: string | typeof resultItems.id,
+  ) =>
+    db
+      .select({ id: resultAttemptPublications.id })
+      .from(resultAttemptPublications)
+      .where(
+        and(
+          eq(resultAttemptPublications.attemptId, attempt),
+          eq(resultAttemptPublications.primaryItemId, item),
+        ),
+      )
+      .limit(1);
   const query = db
     .select({
       result: taskResults,
@@ -881,6 +905,10 @@ export async function loadCurrentPublicationIntent(
       item: resultItems,
       effect: taskEffects,
       state: taskStates,
+      origin: project ? { payload: events.payload, createdAt: events.createdAt } : sql<null>`NULL`,
+      hasDesignation: project
+        ? sql<boolean>`${exists(designationQuery(resultAttempts.id, resultItems.id))}`
+        : sql<null>`NULL`,
     })
     .from(taskResults)
     .innerJoin(resultAttempts, eq(resultAttempts.id, taskResults.currentAttemptId))
@@ -901,6 +929,19 @@ export async function loadCurrentPublicationIntent(
       ),
     )
     .innerJoin(taskStates, eq(taskStates.taskId, resultAttempts.taskId))
+    .$dynamic();
+  if (project) {
+    query.leftJoin(
+      events,
+      and(
+        sql`${events.id} = CASE WHEN left(${taskEffects.originKey}, 10) = 'lifecycle:'
+          THEN substring(${taskEffects.originKey} from 11) END`,
+        eq(events.taskId, receipt.taskId),
+        eq(events.eventType, "ResultPublicationRequested"),
+      ),
+    );
+  }
+  const candidates = query
     .where(
       and(
         eq(taskResults.id, sourcePublication.resultId),
@@ -909,7 +950,7 @@ export async function loadCurrentPublicationIntent(
       ),
     )
     .limit(2);
-  const rows = lock ? await query.for("update") : await query;
+  const rows = lock ? await candidates.for("update") : await candidates;
   if (rows.length !== 1) return { kind: "none" };
   const row = rows[0];
   if (!row) return { kind: "none" };
@@ -929,18 +970,13 @@ export async function loadCurrentPublicationIntent(
       ),
     )
     .limit(1);
-  const [origin] = lock ? await originQuery.for("update") : await originQuery;
+  const origin = project
+    ? row.origin
+    : (lock ? await originQuery.for("update") : await originQuery)[0];
   const parsedOrigin = taskLifecycleEventPayloadSchema.safeParse(origin?.payload);
-  const [designation] = await db
-    .select({ id: resultAttemptPublications.id })
-    .from(resultAttemptPublications)
-    .where(
-      and(
-        eq(resultAttemptPublications.attemptId, row.attempt.id),
-        eq(resultAttemptPublications.primaryItemId, row.item.id),
-      ),
-    )
-    .limit(1);
+  const designation = project
+    ? row.hasDesignation
+    : (await designationQuery(row.attempt.id, row.item.id))[0];
   const occurredAt = new Date(terminal.occurredAt);
   if (
     designation ||
