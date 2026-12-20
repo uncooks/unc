@@ -348,14 +348,14 @@ function sshExecutionFor(task: TaskRow, coordinator: typeof agents.$inferSelect)
   return parsed.success ? { execution: parsed.data, snapshot } : null;
 }
 
-type SshRoute = {
+interface SshRoute {
   repoUrl: string;
   gitProvider: GitProvider;
   defaultBranch: string;
   remoteId: string;
   origin: string;
   forgeRepoId: string;
-};
+}
 
 interface SshAdmission {
   binding: SecretBinding;
@@ -861,7 +861,6 @@ export async function insertGitPushRequest(
     forgeRepoId: ssh.execution.verifiedOwner.repositoryId,
   };
   if (
-    ssh &&
     !(await checkoutOwnerMatches(tx, owner, true, {
       tokenCheckout: pinned ? ssh.execution : undefined,
       sentExecution: ssh.execution,
@@ -870,10 +869,8 @@ export async function insertGitPushRequest(
     }))
   )
     return "code_target_repository_mismatch";
-  {
-    const refusal = ssh ? codeTargetPushBlockedReason(task) : codeTargetPushAdmissionRefusal(task);
-    if (refusal) return refusal;
-  }
+  const refusal = codeTargetPushBlockedReason(task);
+  if (refusal) return refusal;
   if (
     pinned &&
     input.origin === "publication" &&
@@ -906,15 +903,14 @@ export async function insertGitPushRequest(
     .insert(gitPushRequests)
     .values({
       ...owner,
-      credentialFence:
-        pinned && ssh
-          ? {
-              checkout: ssh.execution,
-              generation,
-              sourceSha: input.sourceSha,
-              actorId: input.origin === "manual" ? (input.actorUserId ?? null) : task.createdBy,
-            }
-          : null,
+      credentialFence: pinned
+        ? {
+            checkout: ssh.execution,
+            generation,
+            sourceSha: input.sourceSha,
+            actorId: input.origin === "manual" ? (input.actorUserId ?? null) : task.createdBy,
+          }
+        : null,
       origin: input.origin,
       actorUserId: input.actorUserId ?? null,
       mergeCheckBase: input.mergeCheckBase ?? null,
@@ -4042,7 +4038,7 @@ async function resolveGitPushRenewal(
     commandId: derivedWireCommandId(`git-push-renewal:${row.id}:${input.renewalId}`),
     body: {
       type: "RenewGitPushCredential",
-      pinned: anchor ? true : undefined,
+      pinned: true,
       pushId: row.id,
       renewalId: input.renewalId,
       repoUrl: binding.repoUrl,
@@ -4056,16 +4052,10 @@ async function resolveGitPushRenewal(
   };
   return db
     .transaction(async (tx) => {
-      if (anchor) {
-        await lockRemoteCoverage(tx, anchor.accountId, { nonWaiting: true });
-        await lockWriterChoice(tx, row, anchor, row.credentialUserFence?.linkId);
-        await lockProjectRow(tx, row.projectId, "no key update", { nonWaiting: true });
-        await finishRemoteFence(tx, anchor, undefined, "read", { branchIndependent: true });
-      } else
-        await assertCoverageFence(
-          tx,
-          probeCoverage(reply.probeAuthority) ?? credential.coverageFence,
-        );
+      await lockRemoteCoverage(tx, anchor.accountId, { nonWaiting: true });
+      await lockWriterChoice(tx, row, anchor, row.credentialUserFence?.linkId);
+      await lockProjectRow(tx, row.projectId, "no key update", { nonWaiting: true });
+      await finishRemoteFence(tx, anchor, undefined, "read", { branchIndependent: true });
       await assertUserCredentialFence(tx, credential.principal, credential.userFence);
       if (reply.probeAuthority) await lockProjectRow(tx, row.projectId, "share");
       const [locked] = await tx
@@ -4091,9 +4081,7 @@ async function resolveGitPushRenewal(
           renewalCredentialFence: credential.coverageFence,
           renewalCredentialPrincipal: credential.principal,
           renewalCredentialUserFence: credential.userFence ?? null,
-          renewalCredentialIdentity: anchor
-            ? row.credentialIdentity
-            : resolvedCredentialIdentity(credential),
+          renewalCredentialIdentity: row.credentialIdentity,
           credentialExpiresAt: credential.expiresAt,
         })
         .where(eq(gitPushRequests.id, row.id))
