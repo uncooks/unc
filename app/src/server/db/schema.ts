@@ -653,20 +653,20 @@ function repositoryHookColumns() {
     /** Integration whose App delivery mode requires a PAT hook restore after coverage ends. */
     webhookCutoverIntegrationId: text("webhook_cutover_integration_id"),
     /**
-     * The `WEBHOOK_EVENTS_VERSION` (`git/webhook-setup.ts`) the hook named by
+     * The `WEBHOOK_EVENTS_VERSION` (`git/hook-policy.ts`) the hook named by
      * `webhookId` subscribes. A verified delivery from a lower version adds the
      * missing events to the hook once.
      */
     webhookEventsVersion: integer("webhook_events_version").notNull().default(0),
     /**
      * Integration id of the GitLab bot that registered the hook named by
-     * `webhookId`; NULL means the project PAT did. No FK: a removed bot leaves
+     * `webhookId`; NULL means the registrar is not a GitLab bot. No FK: a removed bot leaves
      * the id behind, and the mismatch with the selected credential re-registers.
      */
     webhookIntegrationId: text("webhook_integration_id"),
     /**
      * Set before the preceding hook is deleted for a replacement, cleared only
-     * by a successful registration write. Non-null keeps the project unreconciled.
+     * by a successful registration write. Non-null keeps this attachment unreconciled.
      */
     webhookReplacementPendingAt: timestamp("webhook_replacement_pending_at", {
       mode: "date",
@@ -687,31 +687,8 @@ export const projects = pgTable(
     accountId: text("account_id")
       .notNull()
       .references(() => accounts.id, { onDelete: "cascade" }),
-    /**
-     * Repository coordinates are nullable for repo-less projects.
-     * `server/engine/repo.ts` owns repository checks. Git credentials live in
-     * project-scoped secrets under `git_token`.
-     */
-    repoUrl: text("repo_url"),
-    defaultBranch: text("default_branch"),
     /** Null selects the default task branch naming scheme. */
     branchNameTemplate: text("branch_name_template"),
-    gitProvider: text("git_provider").$type<GitProvider>(),
-    /**
-     * Forge-side repository id from the selected coverage candidate or the
-     * authenticated PAT repository validation. Written with `repoUrl`; null
-     * when the repository identity has not been resolved.
-     */
-    forgeRepoId: text("forge_repo_id"),
-    /** Explicit repository-bound bootstrap choices; retained when a choice becomes invalid. */
-    forgeAutomation: jsonb("forge_automation").$type<ForgeAutomation>(),
-    /** Durable staging authority; repository saves and explicit Connect rotate it. */
-    forgeAutomationEpoch: text("forge_automation_epoch")
-      .notNull()
-      .default(sql`gen_random_uuid()::text`),
-    /** PAT owner identity cached when the project token is validated. */
-    gitTokenLogin: text("git_token_login"),
-    gitTokenEmail: text("git_token_email"),
     /**
      * Free-text "what is this project" blurb, injected into every agent's
      * initial prompt (coordinator/worker via `buildSharedContext`, manager via
@@ -728,7 +705,6 @@ export const projects = pgTable(
     description: text("description"),
     /** FK to roles.id maintained via migration SQL (avoids circular type ref with roles table). */
     managerRoleId: text("manager_role_id"),
-    ...repositoryHookColumns(),
     nudgeOnMergeConflict: boolean("nudge_on_merge_conflict").notNull().default(true),
     autoResumeOnQuota: boolean("auto_resume_on_quota").notNull().default(true),
     /**
@@ -815,9 +791,6 @@ export const projects = pgTable(
     createdAt: timestamp("created_at", { mode: "date", withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
-    index("projects_forge_seed_targets_idx")
-      .on(t.gitProvider, t.id)
-      .where(sql`${t.forgeAutomation} IS NOT NULL`),
     uniqueIndex("projects_account_slug_uidx").on(t.accountId, t.slug),
     unique("projects_account_id_uidx").on(t.accountId, t.id),
     index("projects_account_id_idx").on(t.accountId),
