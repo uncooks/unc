@@ -53,6 +53,15 @@ export async function loadDocumentApplicationOwner(
   taskId: string,
   attemptId: string,
 ) {
+  return (await loadDocumentApplicationOwnership(db, taskId, attemptId)).owner;
+}
+
+/** One generation snapshot; a writer holds the task before consuming the next generation. */
+export async function loadDocumentApplicationOwnership(
+  db: AppDb | Tx,
+  taskId: string,
+  attemptId: string,
+) {
   const effects = await db
     .select()
     .from(taskEffects)
@@ -68,17 +77,21 @@ export async function loadDocumentApplicationOwner(
       desc(taskEffects.createdAt),
       desc(taskEffects.id),
     );
+  let latestGeneration: number | null = null;
   for (const effect of effects) {
-    if (documentApplicationOwnsAttempt(effect)) return effect;
+    if (documentApplicationOwnsAttempt(effect)) return { owner: effect };
     if (effect.resultDocumentExecutionState === null && effect.state === "succeeded") {
       const [accepted] = await db
         .select({ state: resultAttempts.state })
         .from(resultAttempts)
         .where(eq(resultAttempts.id, attemptId));
-      if (accepted?.state !== "accepted") return effect;
+      if (accepted?.state !== "accepted") return { owner: effect };
     }
+    const generation = effect.resultDocumentGeneration;
+    if (generation !== null && (latestGeneration === null || generation > latestGeneration))
+      latestGeneration = generation;
   }
-  return null;
+  return { owner: null, nextGeneration: (latestGeneration ?? 0) + 1 };
 }
 
 const executionProofBrand = Symbol("ResultDocumentExecutionProof");
