@@ -4758,6 +4758,7 @@ describe("forge frozen ownership and enrichment seams", () => {
             .insert(credentialAccounts)
             .values({ id: randomUUID(), providerId: "github", accountId: "1", userId: s.userId });
           await resumeForgeIdentityHolds(db, { providerId: "github", userId: s.userId });
+          await processStagedForgeDelivery(db, saved.id);
         } else await processStagedForgeDelivery(db, saved.id);
         await noOwnerMutations(saved.id, outboxBeforeRefresh);
         expect(readCount()).toBe(1);
@@ -7629,23 +7630,25 @@ describe("forge activated webhook to task", () => {
         wakeBotEntityId: f.entityId,
       });
       expect(await db.select().from(taskBotWakes)).toHaveLength(1);
-      expect(
-        (await db.select().from(pendingAgentInputs)).some(
-          (row) => row.integrationDeliveryId === result.deliveryId,
-        ),
-      ).toBe(true);
-      const [input] = await db
+      const mail = await db
         .select()
-        .from(pendingAgentInputs)
-        .where(eq(pendingAgentInputs.integrationDeliveryId, result.deliveryId));
+        .from(taskInputMailbox)
+        .where(eq(taskInputMailbox.deliveryId, result.deliveryId));
+      expect(mail).toMatchObject([
+        {
+          taskId: s.taskId,
+          presentation: {
+            integration: { provider, author: { kind: "bot", providerUserId: "99" } },
+          },
+        },
+      ]);
+      const [input] = mail;
       const [channel] = await db
         .select()
         .from(taskChannels)
         .where(eq(taskChannels.taskId, s.taskId));
       // The actual bot sender is named, not the sponsoring task creator.
-      expect(input?.payload.split("\n")[1]).toBe(
-        `Message from a ${provider} bot on channel ${channel?.id}.`,
-      );
+      expect(input?.payload).toContain(`Message from a ${provider} bot on channel ${channel?.id}.`);
       expect(input?.payload).not.toContain("user_testuser");
       expect(await created()).toHaveLength(0);
     },
@@ -9863,6 +9866,11 @@ describe("forge activated webhook to task", () => {
     "arms merged-results %s CI demand for the task owning source_sha",
     async (event) => {
       await setup("gitlab");
+      await db
+        .update(agents)
+        .set({ branchName: "feature/test" })
+        .where(eq(agents.id, s.coordinator.id));
+      await installLegacyTaskStatusPreset(db, s.taskId, "running");
       await db.insert(gitPushRequests).values({
         id: randomUUID(),
         taskId: s.taskId,
@@ -9884,9 +9892,14 @@ describe("forge activated webhook to task", () => {
       await db.insert(artifacts).values({
         id: randomUUID(),
         taskId: s.taskId,
+        projectId: s.projectId,
         agentId: s.coordinator.id,
-        type: "branch-pushed",
+        type: "pr",
+        prNumber: 1,
+        prUrl: "https://gitlab.com/acme/api/-/merge_requests/1",
         refData: {
+          providerId: "501",
+          repository: { provider: "gitlab", host: "gitlab.com", forgeRepoId: "7" },
           headSha: FORGE_SHA,
           headBranch: "feature/test",
           ciRun: {
@@ -9897,11 +9910,25 @@ describe("forge activated webhook to task", () => {
       });
       const raw = gitlabWebhookPayload(event, { headSha: "b".repeat(40) });
       raw.project = { ...importObject(raw.project), web_url: "https://gitlab.com/acme/api" };
+      raw.merge_request = {
+        ...importObject(raw.merge_request),
+        target_project_id: 7,
+        source_project_id: 7,
+      };
       if (event === "Pipeline Hook")
-        raw.object_attributes = { ...importObject(raw.object_attributes), source_sha: FORGE_SHA };
+        raw.object_attributes = {
+          ...importObject(raw.object_attributes),
+          source_sha: FORGE_SHA,
+          source: "merge_request_event",
+        };
       else raw.source_sha = FORGE_SHA;
-      await ingest(raw, event);
-      expect(await db.select().from(integrationInbox)).toHaveLength(0);
+      expect(await ingest(raw, event)).toMatchObject({ outcome: "done" });
+      const facts = await stagedStateFacts();
+      expect(facts).toHaveLength(1);
+      expect(facts[0]?.accessTarget.frozen).toMatchObject({
+        target: { remoteId: (await fixtureRemote()).id, forgeRepoId: "7" },
+        machine: { recipients: [{ taskId: s.taskId, sha: FORGE_SHA }] },
+      });
       await armedCiDemand("gitlab");
       expect(
         await resolveCodeOwnership(db, {
@@ -9914,9 +9941,7 @@ describe("forge activated webhook to task", () => {
         }),
       ).toEqual({ kind: "owner", taskId: s.taskId });
       expect(await db.select().from(integrationInboxDeliveries)).toHaveLength(0);
-      expect(await db.select().from(integrationReceipts)).toMatchObject([
-        { eventClass: "provider_state_fact", decision: "action", reason: "state_fact_recorded" },
-      ]);
+      expect(await db.select().from(integrationReceipts)).toEqual([]);
       expect(
         (await db.select().from(taskInputMailbox)).filter((row) => row.taskId === s.taskId),
       ).toHaveLength(0);
@@ -9930,18 +9955,57 @@ describe("forge activated webhook to task", () => {
     const held = (await db.select().from(integrationInboxDeliveries)).find(
       (item) => item.status === "awaiting_identity",
     );
-    expect(held).toBeDefined();
+    if (!held) throw new Error("Missing exact OAuth hold");
     expect(await created()).toHaveLength(0);
-    await resumeForgeIdentityHolds(db, { providerId: "gitlab", userId: s.userId });
-    expect((await delivery(held!.id))?.status).toBe("awaiting_identity");
-    await db
-      .insert(credentialAccounts)
-      .values({ id: randomUUID(), providerId: "github", accountId: "1", userId: s.userId });
-    await resumeForgeIdentityHolds(db, { providerId: "github", userId: s.userId });
-    await runForgeDelivery(held!.id);
-    expect(await created()).toHaveLength(1);
-    await resumeForgeIdentityHolds(db, { providerId: "github", userId: s.userId });
-    expect(await created()).toHaveLength(1);
+    await connectTestRuntime(db, runtimeId, {
+      session: registerStubRuntimeSocket(runtimeId, [
+        ...HOST_RUNTIME_CAPABILITIES,
+        "repository-bound-reads-v1",
+      ]),
+    });
+    const target = vi.spyOn(RuntimeGitProvider.prototype, "getCommentTarget").mockResolvedValue({
+      exists: true,
+      confidential: false,
+      state: "open",
+      locked: false,
+    });
+    const { registerDueWorkJob, runDueWorkJobBatch } = await import("@/server/scheduler/due-work");
+    const { registerDueWorkPoll } = await import("@/server/scheduler/due-work-poke");
+    const job = createStagedForgeDeliveryJob(db);
+    const unregister = registerDueWorkJob(job);
+    const wake = vi.fn();
+    const unregisterWake = registerDueWorkPoll(job.name, () => Promise.resolve(), wake);
+    try {
+      await db
+        .insert(credentialAccounts)
+        .values({ id: randomUUID(), providerId: "gitlab", accountId: "1", userId: s.userId });
+      await resumeForgeIdentityHolds(db, { providerId: "gitlab", userId: s.userId });
+      expect(await delivery(held.id)).toMatchObject({ status: "awaiting_identity" });
+      expect(wake).not.toHaveBeenCalled();
+
+      await db
+        .insert(credentialAccounts)
+        .values({ id: randomUUID(), providerId: "github", accountId: "1", userId: s.userId });
+      await resumeForgeIdentityHolds(db, { providerId: "github", userId: s.userId });
+      expect(wake).toHaveBeenCalled();
+      expect(await delivery(held.id)).toMatchObject({
+        status: "pending",
+        identityHoldActive: false,
+      });
+      expect(await created()).toHaveLength(0);
+
+      await runDueWorkJobBatch(db, job.name);
+      expect(target).toHaveBeenCalledWith({ target: { kind: "issue", number: 13 } });
+      expect(await delivery(held.id)).toMatchObject({ status: "settled", decision: "created" });
+      expect(await created()).toHaveLength(1);
+      await resumeForgeIdentityHolds(db, { providerId: "github", userId: s.userId });
+      await runDueWorkJobBatch(db, job.name);
+      expect(await created()).toHaveLength(1);
+    } finally {
+      unregisterWake();
+      unregister();
+      target.mockRestore();
+    }
   });
   it.each(
     (["failed", "cancelled", "stop", "expired", "open", "reopen"] as const).flatMap((owner) =>
