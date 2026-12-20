@@ -15,9 +15,7 @@ import {
   type ExternalFailureReport,
   type ExternalAdmission,
 } from "@/server/external-failure";
-import { ingestProjectWebhook } from "./webhook-ingest";
-import { isJsonObject } from "@/lib/json-value";
-import { accounts, accountIntegrations, projects, webhookDeliveries } from "@/server/db/schema";
+import { accounts, accountIntegrations, webhookDeliveries } from "@/server/db/schema";
 import { randomUUID } from "node:crypto";
 import { dbNow } from "@/server/db/sql-clock";
 import { type SQL, getColumns, sql, and, asc, eq, inArray, isNull, lt, lte, or } from "drizzle-orm";
@@ -67,7 +65,7 @@ const redeliveryEvents = new Map<WebhookDeliveryScope, readonly string[]>();
 
 /** Rows of a scope without a redeliverer are never claimed and stay due. */
 export function registerWebhookRedeliverer(
-  scope: WebhookDeliveryScope,
+  scope: Exclude<WebhookDeliveryScope, "project">,
   redeliver: WebhookRedeliverer,
   options: { events?: readonly string[] } = {},
 ): () => void {
@@ -128,6 +126,7 @@ function expiredWebhookLeaseCandidatesQuery(
     .where(
       and(
         sql`${webhookDeliveries.status} = 'claimed'`,
+        inArray(webhookDeliveries.scope, ["app", "installation"]),
         legacyWebhookDeliverySql(),
         liveRecoveryBinding(),
         lt(webhookDeliveries.leaseUntil, now),
@@ -165,6 +164,7 @@ function failedWebhookRecoveryCandidatesQuery(
     .where(
       and(
         sql`${webhookDeliveries.status} = 'failed'`,
+        inArray(webhookDeliveries.scope, ["app", "installation"]),
         legacyWebhookDeliverySql(),
         liveRecoveryBinding(),
         isNull(webhookDeliveries.retryGaveUpAt),
@@ -457,7 +457,6 @@ export async function runWebhookRecoveryBatch(
 
 /** Due-work job: poll 30 s, one batch at a time. */
 export function createWebhookDeliveryRecoveryJob(db: AppDb): DueWorkJob<WebhookRecoveryBatch> {
-  if (!redeliverers.has("project")) redeliverers.set("project", createProjectWebhookReplayer(db));
   if (!redeliverers.has("installation")) {
     registerWebhookRedeliverer("installation", createAppHookRedeliverer({ db }), {
       events: [...GITHUB_APP_ROUTED_EVENTS],
@@ -474,12 +473,6 @@ export function createWebhookDeliveryRecoveryJob(db: AppDb): DueWorkJob<WebhookR
         key: "webhook-delivery-recovery:expired",
         selectiveOn: ["lease_until"],
         build: (db) => expiredWebhookLeaseCandidatesQuery(db, new Date(), 4).getSQL(),
-      },
-      {
-        key: "webhook-delivery-recovery:project",
-        selectiveOn: ["next_attempt_at"],
-        build: (db) =>
-          failedWebhookRecoveryCandidatesQuery(db, new Date(), 4, ["project"]).getSQL(),
       },
       {
         key: "webhook-delivery-recovery:installation",
@@ -511,66 +504,5 @@ export function createWebhookDeliveryRecoveryJob(db: AppDb): DueWorkJob<WebhookR
     complete: async () => {
       /* Each row's settlement checks its recovery token. */
     },
-  };
-}
-
-/** Replays the verified input under its original repository and coverage authority. */
-export function createProjectWebhookReplayer(db: AppDb): WebhookRedeliverer {
-  return async (rows) => {
-    const results = new Map<string, RedeliveryResult>();
-
-    for (const recovery of rows) {
-      const [row] = await db
-        .select()
-        .from(webhookDeliveries)
-        .where(
-          and(
-            eq(webhookDeliveries.id, recovery.id),
-            eq(webhookDeliveries.status, "failed"),
-            eq(webhookDeliveries.recoveryClaimToken, recovery.recoveryClaimToken),
-          ),
-        )
-        .limit(1);
-      if (
-        !row?.projectId ||
-        !row.retryRepoSnapshot ||
-        !row.retryProvider ||
-        !row.retryRoute ||
-        !row.retryEvent ||
-        !isJsonObject(row.retryPayload)
-      ) {
-        results.set(recovery.id, "unmatched");
-        continue;
-      }
-      const [project] = await db
-        .select({ accountId: projects.accountId })
-        .from(projects)
-        .where(eq(projects.id, row.projectId))
-        .limit(1);
-      if (!project) {
-        results.set(recovery.id, "unmatched");
-        continue;
-      }
-      try {
-        await ingestProjectWebhook(db, {
-          project: {
-            ...row.retryRepoSnapshot,
-            id: row.projectId,
-            accountId: project.accountId,
-            gitProvider: row.retryProvider,
-          },
-          route: row.retryRoute,
-          fence: row.retryFence,
-          event: row.retryEvent,
-          payload: row.retryPayload,
-          deliveryId: row.deliveryId,
-          payloadHash: row.bodySha256,
-        });
-        results.set(recovery.id, "requested");
-      } catch {
-        results.set(recovery.id, "error");
-      }
-    }
-    return results;
   };
 }
