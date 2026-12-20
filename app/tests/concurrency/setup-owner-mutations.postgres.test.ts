@@ -70,6 +70,7 @@ import {
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
 import {
   HOST_RUNTIME_CAPABILITIES,
+  PINNED_START_BRANCH_CHECK_CAPABILITY,
   REPOSITORY_BOUND_BRANCHES_CAPABILITY,
   type RuntimeCommandBody,
 } from "@/server/runtime/protocol";
@@ -493,7 +494,12 @@ describePostgres("setup task owner mutation authority", () => {
     },
   );
 
-  async function seedConvertedStart(secondBase = "other/main", kind?: "goal", selected = false) {
+  async function seedConvertedStart(
+    secondBase = "other/main",
+    kind?: "goal",
+    selected = false,
+    combined = false,
+  ) {
     const { registerStubRuntimeSocket } = await import("@/server/runtime/connection");
     const f = await scaffoldTask(seeder.db, {
       taskStatus: "created",
@@ -512,11 +518,11 @@ describePostgres("setup task owner mutation authority", () => {
         })
       : await seedPinnedGithubCredential(seeder.db, f.accountId, [a, b]);
     const { runtimeId } = await createTestRuntime(seeder.db, { accountId: f.accountId });
-    await seeder.db
-      .update(runtimes)
-      .set({ capabilities: boundBranchHostCapabilities })
-      .where(eq(runtimes.id, runtimeId));
-    const session = registerStubRuntimeSocket(runtimeId, boundBranchHostCapabilities);
+    const capabilities = combined
+      ? [...boundBranchHostCapabilities, PINNED_START_BRANCH_CHECK_CAPABILITY]
+      : boundBranchHostCapabilities;
+    await seeder.db.update(runtimes).set({ capabilities }).where(eq(runtimes.id, runtimeId));
+    const session = registerStubRuntimeSocket(runtimeId, capabilities);
     await connectTestRuntime(seeder.db, runtimeId, { session });
     if (kind === "goal")
       await seeder.db
@@ -922,6 +928,19 @@ describePostgres("setup task owner mutation authority", () => {
             });
             return acceptRuntimeCommand(args[0], command);
           }
+          if (command.type === "ProviderOp" && command.op.type === "checkStartBranch") {
+            await runSendBoundary(args, () => undefined);
+            return {
+              ...(await acceptRuntimeCommand(...args)),
+              result: {
+                ok: true,
+                value: {
+                  signing: { ok: true, value: { requiresSignedCommits: false } },
+                  existence: { ok: true, value: { exists: true } },
+                },
+              },
+            };
+          }
           const ack = await acceptRuntimeCommand(...args);
           if (command.type === "ProviderOp" && command.op.type === "checkBranch")
             return { ...ack, result: { ok: true, value: { exists: true } } };
@@ -935,7 +954,12 @@ describePostgres("setup task owner mutation authority", () => {
       let heldAgent: PostgresSession | undefined;
       let heldCredential: PostgresSession | undefined;
       try {
-        const fixture = await seedConvertedStart("main", undefined, change.startsWith("grant"));
+        const fixture = await seedConvertedStart(
+          "main",
+          undefined,
+          change.startsWith("grant"),
+          true,
+        );
         const { f, a, b, task, credential } = fixture;
         const starter = await env.session("marked pinned spawn");
         const writer = await env.session("repository writer at physical spawn");

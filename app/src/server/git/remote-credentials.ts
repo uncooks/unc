@@ -485,7 +485,8 @@ export async function readSelectedStartBranch(db: AppDb, selected: PinnedExecuti
   const resolved = await readRemoteCredentialConnectionAndAnchor(db, selected.ref);
   return {
     connection: resolved?.connection ?? null,
-    provider: () => bindSelectedBranchProvider(db, selected, resolved?.anchor ?? null),
+    provider: (owner: AppDb) =>
+      bindSelectedBranchProvider(owner, selected, resolved?.anchor ?? null),
   };
 }
 

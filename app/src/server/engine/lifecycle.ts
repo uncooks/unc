@@ -5091,7 +5091,7 @@ export async function respawnAgent(
     throw new McpToolError(VALIDATOR_RECYCLE_STOP_PENDING);
   }
 
-  const task = snapshot?.task;
+  const task = snapshot.task;
   if (!task) throw new McpToolError("task not found");
   if (isPatHost(task)) throw new McpToolError("PAT hosts cannot run agents");
 
