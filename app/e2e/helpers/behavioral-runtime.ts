@@ -58,6 +58,7 @@ export interface BehavioralRuntime {
   boot: (hooks?: {
     beforeConnect?: (runtimeId: string) => Promise<void>;
     afterConnect?: (runtimeId: string) => Promise<void>;
+    deferNavigation?: true;
   }) => Promise<void>;
   /** Open the task, or the project when the scenario seeded no task. */
   navigate: (task?: BehavioralTask) => Promise<void>;
@@ -362,7 +363,7 @@ export async function withBehavioralRuntime(
           await navigate();
           await hooks.afterConnect(created.id);
         }
-        await navigate();
+        if (!hooks?.deferNavigation) await navigate();
       },
       navigate,
       go: async () => {
