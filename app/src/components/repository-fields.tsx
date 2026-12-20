@@ -10,7 +10,6 @@ import {
   AMBIGUOUS_COVERAGE_MESSAGE,
   NO_CREDENTIAL_PROBLEM,
   NO_INTEGRATION_COVERS_MESSAGE,
-  UNCOVERED_REPOSITORY_MESSAGE,
   type ConnectionProblem,
 } from "@/lib/connection-label";
 import { errorText } from "@/lib/error-text";
@@ -235,36 +234,6 @@ export function GitTokenRow({
   );
 }
 
-export function DefaultBranchRow(props: FieldProps) {
-  return (
-    <SettingsRow
-      label="Default branch"
-      htmlFor={props.id}
-      description="New tasks use this remote branch as their base by default. You can pick a different base branch when creating or configuring individual tasks."
-    >
-      <InlineEdit
-        id={props.id}
-        value={props.value}
-        onChange={props.onChange}
-        disabled={props.disabled}
-        placeholder="main"
-        ariaLabel="Default branch"
-        data-testid={props.testId}
-      />
-    </SettingsRow>
-  );
-}
-
-/** A full http(s) URL, the only shape the coverage lookup and the probe accept. */
-export function isHttpRepositoryUrl(value: string): boolean {
-  try {
-    const parsed = new URL(value);
-    return parsed.protocol === "https:" || parsed.protocol === "http:";
-  } catch {
-    return false;
-  }
-}
-
 export const CREDENTIAL_URL_MESSAGE =
   "Remove the username or token from the URL. Access comes from org integrations.";
 export const HTTPS_REPOSITORY_URL_MESSAGE = "Enter an HTTPS repository URL.";
@@ -487,19 +456,4 @@ export function RepositoryCoverageStatus({
       </div>
     );
   return null;
-}
-
-/**
- * The token check every repository form shares: the server decides while the
- * lookup is pending, a covered repository needs no token, and an uncovered one
- * without a token gets the copy that names both ways out.
- */
-export type LegacyCoverage = Pick<
-  RepositoryCoverageState,
-  "pending" | "coveredBy" | "uncovered" | "kind" | "integrationId" | "error"
->;
-
-export function gitTokenRequiredError(token: string, coverage: LegacyCoverage) {
-  if (token || coverage.pending || coverage.coveredBy) return null;
-  return coverage.uncovered ? UNCOVERED_REPOSITORY_MESSAGE : null;
 }

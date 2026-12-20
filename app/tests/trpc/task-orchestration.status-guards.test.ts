@@ -738,7 +738,6 @@ describe("ordinary Archive on a non-default pinned repository", () => {
     ["refuses the same PR number from the default repository", true, "wrong repository"],
     ["refuses stale merge evidence after the task is repinned", false, "repinned"],
   ] as const)("%s", async (_label, scalarDefault, evidence) => {
-    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const { db, pglite } = await createTestDatabase();
     const retentionDays = 3;
     const getStatus = vi.spyOn(RuntimeGitProvider.prototype, "getPullRequestStatus");
@@ -1078,7 +1077,6 @@ describe("ordinary Archive on a non-default pinned repository", () => {
       }
     } finally {
       getStatus.mockRestore();
-      vi.unstubAllEnvs();
       await destroyTestDatabase(pglite);
     }
   });
@@ -1223,7 +1221,6 @@ describe("updateStatus on a merged pull request", () => {
   it.each(["no reference", "PR artifact", "publication only"] as const)(
     "archives a held checkout only without PR evidence: %s",
     async (evidence) => {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "0");
       const { db, pglite } = await createTestDatabase();
       const readStatus = vi.spyOn(RuntimeGitProvider.prototype, "getPullRequestStatus");
       vi.mocked(createGitProviderForProject).mockClear();
@@ -1292,7 +1289,6 @@ describe("updateStatus on a merged pull request", () => {
         expect(readStatus).not.toHaveBeenCalled();
       } finally {
         readStatus.mockRestore();
-        vi.unstubAllEnvs();
         await destroyTestDatabase(pglite);
       }
     },

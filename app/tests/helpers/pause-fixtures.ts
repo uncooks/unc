@@ -120,6 +120,7 @@ export async function seedPauseFixture(
     taskStatus: "created",
     coordinatorState: "unknown",
     withWorker: false,
+    ...(identity === "manager" ? { repository: false } : {}),
   });
   const runtime = await createTestRuntime(db, { accountId: base.accountId });
   let taskId = base.taskId;
@@ -130,12 +131,7 @@ export async function seedPauseFixture(
     // Manager admission in a scratch project does not need a provider.
     await db
       .update(projects)
-      .set({
-        repoUrl: null,
-        gitProvider: null,
-        defaultBranch: null,
-        managerRoleId: base.coordinatorRoleId,
-      })
+      .set({ managerRoleId: base.coordinatorRoleId })
       .where(eq(projects.id, base.projectId));
     await db.insert(workflows).values({
       id: workflowId,

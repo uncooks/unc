@@ -6,11 +6,6 @@ export const GITLAB_DEVELOPER_ACCESS_LEVEL = 30;
 export const GITLAB_BOT_NOT_A_BOT_MESSAGE =
   "Use a project or group access token, or a service account.";
 
-/** Non-blocking project warning when the selected bot cannot manage webhooks. */
-export const GITLAB_BOT_WEBHOOK_DENIED_MESSAGE =
-  "The GitLab bot needs Maintainer to manage webhooks; events won't reach unc.";
-export const GITLAB_BOT_WEBHOOK_DENIED_WARNING = "gitlab_bot_webhook_denied";
-
 const ACCESS_LEVEL_NAMES: Record<number, string> = {
   5: "Minimal access",
   10: "Guest",

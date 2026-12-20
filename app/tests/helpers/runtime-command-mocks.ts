@@ -248,7 +248,10 @@ export function setMockGitPushOutcome(
  * A real report arrives later; settling first exercises the caller's path for
  * a row that is already terminal when its ACK is classified.
  */
-async function reportMockGitPush(command: { pushId: string; branch: string }): Promise<void> {
+async function reportMockGitPush(
+  runtimeId: string,
+  command: { pushId: string; branch: string },
+): Promise<void> {
   const outcome = mockGitPushOutcome(command);
   if (outcome === "no-report") return;
   const [{ getDb }, { settleGitPush }] = await Promise.all([
@@ -257,6 +260,8 @@ async function reportMockGitPush(command: { pushId: string; branch: string }): P
   ]);
   await settleGitPush(getDb(), {
     pushId: command.pushId,
+    runtimeId,
+    authenticatedReport: { branch: command.branch },
     outcome:
       "headSha" in outcome
         ? { state: "succeeded", headSha: outcome.headSha }
@@ -275,7 +280,7 @@ export async function acceptRuntimeCommand(
   await runSendBoundary(args);
   const command = args[1];
   if (command.type === "GitPush" || command.type === "GitPushSsh") {
-    await reportMockGitPush(command);
+    await reportMockGitPush(args[0], command);
     return { ...ACCEPTED_ACK, result: { pushId: command.pushId, started: true } };
   }
   if (command.type === "CheckoutReviewHead") {
