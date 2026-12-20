@@ -1,3 +1,4 @@
+import { mintTaskEventId } from "@/server/engine/events";
 import { defaultAgentBranchName } from "@/lib/branch-name-template";
 import { COORDINATOR_WIRE_NAME } from "@/lib/task-status-agent";
 import { createStagedForgeMailboxJob } from "@/server/integrations/routing/mailbox";
@@ -7,6 +8,7 @@ import {
   type DeferredPostCommitWork,
   deferredPendingInputTargets,
 } from "@/server/task-state/effects/deferred-dispatch";
+import * as routedStart from "@/server/engine/routed-task-start";
 import { startRoutedTask } from "@/server/engine/routed-task-start";
 
 import { cp, mkdtemp, readdir, rm } from "node:fs/promises";
@@ -16,6 +18,7 @@ import { fileURLToPath } from "node:url";
 import { conversionProjects } from "../../scripts/conversion-project";
 import { runMigrations } from "../../scripts/db-migrate";
 import { forgeSeedDefinitions } from "@/server/integrations/forge/seed-definitions";
+import { scopedKey, type NormalizedOccurrence } from "@/server/integrations/routing/registry";
 import { normalizeGithub } from "@/server/integrations/forge/github/normalize";
 import { createLoopInput } from "@/server/trpc/routers/loop-input";
 import { channelLogicalKey } from "@/server/integrations/routing/channel-identity";
@@ -153,6 +156,10 @@ import {
   runtimes,
   secrets,
   taskChannels,
+  taskSubscriptions,
+  taskStates,
+  taskParticipants,
+  projectSerials,
   taskInputMailbox,
   tasks,
   users,
@@ -354,19 +361,19 @@ describePostgres("project remote storage", () => {
       .values(["one", "two"].map((id) => ({ id, slug: id, accountId: owner.accountId })));
   }
 
-  async function usePublishedPrefix() {
+  async function resetToPublishedPrefix() {
     await env.destroy();
     env = await createPostgresTestEnv({
       label: "project_remotes_prefix",
       schema: { kind: "app" },
       templateBuild: {
-        name: "unc_pgtest_tpl_project_remotes_pre_owners",
+        name: "unc_pgtest_tpl_project_remotes_published",
         bootstrap: async (databaseUrl) => {
           const migrations = fileURLToPath(new URL("../../drizzle/migrations/", import.meta.url));
           const prefix = await mkdtemp(join(tmpdir(), "unc-project-remotes-"));
           try {
             for (const name of (await readdir(migrations)).sort()) {
-              if (name > "20261218063014_git_pat_shape") break;
+              if (name > "20261215134903_task_retention_point_guard_locks") break;
               await cp(join(migrations, name), join(prefix, name), { recursive: true });
             }
             await runMigrations({ databaseUrl, migrationsFolder: prefix });
@@ -462,7 +469,7 @@ describePostgres("project remote storage", () => {
   }
 
   it("keeps historical task bases across default changes and a repository repoint", async () => {
-    await usePublishedPrefix();
+    await resetToPublishedPrefix();
     const f = await seedProjectFixture(first);
     const { db } = first;
     const repoUrl = "https://github.com/team/previous";
@@ -528,7 +535,7 @@ describePostgres("project remote storage", () => {
   it.each([80, 443])(
     "uses the exact TLS port %i for a converted logical GitLab PAT and signed callback",
     async (port) => {
-      await usePublishedPrefix();
+      await resetToPublishedPrefix();
       vi.stubEnv("UNC_PUBLIC_URL", "https://control.test");
       const { db } = first;
       const logical = `http://gitlab.example:${port}/team/repo`;
@@ -774,7 +781,7 @@ describePostgres("project remote storage", () => {
   );
 
   it("authenticates the original callback across the drain and explicitly abandons unproved custody", async () => {
-    await usePublishedPrefix();
+    await resetToPublishedPrefix();
     const { db } = first;
     vi.stubEnv("UNC_PUBLIC_URL", "https://control.test");
     const callback = "https://control.test/api/webhooks/one";
@@ -888,7 +895,7 @@ describePostgres("project remote storage", () => {
   });
 
   it("registers converted GitLab jobs and browser requests on the original TLS port", async () => {
-    await usePublishedPrefix();
+    await resetToPublishedPrefix();
     vi.stubEnv("UNC_PUBLIC_URL", "https://control.test");
     const { db } = first;
     const logical = "http://gitlab.example:80/team/repo";
@@ -1068,7 +1075,7 @@ describePostgres("project remote storage", () => {
   ] as const)(
     "runs only the live %s hook episode after both original lease deadlines",
     async (mode) => {
-      await usePublishedPrefix();
+      await resetToPublishedPrefix();
       const { db } = first;
       vi.stubEnv("UNC_PUBLIC_URL", "https://control.test");
       const gitProvider = mode === "gitlab" ? "gitlab" : "github";
@@ -1985,7 +1992,7 @@ describePostgres("project remote storage", () => {
   });
 
   async function observationFixture(provider: "github" | "gitlab", rawFixture = false) {
-    await usePublishedPrefix();
+    await resetToPublishedPrefix();
     const { db } = first;
     const isGitlab = provider === "gitlab";
     const signingKey = isGitlab ? `whsec_${Buffer.alloc(32, 7).toString("base64")}` : "hook-value";
@@ -3267,6 +3274,59 @@ describePostgres("project remote storage", () => {
       };
     }
 
+    async function saveHistoricalInbox(
+      item: NormalizedOccurrence,
+      authority: ForgeFrozenAuthority,
+      projectId: string,
+      taskId: string,
+      decision: "created" | "followup",
+      receiptId?: string,
+    ) {
+      const subjectKey = must(item.subjectKey, "saved subject");
+      const [inbox] = await db
+        .insert(integrationInbox)
+        .values({
+          accountId: owner.accountId,
+          provider: item.provider,
+          connectionKey: item.connectionKey,
+          occurrenceId: item.occurrenceId,
+          payloadHash: item.payloadHash,
+          taskId,
+          eventClass: "fresh",
+          eventType: item.envelope.type,
+          eventSubtype: item.envelope.subtype,
+          subjectKey,
+          conversationKey: item.conversationKey,
+          subjectRevision: item.subjectRevision,
+          routingKeys: item.routingKeys,
+          actor: item.envelope.actor,
+          envelope: item.envelope,
+          payload: item.payload,
+          receivedAt: item.receivedAt,
+          accessTarget: { kind: forgeAuthorityKind("github"), frozen: authority },
+        })
+        .returning();
+      const id = crypto.randomUUID();
+      await first.query(
+        `INSERT INTO integration_inbox_deliveries
+           (id,inbox_id,account_id,task_id,create_project_id,destination_project_id,
+            status,settled_at,subject_key,decision,receipt_id)
+         VALUES ($1,$2,$3,$4,$5,$5,'settled',$6,$7,$8,$9)`,
+        [
+          id,
+          must(inbox, "saved inbox").id,
+          owner.accountId,
+          taskId,
+          projectId,
+          item.receivedAt,
+          subjectKey,
+          decision,
+          receiptId ?? null,
+        ],
+      );
+      return { id, subjectKey };
+    }
+
     async function saveHistoricalIssue(projectId: string, event: ReturnType<typeof delivery>) {
       const authority = authorityFor(projectId);
       const occurrence = must(
@@ -3339,6 +3399,39 @@ describePostgres("project remote storage", () => {
           logicalKey,
         ],
       );
+      const eventId = mintTaskEventId();
+      await db.insert(events).values({
+        id: eventId,
+        taskId,
+        eventType: "TaskCreated",
+        source: "system",
+        payload: { type: "TaskCreated", cycle: 1 },
+        lifecycleSubjectKind: "task",
+        lifecycleTaskId: taskId,
+      });
+      const startEventId = mintTaskEventId();
+      await db.insert(events).values({
+        id: startEventId,
+        taskId,
+        eventType: "TaskExecutionStarted",
+        source: "system",
+        payload: { type: "TaskExecutionStarted", cycle: 1, planId: null },
+        lifecycleSubjectKind: "task",
+        lifecycleTaskId: taskId,
+        previousLifecycleEventId: eventId,
+      });
+      await db.insert(taskStates).values({
+        taskId,
+        lifecycleVersion: 2,
+        cycle: 1,
+        phase: "execute",
+        planGate: "none",
+        assessMode: "none",
+        phaseChangedAt: new Date(verifiedAt),
+        lastLifecycleEventId: startEventId,
+        lastLifecycleSubjectKind: "task",
+      });
+      await db.insert(taskParticipants).values({ taskId, userId, role: "owner" });
       const [channel] = await db
         .insert(taskChannels)
         .values({
@@ -3365,12 +3458,53 @@ describePostgres("project remote storage", () => {
           decision: "created",
         })
         .returning();
+      const channelId = must(channel, "saved channel").id;
+      const savedReceipt = must(receipt, "saved scalar semantic receipt");
+      const canonical = await saveHistoricalInbox(
+        occurrence,
+        authority,
+        projectId,
+        taskId,
+        "created",
+        savedReceipt.id,
+      );
+      await db.insert(integrationSubjects).values({
+        accountId: owner.accountId,
+        provider: "github",
+        connectionKey: occurrence.connectionKey,
+        subjectKey: canonical.subjectKey,
+        taskId,
+        canonicalDeliveryId: canonical.id,
+        handoff: "routed",
+        winningRevision: occurrence.subjectRevision,
+        winningContent: {
+          routingBasis: { revisionId, admittedAt: verifiedAt, sourceChannelId: channelId },
+        },
+      });
+      const replyTypes = ["github.comment.created"];
+      await db.insert(taskSubscriptions).values({
+        ...owner,
+        projectId,
+        taskId,
+        channelId,
+        loopId: must(loop, "saved loop").id,
+        loopRevisionId: revisionId,
+        triggerProvider: "github",
+        triggerConnectionKey: occurrence.connectionKey,
+        triggerEventTypes: replyTypes,
+        purpose: "continuation",
+        followupRow: "replies",
+        keyScope: scopedKey(occurrence, "conversation", "issue_comment"),
+        key: must(occurrence.conversationKey, "saved conversation"),
+        acceptance: { eventTypes: replyTypes },
+      });
+      await db.insert(projectSerials).values({ projectId, kind: "task", value: 1 });
       return {
         ...event,
         taskId,
         revisionId,
-        channelId: must(channel, "saved channel").id,
-        receipt: must(receipt, "saved scalar semantic receipt"),
+        channelId,
+        receipt: savedReceipt,
       };
     }
 
@@ -3396,43 +3530,12 @@ describePostgres("project remote storage", () => {
       }).find(({ eventClass }) => eventClass === "fresh"),
       "saved comment occurrence",
     );
-    const subjectKey = must(comment.subjectKey, "saved comment subject");
-    const [inbox] = await db
-      .insert(integrationInbox)
-      .values({
-        accountId: owner.accountId,
-        provider: comment.provider,
-        connectionKey: comment.connectionKey,
-        occurrenceId: comment.occurrenceId,
-        payloadHash: comment.payloadHash,
-        taskId: prior.taskId,
-        eventClass: "fresh",
-        eventType: comment.envelope.type,
-        eventSubtype: comment.envelope.subtype,
-        subjectKey,
-        conversationKey: comment.conversationKey,
-        subjectRevision: comment.subjectRevision,
-        routingKeys: comment.routingKeys,
-        actor: comment.envelope.actor,
-        envelope: comment.envelope,
-        payload: comment.payload,
-        receivedAt: comment.receivedAt,
-        accessTarget: { kind: forgeAuthorityKind("github"), frozen: commentAuthority },
-      })
-      .returning();
-    const deliveryId = crypto.randomUUID();
-    await first.query(
-      `INSERT INTO integration_inbox_deliveries
-         (id, inbox_id, account_id, task_id, status, settled_at, subject_key)
-       VALUES ($1,$2,$3,$4,'settled',$5,$6)`,
-      [
-        deliveryId,
-        must(inbox, "saved comment inbox").id,
-        owner.accountId,
-        prior.taskId,
-        verifiedAt,
-        subjectKey,
-      ],
+    const { id: deliveryId, subjectKey } = await saveHistoricalInbox(
+      comment,
+      commentAuthority,
+      owner.projectId,
+      prior.taskId,
+      "followup",
     );
     const [agent] = await db
       .insert(agents)
@@ -3454,6 +3557,7 @@ describePostgres("project remote storage", () => {
       payload: legacyComment.comment.body,
       kind: "integration_delivery",
       integrationDeliveryId: deliveryId,
+      dispatchGuard: { kind: "integration_input", slotId: null, deliveryId, staged: false },
     });
     const [legacySlot] = await db
       .insert(integrationSubjects)
@@ -4009,7 +4113,7 @@ describePostgres("project remote storage", () => {
   }
 
   async function assertSignedRemoteRouting(baseMode: "trigger head" | "frozen default") {
-    await usePublishedPrefix();
+    await resetToPublishedPrefix();
     stubFakeGithubAppEnv(vi.stubEnv);
     const mint = vi
       .spyOn(getForgeTokenMinter(), "mintInstallationToken")
@@ -4504,7 +4608,14 @@ describePostgres("project remote storage", () => {
       expect((await direct("pull_request", siblingPr, "wrong-repo-on-original-route")).status).toBe(
         404,
       );
-      expect(await processFreshForge("github.pr.updated")).toBe(2);
+      // Stop after materialization but before dispatch to exercise durable first-start replay.
+      const stopAtStart = vi.spyOn(routedStart, "startRoutedTask").mockResolvedValue("skipped");
+      try {
+        expect(await processFreshForge("github.pr.updated")).toBe(2);
+        expect(stopAtStart).toHaveBeenCalledTimes(2);
+      } finally {
+        stopAtStart.mockRestore();
+      }
       const afterRouting = await db
         .select()
         .from(tasks)
@@ -4624,29 +4735,23 @@ describePostgres("project remote storage", () => {
         return assignments;
       }
       async function launchRoutes() {
-        const execution = process.env.UNC_TASK_REPOSITORY_EXECUTION;
-        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
-        try {
-          for (const [ref] of routes) {
-            const task = routeTask(ref.remoteId);
-            const work: DeferredPostCommitWork[] = [];
-            expect(await deferredPostCommitWork.run(work, () => startRoutedTask(db, task.id))).toBe(
-              "started",
-            );
-            for (const job of work) await job.run(db);
-          }
-          const assignments = await checkLaunchedRoutes();
-          const originalReplay = await direct("pull_request", originalPr, prId);
-          const siblingReplay = await native("pull_request", siblingPr, prId);
-          const pending = await processFreshForge("github.pr.updated");
-          expect(await checkLaunchedRoutes()).toEqual(assignments);
-          expect(pending).toBe(0);
-          for (const response of [originalReplay, siblingReplay]) {
-            expect(response.status).toBe(200);
-            expect(await response.json()).toEqual({ status: "duplicate" });
-          }
-        } finally {
-          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", execution);
+        for (const [ref] of routes) {
+          const task = routeTask(ref.remoteId);
+          const work: DeferredPostCommitWork[] = [];
+          expect(await deferredPostCommitWork.run(work, () => startRoutedTask(db, task.id))).toBe(
+            "started",
+          );
+          for (const job of work) await job.run(db);
+        }
+        const assignments = await checkLaunchedRoutes();
+        const originalReplay = await direct("pull_request", originalPr, prId);
+        const siblingReplay = await native("pull_request", siblingPr, prId);
+        const pending = await processFreshForge("github.pr.updated");
+        expect(await checkLaunchedRoutes()).toEqual(assignments);
+        expect(pending).toBe(0);
+        for (const response of [originalReplay, siblingReplay]) {
+          expect(response.status).toBe(200);
+          expect(await response.json()).toEqual({ status: "duplicate" });
         }
       }
       if (useFrozenDefault) {
