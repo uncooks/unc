@@ -3,6 +3,7 @@
 // circular import hand first-start the unmocked check.
 import { executeCanonicalFirstStart } from "@/server/task-state/seams/first-start";
 import {
+  PINNED_START_BRANCH_CHECK_CAPABILITY,
   REPOSITORY_BOUND_PROVISION_CAPABILITIES,
   type RuntimeCommandBody,
 } from "@/server/runtime/protocol";
@@ -69,6 +70,9 @@ import { RuntimeRequiredError } from "@/server/git/runtime-required";
 import { GithubAppAdministrationReadRequiredError, GitProviderError } from "@/server/git/errors";
 import { isTransientProviderError } from "@/server/external-failure/classify";
 import { RuntimeGitProvider } from "@/server/git/provider";
+import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
+import { GithubAppApiError } from "@/server/git/github-app/client";
+import { CommandAckLostError } from "@/server/runtime/command-errors";
 import * as branchCredentials from "@/server/git/e2e-branch-operations";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -283,6 +287,135 @@ async function seedPinnedInstallation(
 }
 
 describe("first-start durable admission", () => {
+  it.each([
+    ["split", undefined, false],
+    ["missing", undefined, false],
+    ["existenceOnly", undefined, null],
+    ["signingOnly", "GitHub App", false],
+    ["neither", "GitHub App", null],
+    ["mixed", "signing policy credential", true],
+    ["unauthorized", "Rejected", null],
+    ["lost", "outcome is unconfirmed", null],
+    ["superseded", "could not be confirmed yet", null],
+  ] as const)("checks GitHub App Start with one frame (%s)", async (mode, refusal, stored) => {
+    const { db, pglite } = await createTestDatabase();
+    const mint = vi
+      .spyOn(getForgeTokenMinter(), "mintInstallationToken")
+      .mockImplementation(async (_installation, options) => {
+        const signing = options?.permissions?.administration === "read";
+        if (!signing && (mode === "signingOnly" || mode === "neither"))
+          throw new GithubAppApiError("mint", 422);
+        return {
+          token: signing ? "test-signing-token" : "test-existence-token",
+          expiresAt: new Date(Date.now() + 60_000),
+          repositorySelection: "selected",
+          repositoryIds: [7],
+          permissions:
+            signing && (mode === "existenceOnly" || mode === "neither")
+              ? { metadata: "read" }
+              : { ...options?.permissions },
+        };
+      });
+    const send = checkedSpyOn(commands, "sendRuntimeCommand");
+    try {
+      const { s, input } = await fixture(db);
+      const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+      const selected = await readTaskExecutionRepository(db, present(task));
+      if (selected.kind !== "pinned") throw new Error("Missing test pin");
+      await seedPinnedInstallation(db, s.accountId, "7", "o/r", { administration: true });
+      expect((await requireRemoteSelection(db, selected.ref)).anchor.kind).toBe("github_app");
+      const capabilities = [
+        ...REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+        PINNED_START_BRANCH_CHECK_CAPABILITY,
+      ];
+      await connectTestRuntime(db, input.runtimeId, {
+        session: registerStubRuntimeSocket(input.runtimeId, capabilities),
+      });
+      const rules = and(
+        eq(projectBranchRules.remoteId, selected.ref.remoteId),
+        eq(projectBranchRules.branch, selected.baseBranch),
+      );
+      send.mockImplementation(async (...args) => {
+        const ack = await acceptRuntimeCommand(...args);
+        if (mode === "lost")
+          throw new CommandAckLostError({
+            runtimeId: input.runtimeId,
+            commandId: ack.commandId,
+            commandType: "ProviderOp",
+            dispatchedAt: new Date(),
+            message: "timeout",
+          });
+        if (mode === "superseded")
+          await db
+            .update(projectBranchRules)
+            .set({ checkedAt: new Date(Date.now() + 1000) })
+            .where(rules);
+        return {
+          ...ack,
+          result:
+            mode === "unauthorized"
+              ? {
+                  ok: false,
+                  error: { class: "unauthorized", httpStatus: 401, message: "Rejected" },
+                }
+              : {
+                  ok: true,
+                  value: {
+                    signing:
+                      mode === "existenceOnly"
+                        ? null
+                        : {
+                            ok: true,
+                            value: {
+                              requiresSignedCommits: mode === "mixed",
+                              ...(mode === "mixed" ? { credentialRejected: true } : {}),
+                            },
+                          },
+                    existence:
+                      mode === "signingOnly"
+                        ? null
+                        : { ok: true, value: { exists: mode !== "missing" } },
+                  },
+                },
+        };
+      });
+      const check = () => present(baseBranch.actualCheck)(db, selected, input.runtimeId);
+      if (refusal) await expect(check()).rejects.toThrow(refusal);
+      else await expect(check()).resolves.toEqual({ exists: mode !== "missing" });
+      if (mode === "neither") expect(send).not.toHaveBeenCalled();
+      else {
+        expect(send).toHaveBeenCalledOnce();
+        const [runtimeId, command] = present(send.mock.calls[0]);
+        expect(runtimeId).toBe(input.runtimeId);
+        expect(command).toMatchObject({
+          type: "ProviderOp",
+          repoUrl: selected.repoUrl,
+          op: {
+            type: "checkStartBranch",
+            expectedRepositoryId: "7",
+            branch: selected.baseBranch,
+            credentialMode: mode === "signingOnly" || mode === "existenceOnly" ? mode : "split",
+          },
+        });
+        if (command.type !== "ProviderOp") throw new Error("Missing provider command");
+        if (mode === "signingOnly" || mode === "existenceOnly")
+          expect(command.existenceToken).toBeUndefined();
+        else expect(command.existenceToken).not.toEqual(command.token);
+      }
+      expect(mint.mock.calls.map(([, options]) => options?.permissions)).toEqual([
+        { metadata: "read", administration: "read" },
+        { metadata: "read", contents: "read" },
+      ]);
+      expect(await db.select().from(projectBranchRules).where(rules)).toMatchObject([
+        { requiresSignedCommits: stored },
+      ]);
+    } finally {
+      send.mockRestore();
+      mint.mockRestore();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("uses the saved repository and arms only explicitly authorized goal provisioning after a default switch", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
@@ -534,6 +667,8 @@ describe("first-start durable admission", () => {
         .spyOn(RuntimeGitProvider.prototype, "pushBranch")
         .mockRejectedValue(new GitProviderError("Unauthorized", 401, "unauthorized"));
       try {
+        if (!baseBranch.actual) throw new Error("Missing actual branch provision");
+        vi.mocked(ensureSelectedBaseBranchAvailable).mockImplementation(baseBranch.actual);
         await runEffectSweep(db, { effectIds: [provision.id] });
         const [failed] = await db
           .select()
