@@ -1691,6 +1691,10 @@ export async function applyLockedValidationCancellation(
         status: "cancelled",
         settlementReason: request.reason,
         settledAt: now,
+        // An obsolete-target repair needs a running round. A leased callback
+        // still owns its deadline until token-guarded completion or recovery.
+        repairDueAt: sql`CASE WHEN ${validationRounds.repairClaimToken} IS NULL
+          THEN NULL ELSE ${validationRounds.repairDueAt} END`,
         ...(request.replanning ? { noticeSentAt: now } : {}),
         ...(request.replay
           ? {

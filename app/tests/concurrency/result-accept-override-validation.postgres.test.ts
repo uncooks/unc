@@ -17,8 +17,10 @@ import {
   resultItems,
   resultAttempts,
   tasks,
+  taskStates,
   todos,
   validations,
+  validationRounds,
   resultMemberMergeCommands,
 } from "@/server/db/schema";
 import { reportFinding } from "@/server/engine/findings";
@@ -54,6 +56,9 @@ import { deadlockCount } from "../helpers/postgres-lock-probes";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import { completeValidationPass } from "@/server/engine/validation";
 import { openRound } from "@/server/engine/validation-rounds";
+import { sweepObsoleteValidationRounds } from "@/server/engine/validation-cancellation-repair";
+import { claimDueRows, completeDueRow, defineDueClaim } from "@/server/scheduler/due-work";
+import { validationRepairColumns } from "@/server/scheduler/due-work-columns";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { CommandAckLostError } from "@/server/runtime/command-errors";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
@@ -415,6 +420,116 @@ describePostgres("Result decisions override running validation", () => {
     );
     return row?.state;
   }
+
+  function exactRepairClaim(roundId: string) {
+    return defineDueClaim({
+      ...validationRepairColumns,
+      name: "obsolete-validation-round-repair",
+      extraPredicate: eq(validationRounds.id, roundId),
+    });
+  }
+
+  async function repairOwnership(roundId: string) {
+    const [row] = await seed.db
+      .select({
+        status: validationRounds.status,
+        dueAt: validationRounds.repairDueAt,
+        token: validationRounds.repairClaimToken,
+        until: validationRounds.repairClaimUntil,
+      })
+      .from(validationRounds)
+      .where(eq(validationRounds.id, roundId));
+    return row;
+  }
+
+  it("retires unleased obsolete-round demand in the accepting transaction", async () => {
+    const f = await runningRound();
+    expect(await repairOwnership(f.roundId)).toMatchObject({
+      status: "running",
+      dueAt: expect.any(Date) as unknown,
+      token: null,
+    });
+    await acceptAsMember(f);
+    expect(await repairOwnership(f.roundId)).toEqual({
+      status: "cancelled",
+      dueAt: null,
+      token: null,
+      until: null,
+    });
+    const [clock] = await env.readCommitted<{ now: Date }>("SELECT now()");
+    await expect(
+      claimDueRows(validator.db, exactRepairClaim(f.roundId), { now: clock!.now, limit: 1 }),
+    ).resolves.toEqual([]);
+  });
+
+  it("preserves a repair claim that commits while acceptance waits on the round", async () => {
+    const f = await runningRound();
+    const [clock] = await env.readCommitted<{ now: Date }>("SELECT now()");
+    const leaseReady = barrier();
+    const releaseClaim = barrier();
+    const claiming = validator.db.transaction(async (tx) => {
+      const [row] = await claimDueRows(tx, exactRepairClaim(f.roundId), {
+        now: clock!.now,
+        limit: 1,
+      });
+      if (!row?.repairClaimToken) throw new Error("expected an exact repair claim");
+      leaseReady.release();
+      await releaseClaim.wait;
+      return row;
+    });
+    let accepting: ReturnType<typeof acceptAsMember> | undefined;
+    try {
+      await Promise.race([leaseReady.wait, claiming]);
+      accepting = acceptAsMember(f);
+      expect(await env.waitUntilBlocked(decider)).toContain(validator.pid);
+    } finally {
+      releaseClaim.release();
+    }
+    const row = await claiming;
+    await accepting;
+    const token = row.repairClaimToken!;
+    expect(await repairOwnership(f.roundId)).toEqual({
+      status: "cancelled",
+      dueAt: row.repairDueAt,
+      token,
+      until: row.repairClaimUntil,
+    });
+    await expect(
+      sweepObsoleteValidationRounds(validator.db, { roundId: row.id, claimToken: token }),
+    ).resolves.toEqual({ repairedRoundIds: [] });
+    await expect(
+      completeDueRow(validator.db, { ...validationRepairColumns, id: row.id, token }),
+    ).resolves.toBe(true);
+    expect(await repairOwnership(f.roundId)).toEqual({
+      status: "cancelled",
+      dueAt: null,
+      token: null,
+      until: null,
+    });
+  });
+
+  it("still repairs a claimed running round with an obsolete target", async () => {
+    const f = await runningRound();
+    await seed.db
+      .update(taskStates)
+      .set({ phase: "execute", assessMode: "none" })
+      .where(eq(taskStates.taskId, f.task.taskId));
+    const [clock] = await env.readCommitted<{ now: Date }>("SELECT now()");
+    const [row] = await claimDueRows(validator.db, exactRepairClaim(f.roundId), {
+      now: clock!.now,
+      limit: 1,
+    });
+    if (!row?.repairClaimToken) throw new Error("expected an exact repair claim");
+    const token = row.repairClaimToken;
+    await expect(
+      sweepObsoleteValidationRounds(validator.db, { roundId: row.id, claimToken: token }),
+    ).resolves.toEqual({ repairedRoundIds: [f.roundId] });
+    expect(await repairOwnership(f.roundId)).toMatchObject({ status: "cancelled", token });
+    await expect(
+      completeDueRow(validator.db, { ...validationRepairColumns, id: row.id, token }),
+    ).resolves.toBe(true);
+    expect(await repairOwnership(f.roundId)).toMatchObject({ dueAt: null, token: null });
+  });
 
   it.each(ORDERS)("serializes a member accept with the round's settlement, %s", async (order) => {
     const f = await runningRound();
