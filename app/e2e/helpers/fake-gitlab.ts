@@ -842,6 +842,22 @@ export async function startFakeGitLabProvider(
       return mr;
     }
 
+    function pipelineView(fixture: FakeGitLabPipeline) {
+      return {
+        id: fixture.id,
+        sha: fixture.sha,
+        source: "push",
+        ref:
+          mergeRequests.find((mr) => branchHead(mr.source_branch) === fixture.sha)?.source_branch ??
+          "main",
+        status:
+          fixture.status ??
+          fixture.jobs.find((job) => job.status === "failed")?.status ??
+          fixture.jobs.find((job) => job.status === "running")?.status ??
+          "success",
+      };
+    }
+
     function mergeRequestView(mr: FakeGitLabMergeRequest) {
       const sha = mr.state === "merged" ? mr.sha : branchHead(mr.source_branch);
       if (!sha) throw new Error(`Source branch missing: ${mr.source_branch}`);
@@ -1759,19 +1775,47 @@ export async function startFakeGitLabProvider(
             body,
             200,
             response,
-            matches.slice((page - 1) * 100, page * 100).map((fixture) => ({
-              id: fixture.id,
-              sha: fixture.sha,
-              source: "push",
-              ref:
-                mergeRequests.find((mr) => branchHead(mr.source_branch) === fixture.sha)
-                  ?.source_branch ?? "main",
-              status:
-                fixture.status ??
-                fixture.jobs.find((job) => job.status === "failed")?.status ??
-                fixture.jobs.find((job) => job.status === "running")?.status ??
-                "success",
-            })),
+            matches.slice((page - 1) * 100, page * 100).map(pipelineView),
+          );
+          return;
+        }
+
+        const pipelineDetail = new RegExp(`^${PROJECT_API_PATH}/pipelines/([1-9][0-9]*)$`).exec(
+          requestPath,
+        );
+        if (method === "GET" && pipelineDetail && hasPrivateToken(request) && body === null) {
+          const fixture = pipelines.get(Number(pipelineDetail[1]));
+          record(
+            method,
+            requestPath,
+            body,
+            fixture ? 200 : 404,
+            response,
+            fixture ? { ...pipelineView(fixture), tag: false } : { message: "404 Not found" },
+          );
+          return;
+        }
+
+        const commit = new RegExp(`^${PROJECT_API_PATH}/repository/commits/([a-f0-9]{40})$`).exec(
+          requestPath,
+        );
+        if (method === "GET" && commit && hasPrivateToken(request) && body === null) {
+          const sha = commit[1] ?? "";
+          const parents = spawnSync(
+            "git",
+            ["-C", bareRepository, "show", "-s", "--format=%P", sha],
+            { encoding: "utf8" },
+          );
+          if (parents.error) throw parents.error;
+          record(
+            method,
+            requestPath,
+            body,
+            parents.status === 0 ? 200 : 404,
+            response,
+            parents.status === 0
+              ? { id: sha, parent_ids: parents.stdout.trim().split(" ").filter(Boolean) }
+              : { message: "404 Commit Not Found" },
           );
           return;
         }
