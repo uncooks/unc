@@ -19,7 +19,6 @@ import type { ConnectionTargetSql } from "@/server/git/connection-target";
 import { gitlabBotCoverageSource } from "./gitlab-bot/coverage";
 
 export type { ConnectionTargetSql } from "@/server/git/connection-target";
-export { coverageIntegrationEligibleSql } from "@/server/git/connection-target";
 
 export interface CoverageCandidate {
   kind: CoverageSourceKind;

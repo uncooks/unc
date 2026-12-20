@@ -60,11 +60,6 @@ vi.mock("@/server/engine/worktree-cleanup", () => ({
   cleanupTaskWorktrees: vi.fn(() => Promise.resolve()),
 }));
 
-vi.mock("@/server/git/provider", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/git/provider")>()),
-  createGitProviderForProject: vi.fn(),
-}));
-
 vi.mock("@/server/runtime/connection", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
   isRuntimeConnected: vi.fn(() => true),

@@ -1,6 +1,7 @@
 import { POST } from "@/app/api/webhooks/[projectId]/[remoteId]/route";
 import type { JsonObject } from "@/lib/json-value";
 import { setTestDb } from "@/server/db/client";
+import { RuntimeGitProvider } from "@/server/git/provider";
 import {
   agents,
   artifacts,
@@ -35,22 +36,16 @@ import {
 import { defaultProjectRemote } from "@/server/git/project-remotes";
 import { seedProjectGitToken } from "../helpers/secrets";
 
-const providerReads = vi.hoisted(() => ({
-  logs: vi.fn(() => Promise.resolve({ annotations: [], logText: "error: secret log" })),
-}));
-vi.mock("@/server/git/provider", async () => ({
-  ...(await vi.importActual<typeof import("@/server/git/provider")>("@/server/git/provider")),
-  createGitProviderForProject: vi.fn(() => ({
-    getCheckRunDetails: providerReads.logs,
-    listFiles: vi.fn(() => Promise.resolve({ files: [], truncated: false })),
-    listOpenMergeRequests: vi.fn(() => Promise.resolve([])),
-  })),
-}));
+const checkRunDetails = vi.fn(() =>
+  Promise.resolve({ annotations: [], logText: "error: fixture log" }),
+);
 beforeEach(() => {
   process.env.VITEST = "true";
-  providerReads.logs.mockClear();
+  checkRunDetails.mockClear();
+  vi.spyOn(RuntimeGitProvider.prototype, "getCheckRunDetails").mockImplementation(checkRunDetails);
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   setTestDb(null);
 });
 const HEAD = "a".repeat(40);
@@ -130,7 +125,7 @@ async function assertNoLegacyDelivery(db: TestDb, taskId: string) {
       (row) => row.eventType === "SystemInput",
     ),
   ).toHaveLength(0);
-  expect(providerReads.logs).not.toHaveBeenCalled();
+  expect(checkRunDetails).not.toHaveBeenCalled();
 }
 
 describe("registered CI state facts leave delivery to loops", () => {
