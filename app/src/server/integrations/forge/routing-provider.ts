@@ -1,25 +1,13 @@
 import { createForgeChannelRead } from "./channel-read";
-import { decideDeliveredCi, prepareDeliveredCiReview } from "./ci-settle";
-import { applicableForgeAutomation, currentForgeConnection } from "./automation";
 import { forgeMutationStaging } from "./mutation-staging";
-import { forgeFrozenAuthoritySchema } from "./contracts";
 import { resolveForgeInputRecipient } from "./input-recipient";
-import { registerGitProviderHooks } from "@/server/git/ci-observation";
-import { onCiObserved } from "./ci-demand";
-import { freezeForgeConnection, revalidateForgeConnection } from "./authority";
-import { forgeConnectionKey } from "./contracts";
-import { RoutingRetry } from "../routing/settlement";
 import { createForgeRoutingRuntimeClient } from "./runtime-client";
 import { remoteRoutingEvidence, checkFrozenForgeDestination } from "./remote-routing";
 import { createForgeOutbound } from "./outbox-handlers";
 import { createForgeChannelKinds } from "./channel-kinds";
 import { createForgePrivateAccess } from "./private-access";
 import { and, eq, inArray } from "drizzle-orm";
-import { projects, tasks } from "@/server/db/schema";
-import { evaluateRoutingDecision } from "../routing/decision";
-import { senderLinkUnavailableReason } from "../routing/sender-linking";
-import { formatConditionFailure } from "../routing/template-language/conditions";
-import { readSubject } from "../routing/mutations";
+import { projects } from "@/server/db/schema";
 import type { ForgeNormalizationContext } from "./normalize";
 import type { AppDb } from "@/server/db/client";
 import {
@@ -44,12 +32,7 @@ import {
   inboxForgeRoutingAuthority,
 } from "./sender";
 import { forgeSenderLinkingAvailable } from "./sender-linking";
-import { applyForgeStateFact, runForgeStateFactPostCommit } from "./state-facts";
-import {
-  FORGE_SEED_CATALOG_VERSION,
-  createForgeSeedLoops,
-  createForgeSeedTargetLister,
-} from "./loop-seeds";
+import { FORGE_SEED_CATALOG_VERSION, createForgeSeedLoops } from "./loop-seeds";
 import { resolveForgeProjectDesignation } from "./project-designation";
 
 export interface ForgeRoutingComposition {
@@ -81,37 +64,6 @@ export function createForgeRoutingProvider(
     eventTypes,
     channelKinds: deps.channelKinds,
     connectionUser: deps.identityPrompt,
-    async resolvePublicationFence(db, { project, connection }) {
-      if (!project.repoUrl || !project.forgeRepoId || project.gitProvider !== provider) return null;
-      const url = new URL(project.repoUrl);
-      const frozen = await freezeForgeConnection(db, {
-        accountId: project.accountId,
-        projectId: project.id,
-        provider,
-        repository: {
-          host: url.host,
-          id: project.forgeRepoId,
-          url: project.repoUrl,
-          fullPath: url.pathname
-            .replace(/^\//, "")
-            .replace(/\/+$/, "")
-            .replace(/\.git$/i, ""),
-        },
-        config: connection.integrationId
-          ? { via: "installation", integrationId: connection.integrationId }
-          : { via: "pat", projectId: project.id },
-      });
-      if (!frozen) return null;
-
-      return {
-        accountId: project.accountId,
-        connectionKey: forgeConnectionKey(provider, frozen.config),
-        async fence(tx) {
-          if (!(await revalidateForgeConnection(tx, frozen, project.id)))
-            throw new RoutingRetry("connection_changed");
-        },
-      };
-    },
     mutationStaging: forgeMutationStaging,
     passiveContextOriginalEventType(inbox) {
       if (inbox.eventClass !== "input_mutation") return null;
@@ -130,7 +82,7 @@ export function createForgeRoutingProvider(
         }))
       );
     },
-    async routingAvailability(tx, { inbox, delivery, prepared, senderLinkingUnavailable }) {
+    async routingAvailability(tx, { inbox }) {
       const remote = remoteRoutingEvidence(inbox);
       if (remote) {
         const owner = remote.routing.owner;
@@ -143,86 +95,8 @@ export function createForgeRoutingProvider(
         }
         return "forge_automation_not_configured";
       }
-      const frozen = forgeFrozenAuthoritySchema.safeParse(inbox.accessTarget.frozen);
-      if (!frozen.success) return null;
-      const eligible = await eligibleForgeProjects(tx, frozen.data, false);
-      const configured = async (id: string) => {
-        const current = await currentForgeConnection(tx, id);
-        return Boolean(
-          current &&
-          applicableForgeAutomation(current.project.forgeAutomation, current) &&
-          current.host === frozen.data.repository.host &&
-          current.repositoryId === frozen.data.repository.id &&
-          current.connectionKey === inbox.connectionKey,
-        );
-      };
-      if (inbox.eventClass === "input_mutation" && inbox.subjectKey) {
-        const subject = await readSubject(tx, inbox);
-        if (subject?.taskId) {
-          const [owner] = await tx
-            .select({ projectId: tasks.projectId })
-            .from(tasks)
-            .where(eq(tasks.id, subject.taskId));
-          return owner && eligible.includes(owner.projectId) && (await configured(owner.projectId))
-            ? null
-            : "forge_automation_not_configured";
-        }
-        if (delivery.routingTrace.some((entry) => entry.step === "project_selection"))
-          return "forge_automation_not_configured";
-        // Only the selected project authorizes ownerless staging, never another
-        // eligible project. The staging transaction repeats this check under locks.
-        if (delivery.createProjectId)
-          return eligible.includes(delivery.createProjectId) &&
-            (await configured(delivery.createProjectId))
-            ? null
-            : "forge_automation_not_configured";
-      }
-      if (!eligible.length) return null;
-      if (prepared && (inbox.eventClass === "fresh" || inbox.eventClass === "state_fact")) {
-        // Shared planning selects claims and mixed create/follow-up priority before
-        // destination preflight checks activation. Unselected candidates cannot veto it.
-        const plan = await evaluateRoutingDecision(tx, delivery, inbox, {
-          beforeIdentity: true,
-          senderLinkingUnavailable,
-        });
-        if (plan.reason === "forge_automation_not_configured") return plan.reason;
-        const catalogMiss =
-          plan.decision === "ignored" &&
-          !plan.candidate &&
-          !plan.targetTaskId &&
-          ([
-            "no_loop",
-            "no_match",
-            "no_create_project",
-            "loop_disabled",
-            senderLinkUnavailableReason,
-          ].includes(plan.reason ?? "") ||
-            plan.conditionResults.some(
-              (result) => !result.matched && plan.reason === formatConditionFailure(result),
-            ));
-        if (catalogMiss) {
-          // A catalog miss has no destination preflight. The canonical subject owner
-          // precedes the frozen create/default selection, never unrelated candidates.
-          const subject = inbox.subjectKey ? await readSubject(tx, inbox) : null;
-          const [owner] = subject?.taskId
-            ? await tx
-                .select({ projectId: tasks.projectId })
-                .from(tasks)
-                .where(eq(tasks.id, subject.taskId))
-            : [];
-          const projectId = owner?.projectId ?? delivery.createProjectId;
-          if (projectId && eligible.includes(projectId) && !(await configured(projectId)))
-            return "forge_automation_not_configured";
-        }
-        return null;
-      }
-      // Preparation may discover an owner; an eligible project's activation permits
-      // that read-only work, not delivery to any other project.
-      for (const id of eligible) if (await configured(id)) return null;
       return "forge_automation_not_configured";
     },
-    prepareOwnerInput: prepareDeliveredCiReview,
-    onOwnerInput: decideDeliveredCi,
     supportsPendingIdentity: true,
     resolveSender: resolveForgeSender,
     permissionWitness: createForgePermissionWitness(deps.clientFactory),
@@ -237,18 +111,14 @@ export function createForgeRoutingProvider(
         ? { refused: payload.data.routingRefusal }
         : { ok: true };
     },
-    applyStateFact: applyForgeStateFact,
-    runStateFactPostCommit: runForgeStateFactPostCommit,
     seedCatalogVersion: FORGE_SEED_CATALOG_VERSION,
     seedLoops: createForgeSeedLoops(provider),
-    listSeedTargets: createForgeSeedTargetLister(provider),
   };
 }
 export function registerForgeRoutingProvider(
   provider: ForgeProvider,
   deps: ForgeRoutingComposition = defaultForgeRoutingComposition(provider),
 ): void {
-  registerGitProviderHooks(provider, { onCiObserved });
   if (listIntegrationProviders().some((entry) => entry.id === provider)) return;
   registerAuthorityKind(createForgeRepositoryAuthority(provider));
   registerIntegrationProvider(createForgeRoutingProvider(provider, deps));
