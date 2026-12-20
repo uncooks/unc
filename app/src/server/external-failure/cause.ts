@@ -120,14 +120,22 @@ export function repositoryScopeKey(input: {
     : `repo-url:${url}`;
 }
 const repositoryRemotes = alias(projectGitRemotes, "external_repository_remote");
+/** Storage reserves case variants; provider identity keeps GitLab path casing. */
+function repositoryIdentitySql(): SQL {
+  const storedPath = sql`regexp_replace(regexp_replace(${repositoryRemotes.repoUrl}, '^https?://[^/]+', '', 'i'), '(\\.git)?/*$', '', 'i')`;
+  return sql`substring(${repositoryRemotes.origin} from '^https?://([^/]+)')
+    || CASE WHEN ${repositoryRemotes.gitProvider} = 'github' THEN lower(${storedPath}) ELSE ${storedPath} END`;
+}
 function repositoryRemotePredicate(
   key: ExternalSqlCauseKey,
   projectId?: string | SQL<string | null> | null,
 ): SQL {
   return sql`${repositoryRemotes.accountId} = ${key.accountId}
     AND (${repositoryRemotes.gitProvider} = ${key.system} OR ${key.system} = 'git')
-    AND ${repositoryRemotes.repoUrlKey} = substr(${key.scopeKey}, 10)
-    AND ${repositoryRemotes.state} = 'attached'
+    AND ${repositoryRemotes.repoUrlKey} = lower(substr(${key.scopeKey}, 10))
+    AND ${repositoryIdentitySql()} = substr(${key.scopeKey}, 10)
+    AND (${repositoryRemotes.state} = 'attached' OR
+      (${repositoryRemotes.state} = 'quarantined' AND ${repositoryRemotes.forgeRepoId} IS NULL))
     AND ${repositoryRemotes.repositoryConflictRevision} IS NULL
     ${projectId != null ? sql`AND (${projectId}::text IS NULL OR ${repositoryRemotes.projectId} = ${projectId})` : sql``}`;
 }
@@ -137,7 +145,7 @@ function repositoryProvenanceSql(
 ): SQL {
   return sql`CASE WHEN ${key.scopeKey} LIKE 'repo-url:%' AND ${key.system} IN ('github', 'gitlab', 'git') THEN (SELECT coalesce(jsonb_agg(jsonb_build_object(
     'projectId', ${repositoryRemotes.projectId}, 'remoteId', ${repositoryRemotes.id}, 'accountId', ${repositoryRemotes.accountId},
-    'provider', ${repositoryRemotes.gitProvider}, 'canonicalUrl', ${repositoryRemotes.repoUrlKey},
+    'provider', ${repositoryRemotes.gitProvider}, 'canonicalUrl', ${repositoryIdentitySql()},
     'remoteScopeGeneration', ${repositoryRemotes.forgeAutomationEpoch},
     'forgeRepoId', ${repositoryRemotes.forgeRepoId}) ORDER BY ${repositoryRemotes.projectId}, ${repositoryRemotes.id}), '[]'::jsonb)
     FROM ${projectGitRemotes} AS ${repositoryRemotes}
@@ -238,23 +246,23 @@ async function lockRepositoryProvenance(tx: AppDbOrTx, admission: ExternalAdmiss
   if (!project) return null;
   const [remote] = await tx
     .select({
-      repoUrl: projectGitRemotes.repoUrl,
-      forgeRepoId: projectGitRemotes.forgeRepoId,
+      repoUrl: repositoryRemotes.repoUrl,
+      forgeRepoId: repositoryRemotes.forgeRepoId,
     })
-    .from(projectGitRemotes)
+    .from(repositoryRemotes)
     .where(
       and(
-        eq(projectGitRemotes.id, scope.remoteId),
-        eq(projectGitRemotes.projectId, scope.projectId),
-        eq(projectGitRemotes.accountId, scope.accountId),
-        eq(projectGitRemotes.gitProvider, scope.provider),
-        eq(projectGitRemotes.repoUrlKey, scope.canonicalUrl),
-        eq(projectGitRemotes.forgeAutomationEpoch, scope.remoteScopeGeneration),
-        eq(projectGitRemotes.state, "attached"),
-        isNull(projectGitRemotes.repositoryConflictRevision),
+        eq(repositoryRemotes.id, scope.remoteId),
+        eq(repositoryRemotes.projectId, scope.projectId),
+        eq(repositoryRemotes.accountId, scope.accountId),
+        eq(repositoryRemotes.gitProvider, scope.provider),
+        sql`${repositoryIdentitySql()} = ${scope.canonicalUrl}`,
+        eq(repositoryRemotes.forgeAutomationEpoch, scope.remoteScopeGeneration),
+        eq(repositoryRemotes.state, "attached"),
+        isNull(repositoryRemotes.repositoryConflictRevision),
         scope.forgeRepoId === null
           ? undefined
-          : eq(projectGitRemotes.forgeRepoId, scope.forgeRepoId),
+          : eq(repositoryRemotes.forgeRepoId, scope.forgeRepoId),
       ),
     )
     .for("no key update");

@@ -1127,6 +1127,7 @@ it("selects different repositories served by the same installation", () => {
     available: boolean,
   ): Parameters<typeof loopEventAvailability>[2][number] => ({
     key: "github_app:app",
+    provider: "github",
     label: id,
     authorityConfig: { ...authorityConfig, repository: { host: "github.com", id } },
     eventAvailability: {
