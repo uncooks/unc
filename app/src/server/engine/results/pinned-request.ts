@@ -9,6 +9,7 @@ import { pinnedProvider } from "@/server/git/remote-credentials";
 import { pullRequestBelongsToRepository } from "@/server/git/repo-url";
 import type { AppDb } from "@/server/db/client";
 import { withDbRetry } from "@/server/db/retry";
+import { withUnsentDispatchContention } from "@/server/task-state/effects/lock-contention";
 import type { PullRequestStatus, CreatePullRequestResult } from "@/server/git/schemas";
 import {
   preparePinnedFence,
@@ -227,7 +228,11 @@ export async function ensurePinnedRequest(
     await db.transaction((tx) => arbitrateRead(tx, o, proven));
     return { kind };
   };
-  let e = await db.transaction((tx) => pinnedEvidence(tx, f));
+  const prepare = (intent: "read" | "reserve") =>
+    withUnsentDispatchContention("pinned request journal preparation", () =>
+      db.transaction((tx) => pinnedEvidence(tx, f, intent)),
+    );
+  let e = await prepare("read");
   let text = "";
   if (e.kind === "empty") {
     const list = await pinnedAction(db, f, {}, "findPullRequests", (p) =>
@@ -235,7 +240,7 @@ export async function ensurePinnedRequest(
     );
     if (list.some((pr) => pr.state === "open")) return finish("blocked");
     text = await body();
-    e = await db.transaction((tx) => pinnedEvidence(tx, f, "reserve"));
+    e = await prepare("reserve");
   }
   let status: PullRequestStatus | null;
   if (e.kind === "known") {

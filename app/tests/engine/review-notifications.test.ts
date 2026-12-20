@@ -985,14 +985,7 @@ it("keeps the repo-less review grace but requires covered inventory for a pinned
   const { db, pglite } = await createTestDatabase();
   try {
     const scratch = await scaffoldTask(db, { withWorker: false, repository: false });
-    const code = await scaffoldTask(db, {
-      withWorker: false,
-      repository: {
-        repoUrl: "https://github.com/o/r",
-        defaultBranch: "main",
-        forgeRepoId: "123",
-      },
-    });
+    const code = await scaffoldTask(db, { withWorker: false });
     const { readRemoteAuthoritativeCiReadiness: ready } =
       await import("@/server/integrations/forge/ci-readiness");
     const now = new Date();
