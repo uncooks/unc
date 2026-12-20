@@ -14,7 +14,7 @@ import {
   agents,
   artifacts,
   credentialAccounts,
-  projects,
+  projectGitRemotes,
   events,
   integrationOutbox,
   projectSubscriptions,
@@ -27,8 +27,14 @@ import {
 import { UNTRUSTED_NOTICE } from "@/server/engine/messages/untrusted-input";
 import * as gitProvider from "@/server/git/provider";
 import { GitProviderError } from "@/server/git/errors";
-import { freezeForgeConnection } from "@/server/integrations/forge/authority";
-import { attachManualForgeChannel } from "../helpers/forge-routing";
+import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";
+import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
+import * as remoteCredentials from "@/server/git/remote-credentials";
+import { seedProjectGitToken } from "../helpers/secrets";
+import {
+  attachManualForgeChannel,
+  configureForgeAutomationFixture,
+} from "../helpers/forge-routing";
 import { forgeItemChannel } from "@/server/integrations/forge/items";
 import { MAX_WRITE_AGENT_FILE_BYTES } from "@/server/runtime/protocol";
 import {
@@ -36,7 +42,6 @@ import {
   runtimeMaterializationSchema,
 } from "@/server/mcp/runtime-materialization";
 import { fakeForgeClient, FORGE_TIME } from "../helpers/forge-routing";
-import { seedProjectGitToken } from "../helpers/secrets";
 import { createDocumentAsHuman } from "@/server/engine/documents";
 import { uiEventWireFromRow } from "@/server/ui/event-wire";
 import * as tracing from "@/server/tracing";
@@ -820,12 +825,13 @@ describe("channel tool presentation", () => {
 });
 
 async function forgeChannelFixture(db: AppDb, provider: "github" | "gitlab" = "github") {
-  const s = await scaffoldTask(db, { withWorker: false });
   const repoUrl = `https://${provider}.com/acme/api`;
-  await db
-    .update(projects)
-    .set({ repoUrl, gitProvider: provider, forgeRepoId: "7" })
-    .where(eq(projects.id, s.projectId));
+  const s = await scaffoldTask(db, {
+    withWorker: false,
+    repository: { repoUrl, forgeRepoId: "7" },
+  });
+  const remote = await defaultProjectRemote(db, s);
+  if (!remote) throw new Error("Missing fixture attachment");
   await seedProjectGitToken(db, s);
   await db
     .insert(credentialAccounts)
@@ -837,8 +843,8 @@ async function forgeChannelFixture(db: AppDb, provider: "github" | "gitlab" = "g
   vi.spyOn(gitProvider.RuntimeGitProvider.prototype, "readForgeItem").mockImplementation(
     client.readForgeItem,
   );
-  const factory = vi.spyOn(gitProvider, "createForgeRuntimeProvider");
-  return { s, repoUrl, client, factory, auth: await token(s, "coordinator") };
+  const factory = vi.spyOn(remoteCredentials, "createRemoteProvider");
+  return { s, remote, repoUrl, client, factory, auth: await token(s, "coordinator") };
 }
 
 const forgeAuthor = { id: "1", login: "same-login", name: "Same Name", bot: false };
@@ -893,7 +899,7 @@ function forgeReadResult(targetKind: "issue" | "pr" = "issue", number = 13) {
 function toolText(response: McpResponse, isError = false) {
   expect(response.error).toBeUndefined();
   if (isError) expect(response.result?.isError).toBe(true);
-  else expect(response.result?.isError).not.toBe(true);
+  else expect(response.result?.isError, response.result?.content?.[0]?.text).not.toBe(true);
   const content = response.result?.content?.[0];
   if (!content) throw new Error("Missing tool response");
   return content.text;
@@ -903,13 +909,8 @@ describe("forge channel browse and read", () => {
   it("shows attached IDs and round-trips a two-kind cursor outside a single untrusted list fence", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const { s, repoUrl, auth, client } = await forgeChannelFixture(db);
-      const frozen = await freezeForgeConnection(db, {
-        accountId: s.accountId,
-        projectId: s.projectId,
-        provider: "github",
-        repository: { id: "7", host: "github.com", fullPath: "acme/api", url: repoUrl },
-      });
+      const { s, remote, repoUrl, auth, client } = await forgeChannelFixture(db);
+      const frozen = await prepareForgeRemoteAuthority(db, { ...s, remoteId: remote.id });
       if (!frozen) throw new Error("Missing forge connection");
       const itemChannel = forgeItemChannel(frozen, { targetKind: "issue", number: 13 });
       const channelId = randomUUID();
@@ -1026,7 +1027,10 @@ describe("forge channel browse and read", () => {
       if (!list) throw new Error("Missing forge list fixture");
       client.listForgeItems.mockImplementation(async (args, opts) => {
         const result = await list(args, opts);
-        await db.update(projects).set({ forgeRepoId: "9" }).where(eq(projects.id, s.projectId));
+        await db
+          .update(projectGitRemotes)
+          .set({ forgeRepoId: "9" })
+          .where(eq(projectGitRemotes.projectId, s.projectId));
         return result;
       });
       expect(toolText(await callTool(auth, "list_channels", input), true)).toContain(
@@ -1104,7 +1108,7 @@ describe("forge channel browse and read", () => {
   it("refuses wrong repository URLs, confidential or missing items, unavailable forge access, and posting by ref", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const { s, repoUrl, auth, client, factory } = await forgeChannelFixture(db);
+      const { remote, repoUrl, auth, client, factory } = await forgeChannelFixture(db);
       const readError = async (channel: string) =>
         toolText(await callTool(auth, "read_channel", { channel }), true);
       for (const url of [
@@ -1142,10 +1146,8 @@ describe("forge channel browse and read", () => {
       expect(toolText(await callTool(auth, "list_channels", listInput), true)).toContain(
         "forge_not_connected",
       );
-      await db
-        .update(projects)
-        .set({ forgeRepoId: null, repoUrl: null })
-        .where(eq(projects.id, s.projectId));
+      await db.transaction((tx) => retireProjectRemote(tx, remote, "retiring"));
+      await db.transaction((tx) => retireProjectRemote(tx, remote, "retired"));
       expect(await readError("issue/13")).toContain("forge_not_connected");
       expect(toolText(await callTool(auth, "list_channels", listInput), true)).toContain(
         "forge_not_connected",
@@ -1160,12 +1162,18 @@ describe("forge channel browse and read", () => {
   it("queues an agent post against a manually attached forge channel, not a raw ref", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const { s, repoUrl, auth, client } = await forgeChannelFixture(db);
+      const { s, remote, repoUrl, auth, client } = await forgeChannelFixture(db);
       client.readForgeItem.mockResolvedValue(forgeReadResult());
+      const frozen = await configureForgeAutomationFixture(db, s);
       const { channelId } = await attachManualForgeChannel(db, {
         taskId: s.taskId,
         actorUserId: s.userId,
         url: repoUrl + "/issues/13",
+      });
+      const [channel] = await db.select().from(taskChannels).where(eq(taskChannels.id, channelId));
+      expect(channel?.coordinates).toMatchObject({
+        authority: frozen,
+        sourceAuthority: frozen,
       });
       const posted = await callTool(auth, "post_to_channel", {
         channel: channelId,
@@ -1186,6 +1194,15 @@ describe("forge channel browse and read", () => {
           },
         },
       ]);
+
+      await db.transaction((tx) => retireProjectRemote(tx, remote, "retiring"));
+      expect(
+        toolText(
+          await callTool(auth, "post_to_channel", { channel: channelId, text: "Stale reply" }),
+          true,
+        ),
+      ).toMatch(/^error: (?:destination_unauthorized|outbox_failed)$/);
+      expect(await db.select().from(integrationOutbox)).toHaveLength(1);
     } finally {
       await destroyTestDatabase(pglite);
     }
