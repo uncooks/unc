@@ -235,41 +235,15 @@ export function fakeForgeClient() {
 /** A repository-bound item provider double, retaining the real attachment service and DB writes. */
 export async function seedForgeItemReads(
   db: AppDb,
-  fixture: { accountId: string; projectId: string },
+  fixture: { accountId: string; projectId: string; taskId: string },
 ) {
-  const { projectGitRemotes } = await import("@/server/db/schema");
-  const { and, eq } = await import("drizzle-orm");
-  const { attachFixtureRepository } = await import("./fixtures");
-  const { seedTestGitPat } = await import("./secrets");
+  const { readTaskPinnedRepository } = await import("@/server/git/repository-conflict");
   const { RuntimeGitProvider } = await import("@/server/git/provider");
-  const repository = { host: "github.com", repoId: "7" };
-  const repoUrl = "https://github.com/acme/api";
-  const [existing] = await db
-    .select()
-    .from(projectGitRemotes)
-    .where(
-      and(
-        eq(projectGitRemotes.accountId, fixture.accountId),
-        eq(projectGitRemotes.projectId, fixture.projectId),
-        eq(projectGitRemotes.repoUrl, repoUrl),
-        eq(projectGitRemotes.forgeRepoId, repository.repoId),
-        eq(projectGitRemotes.state, "attached"),
-      ),
-    );
-  if (!existing) {
-    const remote = await attachFixtureRepository(db, fixture, {
-      repoUrl,
-      forgeRepoId: repository.repoId,
-      name: "Forge item repository",
-    });
-    await seedTestGitPat(db, {
-      accountId: fixture.accountId,
-      gitProvider: remote.gitProvider,
-      origin: remote.origin,
-      projectIds: [fixture.projectId],
-      repositories: [remote],
-    });
-  }
+  const pinned = await readTaskPinnedRepository(db, fixture);
+  if (!pinned?.forgeRepoId || pinned.gitProvider !== "github")
+    throw new Error("Missing GitHub fixture pin");
+  const repoUrl = pinned.repoUrl;
+  const repository = { host: new URL(repoUrl).host, repoId: pinned.forgeRepoId };
   const read = vi
     .spyOn(RuntimeGitProvider.prototype, "readForgeItem")
     .mockImplementation(({ targetKind, number }) =>
