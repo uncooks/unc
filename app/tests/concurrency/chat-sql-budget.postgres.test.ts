@@ -459,8 +459,8 @@ describePostgres("chat delivery SQL budgets", () => {
       return publish(...args);
     });
   });
-  async function createFixture(): Promise<Fixture> {
-    return h.createLiveTask(await h.createAccount());
+  async function createFixture(options?: Parameters<typeof h.createLiveTask>[1]): Promise<Fixture> {
+    return h.createLiveTask(await h.createAccount(), options);
   }
 
   interface ChatInput {
@@ -1725,10 +1725,10 @@ describePostgres("chat delivery SQL budgets", () => {
     return [coldRun, warmRun, replay];
   }
 
-  async function freshFixture(): Promise<Fixture> {
+  async function freshFixture(options?: Parameters<typeof h.createLiveTask>[1]): Promise<Fixture> {
     resetAuthForTests();
     resetRuntimeConnectionsForTests();
-    return createFixture();
+    return createFixture(options);
   }
 
   it("inventories every registered due-work queue", async () => {
@@ -1866,7 +1866,8 @@ describePostgres("chat delivery SQL budgets", () => {
   }
 
   it("chat during assess: cold, warm and replay", async () => {
-    const fixture = await freshFixture();
+    // This Result has no repository publication to check before review.
+    const fixture = await freshFixture({ scaffold: { repository: false } });
     const { taskId } = fixture.scaffold;
     let resultId = "";
     /** The task is in assess on the Result's current, submitted attempt. */
