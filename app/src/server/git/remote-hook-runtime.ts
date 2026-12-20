@@ -2,32 +2,58 @@ import { sql, type SQL } from "drizzle-orm";
 import { timestamptzArg } from "@/server/db/clock-arg";
 import { dbNow } from "@/server/db/sql-clock";
 import { replyDeletionDemand } from "@/server/integrations/forge/deletion-replies";
-import { runtimeInAccountSql } from "@/server/runtime/ownership";
 import { REPOSITORY_BOUND_HOOKS_CAPABILITY as capability } from "@/server/runtime/protocol";
 import { repositoryServingRuntimeSql } from "@/server/runtime/repository-reach";
 import type { Tx } from "@/server/task-state/tx";
 import { resolveRemoteHookCleanupWitness } from "./remote-hook-dispatch";
 import { remoteHookRuntimeDemand } from "./remote-hook-jobs";
+import { remoteHookReachRanges } from "./remote-hook-reach-sql";
 
 const witness = { resolveCleanupWitness: resolveRemoteHookCleanupWitness };
 
+// Keep due, recovery and live lease ranges separate so future retries do not
+// enter owner discovery. Dispatch leases are evidence even on completed work.
+function hookDemandRows(clock: SQL, quiet: boolean) {
+  const sources = [];
+  for (const [table, request] of [
+    ["project_hook_reconciles", sql`NULL::text`],
+    ["project_hook_cleanups", sql`h.deletion_request_id`],
+  ] as const) {
+    const source = sql`FROM ${sql.raw(table)} h WHERE h.remote_id IS NOT NULL`;
+    const ranges = remoteHookReachRanges(table, clock, "h");
+    for (const range of [ranges.ready, ranges.expired]) {
+      sources.push(
+        sql`SELECT h.remote_id, ${request} AS request, false AS busy ${source} AND ${range}`,
+      );
+    }
+    sources.push(sql`SELECT h.remote_id, ${request} AS request, true AS busy
+      ${source} AND ${quiet ? ranges.busy : ranges.live}`);
+  }
+  if (quiet) {
+    sources.push(sql`SELECT h.remote_id, h.deletion_request_id, true
+      FROM project_hook_cleanups h WHERE h.remote_id IS NOT NULL AND h.provider_dispatch_lease_until > ${clock}`);
+    sources.push(sql`SELECT h.remote_id, NULL::text, true
+      FROM project_webhook_registrations h WHERE h.remote_id IS NOT NULL AND h.provider_dispatch_lease_until > ${clock}`);
+  }
+  return sql.join(sources, sql` UNION ALL `);
+}
+
 /** A negative skips credential and deletion-proof reads on ordinary hosted polls. */
-export function remoteHookCandidateSql(runtimeId: string | SQL, now?: Date | SQL): SQL<boolean> {
+export function remoteHookCandidateSql(
+  runtimeId: string | SQL,
+  now?: Date | SQL,
+  quiet = false,
+): SQL<boolean> {
   const clock = now === undefined ? dbNow() : timestamptzArg(now);
   return sql<boolean>`EXISTS (SELECT 1 FROM runtimes sender WHERE sender.id = ${runtimeId}
-    AND ((${capability} = ANY(sender.capabilities) AND (
-      EXISTS (SELECT 1 FROM project_hook_reconciles h JOIN project_git_remotes r ON r.id = h.remote_id
-        WHERE (h.due_at <= ${clock} OR h.claim_token IS NOT NULL) AND ${runtimeInAccountSql("sender", sql`r.account_id`)})
-      OR EXISTS (SELECT 1 FROM project_hook_cleanups h JOIN project_git_remotes r ON r.id = h.remote_id
-        WHERE ((h.completed_at IS NULL AND (h.due_at <= ${clock} OR h.claim_token IS NOT NULL))
-          OR h.provider_dispatch_lease_until > ${clock}) AND ${runtimeInAccountSql("sender", sql`r.account_id`)})
-      OR EXISTS (SELECT 1 FROM project_webhook_registrations h JOIN project_git_remotes r ON r.id = h.remote_id
-        WHERE h.provider_dispatch_lease_until > ${clock} AND ${runtimeInAccountSql("sender", sql`r.account_id`)})
-    )) OR EXISTS (SELECT 1 FROM hard_deletion_requests d WHERE d.blocked_reason IS NULL
-      AND ${runtimeInAccountSql("sender", sql`d.account_id`)})))`;
+    AND ((${capability} = ANY(sender.capabilities) AND EXISTS (SELECT 1 FROM (${hookDemandRows(clock, quiet)}) d
+      JOIN project_git_remotes r ON r.id = d.remote_id AND r.account_id = sender.account_id))
+      OR EXISTS (SELECT 1 FROM hard_deletion_requests d
+        WHERE d.blocked_reason IS NULL AND d.account_id = sender.account_id)))`;
 }
 
 export async function remoteHookDemand(tx: Tx, runtimeId: string, now: Date, quiet: boolean) {
+  const clock = timestamptzArg(now);
   const candidates = await tx.execute<{
     accountId: string;
     projectId: string;
@@ -35,20 +61,21 @@ export async function remoteHookDemand(tx: Tx, runtimeId: string, now: Date, qui
     request: string | null;
     busy: boolean;
   }>(sql`
-    with demand as (
-      select remote_id, null::text request, claim_until > ${now} busy
-        from project_hook_reconciles where remote_id is not null and (due_at is not null or claim_token is not null)
-      union all select remote_id,deletion_request_id, greatest(claim_until,provider_dispatch_lease_until) > ${now}
-        from project_hook_cleanups where remote_id is not null and (completed_at is null or provider_dispatch_lease_until > ${now})
-      union all select remote_id,null::text,true from project_webhook_registrations
-        where remote_id is not null and provider_dispatch_lease_until > ${now}
+    WITH sender AS MATERIALIZED (
+      SELECT account_id FROM runtimes WHERE id = ${runtimeId} AND ${capability} = ANY(capabilities)
+    ), owners AS (
+      SELECT r.account_id, r.project_id, r.id, d.request, bool_or(d.busy) AS busy
+      FROM (${hookDemandRows(clock, quiet)}) d
+      JOIN project_git_remotes r ON r.id = d.remote_id
+      JOIN sender ON sender.account_id = r.account_id
+      GROUP BY r.account_id, r.project_id, r.id, d.request
     )
-    select r.account_id "accountId",r.project_id "projectId",r.id "remoteId",d.request,d.busy
-    from demand d join project_git_remotes r on r.id=d.remote_id join projects p on p.id=r.project_id
-    where (${repositoryServingRuntimeSql(sql`r.account_id`, null, now, capability)}=${runtimeId})
-      or (${quiet} and d.busy and exists (select from runtimes sender
-          where sender.id=${runtimeId} and ${runtimeInAccountSql("sender", sql`r.account_id`)}
-          and ${capability}=any(sender.capabilities)))
+    SELECT owners.account_id AS "accountId", owners.project_id AS "projectId",
+      owners.id AS "remoteId", owners.request, owners.busy
+    FROM owners
+    WHERE (${quiet} AND owners.busy)
+      OR ${repositoryServingRuntimeSql(sql`(SELECT account_id FROM sender)`, null, now, capability)} = ${runtimeId}
+    ORDER BY owners.busy DESC
   `);
   for (const { accountId, projectId, remoteId, request, busy } of candidates.rows) {
     if (quiet && busy) return true;

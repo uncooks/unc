@@ -8,28 +8,46 @@ interface CiAttemptLink {
   projectId: string;
 }
 
+/** Current submitted attempt at this head; the caller has checked task/phase. */
+export function liveCiAttemptForOpenTaskSql(
+  attemptId: SQL,
+  taskId: SQL,
+  headSha: SQL,
+): SQL<boolean> {
+  const attempt = sql`ci_attempt.id`;
+  return sql<boolean>`EXISTS (
+    SELECT 1 FROM result_attempts ci_attempt
+    JOIN LATERAL (
+      SELECT 1 FROM task_results ci_result
+      WHERE ci_result.id = ci_attempt.result_id AND ci_result.task_id = ${taskId}
+        AND ci_result.current_attempt_id = ${attempt} AND ci_result.state = 'open'
+      OFFSET 0
+    ) current_result ON true
+    WHERE ${attempt} = ${attemptId} AND ci_attempt.task_id = ${taskId}
+      AND ci_attempt.state = 'submitted'
+      AND (
+        EXISTS (SELECT 1 FROM result_items ci_item
+          WHERE ci_item.attempt_id = ${attempt} AND ci_item.role = 'primary'
+            AND ci_item.snapshot_head_sha = ${headSha} OFFSET 0)
+        OR EXISTS (SELECT 1 FROM result_attempt_publications ci_publication
+          WHERE ci_publication.attempt_id = ${attempt} AND ci_publication.task_id = ${taskId}
+            AND ci_publication.submitted_head_sha = ${headSha} OFFSET 0)
+      )
+    OFFSET 0
+  )`;
+}
+
 /** A live owner is the current submitted attempt of an open Result at this exact head. */
 export function liveCiAttemptSql(
   link: Record<keyof CiAttemptLink, SQL>,
   headSha: SQL,
 ): SQL<boolean> {
   return sql<boolean>`EXISTS (
-    SELECT 1 FROM task_results ci_result
-    JOIN result_attempts ci_attempt ON ci_attempt.id = ci_result.current_attempt_id
-      AND ci_attempt.result_id = ci_result.id AND ci_attempt.task_id = ci_result.task_id
-    JOIN tasks ci_task ON ci_task.id = ci_result.task_id
+    SELECT 1 FROM tasks ci_task
     JOIN task_states ci_state ON ci_state.task_id = ci_task.id
-    WHERE ci_attempt.id = ${link.attemptId} AND ci_task.id = ${link.taskId}
-      AND ci_task.project_id = ${link.projectId} AND ci_result.state = 'open'
-      AND ci_attempt.state = 'submitted' AND ci_state.phase <> 'closed'
-      AND (
-        EXISTS (SELECT 1 FROM result_items ci_item
-          WHERE ci_item.attempt_id = ci_attempt.id AND ci_item.role = 'primary'
-            AND ci_item.snapshot_head_sha = ${headSha})
-        OR EXISTS (SELECT 1 FROM result_attempt_publications ci_publication
-          WHERE ci_publication.attempt_id = ci_attempt.id AND ci_publication.task_id = ci_task.id
-            AND ci_publication.submitted_head_sha = ${headSha})
-      )
+    WHERE ci_task.id = ${link.taskId} AND ci_task.project_id = ${link.projectId}
+      AND ci_state.phase <> 'closed'
+      AND ${liveCiAttemptForOpenTaskSql(link.attemptId, sql`ci_task.id`, headSha)}
   )`;
 }
 

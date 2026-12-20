@@ -1,8 +1,9 @@
 import { randomBytes } from "node:crypto";
-import { sql, type Query } from "drizzle-orm";
+import { eq, sql, type Query } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { pgTable, integer, text, timestamp } from "drizzle-orm/pg-core";
 import { Client, Pool } from "pg";
+import { ulid } from "ulid";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { runMigrations } from "../../scripts/db-migrate";
 import {
@@ -15,7 +16,20 @@ import {
 import { setTestDb } from "@/server/db/client";
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
 import { dialectOf } from "@/server/db/compiled-sql";
-import { appRelations, runtimes } from "@/server/db/schema";
+import {
+  appRelations,
+  artifacts,
+  forgeCiHeadStates,
+  integrationInboxDeliveries,
+  projectGitRemotes,
+  runtimes,
+} from "@/server/db/schema";
+import { prepareRemoteHookAdmin } from "@/server/git/remote-credentials";
+import { retireProjectRemote } from "@/server/git/project-remotes";
+import { REPOSITORY_BOUND_HOOKS_CAPABILITY } from "@/server/runtime/protocol";
+import { lockedCiTask } from "@/server/integrations/forge/ci-pinned-owners";
+import { requestsFor } from "@/server/integrations/forge/request-fence";
+import { armRequest } from "@/server/integrations/forge/request-work";
 import {
   defineDueClaim,
   registeredDueWorkJobs,
@@ -26,7 +40,10 @@ import {
 import { PENDING_PLAN_CASES, registerSchedulerDueWorkJobs } from "@/server/scheduler/due-work-jobs";
 import { runtimeSlotWakeCandidatesSql } from "@/server/task-state/runtime-slot-wake";
 import { scaffoldTask } from "../helpers/fixtures";
+import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { seedSchedulerRuntime } from "../helpers/scheduler-foundation";
+import { seedVerifiedCi } from "../helpers/task-review-state";
+import { scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
 import {
   relationCatalog,
   duePlanViolations,
@@ -663,6 +680,56 @@ async function seedPublicationBacklog(
 }
 
 type PlanDatabase = ReturnType<typeof drizzle<typeof appRelations>>;
+
+async function seedPinnedPollTask(
+  db: PlanDatabase,
+  opts: Parameters<typeof scaffoldVerifiedGitTask>[1],
+) {
+  const task = await scaffoldVerifiedGitTask(db, { ...opts, withWorker: false });
+  const headSha = randomBytes(20).toString("hex");
+  const refData = await seedVerifiedCi(db, task.taskId, {
+    headSha,
+    ci_build: "running",
+    providerId: "83",
+    headBranch: "b1",
+    providerTargetBranch: "main",
+  });
+  const [head] = await db
+    .select()
+    .from(forgeCiHeadStates)
+    .where(eq(forgeCiHeadStates.headSha, headSha));
+  if (!head) throw new Error("Missing exact CI head");
+  const [artifact] = await db
+    .insert(artifacts)
+    .values({
+      id: ulid(),
+      taskId: task.taskId,
+      projectId: task.projectId,
+      agentId: task.coordinator.id,
+      type: "pr",
+      title: "Runtime poll PR",
+      prNumber: 42,
+      prUrl: `${head.authority.repository.url}/pull/42`,
+      refData,
+    })
+    .returning();
+  if (!artifact) throw new Error("Missing CI artifact");
+  return { ...task, head, artifact };
+}
+
+async function seedCiPollHistory(db: Client, headId: string, count: number, delay: number) {
+  await db.query(
+    `INSERT INTO forge_ci_head_states
+      SELECT (jsonb_populate_record(h, jsonb_build_object(
+        'id', gen_random_uuid(), 'head_sha', lpad(to_hex(n),40,'0'),
+        'due_at', '2020-01-01', 'covered_demand_revision', NULL,
+        'eligible_checked_at', $4::timestamptz,
+        'retry_not_before', CASE WHEN n <= $3::int THEN '2100-01-01' END
+      ))).* FROM forge_ci_head_states h, generate_series(1,$2::int)n WHERE h.id=$1`,
+    [headId, count, delay, new Date(AT.getTime() - 1000)],
+  );
+}
+
 interface PlanClients {
   db: PlanDatabase;
   observer: Client;
@@ -725,31 +792,23 @@ describePostgres("occupancy polls on the migrated schema", () => {
     await client.query("SET jit=off");
     const runtimeId = "poll-measure";
     await seedSchedulerRuntime(db, runtimeId, AT);
-    const f = await scaffoldTask(db, {
+    const f = await seedPinnedPollTask(db, {
       accountId: runtimeId + "-owner-account",
       userId: runtimeId + "-owner",
       withRuntime: { coordinatorRuntimeId: runtimeId },
       coordinatorState: "unknown",
       withWorker: false,
     });
-    const foreign = await scaffoldTask(db, { withWorker: false });
+    const foreign = await seedPinnedPollTask(db, {});
     const recorder = instrumentPostgresPool(pool, {
       captureParameters: (text) => /^SELECT/i.test(text),
     });
     try {
-      await client.query(
-        `INSERT INTO pr_reconciles(id,project_id,repo_id,pr_number,task_id,generation,due_at,retry_not_before)
-        SELECT 'poll-history-'||n,$1,'poll',n,$2,1,'2020-01-01','2100-01-01' FROM generate_series(1,2000)n`,
-        [foreign.projectId, foreign.taskId],
-      );
+      await seedCiPollHistory(client, foreign.head.id, 2000, 2000);
       await client.query(
         `INSERT INTO external_failure_causes(id, account_id,system,scope_key,credential_key,work_kind,blocked_at)
-        SELECT 'poll-ledger-'||n,$1,'github','scope:'||n,'none','forge_pr_read:getPullRequest','2020-01-01' FROM generate_series(1,2000)n`,
+        SELECT 'poll-ledger-'||n,$1,'github','scope:'||n,'none','forge_ci_read:readCommitChecks','2020-01-01' FROM generate_series(1,2000)n`,
         [f.accountId],
-      );
-      await client.query(
-        "UPDATE projects SET repo_url='https://github.com/o/poll',git_provider='github' WHERE id=$1",
-        [f.projectId],
       );
       await client.query(
         `INSERT INTO task_effects(id, task_id, effect_kind, target, state, available_at, origin_cycle)
@@ -757,7 +816,7 @@ describePostgres("occupancy polls on the migrated schema", () => {
         [foreign.taskId],
       );
       await client.query(
-        "ANALYZE pr_reconciles; ANALYZE external_failure_causes; ANALYZE task_effects",
+        "ANALYZE forge_ci_head_states; ANALYZE external_failure_causes; ANALYZE task_effects",
       );
       const measure = async (load: string, wake: boolean, readCount: 1 | 2) => {
         for (const quiet of [false, true]) {
@@ -766,7 +825,7 @@ describePostgres("occupancy polls on the migrated schema", () => {
           const exact = quiet
             ? sql`SELECT ${runtimeQuietSql(runtimeId, AT)} AS "quiet"`
             : sql`SELECT 1 FROM ${runtimes} WHERE ${runtimes.id} = ${runtimeId}
-        AND ${runtimeHasDueWorkSql(runtimeId, now)} LIMIT 1`;
+      AND ${runtimeHasDueWorkSql(runtimeId, now)} LIMIT 1`;
           const before = dialectOf(db).sqlToQuery(exact);
           recorder.start();
           const answer = quiet
@@ -819,7 +878,11 @@ describePostgres("occupancy polls on the migrated schema", () => {
                     });
                 }
               if ((load === "idle" || load === "active") && queries === reads)
-                expectWorkBound(root, ["pr_reconciles", "external_failure_causes", "task_effects"]);
+                expectWorkBound(root, [
+                  "forge_ci_head_states",
+                  "external_failure_causes",
+                  "task_effects",
+                ]);
               if (load === "due" && queries === reads && q === reads[1]) {
                 const probes = nodes(root).filter(
                   (n) => n["Relation Name"] === "external_failure_causes" && n["Actual Loops"] > 0,
@@ -863,15 +926,20 @@ describePostgres("occupancy polls on the migrated schema", () => {
         f.coordinator.id,
       ]);
       await client.query(
-        "UPDATE pr_reconciles SET retry_not_before=NULL WHERE id='poll-history-1'",
+        "UPDATE forge_ci_head_states SET retry_not_before=NULL WHERE account_id=$1 AND head_sha=lpad('1',40,'0')",
+        [foreign.accountId],
       );
       await measure("foreign", false, 2);
       await client.query(
-        "UPDATE pr_reconciles SET project_id=$1,task_id=$2 WHERE id='poll-history-1'",
-        [f.projectId, f.taskId],
+        "UPDATE forge_ci_head_states SET due_at=NULL WHERE account_id=$1 AND head_sha=lpad('1',40,'0')",
+        [foreign.accountId],
+      );
+      await client.query(
+        "UPDATE forge_ci_head_states SET due_at='2020-01-01',eligible_checked_at=$2,covered_demand_revision=NULL WHERE id=$1",
+        [f.head.id, new Date(AT.getTime() - 1000)],
       );
       await measure("due", true, 2);
-      await client.query("UPDATE pr_reconciles SET due_at=NULL WHERE id='poll-history-1'");
+      await client.query("UPDATE forge_ci_head_states SET due_at=NULL WHERE id=$1", [f.head.id]);
 
       await seedInboxBacklog(client, f.accountId, "poll-local", 0);
       await seedInboxBacklog(client, foreign.accountId, "poll-other", 0);
@@ -954,25 +1022,29 @@ describePostgres("occupancy polls on the migrated schema", () => {
         foreign.accountId,
       ]);
       await client.query(
-        "DELETE FROM task_effects WHERE id LIKE 'poll-settled-%'; DELETE FROM pr_reconciles WHERE id LIKE 'poll-history-%'; DELETE FROM external_failure_causes WHERE id LIKE 'poll-ledger-%'",
+        "DELETE FROM task_effects WHERE id LIKE 'poll-settled-%'; DELETE FROM external_failure_causes WHERE id LIKE 'poll-ledger-%'",
       );
+      await client.query("DELETE FROM forge_ci_head_states WHERE account_id IN ($1,$2)", [
+        f.accountId,
+        foreign.accountId,
+      ]);
     }
   }, 120_000);
 
-  it("rechecks quiet after a due PR is claimed while holding the sleep lock", async () => {
+  it("rechecks quiet after a due CI head is claimed while holding the sleep lock", async () => {
     const other = observer;
     const id = "poll-handoff";
     await seedSchedulerRuntime(db, id, AT);
-    const f = await scaffoldTask(db, {
+    const f = await seedPinnedPollTask(db, {
       accountId: id + "-owner-account",
       userId: id + "-owner",
       withWorker: false,
       coordinatorState: "unknown",
     });
     await other.query(
-      `INSERT INTO pr_reconciles(id,project_id,repo_id,pr_number,task_id,generation,due_at)
-      VALUES ('poll-handoff',$1,'handoff',1,$2,1,'2020-01-01')`,
-      [f.projectId, f.taskId],
+      `UPDATE forge_ci_head_states SET due_at='2020-01-01',eligible_checked_at=$2,
+       covered_demand_revision=NULL WHERE id=$1`,
+      [f.head.id, new Date(AT.getTime() - 1000)],
     );
     expect(await hasRuntimeDueWork(db, id, AT)).toBe(true);
     const sleeper = await pool.connect();
@@ -991,12 +1063,13 @@ describePostgres("occupancy polls on the migrated schema", () => {
               ? String(input.text)
               : "";
         const run = () => Reflect.apply(target, receiver, args) as Promise<object>;
-        if (!text.includes("END AS decision")) return run();
+        if (!text.includes("END AS busy")) return run();
         return run().then(async (result) => {
           expect(handoff).toBe(false);
           await expect(lock()).rejects.toMatchObject({ code: "55P03" });
           await other.query(
-            "UPDATE pr_reconciles SET due_at=NULL,claim_token='claim',claim_until='2100-01-01' WHERE id='poll-handoff'",
+            "UPDATE forge_ci_head_states SET due_at=NULL,claim_token='claim',claim_until='2100-01-01' WHERE id=$1",
+            [f.head.id],
           );
           handoff = true;
           return result;
@@ -1012,6 +1085,7 @@ describePostgres("occupancy polls on the migrated schema", () => {
       });
       expect((await lock()).rowCount).toBe(1);
       expect(await hasRuntimeDueWork(db, id, AT)).toBe(false);
+      expect(await isRuntimeQuiet(db, id, AT)).toBe(false);
       expect(
         (await other.query<{ status: string }>("SELECT status FROM runtimes WHERE id=$1", [id]))
           .rows[0]?.status,
@@ -1019,7 +1093,44 @@ describePostgres("occupancy polls on the migrated schema", () => {
     } finally {
       sleeper.query = original;
       sleeper.release();
-      await other.query("DELETE FROM pr_reconciles WHERE id='poll-handoff'");
+      await other.query("DELETE FROM forge_ci_head_states WHERE id=$1", [f.head.id]);
+    }
+  });
+
+  it("wakes for a pinned request only while its exact artifact still owns the head", async () => {
+    const id = "poll-pinned-request";
+    await seedSchedulerRuntime(db, id, AT);
+    const f = await seedPinnedPollTask(db, {
+      accountId: id + "-owner-account",
+      userId: id + "-owner",
+      coordinatorState: "unknown",
+    });
+    const delivery = await db.transaction(async (tx) => {
+      const owner = await lockedCiTask(tx, f.taskId, f.head.headSha);
+      const request = owner && requestsFor(owner, f.head.headSha, "main")[0];
+      if (!request) throw new Error("Missing exact PR request proof");
+      return armRequest(tx, request, true);
+    });
+    if (!delivery) throw new Error("Missing pinned request delivery");
+    try {
+      expect(await hasRuntimeDueWork(db, id, AT)).toBe(true);
+      expect(await isRuntimeQuiet(db, id, AT)).toBe(false);
+      await db
+        .update(artifacts)
+        .set({ refData: { ...f.artifact.refData, headSha: "b".repeat(40) } })
+        .where(eq(artifacts.id, f.artifact.id));
+      expect(await hasRuntimeDueWork(db, id, AT)).toBe(false);
+      expect(await isRuntimeQuiet(db, id, AT)).toBe(true);
+      const [row] = await db
+        .select()
+        .from(integrationInboxDeliveries)
+        .where(eq(integrationInboxDeliveries.id, delivery));
+      expect(row).toMatchObject({ status: "pending", claimToken: null });
+      expect(row?.dueAt).toBeInstanceOf(Date);
+    } finally {
+      await db
+        .delete(integrationInboxDeliveries)
+        .where(eq(integrationInboxDeliveries.id, delivery));
     }
   });
 });
@@ -1667,121 +1778,277 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
   }, 120_000);
 
   // Make a catalog scan visible even when just one due owner needs its credential.
-  async function seedProjectCatalog(client: Client, accountId: string, projectId: string) {
+  async function seedProjectCatalog(client: Client, accountId: string, credentialSecretId: string) {
     await client.query(
-      `INSERT INTO projects (id,slug,account_id,git_provider,repo_url)
-      SELECT 'catalog-'||n,'catalog-'||n,$1,'github','https://github.com/o/'||n
-      FROM generate_series(1,2000) n`,
+      `INSERT INTO projects (id,slug,account_id)
+      SELECT $1||'-catalog-'||n,'catalog-'||n,$1 FROM generate_series(1,2000)n`,
+      [accountId],
+    );
+    await client.query(
+      `INSERT INTO project_git_remotes
+        (id,account_id,project_id,name,repo_url,repo_url_key,git_provider,origin,forge_repo_id,
+          default_branch,state,is_default)
+      SELECT p.id,p.account_id,p.id,'origin','https://github.com/catalog/'||p.slug,
+        'https://github.com/catalog/'||p.slug,'github','https://github.com',substring(p.slug from 9),
+        'main','attached',true FROM projects p WHERE p.account_id=$1 AND p.slug LIKE 'catalog-%'`,
       [accountId],
     );
     await client.query(
       `INSERT INTO secrets (id,account_id,scope,scope_id,name,kid,ciphertext,bind_purpose,bind_target,bind_label)
-      SELECT 'catalog-pat-'||n,s.account_id,s.scope,'catalog-'||n,s.name,s.kid,s.ciphertext,
-        s.bind_purpose,s.bind_target,s.bind_label
-      FROM secrets s, generate_series(1,2000) n WHERE s.scope='project' AND s.scope_id=$1 AND s.name='git_token'`,
-      [projectId],
+      SELECT 'catalog-pat:'||$2||':'||n,s.account_id,s.scope,$2||'-catalog-'||n,s.name,s.kid,
+        s.ciphertext,s.bind_purpose,s.bind_target,s.bind_label
+      FROM secrets s, generate_series(1,2000)n WHERE s.id=$1`,
+      [credentialSecretId, accountId],
     );
-    await client.query("ANALYZE projects; ANALYZE secrets");
+    await client.query("ANALYZE projects; ANALYZE project_git_remotes; ANALYZE secrets");
   }
 
-  function expectProjectCredentialLookup(root: PlanRoot) {
-    for (const relation of ["projects", "secrets"]) {
-      const executed = nodes(root).filter(
-        (n) => n["Relation Name"] === relation && n["Actual Loops"] > 0,
-      );
-      expect(executed.length, relation).toBeGreaterThan(0);
-      for (const node of executed) {
-        expect(node["Index Cond"], relation).toMatch(
-          relation === "projects" ? /\bid =/ : /scope_id =/,
-        );
-        expect(node["Actual Loops"] * node["Actual Rows"]).toBeLessThanOrEqual(BATCH);
-      }
+  function expectLookupByExactKey(roots: PlanRoot[], relation: string, key: RegExp) {
+    const executed = roots.flatMap((root) =>
+      nodes(root).filter((n) => n["Relation Name"] === relation && n["Actual Loops"] > 0),
+    );
+    expect(executed.length, relation).toBeGreaterThan(0);
+    for (const node of executed) {
+      expect(node["Index Cond"], relation).toMatch(key);
+      expect(node["Actual Loops"] * node["Actual Rows"]).toBeLessThanOrEqual(BATCH);
     }
   }
 
-  it.each(["ordinary", "deletion"])(
-    "bounds %s cleanup repository demand over delayed and completed history",
+  it.each(["ordinary", "retiring", "deletion"] as const)(
+    "bounds %s cleanup repository demand over delayed, duplicate and completed history",
     async (owner) => {
-      if (!observer) throw new Error("missing plan observer");
-      const [probe] = requiredFixtureCases(cases, ["runtime-pass:repository-demand"]) ?? [];
-      if (!probe) return;
-      await seedPlanRuntimes();
-      const account = `${PLAN_RUNTIME}-owner-account`;
-      const f = await scaffoldTask(db, {
-        accountId: account,
-        userId: `${PLAN_RUNTIME}-owner`,
+      if (!observer || !pool) throw new Error("Missing plan observer or driver pool");
+      const client = observer;
+      const id = `cleanup-poll-${owner}`;
+      await seedSchedulerRuntime(db, id, AT);
+      const f = await scaffoldVerifiedGitTask(db, {
+        accountId: id + "-owner-account",
+        userId: id + "-owner",
         withWorker: false,
-        withRuntime: { coordinatorRuntimeId: PLAN_RUNTIME },
       });
-      await observer.query("BEGIN");
+      const [remote] = await db
+        .select()
+        .from(projectGitRemotes)
+        .where(eq(projectGitRemotes.projectId, f.projectId));
+      if (!remote) throw new Error("Missing exact cleanup attachment");
+      const { target, credentialWitness } = await prepareRemoteHookAdmin(db, {
+        accountId: f.accountId,
+        projectId: f.projectId,
+        remoteId: remote.id,
+      });
+      await db
+        .update(runtimes)
+        .set({
+          status: "idle",
+          capabilities: [REPOSITORY_BOUND_HOOKS_CAPABILITY],
+        })
+        .where(eq(runtimes.id, id));
+      const { runtimeId: sibling } = await createTestRuntime(db, {
+        accountId: f.accountId,
+        id: id + "-sibling",
+      });
+      await db
+        .update(runtimes)
+        .set({
+          status: "idle",
+          assigneeUserId: f.userId,
+          capabilities: [REPOSITORY_BOUND_HOOKS_CAPABILITY],
+        })
+        .where(eq(runtimes.id, sibling));
+      if (owner === "retiring")
+        await db.transaction((tx) => retireProjectRemote(tx, remote, "retiring"));
+      const requestId = owner === "deletion" ? f.projectId : null;
+      if (requestId) {
+        await client.query("UPDATE projects SET canvas_deletion_started_at=$2 WHERE id=$1", [
+          f.projectId,
+          AT,
+        ]);
+        await client.query(
+          "INSERT INTO hard_deletion_requests (id,kind,account_id,project_id) VALUES ($1,'project',$2,$3)",
+          [requestId, f.accountId, f.projectId],
+        );
+      }
+      const recorder = instrumentPostgresPool(pool, { captureParameters: () => true });
+      const measure = async (runtimeId: string, quiet: boolean, expected: boolean) => {
+        recorder.start();
+        try {
+          const outcome = quiet
+            ? await isRuntimeQuiet(db, runtimeId, AT)
+            : await hasRuntimeDueWork(db, runtimeId, AT);
+          expect(outcome).toBe(expected);
+        } finally {
+          recorder.stop();
+        }
+        expect(recorder.checkouts).toHaveLength(1);
+        return recorder.queries.map((q) => ({ sql: q.sql, params: q.parameters ?? [] }));
+      };
+      const attachmentReads = (queries: Pick<Query, "sql" | "params">[]) =>
+        queries.filter(
+          (q) =>
+            /from "project_git_remotes" inner join "projects"/i.test(q.sql) &&
+            q.params.includes(target.remoteId),
+        );
+      const credentialReads = (queries: Pick<Query, "sql" | "params">[]) =>
+        queries.filter((q) => /with targets as/i.test(q.sql));
+      const analyzeRead = (query: Pick<Query, "sql" | "params">) =>
+        explain(client, query.sql, { analyzed: true, defaultPlanner: true, values: query.params });
       try {
-        await seedProjectCatalog(observer, account, f.projectId);
-        await observer.query(
-          "INSERT INTO hard_deletion_requests (id,kind,account_id) VALUES ($1,'account',$1)",
-          [account],
+        await seedProjectCatalog(client, f.accountId, credentialWitness.slot.secretId);
+        await client.query(
+          `INSERT INTO project_hook_cleanups
+            (id,account_id,project_id,remote_project_id,remote_id,provider,repo_url,forge_repo_id,
+              callback_url,credential_witness,hook_id,deletion_request_id,completed_at,outcome,due_at,retry_not_before)
+          SELECT $4||':'||n,$1,$2,$2,$3,$5,$6,$7,$8,$9::jsonb,n::text,$10::text,
+            CASE WHEN n <= 10000 THEN TIMESTAMPTZ '2020-01-02' END,
+            CASE WHEN n <= 10000 THEN 'deleted' END,
+            CASE WHEN n > 10000 THEN TIMESTAMPTZ '2020-01-01' END,
+            CASE WHEN n > 10000 THEN TIMESTAMPTZ '2100-01-01' END
+          FROM generate_series(1,30005)n`,
+          [
+            f.accountId,
+            f.projectId,
+            target.remoteId,
+            id,
+            target.provider,
+            target.repoUrl,
+            target.forgeRepoId,
+            `https://unc.test/api/webhooks/${f.projectId}/${target.remoteId}`,
+            JSON.stringify(credentialWitness),
+            requestId,
+          ],
         );
-        await observer.query(
-          `
-        INSERT INTO project_hook_cleanups
-          (id,account_id,project_id,provider,repo_url,hook_id,deletion_request_id,completed_at,due_at,retry_not_before)
-        SELECT 'cleanup-' || n,$1,$3,'github','https://github.com/o/r',n::text,
-          CASE WHEN $2 THEN $1 END,
-          CASE WHEN n <= 10000 THEN TIMESTAMPTZ '2020-01-01' END,
-          CASE WHEN NOT $2 AND n > 10000 THEN TIMESTAMPTZ '2020-01-01' END,
-          CASE WHEN n BETWEEN 10001 AND 20000 THEN TIMESTAMPTZ '2100-01-01' END
-        FROM generate_series(1,20005) n`,
-          [account, owner === "deletion", f.projectId],
+        // Keep heap layout independent of the preceding owner's backlog.
+        await client.query("VACUUM (FULL, ANALYZE) project_hook_cleanups");
+
+        const assertDelayed = async (quiet: boolean) => {
+          const reads = await measure(id, quiet, quiet);
+          expect(attachmentReads(reads)).toEqual([]);
+          expect(credentialReads(reads)).toEqual([]);
+          const cleanupReads = reads.filter((q) => /project_hook_cleanups/i.test(q.sql));
+          let blocks = 0;
+          for (const query of cleanupReads) {
+            const root = await analyzeRead(query);
+            expectWorkBound(root, ["project_hook_cleanups"]);
+            blocks += planBlocks(root);
+          }
+          expect(cleanupReads.length).toBeGreaterThan(0);
+          expect(blocks).toBeLessThanOrEqual(WORK_BLOCK_LIMIT);
+        };
+        await assertDelayed(false);
+        await assertDelayed(true);
+
+        // All five due hooks share the same exact owner. Their old registrar cannot authorize a wake.
+        await client.query(
+          `UPDATE project_hook_cleanups SET retry_not_before=NULL,
+             credential_witness=jsonb_set(credential_witness,'{integrationId}','"removed-registrar"')
+           WHERE remote_id=$1 AND hook_id::int > 30000`,
+          [target.remoteId],
         );
-        await observer.query("ANALYZE project_hook_cleanups");
-        const root = await analyzeCase(probe, true);
-        expectProjectCredentialLookup(root);
-        expectWorkBound(root, ["project_hook_cleanups"]);
-        expect(
-          nodes(root).some(
-            (n) =>
-              n["Relation Name"] === "project_hook_cleanups" &&
-              n["Actual Loops"] > 0 &&
-              n["Actual Rows"] > 0,
-          ),
-        ).toBe(true);
-        const query = dialectOf(db).sqlToQuery(probe.build(db));
-        const result = await observer.query<Record<string, boolean>>(query.sql, query.params);
-        expect(Object.values(result.rows[0] ?? {})).toContain(true);
+        for (const quiet of [false, true]) {
+          const reads = await measure(id, quiet, quiet);
+          expect(attachmentReads(reads)).toHaveLength(1);
+          expect(credentialReads(reads).length).toBeGreaterThan(0);
+          expect(credentialReads(reads).length).toBeLessThanOrEqual(BATCH);
+        }
+
+        // A single eligible hook wakes the elected runtime, not a capable alternative.
+        await client.query(
+          `UPDATE project_hook_cleanups
+             SET credential_witness=CASE WHEN hook_id='30001' THEN $2::jsonb ELSE credential_witness END,
+                 retry_not_before=CASE WHEN hook_id<>'30001' THEN TIMESTAMPTZ '2100-01-01' END
+            WHERE remote_id=$1 AND hook_id::int > 30000`,
+          [target.remoteId, JSON.stringify(credentialWitness)],
+        );
+        const eligible = await measure(id, false, true);
+        await measure(id, true, false);
+        await measure(sibling, false, false);
+        await measure(sibling, true, true);
+        const roots = [];
+        let exactBlocks = 0;
+        const exactPlanReads = [];
+        for (const query of eligible.filter((q) =>
+          /project_hook_cleanups|with targets as|from "project_git_remotes"/i.test(q.sql),
+        )) {
+          const root = await analyzeRead(query);
+          if (/project_hook_cleanups/i.test(query.sql))
+            expectWorkBound(root, ["project_hook_cleanups"]);
+          if (!/\bAS "hookCandidate"/.test(query.sql)) {
+            exactBlocks += planBlocks(root);
+            exactPlanReads.push(
+              `${planBlocks(root)} blocks: ${query.sql.trimStart().slice(0, 100)}`,
+            );
+          }
+          roots.push(root);
+        }
+        expect(exactBlocks, exactPlanReads.join("\n")).toBeLessThanOrEqual(WORK_BLOCK_LIMIT);
+        expectLookupByExactKey(roots, "projects", /\bid =/);
+        expectLookupByExactKey(roots, "secrets", /\bscope_id =|\bid =/);
+
+        // A completed row still retains its live send, including for a non-elected sibling.
+        await client.query(
+          `UPDATE project_hook_cleanups SET retry_not_before='2100-01-01',
+            completed_at=CASE WHEN hook_id='30001' THEN $2::timestamptz END,
+            outcome=CASE WHEN hook_id='30001' THEN 'deleted' END,
+            provider_dispatch_started_at=CASE WHEN hook_id='30001' THEN $2::timestamptz END,
+            provider_dispatch_lease_until=CASE WHEN hook_id='30001' THEN TIMESTAMPTZ '2100-01-01' END
+            WHERE remote_id=$1 AND completed_at IS NULL`,
+          [target.remoteId, AT],
+        );
+        await measure(sibling, false, false);
+        await measure(sibling, true, false);
+        await db.update(runtimes).set({ capabilities: [] }).where(eq(runtimes.id, sibling));
+        await measure(sibling, true, true);
       } finally {
-        await observer.query("ROLLBACK");
+        recorder.restore();
+        await client.query("DELETE FROM project_hook_cleanups WHERE remote_id=$1", [
+          target.remoteId,
+        ]);
+        if (requestId)
+          await client.query("DELETE FROM hard_deletion_requests WHERE id=$1", [requestId]);
+        await client.query("DELETE FROM projects WHERE account_id=$1 AND slug LIKE 'catalog-%'", [
+          f.accountId,
+        ]);
+        await client.query("DELETE FROM secrets WHERE account_id=$1 AND id LIKE 'catalog-pat:%'", [
+          f.accountId,
+        ]);
       }
     },
     120_000,
   );
 
   it("bounds account repository demand over 20,000 retry-delayed work items", async () => {
-    if (!observer) throw new Error("missing plan observer");
+    if (!observer) throw new Error("Missing plan observer");
     const [probe] = requiredFixtureCases(cases, ["runtime-pass:repository-demand"]) ?? [];
     if (!probe) return;
     await seedPlanRuntimes();
-    const fixture = await scaffoldTask(db, {
+    const fixture = await seedPinnedPollTask(db, {
       accountId: `${PLAN_RUNTIME}-owner-account`,
       userId: `${PLAN_RUNTIME}-owner`,
-      withWorker: false,
       withRuntime: { coordinatorRuntimeId: PLAN_RUNTIME },
     });
     await observer.query("BEGIN");
     try {
-      await seedProjectCatalog(observer, fixture.accountId, fixture.projectId);
+      await seedCiPollHistory(observer, fixture.head.id, 20005, 20000);
       await observer.query(
-        `
-        INSERT INTO pr_reconciles (id,project_id,repo_id,pr_number,task_id,generation,due_at,retry_not_before)
-        SELECT 'guard-reach-' || n,$1,'fixture-repo',n,$2,1,TIMESTAMPTZ '2020-01-01',
-          CASE WHEN n <= 20000 THEN TIMESTAMPTZ '2100-01-01' END
-        FROM generate_series(1,20005) n
-      `,
-        [fixture.projectId, fixture.taskId],
+        `INSERT INTO external_failure_causes (id,account_id,system,scope_key,credential_key,work_kind,blocked_at)
+         SELECT 'ci-catalog:'||n,$1,'github','scope:'||n,'none','forge_ci_read:readCommitChecks','2020-01-01'
+         FROM generate_series(1,2000)n`,
+        [fixture.accountId],
       );
-      await observer.query("ANALYZE pr_reconciles");
-      const root = await analyzeCase(probe, true);
-      expectProjectCredentialLookup(root);
-      expectWorkBound(root, ["pr_reconciles"]);
+      await observer.query("ANALYZE forge_ci_head_states; ANALYZE external_failure_causes");
       const { sql: statement, params } = dialectOf(db).sqlToQuery(probe.build(db));
+      const budget = statementBudget(probe.key);
+      expect(sqlSizeViolation(statement, budget.sqlBytes)).toBeUndefined();
+      expect(await checkPlanningMemory(observer, statement, budget, new Map())).toBeUndefined();
+      expect(
+        duePlanViolations(
+          await explain(observer, statement, { withinTransaction: true }),
+          guardRulesFor(relations, probe),
+        ),
+      ).toEqual([]);
+      const root = await analyzeCase(probe, true);
+      expectWorkBound(root, ["forge_ci_head_states"]);
+      expectLookupByExactKey([root], "external_failure_causes", /\bscope_key =/);
       const result = await observer.query<Record<string, boolean>>(statement, params);
       expect(Object.values(result.rows[0] ?? {})).toContain(true);
     } finally {
@@ -1798,9 +2065,8 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
         "integration-inbox-delivery:claim",
       ]) ?? [];
     if (!probe || !claim) return;
-    // Repository demand visits the artifact arm before the inbox. Reclaim
-    // rolled-back heap pages too, regardless of autovacuum timing.
-    await observer.query("VACUUM (FULL, ANALYZE) artifacts, pr_reconciles");
+    // Reclaim rolled-back CI history before measuring the inbox arm.
+    await observer.query("VACUUM (FULL, ANALYZE) forge_ci_head_states");
     await observer.query(
       "VACUUM (ANALYZE) external_failure_blocked_work, external_failure_causes, secrets, projects, integration_inbox_deliveries, integration_inbox",
     );

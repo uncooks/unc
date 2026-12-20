@@ -84,16 +84,28 @@ export const tagProofLiveSql = sql`${liveSource} and (integration_inbox.payload-
 export const tagDeliverySql = sql`exists(select from integration_inbox tag_i where tag_i.id=integration_inbox_deliveries.inbox_id and tag_i.access_target#>'{frozen,routing,tagProof}' is not null)`;
 // A delivery references a distinct signed observation. Seek its PK, then
 // check canonical text equality before using any of the observation's authority.
+function signedTagBindingSql(binding: SQL) {
+  return sql`
+      select * from integration_inbox tag_binding
+      where id >= case when ${binding} ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' then ${binding}::uuid end
+      order by id limit 1`;
+}
+
 function liveBinding(routing: SQL) {
   return sql`exists(select from (select ${routing} as route offset 0) routed
     cross join lateral (select route#>>'{tagProof,binding}' as binding) proof
-    cross join lateral (
-      select * from integration_inbox tag_binding
-      where id >= case when binding ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' then binding::uuid end
-      order by id limit 1
-    ) integration_inbox
+    cross join lateral (${signedTagBindingSql(sql`binding`)}) integration_inbox
     where integration_inbox.id::text=binding and ${liveSource}
       and ${liveFollowup(sql`routed.route`)})`;
+}
+
+/** Signed stage and delivery candidates share the exact source and follow-up checks. */
+export function liveTagRuntimeDemandSql(candidates: SQL) {
+  return sql`EXISTS (SELECT 1 FROM (${candidates}) proof
+    CROSS JOIN LATERAL (${signedTagBindingSql(sql`proof.binding`)}) integration_inbox
+    WHERE integration_inbox.id::text=proof.binding AND ${liveSource}
+      AND (proof.direct AND integration_inbox.payload->>'kind'='tag'
+        OR ${liveFollowup(sql`proof.routing`)}))`;
 }
 
 export const joinedTagDeliveryLiveSql = liveBinding(
