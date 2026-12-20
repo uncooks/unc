@@ -1,5 +1,5 @@
 import { resumeIdentityHolds } from "../routing/identity-holds";
-import { and, eq, sql } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import {
@@ -9,7 +9,9 @@ import {
 } from "@/server/db/schema";
 import { forgeIdentityProviderId } from "@/server/git/forge-identity";
 import { collectPostcommitPublication } from "@/server/scheduler/dispatch-collection";
-import { forgeFrozenAuthoritySchema } from "./contracts";
+import { forgeConnectionKey, forgeFrozenAuthoritySchema } from "./contracts";
+import { isStagedForgeDelivery } from "../routing/delivery-lane";
+import { remoteRoutingEvidence } from "./remote-routing";
 
 /** Resume only durable holds in the exact host/account OAuth namespace after the link commits. */
 export async function resumeForgeIdentityHolds(
@@ -35,7 +37,7 @@ export async function resumeForgeIdentityHolds(
       .limit(1);
     if (!link) return;
     const rows = await root
-      .select({ inbox: integrationInbox })
+      .select({ inbox: integrationInbox, delivery: integrationInboxDeliveries })
       .from(integrationInboxDeliveries)
       .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
       .where(
@@ -44,31 +46,31 @@ export async function resumeForgeIdentityHolds(
           eq(integrationInbox.provider, data.providerId === "github" ? "github" : "gitlab"),
           sql`${integrationInbox.actor}->>'providerUserId' = ${link.accountId}`,
         ),
-      );
+      )
+      .orderBy(asc(integrationInboxDeliveries.admittedAt), asc(integrationInboxDeliveries.id));
     const seen = new Set<string>();
-    for (const { inbox } of rows) {
-      const frozen = forgeFrozenAuthoritySchema.safeParse(inbox.accessTarget.frozen);
+    for (const { inbox, delivery } of rows) {
+      const staged = isStagedForgeDelivery(inbox);
+      const frozen = staged
+        ? remoteRoutingEvidence(inbox)?.authority
+        : forgeFrozenAuthoritySchema.safeParse(inbox.accessTarget.frozen).data;
       if (
-        !frozen.success ||
+        !frozen ||
+        (staged &&
+          (frozen.accountId !== inbox.accountId ||
+            frozen.provider !== inbox.provider ||
+            forgeConnectionKey(frozen.provider, frozen.config) !== inbox.connectionKey)) ||
         (await forgeIdentityProviderId(root, {
           accountId: inbox.accountId,
-          provider: frozen.data.provider,
-          host: frozen.data.repository.host,
+          provider: frozen.provider,
+          host: frozen.repository.host,
         })) !== data.providerId
       )
         continue;
       const key = JSON.stringify([inbox.accountId, inbox.provider, inbox.connectionKey]);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      await resumeIdentityHolds(
-        root,
-        {
-          accountId: inbox.accountId,
-          provider: inbox.provider,
-          connectionKey: inbox.connectionKey,
-        },
-        link.accountId,
-      );
+      if (!staged && seen.has(key)) continue;
+      if (!staged) seen.add(key);
+      await resumeIdentityHolds(root, inbox, link.accountId, staged ? delivery : undefined);
     }
   };
   if (
