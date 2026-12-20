@@ -54,7 +54,10 @@ import { deadlockCount } from "../helpers/postgres-lock-probes";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import { completeValidationPass } from "@/server/engine/validation";
 import { openRound } from "@/server/engine/validation-rounds";
-import { pinnedProvider } from "@/server/git/remote-credentials";
+import { sendRuntimeCommand } from "@/server/runtime/commands";
+import { CommandAckLostError } from "@/server/runtime/command-errors";
+import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
+import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
 import type { Tx } from "@/server/task-state/tx";
 import { createValidatorTopology, scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
 import {
@@ -78,10 +81,6 @@ vi.mock("@/server/runtime/connection", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
   isRuntimeConnected: vi.fn(() => true),
   runtimeHasCapability: vi.fn(() => true),
-}));
-vi.mock("@/server/git/remote-credentials", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/git/remote-credentials")>()),
-  pinnedProvider: vi.fn(),
 }));
 vi.mock("@/server/runtime/commands", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
@@ -140,7 +139,7 @@ describePostgres("Result decisions override running validation", () => {
   });
 
   beforeEach(() => {
-    vi.mocked(pinnedProvider).mockReset();
+    vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
   });
 
   it.each(["submitted", "goal-child", "goal-fallback"] as const)(
@@ -558,7 +557,10 @@ describePostgres("Result decisions override running validation", () => {
     const runtime = await createTestRuntime(seed.db, {
       accountId: task.accountId,
     });
-    const session = registerStubRuntimeSocket(runtime.runtimeId, ["pinned-merge-v1"]);
+    const session = registerStubRuntimeSocket(runtime.runtimeId, [
+      "pinned-merge-v1",
+      "repository-bound-reads-v1",
+    ]);
     await connectTestRuntime(seed.db, runtime.runtimeId, { session });
     const branch = `override-merge-race-${String(n)}`;
     const submittedHeadSha = n.toString(16).padStart(40, "1").slice(-40);
@@ -625,22 +627,47 @@ describePostgres("Result decisions override running validation", () => {
     const round = await openResultRound(task, attempt);
     // The merge request goes out and its response is lost: the command stays
     // open until the provider's terminal receipt settles it.
-    const mergePullRequest = vi.fn().mockRejectedValue(new Error("socket hang up"));
-    vi.mocked(pinnedProvider).mockReturnValue({
-      getPullRequestStatus: vi.fn().mockResolvedValue({
-        id: providerPullRequestId,
-        number: prNumber,
-        state: "open",
-        webUrl: `https://github.com/o/r/pull/${String(prNumber)}`,
-        sourceRepositoryId: "123",
-        targetRepositoryId: "123",
-        mergeable: true,
-        targetBranch: "main",
-        headBranch: branch,
-        headSha: submittedHeadSha,
-      }),
-      mergePullRequest,
-    } as never);
+    const providerCalls: string[] = [];
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      const command = args[1];
+      if (command.type !== "ProviderOp") return acceptRuntimeCommand(...args);
+      await runSendBoundary(args);
+      providerCalls.push(command.op.type);
+      if (command.op.type === "mergePullRequest") {
+        throw new CommandAckLostError({
+          runtimeId: args[0],
+          commandId: args[4] ?? "member-merge",
+          commandType: command.type,
+          dispatchedAt: new Date(),
+          message: "provider response lost after merge",
+        });
+      }
+      if (command.op.type !== "getPullRequest")
+        throw new Error(`Unexpected provider command: ${command.op.type}`);
+      return {
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck",
+        commandId: args[4] ?? "member-status",
+        accepted: true,
+        result: {
+          ok: true,
+          value: {
+            id: providerPullRequestId,
+            number: prNumber,
+            state: "open",
+            webUrl: `https://github.com/o/r/pull/${String(prNumber)}`,
+            sourceRepositoryId: "123",
+            targetRepositoryId: "123",
+            mergeable: true,
+            targetBranch: "main",
+            headBranch: branch,
+            headSha: submittedHeadSha,
+            mergeCommitSha: null,
+            mergedAt: null,
+          },
+        },
+      };
+    });
     await expect(
       acceptAndMergeResult(seed.db, {
         projectId: task.projectId,
@@ -652,13 +679,13 @@ describePostgres("Result decisions override running validation", () => {
         commandId: `merge-race-${String(n)}`,
       }),
     ).rejects.toThrow("provider_merge_unresolved");
-    expect(mergePullRequest).toHaveBeenCalledOnce();
+    expect(providerCalls).toEqual(["getPullRequest", "mergePullRequest"]);
     const [command] = await seed.db
       .select()
       .from(resultMemberMergeCommands)
       .where(eq(resultMemberMergeCommands.attemptId, attempt.attemptId));
-    expect(command).toMatchObject({ state: "reconciling" });
-    vi.mocked(pinnedProvider).mockReset();
+    expect(command).toMatchObject({ state: "pending", providerMutationState: "ambiguous" });
+    vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
     const merged: ProviderTerminalIngressInput = {
       projectId: task.projectId,
       provider: "github",

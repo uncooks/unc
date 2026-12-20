@@ -64,7 +64,7 @@ import { expireLease } from "../helpers/postgres-task-state";
 import { seedProviderProposal } from "../helpers/provider-proposal-fixtures";
 import { seedSlackIntegration } from "../helpers/slack";
 import { updateTaskPolicy } from "../helpers/fixtures";
-import { runSendBoundary } from "../helpers/runtime-command-mocks";
+import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -91,7 +91,6 @@ import {
 } from "@/server/db/schema";
 import { submitResult } from "@/server/engine/results/service";
 import { settleGitPush, startCoordinatorPush } from "@/server/engine/git-push-requests";
-import { pinnedProvider } from "@/server/git/remote-credentials";
 import { retireProjectRemote } from "@/server/git/project-remotes";
 import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
@@ -132,10 +131,6 @@ vi.mock("@/server/runtime/commands", async (importOriginal) => {
     sendRuntimeCommand: checkedRuntimeCommandMock(),
   };
 });
-vi.mock("@/server/git/remote-credentials", async (original) => ({
-  ...(await original<typeof import("@/server/git/remote-credentials")>()),
-  pinnedProvider: vi.fn(),
-}));
 
 describePostgres("exact Result publication under real concurrency", () => {
   let env: PostgresTestEnv;
@@ -995,7 +990,14 @@ describePostgres("frozen goal document publication races", () => {
       const runtime = await createTestRuntime(seed.db, {
         accountId: goal.accountId,
       });
-      const session = registerStubRuntimeSocket(runtime.runtimeId, ["pinned-merge-v1"]);
+      const session = registerStubRuntimeSocket(runtime.runtimeId, [
+        "pinned-merge-v1",
+        "repository-bound-reads-v1",
+      ]);
+      const { authorityForRuntime: currentAuthority } = await vi.importActual<
+        typeof import("@/server/runtime/connection")
+      >("@/server/runtime/connection");
+      vi.mocked(authorityForRuntime).mockImplementation(currentAuthority);
       await connectTestRuntime(seed.db, runtime.runtimeId, { session });
       await seed.db
         .update(agents)
@@ -1074,10 +1076,23 @@ describePostgres("frozen goal document publication races", () => {
         mergeCommitSha: state === "merged" ? "b".repeat(40) : null,
         mergedAt: state === "merged" ? new Date().toISOString() : null,
       });
-      vi.mocked(pinnedProvider).mockReturnValue({
-        getPullRequestStatus: vi.fn().mockResolvedValue(status("open")),
-        mergePullRequest: vi.fn().mockResolvedValue(status("merged")),
-      } as never);
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        const command = args[1];
+        if (command.type !== "ProviderOp") return acceptRuntimeCommand(...args);
+        await runSendBoundary(args);
+        if (command.op.type !== "getPullRequest" && command.op.type !== "mergePullRequest")
+          throw new Error(`Unexpected goal provider command: ${command.op.type}`);
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: args[4] ?? "goal-merge",
+          accepted: true,
+          result: {
+            ok: true,
+            value: status(command.op.type === "mergePullRequest" ? "merged" : "open"),
+          },
+        };
+      });
       const acceptance = {
         projectId: goal.projectId,
         taskId: goal.taskId,
@@ -1387,29 +1402,7 @@ describePostgres("frozen goal document publication races", () => {
       "CREATE TRIGGER hold_exact_goal_freeze BEFORE INSERT ON task_effects FOR EACH ROW EXECUTE FUNCTION hold_exact_goal_freeze()",
     );
     await holder.query("SELECT pg_advisory_lock(1581, 5080)");
-    const progress: { beforeClaim?: unknown; providerRead?: true } = {};
-    const publishing = observe(
-      handleResultMemberMergeEffect(publisher.db, merge.effect, {
-        beforeCommandClaim: async () => {
-          const [attempt] = await seed.db
-            .select()
-            .from(resultAttempts)
-            .where(eq(resultAttempts.id, merge.attemptId));
-          const [result] = await seed.db
-            .select()
-            .from(taskResults)
-            .where(eq(taskResults.id, merge.resultId));
-          progress.beforeClaim = {
-            state: await resolveTaskState(seed.db, f.goal.taskId),
-            attempt: attempt?.state,
-            result: { state: result?.state, current: result?.currentAttemptId === merge.attemptId },
-          };
-        },
-        afterCommandClaimed: async () => {
-          progress.providerRead = true;
-        },
-      }),
-    );
+    const publishing = observe(handleResultMemberMergeEffect(publisher.db, merge.effect));
     let accepting:
       | ReturnType<typeof observe<Awaited<ReturnType<typeof acceptResultAttempt>>>>
       | undefined;
@@ -1426,7 +1419,7 @@ describePostgres("frozen goal document publication races", () => {
             .from(resultMemberMergeCommands)
             .where(eq(resultMemberMergeCommands.id, merge.effect.target));
           throw new Error(
-            `Member merge finished before the manifest insert: ${JSON.stringify({ outcome, command, progress })}`,
+            `Member merge finished before the manifest insert: ${JSON.stringify({ outcome, command })}`,
           );
         }),
       ]);
