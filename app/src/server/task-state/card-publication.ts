@@ -310,7 +310,7 @@ export async function commitOptionalTaskCardMutation<T>(
   },
   mutate: (
     tx: Tx,
-    taskLocks: TaskEntityMutationTaskLocks,
+    taskLocks?: TaskEntityMutationTaskLocks,
   ) => Promise<{ changed: boolean; value: T }>,
 ): Promise<{ changed: boolean; value: T }> {
   const resolvedProjectId =

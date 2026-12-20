@@ -781,8 +781,15 @@ async function claimCommand(
       entitySources: ["result_member_merge_commands"],
     },
     async (tx, taskLocks) => {
-      if (!taskLocks.holds(tx, taskId, target.projectId))
-        throw new McpToolError("Result merge command is missing");
+      if (!taskLocks?.holds(tx, taskId, target.projectId)) {
+        const [task] = await tx
+          .select({ id: tasks.id })
+          .from(tasks)
+          .where(and(eq(tasks.id, taskId), eq(tasks.projectId, target.projectId)))
+          .for(TASK_ROW_LOCK)
+          .limit(1);
+        if (!task) throw new McpToolError("Result merge command is missing");
+      }
       let changed = false;
       const value: Claim = await (async (): Promise<Claim> => {
         // The boundary owns the command's immutable task before this row lock.
