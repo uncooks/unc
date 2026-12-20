@@ -824,6 +824,7 @@ describe("exact Result publication outbox", () => {
       .update(agents)
       .set({ runtimeId, turnIncarnationId: crypto.randomUUID() })
       .where(eq(agents.id, seeded.coordinator.id));
+    return runtimeId;
   }
 
   async function runPublication(db: AppDb, taskId: string, beforeHandle?: () => void) {
@@ -5493,7 +5494,8 @@ describe("exact Result publication outbox", () => {
         expect(beforeDesignation.labels).toEqual(["Request changes"]);
 
         await flushBackgroundWork();
-        await attachRuntime(db, seeded);
+        const runtimeId = await attachRuntime(db, seeded);
+        await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, seeded.taskId));
         reportPush(headSha);
         providerForHead(headSha);
         const row = await effect(db, seeded.taskId);
