@@ -1317,7 +1317,7 @@ export async function connectForge<T extends ForgeExecutionRuntime | undefined =
       const response = await fetch(
         input.provider === "github" && seed.integrationId
           ? `${origin}/api/webhooks/github-app`
-          : `${origin}/api/webhooks/${input.projectId}`,
+          : `${origin}${seed.callbackPath}`,
         {
           method: "POST",
           headers: {
