@@ -73,8 +73,14 @@ test("ordinary Resume adopts an acknowledged v35 checkout and Claude session", a
   const park = parkManifest.parse(JSON.parse(await readFile(path, "utf8")));
   const owner = { projectId: park.projectId, taskId: park.taskId };
   const fixture = dirname(path);
-  const ready = join(fixture, "final-ready.json");
-  expect((await stat(ready)).isFile()).toBe(true);
+  const ready = z
+    .object({
+      ready: z.literal(true),
+      runtimeId: z.string(),
+      commit: z.string().regex(/^[0-9a-f]{40}$/),
+    })
+    .parse(JSON.parse(await readFile(join(fixture, "final-ready.json"), "utf8")));
+  expect(ready.runtimeId).toBe(park.runtimeId);
   const wire = async () =>
     (await readFile(join(fixture, "final-wire.jsonl"), "utf8"))
       .trim()
@@ -183,15 +189,22 @@ test("ordinary Resume adopts an acknowledged v35 checkout and Claude session", a
           spawnIncarnationId: successorIncarnation,
           adapterType: "claude",
           sessionId: park.sessionId,
+          sessionResumePolicy: "required",
           gitConfig: expect.objectContaining({
             repoUrl: park.repoUrl,
-            verifiedOwner: expect.objectContaining({ provider: "gitlab" }),
+            verifiedOwner: {
+              provider: "gitlab",
+              forgeOrigin: new URL(park.repoUrl).origin,
+              repositoryId: pinned?.forgeRepoId,
+            },
+            worktree: expect.objectContaining({ parentBranch: park.baseBranch }),
             legacyPark: expect.objectContaining({
+              frozenRepoUrl: park.repoUrl,
               runtimeId: park.runtimeId,
               worktreePath: park.worktreePath,
               spawnIncarnationId: park.incarnation,
               executionGeneration: park.generation,
-              localBranch: expect.objectContaining({ branch: park.branch }),
+              localBranch: { branch: park.branch, headSha: park.head },
             }),
           }),
         }),
@@ -215,6 +228,25 @@ test("ordinary Resume adopts an acknowledged v35 checkout and Claude session", a
       }),
     }),
   ]);
+  await expect
+    .poll(async () =>
+      (await wire()).filter(
+        ({ message }) =>
+          message.signal?.agentId === String(park.agentId) &&
+          message.signal.type === "SessionStarted",
+      ),
+    )
+    .toMatchObject([
+      {
+        message: {
+          signal: {
+            executionGeneration: park.generation + 1,
+            spawnIncarnationId: successorIncarnation,
+            sessionId: park.sessionId,
+          },
+        },
+      },
+    ]);
   expect((await agents()).filter((row) => row.pid !== null).map((row) => row.id)).toEqual([
     park.agentId,
   ]);
@@ -222,6 +254,7 @@ test("ordinary Resume adopts an acknowledged v35 checkout and Claude session", a
     contentType: "application/json",
     body: JSON.stringify({
       taskId: park.taskId,
+      sourceCommit: ready.commit,
       remoteId: setup.remoteId,
       branch: park.branch,
       head: before.head,
