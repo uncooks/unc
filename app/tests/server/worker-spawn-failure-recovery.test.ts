@@ -13,7 +13,7 @@ import {
   tasks,
   todos,
 } from "@/server/db/schema";
-import { NO_CREDENTIAL_MESSAGE } from "@/lib/connection-label";
+import { NO_CREDENTIAL_PROBLEM } from "@/lib/connection-label";
 import { defaultProjectRemote } from "@/server/git/project-remotes";
 import { readRemoteCredentialConnection } from "@/server/git/remote-connection";
 import { taskRouter } from "@/server/trpc/routers/task";
@@ -331,6 +331,12 @@ describe("a code project that lost its connection", () => {
         ),
       );
 
+    const revoked = await readRemoteCredentialConnection(db, ref);
+    expect(revoked).toMatchObject({ ready: false });
+    const [problem] = revoked?.problems ?? [];
+    expect(problem?.code).toBe(NO_CREDENTIAL_PROBLEM);
+    if (!problem) throw new Error("Missing coverage problem");
+    const refusal = problem.message;
     await mcpAssign(db, buildMcpSession(s, "coordinator"), {
       agent_id: "worker",
       content: "Work on the repository",
@@ -341,7 +347,7 @@ describe("a code project that lost its connection", () => {
     expect(failed).toMatchObject({
       state: "errored",
       errorType: "repo_not_ready",
-      lastErrorMessage: NO_CREDENTIAL_MESSAGE,
+      lastErrorMessage: refusal,
       retryNotBefore: null,
     });
     expect(failed.executionRepo).toMatchObject({ kind: "git", repoUrl: "https://github.com/o/r" });
@@ -362,7 +368,7 @@ describe("a code project that lost its connection", () => {
         state: {
           newState: "errored",
           errorType: "repo_not_ready",
-          errorMessage: NO_CREDENTIAL_MESSAGE,
+          errorMessage: refusal,
         },
       }),
     );
@@ -376,7 +382,6 @@ describe("a code project that lost its connection", () => {
     await resetCounterForUserAction(db, s.workerId);
     expect((await agent(s.workerId)).errorType).toBeNull();
 
-    expect(await readRemoteCredentialConnection(db, ref)).toMatchObject({ ready: false });
     const caller = taskRouter.createCaller({
       db,
       session: { user: { id: s.userId }, session: {} },
@@ -389,6 +394,9 @@ describe("a code project that lost its connection", () => {
         content: "Change the code",
         deliverable: "code",
       }),
-    ).rejects.toMatchObject({ code: "PRECONDITION_FAILED", message: NO_CREDENTIAL_MESSAGE });
+    ).rejects.toMatchObject({
+      code: "PRECONDITION_FAILED",
+      message: "The selected repository connection is not ready",
+    });
   });
 });

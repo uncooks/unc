@@ -345,6 +345,7 @@ import {
   assertExplicitRuntimeEligible,
   assertRuntimeActorAssignment,
   assertRuntimeActorEligible,
+  getMetadataProject,
   getProjectForUser,
   getTaskForUser,
 } from "@/server/trpc/access";
@@ -1949,23 +1950,17 @@ async function sendTaskChat(ctx: TaskChatContext, input: TaskChatInput): Promise
           const coord = await getCoordinatorAgentForTask(db, input.taskId);
           if (!task || !coord) return;
           const base = await resolveFollowupBase(db, task, project);
-          const followup = await maybeReopenCoordinatorForFollowup(
-            db,
-            task,
-            { ...project, gitProvider: base.gitProvider },
-            coord,
-            {
-              userId: ctx.session.user.id,
-              source: "user",
-              pendingUserChat: {
-                id: pendingInputId,
-                notificationId: committed.notificationId,
-                triggeringEventId: committed.event.id,
-                userText: agentPayload,
-                ...base,
-              },
+          const followup = await maybeReopenCoordinatorForFollowup(db, task, project, coord, {
+            userId: ctx.session.user.id,
+            source: "user",
+            pendingUserChat: {
+              id: pendingInputId,
+              notificationId: committed.notificationId,
+              triggeringEventId: committed.event.id,
+              userText: agentPayload,
+              ...base,
             },
-          );
+          });
           if (followup.outcome !== "reopened" && followup.outcome !== "already_open") {
             return;
           }

@@ -13,6 +13,8 @@ import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 import { forgeChatFailureOwner } from "@/server/engine/chat-failure-stages/forge";
 import { startRoutedTask } from "@/server/engine/routed-task-start";
 import { refreshRemoteBranchRules } from "@/server/git/remote-branch-rules";
+import { fullGitShaSchema } from "@/server/git/schemas";
+import { prepareEffectExternalOperation } from "@/server/task-state/effects/external";
 import { requireRemoteSelection } from "@/server/git/remote-connection";
 import { taskRouter } from "@/server/trpc/routers/task";
 import { projectRouter } from "@/server/trpc/routers/project";
@@ -94,7 +96,9 @@ vi.mock("@/server/engine/runtime-pinning", async (importOriginal) => {
   return {
     ...actual,
     checkSelectedBaseBranch: vi.fn<typeof actual.checkSelectedBaseBranch>(),
-    ensureSelectedBaseBranchAvailable: vi.fn<typeof actual.ensureSelectedBaseBranchAvailable>(),
+    ensureSelectedBaseBranchAvailable: vi
+      .spyOn(actual, "ensureSelectedBaseBranchAvailable")
+      .mockResolvedValue(undefined),
   };
 });
 vi.mock("@/server/engine/lifecycle", { spy: true });
@@ -883,7 +887,9 @@ describe("first-start durable admission", () => {
           model: "opus",
           effort: "medium",
           runtimeId: input.runtimeId,
-          expectedCardChangeSeq: input.task.cardChangeSeq ?? undefined,
+          ...(procedure === "startTask"
+            ? { expectedCardChangeSeq: input.task.cardChangeSeq ?? undefined }
+            : {}),
           ...(await actionCredentials(db, s.taskId, "start_task")),
         };
         vi.mocked(ensureSelectedBaseBranchAvailable).mockImplementation(async () => {
@@ -903,7 +909,7 @@ describe("first-start durable admission", () => {
             timeout,
           ]),
         ).resolves.toMatchObject({ commandOutcome: { state: "accepted" } });
-        await begun.promise;
+        await Promise.race([begun.promise, timeout]);
         expect(respawnAgent).not.toHaveBeenCalled();
       } finally {
         if (timer) clearTimeout(timer);
@@ -1066,9 +1072,17 @@ describe("first-start durable admission", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { s, input } = await fixture(db);
-      vi.mocked(ensureSelectedBaseBranchAvailable).mockRejectedValue(
-        new GitProviderError("GitLab API error: 401 Unauthorized", 401, "unauthorized"),
-      );
+      vi.mocked(ensureSelectedBaseBranchAvailable).mockImplementation(async (source, selected) => {
+        const { anchor } = await requireRemoteSelection(source, selected.ref);
+        if (!anchor.slot) throw new Error("Missing exact fixture PAT slot");
+        await prepareEffectExternalOperation(
+          "checkBranch",
+          `pat:${anchor.slot.secretId}`,
+          undefined,
+          { recordedKey: true },
+        );
+        throw new GitProviderError("GitHub API error: 401 Unauthorized", 401, "unauthorized");
+      });
       await executeCanonicalFirstStart(db, input);
       await flushBackgroundWork();
       const rows = await db.select().from(taskEffects).where(eq(taskEffects.taskId, s.taskId));
@@ -1372,7 +1386,7 @@ it.each(["startTask", "spawnCoordinator"] as const)(
             },
             branch: "b1",
             baseBranch: "main",
-            initialHeadSha: "a".repeat(40),
+            initialHeadSha: fullGitShaSchema.parse("a".repeat(40)),
           },
           codeTargetEpoch: 1,
         })
@@ -1415,7 +1429,9 @@ it.each(["startTask", "spawnCoordinator"] as const)(
         adapterType: "claude" as const,
         model: "opus",
         runtimeId: input.runtimeId,
-        expectedCardChangeSeq: input.task.cardChangeSeq ?? undefined,
+        ...(procedure === "startTask"
+          ? { expectedCardChangeSeq: input.task.cardChangeSeq ?? undefined }
+          : {}),
         ...(await actionCredentials(db, s.taskId, "start_task")),
       };
       const before = await db.select().from(events);
@@ -1423,7 +1439,7 @@ it.each(["startTask", "spawnCoordinator"] as const)(
         procedure === "startTask" ? caller.startTask(command) : caller.spawnCoordinator(command),
       ).rejects.toMatchObject({
         code: "PRECONDITION_FAILED",
-        message: expect.stringContaining("does not match") as string,
+        message: "Task repository or base branch is unavailable",
       });
       expect(await db.select().from(events)).toEqual(before);
       expect(await db.select().from(taskEffects)).toEqual([]);
