@@ -122,17 +122,16 @@ import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import type { PullRequestStatus } from "@/server/git/provider-types";
-import {
-  ingestProviderTerminalEvent,
-  providerStatusTerminalInput,
-} from "@/server/engine/results/provider-terminal";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { createProviderMergeBindingRepairJob } from "@/server/scheduler/due-work-jobs";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
 import { drainDueJob } from "../helpers/drain-due-job";
 import { DAY_MS } from "../helpers/retention-due-work";
-import { closeOccurrenceMatches } from "@/server/engine/results/pr-cleanup";
+import {
+  bindCleanupCloseReceipt,
+  closeOccurrenceMatches,
+} from "@/server/engine/results/pr-cleanup";
 import { installTestCodeTarget } from "../helpers/code-target";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import { requestResultChanges } from "@/server/engine/results/review";
@@ -1628,29 +1627,23 @@ describe("updateStatus on a merged pull request", () => {
               ),
             ),
         ).toEqual([]);
-        const receipt = providerStatusTerminalInput({
+        const receipt = {
           repository: { host: "github.com", forgeRepoId: "123" },
           projectId: s.projectId,
-          provider: "github",
-          commandRowId: "cleanup-receipt",
-          taskId: s.taskId,
-          providerPullRequestId: live.id,
+          provider: "github" as const,
+          id: live.id,
           number: live.number,
           headBranch: live.headBranch,
-          terminalHeadSha: live.headSha,
-          mergeCommitSha: null,
           occurredAt: new Date(live.closedAt),
-          state: "closed",
-        });
-        expect(await ingestProviderTerminalEvent(db, receipt)).toMatchObject({
-          applied: false,
-          resolution: "ignored",
-        });
-        expect(await ingestProviderTerminalEvent(db, receipt)).toMatchObject({
-          replayed: true,
-          applied: false,
-          resolution: "ignored",
-        });
+        };
+        expect(witness.prEvidence.closeOccurredAt).toBe(live.closedAt);
+        const confirm = (input: typeof receipt) =>
+          db.transaction((tx) => bindCleanupCloseReceipt(tx, s.taskId, input));
+        expect(await confirm(receipt)).toBe(true);
+        expect(await confirm(receipt)).toBe(true);
+        expect(
+          await confirm({ ...receipt, repository: { ...receipt.repository, forgeRepoId: "8" } }),
+        ).toBe(false);
         expect(
           (await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId)))[0],
         ).toMatchObject({
@@ -1664,26 +1657,7 @@ describe("updateStatus on a merged pull request", () => {
         ).toEqual(priorTask?.errorArchivedAt);
         const later = new Date(Date.parse(live.closedAt) + 86_400_000);
         expect(closeOccurrenceMatches(witness, later)).toBe(false);
-        // A distinct close after reopening retains the normal provider authority.
-        expect(
-          await ingestProviderTerminalEvent(
-            db,
-            providerStatusTerminalInput({
-              repository: { host: "github.com", forgeRepoId: "123" },
-              projectId: s.projectId,
-              provider: "github",
-              commandRowId: "external-reclose",
-              taskId: s.taskId,
-              providerPullRequestId: live.id,
-              number: live.number,
-              headBranch: live.headBranch,
-              terminalHeadSha: live.headSha,
-              mergeCommitSha: null,
-              occurredAt: later,
-              state: "closed",
-            }),
-          ),
-        ).not.toMatchObject({ resolution: "ignored" });
+        expect(await confirm({ ...receipt, occurredAt: later })).toBe(false);
       } finally {
         await destroyTestDatabase(pglite);
       }
