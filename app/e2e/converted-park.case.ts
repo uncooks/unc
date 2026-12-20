@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { expect, test } from "@playwright/test";
 import { z } from "zod";
 import { readAgentAudit } from "./helpers/agent-script";
-import { loginViaApi } from "./helpers/login";
+import { loginViaApi, skipEmptyWelcome } from "./helpers/login";
 import { gotoResolved } from "./helpers/nav";
 import { createTrpcClient } from "./helpers/trpc-client";
 
@@ -93,16 +93,7 @@ test("ordinary Resume adopts an acknowledged v35 checkout and Claude session", a
   if (new URL(page.url()).pathname === "/onboarding") {
     // The setup fixture can leave the first user's welcome flow unfinished.
     // Skip it in the browser without creating or changing any runtime or repository.
-    await expect(
-      page.getByRole("heading", { name: "Create a runtime", exact: true }),
-    ).toBeVisible();
-    await page.getByRole("button", { name: "Skip", exact: true }).click();
-    await page.getByTestId("onboarding-git-skip").click();
-    await expect(
-      page.getByRole("heading", { name: "Create your first project", exact: true }),
-    ).toBeVisible();
-    await page.getByRole("button", { name: "Skip", exact: true }).click();
-    await page.waitForURL((url) => url.pathname !== "/onboarding");
+    await skipEmptyWelcome(page);
     await gotoResolved(page, taskUrl);
   }
   const cookie = (await page.context().cookies()).map((c) => `${c.name}=${c.value}`).join("; ");

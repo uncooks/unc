@@ -18,8 +18,11 @@ import { assertScriptedTurns, observeAgentCommit } from "./helpers/behavioral-re
 import { behavioralScenario, withBehavioralRuntime } from "./helpers/behavioral-runtime";
 import { behavioralState } from "./helpers/behavioral-state";
 import { createGitLabWebhooks } from "./helpers/gitlab-webhooks";
+import { loginViaApi, skipEmptyWelcome } from "./helpers/login";
+import { E2E_INSTANCE_ADMIN_EMAIL, seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { sealForAccount } from "./helpers/sealed-secrets";
 import { suppressToastPointerEvents } from "./helpers/toasts";
+import { createTrpcClient } from "./helpers/trpc-client";
 
 const PATH = "src/tray/publication-window.ts";
 const CHECK = "tray-tests";
@@ -469,8 +472,23 @@ test("PUB-01 Publication recovers and CI sends the Result back", async ({ page }
 
 test("ordinary Start publishes and settles CI on the saved non-default repository", async ({
   page,
+  request,
 }, info) => {
   test.setTimeout(360_000);
+  const baseURL = required(info.project.use.baseURL, "baseURL");
+  if ((await createTrpcClient(baseURL, "").bootstrap.status.query()).isFirstRun) {
+    // This proof can run against a fresh server without running other browser journeys.
+    const admin = await seedAuthUserAndOrg(request, {
+      email: E2E_INSTANCE_ADMIN_EMAIL,
+      password: "pinned-start-instance-setup",
+      handle: "start-instance-admin",
+      organizationHandle: "start-instance-org",
+    });
+    await loginViaApi(page, admin);
+    await page.goto("/onboarding");
+    await skipEmptyWelcome(page);
+    await page.context().clearCookies();
+  }
   await withBehavioralRuntime(
     page,
     info,
@@ -542,6 +560,7 @@ test("ordinary Start publishes and settles CI on the saved non-default repositor
 
       try {
         await fixture.boot();
+        sibling.setMemberAccessLevel("1", 40);
         await client.accountGitPat.create.mutate({
           accountId: owner.accountId,
           gitProvider: "gitlab",
