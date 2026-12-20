@@ -5,11 +5,11 @@ import { deliverChildStatusNotice } from "@/server/engine/child-status-notice";
 import { projectLinks } from "@/server/db/schema";
 import { formatResultAttemptRef, formatTaskRef } from "@/lib/unc-ref";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
-import * as effectExternal from "@/server/task-state/effects/external";
 import { EFFECT_HANDLERS, type EffectHandlerResult } from "@/server/task-state/effects/routing";
 import { must } from "../helpers/assert";
 import { assertReservedMemberMerge } from "../helpers/member-merge";
 import { seedCompletedResultPublication } from "../helpers/completed-result-publication";
+import { seedProjectGitToken } from "../helpers/secrets";
 import { createSqlStatementCounter } from "../helpers/sql-budget";
 import { instrumentPgliteStatements } from "../helpers/db";
 import { clearExternalFailureCauses } from "@/server/external-failure";
@@ -220,8 +220,6 @@ class MockWebSocket {
 
 vi.mock("@/server/runtime/connection", { spy: true });
 const productionCreateGitProvider = vi.hoisted(() => vi.fn<typeof pinnedProvider>());
-// Keep cyclic engine consumers on the same spy without mutating the actual factory.
-vi.mock("@/server/git/provider", { spy: true });
 vi.mock("@/server/git/remote-credentials", { spy: true });
 // Passthrough, so a test can hold the webhook's inline sweep and run the
 // reconcile effect itself.
@@ -263,6 +261,7 @@ async function seedPublishedResult(
     repoUrl,
     verifiedOwner: { provider, forgeOrigin: new URL(repoUrl).origin, repositoryId: "7" },
   });
+  await seedProjectGitToken(db, seeded);
   await updateTaskPolicy(db, seeded.taskId, {
     deliveryCode: "required",
     resultRequirement: "required",
@@ -811,7 +810,7 @@ async function handleInboxPrEvent(
     action: "closed",
     number: event.prNumber,
     pull_request: {
-      id: event.providerPullRequestId,
+      id: Number(event.providerPullRequestId),
       number: event.prNumber,
       state: "closed",
       merged: event.action === "merged",
@@ -865,27 +864,40 @@ async function handleInboxPrEvent(
     ).jobs.find((lane) => lane.name === "forge-pinned-delivery"),
     "missing request lane",
   );
-  const providerModule =
-    await vi.importActual<typeof import("@/server/git/provider")>("@/server/git/provider");
-  const status = vi
-    .spyOn(providerModule.RuntimeGitProvider.prototype, "getPullRequestStatus")
-    .mockResolvedValue({
-      id: event.providerPullRequestId,
-      number: event.prNumber,
-      state: event.action === "merged" ? "merged" : "closed",
-      webUrl: `https://github.com/o/r/pull/${String(event.prNumber)}`,
-      targetBranch: "main",
-      headBranch: event.headBranch,
-      headSha: event.terminalHeadSha,
-      mergeable: true,
-      mergeCommitSha: event.mergeCommitSha,
-      mergedAt: event.action === "merged" ? event.occurredAt : null,
-      closedAt: event.occurredAt,
-      sourceRepositoryId: "7",
-      targetRepositoryId: "7",
-    });
+  const status = vi.spyOn(RuntimeGitProvider.prototype, "getPullRequestStatus").mockResolvedValue({
+    id: event.providerPullRequestId,
+    number: event.prNumber,
+    state: event.action === "merged" ? "merged" : "closed",
+    webUrl: `https://github.com/o/r/pull/${String(event.prNumber)}`,
+    targetBranch: "main",
+    headBranch: event.headBranch,
+    headSha: event.terminalHeadSha,
+    mergeable: true,
+    mergeCommitSha: event.mergeCommitSha,
+    mergedAt: event.action === "merged" ? event.occurredAt : null,
+    closedAt: event.occurredAt,
+    sourceRepositoryId: "7",
+    targetRepositoryId: "7",
+  });
   try {
     for (let pass = 0; pass < 2; pass++) {
+      await db
+        .update(integrationInboxDeliveries)
+        .set({ dueAt: sql`clock_timestamp()` })
+        .where(
+          and(
+            eq(integrationInboxDeliveries.machineKind, "request"),
+            eq(integrationInboxDeliveries.status, "pending"),
+            sql`${integrationInboxDeliveries.claimToken} IS NULL`,
+            inArray(
+              integrationInboxDeliveries.inboxId,
+              db
+                .select({ id: integrationInbox.id })
+                .from(integrationInbox)
+                .where(eq(integrationInbox.taskId, f.seeded.taskId)),
+            ),
+          ),
+        );
       const claimed = await job.claim(db, { limit: 1 });
       if (!claimed.length) break;
       await executeDueWorkItem(job, must(claimed[0], "missing request claim"));
@@ -1674,7 +1686,7 @@ describe("provider receipt Result reconciliation", () => {
       if (!before) throw new Error("reconcile missing");
       const claimed = skippedInlineReconcile();
       const proof = new UnsentDispatchContentionError("provider reconcile gate", "55P03");
-      vi.spyOn(effectExternal, "assertEffectExternalOperation").mockRejectedValueOnce(proof);
+      vi.spyOn(db, "transaction").mockRejectedValueOnce(proof);
       const outcome = await handleProviderMergeReconcileEffect(db, claimed);
       expect(outcome).toEqual({ outcome: "contention_waiting", site: proof.site });
       const counts = await runEffectSweep(db, {
@@ -4372,11 +4384,16 @@ describe("provider receipt Result reconciliation", () => {
             },
         )
         .filter((message) => message.type === "TaskEntityChanged");
-      // Captures of one pending fence publish one final post-image for that fence.
+      // The exact terminal read can publish a full post-image without a predecessor.
+      // Delta frames must still continue from the last emitted version.
       expect(frames.length).toBeGreaterThanOrEqual(2);
-      expect(frames[0]?.fromVersion).toBe(before?.version);
-      for (let index = 1; index < frames.length; index++)
-        expect(frames[index]?.fromVersion).toBe(frames[index - 1]?.toVersion);
+      let version = before?.version ?? 0;
+      for (const frame of frames) {
+        if (frame.fromVersion !== null) expect(frame.fromVersion).toBe(version);
+        else expect(frame.entity).toBeDefined();
+        expect(frame.toVersion).toBeGreaterThanOrEqual(version);
+        version = frame.toVersion ?? version;
+      }
       const [finalTask] = await db
         .select({ version: tasks.cardChangeSeq })
         .from(tasks)
