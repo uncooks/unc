@@ -56,7 +56,7 @@ import {
 import { REMOTE_HOOK_LEASE_MS } from "@/server/git/remote-hook-jobs";
 import { remoteHookDispatch } from "@/server/git/remote-hook-dispatch";
 import { remoteHookFailureKey } from "@/server/git/remote-hook-failure";
-import { claimWebhookDelivery } from "@/server/git/webhook-deliveries";
+import { claimWebhookDelivery, finishWebhookDelivery } from "@/server/git/webhook-deliveries";
 import { forgeDueAdmission, forgeDueCall, runForgeDueUnit } from "@/server/git/forge-retry";
 import {
   claimDueRows,
@@ -416,6 +416,7 @@ describe("B row-family leases", () => {
       "remote-hook-journal",
       "remote-app-permission-refresh",
       "github-app-installation-reconcile",
+      "webhook-delivery-recovery",
       "remote-hook-change-consumer",
       "remote-hook-reconcile",
       "remote-hook-cleanup",
@@ -554,6 +555,52 @@ it("keeps registered expiry-path leases under the 30-minute allowance", () => {
 });
 
 describe("taskless expiry framework", () => {
+  it("expires settled installation receipts independently and leaves a live claim in place", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const now = new Date("2026-10-01T00:00:00Z");
+      const createdAt = new Date(now.getTime() - 24 * 3600_000);
+      const claim = (deliveryId: string) =>
+        claimWebhookDelivery(db, {
+          scope: "installation",
+          installationId: "42",
+          projectId: null,
+          deliveryId,
+          bodySha256: "a".repeat(64),
+          event: "push",
+          action: null,
+        });
+      const done = await claim("settled-app-delivery");
+      const live = await claim("live-app-delivery");
+      if (done.kind !== "claimed" || live.kind !== "claimed") throw new Error("Missing App claim");
+      expect(
+        await db.transaction((tx) => finishWebhookDelivery(tx, done.receiptId, done.claimToken)),
+      ).toBe(true);
+      await db
+        .update(webhookDeliveries)
+        .set({ createdAt })
+        .where(eq(webhookDeliveries.id, done.receiptId));
+      await db
+        .update(webhookDeliveries)
+        .set({ createdAt, leaseUntil: new Date(now.getTime() + 60_000) })
+        .where(eq(webhookDeliveries.id, live.receiptId));
+      const stop = registerSchedulerDueWorkJobs(db, { includePlanCatalog: true });
+      try {
+        expect(await runDueWorkJobBatch(db, "taskless-expiry", { now })).toMatchObject({
+          claimed: 1,
+          failed: 0,
+        });
+        expect(await db.select({ id: webhookDeliveries.id }).from(webhookDeliveries)).toEqual([
+          { id: live.receiptId },
+        ]);
+      } finally {
+        stop();
+      }
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("expires a canceled input with no claim or a lapsed claim, plus host-owned sync demand", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
@@ -1124,9 +1171,13 @@ describe("item 4 dispositions", () => {
       ).userId,
       withWorker: false,
       taskNumber: 2,
-      repository: false,
     });
-    await updateTaskPolicy(db, goal.taskId, { kind: "goal", projectId: task.projectId });
+    await updateTaskPolicy(db, goal.taskId, {
+      kind: "goal",
+      projectId: task.projectId,
+      remoteId: task.remoteId,
+      baseBranch: task.baseBranch,
+    });
     await updateTaskPolicy(db, task.id, { goalTaskId: goal.taskId, relatedTaskId: goal.taskId });
     await db
       .update(agents)
@@ -2155,7 +2206,7 @@ describe("repository reach claim gates", () => {
     },
   );
 
-  it("folds a binding-repair producer observation into its baseline write", async () => {
+  it("arms binding repair without acquiring an external operation key", async () => {
     const { f } = await servedTask();
     const receiptId = await seedBindingReceipt(f);
     const counter = createSqlStatementCounter();

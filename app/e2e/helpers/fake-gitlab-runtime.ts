@@ -212,6 +212,35 @@ export function fakeGitLabRuntimeResults(provider: FakeGitLabProvider): FakeProv
       ok: true,
       value: { gitProvider: "gitlab", defaultBranch: "main", repoId: "1" },
     }),
+    verifyGitPatRepository: async ({ repoUrl, op }) => {
+      const repository = projectRow.parse(
+        await (await request(repoUrl, "GET", projectPath)).json(),
+      );
+      const owner = z
+        .object({ id: z.number(), username: z.string() })
+        .parse(await (await request(repoUrl, "GET", "/api/v4/user")).json());
+      const repoId = String(repository.id);
+      if (op.expectedRepositoryId && op.expectedRepositoryId !== repoId) {
+        return {
+          ok: true,
+          value: {
+            denied: "repository_identity_mismatch",
+            repositoryObservation: { repoUrl, repoId, gitProvider: "gitlab" },
+          },
+        };
+      }
+      return {
+        ok: true,
+        value: {
+          gitProvider: "gitlab",
+          repoUrl,
+          repoId,
+          owner: { userId: String(owner.id), login: owner.username, email: null },
+          expiresAt: null,
+          membershipExpiresAt: null,
+        },
+      };
+    },
     validateCredentials: () => ({
       ok: true,
       value: { login: "fixture-owner", email: "fixture-owner@unc.invalid", repoId: "1" },

@@ -659,20 +659,16 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
         const publish = await lockPinnedCiProjection(tx, [
           { ...source, accountId: owner.pin.accountId, headSha: r.sha },
         ]);
-        await mergeCiHeadDemand(
-          tx,
-          {
-            authority: ciReaderAuthority(owner.pin),
-            sha: r.sha,
-            projectIds: [r.projectId],
-            prNumber: r.number,
-            requestId: r.requestId,
-            pendingAttempt: current.owner.attempt?.link,
-            settled: true,
-            observation: true,
-          },
-          "pinned",
-        );
+        await mergeCiHeadDemand(tx, {
+          authority: ciReaderAuthority(owner.pin),
+          sha: r.sha,
+          projectIds: [r.projectId],
+          prNumber: r.number,
+          requestId: r.requestId,
+          pendingAttempt: current.owner.attempt?.link,
+          settled: true,
+          observation: true,
+        });
         await publish();
       }
       await armTaskDueWork(tx, r.taskId);

@@ -9,7 +9,7 @@ import {
 } from "@/server/db/schema";
 import { resolveTaskKindForWorkflow } from "@/server/engine/workflow-kind";
 import { getAuthorityKind, type RoutingSubscription } from "./registry";
-import { forgeSubscriptionConfigSchema } from "../forge/contracts";
+import { forgeRemoteSubscriptionConfigSchema } from "../forge/contracts";
 import { forgeSenderLinkingAvailable, loopNeedsLinkedSender } from "../forge/sender-linking";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { JsonValue } from "@/lib/json-value";
@@ -31,7 +31,7 @@ export function unsupportedLoopProviderReader(db: AppDbOrTx) {
     const provider = trigger?.provider;
     if (!trigger || (provider !== "github" && provider !== "gitlab")) return null;
     if (!loopNeedsLinkedSender(provider, trigger.eventTypes)) return null;
-    const config = forgeSubscriptionConfigSchema.safeParse(trigger.authorityConfig);
+    const config = forgeRemoteSubscriptionConfigSchema.safeParse(trigger.authorityConfig);
     if (!config.success) return null;
     const host = config.data.repository.host;
     const { accountId } = trigger;

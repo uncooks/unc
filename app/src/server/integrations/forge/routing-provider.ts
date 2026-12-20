@@ -6,10 +6,6 @@ import { remoteRoutingEvidence, checkFrozenForgeDestination } from "./remote-rou
 import { createForgeOutbound } from "./outbox-handlers";
 import { createForgeChannelKinds } from "./channel-kinds";
 import { createForgePrivateAccess } from "./private-access";
-import { and, eq, inArray } from "drizzle-orm";
-import { projects } from "@/server/db/schema";
-import type { ForgeNormalizationContext } from "./normalize";
-import type { AppDb } from "@/server/db/client";
 import {
   registerAuthorityKind,
   registerIntegrationProvider,
@@ -17,9 +13,8 @@ import {
   type IntegrationProvider,
   type ChannelOutboundSpec,
   type ChannelKindSpec,
-  type NormalizedOccurrence,
 } from "../routing/registry";
-import { createForgeRepositoryAuthority, eligibleForgeProjects } from "./authority";
+import { createForgeRepositoryAuthority } from "./authority";
 import { forgePayloadSchema, type ForgeProvider } from "./contracts";
 import type { ForgeRoutingClientFactory } from "./client";
 import { createForgeEventTypes, deriveForgeTriggerChannel } from "./routing-types";
@@ -33,7 +28,6 @@ import {
 } from "./sender";
 import { forgeSenderLinkingAvailable } from "./sender-linking";
 import { FORGE_SEED_CATALOG_VERSION, createForgeSeedLoops } from "./loop-seeds";
-import { resolveForgeProjectDesignation } from "./project-designation";
 
 export interface ForgeRoutingComposition {
   clientFactory: ForgeRoutingClientFactory;
@@ -123,47 +117,6 @@ export function registerForgeRoutingProvider(
   registerAuthorityKind(createForgeRepositoryAuthority(provider));
   registerIntegrationProvider(createForgeRoutingProvider(provider, deps));
 }
-/** Resolve commands before BEGIN; invalid/ambiguous designations survive admission and never fall back. */
-export async function prepareForgeProjectDesignations(
-  db: AppDb,
-  occurrences: NormalizedOccurrence[],
-): Promise<NormalizedOccurrence[]> {
-  return Promise.all(
-    occurrences.map(async (occurrence) => {
-      const payload = forgePayloadSchema.parse(occurrence.payload);
-      const projectSlug = "command" in payload ? payload.command?.projectSlug : undefined;
-      if (!projectSlug || (occurrence.provider !== "github" && occurrence.provider !== "gitlab"))
-        return occurrence;
-      return {
-        ...occurrence,
-        ...(await resolveForgeProjectDesignation(db, {
-          accountId: occurrence.accountId,
-          provider: occurrence.provider,
-          connectionKey: occurrence.connectionKey,
-          repository: payload.repository,
-          projectSlug,
-        })),
-      };
-    }),
-  );
-}
-
-/** Local reads only; normalize remains pure and cannot discover ungranted project names. */
-export async function prepareForgeNormalizationContext(
-  db: AppDb,
-  context: ForgeNormalizationContext,
-): Promise<ForgeNormalizationContext> {
-  if ("mode" in context.authority) return context;
-  const ids = await eligibleForgeProjects(db, context.authority);
-  const rows = ids.length
-    ? await db
-        .select({ slug: projects.slug })
-        .from(projects)
-        .where(and(eq(projects.accountId, context.authority.accountId), inArray(projects.id, ids)))
-    : [];
-  return { ...context, projectSlugs: rows.map((project) => project.slug) };
-}
-
 /** A forwarding async boundary adapts the pinned synchronous runtime factory for inbound hooks. */
 export const defaultForgeRoutingClientFactory: ForgeRoutingClientFactory = (db, frozen, options) =>
   createForgeRoutingRuntimeClient(db, frozen, options);

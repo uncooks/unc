@@ -1,3 +1,4 @@
+import { eq } from "drizzle-orm";
 import { repositoryRepairResetSelector } from "@/server/external-failure/cause";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { projectGitRemotes, projectLinks, projects } from "@/server/db/schema";
@@ -19,34 +20,8 @@ import {
   TaskRepositoryUnavailable,
   type TaskExecutionRepositoryInput,
 } from "@/server/git/task-repository";
-import {
-  isSameProjectRepository,
-  hasRepo,
-  requireRepo,
-  RepoRequiredError,
-} from "@/server/engine/repo";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { seedAccount } from "../helpers/secrets";
-
-const full = {
-  id: "prj_1",
-  slug: "acme",
-  repoUrl: "https://github.com/o/r",
-  hasGitToken: true,
-  connectionReady: true,
-  defaultBranch: "main",
-  gitProvider: "github" as const,
-};
-const repoLess = {
-  id: "prj_2",
-  slug: "product",
-  repoUrl: null,
-  hasGitToken: false,
-  connectionReady: false,
-  defaultBranch: null,
-  gitProvider: null,
-};
-const missingRepoFields = [{ repoUrl: null }, { defaultBranch: null }, { gitProvider: null }];
 
 describe("pinned task execution repository", () => {
   let db: TestDb;
@@ -214,59 +189,6 @@ describe("pinned task execution repository", () => {
       "scope link",
     );
   });
-});
-
-describe("requireRepo", () => {
-  it("returns repository metadata without a credential", () => {
-    expect(requireRepo(full)).toEqual({
-      repoUrl: "https://github.com/o/r",
-      defaultBranch: "main",
-      gitProvider: "github",
-    });
-  });
-
-  it("rejects each missing metadata field", () => {
-    for (const missing of missingRepoFields) {
-      expect(() => requireRepo({ ...full, ...missing })).toThrow(RepoRequiredError);
-    }
-  });
-
-  it("rejects blank repository metadata", () => {
-    for (const field of ["repoUrl", "defaultBranch"] as const) {
-      expect(() => requireRepo({ ...full, [field]: "" })).toThrow(RepoRequiredError);
-    }
-  });
-
-  it("names the project with an id and placeholder fallback", () => {
-    expect(() => requireRepo({ ...full, repoUrl: null })).toThrow(/acme/);
-    expect(() => requireRepo({ ...repoLess, slug: undefined })).toThrow(/prj_2/);
-    expect(() => requireRepo({ ...repoLess, slug: undefined, id: undefined })).toThrow(/unknown/);
-  });
-});
-
-describe("hasRepo", () => {
-  it("requires complete metadata only; credentials are readiness, not repository", () => {
-    expect(hasRepo(full)).toBe(true);
-    const unready = { ...full, hasGitToken: false, connectionReady: false };
-    expect(hasRepo(unready)).toBe(true);
-    expect(() => requireRepo(unready)).not.toThrow();
-    for (const missing of missingRepoFields) {
-      expect(hasRepo({ ...full, ...missing })).toBe(false);
-    }
-    expect(hasRepo(repoLess)).toBe(false);
-  });
-});
-
-it("compares frozen repository URLs canonically while retaining the immutable-id fence", () => {
-  const project = {
-    repoUrl: "https://github.com/org/repo.git",
-    gitProvider: "github" as const,
-    forgeRepoId: "7",
-  };
-  expect(
-    isSameProjectRepository({ ...project, repoUrl: "https://github.com/org/repo" }, project),
-  ).toBe(true);
-  expect(isSameProjectRepository({ ...project, forgeRepoId: "8" }, project)).toBe(false);
 });
 
 it("narrows identity-repair resets to the exact scope, credential and tagged caller failure", () => {

@@ -1,5 +1,5 @@
+import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { scaffoldCollabChildAdmission } from "../helpers/fixtures";
-import { deleteProjectRows } from "@/server/engine/hard-deletion";
 import { loadResultTaskViewById } from "@/server/engine/results/task-view";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import {
@@ -2237,7 +2237,12 @@ describe("collab parent Result document authority", () => {
         state: "committed",
       });
 
-      await deleteProjectRows(db, { accountId: parent.accountId, projectId: parent.projectId });
+      await createRepositoryDeletion(db).remove({
+        target: { kind: "project", accountId: parent.accountId, projectId: parent.projectId },
+        actorUserId: parent.userId,
+        forceAbandonSlackCanvases: false,
+        forceAbandonSlackTokens: false,
+      });
 
       expect(await db.select().from(agents).where(eq(agents.id, parent.coordinator.id))).toEqual(
         [],
@@ -2414,9 +2419,15 @@ describe("collab parent Result document authority", () => {
               .where(eq(taskStates.taskId, f.parent.taskId)),
           ).toEqual([{ phase: "closed" }]);
         } else {
-          await deleteProjectRows(db, {
-            accountId: f.parent.accountId,
-            projectId: f.parent.projectId,
+          await createRepositoryDeletion(db).remove({
+            target: {
+              kind: "project",
+              accountId: f.parent.accountId,
+              projectId: f.parent.projectId,
+            },
+            actorUserId: f.parent.userId,
+            forceAbandonSlackCanvases: false,
+            forceAbandonSlackTokens: false,
           });
           expect(
             await db

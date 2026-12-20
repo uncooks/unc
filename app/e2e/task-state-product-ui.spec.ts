@@ -1,4 +1,3 @@
-import { sealForAccount } from "./helpers/sealed-secrets";
 import { expect, test, type Page } from "@playwright/test";
 import { createTrpcClient } from "./helpers/trpc-client";
 import { loginViaApi } from "./helpers/login";
@@ -52,13 +51,16 @@ test.describe("composite task state in product UI", () => {
       cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; "),
     );
     const unique = `${String(Date.now()).slice(-8)}${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.e2e.seedRepositoryProject.mutate({
       accountId: seed.organizationId,
       slug: `task-state-${unique}`,
-      repoUrl: "https://github.com/torvalds/linux",
-      defaultBranch: "master",
-      gitProvider: "github",
-      gitToken: await sealForAccount(client, seed.organizationId, "test-placeholder-token"),
+      repo: {
+        repoUrl: "https://github.com/torvalds/linux",
+        defaultBranch: "master",
+        gitProvider: "github",
+        forgeRepoId: "1",
+        gitToken: "test-placeholder-token",
+      },
     });
     if (!project) throw new Error("Project creation failed");
     projectId = project.id;

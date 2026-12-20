@@ -177,14 +177,19 @@ test("PUB-01 Publication recovers and CI sends the Result back", async ({ page }
               }),
               "Conversation workflow",
             );
-            const { status } = await client.project.forgeAutomation.query({ projectId });
-            const authority = required(status, "Forge authority");
+            const accountId = fixture.seeded.user.accountId;
+            const project = { accountId, projectId };
+            const remoteId = required(
+              (await client.projectRemotes.get.query(project)).defaultRemoteId,
+              "Default attachment",
+            );
+            const ref = { ...project, remoteId };
+            const { status } = await client.projectRemotes.forgeAutomation.query(ref);
             // Machine follow-ups require explicit Connect for this repository destination.
-            await client.project.connectForgeAutomation.mutate({
-              projectId,
-              connectionKey: authority.connectionKey,
-              host: authority.host,
-              repositoryId: required(authority.repositoryId, "Repository ID"),
+            await client.projectRemotes.connectForgeAutomation.mutate({
+              ...ref,
+              expectedEpoch: status.epoch,
+              expectedAuthorityVersion: required(status.authorityVersion, "Forge authority"),
               runtimeId,
               implementWorkflowId: workflow.id,
               converseWorkflowId: conversation.id,

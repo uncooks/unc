@@ -33,13 +33,14 @@ export function stagedPrompt(op: OutboxRow) {
 export function unresolvedRemoteSend(op: OutboxRow) {
   return stagedOperation(op) && (op.status === "sending" || op.status === "unconfirmed");
 }
-const remote = sql`coalesce((${journal.destination}->>'provider' in ('github','gitlab') and ${journal.destination}#>>'{coordinates,authority,mode}'='remote'),false)`;
+const forge = sql`coalesce((${journal.destination}->>'provider' in ('github','gitlab')),false)`;
+const remote = sql`coalesce((${forge} and ${journal.destination}#>>'{coordinates,authority,mode}'='remote'),false)`;
 export const unresolvedRemoteSendSql = sql`(${remote} and ${journal.status} in ('sending','unconfirmed'))`;
 export function outboundLaneSql(staged: boolean) {
   return staged
     ? sql`(${remote} and ((${journal.op}='post' and ${journal.actor}->>'kind'='agent' and ${journal.channelId} is not null and ${journal.taskId} is not null) or
  (${journal.op}='identity_prompt' and ${journal.subjectKind}='connection_user' and ${journal.actor}->>'kind'='system' and ${journal.identityHoldId} is not null and ${journal.taskId} is null and ${journal.channelId} is null and ${journal.projectId} is null and ${journal.deliveryId} is null)))`
-    : sql`not ${remote}`;
+    : sql`not ${forge}`;
 }
 
 export function replyEndpoint(project: ReturnType<typeof sql>) {

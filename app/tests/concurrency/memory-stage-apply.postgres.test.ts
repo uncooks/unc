@@ -1,3 +1,4 @@
+import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { recoverExpiredEffectLeases } from "@/server/task-state/effects/recovery";
 import type { JsonValue } from "@/lib/json-value";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -14,7 +15,6 @@ import {
   ensureManagerTask,
   insertClientMcpManagerAgent,
 } from "@/server/engine/manager-provisioning";
-import { deleteProjectRows, deleteOrAcceptHardDeletion } from "@/server/engine/hard-deletion";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { startProjectHardDeletion, startAccountHardDeletion } from "@/server/engine/hard-delete";
 import { lockNormalTaskCreation } from "@/server/db/normal-work-authority";
@@ -500,12 +500,18 @@ describePostgres("memory stage publication under independent PostgreSQL backends
         diff: { type: "memory", content: { old: "Private historical plaintext", new: null } },
       });
       if (scope === "project") {
-        await deleteProjectRows(direct.db, {
-          accountId: f.scaffold.accountId,
-          projectId: f.scaffold.projectId,
+        await createRepositoryDeletion(direct.db).remove({
+          target: {
+            kind: "project",
+            accountId: f.scaffold.accountId,
+            projectId: f.scaffold.projectId,
+          },
+          actorUserId: f.scaffold.userId,
+          forceAbandonSlackCanvases: false,
+          forceAbandonSlackTokens: false,
         });
       } else {
-        const outcome = await deleteOrAcceptHardDeletion(direct.db, {
+        const outcome = await createRepositoryDeletion(direct.db).remove({
           target: { kind: "account", accountId: f.scaffold.accountId },
           actorUserId: f.scaffold.userId,
           forceAbandonSlackCanvases: false,
@@ -3281,9 +3287,15 @@ describePostgres("memory stage publication under independent PostgreSQL backends
       expect(
         await env.readCommitted("SELECT visibility FROM memories WHERE id=$1", [secondBase.id]),
       ).toEqual([{ visibility: 4 }]);
-      await deleteProjectRows(direct.db, {
-        accountId: f.scaffold.accountId,
-        projectId: f.scaffold.projectId,
+      await createRepositoryDeletion(direct.db).remove({
+        target: {
+          kind: "project",
+          accountId: f.scaffold.accountId,
+          projectId: f.scaffold.projectId,
+        },
+        actorUserId: f.scaffold.userId,
+        forceAbandonSlackCanvases: false,
+        forceAbandonSlackTokens: false,
       });
       expect(
         await env.readCommitted(
