@@ -1405,9 +1405,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     }) &&
     task.hasCodeTarget !== true;
   const codeUnavailable =
-    converted && repository.confirmed && repositoryLayout !== "none"
-      ? codeUnavailableReason(converted)
-      : null;
+    converted && repository.confirmed ? codeUnavailableReason(converted) : null;
   const codeReady =
     converted !== null &&
     repository.confirmed &&
@@ -1645,12 +1643,12 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     : converted
       ? (savedPair ?? defaultRepositoryPair(converted))
       : null;
-  const shownPairDraft: RepositoryPairDraft | null = editBaseBranch?.repository
+  const shownPairDraft: RepositoryPairDraft | null = editBaseBranch
     ? { remoteId: editBaseBranch.repository.remoteId, branch: editBaseBranch.value }
     : restingPair
       ? { remoteId: restingPair.remoteId, branch: restingPair.baseBranch }
       : null;
-  const fallback = editBaseBranch?.repository?.fallback;
+  const fallback = editBaseBranch?.repository.fallback;
   const shownPair =
     converted && shownPairDraft
       ? resolveRepositoryPair(converted, {
@@ -1683,7 +1681,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     !converted.local &&
     !identityPending &&
     repositoryProblem === null &&
-    (!editBaseBranch?.repository || debouncedPairKey === shownPairKey)
+    (!editBaseBranch || debouncedPairKey === shownPairKey)
       ? shownPair
       : null;
   // A typed intent written at exactly this setup revision reads, with the
@@ -1931,7 +1929,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
    */
   const writeRepositoryPair = async (
     submission: BranchSubmission,
-    draft: NonNullable<BranchDraft["repository"]>,
+    draft: BranchDraft["repository"],
   ) => {
     const baseline = branchBaseline.current;
     const setup = await readRepositoryForWrite();
@@ -1997,7 +1995,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   ) => {
     if (!readiness.canEditSettings || !task || !showCodeSetup) return false;
     // A held setup writes nothing: the pair waits for a verified read.
-    if (draft.repository && repository.isHeld()) {
+    if (repository.isHeld()) {
       heldDrafts.current.add(draft);
       return false;
     }
@@ -2020,7 +2018,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   // A draft typed while the setup was held saves only on Enter or Go. A new
   // edit replaces it with a draft that follows its layout's usual rules.
   useLayoutEffect(() => {
-    if (pairHeld && editBaseBranch?.repository) heldDrafts.current.add(editBaseBranch);
+    if (pairHeld && editBaseBranch) heldDrafts.current.add(editBaseBranch);
   });
   useEffect(() => {
     // Recheck on metadata and readiness changes as well as on keystrokes;
@@ -2032,10 +2030,8 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       repositoryLayout === "multi"
     )
       return;
-    if (editBaseBranch.repository) {
-      if (repository.isHeld()) heldDrafts.current.add(editBaseBranch);
-      if (heldDrafts.current.has(editBaseBranch)) return;
-    }
+    if (repository.isHeld()) heldDrafts.current.add(editBaseBranch);
+    if (heldDrafts.current.has(editBaseBranch)) return;
     saveBaseBranch(editBaseBranch, (draft) => {
       queueMicrotask(() => {
         if (branchActive.current) retireBranchDraft(draft);
@@ -2102,7 +2098,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   const commitSingleEdit = () => {
     const draft = editBaseBranch;
     pairEditOpened.current = null;
-    if (!draft?.repository || !heldDrafts.current.has(draft)) return;
+    if (!draft || !heldDrafts.current.has(draft)) return;
     heldDrafts.current.delete(draft);
     saveBaseBranch(draft, retireBranchDraft, true);
   };
@@ -2131,7 +2127,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   const commitRepositoryEdit = (explicit: boolean) => {
     pairEditOpened.current = null;
     const draft = editBaseBranch;
-    if (!draft?.repository) return;
+    if (!draft) return;
     if (heldDrafts.current.has(draft)) {
       if (!explicit) return;
       heldDrafts.current.delete(draft);
