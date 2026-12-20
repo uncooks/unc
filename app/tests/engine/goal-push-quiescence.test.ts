@@ -9,10 +9,12 @@ import {
   startCoordinatorPush,
   settleGitPush,
 } from "@/server/engine/git-push-requests";
-import { setGitCredentialResolverForTests } from "@/server/git/credentials";
-import { RepoNotReadyError } from "@/server/engine/repo";
 import { rollbackBeforeCommit } from "../helpers/rollback-before-commit";
-import { setMockGitPushOutcome } from "../helpers/runtime-command-mocks";
+import {
+  acceptRuntimeCommand,
+  runSendBoundary,
+  setMockGitPushOutcome,
+} from "../helpers/runtime-command-mocks";
 import type { AppDb } from "@/server/db/client";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { flushBackgroundWork } from "@/server/engine/background";
@@ -26,23 +28,31 @@ import { connectTestRuntime } from "../helpers/runtime-fixtures";
  * reaches `assess` only through `set_task_progress(100)`), but it does push the
  * goal branch. That push is the goal branch's authorized exception to
  * push-on-Result-only: the merged waves reach origin as the goalie works, while
- * `autoCreatePullRequest` holds the single PR shut until the goal is in
- * `assess`, where `goal_reached_publish` opens it.
+ * `goal_reached_publish` owns the single PR after the goal enters `assess`.
  */
 import { describe, expect, it, beforeEach, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import {
+  accountIntegrationProjects,
   agents,
   artifacts,
   events,
   gitPushRequests,
   taskEffects,
   tasks,
-  projects,
   taskStates,
 } from "@/server/db/schema";
-import { EFFECT_HANDLERS } from "@/server/task-state/effects/routing";
+import { registerStubRuntimeSocket } from "@/server/runtime/connection";
+import {
+  PINNED_PUBLICATION_CAPABILITY,
+  RUNTIME_PROTOCOL_VERSION,
+  providerOpErrorSchema,
+} from "@/server/runtime/protocol";
+import { defaultProjectRemote } from "@/server/git/project-remotes";
+import { seedTestGitPat } from "../helpers/secrets";
+import { FIXTURE_GIT_ROUTE, seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
+import { TEST_EXECUTION_IDENTITY } from "../helpers/runtime-signal";
 import { GitProviderError } from "@/server/git/errors";
 import type { PullRequestStatus } from "@/server/git/provider-types";
 import { handleTaskQuiescence } from "@/server/engine/review";
@@ -57,29 +67,43 @@ import {
 } from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 
+const route = {
+  ...FIXTURE_GIT_ROUTE,
+  verifiedOwner: { ...FIXTURE_GIT_ROUTE.verifiedOwner, repositoryId: "7" },
+};
+
 async function scaffoldTask(db: AppDb, opts: Parameters<typeof scaffoldTaskBase>[1]) {
-  const seeded = await scaffoldTaskBase(db, opts);
-  await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, seeded.projectId));
-  return seeded;
+  const seeded = await scaffoldTaskBase(db, {
+    ...opts,
+    repository: { repoUrl: route.repoUrl, forgeRepoId: route.verifiedOwner.repositoryId },
+  });
+  const remote = await defaultProjectRemote(db, seeded);
+  if (!remote) throw new Error("Missing goal fixture attachment");
+  await seedVerifiedGitCoordinator(db, seeded, route);
+  const integrationId = await seedTestGitPat(db, {
+    accountId: seeded.accountId,
+    gitProvider: remote.gitProvider,
+    origin: remote.origin,
+    projectIds: [seeded.projectId],
+    repositories: [remote],
+  });
+  await db
+    .update(agents)
+    .set({
+      turnIncarnationId: TEST_EXECUTION_IDENTITY.spawnIncarnationId,
+    })
+    .where(eq(agents.id, seeded.coordinator.id));
+  return { ...seeded, integrationId };
 }
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/runtime/connection")>();
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  const mock = currentRuntimeConnectionMock(actual);
-  return {
-    ...mock,
-    authorityForRuntime: vi
-      .spyOn(actual, "authorityForRuntime")
-      .mockImplementation(mock.authorityForRuntime),
-    isRuntimeConnected: vi
-      .spyOn(actual, "isRuntimeConnected")
-      .mockImplementation(mock.isRuntimeConnected),
-    runtimeHasCapability: vi
-      .spyOn(actual, "runtimeHasCapability")
-      .mockImplementation(mock.runtimeHasCapability),
-  };
-});
+function connectGoalRuntime(db: AppDb, runtimeId: string) {
+  return connectTestRuntime(db, runtimeId, {
+    session: registerStubRuntimeSocket(runtimeId, [
+      PINNED_PUBLICATION_CAPABILITY,
+      "repository-bound-reads-v1",
+    ]),
+  });
+}
 
 vi.mock("@/server/runtime/commands", async () => {
   const { acceptRuntimeCommand, checkedSpyOn } = await import("../helpers/runtime-command-mocks");
@@ -93,28 +117,89 @@ vi.mock("@/server/runtime/commands", async () => {
 const mockCreatePullRequest = vi.fn(
   (_opts: { headBranch: string; baseBranch: string; title: string; body?: string }) =>
     Promise.resolve({
-      id: "pr-goal-1",
+      id: "142",
       number: 42,
-      webUrl: "https://example.com/pr/42",
+      webUrl: "https://github.com/o/r/pull/42",
       sourceRepositoryId: "7",
       targetRepositoryId: "7",
-      headSha: "d".repeat(40),
+      headSha: "a".repeat(40),
     }),
 );
 const mockFindPullRequests = vi.fn(
   (_opts: { headBranch: string; baseBranch: string }): Promise<PullRequestStatus[]> =>
     Promise.resolve([]),
 );
-vi.mock("@/server/git/provider", () => ({
-  prepareForgeRuntimeProvider: vi.fn(() => ({
-    createPullRequest: mockCreatePullRequest,
-    findPullRequests: mockFindPullRequests,
-  })),
-  createGitProviderForProject: vi.fn(() => ({
-    createPullRequest: mockCreatePullRequest,
-    findPullRequests: mockFindPullRequests,
-  })),
-}));
+const mockGetPullRequest = vi.fn<(number: number) => Promise<PullRequestStatus>>();
+let opened: PullRequestStatus | undefined;
+
+async function sendGoalCommand(...args: Parameters<typeof sendRuntimeCommand>) {
+  const [, command] = args;
+  if (command.type !== "ProviderOp") return acceptRuntimeCommand(...args);
+  const op = command.op;
+  await runSendBoundary(args);
+  const ack = {
+    v: RUNTIME_PROTOCOL_VERSION,
+    kind: "commandAck" as const,
+    commandId: args[4] ?? "provider-operation",
+    accepted: true as const,
+  };
+  let value: object;
+  try {
+    switch (op.type) {
+      case "probe":
+        value = { gitProvider: "github", repoId: "7", defaultBranch: "main" };
+        break;
+      case "findPullRequests":
+        expect(op.expectedRepositoryId).toBe("7");
+        value = await mockFindPullRequests({
+          headBranch: op.headBranch,
+          baseBranch: op.baseBranch,
+        });
+        break;
+      case "createPullRequest": {
+        expect(op.expectedRepositoryId).toBe("7");
+        const result = await mockCreatePullRequest({
+          headBranch: op.headBranch,
+          baseBranch: op.baseBranch,
+          title: op.title,
+          body: op.body ?? undefined,
+        });
+        opened = {
+          ...result,
+          state: "open",
+          headBranch: op.headBranch,
+          targetBranch: op.baseBranch,
+          mergeable: true,
+          mergeCommitSha: null,
+          mergedAt: null,
+        };
+        value = result;
+        break;
+      }
+      case "getPullRequest":
+        expect(op.expectedRepositoryId).toBe("7");
+        value = await mockGetPullRequest(op.number);
+        break;
+      default:
+        throw new Error(`Unexpected goal provider operation ${op.type}`);
+    }
+  } catch (error) {
+    if (!(error instanceof GitProviderError)) throw error;
+    return {
+      ...ack,
+      result: {
+        ok: false,
+        error: providerOpErrorSchema.parse({
+          class: error.errorClass ?? "invalid",
+          message: error.message,
+          httpStatus: error.statusCode,
+          unsent: error.mutationUnsent || undefined,
+        }),
+      },
+    };
+  }
+  return { ...ack, result: { ok: true, value } };
+}
 
 // Pass-through spy so a case can fail the PR's ArtifactCreated row once.
 const failPrEventInsert = { armed: false };
@@ -146,9 +231,21 @@ beforeEach(() => {
   mockCreatePullRequest.mockClear();
   mockFindPullRequests.mockReset();
   mockFindPullRequests.mockResolvedValue([]);
+  opened = undefined;
+  mockGetPullRequest.mockReset().mockImplementation((number) => {
+    if (!opened || opened.number !== number) throw new Error("Missing exact fixture PR");
+    return Promise.resolve(opened);
+  });
   failPrEventInsert.armed = false;
-  vi.mocked(sendRuntimeCommand).mockClear();
+  vi.mocked(sendRuntimeCommand).mockReset().mockImplementation(sendGoalCommand);
 });
+
+async function runReachedEffect(db: AppDb, effectId: string) {
+  const options = { effectIds: [effectId] };
+  await runEffectSweep(db, { ...options, now: await effectRetryClock(db, options) });
+  const [effect] = await db.select().from(taskEffects).where(eq(taskEffects.id, effectId));
+  return effect;
+}
 
 describe("goal quiescence and the goal branch push", () => {
   it("defers automatic push and quiescence while paused without reserving effects or receipts", async () => {
@@ -229,7 +326,7 @@ describe("goal quiescence and the goal branch push", () => {
       // Finish the offline eager sweep before attaching the runtime for the handler attempt.
       await flushBackgroundWork();
       const rt = await createTestRuntime(db, { accountId: s.accountId });
-      await connectTestRuntime(db, rt.runtimeId);
+      await connectGoalRuntime(db, rt.runtimeId);
       await db
         .update(agents)
         .set({ runtimeId: rt.runtimeId })
@@ -242,14 +339,11 @@ describe("goal quiescence and the goal branch push", () => {
         await db.select().from(taskEffects).where(eq(taskEffects.taskId, s.taskId))
       ).filter((effect) => effect.effectKind === "goal_reached_publish");
       if (!owner) throw new Error("goal publication owner missing");
-      expect(await EFFECT_HANDLERS.goal_reached_publish(owner, { db })).toEqual({
-        outcome: "succeeded",
-      });
+      expect(await runReachedEffect(db, owner.id)).toMatchObject({ state: "succeeded" });
       expect(mockCreatePullRequest).toHaveBeenCalledTimes(1);
       // scaffoldTask fixes the coordinator's branchName to "b1".
       expect(mockCreatePullRequest).toHaveBeenCalledWith(
         expect.objectContaining({ headBranch: "b1", baseBranch: "goals-487" }),
-        expect.anything(),
       );
 
       const prArtifacts = (
@@ -275,7 +369,7 @@ describe("goal quiescence and the goal branch push", () => {
       const s = await scaffoldTask(db, { coordinatorState: "working", withWorker: true });
       await updateTaskPolicy(db, s.taskId, { kind: "goal", baseBranch: "goals-487", dirty: true });
       const rt = await createTestRuntime(db, { accountId: s.accountId });
-      await connectTestRuntime(db, rt.runtimeId);
+      await connectGoalRuntime(db, rt.runtimeId);
       await db
         .update(agents)
         .set({ runtimeId: rt.runtimeId })
@@ -302,7 +396,7 @@ describe("goal quiescence and the goal branch push", () => {
       const s = await scaffoldTask(db, { coordinatorState: "idle", withWorker: false });
       await updateTaskPolicy(db, s.taskId, { kind: "goal", baseBranch: "goals-487", dirty: true });
       const rt = await createTestRuntime(db, { accountId: s.accountId });
-      await connectTestRuntime(db, rt.runtimeId);
+      await connectGoalRuntime(db, rt.runtimeId);
       await db
         .update(agents)
         .set({ runtimeId: rt.runtimeId })
@@ -342,7 +436,7 @@ describe("goal quiescence and the goal branch push", () => {
       const s = await scaffoldTask(db, { coordinatorState: "idle", withWorker: false });
       await updateTaskPolicy(db, s.taskId, { kind: "goal", baseBranch: "goals-487", dirty: true });
       const rt = await createTestRuntime(db, { accountId: s.accountId });
-      await connectTestRuntime(db, rt.runtimeId);
+      await connectGoalRuntime(db, rt.runtimeId);
       await db
         .update(agents)
         .set({ runtimeId: rt.runtimeId })
@@ -406,7 +500,7 @@ describe("goal_reached_publish PR creation", () => {
     // Finish the offline eager sweep before attaching the runtime for the handler attempt.
     await flushBackgroundWork();
     const rt = await createTestRuntime(db, { accountId: s.accountId });
-    await connectTestRuntime(db, rt.runtimeId);
+    await connectGoalRuntime(db, rt.runtimeId);
     await db.update(agents).set({ runtimeId: rt.runtimeId }).where(eq(agents.id, s.coordinator.id));
     const [effect] = (
       await db.select().from(taskEffects).where(eq(taskEffects.taskId, s.taskId))
@@ -427,23 +521,6 @@ describe("goal_reached_publish PR creation", () => {
     return { prArtifacts, prEvents };
   }
 
-  function openProviderPr(number: number): PullRequestStatus {
-    return {
-      id: number === 42 ? "pr-goal-1" : `pr-goal-${String(number)}`,
-      number,
-      state: "open",
-      webUrl: `https://example.com/pr/${String(number)}`,
-      sourceRepositoryId: "7",
-      targetRepositoryId: "7",
-      mergeable: null,
-      headBranch: "b1",
-      headSha: "f".repeat(40),
-      mergeCommitSha: null,
-      targetBranch: "goals-487",
-      mergedAt: null,
-    };
-  }
-
   it("retries a provider failure until the PR exists", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
@@ -454,20 +531,20 @@ describe("goal_reached_publish PR creation", () => {
         }),
       );
 
-      const failed = await EFFECT_HANDLERS.goal_reached_publish(effect, { db });
+      const failed = await runReachedEffect(db, effect.id);
       const [push] = await db
         .select()
         .from(gitPushRequests)
         .where(eq(gitPushRequests.ownerEffectId, effect.id));
       expect(push?.state).toBe("succeeded");
       expect(failed).toMatchObject({
-        outcome: "retryable",
-        chatFailure: { stage: "push_pr", pushId: push?.id },
+        state: "pending",
+        failureNotice: { stage: "push_pr", pushId: push?.id },
       });
       expect((await prState(db, s.taskId)).prArtifacts).toHaveLength(0);
 
-      const retried = await EFFECT_HANDLERS.goal_reached_publish(effect, { db });
-      expect(retried).toEqual({ outcome: "succeeded" });
+      const retried = await runReachedEffect(db, effect.id);
+      expect(retried).toMatchObject({ state: "succeeded" });
       const { prArtifacts, prEvents } = await prState(db, s.taskId);
       expect(prArtifacts.map((a) => a.prNumber)).toEqual([42]);
       expect(prEvents).toHaveLength(1);
@@ -513,9 +590,9 @@ describe("goal_reached_publish PR creation", () => {
         const { s, effect } = await reachedGoal(db);
         if (cause === "no_git_config") {
           await db
-            .update(projects)
-            .set({ repoUrl: null, defaultBranch: null, gitProvider: null, forgeRepoId: null })
-            .where(eq(projects.id, s.projectId));
+            .update(tasks)
+            .set({ remoteId: null, baseBranch: null })
+            .where(eq(tasks.id, s.taskId));
         } else {
           await db
             .update(agents)
@@ -572,7 +649,9 @@ describe("goal_reached_publish PR creation", () => {
           pushId,
         }),
       ).toMatchObject({ started: true });
-      setGitCredentialResolverForTests(() => Promise.reject(new RepoNotReadyError("p", [])));
+      await db
+        .delete(accountIntegrationProjects)
+        .where(eq(accountIntegrationProjects.accountIntegrationId, s.integrationId));
       const aborted = rollbackBeforeCommit(db, async (tx) => {
         const [row] = await tx.select().from(gitPushRequests).where(eq(gitPushRequests.id, pushId));
         expect(row).toMatchObject({
@@ -599,15 +678,14 @@ describe("goal_reached_publish PR creation", () => {
       expect(owner?.state).toBe("dead");
       expect(await db.select().from(gitPushRequests)).toHaveLength(1);
       expect(await pushFailureEvents(db, s.taskId)).toMatchObject([
-        { payload: { reason: publicFailureReason("access_missing") } },
+        { payload: { reason: publicFailureReason("permission_denied") } },
       ]);
     } finally {
-      setGitCredentialResolverForTests(null);
       await destroyTestDatabase(pglite);
     }
   });
 
-  it("still retries a sent credential rejection without an extra start failure row", async () => {
+  it("settles a sent credential rejection without a second push or an extra start failure row", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { s, effect } = await reachedGoal(db);
@@ -633,7 +711,7 @@ describe("goal_reached_publish PR creation", () => {
         .select()
         .from(gitPushRequests)
         .where(eq(gitPushRequests.ownerEffectId, effect.id));
-      expect(rows).toHaveLength(2);
+      expect(rows).toHaveLength(1);
       expect(await pushFailureEvents(db, s.taskId)).toMatchObject([
         {
           payload: {
@@ -647,25 +725,28 @@ describe("goal_reached_publish PR creation", () => {
     }
   });
 
-  it("adopts a PR the provider created before a crash, with no second create", async () => {
+  it("recovers a journaled PR after its confirmation read fails, with no second create", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { s, effect } = await reachedGoal(db);
-      // The earlier attempt's create reached the provider; its artifact never committed.
-      mockFindPullRequests.mockResolvedValue([openProviderPr(77)]);
+      mockGetPullRequest.mockRejectedValueOnce(
+        new GitProviderError("GitHub API error: Service Unavailable", 503, null),
+      );
+      expect(await runReachedEffect(db, effect.id)).toMatchObject({ state: "pending" });
+      expect((await prState(db, s.taskId)).prArtifacts).toHaveLength(0);
 
-      const outcome = await EFFECT_HANDLERS.goal_reached_publish(effect, { db });
-      expect(outcome).toEqual({ outcome: "succeeded" });
+      expect(await runReachedEffect(db, effect.id)).toMatchObject({ state: "succeeded" });
       expect(mockFindPullRequests).toHaveBeenCalledWith(
         expect.objectContaining({ headBranch: "b1", baseBranch: "goals-487" }),
       );
-      expect(mockCreatePullRequest).not.toHaveBeenCalled();
+      expect(mockGetPullRequest).toHaveBeenCalledTimes(2);
+      expect(mockCreatePullRequest).toHaveBeenCalledTimes(1);
       const { prArtifacts, prEvents } = await prState(db, s.taskId);
       expect(prArtifacts).toHaveLength(1);
       expect(prArtifacts[0]).toMatchObject({
-        prNumber: 77,
-        prUrl: "https://example.com/pr/77",
-        refData: { providerId: "pr-goal-77", headBranch: "b1", headSha: "f".repeat(40) },
+        prNumber: 42,
+        prUrl: "https://github.com/o/r/pull/42",
+        refData: { providerId: "142", headBranch: "b1", headSha: "a".repeat(40) },
       });
       expect(prEvents).toHaveLength(1);
     } finally {
@@ -679,15 +760,14 @@ describe("goal_reached_publish PR creation", () => {
       const { s, effect } = await reachedGoal(db);
       failPrEventInsert.armed = true;
 
-      const failed = await EFFECT_HANDLERS.goal_reached_publish(effect, { db });
-      expect(failed).toMatchObject({ outcome: "retryable" });
+      const failed = await runReachedEffect(db, effect.id);
+      expect(failed).toMatchObject({ state: "pending" });
       expect((await prState(db, s.taskId)).prArtifacts).toHaveLength(0);
       expect(mockCreatePullRequest).toHaveBeenCalledTimes(1);
 
       // The provider kept the PR the first attempt created.
-      mockFindPullRequests.mockResolvedValue([openProviderPr(42)]);
-      const retried = await EFFECT_HANDLERS.goal_reached_publish(effect, { db });
-      expect(retried).toEqual({ outcome: "succeeded" });
+      const retried = await runReachedEffect(db, effect.id);
+      expect(retried).toMatchObject({ state: "succeeded" });
       expect(mockCreatePullRequest).toHaveBeenCalledTimes(1);
       const { prArtifacts, prEvents } = await prState(db, s.taskId);
       expect(prArtifacts.map((a) => a.prNumber)).toEqual([42]);
