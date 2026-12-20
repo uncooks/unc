@@ -5,7 +5,7 @@ import { getQueryKey } from "@trpc/react-query";
 import { trpc } from "@/components/providers";
 import { readAuthoritative } from "@/lib/authoritative-read";
 import type { RemoteOwner } from "@/lib/project-remote-writes";
-import { useCutoverFence, useFormActions, isMissingProcedure } from "./use-remote-surfaces";
+import { useFormActions } from "./use-form-actions";
 
 export type Attachment = RemoteOwner & { remoteId: string };
 export function sameSnapshot(a: object, b: object) {
@@ -43,13 +43,10 @@ export function useLifecycleReads(target: Attachment) {
 
 /** A check never replays the write, including after a lost acknowledgement. */
 export function useLifecycleAction(
-  group: "hooks" | "forge",
   refresh: () => Promise<void>,
   retirementCurrent?: () => boolean,
 ) {
-  const fence = useCutoverFence(group, true, !!retirementCurrent);
   const actions = useFormActions();
-  const utils = trpc.useUtils();
   const busy = useRef(false);
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -66,15 +63,13 @@ export function useLifecycleAction(
     try {
       if (verified && write) {
         if (!(await verified())) throw new Error("Changed");
-        await fence.ensure(current);
         if (!current()) return false;
         sent = true;
         const outcome = await write();
         confirmed = true;
         if (current()) setMessage(outcome);
       }
-    } catch (error) {
-      if (isMissingProcedure(error)) void utils.remoteCutover.surfaces.invalidate();
+    } catch {
       if (current())
         setMessage(
           sent
@@ -85,8 +80,7 @@ export function useLifecycleAction(
       try {
         await refresh();
         setFailed(false);
-      } catch (error) {
-        if (isMissingProcedure(error)) void utils.remoteCutover.surfaces.invalidate();
+      } catch {
         setFailed(true);
         confirmed = false;
       }
@@ -95,5 +89,5 @@ export function useLifecycleAction(
     }
     return confirmed && current();
   }
-  return { run, pending, failed, message, stale: fence.stale };
+  return { run, pending, failed, message };
 }

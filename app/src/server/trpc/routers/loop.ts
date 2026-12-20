@@ -5,7 +5,6 @@ import {
   unsupportedLoopProviderReader,
 } from "@/server/integrations/routing/loop-validity";
 import { senderLinkUnavailableLoopCopy } from "@/lib/sender-linking";
-import { currentForgeConnection } from "@/server/integrations/forge/automation";
 import {
   prepareLoopCreation,
   prepareLoopRevision,
@@ -236,7 +235,6 @@ export const loopRouter = router({
     )
     .query(async ({ ctx, input }) => {
       const project = await authorize(ctx.db, ctx.session.user.id, input.projectId, false);
-      const current = await currentForgeConnection(ctx.db, project.id);
       // Selected mutations belong to their origin, not every project sharing its repo.
       const mutationProject = sql`coalesce(${integrationInboxDeliveries.destinationProjectId}, ${integrationInboxDeliveries.createProjectId})`;
       // An unconfigured attachment can refuse before any destination or loop is selected.
@@ -255,7 +253,7 @@ export const loopRouter = router({
         AND ${frozen}->'routing'->'owner'->>'projectId' IS NULL)`;
       const scope = sql`CASE WHEN ${integrationInbox.eventClass} = 'input_mutation' AND ${mutationProject} IS NOT NULL
         THEN ${mutationProject} = ${project.id}
-        ELSE (${sourceRefusal} OR ${integrationInboxDeliveries.createProjectId} = ${project.id} OR ${integrationInboxDeliveries.destinationProjectId} = ${project.id} OR ${integrationInboxDeliveries.candidates} @> ${JSON.stringify([{ projectId: project.id }])}::jsonb OR (${integrationInbox.provider} = ${current?.provider ?? ""} AND ${integrationInbox.connectionKey} = ${current?.connectionKey ?? ""} AND ${integrationInbox.accessTarget}->'frozen'->'repository'->>'host' = ${current?.host ?? ""} AND ${integrationInbox.accessTarget}->'frozen'->'repository'->>'id' = ${current?.repositoryId ?? ""})) END`;
+        ELSE (${sourceRefusal} OR ${integrationInboxDeliveries.createProjectId} = ${project.id} OR ${integrationInboxDeliveries.destinationProjectId} = ${project.id} OR ${integrationInboxDeliveries.candidates} @> ${JSON.stringify([{ projectId: project.id }])}::jsonb) END`;
       const cursor = input.cursor;
       const rows = await ctx.db
         .select({
