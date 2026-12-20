@@ -28,7 +28,10 @@ import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";
 import {
+  currentRemoteSelection,
   finishRemoteFence,
+  hasRemoteCoverageHeld,
+  lockMemberPublicationRemote,
   lockRemoteCoverage,
   lockRemoteFenceTarget,
   requireRemoteSelection,
@@ -194,11 +197,22 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
   )
     return refuse();
   await assertNormalProviderDispatch(tx, anchor.accountId, o.projectId);
-  await lockRemoteFenceTarget(tx, anchor);
-  const [remote] = await tx
-    .select()
-    .from(projectGitRemotes)
-    .where(eq(projectGitRemotes.id, anchor.remoteId));
+  const remoteId = anchor.remoteId;
+  const member = "terminal" in o && o.producer.kind === "member";
+  const remote = member
+    ? await lockMemberPublicationRemote(tx, {
+        accountId: anchor.accountId,
+        projectId: o.projectId,
+        remoteId,
+      })
+    : await (async () => {
+        await lockRemoteFenceTarget(tx, anchor);
+        const [row] = await tx
+          .select()
+          .from(projectGitRemotes)
+          .where(eq(projectGitRemotes.id, remoteId));
+        return row;
+      })();
   const [task] = await tx.select().from(tasks).where(eq(tasks.id, o.taskId)).for(TASK_ROW_LOCK);
   const [state] = await tx
     .select()
@@ -294,10 +308,9 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
           : c.state !== "reconciling" && c.providerMutationState === "not_started")
       )
         return refuse();
-      const { exactDesignationCurrent, exactDesignationForClosedMemberMerge } =
-        await import("./publication");
+      const { exactLockedMemberDesignation } = await import("./publication");
       if (state.phase !== "closed") {
-        if (!(await exactDesignationCurrent(tx, c))) return refuse();
+        if (!(await exactLockedMemberDesignation(tx, task, pub))) return refuse();
       } else {
         // Only a read-only reconciliation of this committed merge can outlive
         // the live Result. This path can never establish a fresh PUT owner.
@@ -325,7 +338,7 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
         if (
           !proof ||
           !(await providerReviewHasExactBinding(tx, proof.receipt, proof.review)) ||
-          !(await exactDesignationForClosedMemberMerge(tx, c))
+          !(await exactLockedMemberDesignation(tx, task, pub, "settled"))
         )
           return refuse();
       }
@@ -535,9 +548,17 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
 }
 
 export async function lockPinnedPublication(tx: Tx, f: PinnedFence) {
-  await lockRemoteCoverage(tx, f.anchor.accountId);
+  const member = "terminal" in f.owner && f.owner.producer.kind === "member";
+  // A member status may settle inside terminal ingress, which already owns full coverage.
+  if (!member || !hasRemoteCoverageHeld(tx, f.anchor.accountId))
+    await lockRemoteCoverage(tx, f.anchor.accountId);
   const live = await fencePinnedOwner(tx, f.anchor, f.owner);
-  await finishRemoteFence(tx, f.anchor, undefined, "read", { branchIndependent: true });
+  if (member) {
+    // The exact project and remote remain share-locked; the credential winner is still fresh.
+    await currentRemoteSelection(tx, f.anchor, { branchIndependent: true });
+  } else {
+    await finishRemoteFence(tx, f.anchor, undefined, "read", { branchIndependent: true });
+  }
   return live;
 }
 
