@@ -114,7 +114,6 @@ test("ordinary Resume adopts an acknowledged v35 checkout and Claude session", a
     stopReason: "task_paused",
     runtimeId: park.runtimeId,
     executionGeneration: park.generation,
-    turnIncarnationId: park.incarnation,
     sessionId: park.sessionId,
     worktreePath: park.worktreePath,
     branchName: park.branch,
@@ -142,13 +141,11 @@ test("ordinary Resume adopts an acknowledged v35 checkout and Claude session", a
     pid: expect.any(Number),
     runtimeId: park.runtimeId,
     executionGeneration: park.generation + 1,
-    turnIncarnationId: expect.any(String),
     sessionId: park.sessionId,
     worktreePath: park.worktreePath,
     branchName: park.branch,
   });
   const successor = await agent();
-  expect(successor?.turnIncarnationId).not.toBe(park.incarnation);
   expect((await task())?.taskState).toMatchObject({ phase: "execute", pausedAt: null });
   const metadataPath = `${park.fakeAgentDir}/claude-sessions/${park.sessionId}.json`;
   await expect
@@ -166,14 +163,17 @@ test("ordinary Resume adopts an acknowledged v35 checkout and Claude session", a
     expect.objectContaining({ pid: successor?.pid, sessionId: park.sessionId }),
   ]);
   const observed = await wire();
-  expect(spawns(observed)).toEqual([
+  const spawn = spawns(observed);
+  const successorIncarnation = z.uuid().parse(spawn[0]?.message.command?.spawnIncarnationId);
+  expect(successorIncarnation).not.toBe(park.incarnation);
+  expect(spawn).toEqual([
     expect.objectContaining({
       message: expect.objectContaining({
         command: expect.objectContaining({
           taskId: park.taskId,
           agentId: String(park.agentId),
           executionGeneration: park.generation + 1,
-          spawnIncarnationId: successor?.turnIncarnationId,
+          spawnIncarnationId: successorIncarnation,
           adapterType: "claude",
           sessionId: park.sessionId,
           gitConfig: expect.objectContaining({
@@ -201,7 +201,7 @@ test("ordinary Resume adopts an acknowledged v35 checkout and Claude session", a
       message: expect.objectContaining({
         signal: expect.objectContaining({
           executionGeneration: park.generation + 1,
-          spawnIncarnationId: successor?.turnIncarnationId,
+          spawnIncarnationId: successorIncarnation,
           pid: successor?.pid,
           worktreePath: park.worktreePath,
         }),
@@ -221,7 +221,7 @@ test("ordinary Resume adopts an acknowledged v35 checkout and Claude session", a
       sessionId: park.sessionId,
       agentId: park.agentId,
       generation: successor?.executionGeneration,
-      incarnation: successor?.turnIncarnationId,
+      incarnation: successorIncarnation,
     }),
   });
 });
