@@ -172,6 +172,21 @@ export async function authorizeResolvedRoutingSource(
   await authorizePrivateSourceOwners(tx, context, task, sources, [], machineUserId);
 }
 
+// A second source check in this transaction may see the just-reconciled row.
+// Keep the proof tied to the exact write and occurrence, not merely its logical key.
+const privateSourceTransitions = new WeakMap<
+  Tx,
+  Map<
+    string,
+    {
+      channel: typeof taskChannels.$inferSelect;
+      deliveryId: string;
+      inbox: InboxOccurrence;
+      origin: ChannelSpec;
+    }
+  >
+>();
+
 /** Resolves a locked private source, or explicitly proves that there is no private source. */
 export async function resolveRoutingSourceAuthorization(
   tx: Tx,
@@ -318,15 +333,24 @@ export async function resolveRoutingSourceAuthorization(
     [
       ...channels
         .filter((channel) => channel.privacy === "private")
-        .map((channel) => ({
-          ownerUserId: channel.ownerUserId,
-          target:
-            trigger &&
-            channel.logicalKey === channelLogicalKey(trigger) &&
-            isDeepStrictEqual(channel.coordinates, trigger.destination)
-              ? { origin: trigger, inbox: sourceInbox }
-              : { channel },
-        })),
+        .map((channel) => {
+          const transition = privateSourceTransitions.get(tx)?.get(channel.id);
+          const matchesTransition =
+            transition &&
+            transition.deliveryId === context.delivery.id &&
+            transition.inbox === sourceInbox &&
+            isDeepStrictEqual(channel, transition.channel) &&
+            isDeepStrictEqual(trigger, transition.origin);
+          return {
+            ownerUserId: channel.ownerUserId,
+            target:
+              trigger &&
+              channel.logicalKey === channelLogicalKey(trigger) &&
+              (matchesTransition || isDeepStrictEqual(channel.coordinates, trigger.destination))
+                ? { origin: trigger, inbox: sourceInbox }
+                : { channel },
+          };
+        }),
       ...(accessUpdate
         ? [
             {
@@ -353,6 +377,15 @@ export async function resolveRoutingSourceAuthorization(
       .where(and(eq(taskChannels.id, accessUpdate.channelId), eq(taskChannels.privacy, "public")))
       .returning();
     if (!updated) throw new RoutingRefusal("channel_destination_changed");
+    const transition = {
+      channel: updated,
+      deliveryId: context.delivery.id,
+      inbox: sourceInbox,
+      origin: accessUpdate.origin,
+    };
+    const transitions = privateSourceTransitions.get(tx);
+    if (transitions) transitions.set(updated.id, transition);
+    else privateSourceTransitions.set(tx, new Map([[updated.id, transition]]));
     await notifyTaskChannelLifecycle(tx, {
       reason: "rebind",
       taskId: task.id,
