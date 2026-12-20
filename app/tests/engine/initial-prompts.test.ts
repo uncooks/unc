@@ -57,17 +57,16 @@ import { formatOrgDirectoryBlock, loadOrgDirectory } from "@/server/engine/direc
 import { DIAGRAMS_GUIDANCE } from "@/server/engine/prompts/diagrams";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import {
+  attachFixtureRepository,
   scaffoldTask,
   hostExecutionTarget,
   promoteToManagerTask,
   scopedExecutionTarget,
   type ScaffoldResult,
 } from "../helpers/fixtures";
-import { projectRepoSelection, requireRepo } from "@/server/engine/repo";
-import { deleteSecrets, SECRET_NAMES } from "@/server/kbs/secrets-store";
+import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
 import { seedProjectGitToken } from "../helpers/secrets";
 import { ulid } from "ulid";
-import { type AgentExecutionTarget } from "@/server/engine/agent-execution-repo";
 import { bindTaskToSlackConversation, seedSlackIntegration } from "../helpers/slack";
 
 describe("uncover initial guidance", () => {
@@ -522,19 +521,6 @@ describe("workspace-prompt", () => {
     process.env.VITEST = "true";
   });
 
-  async function projectRow(
-    db: Awaited<ReturnType<typeof createTestDatabase>>["db"],
-    projectId: string,
-  ) {
-    const [project] = await db
-      .select(projectRepoSelection())
-      .from(projects)
-      .where(eq(projects.id, projectId))
-      .limit(1);
-    if (!project) throw new Error("project fixture missing");
-    return project;
-  }
-
   describe("worker workspace prompt", () => {
     it("preserves the writable git worktree contract", async () => {
       const { db, pglite } = await createTestDatabase();
@@ -566,19 +552,7 @@ describe("workspace-prompt", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const s = await scaffoldTask(db, { withWorker: true });
-        const project = await projectRow(db, s.projectId);
-        const repo = requireRepo(project);
-        const executionTarget: AgentExecutionTarget = {
-          project,
-          snapshot: {
-            kind: "git",
-            projectId: project.id,
-            repoUrl: repo.repoUrl,
-            defaultBranch: repo.defaultBranch,
-            gitProvider: repo.gitProvider,
-            readOnly: true,
-          },
-        };
+        const executionTarget = await scopedExecutionTarget(db, s.projectId);
 
         const prompt = await buildInitialPrompt(db, {
           taskId: s.taskId,
@@ -603,12 +577,7 @@ describe("workspace-prompt", () => {
     it("renders scratch guidance with the repository override last", async () => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const s = await scaffoldTask(db, { withWorker: true });
-        await db
-          .update(projects)
-          .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
-          .where(eq(projects.id, s.projectId));
-        await deleteSecrets(db, "project", s.projectId, [SECRET_NAMES.gitToken]);
+        const s = await scaffoldTask(db, { withWorker: true, repository: false });
 
         const prompt = await buildInitialPrompt(db, {
           taskId: s.taskId,
@@ -635,21 +604,22 @@ describe("workspace-prompt", () => {
     it("uses a linked execution repository instead of the repo-less host", async () => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const s = await scaffoldTask(db, { withWorker: true });
-        await db
-          .update(projects)
-          .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
-          .where(eq(projects.id, s.projectId));
-        await deleteSecrets(db, "project", s.projectId, [SECRET_NAMES.gitToken]);
+        const s = await scaffoldTask(db, { withWorker: true, repository: false });
         const targetId = ulid();
         await db.insert(projects).values({
           id: targetId,
           slug: `linked-${targetId.toLowerCase()}`,
           accountId: s.accountId,
-          repoUrl: "https://github.com/o/linked",
-          defaultBranch: "trunk",
-          gitProvider: "github",
         });
+        await attachFixtureRepository(
+          db,
+          { accountId: s.accountId, projectId: targetId },
+          {
+            repoUrl: "https://github.com/o/linked",
+            defaultBranch: "trunk",
+            forgeRepoId: "122",
+          },
+        );
         await seedProjectGitToken(db, {
           accountId: s.accountId,
           projectId: targetId,
@@ -661,19 +631,7 @@ describe("workspace-prompt", () => {
           sourceProjectId: s.projectId,
           targetProjectId: targetId,
         });
-        const project = await projectRow(db, targetId);
-        const repo = requireRepo(project);
-        const executionTarget: AgentExecutionTarget = {
-          project,
-          snapshot: {
-            kind: "git",
-            projectId: project.id,
-            repoUrl: repo.repoUrl,
-            defaultBranch: repo.defaultBranch,
-            gitProvider: repo.gitProvider,
-            readOnly: true,
-          },
-        };
+        const executionTarget = await scopedExecutionTarget(db, targetId);
 
         const prompt = await buildInitialPrompt(db, {
           taskId: s.taskId,
@@ -996,11 +954,10 @@ describe("unified-coordinator-context", () => {
         expect(readOnly).toContain("implement and test the work yourself. You can ask the user");
         expect(readOnly).toContain("gitStatus: Detached advisory read-only checkout.");
 
-        await db
-          .update(projects)
-          .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
-          .where(eq(projects.id, s.projectId));
-        await deleteSecrets(db, "project", s.projectId, [SECRET_NAMES.gitToken]);
+        const remote = await defaultProjectRemote(db, s);
+        if (!remote) throw new Error("Missing worktree fixture attachment");
+        await db.transaction((tx) => retireProjectRemote(tx, remote, "retiring"));
+        await db.transaction((tx) => retireProjectRemote(tx, remote, "retired"));
         const scratch = await build();
         for (const text of GIT_TEXT) expect(scratch).not.toContain(text);
         expect(scratch).toContain("implement and test the work yourself. You can ask the user");
@@ -1214,7 +1171,10 @@ describe("coordinator task channel inventory", () => {
   it("offers forge browse and read with no attached channels only when the project is connected", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false });
+      const s = await scaffoldTask(db, {
+        withWorker: false,
+        repository: { repoUrl: "https://github.com/o/r", forgeRepoId: "7" },
+      });
       const promptChannels = await loadTaskPromptChannels(db, s.taskId);
       expect(promptChannels.descriptions).toEqual([]);
       const opts = {
@@ -1227,7 +1187,7 @@ describe("coordinator task channel inventory", () => {
       };
       const browse = 'list_channels {source:"forge"}';
       expect(await buildCoordinatorInitialPrompt(db, opts)).not.toContain(browse);
-      await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
+      await seedProjectGitToken(db, s);
       const prompt = await buildCoordinatorInitialPrompt(db, opts);
       expect(prompt.split("\n").filter((line) => line.includes(browse))).toEqual([
         expect.stringMatching(
@@ -1235,26 +1195,19 @@ describe("coordinator task channel inventory", () => {
         ),
       ]);
       expect(prompt).toContain("## Task channels");
-      await deleteSecrets(db, "project", s.projectId, [SECRET_NAMES.gitToken]);
+      const remote = await defaultProjectRemote(db, s);
+      if (!remote) throw new Error("Missing fixture attachment");
+      await db.transaction((tx) => retireProjectRemote(tx, remote, "retiring"));
       expect(await buildCoordinatorInitialPrompt(db, opts)).not.toContain(browse);
     } finally {
       await destroyTestDatabase(pglite);
     }
   });
 
-  it("offers forge guidance for URL-keyed GitHub App coverage without a stored repository ID", async () => {
+  it("offers forge guidance only after the GitHub App coverage has an exact attachment", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false });
-      await db
-        .update(projects)
-        .set({
-          repoUrl: "https://github.com/acme/platform",
-          gitProvider: "github",
-          forgeRepoId: null,
-        })
-        .where(eq(projects.id, s.projectId));
-      await deleteSecrets(db, "project", s.projectId, [SECRET_NAMES.gitToken]);
+      const s = await scaffoldTask(db, { withWorker: false, repository: false });
       await db.insert(accountIntegrations).values({
         id: ulid(),
         externalId: "7",
@@ -1273,21 +1226,24 @@ describe("coordinator task channel inventory", () => {
         coverage: [{ repoId: "7", fullName: "Acme/Platform", key: "acme/platform" }],
       });
 
-      expect(
-        await db.select(projectRepoSelection()).from(projects).where(eq(projects.id, s.projectId)),
-      ).toMatchObject([{ connectionReady: true, forgeRepoId: null, effectiveForgeRepoId: "7" }]);
       const promptChannels = await loadTaskPromptChannels(db, s.taskId);
       expect(promptChannels.descriptions).toEqual([]);
-      expect(
-        await buildCoordinatorInitialPrompt(db, {
+      const render = async () =>
+        buildCoordinatorInitialPrompt(db, {
           taskId: s.taskId,
           projectId: s.projectId,
           roleId: s.coordinatorRoleId,
           adapterType: "codex",
           executionTarget: await hostExecutionTarget(db, s.projectId),
           promptChannels,
-        }),
-      ).toContain('list_channels {source:"forge"}');
+        });
+      const browse = 'list_channels {source:"forge"}';
+      expect(await render()).not.toContain(browse);
+      await attachFixtureRepository(db, s, {
+        repoUrl: "https://github.com/acme/platform",
+        forgeRepoId: "7",
+      });
+      expect(await render()).toContain(browse);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -1379,10 +1335,7 @@ describe("coordinator task channel inventory", () => {
         .innerJoin(roles, eq(roles.id, workflows.coordinatorRoleId))
         .where(eq(tasks.id, s.taskId));
       if (!configuration) throw new Error("workflow fixture missing");
-      const [project] = await db
-        .select(projectRepoSelection())
-        .from(projects)
-        .where(eq(projects.id, s.projectId));
+      const [project] = await db.select().from(projects).where(eq(projects.id, s.projectId));
       if (!project) throw new Error("project fixture missing");
       const promptChannels = await loadTaskPromptChannels(db, s.taskId);
       expect(
@@ -1433,7 +1386,7 @@ describe("initial-context sections in full prompts", () => {
   it("renders memory, people and scratch sections once, in the launch's memory dialect", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: true });
+      const s = await scaffoldTask(db, { withWorker: true, repository: false });
       const linkedId = ulid();
       await db
         .insert(projects)
@@ -1447,10 +1400,6 @@ describe("initial-context sections in full prompts", () => {
       await db
         .insert(memoryKinds)
         .values({ id: ulid(), projectId: s.projectId, name: "arch", description: "Architecture" });
-      await db
-        .update(projects)
-        .set({ repoUrl: null, gitProvider: null, defaultBranch: null })
-        .where(eq(projects.id, s.projectId));
       await db.update(users).set({ name: "alice" }).where(eq(users.id, s.userId));
       await db.update(members).set({ title: "Maintainer" }).where(eq(members.id, s.membershipId));
       await db.insert(projectMembers).values({
