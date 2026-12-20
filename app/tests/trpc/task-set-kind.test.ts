@@ -1,6 +1,7 @@
 import * as remoteGit from "@/server/git/remote-credentials";
 import {
   insertProjectRemote,
+  defaultProjectRemote,
   setDefaultProjectRemote,
   retireProjectRemote,
 } from "@/server/git/project-remotes";
@@ -8,9 +9,14 @@ import { taskCodeTargetSchema } from "@/server/db/json-types";
 import { GitProviderError } from "@/server/git/errors";
 import { repositoryCoordinates } from "@/server/git/repo-url";
 import { getRepoBlobUrl } from "@/lib/repo-blob-url";
-import { updateTaskPolicy } from "../helpers/fixtures";
+import {
+  attachFixtureRepository,
+  DEFAULT_FIXTURE_REPOSITORY,
+  updateTaskPolicy,
+} from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { seedProjectGitToken } from "../helpers/secrets";
+import { seedPinnedGithubCredential } from "../helpers/verified-git-execution";
 /**
  * `task.setTaskKind`: the setup view's identity write (regular, goal, collab;
  * workflow and product together).
@@ -51,6 +57,8 @@ async function scaffoldProjectWithWorkflows(
     collabCount?: number;
     /** Seed a git token; without one the repository connection is not ready. */
     connected?: boolean;
+    /** The repository editor seeds its own attachments. */
+    attachRepository?: boolean;
   },
 ): Promise<{
   projectId: string;
@@ -63,16 +71,12 @@ async function scaffoldProjectWithWorkflows(
     id: projectId,
     slug: `p-${projectId.slice(-8).toLowerCase()}`,
     accountId: opts.accountId,
-    repoUrl: "https://github.com/o/r",
-    defaultBranch: "main",
-    gitProvider: "github",
   });
-  if (opts.connected !== false)
-    await seedProjectGitToken(db, {
-      accountId: opts.accountId,
-      projectId,
-      plaintext: "t",
-    });
+  if (opts.attachRepository !== false) {
+    const owner = { accountId: opts.accountId, projectId };
+    await attachFixtureRepository(db, owner, DEFAULT_FIXTURE_REPOSITORY);
+    if (opts.connected !== false) await seedProjectGitToken(db, { ...owner, plaintext: "t" });
+  }
   const coordRoleId = ulid();
   await db.insert(roles).values({
     id: coordRoleId,
@@ -144,6 +148,19 @@ async function insertTask(
   },
 ): Promise<string> {
   const id = ulid();
+  const project = must(
+    (
+      await db
+        .select({ accountId: projects.accountId })
+        .from(projects)
+        .where(eq(projects.id, opts.projectId))
+    )[0],
+    "project",
+  );
+  const remote =
+    opts.kind === "collab"
+      ? null
+      : await defaultProjectRemote(db, { ...project, projectId: opts.projectId });
   const task = withTaskExecutionPolicy({
     id,
     projectId: opts.projectId,
@@ -158,7 +175,8 @@ async function insertTask(
     createdBy: opts.userId,
     goalTaskId: opts.goalTaskId ?? null,
     integrationOriginChannelKey: opts.integrationOriginChannelKey ?? null,
-    baseBranch: opts.baseBranch ?? null,
+    remoteId: remote?.id ?? null,
+    baseBranch: remote ? (opts.baseBranch ?? remote.defaultBranch) : null,
     deliveryCode: opts.kind === "collab" ? "not_required" : "required",
     resultRequirement: opts.kind === "collab" ? "optional" : "required",
   }) satisfies typeof tasks.$inferInsert;
@@ -191,6 +209,16 @@ async function setup(email: string, handle: string) {
   return { headers, organizationId, userId };
 }
 
+type Caller = ReturnType<typeof appRouter.createCaller>;
+
+async function setKind(caller: Caller, input: Parameters<Caller["task"]["setTaskKind"]>[0]) {
+  const { cardChangeSeq } = await caller.task.repositorySetup({
+    projectId: input.projectId,
+    taskId: input.taskId,
+  });
+  return caller.task.setTaskKind({ expectedCardChangeSeq: cardChangeSeq, ...input });
+}
+
 const CHILD_CFG = { type: "claude" as const, model: "opus" };
 
 describe("task.setTaskKind", () => {
@@ -216,7 +244,7 @@ describe("task.setTaskKind", () => {
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
 
-      const updated = await caller.task.setTaskKind({ projectId, taskId, kind: "goal" });
+      const updated = await setKind(caller, { projectId, taskId, kind: "goal" });
       expect(updated).not.toHaveProperty("remoteId");
       expect(updated.kind).toBe("goal");
       // First goal workflow by (position asc) is goalWorkflowIds[0].
@@ -251,7 +279,7 @@ describe("task.setTaskKind", () => {
 
       // A regular workflow cannot back a goal.
       await expect(
-        caller.task.setTaskKind({
+        setKind(caller, {
           projectId,
           taskId,
           kind: "goal",
@@ -260,7 +288,7 @@ describe("task.setTaskKind", () => {
       ).rejects.toMatchObject({ code: "BAD_REQUEST" });
       // Another project's goal workflow is refused too.
       await expect(
-        caller.task.setTaskKind({
+        setKind(caller, {
           projectId,
           taskId,
           kind: "goal",
@@ -270,7 +298,7 @@ describe("task.setTaskKind", () => {
       expect((await loadTask(db, taskId)).kind).toBe("regular");
 
       const second = must(goalWorkflowIds[1], "second goal wf");
-      const updated = await caller.task.setTaskKind({
+      const updated = await setKind(caller, {
         projectId,
         taskId,
         kind: "goal",
@@ -310,7 +338,7 @@ describe("task.setTaskKind", () => {
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
 
-      const updated = await caller.task.setTaskKind({ projectId, taskId, kind: "regular" });
+      const updated = await setKind(caller, { projectId, taskId, kind: "regular" });
       expect(updated.kind).toBe("regular");
       expect(updated.workflowId).toBe(regularWorkflowIds[0]);
       // goal↔regular keeps the child policy; only collab transitions reset it.
@@ -348,7 +376,7 @@ describe("task.setTaskKind", () => {
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
 
-      const updated = await caller.task.setTaskKind({ projectId, taskId, kind: "regular" });
+      const updated = await setKind(caller, { projectId, taskId, kind: "regular" });
       expect(updated.kind).toBe("regular");
       expect(updated.workflowId).toBe(standard);
     } finally {
@@ -383,9 +411,9 @@ describe("task.setTaskKind", () => {
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
 
-      await expect(
-        caller.task.setTaskKind({ projectId, taskId, kind: "goal" }),
-      ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+      await expect(setKind(caller, { projectId, taskId, kind: "goal" })).rejects.toMatchObject({
+        code: "BAD_REQUEST",
+      });
 
       const row = await loadTask(db, taskId);
       expect(row.kind).toBe("regular");
@@ -416,7 +444,7 @@ describe("task.setTaskKind", () => {
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
 
-      const updated = await caller.task.setTaskKind({ projectId, taskId, kind: "goal" });
+      const updated = await setKind(caller, { projectId, taskId, kind: "goal" });
       expect(updated.kind).toBe("goal");
       expect(updated.workflowId).toBeNull();
 
@@ -450,9 +478,9 @@ describe("task.setTaskKind", () => {
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
 
-      await expect(
-        caller.task.setTaskKind({ projectId, taskId, kind: "goal" }),
-      ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+      await expect(setKind(caller, { projectId, taskId, kind: "goal" })).rejects.toMatchObject({
+        code: "BAD_REQUEST",
+      });
 
       // Unchanged.
       const row = await loadTask(db, taskId);
@@ -483,7 +511,7 @@ describe("task.setTaskKind", () => {
       const ctx = await createTRPCContext(headers);
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
-      await caller.task.setTaskKind({
+      await setKind(caller, {
         projectId,
         taskId,
         kind: "collab",
@@ -495,7 +523,7 @@ describe("task.setTaskKind", () => {
         planApproval: true,
       });
 
-      await caller.task.setTaskKind({
+      await setKind(caller, {
         projectId,
         taskId,
         kind: "collab",
@@ -546,7 +574,7 @@ describe("task.setTaskKind", () => {
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
 
-      await caller.task.setTaskKind({ projectId, taskId, kind: "collab", workflowId: collabWf });
+      await setKind(caller, { projectId, taskId, kind: "collab", workflowId: collabWf });
       let row = await loadTask(db, taskId);
       // Entering collab starts a clean child policy; plain role keys stay.
       expect(row).toMatchObject({
@@ -576,7 +604,7 @@ describe("task.setTaskKind", () => {
       });
 
       // Chat → Goal in one write: the explicit Code product converts it.
-      await caller.task.setTaskKind({
+      await setKind(caller, {
         projectId,
         taskId,
         kind: "goal",
@@ -598,10 +626,10 @@ describe("task.setTaskKind", () => {
         planApproval: true,
       });
 
-      await caller.task.setTaskKind({ projectId, taskId, kind: "collab", workflowId: collabWf });
+      await setKind(caller, { projectId, taskId, kind: "collab", workflowId: collabWf });
       expect((await loadTask(db, taskId)).kind).toBe("collab");
 
-      await caller.task.setTaskKind({
+      await setKind(caller, {
         projectId,
         taskId,
         kind: "regular",
@@ -619,7 +647,7 @@ describe("task.setTaskKind", () => {
       expect(row.executionPolicy.retention).toBe("standard");
 
       // A same-kind product change goes through the same write.
-      await caller.task.setTaskKind({
+      await setKind(caller, {
         projectId,
         taskId,
         kind: "regular",
@@ -655,11 +683,11 @@ describe("task.setTaskKind", () => {
       const caller = appRouter.createCaller(ctx);
       const before = await loadTask(db, taskId);
 
+      await expect(setKind(caller, { projectId, taskId, kind: "collab" })).rejects.toMatchObject({
+        code: "BAD_REQUEST",
+      });
       await expect(
-        caller.task.setTaskKind({ projectId, taskId, kind: "collab" }),
-      ).rejects.toMatchObject({ code: "BAD_REQUEST" });
-      await expect(
-        caller.task.setTaskKind({
+        setKind(caller, {
           projectId,
           taskId,
           kind: "collab",
@@ -668,7 +696,7 @@ describe("task.setTaskKind", () => {
         }),
       ).rejects.toMatchObject({ code: "BAD_REQUEST" });
       await expect(
-        caller.task.setTaskKind({
+        setKind(caller, {
           projectId,
           taskId,
           kind: "goal",
@@ -677,7 +705,7 @@ describe("task.setTaskKind", () => {
         }),
       ).rejects.toMatchObject({ code: "BAD_REQUEST" });
       await expect(
-        caller.task.setTaskKind({ projectId, taskId, kind: "collab", workflowId: regularWf }),
+        setKind(caller, { projectId, taskId, kind: "collab", workflowId: regularWf }),
       ).rejects.toMatchObject({ code: "BAD_REQUEST" });
       expect(await loadTask(db, taskId)).toEqual(before);
 
@@ -702,7 +730,7 @@ describe("task.setTaskKind", () => {
       });
       for (const id of [child, provider]) {
         await expect(
-          caller.task.setTaskKind({ projectId, taskId: id, kind: "collab", workflowId: collabWf }),
+          setKind(caller, { projectId, taskId: id, kind: "collab", workflowId: collabWf }),
         ).rejects.toMatchObject({ code: "BAD_REQUEST" });
         expect((await loadTask(db, id)).kind).toBe("regular");
       }
@@ -737,7 +765,7 @@ describe("task.setTaskKind", () => {
         kind: "collab",
       });
       await expect(
-        caller.task.setTaskKind({
+        setKind(caller, {
           projectId,
           taskId: chat,
           kind: "goal",
@@ -751,7 +779,7 @@ describe("task.setTaskKind", () => {
         deliveryCode: "not_required",
       });
       // Other is reachable without a connection.
-      await caller.task.setTaskKind({
+      await setKind(caller, {
         projectId,
         taskId: chat,
         kind: "regular",
@@ -762,7 +790,7 @@ describe("task.setTaskKind", () => {
 
       // An existing Code draft may still change workflow.
       const code = await insertTask(db, { projectId, userId, workflowId: regularWf });
-      await caller.task.setTaskKind({
+      await setKind(caller, {
         projectId,
         taskId: code,
         kind: "goal",
@@ -832,6 +860,7 @@ async function editorFixture(db: TestDb) {
   const { projectId, regularWorkflowIds } = await scaffoldProjectWithWorkflows(db, {
     accountId,
     connected: false,
+    attachRepository: false,
   });
   const owner = { accountId, projectId };
   const attach = (name: string, forgeRepoId: string) =>
@@ -963,6 +992,10 @@ describe("task repository editor", () => {
         remoteId: b.id,
         baseBranch: pasted,
       };
+      await expect(caller.task.update(save)).rejects.toMatchObject({
+        code: "PRECONDITION_FAILED",
+      });
+      await seedPinnedGithubCredential(db, owner.accountId, [b]);
       await caller.task.update(save);
       const saved = await read();
       expect(saved).toMatchObject({ remoteId: b.id, baseBranch: branch });
