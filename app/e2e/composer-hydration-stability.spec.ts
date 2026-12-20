@@ -11,6 +11,7 @@ test.describe("Composer hydration stability", () => {
   test.describe.configure({ mode: "serial", timeout: 90_000 });
 
   const UI_TIMEOUT = 20_000;
+  const READY_EDITOR = '[data-editor-ready="true"] [contenteditable="true"]';
   let seed: Awaited<ReturnType<typeof seedAuthUserAndOrg>>;
   let client: ReturnType<typeof createTrpcClient>;
   let projectId = "";
@@ -45,21 +46,25 @@ test.describe("Composer hydration stability", () => {
     return `${String(Date.now()).slice(-8)}${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
   }
 
-  /** Every editable Milkdown on the page. On a task chat that is the composer. */
-  function editors(page: Page): Locator {
-    return page.locator('[data-editor-ready="true"] [contenteditable="true"]');
+  function composer(page: Page): Locator {
+    return page.getByTestId("chat-composer");
   }
 
-  function mentionRows(page: Page): Locator {
-    return page.locator('[data-testid^="mention-agent-"], [data-testid^="mention-role-"]');
+  function composerEditor(page: Page): Locator {
+    return composer(page).locator(READY_EDITOR);
+  }
+
+  function composerPopover(page: Page): Locator {
+    return composer(page).getByTestId("mention-popover");
+  }
+
+  function mentionRows(popover: Locator): Locator {
+    return popover.locator('[data-testid^="mention-agent-"], [data-testid^="mention-role-"]');
   }
 
   /** The composer's render counter, written by `ChatComposer` on every render. */
   async function composerRenders(page: Page): Promise<number> {
-    const raw = await page
-      .locator("[data-composer-renders]")
-      .last()
-      .getAttribute("data-composer-renders");
+    const raw = await composer(page).getAttribute("data-composer-renders");
     if (raw === null) throw new Error("composer render counter is missing");
     return Number(raw);
   }
@@ -196,7 +201,6 @@ test.describe("Composer hydration stability", () => {
     spareCoordinatorAgentId = spare.coordinatorAgentId;
   });
 
-  /** Open the chat and wait for the one composer the loaded page has. */
   /**
    * Park the caret before `text` with one DOM selection write instead of a run
    * of arrow keys, so no keystroke can race the editor's selection read. Shift
@@ -219,13 +223,11 @@ test.describe("Composer hydration stability", () => {
   async function openLoadedChat(page: Page, task = taskId) {
     await gotoResolved(page, `${projectBaseURL()}/api/go/task/${task}`);
     await suppressToastPointerEvents(page);
-    const editor = editors(page).last();
+    const editor = composerEditor(page);
     await expect(editor).toBeVisible({ timeout: UI_TIMEOUT });
-    await expect(page.getByTestId("mention-popover")).toHaveAttribute(
-      "data-provider-ready",
-      "true",
-      { timeout: UI_TIMEOUT },
-    );
+    await expect(composerPopover(page)).toHaveAttribute("data-provider-ready", "true", {
+      timeout: UI_TIMEOUT,
+    });
     return editor;
   }
 
@@ -243,11 +245,11 @@ test.describe("Composer hydration stability", () => {
     });
     await expect(page.getByTestId("task-chat-loading")).toHaveCount(0);
     await expect(page.getByTestId("task-composer-loading")).toBeVisible();
-    await expect(editors(page)).toHaveCount(0);
+    await expect(composerEditor(page)).toHaveCount(0);
 
     hold.release();
     await expect(page.getByTestId("task-chat-loading")).toHaveCount(0, { timeout: UI_TIMEOUT });
-    await expect(editors(page)).toHaveCount(1, { timeout: UI_TIMEOUT });
+    await expect(composerEditor(page)).toHaveCount(1, { timeout: UI_TIMEOUT });
     await hold.dispose();
   });
 
@@ -279,7 +281,7 @@ test.describe("Composer hydration stability", () => {
   test("socket traffic neither re-renders the composer nor disturbs it", async ({ page }) => {
     await loginViaApi(page, { email: seed.email, password: seed.password });
     const editor = await openLoadedChat(page);
-    const popover = page.getByTestId("mention-popover");
+    const popover = composerPopover(page);
 
     // A `/ws/user` + `/ws/ui` entity frame with no heavy slice in it: a title
     // change names only the `tasks` source. The chat view re-renders — the
@@ -323,7 +325,7 @@ test.describe("Composer hydration stability", () => {
     // reported: the mention menu opens on this keystroke and stays open.
     await page.keyboard.type("@");
     await expect(popover).toBeVisible({ timeout: UI_TIMEOUT });
-    await expect(mentionRows(page).first()).toBeVisible({ timeout: UI_TIMEOUT });
+    await expect(mentionRows(popover).first()).toBeVisible({ timeout: UI_TIMEOUT });
     await expect(editor).toBeFocused();
     await expect(editor).toHaveText("hello @world");
 
@@ -331,7 +333,7 @@ test.describe("Composer hydration stability", () => {
     await expect(page.getByTestId("task-chat-loading")).toHaveCount(0);
     await expect(editor).toBeFocused();
     await expect(popover).toBeVisible();
-    await expect(mentionRows(page).first()).toBeVisible();
+    await expect(mentionRows(popover).first()).toBeVisible();
 
     // No repair keystroke before this one: `X` lands wherever the caret
     // actually is. After the `@` is the caret the user left; at the head of the
@@ -361,18 +363,25 @@ test.describe("Composer hydration stability", () => {
     await expect(page.getByText("Task details could not be loaded.")).toBeVisible({
       timeout: 30_000,
     });
-    await expect(editors(page)).toHaveCount(0);
+    await expect(composerEditor(page)).toHaveCount(0);
 
     await failing.dispose();
     await retry.click();
-    await expect(editors(page)).toHaveCount(1, { timeout: UI_TIMEOUT });
+    // The Result submitted by the socket-traffic case adds an inline editor.
+    // Wait for that editor too so the count checks the two-editor scenario.
+    const feedbackEditor = page
+      .getByTestId("result-card")
+      .locator(READY_EDITOR)
+      .and(page.getByRole("textbox", { name: "Requested changes", exact: true }));
+    await expect(feedbackEditor).toBeVisible({ timeout: UI_TIMEOUT });
+    await expect(composerEditor(page)).toHaveCount(1, { timeout: UI_TIMEOUT });
     await expect(page.getByText("Task details could not be loaded.")).toHaveCount(0);
   });
 
   test("a failed background refetch leaves the loaded composer untouched", async ({ page }) => {
     await loginViaApi(page, { email: seed.email, password: seed.password });
     const editor = await openLoadedChat(page, spareTaskId);
-    const popover = page.getByTestId("mention-popover");
+    const popover = composerPopover(page);
 
     await editor.click();
     await page.keyboard.insertText("hello world");
