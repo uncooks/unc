@@ -73,7 +73,7 @@ interface RemoteHookCleanupReach {
   resolveCleanupWitness: ResolveRemoteHookCleanupWitness;
   deletionRequestId?: string;
 }
-const LEASE_MS = 180_000;
+export const REMOTE_HOOK_LEASE_MS = 180_000;
 const WAIT_MS = 5_000;
 const changeProviders = ["github_app", "gitlab_bot", "git_pat"] as const;
 const jobs = [
@@ -459,7 +459,7 @@ async function claimReconciles(db: AppDb, limit: number, now?: Date) {
       .set({
         dueAt: null,
         claimToken: sql`gen_random_uuid()::text`,
-        claimUntil: new Date(at.getTime() + LEASE_MS),
+        claimUntil: new Date(at.getTime() + REMOTE_HOOK_LEASE_MS),
         updatedAt: at,
       })
       .where(
@@ -540,7 +540,7 @@ export async function claimRemoteHookCleanups(
         dueAt: null,
         providerDispatchStartedAt: null,
         claimToken: sql`gen_random_uuid()::text`,
-        claimUntil: new Date(at.getTime() + LEASE_MS),
+        claimUntil: new Date(at.getTime() + REMOTE_HOOK_LEASE_MS),
         updatedAt: at,
       })
       .where(

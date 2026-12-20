@@ -1,4 +1,3 @@
-import { scalarHookOwner } from "@/server/git/forge-due-sql";
 import { withDbRetry as retryInstallationCompletion } from "@/server/db/retry";
 import { lockLiveInstallationClaim, liveDeadline } from "@/server/git/github-app/reconcile-pending";
 import {
@@ -40,7 +39,6 @@ import {
   memoryGraphWork,
   ownerNotificationIntents,
   pollGuardrailEpisodes,
-  projectWebhookReconciles,
   providerEventReceipts,
   prReconciles,
   runtimes,
@@ -108,8 +106,6 @@ import { createExternalFailureUnblockSweepJob } from "@/server/external-failure/
 import { forgeDueAdmission } from "@/server/git/forge-retry";
 import * as installationLifecycleModule from "@/server/git/github-app/installation-lifecycle";
 import type { SyncInstallationInput } from "@/server/git/github-app/installation-sync";
-import * as projectWebhookReconcileModule from "@/server/git/project-webhook-reconcile";
-import { pendingIntegrationChangeQuery } from "@/server/integrations/change-events";
 import { createIntegrationDeliveryFailuresJob } from "@/server/integrations/outbound/delivery-failures";
 import {
   createStagedForgeOutboxDispatchJob,
@@ -149,14 +145,7 @@ import * as recoveryModule from "@/server/task-state/effects/recovery";
 import type { SQL } from "drizzle-orm";
 import { eq, isNull, sql } from "drizzle-orm";
 import type { PgTable } from "drizzle-orm/pg-core";
-import type {
-  DueRow,
-  DueRowColumns,
-  DueRowKey,
-  DueWorkJob,
-  DueWorkOutcome,
-  DueWorkPassJob,
-} from "./due-work";
+import type { DueRow, DueRowColumns, DueRowKey, DueWorkJob, DueWorkOutcome } from "./due-work";
 import {
   claimDueRows,
   completeDueRow,
@@ -697,71 +686,6 @@ export function createGithubAppInstallationReconcileJob(
     }
   };
   return { ...job, complete };
-}
-
-export const projectWebhookReconcileColumns = {
-  externalAdmission: (
-    db: AppDbOrTx,
-    row: typeof projectWebhookReconciles.$inferSelect,
-    options: { now: Date },
-  ) => forgeDueAdmission(db, "project_webhook_reconciles", row.projectId, options.now),
-  table: projectWebhookReconciles,
-  idColumn: projectWebhookReconciles.projectId,
-  dueColumn: projectWebhookReconciles.dueAt,
-  retryAttemptsColumn: projectWebhookReconciles.retryAttempts,
-  retryNotBeforeColumn: projectWebhookReconciles.retryNotBefore,
-  retryLastErrorColumn: projectWebhookReconciles.retryLastError,
-  retryFirstFailedAtColumn: projectWebhookReconciles.retryFirstFailedAt,
-  retryGaveUpAtColumn: projectWebhookReconciles.retryGaveUpAt,
-  claimTokenColumn: projectWebhookReconciles.claimToken,
-  rowLock: "update" as const,
-  claimUntilColumn: projectWebhookReconciles.claimUntil,
-};
-
-/** Re-registers project hooks whose registrar no longer matches the selected credential. */
-export function createProjectWebhookReconcileJob(db: AppDb) {
-  return rowJob(db, {
-    name: "project-webhook-reconcile",
-    columns: projectWebhookReconcileColumns,
-    id: (r) => r.projectId,
-    token: (r) => r.claimToken,
-    predicate: (now) =>
-      sql`${scalarHookOwner(sql`${projectWebhookReconciles.projectId}`)} and ${repositoryRuntimeNotHeldSql(repositoryReachAccounts.projectWebhookReconcile, now)}`,
-    pollMs: 5000,
-    concurrency: 2,
-    leaseMs: 120_000,
-    run: async (r, now) =>
-      projectWebhookReconcileModule.reconcileProjectWebhook(db, r.projectId, now),
-  });
-}
-
-/** Turns pending gitlab_bot change events into hook reconcile demand. */
-export function createGitlabBotChangeConsumerJob(db: AppDb): DueWorkPassJob {
-  return {
-    planCases: () => [
-      {
-        key: "gitlab-bot-change-consumer:probe",
-        selectiveOn: ["provider"],
-        build: (db) => pendingIntegrationChangeQuery(db, "gitlab_bot").getSQL(),
-      },
-      {
-        key: "gitlab-bot-change-consumer:claim",
-        selectiveOn: ["provider"],
-        build: () => projectWebhookReconcileModule.claimGitlabBotChangesSql(4),
-      },
-    ],
-    name: "gitlab-bot-change-consumer",
-    pollMs: 2000,
-    concurrency: 1,
-    // Consume only when a change is pending, so an idle poll opens no transaction.
-    claim: async (connection) => {
-      const [pending] = await pendingIntegrationChangeQuery(connection, "gitlab_bot");
-      if (!pending) return { worked: false };
-      // The claim transaction consumes and arms in one write.
-      const consumed = await projectWebhookReconcileModule.consumeGitlabBotChanges(db);
-      return { worked: consumed > 0 };
-    },
-  };
 }
 
 export function createMemoryGraphRefreshJob(db: AppDb, deps: MemoryGraphRefreshDependencies = {}) {
