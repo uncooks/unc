@@ -1442,7 +1442,11 @@ class DueTimerBroker {
       origin +
       Math.max(0, Math.ceil((earliest - origin) / DUE_WORK_IDLE_POLL_CAP_MS)) *
         DUE_WORK_IDLE_POLL_CAP_MS;
-    return Math.min(point, deadline);
+    if (point <= deadline) return point;
+    // A late tick can leave the preceding grid point inside the minimum gap.
+    // Leave slack to recheck quiet before the next point without delaying this poll.
+    const intermediate = point - DUE_WORK_IDLE_POLL_CAP_MS / 2;
+    return intermediate >= earliest && intermediate < deadline ? intermediate : deadline;
   }
 
   schedule(at: number, fire: (at: number, turn: IdleProbeTurn) => void): () => void {

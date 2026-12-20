@@ -818,6 +818,29 @@ describe("due-work", () => {
       }
     });
 
+    it("realigns after a timer fires one millisecond late", async () => {
+      const t = sharedTurnJobs();
+      const late = must(t.names.at(-1), "job to stagger");
+      try {
+        await vi.advanceTimersByTimeAsync(23_500);
+        wakeDueWorkJobs([late]);
+        await vi.advanceTimersByTimeAsync(6000);
+        // The outstanding +30s timeout is delivered late; deadlines armed
+        // after that delivery still use the broker's absolute grid.
+        vi.setSystemTime(Date.now() + 1);
+        await vi.advanceTimersByTimeAsync(25_500);
+        expect(
+          t.started.filter((poll) => poll.name === late && poll.at > 23_500).map((poll) => poll.at),
+        ).toEqual([24_000, 26_000, 30_001, 35_000, 39_000, 47_000, 55_000]);
+        expect(t.bundled.slice(-3)).toEqual(
+          [39_000, 47_000, 55_000].map((at) => ({ at, names: t.names })),
+        );
+        expect(t.onError).not.toHaveBeenCalled();
+      } finally {
+        await t.runner.stop();
+      }
+    });
+
     it.each(["hint", "failure"] as const)(
       "does not realign a capped poll after a %s",
       async (mode) => {
