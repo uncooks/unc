@@ -444,7 +444,6 @@ export function agentErrorTooltip(
 }
 
 import { useUncLink } from "@/contexts/unc-link";
-import { shouldCheckGoalBaseBranch, baseBranchValidation } from "@/lib/task-ui-capabilities";
 import {
   agentDisplayState,
   agentStateLabel,
@@ -1901,17 +1900,16 @@ function TaskRightSidebar() {
   });
   const data = heavySlices.data;
   // The task's repository setup, through the same task-keyed projection the
-  // setup view reads: the goal amendment and the SSH push follow its mode and
-  // selected remote. Unknown until a current answer.
+  // setup view reads. The goal amendment and SSH push follow its selected
+  // remote, which is unknown until a current answer.
   const repository = useTaskRepositorySetup({
     projectId: projectId ?? "",
     taskId: taskId ?? "",
     cardVersion: snapshot?.task.version,
     enabled: isTaskView,
   });
-  const repositorySetup = repository.current ? repository.data : undefined;
-  const repositoryMode: RepositoryMode =
-    repositorySetup === undefined ? "unknown" : repositorySetup.legacy ? "legacy" : "converted";
+  const repositorySetup = repository.confirmed ? repository.data : undefined;
+  const repositoryMode: RepositoryMode = repositorySetup === undefined ? "unknown" : "converted";
   const selectedRemote =
     repositoryMode === "converted" && repositorySetup
       ? (repositorySetup.remotes.find(({ id }) => id === repositorySetup.remoteId) ?? null)
@@ -2049,25 +2047,12 @@ function TaskRightSidebar() {
    * another selected remote or host. It is sealed only for that scope.
    */
   const [openedSshPush, setSshPush] = useState<{ scope: SshPushScope; key: string } | null>(null);
-  // The repository the key would be sealed for, read from the current
-  // projection: with remotes the task's selected remote, verified and not
-  // held; without, the project's repository.
+  // Seal the key only for the task's current, verified pin.
+  const sshPushKnownBinding = selectedRemote?.webUrl ?? null;
   const sshPushBinding = (): string | null =>
-    repositoryMode === "converted"
-      ? repository.current && !repository.isHeld()
-        ? (selectedRemote?.webUrl ?? null)
-        : null
-      : repositoryMode === "legacy"
-        ? (projectRow?.repoUrl ?? "")
-        : null;
-  // A known repository other than the scope's, or another task, ends the
-  // dialog and its key. An unverified one keeps them, and Push waits.
-  const sshPushKnownBinding =
-    repositoryMode === "converted"
-      ? (selectedRemote?.webUrl ?? null)
-      : repositoryMode === "legacy"
-        ? (projectRow?.repoUrl ?? "")
-        : null;
+    repository.confirmed && !repository.isHeld() ? sshPushKnownBinding : null;
+  // A known changed pin or another task ends the dialog; an unverified pin
+  // holds it until a current setup arrives.
   const sshPushLeft =
     openedSshPush !== null &&
     (openedSshPush.scope.projectId !== projectId ||
@@ -2096,11 +2081,9 @@ function TaskRightSidebar() {
       const cached = repository.readCached();
       return (
         !!cached &&
-        (cached.legacy
-          ? scope.remoteId === null
-          : scope.remoteId !== null &&
-            cached.remoteId === scope.remoteId &&
-            cached.remotes.some((r) => r.id === scope.remoteId && r.webUrl === scope.binding))
+        scope.remoteId !== null &&
+        cached.remoteId === scope.remoteId &&
+        cached.remotes.some((r) => r.id === scope.remoteId && r.webUrl === scope.binding)
       );
     };
     return () => {
@@ -3086,7 +3069,6 @@ function TaskRightSidebar() {
           progressPct={data.task.progressPct}
           progressNote={data.task.progressNote}
           baseBranch={data.task.baseBranch}
-          defaultBranch={projectRow?.defaultBranch}
           mode={repositoryMode}
           remoteDefault={selectedRemote?.defaultBranch ?? null}
           repository={repository}
@@ -4639,7 +4621,7 @@ export function SidebarTaskProgress({
 }
 
 /** What the task's repository setup says about the project, once current. */
-export type RepositoryMode = "unknown" | "legacy" | "converted";
+type RepositoryMode = "unknown" | "converted";
 
 export function GoalModeSections({
   projectId,
@@ -4647,7 +4629,6 @@ export function GoalModeSections({
   progressPct,
   progressNote,
   baseBranch,
-  defaultBranch,
   mode,
   remoteDefault,
   repository,
@@ -4662,17 +4643,11 @@ export function GoalModeSections({
   progressPct: number | null;
   progressNote: string | null;
   baseBranch: string | null;
-  /** Null for a repo-less project — the base-branch row falls back to a placeholder. */
-  defaultBranch: string | null | undefined;
-  /**
-   * The task's repository setup: `legacy` keeps the project's default and its
-   * unscoped check; `converted` uses the selected remote's default, and the
-   * amendment decides; `unknown` shows the saved branch and submits nothing.
-   */
+  /** A held setup shows the saved branch and submits nothing. */
   mode: RepositoryMode;
   /** The selected remote's default branch, with remotes. */
   remoteDefault: string | null;
-  repository: { current: boolean; isHeld: () => boolean };
+  repository: { confirmed: boolean; isHeld: () => boolean };
   hasRepo: boolean;
   childrenLoading?: boolean;
   goalChildren: TaskItem[];
@@ -4699,47 +4674,14 @@ export function GoalModeSections({
         baseBranch,
       }),
   });
-  // Amend-base control — same debounced origin check as the task-setup view's
-  // BaseBranchControl, so an invalid branch disables the action upfront instead
-  // of surfacing as an opaque rebase failure.
+  // The amendment validates the branch on the selected remote.
   const [baseOpen, setBaseOpen] = useState(false);
   const [baseInput, setBaseInput] = useState<string | null>(null);
   const baseValue = baseInput ?? baseBranch ?? "";
   const trimmedBase = baseValue.trim();
-  // A blank branch means the default: the selected remote's with remotes,
-  // the project's without, none while the mode is unknown.
-  const fallbackBase =
-    mode === "converted" ? remoteDefault : mode === "legacy" ? (defaultBranch ?? null) : null;
-  const proposedBase = trimmedBase.length > 0 ? trimmedBase : (fallbackBase ?? "");
-  const [debouncedBase, setDebouncedBase] = useState(proposedBase);
-  useEffect(() => {
-    const t = setTimeout(() => {
-      setDebouncedBase(proposedBase);
-    }, 400);
-    return () => {
-      clearTimeout(t);
-    };
-  }, [proposedBase]);
-  // Only a project without remotes checks the branch on its origin before
-  // submit; with remotes the amendment decides.
-  const legacyCheck = mode === "legacy";
-  const { data: baseCheck, error: baseCheckError } = trpc.project.checkBranchExists.useQuery(
-    { projectId, branch: debouncedBase },
-    { enabled: legacyCheck && shouldCheckGoalBaseBranch({ hasRepo, branch: debouncedBase }) },
-  );
-  const baseValidation = legacyCheck
-    ? baseBranchValidation({
-        branch: proposedBase,
-        checkedBranch: debouncedBase,
-        exists: baseCheck?.exists,
-        error: baseCheckError,
-      })
-    : { message: null, blocking: false };
-  const baseError =
-    baseValidation.message ?? (mode === "converted" ? (amend.error?.message ?? null) : null);
-  const baseInvalid = baseValidation.blocking;
-  const baseSubmitBlocked =
-    mode === "unknown" || (mode === "converted" && trimmedBase === "" && !remoteDefault);
+  const fallbackBase = mode === "converted" ? remoteDefault : null;
+  const baseError = mode === "converted" ? (amend.error?.message ?? null) : null;
+  const baseSubmitBlocked = mode === "unknown" || (trimmedBase === "" && !remoteDefault);
 
   // Same split the left sidebar's task lists use: done ≡ archived, and the done
   // ones collapse into a group. `isArchivedSidebarTask` is shared so the two
@@ -4808,10 +4750,7 @@ export function GoalModeSections({
                     type="button"
                     variant="ghost"
                     size="sm"
-                    className={cn(
-                      "h-6 shrink-0 gap-1 px-1.5 text-xs",
-                      baseInvalid ? "text-destructive" : "text-t3",
-                    )}
+                    className="h-6 shrink-0 gap-1 px-1.5 text-xs text-t3"
                   />
                 }
                 data-testid="goal-base-branch-trigger"
@@ -4832,20 +4771,14 @@ export function GoalModeSections({
                     className="h-7 text-base md:text-xs"
                     placeholder={fallbackBase ?? "default"}
                     value={baseValue}
-                    aria-invalid={baseInvalid}
+                    aria-invalid={baseError !== null}
                     onChange={(e) => {
                       setBaseInput(e.target.value);
                       amend.reset();
                     }}
                   />
                   {baseError !== null && (
-                    <div
-                      className={
-                        baseInvalid ? "text-13 text-[var(--tone-error)]" : "text-13 text-t3"
-                      }
-                    >
-                      {baseError}
-                    </div>
+                    <div className="text-13 text-[var(--tone-error)]">{baseError}</div>
                   )}
                   <Button
                     size="sm"
@@ -4854,16 +4787,14 @@ export function GoalModeSections({
                     disabled={
                       !readiness.canEditSettings ||
                       amendWrite.state === "saving" ||
-                      baseInvalid ||
                       baseSubmitBlocked
                     }
                     onClick={() => {
                       if (
                         !readiness.canEditSettings ||
-                        baseInvalid ||
                         baseSubmitBlocked ||
                         amendWrite.state === "saving" ||
-                        !repository.current ||
+                        !repository.confirmed ||
                         repository.isHeld()
                       )
                         return;

@@ -240,7 +240,7 @@ export function grantLineMessage(setup: RepositorySetup): string | null {
  * gates on.
  */
 export function codeUnavailableReason(setup: RepositorySetup): string | null {
-  if (setup.legacy || setup.remoteId !== null) return null;
+  if (setup.remoteId !== null) return null;
   const remote = setup.remotes.find(({ isDefault }) => isDefault);
   if (!remote) return REPOSITORY_UNAVAILABLE;
   if (remote.ready) return null;
