@@ -10970,6 +10970,7 @@ describe("forge activated webhook to task", () => {
       });
       const job = tagJob(db, () => Promise.resolve(client));
       const stages = () => db.select().from(integrationInbox).where(tagStages);
+      let pendingTagId: string | undefined;
       expect((await post("push", tag, "wrong secret")).status).toBe(401);
       expect(await stages()).toEqual([]);
       if (proof !== "absent") {
@@ -10982,6 +10983,18 @@ describe("forge activated webhook to task", () => {
           { objectSha },
           { tag: "v1" },
         ]);
+        const [pendingTag] = await db
+          .select({ id: integrationInboxDeliveries.id })
+          .from(integrationInboxDeliveries)
+          .innerJoin(integrationInbox, eq(integrationInboxDeliveries.inboxId, integrationInbox.id))
+          .where(eq(integrationInbox.eventType, "github.tag"));
+        if (!pendingTag) throw new Error("Missing independent signed tag continuation");
+        pendingTagId = pendingTag.id;
+        // Keep the registered batch focused on the release, not the separate tag notification.
+        await db
+          .update(integrationInboxDeliveries)
+          .set({ dueAt: new Date(now.getTime() + DAY) })
+          .where(eq(integrationInboxDeliveries.id, pendingTag.id));
       }
       client.resolveTagCommit.mockClear();
       client.resolveTagCommit.mockImplementation((input) =>
@@ -11048,6 +11061,12 @@ describe("forge activated webhook to task", () => {
         expect(releases).toHaveLength(0);
         expect(await db.select().from(taskInputMailbox)).toHaveLength(0);
       }
+      if (pendingTagId)
+        expect(await delivery(pendingTagId)).toMatchObject({
+          status: "pending",
+          decision: null,
+          dueAt: new Date(now.getTime() + DAY),
+        });
       expect(await created()).toHaveLength(0);
       expect(client.resolveTagCommit.mock.calls.map(([input]) => input)).toEqual(
         proof === "absent"
