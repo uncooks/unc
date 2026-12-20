@@ -1251,7 +1251,7 @@ describe("fake GitLab provider", () => {
         token_present: false,
       });
       expect(provider.registeredWebhook(pathname)?.events.push_events).toBe(false);
-      const registerHook = vi.fn(() => Promise.resolve({}));
+      const registerHook = vi.fn(() => Promise.resolve({ outcome: "registered" as const }));
       const client = {
         project: {
           get: { query: vi.fn(() => Promise.resolve({ accountId })) },

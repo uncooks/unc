@@ -133,7 +133,6 @@ async function projectScenario(page: Page, seed: Seed, forge?: FakeProviderOpRes
     slug: `histbranch-${unique}`,
     repo: { ...A, defaultBranch: "master", gitProvider: "github", gitToken: null },
   });
-  if (!project) throw new Error("Failed to create project");
   const role = await client.role.create.mutate({
     projectId: project.id,
     name: "Coordinator",
@@ -1586,7 +1585,6 @@ test("shared Markdown renders without access to the private manager task", async
       accountId: seed.organizationId,
       slug: "other-" + uniqueSuffix(),
     });
-    if (!other) throw new Error("Missing second project");
     const frames = userFrames(reader);
     const held = Promise.withResolvers<undefined>();
     let reads = 0;
