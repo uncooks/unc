@@ -564,12 +564,11 @@ function taskIdentity() {
   const { kind, deliveryCode, workflowId } = task;
   return { kind, deliveryCode, workflowId };
 }
-const legacySetup: RepositorySetup = {
+const scratchSetup: RepositorySetup = {
   identity: taskIdentity(),
-  legacy: true,
   cardChangeSeq: 1,
   remoteId: null,
-  baseBranch: "main",
+  baseBranch: null,
   local: false,
   fixed: false,
   remotes: [],
@@ -577,7 +576,6 @@ const legacySetup: RepositorySetup = {
 };
 const convertedSetup: RepositorySetup = {
   identity: { ...taskIdentity(), deliveryCode: "required" },
-  legacy: false,
   cardChangeSeq: 5,
   remoteId: originRemote.id,
   baseBranch: "main",
@@ -591,8 +589,8 @@ const convertedSetup: RepositorySetup = {
  * shows it, and the branches each remote has (`remoteId:branch`).
  */
 const repo = {
-  server: legacySetup,
-  cached: legacySetup as RepositorySetup | undefined,
+  server: scratchSetup,
+  cached: scratchSetup as RepositorySetup | undefined,
   /** The last refetch failed; the cache keeps its previous answer. */
   failed: false,
   /** When the mounted setup query last failed. */
@@ -652,6 +650,78 @@ function checkAnswer(input: BranchCheckInput) {
   };
 }
 
+function serveRepository(setup: RepositorySetup) {
+  repo.server = { ...setup, identity: taskIdentity() };
+  repo.cached = repo.server;
+  confirmSetupNow();
+  const taskUpdate = fakes.update.getMockImplementation();
+  fakes.update.mockImplementation(
+    (input: {
+      baseBranch?: string;
+      expectedCardChangeSeq?: number;
+      remoteId?: string;
+      brief?: string;
+    }) => {
+      if (input.expectedCardChangeSeq === undefined)
+        return taskUpdate?.(input) as Promise<void> | undefined;
+      const server = repo.server;
+      if (input.expectedCardChangeSeq !== server.cardChangeSeq)
+        return Promise.reject(rpcError("CONFLICT"));
+      const remote = server.remotes.find(({ id }) => id === (input.remoteId ?? server.remoteId));
+      if (!remote) return Promise.reject(rpcError("BAD_REQUEST"));
+      const typed = input.baseBranch?.trim() ?? "";
+      const baseBranch = typed === "" ? remote.defaultBranch : typed;
+      const pairChanged = remote.id !== server.remoteId || baseBranch !== server.baseBranch;
+      repo.server = {
+        ...server,
+        cardChangeSeq: server.cardChangeSeq + 1,
+        remoteId: remote.id,
+        baseBranch,
+      };
+      task = { ...task, baseBranch };
+      return Promise.resolve({
+        repositoryPairRevision: pairChanged ? server.cardChangeSeq + 1 : null,
+      });
+    },
+  );
+  fakes.setTaskKind.mockImplementation(
+    (
+      input: KindWrite & {
+        expectedCardChangeSeq?: number;
+        remoteId?: string;
+        baseBranch?: string;
+      },
+    ) => {
+      if (input.expectedCardChangeSeq !== undefined) {
+        const server = repo.server;
+        if (input.expectedCardChangeSeq !== server.cardChangeSeq)
+          return Promise.reject(rpcError("CONFLICT"));
+        const keeps = input.deliverable === "code" && task.deliveryCode === "required";
+        const remote = server.remotes.find(({ isDefault }) => isDefault) ?? server.remotes[0];
+        repo.server = {
+          ...server,
+          cardChangeSeq: server.cardChangeSeq + 1,
+          remoteId:
+            input.deliverable === "answer"
+              ? null
+              : keeps
+                ? server.remoteId
+                : (input.remoteId ?? remote?.id ?? null),
+          baseBranch:
+            input.deliverable === "answer"
+              ? null
+              : keeps
+                ? server.baseBranch
+                : (input.baseBranch ?? remote?.defaultBranch ?? null),
+        };
+      }
+      applyKindWrite(input);
+      repo.server = { ...repo.server, identity: taskIdentity() };
+      return Promise.resolve();
+    },
+  );
+}
+
 beforeEach(() => {
   vi.useFakeTimers();
   entityCache = new TaskEntityCache();
@@ -669,8 +739,8 @@ beforeEach(() => {
   projectReady = true;
   projectSummary = "full";
   shownCard = undefined;
-  repo.server = legacySetup;
-  repo.cached = legacySetup;
+  repo.server = { ...scratchSetup, identity: taskIdentity() };
+  repo.cached = repo.server;
   repo.failed = false;
   repo.errorAt = 0;
   repo.fetching = false;
@@ -706,12 +776,10 @@ beforeEach(() => {
   );
   fakes.setWorkflowId.mockImplementation(({ workflowId }: { workflowId: string }) => {
     task = { ...task, workflowId };
+    repo.server = { ...repo.server, identity: taskIdentity() };
     return Promise.resolve();
   });
-  fakes.setTaskKind.mockImplementation((input: KindWrite) => {
-    applyKindWrite(input);
-    return Promise.resolve();
-  });
+  serveRepository(repo.server);
   fakes.confirm.mockResolvedValue(undefined);
 });
 afterEach(() => {
@@ -765,7 +833,19 @@ const retryButton: HTMLElement = { focus: vi.fn() } as never;
 /** The element the setup line's Retry renders as. */
 const setupRetryButton: HTMLElement = { focus: vi.fn() } as never;
 
-function mountedSetup() {
+function mountedSetup(withRemote = false) {
+  if (withRemote) {
+    const pinned = task.deliveryCode === "required";
+    const local = task.goalTaskId !== null;
+    serveRepository({
+      ...scratchSetup,
+      remotes: [originRemote],
+      remoteId: pinned ? originRemote.id : null,
+      baseBranch: pinned ? (task.baseBranch ?? originRemote.defaultBranch) : null,
+      fixed: local,
+      local,
+    });
+  }
   const frame = harness.mount();
   // Retry controls mount and unmount with their lines, by kind: their
   // effects hand focus on as a line goes.
@@ -884,8 +964,11 @@ function kindWrite(
 
 function holdType() {
   const write = Promise.withResolvers<undefined>();
-  // The Type RPC can acknowledge before the task snapshot catches up.
-  fakes.setTaskKind.mockImplementationOnce(() => write.promise);
+  const save = fakes.setTaskKind.getMockImplementation();
+  fakes.setTaskKind.mockImplementationOnce(async (input: KindWrite) => {
+    await write.promise;
+    await save?.(input);
+  });
   return write;
 }
 
@@ -906,7 +989,7 @@ function expectStart(config: AgentConfig) {
       model: config.model,
       ...(config.effort ? { effort: config.effort } : {}),
       action: startAction,
-      ...(repo.server.legacy ? {} : { expectedCardChangeSeq: repo.server.cardChangeSeq }),
+      expectedCardChangeSeq: repo.server.cardChangeSeq,
     },
     "Starting…",
   );
@@ -916,11 +999,16 @@ describe("TaskSetupView write barrier", () => {
   it.each([true, false])(
     "waits for Type before dispatching Goal and Go (Type accepted: %s)",
     async (accepted) => {
+      const ui = mountedSetup(true);
       const type = holdType();
-      const ui = mountedSetup();
       ui.type().onValueChange?.(["code"]);
       await ui.advance();
-      expect(fakes.setTaskKind.mock.calls).toEqual([kindWrite("code")]);
+      expect(fakes.setTaskKind).toHaveBeenCalledExactlyOnceWith({
+        ...kindWrite("code")[0],
+        expectedCardChangeSeq: 1,
+        remoteId: originRemote.id,
+        baseBranch: "main",
+      });
       expect(ui.type().value).toEqual(["code"]);
       ui.workflow().onSelectWorkflow?.("goal");
       await ui.advance();
@@ -934,10 +1022,11 @@ describe("TaskSetupView write barrier", () => {
       await ui.advance();
 
       // The Goal choice carries its whole identity (Code), so it lands either way.
-      expect(fakes.setTaskKind.mock.calls).toEqual([
-        kindWrite("code"),
-        kindWrite("code", "goal", "goal"),
-      ]);
+      expect(fakes.setTaskKind).toHaveBeenLastCalledWith({
+        ...kindWrite("code", "goal", "goal")[0],
+        expectedCardChangeSeq: accepted ? 2 : 1,
+        ...(!accepted ? { remoteId: originRemote.id, baseBranch: "main" } : {}),
+      });
       expect(ui.type().value).toEqual(["code"]);
       if (accepted) expectStart(alternative);
       else {
@@ -947,155 +1036,6 @@ describe("TaskSetupView write barrier", () => {
       }
     },
   );
-
-  it("starts after a failed branch draft is restored to its saved override", async () => {
-    task = { ...task, deliveryCode: "required", baseBranch: "release" };
-    const refused = Promise.withResolvers<undefined>();
-    fakes.update.mockImplementationOnce(() => refused.promise);
-    const ui = mountedSetup();
-
-    ui.branch().onChange?.("unwritable");
-    await ui.advance();
-    await vi.advanceTimersByTimeAsync(400);
-    await ui.advance();
-    expect(fakes.update).toHaveBeenCalledExactlyOnceWith({ ...scope, baseBranch: "unwritable" });
-    ui.go();
-    await ui.advance();
-    refused.reject(new Error("Branch refused"));
-    await ui.advance();
-    expect(fakes.enqueue).not.toHaveBeenCalled();
-    expect(ui.branch().asyncState).toBe("error");
-    expect(fakes.errorToast).toHaveBeenCalledExactlyOnceWith("Branch refused");
-
-    ui.branch().onChange?.("release");
-    await ui.advance();
-    await vi.advanceTimersByTimeAsync(400);
-    await ui.advance();
-    ui.go();
-    await ui.advance();
-    expectStart(basic);
-    expect(fakes.update).toHaveBeenCalledTimes(1);
-    expect(task.baseBranch).toBe("release");
-  });
-
-  it.each([
-    { choice: "feature", writes: 1 },
-    { choice: "release", writes: 2 },
-  ])(
-    "shows a remote branch after read-back and starts from $choice",
-    async ({ choice, writes }) => {
-      task = { ...task, deliveryCode: "required" };
-      const readMeta = vi.fn(() => Promise.resolve({ task }));
-      const observer = await observeTaskMeta(readMeta);
-      const ui = mountedSetup();
-      ui.branch().onChange?.("release");
-      await ui.advance();
-      await vi.advanceTimersByTimeAsync(400);
-      await ui.advance();
-      expect(task.baseBranch).toBe("release");
-      expect(ui.branch().value).toBe("release");
-      expect(readMeta).toHaveBeenCalledTimes(2);
-
-      task = { ...task, baseBranch: "feature" };
-      await observer.refetch();
-      await ui.advance();
-      expect(ui.branch().value).toBe("feature");
-
-      // Re-entering the former value requires a fresh write.
-      if (choice === "release") {
-        ui.branch().onChange?.(choice);
-        await ui.advance();
-        await vi.advanceTimersByTimeAsync(400);
-        await ui.advance();
-      }
-      const startReadsBranch = vi.fn();
-      fakes.enqueue.mockImplementationOnce(() => {
-        startReadsBranch(task.baseBranch);
-      });
-      ui.go();
-      await ui.advance();
-      expectStart(basic);
-      expect(startReadsBranch).toHaveBeenCalledExactlyOnceWith(choice);
-      expect(fakes.update).toHaveBeenCalledTimes(writes);
-      expect(fakes.update).toHaveBeenLastCalledWith({ ...scope, baseBranch: "release" });
-    },
-  );
-
-  it("follows a remote branch after Escape cancels an unsaved change", async () => {
-    task = { ...task, deliveryCode: "required", baseBranch: "release" };
-    const observer = await observeTaskMeta();
-    const ui = mountedSetup();
-    const field = harness.mount();
-    const renderField = () => field(() => callChild(ui.branchField()));
-    const picker = jsxNodes<ElementProps>(renderField()).find(
-      ({ props }) => props["data-testid"] === "task-setup-base-branch",
-    );
-    picker?.props.onClick?.();
-    const input = () => {
-      const node = jsxNodes<ComponentProps<"input">>(renderField()).find(
-        ({ type }) => type === "input",
-      );
-      if (!node) throw new Error("Expected the base branch input");
-      return node.props;
-    };
-    input().onChange?.({ target: { value: "unsubmitted" } } as never);
-    await ui.advance();
-    expect(input().value).toBe("unsubmitted");
-    input().onKeyDown?.({
-      key: "Escape",
-      preventDefault: vi.fn(),
-      currentTarget: { blur: vi.fn() },
-    } as never);
-    await ui.advance();
-    expect(ui.branch().value).toBe("release");
-
-    task = { ...task, baseBranch: "feature" };
-    await observer.refetch();
-    await ui.advance();
-    await vi.advanceTimersByTimeAsync(400);
-    await ui.advance();
-    expect(ui.branch().value).toBe("feature");
-    expect(fakes.update).not.toHaveBeenCalled();
-    ui.go();
-    await ui.advance();
-    expectStart(basic);
-    expect(task.baseBranch).toBe("feature");
-    expect(fakes.update).not.toHaveBeenCalled();
-  });
-
-  it("keeps branch edits typed after a save while its metadata confirmation is held", async () => {
-    task = { ...task, deliveryCode: "required" };
-    const readBack = Promise.withResolvers<{ task: typeof initial }>();
-    const readMeta = vi
-      .fn(() => Promise.resolve({ task }))
-      .mockImplementationOnce(() => Promise.resolve({ task }))
-      .mockImplementationOnce(() => readBack.promise);
-    await observeTaskMeta(readMeta);
-    const ui = mountedSetup();
-    ui.branch().onChange?.("release");
-    await ui.advance();
-    await vi.advanceTimersByTimeAsync(400);
-    await ui.advance();
-    expect(readMeta).toHaveBeenCalledTimes(2);
-    queryClient.setQueryData(metaKey, { task: { ...task, baseBranch: "unconfirmed" } });
-    await ui.advance();
-    expect(ui.branch().value).toBe("release");
-
-    ui.branch().onChange?.("next-release");
-    await ui.advance();
-    readBack.resolve({ task });
-    await ui.advance();
-    expect(ui.branch().value).toBe("next-release");
-    expect(fakes.update).toHaveBeenCalledExactlyOnceWith({ ...scope, baseBranch: "release" });
-
-    await vi.advanceTimersByTimeAsync(400);
-    await ui.advance();
-    ui.go();
-    await ui.advance();
-    expectStart(basic);
-    expect(task.baseBranch).toBe("next-release");
-    expect(fakes.update).toHaveBeenLastCalledWith({ ...scope, baseBranch: "next-release" });
-  });
 
   it("updates Type from an entity frame while the HTTP snapshot stays stale", async () => {
     const envelope = taskSnapshotEnvelope(
@@ -1107,7 +1047,7 @@ describe("TaskSetupView write barrier", () => {
     );
     queryClient.setQueryData(snapshotKey, envelope);
     entityCache.hydrateQuery(snapshotKey, envelope, false);
-    const ui = mountedSetup();
+    const ui = mountedSetup(true);
     expect(ui.type().value).toEqual(["answer"]);
 
     expect(
@@ -1124,131 +1064,19 @@ describe("TaskSetupView write barrier", () => {
     const resident = entityCache.get(scope.taskId);
     if (!resident) throw new Error("Missing task entity");
     task = { ...task, deliveryCode: resident.deliveryCode };
+    repo.server = {
+      ...repo.server,
+      identity: taskIdentity(),
+      cardChangeSeq: 2,
+      remoteId: originRemote.id,
+      baseBranch: "main",
+    };
+    await signalRepository();
     await ui.advance();
 
     expect(queryClient.getQueryData(snapshotKey)).toBe(envelope);
     expect(ui.type().value).toEqual(["code"]);
-    expect(ui.branch().value).toBe("");
-    expect(fakes.update).not.toHaveBeenCalled();
-  });
-
-  it("does not carry a saved branch override across Code → Answer → Code", async () => {
-    task = { ...task, deliveryCode: "required" };
-    const ui = mountedSetup();
-    ui.branch().onChange?.("release");
-    await ui.advance();
-    await vi.advanceTimersByTimeAsync(400);
-    await ui.advance();
-    expect(task.baseBranch).toBe("release");
-    expect(ui.branch().value).toBe("release");
-
-    const server = { baseBranch: task.baseBranch };
-    const answer = Promise.withResolvers<undefined>();
-    fakes.setTaskKind.mockImplementationOnce(async () => {
-      await answer.promise;
-      // The Answer RPC clears the stored branch; keep the metadata slice
-      // on its previous value until after Code is selected again.
-      server.baseBranch = null;
-      task = { ...task, deliveryCode: "not_required" };
-    });
-    ui.type().onValueChange?.(["answer"]);
-    await ui.advance();
-    answer.resolve(undefined);
-    await ui.advance();
-    ui.type().onValueChange?.(["code"]);
-    await ui.advance();
-    expect(task.baseBranch).toBe("release");
-    expect(ui.branch().value).toBe("");
-
-    ui.go();
-    await ui.advance();
-    expectStart(basic);
-    expect(server.baseBranch).toBeNull();
-    expect(fakes.update.mock.calls).toEqual([[{ ...scope, baseBranch: "release" }]]);
-    expect(fakes.setTaskKind.mock.calls).toEqual([kindWrite("answer"), kindWrite("code")]);
-  });
-
-  it.each(["release", "new-release"])(
-    "persists a newer Code branch (%s) when the preceding Answer is still saving",
-    async (branch) => {
-      task = { ...task, deliveryCode: "required", baseBranch: "release" };
-      await observeTaskMeta();
-      const answer = Promise.withResolvers<undefined>();
-      const code = Promise.withResolvers<undefined>();
-      const base = Promise.withResolvers<undefined>();
-      fakes.setTaskKind
-        .mockImplementationOnce(async () => {
-          await answer.promise;
-          task = { ...task, deliveryCode: "not_required", baseBranch: null };
-        })
-        .mockImplementationOnce(async () => {
-          await code.promise;
-          task = { ...task, deliveryCode: "required" };
-        });
-      fakes.update.mockImplementationOnce(async () => {
-        await base.promise;
-        task = { ...task, baseBranch: branch };
-      });
-      const startReadsBranch = vi.fn();
-      fakes.enqueue.mockImplementationOnce(() => {
-        startReadsBranch(task.baseBranch);
-      });
-      const ui = mountedSetup();
-
-      ui.type().onValueChange?.(["answer"]);
-      await ui.advance();
-      ui.type().onValueChange?.(["code"]);
-      await ui.advance();
-      ui.branch().onChange?.(branch);
-      await ui.advance();
-      await vi.advanceTimersByTimeAsync(400);
-      await ui.advance();
-      expect(fakes.setTaskKind.mock.calls).toEqual([kindWrite("answer")]);
-      expect(fakes.update).not.toHaveBeenCalled();
-
-      ui.go();
-      answer.resolve(undefined);
-      await ui.advance();
-      expect(task.deliveryCode).toBe("not_required");
-      expect(ui.branch().value).toBe(branch);
-      expect(fakes.enqueue).not.toHaveBeenCalled();
-
-      code.resolve(undefined);
-      await ui.advance();
-      expect(fakes.setTaskKind.mock.calls).toEqual([kindWrite("answer"), kindWrite("code")]);
-      expect(fakes.update.mock.calls).toEqual([[{ ...scope, baseBranch: branch }]]);
-      expect(fakes.enqueue).not.toHaveBeenCalled();
-
-      base.resolve(undefined);
-      await ui.advance();
-      expectStart(basic);
-      expect(startReadsBranch).toHaveBeenCalledExactlyOnceWith(branch);
-      expect(ui.branch().value).toBe(branch);
-    },
-  );
-
-  it("keeps the saved branch without rewriting it when Answer is refused", async () => {
-    task = { ...task, deliveryCode: "required", baseBranch: "release" };
-    const answer = holdType();
-    const ui = mountedSetup();
-
-    ui.type().onValueChange?.(["answer"]);
-    await ui.advance();
-    ui.type().onValueChange?.(["code"]);
-    await ui.advance();
-    ui.branch().onChange?.("release");
-    await ui.advance();
-    await vi.advanceTimersByTimeAsync(400);
-    await ui.advance();
-
-    answer.reject(new Error("Answer refused"));
-    await ui.advance();
-    ui.go();
-    await ui.advance();
-
-    expectStart(basic);
-    expect(task.baseBranch).toBe("release");
-    expect(fakes.setTaskKind.mock.calls).toEqual([kindWrite("answer"), kindWrite("code")]);
+    expect(ui.branch().value).toBe("main");
     expect(fakes.update).not.toHaveBeenCalled();
   });
 
@@ -1262,7 +1090,10 @@ describe("TaskSetupView write barrier", () => {
     expect(ui.workflow().configurationReady).toBe(true);
     ui.go();
     await ui.advance();
-    expect(fakes.setTaskKind.mock.calls).toEqual([kindWrite("answer", "B")]);
+    expect(fakes.setTaskKind).toHaveBeenCalledExactlyOnceWith({
+      ...kindWrite("answer", "B")[0],
+      expectedCardChangeSeq: 1,
+    });
     expect(fakes.enqueue).not.toHaveBeenCalled();
 
     held.reject(new Error("Workflow refused"));
@@ -1356,7 +1187,7 @@ describe("TaskSetupView write barrier", () => {
       const held = Promise.withResolvers<undefined>();
       fakes.update.mockImplementationOnce(() => held.promise);
       const submissions = vi.spyOn(SetupTextWriter.prototype, "submitSetupFieldWrite");
-      const ui = mountedSetup();
+      const ui = mountedSetup(true);
       const typeInBrief = ui.liveBrief(task.brief);
       typeInBrief("Refused draft");
       if (trigger === "blur") ui.brief().onBlur?.("Refused draft");
@@ -1671,7 +1502,7 @@ describe("Execution pickers", () => {
       goalTaskId: "goal-task",
       runtimeId: "runtime",
     };
-    const ui = mountedSetup();
+    const ui = mountedSetup(true);
     await ui.advance();
     expect(ui.branch().disabled).toBe(true);
     ui.find(({ props }) => props.children === "From the goal");
@@ -1690,7 +1521,7 @@ describe("Execution pickers", () => {
       runtimeId: "runtime",
     };
     replacementStart = { branch: "unc/source-child", headSha: "abcdef0123456789".padEnd(40, "0") };
-    const ui = mountedSetup();
+    const ui = mountedSetup(true);
     await ui.advance();
     expect(ui.branch()).toMatchObject({ disabled: true, value: "unc/source-child" });
     expect(ui.pick("task-setup-base-branch-source").children).toBe(
@@ -1735,7 +1566,7 @@ describe("Execution pickers", () => {
       workflows.pop();
     });
     task = { ...task, requirePlanApproval: true };
-    const ui = mountedSetup();
+    const ui = mountedSetup(true);
     const typeIds = () =>
       jsxNodes<ElementProps>(
         ui.find(({ props }) => props["data-testid"] === "task-setup-deliverable-toggle"),
@@ -1752,7 +1583,10 @@ describe("Execution pickers", () => {
 
     ui.type().onValueChange?.(["answer", "collab"]);
     await ui.advance();
-    expect(fakes.setTaskKind.mock.calls).toEqual([kindWrite("answer", "C", "collab")]);
+    expect(fakes.setTaskKind).toHaveBeenCalledExactlyOnceWith({
+      ...kindWrite("answer", "C", "collab")[0],
+      expectedCardChangeSeq: 1,
+    });
     expect(ui.type().value).toEqual(["collab"]);
     expect(ui.approval().checked).toBe(false);
     expect(ui.find(({ props }) => props.htmlFor === "setup-plan-approval").props.description).toBe(
@@ -1774,8 +1608,8 @@ describe("Execution pickers", () => {
     ui.workflow().onSelectWorkflow?.("B");
     await ui.advance();
     expect(fakes.setTaskKind.mock.calls).toEqual([
-      kindWrite("answer", "C", "collab"),
-      kindWrite("answer", "B"),
+      [{ ...kindWrite("answer", "C", "collab")[0], expectedCardChangeSeq: 1 }],
+      [{ ...kindWrite("answer", "B")[0], expectedCardChangeSeq: 2 }],
     ]);
     expect(ui.type().value).toEqual(["answer"]);
     for (const node of jsxNodes<ElementProps>(ui.find(({ type }) => type === WorkflowSelect))) {
@@ -1786,7 +1620,7 @@ describe("Execution pickers", () => {
   it("renders the workflow, runtime, and base branch in font-mono text-13", () => {
     task = { ...task, deliveryCode: "required" };
     runtimes = [runtime, { ...runtime, id: "another-runtime" }];
-    const ui = mountedSetup();
+    const ui = mountedSetup(true);
     const workflow = harness.mount()(() =>
       callChild(ui.find(({ type }) => type === WorkflowSelect)),
     );
@@ -1903,78 +1737,6 @@ describe("repository pair in a project with remotes", () => {
       pair: { remoteId: string; baseBranch: string };
     };
     fileLinks?: { webUrl: string; ref: string } | "inert";
-  }
-
-  function serveRepository(setup: RepositorySetup) {
-    repo.server = { ...setup, identity: taskIdentity() };
-    repo.cached = repo.server;
-    confirmSetupNow();
-    const legacyUpdate = fakes.update.getMockImplementation();
-    fakes.update.mockImplementation(
-      (input: {
-        baseBranch?: string;
-        expectedCardChangeSeq?: number;
-        remoteId?: string;
-        brief?: string;
-      }) => {
-        if (input.expectedCardChangeSeq === undefined)
-          return legacyUpdate?.(input) as Promise<void> | undefined;
-        const server = repo.server;
-        if (input.expectedCardChangeSeq !== server.cardChangeSeq)
-          return Promise.reject(rpcError("CONFLICT"));
-        const remote = server.remotes.find(({ id }) => id === (input.remoteId ?? server.remoteId));
-        if (!remote) return Promise.reject(rpcError("BAD_REQUEST"));
-        const typed = input.baseBranch?.trim() ?? "";
-        const baseBranch = typed === "" ? remote.defaultBranch : typed;
-        const pairChanged = remote.id !== server.remoteId || baseBranch !== server.baseBranch;
-        repo.server = {
-          ...server,
-          cardChangeSeq: server.cardChangeSeq + 1,
-          remoteId: remote.id,
-          baseBranch,
-        };
-        task = { ...task, baseBranch };
-        return Promise.resolve({
-          repositoryPairRevision: pairChanged ? server.cardChangeSeq + 1 : null,
-        });
-      },
-    );
-    fakes.setTaskKind.mockImplementation(
-      (
-        input: KindWrite & {
-          expectedCardChangeSeq?: number;
-          remoteId?: string;
-          baseBranch?: string;
-        },
-      ) => {
-        if (input.expectedCardChangeSeq !== undefined) {
-          const server = repo.server;
-          if (input.expectedCardChangeSeq !== server.cardChangeSeq)
-            return Promise.reject(rpcError("CONFLICT"));
-          const keeps = input.deliverable === "code" && task.deliveryCode === "required";
-          const remote = server.remotes.find(({ isDefault }) => isDefault) ?? server.remotes[0];
-          repo.server = {
-            ...server,
-            cardChangeSeq: server.cardChangeSeq + 1,
-            remoteId:
-              input.deliverable === "answer"
-                ? null
-                : keeps
-                  ? server.remoteId
-                  : (input.remoteId ?? remote?.id ?? null),
-            baseBranch:
-              input.deliverable === "answer"
-                ? null
-                : keeps
-                  ? server.baseBranch
-                  : (input.baseBranch ?? remote?.defaultBranch ?? null),
-          };
-        }
-        applyKindWrite(input);
-        repo.server = { ...repo.server, identity: taskIdentity() };
-        return Promise.resolve();
-      },
-    );
   }
 
   function pairUi() {
@@ -3145,8 +2907,8 @@ describe("repository pair in a project with remotes", () => {
   it.each([
     ["with remotes", convertedSetup],
     ["with a competing pin", { ...convertedSetup, baseBranch: "develop" }],
-    ["without remotes", legacySetup],
-  ])("does not bind Go to an unseen converted selection (%s)", async (title, setup) => {
+    ["without remotes", scratchSetup],
+  ])("does not bind Go to an unseen selection (%s)", async (title, setup) => {
     repo.server = setup;
     repo.cached = undefined;
     const held = Promise.withResolvers<undefined>();
@@ -3167,14 +2929,22 @@ describe("repository pair in a project with remotes", () => {
       repo.server = { ...repo.server, cardChangeSeq: 6, remoteId: "r-another", baseBranch: "main" };
     held.resolve(undefined);
     await ui.settle();
-    if (!setup.legacy) {
-      expect(fakes.enqueue).not.toHaveBeenCalled();
-      expect(fakes.errorToast).toHaveBeenCalledWith(REPOSITORY_CHANGED);
+    expect(fakes.enqueue).not.toHaveBeenCalled();
+    expect(fakes.errorToast).toHaveBeenCalledWith(
+      title === "without remotes"
+        ? "Task type or workflow changed; reload and retry."
+        : REPOSITORY_CHANGED,
+    );
+    if (setup.remotes.length !== 0)
       expect(ui.pair().value).toEqual({ remoteId: repo.server.remoteId, branch: "main" });
-      expect(ui.goDisabled()).toBe(false);
-      ui.go();
+    if (title === "without remotes") {
+      task = { ...task, deliveryCode: "not_required", baseBranch: null };
+      await observeTaskMeta();
       await ui.settle();
     }
+    expect(ui.goDisabled()).toBe(false);
+    ui.go();
+    await ui.settle();
     expectStart(basic);
   });
 
@@ -5309,7 +5079,7 @@ describe("repository pair in a project with remotes", () => {
       expect(shown.save.disabled).toBe(false);
       await vi.advanceTimersByTimeAsync(400);
       ui.popover();
-      expect(unscopedChecks().length).toBeGreaterThan(0);
+      expect(unscopedChecks()).toHaveLength(0);
       expect(unscopedChecks().every(([, options]) => !options.enabled)).toBe(true);
       shown.save.onClick?.();
       await vi.advanceTimersByTimeAsync(0);
@@ -5498,27 +5268,12 @@ describe("repository pair in a project with remotes", () => {
       expect(ui.popover(unknownDefault).save.disabled).toBe(false);
     });
 
-    it("keeps a project without remotes on its default and its origin check", async () => {
+    it("does not offer a branch amendment with no attached repository", () => {
       goalTask();
-      serveRepository(legacySetup);
+      serveRepository(scratchSetup);
       const ui = sidebarUi();
-      expect(ui.goal().props).toMatchObject({ mode: "legacy", remoteDefault: null });
-      expect(ui.popover()).toMatchObject({ label: "main", input: { placeholder: "main" } });
-      await vi.advanceTimersByTimeAsync(400);
-      ui.popover();
-      expect(unscopedChecks().at(-1)).toEqual([
-        { projectId: scope.projectId, branch: "main" },
-        { enabled: true },
-      ]);
-      fakes.mountedCheck.mockResolvedValueOnce({ exists: false });
-      ui.popover().input.onChange?.({ target: { value: "gone" } });
-      ui.popover();
-      await vi.advanceTimersByTimeAsync(400);
-      ui.popover();
-      await vi.advanceTimersByTimeAsync(0);
-      const invalid = ui.popover();
-      expect(invalid.input["aria-invalid"]).toBe(true);
-      expect(invalid.save.disabled).toBe(true);
+      expect(ui.goal().props).toMatchObject({ remoteDefault: null, hasRepo: false });
+      expect(unscopedChecks()).toHaveLength(0);
     });
 
     describe("SSH push", () => {
@@ -5567,13 +5322,13 @@ describe("repository pair in a project with remotes", () => {
         expect(fakes.sshPush).not.toHaveBeenCalled();
       });
 
-      it("seals for the project's repository without remotes", async () => {
+      it("does not seal a key without an exact saved pin", async () => {
         task = { ...task, deliveryCode: "required" };
-        serveRepository(legacySetup);
+        serveRepository(scratchSetup);
         const ui = sidebarUi();
         await ui.pushWithKey("-----BEGIN OPENSSH PRIVATE KEY-----");
-        expect(fakes.seal).toHaveBeenCalledExactlyOnceWith(sshBinding("ssh://example.com"));
-        expect(fakes.sshPush).toHaveBeenCalledOnce();
+        expect(fakes.seal).not.toHaveBeenCalled();
+        expect(fakes.sshPush).not.toHaveBeenCalled();
       });
 
       const TEST_KEY = "test-only-key";
@@ -5777,17 +5532,12 @@ describe("repository pair in a project with remotes", () => {
     });
   });
 
-  it("keeps the project repository for editors in a project without remotes", async () => {
+  it("does not borrow a project repository for a task without a pin", async () => {
     const ui = pairUi();
     await ui.settle();
-    expect(ui.editor()).toMatchObject({
-      repoUrl: "https://example.com/org/repo.git",
-      defaultBranch: "main",
-    });
-    expect(ui.editor().fileLinks).toBeUndefined();
-    ui.branch().onChange?.("develop");
-    await ui.settle();
-    expect(fakes.update.mock.calls).toEqual([[{ ...scope, baseBranch: "develop" }]]);
+    expect(ui.editor()).toMatchObject({ repoFiles: null, fileLinks: "inert" });
+    expect(ui.editor().repoUrl).toBeUndefined();
+    expect(fakes.update).not.toHaveBeenCalled();
   });
 });
 
