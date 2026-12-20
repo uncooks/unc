@@ -831,9 +831,9 @@ describe("account Git PAT administration", () => {
       expect((await api.get(target)).remotes.find((r) => r.id !== remoteId)?.defaultBranch).toBe(
         "main",
       );
-      expect((await db.select().from(projects).where(eq(projects.id, projectId)))[0]).toMatchObject(
-        { defaultBranch: null, repoUrl: null, forgeAutomation: null },
-      );
+      expect((await api.get(target)).remotes.find((r) => r.id === remoteId)).toMatchObject({
+        defaultBranch: "stable/v2",
+      });
     },
   );
 
@@ -2371,7 +2371,7 @@ describe("account Git PAT administration", () => {
           transformer: superjson,
           fetch: async (url, init) => {
             const req = new Request(url, { ...init, headers: new Headers(init?.headers) });
-            ctx.requestHeaders.forEach((value, key) => {
+            ctx.requestHeaders?.forEach((value, key) => {
               if (key === "cookie" || key === "authorization") req.headers.set(key, value);
             });
             const response = await (req.method === "POST" ? POST(req) : GET(req));

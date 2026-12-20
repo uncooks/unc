@@ -110,11 +110,21 @@ describe("project.checkBranchExists", () => {
   beforeEach(() => {
     checkBranch.mockReset();
     listFiles.mockReset();
-    createProvider = vi.spyOn(credentials, "createRemoteProvider").mockResolvedValue({
-      checkBranch,
-      listFiles,
-      branchRules: () => Promise.resolve({ requiresSignedCommits: null }),
-    } as Awaited<ReturnType<typeof credentials.createRemoteProvider>>);
+    createProvider = vi
+      .spyOn(credentials, "createRemoteProvider")
+      .mockImplementation(async (db, ref) => {
+        const provider = new providerModule.RuntimeGitProvider(db, {
+          accountId: ref.accountId,
+          provider: "github",
+          repoUrl: "https://github.com/o/r",
+          resolve: () => Promise.reject(new Error("Unexpected provider operation")),
+        });
+        return Object.assign(provider, {
+          checkBranch,
+          listFiles,
+          branchRules: () => Promise.resolve({ requiresSignedCommits: null }),
+        });
+      });
   });
   afterEach(() => createProvider.mockRestore());
 
@@ -142,7 +152,8 @@ describe("project.checkBranchExists", () => {
             ? caller.project.checkBranchExists({ projectId: project.id, branch: ref })
             : caller.project.listRepoFiles({ projectId: project.id, ref });
         const proof = new UnsentDispatchContentionError("provider dispatch fence", "55P03");
-        const result = operation === "branch" ? { exists: true } : { files: ["README.md"] };
+        const files = { files: [{ path: "README.md", type: "blob" }] } as const;
+        const result = operation === "branch" ? { exists: true } : files;
         check
           .mockRejectedValueOnce(Object.assign(new Error("lock timeout"), { code: "55P03" }))
           .mockRejectedValueOnce(proof)

@@ -58,7 +58,6 @@ import { AlertDialog } from "@/components/ui/alert-dialog";
 import { TEST_SEALED_ENVELOPE } from "../fixtures/sealed-envelope";
 import { sealSecret } from "@/lib/sealed-secret";
 import { RepoUrlRow, strictRepositoryUrl } from "@/components/repository-fields";
-import { StaleRepositoryFormError } from "@/hooks/use-remote-surfaces";
 import {
   EMPTY_ONBOARDING_DRAFT,
   type OnboardingStagedToken,
@@ -112,8 +111,6 @@ import { isNonPersistedQuery } from "@/lib/client-cache/policy";
 import { repositoryCoordinates } from "@/server/git/repo-url";
 
 const mocks = vi.hoisted(() => ({
-  surfaces: { remotes: false, removal: false, branchEditing: false },
-  surfacesInvalidate: vi.fn(() => Promise.resolve()),
   remotesProbe: vi.fn(),
   remotesCoverageInvalidate: vi.fn(() => Promise.resolve()),
   /** The project remotes coverage answer and when it was fetched. */
@@ -121,8 +118,6 @@ const mocks = vi.hoisted(() => ({
   /** A failed scoped coverage read, and the refetch its Retry calls. */
   remotesCoverageError: null as Error | null,
   remotesCoverageRefetch: vi.fn(),
-  /** The forced capability read a write makes as its last await. */
-  surfacesRead: vi.fn(),
   /** A direct setup status read, and the cache writes it publishes. */
   statusRead: vi.fn(),
   statusSetData: vi.fn(),
@@ -146,7 +141,6 @@ const mocks = vi.hoisted(() => ({
   stateCursor: 0,
   probeBot: vi.fn(),
   createBot: vi.fn(),
-  probeRepository: vi.fn(),
   runtimeConnected: true,
   runtimeUnknown: false,
   runtimeRefetch: vi.fn(),
@@ -435,13 +429,11 @@ vi.mock("@/components/providers", () => ({
   trpc: {
     useUtils: () => ({
       client: {
-        remoteCutover: { surfaces: { query: mocks.surfacesRead } },
         bootstrap: { status: { query: mocks.statusRead } },
-        project: {
-          probeRepository: { mutate: mocks.probeRepository },
-          createForAccount: { mutate: mocks.onboardingCreate },
+        projectRemotes: {
+          probeOnboarding: { mutate: mocks.remotesProbe },
+          createOnboarding: { mutate: mocks.onboardingCreate },
         },
-        projectRemotes: { probeOnboarding: { mutate: mocks.remotesProbe } },
       },
       bootstrap: {
         status: {
@@ -469,14 +461,6 @@ vi.mock("@/components/providers", () => ({
         list: { invalidate: () => Promise.resolve() },
       },
       directory: { listAccountIntegrations: { invalidate: () => Promise.resolve() } },
-      remoteCutover: {
-        surfaces: {
-          setData: () => undefined,
-          getData: () => undefined,
-          fetch: () => Promise.resolve(),
-          invalidate: mocks.surfacesInvalidate,
-        },
-      },
       runtime: { repositoryStatus: { invalidate: () => Promise.resolve() } },
       accountGitPat: {
         list: {
@@ -530,25 +514,19 @@ vi.mock("@/components/providers", () => ({
       replaceOnboardingRuntime: { useMutation: () => ({ mutateAsync: vi.fn(), isPending: false }) },
     },
     uncCloud: { prepareLink: { useMutation: () => ({ mutateAsync: mocks.prepareLink }) } },
-    remoteCutover: {
-      surfaces: {
-        _def: () => ({ path: ["remoteCutover", "surfaces"] }),
-        useQuery: () => ({
-          data: mocks.surfaces,
-          isPending: false,
-          error: null,
-          refetch: vi.fn(),
-        }),
-      },
-    },
     projectRemotes: {
       coverage: {
         useQuery: () => ({
-          data: mocks.remotesCoverage?.data,
-          isSuccess: mocks.remotesCoverage !== null,
+          data: mocks.remotesCoverage?.data ?? {
+            ...mocks.coverage,
+            ready: mocks.coverage !== null,
+            problems: [],
+            warnings: [],
+          },
+          isSuccess: mocks.remotesCoverageError === null,
           isError: mocks.remotesCoverageError !== null,
-          isPlaceholderData: false,
-          dataUpdatedAt: mocks.remotesCoverage?.at ?? 0,
+          isPlaceholderData: mocks.coveragePending,
+          dataUpdatedAt: mocks.remotesCoverage?.at ?? 1,
           error: mocks.remotesCoverageError,
           refetch: mocks.remotesCoverageRefetch,
         }),
@@ -669,7 +647,6 @@ vi.mock("@/components/providers", () => ({
       list: { useQuery: () => ({ data: [], isLoading: false, error: mocks.playbookError }) },
     },
     project: {
-      probeRepository: { useMutation: () => ({ isPending: false, mutateAsync: vi.fn() }) },
       createForAccount: { useMutation: () => ({ isPending: false, mutateAsync: vi.fn() }) },
       listForAccount: {
         useQuery: () => mocks.pat.projects ?? { data: [], isLoading: false },
@@ -710,7 +687,7 @@ beforeEach(() => {
   mocks.stateCursor = 0;
   mocks.probeBot.mockReset();
   mocks.createBot.mockReset();
-  mocks.probeRepository
+  mocks.remotesProbe
     .mockReset()
     .mockResolvedValue({ defaultBranch: "main", gitProvider: "github" });
   mocks.runtimeConnected = true;
@@ -732,14 +709,10 @@ beforeEach(() => {
   mocks.statusFetching = false;
   mocks.statusFetch.mockClear();
   mocks.saveProgress.mockReset();
-  mocks.surfaces = { remotes: false, removal: false, branchEditing: false };
-  mocks.remotesProbe.mockReset();
   mocks.remotesCoverageInvalidate.mockClear();
   mocks.remotesCoverage = null;
   mocks.remotesCoverageError = null;
   mocks.remotesCoverageRefetch.mockReset();
-  mocks.surfacesRead.mockReset().mockImplementation(() => Promise.resolve(mocks.surfaces));
-  mocks.surfacesInvalidate.mockClear();
   mocks.statusRead.mockReset();
   mocks.statusSetData.mockReset();
   mocks.captureEffects = false;
@@ -777,7 +750,6 @@ function gitProps(
     outcome: null,
     save: vi.fn().mockResolvedValue(true),
     refresh: vi.fn().mockResolvedValue(undefined),
-    remotes: false,
     saved: {
       draft: { ...EMPTY_ONBOARDING_DRAFT, repoUrl: "https://github.com/acme/repo" },
       sources: { github: true, gitlab: false, pat: false },
@@ -2163,7 +2135,7 @@ it.each([
       OnboardingGit,
       gitProps({
         sources: { github: false, gitlab: true, pat: false },
-        initialDraft: { ...EMPTY_ONBOARDING_DRAFT, repoUrl: "https://outside.example/repo" },
+        initialDraft: { ...EMPTY_ONBOARDING_DRAFT, repoUrl: "https://outside.example/team/repo" },
       }),
     ),
   );
@@ -3136,8 +3108,8 @@ it.each([
 );
 
 /** The Continue action a guarded step save carries into the page's save queue. */
-function isActionGuard(value: { current?: () => boolean; check?: () => Promise<void> }): boolean {
-  return typeof value.current === "function" && typeof value.check === "function";
+function isActionGuard(value: { current?: () => boolean }): boolean {
+  return typeof value.current === "function";
 }
 
 describe("onboarding repository choice", () => {
@@ -3293,7 +3265,6 @@ describe("onboarding repository choice", () => {
     ["https://github.com/acme/repo", "git-gitlab"],
     ["https://www.github.com:443/acme/repo", "git-gitlab"],
     ["https://github.com.example/acme/repo", "git-github"],
-    ["https://github.com:8443/acme/repo", "git-github"],
     ["https://gitlab.example/acme/repo", "git-github"],
   ])("gates cards by parsed default-port HTTPS origin for %s", (repoUrl, blocked) => {
     const git = captureGit({ initialDraft: { ...EMPTY_ONBOARDING_DRAFT, repoUrl }, sources: none });
@@ -3305,7 +3276,20 @@ describe("onboarding repository choice", () => {
     ).toBe(false);
     expect(nodes.find((n) => n.props.id === "git-pat")?.props.disabled).toBe(false);
   });
-  it("shows only the first legacy choice and saves one-hot with the draft when another card turns on", async () => {
+  it("blocks Continue for an unsupported GitHub port", () => {
+    const git = captureGit({
+      initialDraft: {
+        ...EMPTY_ONBOARDING_DRAFT,
+        repoUrl: "https://github.com:8443/acme/repo",
+      },
+    });
+    expect(
+      git.nodes().find((node) => node.props["data-testid"] === "onboarding-git-continue")?.props
+        .disabled,
+    ).toBe(true);
+  });
+
+  it("shows only the first configured choice and saves one-hot with the draft when another card turns on", async () => {
     const save = vi.fn().mockResolvedValue(true);
     const git = captureGit({ sources: { github: true, gitlab: true, pat: true }, save });
     const controls = git.nodes();
@@ -3403,7 +3387,7 @@ describe("onboarding repository choice", () => {
     expect(onStageToken).toHaveBeenCalledWith(null);
   });
   it("flushes Skip, clears staged token and resets incompatible playbooks", async () => {
-    const save = vi.fn().mockResolvedValue(true);
+    const save = vi.fn().mockResolvedValue(2);
     const onStageToken = vi.fn();
     const git = captureGit({
       sources: pat,
@@ -3475,11 +3459,12 @@ describe("onboarding repository choice", () => {
       undefined,
       expect.toSatisfy(isActionGuard),
     );
-    expect(mocks.probeRepository).toHaveBeenCalledWith({
+    expect(mocks.remotesProbe).toHaveBeenCalledWith({
       accountId: "a",
       repoUrl: "https://github.com/acme/repo",
       gitToken: { envelope: staged.envelope, last4: staged.last4 },
-      connection: { kind: "pat" },
+      revision: 2,
+      step: "git",
     });
     expect(onStageToken).toHaveBeenCalledWith(staged);
   });
@@ -3522,13 +3507,13 @@ describe("onboarding repository choice", () => {
     expect(JSON.stringify(save.mock.calls)).not.toContain("envelope");
   });
   it("opens the runtime dialog when the selected repository probe loses its runtime", async () => {
-    const save = vi.fn().mockResolvedValue(true);
-    mocks.probeRepository.mockRejectedValue(
-      new TRPCClientError("runtime required", {
+    const save = vi.fn().mockResolvedValue(2);
+    mocks.remotesProbe.mockRejectedValue(
+      new TRPCClientError("repository_runtime_required", {
         result: {
           error: {
             code: -32012,
-            message: "runtime required",
+            message: "repository_runtime_required",
             data: { code: "PRECONDITION_FAILED", httpStatus: 412 },
           },
         },
@@ -3560,8 +3545,8 @@ describe("onboarding repository choice", () => {
     const pending = new Promise<void>((resolve) => {
       release = resolve;
     });
-    mocks.probeRepository.mockReturnValue(pending);
-    const save = vi.fn().mockResolvedValue(true);
+    mocks.remotesProbe.mockReturnValue(pending);
+    const save = vi.fn().mockResolvedValue(2);
     const onStageToken = vi.fn();
     const git = captureGit({ sources: pat, stagedToken: staged, onStageToken, save });
     git
@@ -3569,7 +3554,7 @@ describe("onboarding repository choice", () => {
       .find((n) => n.props["data-testid"] === "onboarding-git-continue")
       ?.props.onClick?.();
     await vi.waitFor(() => {
-      expect(mocks.probeRepository).toHaveBeenCalledOnce();
+      expect(mocks.remotesProbe).toHaveBeenCalledOnce();
     });
     git
       .nodes()
@@ -3668,14 +3653,11 @@ describe("onboarding repository choice", () => {
       });
     const continueButton = (git: ReturnType<typeof captureGit>) =>
       git.nodes().find((n) => n.props["data-testid"] === "onboarding-git-continue");
-    beforeEach(() => {
-      mocks.surfaces = { remotes: true, removal: true, branchEditing: false };
-    });
+    beforeEach(() => {});
 
     it("probes the canonical URL at the flushed revision and moves only from it (PAT)", async () => {
       const save = vi.fn().mockResolvedValueOnce(4).mockResolvedValueOnce(5);
       const git = captureGit({
-        remotes: true,
         sources: pat,
         save,
         initialDraft: { ...EMPTY_ONBOARDING_DRAFT, repoUrl: typed },
@@ -3702,7 +3684,7 @@ describe("onboarding repository choice", () => {
         4,
         expect.toSatisfy(isActionGuard),
       );
-      expect(mocks.probeRepository).not.toHaveBeenCalled();
+
       expect(JSON.stringify(save.mock.calls)).not.toContain("test-token-long");
       expect(JSON.stringify(save.mock.calls)).not.toContain("envelope");
     });
@@ -3711,7 +3693,6 @@ describe("onboarding repository choice", () => {
       mocks.remotesCoverage = ready("github_app", 1);
       const save = vi.fn().mockResolvedValueOnce(4).mockResolvedValueOnce(5);
       const git = captureGit({
-        remotes: true,
         save,
         initialDraft: { ...EMPTY_ONBOARDING_DRAFT, repoUrl: typed },
       });
@@ -3732,7 +3713,6 @@ describe("onboarding repository choice", () => {
       mocks.remotesProbe.mockRejectedValue(denied());
       const save = vi.fn().mockResolvedValue(4);
       const git = captureGit({
-        remotes: true,
         save,
         initialDraft: { ...EMPTY_ONBOARDING_DRAFT, repoUrl: typed },
       });
@@ -3761,7 +3741,6 @@ describe("onboarding repository choice", () => {
         const save = vi.fn().mockResolvedValue(4);
         const draft = { ...EMPTY_ONBOARDING_DRAFT, repoUrl: typed, connectRepository };
         const git = captureGit({
-          remotes: true,
           sources: pat,
           save,
           initialDraft: draft,
@@ -3787,107 +3766,9 @@ describe("onboarding repository choice", () => {
   });
 
   describe("a Continue bound to the draft it read", () => {
-    const edits = {
-      URL: (git: ReturnType<typeof captureGit>) => {
-        git
-          .nodes()
-          .find((n) => n.type === RepoUrlRow)
-          ?.props.onChange?.("https://github.com/acme/other");
-      },
-      token: (git: ReturnType<typeof captureGit>) => {
-        git
-          .nodes()
-          .find((n) => n.props.id === "onboarding-token")
-          ?.props.onChange?.("replaced-token-long");
-      },
-    };
-    it.each([
-      ["scalar", "URL"],
-      ["scalar", "token"],
-      ["remotes", "URL"],
-      ["remotes", "token"],
-    ] as const)(
-      "on the %s contract sends no probe or step save after a %s edit during its check",
-      async (path, edit) => {
-        mocks.surfaces = { remotes: path === "remotes", removal: false, branchEditing: false };
-        const save = vi.fn().mockResolvedValue(4);
-        const git = captureGit({ remotes: path === "remotes", sources: pat, save });
-        git
-          .nodes()
-          .find((n) => n.props.id === "onboarding-token")
-          ?.props.onChange?.("test-token-long");
-        const held = Promise.withResolvers<object>();
-        mocks.surfacesRead.mockReturnValueOnce(held.promise);
-        git
-          .nodes()
-          .find((n) => n.props["data-testid"] === "onboarding-git-continue")
-          ?.props.onClick?.();
-        await vi.waitFor(() => {
-          expect(mocks.surfacesRead).toHaveBeenCalledOnce();
-        });
-        edits[edit](git);
-        held.resolve(mocks.surfaces);
-        await held.promise;
-        await Promise.resolve();
-        await Promise.resolve();
-        expect(mocks.probeRepository).not.toHaveBeenCalled();
-        expect(mocks.remotesProbe).not.toHaveBeenCalled();
-        expect(save.mock.calls.some(([values]) => "step" in (values as object))).toBe(false);
-
-        // A new Continue reads the edited draft.
-        mocks.remotesProbe.mockResolvedValue({});
-        git
-          .nodes()
-          .find((n) => n.props["data-testid"] === "onboarding-git-continue")
-          ?.props.onClick?.();
-        const probe = path === "remotes" ? mocks.remotesProbe : mocks.probeRepository;
-        await vi.waitFor(() => {
-          expect(probe).toHaveBeenCalledOnce();
-        });
-        const sent = JSON.stringify(probe.mock.calls[0]?.[0]);
-        if (edit === "URL") expect(sent).toContain("acme/other");
-        else expect(sent).toContain('"last4":"long"');
-        await vi.waitFor(() => {
-          expect(save.mock.calls.filter(([values]) => "step" in (values as object))).toHaveLength(
-            1,
-          );
-        });
-      },
-    );
-
-    it("re-reads the served contract when probeOnboarding is missing", async () => {
-      mocks.surfaces = { remotes: true, removal: true, branchEditing: false };
-      mocks.remotesProbe.mockRejectedValue(
-        new TRPCClientError("No procedure", {
-          result: {
-            error: {
-              code: -32004,
-              message: "No procedure",
-              data: { code: "NOT_FOUND", httpStatus: 404 },
-            },
-          },
-        }),
-      );
-      const save = vi.fn().mockResolvedValue(4);
-      const git = captureGit({ remotes: true, sources: pat, save });
-      git
-        .nodes()
-        .find((n) => n.props.id === "onboarding-token")
-        ?.props.onChange?.("test-token-long");
-      git
-        .nodes()
-        .find((n) => n.props["data-testid"] === "onboarding-git-continue")
-        ?.props.onClick?.();
-      await vi.waitFor(() => {
-        expect(mocks.surfacesInvalidate).toHaveBeenCalledOnce();
-      });
-      expect(save.mock.calls.some(([values]) => "step" in (values as object))).toBe(false);
-    });
-
     it("offers Retry for a failed native coverage read, and PAT does not wait on it", async () => {
-      mocks.surfaces = { remotes: true, removal: true, branchEditing: false };
       mocks.remotesCoverageError = new Error("Coverage lookup failed");
-      const native = captureGit({ remotes: true });
+      const native = captureGit();
       const retry = native
         .nodes()
         .find((n) => n.props["data-testid"] === "onboarding-coverage-retry");
@@ -3897,7 +3778,7 @@ describe("onboarding repository choice", () => {
 
       mocks.remotesProbe.mockResolvedValue({});
       const save = vi.fn().mockResolvedValueOnce(4).mockResolvedValueOnce(5);
-      const git = captureGit({ remotes: true, sources: pat, save });
+      const git = captureGit({ sources: pat, save });
       git
         .nodes()
         .find((n) => n.props.id === "onboarding-token")
@@ -4003,10 +3884,10 @@ describe("onboarding repository choice", () => {
       });
     });
 
-    /** A Continue or Create action: current until ended, with an optional capability check. */
-    function action(check?: () => Promise<void>) {
+    /** A Continue or Create action: current until ended. */
+    function action() {
       const state = { alive: true };
-      return { state, guard: { current: () => state.alive, ...(check ? { check } : {}) } };
+      return { state, guard: { current: () => state.alive } };
     }
     function holdFirstSave(result: ReturnType<typeof progressAt>) {
       const held = Promise.withResolvers<object>();
@@ -4036,42 +3917,6 @@ describe("onboarding repository choice", () => {
       await expect(first).resolves.toBe(2);
       await expect(flush).resolves.toBeNull();
       expect(mocks.saveProgress).toHaveBeenCalledOnce();
-    });
-
-    it("stops a guarded save at its in-queue contract check when the contract moved during the wait", async () => {
-      const tree = capturePage("git");
-      const release = holdFirstSave(progressAt(2, "git"));
-      const { save } = gitStep(tree());
-      void save({ draft: { repoUrl: "https://github.com/acme/one" } }, 1);
-      await vi.waitFor(() => {
-        expect(mocks.saveProgress).toHaveBeenCalledOnce();
-      });
-      // Nothing about the page changes: only the server's answer does.
-      let served = false;
-      const check = vi.fn(() =>
-        served ? Promise.reject(new StaleRepositoryFormError()) : Promise.resolve(),
-      );
-      const continued = action(check);
-      const step = save({ step: "project" }, 1, undefined, continued.guard);
-      served = true;
-      expect(check).not.toHaveBeenCalled();
-      release();
-      await expect(step).rejects.toBeInstanceOf(StaleRepositoryFormError);
-      expect(check).toHaveBeenCalledOnce();
-      expect(mocks.saveProgress).toHaveBeenCalledOnce();
-    });
-
-    it("refuses a queued Project flush once newer progress arrived during its check", async () => {
-      const tree = capturePage("project");
-      const checked = Promise.withResolvers<undefined>();
-      const create = action(() => checked.promise);
-      const { saveDraft } = projectStep(tree());
-      const flush = saveDraft({ slug: "mine" }, 1, create.guard);
-      // Another tab saved the Project step; this tab's cache shows it.
-      mocks.cachedRevision = 5;
-      checked.resolve(undefined);
-      await expect(flush).resolves.toBeNull();
-      expect(mocks.saveProgress).not.toHaveBeenCalled();
     });
 
     it("sends a queued autosave but not a Create flush abandoned by Skip", async () => {

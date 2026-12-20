@@ -1,3 +1,4 @@
+import { defaultProjectRemote } from "@/server/git/project-remotes";
 import { seedTestGitPat } from "../helpers/secrets";
 /* eslint-disable @typescript-eslint/no-restricted-types */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -8,6 +9,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { getAuth } from "@/server/auth/auth";
 import {
   agents,
+  hardDeletionRequests,
   memories,
   memoryChangelog,
   memorySeqCounters,
@@ -23,6 +25,7 @@ import { registerMemoryTools } from "@/server/mcp/tools/memory";
 import { errText, okJson } from "@/server/mcp/register-tools";
 import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
+import { getRepositoryRoot } from "@/server/trpc/repository-root";
 import { must } from "../helpers/assert";
 import { scaffoldLinkedChildSurvival } from "../helpers/dev-task";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
@@ -158,7 +161,7 @@ describe("project link permission grants", () => {
       organizationHandle: "project-links-outsider-org",
     });
     outsiderCaller = await callerFor(db, outsider.headers);
-    const outsiderProject = await outsiderCaller.project.createForAccount({
+    const outsiderProject = await outsiderCaller.projectRemotes.createForAccount({
       accountId: outsider.organizationId,
       slug: "foreign-target",
     });
@@ -253,6 +256,29 @@ describe("project link permission grants", () => {
     });
     if (!s.worker) throw new Error("expected worker");
     await db.update(roles).set({ scopeProjectId: targetId }).where(eq(roles.id, s.workerRoleId));
+    const pin = await defaultProjectRemote(db, { accountId, projectId: targetId });
+    if (!pin?.forgeRepoId) throw new Error("Missing execution pin");
+    await db
+      .update(agents)
+      .set({
+        worktreePath: "",
+        executionProjectId: targetId,
+        executionRepo: {
+          kind: "git",
+          projectId: targetId,
+          repoUrl: pin.repoUrl,
+          effectiveRepoUrl: pin.repoUrl,
+          gitProvider: pin.gitProvider,
+          defaultBranch: pin.defaultBranch,
+          readOnly: true,
+          verifiedOwner: {
+            provider: pin.gitProvider,
+            forgeOrigin: pin.origin,
+            repositoryId: pin.forgeRepoId,
+          },
+        },
+      })
+      .where(eq(agents.id, s.worker.id));
     return s;
   }
 
@@ -399,7 +425,23 @@ describe("project link permission grants", () => {
       .insert(memorySeqCounters)
       .values({ projectId: deleted.id, nextSeq: 42 })
       .onConflictDoUpdate({ target: memorySeqCounters.projectId, set: { nextSeq: 42 } });
-    await ownerCaller.project.deleteForAccount({ accountId, id: deleted.id });
+    const result = await ownerCaller.project.deleteForAccount({ accountId, id: deleted.id });
+    const job = getRepositoryRoot(db).automation.jobs.deletion;
+    const [claimed] = await job.claim(db, {
+      limit: 1,
+      target: { kind: "project", accountId, projectId: deleted.id },
+    });
+    if (claimed) await job.run(claimed);
+    expect(
+      await db
+        .select({
+          blocked: hardDeletionRequests.blockedReason,
+          retryError: hardDeletionRequests.retryLastError,
+        })
+        .from(hardDeletionRequests)
+        .where(eq(hardDeletionRequests.id, deleted.id)),
+      `Deletion reported ${result.status}`,
+    ).toEqual([]);
     expect(
       await db.select().from(memorySeqCounters).where(eq(memorySeqCounters.projectId, deleted.id)),
     ).toHaveLength(0);

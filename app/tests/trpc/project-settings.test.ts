@@ -182,15 +182,16 @@ describe("project-description", () => {
       }
     });
 
-    it("keeps repository columns all-or-none when description is supplied", async () => {
-      await expect(
-        caller.projectRemotes.createForAccount({
-          accountId,
-          slug: "partial-repo",
-          description: "context",
-          repoUrl: "https://github.com/o/r",
-        }),
-      ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    it("rejects unverified repository fields even with valid project details", async () => {
+      const input = {
+        accountId,
+        slug: "partial-repo",
+        description: "context",
+        repoUrl: "https://github.com/o/r",
+      };
+      await expect(caller.projectRemotes.createForAccount(input)).rejects.toMatchObject({
+        code: "BAD_REQUEST",
+      });
       expect(
         await db.select().from(projects).where(eq(projects.slug, "partial-repo")),
       ).toHaveLength(0);
