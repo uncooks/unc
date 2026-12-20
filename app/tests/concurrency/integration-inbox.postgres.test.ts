@@ -8874,6 +8874,8 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
       originCycle: 1,
       target: attempt.attemptId,
       state: "succeeded",
+      resultPublishStage: "finalize",
+      resultPublishCallAttempts: 1,
       payload: EFFECT_INTENT_SPECS.result_publish.payloadSchema.parse({
         taskId: s.taskId,
         projectId: s.projectId,
@@ -9228,7 +9230,7 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
     }
   });
 
-  it("merge-conflict review rechecks repository authority after the project lock", async () => {
+  it("merge-conflict review rechecks repository authority after releasing a busy repository attachment", async () => {
     const f = await reviewFixture("collab");
     const { requestChangesForProviderSignal } =
       await import("@/server/engine/results/provider-signal-review");
@@ -9238,15 +9240,14 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
       "8",
       f.authority.anchor.remoteId,
     ]);
-    const review = requestChangesForProviderSignal(first.db, f.signal);
-    void review.catch(() => undefined);
     try {
-      expect(await env.waitUntilBlocked(first, { operation: review })).toContain(keeper.pid);
+      await expect(requestChangesForProviderSignal(first.db, f.signal)).rejects.toMatchObject({
+        cause: { code: "55P03" },
+      });
       await keeper.query("COMMIT");
-      await expect(review).resolves.toBe(false);
+      await expect(requestChangesForProviderSignal(first.db, f.signal)).resolves.toBe(false);
     } finally {
       await keeper.query("ROLLBACK");
-      await Promise.allSettled([review]);
     }
     expect(
       await seed.db.select().from(resultAttempts).where(eq(resultAttempts.id, f.attempt.attemptId)),
@@ -9266,7 +9267,7 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
   });
 
   it.each(["review", "fallback"] as const)(
-    "reviews a late publication committed before the project lock in the %s transaction",
+    "reviews a late publication committed before the task lock in the %s transaction",
     async (window) => {
       const f = await reviewFixture("collab");
       const schema = await import("@/server/db/schema");
@@ -9317,10 +9318,10 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
       const startPublication = () => {
         publication = keeper.db.transaction(async (tx) => {
           await tx
-            .select({ id: schema.projects.id })
-            .from(schema.projects)
-            .where(eq(schema.projects.id, f.projectId))
-            .for("share");
+            .select({ id: tasks.id })
+            .from(tasks)
+            .where(eq(tasks.id, f.taskId))
+            .for("no key update");
           await tx.insert(schema.resultAttemptPublications).values(f.publication);
           publicationHeld.release();
           await release.wait;
@@ -9667,6 +9668,7 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
       accountId: f.accountId,
       userId: f.userId,
       withWorker: false,
+      repository: false,
     });
     const schema = await import("@/server/db/schema");
     // The durable proof points across projects without making the ordinary delivery
@@ -9706,12 +9708,13 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
           throw new Error("Deferral did not discover its durable recipient");
         }),
       ]);
-      await createRepositoryDeletion(second.db).remove({
+      const deletion = await createRepositoryDeletion(second.db).remove({
         target: { kind: "project", accountId: s.accountId, projectId: s.projectId },
         actorUserId: s.userId,
         forceAbandonSlackCanvases: false,
         forceAbandonSlackTokens: false,
       });
+      expect(deletion).toEqual({ status: "deleted" });
       release.release();
       await process;
       expect(await deadlockCount(env, [first, second])).toBe(before);
@@ -9873,10 +9876,16 @@ describePostgres("Forge concurrent CI facts settle one head generation", () => {
         .where(scope);
       const a = getRepositoryRoot(first.db).machine.ci;
       const b = getRepositoryRoot(second.db).machine.ci;
-      const [claimedA, claimedB] = await Promise.all([a.claim(pending.id), b.claim(pending.id)]);
-      expect([claimedA, claimedB].filter(Boolean)).toHaveLength(1);
-      const row = claimedA ?? claimedB;
-      const job = claimedA ? a : b;
+      const claims = await Promise.allSettled([a.claim(pending.id), b.claim(pending.id)]);
+      for (const claim of claims) {
+        if (claim.status === "rejected")
+          expect(claim.reason).toMatchObject({ cause: { code: "55P03" } });
+      }
+      const claimA = claims[0].status === "fulfilled" ? claims[0].value : null;
+      const claimB = claims[1].status === "fulfilled" ? claims[1].value : null;
+      expect([claimA, claimB].filter(Boolean)).toHaveLength(1);
+      const row = claimA ?? claimB;
+      const job = claimA ? a : b;
       if (!row) throw new Error("CI worker claim missing");
       const result = await job.run(row);
       expect(result).toMatchObject({ next: null });
