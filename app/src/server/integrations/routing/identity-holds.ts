@@ -334,6 +334,9 @@ export async function resumeIdentityHolds(
       .returning({ id: integrationInboxDeliveries.id });
     if (armed) {
       try {
+        // The first pass polls the link; acceptance is a separate due claim
+        // that revalidates the linked witness against the original route.
+        await processStagedForgeDelivery(db, armed.id);
         await processStagedForgeDelivery(db, armed.id);
       } finally {
         wakeDueWorkJobs(["staged-forge-inbox-delivery"]);
