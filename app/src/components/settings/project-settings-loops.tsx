@@ -232,7 +232,7 @@ export function ProjectSettingsLoops({ projectId }: { projectId: string }) {
       <LoopSubscriptionAutomationWarning />
       {failedSetup ? (
         <div role="alert" className="flex flex-wrap items-center gap-3 text-13 text-t2">
-          <span>Couldn't check repository settings.</span>
+          <span>Couldn&apos;t check repository settings.</span>
           <button type="button" className="btn btn-ghost" onClick={() => void failedSetup()}>
             Retry
           </button>

@@ -1865,7 +1865,7 @@ export async function mcpPromoteTaskToBacklog(
     let detachedBase = {};
     if (locked.goalTaskId) {
       if (locked.remoteId !== authority.goal.remoteId) throw new TaskRepositoryUnavailable();
-      detachedBase = (await selectTaskRepository(tx, { ...locked, baseBranch: null }, true)) ?? {};
+      detachedBase = await selectTaskRepository(tx, { ...locked, baseBranch: null }, true);
     }
     await tx
       .update(tasks)

@@ -4,10 +4,9 @@ import { seedMemoryStageFixtures, seedMemoryApplicationFixture } from "./dev-see
 import { seedIntegrationDeliveryShowcase } from "./dev-seed/integration-delivery";
 import { raiseMemorySeqCounter } from "@/server/engine/memory/seq";
 import { runtimeAuthorityGates } from "./schema";
-import { gitTransportTokenBinding, computeLast4, sealSecret } from "@/lib/sealed-secret";
-
-import { putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
-import { LocalKbsBroker, brokerFor } from "@/server/kbs/key-broker";
+import { insertProjectRemote } from "@/server/git/project-remotes";
+import { repositoryCoordinates } from "@/server/git/repo-url";
+import { LocalKbsBroker } from "@/server/kbs/key-broker";
 import { assertMasterKeyAvailable } from "@/server/kbs/master-key";
 import fs from "node:fs";
 import path from "node:path";
@@ -497,6 +496,7 @@ async function seedTaskArtifacts(
 interface SeedProjectSpec {
   slug: string;
   repoUrl: string;
+  forgeRepoId: string;
   extraKind: { name: string; description: string };
   extraMemories: { description: string; content: string }[];
 }
@@ -505,6 +505,7 @@ interface SeededProject {
   id: string;
   coordinatorRoleId: string;
   workerRoleId: string;
+  remoteId: string;
   /** Directory the runtime would name this project's bare clone/worktrees after. */
   repoDirName: string;
 }
@@ -537,29 +538,15 @@ async function seedProject(
   const coordinatorRoleId = ulid();
   const workerRoleId = ulid();
 
-  const key = await (await brokerFor(db, accountId)).publicKey(accountId);
-  const token = "dev-token";
-  await db.transaction(async (tx) => {
-    await tx.insert(projects).values({
-      id: projectId,
+  const remote = await db.transaction(async (tx) => {
+    await tx.insert(projects).values({ id: projectId, accountId, slug: spec.slug });
+    return insertProjectRemote(tx, {
       accountId,
-      slug: spec.slug,
-      repoUrl: spec.repoUrl,
+      projectId,
+      ...repositoryCoordinates(spec.repoUrl),
       defaultBranch: "main",
-      gitProvider: "github",
-    });
-    await putSealedSecret(tx, {
-      accountId,
-      scope: "project",
-      scopeId: projectId,
-      name: SECRET_NAMES.gitToken,
-      envelope: await sealSecret(
-        key.publicKey,
-        key.kid,
-        token,
-        gitTransportTokenBinding(spec.repoUrl),
-      ),
-      last4: computeLast4(token),
+      forgeRepoId: spec.forgeRepoId,
+      state: "attached",
     });
   });
 
@@ -655,6 +642,7 @@ async function seedProject(
     id: projectId,
     coordinatorRoleId,
     workerRoleId,
+    remoteId: remote.id,
     repoDirName: repoDirNameForSeed(spec.repoUrl),
   };
 }
@@ -810,6 +798,7 @@ async function seedTask(
     ...(spec.relatedTaskId ? { relatedTaskId: spec.relatedTaskId } : {}),
     requirePlanApproval: true,
     ...taskCreationPolicy({ product: "code", directGoalChild: spec.goalTaskId != null }),
+    remoteId: project.remoteId,
     createdBy: userId,
     createdAt: baseAt,
   }) satisfies typeof tasks.$inferInsert;
@@ -1072,6 +1061,7 @@ export async function seedDevData(db: AppDb): Promise<void> {
   const webApp = await seedProject(db, accountId, {
     slug: "web-app",
     repoUrl: "https://github.com/dev-org/web-app",
+    forgeRepoId: "1",
     extraKind: { name: "convention", description: "Codebase implementation conventions." },
     extraMemories: [
       {
@@ -1121,6 +1111,7 @@ export async function seedDevData(db: AppDb): Promise<void> {
   const apiService = await seedProject(db, accountId, {
     slug: "api-service",
     repoUrl: "https://github.com/dev-org/api-service",
+    forgeRepoId: "2",
     extraKind: { name: "arch", description: "Architecture and system boundaries." },
     extraMemories: [
       {

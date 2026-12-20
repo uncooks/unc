@@ -58,21 +58,14 @@ async function rolloverRepository(
   task: typeof tasks.$inferSelect,
   project: typeof projects.$inferSelect,
 ) {
-  if (task.remoteId) {
-    const selected = await readTaskExecutionRepository(tx, task, project);
-    if (selected.kind !== "pinned") throw new Error("Missing rollover repository");
-    return {
-      pinned: { ...selected.ref, verifiedOwner: selected.verifiedOwner },
-      repoUrl: selected.savedUrl,
-      gitProvider: selected.verifiedOwner.provider,
-      baseBranch: selected.baseBranch,
-    };
-  }
-  if (!project.repoUrl || !project.defaultBranch || !project.gitProvider) return null;
+  if (!task.remoteId) return null;
+  const selected = await readTaskExecutionRepository(tx, task, project);
+  if (selected.kind !== "pinned") return null;
   return {
-    repoUrl: project.repoUrl,
-    gitProvider: project.gitProvider,
-    baseBranch: task.baseBranch ?? project.defaultBranch,
+    pinned: { ...selected.ref, verifiedOwner: selected.verifiedOwner },
+    repoUrl: selected.savedUrl,
+    gitProvider: selected.verifiedOwner.provider,
+    baseBranch: selected.baseBranch,
   };
 }
 
@@ -725,10 +718,9 @@ async function readyRepository(
       repository.repoUrl !== payload.repoUrl ||
       repository.gitProvider !== payload.gitProvider ||
       repository.baseBranch !== payload.baseBranch ||
-      (payload.pinned && !isDeepStrictEqual(repository.pinned, payload.pinned))
+      !isDeepStrictEqual(repository.pinned, payload.pinned)
     )
       return false;
-    if (!repository.pinned) return !changed;
     const { anchor } = await requireRemoteSelection(tx, repository.pinned, "automation", {
       requireIdentity: true,
     });

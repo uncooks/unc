@@ -183,6 +183,7 @@ import {
   projectHookCleanups,
   projectWebhookRegistrations,
   projectGitRemotes,
+  forgeSelfOperations,
   projectIntegrations,
   projects,
   resultAttemptPublications,
@@ -245,7 +246,7 @@ import { UNC_KIND_NAME } from "@/server/engine/prompts/unc";
 import { taskDeliverableEnum } from "@/server/engine/repo";
 import {
   abandonMemberMergeClaim,
-  settleMemberMergeFromProviderStatus,
+  settleMemberMergeForE2e,
 } from "@/server/engine/results/member-merge";
 import {
   resultMemberMergeHeldForE2e,
@@ -329,6 +330,10 @@ import { armTaskQuiescence } from "@/server/scheduler/due-work-producers";
 import { abandonBlob, lockPendingBlob, publishBlob } from "@/server/storage/blobs";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { insertChildAdmission } from "@/server/engine/child-admissions";
+import { readTaskRepositoryIdentity } from "@/server/git/task-repository";
+import { pinnedKey } from "@/server/engine/results/pinned-pr-key";
+import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
+import { completeEffect } from "@/server/task-state/effects/lease";
 import { runEffectSweep, type RunEffectSweepResult } from "@/server/task-state/effects/dispatcher";
 import { createTaskEntityMutationBoundary } from "@/server/task-state/entity-mutation";
 import {
@@ -4102,10 +4107,46 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         if (owner.command.state === "abandoned")
           throw new TRPCError({ code: "CONFLICT", message: "Result merge command is abandoned" });
         if (owner.command.state !== "committed") {
-          await settleMemberMergeFromProviderStatus(
-            ctx.db,
-            owner.command,
-            {
+          const [task] = await ctx.db
+            .select()
+            .from(tasks)
+            .where(and(eq(tasks.id, input.taskId), eq(tasks.projectId, input.projectId)))
+            .limit(1);
+          if (!task) throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
+          const pin = await readTaskRepositoryIdentity(ctx.db, task);
+          const repositoryId = pin.verifiedOwner.repositoryId;
+          // The fixture supplies a provider reply, so it can claim this exact
+          // held effect even when no serving runtime is connected.
+          const leaseToken = crypto.randomUUID();
+          const [effect] = await ctx.db
+            .update(taskEffects)
+            .set({
+              state: "leased",
+              attemptState: "claimed",
+              leaseToken,
+              leaseExpiresAt: sql`clock_timestamp() + interval '30 seconds'`,
+              attempts: sql`${taskEffects.attempts} + 1`,
+              dispatchedAt: null,
+              updatedAt: new Date(),
+            })
+            .where(
+              and(
+                eq(taskEffects.taskId, input.taskId),
+                eq(taskEffects.target, owner.command.id),
+                eq(taskEffects.effectKind, "result_member_merge"),
+                eq(taskEffects.originCycle, owner.command.cycle),
+                eq(taskEffects.state, "pending"),
+              ),
+            )
+            .returning();
+          if (!effect)
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: "Result merge effect is not available",
+            });
+          const ref = { id: effect.id, leaseToken };
+          try {
+            const settled = await settleMemberMergeForE2e(ctx.db, effect, {
               id: owner.publication.providerPullRequestId,
               number: owner.command.prNumber,
               state: "merged",
@@ -4114,15 +4155,33 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
               mergeable: true,
               headBranch: owner.command.branch,
               headSha: owner.command.submittedHeadSha,
+              sourceRepositoryId: repositoryId,
+              targetRepositoryId: repositoryId,
               mergeCommitSha: crypto
                 .createHash("sha256")
                 .update(`e2e-member-merge:${owner.command.id}`)
                 .digest("hex")
                 .slice(0, 40),
               mergedAt: new Date().toISOString(),
-            },
-            owner.publication.providerPullRequestId,
-          );
+            });
+            if (settled !== "application_pending") await completeEffect(ctx.db, ref);
+          } finally {
+            await ctx.db
+              .update(taskEffects)
+              .set({
+                state: "pending",
+                attemptState: null,
+                leaseToken: null,
+                leaseExpiresAt: null,
+              })
+              .where(
+                and(
+                  eq(taskEffects.id, ref.id),
+                  eq(taskEffects.state, "leased"),
+                  eq(taskEffects.leaseToken, leaseToken),
+                ),
+              );
+          }
         }
       } else {
         if (owner.command.state !== "abandoned") {
@@ -4206,7 +4265,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         .update(agents)
         .set({ branchName: input.branch })
         .where(eq(agents.id, input.coordinatorAgentId));
-      await seedResultRepository(ctx.db, project, ctx.session.user.id, input);
+      const remote = await seedResultRepository(ctx.db, project, ctx.session.user.id, input);
       const prNumber = 75;
       const prUrl = `https://github.com/e2e/result/pull/${String(prNumber)}`;
       await ctx.db.insert(artifacts).values({
@@ -4280,42 +4339,71 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
       }
       if (input.publicationState === "designated") {
         const publishedAt = new Date();
-        const [item] = await ctx.db
-          .select({ id: resultItems.id })
-          .from(resultItems)
-          .where(and(eq(resultItems.attemptId, attempt.attemptId), eq(resultItems.role, "primary")))
-          .limit(1);
-        if (!item) throw new Error("Submitted repository Result primary item missing");
-        await ctx.db.insert(resultAttemptPublications).values({
-          id: ulid(),
-          projectId: input.projectId,
-          taskId: input.taskId,
-          resultId: attempt.resultId,
-          attemptId: attempt.attemptId,
-          primaryItemId: item.id,
-          provider: "github",
-          providerPullRequestId: `e2e-pr-${input.taskId}`,
-          providerPullRequestNumber: prNumber,
-          providerPullRequestUrl: prUrl,
-          baseBranch: "main",
-          headBranch: input.branch,
-          submittedHeadSha: input.headSha,
-          publicationCommandId: `e2e-publication:${attempt.attemptId}`,
+        const providerPullRequestId = String(crypto.randomInt(100_000, 2 ** 47 - 1));
+        const payload = EFFECT_INTENT_SPECS.result_publish.payloadSchema.parse(effect.payload);
+        if (!remote.forgeRepoId) throw new Error("Result fixture requires a verified remote");
+        const repositoryId = remote.forgeRepoId;
+        const operationId = crypto.randomUUID();
+        await ctx.db.transaction(async (tx) => {
+          await tx.insert(forgeSelfOperations).values({
+            id: operationId,
+            accountId: project.accountId,
+            taskId: input.taskId,
+            provider: remote.gitProvider,
+            host: new URL(remote.origin).host,
+            repoId: repositoryId,
+            kind: "pr_open",
+            ownerKey: pinnedKey("possible", operationId),
+            target: payload.headBranch,
+            sha: payload.submittedHeadSha,
+            prEvidence: {
+              projectId: payload.projectId,
+              cycle: effect.originCycle,
+              repoUrl: remote.repoUrl,
+              headBranch: payload.headBranch,
+              baseBranch: payload.baseBranch,
+              deadlineAt: publishedAt.toISOString(),
+              completedAt: publishedAt.toISOString(),
+              request: {
+                id: providerPullRequestId,
+                number: prNumber,
+                url: prUrl,
+                sourceRepositoryId: repositoryId,
+                targetRepositoryId: repositoryId,
+              },
+            },
+          });
+          await tx.insert(resultAttemptPublications).values({
+            id: ulid(),
+            projectId: payload.projectId,
+            taskId: payload.taskId,
+            resultId: payload.resultId,
+            attemptId: payload.attemptId,
+            primaryItemId: payload.primaryItemId,
+            provider: payload.provider,
+            providerPullRequestId,
+            providerPullRequestNumber: prNumber,
+            providerPullRequestUrl: prUrl,
+            baseBranch: payload.baseBranch,
+            headBranch: payload.headBranch,
+            submittedHeadSha: payload.submittedHeadSha,
+            publicationCommandId: payload.publicationCommandId,
+          });
+          await tx
+            .update(taskEffects)
+            .set({
+              state: "succeeded",
+              attemptState: "acked",
+              lastError: null,
+              resultPublishStage: "finalize",
+              resultPublishCallStartedAt: publishedAt,
+              resultPublishCallCompletedAt: publishedAt,
+              resultPublishProviderPullRequestId: providerPullRequestId,
+              resultPublishProviderPullRequestNumber: prNumber,
+              resultPublishProviderPullRequestUrl: prUrl,
+            })
+            .where(eq(taskEffects.id, effect.id));
         });
-        await ctx.db
-          .update(taskEffects)
-          .set({
-            state: "succeeded",
-            attemptState: "acked",
-            lastError: null,
-            resultPublishStage: "finalize",
-            resultPublishCallStartedAt: publishedAt,
-            resultPublishCallCompletedAt: publishedAt,
-            resultPublishProviderPullRequestId: `e2e-pr-${input.taskId}`,
-            resultPublishProviderPullRequestNumber: prNumber,
-            resultPublishProviderPullRequestUrl: prUrl,
-          })
-          .where(eq(taskEffects.id, effect.id));
       }
       return attempt;
     }),

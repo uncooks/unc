@@ -153,7 +153,7 @@ export function createForgeOutbound(
       if (remoteRefusal) return { rejected: true, code: remoteRefusal, providerContacted: false };
       const payload = op.payload;
       if (!("op" in payload)) return { rejected: true, code: "channel_op_unsupported" };
-      const coordinates = await forgeSendCoordinates(ctx.db, destination);
+      const coordinates = forgeSendCoordinates(destination);
       if (!coordinates || coordinates.authority.provider !== provider)
         return { rejected: true, code: "destination_unauthorized" };
       const deadlineAt = Date.now() + FORGE_COMMAND_WINDOW_MS;
@@ -258,7 +258,7 @@ export function createForgeOutbound(
         if (op.op !== "post" && op.op !== "identity_prompt") return { unknown: true };
         const parsed = forgeCheckpointSchema.safeParse(ctx.providerCheckpoint);
         if (!parsed.success || parsed.data.commentId) return { unknown: true };
-        const coordinates = await forgeSendCoordinates(ctx.db, destination);
+        const coordinates = forgeSendCoordinates(destination);
         if (!coordinates || !isDeepStrictEqual(coordinates, parsed.data.coordinates))
           return { unknown: true };
         const client = externalOutboxClient(

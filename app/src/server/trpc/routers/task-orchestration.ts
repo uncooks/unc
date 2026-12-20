@@ -345,6 +345,7 @@ import {
   assertExplicitRuntimeEligible,
   assertRuntimeActorAssignment,
   assertRuntimeActorEligible,
+  getMetadataProject,
   getProjectForUser,
   getTaskForUser,
 } from "@/server/trpc/access";
@@ -1949,23 +1950,17 @@ async function sendTaskChat(ctx: TaskChatContext, input: TaskChatInput): Promise
           const coord = await getCoordinatorAgentForTask(db, input.taskId);
           if (!task || !coord) return;
           const base = await resolveFollowupBase(db, task, project);
-          const followup = await maybeReopenCoordinatorForFollowup(
-            db,
-            task,
-            { ...project, gitProvider: base.gitProvider },
-            coord,
-            {
-              userId: ctx.session.user.id,
-              source: "user",
-              pendingUserChat: {
-                id: pendingInputId,
-                notificationId: committed.notificationId,
-                triggeringEventId: committed.event.id,
-                userText: agentPayload,
-                ...base,
-              },
+          const followup = await maybeReopenCoordinatorForFollowup(db, task, project, coord, {
+            userId: ctx.session.user.id,
+            source: "user",
+            pendingUserChat: {
+              id: pendingInputId,
+              notificationId: committed.notificationId,
+              triggeringEventId: committed.event.id,
+              userText: agentPayload,
+              ...base,
             },
-          );
+          });
           if (followup.outcome !== "reopened" && followup.outcome !== "already_open") {
             return;
           }
@@ -2384,44 +2379,41 @@ export const taskOrchestrationRouter = router({
             }),
             participantUserId: ctx.session.user.id,
           },
-          selected.kind === "pinned"
-            ? {
-                archiveTaskPin: {
-                  repository: selected,
-                  assertRequestEvidence,
-                  // Explicit Archive holds the revalidated task, branch and journal locks
-                  // through close. A later branch can have a reservation but no send.
-                  afterClose: async (tx) => {
-                    for (const row of journal) {
-                      const ev = row.prEvidence;
-                      if (row.ownerKey !== pinnedKey("reserved", row.id) || ev?.knownUnsent)
-                        continue;
-                      if (
-                        !ev ||
-                        ev.projectId !== selected.ref.projectId ||
-                        row.accountId !== selected.ref.accountId ||
-                        row.provider !== selected.verifiedOwner.provider ||
-                        row.repoId !== selected.verifiedOwner.repositoryId ||
-                        row.host !== new URL(selected.repoUrl).host ||
-                        ev.repoUrl !== selected.savedUrl ||
-                        row.target !== ev.headBranch ||
-                        !(await releasePinnedAttempt(tx, row.id, "reserved"))
-                      )
-                        throw archiveRepositoryChanged();
-                    }
-                  },
-                  ...(verification.fence
-                    ? {
-                        request: {
-                          journalId: reference?.kind === "journal" ? reference.operationId : null,
-                          url: mergedStatus.webUrl,
-                          baseBranch: mergedStatus.targetBranch,
-                        },
-                      }
-                    : {}),
-                },
-              }
-            : { assertLockedTask: assertRequestEvidence },
+          {
+            archiveTaskPin: {
+              repository: selected,
+              assertRequestEvidence,
+              // Explicit Archive holds the revalidated task, branch and journal locks
+              // through close. A later branch can have a reservation but no send.
+              afterClose: async (tx) => {
+                for (const row of journal) {
+                  const ev = row.prEvidence;
+                  if (row.ownerKey !== pinnedKey("reserved", row.id) || ev?.knownUnsent) continue;
+                  if (
+                    !ev ||
+                    ev.projectId !== selected.ref.projectId ||
+                    row.accountId !== selected.ref.accountId ||
+                    row.provider !== selected.verifiedOwner.provider ||
+                    row.repoId !== selected.verifiedOwner.repositoryId ||
+                    row.host !== new URL(selected.repoUrl).host ||
+                    ev.repoUrl !== selected.savedUrl ||
+                    row.target !== ev.headBranch ||
+                    !(await releasePinnedAttempt(tx, row.id, "reserved"))
+                  )
+                    throw archiveRepositoryChanged();
+                }
+              },
+              ...(verification.fence
+                ? {
+                    request: {
+                      journalId: reference?.kind === "journal" ? reference.operationId : null,
+                      url: mergedStatus.webUrl,
+                      baseBranch: mergedStatus.targetBranch,
+                    },
+                  }
+                : {}),
+            },
+          },
         );
         // The merge fact must close this task through this command; a task
         // closed meanwhile, or a receipt the reducer ignored, is not a completion

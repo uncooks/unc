@@ -1,4 +1,3 @@
-import { projectRepoSelection } from "@/server/engine/repo";
 /**
  * `recordBranchPushArtifact` — the one writer of a `branch-pushed` row.
  *
@@ -10,7 +9,7 @@ import { projectRepoSelection } from "@/server/engine/repo";
 import { describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
-import { artifacts, events, projects, todos, validations } from "@/server/db/schema";
+import { artifacts, events, todos, validations } from "@/server/db/schema";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
 import { recordBranchPushArtifact } from "@/server/engine/push";
@@ -47,17 +46,6 @@ vi.mock("@/server/git/repository-conflict", async (importOriginal) => {
 const BRANCH = "unc/frozen";
 const RUNNING_HEAD = "b".repeat(40);
 const STALE_HEAD = "a".repeat(40);
-
-async function projectRow(db: TestDb, projectId: string) {
-  await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, projectId));
-  const [row] = await db
-    .select(projectRepoSelection())
-    .from(projects)
-    .where(eq(projects.id, projectId))
-    .limit(1);
-  if (!row) throw new Error("project missing");
-  return row;
-}
 
 /** A repository-head validation running against `RUNNING_HEAD`. */
 async function seedRunningRepositoryValidation(
@@ -115,8 +103,8 @@ describe("recordBranchPushArtifact", () => {
 
       await recordBranchPushArtifact(db, {
         taskId: s.taskId,
-        project: await projectRow(db, s.projectId),
-        repository: { provider: "github", repoUrl: "https://github.com/o/r", forgeRepoId: "7" },
+        project: { id: s.projectId },
+        repository: { provider: "github", repoUrl: "https://github.com/o/r", forgeRepoId: "123" },
         agentId: s.coordinator.id,
         branch: BRANCH,
         headSha: STALE_HEAD,
@@ -144,8 +132,8 @@ describe("recordBranchPushArtifact", () => {
 
       await recordBranchPushArtifact(db, {
         taskId: s.taskId,
-        project: await projectRow(db, s.projectId),
-        repository: { provider: "github", repoUrl: "https://github.com/o/r", forgeRepoId: "7" },
+        project: { id: s.projectId },
+        repository: { provider: "github", repoUrl: "https://github.com/o/r", forgeRepoId: "123" },
         agentId: s.coordinator.id,
         branch: BRANCH,
         headSha: STALE_HEAD,
@@ -169,19 +157,20 @@ describe("recordBranchPushArtifact", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { withWorker: false });
-      const project = await projectRow(db, s.projectId);
+      const project = { id: s.projectId };
       const input = {
         taskId: s.taskId,
         project,
         repository: {
           provider: "github" as const,
           repoUrl: "https://github.com/o/r",
-          forgeRepoId: "7",
+          forgeRepoId: "123",
         },
         agentId: s.coordinator.id,
         branch: BRANCH,
         headSha: STALE_HEAD,
         repositoryHeadAdvance: false,
+        stillOwned: () => Promise.resolve(true),
       };
 
       await recordBranchPushArtifact(db, input);
@@ -206,18 +195,19 @@ describe("recordBranchPushArtifact", () => {
     publishFails.value = true;
     try {
       const s = await scaffoldTask(db, { withWorker: false });
-      const project = await projectRow(db, s.projectId);
+      const project = { id: s.projectId };
       const input = {
         taskId: s.taskId,
         project,
         repository: {
           provider: "github" as const,
           repoUrl: "https://github.com/o/r",
-          forgeRepoId: "7",
+          forgeRepoId: "123",
         },
         agentId: s.coordinator.id,
         branch: BRANCH,
         headSha: STALE_HEAD,
+        stillOwned: () => Promise.resolve(true),
       };
 
       await expect(recordBranchPushArtifact(db, input)).rejects.toThrow("ui hub down");
@@ -259,14 +249,15 @@ it.each(["pr", "branch-pushed"] as const)(
   },
 );
 
-it.each(["explicit", "known", "missing", "mismatch"] as const)(
-  "UI PR fixture creation requires a nonconflicting explicit source: %s",
+it.each(["explicit", "pinned", "missing", "mismatch"] as const)(
+  "UI PR fixture creation requires an exact attached repository: %s",
   async (mode) => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false });
-      const forgeRepoId = mode === "known" ? "7" : mode === "mismatch" ? "8" : null;
-      await db.update(projects).set({ forgeRepoId }).where(eq(projects.id, s.projectId));
+      const s = await scaffoldTask(db, {
+        withWorker: false,
+        ...(mode === "missing" && { repository: false }),
+      });
       const { e2eRouter } = await import("@/server/trpc/routers/e2e");
       const now = new Date();
       const caller = e2eRouter.createCaller({
@@ -299,7 +290,11 @@ it.each(["explicit", "known", "missing", "mismatch"] as const)(
         prNumber: 42,
         prUrl: "https://github.com/o/r/pull/42",
         providerId: "123",
-        ...(mode === "missing" ? {} : { forgeRepoId: "7" }),
+        ...(mode === "mismatch"
+          ? { forgeRepoId: "999" }
+          : mode === "explicit"
+            ? { forgeRepoId: "123" }
+            : {}),
       });
       if (mode === "missing" || mode === "mismatch") {
         await expect(creation).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
@@ -309,12 +304,9 @@ it.each(["explicit", "known", "missing", "mismatch"] as const)(
         expect((await db.select().from(artifacts))[0]?.refData.repository).toEqual({
           provider: "github",
           host: "github.com",
-          forgeRepoId: "7",
+          forgeRepoId: "123",
         });
       }
-      expect(
-        (await db.select().from(projects).where(eq(projects.id, s.projectId)))[0]?.forgeRepoId,
-      ).toBe(forgeRepoId);
     } finally {
       vi.unstubAllEnvs();
       await destroyTestDatabase(pglite);
@@ -340,7 +332,7 @@ describe("historical branch e2e fixture evidence", () => {
         }
       });
     try {
-      const s = await scaffoldTask(db, { withWorker: false });
+      const s = await scaffoldTask(db, { withWorker: false, repository: false });
       const [{ e2eRouter }, { taskRouter }] = await Promise.all([
         import("@/server/trpc/routers/e2e"),
         import("@/server/trpc/routers/task"),
