@@ -90,9 +90,10 @@ export function liveRequestOwnerSql(i: SQL): SQL<boolean> {
         AND rt.code_target#>>'{repository,forgeRepoId}'=rm.forge_repo_id
         AND EXISTS (SELECT 1 FROM (
           SELECT * FROM integration_inbox_deliveries WHERE id=rt.inbox_delivery_id LIMIT 1
-        ) link JOIN integration_inbox src ON src.id=link.inbox_id
-        WHERE link.task_id=rt.id AND link.status='settled'
-          AND link.decision='created' AND src.payload#>>'{target,number}'=${r}->>'number')
+        ) link
+        WHERE link.task_id=rt.id AND link.status='settled' AND link.decision='created'
+          AND (SELECT src.payload#>>'{target,number}' FROM integration_inbox src
+            WHERE src.id=link.inbox_id LIMIT 1)=${r}->>'number')
       ELSE EXISTS (
         SELECT 1 FROM (
           SELECT * FROM artifacts WHERE id=${r}->>'artifactId' AND task_id=rt.id LIMIT 1

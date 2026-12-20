@@ -422,8 +422,8 @@ function dueAt(
   return sql`${due} IS NOT NULL AND greatest(${due}, coalesce(${retry}, ${due})) <= ${at}::timestamptz`;
 }
 
-function remoteHookReconcileCandidates(db: AppDbOrTx, limit: number, at: Date) {
-  return db
+function remoteHookReconcileCandidates(db: AppDbOrTx, limit: number, at: Date | SQL, lock = true) {
+  const query = db
     .select({
       id: remotes.id,
       // Producer demand on a leased row belongs to its newer generation.
@@ -449,11 +449,16 @@ function remoteHookReconcileCandidates(db: AppDbOrTx, limit: number, at: Date) {
       ),
     )
     .orderBy(asc(reconciles.dueAt), asc(reconciles.remoteId))
-    .limit(limit)
-    .for("update", { of: reconciles, skipLocked: true });
+    .limit(limit);
+  return lock ? query.for("update", { of: reconciles, skipLocked: true }) : query;
 }
 
 async function claimReconciles(db: AppDb, limit: number, now?: Date) {
+  if (
+    idleClaimProbe(db) &&
+    !(await remoteHookReconcileCandidates(db, 1, now ?? dbNow(), false)).length
+  )
+    return [];
   return db.transaction(async (tx) => {
     const at = await dueWorkTime(tx, now);
     const rows = await remoteHookReconcileCandidates(tx, limit, at);

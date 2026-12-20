@@ -616,19 +616,29 @@ export function runtimeRepositoryDemandSql(
       forgeCiHeadCheckedSql(now),
       sql`(CASE WHEN forge_ci_head_states.provider='gitlab' THEN ${capabilityArraySql(PINNED_GITLAB_CI)} END)`,
     )}
-    OR EXISTS (SELECT 1 FROM integration_inbox_deliveries d
-      JOIN integration_inbox i ON i.id=d.inbox_id
-      WHERE i.connection_key='forge_machine:request:v1' AND i.access_target#>>'{frozen,mode}'='pinned_machine'
-        AND d.status='pending' AND ${candidate ? sql`true` : liveRequestOwnerSql(sql`i`)}
-        AND (${effectiveDueReadySql(
+    OR EXISTS (SELECT 1 FROM (${sql.join(
+      [
+        effectiveDueReadySql(
           {
-            due: sql`d.due_at`,
-            claimToken: sql`d.claim_token`,
-            retryNotBefore: sql`d.retry_not_before`,
-            retryGaveUpAt: sql`d.retry_gave_up_at`,
+            due: sql`due_at`,
+            claimToken: sql`claim_token`,
+            retryNotBefore: sql`retry_not_before`,
+            retryGaveUpAt: sql`retry_gave_up_at`,
           },
           clock,
-        )} OR (d.claim_token IS NOT NULL AND d.claim_until<=${clock}))
+        ),
+        sql`claim_token IS NOT NULL AND claim_until <= ${clock}`,
+      ].map(
+        (range) => sql`SELECT inbox_id, account_id FROM integration_inbox_deliveries
+        WHERE status='pending' AND ${range}`,
+      ),
+      sql` UNION ALL `,
+    )} OFFSET 0) d
+      CROSS JOIN LATERAL (
+        SELECT * FROM integration_inbox WHERE id=d.inbox_id LIMIT 1
+      ) i
+      WHERE i.connection_key='forge_machine:request:v1' AND i.access_target#>>'{frozen,mode}'='pinned_machine'
+        AND ${candidate ? sql`true` : liveRequestOwnerSql(sql`i`)}
         AND ${serves(sql`d.account_id`, null, sql`(CASE WHEN i.provider='gitlab' THEN ${capabilityArraySql(PINNED_GITLAB_CI)} END)`)})
     OR ${tagDemand}
     OR ${routingDemand}

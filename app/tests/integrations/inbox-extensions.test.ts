@@ -4282,14 +4282,15 @@ describe("forge frozen ownership and enrichment seams", () => {
       truncated: false,
     });
   }
-  function withoutArtifactObservations(payload: unknown) {
+  function withoutArtifactObservations(payload: JsonValue) {
     const value = forgePayloadSchema.parse(payload);
     if ((value.kind !== "pr" && value.kind !== "push") || !value.livePullRequestHead?.owner)
       throw new Error("Missing exact live head proof");
-    const { artifactHeads: _observations, ...livePullRequestHead } = value.livePullRequestHead;
+    const livePullRequestHead = { ...value.livePullRequestHead };
+    delete livePullRequestHead.artifactHeads;
     return { ...value, livePullRequestHead };
   }
-  async function followUp(inbox: Awaited<ReturnType<typeof preparedForgeInbox>>) {
+  async function followUp(inbox: InboxOccurrence) {
     const provider = createForgeRoutingProvider("github");
     const spec = provider.eventTypes[inbox.eventType];
     return db.transaction((tx) => {
@@ -5695,8 +5696,8 @@ describe("forge frozen ownership and enrichment seams", () => {
       kind === "created" || kind === "edited" ? kind : "published",
       kind === "missing_time" ? null : undefined,
     );
-    if (kind === "draft") raw.release.draft = true;
-    expect((await proveGithubRelease(raw)).refusal).toBe(reason);
+    const payload = kind === "draft" ? { ...raw, release: { ...raw.release, draft: true } } : raw;
+    expect((await proveGithubRelease(payload)).refusal).toBe(reason);
     expect(await freshForgeInbox("github.release")).toEqual([]);
     if (kind !== "conflicting") expect(client.resolveTagCommit).not.toHaveBeenCalled();
   });
@@ -8345,17 +8346,29 @@ describe("forge activated webhook to task", () => {
         channelId,
         created: false,
       });
-      const post = await db.transaction((tx) =>
-        enqueueOutboxOp(tx, {
+      const { prelockChannelReply } = await import("@/server/integrations/forge/reply-authority");
+      const [manualAgent] = await db
+        .insert(agents)
+        .values({
+          taskId: manualTaskId,
+          roleId: s.coordinatorRoleId,
+          wireName: "coordinator",
+          state: "working",
+          agentConfig: { type: "claude", model: "sonnet" },
+          worktreePath: "/work/manual-mr",
+        })
+        .returning();
+      const post = await db.transaction(async (tx) => {
+        await prelockChannelReply(tx, { ...s, taskId: manualTaskId }, channelId);
+        return enqueueOutboxOp(tx, {
           subject: { taskId: manualTaskId, channelId },
-          actor: { kind: "system" },
+          actor: { kind: "agent", agentId: manualAgent!.id },
           op: "post",
           payload: { op: "post", text: "Manual reply after cutover" },
           idempotencyKey: `cutover:${channelId}`,
-        }),
-      );
-      const job = createStagedForgeOutboxDispatchJob(db);
-      for (const claim of await job.claim(db, { limit: 32 })) await job.run(claim);
+        });
+      });
+      await runActivatedJob(createStagedForgeOutboxDispatchJob(db));
       expect(
         (await db.select().from(integrationOutbox).where(eq(integrationOutbox.id, post.id)))[0],
       ).toMatchObject({ lastErrorCode: null, status: "sent" });
@@ -8535,7 +8548,6 @@ describe("forge activated webhook to task", () => {
   );
   it("commits Connect when a moved loop's routing key belongs to another project", async () => {
     await setup("gitlab");
-    const forge = await installForgeConnection("gitlab");
     const custom = (await liveForgeLoops()).find(
       (row) => row.subscription.provider === "gitlab" && !row.loop.systemKey,
     );
@@ -8558,10 +8570,13 @@ describe("forge activated webhook to task", () => {
     };
     const other = randomUUID();
     await db.insert(projects).values({ id: other, accountId: s.accountId, slug: other });
+    const formerConnection = exactConnection(await currentForgeAuthority());
+    const forge = await installForgeConnection("gitlab");
+    expect(formerConnection).not.toBe(forge.connectionKey);
     await db.insert(projectRoutingKeys).values([
       {
         ...owner,
-        connectionKey: exactConnection(await currentForgeAuthority()),
+        connectionKey: formerConnection,
         projectId: s.projectId,
       },
       { ...owner, connectionKey: forge.connectionKey, projectId: other },
@@ -8681,20 +8696,24 @@ describe("forge activated webhook to task", () => {
     const loopsBefore = await liveForgeLoops();
     const automationBefore = await savedChoices();
     const forge = await installForgeConnection("gitlab");
-    const registered = getIntegrationProvider("gitlab");
-    const hook = Object.getOwnPropertyDescriptor(registered, "onTaskChannelLifecycle");
-    const unhook = () => {
-      if (hook) Object.defineProperty(registered, "onTaskChannelLifecycle", hook);
-      else delete registered.onTaskChannelLifecycle;
-    };
-    const outer = restore;
-    restore = () => {
-      unhook();
-      outer?.();
-    };
-    registered.onTaskChannelLifecycle = () => Promise.reject(new Error("forced rebind failure"));
-    await expect(connectCurrent(forge.connectionKey)).rejects.toThrow("forced rebind failure");
-    unhook();
+    expect(channelsBefore).toHaveLength(1);
+    await pglite.exec(`
+      CREATE FUNCTION refuse_fixture_channel_rebind() RETURNS trigger LANGUAGE plpgsql
+      AS $$ BEGIN RAISE EXCEPTION 'forced rebind failure'; END; $$;
+      CREATE TRIGGER fixture_channel_rebind_failure BEFORE UPDATE OF coordinates ON task_channels
+        FOR EACH ROW EXECUTE FUNCTION refuse_fixture_channel_rebind();
+    `);
+    try {
+      await expect(connectCurrent(forge.connectionKey)).rejects.toHaveProperty(
+        "cause.message",
+        "forced rebind failure",
+      );
+    } finally {
+      await pglite.exec(`
+        DROP TRIGGER fixture_channel_rebind_failure ON task_channels;
+        DROP FUNCTION refuse_fixture_channel_rebind();
+      `);
+    }
     expect(await liveForgeLoops()).toEqual(loopsBefore);
     expect(await db.select().from(taskChannels).where(eq(taskChannels.taskId, task!.id))).toEqual(
       channelsBefore,
@@ -8797,6 +8816,7 @@ describe("forge activated webhook to task", () => {
         ...(kind === "pr" ? { pull_request: {} } : {}),
       };
       await ingest(raw);
+      await runActivatedJob(createStagedForgeMailboxJob(db));
       expect(await created()).toHaveLength(0);
       const inputs = (await db.select().from(pendingAgentInputs)).filter(
         (row) => row.integrationDeliveryId !== null,
@@ -8811,6 +8831,7 @@ describe("forge activated webhook to task", () => {
         review.pull_request = { number: 13 };
         review.comment = { ...importObject(review.comment), id: 99 };
         await ingest(review, "pull_request_review_comment");
+        await runActivatedJob(createStagedForgeMailboxJob(db));
         const after = (await db.select().from(pendingAgentInputs)).filter(
           (row) => row.integrationDeliveryId !== null,
         );
@@ -8871,6 +8892,7 @@ describe("forge activated webhook to task", () => {
         else raw.issue = { iid: 13, title: "Issue", description: "Context" };
       }
       await ingest(raw, provider === "github" ? "issue_comment" : "Note Hook");
+      await runActivatedJob(createStagedForgeMailboxJob(db));
       const inputs = (await db.select().from(pendingAgentInputs)).filter(
         (row) => row.integrationDeliveryId !== null,
       );
@@ -9820,9 +9842,11 @@ describe("forge activated webhook to task", () => {
       });
       try {
         expect(await dispatchIdentity(op.id)).toMatchObject({
-          status: "failed",
-          lastErrorCode: "send_evidence_stale",
+          status: "superseded",
+          lastErrorCode: "destination_unauthorized",
+          providerMessageId: null,
         });
+        expect(spy).toHaveBeenCalledOnce();
         expect(client.postComment).not.toHaveBeenCalled();
         expect(await db.select().from(forgeIdentityPrompts)).toHaveLength(0);
       } finally {
@@ -9933,7 +9957,11 @@ describe("forge activated webhook to task", () => {
   it("forge dispatch: an absent runtime refunds the send", async () => {
     const { op } = await identityReply("github");
     await servingRuntime("connected");
-    client.postComment.mockRejectedValue(new RuntimeRequiredError());
+    client.postComment.mockRejectedValue(
+      new RuntimeRequiredError("Serving runtime disconnected before dispatch", {
+        mutationUnsent: true,
+      }),
+    );
     const before = Date.now();
     const row = await dispatchIdentity(op.id);
     expect(client.postComment).toHaveBeenCalledOnce();
@@ -10500,17 +10528,21 @@ describe("forge activated webhook to task", () => {
         variant,
       );
       const expectedLoop = isFollowup ? followup.id : create.id;
+      const { inbox: signedInbox, deliveryId } = await signedFreshDelivery(raw, "pull_request");
+      const prepared = await getIntegrationProvider("github").enrichOccurrence!(db, {
+        inbox: signedInbox,
+        signal: new AbortController().signal,
+      });
       // Both configuration entry points must report the same mixed-list winner, without writes/I/O.
       client.getPullRequestTarget.mockClear();
       for (const loopId of [create.id, followup.id]) {
-        expect(
-          await api.testMatch({
-            loopId,
-            eventType: "github.pr.updated",
-            payload: normalized.payload,
-            sample: { actor: { providerUserId: "1", bot: false } },
-          }),
-        ).toMatchObject({
+        const preview = await api.testMatch({
+          loopId,
+          eventType: "github.pr.updated",
+          payload: prepared.payload,
+          sample: { actor: { providerUserId: "1", bot: false } },
+        });
+        expect(preview, preview.reason ?? undefined).toMatchObject({
           decision: isFollowup ? "followup" : "created",
           winningLoopId: expectedLoop,
           targetTaskId: isFollowup ? s.taskId : null,
@@ -10519,16 +10551,8 @@ describe("forge activated webhook to task", () => {
       expect(client.getPullRequestTarget).not.toHaveBeenCalled();
       expect(await created()).toHaveLength(0);
       expect(await db.select().from(taskChannels)).toHaveLength(0);
-      await ingest(raw, "pull_request");
-      const [pr] = await db
-        .select()
-        .from(integrationInbox)
-        .where(eq(integrationInbox.eventType, "github.pr.updated"));
-      expect(pr).toBeDefined();
-      const [routed] = await db
-        .select()
-        .from(integrationInboxDeliveries)
-        .where(eq(integrationInboxDeliveries.inboxId, pr!.id));
+      await runActivatedDeliveryBatch();
+      const routed = await delivery(deliveryId);
       expect(routed).toMatchObject({
         status: "settled",
         decision: isFollowup ? "followup" : "created",
@@ -10634,18 +10658,32 @@ describe("forge activated webhook to task", () => {
     if (!owner) throw new Error("Missing issue task");
     const { executeCanonicalFirstStart } = await import("@/server/task-state/seams/first-start");
     await connectTestRuntime(db, runtimeId);
-    await executeCanonicalFirstStart(db, {
-      task: owner,
-      coordinatorRoleId: s.coordinatorRoleId,
-      runtimeId,
-      spawnConfig: { type: "claude", model: "sonnet" },
-      autoResumeOnQuota: false,
-      action: { commandId: randomUUID() },
-      ingress: "browser",
-    });
+    const rules = vi
+      .spyOn(RuntimeGitProvider.prototype, "branchRules")
+      .mockResolvedValue({ requiresSignedCommits: false });
+    const branch = vi
+      .spyOn(RuntimeGitProvider.prototype, "checkBranch")
+      .mockResolvedValue({ exists: true });
+    try {
+      await executeCanonicalFirstStart(db, {
+        task: owner,
+        coordinatorRoleId: s.coordinatorRoleId,
+        runtimeId,
+        spawnConfig: { type: "claude", model: "sonnet" },
+        autoResumeOnQuota: false,
+        action: { commandId: randomUUID() },
+        ingress: "browser",
+      });
+      expect(branch).toHaveBeenCalledWith("main");
+      expect(branch.mock.contexts[0]).toMatchObject({ repository: { forgeRepoId: "7" } });
+    } finally {
+      rules.mockRestore();
+      branch.mockRestore();
+    }
     const [channel] = await db.select().from(taskChannels).where(eq(taskChannels.taskId, owner.id));
     expect(channel).toMatchObject({ provider: "github", kind: "issue_comment", privacy: "public" });
     await ingest(issueComment("**Follow-up from the issue**", 101));
+    await runActivatedJob(createStagedForgeMailboxJob(db));
     const routed = (await db.select().from(integrationInboxDeliveries)).find(
       (row) => row.decision === "followup",
     );

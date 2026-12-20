@@ -4,6 +4,8 @@ import { isDeepStrictEqual } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
 import type { Tx } from "@/server/task-state/tx";
 import type { AppDb } from "@/server/db/client";
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
+import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import {
   integrationInboxDeliveries as deliveries,
   integrationOutbox as journal,
@@ -233,14 +235,16 @@ export async function sweepInactivePrompts(db: AppDb, limit: number) {
  and ${journal.status} in ('pending','failed') and ${journal.claimToken} is null and ${journal.reconcileClaimToken} is null
  and coalesce(${journal.providerDispatchLeaseUntil}<clock_timestamp(),true)
  and (${journal.status}='failed' or ${deliveries.status}<>'awaiting_identity' or ${deliveries.identityExpiresAt}<=clock_timestamp())`;
-  await db.transaction(async (tx) => {
-    const rows = await tx
+  const candidates = (connection: AppDbOrTx, limit: number) =>
+    connection
       .select({ row: journal })
       .from(journal)
       .innerJoin(deliveries, eq(deliveries.id, journal.identityHoldId))
       .where(inactive)
-      .limit(limit)
-      .for("update", { skipLocked: true });
+      .limit(limit);
+  if (idleClaimProbe(db) && !(await candidates(db, 1)).length) return;
+  await db.transaction(async (tx) => {
+    const rows = await candidates(tx, limit).for("update", { skipLocked: true });
     for (const { row } of rows) await supersedePrompt(tx, row);
   });
 }
