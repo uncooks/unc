@@ -178,7 +178,7 @@ test("records style recalculation cost on a long task chat", async ({
   const client = createTrpcClient(base, cookieHeader);
 
   // The profile needs a shared project, not a connected forge or its notices.
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.projectRemotes.createForAccount.mutate({
     accountId: seed.organizationId,
     slug: `style-perf-${unique}`,
   });

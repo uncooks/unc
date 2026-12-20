@@ -527,7 +527,7 @@ test.describe("Slack Result card public lifecycle", () => {
       published.fakeSlack.accessCalls.filter((row) => row.principal.id === unselectedChannel),
     ).toEqual([]);
     // Read-only fixture relationship fences: legitimate objects do not authorize cross-source/project/request reads.
-    const unrelatedProject = await client.project.createForAccount.mutate({
+    const unrelatedProject = await client.projectRemotes.createForAccount.mutate({
       accountId: harness.seed.organizationId,
       slug: `unrelated-${crypto.randomUUID().slice(0, 8)}`,
     });

@@ -31,7 +31,7 @@ export async function seedCommandFixture(
     origin,
     cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; "),
   );
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.projectRemotes.createForAccount.mutate({
     accountId: user.organizationId,
     slug: `outbox-${unique}`,
   });
