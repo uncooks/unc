@@ -1,16 +1,9 @@
 import { assertSelectedBaseProvisionRecipe } from "@/server/task-state/goal-base-provision-intent";
-import { readTaskExecutionRepository } from "@/server/git/task-repository";
 import { forgeFailureNotice } from "@/server/engine/chat-failure-stages/forge";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
-import {
-  assertEffectExternalOperation,
-  withExternalEffect,
-  effectExternalFailure,
-} from "@/server/task-state/effects/external";
+import { withExternalEffect, effectExternalFailure } from "@/server/task-state/effects/external";
 import { isRuntimeAbsentError } from "@/server/git/runtime-required";
-import { isRepositoryRuntimeWaitable } from "@/server/runtime/repository-reach";
 import { reportPublicFailure } from "@/server/public-error";
-import { projectRepoSelection } from "@/server/engine/repo";
 import type { RouteFailure } from "@/server/db/json-types";
 import {
   chatRoutingContext,
@@ -19,16 +12,13 @@ import {
 } from "@/server/engine/chat-routing-context";
 import { and, eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
-import { agents, projects, roles, tasks } from "@/server/db/schema";
+import { agents, roles, tasks } from "@/server/db/schema";
 import {
   joinMentionedRoles,
   routeChatMentions,
   type MentionTarget,
 } from "@/server/engine/chat-mentions";
-import {
-  ensureBaseBranchAvailable,
-  ensureSelectedBaseBranchAvailable,
-} from "@/server/engine/runtime-pinning";
+import { ensureSelectedBaseBranchAvailable } from "@/server/engine/runtime-pinning";
 import { GitProviderError, SignedCommitsRequiredError } from "@/server/git/errors";
 import { isTransientProviderError } from "@/server/external-failure/classify";
 import { EFFECT_INTENT_SPECS } from "./intents";
@@ -40,37 +30,15 @@ async function handleBrowserFollowupInner(
   db: AppDb,
   effect: TaskEffectRow,
 ): Promise<EffectHandlerResult> {
-  const [snapshot] = await db
-    .select({ task: tasks, project: projectRepoSelection() })
-    .from(tasks)
-    .innerJoin(projects, eq(projects.id, tasks.projectId))
-    .where(eq(tasks.id, effect.taskId))
-    .limit(1);
-  if (!snapshot) return { outcome: "compensated", error: "Task owner is missing" };
-  const { task, project } = snapshot;
+  const [task] = await db.select().from(tasks).where(eq(tasks.id, effect.taskId)).limit(1);
+  if (!task) return { outcome: "compensated", error: "Task owner is missing" };
   if (effect.effectKind === "base_branch_provision") {
     const payload = EFFECT_INTENT_SPECS.base_branch_provision.payloadSchema.parse(effect.payload);
     try {
-      if (payload.bound) {
-        const selected = await assertSelectedBaseProvisionRecipe(db, task, payload);
-        await ensureSelectedBaseBranchAvailable(db, selected, payload);
-      } else {
-        const selection = await readTaskExecutionRepository(db, task);
-        if (
-          selection.kind !== "legacy" ||
-          project.id !== payload.projectId ||
-          project.repoUrl !== payload.repoUrl ||
-          task.baseBranch !== payload.branch
-        )
-          return { outcome: "compensated", error: "Base branch repository owner changed" };
-        await assertEffectExternalOperation("checkBranch");
-        await ensureBaseBranchAvailable(
-          { ...project, defaultBranch: payload.defaultBranch },
-          payload.branch,
-          { provisionIfMissing: true, taskId: task.id, actor: { userId: task.createdBy } },
-          db,
-        );
-      }
+      if (!payload.bound)
+        return { outcome: "compensated", error: "Base branch repository owner is unavailable" };
+      const selected = await assertSelectedBaseProvisionRecipe(db, task, payload);
+      await ensureSelectedBaseBranchAvailable(db, selected, payload);
     } catch (error) {
       if (error instanceof UnsentDispatchContentionError)
         return { outcome: "contention_waiting" as const, site: error.site };
@@ -81,10 +49,7 @@ async function handleBrowserFollowupInner(
           chatFailure: forgeFailureNotice("base_branch", undefined, undefined, "unknown"),
         };
       }
-      if (
-        isRuntimeAbsentError(error) &&
-        (payload.bound !== undefined || (await isRepositoryRuntimeWaitable(db, project.accountId)))
-      )
+      if (isRuntimeAbsentError(error))
         return { outcome: "waiting", reason: "base branch provisioning waits for a runtime" };
       // Bound reads can fail with or without a tracked send. Keep provider diagnostics
       // out of the notice without changing the report used to settle the effect.

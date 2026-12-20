@@ -2,8 +2,6 @@ import {
   assertPinnedRepositoryReady,
   pinnedRepositoryMatchesSnapshot,
   readTaskExecutionRepository,
-  taskRepositoryExecutionEnabled,
-  taskRepositoryMode,
   selectTaskRepository,
   TaskRepositoryUnavailable,
 } from "@/server/git/task-repository";
@@ -40,11 +38,6 @@ import {
   worktreeStatusCommand,
 } from "@/server/runtime/commands";
 import { isMcpToolError } from "@/server/engine/mcp-tool-error";
-import {
-  projectRepoSelection,
-  codeDeliverableNotReady,
-  supportsTaskDeliverable,
-} from "@/server/engine/repo";
 import { runAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
 import { armTaskDataRetention } from "@/server/scheduler/due-work-producers";
 import { resolveRepoRuntimeTarget, sendRepoRuntimeCommand } from "@/server/engine/repo-runtime";
@@ -73,7 +66,6 @@ import type { AppDb } from "@/server/db/client";
 import {
   agents,
   plans,
-  projects,
   events,
   resultItems,
   resultAttempts,
@@ -860,21 +852,6 @@ export async function mcpCreateGoalChild(
     await withNotificationPublicationTransaction(db, async (tx) => {
       await lockNormalTaskCreation(tx, session.projectId);
       await lockProjectInsertFence(tx, session.projectId);
-      if ((await taskRepositoryMode(tx, session.projectId)) === "legacy") {
-        const projectRows = await tx
-          .select(projectRepoSelection())
-          .from(projects)
-          .where(eq(projects.id, session.projectId))
-          .limit(1);
-        const project = projectRows[0];
-        if (!project) throw new McpToolError("project not found");
-        const notReady = await codeDeliverableNotReady(tx, project, "code");
-        if (notReady) throw new McpToolError(notReady.message);
-        if (!supportsTaskDeliverable(project, "code")) {
-          throw new McpToolError("Goal children require a project with a repository");
-        }
-      }
-
       const lockedWorkflow = await lockWorkflowForKind(tx, wf.id, "share");
       if (
         lockedWorkflow?.projectId !== session.projectId ||
@@ -951,18 +928,15 @@ export async function mcpCreateGoalChild(
       ) {
         throw new McpToolError("goalie session is no longer authoritative");
       }
-      if (taskRepositoryExecutionEnabled()) {
-        const selected = await readTaskExecutionRepository(tx, lockedGoal);
-        if (selected.kind === "pinned") {
-          if (
-            !lockedGoalie.executionRepo ||
-            lockedGoalie.executionRepo.readOnly ||
-            !pinnedRepositoryMatchesSnapshot(selected, lockedGoalie.executionRepo)
-          )
-            throw new TaskRepositoryUnavailable();
-          await assertPinnedRepositoryReady(tx, selected);
-        }
-      }
+      const selected = await readTaskExecutionRepository(tx, lockedGoal);
+      if (
+        selected.kind !== "pinned" ||
+        !lockedGoalie.executionRepo ||
+        lockedGoalie.executionRepo.readOnly ||
+        !pinnedRepositoryMatchesSnapshot(selected, lockedGoalie.executionRepo)
+      )
+        throw new TaskRepositoryUnavailable();
+      await assertPinnedRepositoryReady(tx, selected);
       if (replacementSource !== null && normalizedFromResult !== undefined) {
         const [lockedSource] = await tx
           .select()

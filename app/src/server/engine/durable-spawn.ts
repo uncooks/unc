@@ -8,7 +8,6 @@ import {
 import { automaticRestartBudget } from "@/server/engine/idle-agent-rest";
 import { NORMAL_RUNTIME_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
 import { spawnRepoOwner } from "./linked-repos";
-import { projectGitRoute, projectRepoSelection } from "./repo";
 import { isPatHost } from "@/lib/manager-task";
 import { z } from "zod";
 import { normalizeMcpToolError, typedRuntimeFailureSchema } from "@/server/mcp/tool-errors";
@@ -19,7 +18,7 @@ import {
 } from "./code-target-launch";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { and, eq, inArray, isNull } from "drizzle-orm";
-import { agents, projects, runtimes, taskEffects, taskStates, tasks } from "@/server/db/schema";
+import { agents, runtimes, taskEffects, taskStates, tasks } from "@/server/db/schema";
 import type { AppDb } from "@/server/db/client";
 import { durableSpawnLaunchSchema } from "@/server/task-state/durable-spawn-launch";
 import {
@@ -37,8 +36,6 @@ import { isRuntimeAsleep } from "@/server/runtime/presence";
 import { executeSpawnWorker, type ExecuteSpawnWorkerOptions, type respawnAgent } from "./lifecycle";
 import { signMcpJwt, getMcpJwtSecret } from "@/server/mcp/auth";
 import { formatTaskSessionClaim } from "@/server/mcp/session-claim";
-import { resolveGitCredential, verifyGitTransportOwner } from "@/server/git/credentials";
-import { credentialRepoIdentity } from "./credential-expiry";
 import {
   assertSpawnGitExecution,
   resolveStoredAgentExecutionTarget,
@@ -355,48 +352,7 @@ export async function dispatchDurableSpawnLaunch(
       identity !== undefined &&
       !original.some((entry) => entry.repoUrl === identity && entry.remote)
     ) {
-      const matches = [...(gitConfig ? [gitConfig] : []), ...linkedRepos].filter(
-        (repo) => credentialRepoIdentity(repo.repoUrl) === identity,
-      );
-      const failedRepo = matches[0];
-      if (matches.length !== 1 || !failedRepo?.credentialProjectId || !failedRepo.verifiedOwner)
-        throw new Error("Expired spawn repository owner is absent");
-      const [project] = await db
-        .select(projectRepoSelection())
-        .from(projects)
-        .where(eq(projects.id, failedRepo.credentialProjectId));
-      if (
-        !project ||
-        projectGitRoute(project, failedRepo.verifiedOwner)?.repoUrl !== failedRepo.repoUrl
-      )
-        throw new Error("Expired spawn repository changed");
-      const credential = await resolveGitCredential(db, {
-        projectId: failedRepo.credentialProjectId,
-        op: "fetch",
-        actor: null,
-        fresh: true,
-      });
-
-      await verifyGitTransportOwner(db, {
-        accountId: project.accountId,
-        provider: failedRepo.verifiedOwner.provider,
-        repoUrl: failedRepo.repoUrl,
-        forgeRepoId: failedRepo.verifiedOwner.repositoryId,
-        credential,
-      });
-
-      const replace = <T extends { repoUrl: string }>(repo: T): T =>
-        credentialRepoIdentity(repo.repoUrl) === identity
-          ? {
-              ...repo,
-              gitToken: credential.envelope,
-              authScheme: credential.authScheme,
-              coverageFence: credential.coverageFence,
-              expiresAt: credential.expiresAt,
-            }
-          : repo;
-      gitConfig = gitConfig ? replace(gitConfig) : null;
-      linkedRepos = linkedRepos.map(replace);
+      throw new Error("Expired spawn repository requires bound credential evidence");
     }
   }
   const mcpSessionToken = await signMcpJwt(

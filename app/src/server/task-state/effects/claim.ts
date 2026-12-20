@@ -49,7 +49,6 @@ import { effectiveEffectDueSql } from "./eligibility";
 import { settleEffectOwnerMutations } from "./settlement";
 import { rearmEffect, wakeEffectRecipients } from "./rearm";
 import { armDeadEffectRepair } from "./lease";
-import { taskRepositoryLaunchAllowedSql } from "@/server/git/task-repository";
 
 export interface ClaimEffectsOptions {
   lane?: "db" | "runtime";
@@ -103,11 +102,6 @@ export function effectOwnedLocallySql(sessions: readonly LocalReadySession[], no
   return sessions.length === 0
     ? sql`false`
     : sql`(NOT ${externalEffectSuppressedSql()} AND ${recipientRowSql(effectRouteSql({ now }), localRuntimeSql(sessions, now))})`;
-}
-
-function repositoryLaunchAllowed() {
-  return sql`(task_effects.effect_kind NOT IN ('base_branch_provision','runtime_spawn','runtime_wake','agent_spawn_request')
-    OR ${taskRepositoryLaunchAllowedSql(sql`task_effects.task_id`)})`;
 }
 
 function inListSql(column: SQL, values: readonly string[]): SQL {
@@ -293,7 +287,6 @@ function externalEffectCandidatesQuery(
     .where(
       and(
         sql`${taskEffects.state} = 'pending'`,
-        repositoryLaunchAllowed(),
         claimExternalObservationSql(),
         sql`${taskEffects.effectKind} IN (${sql.join(
           externalKinds.map((kind) => sql`${kind}`),
@@ -397,7 +390,6 @@ function effectExhaustionFilter(options: ClaimEffectsOptions, kinds: readonly Ta
   } = claimFilters(options, kinds);
   return sql`
     state = 'pending' AND available_at <= ${clock} AND ${effectiveEffectDueSql()} <= ${clock}
-    AND ${repositoryLaunchAllowed()}
     AND retry_first_failed_at IS NOT NULL AND ${effectRetryExhaustedSql(options.now, kinds)}
     AND (${lane}) ${kindFilter} ${chatHoldFilter} ${publicationHoldFilter} ${idFilter} ${routedKindFilter}
   `;
@@ -522,7 +514,6 @@ function leaseEffectCandidatesQuery(
       SELECT ctid
       FROM task_effects
       WHERE state = 'pending'
-        AND ${repositoryLaunchAllowed()}
         AND available_at <= ${clock}
         AND ${effectiveEffectDueSql()} <= ${clock}
         AND ${notExhausted}
@@ -654,7 +645,6 @@ export async function leaseArmedEffectInTransaction(
       FROM task_effects
       WHERE id = ${effectId}
         AND state = 'pending'
-        AND ${repositoryLaunchAllowed()}
         AND available_at <= ${clock}
         AND ${effectiveEffectDueSql()} <= ${clock}
         AND retry_first_failed_at IS NULL

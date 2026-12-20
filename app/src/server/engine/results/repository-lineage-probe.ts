@@ -8,37 +8,23 @@ import { forgeFailureNotice } from "@/server/engine/chat-failure-stages/forge";
 import { reportPublicFailure } from "@/server/public-error";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import {
-  assertEffectExternalOperation,
-  externalEffectAdmissionSql,
-  captureEffectExternalOperation,
   withExternalEffect,
-  runEffectExternalOperation,
   effectExternalFailure,
   ExternalEffectLeaseLostError,
 } from "@/server/task-state/effects/external";
 import { z } from "zod";
 import { defineDispatchOwnerPolicy } from "@/server/runtime/dispatch-policy";
-import { resolveGitCredential } from "@/server/git/credentials";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
-import { projectRepoSelection } from "@/server/engine/repo";
 import { createHash } from "node:crypto";
-import { and, eq, inArray, sql } from "drizzle-orm";
-import { effectiveGitRepoUrl, pullRequestBelongsToRepository } from "@/server/git/repo-url";
-import {
-  canonicalVerifiedForgeOrigin,
-  executionGitRepository,
-  sameVerifiedGitRepository,
-  verifiedGitRepositorySchema,
-} from "@/server/git/verified-repository-owner";
+import { and, eq, inArray } from "drizzle-orm";
+import { sameVerifiedGitRepository } from "@/server/git/verified-repository-owner";
 import { parseProviderEventPayload } from "@/lib/provider-event-receipts";
 import type { Tx } from "@/server/task-state/tx";
 import type { AppDb } from "@/server/db/client";
 import {
   agents,
-  forgeSelfOperations,
   projects,
   providerEventReceipts,
-  resultAttemptPublications,
   resultAttempts,
   runtimes,
   taskEffects,
@@ -165,9 +151,8 @@ async function handleRepositoryLineageProbeInner(
   }
   const [owner] = await db
     .select({
-      externalAdmission: externalEffectAdmissionSql(effect, "VerifyRepositoryLineage"),
       task: tasks,
-      project: projectRepoSelection(),
+      projectId: projects.id,
       attempt: resultAttempts,
       agent: agents,
       receipt: providerEventReceipts,
@@ -186,10 +171,6 @@ async function handleRepositoryLineageProbeInner(
     .where(and(eq(resultAttempts.id, payload.attemptId), eq(tasks.id, effect.taskId)))
     .limit(1);
   if (!owner) return { outcome: "compensated", error: "repository lineage probe owner missing" };
-  if (!owner.task.remoteId) {
-    await captureEffectExternalOperation("VerifyRepositoryLineage", owner.externalAdmission);
-    await assertEffectExternalOperation("VerifyRepositoryLineage");
-  }
   const runtimeId = owner.task.runtimeId ?? owner.agent?.runtimeId ?? null;
   const [runtime] =
     runtimeId === null
@@ -214,120 +195,11 @@ async function handleRepositoryLineageProbeInner(
     return { outcome: "compensated", error: "repository lineage probe provider mismatch" };
   const provider = owner.receipt.provider;
   const ref = { id: effect.id, leaseToken: effect.leaseToken ?? "" };
-  const selected = owner.task.remoteId
-    ? await readTaskExecutionRepository(db, owner.task, owner.project)
-    : null;
-  const pinned = selected?.kind === "pinned" ? selected : undefined;
-  const legacy = async () => {
-    // Use the publication's original repository proof, even when its agent row
-    // is gone. A PR number, project route and current coordinator are not proof.
-    const [binding, duplicate] = await db
-      .select({
-        publication: resultAttemptPublications,
-        payload: taskEffects.payload,
-        operation: forgeSelfOperations,
-      })
-      .from(resultAttemptPublications)
-      .leftJoin(
-        taskEffects,
-        and(
-          eq(taskEffects.taskId, effect.taskId),
-          eq(taskEffects.effectKind, "result_publish"),
-          eq(taskEffects.target, payload.attemptId),
-          sql`${taskEffects.payload}->>'publicationCommandId' = ${resultAttemptPublications.publicationCommandId}`,
-        ),
-      )
-      .leftJoin(
-        forgeSelfOperations,
-        and(
-          eq(forgeSelfOperations.taskId, effect.taskId),
-          eq(forgeSelfOperations.kind, "pr_open"),
-          eq(forgeSelfOperations.ownerKey, sql`'result:' || ${taskEffects.id}`),
-        ),
-      )
-      .where(
-        and(
-          eq(resultAttemptPublications.projectId, owner.project.id),
-          eq(resultAttemptPublications.taskId, effect.taskId),
-          eq(resultAttemptPublications.attemptId, payload.attemptId),
-          eq(resultAttemptPublications.provider, provider),
-          eq(resultAttemptPublications.providerPullRequestId, receiptPayload.providerPullRequestId),
-          eq(resultAttemptPublications.providerPullRequestNumber, receiptPayload.number),
-        ),
-      )
-      .limit(2);
-    if (
-      !binding ||
-      duplicate ||
-      binding.publication.submittedHeadSha.toLowerCase() !== payload.candidateSha.toLowerCase()
-    )
-      return {
-        outcome: "failed" as const,
-        error: "repository lineage publication binding unavailable",
-      };
-    const publication = EFFECT_INTENT_SPECS.result_publish.payloadSchema.safeParse(binding.payload);
-    const operation = binding.operation;
-    const request = operation?.prEvidence?.request;
-    const fromExecution = executionGitRepository(owner.agent?.executionRepo ?? null);
-    const sameExecution = publication.success
-      ? owner.agent?.id === publication.data.coordinatorAgentId &&
-        owner.agent.executionGeneration === publication.data.executionGeneration &&
-        owner.agent.turnIncarnationId === publication.data.spawnIncarnationId
-      : owner.agent?.executionGeneration === 0;
-    const fromOperation =
-      operation?.provider === provider &&
-      operation.accountId === owner.project.accountId &&
-      publication.success &&
-      operation.prEvidence?.repoUrl === publication.data.repoUrl &&
-      request?.id === receiptPayload.providerPullRequestId &&
-      request.number === receiptPayload.number &&
-      request.sourceRepositoryId === operation.repoId &&
-      request.targetRepositoryId === operation.repoId;
-    const repoUrl = publication.success
-      ? effectiveGitRepoUrl(publication.data.repoUrl)
-      : fromExecution?.repoUrl;
-    const repository = verifiedGitRepositorySchema.safeParse({
-      repoUrl,
-      verifiedOwner:
-        fromOperation && repoUrl
-          ? {
-              provider,
-              forgeOrigin: canonicalVerifiedForgeOrigin(repoUrl, provider),
-              repositoryId: operation.repoId,
-            }
-          : sameExecution
-            ? fromExecution?.verifiedOwner
-            : undefined,
-    });
-    if (
-      !repository.success ||
-      !pullRequestBelongsToRepository(
-        binding.publication.providerPullRequestUrl,
-        repository.data.repoUrl,
-        provider,
-      ) ||
-      (owner.agent !== null &&
-        (!fromExecution || !sameVerifiedGitRepository(repository.data, fromExecution)))
-    )
-      return {
-        outcome: "failed" as const,
-        error: "repository lineage execution identity unavailable",
-      };
-    const credential = await resolveGitCredential(db, {
-      projectId: owner.project.id,
-      op: "fetch",
-      actor: null,
-    });
-    return { credential, repository: repository.data };
-  };
-  const access = pinned
-    ? {
-        credential: await prepareExecutionFetchCredential(db, pinned),
-        repository: { repoUrl: pinned.repoUrl, verifiedOwner: pinned.verifiedOwner },
-      }
-    : await legacy();
-  if ("outcome" in access && access.outcome) return access;
-  const { credential, repository } = access;
+  const selected = await readTaskExecutionRepository(db, owner.task);
+  if (selected.kind !== "pinned" || selected.verifiedOwner.provider !== provider)
+    return { outcome: "compensated", error: "repository lineage probe has no exact pin" };
+  const credential = await prepareExecutionFetchCredential(db, selected);
+  const repository = { repoUrl: selected.repoUrl, verifiedOwner: selected.verifiedOwner };
   const verify = async () => {
     const lineage = await inspectRepositoryMergeLineage({
       db,
@@ -335,7 +207,7 @@ async function handleRepositoryLineageProbeInner(
       agent: owner.agent,
       agentId: owner.attempt.coordinatorAgentId,
       repository,
-      selected: pinned,
+      selected,
       credential,
       submittedSha: payload.candidateSha,
       acceptedHeadSha: payload.targetSha,
@@ -343,9 +215,9 @@ async function handleRepositoryLineageProbeInner(
       expectedRuntimeId: runtime.id,
       beforeStage: async () => (await renewLease(db, ref, 40)).outcome === "applied",
       nonWaiting: true,
-      lockOwners: lineageOwnerPolicy.bind({ ...ref, pinned: !!pinned }),
+      lockOwners: lineageOwnerPolicy.bind({ ...ref, pinned: true }),
       context: {
-        projectId: owner.project.id,
+        projectId: owner.projectId,
         taskId: effect.taskId,
         attemptId: owner.attempt.id,
         provider,
@@ -361,12 +233,9 @@ async function handleRepositoryLineageProbeInner(
     }
     return lineage;
   };
-  const lineage =
-    "witness" in credential
-      ? await verify()
-      : await runEffectExternalOperation("VerifyRepositoryLineage", credential, verify);
+  const lineage = await verify();
   return db.transaction(async (tx) => {
-    if ("witness" in credential) await lockRemoteCoverage(tx, credential.anchor.accountId);
+    await lockRemoteCoverage(tx, credential.anchor.accountId);
     await tx
       .select({ id: tasks.id })
       .from(tasks)
@@ -374,10 +243,8 @@ async function handleRepositoryLineageProbeInner(
       .for(TASK_ROW_LOCK);
     if ((await lockActiveEffectLeaseForCommit(tx, ref)).outcome === "lost_lease")
       return { outcome: "lost_lease" };
-    if ("witness" in credential) {
-      await verifyPinnedProbe(tx, effect);
-      await assertExecutionCredentialFences(tx, [credential]);
-    }
+    await verifyPinnedProbe(tx, effect);
+    await assertExecutionCredentialFences(tx, [credential]);
     const completed = await completeEffect(tx, ref, undefined, {
       kind: "repository_lineage_probe",
       value: { verdict: lineage.submittedIsAncestor ? "ancestor" : "not_ancestor" },

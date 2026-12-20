@@ -9,7 +9,7 @@ import { sql } from "drizzle-orm";
 import type { SealedEnvelope } from "@/lib/sealed-secret";
 import { gitlabBotConfigSchema } from "@/server/db/json-types";
 import { accountIntegrations } from "@/server/db/schema";
-import type { CoverageSource, ProjectProblemSource } from "@/server/git/connection";
+import type { CoverageSource } from "@/server/git/connection";
 import { effectiveGitRepoUrl } from "@/server/git/repo-url";
 import { GitProviderError } from "@/server/git/errors";
 import { getEnvelope, getEnvelopeWithIdentity, SECRET_NAMES } from "@/server/kbs/secrets-store";
@@ -97,24 +97,3 @@ export async function isAccountGitlabBotUser(
   `);
   return result.rows[0]?.found === true;
 }
-
-/** Problem code of a stored project a bot covers before its GitLab project id is known. */
-export const GITLAB_BOT_REPOSITORY_UNRESOLVED = "gitlab_bot_repository_unresolved";
-export const GITLAB_BOT_REPOSITORY_UNRESOLVED_MESSAGE =
-  "A GitLab bot covers this repository, but its GitLab project id is not resolved yet.";
-
-/**
- * A stored GitLab project with a bot candidate and no `forgeRepoId` is not
- * ready. The hook reconcile resolves the id through a host lookup on a
- * connected runtime; validation of create, probe and repoint resolves it before the
- * write. Pre-project targets (no project id) never get this problem.
- */
-export const gitlabBotUnresolvedProblemSource: ProjectProblemSource = {
-  code: GITLAB_BOT_REPOSITORY_UNRESOLVED,
-  problemsSql: (target) => sql`SELECT ${GITLAB_BOT_REPOSITORY_UNRESOLVED}::text AS code,
-      ${GITLAB_BOT_REPOSITORY_UNRESOLVED_MESSAGE}::text AS message
-    WHERE ${target.projectId} IS NOT NULL
-      AND ${target.forgeRepoId} IS NULL
-      AND ${target.provider} = 'gitlab'
-      AND EXISTS (${candidatesSql(target)})`,
-};

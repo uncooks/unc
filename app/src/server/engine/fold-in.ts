@@ -3,7 +3,7 @@ import { acquireGoalChildEntry } from "./goal-child-entry";
 import { TRPCError } from "@trpc/server";
 import { eq, inArray } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
-import { projects, taskStates, tasks } from "@/server/db/schema";
+import { taskStates, tasks } from "@/server/db/schema";
 import { finalizeCancel } from "@/server/engine/goal-terminal-cascade";
 import { readCancelRoundOwnerTaskIds } from "@/server/engine/validation-rounds";
 import { NormalWorkPreparationChangedError } from "@/server/db/normal-work-authority";
@@ -187,10 +187,5 @@ export async function finishFoldedFollowUp(db: AppDb, close: FoldInClose): Promi
     .where(eq(tasks.id, close.followUpTaskId))
     .limit(1);
   if (!followUp) return;
-  const [project] = await db
-    .select({ repoUrl: projects.repoUrl })
-    .from(projects)
-    .where(eq(projects.id, followUp.projectId))
-    .limit(1);
-  await finalizeCancel(db, followUp, project?.repoUrl ?? null);
+  await finalizeCancel(db, followUp, null);
 }

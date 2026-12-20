@@ -2,7 +2,6 @@ import { baseBranchProvisionPayloadSchema } from "@/lib/task-state/first-start-p
 import { emitEffectFailureNotice } from "@/server/engine/chat-failure-events";
 import type { JsonValue } from "@/lib/json-value";
 import { pinnedPrCauseCoordinates } from "@/server/engine/results/pinned-pr-key";
-import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import { observeRemoteAutomationAnchor } from "@/server/git/remote-connection";
 import { withProviderSendBinder } from "@/server/git/provider-send-binder";
 import { resolvedCredentialIdentity } from "@/server/git/credential-identity";
@@ -121,10 +120,7 @@ export async function currentPinnedPublisher(
   db: AppDbOrTx,
   effect: Pick<TaskEffectRow, "taskId" | "effectKind">,
 ) {
-  if (
-    !taskRepositoryExecutionEnabled() ||
-    !["result_publish", "result_member_merge", "pr_close"].includes(effect.effectKind)
-  )
+  if (!["result_publish", "result_member_merge", "pr_close"].includes(effect.effectKind))
     return null;
   const [owner] = await db
     .select({
@@ -391,7 +387,6 @@ async function lockObservedAttempt(
   effect: TaskEffectRow,
   admission: ExternalAdmission,
   operation: string,
-  liveSelection = false,
 ): Promise<void> {
   await lockAttemptOwner(tx, effect);
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Pure failure-only SELECT after locking the complete owner prefix.
@@ -402,15 +397,7 @@ async function lockObservedAttempt(
     work_kind: string;
     credential_key: string;
     credential_fingerprint: JsonValue;
-  }>(
-    externalEffectKeysSql(
-      sql`${effect.id}`,
-      operation,
-      admission.key.credentialKey,
-      false,
-      liveSelection ? false : undefined,
-    ),
-  );
+  }>(externalEffectKeysSql(sql`${effect.id}`, operation, admission.key.credentialKey));
   const row = selected.rows[0];
   if (
     selected.rows.length !== 1 ||
@@ -480,9 +467,7 @@ export async function prepareEffectExternalOperation(
             credentialKey,
             options.pinnedPushId ? { id: options.pinnedPushId, fingerprint } : undefined,
           )
-        : selected
-          ? externalEffectKeysSql(sql`${owner.effect.id}`, operation, credentialKey, false, false)
-          : externalEffectKeysSql(sql`${owner.effect.id}`, operation, credentialKey),
+        : externalEffectKeysSql(sql`${owner.effect.id}`, operation, credentialKey),
     },
     {
       scopedOwnerLink: options.pinnedPushId !== undefined,
@@ -507,7 +492,7 @@ export async function prepareEffectExternalOperation(
         lockOwner: (tx, admission) =>
           recorded
             ? lockAttemptOwner(tx, owner.effect)
-            : lockObservedAttempt(tx, owner.effect, admission, operation, selected),
+            : lockObservedAttempt(tx, owner.effect, admission, operation),
       },
     },
   )

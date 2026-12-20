@@ -41,7 +41,6 @@ import {
 } from "@/server/git/remote-connection";
 import { assertCoverageFence } from "@/server/git/connection";
 
-import { lockNormalWorkAccounts } from "@/server/db/normal-work-authority";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { acquireRowLocks } from "@/server/db/row-lock-busy";
 import { lockProjectRow } from "@/server/engine/project-row-lock";
@@ -54,15 +53,13 @@ import type {
 
 import { and, eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
-import { agents, projects, tasks } from "@/server/db/schema";
+import { agents, tasks } from "@/server/db/schema";
 import {
   executionGitRepository,
   sameVerifiedGitRepository,
   verifiedGitRepositorySchema,
 } from "@/server/git/verified-repository-owner";
-import { effectiveGitRepoUrl } from "@/server/git/repo-url";
 import { ProjectRepositoryMismatchError } from "@/server/git/errors";
-import { projectRepoSelection } from "./repo";
 import {
   authorityForRuntime,
   CommandNotDispatchedError,
@@ -198,36 +195,16 @@ async function assertRepositoryAccess(
   pinnedAccess: PinnedAccess | undefined,
 ): Promise<ExecutionFetchCredential | undefined> {
   // The host project is already share-locked by the dispatch fence.
-  const pinned = pinnedAccess ? await readTaskExecutionRepository(tx, task) : undefined;
-  if (pinnedAccess) {
-    if (
-      pinned?.kind !== "pinned" ||
-      pinned.ref.remoteId !== pinnedAccess.remoteId ||
-      pinned.baseBranch !== pinnedAccess.baseBranch ||
-      !sameVerifiedGitRepository(pinnedAccess.selected, pinned)
-    )
-      throw new ProjectRepositoryMismatchError();
-  }
-  const [project] = pinnedAccess
-    ? []
-    : await tx
-        .select(projectRepoSelection())
-        .from(projects)
-        .where(eq(projects.id, target.projectId))
-        .limit(1);
+  const pinned = await readTaskExecutionRepository(tx, task);
   if (
-    !pinnedAccess &&
-    (!project?.repoUrl ||
-      project.gitProvider !== access.verifiedOwner.provider ||
-      (project.effectiveForgeRepoId !== null &&
-        project.effectiveForgeRepoId !== access.verifiedOwner.repositoryId) ||
-      effectiveGitRepoUrl(project.repoUrl) !== access.repoUrl)
+    !pinnedAccess ||
+    pinned.kind !== "pinned" ||
+    pinned.ref.remoteId !== pinnedAccess.remoteId ||
+    pinned.baseBranch !== pinnedAccess.baseBranch ||
+    !sameVerifiedGitRepository(pinnedAccess.selected, pinned) ||
+    access.agentId === "repository"
   )
     throw new ProjectRepositoryMismatchError();
-  if (access.agentId === "repository") {
-    if (pinnedAccess) throw new ProjectRepositoryMismatchError();
-    return undefined;
-  }
   const agentPredicate = and(
     eq(agents.id, Number(access.agentId)),
     eq(agents.taskId, target.taskId),
@@ -257,12 +234,11 @@ async function assertRepositoryAccess(
     snapshot?.projectId !== target.projectId ||
     !repository ||
     !sameVerifiedGitRepository(access, repository) ||
-    (pinned?.kind === "pinned" &&
-      (agent?.runtimeId !== target.runtimeId || !pinnedRepositoryMatchesSnapshot(pinned, snapshot)))
+    agent?.runtimeId !== target.runtimeId ||
+    !pinnedRepositoryMatchesSnapshot(pinned, snapshot)
   )
     throw new ProjectRepositoryMismatchError();
   if (pinnedAccess?.credential) {
-    if (pinned?.kind !== "pinned") throw new ProjectRepositoryMismatchError();
     const { witness, envelope } = pinnedAccess.credential;
     return restoreExecutionFetchCredential(pinned, witness, envelope, access.repoUrl);
   }
@@ -323,7 +299,7 @@ export async function sendRepoRuntimeCommand(
   )
     throw new ProjectRepositoryMismatchError();
   if (
-    (selected && !repositoryAccess) ||
+    Boolean(selected) !== Boolean(repositoryAccess) ||
     (credential && !selected) ||
     (selected && command.type === "FetchRepo" && !credential)
   )
@@ -361,7 +337,6 @@ export async function sendRepoRuntimeCommand(
             options.coverageFence,
             options.userCredential,
             options.lockOwners,
-            options.lockOwners?.policy,
             repositoryAccess,
             pinnedAccess,
             dispatch,
@@ -507,7 +482,6 @@ async function runRepoRuntimeDispatchFence(
   coverageFence: RepoRuntimeDispatchOptions["coverageFence"],
   userCredential: RepoRuntimeDispatchOptions["userCredential"],
   lockOwners: RepoRuntimeDispatchOptions["lockOwners"],
-  ownerPolicy: DispatchPolicy | undefined,
   repositoryAccess: RepoAccess | undefined,
   pinnedAccess: PinnedAccess | undefined,
   dispatch: () => void,
@@ -617,15 +591,6 @@ async function runRepoRuntimeDispatchFence(
       return;
     }
     const witness = pinnedAccess?.credential?.witness;
-    // Legacy passive fetches take the account SHARE lock before session authority.
-    if (!witness && ownerPolicy?.kind === PASSIVE_FETCH_OWNER) {
-      await db.transaction(async (tx) => {
-        await lockNormalWorkAccounts(tx, { projectIds: [target.projectId] });
-        await authority.assertHeld(tx);
-        await lockOwnersAndSend(tx);
-      });
-      return;
-    }
     const sent = witness
       ? await db.transaction(async (tx) => {
           await lockProjectCoverage(tx, witness.anchor.accountId, [target.projectId], {

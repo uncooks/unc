@@ -95,7 +95,6 @@ export interface SetupTaskEditInput {
   expectedCardChangeSeq?: number;
   requireSetup?: boolean;
   requireBrief?: boolean;
-  projectSupportsDeliverable: (deliverable: TaskDeliverable) => boolean;
 }
 
 function exactPatchConditions(task: TaskRow, patch: SetupTaskPatch) {
@@ -244,16 +243,6 @@ export async function commitSetupTaskEditReport(
                   : "not_required",
             )
           : null;
-        if (
-          !pair &&
-          input.deliverable !== undefined &&
-          !input.projectSupportsDeliverable(input.deliverable)
-        ) {
-          throw new SetupTaskMutationRejectedError(
-            "invalid_edit",
-            "Code tasks require a project with a repository",
-          );
-        }
         if (task.goalTaskId !== null && input.baseBranch !== undefined) {
           throw new SetupTaskMutationRejectedError(
             "invalid_edit",

@@ -1,10 +1,7 @@
-import { resolveCommitEmail } from "@/server/engine/git-identity";
 import { effectiveGitRepoUrl, sameRepositoryUrl } from "@/server/git/repo-url";
-import type { GitConfigInput } from "@/server/runtime/commands";
 import { eq, getColumns, sql } from "drizzle-orm";
 import { projects, type GitProvider } from "@/server/db/schema";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
-import { resolveGitCredential, type GitActor } from "@/server/git/credentials";
 import {
   canonicalVerifiedForgeOrigin,
   verifiedRepositoryOwnerSchema,
@@ -240,49 +237,4 @@ export function requireRepo(
     throw new RepoRequiredError(project.slug ?? project.id ?? "(unknown)");
   }
   return { repoUrl, defaultBranch, gitProvider };
-}
-
-/**
- * Build the `gitConfig` payload for a `SpawnAgent`, or `null` for a repo-less
- * project.
- *
- * **`gitConfig: null` is the whole signal** the runtime has for "this agent gets
- * a scratch workspace, no clone, no git". Every spawn site builds its
- * config here so a repo-less agent always receives its own scratch workspace
- * rather than sharing a working directory.
- *
- * `worktree` is a callback rather than a value because it is derived from the
- * repo (`parentBranch` comes from `defaultBranch`/`baseBranch`): with no repo
- * there is no branch to name, so it must not be computed at all.
- */
-export async function buildSpawnGitConfig(
-  db: AppDbOrTx,
-  project: MaybeRepoProject & { id: string },
-  args: {
-    worktree: (repo: RepoConfig) => GitConfigInput["worktree"];
-    /** Task creator (or session user for a manager) — git commit attribution. */
-    user: { id: string; name: string; email: string; gitEmail: string | null } | undefined;
-    /** The agent's wire name, appended to the committer name as `[@name]`. */
-    wireName: string;
-    actor?: GitActor;
-  },
-): Promise<GitConfigInput | null> {
-  if (!hasRepo(project)) return null;
-  const repo = await requireReadyRepo(db, project);
-  const credential = await resolveGitCredential(db, {
-    projectId: project.id,
-    op: "fetch",
-    actor: args.actor ?? null,
-  });
-  return {
-    repoUrl: repo.repoUrl,
-    gitToken: credential.envelope,
-    authScheme: credential.authScheme,
-    coverageFence: credential.coverageFence,
-    worktree: args.worktree(repo),
-    userName: args.user ? `${args.user.name} [@${args.wireName}]` : undefined,
-    userEmail: args.user
-      ? await resolveCommitEmail(db, { user: args.user, projectId: project.id })
-      : undefined,
-  };
 }

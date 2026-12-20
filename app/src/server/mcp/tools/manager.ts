@@ -1,7 +1,4 @@
-import {
-  mountedMetadataMode,
-  projectRepositoryMetadata,
-} from "@/server/git/project-repository-metadata";
+import { projectRepositoryMetadata } from "@/server/git/project-repository-metadata";
 import { taskRepositoryMode } from "@/server/git/task-repository";
 import { mcpTaskVisibleSql } from "@/lib/manager-task-mcp-visibility";
 import { preferredValidationEffort } from "@/server/engine/preferred-validation-effort";
@@ -18,7 +15,6 @@ import {
   withoutUntrustedNotice,
 } from "@/server/engine/messages/untrusted-input";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
-import { projectRepoSelection } from "@/server/engine/repo";
 import { aggregateAvailableAdapters } from "@/lib/available-adapters";
 import { listAccountRuntimeCatalogs } from "@/server/runtime/account-catalog";
 import { listEligibleRuntimeCatalogs } from "@/server/engine/runtime-resolution";
@@ -79,11 +75,6 @@ import {
   publishRoleChanged,
   publishWorkflowChanged,
 } from "@/server/engine/user-signals";
-import {
-  codeDeliverableNotReady,
-  defaultTaskDeliverable,
-  supportsTaskDeliverable,
-} from "@/server/engine/repo";
 import { taskCreationPolicy } from "@/lib/task-policy";
 import { associateWireframeReferencesInTransaction } from "@/server/engine/wireframe-ref-ingress";
 import {
@@ -277,7 +268,7 @@ export function registerManagerTools(
           .limit(1);
         const p = rows[0];
         const repo = (
-          await projectRepositoryMetadata(db, [ownerProjectId], mountedMetadataMode, {
+          await projectRepositoryMetadata(db, [ownerProjectId], {
             accountId: session.accountId,
           })
         ).get(ownerProjectId);
@@ -406,7 +397,7 @@ export function registerManagerTools(
     async (input) =>
       runTool("list_roles", input, async () => {
         const proj = await db
-          .select(projectRepoSelection())
+          .select()
           .from(projects)
           .where(eq(projects.id, session.projectId))
           .limit(1);
@@ -600,7 +591,7 @@ export function registerManagerTools(
             .limit(1);
           if (!initial) throw new McpToolError(`role "${input.name}" not found`);
           const [project] = await tx
-            .select(projectRepoSelection())
+            .select()
             .from(projects)
             .where(eq(projects.id, session.projectId))
             .limit(1);
@@ -669,7 +660,7 @@ export function registerManagerTools(
         return db.transaction(async (tx) => {
           const existing = await resolveActiveRoleByName(tx, session.projectId, name);
           const [project] = await tx
-            .select(projectRepoSelection())
+            .select()
             .from(projects)
             .where(eq(projects.id, session.projectId))
             .limit(1);
@@ -1242,7 +1233,7 @@ export function registerManagerTools(
         async (db) => {
           const wf = await resolveActiveWorkflowByName(db, session.projectId, input.workflow);
           const projectRows = await db
-            .select(projectRepoSelection())
+            .select()
             .from(projects)
             .where(eq(projects.id, session.projectId))
             .limit(1);
@@ -1282,17 +1273,9 @@ export function registerManagerTools(
                   ? "code"
                   : kind === "collab"
                     ? "answer"
-                    : mode === "legacy"
-                      ? defaultTaskDeliverable(project)
-                      : mode === "attached"
-                        ? "code"
-                        : "answer";
-              const notReady =
-                mode === "legacy" && (await codeDeliverableNotReady(tx, project, deliverable));
-              if (notReady) throw new McpToolError(notReady.message);
-              if (mode === "legacy" && !supportsTaskDeliverable(project, deliverable)) {
-                throw new McpToolError("Goal tasks require a project with a repository");
-              }
+                    : mode === "attached"
+                      ? "code"
+                      : "answer";
               const num = await allocateProjectOwnedSerial(tx, session.projectId, "task");
               newNumber = num;
               const creationPolicy = taskCreationPolicy({
@@ -1418,7 +1401,6 @@ export function registerManagerTools(
             content,
             requireSetup: true,
             requireBrief: true,
-            projectSupportsDeliverable: () => true,
           },
           {
             beforeCommit: async (tx) => {
@@ -1507,7 +1489,6 @@ export function registerManagerTools(
             content: input.content,
             brief: input.brief,
             requireSetup: true,
-            projectSupportsDeliverable: () => true,
           },
           {
             beforeCommit: async (tx) => {

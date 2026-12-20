@@ -1,4 +1,3 @@
-import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import {
   lockMcpPauseTaskOwners,
   assertMcpExecutionUnpaused,
@@ -10,7 +9,6 @@ import {
   acceptResultAttemptInTransaction,
   maybeNotifyGoalieOfResultAttempt,
 } from "./review";
-import { demandResultCi } from "@/server/integrations/forge/ci-demand";
 import { isTerminalMemoryRepairOnly } from "@/server/engine/memory/terminal-repair-owner";
 import { assertNoMemoryConflicts } from "./memory-application";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -264,11 +262,7 @@ async function assertRepositoryObservationCurrent(
   }
   const { task, coordinator } = input;
   const binding = await resultCheckoutBinding(db, task, coordinator.executionRepo, "nowait");
-  if (
-    !binding ||
-    (binding.kind === "pinned" &&
-      (!taskRepositoryExecutionEnabled() || binding.verifiedOwner.provider !== repository.provider))
-  )
+  if (!binding || binding.verifiedOwner.provider !== repository.provider)
     throw new McpToolError("Result checkout no longer matches the task repository");
   if (coordinator.branchName !== repository.branch) {
     throw new McpToolError("coordinator branch changed during Result submission");
@@ -1012,14 +1006,6 @@ export async function commitResultSubmission(
                     sha: repository.headSha,
                   });
                 }
-                if (repository && !task.remoteId)
-                  await demandResultCi(rawTx, {
-                    projectId: input.projectId,
-                    taskId: input.taskId,
-                    attemptId,
-                    sha: repository.headSha,
-                    ...(repository.prNumber ? { prNumber: repository.prNumber } : {}),
-                  });
                 return {
                   attemptId,
                   replayed: false,

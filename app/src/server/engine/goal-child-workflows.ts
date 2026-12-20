@@ -1,7 +1,4 @@
-import {
-  mountedMetadataMode,
-  projectRepositoryMetadata,
-} from "@/server/git/project-repository-metadata";
+import { projectRepositoryMetadata } from "@/server/git/project-repository-metadata";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
@@ -209,11 +206,7 @@ export async function collabChildPolicyRefusal(
         return "This workflow has no validator role";
     }
   }
-  const repositories = await projectRepositoryMetadata(
-    tx,
-    [...goalTargets.keys()],
-    mountedMetadataMode,
-  );
+  const repositories = await projectRepositoryMetadata(tx, [...goalTargets.keys()]);
   for (const [id, name] of goalTargets) {
     if (!repositories.get(id)?.hasRepository)
       return `Child workflow "${name}" is a goal workflow in a project without a repository`;

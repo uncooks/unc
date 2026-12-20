@@ -1,4 +1,3 @@
-import { scalarHookOwner } from "@/server/git/forge-due-sql";
 import { withDbRetry as retryInstallationCompletion } from "@/server/db/retry";
 import { lockLiveInstallationClaim, liveDeadline } from "@/server/git/github-app/reconcile-pending";
 import {
@@ -34,15 +33,12 @@ import type { AppDb } from "@/server/db/client";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import {
   agents,
-  artifacts,
   events,
   githubAppInstallationReconciles,
   memoryGraphWork,
   ownerNotificationIntents,
   pollGuardrailEpisodes,
-  projectWebhookReconciles,
   providerEventReceipts,
-  prReconciles,
   runtimes,
   storageMaintenance,
   telemetryHeartbeat,
@@ -60,7 +56,6 @@ import { emailExternalObservation, emailExternalSuppressed } from "@/server/emai
 import { serverEnv } from "@/env/server";
 import { compiledClockArg, timestamptzArg } from "@/server/db/clock-arg";
 import { compiledSql, type SqlArgs } from "@/server/db/compiled-sql";
-import * as ciReconcileModule from "@/server/engine/ci-demand-transfer";
 import * as followupRepairModule from "@/server/engine/followup-repair";
 import {
   createForkSlotAdmissionJob,
@@ -75,13 +70,11 @@ import { createMcpOAuthRefreshRetryJob } from "@/server/engine/mcp-oauth-refresh
 import type { MemoryGraphRefreshDependencies } from "@/server/engine/memory/embedding/graph-refresh";
 import * as graphRefreshModule from "@/server/engine/memory/embedding/graph-refresh";
 import { readChunkGraphClaim } from "@/server/engine/memory/embedding/graph-refresh";
-import * as mergeabilityRecheckModule from "@/server/engine/mergeability-recheck";
 import { createPatHostRetirementJob } from "@/server/engine/pat-host-retirement";
 import * as pendingInputOutboxModule from "@/server/engine/pending-input-outbox";
 import * as recycleWedgedCleanupRepairModule from "@/server/engine/recycle-wedged-cleanup-repair";
 import * as resultPublicationRequestModule from "@/server/engine/results/publication-request";
 import * as pollGuardrailsModule from "@/server/engine/poll-guardrails";
-import * as prReconcileModule from "@/server/engine/pr-reconcile";
 import {
   publishProjectQuotaPolicyPage,
   quotaPolicyWorkColumns,
@@ -108,8 +101,6 @@ import { createExternalFailureUnblockSweepJob } from "@/server/external-failure/
 import { forgeDueAdmission } from "@/server/git/forge-retry";
 import * as installationLifecycleModule from "@/server/git/github-app/installation-lifecycle";
 import type { SyncInstallationInput } from "@/server/git/github-app/installation-sync";
-import * as projectWebhookReconcileModule from "@/server/git/project-webhook-reconcile";
-import { pendingIntegrationChangeQuery } from "@/server/integrations/change-events";
 import { createIntegrationDeliveryFailuresJob } from "@/server/integrations/outbound/delivery-failures";
 import {
   createStagedForgeOutboxDispatchJob,
@@ -149,14 +140,7 @@ import * as recoveryModule from "@/server/task-state/effects/recovery";
 import type { SQL } from "drizzle-orm";
 import { eq, isNull, sql } from "drizzle-orm";
 import type { PgTable } from "drizzle-orm/pg-core";
-import type {
-  DueRow,
-  DueRowColumns,
-  DueRowKey,
-  DueWorkJob,
-  DueWorkOutcome,
-  DueWorkPassJob,
-} from "./due-work";
+import type { DueRow, DueRowColumns, DueRowKey, DueWorkJob, DueWorkOutcome } from "./due-work";
 import {
   claimDueRows,
   completeDueRow,
@@ -255,79 +239,6 @@ export const conversationRetentionColumns = {
   claimUntilColumn: tasks.conversationRetentionClaimUntil,
 };
 
-export const ciReconcileColumns = {
-  table: artifacts,
-  idColumn: artifacts.id,
-  dueColumn: artifacts.ciNextCheckAt,
-  retryAttemptsColumn: artifacts.ciRetryAttempts,
-  retryNotBeforeColumn: artifacts.ciRetryNotBefore,
-  retryLastErrorColumn: artifacts.ciRetryLastError,
-  retryFirstFailedAtColumn: artifacts.ciRetryFirstFailedAt,
-  retryGaveUpAtColumn: artifacts.ciRetryGaveUpAt,
-  claimTokenColumn: artifacts.ciClaimToken,
-  rowLock: "update" as const,
-  claimUntilColumn: artifacts.ciClaimUntil,
-};
-export const mergeabilityRecheckColumns = {
-  externalAdmission: (db: AppDbOrTx, row: typeof artifacts.$inferSelect, options: { now: Date }) =>
-    forgeDueAdmission(db, "artifacts", row.id, options.now),
-  table: artifacts,
-  idColumn: artifacts.id,
-  dueColumn: artifacts.mergeabilityNextCheckAt,
-  retryAttemptsColumn: artifacts.mergeabilityRetryAttempts,
-  retryNotBeforeColumn: artifacts.mergeabilityRetryNotBefore,
-  retryLastErrorColumn: artifacts.mergeabilityRetryLastError,
-  retryFirstFailedAtColumn: artifacts.mergeabilityRetryFirstFailedAt,
-  retryGaveUpAtColumn: artifacts.mergeabilityRetryGaveUpAt,
-  claimTokenColumn: artifacts.mergeabilityClaimToken,
-  rowLock: "update" as const,
-  claimUntilColumn: artifacts.mergeabilityClaimUntil,
-};
-
-export const prReconcileColumns = {
-  externalAdmission: (
-    db: AppDbOrTx,
-    row: typeof prReconciles.$inferSelect,
-    options: { now: Date },
-  ) => forgeDueAdmission(db, "pr_reconciles", row.id, options.now),
-  table: prReconciles,
-  idColumn: prReconciles.id,
-  dueColumn: prReconciles.dueAt,
-  claimTokenColumn: prReconciles.claimToken,
-  rowLock: "update" as const,
-  claimUntilColumn: prReconciles.claimUntil,
-  retryAttemptsColumn: prReconciles.retryAttempts,
-  retryNotBeforeColumn: prReconciles.retryNotBefore,
-  retryLastErrorColumn: prReconciles.retryLastError,
-  retryFirstFailedAtColumn: prReconciles.retryFirstFailedAt,
-  retryGaveUpAtColumn: prReconciles.retryGaveUpAt,
-};
-export function createPrReconcileJob(db: AppDb) {
-  const job = rowJob(db, {
-    name: "pr-reconcile",
-    columns: prReconcileColumns,
-    id: (row) => row.id,
-    token: (row) => row.claimToken,
-    predicate: (now) => repositoryRuntimeNotHeldSql(repositoryReachAccounts.prReconcile, now),
-    concurrency: 2,
-    leaseMs: 180_000,
-    run: async (row, now) => prReconcileModule.runPrReconcile(db, row, now),
-  });
-  return {
-    ...job,
-    // A lost owner-prefix race rolls the claim back with its demand intact; a later poll retries.
-    claim: async (...args: Parameters<typeof job.claim>) => {
-      try {
-        return await job.claim(...args);
-      } catch (error) {
-        if (!(error instanceof Error && prReconcileModule.isPrOwnerSuperseded(error))) throw error;
-        console.info("[pr-reconcile] admission superseded", { reason: "owner" });
-        return [];
-      }
-    },
-  };
-}
-
 export function createProviderMergeBindingRepairJob(db: AppDb) {
   return rowJob(db, {
     name: "provider-merge-binding-repair",
@@ -346,31 +257,6 @@ export function createProviderMergeBindingRepairJob(db: AppDb) {
           console.warn(`[provider-result-repair] ${message}`);
         },
       }),
-  });
-}
-
-export function createCiDemandTransferJob(db: AppDb, deps: { now?: () => Date } = {}) {
-  return rowJob(db, {
-    name: "ci-demand-transfer",
-    columns: ciReconcileColumns,
-    leaseMs: 300_000,
-    id: (row) => row.id,
-    token: (row) => row.ciClaimToken,
-    clock: deps.now,
-    run: async (row, now) =>
-      ciReconcileModule.transferArtifactCiDemand(db, row.id, now, row.ciClaimToken ?? undefined),
-  });
-}
-
-export function createMergeabilityRecheckJob(db: AppDb, deps: { now?: () => Date } = {}) {
-  return rowJob(db, {
-    name: "pr-mergeability-recheck",
-    columns: mergeabilityRecheckColumns,
-    predicate: (now) => repositoryRuntimeNotHeldSql(repositoryReachAccounts.artifact, now),
-    id: (row) => row.id,
-    token: (row) => row.mergeabilityClaimToken,
-    clock: deps.now,
-    run: async (row, now) => mergeabilityRecheckModule.runMergeabilityRecheck(db, row, now),
   });
 }
 
@@ -699,71 +585,6 @@ export function createGithubAppInstallationReconcileJob(
   return { ...job, complete };
 }
 
-export const projectWebhookReconcileColumns = {
-  externalAdmission: (
-    db: AppDbOrTx,
-    row: typeof projectWebhookReconciles.$inferSelect,
-    options: { now: Date },
-  ) => forgeDueAdmission(db, "project_webhook_reconciles", row.projectId, options.now),
-  table: projectWebhookReconciles,
-  idColumn: projectWebhookReconciles.projectId,
-  dueColumn: projectWebhookReconciles.dueAt,
-  retryAttemptsColumn: projectWebhookReconciles.retryAttempts,
-  retryNotBeforeColumn: projectWebhookReconciles.retryNotBefore,
-  retryLastErrorColumn: projectWebhookReconciles.retryLastError,
-  retryFirstFailedAtColumn: projectWebhookReconciles.retryFirstFailedAt,
-  retryGaveUpAtColumn: projectWebhookReconciles.retryGaveUpAt,
-  claimTokenColumn: projectWebhookReconciles.claimToken,
-  rowLock: "update" as const,
-  claimUntilColumn: projectWebhookReconciles.claimUntil,
-};
-
-/** Re-registers project hooks whose registrar no longer matches the selected credential. */
-export function createProjectWebhookReconcileJob(db: AppDb) {
-  return rowJob(db, {
-    name: "project-webhook-reconcile",
-    columns: projectWebhookReconcileColumns,
-    id: (r) => r.projectId,
-    token: (r) => r.claimToken,
-    predicate: (now) =>
-      sql`${scalarHookOwner(sql`${projectWebhookReconciles.projectId}`)} and ${repositoryRuntimeNotHeldSql(repositoryReachAccounts.projectWebhookReconcile, now)}`,
-    pollMs: 5000,
-    concurrency: 2,
-    leaseMs: 120_000,
-    run: async (r, now) =>
-      projectWebhookReconcileModule.reconcileProjectWebhook(db, r.projectId, now),
-  });
-}
-
-/** Turns pending gitlab_bot change events into hook reconcile demand. */
-export function createGitlabBotChangeConsumerJob(db: AppDb): DueWorkPassJob {
-  return {
-    planCases: () => [
-      {
-        key: "gitlab-bot-change-consumer:probe",
-        selectiveOn: ["provider"],
-        build: (db) => pendingIntegrationChangeQuery(db, "gitlab_bot").getSQL(),
-      },
-      {
-        key: "gitlab-bot-change-consumer:claim",
-        selectiveOn: ["provider"],
-        build: () => projectWebhookReconcileModule.claimGitlabBotChangesSql(4),
-      },
-    ],
-    name: "gitlab-bot-change-consumer",
-    pollMs: 2000,
-    concurrency: 1,
-    // Consume only when a change is pending, so an idle poll opens no transaction.
-    claim: async (connection) => {
-      const [pending] = await pendingIntegrationChangeQuery(connection, "gitlab_bot");
-      if (!pending) return { worked: false };
-      // The claim transaction consumes and arms in one write.
-      const consumed = await projectWebhookReconcileModule.consumeGitlabBotChanges(db);
-      return { worked: consumed > 0 };
-    },
-  };
-}
-
 export function createMemoryGraphRefreshJob(db: AppDb, deps: MemoryGraphRefreshDependencies = {}) {
   const columns = {
     table: memoryGraphWork,
@@ -999,6 +820,7 @@ const runtimeSafetyStatement = compiledSql(
       args.runtimeId,
       clock === "bound" ? compiledClockArg(args.now) : undefined,
     ),
+  (clock) => clock,
 );
 
 const runtimeServiceSafetyStatement = compiledSql(
