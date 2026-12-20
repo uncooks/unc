@@ -248,7 +248,7 @@ describePostgres("successful push source authority", () => {
 
       // The saved URL is unchanged; the attachment's identity is not interchangeable.
       await repointer.db.transaction(async (tx) => {
-        await lockProjectRow(tx, fixture.project.id, "update");
+        await lockProjectRow(tx, fixture.project.id, "no key update");
         await tx
           .update(projectGitRemotes)
           .set({ state: "quarantined", isDefault: false })

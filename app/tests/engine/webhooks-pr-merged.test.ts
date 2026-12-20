@@ -89,8 +89,9 @@ function terminalPayload(action: "merged" | "closed", prNumber: number, delivery
 async function applyTerminalPoll(
   db: TestDb,
   taskId: string,
-  payload: Omit<ReturnType<typeof terminalPayload>, "providerPullRequestId"> & {
+  payload: Omit<ReturnType<typeof terminalPayload>, "providerPullRequestId" | "occurredAt"> & {
     providerPullRequestId: string;
+    occurredAt: string;
   },
 ) {
   const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId));
