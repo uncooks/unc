@@ -1,4 +1,3 @@
-import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import { and, eq, sql } from "drizzle-orm";
 import {
   externalFailureBlockedWork as links,
@@ -54,7 +53,7 @@ export async function expireBlockedExternalWork(
 ): Promise<boolean> {
   const [causeId, workKind, workId] = candidate.keys;
   if (!causeId || !workKind || !workId) return false;
-  if (workKind === "forge_ci_head_states" && taskRepositoryExecutionEnabled()) {
+  if (workKind === "forge_ci_head_states") {
     const [sample] = await causeById(tx, causeId);
     if (!sample || !(await tryLockExternalCauseMutation(tx, sample.accountId))) return false;
     const [cause] = await tx
