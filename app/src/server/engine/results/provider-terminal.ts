@@ -18,7 +18,10 @@ import { lockProjectRow } from "@/server/engine/project-row-lock";
 import { type PinnedExecutionRepository } from "@/server/git/task-repository";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { withTerminalLeaseNotificationTransaction } from "@/server/notifications/notifications";
-import { armProviderMergeRepair } from "@/server/scheduler/due-work-producers";
+import {
+  armProviderMergeRepair,
+  bindMemberMergeRepairReceipt,
+} from "@/server/scheduler/due-work-producers";
 import { createHash } from "node:crypto";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -775,12 +778,23 @@ export async function ingestInTransaction(
           taskLock: archive.memberCommandId ? terminalOwner.taskLock : undefined,
         })
       : null;
+  const memberStatus = archive.memberCommandId !== undefined && !archive.afterClose;
+  const applied: { eventId?: string; effectId?: string } = {};
   const terminalIdentity = {
     heldTask: task,
     participantUserId: input.participantUserId,
     commandId: commandId(id),
     ingress: "git_webhook" as const,
     eagerDevNotification: false,
+    memberMerge: memberStatus
+      ? {
+          receiptId: id,
+          applied: (eventId: string, effectId: string) => {
+            applied.eventId = eventId;
+            applied.effectId = effectId;
+          },
+        }
+      : undefined,
     effects: [
       {
         kind: "provider_merge_reconcile" as const,
@@ -809,40 +823,59 @@ export async function ingestInTransaction(
         });
   if (!closed) throw new McpToolError("provider terminal lifecycle owner could not be claimed");
   await archive.afterClose?.(tx);
-  const [terminalEvent] = await tx
-    .select({ id: events.id })
-    .from(events)
-    .where(and(eq(events.taskId, resolved.taskId), eq(events.dedupeKey, lifecycleDedupeKey(id))))
-    .limit(1);
-  if (!terminalEvent) throw new Error("provider terminal lifecycle event is missing");
-  const [effect] = await tx
-    .select({ id: taskEffects.id })
-    .from(taskEffects)
-    .where(
-      and(
-        eq(taskEffects.taskId, resolved.taskId),
-        eq(taskEffects.effectKind, "provider_merge_reconcile"),
-        eq(taskEffects.target, id),
-      ),
-    )
-    .limit(1);
-  await tx
-    .update(providerEventReceipts)
-    .set({
+  const eventId =
+    applied.eventId ??
+    (
+      await tx
+        .select({ id: events.id })
+        .from(events)
+        .where(
+          and(eq(events.taskId, resolved.taskId), eq(events.dedupeKey, lifecycleDedupeKey(id))),
+        )
+        .limit(1)
+    )[0]?.id;
+  if (!eventId) throw new Error("provider terminal lifecycle event is missing");
+  const effectId =
+    applied.effectId ??
+    (
+      await tx
+        .select({ id: taskEffects.id })
+        .from(taskEffects)
+        .where(
+          and(
+            eq(taskEffects.taskId, resolved.taskId),
+            eq(taskEffects.effectKind, "provider_merge_reconcile"),
+            eq(taskEffects.target, id),
+          ),
+        )
+        .limit(1)
+    )[0]?.id;
+  if (memberStatus) {
+    await bindMemberMergeRepairReceipt(tx, {
+      receiptId: id,
       taskId: resolved.taskId,
-      ingressLifecycleSubjectKind: "task",
-      ingressLifecycleEventId: terminalEvent.id,
-      ...(!effect ? { resolution: "ignored" as const, resolvedAt: new Date() } : {}),
-    })
-    .where(eq(providerEventReceipts.id, id));
-  await armProviderMergeRepair(tx, { receiptId: id });
+      eventId,
+      ignored: !effectId,
+    });
+  } else {
+    await tx
+      .update(providerEventReceipts)
+      .set({
+        taskId: resolved.taskId,
+        ingressLifecycleSubjectKind: "task",
+        ingressLifecycleEventId: eventId,
+        ...(!effectId ? { resolution: "ignored" as const, resolvedAt: new Date() } : {}),
+      })
+      .where(eq(providerEventReceipts.id, id));
+    await armProviderMergeRepair(tx, { receiptId: id });
+  }
   const memberCancellation = memberValidationCancellation ? { memberValidationCancellation } : {};
-  if (!effect) {
+  if (!effectId) {
     return {
       ...memberCancellation,
       receiptId: id,
       taskId: resolved.taskId,
-      ingressLifecycleEventId: terminalEvent.id,
+      ingressLifecycleEventId: eventId,
       effectId: null,
       claimedEffect: null,
       replayed: false,
@@ -870,9 +903,13 @@ export async function ingestInTransaction(
     ...memberCancellation,
     receiptId: id,
     taskId: resolved.taskId,
-    ingressLifecycleEventId: terminalEvent.id,
-    effectId: effect.id,
-    claimedEffect: await leaseArmedEffectInTransaction(tx, effect.id),
+    ingressLifecycleEventId: eventId,
+    effectId,
+    claimedEffect: await leaseArmedEffectInTransaction(
+      tx,
+      effectId,
+      memberStatus ? "provider_merge_reconcile" : undefined,
+    ),
     replayed: false,
     applied: true,
     resolution: "pending",

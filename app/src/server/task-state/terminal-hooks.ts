@@ -19,7 +19,7 @@ import {
   terminalReleasableClaimsExistSql,
 } from "@/server/integrations/routing/claim-lifecycle";
 import { markChannelStatusDirty } from "@/server/integrations/outbound/status-snapshot";
-import { and, eq, ne, sql } from "drizzle-orm";
+import { and, eq, exists, ne, sql, type SQL } from "drizzle-orm";
 import type { TaskState } from "@/lib/task-state/state";
 import type { ClosingResult } from "@/lib/lifecycle-events";
 import {
@@ -62,6 +62,7 @@ export async function armTerminalTransactionHooks(
   closingResult?: ClosingResult,
   /** The failed close arms cleanup that reclaims the task's worktrees. */
   worktreesReclaimed = false,
+  projectMemoryMergeMatch = false,
 ): Promise<void> {
   const status = terminalNotificationStatus(state);
   // One applicability probe: a hook whose rows are absent skips its reads.
@@ -103,9 +104,44 @@ export async function armTerminalTransactionHooks(
     });
   }
   if (state.outcome === "success" && facts.unsettledHeads) {
+    const submittedSnapshot = (branch: string | SQL, sha: string | SQL) =>
+      tx
+        .select({ id: taskResults.id })
+        .from(taskResults)
+        .innerJoin(resultAttempts, eq(resultAttempts.id, taskResults.currentAttemptId))
+        .innerJoin(
+          resultItems,
+          and(
+            eq(resultItems.attemptId, resultAttempts.id),
+            eq(resultItems.role, "primary"),
+            eq(resultItems.registeredType, "repository_snapshot"),
+          ),
+        )
+        .where(
+          and(
+            eq(taskResults.taskId, task.id),
+            eq(taskResults.cycle, state.cycle),
+            eq(taskResults.state, "open"),
+            eq(resultAttempts.state, "submitted"),
+            eq(resultItems.snapshotBranch, branch),
+            sql`lower(${resultItems.snapshotHeadSha}) = lower(${sha})`,
+          ),
+        )
+        .limit(1);
     const [receipt] = memoryMergeReceiptId
       ? await tx
-          .select()
+          .select({
+            eventKind: providerEventReceipts.eventKind,
+            eventPayload: providerEventReceipts.eventPayload,
+            matched: projectMemoryMergeMatch
+              ? sql<boolean>`${exists(
+                  submittedSnapshot(
+                    sql`${providerEventReceipts.eventPayload}->>'headBranch'`,
+                    sql`${providerEventReceipts.eventPayload}->>'terminalHeadSha'`,
+                  ),
+                )}`
+              : sql<null>`NULL`,
+          })
           .from(providerEventReceipts)
           .where(eq(providerEventReceipts.id, memoryMergeReceiptId))
       : [];
@@ -113,31 +149,11 @@ export async function armTerminalTransactionHooks(
       receipt?.eventKind === "pull_request_merged"
         ? parseProviderEventPayload(receipt.eventKind, receipt.eventPayload)
         : null;
-    const [matched] = merged
-      ? await tx
-          .select({ id: taskResults.id })
-          .from(taskResults)
-          .innerJoin(resultAttempts, eq(resultAttempts.id, taskResults.currentAttemptId))
-          .innerJoin(
-            resultItems,
-            and(
-              eq(resultItems.attemptId, resultAttempts.id),
-              eq(resultItems.role, "primary"),
-              eq(resultItems.registeredType, "repository_snapshot"),
-            ),
-          )
-          .where(
-            and(
-              eq(taskResults.taskId, task.id),
-              eq(taskResults.cycle, state.cycle),
-              eq(taskResults.state, "open"),
-              eq(resultAttempts.state, "submitted"),
-              eq(resultItems.snapshotBranch, merged.headBranch),
-              sql`lower(${resultItems.snapshotHeadSha}) = lower(${merged.terminalHeadSha})`,
-            ),
-          )
-          .limit(1)
-      : [];
+    const matched =
+      merged &&
+      (projectMemoryMergeMatch
+        ? receipt?.matched
+        : (await submittedSnapshot(merged.headBranch, merged.terminalHeadSha))[0]);
     if (!matched)
       await armMemoryStagePublishDirect(tx, {
         taskId: task.id,
