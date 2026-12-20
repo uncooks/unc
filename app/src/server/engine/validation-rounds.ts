@@ -895,12 +895,14 @@ export interface ReadValidationCancellationOwnerHints {
  * `known` is the caller's already-read live round witness for `taskId`; it is
  * reused when its policy selects the same owners as an invalidation.
  * `knownGoalTaskId` is the task's goal read by the caller in the same discovery.
+ * The joined projection changes only the unlocked discovery reads.
  */
 export async function readResultInvalidationOwners(
   db: AppDb | Tx,
   taskId: string,
   known?: ValidationCancellationRequest | null,
   knownGoalTaskId?: string | null,
+  options?: { projectOwners: boolean },
 ): Promise<ResultInvalidationOwners> {
   const request =
     known !== undefined &&
@@ -912,7 +914,9 @@ export async function readResultInvalidationOwners(
         });
   // A round that settles between these unlocked reads has no owners left to
   // lock. The fence rediscovers under its task lock and retries on a change.
-  const discovery = request ? await tryReadValidationCancellationOwnerHints(db, request) : null;
+  const discovery = request
+    ? await tryReadValidationCancellationOwnerHints(db, request, options?.projectOwners)
+    : null;
   const hints = discovery && "owners" in discovery ? discovery.owners : null;
   if (hints && request) {
     // The hints' prefix already carries the goal task.

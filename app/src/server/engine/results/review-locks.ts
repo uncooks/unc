@@ -158,6 +158,12 @@ export async function prepareResultReviewTransaction(
     input.taskId,
     input.decision === "accept" ? cancellationRequest : undefined,
     task ? (task.goalTaskId ?? null) : undefined,
+    {
+      projectOwners:
+        input.decision === "accept" &&
+        input.actorUserId !== undefined &&
+        input.publicationAdmission === undefined,
+    },
   );
   addOwners(ownOwners);
   const ownCancellationHints =
