@@ -3,6 +3,7 @@ import { eq, sql } from "drizzle-orm";
 import {
   accounts,
   projects,
+  projectGitRemotes,
   externalFailureCredentialEpochs,
   externalFailureCauses,
   externalFailureBlockedWork,
@@ -47,6 +48,7 @@ import {
   RepositoryIdLookupUnavailableError,
   RepositoryIdentityPreparationError,
 } from "@/server/git/errors";
+import { repositoryCoordinates } from "@/server/git/repo-url";
 import { RuntimeRequiredError } from "@/server/git/runtime-required";
 import { publicExternalFailure } from "@/server/external-failure/surfacing";
 import { instrumentPgliteStatements, createTestDatabase, destroyTestDatabase } from "../helpers/db";
@@ -81,6 +83,34 @@ beforeEach(async () => {
 afterEach(async () => {
   await destroyTestDatabase(fixture.pglite);
 });
+
+async function addUrlWitness(
+  projectId: string,
+  accountId: string,
+  repoUrl: string,
+  generation?: string,
+) {
+  await fixture.db.insert(projects).values({ id: projectId, slug: projectId, accountId });
+  const remoteId = projectId + "-remote";
+  await fixture.db.insert(projectGitRemotes).values({
+    id: remoteId,
+    projectId,
+    accountId,
+    ...repositoryCoordinates(repoUrl),
+    name: "origin",
+    defaultBranch: "main",
+    state: "quarantined",
+    forgeAutomationEpoch: generation,
+  });
+  return remoteId;
+}
+
+function verifyIdentity(remoteId: string, forgeRepoId: string) {
+  return fixture.db
+    .update(projectGitRemotes)
+    .set({ state: "attached", forgeRepoId })
+    .where(eq(projectGitRemotes.id, remoteId));
+}
 
 describe("external failure policy", () => {
   it.each([
@@ -343,16 +373,8 @@ describe("external failure policy", () => {
     "captures canonical %s repository provenance in its single admission read",
     async (provider, repoUrl, canonicalUrl) => {
       const account = await seedAccount(fixture.db, { slug: `provenance-${provider}` });
-      const project = {
-        id: `provenance-${provider}`,
-        slug: "provenance",
-        accountId: account.id,
-        repoUrl,
-        gitProvider: provider,
-        defaultBranch: "main",
-        forgeAutomationEpoch: "scope-generation",
-      };
-      await fixture.db.insert(projects).values(project);
+      const projectId = `provenance-${provider}`;
+      const remoteId = await addUrlWitness(projectId, account.id, repoUrl, "scope-generation");
       const counter = createSqlStatementCounter();
       const restore = instrumentPgliteStatements(fixture.pglite, counter);
       try {
@@ -377,7 +399,7 @@ describe("external failure policy", () => {
                           admission: externalAdmissionObservationSql(key),
                         })
                         .from(projects)
-                        .where(eq(projects.id, project.id))
+                        .where(eq(projects.id, projectId))
                     )[0]?.admission,
                     "folded repository admission",
                   ),
@@ -389,11 +411,12 @@ describe("external failure policy", () => {
                   },
                 );
           expect(admission.repositoryScope).toEqual({
-            projectId: project.id,
+            projectId,
+            remoteId,
             accountId: account.id,
             provider,
             canonicalUrl,
-            projectScopeGeneration: "scope-generation",
+            remoteScopeGeneration: "scope-generation",
             forgeRepoId: null,
           });
           expect(counter.counts()).toMatchObject({
@@ -416,16 +439,7 @@ describe("external failure policy", () => {
       const account = await seedAccount(fixture.db, { slug: `shared-url-${mode}` });
       const repoUrl = "https://github.com/shared/repository.git";
       const projectIds = ["shared-url-a", "shared-url-b"] as const;
-      for (const id of projectIds)
-        await fixture.db.insert(projects).values({
-          id,
-          slug: id,
-          accountId: account.id,
-          repoUrl,
-          gitProvider: "github",
-          defaultBranch: "main",
-          forgeAutomationEpoch: `generation-${id}`,
-        });
+      for (const id of projectIds) await addUrlWitness(id, account.id, repoUrl, `generation-${id}`);
       const sharedKey: ExternalCauseKey = {
         accountId: account.id,
         system: "github",
@@ -495,7 +509,7 @@ describe("external failure policy", () => {
       if (!["aggregate", "selected-null"].includes(mode))
         expect(admission.repositoryScope).toMatchObject({
           projectId: projectIds[0],
-          projectScopeGeneration: `generation-${projectIds[0]}`,
+          remoteScopeGeneration: `generation-${projectIds[0]}`,
         });
       if (["selected", "selected-null"].includes(mode)) {
         expect(admission.integrationId).toBe(
@@ -549,14 +563,7 @@ describe("external failure policy", () => {
   it("promotes raw git URL failure evidence using captured forge provenance", async () => {
     const account = await seedAccount(fixture.db, { slug: "raw-git-provenance" });
     const repoUrl = "https://github.com/A/Raw.git";
-    await fixture.db.insert(projects).values({
-      id: "raw-git-project",
-      slug: "raw-git",
-      accountId: account.id,
-      repoUrl,
-      gitProvider: "github",
-      defaultBranch: "main",
-    });
+    const remoteId = await addUrlWitness("raw-git-project", account.id, repoUrl);
     const repairKey: ExternalCauseKey = {
       accountId: account.id,
       system: "github",
@@ -573,10 +580,7 @@ describe("external failure policy", () => {
     expect(raw.repositoryScope?.provider).toBe("github");
     await record(externalFailureReport(raw, failure), start);
     const repair = await externalCauseGate(fixture.db, repairKey);
-    await fixture.db
-      .update(projects)
-      .set({ forgeRepoId: "7" })
-      .where(eq(projects.id, "raw-git-project"));
+    await verifyIdentity(remoteId, "7");
     expect(
       await promoteRepositoryUrlCauses(fixture.db, {
         accountId: account.id,
@@ -612,14 +616,11 @@ describe("external failure policy", () => {
       workKind: "forge_review_request:request_reviewers",
       scopeKey: "repo-url:github.com/a/b",
     };
-    await fixture.db.insert(projects).values({
-      id: "promotion-project",
-      slug: "repo",
-      accountId: account.id,
-      repoUrl: "https://github.com/A/B.git",
-      gitProvider: "github",
-      defaultBranch: "main",
-    });
+    const remoteId = await addUrlWitness(
+      "promotion-project",
+      account.id,
+      "https://github.com/A/B.git",
+    );
     await record(
       externalFailureReport(await externalCauseGate(fixture.db, scoped, { now: start }), failure),
       start,
@@ -629,10 +630,7 @@ describe("external failure policy", () => {
       { ...scoped, workKind: "forge_repository_id_repair:probe" },
       { now: start },
     );
-    await fixture.db
-      .update(projects)
-      .set({ forgeRepoId: "7" })
-      .where(eq(projects.id, "promotion-project"));
+    await verifyIdentity(remoteId, "7");
     await promoteRepositoryUrlCauses(fixture.db, {
       accountId: account.id,
       credentialKey: scoped.credentialKey,

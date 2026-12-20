@@ -1,22 +1,13 @@
+import { CoverageChangedError } from "@/server/git/coverage-changed-error";
+import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";
+import type { ForgeFrozenAuthority } from "@/server/integrations/forge/contracts";
+import { eq } from "drizzle-orm";
 import { createRemoteGithubAppInstallationReceiver } from "@/server/git/github-app/remote-webhook-fanout";
-import { createForgeRemoteIngress } from "@/server/integrations/forge/remote-ingress";
 import {
   accountGithubAppRouter,
   setAccountGithubAppDepsForTests,
 } from "@/server/trpc/routers/account-github-app";
 import { credentialAccountTokenRef } from "@/server/app-secrets/credential-accounts";
-import { processIntegrationDelivery } from "@/server/integrations/routing/processor";
-import { provisionTestAccountKeys, seedProjectGitToken } from "../helpers/secrets";
-import * as connections from "@/server/git/connection";
-import * as forgeAuthority from "@/server/integrations/forge/authority";
-import type { ForgeFrozenAuthority } from "@/server/integrations/forge/contracts";
-import { lockForgeStateAuthorities } from "@/server/integrations/forge/state-facts";
-import { seedGitlabBot } from "../helpers/fake-gitlab-bot";
-import { forgeGithubComment } from "../helpers/forge-routing";
-import * as forgeIngress from "@/server/integrations/forge/ingress";
-import type { CoverageFence } from "@/lib/connection-label";
-import { githubWebhookPayload, gitlabWebhookPayload } from "../helpers/fake-forge-webhooks";
-import * as webhookIngest from "@/server/git/webhook-ingest";
 import { createHash, createHmac } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { encryptAppSecret, encryptGithubAppSecret } from "@/server/app-secrets";
@@ -33,7 +24,13 @@ import {
 } from "@/server/git/github-app/installation-lifecycle";
 import { syncInstallation } from "@/server/git/github-app/installation-sync";
 import { insertProjectRemote, readProjectRemote } from "@/server/git/project-remotes";
-import { instanceSettings, projects } from "@/server/db/schema";
+import {
+  accountIntegrationProjects,
+  accountIntegrations,
+  instanceSettings,
+  projectGitRemotes,
+  projects,
+} from "@/server/db/schema";
 import { executeDueWorkItem } from "@/server/scheduler/due-work";
 import { createGithubAppInstallationReconcileJob } from "@/server/scheduler/due-work-jobs";
 import {
@@ -61,7 +58,6 @@ import {
   createPostgresTestEnv,
   describePostgres,
   gateBeforeCommit,
-  instrumentPostgresPool,
   settleState,
   type PostgresSession,
   type PostgresTestEnv,
@@ -122,7 +118,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     message: ReturnType<typeof signed>,
     headers: { event: string; id: string },
     syncHooks?: Parameters<typeof syncInstallation>[1]["hooks"],
-    native = false,
+    receiveInstallation?: ReturnType<typeof createRemoteGithubAppInstallationReceiver>,
   ) {
     return handleGithubAppWebhook(
       new Request("https://unc.test/api/webhooks/github-app", {
@@ -138,13 +134,66 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       {
         db: db(session),
         syncHooks,
-        receiveInstallation: native
-          ? createRemoteGithubAppInstallationReceiver({ consumer: createForgeRemoteIngress() })
-          : undefined,
+        receiveInstallation,
         github: github.deps,
         loadCredentials: () => Promise.resolve(FAKE_GITHUB_APP_CREDENTIALS),
       },
     );
+  }
+
+  async function seedTargetFence() {
+    await bindSeed();
+    const [bound] = await db(keeper)
+      .select({ id: accountIntegrations.id })
+      .from(accountIntegrations)
+      .where(eq(accountIntegrations.externalId, "42"));
+    if (!bound) throw Error("missing installation");
+    const owner = { accountId: "gh-account", projectId: "b-target" };
+    await db(keeper)
+      .update(accountIntegrations)
+      .set({ accessMode: "selected_projects" })
+      .where(eq(accountIntegrations.id, bound.id));
+    await db(keeper)
+      .insert(projects)
+      .values({ id: owner.projectId, slug: owner.projectId, accountId: owner.accountId });
+    await db(keeper)
+      .insert(accountIntegrationProjects)
+      .values({ ...owner, accountIntegrationId: bound.id });
+    await db(keeper).transaction((tx) =>
+      insertProjectRemote(tx, {
+        ...owner,
+        repoUrl: `https://github.com/${A.fullName}`,
+        origin: "https://github.com",
+        gitProvider: "github",
+        forgeRepoId: String(A.id),
+        state: "attached",
+        defaultBranch: "main",
+      }),
+    );
+  }
+
+  async function freeze(projectId: string): Promise<ForgeFrozenAuthority> {
+    const [remote] = await db(keeper)
+      .select()
+      .from(projectGitRemotes)
+      .where(eq(projectGitRemotes.projectId, projectId));
+    if (!remote) throw Error("missing attachment");
+    const authority = await prepareForgeRemoteAuthority(db(keeper), {
+      accountId: remote.accountId,
+      projectId,
+      remoteId: remote.id,
+    });
+    if (authority?.config.via !== "installation") throw Error("missing exact App grant");
+    return {
+      accountId: authority.accountId,
+      provider: authority.provider,
+      config: authority.config,
+      repository: authority.repository,
+      lifecycleRevision: authority.anchor.lifecycleRevision,
+      accessRevision: authority.anchor.accessRevision,
+      secretId: null,
+      secretUpdatedAt: null,
+    };
   }
 
   async function installationRow() {
@@ -233,13 +282,10 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       };
     }
     const zero = (session: { db: AppDb }, id: string, event = "push") =>
-      deliver(
-        session,
-        lifecycle("push", { repository: { id: 7, full_name: "acme/api" } }),
-        { id, event },
-        undefined,
-        true,
-      );
+      deliver(session, lifecycle("push", { repository: { id: 7, full_name: "acme/api" } }), {
+        id,
+        event,
+      });
     async function selected() {
       const [row] = await keeper.query<{ id: string }>(
         "select id from account_integrations where external_id='42'",
@@ -503,7 +549,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
             state = await snapshot();
           resume.release();
           await expect(operation).rejects.toBeInstanceOf(
-            mode === "rebound" ? connections.CoverageChangedError : GithubAppTokenRefusedError,
+            mode === "rebound" ? CoverageChangedError : GithubAppTokenRefusedError,
           );
           expect(installationFetches()).toBe(reads + (mode === "current" ? 1 : 0));
           expect(await snapshot()).toEqual(state);
@@ -838,21 +884,15 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
         keeper.query("select * from webhook_deliveries where delivery_id='inline-expiry'");
       const demand = () => keeper.query("select * from github_app_installation_reconciles");
       await second.query("begin");
-      const running = deliver(
-        first,
-        message,
-        headers,
-        {
-          afterSnapshot: async () => {
-            await second.query(
-              mode === "partial"
-                ? "select id from project_git_remotes for update"
-                : "select installation_id from github_app_installation_reconciles for update",
-            );
-          },
+      const running = deliver(first, message, headers, {
+        afterSnapshot: async () => {
+          await second.query(
+            mode === "partial"
+              ? "select id from project_git_remotes for update"
+              : "select installation_id from github_app_installation_reconciles for update",
+          );
         },
-        true,
-      );
+      });
       let admitted, pending;
       try {
         expect(await env.waitUntilBlocked(first, { operation: running })).toContain(second.pid);
@@ -873,7 +913,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
         "update webhook_deliveries set lease_until=now()-interval '1 second' where delivery_id='inline-expiry'",
       );
       github.setIntercept(() => undefined);
-      expect((await deliver(first, message, headers, undefined, true)).status).toBe(200);
+      expect((await deliver(first, message, headers)).status).toBe(200);
       expect(await receipt()).toMatchObject([{ status: "done" }]);
     },
   );
@@ -1032,7 +1072,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       const receipt = () =>
         keeper.query("select * from webhook_deliveries where delivery_id='late-metadata'");
       const binding = await installationRow();
-      const running = deliver(first, message, headers, undefined, true);
+      const running = deliver(first, message, headers);
       let admitted;
       try {
         expect(await env.waitUntilBlocked(first, { operation: running })).toContain(second.pid);
@@ -1051,7 +1091,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
         "update webhook_deliveries set lease_until=now()-interval '1 second' where delivery_id='late-metadata'",
       );
       github.setIntercept(({ path }) => (path === "/app" ? metadata() : undefined));
-      expect((await deliver(first, message, headers, undefined, true)).status).toBe(200);
+      expect((await deliver(first, message, headers)).status).toBe(200);
       expect(await cause()).toMatchObject([{ failure_count: 0 }]);
     },
   );
@@ -1893,551 +1933,74 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     await env.destroy();
   });
 
-  async function seedTargetFence() {
+  it("admits matching attachments but not a sibling with another repository ID", async () => {
     await bindSeed();
-    await keeper.query(`INSERT INTO projects (id,slug,account_id,repo_url,default_branch,git_provider,forge_repo_id)
-      SELECT id,id,'gh-account','https://github.com/acme/api','main','github','7'
-      FROM unnest(ARRAY['a-sibling','b-target']) AS id`);
-    const [fence] = await keeper.query<CoverageFence>(
-      `UPDATE account_integrations SET access_mode='selected_projects', access_revision=access_revision+1
-       WHERE provider='github_app' RETURNING id AS "integrationId", access_revision AS "accessRevision", lifecycle_revision AS "lifecycleRevision"`,
+    const [bound] = await keeper.query<{ id: string }>(
+      "select id from account_integrations where external_id='42'",
     );
-    if (!fence) throw new Error("missing installation");
+    if (!bound) throw Error("missing installation");
     await keeper.query(
-      `INSERT INTO account_integration_projects (account_id,account_integration_id,project_id)
-      SELECT account_id,$1,id FROM projects WHERE account_id='gh-account'`,
-      [fence.integrationId],
+      "update account_integrations set access_mode='selected_projects' where id=$1",
+      [bound.id],
     );
-    return fence;
-  }
-
-  async function freeze(projectId: string, repo = A) {
-    const authority = await forgeAuthority.freezeForgeConnection(keeper.db, {
-      accountId: "gh-account",
-      projectId,
-      provider: "github",
-      repository: {
-        host: "github.com",
-        id: String(repo.id),
-        fullPath: repo.fullName,
-        url: `https://github.com/${repo.fullName}`,
+    const owner = { accountId: "gh-account", projectId: "fanout-target" };
+    await db(keeper)
+      .insert(projects)
+      .values({ ...owner, id: owner.projectId, slug: "fanout-target" });
+    await keeper.query(
+      `insert into account_integration_projects(account_id,account_integration_id,project_id)
+       values ($1,$2,$3)`,
+      [owner.accountId, bound.id, owner.projectId],
+    );
+    const refs = await db(keeper).transaction(async (tx) => {
+      const insert = (repo: typeof A, name: string) =>
+        insertProjectRemote(tx, {
+          ...owner,
+          name,
+          repoUrl: `https://github.com/${repo.fullName}`,
+          origin: "https://github.com",
+          gitProvider: "github",
+          forgeRepoId: String(repo.id),
+          defaultBranch: "main",
+          state: "attached",
+        });
+      return [await insert(A, "origin"), await insert(B, "sibling")] as const;
+    });
+    const admitted: string[] = [];
+    const receiver = createRemoteGithubAppInstallationReceiver({
+      consumer: (_tx, item) => {
+        admitted.push(item.input.target.remoteId);
+        return Promise.resolve("admitted");
       },
     });
-    if (!authority) throw new Error(`Missing Forge authority for ${projectId}`);
-    return authority;
-  }
-
-  async function recordStateRevalidation(authorities: ForgeFrozenAuthority[]) {
-    const observed = instrumentPostgresPool(first.db.$client);
-    observed.start();
-    try {
-      const locked = await first.db.transaction((tx) => lockForgeStateAuthorities(tx, authorities));
-      const prefix = observed.queries.findIndex(
-        (q) => q.sql.includes('from "projects"') && /for no key update$/i.test(q.sql),
-      );
-      expect(prefix).toBeGreaterThanOrEqual(0);
-      expect(observed.queries[prefix]?.sql).not.toContain("ranked");
-      return {
-        ids: locked.map((row) => row.id),
-        statements: observed.queries.slice(prefix + 1).filter((q) => q.kind === "statement"),
-      };
-    } finally {
-      observed.restore();
-    }
-  }
-
-  it("resolves every held state project once, including beside a stale PAT authority", async () => {
-    const fence = await seedTargetFence();
-    const installation = await freeze("a-sibling");
-    expect(installation.config.via).toBe("installation");
-    await keeper.query(`INSERT INTO projects (id,slug,account_id,repo_url,default_branch,git_provider,forge_repo_id)
-      VALUES ('c-pat','c-pat','gh-account','https://github.com/acme/api','main','github','7')`);
-    await provisionTestAccountKeys(keeper.db, "gh-account");
-    await seedProjectGitToken(keeper.db, { accountId: "gh-account", projectId: "c-pat" });
-    const pat = await freeze("c-pat");
-    expect(pat.config.via).toBe("pat");
-
-    const check = async (authorities: ForgeFrozenAuthority[], ids: string[], secrets: number) => {
-      const result = await recordStateRevalidation(authorities);
-      expect(result.ids).toEqual(ids);
-      expect(result.statements).toHaveLength(secrets + 1);
-      expect(
-        result.statements
-          .slice(0, -1)
-          .every((q) => q.sql.includes('from "secrets"') && q.sql.endsWith("for share")),
-      ).toBe(true);
-      expect(result.statements.at(-1)?.sql).toContain("SELECT tg.idx");
-    };
-    await check([installation], ["a-sibling", "b-target"], 0);
-    await check([pat], ["c-pat"], 1);
-    await check([installation, pat, pat], ["a-sibling", "b-target", "c-pat"], 1);
-    await check([{ ...installation, lifecycleRevision: -1 }, pat], ["c-pat"], 1);
-    await check([installation, { ...pat, secretUpdatedAt: null }], ["a-sibling", "b-target"], 0);
-    await keeper.query(
-      "DELETE FROM account_integration_projects WHERE account_integration_id=$1 AND project_id='b-target'",
-      [fence.integrationId],
-    );
-    await check([installation], ["a-sibling"], 0);
-    await keeper.query("UPDATE projects SET forge_repo_id='999' WHERE id='c-pat'");
-    await check([installation, pat], ["a-sibling"], 0);
-  });
-
-  it("admits webhook transport without ranking the ownership row, but refuses checkout-blocked state work", async () => {
-    const fence = await seedTargetFence();
-    const authority = await freeze("b-target");
-    await keeper.query(`INSERT INTO project_branch_rules
-      (project_id,repo_url,git_provider,branch,requires_signed_commits,checked_at)
-      SELECT id,repo_url,git_provider,default_branch,true,now() FROM projects WHERE id='b-target'`);
-    const observed = instrumentPostgresPool(first.db.$client);
-    observed.start();
-    try {
-      expect((await webhookIngest.ingestProjectWebhook(first.db, ciInput(fence))).outcome).toBe(
-        "done",
-      );
-      const lock = observed.queries.find((q) =>
-        q.sql.includes('order by "projects"."id" asc for share'),
-      );
-      expect(lock).toBeDefined();
-      expect(lock?.sql).not.toContain("ranked");
-    } finally {
-      observed.restore();
-    }
-    expect((await recordStateRevalidation([authority])).ids).toEqual(["a-sibling"]);
-  });
-
-  it("observes an unrelated installation's coverage change at the batch connection read", async () => {
-    await seedTargetFence();
-    await keeper.query(`UPDATE projects SET repo_url='https://github.com/acme/web', forge_repo_id='8'
-      WHERE id='b-target'`);
-    const a = await freeze("a-sibling");
-    const b = await freeze("b-target", B);
-    await keeper.query(`INSERT INTO account_integrations
-      (id,account_id,provider,external_id,display_name,access_mode,config,coverage)
-      SELECT 'other-app',account_id,provider,'43','Other installation','all_projects',config,'[]'::jsonb
-      FROM account_integrations WHERE external_id='42'`);
-    const initial = await recordStateRevalidation([a, b]);
-    expect(initial.ids).toEqual(["a-sibling", "b-target"]);
-    expect(initial.statements).toHaveLength(1);
-    const resolve = connections.resolveProjectConnections;
-    let changed = false;
-    const observe = vi
-      .spyOn(connections, "resolveProjectConnections")
-      .mockImplementationOnce(async (tx, projects) => {
-        expect(projects.map((project) => project.id)).toEqual(["a-sibling", "b-target"]);
-        await second.query(
-          "UPDATE account_integrations SET coverage=$1::jsonb WHERE id='other-app'",
-          [JSON.stringify([{ repoId: "8", fullName: "acme/web", key: "acme/web" }])],
-        );
-        changed = true;
-        return resolve(tx, projects);
-      });
-    try {
-      expect((await recordStateRevalidation([a, b])).ids).toEqual(["a-sibling"]);
-      expect(changed).toBe(true);
-    } finally {
-      observe.mockRestore();
-    }
-  });
-
-  function ciInput(
-    fence: CoverageFence,
-    checkRunId = 201,
-  ): webhookIngest.ProjectWebhookIngestInput {
-    const payload = githubWebhookPayload("check_run", { checkRunId });
-    return {
-      project: {
-        id: "b-target",
-        accountId: "gh-account",
-        repoUrl: "https://github.com/acme/api",
-        gitProvider: "github",
-        forgeRepoId: "7",
-        candidateRepoId: "7",
-      },
-      route: "app",
-      event: "check_run",
-      deliveryId: `ci-${String(checkRunId)}`,
-      payload,
-      payloadHash: signed(payload).sha,
-      fence,
-    };
-  }
-
-  const storedFacts = () =>
-    env.readCommitted<{ occurrence_id: string }>(
-      "SELECT occurrence_id FROM integration_inbox WHERE event_class='provider_state_fact' ORDER BY occurrence_id",
-    );
-
-  it("admits independent CI facts beside a runtime-owned project reader but fences project edits", async () => {
-    const fence = await seedTargetFence();
-    await keeper.query(`INSERT INTO runtimes (id,account_id,name,api_key_hash,status)
-      VALUES ('rt','gh-account','rt','hash','offline')`);
-    await second.query("SET lock_timeout='2s'");
-    const gate = gateBeforeCommit(first, [], "outcome");
-    const parked = webhookIngest.ingestProjectWebhook(gate.db, ciInput(fence));
-    const observed = Promise.allSettled([parked]);
-    try {
-      await Promise.race([gate.entered, parked]);
-      expect(
-        (await webhookIngest.ingestProjectWebhook(second.db, ciInput(fence, 202))).outcome,
-      ).toBe("done");
-      expect(await storedFacts()).toHaveLength(1);
-      await second.query("BEGIN");
-      try {
-        expect(await second.query("SELECT id FROM runtimes WHERE id='rt' FOR SHARE")).toHaveLength(
-          1,
-        );
-        expect(
-          await second.query("SELECT id FROM projects WHERE id='b-target' FOR SHARE NOWAIT"),
-        ).toHaveLength(1);
-      } finally {
-        await second.query("ROLLBACK");
-      }
-      const edit = third.query("UPDATE projects SET default_branch='next' WHERE id='b-target'");
-      const drained = Promise.allSettled([edit]);
-      try {
-        expect(await env.waitUntilBlocked(third, { operation: edit })).toContain(first.pid);
-      } finally {
-        gate.release();
-        await drained;
-      }
-      await edit;
-      expect((await parked).outcome).toBe("done");
-      expect(new Set((await storedFacts()).map((row) => row.occurrence_id)).size).toBe(2);
-    } finally {
-      gate.release();
-      await observed;
-    }
-  });
-
-  it.each(["project", "grant"] as const)(
-    "admits the target CI fact while only its sibling %s is write-locked",
-    async (row) => {
-      const fence = await seedTargetFence();
-      await first.query("BEGIN");
-      try {
-        await first.query(
-          row === "project"
-            ? "SELECT id FROM projects WHERE id='a-sibling' FOR NO KEY UPDATE"
-            : "SELECT project_id FROM account_integration_projects WHERE project_id='a-sibling' FOR UPDATE",
-        );
-        await second.query("SET lock_timeout='2s'");
-        expect((await webhookIngest.ingestProjectWebhook(second.db, ciInput(fence))).outcome).toBe(
-          "done",
-        );
-        expect(await storedFacts()).toHaveLength(1);
-      } finally {
-        await first.query("ROLLBACK");
-      }
-    },
-  );
-
-  it("queues on a revoked target grant and rejects the stale CI fact", async () => {
-    const fence = await seedTargetFence();
-    await first.query("BEGIN");
-    await first.query("DELETE FROM account_integration_projects WHERE project_id='b-target'");
-    const ingest = webhookIngest.ingestProjectWebhook(second.db, ciInput(fence));
-    const drained = Promise.allSettled([ingest]);
-    try {
-      expect(await env.waitUntilBlocked(second, { operation: ingest })).toContain(first.pid);
-    } finally {
-      await first.query("COMMIT");
-      await drained;
-    }
-    expect((await ingest).outcome).toBe("rejected");
-    expect(await storedFacts()).toHaveLength(0);
-  });
-
-  it("rediscovers the full sorted batch when a lower-ID sibling attaches during comment admission", async () => {
-    const input = {
-      ...ciInput(await seedTargetFence()),
-      event: "issue_comment",
-      payload: forgeGithubComment(),
-      appSlug: "unc",
-    };
-    await keeper.query(
-      "UPDATE projects SET forge_repo_id='9', repo_url='https://github.com/acme/docs' WHERE id='a-sibling'",
-    );
-    const prepare = vi.spyOn(forgeIngress, "prepareForgeIngress");
-    await first.query("BEGIN");
-    await first.query("SELECT id FROM projects WHERE id='b-target' FOR NO KEY UPDATE");
-    const ingest = webhookIngest.ingestProjectWebhook(second.db, input);
-    const drained = Promise.allSettled([ingest]);
-    try {
-      expect(await env.waitUntilBlocked(second, { operation: ingest })).toContain(first.pid);
-      await keeper.query(
-        "UPDATE projects SET forge_repo_id='7', repo_url='https://github.com/acme/api' WHERE id='a-sibling'",
-      );
-    } finally {
-      await first.query("ROLLBACK");
-      await drained;
-    }
-    expect((await ingest).outcome).toBe("done");
-    expect(prepare).toHaveBeenCalledTimes(2);
-    expect(await env.readCommitted("SELECT id FROM integration_inbox")).toHaveLength(1);
-  });
-
-  it("prelocks a repointed canonical comment owner before the HTTP target", async () => {
-    const input = {
-      ...ciInput(await seedTargetFence()),
-      event: "issue_comment",
-      payload: forgeGithubComment(),
-      appSlug: "unc",
-    };
-    // Only the sibling is bound when the comment first selects its destination.
-    await keeper.query(
-      "UPDATE projects SET repo_url='https://github.com/acme/docs',forge_repo_id='9' WHERE id='b-target'",
-    );
-    const original = { ...input, project: { ...input.project, id: "a-sibling" } };
-    expect((await webhookIngest.ingestProjectWebhook(first.db, original)).outcome).toBe("done");
-    expect(
-      await env.readCommitted("SELECT create_project_id FROM integration_inbox_deliveries"),
-    ).toEqual([{ create_project_id: "a-sibling" }]);
-    await keeper.query(
-      "UPDATE projects SET repo_url='https://github.com/acme/api',forge_repo_id='7' WHERE id='b-target'",
-    );
-    await keeper.query(
-      "UPDATE projects SET repo_url='https://github.com/acme/docs',forge_repo_id='9' WHERE id='a-sibling'",
-    );
-    const edit = {
-      ...input,
-      payload: { ...forgeGithubComment("edited body"), action: "edited" },
-      deliveryId: "edited-comment",
-    };
-    await first.query("BEGIN");
-    await first.query("SELECT id FROM projects WHERE id='a-sibling' FOR NO KEY UPDATE");
-    const ingest = webhookIngest.ingestProjectWebhook(second.db, edit);
-    const drained = Promise.allSettled([ingest]);
-    try {
-      expect(await env.waitUntilBlocked(second, { operation: ingest })).toContain(first.pid);
-      expect(
-        await third.query("SELECT id FROM projects WHERE id='b-target' FOR NO KEY UPDATE NOWAIT"),
-      ).toHaveLength(1);
-    } finally {
-      await first.query("ROLLBACK");
-      await drained;
-    }
-    expect((await ingest).outcome).toBe("done");
-    expect(
-      await env.readCommitted("SELECT create_project_id FROM integration_inbox_deliveries"),
-    ).toEqual([{ create_project_id: "a-sibling" }, { create_project_id: "a-sibling" }]);
-  });
-
-  it.each(["ambiguous", "repoint"] as const)(
-    "revalidates project URL facts with an eligible sibling when target becomes %s",
-    async (change) => {
-      const repoUrl = "https://gitlab.test/acme/api";
-      await keeper.query(
-        `INSERT INTO projects (id,slug,account_id,repo_url,default_branch,git_provider,forge_repo_id)
-      SELECT id,id,'gh-account',$1,'main','gitlab','7' FROM unnest(ARRAY['a-sibling','b-target']) AS id`,
-        [repoUrl],
-      );
-      const bot = {
-        accountId: "gh-account",
-        host: "gitlab.test",
-        memberships: [{ kind: "group" as const, path: "acme", accessLevel: 30 }],
-      };
-      await provisionTestAccountKeys(keeper.db, "gh-account");
-      await seedGitlabBot(keeper.db, bot);
-      const input: webhookIngest.ProjectWebhookIngestInput = {
-        project: {
-          id: "b-target",
-          accountId: "gh-account",
-          gitProvider: "gitlab",
-          repoUrl,
-          forgeRepoId: "7",
-        },
-        route: "project",
-        event: "Pipeline Hook",
-        payload: gitlabWebhookPayload("Pipeline Hook"),
-        deliveryId: "pipeline",
-        payloadHash: "a".repeat(64),
-      };
-      const forge = await forgeIngress.prepareForgeIngress(first.db, input);
-      expect(forge.occurrences).toHaveLength(1);
-      if (change === "ambiguous") {
-        await seedGitlabBot(keeper.db, { ...bot, botUserId: "902", grants: ["b-target"] });
-        expect((await forgeIngress.prepareForgeIngress(first.db, input)).authority).toBeNull();
-      } else
-        await keeper.query(
-          "UPDATE projects SET forge_repo_id='9', repo_url='https://gitlab.test/acme/docs' WHERE id='b-target'",
-        );
-      expect(
-        (
-          await first.db.transaction((tx) =>
-            webhookIngest.ingestInTransaction(tx, input, { forge }),
-          )
-        ).outcome,
-      ).toBe(change === "ambiguous" ? "done" : "rejected");
-      expect(await storedFacts()).toHaveLength(change === "ambiguous" ? 1 : 0);
-    },
-  );
-
-  it.each(["revoke", "repoint"] as const)(
-    "revalidates App fan-out after %s commits between selection and ingest",
-    async (change) => {
-      await bindSeed();
-      await keeper.query(`INSERT INTO projects (id,slug,account_id,repo_url,default_branch,git_provider,forge_repo_id)
-      VALUES ('fanout-project','fanout-project','gh-account','https://github.com/acme/api','main','github','7')`);
-      const selected = barrier();
-      const release = barrier();
-      const ingest = webhookIngest.ingestProjectWebhook;
-      vi.spyOn(webhookIngest, "ingestProjectWebhook").mockImplementation(
-        async (connection, input) => {
-          selected.release();
-          await release.wait;
-          return ingest(connection, input);
-        },
-      );
-      const request = deliver(first, signed(githubWebhookPayload("pull_request")), {
-        event: "pull_request",
-        id: `fanout-${change}`,
-      });
-      const observed = Promise.allSettled([request]);
-      try {
-        await selected.wait;
-        if (change === "revoke") {
-          await second.query(
-            `UPDATE account_integrations SET access_mode = 'selected_projects', access_revision = access_revision + 1 WHERE provider = 'github_app'`,
-          );
-        } else {
-          await second.query(
-            `UPDATE projects SET repo_url = 'https://github.com/acme/docs', forge_repo_id = '9' WHERE id = 'fanout-project'`,
-          );
-        }
-        release.release();
-        expect((await request).status).toBe(200);
-        expect(await env.readCommitted("SELECT * FROM pr_reconciles")).toEqual([]);
-        expect(
-          await env.readCommitted(
-            `SELECT * FROM integration_subjects WHERE connection_key = 'project:fanout-project'`,
-          ),
-        ).toEqual([]);
-        expect(
-          await env.readCommitted(
-            `SELECT scope, status FROM webhook_deliveries WHERE delivery_id = $1 ORDER BY scope`,
-            [`fanout-${change}`],
-          ),
-        ).toEqual([{ scope: "installation", status: "done" }]);
-        expect(await env.readCommitted("SELECT id FROM integration_inbox")).toEqual([]);
-        expect(await env.readCommitted("SELECT id FROM integration_inbox_deliveries")).toEqual([]);
-      } finally {
-        release.release();
-        await observed;
-      }
-    },
-  );
-
-  it("runs at most four project ingests at once", async () => {
-    await bindSeed();
-    await keeper.query(`INSERT INTO projects (id,slug,account_id,repo_url,default_branch,git_provider,forge_repo_id)
-      SELECT 'fanout-' || n, 'fanout-' || n, 'gh-account', 'https://github.com/acme/api', 'main', 'github', '7' FROM generate_series(1,6) n`);
-    const full = barrier();
-    const release = barrier();
-    const ingest = webhookIngest.ingestProjectWebhook;
-    let active = 0;
-    let maximum = 0;
-    const calls = vi
-      .spyOn(webhookIngest, "ingestProjectWebhook")
-      .mockImplementation(async (connection, input) => {
-        active += 1;
-        maximum = Math.max(maximum, active);
-        if (active === 4) full.release();
-        await release.wait;
-        try {
-          return await ingest(connection, input);
-        } finally {
-          active -= 1;
-        }
-      });
-    const request = deliver(first, signed(githubWebhookPayload("pull_request")), {
-      event: "pull_request",
-      id: "fanout-four",
+    const message = lifecycle("push", {
+      repository: { id: A.id, html_url: `https://github.com/${A.fullName}` },
     });
-    const observed = Promise.allSettled([request]);
-    try {
-      await full.wait;
-      expect(calls).toHaveBeenCalledTimes(4);
-      release.release();
-      expect((await request).status).toBe(200);
-      expect(calls).toHaveBeenCalledTimes(6);
-      expect(maximum).toBe(4);
-      // Transport only admits normalized facts. Run the real fact processor before
-      // checking the authoritative reconciliation demand.
-      const facts = await env.readCommitted<{
-        id: string;
-        inbox_id: string;
-        receipt_id: string;
-      }>(
-        `SELECT delivery.id, inbox.id AS inbox_id, delivery.receipt_id
-       FROM integration_inbox_deliveries delivery
-       JOIN integration_inbox inbox ON inbox.id = delivery.inbox_id
-       WHERE inbox.event_class = 'provider_state_fact'
-       ORDER BY inbox.connection_key`,
-      );
-      expect(facts).toHaveLength(1);
-      const [fact] = facts;
-      if (!fact) throw new Error("Missing admitted state fact");
-      await processIntegrationDelivery(keeper.db, fact.id);
-      expect(
-        await env.readCommitted(
-          "SELECT event_class, decision, reason FROM integration_receipts WHERE id = $1",
-          [fact.receipt_id],
-        ),
-      ).toEqual([
-        { event_class: "provider_state_fact", decision: "action", reason: "state_fact_recorded" },
-      ]);
-      expect(await env.readCommitted("SELECT id FROM integration_inbox_deliveries")).toEqual([]);
-      expect(
-        await env.readCommitted("SELECT id FROM integration_inbox WHERE id = $1", [fact.inbox_id]),
-      ).toEqual([]);
-      expect(
-        await env.readCommitted(
-          "SELECT project_id, generation::integer AS generation FROM pr_reconciles ORDER BY project_id",
-        ),
-      ).toEqual(
-        Array.from({ length: 6 }, (_, i) => ({
-          project_id: `fanout-${String(i + 1)}`,
-          generation: 1,
-        })),
-      );
-      expect(
-        await env.readCommitted(
-          `SELECT count(*)::int AS n FROM webhook_deliveries WHERE scope = 'project' AND status = 'done'`,
-        ),
-      ).toEqual([{ n: 0 }]);
-      expect(
-        await env.readCommitted(
-          "SELECT scope, status FROM webhook_deliveries WHERE delivery_id = 'fanout-four'",
-        ),
-      ).toEqual([{ scope: "installation", status: "done" }]);
-    } finally {
-      release.release();
-      await observed;
-    }
+    const headers = { event: "push", id: "exact-app-fanout" };
+    expect((await deliver(first, message, headers, undefined, receiver)).status).toBe(200);
+    expect((await deliver(second, message, headers, undefined, receiver)).status).toBe(200);
+    expect(admitted).toEqual([refs[0].id]);
+    expect(
+      await keeper.query(
+        "select scope,status from webhook_deliveries where delivery_id='exact-app-fanout'",
+      ),
+    ).toEqual([{ scope: "installation", status: "done" }]);
   });
 
-  // https://docs.gitlab.com/user/project/integrations/webhooks/#delivery-headers
-  it("rejects a conflicting project body after waiting for the original receipt commit", async () => {
-    await keeper.query(`INSERT INTO projects (id,slug,account_id,repo_url,default_branch,git_provider)
-      VALUES ('collision-project','collision-project','gh-account','https://gitlab.com/acme/api','main','gitlab')`);
-    const original: IncomingWebhookDelivery = {
-      scope: "project",
-      projectId: "collision-project",
-      installationId: null,
-      deliveryId: "message-42",
-      bodySha256: "a".repeat(64),
-      event: "Push Hook",
-      action: null,
-    };
+  it("rejects a conflicting App body after waiting for the original receipt commit", async () => {
+    await bindSeed();
+    const original = incoming("message-42", "a".repeat(64), "push");
     const gated = gateBeforeCommit(first);
     const winner = claimWebhookDelivery(gated.db, original);
     await gated.entered;
     const loser = claimWebhookDelivery(db(second), { ...original, bodySha256: "b".repeat(64) });
     const rejected = expect(loser).rejects.toBeInstanceOf(WebhookDeliveryConflictError);
-    await env.waitUntilBlocked(second);
-    gated.release();
+    try {
+      await env.waitUntilBlocked(second, { operation: loser });
+    } finally {
+      gated.release();
+    }
     const claimed = await winner;
-    expect(claimed.kind).toBe("claimed");
     if (claimed.kind !== "claimed") throw new Error("Missing original claim");
     await rejected;
     await db(keeper).transaction((tx) =>
@@ -2445,7 +2008,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     );
     expect(await claimWebhookDelivery(db(third), original)).toEqual({ kind: "duplicate" });
     await expect(
-      claimWebhookDelivery(db(second), { ...original, event: "Job Hook" }),
+      claimWebhookDelivery(db(second), { ...original, event: "check_run" }),
     ).rejects.toBeInstanceOf(WebhookDeliveryConflictError);
     await expect(
       claimWebhookDelivery(db(second), { ...original, bodySha256: "b".repeat(64) }),
@@ -2460,7 +2023,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       await env.readCommitted(
         `SELECT body_sha256, event, status FROM webhook_deliveries WHERE delivery_id = 'message-42'`,
       ),
-    ).toEqual([{ body_sha256: "a".repeat(64), event: "Push Hook", status: "failed" }]);
+    ).toEqual([{ body_sha256: "a".repeat(64), event: "push", status: "failed" }]);
   });
 
   it("lets one of two concurrent claims win and reports a live lease as in_progress", async () => {
@@ -2484,23 +2047,17 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     const message = lifecycle("added");
     const headers = { event: "installation", id: "inline-duplicate" };
     await second.query("begin");
-    const original = deliver(
-      first,
-      message,
-      headers,
-      {
-        afterFetch: async () => {
-          await second.query(
-            "select id from webhook_deliveries where delivery_id='inline-duplicate' for update",
-          );
-        },
+    const original = deliver(first, message, headers, {
+      afterFetch: async () => {
+        await second.query(
+          "select id from webhook_deliveries where delivery_id='inline-duplicate' for update",
+        );
       },
-      true,
-    );
+    });
     let retry;
     try {
       expect(await env.waitUntilBlocked(first, { operation: original })).toContain(second.pid);
-      retry = deliver(third, message, headers, undefined, true);
+      retry = deliver(third, message, headers);
       expect(await env.waitUntilBlocked(third, { operation: retry })).toContain(first.pid);
       const [waiting] = await keeper.query<{ query: string }>(
         "select query from pg_stat_activity where pid=$1",
@@ -2848,41 +2405,27 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     expect(await coverageIds()).toEqual([A.id, C.id]);
   });
 
-  it.each(["unbound", "reconnect"] as const)(
-    "rejects scalar selection after a %s claim crosses a bind",
-    async (mode) => {
-      if (mode === "reconnect") await seedTargetFence();
-      const before = barrier(),
-        resume = barrier();
-      const gated = new Proxy(first.db, {
-        get(source, key, receiver): AppDb[keyof AppDb] {
-          if (key !== "transaction")
-            return Reflect.get(source, key, receiver) as AppDb[keyof AppDb];
-          return async <T>(body: (tx: never) => Promise<T>) => {
-            const result = await first.db.transaction((tx) => body(tx as never));
-            if (result && typeof result === "object" && "receiptId" in result) {
-              before.release();
-              await resume.wait;
-            }
-            return result;
-          };
-        },
-      });
-      const raw = signed({ ...githubWebhookPayload("check_run"), installation: { id: 42 } });
-      const run = deliver({ db: gated }, raw, { event: "check_run", id: "original" });
-      try {
-        await Promise.race([before.wait, run]);
-        if (mode === "unbound") await seedTargetFence();
-        else await bindSeed();
-      } finally {
-        resume.release();
-      }
-      expect((await run).status).toBe(200);
-      expect(await storedFacts()).toEqual([]);
-      expect((await deliver(first, raw, { event: "check_run", id: "current" })).status).toBe(200);
-      expect(await storedFacts()).toHaveLength(1);
-    },
-  );
+  it("does not grant a newly bound installation authority over an older unbound receipt", async () => {
+    const accepted: string[] = [];
+    const receiver = createRemoteGithubAppInstallationReceiver({
+      consumer: (_tx, item) => {
+        accepted.push(item.input.deliveryId);
+        return Promise.resolve("admitted");
+      },
+    });
+    const raw = lifecycle("push", {
+      repository: { id: A.id, html_url: `https://github.com/${A.fullName}` },
+    });
+    const original = { event: "push", id: "original" };
+    expect((await deliver(first, raw, original, undefined, receiver)).status).toBe(200);
+    await seedTargetFence();
+    expect((await deliver(second, raw, original, undefined, receiver)).status).toBe(200);
+    expect(accepted).toEqual([]);
+    expect(
+      (await deliver(first, raw, { ...original, id: "current" }, undefined, receiver)).status,
+    ).toBe(200);
+    expect(accepted).toEqual(["current"]);
+  });
 
   it("skips both expiry and recovery claims while reconnect owns the binding", async () => {
     await bindSeed();
