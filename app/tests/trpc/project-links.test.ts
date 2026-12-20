@@ -9,7 +9,6 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { getAuth } from "@/server/auth/auth";
 import {
   agents,
-  hardDeletionRequests,
   memories,
   memoryChangelog,
   memorySeqCounters,
@@ -25,7 +24,6 @@ import { registerMemoryTools } from "@/server/mcp/tools/memory";
 import { errText, okJson } from "@/server/mcp/register-tools";
 import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
-import { getRepositoryRoot } from "@/server/trpc/repository-root";
 import { must } from "../helpers/assert";
 import { scaffoldLinkedChildSurvival } from "../helpers/dev-task";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
@@ -165,7 +163,7 @@ describe("project link permission grants", () => {
       accountId: outsider.organizationId,
       slug: "foreign-target",
     });
-    outsiderProjectId = outsiderProject?.id ?? "";
+    outsiderProjectId = outsiderProject.id;
   });
 
   afterAll(async () => destroyTestDatabase(pglite));
@@ -174,9 +172,9 @@ describe("project link permission grants", () => {
     const source = await ownerCaller.projectRemotes.createForAccount({ accountId, slug: "source" });
     const target = await ownerCaller.projectRemotes.createForAccount({ accountId, slug: "target" });
     const other = await ownerCaller.projectRemotes.createForAccount({ accountId, slug: "other" });
-    const sourceId = source?.id ?? "";
-    const targetId = target?.id ?? "";
-    const otherId = other?.id ?? "";
+    const sourceId = source.id;
+    const targetId = target.id;
+    const otherId = other.id;
 
     await Promise.all([
       ownerCaller.project.addLink({ projectId: sourceId, targetProjectId: targetId }),
@@ -407,7 +405,24 @@ describe("project link permission grants", () => {
     ).toContain(edited.id);
   });
 
-  it("invalidates host agents scoped to a target before deleting that target", async () => {
+  it("keeps the target while its linked worker's checkout cannot be cleaned", async () => {
+    const target = await makeRepoTarget(`pending-${ulid().toLowerCase()}`);
+    const host = await scopedWorkerFor(target.id, "pending");
+    const worker = must(host.worker, "host worker");
+    await db.update(agents).set({ worktreePath: "/w2" }).where(eq(agents.id, worker.id));
+    await ownerCaller.project.addLink({ projectId: host.projectId, targetProjectId: target.id });
+    await expect(
+      ownerCaller.project.deleteForAccount({ accountId, id: target.id }),
+    ).resolves.toEqual({
+      status: "deleting",
+    });
+    expect(await db.select().from(projects).where(eq(projects.id, target.id))).toHaveLength(1);
+    expect((await db.select().from(agents).where(eq(agents.id, worker.id)))[0]).toMatchObject({
+      state: "errored",
+    });
+  });
+
+  it("removes the target's memory history without deleting its host project", async () => {
     const deleted = await makeRepoTarget(`deleted-${ulid().toLowerCase()}`);
     const deletedTask = await scopedWorkerFor(deleted.id, "deleted");
     await ownerCaller.project.addLink({
@@ -425,23 +440,9 @@ describe("project link permission grants", () => {
       .insert(memorySeqCounters)
       .values({ projectId: deleted.id, nextSeq: 42 })
       .onConflictDoUpdate({ target: memorySeqCounters.projectId, set: { nextSeq: 42 } });
-    const result = await ownerCaller.project.deleteForAccount({ accountId, id: deleted.id });
-    const job = getRepositoryRoot(db).automation.jobs.deletion;
-    const [claimed] = await job.claim(db, {
-      limit: 1,
-      target: { kind: "project", accountId, projectId: deleted.id },
-    });
-    if (claimed) await job.run(claimed);
-    expect(
-      await db
-        .select({
-          blocked: hardDeletionRequests.blockedReason,
-          retryError: hardDeletionRequests.retryLastError,
-        })
-        .from(hardDeletionRequests)
-        .where(eq(hardDeletionRequests.id, deleted.id)),
-      `Deletion reported ${result.status}`,
-    ).toEqual([]);
+    await expect(
+      ownerCaller.project.deleteForAccount({ accountId, id: deleted.id }),
+    ).resolves.toEqual({ status: "deleted" });
     expect(
       await db.select().from(memorySeqCounters).where(eq(memorySeqCounters.projectId, deleted.id)),
     ).toHaveLength(0);
@@ -455,7 +456,7 @@ describe("project link permission grants", () => {
           .from(agents)
           .where(eq(agents.id, deletedTask.worker?.id ?? -1))
       )[0],
-    ).toMatchObject({ state: "errored" });
+    ).toMatchObject({ taskId: deletedTask.taskId });
     expect(await db.select().from(projects).where(eq(projects.id, deleted.id))).toHaveLength(0);
   }, 30_000);
 
@@ -475,9 +476,9 @@ describe("project link permission grants", () => {
       accountId,
       slug: "transitive-only",
     });
-    const targetId = target?.id ?? "";
-    const otherScopeId = otherScope?.id ?? "";
-    const transitiveId = transitive?.id ?? "";
+    const targetId = target.id;
+    const otherScopeId = otherScope.id;
+    const transitiveId = transitive.id;
     const kindId = ulid();
     await db.insert(memoryKinds).values({
       id: kindId,

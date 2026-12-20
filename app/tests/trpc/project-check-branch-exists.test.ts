@@ -110,23 +110,25 @@ describe("project.checkBranchExists", () => {
   beforeEach(() => {
     checkBranch.mockReset();
     listFiles.mockReset();
-    createProvider = vi
-      .spyOn(credentials, "createRemoteProvider")
-      .mockImplementation(async (db, ref) => {
-        const provider = new providerModule.RuntimeGitProvider(db, {
-          accountId: ref.accountId,
-          provider: "github",
-          repoUrl: "https://github.com/o/r",
-          resolve: () => Promise.reject(new Error("Unexpected provider operation")),
-        });
-        return Object.assign(provider, {
+    createProvider = vi.spyOn(credentials, "createRemoteProvider").mockImplementation((db, ref) => {
+      const provider = new providerModule.RuntimeGitProvider(db, {
+        accountId: ref.accountId,
+        provider: "github",
+        repoUrl: "https://github.com/o/r",
+        resolve: () => Promise.reject(new Error("Unexpected provider operation")),
+      });
+      return Promise.resolve(
+        Object.assign(provider, {
           checkBranch,
           listFiles,
           branchRules: () => Promise.resolve({ requiresSignedCommits: null }),
-        });
-      });
+        }),
+      );
+    });
   });
-  afterEach(() => createProvider.mockRestore());
+  afterEach(() => {
+    createProvider.mockRestore();
+  });
 
   it.each(["branch", "files"] as const)(
     "retries raw and relayed unsent contention for %s, maps exhaustion to CONFLICT",
@@ -404,9 +406,6 @@ async function scopedFixture(db: TestDb, authority: Authority, opts: { gitlab?: 
     id: projectId,
     slug: `p-${handle}`,
     accountId,
-    repoUrl: "https://github.com/org/a",
-    defaultBranch: "main",
-    gitProvider: "github",
   });
   const host = opts.gitlab ? "https://gitlab.com" : "https://github.com";
   const forgeRepoId = authority === "installation" ? "18" : "29";
