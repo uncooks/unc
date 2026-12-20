@@ -19447,10 +19447,6 @@ describePostgres("account Git PAT authority races", () => {
               const generation = mergeabilityEpisode(
                 (await sidebarArtifact())?.refData ?? {},
               )?.generation;
-              await db
-                .update(artifacts)
-                .set({ mergeabilityNextCheckAt: new Date(0) })
-                .where(eq(artifacts.id, original.id));
               await pollMr();
               const advanced = await sidebarArtifact();
               expect(advanced?.mergeabilityNextCheckAt).toBeNull();
@@ -19540,7 +19536,8 @@ describePostgres("account Git PAT authority races", () => {
             return;
           }
           // The exact cleanup lane must not reuse a mismatched historical request.
-          const unrelated = await seedLegacy("501", 4);
+          if (!staged) throw new Error("Missing adopted request");
+          await seedLegacy("501", 4);
           const stamp = new Date();
           await writer.query(
             "update task_states set phase='closed', outcome='abandoned',closure_cause='user',phase_changed_at=$2,finished_at=$2 where task_id=$1",
@@ -19554,7 +19551,7 @@ describePostgres("account Git PAT authority races", () => {
           });
           expect(
             await db.select().from(taskEffects).where(eq(taskEffects.effectKind, "pr_close")),
-          ).toMatchObject([{ target: "operation:" + unrelated.id }]);
+          ).toMatchObject([{ target: "operation:" + staged.id }]);
           const queuedId = await insertPendingEffect(reader, {
             taskId,
             lifecycleEventId,
