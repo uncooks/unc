@@ -153,7 +153,7 @@ export function deriveForgeTriggerChannel(inbox: InboxOccurrence): ChannelSpec |
     },
   };
 }
-/** First binding freezes a branch/push-qualified owner, not a live head verdict. */
+/** First binding freezes the owner or refusal, not a live PR head verdict. */
 export async function identifyForgeCodeOwner(
   tx: Tx,
   frozen: ForgeRemoteAuthority,
@@ -171,6 +171,13 @@ export async function identifyForgeCodeOwner(
     if (!owner.pushOwner) return { refused: "stale_head" };
     return { taskId: owner.taskId, pushOwner: owner.pushOwner };
   }
+  if (payload.kind === "deployment" && payload.headSha)
+    return codeOwnershipFollowUpOwner(
+      await resolveCodeOwnership(tx, {
+        ...forgeRemoteOwnerRepository(frozen),
+        headSha: payload.headSha,
+      }),
+    );
   if (payload.kind !== "pr" && !(payload.kind === "comment" && payload.target.kind === "pr"))
     return null;
   return codeOwnershipFollowUpOwner(
