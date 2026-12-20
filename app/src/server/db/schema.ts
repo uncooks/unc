@@ -7981,11 +7981,6 @@ export interface PinnedPushFence {
   sourceSha?: string;
   actorId: string | null;
   generation?: Omit<import("../git/remote-connection").RemoteAnchor, "remoteId">;
-  /** An explicit Result Retry may select a repaired grant for this successor only. */
-  explicitPublicationRetry?: {
-    pushId: string;
-    anchor: import("../git/remote-connection").RemoteAnchor;
-  };
   /** Absent: no wait. Null: waiting for current proof. An id names the superseding landing. */
   recoveredByPushId?: string | null;
   episode?: { causeId: string; episode: number; failureRevision: number; credentialEpoch: number };
