@@ -581,28 +581,30 @@ describePostgres("forge comment command commit order", () => {
     await connect(seed.db, fixture, choices);
     const caller = loopRouter.createCaller(context);
     await setDefault(fixture);
-    const followUp = await caller.create({
-      projectId: other.projectId,
-      name: "Deployment for B",
-      action: "follow_up",
-      runAsUserId: fixture.userId,
-      trigger: {
-        provider: "github",
-        eventTypes: ["github.deployment"],
-        authorityConfig: {
-          via: "installation",
-          integrationId,
-          repository: { host: "github.com", id: "123" },
+    const createDeploymentLoop = (projectId: string) =>
+      caller.create({
+        projectId,
+        name: "Deployment follow-up",
+        action: "follow_up",
+        runAsUserId: fixture.userId,
+        trigger: {
+          provider: "github",
+          eventTypes: ["github.deployment"],
+          authorityConfig: {
+            via: "installation",
+            integrationId,
+            repository: { host: "github.com", id: "123" },
+          },
         },
-      },
-      config: {
-        ownerResolver: FORGE_OWNER_RESOLVER,
-        channelReplies: "{event.text}",
-        messages: { "github.deployment": "{event.text}" },
-        attachAsChannel: false,
-        afterClose: { mode: "stop", ttlDays: 7 },
-      },
-    });
+        config: {
+          ownerResolver: FORGE_OWNER_RESOLVER,
+          channelReplies: "{event.text}",
+          messages: { "github.deployment": "{event.text}" },
+          attachAsChannel: false,
+          afterClose: { mode: "stop", ttlDays: 7 },
+        },
+      });
+    const followUp = await createDeploymentLoop(other.projectId);
     const catalogCase =
       mode.includes("default without") ||
       mode.startsWith("single project") ||
@@ -886,6 +888,12 @@ describePostgres("forge comment command commit order", () => {
               accountId: fixture.accountId,
               userId: fixture.userId,
             });
+        // An identical subscription added after admission has no signed receipt.
+        if (!single) await changeRepository(seed.db, repoUrl, "123", noCopy);
+        const noCopyLoop = single
+          ? must((await caller.list({ projectId: noCopy.projectId }))[0], "missing A loop")
+          : await createDeploymentLoop(noCopy.projectId);
+        expect((await caller.listEvents({ loopId: noCopyLoop.id })).events).toEqual([]);
         expect(
           (await caller.listProjectForgeEvents({ projectId: noCopy.projectId })).events,
         ).toEqual([]);
@@ -899,6 +907,26 @@ describePostgres("forge comment command commit order", () => {
           expect(events[0]?.candidates).toEqual(
             local.candidates.filter((c) => c.projectId === authority.anchor.projectId),
           );
+          if (authority.anchor.projectId === fixture.projectId) {
+            const candidate = must(local.candidates[0], "missing A deployment candidate");
+            const history = await caller.listEvents({ loopId: candidate.loopId });
+            expect(history.events).toMatchObject([
+              {
+                id: local.id,
+                inboxId: local.inboxId,
+                decision: "ignored",
+                reason: "forge_automation_not_configured",
+              },
+            ]);
+            expect(history.events[0]?.candidates).toEqual(local.candidates);
+            expect(JSON.stringify(history.events)).not.toContain(other.projectId);
+          } else {
+            const unrelated = must(
+              (await caller.list({ projectId: other.projectId }))[0],
+              "missing B loop",
+            );
+            expect((await caller.listEvents({ loopId: unrelated.id })).events).toEqual([]);
+          }
           if (!single) {
             expect(local.candidates.length).toBeGreaterThan(0);
             expect(local.candidates.every((c) => c.projectId === fixture.projectId)).toBe(true);
