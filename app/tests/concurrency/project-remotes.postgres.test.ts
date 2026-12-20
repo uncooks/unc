@@ -2099,7 +2099,7 @@ describePostgres("project remote storage", () => {
   }
 
   it.each(["github", "gitlab"] as const)(
-    "isolates signed %s tag, push and CI observations from scalar workers",
+    "keeps signed %s tag, push and CI observations inert without exact owners",
     async (provider) => {
       const {
         db,
@@ -2243,7 +2243,7 @@ describePostgres("project remote storage", () => {
         payload: { headSha: null, routingRefusal: "tag_commit_unverified" },
       });
       expect(factory).not.toHaveBeenCalled();
-      // A scalar tag with provider time remains usable for release verification.
+      // Retained scalar evidence must not authorize present-day tag or release work.
       const scalarTagId = crypto.randomUUID();
       await db.insert(integrationInbox).values({
         ...storedTag,
@@ -2261,9 +2261,9 @@ describePostgres("project remote storage", () => {
       expect(
         await enrich(db, { inbox: release, signal: new AbortController().signal }),
       ).toMatchObject({
-        payload: { headSha },
+        payload: { headSha: null, routingRefusal: "tag_commit_unverified" },
       });
-      expect(resolveTagCommit).toHaveBeenLastCalledWith({ tag: "v1" });
+      expect(resolveTagCommit).not.toHaveBeenCalled();
       const { forgeRoutingEvidenceSchema } =
         await import("@/server/integrations/forge/remote-ingress-contracts");
       const authority = {
@@ -2306,7 +2306,7 @@ describePostgres("project remote storage", () => {
           candidates: [],
         },
       });
-      // Even with usable scalar evidence, frozen remote occurrences cannot fall back.
+      // Frozen but ungranted remote occurrences cannot use retained scalar evidence.
       factory.mockClear();
       for (const [eventType, payload] of [
         [release.eventType, release.payload],
