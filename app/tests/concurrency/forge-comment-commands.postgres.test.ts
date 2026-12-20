@@ -1,3 +1,12 @@
+import { taskRouter } from "@/server/trpc/routers/task";
+import { encryptAppSecret } from "@/server/app-secrets";
+import { describeDbError } from "@/server/db/error";
+import { forgeRoutingEvidenceSchema } from "@/server/integrations/forge/remote-ingress-contracts";
+import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
+import { LockContentionBusyError } from "@/server/db/lock-contention-busy";
+import { patSecretTimestamp } from "@/server/git/pat-storage";
+import { parseGitlabBotConfig } from "@/server/git/gitlab-bot/config";
+import type { Tx } from "@/server/task-state/tx";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { loopReasonLabel } from "@/lib/loop-labels";
@@ -8,8 +17,10 @@ import { getAuth, resetAuthForTests } from "@/server/auth/auth";
 import { setTestDb, type AppDb } from "@/server/db/client";
 import {
   accountIntegrations,
+  secrets,
   codeOwnershipRecords,
   taskInputMailbox,
+  taskEffects,
   pendingAgentInputs,
   integrationInbox,
   integrationSubjects,
@@ -76,13 +87,6 @@ import {
 } from "../helpers/postgres";
 import { deadlockCount } from "../helpers/postgres-lock-probes";
 
-vi.mock("@/server/runtime/connection", async (original) => {
-  const actual = await original<typeof import("@/server/runtime/connection")>();
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(actual, {
-    runtimeHasCapability: vi.fn(() => false),
-  });
-});
 vi.mock("@/server/runtime/commands", async (original) => {
   const actual = await original<typeof import("@/server/runtime/commands")>();
   const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
@@ -257,6 +261,27 @@ describePostgres("forge comment command commit order", () => {
     vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
       const ack = await acceptRuntimeCommand(...args);
       if (args[1].type !== "ProviderOp") return ack;
+      if (args[1].op.type === "verifyGitPatRepository") {
+        expect(args[1]).toMatchObject({
+          provider: "github",
+          repoUrl: fixture.project.repoUrl,
+          op: { expectedRepositoryId: fixture.project.forgeRepoId },
+        });
+        return {
+          ...ack,
+          result: {
+            ok: true,
+            value: {
+              gitProvider: "github",
+              repoUrl: fixture.project.repoUrl,
+              repoId: fixture.project.forgeRepoId,
+              owner: { userId: "77", login: "writer", email: null },
+              expiresAt: null,
+              membershipExpiresAt: null,
+            },
+          },
+        };
+      }
       if (args[1].op.type === "getMemberAccessLevel")
         return { ...ack, result: { ok: true, value: { accessLevel: 30 } } };
       expect(args[1].op.type).toBe("getCollaboratorPermission");
@@ -270,6 +295,7 @@ describePostgres("forge comment command commit order", () => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     resetAuthForTests();
+    resetRuntimeConnectionsForTests();
     setTestDb(null);
     await env.destroy();
   });
@@ -332,6 +358,16 @@ describePostgres("forge comment command commit order", () => {
   }
 
   function holdSettlement(session: PostgresSession, deliveryId: string, decision: string) {
+    return holdCommit(session, async (tx) => {
+      const [delivery] = await tx
+        .select()
+        .from(integrationInboxDeliveries)
+        .where(eq(integrationInboxDeliveries.id, deliveryId));
+      return delivery?.status === "settled" && delivery.decision === decision;
+    });
+  }
+
+  function holdCommit(session: PostgresSession, matches: (tx: Tx) => Promise<boolean>) {
     const entered = barrier();
     const release = barrier();
     let held = false;
@@ -342,11 +378,7 @@ describePostgres("forge comment command commit order", () => {
         return <T>(body: (tx: never) => Promise<T>): Promise<T> =>
           session.db.transaction(async (tx) => {
             const result = await body(tx as never);
-            const [delivery] = await tx
-              .select()
-              .from(integrationInboxDeliveries)
-              .where(eq(integrationInboxDeliveries.id, deliveryId));
-            if (!held && delivery?.status === "settled" && delivery.decision === decision) {
+            if (!held && (await matches(tx))) {
               held = true;
               entered.release();
               await release.wait;
@@ -377,8 +409,18 @@ describePostgres("forge comment command commit order", () => {
       });
       const processing = processStagedForgeDelivery(first.db, admitted.id);
       const observed = Promise.allSettled([processing]);
-      await Promise.race([lookup.wait, processing]);
       try {
+        await Promise.race([
+          lookup.wait,
+          processing.then(() => {
+            throw Error("Edit settled before writer lookup");
+          }),
+        ]);
+        expect(client.getCollaboratorPermission).toHaveBeenCalledWith({
+          userId: "77",
+          login: "writer",
+          expectedRepositoryId: fixture.project.forgeRepoId,
+        });
         await assertSessionConnectionFree(first);
         await changeRepository(second.db, "https://github.com/other/moved", "999");
         if (reconnectDuringLookup) {
@@ -570,7 +612,7 @@ describePostgres("forge comment command commit order", () => {
       catalogCase || mode === "revoked before materialization"
         ? await forgeAutomationChoices(seed.db, other)
         : null;
-    if (mode === "revoked before materialization" || activatedDefault) {
+    if (mode === "revoked before materialization" || catalogCase) {
       await connect(seed.db, other, must(otherChoices, "Missing B choices"));
     }
     const createWins = mode === "create before unconnected follow-up";
@@ -635,9 +677,7 @@ describePostgres("forge comment command commit order", () => {
         else await caller.delete({ loopId: loop.id });
       }
       const remaining = await caller.list({ projectId: other.projectId });
-      expect(activatedDefault ? remaining.filter((loop) => loop.enabled) : remaining).toHaveLength(
-        0,
-      );
+      expect(remaining.filter((loop) => loop.enabled)).toHaveLength(0);
       if (mode === "single project without loops") {
         await changeRepository(seed.db, "https://github.com/acme/elsewhere", "456");
       } else {
@@ -677,16 +717,22 @@ describePostgres("forge comment command commit order", () => {
           await caller.setEnabled({ loopId: nonmatching.id, enabled: false });
       }
     }
+    if (catalogCase && !activatedDefault)
+      await seed.db
+        .update(projectGitRemotes)
+        .set({ forgeAutomation: null, forgeAutomationEpoch: randomUUID() })
+        .where(eq(projectGitRemotes.id, other.remote.id));
     const sha = "d".repeat(40);
-    await seed.db.insert(codeOwnershipRecords).values({
-      accountId: fixture.accountId,
-      host: "github.com",
-      forgeRepoId: "123",
-      commitSha: sha,
-      kind: "merge",
-      taskId: other.taskId,
-      evidenceRef: "confirmed-terminal-receipt",
-    });
+    if (!catalogCase && !createWins)
+      await seed.db.insert(codeOwnershipRecords).values({
+        accountId: fixture.accountId,
+        host: "github.com",
+        forgeRepoId: "123",
+        commitSha: sha,
+        kind: "merge",
+        taskId: other.taskId,
+        evidenceRef: "confirmed-terminal-receipt",
+      });
     const body = JSON.stringify({
       installation: { id: 42 },
       repository: { id: 123, full_name: "acme/shared", html_url: repoUrl },
@@ -709,19 +755,51 @@ describePostgres("forge comment command commit order", () => {
     );
     expect(response.status).toBe(200);
     const deliveries = await seed.db
-      .select({ delivery: integrationInboxDeliveries })
+      .select({ delivery: integrationInboxDeliveries, access: integrationInbox.accessTarget })
       .from(integrationInboxDeliveries)
       .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
       .where(eq(integrationInbox.eventType, "github.deployment"));
-    expect(deliveries).toHaveLength(1);
-    const delivery = must(deliveries[0]?.delivery, "Missing deployment delivery");
-    expect(delivery.candidates.some((c) => c.loopId === followUp.id)).toBe(!catalogCase);
-    if (catalogCase) expect(delivery.createProjectId).toBe(other.projectId);
+    const single = mode === "single project without loops";
+    expect(deliveries).toHaveLength(single ? 1 : 2);
+    const copies = deliveries.map(({ delivery, access }) => ({
+      delivery,
+      authority: forgeRoutingEvidenceSchema.parse(access.frozen).authority,
+    }));
+    expect(copies.map((c) => c.authority.anchor.remoteId).sort()).toEqual(
+      (single ? [other.remote.id] : [fixture.remote.id, other.remote.id]).sort(),
+    );
+    const delivery = must(
+      copies.find((c) => c.authority.anchor.remoteId === (createWins ? fixture : other).remote.id)
+        ?.delivery,
+      "selected copy",
+    );
+    for (const { delivery: copy } of copies) {
+      expect(copy.candidates.some((c) => c.loopId === followUp.id)).toBe(
+        mode === "revoked before materialization",
+      );
+      if (catalogCase) {
+        expect(copy.createProjectId).toBe(activatedDefault ? other.projectId : null);
+        if (!activatedDefault)
+          expect(copy.routingTrace).toContainEqual({
+            step: "project_selection",
+            reason: "forge_automation_not_configured",
+          });
+      }
+    }
     if (preferredCreateId) {
-      const createIndex = delivery.candidates.findIndex((c) => c.loopId === preferredCreateId);
-      const followUpIndex = delivery.candidates.findIndex((c) => c.loopId === followUp.id);
-      expect(createIndex).toBeGreaterThanOrEqual(0);
-      expect(createWins ? createIndex < followUpIndex : followUpIndex < createIndex).toBe(true);
+      const heads = await seed.db.select().from(projectLoops);
+      const create = must(
+        heads.find((l) => l.id === preferredCreateId),
+        "create",
+      );
+      const follow = must(
+        heads.find((l) => l.id === followUp.id),
+        "follow",
+      );
+      expect(
+        createWins ? create.priority < follow.priority : follow.priority < create.priority,
+      ).toBe(true);
+      expect(delivery.candidates.some((c) => c.loopId === preferredCreateId)).toBe(createWins);
     }
     const tasksBefore = await seed.db.select({ id: tasks.id }).from(tasks);
     if (mode === "revoked before materialization") {
@@ -754,10 +832,14 @@ describePostgres("forge comment command commit order", () => {
       }
       await processing;
     } else await processStagedForgeDelivery(first.db, delivery.id);
-    const [settled] = await seed.db
-      .select()
-      .from(integrationInboxDeliveries)
-      .where(eq(integrationInboxDeliveries.id, delivery.id));
+    await drain();
+    const results = await seed.db.select().from(integrationInboxDeliveries);
+    expect(results.map((d) => d.id).sort()).toEqual(copies.map((c) => c.delivery.id).sort());
+    expect(results.every((d) => d.status === "settled")).toBe(true);
+    const settled = must(
+      results.find((d) => d.id === delivery.id),
+      "settled selected copy",
+    );
     const tasksAfter = await seed.db.select().from(tasks);
     if (createWins) {
       expect(settled).toMatchObject({
@@ -765,21 +847,28 @@ describePostgres("forge comment command commit order", () => {
         destinationProjectId: fixture.projectId,
         selectedLoopId: preferredCreateId,
       });
-      expect(settled?.taskId).toBeTruthy();
+      expect(results.filter((d) => d.id !== delivery.id)).toMatchObject([
+        { decision: "deduped", reason: "forge_semantic_duplicate", taskId: null },
+      ]);
+      expect(settled.taskId).toBeTruthy();
       expect(tasksAfter).toHaveLength(tasksBefore.length + 1);
-      expect(tasksAfter.find((task) => task.id === settled?.taskId)?.projectId).toBe(
+      expect(tasksAfter.find((task) => task.id === settled.taskId)?.projectId).toBe(
         fixture.projectId,
       );
     } else {
-      expect(settled).toMatchObject({
-        decision: "ignored",
-        reason: activatedDefault
-          ? mode.endsWith("loops")
-            ? "no_loop"
-            : "no_match"
-          : "forge_automation_not_configured",
-        taskId: null,
-      });
+      const deniedOwner = mode === "unconnected" || mode === "unconnected follow-up before create";
+      for (const result of results)
+        expect(result).toMatchObject({
+          decision: deniedOwner ? "refused" : "ignored",
+          reason: deniedOwner
+            ? "owner_unauthorized"
+            : activatedDefault
+              ? mode.endsWith("loops")
+                ? "no_loop"
+                : "no_match"
+              : "forge_automation_not_configured",
+          taskId: null,
+        });
       expect(tasksAfter.map((task) => task.id).sort()).toEqual(
         tasksBefore.map((task) => task.id).sort(),
       );
@@ -789,17 +878,88 @@ describePostgres("forge comment command commit order", () => {
       const event = (
         await caller.listProjectForgeEvents({ projectId: other.projectId })
       ).events.find((item) => item.id === delivery.id);
-      expect(event).toMatchObject({ decision: "ignored", reason: settled?.reason });
-      if (!activatedDefault)
+      expect(event).toMatchObject({ decision: "ignored", reason: settled.reason });
+      if (!activatedDefault) {
+        const noCopy = single
+          ? fixture
+          : await seedCommentCommandProject(seed.db, {
+              accountId: fixture.accountId,
+              userId: fixture.userId,
+            });
+        expect(
+          (await caller.listProjectForgeEvents({ projectId: noCopy.projectId })).events,
+        ).toEqual([]);
+        for (const { authority, delivery: local } of copies) {
+          const { events } = await caller.listProjectForgeEvents({
+            projectId: authority.anchor.projectId,
+          });
+          expect(events).toMatchObject([
+            { id: local.id, decision: "ignored", reason: "forge_automation_not_configured" },
+          ]);
+          expect(events[0]?.candidates).toEqual(
+            local.candidates.filter((c) => c.projectId === authority.anchor.projectId),
+          );
+          if (!single) {
+            expect(local.candidates.length).toBeGreaterThan(0);
+            expect(local.candidates.every((c) => c.projectId === fixture.projectId)).toBe(true);
+            expect(JSON.stringify(events)).not.toContain(
+              authority.anchor.projectId === fixture.projectId
+                ? other.projectId
+                : fixture.projectId,
+            );
+          }
+        }
         expect(loopReasonLabel(must(event?.reason, "Missing Events reason"))).toBe(
           "Forge automation isn't connected for this project. Connect it in Project Settings → Repository & Git.",
         );
+      }
     }
     expect(tasksAfter.filter((task) => task.projectId === other.projectId)).toHaveLength(1);
     expect(await seed.db.select().from(taskInputMailbox)).toEqual([]);
+    expect(await seed.db.select().from(pendingAgentInputs)).toEqual([]);
+    if (createWins) {
+      const taskId = must(settled.taskId, "created deployment task");
+      const projectId = fixture.projectId;
+      expect(tasksAfter.find((t) => t.id === taskId)).toMatchObject({
+        autoStartRequestedAt: null,
+        createdBy: fixture.userId,
+        runtimeId: choices.runtimeId,
+      });
+      const selectedAgents = () =>
+        seed.db.select().from(agents).where(eq(agents.taskId, taskId)).orderBy(agents.wireName);
+      const spawns = () =>
+        seed.db
+          .select()
+          .from(taskEffects)
+          .where(eq(taskEffects.taskId, taskId))
+          .then((rows) => rows.filter((row) => row.effectKind === "runtime_spawn"));
+      expect(await spawns()).toEqual([]);
+      expect(await selectedAgents()).toEqual([]);
+      expect(
+        vi.mocked(sendRuntimeCommand).mock.calls.filter(([, cmd]) => cmd.type === "SpawnAgent"),
+      ).toEqual([]);
+      const browser = taskRouter.createCaller(context);
+      const { cardChangeSeq } = await browser.repositorySetup({ projectId, taskId });
+      const started = await browser.startTask({
+        projectId,
+        taskId,
+        expectedCardChangeSeq: cardChangeSeq,
+        commandId: randomUUID(),
+        runtimeId: choices.runtimeId,
+        adapterType: "claude",
+        model: "sonnet",
+        action: { kind: "start_task", ownerKind: "task", ownerId: null },
+      });
+      expect(started.commandOutcome).toMatchObject({ state: "accepted", replayed: false });
+      expect(await spawns()).toMatchObject([{ agentId: String(started.agentId) }]);
+      expect(await selectedAgents()).toMatchObject([
+        { id: started.agentId, runtimeId: choices.runtimeId, wireName: "coordinator" },
+        { wireName: "dev", runtimeId: null },
+      ]);
+    }
     const initialInputs = await seed.db.select().from(pendingAgentInputs);
     expect(initialInputs.map(({ taskId, kind }) => ({ taskId, kind }))).toEqual(
-      createWins ? [{ taskId: settled?.taskId, kind: "task_assignment" }] : [],
+      createWins ? [{ taskId: settled.taskId, kind: "task_assignment" }] : [],
     );
     expect(
       vi.mocked(sendRuntimeCommand).mock.calls.filter((c) => c[1].type === "SendInput"),
@@ -895,8 +1055,34 @@ describePostgres("forge comment command commit order", () => {
     botIntegrationId = await seedGitlabBot(seed.db, {
       accountId: fixture.accountId,
       host: "gitlab.com",
-      memberships: [{ kind: "group", path: "team", accessLevel: 30 }],
+      memberships: [{ kind: "group", path: "team", accessLevel: 30, membershipExpiresAt: null }],
     });
+    const [slot] = await seed.db
+      .select({ secretId: secrets.id, updatedAt: patSecretTimestamp() })
+      .from(secrets)
+      .where(eq(secrets.scopeId, botIntegrationId));
+    const [bot] = await seed.db
+      .select()
+      .from(accountIntegrations)
+      .where(eq(accountIntegrations.id, botIntegrationId));
+    const config = must(parseGitlabBotConfig(bot?.config ?? null), "bot configuration");
+    await seed.db
+      .update(accountIntegrations)
+      .set({ config: { ...config, writeEvidence: { ...must(slot, "bot secret"), canPush: true } } })
+      .where(eq(accountIntegrations.id, botIntegrationId));
+    await seed.db
+      .update(projectGitRemotes)
+      .set({
+        webhookSecret: encryptAppSecret(
+          {
+            table: "project_git_remotes",
+            column: "webhook_secret_ciphertext",
+            rowId: fixture.remote.id,
+          },
+          "whsec_" + Buffer.alloc(32, 9).toString("base64"),
+        ),
+      })
+      .where(eq(projectGitRemotes.id, fixture.remote.id));
     await seedRouting("gitlab");
     return botIntegrationId;
   }
@@ -908,6 +1094,11 @@ describePostgres("forge comment command commit order", () => {
       if (kind === "bot-disable" || kind === "bot-revision")
         return () =>
           db.transaction(async (tx) => {
+            await tx
+              .select({ id: accountIntegrations.id })
+              .from(accountIntegrations)
+              .where(eq(accountIntegrations.id, botId))
+              .for("update");
             await tx
               .update(accountIntegrations)
               .set({
@@ -1002,21 +1193,26 @@ describePostgres("forge comment command commit order", () => {
     };
   }
   it.each(["pat-rotate", "pat-remove"] as const)(
-    "%s locks the project before changing the secret",
+    "%s locks the account PAT before changing its secret",
     async (kind) => {
       const write = await revoker(kind);
+      const { anchor } = (await connection()).frozen;
+      const slot = must(anchor.slot, "PAT slot");
       await first.query("BEGIN");
-      await first.query("SELECT id FROM projects WHERE id = $1 FOR NO KEY UPDATE", [
-        fixture.projectId,
+      await first.query("SELECT id FROM account_integrations WHERE id = $1 FOR NO KEY UPDATE", [
+        anchor.integrationId,
       ]);
       const writing = write();
+      void writing.catch(() => undefined);
       try {
-        expect(await env.waitUntilBlocked(second)).toContain(first.pid);
+        expect(await env.waitUntilBlocked(second, { operation: writing })).toContain(first.pid);
         // A secret-first writer would hold a conflicting lock while it waits.
-        await seed.query(
-          "SELECT id FROM secrets WHERE scope = 'project' AND scope_id = $1 FOR SHARE NOWAIT",
-          [fixture.projectId],
-        );
+        expect(
+          await seed.query(
+            "SELECT id FROM secrets WHERE scope = 'account' AND scope_id = $1 FOR SHARE NOWAIT",
+            [anchor.integrationId],
+          ),
+        ).toEqual([{ id: slot.secretId }]);
       } finally {
         await first.query("ROLLBACK");
       }
@@ -1067,20 +1263,66 @@ describePostgres("forge comment command commit order", () => {
     if (existing) {
       await ingestForgeFixture(seed.db, input());
       await drain();
+      expect(await seed.db.select().from(integrationInboxDeliveries)).toMatchObject([
+        { status: "settled", decision: "created", taskId: expect.any(String) as string },
+      ]);
     }
-    const event = input(existing ? 101 : 100);
-    await ingestForgeFixture(seed.db, event);
-    return (await seed.db.select().from(integrationInboxDeliveries)).find(
-      (item) => item.status === "pending",
+    const before = await seed.db.select().from(integrationInboxDeliveries);
+    await ingestForgeFixture(seed.db, input(existing ? 101 : 100));
+    const copies = (await seed.db.select().from(integrationInboxDeliveries)).filter(
+      (d) => !before.some((old) => old.id === d.id),
     );
+    expect(copies).toMatchObject([{ status: "pending" }]);
+    return must(copies[0], "missing signed delivery");
+  }
+
+  // Remote coverage takes NOWAIT locks. Hold the first real collision after rollback,
+  // then let the processor retry the same prepared evidence after the writer commits.
+  function coverageConflict(session: PostgresSession) {
+    const entered = barrier(),
+      resume = barrier();
+    const db = new Proxy(session.db, {
+      get(source, property, receiver): AppDb[keyof AppDb] {
+        if (property !== "transaction")
+          return Reflect.get(source, property, receiver) as AppDb[keyof AppDb];
+        return async <T>(body: (tx: never) => Promise<T>) => {
+          try {
+            return await session.db.transaction((tx) => body(tx as never));
+          } catch (error) {
+            if (describeDbError(error)?.code === "55P03") {
+              entered.release();
+              await resume.wait;
+            }
+            throw error;
+          }
+        };
+      },
+    }) as AppDb;
+    return {
+      db,
+      entered: entered.wait,
+      resume: () => {
+        resume.release();
+      },
+    };
   }
   it.each(targets)(
     "revalidates $kind after prepared writer evidence waits for mutation commit; continuation=$existing",
     async ({ kind, existing }) => {
-      const gate = gateBeforeCommit(second);
+      const pat = kind.startsWith("pat-") ? (await connection()).frozen.anchor : null;
+      const gate = holdCommit(second, async (tx) => {
+        if (!pat) return true;
+        const [current] = await tx
+          .select()
+          .from(accountIntegrations)
+          .where(eq(accountIntegrations.id, pat.integrationId));
+        return kind === "pat-remove"
+          ? !current
+          : current?.lifecycleRevision === pat.lifecycleRevision + 1;
+      });
       const remove = await revoker(kind, gate.db);
       const delivery = await admitTarget(existing);
-      if (!delivery) throw new Error("missing admitted delivery");
+
       const provider = getIntegrationProvider(
         must(fixture.project.gitProvider, "missing provider"),
       );
@@ -1095,17 +1337,38 @@ describePostgres("forge comment command commit order", () => {
         await resume.wait;
         return witness;
       };
-      const running = processStagedForgeDelivery(first.db, delivery.id);
+      const collision = kind.startsWith("bot-") || pat ? coverageConflict(first) : null;
+      const running = processStagedForgeDelivery(collision?.db ?? first.db, delivery.id);
       const observed = Promise.allSettled([running]);
-      await Promise.race([prepared.wait, running]);
+      await Promise.race([
+        prepared.wait,
+        running.then(() => {
+          throw Error("No prepared writer");
+        }),
+      ]);
       const deleting = remove();
       const deleted = Promise.allSettled([deleting]);
-      await Promise.race([gate.entered, deleting]);
+      await Promise.race([
+        gate.entered,
+        deleting.then(() => {
+          throw Error("Mutation not held");
+        }),
+      ]);
       resume.release();
       try {
-        expect(await env.waitUntilBlocked(first, { operation: running })).toContain(second.pid);
+        if (collision)
+          await Promise.race([
+            collision.entered,
+            running.then(() => {
+              throw Error("no NOWAIT conflict");
+            }),
+          ]);
+        else
+          expect(await env.waitUntilBlocked(first, { operation: running })).toContain(second.pid);
       } finally {
         gate.release();
+        await deleted;
+        collision?.resume();
       }
       expect((await deleted)[0].status).toBe("fulfilled");
       expect((await observed)[0].status).toBe("fulfilled");
@@ -1115,8 +1378,22 @@ describePostgres("forge comment command commit order", () => {
         .select()
         .from(integrationInboxDeliveries)
         .where(eq(integrationInboxDeliveries.id, delivery.id));
-      expect(settled?.decision).not.toBe("created");
-      expect(settled?.decision).not.toBe("followup");
+      const ineligible = kind === "member" && !existing;
+      expect(settled).toMatchObject({
+        status: "settled",
+        decision: ineligible ? "refused" : "ignored",
+        reason: ineligible
+          ? "run_as_ineligible"
+          : kind === "member" || kind === "unlink"
+            ? "context_only"
+            : "forge_automation_not_configured",
+      });
+      expect(
+        await seed.db
+          .select()
+          .from(pendingAgentInputs)
+          .where(eq(pendingAgentInputs.integrationDeliveryId, delivery.id)),
+      ).toEqual([]);
     },
   );
   it("converges confidential first attachments from two independently linked writers", async () => {
@@ -1332,12 +1609,21 @@ describePostgres("forge comment command commit order", () => {
       );
       const observed = Promise.allSettled([connecting]);
       try {
-        expect(await env.waitUntilBlocked(first, { operation: connecting })).toContain(second.pid);
+        if (kind === "connection")
+          await expect(connecting).rejects.toBeInstanceOf(LockContentionBusyError);
+        else
+          expect(await env.waitUntilBlocked(first, { operation: connecting })).toContain(
+            second.pid,
+          );
       } finally {
         release.release();
       }
       await writer;
       expect((await observed)[0].status).toBe("rejected");
+      if (kind === "connection")
+        await expect(
+          connectRemoteForgeAutomation(first.db, { ...current.fence, ...choices }, fixture.userId),
+        ).rejects.toThrow("Repository or automation changed");
       expect(
         (
           await seed.db

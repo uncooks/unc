@@ -242,26 +242,34 @@ export const loopRouter = router({
       const project = await authorize(ctx.db, ctx.session.user.id, input.projectId, false);
       // Selected mutations belong to their origin, not every project sharing its repo.
       const mutationProject = sql`coalesce(${integrationInboxDeliveries.destinationProjectId}, ${integrationInboxDeliveries.createProjectId})`;
-      // An unconfigured attachment can refuse before any destination or loop is selected.
+      // Project selection failed before any loop could own this copy. A matching
+      // sibling subscription cannot confer visibility into another attachment.
       const frozen = sql`${integrationInbox.accessTarget}->'frozen'`;
       const anchor = sql`${frozen}->'authority'->'anchor'`;
-      const sourceRefusal = sql`(${integrationInboxDeliveries.destinationProjectId} is null
+      const sourceRefusal = sql<boolean>`(${integrationInboxDeliveries.destinationProjectId} is null
         AND ${integrationInboxDeliveries.createProjectId} is null
-        AND ${integrationInboxDeliveries.candidates} = '[]'::jsonb
         AND ${integrationInboxDeliveries.reason} = 'forge_automation_not_configured'
         AND ${frozen}->>'mode' = 'remote_ingress'
-        AND ${frozen}->'authority'->>'accountId' = ${project.accountId}
-        AND ${anchor}->>'accountId' = ${project.accountId}
-        AND ${anchor}->>'projectId' = ${project.id}
-        AND ${anchor}->>'remoteId' <> ''
         AND ${frozen}->'routing'->>'createProjectId' IS NULL
-        AND ${frozen}->'routing'->'owner'->>'projectId' IS NULL)`;
+        AND ${frozen}->'routing'->'owner'->>'projectId' IS NULL
+        AND (${integrationInboxDeliveries.candidates} = '[]'::jsonb OR (
+          ${integrationInboxDeliveries.status} = 'settled'
+          AND ${integrationInboxDeliveries.decision} = 'ignored'
+          AND ${integrationInboxDeliveries.taskId} IS NULL
+          AND ${integrationInboxDeliveries.selectedLoopId} IS NULL
+          AND ${frozen}->'routing'->>'projectRefusal' = 'forge_automation_not_configured')))`;
       const scope = sql`CASE WHEN ${integrationInbox.eventClass} = 'input_mutation' AND ${mutationProject} IS NOT NULL
         THEN ${mutationProject} = ${project.id}
-        ELSE (${sourceRefusal} OR ${integrationInboxDeliveries.createProjectId} = ${project.id} OR ${integrationInboxDeliveries.destinationProjectId} = ${project.id} OR ${integrationInboxDeliveries.candidates} @> ${JSON.stringify([{ projectId: project.id }])}::jsonb) END`;
+        WHEN ${sourceRefusal} THEN ${integrationInbox.accountId} = ${project.accountId}
+          AND ${frozen}->'authority'->>'accountId' = ${project.accountId}
+          AND ${anchor}->>'accountId' = ${project.accountId}
+          AND ${anchor}->>'projectId' = ${project.id}
+          AND ${anchor}->>'remoteId' <> ''
+        ELSE (${integrationInboxDeliveries.createProjectId} = ${project.id} OR ${integrationInboxDeliveries.destinationProjectId} = ${project.id} OR ${integrationInboxDeliveries.candidates} @> ${JSON.stringify([{ projectId: project.id }])}::jsonb) END`;
       const cursor = input.cursor;
       const rows = await ctx.db
         .select({
+          sourceRefusal,
           delivery: integrationInboxDeliveries,
           inbox: integrationInbox,
           sortAt: eventSortAt,
@@ -285,7 +293,14 @@ export const loopRouter = router({
       return {
         events: await projectLoopEvents(
           ctx.db,
-          rows.slice(0, 50).map((row) => row.delivery),
+          rows.slice(0, 50).map(({ delivery, sourceRefusal }) =>
+            sourceRefusal
+              ? {
+                  ...delivery,
+                  candidates: delivery.candidates.filter((c) => c.projectId === project.id),
+                }
+              : delivery,
+          ),
           new Map(rows.slice(0, 50).map((row) => [row.delivery.inboxId, row.inbox])),
         ),
         cursor: rows.length > 50 ? encodeEventCursor(rows[49]) : null,
