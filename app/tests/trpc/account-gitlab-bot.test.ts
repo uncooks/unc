@@ -287,9 +287,9 @@ describe("accountGitlabBot.create", () => {
     }
     expect(await job.claim(db, { limit: 1 })).toEqual({ worked: true });
     expect(await job.claim(db, { limit: 1 })).toEqual({ worked: false });
-    expect(await db.select().from(projectHookReconciles)).toEqual([
-      expect.objectContaining({ remoteId: covered.id, dueAt: expect.any(Date) }),
-    ]);
+    const reconciles = await db.select().from(projectHookReconciles);
+    expect(reconciles.map(({ remoteId }) => remoteId)).toEqual([covered.id]);
+    expect(reconciles[0]?.dueAt).toBeInstanceOf(Date);
     expect(sibling.id).not.toBe(covered.id);
   });
 
@@ -592,9 +592,9 @@ describe("accountGitlabBot.refresh", () => {
     expect((await botRows())[0]?.lifecycleRevision).toBe(1);
     expect(await db.select().from(projectHookReconciles)).toEqual([]);
     expect(await job.claim(db, { limit: 1 })).toEqual({ worked: true });
-    expect(await db.select().from(projectHookReconciles)).toEqual([
-      expect.objectContaining({ remoteId: covered.id, dueAt: expect.any(Date) }),
-    ]);
+    const reconciles = await db.select().from(projectHookReconciles);
+    expect(reconciles.map(({ remoteId }) => remoteId)).toEqual([covered.id]);
+    expect(reconciles[0]?.dueAt).toBeInstanceOf(Date);
     const evidence = await db
       .select()
       .from(projectGitRemotes)

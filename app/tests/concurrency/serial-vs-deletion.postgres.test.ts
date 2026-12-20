@@ -158,7 +158,8 @@ describePostgres("entity serial writers against project deletion", () => {
           .where(request);
         const [job] = await service.job.claim(db, { limit: 1 });
         if (!job) throw new Error("Missing scheduled retry");
-        await service.job.complete(job, await service.job.run(job));
+        await service.job.run(job);
+        await service.job.complete();
         return job.row.claimToken;
       };
       const holder = await env.session("PAT refresh");
@@ -321,7 +322,8 @@ describePostgres("entity serial writers against project deletion", () => {
       expect(await service.remove(input)).toMatchObject({ status: "deleting" });
       const replacement = await read();
       proof = true;
-      await service.job.complete(crashed, await service.job.run(crashed));
+      await service.job.run(crashed);
+      await service.job.complete();
       expect(await read()).toEqual(replacement);
       expect(
         (

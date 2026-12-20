@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 /**
  * Project import against a runtime `save_memory` in the target project.
  *
@@ -142,9 +143,6 @@ describePostgres("project import lock order", () => {
       id: sourceId,
       slug: `import-source-${sourceId.toLowerCase()}`,
       accountId: scaffold.accountId,
-      repoUrl: "https://github.com/o/r",
-      defaultBranch: "main",
-      gitProvider: "github",
       pollGuardrailSettings: {
         version: 1,
         revision: 3,
@@ -156,6 +154,12 @@ describePostgres("project import lock order", () => {
         interruptDelayMs: 700,
       },
     });
+    await attachFixtureRepository(
+      seeder.db,
+      { accountId: scaffold.accountId, projectId: sourceId },
+      { repoUrl: "https://github.com/o/r", defaultBranch: "main", forgeRepoId: "123" },
+    );
+
     await seedProjectGitToken(seeder.db, {
       accountId: scaffold.accountId,
       projectId: sourceId,

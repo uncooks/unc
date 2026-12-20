@@ -1,12 +1,10 @@
 import { attachTestRemote } from "../helpers/postgres-task-state";
-import { retireProjectRemote } from "@/server/git/project-remotes";
+import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
 import { readCoordinationText, readWorkflowText } from "../helpers/mcp-text";
 import { observeCreation } from "../helpers/creation-publication";
 import { updateTaskPolicy } from "../helpers/fixtures";
-import { deleteSecrets, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { formatTaskSessionClaimForTest } from "../helpers/session-claims";
 import { formatTaskRef } from "@/lib/unc-ref";
-import { NO_CREDENTIAL_MESSAGE } from "@/lib/connection-label";
 /* eslint-disable @typescript-eslint/no-restricted-types -- tests parse loose JSON-RPC shapes */
 /**
  * Coordinator-side half of the `kind='goal'` ⟺ `workflow.isGoalWorkflow`
@@ -26,8 +24,8 @@ import { ulid } from "ulid";
 import { getMcpJwtSecret, signMcpJwt } from "@/server/mcp/auth";
 import { handleMcpRequest } from "@/server/mcp/handler";
 import {
+  accountIntegrationProjects,
   pendingAgentInputs,
-  projects,
   taskStates,
   tasks,
   workflows,
@@ -373,12 +371,12 @@ describe("coordinator create_task / list_workflows — goal pairing", () => {
   it("create_task defaults to an answer deliverable on a repo-less project", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false, taskNumber: 6, taskSlug: "reg-6" });
-      await db
-        .update(projects)
-        .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
-        .where(eq(projects.id, s.projectId));
-      await deleteSecrets(db, "project", s.projectId, [SECRET_NAMES.gitToken]);
+      const s = await scaffoldTask(db, {
+        withWorker: false,
+        taskNumber: 6,
+        taskSlug: "reg-6",
+        repository: false,
+      });
 
       const body = await callTool(await coordToken(s), "create_task", {
         slug: "answer-child",
@@ -395,20 +393,31 @@ describe("coordinator create_task / list_workflows — goal pairing", () => {
     }
   });
 
-  it("create_task refuses a code task on a repository with no usable connection", async () => {
+  it("create_task leaves code work in setup when the repository has no usable connection", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { withWorker: false, taskNumber: 8, taskSlug: "reg-8" });
-      await deleteSecrets(db, "project", s.projectId, [SECRET_NAMES.gitToken]);
+      await db
+        .delete(accountIntegrationProjects)
+        .where(eq(accountIntegrationProjects.projectId, s.projectId));
 
       const body = await callTool(await coordToken(s), "create_task", {
         slug: "uncovered-child",
         title: "Uncovered child",
         content: "Change the code",
       });
-      expect(toolText(body)).toContain(NO_CREDENTIAL_MESSAGE);
-      const rows = await db.select().from(tasks).where(eq(tasks.slug, "uncovered-child"));
-      expect(rows).toEqual([]);
+      expect(toolText(body)).toBe(formatTaskRef(s.projectSlug, 9));
+      const [draft] = await db.select().from(tasks).where(eq(tasks.slug, "uncovered-child"));
+      const remote = await defaultProjectRemote(db, s);
+      if (!remote) throw new Error("Missing code draft attachment");
+      expect(draft).toMatchObject({
+        deliveryCode: "required",
+        remoteId: remote.id,
+        baseBranch: remote.defaultBranch,
+      });
+      if (!draft) throw new Error("Missing code draft");
+      const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, draft.id));
+      expect(state?.phase).toBe("setup");
     } finally {
       await destroyTestDatabase(pglite);
     }

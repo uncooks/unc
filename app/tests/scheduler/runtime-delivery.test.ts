@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import {
   accounts,
@@ -140,10 +141,15 @@ async function seed(db: TestDb) {
     id: projectId,
     slug: `project-${projectId.toLowerCase()}`,
     accountId,
-    repoUrl: "https://example.test/repo",
-    defaultBranch: "main",
-    gitProvider: "github",
   });
+  await attachFixtureRepository(
+    db,
+    { accountId, projectId },
+    {
+      repoUrl: "https://github.com/o/runtime-delivery",
+      forgeRepoId: "7",
+    },
+  );
   await provisionTestAccountKeys(db, accountId);
   await seedProjectGitToken(db, { accountId: accountId, projectId: projectId, plaintext: "token" });
   await db.insert(roles).values({

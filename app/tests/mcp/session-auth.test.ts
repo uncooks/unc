@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { provisionTestAccountKeys, seedProjectGitToken } from "../helpers/secrets";
@@ -133,10 +134,12 @@ describe("session-jwt", () => {
           id: projectId,
           slug: "proj1",
           accountId,
-          repoUrl: "https://x/y",
-          defaultBranch: "main",
-          gitProvider: "github",
         });
+        await attachFixtureRepository(
+          db,
+          { accountId: accountId, projectId: projectId },
+          { repoUrl: "https://github.com/x/y", defaultBranch: "main", forgeRepoId: "123" },
+        );
         await provisionTestAccountKeys(db, accountId);
         await seedProjectGitToken(db, {
           accountId: accountId,
@@ -408,10 +411,12 @@ describe("session-pat", () => {
       id: projectId,
       slug: `proj-${accountId.slice(0, 6).toLowerCase()}`,
       accountId,
-      repoUrl: "https://github.com/o/r",
-      defaultBranch: "main",
-      gitProvider: "github" as const,
     });
+    await attachFixtureRepository(
+      db,
+      { accountId: accountId, projectId: projectId },
+      { repoUrl: "https://github.com/o/r", defaultBranch: "main", forgeRepoId: "123" },
+    );
     await provisionTestAccountKeys(db, accountId);
     await seedProjectGitToken(db, { accountId: accountId, projectId: projectId, plaintext: "t" });
 

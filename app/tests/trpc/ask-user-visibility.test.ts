@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { seedProjectGitToken } from "../helpers/secrets";
 import { describe, expect, it } from "vitest";
@@ -88,10 +89,12 @@ describe("ask_user — multi-user visibility & attribution", () => {
         id: projectId,
         slug: "vis-proj",
         accountId: organizationId,
-        repoUrl: "https://github.com/o/r",
-        defaultBranch: "main",
-        gitProvider: "github",
       });
+      await attachFixtureRepository(
+        db,
+        { accountId: organizationId, projectId },
+        { repoUrl: "https://github.com/o/r", forgeRepoId: "123" },
+      );
       await seedProjectGitToken(db, {
         accountId: organizationId,
         projectId,

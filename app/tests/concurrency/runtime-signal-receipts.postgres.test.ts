@@ -114,7 +114,6 @@ import {
   events,
   pendingAgentInputs,
   members,
-  projects,
   artifacts,
   resultAttempts,
   users,
@@ -9845,10 +9844,7 @@ describePostgres("runtime socket task-lane commit order", () => {
         owner = must(rig.owners[2], "repository coordinator");
       const branch = "unc/result-frontier/coordinator",
         sha = "a".repeat(40);
-      await rig.db
-        .update(projects)
-        .set({ repoUrl: "https://example.test/org/repo.git", gitProvider: "github" })
-        .where(eq(projects.id, f.projectId));
+      await seedVerifiedGitCoordinator(rig.db, f);
       await updateTaskPolicy(rig.db, f.taskId, {
         deliveryCode: "required",
         resultRequirement: "required",

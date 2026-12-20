@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { context, trace } from "@opentelemetry/api";
 import { NodeSDK } from "@opentelemetry/sdk-node";
 import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
@@ -87,10 +88,12 @@ describe("markGraphDirty / memory-graph-refresh", () => {
       id: projectId,
       slug: `gr-proj-${String(projectCounter)}`,
       accountId,
-      repoUrl: "https://github.com/o/r",
-      defaultBranch: "main",
-      gitProvider: "github",
     });
+    await attachFixtureRepository(
+      db,
+      { accountId: accountId, projectId: projectId },
+      { repoUrl: "https://github.com/o/r", defaultBranch: "main", forgeRepoId: "123" },
+    );
     entityKindId = ulid();
     await db.insert(memoryKinds).values({
       id: entityKindId,

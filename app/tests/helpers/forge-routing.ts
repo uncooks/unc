@@ -243,11 +243,10 @@ export async function seedForgeItemReads(
 ) {
   const { readTaskPinnedRepository } = await import("@/server/git/repository-conflict");
   const { RuntimeGitProvider } = await import("@/server/git/provider");
-  const pinned = await readTaskPinnedRepository(db, fixture);
-  if (!pinned?.forgeRepoId || pinned.gitProvider !== "github")
-    throw new Error("Missing GitHub fixture pin");
-  const repoUrl = pinned.repoUrl;
-  const repository = { host: new URL(repoUrl).host, repoId: pinned.forgeRepoId };
+  const remote = await readTaskPinnedRepository(db, fixture);
+  if (!remote) throw new Error("Missing pinned repository for Forge item reads");
+  const { repoUrl } = remote;
+  const repository = { host: new URL(remote.origin).host, repoId: remote.forgeRepoId };
   const read = vi
     .spyOn(RuntimeGitProvider.prototype, "readForgeItem")
     .mockImplementation(({ targetKind, number }) =>
@@ -263,13 +262,22 @@ export async function seedForgeItemReads(
           updatedAt: FORGE_TIME,
           confidential: false,
           body: "Item body",
-          url: `${repoUrl}/${targetKind === "issue" ? "issues" : "pull"}/${number}`,
+          url: `${repoUrl.replace(/\.git$/, "")}/${
+            remote.gitProvider === "gitlab"
+              ? targetKind === "issue"
+                ? "-/issues"
+                : "-/merge_requests"
+              : targetKind === "issue"
+                ? "issues"
+                : "pull"
+          }/${number}`,
         },
         truncated: false,
       }),
     );
   return {
     repoUrl,
+    remote,
     read,
     restore: () => {
       read.mockRestore();
@@ -341,10 +349,15 @@ export async function seedForgeTaskContinuation(
     userId: string;
     number: number;
     frozen: ForgeRoutingAuthority;
+    remoteId?: string;
     kind?: "issue" | "pr";
   },
 ) {
-  await configureForgeAutomationFixture(db, input);
+  const current = await configureForgeAutomationFixture(db, {
+    ...input,
+    remoteId:
+      input.remoteId ?? ("anchor" in input.frozen ? input.frozen.anchor.remoteId : undefined),
+  });
   const { randomUUID } = await import("node:crypto");
   const { projectLoops, projectLoopRevisions, taskChannels, taskSubscriptions, workflows } =
     await import("@/server/db/schema");
@@ -365,21 +378,22 @@ export async function seedForgeTaskContinuation(
   const workflowKind = resolveTaskKindForWorkflow(workflow);
   if (workflowKind === "goal" || workflowKind === "manager")
     throw new Error("Forge continuation requires a regular or collab workflow");
-  const provider = input.frozen.provider;
-  const connectionKey = forgeConnectionKey(provider, input.frozen.config);
+  const authority = "anchor" in input.frozen ? current : input.frozen;
+  const provider = authority.provider;
+  const connectionKey = forgeConnectionKey(provider, authority.config);
   const kind = input.kind ?? "pr";
   const channelKind = kind === "pr" ? "pr_comment" : "issue_comment";
   const configCoordinates = {
     connectionKey,
-    authority: input.frozen,
-    host: input.frozen.repository.host,
-    repoId: input.frozen.repository.id,
-    repoPath: input.frozen.repository.fullPath,
+    authority,
+    host: authority.repository.host,
+    repoId: authority.repository.id,
+    repoPath: authority.repository.fullPath,
     targetKind: kind,
     number: input.number,
     confidential: false,
   };
-  const remote = "mode" in input.frozen ? input.frozen : null;
+  const remote = "mode" in authority ? authority : null;
   if (
     remote &&
     (remote.anchor.projectId !== input.projectId || remote.accountId !== input.accountId)
@@ -461,7 +475,7 @@ export async function seedForgeTaskContinuation(
       triggerOrigin: true,
     }),
     coordinates,
-    ...forgeChannelRevisions(input.frozen),
+    ...forgeChannelRevisions(authority),
     result: true,
     privacy: "public",
   });
@@ -481,7 +495,7 @@ export async function seedForgeTaskContinuation(
       "conversation",
       channelKind,
     ),
-    key: forgeConversationKey(input.frozen.repository, { kind, number: input.number }),
+    key: forgeConversationKey(authority.repository, { kind, number: input.number }),
     channelId,
     acceptance: { eventTypes: [type] },
   });
@@ -806,41 +820,41 @@ export async function forgeAutomationChoices(
 /** Explicit activation snapshot for tests that author their own policies instead of seeds. */
 export async function configureForgeAutomationFixture(
   db: AppDb,
-  fixture: { projectId: string; workflowId: string; userId: string; accountId: string },
+  fixture: {
+    projectId: string;
+    workflowId: string;
+    userId: string;
+    accountId: string;
+    remoteId?: string;
+  },
 ) {
-  const { and, eq } = await import("drizzle-orm");
-  const { projectGitRemotes } = await import("@/server/db/schema");
   const { defaultProjectRemote } = await import("@/server/git/project-remotes");
-  const { prepareForgeRemoteAuthority } =
+  const { connectRemoteForgeAutomation, remoteForgeAuthorityVersion } =
+    await import("@/server/integrations/forge/automation");
+  const { isForgeRemoteActivated, prepareForgeRemoteAuthority, readForgeRemote } =
     await import("@/server/integrations/forge/remote-authority");
-  const { forgeConnectionKey } = await import("@/server/integrations/forge/contracts");
-  const remote = await defaultProjectRemote(db, fixture);
-  if (!remote?.forgeRepoId) throw new Error("Missing fixture repository");
-  const ref = { ...fixture, remoteId: remote.id };
-  const current = await prepareForgeRemoteAuthority(db, ref);
-  if (!current) throw new Error("Missing fixture repository authority");
-  if (!remote.forgeAutomation) {
-    const choices = await forgeAutomationChoices(db, fixture);
-    await db
-      .update(projectGitRemotes)
-      .set({
-        forgeAutomation: {
-          ...choices,
-          provider: current.provider,
-          host: current.repository.host,
-          repositoryId: current.repository.id,
-          connectionKey: forgeConnectionKey(current.provider, current.config),
-        },
-      })
-      .where(
-        and(
-          eq(projectGitRemotes.accountId, fixture.accountId),
-          eq(projectGitRemotes.projectId, fixture.projectId),
-          eq(projectGitRemotes.id, ref.remoteId),
-        ),
-      );
-  }
-  return current;
+  const remoteId = fixture.remoteId ?? (await defaultProjectRemote(db, fixture))?.id;
+  if (!remoteId) throw new Error("Missing fixture repository");
+  const ref = { accountId: fixture.accountId, projectId: fixture.projectId, remoteId };
+  const load = async () => {
+    const frozen = await prepareForgeRemoteAuthority(db, ref);
+    if (!frozen) throw new Error("Missing fixture Forge authority");
+    return frozen;
+  };
+  const current = await load();
+  const remote = await readForgeRemote(db, ref);
+  if (remote && isForgeRemoteActivated(remote, current)) return current;
+  await connectRemoteForgeAutomation(
+    db,
+    {
+      ...ref,
+      ...(await forgeAutomationChoices(db, fixture)),
+      expectedEpoch: current.activationEpoch,
+      expectedAuthorityVersion: remoteForgeAuthorityVersion(current),
+    },
+    fixture.userId,
+  );
+  return load();
 }
 
 /**

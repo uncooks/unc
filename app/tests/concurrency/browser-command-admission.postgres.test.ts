@@ -1,6 +1,6 @@
 import { formatTaskRef } from "@/lib/unc-ref";
 import { seedManagerWorkflow } from "@/server/engine/manager-workflow";
-import { agents, events, pendingAgentInputs, projects, taskEffects } from "@/server/db/schema";
+import { agents, events, pendingAgentInputs, taskEffects } from "@/server/db/schema";
 import { createTestRuntime, connectTestRuntime } from "../helpers/runtime-fixtures";
 import { deferredPostCommitWork } from "@/server/task-state/effects/deferred-dispatch";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -723,11 +723,8 @@ describePostgres("browser command duplicate admission", () => {
       taskNumber,
       taskSlug: `manager-race-${String(taskNumber)}`,
       withWorker: false,
+      repository: false,
     });
-    await seed.db
-      .update(projects)
-      .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
-      .where(eq(projects.id, fixture.projectId));
     await seed.db.transaction((tx) => seedManagerWorkflow(tx, fixture.projectId));
     return { fixture };
   }

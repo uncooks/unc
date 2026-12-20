@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { seedTaskOwners } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { describe, expect, it } from "vitest";
@@ -712,10 +713,12 @@ describe("analytics.user-token-series", () => {
       id: projectId,
       slug,
       accountId,
-      repoUrl: "https://github.com/o/r2",
-      defaultBranch: "main",
-      gitProvider: "github",
     });
+    await attachFixtureRepository(
+      db,
+      { accountId, projectId },
+      { repoUrl: "https://github.com/o/r2", forgeRepoId: "123" },
+    );
     await seedProjectGitToken(db, { accountId, projectId, plaintext: "t" });
     const coordinatorRoleId = ulid();
     await db.insert(roles).values({

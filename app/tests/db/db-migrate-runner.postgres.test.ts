@@ -1,3 +1,9 @@
+import { withProviderEffectDispatch } from "@/server/task-state/effects/provider-dispatch";
+import * as runtimeCommands from "@/server/runtime/commands";
+import { registerStubRuntimeSocket } from "@/server/runtime/connection";
+import { PINNED_PUBLICATION_CAPABILITY } from "@/server/runtime/protocol";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
+import { connectTestRuntime } from "../helpers/runtime-fixtures";
 import { conversionHookMode, conversionProjects } from "../../scripts/conversion-project";
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
 import { retryPushId } from "@/server/engine/persisted-push";
@@ -10,8 +16,8 @@ import { provisionTestAccountKeys, sealTestSecret } from "../helpers/secrets";
 import { LOOP_SEED_INVALIDATION_SQL } from "@/server/db/loop-seed-invalidation";
 import { TEST_APP_SECRETS_KEYRING } from "../fixtures/app-secrets";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { access, cp, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { access, cp, mkdir, mkdtemp, readdir, rm, writeFile, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -20,10 +26,11 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { Client, Pool } from "pg";
 import { z } from "zod";
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
 import {
   describePostgres,
   createPostgresTestEnv,
+  instrumentPostgresPool,
   trackPostgresPoolClosure,
   runPostgresCleanup,
   postgresTestUrl,
@@ -216,6 +223,7 @@ describePostgres("migration runner", () => {
     expect(result.code, result.output).toBe(0);
     const ledger = await journal();
     expect(ledger.map((row) => row.name)).toEqual(migrations);
+    await expectFinalRepositoryModel();
     const storageTables = await client.query(
       "SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_name IN ('file_blobs','session_exports','storage_maintenance') ORDER BY table_name",
     );
@@ -241,6 +249,74 @@ describePostgres("migration runner", () => {
     expect(rerun.code, rerun.output).toBe(0);
     expect(await journal()).toEqual(ledger);
   }, 180_000);
+
+  async function expectFinalRepositoryModel() {
+    const ledger = await journal();
+    const tail = [
+      "20261220074419_retire_scalar_repository_seed_triggers",
+      "20261220074532_drop_scalar_project_git_columns",
+    ];
+    expect(ledger.slice(-tail.length).map(({ name, hash }) => ({ name, hash }))).toEqual(
+      await Promise.all(
+        tail.map(async (name) => {
+          const ddl = await readFile(join(MIGRATIONS, name, "migration.sql"));
+          return { name, hash: createHash("sha256").update(ddl).digest("hex") };
+        }),
+      ),
+    );
+    const columns = (
+      await client.query<{ column_name: string }>(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='projects'",
+      )
+    ).rows.map(({ column_name }) => column_name);
+    expect(columns).toContain("branch_name_template");
+    expect(columns).toContain("auto_resume_on_quota");
+    for (const column of [
+      "repo_url",
+      "default_branch",
+      "git_provider",
+      "forge_repo_id",
+      "git_token_login",
+      "git_token_email",
+      "forge_automation",
+      "forge_automation_epoch",
+      "webhook_secret_ciphertext",
+      "webhook_id",
+      "webhook_cutover_integration_id",
+      "webhook_events_version",
+      "webhook_integration_id",
+      "webhook_replacement_pending_at",
+      "webhook_bot_denied",
+      "webhook_setup_failure",
+    ]) {
+      expect(columns).not.toContain(column);
+    }
+    const { rows: routines } = await client.query<{ proname: string }>(`
+      select proname from pg_proc p join pg_namespace n on n.oid=p.pronamespace
+      where n.nspname='public' and proname in (
+        'unc_dirty_loop_seeds', 'unc_dirty_loop_seed_installation', 'unc_dirty_remote_loop_seeds',
+        'unc_dirty_remote_loop_seed_installation', 'unc_dirty_slack_loop_seeds'
+      ) order by proname`);
+    expect(routines.map(({ proname }) => proname)).toEqual([
+      "unc_dirty_remote_loop_seed_installation",
+      "unc_dirty_remote_loop_seeds",
+      "unc_dirty_slack_loop_seeds",
+    ]);
+    const { rows: triggers } = await client.query<{ tgname: string; definition: string }>(`
+      select tgname, pg_get_triggerdef(oid) as definition from pg_trigger where tgrelid='public.projects'::regclass
+        and tgname in ('unc_loop_seed_input_changed', 'task_retention_project_policy')`);
+    expect(triggers.map(({ tgname }) => tgname)).toEqual(["task_retention_project_policy"]);
+    expect(triggers[0]?.definition).toContain("task_data_retention_days");
+    expect(triggers[0]?.definition).not.toContain("repo_url");
+    const { rows: keptIndexes } = await client.query<{ relname: string; valid: boolean }>(`
+      select c.relname, i.indisvalid as valid from pg_class c join pg_index i on i.indexrelid=c.oid
+       where c.relname in ('integration_inbox_deliveries_hold_expiry_idx','task_input_mailbox_repair_idx')
+       order by c.relname`);
+    expect(keptIndexes).toEqual([
+      { relname: "integration_inbox_deliveries_hold_expiry_idx", valid: true },
+      { relname: "task_input_mailbox_repair_idx", valid: true },
+    ]);
+  }
 
   async function publishedPrefix() {
     const prefix = join(directory, database);
@@ -416,15 +492,7 @@ describePostgres("migration runner", () => {
           remote.webhook_secret_ciphertext,
         ),
       ).toBe("hook-secret");
-      expect(
-        (
-          await client.query(`select 1 from projects p where
-        jsonb_strip_nulls(to_jsonb(p)) ?| array['repo_url','git_provider','default_branch','forge_repo_id',
-          'git_token_login','git_token_email','webhook_secret_ciphertext','webhook_id','webhook_cutover_integration_id',
-          'webhook_integration_id','webhook_replacement_pending_at','webhook_bot_denied','webhook_setup_failure','forge_automation']
-        or to_jsonb(p)->>'webhook_events_version'<>'0' or to_jsonb(p)->>'forge_automation_epoch'='epoch'`)
-        ).rows,
-      ).toEqual([]);
+      await expectFinalRepositoryModel();
       expect(
         (
           await client.query(`select s.kid,s.ciphertext,s.bind_purpose,s.bind_target,s.bind_label,
@@ -490,6 +558,61 @@ describePostgres("migration runner", () => {
         })),
       );
     }
+    // The trigger lanes on real migrated DDL reach only selected recipients.
+    const remoteSeed = {
+      project_id: "legacy",
+      provider: "github",
+      connection_key: JSON.stringify(["forge-remote-seed-v1", "pat:legacy", remoteId]),
+    };
+    const slackSeed = { project_id: "legacy", provider: "slack", connection_key: "slack-team" };
+    const demand = async (expected: object[]) => {
+      const { rows } = await client.query(
+        "select project_id, provider, connection_key from integration_loop_seed_demands order by provider, project_id, connection_key",
+      );
+      expect(rows).toEqual(expected);
+      await client.query("delete from integration_loop_seed_demands");
+    };
+    await client.query("delete from integration_loop_seed_demands");
+    await client.query(`
+      insert into roles(id,project_id,name,description,system_prompt,agent) values ('coord','legacy','coord','','','{}');
+      insert into workflows(id,project_id,name,coordinator_role_id) values ('work','legacy','Work','coord');
+    `);
+    await demand([remoteSeed]);
+    await client.query(`
+      insert into account_integrations(id,account_id,provider,display_name)
+        values ('slack-team','account','slack','Slack');
+      insert into project_integrations(id,account_id,project_id,account_integration_id,workflow_id,created_by)
+        values ('slack-binding','account','legacy','slack-team','work','author');
+    `);
+    await demand([slackSeed]);
+    await client.query("update workflows set name='Updated' where id='work'");
+    await demand([remoteSeed, slackSeed]);
+    await client.query("update projects set nudge_on_merge_conflict=false where id='legacy'");
+    await demand([]);
+    await client.query(
+      "update project_git_remotes set forge_automation_epoch='new-epoch' where id=$1",
+      [remoteId],
+    );
+    await demand([remoteSeed]);
+    await client.query(`
+      insert into account_integrations(id,account_id,provider,display_name,external_id,config,coverage)
+        values ('fresh-app','account','github_app','New App','99',
+          '{"targetLogin":"team","targetType":"Organization","repositorySelection":"selected","boundByUserId":"author"}',
+          '[{"repoId":"42","fullName":"Team/Legacy","key":"team/legacy"}]');
+    `);
+    await demand([remoteSeed]);
+    await client.query(
+      "update account_integrations set updated_at=clock_timestamp(), display_name='Renamed' where id='fresh-app'",
+    );
+    await demand([]);
+    await client.query(
+      "update account_integrations set disabled_at=now(), disabled_reason='uninstalled' where id='fresh-app'",
+    );
+    await demand([remoteSeed]);
+    await client.query(
+      "delete from account_integration_projects where project_id='legacy' and account_integration_id=(select scope_id from secrets where id='original')",
+    );
+    await demand([remoteSeed]);
   }, 180_000);
 
   it.each([
@@ -712,48 +835,45 @@ describePostgres("migration runner", () => {
       const ledger = await journal();
       expect(ledger.slice(0, draftIndex)).toEqual(prefixLedger);
       expect(ledger.map(({ name }) => name)).toEqual(migrations);
-      const startChecks = async () => {
+      const startChecks = async (afterPublication = false) => {
         const { readTaskExecutionRepository, assertPinnedRepositoryReady } =
           await import("@/server/git/task-repository");
-        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
-        try {
-          for (const id of ["inherited", "before", "conflicting", "push-only", "reset"]) {
-            const [task] = await db.select().from(tasks).where(eq(tasks.id, id));
-            if (!task) throw Error("Missing legacy task");
-            if (id !== "inherited" && id !== "before") {
-              expect(task.remoteId).toBeNull();
-              await expect(readTaskExecutionRepository(db, task)).rejects.toThrow(
-                "Task repository or base branch is unavailable",
-              );
-              continue;
-            }
-            const selection = await readTaskExecutionRepository(db, task);
-            if (selection.kind !== "pinned") throw Error("Missing inherited base");
-            expect(selection).toMatchObject({ ref, baseBranch: "main", repoUrl });
-            await assertPinnedRepositoryReady(db, selection);
-            const { legacyParkedResume } = await import("@/server/engine/legacy-park");
-            const [agent] = await db.select().from(agents).where(eq(agents.taskId, id));
-            if (!agent) throw Error("Missing parked coordinator");
-            expect(await legacyParkedResume(db, task, agent, "runtime")).toMatchObject({
-              verifiedOwner: selection.verifiedOwner,
-              legacyPark: {
-                worktreePath: agent.worktreePath,
-                spawnIncarnationId: agent.turnIncarnationId,
-                localBranch: { branch: "work" },
-                publishedHeads: [],
-              },
-            });
-            for (const mismatch of [
-              { branchName: "other" },
-              { executionGeneration: 1 },
-              { turnIncarnationId: null },
-            ])
-              expect(
-                await legacyParkedResume(db, task, { ...agent, ...mismatch }, "runtime"),
-              ).toBeNull();
+        for (const id of ["inherited", "before", "conflicting", "push-only", "reset"]) {
+          const [task] = await db.select().from(tasks).where(eq(tasks.id, id));
+          if (!task) throw Error("Missing legacy task");
+          if (id !== "inherited" && id !== "before") {
+            expect(task.remoteId).toBeNull();
+            await expect(readTaskExecutionRepository(db, task)).rejects.toThrow(
+              "Task repository or base branch is unavailable",
+            );
+            continue;
           }
-        } finally {
-          vi.unstubAllEnvs();
+          const selection = await readTaskExecutionRepository(db, task);
+          if (selection.kind !== "pinned") throw Error("Missing inherited base");
+          expect(selection).toMatchObject({ ref, baseBranch: "main", repoUrl });
+          await assertPinnedRepositoryReady(db, selection);
+          const { legacyParkedResume } = await import("@/server/engine/legacy-park");
+          const [agent] = await db.select().from(agents).where(eq(agents.taskId, id));
+          if (!agent) throw Error("Missing parked coordinator");
+          expect(await legacyParkedResume(db, task, agent, "runtime")).toMatchObject({
+            verifiedOwner: selection.verifiedOwner,
+            legacyPark: {
+              worktreePath: agent.worktreePath,
+              spawnIncarnationId: agent.turnIncarnationId,
+              localBranch: { branch: "work" },
+              publishedHeads: [],
+            },
+          });
+          const reliesOnOriginalPush = id !== "inherited" || !afterPublication;
+          for (const mismatch of [
+            ...(reliesOnOriginalPush ? [{ branchName: "other" }, { executionGeneration: 1 }] : []),
+            { runtimeId: "another-runtime" },
+            { worktreePath: "/data/worktrees/team-legacy/another" },
+            { turnIncarnationId: null },
+          ])
+            expect(
+              await legacyParkedResume(db, task, { ...agent, ...mismatch }, "runtime"),
+            ).toBeNull();
         }
       };
       const converted = await state();
@@ -898,10 +1018,80 @@ describePostgres("migration runner", () => {
           })
           .where(eq(taskEffects.id, "push-effect"))
           .returning();
-        if (!leased) throw Error("Missing converted retry");
-        expect(await handleGitPushEffect(withDispatchCollection(db), leased)).toMatchObject({
-          outcome: "succeeded",
+        if (!leased?.leaseToken) throw Error("Missing converted retry");
+        await connectTestRuntime(db, "runtime", {
+          session: registerStubRuntimeSocket("runtime", [PINNED_PUBLICATION_CAPABILITY]),
         });
+        const pr = {
+          id: "1",
+          number: 1,
+          webUrl: `${repoUrl}/pull/1`,
+          headSha: "b".repeat(40),
+          sourceRepositoryId: "42",
+          targetRepositoryId: "42",
+        };
+        const operations: string[] = [];
+        const send = checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(
+          async (...args) => {
+            const ack = await acceptRuntimeCommand(...args);
+            const [runtimeId, command] = args;
+            expect(runtimeId).toBe("runtime");
+            if (command.type !== "ProviderOp") throw Error("Expected pinned provider operation");
+            expect(command).toMatchObject({ repoUrl, pinnedPublication: true });
+            operations.push(command.op.type);
+            switch (command.op.type) {
+              case "findPullRequests":
+                expect(command.op).toMatchObject({ baseBranch: "main", headBranch: "work" });
+                return { ...ack, result: { ok: true, value: [] } };
+              case "createPullRequest":
+                expect(command.op).toMatchObject({ baseBranch: "main", headBranch: "work" });
+                return { ...ack, result: { ok: true, value: pr } };
+              case "getPullRequest":
+                return {
+                  ...ack,
+                  result: {
+                    ok: true,
+                    value: {
+                      ...pr,
+                      targetBranch: "main",
+                      headBranch: "work",
+                      state: "open",
+                      mergeable: true,
+                      mergeCommitSha: null,
+                      mergedAt: null,
+                    },
+                  },
+                };
+              default:
+                throw Error(`Unexpected provider operation: ${command.op.type}`);
+            }
+          },
+        );
+        const trace = instrumentPostgresPool(appPool);
+        trace.start();
+        try {
+          const effectDb = withDispatchCollection(db);
+          const push = await withProviderEffectDispatch(
+            effectDb,
+            { id: leased.id, leaseToken: leased.leaseToken },
+            () => handleGitPushEffect(effectDb, leased),
+          );
+          expect(push, JSON.stringify(push)).toMatchObject({ outcome: "succeeded" });
+          expect(operations).toEqual(["findPullRequests", "createPullRequest", "getPullRequest"]);
+          const gates = trace.queries.filter(({ sql }) =>
+            /^with external_key as/i.test(sql.trimStart()),
+          );
+          expect(gates).toHaveLength(operations.length);
+          expect(gates.every(({ transaction }) => transaction === null)).toBe(true);
+          expect(
+            trace.queries.filter(({ sql }) =>
+              /(?:insert into|update) "?external_failure_/i.test(sql),
+            ),
+          ).toEqual([]);
+        } finally {
+          trace.restore();
+          send.mockRestore();
+        }
         expect(
           (
             await client.query(
@@ -909,7 +1099,14 @@ describePostgres("migration runner", () => {
             )
           ).rows,
         ).toEqual([{ sha: "b".repeat(40) }]);
-        await startChecks();
+        expect(
+          (
+            await client.query(
+              "select pr_url, ref_data->>'headSha' head, ref_data#>>'{repository,forgeRepoId}' repo from artifacts where task_id='inherited' and type='pr'",
+            )
+          ).rows,
+        ).toEqual([{ pr_url: pr.webUrl, head: pr.headSha, repo: "42" }]);
+        await startChecks(true);
         expect((await requireRemoteSelection(db, ref)).anchor.integrationId).toBe("other");
         expect((await client.query("select slug from projects where id='no-git'")).rows).toEqual([
           { slug: "changed" },

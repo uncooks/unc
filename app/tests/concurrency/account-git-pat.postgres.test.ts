@@ -170,7 +170,13 @@ import {
   setGitPatAccess,
 } from "@/server/git/pat-lifecycle";
 import { getAccountGitPat, previewAccountGitPatImpact } from "@/server/git/pat-projections";
-import { originalPatAuthority, originalWebhookRemote } from "@/server/git/legacy-authority";
+import {
+  legacyOriginId,
+  legacyPatId,
+  originalPatAuthority,
+  originalWebhookRemote,
+} from "@/server/git/legacy-authority";
+import { convertPins } from "../../scripts/convert-pins";
 import { convertRepositories } from "../../scripts/convert-repositories";
 import { patSecretTimestamp, verifiedPatCoverage } from "@/server/git/pat-storage";
 import {
@@ -341,6 +347,64 @@ const unresolved = {
   message:
     "Could not verify the original repository. Check the repository, Integrations and runtime, then reload.",
 };
+
+/** Insert the exact persisted output shape of a migrated PAT. */
+async function seedMigratedPat(
+  db: AppDb,
+  owner: { accountId: string; projectId: string },
+  url: string,
+  seal: Awaited<ReturnType<typeof sealTestSecret>>,
+  stamp = "2025-01-01T01:02:03.123456Z",
+) {
+  const repository = repositoryCoordinates(effectiveGitRepoUrl(url));
+  const secretId = randomUUID();
+  const secretUpdatedAt = new Date(stamp).toISOString();
+  const integrationId = legacyPatId(owner, { secretId, secretUpdatedAt });
+  const { envelope, last4 } = seal;
+  await db.transaction(async (tx) => {
+    await tx.insert(accountIntegrations).values({
+      id: integrationId,
+      accountId: owner.accountId,
+      provider: "git_pat",
+      displayName: "Migrated project PAT",
+      accessMode: "selected_projects",
+      config: {
+        provider: repository.gitProvider,
+        origin: repository.origin,
+        refreshSeq: 0,
+        verifiedSecret: { id: secretId, updatedAt: stamp },
+        owner: { login: null, email: null },
+        expiresAt: null,
+      },
+      coverage: [
+        {
+          repoUrl: repository.repoUrl,
+          repoUrlKey: repository.repoUrlKey,
+          forgeRepoId: "41",
+          verifiedAt: null,
+        },
+      ],
+    });
+    await tx
+      .insert(accountIntegrationProjects)
+      .values({ ...owner, accountIntegrationId: integrationId });
+    await tx.insert(secrets).values({
+      id: secretId,
+      accountId: owner.accountId,
+      scope: "account",
+      scopeId: integrationId,
+      name: SECRET_NAMES.gitPatToken,
+      kid: envelope.kid,
+      ciphertext: envelope.enc + "." + envelope.ct,
+      bindPurpose: envelope.bind.purpose,
+      bindTarget: envelope.bind.target,
+      bindLabel: envelope.bind.label,
+      last4,
+      updatedAt: sql`${stamp}::timestamptz`,
+    });
+  });
+  return { secretId, secretUpdatedAt, stamp };
+}
 
 describePostgres("SSH final permission against repository replacement and signed policy", () => {
   type Permission = Extract<RuntimeCommandBody, { type: "SetGitPushSshPermission" }>;
@@ -520,6 +584,7 @@ describePostgres("SSH final permission against repository replacement and signed
     const convertedLab = options.convert && gitProvider === "gitlab";
     const s = await scaffoldTask(seed.db, {
       withWorker: false,
+      repository: false,
       coordinatorState: options.convert ? "unknown" : "idle",
     });
     const instanceId = crypto.randomUUID();
@@ -535,30 +600,20 @@ describePostgres("SSH final permission against repository replacement and signed
       .update(runtimes)
       .set({ activeInstanceId: instanceId })
       .where(eq(runtimes.id, runtimeId));
-    await seed.db
-      .update(projects)
-      .set({
-        repoUrl: convertedLab ? LOGICAL_GITLAB : REPO,
-        gitProvider,
-        forgeRepoId: options.convert && options.pinUrl ? "42" : "41",
-        defaultBranch: "main",
-      })
-      .where(eq(projects.id, s.projectId));
-    await seed.db.delete(secrets).where(eq(secrets.scopeId, s.projectId));
     const repoUrl = convertedLab ? LOGICAL_GITLAB : (options.pinUrl ?? REPO);
+    const owner = { accountId: s.accountId, projectId: s.projectId };
     if (convertedLab)
-      await putSealedSecret(seed.db, {
-        accountId: s.accountId,
-        scope: "project",
-        scopeId: s.projectId,
-        name: SECRET_NAMES.gitToken,
-        ...(await sealTestSecret(
+      await seedMigratedPat(
+        seed.db,
+        owner,
+        repoUrl,
+        await sealTestSecret(
           seed.db,
           s.accountId,
           TOKEN,
           gitTokenBinding(effectiveGitRepoUrl(repoUrl)),
-        )),
-      });
+        ),
+      );
     await seed.db
       .update(agents)
       .set({
@@ -582,7 +637,6 @@ describePostgres("SSH final permission against repository replacement and signed
         },
       })
       .where(eq(agents.id, s.coordinator.id));
-    const owner = { accountId: s.accountId, projectId: s.projectId };
     const repo = { repoUrl, origin: new URL(repoUrl).origin, gitProvider, forgeRepoId: "41" };
     if (options.inherited) {
       await seed.db.insert(gitPushRequests).values({
@@ -609,6 +663,11 @@ describePostgres("SSH final permission against repository replacement and signed
           owner,
           s.taskId,
           runtimeId,
+          {
+            ...repositoryCoordinates(convertedLab ? LOGICAL_GITLAB : REPO),
+            forgeRepoId: options.pinUrl ? "42" : "41",
+            defaultBranch: "main",
+          },
           options.missingBase || options.inherited ? null : "maintenance/v1",
         )
       : await seed.db.transaction((tx) =>
@@ -617,7 +676,13 @@ describePostgres("SSH final permission against repository replacement and signed
     if (!options.convert)
       await seed.db
         .update(tasks)
-        .set({ runtimeId, remoteId: remote.id, baseBranch: "main", dirty: true })
+        .set({
+          runtimeId,
+          remoteId: remote.id,
+          baseBranch: "main",
+          deliveryCode: "required",
+          dirty: true,
+        })
         .where(eq(tasks.id, s.taskId));
     const key = await sealTestSecret(
       seed.db,
@@ -632,16 +697,24 @@ describePostgres("SSH final permission against repository replacement and signed
     owner: { accountId: string; projectId: string },
     taskId: string,
     runtimeId: string,
+    root: NonNullable<Parameters<typeof convertPins>[3]>,
     baseBranch: string | null,
   ) {
     await seed.db
       .update(tasks)
-      .set({ runtimeId, baseBranch, dirty: true })
+      .set({ runtimeId, baseBranch, deliveryCode: "required", dirty: true })
       .where(eq(tasks.id, taskId));
-    await seed.db
-      .delete(projectHookReconciles)
-      .where(eq(projectHookReconciles.projectId, owner.projectId));
-    await seed.db.transaction(convertRepositories);
+    await seed.db.transaction(async (tx) => {
+      await tx.insert(projectGitRemotes).values({
+        ...owner,
+        id: legacyOriginId(owner),
+        name: "origin",
+        state: "attached",
+        isDefault: true,
+        ...root,
+      });
+      await convertPins(tx, owner.accountId, owner.projectId, root);
+    });
     const remote = await originalWebhookRemote(seed.db, owner);
     if (!remote) throw new Error("Missing converted repository");
     return remote;
@@ -1228,7 +1301,6 @@ describePostgres("SSH final permission against repository replacement and signed
       await updateTaskPolicy(seed.db, f.taskId, { kind: "goal", dirty: true });
       await seedTestUserCredentialFence(writer.db, f.userId);
       await writer.query("UPDATE credential_accounts SET forge_login='writer' WHERE id='link'");
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       allowLinked = true;
       const client = vi
         .spyOn(getForgeTokenMinter(), "resolveOAuthClient")
@@ -2007,17 +2079,12 @@ describePostgres("SSH final permission against repository replacement and signed
         defaultBranch: "main",
       });
       await setDefaultProjectRemote(tx, { ...owner, id: a.id });
-      await tx
-        .update(projects)
-        .set({ repoUrl: OTHER_REPO, forgeRepoId: "42" })
-        .where(eq(projects.id, f.projectId));
     });
     return { ...f, observer };
   }
 
   it("bounded Forge keeps converted GitLab HTTP :80 push-only demand through preflight", async () => {
     const f = await sshFixture({ convert: true, gitProvider: "gitlab", inherited: true });
-    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const { db } = seed;
     const [push] = await db
       .select()
@@ -2089,7 +2156,6 @@ describePostgres("SSH final permission against repository replacement and signed
         expect(history).toEqual([]);
         expect(task.remoteId).toBeNull();
       }
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const { readTaskExecutionRepository } = await import("@/server/git/task-repository");
       await expect(readTaskExecutionRepository(db, task)).rejects.toThrow(
         "Task repository or base branch is unavailable",
@@ -2113,7 +2179,6 @@ describePostgres("SSH final permission against repository replacement and signed
     async (gitProvider, inherited) => {
       const f = await sshFixture({ convert: true, gitProvider, inherited });
       if (gitProvider === "github") await createObserver(f, true);
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const { respawnAgent } = await import("@/server/engine/lifecycle");
       const { pushCoordinator } = await import("@/server/engine/push");
       const { flushBackgroundWork } = await import("@/server/engine/background");
@@ -13289,38 +13354,26 @@ describePostgres("account Git PAT authority races", () => {
 
   async function migratedPat(projectId: string) {
     const { db } = writer;
-    const repository = { repoUrl: GITLAB_REPO, gitProvider: "gitlab" as const, forgeRepoId: "41" };
-    await db
-      .update(projects)
-      .set({ ...repository, defaultBranch: "main" })
-      .where(eq(projects.id, projectId));
-    await putSealedSecret(db, {
-      accountId,
-      scope: "project",
-      scopeId: projectId,
-      name: SECRET_NAMES.gitToken,
-      ...(await sign(TOKEN, GITLAB_ORIGIN)),
+    const owner = { accountId, projectId };
+    const repository = repositoryCoordinates(GITLAB_REPO);
+    await db.insert(projectGitRemotes).values({
+      ...owner,
+      ...repository,
+      id: legacyOriginId(owner),
+      name: "origin",
+      isDefault: true,
+      state: "attached",
+      defaultBranch: "main",
+      forgeRepoId: "41",
     });
-    await writer.query(
-      "update secrets set updated_at='2025-01-01 01:02:03.123456Z' where scope_id=$1",
-      [projectId],
-    );
-    await db.delete(projectHookReconciles).where(eq(projectHookReconciles.projectId, projectId));
-    const [stored] = await db
-      .select({ secret: secrets, stamp: patSecretTimestamp() })
-      .from(secrets)
-      .where(eq(secrets.scopeId, projectId));
-    if (!stored) throw new Error("Missing legacy PAT");
-    const { id } = stored.secret;
-    await db.transaction(convertRepositories);
+    const stored = await seedMigratedPat(db, owner, GITLAB_REPO, await sign(TOKEN, GITLAB_ORIGIN));
     const witness = {
-      accountId,
-      projectId,
+      ...owner,
       provider: repository.gitProvider,
       repoUrl: repository.repoUrl,
-      forgeRepoId: repository.forgeRepoId,
-      secretId: id,
-      secretUpdatedAt: new Date(stored.stamp).toISOString(),
+      forgeRepoId: "41",
+      secretId: stored.secretId,
+      secretUpdatedAt: stored.secretUpdatedAt,
     };
     const original = await originalPatAuthority(db, witness);
     if (!original) throw new Error("Missing migrated PAT");
