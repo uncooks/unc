@@ -50,15 +50,16 @@ import { ensureDeliverableReviewFixture } from "../helpers/task-review-state";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { resolveTaskState } from "@/server/task-state/resolve";
-import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { TEST_EXECUTION_IDENTITY } from "../helpers/runtime-signal";
 
 vi.mock("@/server/runtime/connection", async (importOriginal) => {
   const { acceptCommandWithAck, checkedCommandWithAckMock } =
     await import("../helpers/runtime-command-mocks");
+  const actual = await importOriginal<typeof import("@/server/runtime/connection")>();
   return {
-    ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
-    isRuntimeConnected: vi.fn(() => true),
+    ...actual,
+    isRuntimeConnected: vi.spyOn(actual, "isRuntimeConnected"),
     runtimeHasCapability: vi.fn(() => true),
     sendCommandWithAck: checkedCommandWithAckMock(acceptCommandWithAck),
     DEFAULT_COMMAND_TIMEOUT_MS: 5000,
@@ -117,6 +118,7 @@ async function scaffoldIdleCoordinator(db: TestDb, repository = true) {
     repository: repository ? DEFAULT_FIXTURE_REPOSITORY : false,
   });
   const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+  await connectTestRuntime(db, runtimeId);
   await db
     .update(agents)
     .set({
@@ -1124,7 +1126,10 @@ describe("maybeFireUnsubmittedResultNudge — wording per delivery shape", () =>
       let operation: Promise<boolean> | undefined;
       try {
         const { s, coord } = await scaffoldIdleCoordinator(db, false);
-        await updateTaskPolicy(db, s.taskId, { deliveryCode: "required" });
+        await updateTaskPolicy(db, s.taskId, {
+          deliveryCode: "required",
+          resultRequirement: "required",
+        });
         if (withCommit) await seedCommit(db, s.taskId, coord.id, coord.branchName);
 
         operation = maybeFireUnsubmittedResultNudge(
@@ -1272,6 +1277,7 @@ describe("maybeFireUnsubmittedResultNudge — goal arms", () => {
           content: "c",
           kind: "regular",
           createdBy: s.userId,
+          remoteId: (await defaultProjectRemote(db, s))?.id,
           goalTaskId: s.taskId,
           parentTaskId: s.taskId,
           relatedTaskId: s.taskId,
