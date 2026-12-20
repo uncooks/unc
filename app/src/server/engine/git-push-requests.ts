@@ -29,7 +29,7 @@ import {
   verifiedRepositoryOwnerSchema,
 } from "@/server/git/verified-repository-owner";
 import { sshPushExecutionSchema } from "@/server/task-state/effects/git-push-witness";
-import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
+import { idleClaimProbe, readIdleCandidate } from "@/server/scheduler/idle-claim-probe";
 import { publicationConnectionChangedReason } from "@/server/engine/results/publication-fence";
 import { lockAccountKeyGenerations } from "@/server/kbs/account-custody";
 import { describeLockContention } from "@/server/db/error";
@@ -2941,11 +2941,11 @@ export async function claimGitPushDeadlines(
   db: AppDb,
   options: { limit: number; now?: Date },
 ): Promise<ClaimedGitPushDeadline[]> {
-  if (
-    idleClaimProbe(db) &&
-    !(await gitPushDeadlineCandidatesQuery(db, { ...options, limit: 1 }, false)).length
-  )
-    return [];
+  if (idleClaimProbe(db)) {
+    const candidate = gitPushDeadlineCandidatesQuery(db, { ...options, limit: 1 }, false);
+    if (!(await readIdleCandidate(db, candidate, async () => (await candidate).length > 0)))
+      return [];
+  }
   return db.transaction(async (tx) => {
     const rows = await gitPushDeadlineCandidatesQuery(tx, options);
     const claims: ClaimedGitPushDeadline[] = [];

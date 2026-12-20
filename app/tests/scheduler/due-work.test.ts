@@ -47,6 +47,7 @@ import {
   wakeDueWorkJobs,
 } from "@/server/scheduler/due-work-poke";
 import { eq, sql } from "drizzle-orm";
+import { idleClaimProbe, readIdleCandidate } from "@/server/scheduler/idle-claim-probe";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { must } from "../helpers/assert";
 import { scaffoldTask } from "../helpers/fixtures";
@@ -631,6 +632,183 @@ describe("due-work", () => {
       });
       return { starts, runner: startDueWorkRunner(db, { onError: vi.fn() }) };
     }
+
+    function sharedTurnJobs(
+      names: readonly string[] = ["mcp-config-delivery", "git-push-deadline"],
+    ) {
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      const epoch = Date.now();
+      const bundled: { at: number; names: string[] }[] = [];
+      const started: { at: number; name: string; probe: boolean }[] = [];
+      const locked: string[] = [];
+      const readAlone = vi.fn<(name: string) => Promise<boolean>>().mockResolvedValue(false);
+      const beforeResult = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+      const hits = new Set<string>();
+      const onError = vi.fn<(name: string, error: Error) => void>();
+      const schedulerDb = new Proxy(db, {
+        get(target, key, receiver) {
+          if (key !== "execute")
+            return Reflect.get(target, key, receiver) as TestDb[keyof TestDb] | undefined;
+          return async (query: SQL) => {
+            const { params } = dialectOf(target).sqlToQuery(query);
+            bundled.push({
+              at: Date.now() - epoch,
+              names: params.filter((_value, index) => index % 2 === 0).map(String),
+            });
+            await beforeResult();
+            return {
+              rows: params.flatMap((job, index) =>
+                index % 2 === 0
+                  ? [{ idle_probe_job: job, present: params[index + 1] === true }]
+                  : [],
+              ),
+            };
+          };
+        },
+      });
+      for (const name of names) {
+        unregister.push(
+          registerDueWorkPassJob({
+            name,
+            planCases: () => [],
+            concurrency: 1,
+            pollMs: 1000,
+            claim: async (connection) => {
+              const probe = idleClaimProbe(connection);
+              started.push({ at: Date.now() - epoch, name, probe });
+              if (
+                probe &&
+                !(await readIdleCandidate(
+                  connection,
+                  sql`SELECT 1 WHERE ${hits.has(name)}::boolean`,
+                  () => readAlone(name),
+                ))
+              )
+                return { worked: false };
+              locked.push(name);
+              return { worked: hits.has(name) };
+            },
+          }),
+        );
+      }
+      const runner = startDueWorkRunner(schedulerDb, { onError });
+      return { names, started, locked, bundled, readAlone, beforeResult, hits, onError, runner };
+    }
+
+    it("runs every quiet co-due callback and never reads for a later deadline", async () => {
+      const t = sharedTurnJobs([
+        "project-quota-policy-publication",
+        "followup-recovery",
+        "goalie-owner-intents",
+        "obsolete-validation-round-repair",
+        "review-ready-notification",
+        "task-notification-conditions",
+        "notification-subject-conditions",
+        "runtime-safety-check",
+        "null-runtime-stranded-repair",
+        "email-outbox",
+        "mcp-config-delivery",
+        "task-quiescence",
+        "fork-spawn-reissue",
+        "fork-slot-admission",
+        "git-push-deadline",
+        "result-input-invalidation",
+      ]);
+      const late = must(t.names.at(-1), "job to stagger");
+      try {
+        await vi.advanceTimersByTimeAsync(23_500);
+        for (const name of t.names)
+          expect(
+            t.started.filter((p) => p.name === name).map((p) => [p.at, p.probe]),
+            name,
+          ).toEqual([
+            [0, false],
+            [1000, false],
+            [3000, true],
+            [7000, true],
+            [15_000, true],
+            [23_000, true],
+          ]);
+        expect(t.bundled).toEqual(
+          [3000, 7000, 15_000, 23_000].map((at) => ({ at, names: t.names })),
+        );
+
+        wakeDueWorkJobs([late]);
+        await vi.advanceTimersByTimeAsync(2500);
+        expect(t.started.slice(-2)).toEqual([
+          { at: 24_000, name: late, probe: false },
+          { at: 26_000, name: late, probe: true },
+        ]);
+        expect(t.readAlone.mock.calls).toEqual([[late]]);
+        expect(t.bundled).toHaveLength(4);
+      } finally {
+        await t.runner.stop();
+      }
+    });
+
+    it("sends only the positive arm to its claim", async () => {
+      const t = sharedTurnJobs();
+      const [a] = t.names;
+      try {
+        await vi.advanceTimersByTimeAsync(1000);
+        t.locked.length = 0;
+        t.hits.add(must(a, "first job"));
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(t.bundled).toEqual([{ at: 3000, names: t.names }]);
+        expect(t.locked).toEqual([a]);
+      } finally {
+        await t.runner.stop();
+      }
+    });
+
+    it("falls back independently on a failed turn", async () => {
+      const t = sharedTurnJobs();
+      const [a, b] = t.names;
+      const failure = new Error("one standalone probe unavailable");
+      try {
+        await vi.advanceTimersByTimeAsync(1000);
+        t.locked.length = 0;
+        t.beforeResult.mockRejectedValueOnce(new Error("bundle unavailable"));
+        t.readAlone.mockRejectedValueOnce(failure).mockResolvedValueOnce(true);
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(t.readAlone.mock.calls).toEqual([[a], [b]]);
+        expect(t.onError).toHaveBeenCalledExactlyOnceWith(a, failure);
+        expect(t.locked).toEqual([b]);
+      } finally {
+        await t.runner.stop();
+      }
+    });
+
+    it.each(["wake", "abort"] as const)("fences a grouped verdict across %s", async (interrupt) => {
+      const t = sharedTurnJobs();
+      const [a, b] = t.names;
+      const gate = barrier();
+      const entered = barrier();
+      t.beforeResult.mockImplementationOnce(async () => {
+        entered.release();
+        await gate.wait;
+      });
+      try {
+        await vi.advanceTimersByTimeAsync(1000);
+        if (interrupt === "abort") t.hits.add(must(b, "second job"));
+        t.locked.length = 0;
+        await vi.advanceTimersByTimeAsync(2000);
+        await entered.wait;
+        if (interrupt === "wake") {
+          wakeDueWorkJobs([must(a, "first job")]);
+        } else {
+          await vi.advanceTimersByTimeAsync(DUE_WORK_CLAIM_WATCHDOG_MS);
+          expect(t.onError.mock.calls.map(([name]) => name)).toEqual(t.names);
+        }
+
+        gate.release();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(t.locked).toEqual(interrupt === "wake" ? [a] : []);
+      } finally {
+        gate.release();
+        await t.runner.stop();
+      }
+    });
 
     it("backs off only successive scheduled empty claims and caps at eight seconds", async () => {
       vi.useFakeTimers();
