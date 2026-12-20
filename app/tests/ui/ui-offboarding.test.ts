@@ -1,5 +1,3 @@
-import { sealTestSecret } from "../helpers/secrets";
-import { getDb } from "@/server/db/client";
 import { resolvePublicOrigin } from "@/server/lib/public-origin";
 import { hashPassword } from "better-auth/crypto";
 import { eq } from "drizzle-orm";
@@ -175,13 +173,9 @@ describe("/ws/ui membership offboarding", () => {
       ownerContext.db = db;
       const ownerCaller = appRouter.createCaller(ownerContext);
       const project = must(
-        await ownerCaller.project.createForAccount({
+        await ownerCaller.projectRemotes.createForAccount({
           accountId: owner.organizationId,
           slug: "offboard-project",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(getDb(), owner.organizationId, "tok"),
         }),
         "project",
       );
