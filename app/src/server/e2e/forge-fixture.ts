@@ -27,7 +27,7 @@ import { declareTaskEntitySources } from "@/server/task-state/entity-source-decl
  */
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { TRPCError } from "@trpc/server";
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { and, isNull, asc, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import { ulid } from "ulid";
 import {
@@ -1310,11 +1310,21 @@ export const forgeE2eProcedures = {
         : await defaultProjectRemote(ctx.db, ref);
       if (!remote?.forgeRepoId) throw new TRPCError({ code: "PRECONDITION_FAILED" });
       const baseBranch = task.baseBranch ?? remote.defaultBranch;
-      if (!task.remoteId)
-        await ctx.db
-          .update(tasks)
-          .set({ remoteId: remote.id, baseBranch })
-          .where(eq(tasks.id, task.id));
+      if (!task.remoteId) {
+        const boundary = productionTaskEntityMutationBoundary(ctx.db);
+        await boundary.settle(
+          ctx.db.transaction((tx) =>
+            boundary.mutateInTransaction(tx, task.id, async (ownerTx) => {
+              await ownerTx
+                .update(tasks)
+                .set({ remoteId: remote.id, baseBranch })
+                .where(and(eq(tasks.id, task.id), isNull(tasks.remoteId)));
+              return { value: undefined, sources: ["tasks"] };
+            }),
+          ),
+          [task.id],
+        );
+      }
       await ctx.db.insert(gitPushRequests).values({
         id: ulid(),
         taskId: task.id,

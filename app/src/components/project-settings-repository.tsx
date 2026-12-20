@@ -32,12 +32,7 @@ import {
 } from "@/lib/connection-label";
 import { ProjectRemotesSection } from "@/components/project-settings-remotes";
 
-export function ProjectSettingsRepository({
-  projectId,
-}: {
-  projectId: string;
-  focusWebhook?: boolean;
-}) {
+export function ProjectSettingsRepository({ projectId }: { projectId: string }) {
   const { data: project } = trpc.project.get.useQuery({ id: projectId });
   if (project) return <ProjectRemotesSection key={project.id} project={project} />;
   return (
