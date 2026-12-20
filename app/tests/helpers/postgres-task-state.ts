@@ -70,6 +70,8 @@ export interface TaskRowOptions {
   taskId?: string;
   number: number;
   slug?: string;
+  /** Code fixtures must attach their repository before creating a task. */
+  deliveryCode?: "required" | "not_required";
   /** Keep the creation protocol's journal row and task cursor. */
   preserveCreationCard?: boolean;
 }
@@ -92,7 +94,7 @@ export function buildTaskInsert(
     title: `Task ${String(opts.number)}`,
     content: `Task ${String(opts.number)}`,
     createdBy: fixture.userId,
-    deliveryCode: "required",
+    deliveryCode: opts.deliveryCode ?? "not_required",
     resultRequirement: "required",
   });
 }
