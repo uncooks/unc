@@ -146,6 +146,7 @@ function GithubPanel({
   expiryStep,
   refresh,
   coveredIntegrationId,
+  installationGone,
   beforeRedirect,
 }: {
   accountId: string;
@@ -153,6 +154,7 @@ function GithubPanel({
   expiryStep: "create" | "install" | null;
   refresh: () => Promise<void>;
   coveredIntegrationId: string | null;
+  installationGone: boolean;
   beforeRedirect: () => Promise<boolean>;
 }) {
   const requestErrorMessage = useRequestErrorMessage();
@@ -276,7 +278,12 @@ function GithubPanel({
   };
   return (
     <div>
-      {hasApp ? (
+      {installationGone ? (
+        <p role="alert" className="text-13 text-destructive">
+          This GitHub installation is no longer available. Install the App on GitHub or connect
+          another installation that covers this repository.
+        </p>
+      ) : hasApp ? (
         <p className="text-13 text-t3">Your App doesn&apos;t cover this repository yet.</p>
       ) : null}
       {!configured ? (
@@ -702,10 +709,14 @@ export function OnboardingGit({
   // A failed sync removes the installation from coverage. Keep the retry on
   // this form, not in the permission notice or the eligible credential.
   const appSync = trpc.accountGithubApp.refreshCoverage.useMutation({ onSettled: coverageRefresh });
+  const installationGone =
+    appSync.error?.message === "uninstalled" || trpcErrorCode(appSync.error) === "NOT_FOUND";
   const retryIntegrationId =
-    appSync.isPending || appSync.isError ? appSync.variables.integrationId : undefined;
+    appSync.isPending || (appSync.isError && !installationGone)
+      ? appSync.variables.integrationId
+      : undefined;
   const refreshIntegrationId =
-    !connectReturn && activeSource === "github" && coveredKind !== "github_app"
+    !connectReturn && !installationGone && activeSource === "github" && coveredKind !== "github_app"
       ? (retryIntegrationId ?? coverage.appRefreshIntegrationId)
       : undefined;
   const refreshFailure = requestErrorMessage(appSync.error, () =>
@@ -1251,6 +1262,7 @@ export function OnboardingGit({
                       ) : (
                         <GithubPanel
                           accountId={accountId}
+                          installationGone={installationGone && activeSource === "github"}
                           outcome={outcome}
                           expiryStep={expiryStep}
                           coveredIntegrationId={

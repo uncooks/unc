@@ -23,7 +23,7 @@ const identitySchema = z.object({
 export type FakeForgeIdentity = z.input<typeof identitySchema>;
 const permissionLevelSchema = z.enum(["read", "write"]);
 const githubInstallationSchema = z.strictObject({
-  unavailable: z.boolean().optional(),
+  failureStatus: z.union([z.literal(404), z.literal(503)]).optional(),
   installationId: z.number().int().positive(),
   permissions: z.record(z.string(), permissionLevelSchema),
   repositories: z
@@ -141,8 +141,8 @@ export async function startFakeForgeOAuth(caDirectory: string, port = 0, callbac
         registered &&
         url.pathname === `/app/installations/${String(registered.installationId)}`
       ) {
-        if (registered.unavailable) {
-          json(503, { message: "Installation temporarily unavailable" });
+        if (registered.failureStatus) {
+          json(registered.failureStatus, { message: "Installation unavailable" });
           return;
         }
         json(200, {

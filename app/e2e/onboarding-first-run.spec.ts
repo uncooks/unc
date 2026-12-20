@@ -1116,11 +1116,12 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
       permissions: { contents: "write", metadata: "read" },
     });
     await client.accountGithubApp.refreshCoverage.mutate({ integrationId: original.id });
-    await registerGithubInstallation({
+    const otherInstallation = {
       installationId: 43,
       repositories: [{ id: 3, fullName: "e2e-other/other" }],
-      permissions: { contents: "write", metadata: "read", workflows: "write" },
-    });
+      permissions: { contents: "write", metadata: "read" } as const,
+    };
+    await registerGithubInstallation(otherInstallation);
     const connections = count("accountGithubApp.connectInstallation");
     const deniedCoverage = page.waitForResponse(
       (response) =>
@@ -1144,19 +1145,19 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
       ...installation,
       permissions: { contents: "write", metadata: "read", workflows: "write" } as const,
     };
-    const refreshOriginal = async (name: string) => {
+    const refreshInstallation = async (name: string, integrationId: string) => {
       const response = page.waitForResponse((reply) =>
         procedures(reply.request()).includes("accountGithubApp.refreshCoverage"),
       );
       await page.getByRole("button", { name, exact: true }).click();
       const reply = await response;
       expect(reply.request().postDataJSON()).toMatchObject({
-        "0": { json: { integrationId: original.id } },
+        "0": { json: { integrationId } },
       });
       return reply;
     };
-    await registerGithubInstallation({ ...corrected, unavailable: true });
-    expect((await refreshOriginal("Refresh installation")).status()).toBe(412);
+    await registerGithubInstallation({ ...corrected, failureStatus: 503 });
+    expect((await refreshInstallation("Refresh installation", original.id)).status()).toBe(412);
     const failedRefresh = page
       .getByRole("alert")
       .filter({ hasText: "GitHub could not be reached" });
@@ -1166,12 +1167,34 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
       0,
     );
     await registerGithubInstallation(corrected);
-    expect((await refreshOriginal("Retry installation refresh")).ok()).toBe(true);
+    expect((await refreshInstallation("Retry installation refresh", original.id)).ok()).toBe(true);
     await expect(failedRefresh).toHaveCount(0);
     expect(count("accountGithubApp.connectInstallation")).toBe(connections + 1);
     await expect(page.getByTestId("onboarding-github-installed")).toBeVisible();
     await expect(gitContinue).toBeEnabled();
+
+    const other = (await installed()).find((row) => row.id !== original.id);
+    if (!other) throw new Error("Missing second GitHub installation");
+    await repoInput.fill("https://github.com/e2e-other/other");
+    await expect(page.getByRole("alert").filter({ hasText: "Workflows write" })).toBeVisible();
+    await registerGithubInstallation({ ...otherInstallation, failureStatus: 404 });
+    const removed = await refreshInstallation("Refresh installation", other.id);
+    expect(removed.status()).toBe(400);
+    expect(await removed.text()).toContain("uninstalled");
+    const unavailable = page
+      .getByRole("alert")
+      .filter({ hasText: "installation is no longer available" });
+    await expect(unavailable).toBeVisible();
+    await expect(page.getByRole("button", { name: "Retry installation refresh" })).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Install on GitHub", exact: true }),
+    ).toBeEnabled();
+    await expect(
+      page.getByRole("button", { name: "Connect existing installation", exact: true }),
+    ).toBeEnabled();
+    await expect(gitContinue).toBeDisabled();
     await repoInput.fill(resumeRepo);
+    await expect(unavailable).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Install on GitHub", exact: true }),
     ).toBeVisible();

@@ -136,6 +136,7 @@ const mocks = vi.hoisted(() => ({
     { id: "43", login: "personal", type: "User", boundElsewhere: true },
   ],
   installationError: null as Error | null,
+  appRefreshError: null as Error | null,
   playbookError: null as Error | null,
   stateValues: null as Map<number, object | string | number | boolean | null | undefined> | null,
   stateCursor: 0,
@@ -601,7 +602,14 @@ vi.mock("@/components/providers", () => ({
     },
     accountGithubApp: {
       refreshCoverage: {
-        useMutation: () => ({ isPending: false, isError: false, mutate: vi.fn(), reset: vi.fn() }),
+        useMutation: () => ({
+          isPending: false,
+          isError: !!mocks.appRefreshError,
+          error: mocks.appRefreshError,
+          variables: mocks.appRefreshError ? { integrationId: "removed" } : undefined,
+          mutate: vi.fn(),
+          reset: vi.fn(),
+        }),
       },
       listAvailableInstallations: {
         useQuery: () => ({ data: mocks.availableInstallations, error: mocks.installationError }),
@@ -680,6 +688,7 @@ const mutationClient = new QueryClient();
 
 beforeEach(() => {
   mocks.appConfigured = false;
+  mocks.appRefreshError = null;
   mocks.createdPublic = false;
   mocks.omitCreatedPublic = false;
   mocks.appSource = "db";
@@ -3350,6 +3359,19 @@ describe("onboarding repository choice", () => {
       expect(git.nodes().some((node) => node.props.children === copy)).toBe(true);
     },
   );
+  it("offers setup instead of retry when refresh cannot find the installation", () => {
+    mocks.appConfigured = true;
+    mocks.githubLinked = true;
+    mocks.appRefreshError = Object.assign(new Error("integration_not_found"), {
+      data: { code: "NOT_FOUND" },
+    });
+    const html = gitHtml();
+    expect(html).toContain("This GitHub installation is no longer available.");
+    expect(html).toContain("Install on GitHub</button>");
+    expect(html).toContain("Connect existing installation</button>");
+    expect(html).not.toContain("Retry installation refresh");
+    expect(html).toMatch(/data-testid="onboarding-git-continue"[^>]*disabled/);
+  });
   it("uses selected-repository coverage, not the mere existence of an App or a placeholder result", () => {
     mocks.appConfigured = true;
     mocks.githubLinked = true;
