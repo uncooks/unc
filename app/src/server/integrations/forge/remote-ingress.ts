@@ -70,7 +70,7 @@ import {
   sameForgeRoutingRepository as sameRepository,
 } from "./remote-routing-owner";
 import { identifyForgeCodeOwner } from "./routing-types";
-import { stageForgeRepositoryFact } from "./state-facts";
+import { stageForgeRepositoryFact } from "./staged-repository-facts";
 import { forgeSemanticContentHash } from "./semantic-content";
 
 type Routing = ForgeRoutingEvidence["routing"];
