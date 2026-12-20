@@ -947,7 +947,8 @@ export class RemoteFixtures {
         ))
     )
       throw new Refusal("CONFLICT", SETUP_CHANGED_MESSAGE);
-    const created = await createRealProject(this.page, { ...fields, onboarding: { revision } });
+    const created = await createRealProject(this.page, fields);
+    await realCall(this.page, "bootstrap.save", "mutation", { revision, complete: true });
     this.adopt(created);
     if (confirmed) {
       if (gitToken) {

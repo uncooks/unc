@@ -29,31 +29,40 @@ for (const target of ["project", "account"] as const) {
         const held = provider.holdNextWebhookRegistration();
         const { client, projectId, user } = fixture.seeded;
         const accountId = user.accountId;
-        let registration: Promise<{ settled: true; error?: string }> | undefined;
+        let registration: Promise<{ settled: true; error?: string }> = Promise.resolve({
+          settled: true,
+        });
         let answered = false;
         try {
           await fixture.boot();
-          registration = client.project.setupWebhook.mutate({ id: projectId }).then(
-            () => {
-              answered = true;
-              return { settled: true as const };
-            },
-            (error: Error) => {
-              answered = true;
-              return {
-                settled: true as const,
-                error: error.message,
-              };
-            },
-          );
+          const owner = { accountId, projectId };
+          const settings = await client.projectRemotes.get.query(owner);
+          if (!settings.defaultRemoteId) throw new Error("Missing GitLab attachment");
+          const ref = { ...owner, remoteId: settings.defaultRemoteId };
+          const callbackPath = `/api/webhooks/${projectId}/${ref.remoteId}`;
+          registration = client.projectRemotes.registerHook
+            .mutate({ ...ref, version: settings.version })
+            .then(
+              () => {
+                answered = true;
+                return { settled: true as const };
+              },
+              (error: Error) => {
+                answered = true;
+                return {
+                  settled: true as const,
+                  error: error.message,
+                };
+              },
+            );
           await expect
-            .poll(() => provider.registeredWebhook(`/api/webhooks/${projectId}`), {
+            .poll(() => provider.registeredWebhook(callbackPath), {
               timeout: 40000,
             })
             .not.toBeNull();
           const remote = await held.entered;
           expect(answered).toBe(false);
-          expect(remote.url).toContain(`/api/webhooks/${projectId}`);
+          expect(remote.url).toContain(callbackPath);
           await page.goto("/home");
           await suppressToastPointerEvents(page);
           await openOrgSettings(page, organization, target === "project" ? "projects" : "settings");
@@ -78,7 +87,7 @@ for (const target of ["project", "account"] as const) {
               { result: { data: { json: { status: "deleting" } } } },
             ]);
             expect(answered).toBe(false);
-            expect(provider.registeredWebhook(`/api/webhooks/${projectId}`)?.id).toBe(remote.id);
+            expect(provider.registeredWebhook(callbackPath)?.id).toBe(remote.id);
             if (target === "project") {
               await expect(page.getByTestId(`org-project-deleting-${projectId}`)).toHaveText(
                 "Deleting…",
@@ -136,7 +145,7 @@ for (const target of ["project", "account"] as const) {
                   row.path === `/api/v4/projects/fixture%2Frepository/hooks/${String(remote.id)}`,
               ),
             ).toContainEqual(expect.objectContaining({ status: 204 }));
-            expect(provider.registeredWebhook(`/api/webhooks/${projectId}`)).toBeNull();
+            expect(provider.registeredWebhook(callbackPath)).toBeNull();
             const outcomes =
               target === "project"
                 ? await client.project.listDeletionOutcomes.query({ accountId })

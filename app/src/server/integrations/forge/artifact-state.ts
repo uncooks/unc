@@ -1,3 +1,4 @@
+import type { projects } from "@/server/db/schema";
 import {
   AccountDeletionStartedError,
   assertAccountNotDeleting,

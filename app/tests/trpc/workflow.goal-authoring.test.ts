@@ -1,4 +1,4 @@
-import { sealTestSecret } from "../helpers/secrets";
+import { seedPinnedGithubCredential } from "../helpers/verified-git-execution";
 /**
  * Goal-workflow authoring (unc/goal-workflow-authoring-504): tests for the
  * `isGoalWorkflow` + `description` fields threaded through workflow.create /
@@ -18,7 +18,11 @@ import { appRouter } from "@/server/trpc/router";
 import { resolveWorkflowList } from "@/server/engine/task-views";
 import { must } from "../helpers/assert";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
-import { signUpAndCreateOrganization } from "../helpers/fixtures";
+import {
+  attachFixtureRepository,
+  DEFAULT_FIXTURE_REPOSITORY,
+  signUpAndCreateOrganization,
+} from "../helpers/fixtures";
 
 async function setup(email: string, handle: string) {
   const auth = await getAuth();
@@ -44,13 +48,9 @@ describe("workflow.create/update — isGoalWorkflow + description", () => {
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "wf-agent-overrides-p",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
@@ -133,13 +133,9 @@ describe("workflow.create/update — isGoalWorkflow + description", () => {
       const caller = appRouter.createCaller(ctx);
 
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "wf-goal-c1-p",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
@@ -195,13 +191,9 @@ describe("workflow.create/update — isGoalWorkflow + description", () => {
       const caller = appRouter.createCaller(ctx);
 
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "wf-goal-c2-p",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
@@ -242,13 +234,9 @@ describe("workflow.create/update — isGoalWorkflow + description", () => {
       const caller = appRouter.createCaller(ctx);
 
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "wf-goal-c3-p",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
@@ -286,13 +274,9 @@ describe("workflow.create/update — isGoalWorkflow + description", () => {
       const caller = appRouter.createCaller(ctx);
 
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "wf-goal-u1-p",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
@@ -349,13 +333,9 @@ describe("workflow.create/update — isGoalWorkflow + description", () => {
       const caller = appRouter.createCaller(ctx);
 
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "wf-deleg-p",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
@@ -441,13 +421,9 @@ describe("workflow.create/update — isGoalWorkflow + description", () => {
       const caller = appRouter.createCaller(ctx);
 
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "wf-goal-v1-p",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
@@ -501,13 +477,9 @@ describe("workflow.create/update — isGoalWorkflow + description", () => {
       const caller = appRouter.createCaller(ctx);
 
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "wf-goal-v2-p",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
@@ -546,13 +518,9 @@ describe("workflow.create/update — isGoalWorkflow + description", () => {
       const caller = appRouter.createCaller(ctx);
 
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "wf-coord-dup-p",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
@@ -604,13 +572,9 @@ describe("workflow.create/update — isGoalWorkflow + description", () => {
       const caller = appRouter.createCaller(ctx);
 
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "wf-goal-v3-p",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
@@ -722,13 +686,9 @@ describe("workflow.create/update — isGoalWorkflow + description", () => {
       const caller = appRouter.createCaller(ctx);
 
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "wf-goal-v4-p",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
@@ -850,13 +810,9 @@ describe("resolveWorkflowList — goal-kind filter", () => {
       const caller = appRouter.createCaller(ctx);
 
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "wf-goal-rwl-p",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
@@ -919,16 +875,18 @@ describe("workflow.update — isGoalWorkflow flip guard", () => {
       const caller = appRouter.createCaller(ctx);
 
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "wf-goal-f1-p",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
+      const remote = await attachFixtureRepository(
+        db,
+        { accountId: organizationId, projectId: project.id },
+        DEFAULT_FIXTURE_REPOSITORY,
+      );
+      await seedPinnedGithubCredential(db, organizationId, [remote]);
       const coord = must(
         await caller.role.create({
           projectId: project.id,
@@ -999,16 +957,18 @@ describe("workflow.update — isGoalWorkflow flip guard", () => {
       const caller = appRouter.createCaller(ctx);
 
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "wf-goal-f2-p",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
+      const remote = await attachFixtureRepository(
+        db,
+        { accountId: organizationId, projectId: project.id },
+        DEFAULT_FIXTURE_REPOSITORY,
+      );
+      await seedPinnedGithubCredential(db, organizationId, [remote]);
       const coord = must(
         await caller.role.create({
           projectId: project.id,

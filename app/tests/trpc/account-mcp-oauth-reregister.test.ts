@@ -1,5 +1,5 @@
 import { getEnvelope, SECRET_NAMES } from "@/server/kbs/secrets-store";
-import { sealTestSecret, seedMcpSecrets } from "../helpers/secrets";
+import { seedMcpSecrets } from "../helpers/secrets";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { registerClient } from "@modelcontextprotocol/sdk/client/auth.js";
@@ -112,13 +112,9 @@ async function setup() {
   ctx.db = db;
   const caller = appRouter.createCaller(ctx);
   const project = must(
-    await caller.project.createForAccount({
+    await caller.projectRemotes.createForAccount({
       accountId: organizationId,
       slug: "proj-a",
-      repoUrl: "https://github.com/o/r",
-      defaultBranch: "main",
-      gitProvider: "github",
-      gitToken: await sealTestSecret(db, organizationId, "tok"),
     }),
     "project",
   );

@@ -1,4 +1,3 @@
-import { sealTestSecret } from "../helpers/secrets";
 import { describe, expect, it, beforeAll, afterAll, vi, beforeEach } from "vitest";
 import { eq, sql, inArray } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -161,17 +160,12 @@ describe("memory embedding tRPC endpoints", () => {
 
   beforeEach(async () => {
     projectCounter += 1;
-    const project = await caller.project.createForAccount({
+    const project = await caller.projectRemotes.createForAccount({
       accountId: organizationId,
       slug: `test-embed-${String(projectCounter)}`,
-      repoUrl: "https://github.com/o/r",
-      defaultBranch: "main",
-      gitProvider: "github",
-      gitToken: await sealTestSecret(db, organizationId, "tok"),
       // No default kinds: the test creates its own `entity` kind.
       defaultKinds: false,
     });
-    if (!project) throw new Error("Failed to create project");
     projectId = project.id;
 
     const entityKind = await caller.memory.createKind({

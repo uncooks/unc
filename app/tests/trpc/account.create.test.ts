@@ -5,7 +5,7 @@ import { sealSecret, gitTokenBinding } from "@/lib/sealed-secret";
 import { RESERVED_ACCOUNT_SLUGS, SLUG_REGEX } from "@/lib/slug-regex";
 import { GLOBAL_ROUTE_SEGMENTS } from "@/lib/global-route-segments";
 import { scaffoldTask } from "../helpers/fixtures";
-import { gitPushRequests, projects, secrets } from "@/server/db/schema";
+import { gitPushRequests, secrets } from "@/server/db/schema";
 import { beforeEach } from "vitest";
 import { resetServerEnvCache } from "@/env/server";
 import * as releaseAuthority from "@/server/kbs/release-authority-client";
@@ -58,13 +58,13 @@ describe("account.create", () => {
       }
 
       const project = must(
-        await caller.project.createForAccount({ accountId: organizationId, slug: "docs" }),
+        await caller.projectRemotes.createForAccount({ accountId: organizationId, slug: "docs" }),
         "non-global project",
       );
       for (const slug of GLOBAL_ROUTE_SEGMENTS) {
         if (!SLUG_REGEX.test(slug)) continue;
         await expect(
-          caller.project.createForAccount({ accountId: organizationId, slug }),
+          caller.projectRemotes.createForAccount({ accountId: organizationId, slug }),
           slug,
         ).rejects.toMatchObject({ code: "BAD_REQUEST" });
         await expect(caller.project.update({ id: project.id, slug }), slug).rejects.toMatchObject({
@@ -128,7 +128,7 @@ describe("account.create", () => {
         zulu.id,
         alice.organizationId,
       ]);
-      await caller.project.createForAccount({ slug: "ordered-project", accountId: zulu.id });
+      await caller.projectRemotes.createForAccount({ slug: "ordered-project", accountId: zulu.id });
       expect(
         (await caller.project.list()).find((project) => project.accountId === zulu.id)
           ?.accountPosition,
@@ -844,11 +844,12 @@ describe("account remote key custody", () => {
     "blocks retirement on non-terminal %s snapshots only",
     async (column) => {
       const { accountId, first, next } = await registeredExternal();
-      const scaffold = await scaffoldTask(fixture.db, { withWorker: false });
-      await fixture.db
-        .update(projects)
-        .set({ accountId })
-        .where(eq(projects.id, scaffold.projectId));
+      const scaffold = await scaffoldTask(fixture.db, {
+        accountId,
+        userId,
+        repository: false,
+        withWorker: false,
+      });
       const envelope = await sealSecret(
         first.publicKey,
         first.kid,
