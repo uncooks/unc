@@ -525,9 +525,6 @@ async function settlePublicationFailure(
   external?: ExternalFailureReport,
   publicReason?: string,
 ): Promise<"retry_scheduled" | "settled" | "lost_lease"> {
-  const safeReason = sanitizeEffectDiagnostic(external?.failure.message ?? reason);
-  const publicFailure = (publicReason ?? safeReason).slice(0, 1_000) || "Result publication failed";
-  const storedFailureNotice = { reason: publicFailure };
   const committed = await db.transaction(async (tx) => {
     const card = await lockTaskCardMutation(tx, {
       projectId: payload.projectId,
@@ -540,6 +537,15 @@ async function settlePublicationFailure(
     });
     if (lease.outcome === "lost_lease") return { outcome: "lost_lease" as const, changed: false };
     const owner = await loadCurrentPublishOwners(tx, lease.effect, payload);
+    // A provider read may outlive its attempt. Its error or inconclusive result
+    // does not describe the displaced owner, even when the effect lease survives.
+    const safeReason = owner
+      ? sanitizeEffectDiagnostic(external?.failure.message ?? reason)
+      : "Result publication owner is stale";
+    const publicFailure =
+      ((owner ? publicReason : undefined) ?? safeReason).slice(0, 1_000) ||
+      "Result publication failed";
+    const storedFailureNotice = { reason: publicFailure };
     // Only the current Result can retire its pinned reservation. Explicit Retry
     // then gets a fresh sequence without treating displaced evidence as success.
     const rejectedSequence =
