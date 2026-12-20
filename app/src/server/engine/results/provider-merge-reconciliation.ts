@@ -28,7 +28,8 @@ import type { ResultDocumentPublicationRef } from "@/server/db/json-types";
 import { hasUnsettledHeads } from "@/server/engine/memory/stage-apply";
 import { reportPublicFailure } from "@/server/public-error";
 import { appendUserResultDecision } from "./user-decisions";
-import { armProviderMergeRepair } from "@/server/scheduler/due-work-producers";
+import { lockProviderMergeRepairReceipt } from "@/server/scheduler/due-work-producers";
+import type { TaskEntityMutationTaskLocks } from "@/server/task-state/entity-mutation";
 import {
   resolveStaleMergeNotificationsForTask,
   resolveNotificationSubjects,
@@ -1403,6 +1404,7 @@ async function acceptProviderMergeInTransaction(
     resultOwner: typeof taskResults.$inferSelect;
     review: { id: string; commandId: string; requestHash: string };
     memberMerge: MemberMergeCommand | undefined;
+    taskLocks?: TaskEntityMutationTaskLocks;
   },
 ): Promise<ProviderMergeAcceptance> {
   const { attempt, publication, receipt, resultOwner, memberMerge } = input;
@@ -1482,15 +1484,19 @@ async function acceptProviderMergeInTransaction(
     .limit(1);
   if (proposal || goalDocumentHead || (await hasUnsettledHeads(tx, input.taskId))) {
     const repositoryMerge = matchedRepositoryMergeSatisfaction(input);
-    await prepareProviderResultDocumentApplicationInTransaction(tx, {
-      projectId: publication.projectId,
-      taskId: publication.taskId,
-      resultId: publication.resultId,
-      attemptId: publication.attemptId,
-      eventSource: "system",
-      eventAgentId: null,
-      repositoryMerge,
-    });
+    await prepareProviderResultDocumentApplicationInTransaction(
+      tx,
+      {
+        projectId: publication.projectId,
+        taskId: publication.taskId,
+        resultId: publication.resultId,
+        attemptId: publication.attemptId,
+        eventSource: "system",
+        eventAgentId: null,
+        repositoryMerge,
+      },
+      input.taskLocks,
+    );
     collectNotificationPublicationKeys(
       tx,
       await resolveNotificationSubjects(tx, [`merge-blocked:${receipt.id}`]),
@@ -1787,7 +1793,7 @@ async function finalizeMatched(
       signals: [{ tag: "taskChanged" }, { tag: "taskListChanged" }],
       slices: ["results"],
     },
-    async (tx) => {
+    async (tx, taskLocks) => {
       const lease = await lockActiveEffectLeaseForCommit(tx, {
         id: effect.id,
         leaseToken: effect.leaseToken ?? "",
@@ -1814,12 +1820,12 @@ async function finalizeMatched(
         )
         .for("update")
         .limit(1);
-      const [lockedReceipt] = await tx
-        .select(providerMergeReceiptSelection())
-        .from(providerEventReceipts)
-        .where(eq(providerEventReceipts.id, receipt.id))
-        .for("update")
-        .limit(1);
+      const receiptOwner = await lockProviderMergeRepairReceipt(
+        tx,
+        receipt.id,
+        providerMergeReceiptSelection().ingressEvent,
+      );
+      const lockedReceipt = receiptOwner?.receipt;
       const [lockedPublication] =
         archive?.repair && selection.kind === "recover"
           ? [selectedPublication]
@@ -1829,7 +1835,7 @@ async function finalizeMatched(
               .where(eq(resultAttemptPublications.id, selectedPublication.id))
               .for("update")
               .limit(1);
-      if (!lockedReceipt || !lockedPublication) {
+      if (!receiptOwner || !lockedReceipt || !lockedPublication) {
         return { changed: false, value: { outcome: "lost_lease" as const } };
       }
       if (archive && lockedReceipt.resolution === "pending")
@@ -2081,6 +2087,7 @@ async function finalizeMatched(
             requestHash: providerReviewRequestHash,
           },
           memberMerge,
+          taskLocks,
         });
         // An open member merge command keeps a finding-held Result open: its
         // retry reruns this acceptance once the decision lands. Anything else
@@ -2158,7 +2165,7 @@ async function finalizeMatched(
         id: effect.id,
         leaseToken: effect.leaseToken ?? "",
       });
-      await armProviderMergeRepair(tx, { receiptId: lockedReceipt.id });
+      await receiptOwner.armRepair();
       // The review, attempt and result rows are written by this point whatever the
       // effect row does, so the card version and the frame are owed either way.
       return {

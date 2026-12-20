@@ -1564,6 +1564,7 @@ export async function prepareProviderResultDocumentApplicationInTransaction(
     /** Recovery only: preserve a stale merged Result and ask for a fresh goal Result. */
     goalDocumentResubmission?: true;
   },
+  taskLocks?: import("@/server/task-state/entity-mutation").TaskEntityMutationTaskLocks,
 ): Promise<TaskEffectRow> {
   if (input.acceptance?.parentAcceptance) {
     await prelockCollabParentReview(
@@ -1573,7 +1574,7 @@ export async function prepareProviderResultDocumentApplicationInTransaction(
     );
     await authorizeCollabParentCommand(tx, input.taskId, input.acceptance.parentAcceptance);
   }
-  await lockDocumentApplicationTask(tx, input.taskId);
+  if (!taskLocks?.holds(tx, input.taskId)) await lockDocumentApplicationTask(tx, input.taskId);
   const ownership = await loadDocumentApplicationOwnership(tx, input.taskId, input.attemptId);
   const applicationOwner = ownership.owner;
   if (applicationOwner) {
@@ -1892,22 +1893,25 @@ export async function prepareProviderResultDocumentApplicationInTransaction(
     ]),
   );
   if (!effect) throw new McpToolError("Result document application effect was not armed");
-  const [review] = await tx
-    .select({ id: resultReviews.id })
-    .from(resultReviews)
-    .where(
-      and(
-        eq(resultReviews.taskId, input.taskId),
-        eq(resultReviews.attemptId, input.attemptId),
-        input.serverCompletion
-          ? eq(resultReviews.id, input.serverCompletion.reviewId)
-          : input.acceptanceRequestHash
-            ? eq(resultReviews.requestHash, input.acceptanceRequestHash)
-            : sql`false`,
-        eq(resultReviews.state, "pending"),
-      ),
-    )
-    .limit(1);
+  const reviewSelector = input.serverCompletion
+    ? eq(resultReviews.id, input.serverCompletion.reviewId)
+    : input.acceptanceRequestHash
+      ? eq(resultReviews.requestHash, input.acceptanceRequestHash)
+      : undefined;
+  const [review] = reviewSelector
+    ? await tx
+        .select({ id: resultReviews.id })
+        .from(resultReviews)
+        .where(
+          and(
+            eq(resultReviews.taskId, input.taskId),
+            eq(resultReviews.attemptId, input.attemptId),
+            reviewSelector,
+            eq(resultReviews.state, "pending"),
+          ),
+        )
+        .limit(1)
+    : [];
   await tx
     .update(taskEffects)
     .set({
