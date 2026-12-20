@@ -16,8 +16,7 @@ import {
   TemplateFieldEditor,
   type TemplateFieldEditorProps,
 } from "@/components/template-field-editor";
-import { ProjectSettingsRepository } from "@/components/project-settings-repository";
-import { StaleRepositoryFormError, useCutoverFence } from "@/hooks/use-remote-surfaces";
+import { BranchNameTemplateField } from "@/components/project-settings-repository";
 import { ProjectSettingsLinks } from "@/components/project-settings-links";
 import { ProjectSettingsRuleSections } from "@/components/project-settings-rules";
 import { GitlabInstanceSubview } from "@/components/settings/gitlab-instance-settings";
@@ -97,7 +96,6 @@ interface ProjectFixture {
 type PrivateHosts = inferRouterOutputs<AppRouter>["instanceAdmin"]["privateForgeHosts"]["get"];
 type PrivateHostsInput = inferRouterInputs<AppRouter>["instanceAdmin"]["privateForgeHosts"]["set"];
 const fake = vi.hoisted(() => ({
-  servingRemotes: false,
   privateHosts: { rules: [], source: "default" } as PrivateHosts,
   savePrivateHosts: vi.fn<(input: PrivateHostsInput) => Promise<PrivateHosts>>(),
   description: "Initial description",
@@ -248,22 +246,6 @@ vi.mock("@/components/providers", () => {
         role: { list: query },
         task: { projectSetupSlice: query },
         directory: { listAccountIntegrations: query },
-        // Every scalar save first checks the served contract independently of the mounted read.
-        remoteCutover: {
-          surfaces: { fetch: () => Promise.resolve(), setData: vi.fn(), getData: () => undefined },
-        },
-        client: {
-          remoteCutover: {
-            surfaces: {
-              query: () =>
-                Promise.resolve({
-                  remotes: fake.servingRemotes,
-                  removal: false,
-                  branchEditing: false,
-                }),
-            },
-          },
-        },
       }),
       project: {
         managerHome: { _def: () => ({ path: ["project", "managerHome"] }) },
@@ -306,14 +288,26 @@ vi.mock("@/components/providers", () => {
         },
         removeLink: { useMutation: () => ({ mutateAsync: fake.remove }) },
       },
-      // The served router has no project remotes procedures: the legacy rows render.
-      remoteCutover: {
-        surfaces: {
-          _def: () => ({ path: ["remoteCutover", "surfaces"] }),
+      projectRemotes: {
+        get: {
           useQuery: () => ({
-            data: { remotes: false, removal: false, branchEditing: false },
             isPending: false,
-            error: null,
+            data: {
+              version: "version",
+              defaultRemoteId: "remote",
+              remotes: [
+                {
+                  id: "remote",
+                  name: "origin",
+                  state: "attached",
+                  repoUrl: fake.repoUrl,
+                  defaultBranch: "main",
+                  gitProvider: "gitlab",
+                  isDefault: true,
+                  connection: null,
+                },
+              ],
+            },
             refetch: vi.fn(),
           }),
         },
@@ -486,7 +480,6 @@ const tick = () => vi.advanceTimersByTimeAsync(0);
 beforeEach(() => {
   vi.useFakeTimers();
   vi.clearAllMocks();
-  fake.servingRemotes = false;
   fake.description = "Initial description";
   fake.slug = "project-1";
   fake.repoUrl = null;
@@ -510,16 +503,6 @@ afterEach(() => {
   queryClient.clear();
   vi.unstubAllGlobals();
   vi.useRealTimers();
-});
-
-it("keeps a scalar fence stale after dispatch discovers remotes before the mounted read", async () => {
-  const render = harness.mount();
-  const fence = () => render(() => useCutoverFence("remotes", false));
-  const opened = fence();
-  expect(opened.stale).toBe(false);
-  fake.servingRemotes = true;
-  await expect(opened.ensure()).rejects.toBeInstanceOf(StaleRepositoryFormError);
-  expect(fence().stale).toBe(true);
 });
 
 function inlineView(id: string, settings: () => ReactNode) {
@@ -630,24 +613,8 @@ it("keeps the branch template draft on blur/refetch and rejection, previews live
       fake.branchNameTemplate = input.branchNameTemplate;
       return Promise.resolve();
     });
-  const root = harness.mount();
-  const rows = harness.mount();
   const field = harness.mount();
-  function render() {
-    const repository = must(
-      jsxNodes<Node>(root(() => ProjectSettingsRepository({ projectId }))).find(
-        ({ props }) => props.project?.id === projectId,
-      ),
-      "repository rows",
-    );
-    const branch = must(
-      jsxNodes<Node>(rows(() => callChild(repository))).find(
-        ({ type }) => typeof type === "function" && type.name === "BranchNameTemplateField",
-      ),
-      "branch template field",
-    );
-    return field(() => callChild(branch));
-  }
+  const render = () => field(() => BranchNameTemplateField({ project: serverProject() }));
   const editor = () =>
     must(
       jsxNodes<TemplateFieldEditorProps & { children?: ReactNode }>(render()).find(
@@ -745,70 +712,6 @@ it("keeps the branch template draft on blur/refetch and rejection, previews live
   expect(editor().value).toBe(newer);
   expect(preview()).toBe("new/123-add-login");
   expect(save().disabled).toBe(false);
-});
-
-function repositoryUrlEditor() {
-  const previous = "https://git.example.test/org/original";
-  const next = "https://git.example.test/org/renamed";
-  fake.repoUrl = previous;
-  queryClient.setQueryData(projectKey, serverProject());
-  observeProject();
-  const root = harness.mount();
-  const rows = harness.mount();
-  const repo = inlineView("project-repo-url", () => {
-    const child = must(
-      jsxNodes<Node>(root(() => ProjectSettingsRepository({ projectId }))).find(
-        ({ props }) => props.project?.id === projectId,
-      ),
-      "repository rows",
-    );
-    return rows(() => callChild(child));
-  });
-  return { repo, previous, next };
-}
-
-it("blocks Enter on a retained repository URL edit when the server switches to remotes", async () => {
-  const { repo, previous, next } = repositoryUrlEditor();
-  repo.fill(next);
-  fake.servingRemotes = true;
-  repo.submit();
-  await tick();
-
-  expect(fake.updateRepo).not.toHaveBeenCalled();
-  expect(fake.toast.error).toHaveBeenCalledExactlyOnceWith(
-    "Repository setup changed. Reopen this form to continue.",
-  );
-  repo.assertState(next, "error", true);
-  expect(queryClient.getQueryData(projectKey)).toMatchObject({ repoUrl: previous });
-});
-
-it("keeps a refused same-origin repository URL as a dirty draft while the baseline stays saved", async () => {
-  const { repo, previous, next } = repositoryUrlEditor();
-  const held = deferred<undefined>();
-  fake.updateRepo.mockReturnValueOnce(held.promise).mockImplementationOnce(() => {
-    fake.repoUrl = next;
-    return Promise.resolve();
-  });
-
-  repo.fill(next);
-  repo.submit();
-  await tick();
-  expect(fake.updateRepo).toHaveBeenCalledExactlyOnceWith({ id: projectId, repoUrl: next });
-  repo.assertState(next, "saving", false);
-  expect(fake.subview).toBeNull();
-
-  held.reject(new Error("Repository URL was refused"));
-  await tick();
-  repo.blur();
-  repo.assertState(next, "error", true);
-  expect(fake.toast.error).toHaveBeenCalledExactlyOnceWith("Repository URL was refused");
-  expect(queryClient.getQueryData(projectKey)).toMatchObject({ repoUrl: previous });
-
-  repo.submit();
-  await tick();
-  expect(fake.updateRepo).toHaveBeenCalledTimes(2);
-  repo.assertState(next, "saved", false);
-  expect(queryClient.getQueryData(projectKey)).toMatchObject({ repoUrl: next });
 });
 
 function descriptionView() {

@@ -18,14 +18,17 @@ import { e2eRouter } from "@/server/trpc/routers/e2e";
 import { loadResultTaskViewById } from "@/server/engine/results/task-view";
 import { parseUiEventWireJson } from "@/lib/ui-event-wire";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
-import { attachFixtureRepository, scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
+import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
 
-vi.mock("@/server/runtime/commands", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/runtime/commands")>()),
-  sendRuntimeCommand: vi.fn(() => {
-    throw new Error("Result merge fixture must not call the provider");
-  }),
-}));
+vi.mock("@/server/runtime/commands", async (importOriginal) => {
+  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
+  return {
+    ...(await importOriginal<typeof import("@/server/runtime/commands")>()),
+    sendRuntimeCommand: checkedRuntimeCommandMock(() => {
+      throw new Error("Result merge fixture must not call the provider");
+    }),
+  };
+});
 const previousE2eDb = process.env.E2E_DB;
 afterEach(() => {
   vi.clearAllMocks();
@@ -64,15 +67,10 @@ describe("E2E Result merge settlement", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       process.env.E2E_DB = "pglite";
-      const fixture = await scaffoldTask(db, { withWorker: false });
-      await attachFixtureRepository(
-        db,
-        {
-          accountId: fixture.accountId,
-          projectId: fixture.projectId,
-        },
-        { repoUrl: "https://github.com/o/r", defaultBranch: "main", forgeRepoId: "7" },
-      );
+      const fixture = await scaffoldTask(db, {
+        withWorker: false,
+        repository: { repoUrl: "https://github.com/o/r", defaultBranch: "main", forgeRepoId: "7" },
+      });
       const caller = e2eRouter.createCaller(context(db, fixture));
       const injected = await caller.injectPrArtifact({
         projectId: fixture.projectId,

@@ -3,7 +3,6 @@ import { resolveResultPolicy } from "@/server/engine/results/policy";
 import { seedTaskOwners } from "../helpers/fixtures";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
-import { deleteSecrets, SECRET_NAMES } from "@/server/kbs/secrets-store";
 /**
  * `maybeFireUnsubmittedResultNudge` — the reminder an idle coordinator gets
  * when it owes a Result.
@@ -41,20 +40,26 @@ import { awaitGateBeforeSettle, makeGate, pauseBeforeFirstTransaction } from "..
 import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
 import { takeOverTerminalMemoryRepairCycle } from "@/server/engine/memory/terminal-repair-owner";
 import type { TestDb } from "../helpers/db";
-import { scaffoldTask } from "../helpers/fixtures";
+import {
+  attachFixtureRepository,
+  DEFAULT_FIXTURE_REPOSITORY,
+  scaffoldTask,
+} from "../helpers/fixtures";
+import { defaultProjectRemote } from "@/server/git/project-remotes";
 import { ensureDeliverableReviewFixture } from "../helpers/task-review-state";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { resolveTaskState } from "@/server/task-state/resolve";
-import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { TEST_EXECUTION_IDENTITY } from "../helpers/runtime-signal";
 
 vi.mock("@/server/runtime/connection", async (importOriginal) => {
   const { acceptCommandWithAck, checkedCommandWithAckMock } =
     await import("../helpers/runtime-command-mocks");
+  const actual = await importOriginal<typeof import("@/server/runtime/connection")>();
   return {
-    ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
-    isRuntimeConnected: vi.fn(() => true),
+    ...actual,
+    isRuntimeConnected: vi.spyOn(actual, "isRuntimeConnected"),
     runtimeHasCapability: vi.fn(() => true),
     sendCommandWithAck: checkedCommandWithAckMock(acceptCommandWithAck),
     DEFAULT_COMMAND_TIMEOUT_MS: 5000,
@@ -106,9 +111,14 @@ afterEach(() => {
 const COMMIT_SHA = "a".repeat(40);
 
 /** An idle coordinator on a connected runtime, with the runtime saying so. */
-async function scaffoldIdleCoordinator(db: TestDb) {
-  const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "idle" });
+async function scaffoldIdleCoordinator(db: TestDb, repository = true) {
+  const s = await scaffoldTask(db, {
+    withWorker: false,
+    coordinatorState: "idle",
+    repository: repository ? DEFAULT_FIXTURE_REPOSITORY : false,
+  });
   const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+  await connectTestRuntime(db, runtimeId);
   await db
     .update(agents)
     .set({
@@ -123,6 +133,62 @@ async function scaffoldIdleCoordinator(db: TestDb) {
   if (!coord) throw new Error("coordinator missing");
   await reportRuntimeState(db, s.taskId, coord.id, "idle");
   return { s, coord, runtimeId };
+}
+
+async function seedExactPublication(
+  db: TestDb,
+  scope: { accountId: string; projectId: string; taskId: string },
+  attemptId: string,
+  headBranch: string,
+  headSha: string,
+) {
+  const remote = await defaultProjectRemote(db, scope);
+  const [attempt] = await db.select().from(resultAttempts).where(eq(resultAttempts.id, attemptId));
+  if (!remote?.forgeRepoId || !attempt) throw new Error("Missing exact publication fixture owner");
+  const primaryItemId = ulid();
+  const prUrl = remote.repoUrl + "/pull/1";
+  await db.insert(resultItems).values({
+    id: primaryItemId,
+    projectId: scope.projectId,
+    attemptId,
+    position: 0,
+    registeredType: "repository_snapshot",
+    role: "primary",
+    title: "Head",
+    displayMetadata: {},
+    snapshotSourceTaskId: scope.taskId,
+    snapshotBranch: headBranch,
+    snapshotHeadSha: headSha,
+  });
+  await db.insert(resultAttemptPublications).values({
+    id: ulid(),
+    projectId: scope.projectId,
+    taskId: scope.taskId,
+    resultId: attempt.resultId,
+    attemptId,
+    primaryItemId,
+    provider: remote.gitProvider,
+    providerPullRequestId: "1",
+    providerPullRequestNumber: 1,
+    providerPullRequestUrl: prUrl,
+    baseBranch: remote.defaultBranch,
+    headBranch,
+    submittedHeadSha: headSha,
+    publicationCommandId: ulid(),
+  });
+  return {
+    prUrl,
+    refData: {
+      providerId: "1",
+      headSha,
+      headBranch,
+      repository: {
+        provider: remote.gitProvider,
+        host: new URL(remote.origin).host,
+        forgeRepoId: remote.forgeRepoId,
+      },
+    },
+  };
 }
 
 /** A live repair owner on a reopened cycle, with no unconsumed input. */
@@ -433,7 +499,7 @@ describe("maybeFireUnsubmittedResultNudge — ordinary task", () => {
     async (evidence) => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const { s, coord } = await scaffoldIdleCoordinator(db);
+        const { s, coord } = await scaffoldIdleCoordinator(db, false);
         const { a, b } = await pinConvertedTask(db, s);
         await seedCommit(db, s.taskId, coord.id, coord.branchName);
         const attemptId = await seedAttempt(db, s, "changes_requested");
@@ -506,7 +572,7 @@ describe("maybeFireUnsubmittedResultNudge — ordinary task", () => {
   it("keeps unavailable Code repository-bound without asking for an impossible submission", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const { s, coord } = await scaffoldIdleCoordinator(db);
+      const { s, coord } = await scaffoldIdleCoordinator(db, false);
       await pinConvertedTask(db, s);
       await db
         .update(tasks)
@@ -529,16 +595,23 @@ describe("maybeFireUnsubmittedResultNudge — ordinary task", () => {
     try {
       const { s, coord } = await scaffoldIdleCoordinator(db);
       await seedCommit(db, s.taskId, coord.id, coord.branchName);
-      await seedAttempt(db, s, "changes_requested");
+      const attemptId = await seedAttempt(db, s, "changes_requested");
+      const publication = await seedExactPublication(
+        db,
+        s,
+        attemptId,
+        coord.branchName,
+        COMMIT_SHA,
+      );
       await db.insert(artifacts).values({
         id: ulid(),
         taskId: s.taskId,
         agentId: coord.id,
         type: "pr",
         title: "PR",
-        refData: { ci_tests: "failure", ci_tests_err: "Build failed" },
+        refData: { ...publication.refData, ci_tests: "failure", ci_tests_err: "Build failed" },
         prNumber: 1,
-        prUrl: "u",
+        prUrl: publication.prUrl,
       });
       await db.insert(events).values({
         id: ulid(),
@@ -565,7 +638,14 @@ describe("maybeFireUnsubmittedResultNudge — ordinary task", () => {
     try {
       const { s, coord } = await scaffoldIdleCoordinator(db);
       await seedCommit(db, s.taskId, coord.id, coord.branchName);
-      await seedAttempt(db, s, "changes_requested");
+      const attemptId = await seedAttempt(db, s, "changes_requested");
+      const publication = await seedExactPublication(
+        db,
+        s,
+        attemptId,
+        coord.branchName,
+        "b".repeat(40),
+      );
       await db.insert(artifacts).values({
         id: ulid(),
         taskId: s.taskId,
@@ -573,7 +653,7 @@ describe("maybeFireUnsubmittedResultNudge — ordinary task", () => {
         type: "pr",
         title: "PR",
         refData: {
-          headSha: "b".repeat(40),
+          ...publication.refData,
           ci_lint__frontend_: "failure",
           ci_lint__frontend__err: "Lint failed",
           ci_tests: "running",
@@ -585,7 +665,7 @@ describe("maybeFireUnsubmittedResultNudge — ordinary task", () => {
           },
         },
         prNumber: 1,
-        prUrl: "u",
+        prUrl: publication.prUrl,
       });
       await db.insert(events).values({
         id: ulid(),
@@ -1018,12 +1098,12 @@ describe("maybeFireUnsubmittedResultNudge — wording per delivery shape", () =>
 
         if (conflict) {
           const { installTestCodeTarget } = await import("../helpers/code-target");
-          await installTestCodeTarget(db, s.taskId);
-          const { a } = await pinConvertedTask(db, s);
+          const { task } = await installTestCodeTarget(db, s.taskId);
+          if (!task.remoteId) throw new Error("Missing target fixture remote");
           await db
             .update(projectGitRemotes)
             .set({ repositoryConflictRevision: crypto.randomUUID() })
-            .where(eq(projectGitRemotes.id, a.id));
+            .where(eq(projectGitRemotes.id, task.remoteId));
         }
         expect(await maybeFireUnsubmittedResultNudge(db, s.taskId, coord, "ordinary_task")).toBe(
           true,
@@ -1039,17 +1119,17 @@ describe("maybeFireUnsubmittedResultNudge — wording per delivery shape", () =>
   );
 
   it.each([false, true])(
-    "uses a repository attached before the receipt lock (commit evidence: %s)",
+    "does not infer a task pin from a default attached before the receipt lock (commit evidence: %s)",
     async (withCommit) => {
       const { db, pglite } = await createTestDatabase();
       const gate = makeGate();
       let operation: Promise<boolean> | undefined;
       try {
-        const { s, coord } = await scaffoldIdleCoordinator(db);
-        await db
-          .update(projects)
-          .set({ repoUrl: null, gitProvider: null, defaultBranch: null })
-          .where(eq(projects.id, s.projectId));
+        const { s, coord } = await scaffoldIdleCoordinator(db, false);
+        await updateTaskPolicy(db, s.taskId, {
+          deliveryCode: "required",
+          resultRequirement: "required",
+        });
         if (withCommit) await seedCommit(db, s.taskId, coord.id, coord.branchName);
 
         operation = maybeFireUnsubmittedResultNudge(
@@ -1059,19 +1139,11 @@ describe("maybeFireUnsubmittedResultNudge — wording per delivery shape", () =>
           "ordinary_task",
         );
         await awaitGateBeforeSettle(gate, operation, "Result subject recheck");
-        await db
-          .update(projects)
-          .set({ repoUrl: "https://github.com/o/r", gitProvider: "github", defaultBranch: "main" })
-          .where(eq(projects.id, s.projectId));
+        await attachFixtureRepository(db, s, DEFAULT_FIXTURE_REPOSITORY);
         gate.release();
 
-        expect(await operation).toBe(withCommit);
-        const reminders = await nudgeEvents(db, s.taskId);
-        expect(reminders).toHaveLength(withCommit ? 1 : 0);
-        if (withCommit) {
-          expect(textOf(reminders[0])).toContain("pushes your branch");
-          expect(textOf(reminders[0])).toContain("pull request");
-        }
+        expect(await operation).toBe(false);
+        expect(await nudgeEvents(db, s.taskId)).toHaveLength(0);
       } finally {
         gate.release();
         await operation;
@@ -1134,12 +1206,8 @@ describe("maybeFireUnsubmittedResultNudge — wording per delivery shape", () =>
   it("mentions no branch at all on a project with no repository", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const { s, coord } = await scaffoldIdleCoordinator(db);
-      await db
-        .update(projects)
-        .set({ repoUrl: null, gitProvider: null, defaultBranch: null })
-        .where(eq(projects.id, s.projectId));
-      await deleteSecrets(db, "project", s.projectId, [SECRET_NAMES.gitToken]);
+      const { s, coord } = await scaffoldIdleCoordinator(db, false);
+      await updateTaskPolicy(db, s.taskId, { resultRequirement: "required" });
 
       // An itemless primary skips the repository freeze, so no commit is needed.
       await maybeFireUnsubmittedResultNudge(db, s.taskId, coord, "ordinary_task");
@@ -1209,6 +1277,7 @@ describe("maybeFireUnsubmittedResultNudge — goal arms", () => {
           content: "c",
           kind: "regular",
           createdBy: s.userId,
+          remoteId: (await defaultProjectRemote(db, s))?.id,
           goalTaskId: s.taskId,
           parentTaskId: s.taskId,
           relatedTaskId: s.taskId,

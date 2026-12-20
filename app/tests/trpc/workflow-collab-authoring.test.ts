@@ -245,6 +245,7 @@ describe("protected Manager identity", () => {
       const s = await scaffoldTask(db);
       const t = await scaffoldTask(db, {
         accountId: s.accountId,
+        repository: false,
         userId: s.userId,
         withWorker: false,
         taskNumber: 1,
@@ -314,10 +315,6 @@ describe("protected Manager identity", () => {
       await expect(flip(t.projectId, linkedWf, { isCollabWorkflow: true })).rejects.toThrow(
         "1 child workflow policy references this workflow",
       );
-      await db
-        .update(projects)
-        .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
-        .where(eq(projects.id, t.projectId));
       await expect(flip(t.projectId, repoLessWf, { isGoalWorkflow: true })).rejects.toThrow(
         "1 child workflow policy references this workflow",
       );

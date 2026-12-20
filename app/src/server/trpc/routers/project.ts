@@ -99,7 +99,6 @@ import {
   UNC_KIND_NAME,
   UNC_SEED_MEMORIES,
 } from "@/server/engine/prompts/unc";
-import { RepoRequiredError } from "@/server/engine/repo";
 import { GitProviderError, isTransientNetworkError } from "@/server/git/errors";
 import { isTransientProviderError } from "@/server/external-failure/classify";
 import { projectSlugFieldSchema } from "@/lib/slug-regex";
@@ -323,20 +322,6 @@ export async function createProjectInAccount(
   await publishProjectListChanged(db, accountId);
   await publishNoticesToConnectedMembers(db, accountId);
   return mutationProjectView(db, id);
-}
-
-/**
- * A repo-requiring operation on a repo-less project is a precondition failure,
- * not a server error: `createGitProviderForProject` throws `RepoRequiredError`
- * and the client should see a clear 412 rather than a 500.
- *
- * Exported for tests.
- */
-export function rethrowRepoRequired(e: Error): never {
-  if (e instanceof RepoRequiredError) {
-    throw new TRPCError({ code: "PRECONDITION_FAILED", message: e.message });
-  }
-  throw e;
 }
 
 /** The errno-style code (`ECONNRESET`, `UND_ERR_CONNECT_TIMEOUT`) or abort name on a transport failure's cause chain. */

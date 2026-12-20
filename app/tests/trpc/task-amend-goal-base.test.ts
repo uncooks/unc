@@ -6,34 +6,28 @@ import { seedProjectGitToken } from "../helpers/secrets";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { eq } from "drizzle-orm";
 import { ulid } from "ulid";
-import { createTestRuntime } from "../helpers/runtime-fixtures";
-import { FIXTURE_GIT_ROUTE, seedPinnedGithubCredential } from "../helpers/verified-git-execution";
-import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import { FIXTURE_GIT_ROUTE } from "../helpers/verified-git-execution";
+import {
+  defaultProjectRemote,
+  insertProjectRemote,
+  retireProjectRemote,
+  setDefaultProjectRemote,
+} from "@/server/git/project-remotes";
 import { checkSelectedBaseBranch } from "@/server/engine/runtime-pinning";
-import { sendPinnedTaskFetchRepo, sendTaskFetchRepo } from "@/server/engine/repo-fetch";
+import { sendPinnedTaskFetchRepo } from "@/server/engine/repo-fetch";
 
 vi.mock("@/server/engine/repo-fetch", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/server/engine/repo-fetch")>()),
-  sendTaskFetchRepo: vi.fn(),
   sendPinnedTaskFetchRepo: vi.fn(),
 }));
-vi.mock("@/server/engine/runtime-pinning", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/engine/runtime-pinning")>()),
-  checkSelectedBaseBranch: vi.fn(),
-}));
-vi.mock("@/server/runtime/connection", async (importOriginal) => {
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(
-    await importOriginal<typeof import("@/server/runtime/connection")>(),
-  );
-});
+vi.mock("@/server/engine/runtime-pinning", { spy: true });
 vi.mock("@/server/engine/spawn-repair", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/server/engine/spawn-repair")>()),
   dispatchQueuedInputAfterCommit: vi.fn(),
 }));
 
-const fetch = vi.mocked(sendTaskFetchRepo);
-const fetchPinned = vi.mocked(sendPinnedTaskFetchRepo);
+const fetch = vi.mocked(sendPinnedTaskFetchRepo);
 const ack: CommandAckMessage = {
   v: RUNTIME_PROTOCOL_VERSION,
   kind: "commandAck",
@@ -46,6 +40,7 @@ import {
   agents,
   events,
   pendingAgentInputs,
+  projectGitRemotes,
   projects,
   roles,
   tasks,
@@ -55,7 +50,11 @@ import {
 import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
-import { signUpAndCreateOrganization } from "../helpers/fixtures";
+import {
+  attachFixtureRepository,
+  DEFAULT_FIXTURE_REPOSITORY,
+  signUpAndCreateOrganization,
+} from "../helpers/fixtures";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 
@@ -71,21 +70,12 @@ async function seedTask(
   },
 ): Promise<{ projectId: string; taskId: string; agentId: number }> {
   const projectId = ulid();
-  await db.insert(projects).values(
-    opts.repoBacked === false
-      ? { id: projectId, slug: `p-${projectId.slice(0, 8)}`, accountId: opts.accountId }
-      : {
-          id: projectId,
-          slug: `p-${projectId.slice(0, 8)}`,
-          accountId: opts.accountId,
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
-        },
-  );
-  if (opts.repoBacked !== false)
-    await seedProjectGitToken(db, { accountId: opts.accountId, projectId, plaintext: "t" });
+  const owner = { accountId: opts.accountId, projectId };
+  await db
+    .insert(projects)
+    .values({ id: projectId, slug: `p-${projectId.slice(0, 8)}`, accountId: opts.accountId });
+  const remote = await attachFixtureRepository(db, owner, DEFAULT_FIXTURE_REPOSITORY);
+  await seedProjectGitToken(db, { ...owner, plaintext: "t" });
   const coordRoleId = ulid();
   await db.insert(roles).values({
     id: coordRoleId,
@@ -118,6 +108,7 @@ async function seedTask(
     requirePlanApproval: false,
     createdBy: opts.userId,
     baseBranch: opts.baseBranch ?? null,
+    remoteId: remote.id,
     deliveryCode: "required",
     resultRequirement: "required",
   }) satisfies typeof tasks.$inferInsert;
@@ -132,7 +123,14 @@ async function seedTask(
   if (status !== "created") {
     await installLegacyTaskStatusPreset(db, taskId, status as "running");
   }
+  if (opts.repoBacked === false) {
+    await db.transaction(async (tx) => {
+      await retireProjectRemote(tx, remote, "retiring");
+      await retireProjectRemote(tx, remote, "retired");
+    });
+  }
   const { runtimeId } = await createTestRuntime(db, { accountId: opts.accountId });
+  await connectTestRuntime(db, runtimeId);
   await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, taskId));
   const [agent] = await db
     .insert(agents)
@@ -213,7 +211,6 @@ describe("task.amendGoalBase", () => {
   beforeEach(() => {
     vi.unstubAllEnvs();
     fetch.mockReset().mockResolvedValue(ack);
-    fetchPinned.mockReset().mockResolvedValue(ack);
     vi.mocked(checkSelectedBaseBranch).mockReset().mockResolvedValue({ exists: true });
   });
 
@@ -224,7 +221,10 @@ describe("task.amendGoalBase", () => {
       const rules = vi
         .spyOn(RuntimeGitProvider.prototype, "branchRules")
         .mockResolvedValue({ requiresSignedCommits: true });
-      vi.stubEnv("UNC_E2E_REAL_GIT", "1");
+      const actual = await vi.importActual<typeof import("@/server/engine/runtime-pinning")>(
+        "@/server/engine/runtime-pinning",
+      );
+      vi.mocked(checkSelectedBaseBranch).mockImplementation(actual.checkSelectedBaseBranch);
       try {
         const { headers, organizationId, userId } = await setup(
           `signed-${baseBranch || "default"}@example.com`,
@@ -413,7 +413,6 @@ describe("task.amendGoalBase", () => {
 
   it("uses the selected repository's default and exact fetch despite a project default switch", async () => {
     const { db, pglite } = await createTestDatabase();
-    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     try {
       const {
         headers,
@@ -428,15 +427,12 @@ describe("task.amendGoalBase", () => {
       });
       const remote = await db.transaction(async (tx) => {
         const scope = { projectId, accountId };
-        const pinned = await insertProjectRemote(tx, {
-          ...scope,
-          repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
-          forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
-          state: "attached",
-          origin: "https://github.com",
-          gitProvider: "github",
-          defaultBranch: "pinned-main",
-        });
+        const pinned = await defaultProjectRemote(tx, scope);
+        if (!pinned) throw new Error("Missing Git fixture repository");
+        await tx
+          .update(projectGitRemotes)
+          .set({ defaultBranch: "pinned-main" })
+          .where(eq(projectGitRemotes.id, pinned.id));
         const other = await insertProjectRemote(tx, {
           ...scope,
           name: "replacement-default",
@@ -450,8 +446,6 @@ describe("task.amendGoalBase", () => {
         await setDefaultProjectRemote(tx, { ...scope, id: other.id });
         return pinned;
       });
-      await seedPinnedGithubCredential(db, accountId, [remote]);
-      await db.update(tasks).set({ remoteId: remote.id }).where(eq(tasks.id, taskId));
       const ctx = await createTRPCContext(headers);
       const caller = appRouter.createCaller(ctx);
       const input = { projectId, taskId, baseBranch: " ", requestId: crypto.randomUUID() };
@@ -462,9 +456,8 @@ describe("task.amendGoalBase", () => {
         baseBranch: "pinned-main",
       });
       expect((await loadTask(db, taskId)).baseBranch).toBe("pinned-main");
-      expect(fetch).not.toHaveBeenCalled();
-      expect(fetchPinned).toHaveBeenCalledOnce();
-      const [fetchDb, target, request, options] = must(fetchPinned.mock.calls[0], "pinned fetch");
+      expect(fetch).toHaveBeenCalledOnce();
+      const [fetchDb, target, request, options] = must(fetch.mock.calls[0], "pinned fetch");
       expect(fetchDb).toBe(db);
       expect(target).toMatchObject({ taskId });
       expect(request).toMatchObject({
@@ -484,7 +477,7 @@ describe("task.amendGoalBase", () => {
     }
   });
 
-  it("clears the override to null when given a blank baseBranch", async () => {
+  it("persists the selected default when given a blank baseBranch", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { headers, organizationId, userId } = await setup("agb2@example.com", "agb2");
@@ -502,7 +495,7 @@ describe("task.amendGoalBase", () => {
       expect(res.rebaseRequested).toBe(true);
 
       const row = await loadTask(db, taskId);
-      expect(row.baseBranch).toBeNull();
+      expect(row.baseBranch).toBe("main");
       expect(fetch).toHaveBeenCalledTimes(1);
     } finally {
       await destroyTestDatabase(pglite);

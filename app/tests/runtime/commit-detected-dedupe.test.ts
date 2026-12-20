@@ -246,10 +246,7 @@ describe("CommitDetected → commit artifact dedupe", () => {
       .update(runtimes)
       .set({ accountId: project?.accountId ?? accountId })
       .where(eq(runtimes.id, runtimeId));
-    await db
-      .update(projects)
-      .set({ slug: "repo-invalidation", forgeRepoId: "1" })
-      .where(eq(projects.id, projectId));
+    await db.update(projects).set({ slug: "repo-invalidation" }).where(eq(projects.id, projectId));
     const [coordinator] = await db
       .select({ incarnation: agents.turnIncarnationId, roleId: agents.roleId })
       .from(agents)
@@ -329,7 +326,7 @@ describe("CommitDetected → commit artifact dedupe", () => {
     expect(validator.executionRepo).toMatchObject({
       kind: "git",
       projectId,
-      verifiedOwner: { provider: "github", repositoryId: "1" },
+      verifiedOwner: { provider: "github", repositoryId: "123" },
     });
     await db.insert(pendingAgentInputs).values({
       id: "unrelated-result-input",

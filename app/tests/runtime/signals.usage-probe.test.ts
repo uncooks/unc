@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { seedTaskOwners } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { makeGate } from "../helpers/db-gate";
@@ -987,10 +988,12 @@ describe("maybeProbeClaudeUsage scheduler", () => {
         id: projectBid,
         slug: `proj-B-${projectBid}`,
         accountId: accountB,
-        repoUrl: "https://github.com/o/r-b",
-        defaultBranch: "main",
-        gitProvider: "github",
       });
+      await attachFixtureRepository(
+        db,
+        { accountId: accountB, projectId: projectBid },
+        { repoUrl: "https://github.com/o/r-b", defaultBranch: "main", forgeRepoId: "123" },
+      );
       const roleBid = ulid();
       await db.insert(roles).values({
         id: roleBid,

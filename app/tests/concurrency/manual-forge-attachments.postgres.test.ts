@@ -1,3 +1,4 @@
+import { seedProjectGitToken } from "../helpers/secrets";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -11,7 +12,6 @@ import {
   integrationOutbox,
   members,
   pendingAgentInputs,
-  projects,
   runtimes,
   schedulerWakeups,
   taskChannels,
@@ -22,8 +22,12 @@ import { runInBackground } from "@/server/engine/background";
 import { mcpAskUser } from "@/server/engine/todo-create";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { forgeConnectionKey } from "@/server/integrations/forge/contracts";
-import { connectForgeAutomation } from "@/server/integrations/forge/automation";
-import { enqueueOutboxOp } from "@/server/integrations/outbound/enqueue";
+import {
+  connectRemoteForgeAutomation,
+  getRemoteForgeAutomationStatus,
+} from "@/server/integrations/forge/automation";
+import { defaultProjectRemote } from "@/server/git/project-remotes";
+import { stubFakeGithubAppEnv } from "../helpers/fake-github-app";
 import { ensureRoutingProviders } from "@/server/integrations/routing/providers";
 import { checkRuntimeSafety } from "@/server/scheduler/due-work-jobs";
 import { resolveTaskState } from "@/server/task-state/resolve";
@@ -108,8 +112,9 @@ describePostgres("manual forge attachment lock order", () => {
       withWorker: false,
       taskStatus: "running",
       coordinatorState,
+      repository: { repoUrl, forgeRepoId: "7" },
     });
-    await seed.db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
+    await seedProjectGitToken(seed.db, s);
     const read = vi
       .spyOn(RuntimeGitProvider.prototype, "readForgeItem")
       .mockImplementation(({ targetKind, number }) =>
@@ -224,6 +229,7 @@ describePostgres("manual forge attachment lock order", () => {
         ...scope,
         url: issueUrl(1),
       });
+      stubFakeGithubAppEnv(vi.stubEnv);
       const integrationId = ulid();
       const connectionKey = forgeConnectionKey("github", { via: "installation", integrationId });
       await seed.db.insert(accountIntegrations).values({
@@ -240,27 +246,46 @@ describePostgres("manual forge attachment lock order", () => {
           suspendedAt: null,
           boundByUserId: null,
           coverageSyncedAt: FORGE_TIME,
+          capabilities: {
+            checkedAt: new Date().toISOString(),
+            events: ["issues", "issue_comment", "pull_request", "deployment"],
+            permissions: {
+              contents: "write",
+              workflows: "write",
+              metadata: "read",
+              issues: "read",
+              pull_requests: "read",
+              deployments: "read",
+            },
+            appPermissions: null,
+          },
         },
         coverage: [{ repoId: "7", fullName: "o/r", key: "o/r" }],
       });
       const choices = await forgeAutomationChoices(seed.db, s);
+      const remote = must(await defaultProjectRemote(seed.db, s), "exact fixture attachment");
+      const ref = { accountId: s.accountId, projectId: s.projectId, remoteId: remote.id };
+      const { status } = must(
+        await getRemoteForgeAutomationStatus(seed.db, ref, s.userId),
+        "remote availability",
+      );
       const answer = await prepareAnswer(s);
       const before = await deadlockCount(env, [actor, holder, peer]);
       const held = await holdTask(s.taskId);
       const attaching = caller(actor, s).answerUserQuestion(answer);
-      let rebind: Promise<{ configured: true }> | undefined;
+      type Rebind = Awaited<ReturnType<typeof connectRemoteForgeAutomation>>;
+      let rebind: Promise<Rebind> | undefined;
       const attached = Promise.allSettled([attaching]);
-      let rebound: Promise<PromiseSettledResult<{ configured: true }>[]> | undefined;
+      let rebound: Promise<PromiseSettledResult<Rebind>[]> | undefined;
       try {
         expect(await env.waitUntilBlocked(actor, { operation: attaching })).toContain(holder.pid);
-        rebind = connectForgeAutomation(
+        rebind = connectRemoteForgeAutomation(
           peer.db,
           {
             ...choices,
-            projectId: s.projectId,
-            host: "github.com",
-            repositoryId: "7",
-            connectionKey,
+            ...ref,
+            expectedEpoch: status.epoch,
+            expectedAuthorityVersion: must(status.authorityVersion, "exact authority version"),
           },
           s.userId,
         );
@@ -272,7 +297,7 @@ describePostgres("manual forge attachment lock order", () => {
       }
       await held.operation;
       await expect(attaching).resolves.toBeDefined();
-      await expect(rebind).resolves.toEqual({ configured: true });
+      await expect(rebind).resolves.toMatchObject({ configured: true });
       const rows = await seed.db
         .select()
         .from(taskChannels)
@@ -290,6 +315,7 @@ describePostgres("manual forge attachment lock order", () => {
       });
       expect(await deadlockCount(env, [actor, holder, peer])).toBe(before);
     } finally {
+      vi.unstubAllEnvs();
       read.mockRestore();
     }
   });
@@ -307,15 +333,34 @@ describePostgres("manual forge attachment lock order", () => {
       });
       // Removing the assignee retires this runtime and must lock the task to clear its pin.
       await seed.db.update(tasks).set({ runtimeId }).where(eq(tasks.id, s.taskId));
-      await seed.db.transaction((tx) =>
-        enqueueOutboxOp(tx, {
-          subject: { taskId: s.taskId, channelId },
-          op: "post",
-          payload: { op: "post", text: "Keep this queued" },
-          actor: { kind: "system" },
-          idempotencyKey: "pending-before-membership-removal",
-        }),
-      );
+      const [channel] = await seed.db
+        .select()
+        .from(taskChannels)
+        .where(eq(taskChannels.id, channelId));
+      const saved = must(channel, "attached channel");
+      await seed.db.insert(integrationOutbox).values({
+        accountId: s.accountId,
+        projectId: s.projectId,
+        taskId: s.taskId,
+        channelId,
+        destination: {
+          provider: saved.provider,
+          kind: saved.kind,
+          coordinates: saved.coordinates,
+          logicalKey: saved.logicalKey,
+          connection: {
+            accountId: s.accountId,
+            provider: saved.provider,
+            connectionKey: String(saved.coordinates.connectionKey),
+          },
+        },
+        accessRevision: saved.accessRevision,
+        bindingRevision: saved.bindingRevision,
+        op: "post",
+        payload: { op: "post", text: "Keep this queued" },
+        actor: { kind: "system" },
+        idempotencyKey: "pending-before-membership-removal",
+      });
       const readChannels = () =>
         seed.db.select().from(taskChannels).where(eq(taskChannels.taskId, s.taskId));
       const readOutbox = () =>

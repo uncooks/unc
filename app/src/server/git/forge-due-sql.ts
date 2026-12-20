@@ -294,18 +294,3 @@ export function forgeHeldCredentialCurrentSql(key: string, fingerprint: string):
   }
   return sql<boolean>`false`;
 }
-
-/** DB/Tx unions expose the zero-argument overload; delegate to Drizzle's selected RETURNING. */
-export function returningForgeDueObservation(
-  query: { returning(): PromiseLike<object[]> },
-  table: string,
-  id: PgColumn,
-): PromiseLike<{ id: string; observed: boolean }[]> {
-  const selected = query as typeof query & {
-    returning(fields: {
-      id: PgColumn;
-      observed: SQL<boolean>;
-    }): PromiseLike<{ id: string; observed: boolean }[]>;
-  };
-  return selected.returning({ id, observed: forgeDueObservationSql(table, id, true) });
-}

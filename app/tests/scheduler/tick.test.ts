@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import type { LegacyTaskStatus } from "@/lib/task-state/events";
 import {
@@ -65,10 +66,15 @@ async function setupProjectAndRuntime(db: TestDb): Promise<{
     id: projectId,
     slug: `p-${projectId}`,
     accountId,
-    repoUrl: "https://github.com/o/r",
-    defaultBranch: "main",
-    gitProvider: "github",
   });
+  await attachFixtureRepository(
+    db,
+    { accountId, projectId },
+    {
+      repoUrl: "https://github.com/o/r",
+      forgeRepoId: "7",
+    },
+  );
   await provisionTestAccountKeys(db, accountId);
   await seedProjectGitToken(db, { accountId: accountId, projectId: projectId, plaintext: "tok" });
 

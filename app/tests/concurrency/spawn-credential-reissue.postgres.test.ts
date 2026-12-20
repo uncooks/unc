@@ -1,4 +1,14 @@
-import { projects } from "@/server/db/schema";
+import {
+  assertSpawnRepositoryCredentials,
+  spawnRepoExpiry,
+} from "@/server/engine/spawn-repository-credentials";
+import {
+  lockExecutionCredentialCoverage,
+  prepareExecutionFetchCredential,
+} from "@/server/git/remote-credentials";
+import { readTaskRepositoryIdentity } from "@/server/git/task-repository";
+import type { AppDb } from "@/server/db/client";
+import { ExecutionRepoUnavailableError } from "@/server/engine/agent-execution-repo";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -6,6 +16,7 @@ import {
   agents,
   events,
   forkSpawnAttempts,
+  projectGitRemotes,
   runtimes,
   spawnCredentialWitnesses,
   taskEffects,
@@ -21,9 +32,11 @@ import { rearmForkAfterCredentialExpiry } from "@/server/engine/fork-spawn-reiss
 import { derivedWireCommandId } from "@/server/runtime/derived-command-id";
 import { scaffoldTask } from "../helpers/fixtures";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
-import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
+import {
+  scaffoldVerifiedGitTask,
+  seedVerifiedGitCoordinator,
+} from "../helpers/verified-git-execution";
 import { installTestCodeTarget } from "../helpers/code-target";
-import { attachTestRemote } from "../helpers/postgres-task-state";
 import { expectRowLockWait } from "../helpers/postgres-lock-probes";
 import {
   barrier,
@@ -202,34 +215,47 @@ describePostgres("spawn credential reissue CAS", () => {
     },
   );
   it("holds the verified repository through dispatch and rejects a same-route replacement", async () => {
-    const { assertSpawnGitProject } = await import("@/server/engine/linked-repos");
-    const s = await scaffoldTask(seed.db, { coordinatorState: "unknown", withWorker: false });
-    const [project] = await seed.db.select().from(projects).where(eq(projects.id, s.projectId));
-    if (!project?.repoUrl) throw new Error("Repository missing");
-    await seed.db.update(projects).set({ forgeRepoId: "123" }).where(eq(projects.id, project.id));
-    const owner = {
-      credentialProjectId: project.id,
-      repoUrl: project.repoUrl,
-      verifiedOwner: { provider: "github", forgeOrigin: "https://github.com", repositoryId: "123" },
-    } as const;
+    const s = await scaffoldVerifiedGitTask(seed.db, {
+      coordinatorState: "unknown",
+      withWorker: false,
+    });
+    const [task] = await seed.db.select().from(tasks).where(eq(tasks.id, s.taskId));
+    const [agent] = await seed.db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+    if (!task || !agent?.executionRepo || !task.remoteId) throw new Error("Missing Git fixture");
+    const remoteId = task.remoteId;
+    const repository = await readTaskRepositoryIdentity(seed.db, task);
+    const credential = await prepareExecutionFetchCredential(seed.db, repository);
+    const expiry = spawnRepoExpiry({
+      repoUrl: repository.repoUrl,
+      verifiedOwner: repository.verifiedOwner,
+      gitToken: credential.envelope,
+      authScheme: credential.authScheme,
+      expiresAt: credential.expiresAt,
+      worktree: { type: "Detached", parentBranch: repository.baseBranch },
+      remoteCredential: credential.witness,
+    });
+    const verify = async (tx: Parameters<Parameters<AppDb["transaction"]>[0]>[0]) => {
+      await lockExecutionCredentialCoverage(tx, s.accountId, [credential], () => Promise.resolve());
+      await assertSpawnRepositoryCredentials(tx, task, agent.executionRepo, [expiry]);
+    };
     const entered = barrier(),
       hold = barrier();
     const dispatch = first.db.transaction(async (tx) => {
-      await assertSpawnGitProject(tx, project.id, owner);
+      await verify(tx);
       entered.release();
       await hold.wait;
     });
-    await entered.wait;
+    await Promise.race([entered.wait, dispatch]);
     const replacement = second.db
-      .update(projects)
+      .update(projectGitRemotes)
       .set({ forgeRepoId: "456" })
-      .where(eq(projects.id, project.id));
+      .where(eq(projectGitRemotes.id, remoteId));
     const waiting = Promise.resolve(replacement);
     try {
       expect(await env.waitUntilBlocked(second)).toContain(first.pid);
       const committed = await env.readCommitted<{ forge_repo_id: string }>(
-        "SELECT forge_repo_id FROM projects WHERE id=$1",
-        [project.id],
+        "SELECT forge_repo_id FROM project_git_remotes WHERE id=$1",
+        [remoteId],
       );
       expect(committed[0]?.forge_repo_id).toBe("123");
     } finally {
@@ -237,9 +263,7 @@ describePostgres("spawn credential reissue CAS", () => {
     }
     await dispatch;
     await waiting;
-    await expect(
-      seed.db.transaction((tx) => assertSpawnGitProject(tx, project.id, owner)),
-    ).rejects.toThrow("Spawn project repository owner changed");
+    await expect(seed.db.transaction(verify)).rejects.toThrow(ExecutionRepoUnavailableError);
   });
 
   it.each(["same owner", "replaced owner"] as const)(
@@ -251,18 +275,19 @@ describePostgres("spawn credential reissue CAS", () => {
         await import("@/server/engine/code-target-launch");
       const { registerStubRuntimeSocket } = await import("@/server/runtime/connection");
       const { HOST_RUNTIME_CAPABILITIES } = await import("@/server/runtime/protocol");
+      const repoUrl = "https://github.com/test/origin";
       const f = await scaffoldTask(seed.db, {
         taskStatus: "running",
         coordinatorState: "unknown",
         withWorker: false,
+        repository: { repoUrl, forgeRepoId: "42" },
       });
-      const remote = await attachTestRemote(seed, f, "origin", "main");
       const verifiedOwner = {
         provider: "github",
-        forgeOrigin: remote.origin,
+        forgeOrigin: "https://github.com",
         repositoryId: "42",
       } as const;
-      await seedVerifiedGitCoordinator(seed.db, f, { repoUrl: remote.repoUrl, verifiedOwner });
+      await seedVerifiedGitCoordinator(seed.db, f, { repoUrl, verifiedOwner });
       const { runtimeId } = await createTestRuntime(seed.db, { accountId: f.accountId });
       await seed.db
         .update(runtimes)
@@ -274,15 +299,8 @@ describePostgres("spawn credential reissue CAS", () => {
         .where(eq(runtimes.id, runtimeId));
       const session = registerStubRuntimeSocket(runtimeId, HOST_RUNTIME_CAPABILITIES);
       await connectTestRuntime(seed.db, runtimeId, { session });
-      const { target } = await installTestCodeTarget(seed.db, f.taskId);
-      await seed.db
-        .update(tasks)
-        .set({
-          runtimeId,
-          remoteId: remote.id,
-          codeTarget: { ...target, repository: { ...target.repository, forgeRepoId: "42" } },
-        })
-        .where(eq(tasks.id, f.taskId));
+      const { target, task } = await installTestCodeTarget(seed.db, f.taskId);
+      await seed.db.update(tasks).set({ runtimeId }).where(eq(tasks.id, f.taskId));
       const [coordinator] = await seed.db
         .update(agents)
         .set({
@@ -362,7 +380,7 @@ describePostgres("spawn credential reissue CAS", () => {
       const [ownerAfter] = await seed.db.select().from(agents).where(eq(agents.id, coordinator.id));
       const count = change === "same owner" ? 1 : 0;
       expect(after).toMatchObject({
-        remoteId: remote.id,
+        remoteId: task.remoteId,
         codeTargetEpoch: 3 + count,
         codeTargetAdoptFromSha: count ? target.initialHeadSha : null,
       });
