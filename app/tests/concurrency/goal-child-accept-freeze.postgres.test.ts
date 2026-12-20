@@ -1,3 +1,7 @@
+import {
+  seedVerifiedGitCoordinator,
+  verifiedGitExecution,
+} from "../helpers/verified-git-execution";
 import { acceptResultAsMember } from "@/server/engine/results/member-decision";
 import { getTaskEntityStore } from "@/server/process-task-entity-store";
 import { parseDocumentTaskRefSource } from "@/lib/unc-ref";
@@ -45,6 +49,7 @@ import {
   runtimes,
   taskEffects,
   taskStates,
+  tasks,
   validationRounds,
   validations,
 } from "@/server/db/schema";
@@ -168,6 +173,8 @@ describePostgres("goal-child accept writer freeze", () => {
       .where(eq(runtimes.id, runtimeId));
     await connectTestRuntime(seeder.db, runtimeId);
     await updateTaskPolicy(seeder.db, scaffold.taskId, { kind: "goal" });
+    await seedVerifiedGitCoordinator(seeder.db, scaffold);
+    await seeder.db.update(tasks).set({ runtimeId }).where(eq(tasks.id, scaffold.taskId));
     await seeder.db
       .update(taskStates)
       .set({ phase: "execute" })
@@ -194,6 +201,11 @@ describePostgres("goal-child accept writer freeze", () => {
     };
 
     const childId = ulid();
+    const [goal] = await seeder.db
+      .select({ remoteId: tasks.remoteId })
+      .from(tasks)
+      .where(eq(tasks.id, scaffold.taskId));
+    if (!goal?.remoteId) throw new Error("Goal repository is not pinned");
     await createTaskWithLifecycle(seeder.db, {
       task: withTaskExecutionPolicy({
         id: childId,
@@ -207,6 +219,8 @@ describePostgres("goal-child accept writer freeze", () => {
         parentTaskId: scaffold.taskId,
         relatedTaskId: scaffold.taskId,
         runtimeId,
+        remoteId: goal.remoteId,
+        baseBranch: "goal-branch",
         slug: `c-${childId}`,
         title: "Goal child",
         content: "Finish the child",
@@ -223,6 +237,7 @@ describePostgres("goal-child accept writer freeze", () => {
       .insert(agents)
       .values({
         taskId: childId,
+        ...verifiedGitExecution(scaffold.projectId),
         runtimeId,
         roleId: scaffold.coordinatorRoleId,
         state: "unknown",

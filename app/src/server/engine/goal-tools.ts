@@ -1,3 +1,5 @@
+import { prepareExecutionFetchCredential } from "@/server/git/remote-credentials";
+import { goalChildLineageDispatchOwner } from "./goal-child-lineage-dispatch";
 import {
   assertPinnedRepositoryReady,
   pinnedRepositoryMatchesSnapshot,
@@ -2192,24 +2194,45 @@ async function verifyGoalChildLineage(
       .from(tasks)
       .where(eq(tasks.id, session.scopeTaskId))
       .limit(1);
-    if (!goalTask) throw new McpToolError("goal repository owner is unavailable");
-    const resolution = await resolveRepoRuntimeTarget(db, goalTask, {
-      id: session.agentId,
-      taskId: goalie.taskId,
-      runtimeId: goalie.runtimeId,
+    if (!goalTask || goalTask.runtimeId !== goalie.runtimeId)
+      throw new McpToolError("goal repository owner is unavailable");
+    const selected = await readTaskExecutionRepository(db, goalTask).catch((error: Error) => {
+      if (!(error instanceof TaskRepositoryUnavailable)) throw error;
+      throw new McpToolError("goal worktree repository pin could not be verified", {
+        cause: error,
+      });
     });
+    if (
+      selected.kind !== "pinned" ||
+      !goalie.executionRepo ||
+      goalie.executionRepo.readOnly ||
+      !pinnedRepositoryMatchesSnapshot(selected, goalie.executionRepo)
+    )
+      throw new McpToolError("goal worktree repository pin could not be verified");
+    const resolution = await resolveRepoRuntimeTarget(db, goalTask);
     if (resolution.outcome !== "available") throw new McpToolError(resolution.reason);
     const lineageAck = await sendRepoRuntimeCommand(
       db,
       resolution.target,
       inspectGitMergeCommand({
         agentId: String(session.agentId),
-        ...repository,
+        repoUrl: selected.repoUrl,
+        verifiedOwner: selected.verifiedOwner,
         submittedSha: frozen.headSha,
         mergeSha: suppliedMergeSha.trim(),
         canonicalBranchRef: `refs/heads/${goalie.branchName}`,
       }),
-      { timeoutMs: 5_000 },
+      {
+        timeoutMs: 5_000,
+        pinnedRepository: selected,
+        executionFetchCredential: await prepareExecutionFetchCredential(db, selected),
+        lockOwners: goalChildLineageDispatchOwner.bind({
+          review: reviewAuthority,
+          freeze: writerFreeze,
+          goalBranch: goalie.branchName,
+          headSha: frozen.headSha,
+        }),
+      },
     );
     const lineage = gitMergeLineageResultSchema.parse(lineageAck.result);
     const refusal = await goalMergeLineageRefusal(db, {

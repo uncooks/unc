@@ -1,3 +1,4 @@
+import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { runtimeReservationCountSql } from "@/server/task-state/runtime-capacity";
 import { MAX_RUNTIME_AGENTS } from "@/lib/runtime-limits";
 import { runtimeSlotWakeCandidatesSql } from "@/server/task-state/runtime-slot-wake";
@@ -61,8 +62,16 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { setTestDb } from "@/server/db/client";
 import { withReadConnection } from "@/server/db/read-connection";
 import { handleMcpRequest } from "@/server/mcp/handler";
-import { installRuntimeReplicaPort, type RuntimePresence } from "@/server/replica/runtime-port";
-import { sendRuntimeCommand } from "@/server/runtime/commands";
+import {
+  installRuntimeReplicaPort,
+  type RuntimePresence,
+  type RuntimeRelayRequest,
+} from "@/server/replica/runtime-port";
+import {
+  executeDispatchPolicy,
+  validateDispatchPolicy,
+  type DispatchPolicy,
+} from "@/server/runtime/dispatch-policy";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { ulid } from "ulid";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
@@ -111,6 +120,7 @@ import {
   localReadySessions,
   localRuntimePresence,
   resetRuntimeConnectionsForTests,
+  sendCommandWithAckLocal,
 } from "@/server/runtime/connection";
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
 import type { CommandAckMessage } from "@/server/runtime/protocol";
@@ -127,7 +137,12 @@ import { appRouter } from "@/server/trpc/router";
 import { actionCredentials } from "../helpers/action-envelope";
 import { must } from "../helpers/assert";
 import { verifiedGitExecution, FIXTURE_GIT_ROUTE } from "../helpers/verified-git-execution";
-import { buildMcpSession, createValidatorTopology, updateTaskPolicy } from "../helpers/fixtures";
+import {
+  attachFixtureRepository,
+  buildMcpSession,
+  createValidatorTopology,
+  updateTaskPolicy,
+} from "../helpers/fixtures";
 import { describePostgres } from "../helpers/postgres";
 import { seedSubmittedGoalChildResult, seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import {
@@ -256,23 +271,6 @@ beforeAll(async () => {
   );
 });
 
-/** The parent owns the real runtime socket; subprocesses forward only its transport I/O. */
-vi.mock("@/server/runtime/commands", async (original) => {
-  const actual = await original<typeof import("@/server/runtime/commands")>();
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock((...args) => {
-      const bridge = process.env.UNC_ACCEPT_RESTART_BRIDGE;
-      if (!bridge) return actual.sendRuntimeCommand(...args);
-      return fetch(bridge, { method: "POST", body: JSON.stringify(args) }).then(async (r) => {
-        if (!r.ok) throw new Error(await r.text());
-        return r.json() as Promise<CommandAckMessage>;
-      });
-    }),
-  };
-});
-
 /**
  * The subprocess's freeze waits for an exit the parent ingests. Under a loaded
  * lane that ingestion can trail the stop's ACK past the product's 10s wait, and
@@ -378,8 +376,8 @@ interface Flow<R> {
   run: ProductRun;
   fixture: LiveTaskFixture;
   scope: RunScope;
-  /** Runs after the fixture drained, before recording (observer reads only). */
-  before?: () => Promise<void>;
+  /** Runs after the fixture drained, before recording. */
+  before?: (run: OpenRun) => Promise<void>;
   invoke: () => Promise<R>;
   /** Fixture signals emitted after the real response checkpoint. */
   afterResponse?: () => Promise<void>;
@@ -417,7 +415,27 @@ it.skipIf(!process.env.UNC_ACCEPT_RESTART_FIXTURE)(
       remote: (id) => (id === fixture.runtime.runtimeId ? fixture.runtime : undefined),
       remoteIds: () => [fixture.runtime.runtimeId],
       presenceComplete: () => true,
-      send: () => Promise.reject(new Error("restart worker must send through the owner bridge")),
+      send: ({ authority, beforeDispatch, dispatchFence, ...request }) => {
+        const bridge = must(process.env.UNC_ACCEPT_RESTART_BRIDGE, "owner bridge");
+        if ((beforeDispatch && !beforeDispatch.policy) || (dispatchFence && !dispatchFence.policy))
+          throw new Error("Unregistered policy cannot cross the owner bridge");
+        return fetch(bridge, {
+          method: "POST",
+          body: JSON.stringify({
+            ...request,
+            authority: authority && {
+              runtimeId: authority.runtimeId,
+              connectionId: authority.connectionId,
+              activeConnectionSeq: authority.activeConnectionSeq,
+            },
+            before: beforeDispatch?.policy,
+            fence: dispatchFence?.policy,
+          }),
+        }).then(async (reply) => {
+          if (!reply.ok) throw new Error(await reply.text());
+          return reply.json() as Promise<CommandAckMessage>;
+        });
+      },
     });
     try {
       const response = await handleMcpRequest(
@@ -533,7 +551,10 @@ describePostgres("product SQL budgets", () => {
 
   async function measure<R>(spec: Flow<R>): Promise<{ m: Measurement; response: R; run: OpenRun }> {
     const run = await h.openRun(spec.scope);
-    await spec.before?.();
+    await spec.before?.(run);
+    // Rendering fixture actions enters tRPC unmeasured. The measured request
+    // must supply its own procedure boundary.
+    h.state.procedureEntry = null;
     return h.withReplicaPort(async () => {
       h.startRecording(spec.run === "cold");
       const response = await spec.invoke();
@@ -1346,73 +1367,8 @@ describePostgres("product SQL budgets", () => {
       );
       stageIds.push(staged.stageId);
     }
-    const attempt = await commitResultSubmission(h.db, {
-      taskId: s.taskId,
-      projectId: s.projectId,
-      coordinatorAgentId: s.coordinator.id,
-      executionGeneration: 1,
-      expectedCycle: 1,
-      request: {
-        commandId: `submit-${s.taskId}`,
-        summary: "Repository Result",
-        include: [proposal.result_ref],
-      },
-      repository: {
-        kind: "repository_snapshot",
-        branch,
-        headSha: head,
-        provider: "github",
-        prNumber: null,
-        prUrl: null,
-        mergeCommitSha: null,
-        providerReceipt: { state: "open" },
-      },
-    });
-    const [item] = await h.db
-      .select()
-      .from(resultItems)
-      .where(
-        and(
-          eq(resultItems.attemptId, attempt.attemptId),
-          eq(resultItems.registeredType, "repository_snapshot"),
-        ),
-      );
-    const primary = must(item, "primary item");
-    // Merge measurement begins from a completed, journal-backed publication.
-    const publicationId = ulid();
     const prId = `provider-pr-${s.taskId}`;
     const prNumber = 4242;
-    await seedCompletedResultPublication(h.db, {
-      id: publicationId,
-      projectId: s.projectId,
-      taskId: s.taskId,
-      resultId: attempt.resultId,
-      attemptId: attempt.attemptId,
-      primaryItemId: primary.id,
-      provider: "github",
-      providerPullRequestId: prId,
-      providerPullRequestNumber: prNumber,
-      providerPullRequestUrl: `https://github.com/o/r/pull/${String(prNumber)}`,
-      baseBranch: "main",
-      headBranch: branch,
-      submittedHeadSha: head,
-    });
-    const opened = await openRound(h.db, {
-      target: {
-        kind: "result",
-        taskId: s.taskId,
-        resultId: attempt.resultId,
-        attemptId: attempt.attemptId,
-      },
-      requester: { kind: "system", validatorOwnerTaskId: s.taskId },
-      passes: [{ assignment: "Review the repository Result" }],
-    });
-    const pass = must(opened.validations[0], "validation pass");
-    const finding = await seedPendingDecisionFinding(h.db, s, {
-      validationId: pass.validationId,
-      validatorAgentId: validatorId,
-      proposal: "Rename the flag.",
-    });
     let state: "open" | "merged" = "open";
     const status = () => ({
       id: prId,
@@ -1435,17 +1391,89 @@ describePostgres("product SQL budgets", () => {
       getPullRequestStatus: vi.fn(() => Promise.resolve(status())),
       mergePullRequest: merge,
     });
-    return {
+    const f: AcceptFixture = {
       fixture,
-      resultId: attempt.resultId,
-      attemptId: attempt.attemptId,
-      publicationId,
-      roundId: opened.roundId,
-      findingId: finding.findingId,
+      resultId: "",
+      attemptId: "",
       memoryStageId: must(stageIds[0], "staged memory"),
       memories: descriptions,
       merge,
     };
+    f.beforeMeasure = async () => {
+      // Review readiness needs exact CI for this PR. Submit inside the
+      // fixture boundary so the measured merge closes the pending notice.
+      const attempt = await commitResultSubmission(h.db, {
+        taskId: s.taskId,
+        projectId: s.projectId,
+        coordinatorAgentId: s.coordinator.id,
+        executionGeneration: 1,
+        expectedCycle: 1,
+        request: {
+          commandId: `submit-${s.taskId}`,
+          summary: "Repository Result",
+          include: [proposal.result_ref],
+        },
+        repository: {
+          kind: "repository_snapshot",
+          branch,
+          headSha: head,
+          provider: "github",
+          prNumber: null,
+          prUrl: null,
+          mergeCommitSha: null,
+          providerReceipt: { state: "open" },
+        },
+      });
+      const [item] = await h.db
+        .select()
+        .from(resultItems)
+        .where(
+          and(
+            eq(resultItems.attemptId, attempt.attemptId),
+            eq(resultItems.registeredType, "repository_snapshot"),
+          ),
+        );
+      const primary = must(item, "primary item");
+      // Merge measurement begins from a completed, journal-backed publication.
+      const publicationId = ulid();
+      await seedCompletedResultPublication(h.db, {
+        id: publicationId,
+        projectId: s.projectId,
+        taskId: s.taskId,
+        resultId: attempt.resultId,
+        attemptId: attempt.attemptId,
+        primaryItemId: primary.id,
+        provider: "github",
+        providerPullRequestId: prId,
+        providerPullRequestNumber: prNumber,
+        providerPullRequestUrl: `https://github.com/o/r/pull/${String(prNumber)}`,
+        baseBranch: "main",
+        headBranch: branch,
+        submittedHeadSha: head,
+      });
+      f.resultId = attempt.resultId;
+      f.attemptId = attempt.attemptId;
+      f.publicationId = publicationId;
+      const opened = await openRound(h.db, {
+        target: {
+          kind: "result",
+          taskId: s.taskId,
+          resultId: attempt.resultId,
+          attemptId: attempt.attemptId,
+        },
+        requester: { kind: "system", validatorOwnerTaskId: s.taskId },
+        passes: [{ assignment: "Review the repository Result" }],
+      });
+      const pass = must(opened.validations[0], "validation pass");
+      const finding = await seedPendingDecisionFinding(h.db, s, {
+        validationId: pass.validationId,
+        validatorAgentId: validatorId,
+        proposal: "Rename the flag.",
+      });
+      f.roundId = opened.roundId;
+      f.findingId = finding.findingId;
+    };
+    return f;
   }
 
   /** A provider whose unlisted methods fail the run. */
@@ -1537,79 +1565,84 @@ describePostgres("product SQL budgets", () => {
         refData: { sha: "e".repeat(40), branch: "work", message: "Work" },
         createdAt: sql`date_trunc('milliseconds', now()) - interval '1 second'`,
       });
-    const result = await seedSubmittedResultV2(h.db, taskId);
     fakeProvider.current = strictProvider({});
-    if (!opts.round) return { fixture, resultId: result.resultId, attemptId: result.attemptId };
-    const opened = await openRound(h.db, {
-      target: { kind: "result", taskId, resultId: result.resultId, attemptId: result.attemptId },
-      requester: { kind: "system", validatorOwnerTaskId: taskId },
-      passes: Array.from({ length: Math.max(sets, 1) }, (_, i) => ({
-        assignment: `Review the Result ${String(i + 1)}`,
-        ...(sets > 0 ? { roleSlug: must(roleNames[i], "pass role") } : {}),
-      })),
-    });
-    if (sets === 0)
-      return {
-        fixture,
-        resultId: result.resultId,
-        attemptId: result.attemptId,
-        roundId: opened.roundId,
-      };
-    // `accept-sets-N`: a settled earlier round left one open finding per
-    // validator, seeded after the live round opens so the live validators
-    // are still never-reviewed and take its passes. The acceptance's
-    // target-wide cancellation closes them with the live round's findings.
-    const findingIds: string[] = [];
-    const prior = await seedValidationRound(h.db, fixture.scaffold, {
-      target: { targetKind: "result", resultId: result.resultId, attemptId: result.attemptId },
-      status: "settled",
-      noticeSentAt: new Date(),
-      passes: validatorIds.map((validatorAgentId, i) => ({
-        kind: "result" as const,
-        status: "completed" as const,
-        requestedRoleId: must(roleIds[i], "pass role"),
-        requestedRoleSlug: must(roleNames[i], "pass role"),
-        purpose: "fresh" as const,
-        isReverification: false,
-        requesterKind: "system" as const,
-        validatorAgentId,
-        result: "fail",
-      })),
-    });
-    for (const [i, pass] of prior.passes.entries()) {
-      const finding = await seedValidationFinding(h.db, fixture.scaffold, {
-        validationId: pass.id,
-        attemptId: result.attemptId,
-        title: `Earlier ${String(i + 1)}`,
-      });
-      findingIds.push(finding.findingId);
+    if (!opts.round) {
+      const result = await seedSubmittedResultV2(h.db, taskId);
+      return { fixture, resultId: result.resultId, attemptId: result.attemptId };
     }
-    // Each pass runs on its own live validator.
-    for (const [i, pass] of opened.validations.entries()) {
-      const validatorAgentId = must(validatorIds[i], "pass validator");
-      const [validator] = await h.db
-        .select({ executionGeneration: agents.executionGeneration })
-        .from(agents)
-        .where(eq(agents.id, validatorAgentId));
-      await h.db
-        .update(validations)
-        .set({
+
+    const f: AcceptFixture = { fixture, resultId: "", attemptId: "" };
+    // Live validation intentionally delays the review-ready notification.
+    // Open it after the required pre-action drain so this run owns that demand.
+    f.beforeMeasure = async () => {
+      const result = await seedSubmittedResultV2(h.db, taskId);
+      f.resultId = result.resultId;
+      f.attemptId = result.attemptId;
+      const opened = await openRound(h.db, {
+        target: { kind: "result", taskId, resultId: result.resultId, attemptId: result.attemptId },
+        requester: { kind: "system", validatorOwnerTaskId: taskId },
+        passes: Array.from({ length: Math.max(sets, 1) }, (_, i) => ({
+          assignment: `Review the Result ${String(i + 1)}`,
+          ...(sets > 0 ? { roleSlug: must(roleNames[i], "pass role") } : {}),
+        })),
+      });
+      f.roundId = opened.roundId;
+      if (sets === 0) return;
+      // `accept-sets-N`: a settled earlier round left one open finding per
+      // validator, seeded after the live round opens so the live validators
+      // are still never-reviewed and take its passes. The acceptance's
+      // target-wide cancellation closes them with the live round's findings.
+      const findingIds: string[] = [];
+      const prior = await seedValidationRound(h.db, fixture.scaffold, {
+        target: { targetKind: "result", resultId: result.resultId, attemptId: result.attemptId },
+        status: "settled",
+        noticeSentAt: new Date(),
+        passes: validatorIds.map((validatorAgentId, i) => ({
+          kind: "result" as const,
+          status: "completed" as const,
+          requestedRoleId: must(roleIds[i], "pass role"),
+          requestedRoleSlug: must(roleNames[i], "pass role"),
+          purpose: "fresh" as const,
+          isReverification: false,
+          requesterKind: "system" as const,
           validatorAgentId,
-          validatorExecutionGeneration: must(validator, "validator row").executionGeneration,
-          status: "running",
-        })
-        .where(eq(validations.id, pass.validationId));
-      for (let k = 0; k < 2; k++) {
-        const finding = await seedPendingDecisionFinding(h.db, fixture.scaffold, {
-          validationId: pass.validationId,
-          validatorAgentId,
-          proposal: `Change ${String(i + 1)}.${String(k + 1)}`,
+          result: "fail",
+        })),
+      });
+      for (const [i, pass] of prior.passes.entries()) {
+        const finding = await seedValidationFinding(h.db, fixture.scaffold, {
+          validationId: pass.id,
+          attemptId: result.attemptId,
+          title: `Earlier ${String(i + 1)}`,
         });
         findingIds.push(finding.findingId);
       }
-    }
-    // Queued after the pre-measurement drain, which would deliver them.
-    const beforeMeasure = async () => {
+      // Each pass runs on its own live validator.
+      for (const [i, pass] of opened.validations.entries()) {
+        const validatorAgentId = must(validatorIds[i], "pass validator");
+        const [validator] = await h.db
+          .select({ executionGeneration: agents.executionGeneration })
+          .from(agents)
+          .where(eq(agents.id, validatorAgentId));
+        await h.db
+          .update(validations)
+          .set({
+            validatorAgentId,
+            validatorExecutionGeneration: must(validator, "validator row").executionGeneration,
+            status: "running",
+          })
+          .where(eq(validations.id, pass.validationId));
+        for (let k = 0; k < 2; k++) {
+          const finding = await seedPendingDecisionFinding(h.db, fixture.scaffold, {
+            validationId: pass.validationId,
+            validatorAgentId,
+            proposal: `Change ${String(i + 1)}.${String(k + 1)}`,
+          });
+          findingIds.push(finding.findingId);
+        }
+      }
+      f.findingId = findingIds[0];
+      f.findingIds = findingIds;
       const now = await h.dbNow();
       await h.db.insert(pendingAgentInputs).values(
         Array.from({ length: sets }, (_, i) => ({
@@ -1622,24 +1655,21 @@ describePostgres("product SQL budgets", () => {
         })),
       );
     };
-    return {
-      beforeMeasure,
-      fixture,
-      resultId: result.resultId,
-      attemptId: result.attemptId,
-      roundId: opened.roundId,
-      findingId: findingIds[0],
-      findingIds,
-    };
+    return f;
   }
 
-  async function reviewResult(
+  function reviewResult(
     f: AcceptFixture,
     decision: "accept" | "accept_and_merge",
     commandId: string,
   ) {
     const s = f.fixture.scaffold;
-    const { action } = await actionCredentials(h.db, s.taskId, "accept_deliverable", commandId);
+    let action: Awaited<ReturnType<typeof actionCredentials>>["action"] | undefined;
+    const prepare = f.beforeMeasure;
+    f.beforeMeasure = async () => {
+      await prepare?.();
+      ({ action } = await actionCredentials(h.db, s.taskId, "accept_deliverable", commandId));
+    };
     return () =>
       trpc(f.fixture, (caller) =>
         caller.task.reviewResult({
@@ -1650,7 +1680,7 @@ describePostgres("product SQL budgets", () => {
           commandId,
           decision,
           ...(f.publicationId ? { resultPublicationId: f.publicationId } : {}),
-          action,
+          action: must(action, "rendered acceptance action"),
         }),
       );
   }
@@ -1875,6 +1905,28 @@ describePostgres("product SQL budgets", () => {
       );
       return { queries, checkouts };
     };
+    const reviewNotice = async () => {
+      const taskId = f.fixture.scaffold.taskId;
+      const [row] = await h.observer
+        .select({
+          dueAt: tasks.reviewNotifyDueAt,
+          token: tasks.reviewNotifyClaimToken,
+          notifiedAt: tasks.ciGreenNotifiedAt,
+          roundStatus: validationRounds.status,
+          roundNoticeSentAt: validationRounds.noticeSentAt,
+        })
+        .from(tasks)
+        .innerJoin(
+          validationRounds,
+          and(
+            eq(validationRounds.taskId, tasks.id),
+            eq(validationRounds.id, must(f.roundId, "the live validation round")),
+            eq(validationRounds.attemptId, f.attemptId),
+          ),
+        )
+        .where(eq(tasks.id, taskId));
+      return must(row, "notice for the exact task and validation round");
+    };
     const {
       m,
       response,
@@ -1884,7 +1936,57 @@ describePostgres("product SQL budgets", () => {
       run,
       fixture: f.fixture,
       scope: { ...h.scopeOf(f.fixture), ...dreamTurn(f), exactRuntimeSignals: true },
-      before: f.beforeMeasure,
+      before: async (opening) => {
+        await f.beforeMeasure?.();
+        if (f.roundId) {
+          const roundId = f.roundId;
+          const assignments = () =>
+            h.observer
+              .select({
+                agentId: pendingAgentInputs.targetAgentId,
+                attemptId: pendingAgentInputs.deliveryAttemptId,
+              })
+              .from(pendingAgentInputs)
+              .innerJoin(
+                validations,
+                and(
+                  eq(validations.taskId, pendingAgentInputs.taskId),
+                  eq(validations.roundId, roundId),
+                  eq(validations.assignmentTodoId, pendingAgentInputs.refId),
+                  eq(validations.validatorAgentId, pendingAgentInputs.targetAgentId),
+                ),
+              )
+              .where(eq(pendingAgentInputs.kind, "question"));
+          // Finish the fixture's exact assignment handoffs, not a catalog lap:
+          // the still-pending review notification belongs to measured acceptance.
+          for (const agentId of new Set((await assignments()).map((row) => row.agentId))) {
+            await dispatchPendingInputsForAgent(h.db, agentId);
+          }
+          await h.waitForRuntimeSignals();
+          await h.settle(opening.scope.sockets);
+          const initial = await assignments();
+          expect(initial.length).toBeGreaterThan(0);
+          expect(
+            h
+              .runFrames(opening)
+              .filter((frame) => frame.type === "SendInput")
+              .map((frame) => `${frame.agentId ?? ""}:${frame.deliveryAttemptId ?? ""}`)
+              .sort(),
+          ).toEqual(
+            initial
+              .map((row) => `${String(row.agentId)}:${must(row.attemptId, "assignment delivered")}`)
+              .sort(),
+          );
+          opening.framesBefore = h.frames.length;
+          expect(await reviewNotice()).toMatchObject({
+            dueAt: expect.any(Date) as unknown,
+            token: null,
+            notifiedAt: null,
+            roundStatus: "running",
+            roundNoticeSentAt: null,
+          });
+        }
+      },
       extra: (): Record<string, SqlSlice> => (f.memories ? { memoryApply: memoryApply() } : {}),
       invoke: () => {
         from = sqlMark(h.trace);
@@ -1901,6 +2003,15 @@ describePostgres("product SQL budgets", () => {
           settled,
         }),
     });
+    if (f.roundId) {
+      expect(await reviewNotice()).toMatchObject({
+        dueAt: null,
+        token: null,
+        notifiedAt: null,
+        roundStatus: "cancelled",
+        roundNoticeSentAt: expect.any(Date) as unknown,
+      });
+    }
     // The frame must land inside the exact owner's socket authority transaction.
     const stops = h
       .runFrames(measured)
@@ -2681,7 +2792,7 @@ describePostgres("product SQL budgets", () => {
     for (const recycleOrder of ["ack-first", "exit-first-once"] as const) {
       const f = await plainAcceptFixture({ round: true, sets: 3 });
       f.fixture.peer.validatorRecycleOrder = recycleOrder;
-      const invoke = await reviewResult(f, "accept", ulid());
+      const invoke = reviewResult(f, "accept", ulid());
       const { m } = await acceptRun("accept-sets-3", "warm", f, invoke, "ack-first");
       assertBudgets(m, { teardown: true });
       assertTerminalPauseAuthority(m);
@@ -2732,7 +2843,7 @@ describePostgres("product SQL budgets", () => {
       // Isolate coordinator teardown ordering from the independently covered
       // validator recycle confirmation race and its publication finalization.
       f.fixture.peer.validatorRecycleOrder = "ack-first";
-      const invoke = await reviewResult(f, "accept", ulid());
+      const invoke = reviewResult(f, "accept", ulid());
       const { m } = await acceptRun("accept-sets-3", "warm", f, invoke, order);
       const audit = process.env.UNC_SQL_BUDGET_AUDIT;
       if (audit)
@@ -2806,7 +2917,7 @@ describePostgres("product SQL budgets", () => {
             ? await heavyAcceptFixture()
             : await plainAcceptFixture({ round: true });
         f.fixture.peer.validatorRecycleOrder = order;
-        const invoke = await reviewResult(
+        const invoke = reviewResult(
           f,
           flow === "accept-merge" ? "accept_and_merge" : "accept",
           ulid(),
@@ -3059,7 +3170,7 @@ describePostgres("product SQL budgets", () => {
     async (flow, c) => {
       for (const run of c.runs ?? (["cold", "warm"] as const)) {
         const f = await c.fixture();
-        const invoke = await reviewResult(f, c.decision, ulid());
+        const invoke = reviewResult(f, c.decision, ulid());
         const { m, response } = await acceptRun(flow, run, f, invoke);
         expect(response).toMatchObject({
           commandOutcome: { replayed: false, state: expect.stringMatching(/^accepted/) as unknown },
@@ -3319,6 +3430,48 @@ describePostgres("product SQL budgets", () => {
     }
   }, 300_000);
 
+  it.each(["missing", "wrong repository"] as const)(
+    "goalie accept rejects a %s pin without sending InspectGitMerge",
+    async (kind) => {
+      const g = await goalieAcceptFixture();
+      const s = g.fixture.scaffold;
+      g.fixture.peer.freezeStopAgentId = g.childCoordinatorId;
+      await h.openRun(h.scopeOf(g.fixture, [g.childId]));
+      const remote =
+        kind === "wrong repository"
+          ? await attachFixtureRepository(
+              h.db,
+              { accountId: s.accountId, projectId: s.projectId },
+              {
+                repoUrl: "https://github.com/o/other",
+                forgeRepoId: "999",
+                name: "other",
+              },
+            )
+          : null;
+      await h.db
+        .update(tasks)
+        .set({ remoteId: remote?.id ?? null, baseBranch: remote?.defaultBranch ?? null })
+        .where(eq(tasks.id, s.taskId));
+      const response = await h.callMcpTool(g.token, "accept", { ref: g.attemptRef }, ulid());
+      expect(response.result).toMatchObject({
+        isError: true,
+        content: [
+          {
+            text: expect.stringContaining(
+              "goal worktree repository pin could not be verified",
+            ) as unknown,
+          },
+        ],
+      });
+      const types = g.fixture.peer.commands.map((command) => command.type);
+      expect(types).toContain("WorktreeStatus");
+      expect(types).not.toContain("InspectGitMerge");
+      expect(await goalieState(g)).toMatchObject({ result: "open", attempt: "submitted" });
+      await h.openRun(h.scopeOf(g.fixture, [g.childId]));
+    },
+  );
+
   it("goalie accept replays durable acceptance after a pre-journal process restart", async () => {
     const g = await goalieAcceptFixture();
     const requestId = `goalie-restart-${ulid()}`;
@@ -3332,21 +3485,48 @@ describePostgres("product SQL budgets", () => {
     const bridge = createServer((request, response) => {
       void (async () => {
         try {
-          const serialized = JSON.parse((await buffer(request)).toString()) as Parameters<
-            typeof sendRuntimeCommand
-          >;
-          const args = serialized.map((value) => value ?? undefined) as Parameters<
-            typeof sendRuntimeCommand
-          >;
-          const authority = args[3];
-          if (authority)
-            args[3] = sessionAuthority(
-              authority.runtimeId,
-              authority.connectionId,
-              authority.activeConnectionSeq,
+          const relay = JSON.parse((await buffer(request)).toString()) as Omit<
+            RuntimeRelayRequest,
+            "beforeDispatch" | "dispatchFence"
+          > & { before?: DispatchPolicy; fence?: DispatchPolicy };
+          const owner =
+            relay.authority ??
+            must(
+              localRuntimePresence().find((presence) => presence.runtimeId === relay.runtimeId),
+              "relay session",
             );
-          commands.push(args[1].type);
-          const ack = await sendRuntimeCommand(...args);
+          const authority = sessionAuthority(
+            owner.runtimeId,
+            owner.connectionId,
+            owner.activeConnectionSeq,
+          );
+          const context = { db: h.db, authority, command: relay.message.command };
+          const { before, fence } = relay;
+          if (before) validateDispatchPolicy(before);
+          if (fence) validateDispatchPolicy(fence);
+          if (relay.message.command.type === "InspectGitMerge")
+            expect(fence?.kind).toBe("repo-runtime");
+          commands.push(relay.message.command.type);
+          const ack = await sendCommandWithAckLocal(
+            relay.runtimeId,
+            relay.message,
+            relay.timeoutMs,
+            relay.requiredCapabilities,
+            authority,
+            before
+              ? async () => {
+                  await executeDispatchPolicy(context, before);
+                }
+              : undefined,
+            fence
+              ? Object.assign(
+                  async (dispatch: () => void) => {
+                    await executeDispatchPolicy(context, fence, dispatch);
+                  },
+                  { policy: fence },
+                )
+              : undefined,
+          );
           response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(ack));
         } catch (error) {
           response.writeHead(500).end(String(error));
@@ -3443,6 +3623,7 @@ describePostgres("product SQL budgets", () => {
       const first = await runWithRuntimeOwner(true);
       expect(first.code, first.output).not.toBe(0);
       expect(first.output).toContain("Worker exited unexpectedly");
+      expect(commands).toContain("InspectGitMerge");
       // This observer is independent of both dead/request processes.
       expect(await goalieState(g)).toMatchObject(ACCEPTED);
       const ids = [g.fixture.scaffold.taskId, g.childId];

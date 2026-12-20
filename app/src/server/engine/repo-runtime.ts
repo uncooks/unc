@@ -69,6 +69,10 @@ import { sendRuntimeCommand } from "@/server/runtime/commands";
 import type { RuntimeCommandBody } from "@/server/runtime/protocol";
 import { type AppDbOrTx, type SessionAuthority } from "@/server/runtime/session-authority";
 import { isRuntimeReachableByProject, lockRuntimeReachabilityForProject } from "./runtime-pinning";
+import {
+  GOAL_CHILD_LINEAGE_OWNER,
+  goalChildLineageCommandMatches,
+} from "./goal-child-lineage-dispatch";
 
 type RepoTaskOwner = Pick<typeof tasks.$inferSelect, "id" | "projectId" | "runtimeId">;
 type RepoAgentOwner = Pick<typeof agents.$inferSelect, "id" | "taskId" | "runtimeId">;
@@ -288,6 +292,16 @@ export async function sendRepoRuntimeCommand(
   )
     throw new ProjectRepositoryMismatchError();
   const credential = options.executionFetchCredential;
+  const goalLineageOwner = options.lockOwners?.policy;
+  const goalLineage = goalLineageOwner?.kind === GOAL_CHILD_LINEAGE_OWNER;
+  const canonicalMerge =
+    command.type === "InspectGitMerge" && command.canonicalBranchRef !== undefined;
+  if (
+    canonicalMerge !== goalLineage ||
+    (goalLineage &&
+      (!credential || !goalChildLineageCommandMatches(goalLineageOwner, target, command)))
+  )
+    throw new ProjectRepositoryMismatchError();
   if (
     credential &&
     command.type !== "InspectGitMerge" &&
@@ -342,6 +356,7 @@ export async function sendRepoRuntimeCommand(
             nonWaiting,
             sshPolicyFence,
             options.pushAnchor,
+            goalLineage,
           ),
         {
           policy:
@@ -446,11 +461,26 @@ const repoDispatchPolicy = defineDispatchPolicy(
     dispatch,
   ) => {
     if (!dispatch) return;
+    const goalLineage = owners?.kind === GOAL_CHILD_LINEAGE_OWNER;
+    const canonicalMerge =
+      command?.type === "InspectGitMerge" && command.canonicalBranchRef !== undefined;
+    if (
+      canonicalMerge !== goalLineage ||
+      (goalLineage &&
+        (!command ||
+          !lineageDigest ||
+          !goalChildLineageCommandMatches(owners, target, command) ||
+          !repositoryAccess ||
+          command.type !== "InspectGitMerge" ||
+          repositoryAccess.agentId !== command.agentId ||
+          !sameVerifiedGitRepository(repositoryAccess, command)))
+    )
+      throw new ProjectRepositoryMismatchError();
     if (
       lineageDigest &&
       (!command ||
         hashTaskStatePayload(command) !== lineageDigest ||
-        owners?.kind !== "lineage-owner" ||
+        (!goalLineage && owners?.kind !== "lineage-owner") ||
         !pinnedAccess?.credential)
     )
       throw new ProjectRepositoryMismatchError();
@@ -469,6 +499,7 @@ const repoDispatchPolicy = defineDispatchPolicy(
       nonWaiting,
       sshPolicyFence,
       pushAnchor,
+      goalLineage,
     );
   },
 );
@@ -486,6 +517,7 @@ async function runRepoRuntimeDispatchFence(
   nonWaiting?: true,
   sshPolicyFence?: true,
   pushAnchor?: RemoteAnchor,
+  goalLineage = false,
 ): Promise<void> {
   const lockAndSend = async (send: (() => void) | undefined) => {
     const lockOwnersAndSend = async (tx: AppDbOrTx) => {
@@ -561,10 +593,13 @@ async function runRepoRuntimeDispatchFence(
           throw new RepoRuntimeTargetError("unavailable", "Repository agent host changed");
         }
       }
+      // Review locks goal state before the goalie. Acquire them before the
+      // generic repository binding takes the goalie's SHARE lock.
+      if (goalLineage) await lockOwners?.(tx);
       const credential = repositoryAccess
         ? await assertRepositoryAccess(tx, target, repositoryAccess, task, pinnedAccess)
         : undefined;
-      await lockOwners?.(tx);
+      if (!goalLineage) await lockOwners?.(tx);
       if (pushAnchor) {
         if ("$client" in tx) throw new CoverageChangedError();
         await finishRemoteFence(tx, pushAnchor, undefined, "read", { branchIndependent: true });
