@@ -283,6 +283,8 @@ const SPECIAL_DUE_JOBS: Record<string, string> = {
   "git-push-deadline": "git_push_requests",
   "integration-outbox-dispatch": "integration_outbox",
   "integration-outbox-reconcile": "integration_outbox",
+  "staged-forge-outbox-dispatch": "integration_outbox",
+  "staged-forge-outbox-reconcile": "integration_outbox",
   "integration-delivery-failures": "integration_delivery_failures",
   "task-handoff-return": "task_handoffs",
   "remote-hook-cleanup": "project_hook_cleanups.remote",
@@ -1434,12 +1436,29 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
             .select()
             .from(integrationOutbox)
             .where(
-              or(isNotNull(integrationOutbox.dueAt), isNotNull(integrationOutbox.reconcileDueAt)),
+              or(
+                and(eq(integrationOutbox.status, "pending"), isNotNull(integrationOutbox.dueAt)),
+                and(
+                  inArray(integrationOutbox.status, ["pending", "sending"]),
+                  isNotNull(integrationOutbox.claimExpiresAt),
+                ),
+                and(
+                  eq(integrationOutbox.status, "unconfirmed"),
+                  sql`${integrationOutbox.resolution} IS DISTINCT FROM 'dismissed'`,
+                  or(
+                    isNotNull(integrationOutbox.reconcileDueAt),
+                    isNotNull(integrationOutbox.reconcileClaimExpiresAt),
+                  ),
+                ),
+              ),
             )
         ).map((row) => ({
           id: row.id,
-          deadline: earliest(row.dueAt, row.reconcileDueAt),
-          detail: `${row.op} due=${iso(row.dueAt)} reconcile=${iso(row.reconcileDueAt)}`,
+          deadline:
+            row.status === "unconfirmed"
+              ? (row.reconcileClaimExpiresAt ?? latest(row.reconcileDueAt, row.reconcileRetryAfter))
+              : (row.claimExpiresAt ?? latest(row.dueAt, row.retryAfter)),
+          detail: `${row.op} ${row.status} due=${iso(row.dueAt)} claim=${iso(row.claimExpiresAt)} reconcile=${iso(row.reconcileDueAt)} reconcileClaim=${iso(row.reconcileClaimExpiresAt)}`,
         })),
     },
     {
@@ -3133,6 +3152,8 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
         "review-ready-notification",
         "effect-lease-recovery",
         "remote-hook-change-consumer",
+        "staged-forge-outbox-dispatch",
+        "staged-forge-outbox-reconcile",
       ]),
     );
     expect(registered).not.toContain("gitlab-bot-change-consumer");
