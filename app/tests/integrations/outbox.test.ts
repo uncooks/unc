@@ -6375,6 +6375,15 @@ describe("forge receipt-bearing outbound handlers", () => {
       coordinates = { ...coordinates, targetKind: "issue" };
       await exactWorkerFixture();
       const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+      await db
+        .update(runtimes)
+        .set({
+          status: "disconnected",
+          activeConnectionId: null,
+          activeConnectionSeq: null,
+          connectionLeaseAt: null,
+        })
+        .where(eq(runtimes.accountId, s.accountId));
       const queued = await queueReply("reply");
       client.postComment.mockImplementationOnce(async () => {
         if (placement === "wakeable")
