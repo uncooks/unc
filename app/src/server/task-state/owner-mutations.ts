@@ -3,7 +3,6 @@ import { legacyParkSchema } from "@/server/git/verified-repository-owner";
 import { forgeItemIntentSchema, forgeProviderSchema } from "@/server/integrations/forge/contracts";
 import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { TaskOwnerMutationConflictError } from "./owner-mutation-conflict-error";
-export { TaskOwnerMutationConflictError } from "./owner-mutation-conflict-error";
 import { forgeSourceSchema } from "@/server/git/source-authority-schema";
 import {
   effectiveGitRepoUrlSchema,
@@ -16,7 +15,6 @@ import {
   endedSpawnReservationValues,
 } from "@/server/engine/spawn-reservation";
 import { strandedRepairEpisodeValues } from "@/server/scheduler/stranded-retry";
-import { demandArtifactCi } from "@/server/integrations/forge/ci-demand";
 import { markChannelStatusDirty } from "@/server/integrations/outbound/status-snapshot";
 import { OwnerContext, insertAgentOwner } from "./owner-context";
 import {
@@ -65,6 +63,7 @@ import {
   type InertInputValue,
   type RuntimeInputValue,
 } from "@/server/task-state/inert-input";
+export { TaskOwnerMutationConflictError } from "./owner-mutation-conflict-error";
 
 const nonblankIdSchema = z
   .string()
@@ -1344,12 +1343,6 @@ export async function applyTaskOwnerMutations(
             ),
           )
           .returning();
-        if (
-          updated.length &&
-          mutation.changes.refData?.headSha !== undefined &&
-          mutation.changes.refData.headSha !== previousArtifact?.refData.headSha
-        )
-          await demandArtifactCi(tx, mutation.ownerId);
         break;
       }
       case "user_question_create": {
@@ -1399,7 +1392,6 @@ export async function applyTaskOwnerMutations(
           })
           .onConflictDoNothing()
           .returning();
-        if (updated.length) await demandArtifactCi(tx, mutation.ownerId);
         break;
       }
       case "runtime_input_settle":

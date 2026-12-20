@@ -889,25 +889,21 @@ export async function recoverMachineFacts(db: AppDb, id?: string) {
               (witnessedMr !== undefined ||
                 (ci.headSha === r.sha && (!ci.mergeRequestIid || exactMr)));
             if (live)
-              await mergeCiHeadDemand(
-                tx,
-                {
-                  authority: ciReaderAuthority(owner.pin),
-                  projectIds: [ref.projectId],
-                  sha: r.sha,
-                  prNumber: witnessedMr?.mr ?? (exactMr ? ci?.mergeRequestIid : undefined),
-                  signedRequestId: witnessedMr?.requestId ?? exactMr,
-                  ...(terminal && {
-                    terminal: true,
-                    signedFact: handed.machine,
-                    terminalPipelineId: m.terminalPipelineId,
-                    terminalMrPipeline: !!witnessedMr || (!!exactMr && m.gitlabMr?.pipeline),
-                  }),
-                  observation: true,
-                  settled: true,
-                },
-                "pinned",
-              );
+              await mergeCiHeadDemand(tx, {
+                authority: ciReaderAuthority(owner.pin),
+                projectIds: [ref.projectId],
+                sha: r.sha,
+                prNumber: witnessedMr?.mr ?? (exactMr ? ci?.mergeRequestIid : undefined),
+                signedRequestId: witnessedMr?.requestId ?? exactMr,
+                ...(terminal && {
+                  terminal: true,
+                  signedFact: handed.machine,
+                  terminalPipelineId: m.terminalPipelineId,
+                  terminalMrPipeline: !!witnessedMr || (!!exactMr && m.gitlabMr?.pipeline),
+                }),
+                observation: true,
+                settled: true,
+              });
           }
         },
       );
