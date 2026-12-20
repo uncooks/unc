@@ -1,6 +1,5 @@
 import { seedForgeTaskContinuation } from "../helpers/forge-routing";
-import { processIntegrationDelivery } from "@/server/integrations/routing/processor";
-import { drainTaskInputMailbox } from "@/server/integrations/routing/mailbox";
+import { drainDueJob } from "../helpers/drain-due-job";
 import { integrationInboxDeliveries, taskInputMailbox } from "@/server/db/schema";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
@@ -644,10 +643,10 @@ describePostgres("public ingress row replay", () => {
     await seedForgeTaskContinuation(seed.db, { ...ref, number, frozen: exact });
     return seedFixtureRemoteHook(seed.db, ref, webhookSecret);
   }
-  async function routeMailbox(fixture: ScaffoldResult) {
-    for (const item of await first.db.select().from(integrationInboxDeliveries))
-      if (item.status === "pending") await processIntegrationDelivery(first.db, item.id);
-    await drainTaskInputMailbox(fixture.taskId, first.db);
+  async function routeMailbox(db: AppDb) {
+    for (const job of ["staged-forge-inbox-delivery", "staged-forge-mailbox"]) {
+      expect((await drainDueJob(db, job)).errors).toEqual([]);
+    }
   }
   function rawComment(
     fixture: ScaffoldResult,
@@ -680,7 +679,7 @@ describePostgres("public ingress row replay", () => {
         remoteId: installed.remoteId,
       });
     expect(await (await ingest(first.db)).json()).toMatchObject({ status: "admitted" });
-    await routeMailbox(fixture);
+    await routeMailbox(first.db);
     const gate = barrier();
     dispatch.gate = gate;
     const started = new Promise<void>((resolve) => {
@@ -691,7 +690,7 @@ describePostgres("public ingress row replay", () => {
     await Promise.race([started, sending]);
     try {
       expect(await (await ingest(second.db)).json()).toMatchObject({ status: "duplicate" });
-      await drainTaskInputMailbox(fixture.taskId, second.db);
+      await routeMailbox(second.db);
       await dispatchPendingInputsForAgent(second.db, fixture.coordinator.id);
       expect(
         await observer.db
@@ -795,7 +794,7 @@ describePostgres("public ingress row replay", () => {
     const deliveryId = ulid();
     const send = () => signedComment(installed, fixture, 456, 9901, "@unc signed once", deliveryId);
     expect((await send()).status).toBe(200);
-    await routeMailbox(fixture);
+    await routeMailbox(first.db);
     const gate = barrier();
     dispatch.gate = gate;
     const started = new Promise<void>((resolve) => {
@@ -811,7 +810,7 @@ describePostgres("public ingress row replay", () => {
     }
     expect((await observed)[0].status).toBe("fulfilled");
     expect((await send()).status).toBe(200);
-    await routeMailbox(fixture);
+    await routeMailbox(first.db);
     await dispatchPendingInputsForAgent(first.db, fixture.coordinator.id);
     expect(dispatch.sendInputs).toBe(1);
     expect(
@@ -828,7 +827,7 @@ describePostgres("public ingress row replay", () => {
     expect(
       (await signedComment(installed, fixture, 789, 9902, "ambient feedback", ulid())).status,
     ).toBe(200);
-    await routeMailbox(fixture);
+    await routeMailbox(first.db);
     const current = await resolveTaskState(observer.db, fixture.taskId);
     expect(current?.cycle).toBe(initial?.cycle);
     expect(dispatch.spawnTargets).toHaveLength(0);

@@ -1,5 +1,7 @@
-import type { LocalReadySession } from "@/server/runtime/connection";
-import { sessionAuthority } from "@/server/runtime/session-authority";
+import {
+  registerStubRuntimeSocket,
+  resetRuntimeConnectionsForTests,
+} from "@/server/runtime/connection";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -24,25 +26,6 @@ import { runSendBoundary } from "../helpers/runtime-command-mocks";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { seedTestGitPat } from "../helpers/secrets";
 
-const runtimeSessions = new Map<string, LocalReadySession>();
-vi.mock("@/server/runtime/connection", async (original) => {
-  const actual = await original<typeof import("@/server/runtime/connection")>();
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  const ready = () => [...runtimeSessions.values()];
-  return {
-    ...currentRuntimeConnectionMock(actual, {
-      runtimeHasCapability: vi.fn(() => true),
-      authorityForRuntime: (runtimeId) => {
-        const session = runtimeSessions.get(runtimeId);
-        return session
-          ? sessionAuthority(runtimeId, session.connectionId, session.activeConnectionSeq)
-          : null;
-      },
-    }),
-    localReadySessions: ready,
-    readyRuntimeSessions: ready,
-  };
-});
 vi.mock("@/server/runtime/commands", async (original) => {
   const actual = await original<typeof import("@/server/runtime/commands")>();
   const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
@@ -60,7 +43,7 @@ describePostgres("attachment connection coverage fence", () => {
     seed = await env.session("fixture");
     first = await env.session("dispatch");
     writer = await env.session("coverage writer");
-    runtimeSessions.clear();
+    resetRuntimeConnectionsForTests();
     vi.mocked(sendRuntimeCommand).mockReset();
   }, 120_000);
 
@@ -87,8 +70,14 @@ describePostgres("attachment connection coverage fence", () => {
       });
     const integrationId = await integrate();
     const { runtimeId } = await createTestRuntime(seed.db, { accountId: s.accountId });
-    const session = { runtimeId, connectionId: `test:${runtimeId}`, activeConnectionSeq: 1 };
-    runtimeSessions.set(runtimeId, session);
+    const session = registerStubRuntimeSocket(runtimeId, [
+      "repository-bound-reads-v1",
+      "repository-editor-reads-v1",
+      "repository-bound-branches-v1",
+      "repository-bound-hooks-v1",
+      "pinned-publication-v1",
+      "pinned-merge-v1",
+    ]);
     await connectTestRuntime(seed.db, runtimeId, { session });
     const execution = await hostExecutionTarget(seed.db, s.projectId);
     await seed.db
