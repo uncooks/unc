@@ -1,5 +1,21 @@
 import type { InstallationToken, InstallationTokenOptions } from "./client";
 
+// Only local object references carry the invalidator, never serialized credentials.
+const invalidators = new WeakMap<object, () => void>();
+
+export function trackInstallationEnvelope<T extends object>(
+  token: InstallationToken,
+  envelope: T,
+): T {
+  const remove = invalidators.get(token);
+  if (remove) invalidators.set(envelope, remove);
+  return envelope;
+}
+
+export function rejectInstallationEnvelope(envelope: object) {
+  invalidators.get(envelope)?.();
+}
+
 interface CacheEntry {
   token?: InstallationToken;
   pending?: Promise<InstallationToken>;
@@ -38,6 +54,9 @@ export class InstallationTokenCache {
     const pending = issue().then(
       (token) => {
         if (this.entries.get(key) === entry) {
+          invalidators.set(token, () => {
+            if (this.entries.get(key) === entry) this.entries.delete(key);
+          });
           entry.token = token;
           delete entry.pending;
         }

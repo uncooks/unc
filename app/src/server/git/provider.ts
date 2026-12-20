@@ -1,3 +1,4 @@
+import { rejectInstallationEnvelope } from "./github-app/installation-token-cache";
 import { isDeepStrictEqual } from "node:util";
 import { restarting, boundWait } from "@/server/git/forge-recovery";
 import {
@@ -143,7 +144,11 @@ import {
 } from "@/server/runtime/connection";
 import { SessionSupersededError } from "@/server/runtime/session-authority";
 import { effectiveGitRepoUrl, parseGitHubRepoUrl, parseGitLabRepoUrl } from "@/server/git/repo-url";
-import { isRuntimeConnectedDb, runtimeConnectedSql } from "@/server/runtime/presence";
+import {
+  isRuntimeConnectedDb,
+  runtimeAsleepSql,
+  runtimeConnectedSql,
+} from "@/server/runtime/presence";
 import {
   providerOpResultSchemas,
   type GitlabProjectsCursor,
@@ -205,6 +210,7 @@ interface StartBranchProbe {
   existence: StartBranchLane<{ exists: boolean }>;
 }
 interface StartBranchDispatch {
+  executionRuntimeId: string;
   taskId: string;
   tryStaticStartPat?: true;
   runtime: Awaited<ReturnType<typeof selectRuntimeForProviderOp>>;
@@ -607,6 +613,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
                     ...(startBranch
                       ? {
                           startBranchTaskId: startBranch.taskId,
+                          executionRuntimeId: startBranch.executionRuntimeId,
                           tryStaticStartPat: startBranch.tryStaticStartPat,
                           existenceKid: existenceCredential?.envelope.kid,
                         }
@@ -737,6 +744,13 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
               (error.class === "merge_refused" && error.httpStatus === 401))
           )
             throw new ProviderCredentialRetryError();
+          if (
+            op.type === "checkStartBranch" &&
+            op.credentialMode !== "split" &&
+            credential.principal === "github_app" &&
+            error.class === "unauthorized"
+          )
+            rejectInstallationEnvelope(credential.envelope);
           const failure = providerError(error, this.snapshot.provider, op);
           if (
             publication?.operationId &&
@@ -927,7 +941,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
     const prepare = async (reader?: AppDb) => {
       const runtime = await selectRuntimeForProviderOp(reader ?? this.db, {
         accountId,
-        exactRuntimeId: input.runtimeId,
+        executionRuntimeId: input.runtimeId,
         requiredCapability: PINNED_START_BRANCH_CHECK_CAPABILITY,
       });
       const scope = { branch: input.branch, expectedRepositoryId: this.expectedRepositoryId() };
@@ -1011,12 +1025,30 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       {
         runtime,
         taskId: input.taskId,
+        executionRuntimeId: input.runtimeId,
         tryStaticStartPat: input.tryStaticStartPat,
         existenceCredential: credentialMode === "split" ? existenceCredential : undefined,
       },
     );
     if (!!result.signing !== !!signingCredential || !!result.existence !== !!existenceCredential)
       throw new GitProviderError("Runtime returned an invalid repository result");
+    if (remote.kind === "github_app") {
+      if (
+        signingCredential &&
+        result.signing &&
+        (result.signing.ok
+          ? result.signing.value.credentialRejected
+          : result.signing.error.class === "unauthorized")
+      )
+        rejectInstallationEnvelope(signingCredential.envelope);
+      if (
+        existenceCredential &&
+        result.existence &&
+        !result.existence.ok &&
+        result.existence.error.class === "unauthorized"
+      )
+        rejectInstallationEnvelope(existenceCredential.envelope);
+    }
     const lane = <T>(
       result: { ok: true; value: T } | { ok: false; error: ProviderError } | null,
       localError: Error | undefined,
@@ -1886,6 +1918,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     kid: z.string(),
     existenceKid: z.string().optional(),
     startBranchTaskId: z.string().optional(),
+    executionRuntimeId: z.string().optional(),
     tryStaticStartPat: z.literal(true).optional(),
     expiresAt: z.number().nullable(),
     op: providerOperationSchema,
@@ -1911,6 +1944,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
       kid,
       existenceKid,
       startBranchTaskId,
+      executionRuntimeId,
       tryStaticStartPat,
       expiresAt,
       op,
@@ -1998,7 +2032,12 @@ const remoteDispatchPolicy = defineDispatchPolicy(
               staticPat ? { projectConnected: true } : undefined,
             );
             if (startBranch) {
-              if (!startBranchTaskId || !anchor.projectId || !anchor.remoteId)
+              if (
+                !startBranchTaskId ||
+                !executionRuntimeId ||
+                !anchor.projectId ||
+                !anchor.remoteId
+              )
                 throw new CoverageChangedError();
               const [task] = await tx
                 .select({ id: tasks.id })
@@ -2009,7 +2048,12 @@ const remoteDispatchPolicy = defineDispatchPolicy(
                     eq(tasks.projectId, anchor.projectId),
                     eq(tasks.remoteId, anchor.remoteId),
                     eq(tasks.baseBranch, op.branch),
-                    or(isNull(tasks.runtimeId), eq(tasks.runtimeId, runtime.id)),
+                    or(isNull(tasks.runtimeId), eq(tasks.runtimeId, executionRuntimeId)),
+                    executionRuntimeId === runtime.id
+                      ? undefined
+                      : sql`EXISTS (
+                      SELECT FROM ${runtimes} WHERE ${runtimes.id} = ${executionRuntimeId}
+                      AND ${runtimes.accountId} = ${anchor.accountId} AND ${runtimeAsleepSql()})`,
                   ),
                 )
                 .for("share", { noWait: true });

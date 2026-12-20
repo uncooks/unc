@@ -23,6 +23,7 @@ import {
   isRuntimeAsleep,
   isRuntimeConnectedDb,
   isRuntimePlaceableDb,
+  runtimeAsleepSql,
   runtimeConnectedSql,
   runtimePlaceableSql,
 } from "@/server/runtime/presence";
@@ -813,16 +814,26 @@ export async function selectRuntimeForProviderOp(
   opts: {
     accountId: string;
     taskId?: string;
-    exactRuntimeId?: string;
+    executionRuntimeId?: string;
     requiredCapability?: string;
     requiredCapabilities?: readonly string[];
   },
 ): Promise<typeof runtimes.$inferSelect> {
   const ready = readyRuntimeSessions();
-  const connected = await accountScopedRuntimes(db, opts.accountId, runtimeConnectedSql());
+  const executionId = opts.executionRuntimeId;
+  const connected = await accountScopedRuntimes(
+    db,
+    opts.accountId,
+    executionId
+      ? sql`(${runtimeConnectedSql()} OR (${runtimes.id} = ${executionId} AND ${runtimeAsleepSql()}))`
+      : runtimeConnectedSql(),
+  );
+  const asleep =
+    executionId && connected.some((row) => row.id === executionId && isRuntimeAsleep(row.status));
   const candidates = connected.filter(
     (runtime) =>
-      (!opts.exactRuntimeId || runtime.id === opts.exactRuntimeId) &&
+      runtime.status === "connected" &&
+      (!executionId || asleep || runtime.id === executionId) &&
       (!opts.requiredCapability || runtimeHasCapability(runtime.id, opts.requiredCapability)) &&
       (opts.requiredCapabilities?.every((capability) =>
         runtimeHasCapability(runtime.id, capability),
@@ -836,7 +847,7 @@ export async function selectRuntimeForProviderOp(
       ),
   );
   const [task] =
-    opts.taskId && !opts.exactRuntimeId
+    opts.taskId && !executionId
       ? await db
           .select({ runtimeId: tasks.runtimeId })
           .from(tasks)

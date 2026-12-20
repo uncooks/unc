@@ -1,3 +1,4 @@
+import { InstallationTokenCache } from "@/server/git/github-app/installation-token-cache";
 // First: the branch-check mock below must be what first-start binds. Loading
 // it through a module that reaches the real runtime-pinning first would let a
 // circular import hand first-start the unmocked check.
@@ -295,25 +296,33 @@ describe("first-start durable admission", () => {
     ["neither", "GitHub App", null],
     ["mixed", "signing policy credential", true],
     ["unauthorized", "Rejected", null],
+    ["bind401", "Rejected", null],
+    ["sign401", "Rejected", null],
+    ["exist401", "Rejected", false],
     ["lost", "outcome is unconfirmed", null],
     ["superseded", "could not be confirmed yet", null],
   ] as const)("checks GitHub App Start with one frame (%s)", async (mode, refusal, stored) => {
     const { db, pglite } = await createTestDatabase();
+    const cache = new InstallationTokenCache();
+    const issued: boolean[] = [];
     const mint = vi
       .spyOn(getForgeTokenMinter(), "mintInstallationToken")
       .mockImplementation((_installation, options) => {
         const signing = options?.permissions?.administration === "read";
         if (!signing && (mode === "signingOnly" || mode === "neither"))
           return Promise.reject(new GithubAppApiError("mint", 422));
-        return Promise.resolve({
-          token: signing ? "test-signing-token" : "test-existence-token",
-          expiresAt: new Date(Date.now() + 60_000),
-          repositorySelection: "selected",
-          repositoryIds: [7],
-          permissions:
-            signing && (mode === "existenceOnly" || mode === "neither")
-              ? { metadata: "read" }
-              : { ...options?.permissions },
+        return cache.mint(_installation, options ?? {}, async () => {
+          issued.push(signing);
+          return {
+            token: signing ? "test-signing-token" : "test-existence-token",
+            expiresAt: new Date(Date.now() + 3600_000),
+            repositorySelection: "selected",
+            repositoryIds: [7],
+            permissions:
+              signing && (mode === "bind401" || mode === "existenceOnly" || mode === "neither")
+                ? { metadata: "read" }
+                : { ...options?.permissions },
+          };
         });
       });
     const send = checkedSpyOn(commands, "sendRuntimeCommand");
@@ -353,7 +362,7 @@ describe("first-start durable admission", () => {
         return {
           ...ack,
           result:
-            mode === "unauthorized"
+            mode === "unauthorized" || mode === "bind401"
               ? {
                   ok: false,
                   error: { class: "unauthorized", httpStatus: 401, message: "Rejected" },
@@ -362,19 +371,29 @@ describe("first-start durable admission", () => {
                   ok: true,
                   value: {
                     signing:
-                      mode === "existenceOnly"
-                        ? null
-                        : {
-                            ok: true,
-                            value: {
-                              requiresSignedCommits: mode === "mixed",
-                              ...(mode === "mixed" ? { credentialRejected: true } : {}),
+                      mode === "sign401"
+                        ? {
+                            ok: false,
+                            error: { class: "unauthorized", httpStatus: 401, message: "Rejected" },
+                          }
+                        : mode === "existenceOnly"
+                          ? null
+                          : {
+                              ok: true,
+                              value: {
+                                requiresSignedCommits: mode === "mixed",
+                                ...(mode === "mixed" ? { credentialRejected: true } : {}),
+                              },
                             },
-                          },
                     existence:
-                      mode === "signingOnly"
-                        ? null
-                        : { ok: true, value: { exists: mode !== "missing" } },
+                      mode === "exist401"
+                        ? {
+                            ok: false,
+                            error: { class: "unauthorized", httpStatus: 401, message: "Rejected" },
+                          }
+                        : mode === "signingOnly"
+                          ? null
+                          : { ok: true, value: { exists: mode !== "missing" } },
                   },
                 },
         };
@@ -395,11 +414,16 @@ describe("first-start durable admission", () => {
             type: "checkStartBranch",
             expectedRepositoryId: "7",
             branch: selected.baseBranch,
-            credentialMode: mode === "signingOnly" || mode === "existenceOnly" ? mode : "split",
+            credentialMode:
+              mode === "bind401"
+                ? "existenceOnly"
+                : mode === "signingOnly" || mode === "existenceOnly"
+                  ? mode
+                  : "split",
           },
         });
         if (command.type !== "ProviderOp") throw new Error("Missing provider command");
-        if (mode === "signingOnly" || mode === "existenceOnly")
+        if (mode === "bind401" || mode === "signingOnly" || mode === "existenceOnly")
           expect(command.existenceToken).toBeUndefined();
         else expect(command.existenceToken).not.toEqual(command.token);
       }
@@ -410,6 +434,12 @@ describe("first-start durable admission", () => {
       expect(await db.select().from(projectBranchRules).where(rules)).toMatchObject([
         { requiresSignedCommits: stored },
       ]);
+      if (mode === "mixed" || mode === "bind401" || mode === "sign401" || mode === "exist401") {
+        expect(issued).toEqual([true, false]);
+        await expect(check()).rejects.toThrow(refusal);
+        expect(send).toHaveBeenCalledTimes(2);
+        expect(issued).toEqual([true, false, mode === "mixed" || mode === "sign401"]);
+      }
     } finally {
       send.mockRestore();
       mint.mockRestore();
@@ -1773,6 +1803,109 @@ async function pinnedProject(db: TestDb, { withB = true } = {}) {
     setRemoteDefault,
   };
 }
+
+it.each(["idle", "queued"] as const)(
+  "verifies asleep execution via peer and wakes only the %s pin",
+  async (status) => {
+    const { db, pglite } = await createTestDatabase();
+    const send = checkedSpyOn(commands, "sendRuntimeCommand");
+    try {
+      const p = await pinnedProject(db);
+      const pin = p.input.runtimeId;
+      const { runtimeId: peer } = await createTestRuntime(db, { accountId: p.s.accountId });
+      await connectTestRuntime(db, peer, {
+        session: registerStubRuntimeSocket(peer, [PINNED_START_BRANCH_CHECK_CAPABILITY]),
+      });
+      await db
+        .update(runtimes)
+        .set({
+          status,
+          activeConnectionId: null,
+          activeConnectionSeq: null,
+          connectionLeaseAt: null,
+          availableAdapters: [
+            {
+              id: "claude",
+              name: "Claude",
+              models: [
+                { id: "opus", efforts: [] },
+                { id: "sonnet", efforts: [] },
+              ],
+            },
+          ],
+        })
+        .where(eq(runtimes.id, pin));
+      const routed = status === "queued";
+      const task = await p.create(
+        "regular",
+        "main",
+        routed ? { runtimeId: pin, autoStartRequestedAt: new Date() } : {},
+      );
+      vi.mocked(checkPinnedFirstStartBranch).mockImplementation(
+        must(baseBranch.actualCheck, "branch check"),
+      );
+      send.mockImplementation(async (...args) => {
+        const ack = await acceptRuntimeCommand(...args);
+        return args[1].type === "ProviderOp" && args[1].op.type === "checkStartBranch"
+          ? {
+              ...ack,
+              result: {
+                ok: true,
+                value: {
+                  signing: { ok: true, value: { requiresSignedCommits: false } },
+                  existence: { ok: true, value: { exists: true } },
+                },
+              },
+            }
+          : ack;
+      });
+      if (routed)
+        expect(await deferredPostCommitWork.run([], () => startRoutedTask(db, task.id))).toBe(
+          "started",
+        );
+      else {
+        const command = {
+          ...(await p.command(task)),
+          expectedCardChangeSeq: task.cardChangeSeq ?? undefined,
+        };
+        expect(
+          await deferredPostCommitWork.run([], () => p.browser.startTask(command)),
+        ).toMatchObject({ commandOutcome: { state: "accepted" } });
+      }
+      expect(
+        send.mock.calls
+          .filter(([, cmd]) => cmd.type === "ProviderOp" && cmd.op.type === "checkStartBranch")
+          .map(([id]) => id),
+      ).toEqual([peer]);
+      expect(await p.read(task.id)).toMatchObject({ runtimeId: pin, remoteId: task.remoteId });
+      const spawn = must(
+        (await p.effectsOf(task)).find((row) => row.effectKind === "runtime_spawn"),
+        "demand",
+      );
+      const spawns = () =>
+        send.mock.calls.filter(([, cmd]) => cmd.type === "SpawnAgent").map(([id]) => id);
+      expect(spawns()).toEqual([]);
+      await connectTestRuntime(db, pin, {
+        session: registerStubRuntimeSocket(pin, [
+          ...REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+          "settings-branch-proof-v1",
+        ]),
+      });
+      vi.mocked(respawnAgent).mockImplementation(
+        (
+          await vi.importActual<typeof import("@/server/engine/lifecycle")>(
+            "@/server/engine/lifecycle",
+          )
+        ).respawnAgent,
+      );
+      await runEffectSweep(db, { effectIds: [spawn.id] });
+      expect(spawns()).toEqual([pin]);
+    } finally {
+      send.mockRestore();
+      await destroyTestDatabase(pglite);
+    }
+  },
+);
 
 function present<T>(value: T | null): T {
   if (value === null) throw new Error("Missing fixture value");
