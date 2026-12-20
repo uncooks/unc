@@ -21,7 +21,11 @@ import { GitProviderError, GitProviderRateLimitedError } from "@/server/git/erro
 import { readProjectRemote } from "@/server/git/project-remotes";
 import { RuntimeRequiredError } from "@/server/git/runtime-required";
 import { providerError } from "@/server/git/provider";
-import { createRemoteHookCleanup, remoteHookCleanup } from "@/server/git/remote-hook-cleanup";
+import {
+  createRemoteHookCleanup,
+  recoverHookJournals,
+  remoteHookCleanup,
+} from "@/server/git/remote-hook-cleanup";
 import type {
   PreparedRemoteHookAdmin,
   RemoteHookCleanupApi,
@@ -48,8 +52,7 @@ import {
   remoteHasAppDelivery,
   requireRemoteSelection,
 } from "@/server/git/remote-connection";
-import { purgeRetiredWebhookRegistrations } from "@/server/git/webhook-registration";
-import { WEBHOOK_EVENTS_VERSION } from "@/server/git/webhook-setup";
+import { WEBHOOK_EVENTS_VERSION } from "@/server/git/hook-policy";
 import { HOOK_CALLBACK_MISMATCH } from "@/server/runtime/protocol";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
@@ -516,7 +519,7 @@ describe("remote hook registration", () => {
         await runCleanup();
       }
 
-      await purgeRetiredWebhookRegistrations(db, PROJECT);
+      await recoverHookJournals(db, 10);
       const [retainedProof] = await db.select().from(projectWebhookRegistrations);
       expect(retainedProof?.id).toBe(exact.id);
       if (scenario === "rearmed cleanup episode") expect(retainedProof?.failedAt).toBeNull();
