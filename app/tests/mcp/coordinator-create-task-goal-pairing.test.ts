@@ -27,7 +27,6 @@ import { getMcpJwtSecret, signMcpJwt } from "@/server/mcp/auth";
 import { handleMcpRequest } from "@/server/mcp/handler";
 import {
   pendingAgentInputs,
-  projects,
   taskStates,
   tasks,
   workflows,
@@ -373,12 +372,12 @@ describe("coordinator create_task / list_workflows — goal pairing", () => {
   it("create_task defaults to an answer deliverable on a repo-less project", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false, taskNumber: 6, taskSlug: "reg-6" });
-      await db
-        .update(projects)
-        .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
-        .where(eq(projects.id, s.projectId));
-      await deleteSecrets(db, "project", s.projectId, [SECRET_NAMES.gitToken]);
+      const s = await scaffoldTask(db, {
+        withWorker: false,
+        taskNumber: 6,
+        taskSlug: "reg-6",
+        repository: false,
+      });
 
       const body = await callTool(await coordToken(s), "create_task", {
         slug: "answer-child",
