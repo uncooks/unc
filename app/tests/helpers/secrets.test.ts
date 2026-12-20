@@ -152,21 +152,33 @@ describe("secret fixtures", () => {
     expect(await db.select().from(secrets)).toEqual([]);
   });
 
-  it("seals production-router input without persisting and seeds a project token explicitly", async () => {
+  it("seals router input without persisting and replaces only the verified fixture PAT", async () => {
     const account = await seedAccount(db, { slug: "fixture" });
     const sealed = await sealTestSecret(db, account.id, "synthetic-router-secret");
     expect(sealed.last4).toBe("cret");
     expect(await db.select().from(secrets)).toEqual([]);
-    expect((await envelopeForProject(db, "project")) !== null).toBe(false);
-    const token = await seedProjectGitToken(db, {
-      accountId: account.id,
-      projectId: "project",
-      plaintext: "synthetic-project-token",
+    expect(await envelopeForProject(db, "absent")).toBeNull();
+    await expect(
+      seedProjectGitToken(db, { accountId: account.id, projectId: "absent" }),
+    ).rejects.toThrow("Missing verified fixture attachment");
+
+    const fixture = await scaffoldTask(db, {
+      repository: { repoUrl: "https://github.com/acme/primary", forgeRepoId: "42" },
+      withWorker: false,
     });
-    expect(await envelopeForProject(db, "project")).toEqual(token.envelope);
-    expect((await envelopeForProject(db, "project")) !== null).toBe(true);
-    expect(await opened(account.id, "project", "project", SECRET_NAMES.gitToken)).toBe(
-      "synthetic-project-token",
+    const token = await seedProjectGitToken(db, fixture);
+    expect(await envelopeForProject(db, fixture.projectId)).toEqual(token.envelope);
+    const replacement = await seedProjectGitToken(db, { ...fixture, plaintext: "replacement-pat" });
+    expect(replacement.envelope).not.toEqual(token.envelope);
+    expect(await envelopeForProject(db, fixture.projectId)).toEqual(replacement.envelope);
+    const rows = await db.select().from(secrets);
+    expect(rows).toEqual([
+      expect.objectContaining({ scope: "account", name: SECRET_NAMES.gitPatToken }),
+    ]);
+    const [row] = rows;
+    if (!row) throw new Error("Missing PAT secret");
+    expect(await opened(fixture.accountId, "account", row.scopeId, SECRET_NAMES.gitPatToken)).toBe(
+      "replacement-pat",
     );
   });
 
@@ -235,9 +247,13 @@ describe("secret fixtures", () => {
       accountId: fixture.accountId,
       status: "active",
     });
-    expect(
-      await opened(fixture.accountId, "project", fixture.projectId, SECRET_NAMES.gitToken),
-    ).toBe("t");
+    const [row] = await db.select().from(secrets);
+    if (!row) throw new Error("Missing fixture PAT");
+    expect(row).toMatchObject({ scope: "account", name: SECRET_NAMES.gitPatToken });
+    expect(await envelopeForProject(db, fixture.projectId)).not.toBeNull();
+    expect(await opened(fixture.accountId, "account", row.scopeId, SECRET_NAMES.gitPatToken)).toBe(
+      "t",
+    );
   });
 
   it("gives the two-agent workflow fixture an account key and sealed git token", async () => {
@@ -254,8 +270,12 @@ describe("secret fixtures", () => {
       accountId: fixture.accountId,
       status: "active",
     });
-    expect(
-      await opened(fixture.accountId, "project", fixture.projectId, SECRET_NAMES.gitToken),
-    ).toBe("tok");
+    const [row] = await db.select().from(secrets);
+    if (!row) throw new Error("Missing fixture PAT");
+    expect(row).toMatchObject({ scope: "account", name: SECRET_NAMES.gitPatToken });
+    expect(await envelopeForProject(db, fixture.projectId)).not.toBeNull();
+    expect(await opened(fixture.accountId, "account", row.scopeId, SECRET_NAMES.gitPatToken)).toBe(
+      "tok",
+    );
   });
 });
