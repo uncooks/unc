@@ -46,6 +46,7 @@ import { resolveLinkedUserPushCredential } from "./linked-user";
 import { narrowsPatMembership } from "./pat-verification";
 import { lockHistoricalRead, type HistoricalRead } from "./historical-read";
 import { RuntimeGitProvider } from "./provider";
+import type { ConfidentialForgeChannel } from "@/server/integrations/forge/channel-read-authority";
 import type { ForgeOperationOptions } from "./provider-types";
 import {
   lockProjectCoverage,
@@ -238,6 +239,7 @@ function provider(
     | {
         kind: "forge";
         branchIndependent?: true;
+        confidentialChannel?: ConfidentialForgeChannel;
         readOptions: Pick<ForgeOperationOptions, "deadlineAt" | "signal"> | undefined;
       }
     | {
@@ -295,6 +297,7 @@ function provider(
     db,
     {
       remote: anchor,
+      confidentialChannel: options?.kind === "forge" ? options.confidentialChannel : undefined,
       reply: options?.kind === "reply",
       replyDeletion: deletion,
       publication,
@@ -410,7 +413,10 @@ export async function createRemoteProvider(
   db: AppDb,
   ref: RemoteRef,
   expectedAnchor?: RemoteAnchor,
-  options?: Pick<ForgeOperationOptions, "deadlineAt" | "signal"> & { branchIndependent?: true },
+  options?: Pick<ForgeOperationOptions, "deadlineAt" | "signal"> & {
+    branchIndependent?: true;
+    confidentialChannel?: ConfidentialForgeChannel;
+  },
 ): Promise<
   Pick<
     RuntimeGitProvider,
@@ -440,14 +446,16 @@ export async function createRemoteProvider(
       expectedAnchor.purpose !== "automation"
     )
       throw new CoverageChangedError();
-    const { branchIndependent, ...readOptions } = options ?? {};
+    const { branchIndependent, confidentialChannel, ...readOptions } = options ?? {};
     await currentRemoteSelection(db, expectedAnchor, { branchIndependent });
     return provider(db, expectedAnchor, undefined, {
       kind: "forge",
       branchIndependent,
+      confidentialChannel,
       readOptions,
     });
   }
+  if (options?.confidentialChannel) throw new CoverageChangedError();
   const { anchor } = await requireRemoteSelection(db, ref);
   return provider(db, anchor, undefined, { kind: "forge", readOptions: options });
 }

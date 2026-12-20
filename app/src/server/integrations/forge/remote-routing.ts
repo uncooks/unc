@@ -239,7 +239,10 @@ export async function checkFrozenForgeCandidateRoute(
 export async function readFrozenForgeOwner(
   tx: Tx,
   inbox: InboxOccurrence,
-  { requirePreparedHead = false }: { requirePreparedHead?: boolean } = {},
+  {
+    requirePreparedHead = false,
+    forCreate = false,
+  }: { requirePreparedHead?: boolean; forCreate?: boolean } = {},
 ) {
   const evidence = remoteRoutingEvidence(inbox);
   if (!evidence) return null;
@@ -301,6 +304,19 @@ export async function readFrozenForgeOwner(
       return { refused: ownership.kind === "none" ? "owner_changed" : ownership.reason };
     if (ownership.taskId !== task.id) return { refused: "owner_changed" };
   }
+  // An admitted and verified head may compete through its follow-up loop.
+  // A canonical conversation, late owner, or changed head still fences create.
+  if (
+    forCreate &&
+    !current &&
+    inbox.eventClass === "fresh" &&
+    payload?.kind === "pr" &&
+    routing.owner?.headPending &&
+    routing.createProjectId === task.projectId &&
+    live?.owner &&
+    lookup
+  )
+    return null;
   return { taskId, task };
 }
 
