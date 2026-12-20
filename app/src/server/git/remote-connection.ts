@@ -68,6 +68,28 @@ type Target = Pick<
   RemoteAnchor,
   "accountId" | "projectId" | "remoteId" | "repoUrl" | "provider" | "forgeRepoId" | "defaultBranch"
 >;
+type TupleVersion = readonly [ctid: string, xmin: string];
+interface TargetVersions {
+  account: TupleVersion;
+  project: TupleVersion;
+  remote: TupleVersion;
+}
+interface CredentialVersions {
+  integration: TupleVersion;
+  secret: TupleVersion;
+  key: TupleVersion;
+}
+
+/** Snapshot of one positively resolved nonexpiring PAT, not send authority. */
+export type StartPatVersions = TargetVersions &
+  CredentialVersions &
+  ({ mode: "all_projects" } | { mode: "selected_projects"; grant: TupleVersion });
+
+function tupleVersion(alias: string) {
+  const row = sql.identifier(alias);
+  return sql`jsonb_build_array(${row}.ctid::text,${row}.xmin::text)`;
+}
+
 type Row = PatSnapshotRow &
   Target & {
     idx: number;
@@ -88,11 +110,16 @@ type Row = PatSnapshotRow &
     branchRulesObserved: boolean;
     requiresSignedCommits: boolean | null;
     branchRulesReadError: typeof GITHUB_APP_ADMINISTRATION_READ_REQUIRED | null;
+    targetVersions?: TargetVersions;
+    credentialVersions?: CredentialVersions;
+    accessMode?: string;
+    grantVersion?: TupleVersion | null;
   };
 export interface RemoteSelection {
   anchor: RemoteAnchor;
   candidate: CoverageCandidate | null;
   envelope: SealedEnvelope | null;
+  startPatVersions?: StartPatVersions;
 }
 interface Result {
   view: ProjectConnectionView;
@@ -115,6 +142,7 @@ async function readRows(
   frozen?: { integrationId: string; deletionOwned: boolean },
   expected?: RemoteAnchor,
   requireIdentity = false,
+  captureStartPat = false,
 ) {
   // Large discovery batches have one bind, independent of participant
   // count. Use the same candidate joins and ranking as individual reads.
@@ -138,6 +166,7 @@ async function readRows(
  coalesce(r.git_provider,v.provider) provider,coalesce(r.origin,v.origin) origin,
  coalesce(r.repo_url_key,v.url_key) url_key,coalesce(r.forge_repo_id,v.pin) forge_repo_id,
  r.default_branch,r.webhook_bot_denied
+ ${captureStartPat ? sql`,jsonb_build_object('account',${tupleVersion("a")},'project',${tupleVersion("owner")},'remote',${tupleVersion("r")}) target_versions` : sql.empty()}
  FROM (${values}) v(idx,account_id,project_id,remote_id,url,provider,origin,url_key,pin)
  JOIN accounts a ON a.id=v.account_id AND (${frozen?.deletionOwned === true} OR a.deletion_started_at IS NULL)
  LEFT JOIN projects owner ON owner.id=v.project_id AND owner.account_id=v.account_id AND (${frozen?.deletionOwned === true} OR owner.canvas_deletion_started_at IS NULL)
@@ -153,6 +182,15 @@ async function readRows(
  to_char(s.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') "updatedAt",
  k.status "keyStatus",k.retire_requested_at "retireRequestedAt",
  (extract(epoch from statement_timestamp())*1000)::float8 "nowMs",
+ ${
+   captureStartPat
+     ? sql`t.target_versions "targetVersions",i.access_mode "accessMode",
+       jsonb_build_object('integration',${tupleVersion("i")},'secret',${tupleVersion("s")},'key',${tupleVersion("k")}) "credentialVersions",
+       (SELECT ${tupleVersion("g")} FROM account_integration_projects g
+         WHERE g.account_integration_id=i.id AND g.project_id=t.project_id
+           AND g.account_id=t.account_id AND i.access_mode='selected_projects') "grantVersion",`
+     : sql.empty()
+ }
  ${
    withDefaultRules
      ? sql`b.remote_id IS NOT NULL "branchRulesObserved",b.requires_signed_commits "requiresSignedCommits",b.read_error "branchRulesReadError"`
@@ -202,6 +240,7 @@ function eligible(
     expiresAt: null,
   };
   let envelope: SealedEnvelope | null = null;
+  let startPatVersions: StartPatVersions | undefined;
   if (kind === "github_app") {
     const config = githubAppInstallationConfigSchema.safeParse(row.config);
     if (!config.success) return null;
@@ -269,6 +308,21 @@ function eligible(
       anchor.forgeRepoId = entry.forgeRepoId;
       anchor.patMembershipExpiresAt = entry.membershipExpiresAt ?? null;
       anchor.expiresAt = earliest(config.expiresAt, anchor.patMembershipExpiresAt);
+      if (
+        anchor.purpose === "automation" &&
+        anchor.projectId &&
+        anchor.remoteId &&
+        entry.verifiedAt !== null &&
+        anchor.expiresAt === null &&
+        row.targetVersions &&
+        row.credentialVersions
+      ) {
+        const versions = { ...row.targetVersions, ...row.credentialVersions };
+        if (row.accessMode === "all_projects")
+          startPatVersions = { ...versions, mode: row.accessMode };
+        else if (row.accessMode === "selected_projects" && row.grantVersion)
+          startPatVersions = { ...versions, mode: row.accessMode, grant: row.grantVersion };
+      }
     } else {
       const config = gitlabBotConfigSchema.safeParse(row.config);
       if (!config.success || labelParts.kind !== "gitlab_bot") return null;
@@ -313,6 +367,7 @@ function eligible(
   return {
     anchor,
     envelope,
+    ...(startPatVersions ? { startPatVersions } : {}),
     candidate:
       kind === "pat"
         ? null
@@ -441,6 +496,7 @@ async function resolve(
   withDefaultRules = false,
   expected?: RemoteAnchor,
   requireIdentity = false,
+  captureStartPat = false,
 ) {
   if (!requests.length) return [];
   const groups = requests.map((): Row[] => []);
@@ -451,6 +507,7 @@ async function resolve(
     undefined,
     expected,
     requireIdentity,
+    captureStartPat,
   ))
     groups[row.idx]?.push(row);
   return groups.map((rows) => decide(rows, purpose));
@@ -703,7 +760,7 @@ export async function originalReplySelection(db: AppDbOrTx, anchor: RemoteAnchor
 export async function currentRemoteSelection(
   db: AppDbOrTx,
   anchor: RemoteAnchor,
-  options?: { branchIndependent?: true },
+  options?: { branchIndependent?: true; captureStartPat?: true },
 ) {
   const request = requestFor(anchor);
   // A branch-independent automation read must pass the same winner fence as
@@ -712,7 +769,15 @@ export async function currentRemoteSelection(
     options?.branchIndependent && anchor.purpose === "automation" && anchor.remoteId
       ? anchor
       : undefined;
-  const [current] = await resolve(db, [request], anchor.purpose, false, fence);
+  const [current] = await resolve(
+    db,
+    [request],
+    anchor.purpose,
+    false,
+    fence,
+    false,
+    options?.captureStartPat === true,
+  );
   if (!current?.selection) throw new CoverageChangedError();
   const expected = options?.branchIndependent
     ? { ...anchor, defaultBranch: current.selection.anchor.defaultBranch }

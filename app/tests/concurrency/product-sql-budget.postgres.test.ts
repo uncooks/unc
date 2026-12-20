@@ -4305,21 +4305,39 @@ describePostgres("product SQL budgets", () => {
     expect(coverage(send.queries)).toHaveLength(2);
     revision(send.queries);
 
+    const lockCompetitors = one(
+      pre,
+      /^SELECT pg_try_advisory_lock_shared\(hashtextextended/,
+      "exclude competing definitions before the CAS snapshot",
+    );
     const update = one(
       pre,
-      /^update "project_branch_rules" set "requires_signed_commits".*"project_id".*"remote_id".*"branch".*"checked_at" = \$\d+::timestamptz.* returning /,
+      /^WITH start_pat_account AS MATERIALIZED [\s\S]*UPDATE project_branch_rules b SET requires_signed_commits=[\s\S]*b\.remote_id=\(SELECT remote_id FROM start_pat_rule\) AND b\.project_id=[\s\S]*b\.branch=[\s\S]*b\.checked_at=\$\d+::timestamptz\s+RETURNING /,
       "apply signing result only for the reserved stamp",
     );
-    const cas = inTx(update);
-    expect(completed(send.commit)).toBeLessThan(cas.begin.issuedAt);
-    expect(completed(must(coverage(cas.queries)[0], "CAS coverage"))).toBeLessThan(update.issuedAt);
-    expect(revision(cas.queries).issuedAt).toBeGreaterThan(completed(update));
+    const unlockCompetitors = one(
+      pre,
+      /^SELECT pg_advisory_unlock_shared\(hashtextextended/,
+      "release the competitor barrier",
+    );
+    expect(update.sql).toMatch(/i\.access_revision=\$\d+ AND "i"\.ctid=.*"i"\.xmin=/);
+    expect(update.sql).toMatch(/competitor\.provider IN \('github_app','gitlab_bot','git_pat'\)/);
+    expect(update.sql).toMatch(/FROM account_integration_projects g\s+[\s\S]*FOR SHARE NOWAIT/);
+    expect(update.sql).toMatch(
+      /FROM project_branch_rules b\s+[\s\S]*b\.checked_at=[\s\S]*FOR NO KEY UPDATE NOWAIT/,
+    );
+    const cas = [lockCompetitors, update, unlockCompetitors];
+    expect(cas.every((q) => q.transaction === null)).toBe(true);
+    expect(new Set(cas.map((q) => q.client)).size).toBe(1);
+    expect(completed(send.commit)).toBeLessThan(lockCompetitors.issuedAt);
+    expect(completed(lockCompetitors)).toBeLessThan(update.issuedAt);
+    expect(completed(update)).toBeLessThan(unlockCompetitors.issuedAt);
     const [actor, member] = firstStartActorLockQueries(m, pre);
     const admission = inTx(must(actor, "Start runtime actor lock"));
     expect(actor?.rowCount).toBe(1);
     expect(member?.rowCount).toBe(1);
     one(admission.queries, /with "armed_start" as \(insert into "task_effects"/, "arm spawn");
-    expect(completed(cas.commit)).toBeLessThan(admission.begin.issuedAt);
+    expect(completed(unlockCompetitors)).toBeLessThan(admission.begin.issuedAt);
     expect(completed(admission.commit)).toBeLessThan(spawn.sentAt);
     expect(
       await h.observer
@@ -4414,7 +4432,7 @@ describePostgres("product SQL budgets", () => {
         reserve: reserve.queries,
         credentialReads: reads,
         send: send.queries,
-        cas: cas.queries,
+        cas,
       }).map(([name, queries]) => {
         const first = pre.indexOf(must(queries[0], name));
         const previous = must(pre[first - 1], "preceding pre-admission query");
@@ -4432,7 +4450,7 @@ describePostgres("product SQL budgets", () => {
     );
     const proofQueries = new Set(Object.values(cuts).flatMap((cut) => cut.queries));
     const proofCheckouts = new Set(Object.values(cuts).flatMap((cut) => cut.checkouts));
-    expect(pre.slice(pre.indexOf(reserve.begin), pre.indexOf(cas.commit) + 1)).toEqual([
+    expect(pre.slice(pre.indexOf(reserve.begin), pre.indexOf(unlockCompetitors) + 1)).toEqual([
       ...proofQueries,
     ]);
     const probeCost = sqlCounts([...proofQueries], [...proofCheckouts]);
