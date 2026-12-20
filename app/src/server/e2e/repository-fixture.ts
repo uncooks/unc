@@ -7,6 +7,8 @@ import {
   sealSecret,
   type SealedSecretInput,
 } from "@/lib/sealed-secret";
+import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
+import { lockGitCoverageChange } from "@/server/git/coverage-gates";
 import type { AppDb } from "@/server/db/client";
 import {
   accountIntegrationProjects,
@@ -75,6 +77,10 @@ export async function prepareFixtureRepository(
         ),
       );
     if (existing) return existing;
+    if (sealed) {
+      await lockAccountDeletionAuthority(tx, owner.accountId);
+      await lockGitCoverageChange(tx, owner.accountId);
+    }
     const remote = await insertProjectRemote(tx, {
       accountId: owner.accountId,
       projectId,

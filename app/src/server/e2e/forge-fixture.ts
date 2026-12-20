@@ -7,6 +7,8 @@ import {
 import { repositoryCoordinates } from "@/server/git/repo-url";
 import { createRemoteProvider } from "@/server/git/remote-credentials";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
+import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
+import { lockGitCoverageChange } from "@/server/git/coverage-gates";
 import type { AppDb } from "@/server/db/client";
 import { managerKindSql } from "@/lib/manager-task";
 import { not } from "drizzle-orm";
@@ -397,27 +399,33 @@ export const forgeE2eProcedures = {
             },
           })
           .onConflictDoNothing();
-        await ctx.db.insert(accountIntegrations).values({
-          id: integrationId,
-          accountId: project.accountId,
-          provider: "github_app",
-          externalId: String(input.installationId),
-          displayName: "Forge fixture",
-          createdBy: ctx.session.user.id,
-          config: {
-            targetLogin: input.repoPath.split("/")[0] ?? "e2e",
-            targetType: "Organization",
-            repositorySelection: "selected",
-            suspendedAt: null,
-            boundByUserId: ctx.session.user.id,
-            coverageSyncedAt: new Date().toISOString(),
-          },
-          coverage: [{ repoId: "7", fullName: input.repoPath, key: input.repoPath.toLowerCase() }],
-        });
-        await ctx.db.insert(accountIntegrationProjects).values({
-          accountId: project.accountId,
-          projectId: project.id,
-          accountIntegrationId: integrationId,
+        await ctx.db.transaction(async (tx) => {
+          await lockAccountDeletionAuthority(tx, project.accountId);
+          await lockGitCoverageChange(tx, project.accountId);
+          await tx.insert(accountIntegrations).values({
+            id: integrationId,
+            accountId: project.accountId,
+            provider: "github_app",
+            externalId: String(input.installationId),
+            displayName: "Forge fixture",
+            createdBy: ctx.session.user.id,
+            config: {
+              targetLogin: input.repoPath.split("/")[0] ?? "e2e",
+              targetType: "Organization",
+              repositorySelection: "selected",
+              suspendedAt: null,
+              boundByUserId: ctx.session.user.id,
+              coverageSyncedAt: new Date().toISOString(),
+            },
+            coverage: [
+              { repoId: "7", fullName: input.repoPath, key: input.repoPath.toLowerCase() },
+            ],
+          });
+          await tx.insert(accountIntegrationProjects).values({
+            accountId: project.accountId,
+            projectId: project.id,
+            accountIntegrationId: integrationId,
+          });
         });
       }
       const owner = { accountId: project.accountId, projectId: project.id };
