@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Agent, fetch as trustedFetch } from "undici";
+import { WebSocket } from "ws";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -32,7 +33,7 @@ import { mergeabilityEpisode, withMergeabilityHead } from "@/server/engine/merge
 import { executeDueWorkItem } from "@/server/scheduler/due-work";
 import { ExternalAdmissionSupersededError } from "@/server/external-failure/types";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
-import { sessionAuthority } from "@/server/runtime/session-authority";
+import { stubRuntimeSocketForTests } from "@/server/runtime/connection";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
 import { handleMergeabilityProbe } from "@/server/engine/mergeability-probe";
@@ -60,19 +61,12 @@ import {
 } from "@/server/runtime/protocol";
 
 const runtime = vi.hoisted(() => ({
-  repoAvailable: true,
-  authority: null as ReturnType<typeof sessionAuthority> | null,
   send: vi.fn<
     (
       command: Extract<RuntimeCommandBody, { type: "InspectGitMergeability" }>,
     ) => Promise<CommandAckMessage>
   >(),
   fetch: vi.fn<() => Promise<void>>(),
-}));
-vi.mock("@/server/runtime/connection", async (original) => ({
-  ...(await original<typeof import("@/server/runtime/connection")>()),
-  authorityForRuntime: () => (runtime.repoAvailable ? runtime.authority : null),
-  isRuntimeConnected: () => runtime.repoAvailable && runtime.authority !== null,
 }));
 vi.mock("@/server/runtime/commands", async (original) => {
   const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
@@ -115,8 +109,6 @@ describe.each(["github", "gitlab"] as const)(
       vi.stubGlobal("fetch", (input: string, init?: RequestInit) =>
         trustedFetch(input, { ...init, dispatcher } as Parameters<typeof trustedFetch>[1]),
       );
-      runtime.repoAvailable = true;
-      runtime.authority = null;
       vi.mocked(sendRuntimeCommand).mockReset().mockImplementation(acceptRuntimeCommand);
       runtime.send.mockReset();
       runtime.fetch.mockReset();
@@ -147,11 +139,6 @@ describe.each(["github", "gitlab"] as const)(
         .set({ capabilities: [...PINNED_GITLAB_CI] })
         .where(eq(runtimes.id, runtimeId));
       const session = await connectTestRuntime(db, runtimeId);
-      runtime.authority = sessionAuthority(
-        runtimeId,
-        session.connectionId,
-        session.activeConnectionSeq,
-      );
       const [task] = await db.select().from(tasks).where(eq(tasks.id, seeded.taskId));
       const remoteId = must(task?.remoteId);
       await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, seeded.taskId));
@@ -507,6 +494,7 @@ describe.each(["github", "gitlab"] as const)(
         project,
         artifact,
         remoteId,
+        session,
         current,
         observe,
         probe,
@@ -538,6 +526,8 @@ describe.each(["github", "gitlab"] as const)(
 
     it("retains verification through repeated false polls and recovers after runtime and fetch failure", async () => {
       const f = await fixture(true);
+      const fetch = must(runtime.fetch.getMockImplementation());
+      runtime.fetch.mockRejectedValue(new Error("fetch temporarily unavailable"));
       await f.arm(false);
       for (let i = 0; i < 6; i++) await f.poll();
       expect(f.readStatus).toHaveBeenCalledTimes(6);
@@ -545,19 +535,20 @@ describe.each(["github", "gitlab"] as const)(
       expect(
         await f.db.select().from(events).where(eq(events.eventType, "WebhookMergeConflict")),
       ).toHaveLength(0);
-      // The unconfirmed forge reads leave the episode eligible for Git verification.
-      await f.observe();
-      await f.observe();
-      await f.observe();
       const probe = await f.probe();
+      runtime.fetch.mockImplementation(fetch);
       runtime.send.mockClear();
-      runtime.repoAvailable = false;
-      expect(await handleMergeabilityProbe(f.db, probe)).toMatchObject({
-        outcome: "retryable",
-        error: "Repository runtime is disconnected",
-      });
-      expect(runtime.send).not.toHaveBeenCalled();
-      runtime.repoAvailable = true;
+      const socket = must(stubRuntimeSocketForTests(f.session.runtimeId));
+      Reflect.set(socket, "readyState", WebSocket.CLOSED);
+      try {
+        expect(await handleMergeabilityProbe(f.db, probe)).toMatchObject({
+          outcome: "retryable",
+          error: "Repository runtime is disconnected",
+        });
+        expect(runtime.send).not.toHaveBeenCalled();
+      } finally {
+        Reflect.set(socket, "readyState", WebSocket.OPEN);
+      }
       runtime.fetch.mockRejectedValueOnce(new Error("fetch temporarily unavailable"));
       expect(await handleMergeabilityProbe(f.db, probe)).toMatchObject({
         outcome: "retryable",
