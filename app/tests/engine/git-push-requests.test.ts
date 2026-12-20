@@ -80,7 +80,6 @@ import {
   pendingAgentInputs,
   taskStates,
   credentialAccounts,
-  projects,
   runtimes,
   resultAttempts,
   secrets,
