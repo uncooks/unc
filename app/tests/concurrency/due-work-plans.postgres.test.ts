@@ -2070,14 +2070,21 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
         );
       }
 
-      // The exact combined clock still respects recovery leases and drives both windows.
+      // An active recovery deadline hides a due receipt, while an expired
+      // one does not change the native order or cursor.
       await observer.query(`UPDATE webhook_deliveries SET
         next_attempt_at=CASE id WHEN 'plan-direct-1' THEN TIMESTAMPTZ '2020-01-01'
-          WHEN 'plan-direct-2' THEN TIMESTAMPTZ '2020-01-02' END,
-        lease_until=CASE id WHEN 'plan-direct-10001' THEN TIMESTAMPTZ '2019-12-31' END,
+          WHEN 'plan-direct-2' THEN TIMESTAMPTZ '2020-01-02'
+          WHEN 'plan-direct-4' THEN TIMESTAMPTZ '2020-01-02'
+          WHEN 'plan-direct-10002' THEN TIMESTAMPTZ '2100-01-01' END,
+        lease_until=CASE id WHEN 'plan-direct-10001' THEN TIMESTAMPTZ '2020-01-03'
+          WHEN 'plan-direct-10002' THEN TIMESTAMPTZ '2020-01-01'
+          WHEN 'plan-direct-4' THEN TIMESTAMPTZ '2100-01-01' END,
+        recovery_claim_token=CASE WHEN id IN ('plan-direct-2','plan-direct-10001') THEN 'recovery' END,
         recovery_claim_until=CASE id WHEN 'plan-direct-2' THEN TIMESTAMPTZ '2100-01-01'
-          WHEN 'plan-direct-10001' THEN TIMESTAMPTZ '2020-01-03' END
-        WHERE id IN ('plan-direct-1','plan-direct-2','plan-direct-3','plan-direct-10001')`);
+          WHEN 'plan-direct-10001' THEN TIMESTAMPTZ '2020-01-02' END
+        WHERE id IN ('plan-direct-1','plan-direct-2','plan-direct-3','plan-direct-4',
+          'plan-direct-10001','plan-direct-10002')`);
       const statement = dialectOf(db).sqlToQuery(probe.build(db));
       const { rows } = await observer.query<{ source: string; id: string; stamp: string }>(
         statement.sql,
@@ -2087,12 +2094,22 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
       const page = rows.filter((row) => row.source === "page");
       expect(page.map((row) => row.id)).toEqual(ordered);
       expect(rows.filter((row) => row.source === "recent").map((row) => row.id)).toEqual(ordered);
-      const [, after, end] = page;
-      if (!after || !end) throw new Error("Missing combined-clock cursor bounds");
-      const next = dialectOf(db).sqlToQuery(discover("direct", { after, end }));
-      const follow = await observer.query<{ source: string; id: string }>(next.sql, next.params);
-      expect(follow.rows.filter((row) => row.source === "page").map((row) => row.id)).toEqual([
-        end.id,
+      const [nullable, after, end] = page;
+      if (!nullable || !after || !end) throw new Error("Missing native-clock cursor bounds");
+      expect(nullable.stamp).toBe("-infinity");
+      const next = dialectOf(db).sqlToQuery(
+        discover("direct", { after, end }, nullable.id, end.id),
+      );
+      const follow = await observer.query<{ source: string; id: string; stamp: string }>(
+        next.sql,
+        next.params,
+      );
+      expect(follow.rows.filter((row) => row.source === "page")).toEqual([end]);
+      expect(follow.rows.filter((row) => row.source === "hint")).toEqual([
+        { ...nullable, source: "hint" },
+      ]);
+      expect(follow.rows.filter((row) => row.source === "retry")).toEqual([
+        { ...end, source: "retry" },
       ]);
     } finally {
       await observer.query("ROLLBACK");
@@ -2127,33 +2144,24 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
       );
       await observer.query("ANALYZE webhook_deliveries");
       const statement = dialectOf(db).sqlToQuery(probe.build(db));
-      const checkVisits = (root: PlanRoot) => {
-        const fallback = nodes(root).filter(
-          (node) => node["Subplan Name"] === "CTE shifted_receipts",
-        );
-        expect(fallback).toHaveLength(1);
-        const fallbackNodes = new Set(fallback.flatMap(nodes));
-        const scan = (node: PlanNode) => node["Relation Name"] === "webhook_deliveries";
-        const visits = (scans: PlanNode[]) =>
-          scans.reduce(
-            (total, node) =>
-              total +
-              (node["Actual Rows"] + (node["Rows Removed by Filter"] ?? 0)) * node["Actual Loops"],
-            0,
-          );
-        const native = nodes(root).filter((node) => scan(node) && !fallbackNodes.has(node));
-        expect(
-          native.some((node) => node["Index Name"] === "webhook_deliveries_failed_due_idx"),
-        ).toBe(true);
-        // The compound key has five-way clock ties. Only one boundary cohort
-        // per direction is needed to preserve the stable id tiebreak.
-        expect(visits(native)).toBeLessThanOrEqual(2 * (32 + 5));
-        // With no index on secondary clocks, exact ordering still requires
-        // one shared pass to rule out shifted receipts, not one per window.
-        expect(visits([...fallbackNodes].filter(scan))).toBeLessThanOrEqual(size);
-        expect(fallback[0]?.["Actual Rows"]).toBe(0);
-      };
-      checkVisits(await analyzeCase(probe, true));
+      const root = await analyzeCase(probe, true);
+      const scans = nodes(root).filter((node) => node["Relation Name"] === "webhook_deliveries");
+      expect(scans.some((node) => node["Index Name"] === "webhook_deliveries_failed_due_idx")).toBe(
+        true,
+      );
+      const totalVisits = scans.reduce(
+        (total, node) =>
+          total +
+          (node["Actual Rows"] +
+            (node["Rows Removed by Filter"] ?? 0) +
+            (node["Rows Removed by Index Recheck"] ?? 0)) *
+            node["Actual Loops"],
+        0,
+      );
+      // Each window can read the entire five-way boundary tie and one row
+      // to end it; count the entire statement, including rejected rows.
+      expect(totalVisits).toBeLessThanOrEqual(2 * (32 + 5));
+      expectWorkBound(root, ["webhook_deliveries"]);
       const { rows } = await observer.query<{ source: string; id: string; stamp: string }>(
         statement.sql,
         statement.params,
@@ -2179,6 +2187,23 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
       expect(follow.rows.filter((row) => row.source === "retry").map((row) => row.id)).toEqual([
         id(size),
       ]);
+
+      await observer.query(
+        `UPDATE webhook_deliveries SET recovery_claim_token='live',
+          recovery_claim_until=statement_timestamp()+interval '10 minutes'
+        WHERE (id>=$1 AND id<=$2) OR (id>=$3 AND id<=$4)`,
+        [id(1), id(35), id(size - 34), id(size)],
+      );
+      const eligible = await observer.query<{ source: string; id: string }>(
+        statement.sql,
+        statement.params,
+      );
+      expect(eligible.rows.filter((row) => row.source === "page").map((row) => row.id)).toEqual(
+        ids(36, 67),
+      );
+      expect(eligible.rows.filter((row) => row.source === "recent").map((row) => row.id)).toEqual(
+        ids(size - 66, size - 35),
+      );
     } finally {
       await observer.query("ROLLBACK");
       await observer.query("VACUUM (ANALYZE) webhook_deliveries");
