@@ -88,7 +88,11 @@ describe("uncover initial guidance", () => {
           ...shared,
           roleId: task.coordinatorRoleId,
         });
-        const worker = await buildInitialPrompt(db, { ...shared, roleId: task.workerRoleId });
+        const worker = await buildInitialPrompt(db, {
+          ...shared,
+          roleId: task.workerRoleId,
+          wireName: "worker",
+        });
         for (const prompt of [coordinator, worker]) {
           const line = prompt.split("\n").find((part) => part.includes("`uncover_search` first"));
           if (mode === "off") {
@@ -144,6 +148,7 @@ describe("prompt-adapter-override", () => {
         expect(coordinator).not.toContain(SYSTEM_REMINDER_GUIDANCE);
 
         const worker = await buildInitialPrompt(db, {
+          wireName: "worker",
           taskId: s.taskId,
           projectId: s.projectId,
           executionTarget: await hostExecutionTarget(db, s.projectId),
@@ -220,7 +225,11 @@ describe("prompt-adapter-override", () => {
               ...launch,
               roleId: s.coordinatorRoleId,
             }),
-            worker: await buildInitialPrompt(db, { ...launch, roleId: s.workerRoleId }),
+            worker: await buildInitialPrompt(db, {
+              ...launch,
+              roleId: s.workerRoleId,
+              wireName: "worker",
+            }),
           };
         };
 
@@ -353,6 +362,7 @@ describe("manager-authority coordinator prompt composition", () => {
       expect(coordinator).toContain("gitStatus: Current branch:");
       expect(coordinator).not.toContain("Branch: main");
       const worker = await buildInitialPrompt(db, {
+        wireName: "worker",
         taskId: s.taskId,
         projectId: s.projectId,
         roleId: s.workerRoleId,
@@ -529,6 +539,7 @@ describe("workspace-prompt", () => {
         const s = await scaffoldTask(db, { withWorker: true });
 
         const prompt = await buildInitialPrompt(db, {
+          wireName: "worker",
           taskId: s.taskId,
           projectId: s.projectId,
           executionTarget: await hostExecutionTarget(db, s.projectId),
@@ -556,6 +567,7 @@ describe("workspace-prompt", () => {
         const executionTarget = await scopedExecutionTarget(db, s.projectId);
 
         const prompt = await buildInitialPrompt(db, {
+          wireName: "worker",
           taskId: s.taskId,
           projectId: s.projectId,
           roleId: s.workerRoleId,
@@ -581,6 +593,7 @@ describe("workspace-prompt", () => {
         const s = await scaffoldTask(db, { withWorker: true, repository: false });
 
         const prompt = await buildInitialPrompt(db, {
+          wireName: "worker",
           taskId: s.taskId,
           projectId: s.projectId,
           executionTarget: await hostExecutionTarget(db, s.projectId),
@@ -635,6 +648,7 @@ describe("workspace-prompt", () => {
         const executionTarget = await scopedExecutionTarget(db, targetId);
 
         const prompt = await buildInitialPrompt(db, {
+          wireName: "worker",
           taskId: s.taskId,
           projectId: s.projectId,
           roleId: s.workerRoleId,
@@ -738,7 +752,7 @@ describe("unified-coordinator-context", () => {
           roleId: s.coordinatorRoleId,
           adapterType: "claude",
         });
-        expect(withColleagues).toMatch(/Your colleagues \(workers\) on this task:\n- \[/);
+        expect(withColleagues).toMatch(/Your colleagues \(workers\) on this task:\n- @/);
         expect(withColleagues).not.toContain("- [coordinator]");
         expect(withColleagues).not.toMatch(/\[\/?ROSTER\]/);
         expect(prompt).toContain("The fallback cap is 3");
@@ -919,7 +933,7 @@ describe("unified-coordinator-context", () => {
         expect(direct).toContain("### Communication");
         expect(direct).toContain("### Context optimization");
         expect(direct).toContain(FAN_OUT_LINE);
-        expect(direct).toContain("forks are named `<role slug>_<n>`");
+        expect(direct).toContain("new agents of a role get its next free name");
         expect(direct).not.toMatch(/\[\/?(PLAN|DIRECT|FAN_OUT|FOCUSED)\]/);
       } finally {
         await destroyTestDatabase(pglite);
@@ -1076,6 +1090,7 @@ describe("slack-documents-prompt", () => {
               .where(eq(roles.id, scaffold.workerRoleId));
           }
           const prompt = await buildInitialPrompt(db, {
+            wireName: "worker",
             taskId: scaffold.taskId,
             projectId: scaffold.projectId,
             roleId: scaffold.workerRoleId,
@@ -1102,6 +1117,7 @@ describe("slack-documents-prompt", () => {
       try {
         const ordinary = await scaffoldVariant(db, WORKER_VARIANT, "plain-worker");
         const prompt = await buildInitialPrompt(db, {
+          wireName: "worker",
           taskId: ordinary.taskId,
           projectId: ordinary.projectId,
           roleId: ordinary.workerRoleId,
@@ -1454,6 +1470,7 @@ describe("initial-context sections in full prompts", () => {
           executionTarget,
         });
         const worker = await buildInitialPrompt(db, {
+          wireName: "worker",
           ...launch(s.workerRoleId),
           executionTarget,
         });
@@ -1522,7 +1539,7 @@ describe("agent prompt catalogue", () => {
     // A bold run keeps its emphasis: the span label inside it is italic.
     expect(body).toContain("**Orient⟦*memory on:* with memories⟧.**");
     // A placeholder inside inline code stays inside the code span.
-    expect(body).toContain("`[validation request #N] from ‹coordinator›: …`");
+    expect(body).toContain("`mem get ‹memory guide id›`");
     // A value that carries a later placeholder shows it annotated.
     expect(body).toContain("> - Go idle. The *‹coordinator›* is notified.");
     expect(body).not.toContain("unc:manager-document-guidance");
@@ -1647,7 +1664,7 @@ describe("agent prompt catalogue", () => {
     for (const c of modes) {
       expect(c.vars.WORKSPACE_COMPLETION).toContain("The [COORDINATOR] is notified.");
       const template = c.parts.find((part) => part.id === "template")?.text ?? "";
-      expect(template).toContain("The @Coordinator is notified.");
+      expect(template).toContain("The @coordinator is notified.");
       expect(template).not.toContain("[COORDINATOR]");
     }
   });
@@ -1784,12 +1801,8 @@ describe("agent prompt catalogue", () => {
           },
         ],
         roster: [
-          {
-            wireName: s.coordinator.wireName,
-            role: coordinatorRole.name,
-            description: "Coordinator",
-          },
-          { wireName: worker.wireName, role: workerRole.name, description: "Developer" },
+          { wireName: s.coordinator.wireName, description: "Coordinator" },
+          { wireName: worker.wireName, description: "Developer" },
         ],
         directory,
         rolePrompt,
@@ -1843,13 +1856,22 @@ describe("agent prompt catalogue", () => {
         ),
       );
 
-      const workerPrompt = await buildInitialPrompt(db, { ...launch, roleId: s.workerRoleId });
+      const workerPrompt = await buildInitialPrompt(db, {
+        ...launch,
+        roleId: s.workerRoleId,
+        wireName: worker.wireName,
+      });
       expect(workerPrompt).toBe(
         joinPromptParts(
           agentPromptParts(
             fixtures.agentInput({
               fixture: fixture("worker", "d"),
-              settings: { ...settings, isValidator: false, role: workerRole, coordinatorRole },
+              settings: {
+                ...settings,
+                isValidator: false,
+                wireName: worker.wireName,
+                role: workerRole,
+              },
             }),
           ),
         ),

@@ -95,7 +95,6 @@ export async function completePresentedArtifact(
       resultInvalidationPostcommit: options.resultInvalidationPostcommit,
     },
   );
-  if (artifact.seq === null) throw new Error("Artifact sequence missing");
   await publishBlob(tx, input.blobId, input.stored);
   const event = await insertTaskEventRow(tx, {
     taskId: input.taskId,

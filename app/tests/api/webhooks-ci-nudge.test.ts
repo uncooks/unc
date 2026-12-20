@@ -134,6 +134,7 @@ describe("registered CI state facts leave delivery to loops", () => {
     try {
       const id = ulid();
       await db.insert(artifacts).values({
+        seq: 1,
         id,
         taskId: s.taskId,
         projectId: s.projectId,
@@ -194,6 +195,7 @@ describe("registered CI state facts leave delivery to loops", () => {
         .where(eq(agents.id, s.coordinator.id));
       const sourceArtifactId = ulid();
       await db.insert(artifacts).values({
+        seq: 2,
         id: sourceArtifactId,
         projectId: s.projectId,
         taskId: s.taskId,
@@ -276,6 +278,7 @@ describe("registered CI state facts leave delivery to loops", () => {
         publicationCommandId: intent.publicationCommandId,
       });
       await db.insert(artifacts).values({
+        seq: 3,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.coordinator.id,
@@ -311,6 +314,7 @@ describe("registered CI state facts leave delivery to loops", () => {
     try {
       const id = ulid();
       await db.insert(artifacts).values({
+        seq: 4,
         id,
         taskId: s.taskId,
         projectId: s.projectId,
@@ -350,6 +354,7 @@ describe("registered CI state facts leave delivery to loops", () => {
     const stageSpy = vi.spyOn(stageModule, "advanceWebhookEffectStage");
     try {
       await db.insert(artifacts).values({
+        seq: 5,
         id: ulid(),
         taskId: s.taskId,
         projectId: s.projectId,

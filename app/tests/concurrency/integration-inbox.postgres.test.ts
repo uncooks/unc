@@ -1,3 +1,4 @@
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { attachTestRemote } from "../helpers/postgres-task-state";
 import { setDefaultProjectRemote } from "@/server/git/project-remotes";
@@ -8772,7 +8773,7 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
     await seed.db.insert(schema.artifacts).values({
       id: commitId,
       taskId: s.taskId,
-      projectId: s.projectId,
+      ...(await allocateProjectArtifactSerial(seed.db, s.taskId)),
       agentId: s.coordinator.id,
       type: "commit",
       title: "Reviewed commit",
@@ -8782,7 +8783,7 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
     await seed.db.insert(schema.artifacts).values({
       id: ulid(),
       taskId: s.taskId,
-      projectId: s.projectId,
+      ...(await allocateProjectArtifactSerial(seed.db, s.taskId)),
       agentId: s.coordinator.id,
       type: "branch-pushed",
       title: "ci-review",
@@ -8846,7 +8847,7 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
     const artifactId = ulid();
     await seed.db.insert(schema.artifacts).values({
       id: artifactId,
-      projectId: s.projectId,
+      ...(await allocateProjectArtifactSerial(seed.db, s.taskId)),
       taskId: s.taskId,
       agentId: s.coordinator.id,
       type: "pr",

@@ -120,7 +120,7 @@ describe("coordinator agent-listing tools surface context usage", () => {
 
       const resp = await callTool(token, "list_agents", {});
       const text = parsePayload(resp).text;
-      expect(text).toContain(`${worker.wireName} (dev)\tidle\tcontext 75%\t2 compactions`);
+      expect(text).toContain(`${worker.wireName}\tidle\tcontext 75%\t2 compactions\tDeveloper`);
       expect(text).toContain(`${s.coordinator.wireName}\tworking`);
       expect(text).not.toMatch(/context_used|context_max|context_pct/u);
     } finally {
@@ -195,7 +195,7 @@ describe("coordinator tools report logical idle for TTL rest", () => {
         );
         const state = stopReason === "idle_ttl" ? "idle" : "stopped";
         const list = parsePayload(await callTool(token, "list_agents")).text;
-        expect(list).toContain(`${worker.wireName} (dev)\t${state}`);
+        expect(list).toContain(`${worker.wireName}\t${state}`);
         const detail = parsePayload(
           await callTool(token, "get_agent", { agent_id: worker.wireName }),
         ).text;

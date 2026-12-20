@@ -455,7 +455,7 @@ export async function resolveArtifacts(db: AppDb | Tx, taskId: string, viewerUse
     .from(artifacts)
     .where(eq(artifacts.taskId, taskId))
     .orderBy(desc(artifacts.createdAt));
-  const rows = stored.map(({ adoptedHost, showCi, ...row }): typeof artifacts.$inferSelect => {
+  const owned = stored.map(({ adoptedHost, showCi, ...row }): typeof artifacts.$inferSelect => {
     const source = row.refData.repository;
     if (showCi !== null && (!showCi || !adoptedHost))
       row.refData = Object.fromEntries(
@@ -464,6 +464,8 @@ export async function resolveArtifacts(db: AppDb | Tx, taskId: string, viewerUse
     if (!adoptedHost || !source || !isJsonObject(source)) return row;
     return { ...row, refData: { ...row.refData, repository: { ...source, host: adoptedHost } } };
   });
+  // A source conversation copy has no ref in this task's project, so its `seq` is null.
+  const rows: (Omit<(typeof owned)[number], "seq"> & { seq: number | null })[] = owned;
   const incoming = await db
     .select({ artifact: artifacts, projectId: taskHandoffs.targetProjectId })
     .from(taskHandoffs)

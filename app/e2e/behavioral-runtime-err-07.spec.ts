@@ -102,7 +102,7 @@ test("ERR-07 Runtime connection loss, crash and shutdown", async ({ page }, info
           .turn(submitsPlan("# Plan\n\nExercise runtime reconnect and process loss."))
           .on(
             PLAN_APPROVED,
-            addsWorker({ role: "Dev", assignments: ["err-07-worker-work"] }),
+            addsWorker({ agentId: "dev", assignments: ["err-07-worker-work"] }),
             responds("Assigned."),
           )
           .on(

@@ -65,8 +65,8 @@ describePostgres("retention exact-task pin probe indexes", () => {
     );
     await session.query(
       `
-      INSERT INTO artifacts (id, task_id, type, ref_data)
-      VALUES ('unrelated-artifact', $1, 'commit', '{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}'::jsonb)`,
+      INSERT INTO artifacts (id, task_id, seq, type, ref_data)
+      VALUES ('unrelated-artifact', $1, 1, 'commit', '{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}'::jsonb)`,
       [unrelated.taskId],
     );
     await session.query(

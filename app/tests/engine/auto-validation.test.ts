@@ -155,6 +155,7 @@ import {
 } from "@/server/engine/results/review";
 import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 import { recomputeTaskEntityFields } from "@/server/task-state/entity-recompute";
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 
 /** The live `finding_decision` attention input the status dot reads. */
 async function findingDecisionNeeded(db: TestDb, taskId: string): Promise<boolean | undefined> {
@@ -320,8 +321,8 @@ async function submitExactResult(
       coordinatorAgentId: s.coordinator.id,
     });
   await db.insert(artifacts).values({
+    ...(await allocateProjectArtifactSerial(db, s.taskId)),
     id: ulid(),
-    projectId: s.projectId,
     taskId: s.taskId,
     agentId: s.coordinator.id,
     type: "commit",

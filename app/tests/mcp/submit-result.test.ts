@@ -501,6 +501,7 @@ describe("submit_result MCP", () => {
         );
         await updateTaskPolicy(db, seeded.taskId, { deliveryCode, resultRequirement: "required" });
         await db.insert(artifacts).values({
+          seq: 2,
           id: ulid(),
           projectId: seeded.projectId,
           taskId: seeded.taskId,

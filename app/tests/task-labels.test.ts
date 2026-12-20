@@ -23,6 +23,7 @@ import { isDraftUnseen } from "@/lib/task-unseen";
 import { publishTaskLabelChanged } from "@/server/engine/user-signals";
 import { must } from "./helpers/assert";
 import { createTestDatabase, destroyTestDatabase } from "./helpers/db";
+import { installLegacyTaskStatusPreset } from "./helpers/task-state-preset";
 import { signUpAndCreateOrganization } from "./helpers/fixtures";
 
 vi.mock("@/server/engine/user-signals", async (importOriginal) => ({
@@ -617,6 +618,115 @@ describe("personal sidebar actions do not join a task", () => {
           .from(taskParticipants)
           .where(eq(taskParticipants.taskId, task.id)),
       ).toEqual([{ userId: owner.userId, role: "owner" }]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
+
+describe("task.setOwner", () => {
+  async function participantsOf(taskId: string) {
+    return getDb()
+      .select({ userId: taskParticipants.userId, role: taskParticipants.role })
+      .from(taskParticipants)
+      .where(eq(taskParticipants.taskId, taskId))
+      .orderBy(taskParticipants.role);
+  }
+  async function ownerOf(taskId: string) {
+    const [row] = await getDb()
+      .select({ createdBy: tasks.createdBy })
+      .from(tasks)
+      .where(eq(tasks.id, taskId));
+    return row?.createdBy;
+  }
+
+  it("hands a setup task to a teammate and keeps the previous owner as a participant", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const owner = await setup("owner-from");
+      const peer = await callerFor("owner-to");
+      await db.insert(members).values({
+        id: "owner-to-member",
+        organizationId: owner.organizationId,
+        userId: peer.userId,
+        role: "member",
+        createdAt: new Date(),
+      });
+      const projectId = owner.project.id;
+      const task = await makeTask(owner.caller, projectId, "handed");
+
+      expect(
+        await owner.caller.task.setOwner({ projectId, taskId: task.id, userId: peer.userId }),
+      ).toEqual({ changed: true });
+      expect(await ownerOf(task.id)).toBe(peer.userId);
+      expect(await participantsOf(task.id)).toEqual([
+        { userId: peer.userId, role: "owner" },
+        { userId: owner.userId, role: "participant" },
+      ]);
+      const entity = await owner.caller.task.entity({ projectId, id: task.id });
+      expect(entity?.createdBy).toBe(peer.userId);
+      expect(entity?.participantUserIds).toEqual([owner.userId, peer.userId].sort());
+
+      const cards = await cardChangeCount(task.id);
+      expect(
+        await owner.caller.task.setOwner({ projectId, taskId: task.id, userId: peer.userId }),
+      ).toEqual({ changed: false });
+      expect(await cardChangeCount(task.id)).toBe(cards);
+
+      // Handing it back promotes the earlier owner's participant row again.
+      expect(
+        await peer.caller.task.setOwner({ projectId, taskId: task.id, userId: owner.userId }),
+      ).toEqual({ changed: true });
+      expect(await ownerOf(task.id)).toBe(owner.userId);
+      expect(await participantsOf(task.id)).toEqual([
+        { userId: owner.userId, role: "owner" },
+        { userId: peer.userId, role: "participant" },
+      ]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("refuses a non-member, a task out of setup, a goal child and an unknown task", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const owner = await setup("owner-refusals");
+      const outsider = await callerFor("owner-outsider");
+      const projectId = owner.project.id;
+      const task = await makeTask(owner.caller, projectId, "kept");
+
+      await expect(
+        owner.caller.task.setOwner({ projectId, taskId: task.id, userId: outsider.userId }),
+      ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+
+      const goal = await makeTask(owner.caller, projectId, "goal-parent");
+      const child = await makeTask(owner.caller, projectId, "goal-child");
+      await db.update(tasks).set({ goalTaskId: goal.id }).where(eq(tasks.id, child.id));
+      await db.insert(members).values({
+        id: "owner-refusals-peer",
+        organizationId: owner.organizationId,
+        userId: outsider.userId,
+        role: "member",
+        createdAt: new Date(),
+      });
+      await expect(
+        owner.caller.task.setOwner({ projectId, taskId: child.id, userId: outsider.userId }),
+      ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+
+      await installLegacyTaskStatusPreset(db, task.id, "running");
+      await expect(
+        owner.caller.task.setOwner({ projectId, taskId: task.id, userId: outsider.userId }),
+      ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+
+      await expect(
+        owner.caller.task.setOwner({ projectId, taskId: "missing", userId: outsider.userId }),
+      ).rejects.toMatchObject({ code: "NOT_FOUND" });
+
+      expect([await ownerOf(task.id), await ownerOf(child.id)]).toEqual([
+        owner.userId,
+        owner.userId,
+      ]);
+      expect(await participantsOf(task.id)).toEqual([{ userId: owner.userId, role: "owner" }]);
     } finally {
       await destroyTestDatabase(pglite);
     }

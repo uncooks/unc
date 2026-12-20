@@ -8,7 +8,7 @@ import {
 
 import { memoryArtifactReferences } from "@/lib/artifact-view";
 import { armTaskDueWork } from "@/server/scheduler/due-work-producers";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { artifacts, projects, tasks } from "@/server/db/schema";
 import { McpToolError } from "@/server/engine/delivery";
@@ -185,9 +185,8 @@ export async function findPresentedArtifact(
         eq(artifacts.presentId, owner.presentId),
         eq(artifacts.taskId, owner.taskId),
         eq(artifacts.agentId, owner.agentId),
-        sql`${artifacts.seq} IS NOT NULL`,
       ),
     )
     .limit(1);
-  return row?.seq == null ? null : { id: row.id, seq: row.seq };
+  return row ?? null;
 }

@@ -1680,6 +1680,7 @@ describe("trigger-head recovery Archive and human follow-up", () => {
         .where(eq(events.id, covering));
       if (!initialRefusal)
         await db.insert(artifacts).values({
+          seq: 1,
           id: ulid(),
           taskId: s.taskId,
           projectId: s.projectId,

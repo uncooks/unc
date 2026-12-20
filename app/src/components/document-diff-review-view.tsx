@@ -51,7 +51,6 @@ export type DocumentDiff = BrowserDocumentDiffRead;
  */
 export interface DocumentDiffReviewSubmitter {
   pending: boolean;
-  note: string;
   owner: string;
   discardLateUploads: (ids: string[]) => void;
   submit: (
@@ -452,7 +451,6 @@ export function DocumentDiffReviewView({
   const batch = commentUi ? (
     <CommentBar
       verb="send"
-      hint="Select text or a line to comment."
       disabledReason={note.disabledReason}
       items={orderedComments.map((comment) => ({
         id: comment.id,
@@ -612,7 +610,6 @@ export function DocumentDiffReviewView({
         />
       ) : null}
 
-      {commentUi ? <p className="shrink-0 px-3 py-2 text-12 text-t3">{submitter.note}</p> : null}
       {batch}
     </div>
   );

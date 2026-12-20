@@ -272,7 +272,7 @@ describe("add_worker coordinator tool", () => {
       const result = await mcpAddWorker(
         db,
         buildMcpSession(s, "coordinator", { requirePlanApproval: false }),
-        { role: "dev", n, assignments: Array.from({ length: n }, () => "work") },
+        { agent_id: "worker", n, assignments: Array.from({ length: n }, () => "work") },
       );
       expect(result.workers.map((w) => w.status)).toEqual(statuses);
       expect(result.workers[0]?.agent_id).not.toBe(worker.wireName);
@@ -292,7 +292,7 @@ describe("add_worker coordinator tool", () => {
       const scaffold = await scaffoldTask(db, { withWorker: true });
       const session = buildMcpSession(scaffold, "worker", { requirePlanApproval: false });
       await expect(
-        mcpAddWorker(db, session, { role: "dev", n: 1, assignments: ["a"] }),
+        mcpAddWorker(db, session, { agent_id: "worker", n: 1, assignments: ["a"] }),
       ).rejects.toThrow("coordinator only");
     } finally {
       await destroyTestDatabase(pglite);
@@ -305,7 +305,7 @@ describe("add_worker coordinator tool", () => {
       const scaffold = await scaffoldTask(db, { withWorker: true });
       const session = buildMcpSession(scaffold, "coordinator", { requirePlanApproval: false });
       await expect(
-        mcpAddWorker(db, session, { role: "dev", n: 0, assignments: [] }),
+        mcpAddWorker(db, session, { agent_id: "worker", n: 0, assignments: [] }),
       ).rejects.toThrow("n must be an integer between 1 and 8");
     } finally {
       await destroyTestDatabase(pglite);
@@ -319,7 +319,7 @@ describe("add_worker coordinator tool", () => {
       const session = buildMcpSession(scaffold, "coordinator", { requirePlanApproval: false });
       await expect(
         mcpAddWorker(db, session, {
-          role: "dev",
+          agent_id: "worker",
           n: 9,
           assignments: Array.from({ length: 9 }, () => "assign"),
         }),
@@ -335,7 +335,7 @@ describe("add_worker coordinator tool", () => {
       const scaffold = await scaffoldTask(db, { withWorker: true });
       const session = buildMcpSession(scaffold, "coordinator", { requirePlanApproval: false });
       await expect(
-        mcpAddWorker(db, session, { role: "dev", n: 2, assignments: ["assign1"] }),
+        mcpAddWorker(db, session, { agent_id: "worker", n: 2, assignments: ["assign1"] }),
       ).rejects.toThrow("assignments must be an array with exactly n entries");
     } finally {
       await destroyTestDatabase(pglite);
@@ -348,35 +348,25 @@ describe("add_worker coordinator tool", () => {
       const scaffold = await scaffoldTask(db, { withWorker: true });
       const session = buildMcpSession(scaffold, "coordinator", { requirePlanApproval: false });
       await expect(
-        mcpAddWorker(db, session, { role: "dev", n: 1, assignments: ["   "] }),
+        mcpAddWorker(db, session, { agent_id: "worker", n: 1, assignments: ["   "] }),
       ).rejects.toThrow("each assignment must be a non-empty string");
     } finally {
       await destroyTestDatabase(pglite);
     }
   });
 
-  it("rejects an unknown role slug", async () => {
+  it.each([
+    ["an unknown wire name", "nonexistent", 'no agent "nonexistent" on this task'],
+    ["the worker's role name", "dev", 'no agent "dev" on this task — valid agent_id values are'],
+    ["the coordinator", "coordinator", "@coordinator is not a worker"],
+  ])("rejects %s", async (_label, agentId, error) => {
     const { db, pglite } = await createTestDatabase();
     try {
       const scaffold = await scaffoldTask(db, { withWorker: true });
       const session = buildMcpSession(scaffold, "coordinator", { requirePlanApproval: false });
       await expect(
-        mcpAddWorker(db, session, { role: "nonexistent", n: 1, assignments: ["a"] }),
-      ).rejects.toThrow('no worker role "nonexistent"');
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
-
-  it("rejects the coordinator role (not a worker)", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const scaffold = await scaffoldTask(db, { withWorker: true });
-      const session = buildMcpSession(scaffold, "coordinator", { requirePlanApproval: false });
-      // The coordinator role is excluded from selectable worker roles.
-      await expect(
-        mcpAddWorker(db, session, { role: "coordinator", n: 1, assignments: ["a"] }),
-      ).rejects.toThrow('no worker role "coordinator"');
+        mcpAddWorker(db, session, { agent_id: agentId, n: 1, assignments: ["a"] }),
+      ).rejects.toThrow(error);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -464,7 +454,7 @@ describe("add_worker coordinator tool", () => {
       const session = buildMcpSession(scaffold, "coordinator", { requirePlanApproval: false });
 
       const workflowResult = await mcpAddWorker(db, session, {
-        role: "dev",
+        agent_id: "worker",
         n: 1,
         assignments: ["Fix the eslint error in foo.ts"],
       });
@@ -474,7 +464,7 @@ describe("add_worker coordinator tool", () => {
         .set({ workerAgentOverrides: { [workerRoleId]: taskOverride } })
         .where(eq(tasks.id, scaffold.taskId));
       const taskResult = await mcpAddWorker(db, session, {
-        role: "dev",
+        agent_id: "worker",
         n: 1,
         assignments: ["Fix the eslint error in bar.ts"],
       });
@@ -644,7 +634,7 @@ describe("add_worker coordinator tool", () => {
 
       let error: Error | null = null;
       try {
-        await mcpAddWorker(db, session, { role: "dev", n: 2, assignments: ["a", "b"] });
+        await mcpAddWorker(db, session, { agent_id: "worker", n: 2, assignments: ["a", "b"] });
       } catch (err) {
         error = err instanceof Error ? err : new Error(String(err));
       }
@@ -717,7 +707,7 @@ describe("add_worker coordinator tool", () => {
       const session = buildMcpSession(scaffold, "coordinator", { requirePlanApproval: false });
 
       const result = await mcpAddWorker(db, session, {
-        role: "dev",
+        agent_id: "worker",
         n: 2,
         assignments: ["assign1", "assign2"],
       });
@@ -781,7 +771,11 @@ describe("add_worker coordinator tool", () => {
       const session = buildMcpSession(scaffold, "coordinator", { requirePlanApproval: false });
       const before = await db.select().from(agents).where(eq(agents.taskId, scaffold.taskId));
 
-      const result = await mcpAddWorker(db, session, { role: "dev", n: 1, assignments: ["a"] });
+      const result = await mcpAddWorker(db, session, {
+        agent_id: "worker",
+        n: 1,
+        assignments: ["a"],
+      });
 
       expect(result.workers).toEqual([
         {
@@ -828,11 +822,11 @@ describe("add_worker coordinator tool", () => {
         });
         await expect(
           mcpAddWorker(db, session, {
-            role: "dev",
+            agent_id: "worker",
             n: 1,
             assignments: ["a"],
           }),
-        ).rejects.toThrow('no worker role "dev" on this task');
+        ).rejects.toThrow("@worker is not a worker; add_worker takes a worker's wire name");
       }
       const rows = await db.select().from(agents).where(eq(agents.taskId, scaffold.taskId));
       expect(rows.find((a) => a.wireName === "dev_2")).toBeUndefined();
@@ -857,7 +851,11 @@ describe("add_worker coordinator tool", () => {
         source: "client_mcp",
       });
 
-      const result = await mcpAddWorker(db, session, { role: "dev", n: 1, assignments: ["a"] });
+      const result = await mcpAddWorker(db, session, {
+        agent_id: "worker",
+        n: 1,
+        assignments: ["a"],
+      });
 
       expect(result.workers[0]).toMatchObject({
         status: "failed",

@@ -1,3 +1,4 @@
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { randomBytes } from "node:crypto";
 import { eq, sql, type Query } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
@@ -675,8 +676,18 @@ async function seedPublicationBacklog(
     INSERT INTO validation_rounds(id,project_id,task_id,target_kind,result_id,attempt_id,status)
     SELECT 'round-'||id,project_id,id,'result','result-'||id,'attempt-'||id,'running'
     FROM tasks WHERE id like 'guard-struct-task-%';
-    INSERT INTO artifacts(id,task_id,type,ref_data)
-    SELECT 'pr-'||id,id,'pr',jsonb_build_object('number',number) FROM tasks WHERE id like 'guard-struct-task-%';
+    WITH backlog AS (
+      SELECT id, project_id, number, row_number() OVER (PARTITION BY project_id ORDER BY number)::int AS n
+      FROM tasks WHERE id like 'guard-struct-task-%'
+    ), reserved AS (
+      INSERT INTO project_artifact_serials(project_id, value)
+      SELECT project_id, count(*)::int FROM backlog GROUP BY project_id
+      ON CONFLICT (project_id) DO UPDATE SET value = project_artifact_serials.value + excluded.value
+      RETURNING project_id, value
+    )
+    INSERT INTO artifacts(id,task_id,project_id,seq,type,ref_data)
+    SELECT 'pr-'||id,id,project_id,value-n+1,'pr',jsonb_build_object('number',number)
+    FROM backlog JOIN reserved USING (project_id);
     ANALYZE task_input_mailbox; ANALYZE user_notifications; ANALYZE task_results;
     ANALYZE result_attempts; ANALYZE artifacts; ANALYZE validation_rounds`);
 }
@@ -704,9 +715,9 @@ async function seedPinnedPollTask(
   const [artifact] = await db
     .insert(artifacts)
     .values({
+      ...(await allocateProjectArtifactSerial(db, task.taskId)),
       id: ulid(),
       taskId: task.taskId,
-      projectId: task.projectId,
       agentId: task.coordinator.id,
       type: "pr",
       title: "Runtime poll PR",

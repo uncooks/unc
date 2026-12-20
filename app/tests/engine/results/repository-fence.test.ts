@@ -99,6 +99,7 @@ async function seed(
     validationEffort: "off",
   });
   await db.insert(artifacts).values({
+    seq: 1,
     id: `commit-${String(taskNumber)}`,
     projectId: seeded.projectId,
     taskId: seeded.taskId,
@@ -911,6 +912,7 @@ describe("repository freeze over withdrawn commit artifacts", () => {
     try {
       const seeded = await seed(db, 3202);
       await db.insert(artifacts).values({
+        seq: 2,
         id: "commit-3202-newer",
         projectId: seeded.projectId,
         taskId: seeded.taskId,
@@ -1015,6 +1017,7 @@ describe("repository freeze for a coordinator fast-forwarded onto a worker head"
     if (!seeded.worker) throw new Error("expected worker");
     await db.delete(artifacts).where(eq(artifacts.taskId, seeded.taskId));
     await db.insert(artifacts).values({
+      seq: 3,
       id: ulid(),
       projectId: seeded.projectId,
       taskId: seeded.taskId,

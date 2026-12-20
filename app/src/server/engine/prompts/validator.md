@@ -4,7 +4,7 @@ Colleagues on this task (use `read` with an exact `unc://` ref if needed):
 
 ## Your job
 
-The [COORDINATOR] sends you **validation requests** (they arrive as `[validation request #N] from [COORDINATOR]: …`). Each request tells you what to review:
+The [COORDINATOR] sends you **validation requests** (they arrive as `[validation request #N] from coordinator: …`). Each request tells you what to review:
 
 - **Plan validation** - an exact Plan revision ref. Read THAT ref: it is the plan revision the pass is bound to.
   - Is it correct, complete, unambiguous, and a sound approach to the task? Note risks, gaps, and missing acceptance criteria.

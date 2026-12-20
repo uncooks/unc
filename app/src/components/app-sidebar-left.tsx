@@ -132,6 +132,7 @@ import {
   UncoverReportDialog,
 } from "@/components/uncover/uncover-report-dialog";
 import { SidebarAccountMenu } from "@/components/sidebar-account-menu";
+import { orderSidebarMembers, type SidebarMember } from "@/lib/sidebar-members";
 import { SidebarDiscussionsLink, SidebarHelpMenu } from "@/components/sidebar-help";
 import { useModKey } from "@/hooks/use-mod-key";
 import { useScrollOverflowEdges } from "@/hooks/use-scroll-overflow-edges";
@@ -1942,14 +1943,6 @@ function ProjectGroupMenu({
 // Shared person scope + org membership
 // ---------------------------------------------------------------------------
 
-/** One org's members, as the sidebar needs them: enough to draw an avatar and
- *  name a creator. */
-export interface SidebarMember {
-  userId: string;
-  name: string;
-  image: string | null;
-}
-
 /** Compact org-header label for the active person scope. Avatars and the
  * fuller identity treatment belong in the dropdown, not in the 11px label
  * line itself. */
@@ -1971,19 +1964,6 @@ const SidebarOrgContext = createContext<{ accountId: string; members: SidebarMem
 });
 function useSidebarOrg(): { accountId: string; members: SidebarMember[] } {
   return useContext(SidebarOrgContext);
-}
-
-/** Viewer first, then teammates alphabetically. The all-users control is
- * rendered separately immediately before this array. */
-export function orderSidebarMembers(
-  members: readonly SidebarMember[],
-  viewerId: string,
-): SidebarMember[] {
-  return [...members].sort((a, b) => {
-    if (a.userId === viewerId) return b.userId === viewerId ? 0 : -1;
-    if (b.userId === viewerId) return 1;
-    return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
-  });
 }
 
 // Documents

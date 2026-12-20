@@ -502,8 +502,8 @@ function agentSpec(isValidator: boolean): AgentSpec {
     settings: {
       ...DEFAULT_SETTINGS,
       isValidator,
+      wireName: isValidator ? "reviewer" : "backend",
       role: isValidator ? REVIEWER_ROLE : BACKEND_ROLE,
-      coordinatorRole: COORDINATOR_ROLE,
     },
   };
 }
@@ -645,13 +645,7 @@ function managerArchetype(): CatalogueArchetype {
     // A manager task has no workflow workers: the roster is the coordinator alone.
     fixture: {
       ...base.fixture,
-      roster: [
-        {
-          wireName: COORDINATOR_WIRE_NAME,
-          role: MANAGER_ROLE.name,
-          description: MANAGER_ROLE.description,
-        },
-      ],
+      roster: [{ wireName: COORDINATOR_WIRE_NAME, description: MANAGER_ROLE.description }],
     },
     settings: {
       ...base.settings,

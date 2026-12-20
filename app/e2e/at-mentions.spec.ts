@@ -292,8 +292,8 @@ test.describe("@-mentions", () => {
    * anything this fix added, so these specs fail on the placement bug itself
    * when run against the code before it.
    */
-  function mentionRows(page: Page): Locator {
-    return page.locator("[data-mention-index]");
+  function mentionRows(scope: Page | Locator): Locator {
+    return scope.locator("[data-mention-index]");
   }
 
   /** The task chat composer: the last editable Milkdown editor on the page. */
@@ -596,7 +596,7 @@ test.describe("@-mentions", () => {
     }) => {
       await loginViaApi(page, { email: seed.email, password: seed.password });
 
-      const popover = page.getByTestId("mention-popover");
+      const popover = page.getByTestId("anchored-comment-popover").getByTestId("mention-popover");
       for (const viewport of [
         { width: 1100, height: 800 },
         { width: 390, height: 800 },
@@ -604,7 +604,7 @@ test.describe("@-mentions", () => {
         await page.setViewportSize(viewport);
         await openPlanCommentMention(page, trigger === "@" ? "plan-agent" : "plan", trigger);
         await expect(popover).toBeVisible({ timeout: UI_TIMEOUT });
-        await expect(mentionRows(page)).toHaveCount(trigger === "@" ? 10 : 8, {
+        await expect(mentionRows(popover)).toHaveCount(trigger === "@" ? 10 : 8, {
           timeout: UI_TIMEOUT,
         });
         await expectInsideViewport(page, popover, `plan comment ${String(viewport.width)}`);
@@ -616,7 +616,7 @@ test.describe("@-mentions", () => {
       await page.setViewportSize({ width: 900, height: 280 });
       await openPlanCommentMention(page, trigger === "@" ? "plan-agent" : "plan", trigger);
       await expect(popover).toBeVisible({ timeout: UI_TIMEOUT });
-      await expect(mentionRows(page)).toHaveCount(trigger === "@" ? 10 : 8, {
+      await expect(mentionRows(popover)).toHaveCount(trigger === "@" ? 10 : 8, {
         timeout: UI_TIMEOUT,
       });
       await expectInsideViewport(page, popover, "plan comment, short window");
@@ -630,7 +630,7 @@ test.describe("@-mentions", () => {
       for (let i = 0; i < (trigger === "@" ? 9 : 7); i++) {
         await page.keyboard.press("ArrowDown");
       }
-      const selected = page.locator("[data-mention-index].sel");
+      const selected = popover.locator("[data-mention-index].sel");
       await expect(selected).toHaveAttribute(
         "data-mention-index",
         String(trigger === "@" ? 9 : 7),
@@ -667,17 +667,17 @@ test.describe("@-mentions", () => {
       await route.continue();
     });
 
-    const popover = page.getByTestId("mention-popover");
+    const popover = page.getByTestId("anchored-comment-popover").getByTestId("mention-popover");
     let emptyBox: { y: number } | null = null;
     try {
       await openPlanCommentMention(page, "plan-upload", "#");
       await expect(popover).toBeVisible({ timeout: UI_TIMEOUT });
-      await expect(mentionRows(page)).toHaveCount(0);
+      await expect(mentionRows(popover)).toHaveCount(0);
       emptyBox = await popover.boundingBox();
     } finally {
       release?.();
     }
-    await expect(mentionRows(page)).toHaveCount(8, { timeout: UI_TIMEOUT });
+    await expect(mentionRows(popover)).toHaveCount(8, { timeout: UI_TIMEOUT });
     await expectInsideViewport(page, popover, "plan comment, late results");
 
     // The anchored card's caret leaves less space above than a centered
@@ -691,7 +691,7 @@ test.describe("@-mentions", () => {
     // A short viewport can clip the final row; keyboard navigation must scroll
     // the expanded menu rather than leave that row inaccessible.
     for (let i = 0; i < 7; i++) await page.keyboard.press("ArrowDown");
-    const selected = page.locator("[data-mention-index].sel");
+    const selected = popover.locator("[data-mention-index].sel");
     await expect(selected).toHaveAttribute("data-mention-index", "7");
     await expect(async () => {
       const menuBox = await popover.boundingBox();
@@ -1043,8 +1043,8 @@ test.describe("@-mentions", () => {
     });
     const files = await mockRepoFiles(page, { delay });
     const editor = await openPlanComment(page);
-    const popover = page.getByTestId("mention-popover");
     const card = page.getByTestId("anchored-comment-popover");
+    const popover = card.getByTestId("mention-popover");
     try {
       await page.keyboard.type("#");
       await expect(popover.getByTestId("mention-skeleton")).toBeVisible();

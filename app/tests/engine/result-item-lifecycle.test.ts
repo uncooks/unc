@@ -413,6 +413,7 @@ describe("result-items-cancel-e2e", () => {
 
         const artifactId = ulid();
         await db.insert(artifacts).values({
+          seq: 2,
           id: artifactId,
           taskId: seeded.taskId,
           type: "commit",
@@ -422,6 +423,7 @@ describe("result-items-cancel-e2e", () => {
         });
         const branchArtifactId = ulid();
         await db.insert(artifacts).values({
+          seq: 3,
           id: branchArtifactId,
           taskId: seeded.taskId,
           type: "branch-pushed",
@@ -978,6 +980,7 @@ describe("linked child supporting evidence", () => {
       });
       const artifactId = ulid();
       await db.insert(artifacts).values({
+        seq: 4,
         id: artifactId,
         projectId: parent.projectId,
         taskId: parent.taskId,

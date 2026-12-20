@@ -1013,7 +1013,7 @@ describe("coordination steps", () => {
       });
       const root = await makeRoot(
         script()
-          .turn(addsWorker({ role: "dev", assignments: ["implement"] }))
+          .turn(addsWorker({ agentId: "dev", assignments: ["implement"] }))
           .turn(
             assigns({ worker: "workers.dev[0]", content: "follow up" }),
             asksAgent({ worker: "workers.dev[0]", content: "status?" }),
@@ -1037,7 +1037,7 @@ describe("coordination steps", () => {
           .toBe(["add", "coordinate", "finish", "answer"].indexOf(input) + 1);
       }
       expect(mcp.calls).toEqual([
-        { name: "add_worker", arguments: { role: "dev", n: 1, assignments: ["implement"] } },
+        { name: "add_worker", arguments: { agent_id: "dev", n: 1, assignments: ["implement"] } },
         { name: "assign", arguments: { agent_id: "dev_1", content: "follow up" } },
         { name: "ask_agent", arguments: { agent_id: "dev_1", content: "status?" } },
         { name: "stop_agent", arguments: { agent_id: "dev_1" } },
@@ -1207,7 +1207,7 @@ describe("coordination steps", () => {
       const mcp = await stubMcp(() => reply);
       const root = await makeRoot(
         script()
-          .turn(addsWorker({ role: "dev", assignments: ["implement"] }))
+          .turn(addsWorker({ agentId: "dev", assignments: ["implement"] }))
           .build(),
       );
       const { baseUrl } = await startFake(root, mcp.url);
@@ -1439,7 +1439,11 @@ describe("behavioral case script steps", () => {
     const root = await makeRoot(
       script()
         .turn(
-          callsTool("add_worker", { role: "Dev" }, { expectError: expected, saveAs: "refusal" }),
+          callsTool(
+            "add_worker",
+            { agent_id: "dev" },
+            { expectError: expected, saveAs: "refusal" },
+          ),
           callsTool("read", { ref: bagRef("refusal.error") }),
         )
         .build(),
@@ -1451,7 +1455,7 @@ describe("behavioral case script steps", () => {
     expect(record?.toolCalls).toEqual([
       {
         name: "add_worker",
-        arguments: { role: "Dev" },
+        arguments: { agent_id: "dev" },
         error: `error: ${message}`,
         expectedError: expected,
       },

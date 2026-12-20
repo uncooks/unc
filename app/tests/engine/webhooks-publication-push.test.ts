@@ -54,6 +54,7 @@ async function recordPublicationPush(
 async function seedPr(db: TestDb, s: Awaited<ReturnType<typeof scaffoldTask>>, prNumber: number) {
   const id = ulid();
   await db.insert(artifacts).values({
+    seq: 1,
     id,
     taskId: s.taskId,
     projectId: s.projectId,

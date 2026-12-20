@@ -25,8 +25,8 @@ import {
 import { McpToolError } from "@/server/engine/delivery";
 import { assertForkConfigAvailable } from "@/server/engine/lifecycle";
 import { formatGoalAgentCapRefusal } from "@/server/engine/messages";
+import { roleAgentWireName, roleSlug } from "@/server/ids/wire";
 import {
-  normalizeValidatorRoleSlug,
   resolveValidatorRole,
   validatorAdmissionRefusal,
   type ValidatorRoleTarget,
@@ -409,9 +409,9 @@ export async function acquireValidatorInstance(
         .where(eq(agents.taskId, input.ownerTaskId))
     ).map((row) => row.wireName),
   );
-  const slug = normalizeValidatorRoleSlug(input.prepared.role.name);
+  const slug = roleSlug(input.prepared.role.name);
   let instanceIndex = (last?.value ?? 0) + 1;
-  const wireFor = (index: number) => (index === 1 ? slug : `${slug}_${String(index)}`);
+  const wireFor = (index: number) => roleAgentWireName(slug, index);
   while (taken.has(wireFor(instanceIndex))) instanceIndex += 1;
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Minting runs inside the caller's validation admission transaction under the owner task lock, like the rest of validation-rounds.ts.
   const [row] = await tx

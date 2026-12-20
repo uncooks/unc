@@ -9855,6 +9855,7 @@ describePostgres("runtime socket task-lane commit order", () => {
         .set({ branchName: branch })
         .where(eq(agents.id, Number(owner.agentId)));
       await rig.db.insert(artifacts).values({
+        seq: 1,
         id: crypto.randomUUID(),
         projectId: f.projectId,
         taskId: f.taskId,

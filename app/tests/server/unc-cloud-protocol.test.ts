@@ -348,7 +348,7 @@ async function initialPrompts(task: Awaited<ReturnType<typeof scaffoldTask>>) {
   };
   return [
     await buildCoordinatorInitialPrompt(db(), { ...shared, roleId: task.coordinatorRoleId }),
-    await buildInitialPrompt(db(), { ...shared, roleId: task.workerRoleId }),
+    await buildInitialPrompt(db(), { ...shared, roleId: task.workerRoleId, wireName: "worker" }),
   ];
 }
 

@@ -454,6 +454,7 @@ async function seedTaskArtifacts(
       });
     }
     const commitId = ulid();
+    const commitSeq = ARTIFACT_FIXTURES.length + 1;
     const commitCreatedAt = new Date(
       opts.baseAt.getTime() + (10 + ARTIFACT_FIXTURES.length) * 60_000,
     );
@@ -463,7 +464,7 @@ async function seedTaskArtifacts(
       agentId: opts.agentId,
       type: "commit" as const,
       title: COMMIT_ARTIFACT_FIXTURE.message,
-      seq: null,
+      seq: commitSeq,
       refData: COMMIT_ARTIFACT_FIXTURE,
       createdAt: commitCreatedAt,
     });
@@ -479,6 +480,7 @@ async function seedTaskArtifacts(
         title: COMMIT_ARTIFACT_FIXTURE.message,
         subtitle: COMMIT_ARTIFACT_FIXTURE.branch,
         artifactId: commitId,
+        artifactSeq: commitSeq,
       } as EventPayloadJson,
       createdAt: commitCreatedAt,
     });

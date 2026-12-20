@@ -62,6 +62,7 @@ async function seedPr(
   await connectTestRuntime(db, runtimeId);
   const artifactId = ulid();
   await db.insert(artifacts).values({
+    seq: 1,
     id: artifactId,
     taskId: s.taskId,
     projectId: s.projectId,

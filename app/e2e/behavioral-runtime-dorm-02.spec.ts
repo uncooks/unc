@@ -110,7 +110,7 @@ test("DORM-02 Answer task rests and wakes while parked", async ({ page }, info) 
           .turn(submitsPlan("# Plan\n\nAsk the worker twice and retain the answer conversation."))
           .on(
             PLAN_APPROVED,
-            addsWorker({ role: "worker", assignments: [FIRST] }),
+            addsWorker({ agentId: "worker", assignments: [FIRST] }),
             awaitsRelease(inspectRest, { busy: true, timeoutMs: 120_000 }),
             callsTool("list_agents", {}, { saveAs: "restingAgents" }),
             awaitsRelease(reassign, { busy: true, timeoutMs: 120_000 }),

@@ -314,17 +314,17 @@ describePostgres("task-state owner agent query plans", () => {
   it("bounds newest deliverable and completed-code validation owners by ordered partial indexes", async () => {
     const taskId = await insertTaskWithBaselineState(seeder, fixture, { number: 3 });
     await seeder.query(
-      `INSERT INTO artifacts (id, task_id, type, title, ref_data, created_at)
-       SELECT 'history-artifact-' || n, $1,
+      `INSERT INTO artifacts (id, task_id, seq, type, title, ref_data, created_at)
+       SELECT 'history-artifact-' || n, $1, n,
               CASE WHEN n % 2 = 0 THEN 'commit' ELSE 'pr' END, '', '{}'::jsonb,
               now() - (n * interval '1 second')
          FROM generate_series(1, $2) AS n`,
       [taskId, STOPPED_HISTORY_SIZE],
     );
     await seeder.query(
-      `INSERT INTO artifacts (id, task_id, type, title, ref_data, created_at) VALUES
-       ('latest-code', $1, 'commit', '', '{}'::jsonb, now()),
-       ('latest-pr', $1, 'pr', '', '{}'::jsonb, now())`,
+      `INSERT INTO artifacts (id, task_id, seq, type, title, ref_data, created_at) VALUES
+       ('latest-code', $1, 1, 'commit', '', '{}'::jsonb, now()),
+       ('latest-pr', $1, 2, 'pr', '', '{}'::jsonb, now())`,
       [taskId],
     );
     await seeder.query(

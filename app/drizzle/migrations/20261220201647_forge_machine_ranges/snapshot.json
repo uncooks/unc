@@ -1,9 +1,9 @@
 {
   "version": "8",
   "dialect": "postgres",
-  "id": "3e450ef3-0daa-4117-909a-7892ae42dada",
+  "id": "e646539b-bac0-4f2e-ae7c-664c0a646121",
   "prevIds": [
-    "87ea5059-67f7-450d-8e6c-a9044eb0937c"
+    "ac6d1348-e9d0-4811-8d51-f7e32e20c3e7"
   ],
   "ddl": [
     {
@@ -4413,7 +4413,7 @@
     {
       "type": "integer",
       "typeSchema": null,
-      "notNull": false,
+      "notNull": true,
       "dimensions": 0,
       "default": null,
       "generated": null,
@@ -45325,7 +45325,7 @@
         }
       ],
       "isUnique": true,
-      "where": "\"project_id\" IS NOT NULL AND \"seq\" IS NOT NULL",
+      "where": "\"project_id\" IS NOT NULL",
       "with": "",
       "method": "btree",
       "concurrently": false,

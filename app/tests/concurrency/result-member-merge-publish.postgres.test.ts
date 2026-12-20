@@ -191,6 +191,7 @@ describePostgres("member merge publish races", () => {
       .set({ runtimeId: runtime.runtimeId, branchName: branch })
       .where(eq(agents.id, seeded.coordinator.id));
     await seed.db.insert(artifacts).values({
+      seq: 2,
       id: ulid(),
       projectId: seeded.projectId,
       taskId: seeded.taskId,

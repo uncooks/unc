@@ -110,7 +110,7 @@ test("GOAL-08: The goalie stops its idle worker while a child runs", async ({ pa
                 require_plan_approval: false,
               }),
               awaitsRelease(created, { timeoutMs: 120_000 }),
-              callsTool("add_worker", { role: "dev", n: 1, assignments: [WORKER_TASK] }),
+              callsTool("add_worker", { agent_id: "dev", n: 1, assignments: [WORKER_TASK] }),
               responds("The export child is starting and the worker has the fixture check."),
             )
             .on(FINISHED, responds("The fixture check is done."))

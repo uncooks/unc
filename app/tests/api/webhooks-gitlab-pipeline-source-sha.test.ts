@@ -87,6 +87,7 @@ describe("GitLab merged-results pipeline supersede guard keys on source_sha", ()
       const artifactId = ulid();
       // Head recorded from the MR/push signal = source-branch tip.
       await db.insert(artifacts).values({
+        seq: 1,
         id: artifactId,
         taskId: s.taskId,
         projectId: s.projectId,
@@ -150,6 +151,7 @@ describe("GitLab merged-results pipeline supersede guard keys on source_sha", ()
       await seedProjectGitToken(db, s);
       const artifactId = ulid();
       await db.insert(artifacts).values({
+        seq: 2,
         id: artifactId,
         taskId: s.taskId,
         projectId: s.projectId,

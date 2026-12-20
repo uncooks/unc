@@ -339,7 +339,11 @@ test.describe("DORM-08", () => {
             )
             .on(
               "dorm-08-add-worker",
-              callsTool("add_worker", { role: "dev", n: 1, assignments: ["dorm-08-worker-check"] }),
+              callsTool("add_worker", {
+                agent_id: "dev",
+                n: 1,
+                assignments: ["dorm-08-worker-check"],
+              }),
               responds("Worker assigned."),
             )
             .on(

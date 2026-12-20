@@ -60,6 +60,7 @@ async function seedHeldReviewDream(db: Db, claimAgeMs = 0) {
     .set({ connectionLeaseAt: new Date() })
     .where(eq(runtimes.id, fixture.runtimeId));
   await db.insert(artifacts).values({
+    seq: 1,
     id: crypto.randomUUID(),
     taskId: fixture.taskId,
     agentId: fixture.coordinator.id,
@@ -311,6 +312,7 @@ async function seedSentReviewDream(db: Db) {
     .set({ connectionLeaseAt: new Date() })
     .where(eq(runtimes.id, fixture.runtimeId));
   await db.insert(artifacts).values({
+    seq: 2,
     id: crypto.randomUUID(),
     taskId: fixture.taskId,
     agentId: fixture.coordinator.id,

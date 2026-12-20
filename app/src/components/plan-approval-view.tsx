@@ -34,7 +34,6 @@ import {
   AlertDialog,
   AlertDialogCancel,
   AlertDialogContent,
-  AlertDialogDescription,
   AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
@@ -631,9 +630,6 @@ export function PlanApprovalView({
             <AlertDialogContent ref={dialogRootRef} onKeyDown={dialogNote.onRootKeyDown}>
               <AlertDialogHeader>
                 <AlertDialogTitle>Reject plan</AlertDialogTitle>
-                <AlertDialogDescription>
-                  Feedback is sent to the coordinator when the runtime is connected.
-                </AlertDialogDescription>
               </AlertDialogHeader>
               <Field>
                 <FieldLabel id={`${rejectFieldId}-label`}>Feedback</FieldLabel>
@@ -781,13 +777,6 @@ export function PlanApprovalView({
                 pending: planCommand?.kind === "commentOnPlan" || persisting === "commentOnPlan",
                 onClick: note.runPrimary,
               }}
-              hint={
-                planComments.length === 0
-                  ? bodyView === "new"
-                    ? "Select text to comment."
-                    : "Switch to New to comment."
-                  : undefined
-              }
               disabledReason={note.disabledReason ?? rejectReason}
               disabledReasonId={trayReasonId}
               decisions={

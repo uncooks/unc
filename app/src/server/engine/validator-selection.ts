@@ -24,6 +24,7 @@ import {
 } from "@/server/db/schema";
 import { automaticRecoveryRefusal } from "@/server/db/lifecycle";
 import { McpToolError } from "@/server/engine/delivery";
+import { roleSlug } from "@/server/ids/wire";
 import { lockRuntimeCapacityId } from "@/server/task-state/runtime-capacity";
 import type { Tx } from "@/server/task-state/tx";
 
@@ -55,12 +56,8 @@ export interface ValidatorRoleRefusal {
   eligibleRoles: ValidatorRoleTarget[];
 }
 
-export function normalizeValidatorRoleSlug(name: string): string {
-  return name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "");
-}
+/** Validator role selectors normalize like every other role slug. */
+export const normalizeValidatorRoleSlug = roleSlug;
 
 /**
  * Validator roles a task may run passes with. None for a Manager task: it

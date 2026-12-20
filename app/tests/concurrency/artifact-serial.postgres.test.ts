@@ -62,7 +62,6 @@ describePostgres("project artifact serial under real concurrency", () => {
         },
         { reservation },
       );
-      if (artifact.seq === null) throw new Error("artifact serial missing");
       firstSeq = artifact.seq;
     });
     await taskLocked.wait;
@@ -83,7 +82,6 @@ describePostgres("project artifact serial under real concurrency", () => {
         },
         { reservation },
       );
-      if (artifact.seq === null) throw new Error("artifact serial missing");
       secondSeq = artifact.seq;
     });
 
@@ -96,12 +94,9 @@ describePostgres("project artifact serial under real concurrency", () => {
       .select({ seq: artifacts.seq })
       .from(artifacts)
       .where(eq(artifacts.taskId, taskId));
-    expect(
-      committedArtifacts
-        .map((row) => row.seq)
-        .filter((seq): seq is number => seq !== null)
-        .sort((left, right) => left - right),
-    ).toEqual([1, 2]);
+    expect(committedArtifacts.map((row) => row.seq).sort((left, right) => left - right)).toEqual([
+      1, 2,
+    ]);
   });
 
   it("allocates independent serials in separate projects", async () => {
@@ -184,7 +179,6 @@ describePostgres("project artifact serial under real concurrency", () => {
         },
         { reservation },
       );
-      if (artifact.seq === null) throw new Error("artifact serial missing");
       artifactSeq = artifact.seq;
     });
     await taskLocked.wait;

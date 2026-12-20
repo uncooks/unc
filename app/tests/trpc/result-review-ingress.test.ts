@@ -1,3 +1,4 @@
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { pinnedKey } from "@/server/engine/results/pinned-pr-key";
 import { defaultProjectRemote } from "@/server/git/project-remotes";
 import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
@@ -286,6 +287,7 @@ async function seedCodeResult(
   const artifactId = options?.artifact ? crypto.randomUUID() : null;
   if (artifactId !== null) {
     await db.insert(artifacts).values({
+      seq: 912,
       id: artifactId,
       taskId: seeded.taskId,
       type: "file",
@@ -300,8 +302,8 @@ async function seedCodeResult(
     await seedVerifiedGitCoordinator(db, seeded);
     await db.update(agents).set({ branchName: branch }).where(eq(agents.id, seeded.coordinator.id));
     await db.insert(artifacts).values({
+      ...(await allocateProjectArtifactSerial(db, seeded.taskId)),
       id: sourceArtifactId,
-      projectId: seeded.projectId,
       taskId: seeded.taskId,
       agentId: seeded.coordinator.id,
       type: "commit",
@@ -565,6 +567,7 @@ async function seedRepositoryCodeResult(
   await db.update(agents).set({ branchName: branch }).where(eq(agents.id, seeded.coordinator.id));
   const sourceArtifactId = ulid();
   await db.insert(artifacts).values({
+    seq: 913,
     id: sourceArtifactId,
     projectId: seeded.projectId,
     taskId: seeded.taskId,
@@ -722,6 +725,7 @@ async function seedProposalResult(
     await db.update(agents).set({ branchName: branch }).where(eq(agents.id, seeded.coordinator.id));
     sourceArtifactId = ulid();
     await db.insert(artifacts).values({
+      seq: 914,
       id: sourceArtifactId,
       projectId: seeded.projectId,
       taskId: seeded.taskId,
@@ -6138,6 +6142,7 @@ describe("refused member Result acceptance", () => {
         .where(eq(artifacts.agentId, f.seeded.coordinator.id));
       const workerId = await addWorker(db, f, { state: "unknown", pid: null });
       await db.insert(artifacts).values({
+        seq: 915,
         id: ulid(),
         projectId: f.seeded.projectId,
         taskId: f.seeded.taskId,
@@ -6257,6 +6262,7 @@ describe("refused member Result acceptance", () => {
             .where(eq(artifacts.agentId, f.seeded.coordinator.id));
           const workerId = await addWorker(db, f, { state: "unknown", pid: null });
           await db.insert(artifacts).values({
+            seq: 916,
             id: ulid(),
             projectId: f.seeded.projectId,
             taskId: f.seeded.taskId,

@@ -4002,6 +4002,7 @@ describe("forge frozen ownership and enrichment seams", () => {
     const [row] = await db
       .insert(artifacts)
       .values({
+        seq: 1,
         id: randomUUID(),
         taskId: s.taskId,
         agentId: s.coordinator.id,
@@ -5507,6 +5508,7 @@ describe("forge frozen ownership and enrichment seams", () => {
         withWorker: false,
       });
       await db.insert(artifacts).values({
+        seq: 2,
         id: randomUUID(),
         taskId: other.taskId,
         agentId: other.coordinator.id,
@@ -6670,6 +6672,7 @@ describe("forge activated webhook to task", () => {
     const host = provider === "github" ? "github.com" : "gitlab.com";
     await installLegacyTaskStatusPreset(db, s.taskId, "running");
     await db.insert(artifacts).values({
+      seq: 3,
       id: randomUUID(),
       taskId: s.taskId,
       projectId: s.projectId,
@@ -6825,6 +6828,7 @@ describe("forge activated webhook to task", () => {
     const repo = `https://${provider === "github" ? "github.com" : "gitlab.com"}/acme/api`;
     const artifactId = randomUUID();
     await db.insert(artifacts).values({
+      seq: 4,
       id: artifactId,
       taskId: s.taskId,
       agentId: s.coordinator.id,
@@ -7534,6 +7538,7 @@ describe("forge activated webhook to task", () => {
     await db.insert(projectWakeBots).values({ projectId: s.projectId, entityId });
     if (action === "follow_up") {
       await db.insert(artifacts).values({
+        seq: 5,
         id: randomUUID(),
         taskId: s.taskId,
         agentId: s.coordinator.id,
@@ -9113,6 +9118,7 @@ describe("forge activated webhook to task", () => {
         });
       }
       await db.insert(artifacts).values({
+        seq: 6,
         id: randomUUID(),
         taskId: s.taskId,
         agentId: s.coordinator.id,
@@ -9249,6 +9255,7 @@ describe("forge activated webhook to task", () => {
         });
       const artifactId = randomUUID();
       await db.insert(artifacts).values({
+        seq: 7,
         id: artifactId,
         taskId: s.taskId,
         agentId: s.coordinator.id,
@@ -10129,6 +10136,7 @@ describe("forge activated webhook to task", () => {
         completedAt: new Date(),
       });
       await db.insert(artifacts).values({
+        seq: 8,
         id: randomUUID(),
         taskId: s.taskId,
         projectId: s.projectId,
@@ -10667,6 +10675,7 @@ describe("forge activated webhook to task", () => {
       expect(firstInput?.payload).not.toContain("## Channel attached");
       // Publication records its immutable PR artifact without attaching a conversation.
       await db.insert(artifacts).values({
+        seq: 9,
         id: randomUUID(),
         taskId: s.taskId,
         agentId: s.coordinator.id,
@@ -11203,6 +11212,7 @@ describe("forge activated webhook to task", () => {
   it("does not infer PR ownership from a matching-number artifact without immutable head evidence", async () => {
     await setup();
     await db.insert(artifacts).values({
+      seq: 11,
       id: randomUUID(),
       taskId: s.taskId,
       agentId: s.coordinator.id,

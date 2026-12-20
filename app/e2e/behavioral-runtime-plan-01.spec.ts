@@ -98,7 +98,7 @@ test("PLAN-01 Planning with the user in the loop", async ({ page, browser }, tes
           awaitsRelease(details, { timeoutMs: 120_000 }),
           callsTool(
             "add_worker",
-            { role: "Dev", n: 1, assignments: ["Inspect the tray modules."] },
+            { agent_id: "dev", n: 1, assignments: ["Inspect the tray modules."] },
             { expectError: "plan must be approved by the user before this action is allowed" },
           ),
           awaitsRelease(gated, { timeoutMs: 120_000 }),
@@ -134,7 +134,7 @@ test("PLAN-01 Planning with the user in the loop", async ({ page, browser }, tes
           responds("Plan execution released."),
           awaitsRelease(executionGate, { timeoutMs: 120_000 }),
           addsWorker({
-            role: "Dev",
+            agentId: "dev",
             assignments: ["Inspect the tray modules and report their coverage."],
           }),
           asksUser({
