@@ -26,7 +26,6 @@ import {
   tasks,
   validations,
 } from "@/server/db/schema";
-import { failingCheckNames } from "@/server/engine/ci-failing-check-names";
 import { taskWorkersEngaged } from "@/server/engine/delegated-work";
 import { deliverOrQueueToAgent } from "@/server/engine/delivery";
 import {
@@ -515,22 +514,19 @@ async function failingCi(
   binding: Awaited<ReturnType<typeof readTaskBinding>>,
 ): Promise<{ failingChecks: readonly string[]; firstError: string | undefined } | null> {
   if (binding.kind === "unbound") return null;
-  const [publication] =
-    binding.kind === "pinned"
-      ? await tx
-          .select()
-          .from(resultAttemptPublications)
-          .where(
-            and(
-              eq(resultAttemptPublications.attemptId, attemptId),
-              eq(resultAttemptPublications.taskId, taskId),
-              eq(resultAttemptPublications.projectId, binding.ref.projectId),
-              eq(resultAttemptPublications.provider, binding.verifiedOwner.provider),
-              eq(resultAttemptPublications.baseBranch, binding.baseBranch),
-            ),
-          )
-      : [];
-  if (binding.kind === "pinned" && !publication) return null;
+  const [publication] = await tx
+    .select()
+    .from(resultAttemptPublications)
+    .where(
+      and(
+        eq(resultAttemptPublications.attemptId, attemptId),
+        eq(resultAttemptPublications.taskId, taskId),
+        eq(resultAttemptPublications.projectId, binding.ref.projectId),
+        eq(resultAttemptPublications.provider, binding.verifiedOwner.provider),
+        eq(resultAttemptPublications.baseBranch, binding.baseBranch),
+      ),
+    );
+  if (!publication) return null;
   const [pr] = await tx
     .select({ refData: artifacts.refData, prNumber: artifacts.prNumber, prUrl: artifacts.prUrl })
     .from(artifacts)
@@ -538,29 +534,21 @@ async function failingCi(
       and(
         eq(artifacts.taskId, taskId),
         eq(artifacts.type, "pr"),
-        publication
-          ? and(
-              eq(artifacts.prNumber, publication.providerPullRequestNumber),
-              eq(artifacts.prUrl, publication.providerPullRequestUrl),
-            )
-          : undefined,
+        eq(artifacts.prNumber, publication.providerPullRequestNumber),
+        eq(artifacts.prUrl, publication.providerPullRequestUrl),
       ),
     )
     .orderBy(desc(artifacts.createdAt), desc(artifacts.id))
     .limit(1);
   if (!pr) return null;
   if (
-    binding.kind === "pinned" &&
-    (!publication ||
-      !matchesTaskPr(binding, pr) ||
-      publication.providerPullRequestId !== pr.refData.providerId ||
-      publication.submittedHeadSha !== pr.refData.headSha)
+    !matchesTaskPr(binding, pr) ||
+    publication.providerPullRequestId !== pr.refData.providerId ||
+    publication.submittedHeadSha !== pr.refData.headSha
   )
     return null;
   const ci = deriveCiState(pr.refData);
   if (!ci.hasFailure) return null;
-  const failingChecks = publication
-    ? failingCiCheckNames(pr.refData)
-    : await failingCheckNames(tx, taskId, pr.refData);
+  const failingChecks = failingCiCheckNames(pr.refData);
   return { failingChecks, firstError: ci.errorLines[0] };
 }

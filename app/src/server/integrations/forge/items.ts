@@ -30,7 +30,10 @@ export interface ForgeItemRef {
   number: number;
 }
 type ListInput = ForgeRuntimeOperations["listForgeItems"]["input"];
-type ItemProject = { gitProvider: ForgeProvider | null; repoUrl: string | null };
+interface ItemProject {
+  gitProvider: ForgeProvider | null;
+  repoUrl: string | null;
+}
 
 /** Callers authorize the actor against the project before any provider I/O. */
 export interface ForgeItemsContext {

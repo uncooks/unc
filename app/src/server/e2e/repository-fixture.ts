@@ -31,7 +31,11 @@ export const fixtureRepositoryInput = z.strictObject({
 });
 
 type FixtureRepo = z.infer<typeof fixtureRepositoryInput>;
-type FixtureProject = { accountId: string; projectId: string; actorUserId: string };
+interface FixtureProject {
+  accountId: string;
+  projectId: string;
+  actorUserId: string;
+}
 
 /** A fixture supplies known provider evidence before its runtime becomes reachable. */
 export async function prepareFixtureRepository(

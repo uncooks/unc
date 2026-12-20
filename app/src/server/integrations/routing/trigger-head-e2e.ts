@@ -1,7 +1,10 @@
 import { e2eFixturesEnabled } from "@/lib/e2e-mode";
 import { z } from "zod";
 import { and, eq, isNull } from "drizzle-orm";
-import { projectSubscriptions, projects, projectLoops } from "@/server/db/schema";
+import { projectSubscriptions, projectGitRemotes, projectLoops } from "@/server/db/schema";
+import { repositoryCoordinates } from "@/server/git/repo-url";
+import { matchesClone } from "@/server/git/legacy-authority";
+import { isDeepStrictEqual } from "node:util";
 import { taskCodeTargetSchema } from "@/server/db/json-types";
 import { isEligibleUncUser } from "./eligibility";
 import {
@@ -155,15 +158,42 @@ export function registerTriggerHeadE2eProvider(): void {
           async revalidate(tx, { inbox, revision, prepared }) {
             gate();
             const { target } = payloadSchema.parse(inbox.payload);
-            const [project] = await tx
-              .select()
-              .from(projects)
-              .where(eq(projects.id, revision.projectId))
-              .limit(1);
+            const repository = target.repository;
+            if (repository.forgeRepoId === null)
+              return { refused: "code_target_repository_mismatch" };
+            let origin: string;
+            try {
+              origin = repositoryCoordinates(repository.repoUrl).origin;
+            } catch {
+              return { refused: "code_target_repository_mismatch" };
+            }
+            const r = projectGitRemotes;
+            const rows = await tx
+              .select({
+                repoUrl: r.repoUrl,
+                repoUrlKey: r.repoUrlKey,
+                origin: r.origin,
+                gitProvider: r.gitProvider,
+              })
+              .from(r)
+              .where(
+                and(
+                  eq(r.projectId, revision.projectId),
+                  eq(r.accountId, inbox.accountId),
+                  eq(r.state, "attached"),
+                  eq(r.gitProvider, repository.provider),
+                  eq(r.origin, origin),
+                  eq(r.forgeRepoId, repository.forgeRepoId),
+                  isNull(r.repositoryConflictRevision),
+                ),
+              )
+              .for("share");
+            const matches = rows.filter((row) =>
+              matchesClone(row, repository.repoUrl, repository.provider),
+            );
             if (
-              !project ||
-              project.repoUrl !== target.repository.repoUrl ||
-              project.gitProvider !== target.repository.provider ||
+              matches.length !== 1 ||
+              !isDeepStrictEqual(prepared.repository, repository) ||
               prepared.branch !== target.branch ||
               prepared.headSha !== target.initialHeadSha ||
               prepared.baseBranch !== target.baseBranch

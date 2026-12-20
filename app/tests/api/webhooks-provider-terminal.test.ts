@@ -1,8 +1,11 @@
-import { POST } from "@/app/api/webhooks/[projectId]/route";
+import { POST } from "@/app/api/webhooks/[projectId]/[remoteId]/route";
 import type { JsonObject } from "@/lib/json-value";
 import { encryptAppSecret } from "@/server/app-secrets";
+import { projectGitRemotes, webhookDeliveries } from "@/server/db/schema";
+import { WEBHOOK_EVENTS_VERSION } from "@/server/git/hook-policy";
 import { normalizeProjectWebhook } from "@/server/git/project-webhook-dispatch";
-import type { ProjectWebhookIngestInput } from "@/server/git/webhook-ingest";
+import { remoteHookDelivery } from "@/server/git/remote-hook-delivery";
+import { receiveRemoteWebhook } from "@/server/git/remote-webhook-receiver";
 import {
   parseCommentAddressing,
   parseCommentCommandMention,
@@ -10,101 +13,114 @@ import {
 import { forgePayloadSchema } from "@/server/integrations/forge/contracts";
 import { normalizeGithub } from "@/server/integrations/forge/github/normalize";
 import { normalizeGitlab } from "@/server/integrations/forge/gitlab/normalize";
-import { createHash, createHmac } from "node:crypto";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createHash, createHmac, randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
+import { attachFixtureRepository, scaffoldTask } from "../helpers/fixtures";
 import { FORGE_TIME, forgeContext } from "../helpers/forge-routing";
-const mocks = vi.hoisted(() => ({ getDb: vi.fn(), ingest: vi.fn() }));
-vi.mock("@/server/db/client", () => ({ getDb: mocks.getDb, closeProdPool: vi.fn() }));
-vi.mock("@/server/git/webhook-ingest", () => ({ ingestProjectWebhook: mocks.ingest }));
-vi.mock("@/server/tracing", () => ({
-  withSpan: vi.fn(
-    async (
-      _name: string,
-      _attributes: Record<string, string>,
-      work: (span: { setAttribute: () => void }) => Promise<Response>,
-    ) => work({ setAttribute: vi.fn() }),
-  ),
-}));
 
-const projectId = "provider-terminal-project";
 const secret = "provider-terminal-secret";
 
-function fakeDb(provider: "github" | "gitlab", input: { repoUrl?: string } = {}) {
-  const limit = vi.fn().mockResolvedValue([
-    {
-      id: projectId,
-      webhookSecret: encryptAppSecret(
-        { table: "projects", column: "webhook_secret_ciphertext", rowId: projectId },
-        secret,
-      ),
-      accountId: "provider-terminal-account",
-      gitProvider: provider,
-      repoUrl: input.repoUrl ?? "https://github.com/o/r",
-      forgeRepoId: null,
-    },
-  ]);
-  const execute = vi.fn();
-  return {
-    select: vi.fn(() => ({ from: vi.fn(() => ({ where: vi.fn(() => ({ limit })) })) })),
-    execute,
-  };
-}
-beforeEach(() => {
-  vi.clearAllMocks();
-  mocks.ingest.mockImplementation((_db: object, _input: ProjectWebhookIngestInput) => {
-    return Promise.resolve({ outcome: "done" });
-  });
-});
-
 describe("verified terminal webhook demand", () => {
+  let db: TestDb;
+  let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
+  beforeEach(async () => {
+    ({ db, pglite } = await createTestDatabase());
+  });
+  afterEach(async () => destroyTestDatabase(pglite));
+
+  async function hook(provider: "github" | "gitlab") {
+    const { accountId, projectId } = await scaffoldTask(db, { withWorker: false });
+    const repoUrl = `https://${provider === "github" ? "github.com" : "gitlab.example"}/o/r`;
+    const remote = await attachFixtureRepository(
+      db,
+      { accountId, projectId },
+      {
+        name: "terminal",
+        repoUrl,
+        forgeRepoId: "7",
+      },
+    );
+    const url = `https://unc.test/api/webhooks/${projectId}/${remote.id}`;
+    await db
+      .update(projectGitRemotes)
+      .set({
+        webhookId: "17",
+        webhookCallbackUrl: url,
+        webhookSecret: encryptAppSecret(
+          { table: "project_git_remotes", column: "webhook_secret_ciphertext", rowId: remote.id },
+          secret,
+        ),
+        webhookInstalledGeneration: randomUUID(),
+        webhookRegistrarKind: "git_pat",
+        webhookIntegrationId: "pat",
+        webhookCredentialWitness: {
+          kind: "git_pat",
+          integrationId: "pat",
+          lifecycleRevision: 1,
+          accessRevision: 1,
+          slot: { secretId: "slot", updatedAt: new Date().toISOString(), kid: "kid" },
+        },
+        webhookEventsVersion: WEBHOOK_EVENTS_VERSION,
+      })
+      .where(eq(projectGitRemotes.id, remote.id));
+    const payload =
+      provider === "github"
+        ? {
+            action: "closed",
+            repository: { id: 7, html_url: repoUrl },
+            pull_request: { number: 42, closed_at: "2026-09-06T05:00:00Z" },
+          }
+        : {
+            project: { id: 7, web_url: repoUrl },
+            object_attributes: {
+              iid: 42,
+              state: "closed",
+              action: "close",
+              closed_at: null,
+              updated_at: "2026-09-06 05:00:00 UTC",
+            },
+          };
+    const body = JSON.stringify(payload);
+    const headers: Record<string, string> =
+      provider === "github"
+        ? {
+            "x-github-event": "pull_request",
+            "x-github-delivery": "delivery-42",
+            "x-hub-signature-256": `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`,
+          }
+        : {
+            "x-gitlab-event": "Merge Request Hook",
+            "x-gitlab-event-uuid": "delivery-42",
+            "x-gitlab-token": secret,
+          };
+    return {
+      projectId,
+      remoteId: remote.id,
+      body,
+      request: () => new Request(url, { method: "POST", headers, body }),
+    };
+  }
   it.each(["github", "gitlab"] as const)(
-    "passes the verified %s payload and original authority to atomic ingest",
+    "stores the authenticated %s terminal receipt under the exact remote",
     async (provider) => {
-      const db = fakeDb(provider);
-      mocks.getDb.mockReturnValue(db);
-      const payload =
-        provider === "github"
-          ? { action: "closed", pull_request: { number: 42, closed_at: "2026-09-06T05:00:00Z" } }
-          : {
-              object_attributes: {
-                iid: 42,
-                state: "closed",
-                action: "close",
-                closed_at: null,
-                updated_at: "2026-09-06 05:00:00 UTC",
-              },
-            };
-      const body = JSON.stringify(payload);
-      const headers: Record<string, string> =
-        provider === "github"
-          ? {
-              "x-github-event": "pull_request",
-              "x-github-delivery": "delivery-42",
-              "x-hub-signature-256": `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`,
-            }
-          : {
-              "x-gitlab-event": "Merge Request Hook",
-              "x-gitlab-event-uuid": "delivery-42",
-              "x-gitlab-token": secret,
-            };
-      const response = await POST(
-        new Request(`https://unc.test/api/webhooks/${projectId}`, {
-          method: "POST",
-          headers,
-          body,
-        }),
-        { params: Promise.resolve({ projectId }) },
-      );
-      expect(response.status).toBe(200);
-      expect(mocks.ingest).toHaveBeenCalledWith(
-        db,
-        expect.objectContaining({
-          route: "project",
-          payload,
+      const fixture = await hook(provider);
+      const params = Promise.resolve({ projectId: fixture.projectId, remoteId: fixture.remoteId });
+      expect((await POST(fixture.request(), { params })).status).toBe(200);
+      expect(await (await POST(fixture.request(), { params })).json()).toEqual({
+        status: "duplicate",
+      });
+      expect(await db.select().from(webhookDeliveries)).toMatchObject([
+        {
+          scope: "remote",
+          projectId: fixture.projectId,
+          remoteId: fixture.remoteId,
           deliveryId: "delivery-42",
-          payloadHash: createHash("sha256").update(body).digest("hex"),
-        }),
-      );
+          bodySha256: createHash("sha256").update(fixture.body).digest("hex"),
+          status: "done",
+        },
+      ]);
     },
   );
   it.each([
@@ -136,18 +152,28 @@ describe("verified terminal webhook demand", () => {
       });
     },
   );
-  it("returns 500 when atomic ingest rejects the transaction", async () => {
-    mocks.getDb.mockReturnValue(fakeDb("gitlab"));
-    mocks.ingest.mockRejectedValue(new Error("rollback"));
-    const response = await POST(
-      new Request(`https://unc.test/api/webhooks/${projectId}`, {
-        method: "POST",
-        headers: { "x-gitlab-event": "Merge Request Hook", "x-gitlab-token": secret },
-        body: "{}",
-      }),
-      { params: Promise.resolve({ projectId }) },
+  it("returns 500 and retains the verified terminal receipt for exact retry when admission rolls back", async () => {
+    const { request, projectId, remoteId } = await hook("gitlab");
+    const response = await receiveRemoteWebhook(
+      request(),
+      { kind: "remote", projectId, remoteId },
+      {
+        db,
+        delivery: remoteHookDelivery,
+        upgrade: () => Promise.resolve(),
+        consumer: () => Promise.reject(new Error("rollback")),
+      },
     );
     expect(response.status).toBe(500);
+    expect(await db.select().from(webhookDeliveries)).toMatchObject([
+      {
+        scope: "remote",
+        projectId,
+        remoteId,
+        status: "failed",
+        deliveryId: "delivery-42",
+      },
+    ]);
   });
 });
 

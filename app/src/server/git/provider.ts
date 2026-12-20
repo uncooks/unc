@@ -1643,7 +1643,7 @@ function checkRemoteOperation(
       op.type === "getCommentTarget" ||
       op.type === "getPullRequestTarget" ||
       (!actor && op.type === "listForgeItems" && op.recoveryBranch === undefined) ||
-      (!actor && op.type === "readForgeItem" && op.allowConfidential === false) ||
+      (!actor && op.type === "readForgeItem" && !op.allowConfidential) ||
       op.type === "listOpenPullRequestsByHead" ||
       (op.type === "getCollaboratorPermission" && anchor.provider === "github") ||
       (op.type === "getMemberAccessLevel" && anchor.provider === "gitlab")) &&
