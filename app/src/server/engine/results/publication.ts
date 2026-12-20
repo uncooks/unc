@@ -96,6 +96,7 @@ import { readLifecycleOwnerIds } from "@/server/engine/task-owner-state";
 import { onPinnedRequestReady } from "@/server/git/pr-hooks";
 import type { PullRequestStatus } from "@/server/git/provider-types";
 import { loadCurrentPushId } from "@/server/task-state/effects/current-push";
+import { derivedWireCommandId } from "@/server/runtime/derived-command-id";
 import { RepoRuntimeTargetError, resolveRepoRuntimeTarget } from "@/server/engine/repo-runtime";
 import {
   deferUntilGitPushSettles,
@@ -114,6 +115,7 @@ import {
   pushOutcomeCredentialIdentity,
   type GitPushRequestRow,
   pushFailureCatalogCopy,
+  authorizeRepairedPublicationWriter,
 } from "@/server/engine/git-push-requests";
 import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
 import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
@@ -1818,6 +1820,32 @@ export async function retryResultPublication(
         publisher,
       );
       if (admission?.blocked) return { changed: false as const, blocked: true };
+      if (
+        input.actorUserId &&
+        lockedEffect.state === "dead" &&
+        lockedEffect.resultPublishPushSequence > 0 &&
+        (lockedEffect.lastError === PUBLICATION_WORKFLOW_PERMISSION_REFUSED ||
+          lockedEffect.lastError === PUBLICATION_CREDENTIAL_REJECTED) &&
+        !hasCreateEvidence(lockedEffect)
+      ) {
+        const payload = parsePayload(lockedEffect);
+        const exact = await loadExactPublishOwners(tx, lockedEffect, payload);
+        const previous = lockedEffect.resultPublishPushSequence - 1;
+        if (exact)
+          await authorizeRepairedPublicationWriter(tx, {
+            failedPushId:
+              previous === 0
+                ? payload.runtimeCommandId
+                : derivedWireCommandId(
+                    `result-publish-push:${payload.runtimeCommandId}:${previous}`,
+                  ),
+            nextPushId: await loadCurrentPushId(tx, lockedEffect.id, "result_publish"),
+            effectId: lockedEffect.id,
+            task: exact.task,
+            accountId: exact.project.accountId,
+            sourceSha: payload.submittedHeadSha,
+          });
+      }
       // The gate locks each retained/current cause before this explicit recovery.
       // Cleared links must not keep suppressing this same owner after it is rearmed.
       await tx

@@ -11,6 +11,7 @@ import { findLinkedForgeActor } from "@/server/git/linked-user";
 import { credentialAccounts, users } from "@/server/db/schema";
 import {
   requireRemoteSelection,
+  observeRemoteAutomationAnchor,
   currentRemoteSelection,
   lockRemoteCoverage,
   finishRemoteFence,
@@ -202,6 +203,101 @@ export type GitPushRequestRow = typeof gitPushRequests.$inferSelect;
 export function pinnedFence(row: Pick<GitPushRequestRow, "credentialFence">) {
   const f = row.credentialFence;
   return f && "checkout" in f ? f : null;
+}
+
+function terminalPublicationAccessRefusal(row: GitPushRequestRow) {
+  return (
+    row.origin === "publication" &&
+    row.state === "failed" &&
+    row.completedAt !== null &&
+    row.failureCause !== "runtime_no_report" &&
+    (row.errorClass === "permission_denied" ||
+      row.errorClass === "credential_rejected" ||
+      row.errorClass === "credential_reissue_exhausted")
+  );
+}
+
+/** Called under the exact Result and failed effect locks by the browser Retry command. */
+export async function authorizeRepairedPublicationWriter(
+  tx: Tx,
+  input: {
+    failedPushId: string;
+    nextPushId: string;
+    effectId: string;
+    task: Pick<TaskRow, "id" | "projectId" | "remoteId" | "createdBy">;
+    accountId: string;
+    sourceSha: string;
+  },
+) {
+  const { task } = input;
+  if (!task.remoteId) return;
+  const [failed] = await tx
+    .select()
+    .from(gitPushRequests)
+    .where(eq(gitPushRequests.id, input.failedPushId))
+    .limit(1);
+  const pin = failed && pinnedFence(failed);
+  if (
+    !pin ||
+    !terminalPublicationAccessRefusal(failed) ||
+    failed.ownerEffectId !== input.effectId ||
+    failed.taskId !== task.id ||
+    failed.projectId !== task.projectId ||
+    pin.sourceSha !== input.sourceSha ||
+    pin.actorId !== task.createdBy
+  )
+    return;
+  const anchor = await observeRemoteAutomationAnchor(tx, {
+    accountId: input.accountId,
+    projectId: task.projectId,
+    remoteId: task.remoteId,
+  });
+  if (!anchor) return;
+  await tx
+    .update(gitPushRequests)
+    .set({
+      credentialFence: {
+        ...pin,
+        explicitPublicationRetry: { pushId: input.nextPushId, anchor },
+      },
+    })
+    .where(and(eq(gitPushRequests.id, failed.id), eq(gitPushRequests.state, "failed")));
+}
+
+async function repairedPublicationWriterAuthorized(
+  db: AppDbOrTx,
+  row: GitPushRequestRow,
+  anchor: RemoteAnchor,
+  pin: NonNullable<ReturnType<typeof pinnedFence>>,
+) {
+  if (row.origin !== "publication" || !row.ownerEffectId) return false;
+  const [failed] = await db
+    .select()
+    .from(gitPushRequests)
+    .where(
+      and(
+        eq(gitPushRequests.ownerEffectId, row.ownerEffectId),
+        sql`${gitPushRequests.credentialFence}->'explicitPublicationRetry'->>'pushId' = ${row.id}`,
+      ),
+    )
+    .limit(1);
+  const retained = failed && pinnedFence(failed);
+  const authorization = retained?.explicitPublicationRetry;
+  if (!failed || !retained || !authorization) return false;
+  return (
+    terminalPublicationAccessRefusal(failed) &&
+    failed.taskId === row.taskId &&
+    failed.projectId === row.projectId &&
+    failed.repoUrl === row.repoUrl &&
+    failed.branch === row.branch &&
+    failed.defaultBranch === row.defaultBranch &&
+    failed.codeTargetEpoch === row.codeTargetEpoch &&
+    failed.expectedRemoteHeadSha === row.expectedRemoteHeadSha &&
+    retained.actorId === pin.actorId &&
+    retained.sourceSha === pin.sourceSha &&
+    sameCheckoutGeneration(retained.checkout, pin.checkout) &&
+    isDeepStrictEqual({ ...authorization.anchor, defaultBranch: row.defaultBranch }, anchor)
+  );
 }
 
 // Each pinned reservation freezes its task base.
@@ -1578,6 +1674,7 @@ async function driveGitPushInner(
     ? (resolvedCredentialIdentity(candidateCredential) ?? row.credentialIdentity)
     : null;
   if (pin && !pinnedIdentity) throw new CoverageChangedError();
+  let repairedWriter = false;
   if (pin && row.ownerEffectId && !row.command) {
     // A retry is still the same writer's operation, including the grant behind a linked probe.
     const [prior] = await db
@@ -1601,11 +1698,17 @@ async function driveGitPushInner(
       if (
         !witness ||
         witness.actorId !== pin.actorId ||
-        !checkoutMatches(witness.checkout, pin.checkout) ||
-        !isDeepStrictEqual(witness.generation, pin.generation) ||
-        !isDeepStrictEqual(prior.credentialIdentity, pinnedIdentity)
+        !checkoutMatches(witness.checkout, pin.checkout)
       )
         throw new CoverageChangedError();
+      if (
+        !isDeepStrictEqual(witness.generation, pin.generation) ||
+        !isDeepStrictEqual(prior.credentialIdentity, pinnedIdentity)
+      ) {
+        repairedWriter =
+          !!anchor && (await repairedPublicationWriterAuthorized(db, row, anchor, pin));
+        if (!repairedWriter) throw new CoverageChangedError();
+      }
     }
   }
   const externalAdmission = pinnedIdentity
@@ -1759,6 +1862,14 @@ async function driveGitPushInner(
         return null;
       if (current?.state !== "dispatching" || current.ownerEffectId !== row.ownerEffectId)
         return null;
+      if (
+        repairedWriter &&
+        (!pin ||
+          !anchor ||
+          !(await replacementOwnerMatches(tx, current)) ||
+          !(await repairedPublicationWriterAuthorized(tx, current, anchor, pin)))
+      )
+        throw new CoverageChangedError();
       if (
         current.sendAttempts > 0 &&
         (current.origin === "ssh" || !current.command || legacyPushCommand(current))
