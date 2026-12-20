@@ -55,12 +55,11 @@ describe("project-description", () => {
     afterAll(async () => destroyTestDatabase(pglite));
 
     it("creates, reads, edits, and whitespace-clears a repo-less project description", async () => {
-      const created = await caller.project.createForAccount({
+      const created = await caller.projectRemotes.createForAccount({
         accountId,
         slug: "described",
         description: "  Shared product context  ",
       });
-      expect(created?.description).toBe("Shared product context");
       expect((await caller.project.get({ id: created?.id ?? "" })).description).toBe(
         "Shared product context",
       );
@@ -79,14 +78,16 @@ describe("project-description", () => {
 
     it("accepts 333 characters, rejects 334 atomically, and fences membership", async () => {
       expect(PROJECT_DESCRIPTION_MAX).toBe(333);
-      const created = await caller.project.createForAccount({
+      const created = await caller.projectRemotes.createForAccount({
         accountId,
         slug: "description-bound",
         description: "x".repeat(PROJECT_DESCRIPTION_MAX),
       });
-      expect(created?.description).toHaveLength(PROJECT_DESCRIPTION_MAX);
+      expect((await caller.project.get({ id: created.id })).description).toHaveLength(
+        PROJECT_DESCRIPTION_MAX,
+      );
       await expect(
-        caller.project.createForAccount({
+        caller.projectRemotes.createForAccount({
           accountId,
           slug: "description-over-cap",
           description: "y".repeat(PROJECT_DESCRIPTION_MAX + 1),
@@ -107,7 +108,7 @@ describe("project-description", () => {
     });
 
     it("keeps a legacy long description readable until explicitly shortened or cleared", async () => {
-      const created = await caller.project.createForAccount({
+      const created = await caller.projectRemotes.createForAccount({
         accountId,
         slug: "legacy-description",
       });
@@ -133,7 +134,10 @@ describe("project-description", () => {
     });
 
     it("validates, reads, and resets branch name templates atomically", async () => {
-      const created = await caller.project.createForAccount({ accountId, slug: "branch-template" });
+      const created = await caller.projectRemotes.createForAccount({
+        accountId,
+        slug: "branch-template",
+      });
       const id = created?.id ?? "";
       expect((await caller.project.get({ id })).branchNameTemplate).toBeNull();
       const valid = [
@@ -180,7 +184,7 @@ describe("project-description", () => {
 
     it("keeps repository columns all-or-none when description is supplied", async () => {
       await expect(
-        caller.project.createForAccount({
+        caller.projectRemotes.createForAccount({
           accountId,
           slug: "partial-repo",
           description: "context",
