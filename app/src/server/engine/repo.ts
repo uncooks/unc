@@ -1,64 +1,9 @@
-import { effectiveGitRepoUrl, sameRepositoryUrl } from "@/server/git/repo-url";
-import { getColumns, sql } from "drizzle-orm";
-import { projects, type GitProvider } from "@/server/db/schema";
-import {
-  canonicalVerifiedForgeOrigin,
-  verifiedRepositoryOwnerSchema,
-  type VerifiedRepositoryOwner,
-} from "@/server/git/verified-repository-owner";
-import { SECRET_NAMES, secretExistsSql } from "@/server/kbs/secrets-store";
+import type { projects, GitProvider } from "@/server/db/schema";
+import type { VerifiedRepositoryOwner } from "@/server/git/verified-repository-owner";
+
 export { isRepoNotReadyError, RepoNotReadyError } from "@/server/git/repo-not-ready";
-import { connectionReadySql, effectiveForgeRepoIdSql } from "@/server/git/connection";
 
-/**
- * Project metadata with PAT presence and connection readiness computed by the
- * database. `connectionReady` is the readiness policy of `git/connection.ts`.
- */
-export function projectRepoSelection() {
-  return {
-    ...getColumns(projects),
-    hasGitToken: secretExistsSql("project", sql`projects.id`, SECRET_NAMES.gitToken),
-    connectionReady: connectionReadySql(),
-    effectiveForgeRepoId: effectiveForgeRepoIdSql(),
-  };
-}
-/** Exactly the `ConnectionProjectInput` columns: connection resolution and repository repair. */
-export function connectionProjectSelection() {
-  return {
-    id: projects.id,
-    accountId: projects.accountId,
-    repoUrl: projects.repoUrl,
-    defaultBranch: projects.defaultBranch,
-    gitProvider: projects.gitProvider,
-    forgeRepoId: projects.forgeRepoId,
-    hasGitToken: secretExistsSql("project", sql`${projects.id}`, SECRET_NAMES.gitToken),
-  };
-}
-export type RepoProject = typeof projects.$inferSelect & {
-  hasGitToken: boolean;
-  connectionReady: boolean;
-  effectiveForgeRepoId: string | null;
-};
-
-export function projectGitRoute(
-  project: Pick<RepoProject, "repoUrl" | "gitProvider" | "effectiveForgeRepoId">,
-  frozenOwner?: VerifiedRepositoryOwner,
-): { repoUrl: string; verifiedOwner: VerifiedRepositoryOwner } | null {
-  if (!project.repoUrl || !project.gitProvider) return null;
-  try {
-    const repoUrl = effectiveGitRepoUrl(project.repoUrl);
-    const parsed = verifiedRepositoryOwnerSchema.safeParse({
-      provider: project.gitProvider,
-      forgeOrigin: canonicalVerifiedForgeOrigin(repoUrl, project.gitProvider),
-      repositoryId: project.effectiveForgeRepoId ?? frozenOwner?.repositoryId,
-    });
-    if (!parsed.success) return null;
-    if (frozenOwner && !gitOwnersMatch(parsed.data, frozenOwner)) return null;
-    return { repoUrl, verifiedOwner: parsed.data };
-  } catch {
-    return null;
-  }
-}
+export type RepoProject = typeof projects.$inferSelect;
 
 export function gitOwnersMatch(
   left: VerifiedRepositoryOwner | undefined,
@@ -73,23 +18,6 @@ export function gitOwnersMatch(
   );
 }
 
-type ProjectRepositoryIdentity = Pick<RepoProject, "repoUrl" | "gitProvider" | "forgeRepoId">;
-
-/** A discovered forge id refines the identity of an unchanged repository URL. */
-export function isSameProjectRepository(
-  snapshot: ProjectRepositoryIdentity,
-  current: ProjectRepositoryIdentity,
-): boolean {
-  return (
-    current.repoUrl !== null &&
-    snapshot.repoUrl !== null &&
-    snapshot.gitProvider !== null &&
-    sameRepositoryUrl(current.repoUrl, snapshot.repoUrl, snapshot.gitProvider) &&
-    current.gitProvider === snapshot.gitProvider &&
-    (snapshot.forgeRepoId === null || current.forgeRepoId === snapshot.forgeRepoId)
-  );
-}
-
 export const taskDeliverableEnum = ["code", "answer"] as const;
 
 /** A project that is known to have a repository. */
@@ -97,25 +25,6 @@ export interface RepoConfig {
   repoUrl: string;
   defaultBranch: string;
   gitProvider: GitProvider;
-}
-
-/**
- * The metadata and readiness projection accepted by repo checks.
- *
- * The metadata columns, PAT presence and readiness are required on
- * purpose. If `gitProvider` were optional, a caller that selected only the three
- * text columns would still compile and `hasRepo` would answer `false` for a
- * perfectly repo-backed project — silently degrading it to a repo-less spawn.
- * Making it required turns that mistake into a compile error at the select.
- */
-export interface MaybeRepoProject {
-  id?: string;
-  slug?: string;
-  repoUrl: string | null;
-  hasGitToken: boolean;
-  connectionReady: boolean;
-  defaultBranch: string | null;
-  gitProvider: GitProvider | null;
 }
 
 /**
@@ -131,20 +40,4 @@ export class RepoRequiredError extends Error {
     );
     this.name = "RepoRequiredError";
   }
-}
-
-/**
- * Narrow a project's repo metadata to non-null, or throw `RepoRequiredError`.
- * All three are required together: a clone with no default branch has nothing
- * to cut a worktree from, and no provider means no REST API to open a PR/MR
- * against. Credentials are checked separately from the repository coordinates.
- */
-export function requireRepo(
-  project: Pick<MaybeRepoProject, "repoUrl" | "defaultBranch" | "gitProvider" | "slug" | "id">,
-): RepoConfig {
-  const { repoUrl, defaultBranch, gitProvider } = project;
-  if (!repoUrl || !defaultBranch || !gitProvider) {
-    throw new RepoRequiredError(project.slug ?? project.id ?? "(unknown)");
-  }
-  return { repoUrl, defaultBranch, gitProvider };
 }
