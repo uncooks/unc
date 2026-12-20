@@ -13,7 +13,7 @@ import {
   openVerificationLink,
   seedAuthUserAndOrg,
 } from "./helpers/seed-auth-user";
-import { scriptForgeIdentity } from "./helpers/fake-forge-oauth";
+import { registerGithubInstallation, scriptForgeIdentity } from "./helpers/fake-forge-oauth";
 import { connectFakeRuntime } from "./helpers/fake-runtime";
 import {
   startFakeGitLabProvider,
@@ -1069,7 +1069,11 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     );
     await capture("onboarding-git-link-error");
     await page.reload();
-    await scriptForgeIdentity(page, { ...identity, login: "onboarding-owner" });
+    await scriptForgeIdentity(page, {
+      ...identity,
+      login: "onboarding-owner",
+      additionalInstallationId: 43,
+    });
     await page.getByRole("button", { name: "Reconnect GitHub", exact: true }).click();
     await expect(
       page.getByRole("button", { name: "Install on GitHub", exact: true }),
@@ -1079,7 +1083,7 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     const connect = page.getByTestId("settings-github-app-connect");
     await expect(connect).toBeVisible();
     await expect(connect.getByRole("button", { name: "Cancel", exact: true })).toHaveCount(0);
-    await expect(connect.getByRole("radio")).toBeChecked();
+    await expect(connect.locator('input[value="42"]')).toBeChecked();
     expect(
       (
         await client.directory.listAccountIntegrations.query({
@@ -1094,6 +1098,59 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     );
     await expect(page).toHaveURL(/\/onboarding$/);
     await page.reload();
+    await expect(page.getByTestId("onboarding-github-installed")).toBeVisible();
+    await expect(gitContinue).toBeEnabled();
+
+    const installation = {
+      installationId: 42,
+      repositories: [{ id: 1, fullName: "e2e-owner/web-app" }],
+    };
+    const installed = async () =>
+      (await client.directory.listAccountIntegrations.query({ accountId })).filter(
+        (row) => row.provider === "github_app",
+      );
+    const [original] = await installed();
+    if (!original) throw new Error("Missing GitHub installation");
+    await registerGithubInstallation({
+      ...installation,
+      permissions: { contents: "write", metadata: "read" },
+    });
+    await client.accountGithubApp.refreshCoverage.mutate({ integrationId: original.id });
+    await registerGithubInstallation({
+      installationId: 43,
+      repositories: [{ id: 3, fullName: "e2e-other/other" }],
+      permissions: { contents: "write", metadata: "read", workflows: "write" },
+    });
+    const connections = count("accountGithubApp.connectInstallation");
+    const deniedCoverage = page.waitForResponse(
+      (response) =>
+        procedures(response.request()).includes("projectRemotes.coverage") && response.ok(),
+    );
+    await page.goto("/onboarding?githubApp=connect&installationId=43");
+    expect(await (await deniedCoverage).text()).toContain("Workflows write");
+    await expect(connect.locator('input[value="43"]')).toBeChecked();
+    await expect(gitContinue).toBeDisabled();
+    expect(count("accountGithubApp.connectInstallation")).toBe(connections);
+    expect(await installed()).toHaveLength(1);
+    await page.getByTestId("settings-github-app-connect-submit").click();
+    await expect(page).toHaveURL(/\/onboarding$/);
+    expect(await installed()).toHaveLength(2);
+    await expect(page.getByRole("alert").filter({ hasText: "Workflows write" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Install on GitHub", exact: true })).toHaveCount(
+      0,
+    );
+    await expect(gitContinue).toBeDisabled();
+    await registerGithubInstallation({
+      ...installation,
+      permissions: { contents: "write", metadata: "read", workflows: "write" },
+    });
+    const refreshRequest = page.waitForRequest((sent) =>
+      procedures(sent).includes("accountGithubApp.refreshCoverage"),
+    );
+    await page.getByRole("button", { name: "Refresh installation" }).click();
+    expect((await refreshRequest).postDataJSON()).toMatchObject({
+      "0": { json: { integrationId: original.id } },
+    });
     await expect(page.getByTestId("onboarding-github-installed")).toBeVisible();
     await expect(gitContinue).toBeEnabled();
     await repoInput.fill(resumeRepo);

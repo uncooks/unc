@@ -24,7 +24,11 @@ Removal and tenant deletion share the same owner locks as admission and dispatch
 
 Removal preflight is advisory, read-only and safe to poll. An authorized Remove request begins retirement under the account, project and exact remote fences. It transfers installed and attempt evidence to cleanup; provider work does not run inside the owner-write transaction. After leases and blockers clear, an authorized retry can finalize the locked settled row. Keep evidence and retry time while pending. Report possible provider orphans in the response and authorized settings history.
 
-For deployment, rehearse a matched stopped restore with the normal migration runner. Before reopening writes verify signed delivery on both route forms, atomic installation fanout with a failure at the last write, exact replay after changing the default, scoped retries and revocation, guarded tenant deletion, and registered cleanup expiry. An operator never activates an alternative route or worker model.
+## Hook rehearsal cases
+
+In an isolated rehearsal, exercise signed delivery on both route forms, atomic installation fanout with a failure at the last write, exact replay after changing the default, scoped retries and revocation, guarded tenant deletion, and registered cleanup expiry.
+
+These cases are not deployment gates. The [clean-stop migration runbook](../../../scripts/task-repository-cutover.md) is the sole deployment sequence.
 
 ## Live lock and call map
 

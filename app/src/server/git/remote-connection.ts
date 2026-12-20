@@ -158,7 +158,7 @@ export interface RemoteSelection {
   startPatVersions?: StartPatVersions;
 }
 interface Result {
-  missingAppPermissions?: string[];
+  deniedApp?: { integrationId: string; permissions: string[] };
   view: ProjectConnectionView;
   selection: RemoteSelection | null;
   patOwnerEmail: string | null;
@@ -253,7 +253,7 @@ function eligible(
   row: Row,
   target: Target,
   purpose: RemoteAnchor["purpose"],
-  reportMissing?: (permissions: string[]) => void,
+  reportMissing?: (app: NonNullable<Result["deniedApp"]>) => void,
 ): RemoteSelection | null {
   const {
     integrationId,
@@ -305,7 +305,7 @@ function eligible(
       return null;
     const missing = missingPushPermissions(permissions);
     if (missing.length) {
-      reportMissing?.(missing);
+      reportMissing?.({ integrationId, permissions: missing });
       return null;
     }
     anchor.installationId = row.externalId;
@@ -472,7 +472,7 @@ function decide(rows: Row[], purpose: RemoteAnchor["purpose"]): Result | null {
   const repoOrigin = legacy ? repositoryCoordinates(repoUrl).origin : first.origin;
   const native = new Map<string, RemoteSelection>();
   const pats: RemoteSelection[] = [];
-  const deniedApps: string[][] = [];
+  const deniedApps: NonNullable<Result["deniedApp"]>[] = [];
   for (const row of rows) {
     const match = eligible(
       legacy ? { ...row, repoUrl, origin: repoOrigin } : row,
@@ -527,7 +527,7 @@ function decide(rows: Row[], purpose: RemoteAnchor["purpose"]): Result | null {
       : undefined;
   return {
     target,
-    missingAppPermissions:
+    deniedApp:
       !remoteId && !projectId && native.size === 0 && deniedApps.length === 1
         ? deniedApps[0]
         : undefined,
@@ -664,7 +664,12 @@ export async function remoteConnections(
         : r.view.warnings;
     return {
       ...r.view,
-      ...(r.missingAppPermissions ? { missingAppPermissions: r.missingAppPermissions } : {}),
+      ...(r.deniedApp
+        ? {
+            missingAppPermissions: r.deniedApp.permissions,
+            appRefreshIntegrationId: r.deniedApp.integrationId,
+          }
+        : {}),
       problems,
       warnings,
       ready: r.view.ready && !blocked,

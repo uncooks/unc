@@ -20403,16 +20403,20 @@ describePostgres("account Git PAT authority races", () => {
     expect(covered).toMatchObject({
       ready: false,
       kind: null,
+      integrationId: null,
       missingAppPermissions: ["Workflows write"],
+      appRefreshIntegrationId: "90",
     });
     expect(other).toMatchObject({ ready: false });
     expect(other).not.toHaveProperty("missingAppPermissions");
+    expect(other).not.toHaveProperty("appRefreshIntegrationId");
     await writer.query(
       `UPDATE account_integrations SET config=jsonb_set(config,'{capabilities,checkedAt}','"2001-01-01T00:00:00Z"') WHERE id='90'`,
     );
     const [stale] = await remoteConnections(reader.db, [request]);
     expect(stale).toMatchObject({ ready: false });
     expect(stale).not.toHaveProperty("missingAppPermissions");
+    expect(stale).not.toHaveProperty("appRefreshIntegrationId");
   });
 
   it("excludes stale App push permissions before ranking and at the final fence", async () => {

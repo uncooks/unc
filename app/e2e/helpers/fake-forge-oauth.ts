@@ -18,6 +18,7 @@ const identitySchema = z.object({
   verified: z.boolean().default(true),
   refuse: z.boolean().default(false),
   githubInstallationId: z.number().int().positive().default(42),
+  additionalInstallationId: z.number().int().positive().optional(),
 });
 export type FakeForgeIdentity = z.input<typeof identitySchema>;
 const permissionLevelSchema = z.enum(["read", "write"]);
@@ -357,6 +358,14 @@ export async function startFakeForgeOAuth(caDirectory: string, port = 0, callbac
                     id: identity.githubInstallationId,
                     account: { login: "e2e-owner", type: "Organization" },
                   },
+                  ...(identity.additionalInstallationId
+                    ? [
+                        {
+                          id: identity.additionalInstallationId,
+                          account: { login: "e2e-other", type: "Organization" },
+                        },
+                      ]
+                    : []),
                 ],
               },
         );

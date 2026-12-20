@@ -1,6 +1,6 @@
 # Remote coverage handoff
 
-Repository configuration, transport and automation use exact attachments owned by the account and project. See [Remote hook integration and cutover](remote-hook-cutover.md) for hook wiring, offline evidence and deployment.
+Repository configuration, transport and automation use exact attachments owned by the account and project. See [Repository hooks and custody](remote-hook-cutover.md) for hook wiring, offline evidence and rehearsal cases.
 
 - Follow the [repository migration runbook](../../../scripts/task-repository-cutover.md) for the joint protocol 36 release.
 - The registered `remote-app-permission-refresh` job schedules installation reconciliation when GitHub App permission evidence is older than 16 hours, including for quiet installations. No separate operator schedule is needed. The worker uses the stored permission timestamp (`permissionsCheckedAt` or `checkedAt`), not `coverageSyncedAt`; evidence that reaches the 24-hour deadline removes the App from selection.
@@ -122,7 +122,7 @@ The served `appRouter.projectRemotes` exposes the repository API. It does not de
 
 Establish reachable bases from frozen evidence for the pinned repository (PR target or goal source where applicable), never later defaults. Keep unverifiable history blocked. Verify seeded task pins. Require remote-aware execution, policy, task setup, hook reconciliation and Forge consumers. All claim writers (including linked execution/resume, cleanup and provider queues) must lock project before remote/task and recheck attachment. Under the account coverage fence, block removal for the exact intake or frozen selected/continuation attachment across pending transport and taskless routing, undrained mail (original and winning edit sources plus the actual destination), staged observations, and unresolved dispatch or reconciliation. Disconnect stops new authority; it does not cancel those obligations or block unrelated siblings. Hook teardown runs in stages: commit the retiring state with frozen cleanup evidence, let the dedicated worker settle it, and finalize only after a locked settled read. Settings must not perform background or provider teardown themselves. Project and organization hard deletion check hook teardown and runtime cleanup across every remote (including non-default) and retained cleanup authority before irreversible work. Do not cascade away unresolved ownership.
 
-## Browser behavior and release checks
+## Browser behavior and verification
 
 - **Form ownership.** Before a probe result or confirmed write is applied, verify that its form, draft and route are still current. Do not send a write after navigation or a draft change. The server independently rechecks membership, repository identity and authority. Non-Git project settings remain on `project.update`; its input does not accept repository fields.
 - **Account PATs.** Ordinary forms never ask for a token. A PAT reaches a project through account PAT management with an explicit grant. The Connection Open action focuses the account integration named by the remote. Onboarding sends the sealed token only for the PAT source.

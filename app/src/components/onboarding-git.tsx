@@ -137,6 +137,45 @@ function clearGithubConnectParams(params: URLSearchParams) {
   nextParams.delete("linkError");
   return nextParams.size ? `/onboarding?${nextParams.toString()}` : "/onboarding";
 }
+function GithubPermissionNotice({
+  integrationId,
+  permissions,
+  refresh,
+}: {
+  integrationId: string;
+  permissions: readonly string[];
+  refresh: () => Promise<void>;
+}) {
+  const requestErrorMessage = useRequestErrorMessage();
+  const sync = trpc.accountGithubApp.refreshCoverage.useMutation({ onSettled: refresh });
+  const failure = requestErrorMessage(sync.error);
+  return (
+    <div className="flex flex-col items-start gap-2">
+      <p role="alert" className="text-13 text-t3">
+        This GitHub App covers the repository but needs {permissions.join(", ")}. Ask the App owner
+        to request these permissions and the installation owner to approve them on GitHub. Then
+        refresh the installation here.
+      </p>
+      <button
+        type="button"
+        className="btn btn-ghost"
+        disabled={sync.isPending}
+        onClick={() => {
+          sync.mutate({ integrationId });
+        }}
+      >
+        <RefreshCw width={14} height={14} />
+        Refresh installation
+      </button>
+      {failure ? (
+        <p role="alert" className="text-13 text-destructive">
+          {failure}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 function GithubPanel({
   accountId,
   outcome,
@@ -155,7 +194,7 @@ function GithubPanel({
   const requestErrorMessage = useRequestErrorMessage();
   const params = useSearchParams();
   const router = useRouter();
-  const [connecting, setConnecting] = useState(params.get("githubApp") === "connect");
+  const [connecting, setConnecting] = useState(false);
   const config = trpc.instanceAdmin.githubApp.get.useQuery();
   const status = trpc.accountGithubApp.installStatus.useQuery({ accountId });
   const integrations = trpc.directory.listAccountIntegrations.useQuery({ accountId });
@@ -219,7 +258,7 @@ function GithubPanel({
       </p>
     ) : null;
   }
-  if (connecting)
+  if (connecting || params.get("githubApp") === "connect")
     return (
       <GithubAppConnectSubview
         onboarding
@@ -608,8 +647,9 @@ export function OnboardingGit({
     { refetchOnMount: "always" },
   );
   const [repoUrl, setRepoUrl] = useState(initialDraft.repoUrl);
+  const connectReturn = params.get("githubApp") === "connect";
   const [selection, setSelection] = useState<Source | null>(() =>
-    params.get("githubApp") === "connect" &&
+    connectReturn &&
     safeOnboardingRepositoryUrl(initialDraft.repoUrl) &&
     isGithubOrigin(new URL(initialDraft.repoUrl).origin)
       ? "github"
@@ -1200,15 +1240,18 @@ export function OnboardingGit({
                         />
                       )
                     ) : row.key === "github" ? (
-                      coverage.pending && params.get("githubApp") !== "connect" ? (
+                      coverage.pending && !connectReturn ? (
                         <SettingsLoading />
-                      ) : activeSource === "github" && coverage.missingAppPermissions ? (
-                        <p role="alert" className="text-13 text-t3">
-                          This GitHub App covers the repository but needs{" "}
-                          {coverage.missingAppPermissions.join(", ")}. Ask the App owner to request
-                          these permissions and approve the update on GitHub, then refresh the
-                          installation in Integrations.
-                        </p>
+                      ) : !connectReturn &&
+                        activeSource === "github" &&
+                        coverage.missingAppPermissions &&
+                        coverage.appRefreshIntegrationId ? (
+                        <GithubPermissionNotice
+                          key={coverage.appRefreshIntegrationId}
+                          integrationId={coverage.appRefreshIntegrationId}
+                          permissions={coverage.missingAppPermissions}
+                          refresh={coverageRefresh}
+                        />
                       ) : (
                         <GithubPanel
                           accountId={accountId}
