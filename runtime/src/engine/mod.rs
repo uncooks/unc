@@ -23071,17 +23071,22 @@ esac
         let scratch = roots.agents.path().join("42/scratch");
         std::fs::create_dir_all(&scratch).unwrap();
         std::fs::write(scratch.join("owned"), b"owned").unwrap();
-        let other = roots.worktrees.path().join("other/9");
-        std::fs::create_dir_all(&other).unwrap();
+        let (url, owner, binding, other) = init_export_git_checkout(&engine, &AgentId::new("9"));
+        let verify_other = || {
+            let store = roots.repo_store.lookup(&binding).unwrap().unwrap();
+            roots
+                .repo_store
+                .verify_workspace(&store, &other)
+                .unwrap()
+                .identity()
+                .unwrap()
+        };
+        let original = verify_other();
         let mut signals = engine.subscribe_signals();
         let error = engine
             .handle_command(Command::RemoveWorktree {
-                repo_url: Some("https://example.com/o/elsewhere".into()),
-                verified_owner: Some(crate::types::VerifiedRepoOwner {
-                    provider: crate::types::GitProviderKind::Gitlab,
-                    forge_origin: "https://example.com".into(),
-                    repository_id: "88".into(),
-                }),
+                repo_url: Some(url),
+                verified_owner: Some(owner),
                 worktree_path: scratch.to_str().unwrap().to_owned(),
                 expected_agent_id: None,
                 expected_execution_generation: None,
@@ -23094,7 +23099,7 @@ esac
             "RemoveWorktree scratch is not a Git checkout"
         );
         assert_eq!(std::fs::read(scratch.join("owned")).unwrap(), b"owned");
-        assert!(other.exists());
+        assert_eq!(verify_other(), original);
         assert!(matches!(
             signals.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
@@ -23108,7 +23113,7 @@ esac
             .await
             .unwrap();
         assert!(!scratch.exists());
-        assert!(other.exists());
+        assert_eq!(verify_other(), original);
     }
 
     #[tokio::test]

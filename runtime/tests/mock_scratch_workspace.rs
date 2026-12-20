@@ -376,8 +376,8 @@ async fn teardown_removes_the_scratch_workspace() {
     .expect("RemoveWorktree (no repoUrl) on a scratch workspace");
     assert!(!orphan.exists());
 
-    // (c,d) A Git binding cannot authorize scratch deletion, whether
-    // or not the hinted repository exists. Retry without Git authority.
+    // (c,d) Neither an absent store nor an unregistered legacy bare
+    // authorizes scratch deletion. Retry without Git authority.
     let bare = repos_dir.path().join(format!(
         "{}.git",
         unc_runtime::repo::normalize_repo_name("https://example.com/o/live")
