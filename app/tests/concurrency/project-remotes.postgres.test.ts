@@ -5412,12 +5412,17 @@ describePostgres("project remote storage", () => {
       coverage,
       task,
       branch,
-      /** The pinned first start's branch check, its rule read through `rules`. */
+      /** The selected branch guard, with its signing read held by the test. */
       start(rules: ReturnType<typeof heldRuleProvider>) {
         vi.spyOn(remoteCredentials, "createSelectedBranchProvider").mockImplementationOnce(
           async (db, selection, recipe) => ({
             anchor: (await selectBranchProvider(db, selection, recipe)).anchor,
-            provider: rules.provider,
+            provider: {
+              ...rules.provider,
+              checkStartBranch: () => {
+                throw new Error("Expected the selected branch guard");
+              },
+            },
           }),
         );
         return checkSelectedBaseBranch(starter.db, selected);
