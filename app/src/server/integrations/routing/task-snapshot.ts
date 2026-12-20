@@ -31,27 +31,21 @@ export async function readRoutingTaskSnapshot(tx: Tx, task: RoutingTask): Promis
   const coordinator = await getCoordinatorAgentForTask(tx, task.id);
   const executionRepo = coordinator?.executionRepo;
   const binding = await readTaskBinding(tx, task);
-  const baseBranch =
-    task.baseBranch ??
-    (binding.kind === "legacy" && binding.hasRepository ? binding.summary.defaultBranch : null);
-  const verified =
-    binding.kind === "legacy" ||
-    (binding.kind === "pinned" &&
-      executionRepo &&
-      pinnedRepositoryMatchesSnapshot(binding, executionRepo));
   return {
     id: task.number,
     ref: formatTaskRef(row.projectSlug, task.number),
     title: task.title,
     kind: task.kind,
     source: task.source,
-    ...(verified &&
+    ...(binding.kind === "pinned" &&
+    executionRepo &&
+    pinnedRepositoryMatchesSnapshot(binding, executionRepo) &&
     coordinator?.branchName &&
     executionRepo?.kind === "git" &&
     !executionRepo.readOnly
       ? { branch: coordinator.branchName }
       : {}),
-    ...(baseBranch !== null ? { baseBranch } : {}),
+    ...(task.baseBranch !== null ? { baseBranch: task.baseBranch } : {}),
     user: formatUserWire(row.user),
     ...(row.workflow !== null ? { workflow: row.workflow } : {}),
   };

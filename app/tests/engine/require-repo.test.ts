@@ -1,7 +1,6 @@
 import { repositoryRepairResetSelector } from "@/server/external-failure/cause";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
-import { projectGitRemotes, projectLinks, projects, secrets } from "@/server/db/schema";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { projectGitRemotes, projectLinks, projects } from "@/server/db/schema";
 import { taskCodeTargetSchema } from "@/server/db/json-types";
 import {
   resolveNewReadOnlyExecutionTarget,
@@ -17,21 +16,17 @@ import {
   assertLockedTaskExecutionRepository,
   readPinnedRepositoryReadiness,
   readTaskExecutionRepository,
-  TaskRepositoryExecutionHeld,
   TaskRepositoryUnavailable,
   type TaskExecutionRepositoryInput,
 } from "@/server/git/task-repository";
 import {
   isSameProjectRepository,
-  buildSpawnGitConfig,
   hasRepo,
-  projectRepoSelection,
   requireRepo,
-  RepoNotReadyError,
   RepoRequiredError,
 } from "@/server/engine/repo";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
-import { seedAccount, seedProjectGitToken } from "../helpers/secrets";
+import { seedAccount } from "../helpers/secrets";
 
 const full = {
   id: "prj_1",
@@ -56,7 +51,7 @@ const missingRepoFields = [{ repoUrl: null }, { defaultBranch: null }, { gitProv
 describe("pinned task execution repository", () => {
   let db: TestDb;
   let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
-  const project = { id: "pinned-project", accountId: "pinned-account", repoUrl: full.repoUrl };
+  const project = { id: "pinned-project", accountId: "pinned-account" };
   const owner = { accountId: project.accountId, projectId: project.id };
   const attempt = {
     id: "task",
@@ -84,21 +79,26 @@ describe("pinned task execution repository", () => {
     await db.insert(projects).values({ ...project, slug: project.id });
   });
   afterEach(async () => {
-    vi.unstubAllEnvs();
     await destroyTestDatabase(pglite);
   });
 
-  it("holds converted Git while disabled but preserves legacy and ordinary scratch", async () => {
-    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "0");
+  it("admits scratch without remote history and refuses missing pins without substituting defaults", async () => {
     await expect(readTaskExecutionRepository(db, attempt, project)).resolves.toEqual({
-      kind: "legacy",
+      kind: "scratch",
     });
     const row = await insertRemote("origin", remote.forgeRepoId, remote.repoUrl);
+    await expect(readTaskExecutionRepository(db, attempt, project)).rejects.toBeInstanceOf(
+      TaskRepositoryUnavailable,
+    );
     await expect(
       readTaskExecutionRepository(db, { ...attempt, remoteId: row.id }, project),
-    ).rejects.toBeInstanceOf(TaskRepositoryExecutionHeld);
+    ).resolves.toMatchObject({
+      kind: "pinned",
+      ref: { remoteId: row.id },
+    });
+    await db.transaction((tx) => retireProjectRemote(tx, row, "retiring"));
     await expect(readTaskExecutionRepository(db, attempt, project)).rejects.toBeInstanceOf(
-      TaskRepositoryExecutionHeld,
+      TaskRepositoryUnavailable,
     );
     await expect(
       readTaskExecutionRepository(db, { ...attempt, deliveryCode: "not_required" }, project),
@@ -106,7 +106,6 @@ describe("pinned task execution repository", () => {
   });
 
   it("keeps the pin across a default switch, but rejects drift, retirement and a missing base", async () => {
-    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const a = await insertRemote("origin", remote.forgeRepoId, remote.repoUrl);
     const b = await insertRemote("other", "13", "https://github.com/o/another");
     const task = { ...attempt, remoteId: a.id };
@@ -144,7 +143,6 @@ describe("pinned task execution repository", () => {
   });
 
   it("admits a migrated absent-ID PR target including Other, not an explicit conflict", async () => {
-    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const remoteId = legacyOriginId(owner);
     await db.insert(projectGitRemotes).values({
       ...remote,
@@ -201,11 +199,6 @@ describe("pinned task execution repository", () => {
       sourceProjectId: host.id,
       targetProjectId: project.id,
     });
-    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "0");
-    await expect(resolveNewReadOnlyExecutionTarget(db, host.id, project.id)).rejects.toBeInstanceOf(
-      TaskRepositoryExecutionHeld,
-    );
-    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const first = await resolveNewReadOnlyExecutionTarget(db, host.id, project.id);
     await db.transaction((tx) => setDefaultProjectRemote(tx, b));
     const retained = await resolveStoredReadOnlyExecutionTarget(db, host.id, first.snapshot);
@@ -261,146 +254,6 @@ describe("hasRepo", () => {
       expect(hasRepo({ ...full, ...missing })).toBe(false);
     }
     expect(hasRepo(repoLess)).toBe(false);
-  });
-});
-
-describe("buildSpawnGitConfig", () => {
-  let db: TestDb;
-  let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
-  let envelope: Awaited<ReturnType<typeof seedProjectGitToken>>["envelope"];
-  const user = { id: "spawn-user", name: "joe", email: "a@example.com", gitEmail: null };
-
-  beforeEach(async () => {
-    ({ db, pglite } = await createTestDatabase());
-    await seedAccount(db, { id: "repo-account", slug: "repo-account" });
-    await db.insert(projects).values({
-      id: full.id,
-      slug: full.slug,
-      accountId: "repo-account",
-      repoUrl: full.repoUrl,
-      defaultBranch: full.defaultBranch,
-      gitProvider: full.gitProvider,
-    });
-    ({ envelope } = await seedProjectGitToken(db, {
-      accountId: "repo-account",
-      projectId: full.id,
-      plaintext: "synthetic-repo-token",
-    }));
-  });
-  afterEach(async () => destroyTestDatabase(pglite));
-
-  it("selects every project column together with credential presence and the effective forge repository id", async () => {
-    const [project] = await db.select().from(projects).where(eq(projects.id, full.id));
-    const [projection] = await db
-      .select(projectRepoSelection())
-      .from(projects)
-      .where(eq(projects.id, full.id));
-    expect(projection).toEqual({
-      ...project,
-      hasGitToken: true,
-      connectionReady: true,
-      effectiveForgeRepoId: null,
-    });
-    await db.delete(secrets).where(eq(secrets.scopeId, full.id));
-    const [withoutCredential] = await db
-      .select(projectRepoSelection())
-      .from(projects)
-      .where(eq(projects.id, full.id));
-    expect(withoutCredential).toEqual({
-      ...project,
-      hasGitToken: false,
-      connectionReady: false,
-      effectiveForgeRepoId: null,
-    });
-  });
-
-  it("forwards the persisted envelope and keeps plaintext out of storage and the command", async () => {
-    const cfg = await buildSpawnGitConfig(db, full, {
-      worktree: (repo) => ({ type: "Branch", parentBranch: repo.defaultBranch, branch: "b" }),
-      user,
-      wireName: "coordinator",
-    });
-    expect(cfg).toEqual({
-      authScheme: "github_token",
-      repoUrl: full.repoUrl,
-      gitToken: envelope,
-      coverageFence: null,
-      worktree: { type: "Branch", parentBranch: "main", branch: "b" },
-      userName: "joe [@coordinator]",
-      userEmail: "a@example.com",
-    });
-    const rows = await db.select().from(secrets).where(eq(secrets.scopeId, full.id));
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({
-      kid: envelope.kid,
-      ciphertext: `${envelope.enc}.${envelope.ct}`,
-    });
-    expect(JSON.stringify({ cfg, rows })).not.toContain("synthetic-repo-token");
-  });
-
-  it("prefers the user's git email", async () => {
-    const cfg = await buildSpawnGitConfig(db, full, {
-      worktree: () => ({ type: "Detached", parentBranch: "main" }),
-      user: { ...user, gitEmail: "git@example.com" },
-      wireName: "manager",
-    });
-    expect(cfg?.userEmail).toBe("git@example.com");
-  });
-
-  it("omits identity when there is no user row", async () => {
-    const cfg = await buildSpawnGitConfig(db, full, {
-      worktree: () => ({ type: "Detached", parentBranch: "main" }),
-      user: undefined,
-      wireName: "manager",
-    });
-    expect(cfg?.userName).toBeUndefined();
-    expect(cfg?.userEmail).toBeUndefined();
-  });
-
-  it("returns null for incomplete repositories without invoking the worktree callback", async () => {
-    let called = 0;
-    for (const project of [
-      repoLess,
-      ...missingRepoFields.map((missing) => ({ ...full, ...missing })),
-    ]) {
-      expect(
-        await buildSpawnGitConfig(db, project, {
-          worktree: () => {
-            called += 1;
-            return { type: "Detached", parentBranch: "main" };
-          },
-          user,
-          wireName: "manager",
-        }),
-      ).toBeNull();
-    }
-    expect(called).toBe(0);
-  });
-
-  it("rejects a stale readiness projection after the secret is deleted", async () => {
-    await db.delete(secrets).where(eq(secrets.scopeId, full.id));
-    await expect(
-      buildSpawnGitConfig(db, full, {
-        worktree: () => ({ type: "Detached", parentBranch: "main" }),
-        user,
-        wireName: "manager",
-      }),
-    ).rejects.toThrow(RepoNotReadyError);
-  });
-
-  it("refuses a repository project whose connection is not ready, with the problem copy", async () => {
-    await db.delete(secrets).where(eq(secrets.scopeId, full.id));
-    await expect(
-      buildSpawnGitConfig(
-        db,
-        { ...full, hasGitToken: false, connectionReady: false },
-        {
-          worktree: () => ({ type: "Detached", parentBranch: "main" }),
-          user,
-          wireName: "manager",
-        },
-      ),
-    ).rejects.toThrow(/Nothing can clone or push to this repository/);
   });
 });
 

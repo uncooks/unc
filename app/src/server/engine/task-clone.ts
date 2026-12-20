@@ -24,7 +24,7 @@ import {
 import type { AppDb } from "@/server/db/client";
 import { allocateProjectOwnedSerial, lockProjectInsertFence } from "@/server/engine/serials";
 import { isUniqueViolation } from "@/server/db/errors";
-import { projects, tasks, uploads } from "@/server/db/schema";
+import { tasks, uploads } from "@/server/db/schema";
 import { extractUploadIds, rewriteUploadMentions } from "@/server/engine/uploads";
 import {
   createTaskWithLifecycle,

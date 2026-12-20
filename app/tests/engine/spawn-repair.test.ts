@@ -414,7 +414,7 @@ beforeEach(() => {
 });
 
 /** A task whose worker was pre-created and has never spawned. */
-async function scaffoldNeverSpawnedWorker(db: AppDb): Promise<ScaffoldResult> {
+async function scaffoldNeverSpawnedWorker(db: AppDb, repository?: false): Promise<ScaffoldResult> {
   const { runtimeId } = await createTestRuntime(db, { accountId: "acct" });
   await db
     .update(runtimes)
@@ -438,7 +438,7 @@ async function scaffoldNeverSpawnedWorker(db: AppDb): Promise<ScaffoldResult> {
   vi.mocked(authorityForRuntime).mockImplementation((candidate) =>
     candidate === runtimeId ? sessionAuthority(runtimeId, "spawn-repair-connection", 1) : null,
   );
-  const s = await scaffoldTask(db, { withWorker: true, workerState: "unknown" });
+  const s = await scaffoldTask(db, { withWorker: true, workerState: "unknown", repository });
   await seedVerifiedGitTaskAgents(db, s);
   const probe = vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(function (
     this: RuntimeGitProvider,
@@ -733,7 +733,7 @@ describe("legacy parked resume", () => {
         repositorySelection: "selected",
       });
       try {
-        const f = await scaffoldNeverSpawnedWorker(db);
+        const f = await scaffoldNeverSpawnedWorker(db, false);
         if (!f.worker) throw new Error("Missing validator");
         const id = f.worker.id;
         const [rt] = await db
@@ -741,7 +741,6 @@ describe("legacy parked resume", () => {
           .from(runtimes)
           .where(eq(runtimes.activeConnectionId, "spawn-repair-connection"));
         if (!rt) throw new Error("Missing runtime");
-        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
         const effectiveRepoUrl = "https://github.com/o/pinned";
         const defaultPort =
           mode === "default-port" || mode === "ordered-wakes" || mode.startsWith("sibling-");

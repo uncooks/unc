@@ -3,7 +3,7 @@ import { acquireGoalChildEntry } from "./goal-child-entry";
 import { TRPCError } from "@trpc/server";
 import { eq, inArray } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
-import { projects, taskStates, tasks } from "@/server/db/schema";
+import { taskStates, tasks } from "@/server/db/schema";
 import { finalizeCancel } from "@/server/engine/goal-terminal-cascade";
 import { readCancelRoundOwnerTaskIds } from "@/server/engine/validation-rounds";
 import { NormalWorkPreparationChangedError } from "@/server/db/normal-work-authority";
