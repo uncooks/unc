@@ -1,3 +1,4 @@
+import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import type { PullRequestStatus } from "@/server/git/schemas";
 import { appRouter } from "@/server/trpc/router";
 import { submitResult } from "@/server/engine/results/service";
@@ -49,7 +50,6 @@ import {
 import { lockNormalWorkProjects } from "@/server/db/normal-work-authority";
 import { startProjectHardDeletion } from "@/server/engine/hard-delete";
 import {
-  deleteOrAcceptHardDeletion,
   loadAccountDeletionOutcomes,
   loadProjectDeletionOutcomes,
   requestHardDeletion,
@@ -984,7 +984,7 @@ describePostgres("provider dispatch leases and hard deletion", () => {
   }
 
   const deleteProject = (db: AppDb, s: { accountId: string; projectId: string; userId: string }) =>
-    deleteOrAcceptHardDeletion(db, {
+    createRepositoryDeletion(db).remove({
       target: { kind: "project", accountId: s.accountId, projectId: s.projectId },
       actorUserId: s.userId,
       forceAbandonSlackCanvases: false,
@@ -992,7 +992,7 @@ describePostgres("provider dispatch leases and hard deletion", () => {
     });
 
   const deleteAccount = (db: AppDb, s: { accountId: string; userId: string }) =>
-    deleteOrAcceptHardDeletion(db, {
+    createRepositoryDeletion(db).remove({
       target: { kind: "account", accountId: s.accountId },
       actorUserId: s.userId,
       forceAbandonSlackCanvases: false,
@@ -1105,7 +1105,7 @@ describePostgres("provider dispatch leases and hard deletion", () => {
     const read = effectRead(first.db, s.projectId, ref);
     await runtime.entered;
     await expect(
-      deleteOrAcceptHardDeletion(second.db, {
+      createRepositoryDeletion(second.db).remove({
         target: { kind: "project", accountId: s.accountId, projectId: s.projectId },
         actorUserId: s.userId,
         forceAbandonSlackCanvases: true,
@@ -1117,7 +1117,7 @@ describePostgres("provider dispatch leases and hard deletion", () => {
       `member-${s.projectId}@example.test`,
     ]);
     await expect(
-      deleteOrAcceptHardDeletion(second.db, {
+      createRepositoryDeletion(second.db).remove({
         target: { kind: "project", accountId: s.accountId, projectId: s.projectId },
         actorUserId: `member-${s.projectId}`,
         forceAbandonSlackCanvases: false,

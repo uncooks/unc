@@ -1,3 +1,4 @@
+import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { fixtureGitProbe, seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
 import { AUTO_START_MAX } from "@/server/engine/auto-start-budget";
@@ -22,7 +23,7 @@ import {
   currentPublicationBatch,
   publishInPublicationBatch,
 } from "@/server/replica/publication-batch";
-import { requestHardDeletion, deleteOrAcceptHardDeletion } from "@/server/engine/hard-deletion";
+import { requestHardDeletion } from "@/server/engine/hard-deletion";
 import { executeSpawnWorker } from "@/server/engine/lifecycle";
 import { tryAutoRespawn } from "@/server/engine/lifecycle";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
@@ -588,7 +589,7 @@ describePostgres("agent spawn claim uniqueness", () => {
           );
           expect(active).toEqual([{ count: 0 }]);
         }
-        expect(await deleteOrAcceptHardDeletion(second.db, deletion)).toEqual({
+        expect(await createRepositoryDeletion(second.db).remove(deletion)).toEqual({
           status: "deleted",
         });
         expect(

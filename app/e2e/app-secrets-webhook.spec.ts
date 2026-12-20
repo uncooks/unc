@@ -6,7 +6,6 @@ import { expectAppSecretEnvelope } from "./helpers/app-secrets";
 import { startFakeGitLabProvider } from "./helpers/fake-gitlab";
 import { createGitLabWebhooks } from "./helpers/gitlab-webhooks";
 import { loginViaApi } from "./helpers/login";
-import { sealForAccount } from "./helpers/sealed-secrets";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { createTrpcClient } from "./helpers/trpc-client";
 
@@ -36,18 +35,16 @@ test("GitLab registration stores ciphertext and verifies deliveries with the sav
       capabilities: [],
       results: { ProviderOp: fakeGitLabRuntimeResults(provider) },
     });
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.e2e.seedRepositoryProject.mutate({
       accountId: seed.organizationId,
       slug: `kms-hook-${unique}`,
-      repoUrl: provider.repoUrl,
-      defaultBranch: "main",
-      gitProvider: "gitlab",
-      gitToken: await sealForAccount(
-        client,
-        seed.organizationId,
-        "loopback-fixture-token",
-        provider.repoUrl,
-      ),
+      repo: {
+        repoUrl: provider.repoUrl,
+        defaultBranch: "main",
+        gitProvider: "gitlab",
+        forgeRepoId: "1",
+        gitToken: "loopback-fixture-token",
+      },
     });
     if (!project) throw new Error("Project creation failed");
     const hooks = createGitLabWebhooks({ provider, baseURL });

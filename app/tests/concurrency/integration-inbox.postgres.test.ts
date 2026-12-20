@@ -1,3 +1,4 @@
+import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { attachTestRemote } from "../helpers/postgres-task-state";
 import { setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { fixtureCredentials, insertFixtureCredential } from "../helpers/fixture-authority";
@@ -39,7 +40,6 @@ import {
   lockIdentityHoldGroup,
   resumeIdentityHolds,
 } from "@/server/integrations/routing/identity-holds";
-import { deleteProjectRows } from "@/server/engine/hard-deletion";
 import { createDocumentAsHuman } from "@/server/engine/documents";
 import { armTaskInputMailbox, drainTaskInputMailbox } from "@/server/integrations/routing/mailbox";
 import { channelLogicalKey } from "@/server/integrations/routing/channels";
@@ -4169,9 +4169,11 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     let held = true;
     firstQueries.length = 0;
     secondQueries.length = 0;
-    const deleting = deleteProjectRows(first.db, {
-      accountId: f.accountId,
-      projectId: f.projectId,
+    const deleting = createRepositoryDeletion(first.db).remove({
+      target: { kind: "project", accountId: f.accountId, projectId: f.projectId },
+      actorUserId: f.userId,
+      forceAbandonSlackCanvases: false,
+      forceAbandonSlackTokens: false,
     });
     const deletionObserved = Promise.allSettled([deleting]);
     let publication: ReturnType<typeof caller.publish> | undefined;
@@ -9728,7 +9730,12 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
           throw new Error("Deferral did not discover its durable recipient");
         }),
       ]);
-      await deleteProjectRows(second.db, { projectId: s.projectId, accountId: s.accountId });
+      await createRepositoryDeletion(second.db).remove({
+        target: { kind: "project", accountId: s.accountId, projectId: s.projectId },
+        actorUserId: s.userId,
+        forceAbandonSlackCanvases: false,
+        forceAbandonSlackTokens: false,
+      });
       release.release();
       await process;
       expect(await deadlockCount(env, [first, second])).toBe(before);

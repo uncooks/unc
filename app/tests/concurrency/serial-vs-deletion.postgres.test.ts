@@ -34,7 +34,6 @@ import {
 } from "@/server/db/wave1-deletion";
 import { createDocumentAsHuman, mcpCreateDocument } from "@/server/engine/documents";
 import { createRemoteDeletion } from "@/server/engine/remote-deletion";
-import { deleteOrAcceptHardDeletion } from "@/server/engine/hard-deletion";
 import { allocateProjectOwnedSerial } from "@/server/engine/serials";
 import * as authorityGates from "@/server/runtime/authority-gate";
 import { useFakeContentionClock } from "../helpers/contention-clock";
@@ -416,7 +415,7 @@ describePostgres("entity serial writers against project deletion", () => {
 
       trace.start();
       await expect(
-        deleteOrAcceptHardDeletion(deleter.db, {
+        createRepositoryDeletion(deleter.db).remove({
           target: { kind: "account", accountId: fixture.accountId },
           actorUserId: fixture.userId,
           forceAbandonSlackCanvases: false,

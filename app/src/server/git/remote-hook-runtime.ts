@@ -1,4 +1,6 @@
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
+import { timestamptzArg } from "@/server/db/clock-arg";
+import { dbNow } from "@/server/db/sql-clock";
 import { replyDeletionDemand } from "@/server/integrations/forge/deletion-replies";
 import { runtimeInAccountSql } from "@/server/runtime/ownership";
 import { REPOSITORY_BOUND_HOOKS_CAPABILITY as capability } from "@/server/runtime/protocol";
@@ -8,6 +10,22 @@ import { resolveRemoteHookCleanupWitness } from "./remote-hook-dispatch";
 import { remoteHookRuntimeDemand } from "./remote-hook-jobs";
 
 const witness = { resolveCleanupWitness: resolveRemoteHookCleanupWitness };
+
+/** A negative skips credential and deletion-proof reads on ordinary hosted polls. */
+export function remoteHookCandidateSql(runtimeId: string | SQL, now?: Date | SQL): SQL<boolean> {
+  const clock = now === undefined ? dbNow() : timestamptzArg(now);
+  return sql<boolean>`EXISTS (SELECT 1 FROM runtimes sender WHERE sender.id = ${runtimeId}
+    AND ((${capability} = ANY(sender.capabilities) AND (
+      EXISTS (SELECT 1 FROM project_hook_reconciles h JOIN project_git_remotes r ON r.id = h.remote_id
+        WHERE (h.due_at <= ${clock} OR h.claim_token IS NOT NULL) AND ${runtimeInAccountSql("sender", sql`r.account_id`)})
+      OR EXISTS (SELECT 1 FROM project_hook_cleanups h JOIN project_git_remotes r ON r.id = h.remote_id
+        WHERE ((h.completed_at IS NULL AND (h.due_at <= ${clock} OR h.claim_token IS NOT NULL))
+          OR h.provider_dispatch_lease_until > ${clock}) AND ${runtimeInAccountSql("sender", sql`r.account_id`)})
+      OR EXISTS (SELECT 1 FROM project_webhook_registrations h JOIN project_git_remotes r ON r.id = h.remote_id
+        WHERE h.provider_dispatch_lease_until > ${clock} AND ${runtimeInAccountSql("sender", sql`r.account_id`)})
+    )) OR EXISTS (SELECT 1 FROM hard_deletion_requests d WHERE d.blocked_reason IS NULL
+      AND ${runtimeInAccountSql("sender", sql`d.account_id`)})))`;
+}
 
 export async function remoteHookDemand(tx: Tx, runtimeId: string, now: Date, quiet: boolean) {
   const candidates = await tx.execute<{

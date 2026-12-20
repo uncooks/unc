@@ -1,4 +1,3 @@
-import { sealForAccount } from "./helpers/sealed-secrets";
 /**
  * Verification spec: the setup view's Base branch field writes ONCE
  * per settled value, and silently.
@@ -198,13 +197,16 @@ test.describe("task setup: base branch auto-save", () => {
 
     // A repoUrl is what puts the Base branch row on the page at all
     // (`showGitControls` / `showCodeSetup`).
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.e2e.seedRepositoryProject.mutate({
       accountId: seed.organizationId,
       slug: `branch-${unique}`,
-      repoUrl: "https://github.com/torvalds/linux",
-      defaultBranch: "master",
-      gitProvider: "github",
-      gitToken: await sealForAccount(client, seed.organizationId, "test-placeholder-token"),
+      repo: {
+        repoUrl: "https://github.com/torvalds/linux",
+        defaultBranch: "master",
+        gitProvider: "github",
+        forgeRepoId: "1",
+        gitToken: "test-placeholder-token",
+      },
     });
     if (!project) throw new Error("Failed to create project");
     projectId = project.id;
@@ -966,7 +968,7 @@ test.describe("task setup: base branch with several remotes", () => {
   let seed: Awaited<ReturnType<typeof seedAuthUserAndOrg>>;
   let projectId = "";
   let singleProjectId = "";
-  let legacyProjectId = "";
+  let noGitProjectId = "";
   const workflowFor = new Map<string, string>();
   let workflowId = "";
   let goalWorkflowId = "";
@@ -1116,20 +1118,16 @@ test.describe("task setup: base branch with several remotes", () => {
     const client = await apiClient(page);
     const unique = `${String(Date.now()).slice(-8)}${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
     const createProject = async (slug: string) => {
-      const project = await client.project.createForAccount.mutate({
+      const project = await client.projectRemotes.createForAccount.mutate({
         accountId: seed.organizationId,
         slug,
-        repoUrl: "https://github.com/org/repo",
-        defaultBranch: "main",
-        gitProvider: "github",
-        gitToken: await sealForAccount(client, seed.organizationId, "test-placeholder-token"),
       });
       if (!project) throw new Error("Failed to create project");
       return project.id;
     };
     projectId = await createProject(`pair-${unique}`);
     singleProjectId = await createProject(`single-${unique}`);
-    legacyProjectId = await createProject(`legacy-${unique}`);
+    noGitProjectId = await createProject(`no-git-${unique}`);
     const bare = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `bare-${unique}`,
@@ -1175,7 +1173,7 @@ test.describe("task setup: base branch with several remotes", () => {
       files: ["README.md"],
     });
 
-    for (const target of [projectId, singleProjectId, legacyProjectId, bareProjectId]) {
+    for (const target of [projectId, singleProjectId, noGitProjectId, bareProjectId]) {
       const role = await client.role.create.mutate({
         projectId: target,
         name: "Coordinator",
@@ -1209,7 +1207,7 @@ test.describe("task setup: base branch with several remotes", () => {
       projectId,
       taskId: await createCodeTask(client, { projectId, workflowId, title: "Probe" }),
     });
-    expect(setup).toMatchObject({ legacy: false, remoteId: originId, baseBranch: "main" });
+    expect(setup).toMatchObject({ remoteId: originId, baseBranch: "main" });
     expect(setup.remotes.map(({ name, webUrl, isDefault }) => [name, webUrl, isDefault])).toEqual([
       ["another", "https://github.com/org/another", false],
       ["origin", "https://github.com/org/repo", true],
@@ -1550,24 +1548,22 @@ test.describe("task setup: base branch with several remotes", () => {
         singleOriginId,
       );
 
-      // No remote at all: today's row, today's unscoped reads.
-      const legacyTask = await createCodeTask(client, {
-        projectId: legacyProjectId,
-        workflowId: workflowFor.get(legacyProjectId) ?? "",
+      // A repository-less task has no branch controls or provider reads.
+      const noGitTask = await createCodeTask(client, {
+        projectId: noGitProjectId,
+        workflowId: workflowFor.get(noGitProjectId) ?? "",
         title: "No remote",
       });
       expect(
-        await client.task.repositorySetup.query({ projectId: legacyProjectId, taskId: legacyTask }),
-      ).toMatchObject({ legacy: true, remotes: [] });
-      await openSetup(page, legacyTask);
-      await expect(page.getByTestId("task-setup-base-branch")).toHaveText("main", {
-        timeout: 20_000,
-      });
+        await client.task.repositorySetup.query({ projectId: noGitProjectId, taskId: noGitTask }),
+      ).toMatchObject({ remotes: [] });
+      await openSetup(page, noGitTask);
+      await expect(page.getByTestId("task-setup-base-branch")).toHaveCount(0);
       await expect(page.getByTestId("task-setup-base-pair")).toHaveCount(0);
       await expect(page.getByTestId("task-setup-base-remote")).toHaveCount(0);
       // The other task's page can still have a read on its way: only this
       // task's reads count.
-      expect(stub.reads.filter((read) => read.scope.taskId === legacyTask)).toEqual([]);
+      expect(stub.reads.filter((read) => read.scope.taskId === noGitTask)).toEqual([]);
     } finally {
       await stub.dispose();
     }
@@ -3269,13 +3265,9 @@ test.describe("task setup: a goal's new base branch through the real router", ()
       "long",
     ]) {
       const single = name === "single" || name === "empty";
-      const project = await client.project.createForAccount.mutate({
+      const project = await client.projectRemotes.createForAccount.mutate({
         accountId: seed.organizationId,
         slug: `policy-${name}-${unique}`,
-        repoUrl: single ? bUrl() : aUrl(),
-        defaultBranch: single ? "develop" : "main",
-        gitProvider: "github",
-        gitToken: await sealForAccount(client, seed.organizationId, "test-placeholder-token"),
       });
       if (!project) throw new Error("Failed to create project");
       const attach = (remote: string, repoUrl: string, branch: string, forgeRepoId: string) =>
@@ -3353,7 +3345,7 @@ test.describe("task setup: a goal's new base branch through the real router", ()
       projectId: journey.projectId,
       taskId: probe,
     });
-    expect(setup).toMatchObject({ legacy: false, remoteId: journey.aRemoteId, baseBranch: "main" });
+    expect(setup).toMatchObject({ remoteId: journey.aRemoteId, baseBranch: "main" });
     expect(
       setup.remotes
         .map(({ name, ready, isDefault, defaultBranch }) => ({

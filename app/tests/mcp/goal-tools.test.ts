@@ -1,3 +1,4 @@
+import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import {
   fixtureGitProbe,
@@ -29,7 +30,6 @@ import {
   saveDocumentAsHuman,
 } from "@/server/engine/documents";
 import { RESULT_ACCEPT_PENDING_MESSAGE } from "@/server/engine/messages";
-import { deleteProjectRows } from "@/server/engine/hard-deletion";
 import {
   seedPendingDecisionFinding,
   decideOpenFindingsAsCoordinator,
@@ -8462,7 +8462,12 @@ describe("collab child creation and setup", () => {
       ).rejects.toThrow("linked child: target project is not authorized");
       expect(await db.select({ id: tasks.id }).from(tasks).orderBy(tasks.id)).toEqual(beforeUnlink);
 
-      await deleteProjectRows(db, { accountId: f.source.accountId, projectId: f.target.projectId });
+      await createRepositoryDeletion(db).remove({
+        target: { kind: "project", accountId: f.source.accountId, projectId: f.target.projectId },
+        actorUserId: f.source.userId,
+        forceAbandonSlackCanvases: false,
+        forceAbandonSlackTokens: false,
+      });
       const [admission] = await db
         .select()
         .from(taskChildAdmissions)
