@@ -43,10 +43,11 @@ export interface ClassifiedExternalFailure {
 /** Captured repository identity; slow URL canonicalization must verify this provenance. */
 export interface ExternalRepositoryScope {
   projectId: string;
+  remoteId: string;
   accountId: string;
   provider: "github" | "gitlab";
   canonicalUrl: string;
-  projectScopeGeneration: string;
+  remoteScopeGeneration: string;
   forgeRepoId: string | null;
 }
 export interface ExternalClearResult {
@@ -62,7 +63,7 @@ export interface ExternalAdmission {
   rowContext?: JsonObject;
   rowFirstFailedAt?: Date | null;
   repositoryScope?: ExternalRepositoryScope;
-  /** Ordered matching project identities; an empty URL witness is valid. */
+  /** Ordered matching remote identities; an empty URL witness is valid. */
   repositoryWitness?: readonly ExternalRepositoryScope[];
   projectId?: string | null;
   integrationId?: string | null;

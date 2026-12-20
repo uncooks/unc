@@ -11,6 +11,7 @@ import {
   externalFailureCredentialEpochs as epochs,
   accountIntegrations,
   projects,
+  projectGitRemotes,
 } from "@/server/db/schema";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
@@ -118,33 +119,29 @@ export function repositoryScopeKey(input: {
     ? `repo:${input.provider}:${input.host ?? new URL(input.repoUrl).host}:${input.repoId}`
     : `repo-url:${url}`;
 }
-const repositoryProjects = alias(projects, "external_repository_project");
-/** Canonical stored HTTP(S) repository identity, preserving GitLab path case. */
-function projectRepositoryIdentitySql(): SQL {
-  const authority = sql`substring(lower(${repositoryProjects.repoUrl}) from '^https?://([^/]+)')`;
-  const host = sql`regexp_replace(${authority}, CASE WHEN lower(${repositoryProjects.repoUrl}) LIKE 'https://%' THEN ':443$' ELSE ':80$' END, '')`;
-  const path = sql`regexp_replace(regexp_replace(${repositoryProjects.repoUrl}, '^https?://[^/]+', '', 'i'), '(\\.git)?/*$', '', 'i')`;
-  return sql`${host} || CASE WHEN ${repositoryProjects.gitProvider} = 'github' THEN lower(${path}) ELSE ${path} END`;
-}
-function repositoryProjectPredicate(
+const repositoryRemotes = alias(projectGitRemotes, "external_repository_remote");
+function repositoryRemotePredicate(
   key: ExternalSqlCauseKey,
   projectId?: string | SQL<string | null> | null,
 ): SQL {
-  return sql`${repositoryProjects.accountId} = ${key.accountId}
-    AND (${repositoryProjects.gitProvider} = ${key.system} OR ${key.system} = 'git')
-    AND ${key.scopeKey} = 'repo-url:' || (${projectRepositoryIdentitySql()})
-    ${projectId != null ? sql`AND (${projectId}::text IS NULL OR ${repositoryProjects.id} = ${projectId})` : sql``}`;
+  return sql`${repositoryRemotes.accountId} = ${key.accountId}
+    AND (${repositoryRemotes.gitProvider} = ${key.system} OR ${key.system} = 'git')
+    AND ${repositoryRemotes.repoUrlKey} = substr(${key.scopeKey}, 10)
+    AND ${repositoryRemotes.state} = 'attached'
+    AND ${repositoryRemotes.repositoryConflictRevision} IS NULL
+    ${projectId != null ? sql`AND (${projectId}::text IS NULL OR ${repositoryRemotes.projectId} = ${projectId})` : sql``}`;
 }
 function repositoryProvenanceSql(
   key: ExternalSqlCauseKey,
   projectId?: string | SQL<string | null> | null,
 ): SQL {
   return sql`CASE WHEN ${key.scopeKey} LIKE 'repo-url:%' AND ${key.system} IN ('github', 'gitlab', 'git') THEN (SELECT coalesce(jsonb_agg(jsonb_build_object(
-    'projectId', ${repositoryProjects.id}, 'accountId', ${repositoryProjects.accountId},
-    'provider', ${repositoryProjects.gitProvider}, 'canonicalUrl', ${projectRepositoryIdentitySql()},
-    'projectScopeGeneration', ${repositoryProjects.forgeAutomationEpoch},
-    'forgeRepoId', nullif(btrim(${repositoryProjects.forgeRepoId}), '')) ORDER BY ${repositoryProjects.id}), '[]'::jsonb)
-    FROM ${projects} AS ${repositoryProjects} WHERE ${repositoryProjectPredicate(key, projectId)}) ELSE NULL END`;
+    'projectId', ${repositoryRemotes.projectId}, 'remoteId', ${repositoryRemotes.id}, 'accountId', ${repositoryRemotes.accountId},
+    'provider', ${repositoryRemotes.gitProvider}, 'canonicalUrl', ${repositoryRemotes.repoUrlKey},
+    'remoteScopeGeneration', ${repositoryRemotes.forgeAutomationEpoch},
+    'forgeRepoId', ${repositoryRemotes.forgeRepoId}) ORDER BY ${repositoryRemotes.projectId}, ${repositoryRemotes.id}), '[]'::jsonb)
+    FROM ${projectGitRemotes} AS ${repositoryRemotes}
+    WHERE ${repositoryRemotePredicate(key, projectId)}) ELSE NULL END`;
 }
 function repositoryWitnessSql(key: ExternalSqlCauseKey, options: ExternalGateOptions): SQL {
   if (options.repositoryScope === undefined) return repositoryProvenanceSql(key, options.projectId);
@@ -161,19 +158,38 @@ async function lockRepositoryFailureProvenance(
   const captured =
     admission.repositoryWitness ??
     (admission.repositoryScope ? [admission.repositoryScope] : undefined);
-  if (!captured) return null;
   const key = admission.key;
-  const ids = captured.map((scope) => scope.projectId);
+  if (!captured || key.accountId === null) return null;
+  const projectIds = captured.map((scope) => scope.projectId);
+  const remoteIds = captured.map((scope) => scope.remoteId);
   await tx
-    .select({ id: repositoryProjects.id })
-    .from(repositoryProjects)
+    .select({ id: projects.id })
+    .from(projects)
     .where(
-      or(
-        repositoryProjectPredicate(key, admission.projectId),
-        ids.length ? inArray(repositoryProjects.id, ids) : undefined,
+      and(
+        eq(projects.accountId, key.accountId),
+        or(
+          sql`EXISTS (SELECT 1 FROM ${projectGitRemotes} AS ${repositoryRemotes}
+          WHERE ${repositoryRemotes.projectId} = ${projects.id} AND ${repositoryRemotePredicate(key, admission.projectId)})`,
+          projectIds.length ? inArray(projects.id, projectIds) : undefined,
+        ),
       ),
     )
-    .orderBy(repositoryProjects.id)
+    .orderBy(projects.id)
+    .for("no key update");
+  await tx
+    .select({ id: repositoryRemotes.id })
+    .from(repositoryRemotes)
+    .where(
+      and(
+        eq(repositoryRemotes.accountId, key.accountId),
+        or(
+          repositoryRemotePredicate(key, admission.projectId),
+          remoteIds.length ? inArray(repositoryRemotes.id, remoteIds) : undefined,
+        ),
+      ),
+    )
+    .orderBy(repositoryRemotes.projectId, repositoryRemotes.id)
     .for("no key update");
   const { rows } = await tx.execute<{ witness: ExternalRepositoryScope[] | null }>(
     sql`SELECT ${repositoryProvenanceSql(key, admission.projectId)} AS witness`,
@@ -191,10 +207,11 @@ async function lockRepositoryFailureProvenance(
       return (
         prior &&
         prior.projectId === scope.projectId &&
+        prior.remoteId === scope.remoteId &&
         prior.accountId === scope.accountId &&
         prior.provider === scope.provider &&
         prior.canonicalUrl === scope.canonicalUrl &&
-        prior.projectScopeGeneration === scope.projectScopeGeneration &&
+        prior.remoteScopeGeneration === scope.remoteScopeGeneration &&
         (prior.forgeRepoId === scope.forgeRepoId || prior.forgeRepoId === null)
       );
     })
@@ -214,21 +231,34 @@ async function lockRepositoryProvenance(tx: AppDbOrTx, admission: ExternalAdmiss
   )
     return null;
   const [project] = await tx
-    .select()
+    .select({ id: projects.id })
     .from(projects)
-    .where(eq(projects.id, scope.projectId))
+    .where(and(eq(projects.id, scope.projectId), eq(projects.accountId, scope.accountId)))
     .for("no key update");
-  if (
-    !project ||
-    project.accountId !== scope.accountId ||
-    project.gitProvider !== scope.provider ||
-    !project.repoUrl ||
-    repositoryIdentityKey(project.repoUrl, scope.provider) !== scope.canonicalUrl ||
-    project.forgeAutomationEpoch !== scope.projectScopeGeneration ||
-    (scope.forgeRepoId && project.forgeRepoId !== scope.forgeRepoId)
-  )
-    return null;
-  return { ...project, repoUrl: project.repoUrl, repositoryScope: scope };
+  if (!project) return null;
+  const [remote] = await tx
+    .select({
+      repoUrl: projectGitRemotes.repoUrl,
+      forgeRepoId: projectGitRemotes.forgeRepoId,
+    })
+    .from(projectGitRemotes)
+    .where(
+      and(
+        eq(projectGitRemotes.id, scope.remoteId),
+        eq(projectGitRemotes.projectId, scope.projectId),
+        eq(projectGitRemotes.accountId, scope.accountId),
+        eq(projectGitRemotes.gitProvider, scope.provider),
+        eq(projectGitRemotes.repoUrlKey, scope.canonicalUrl),
+        eq(projectGitRemotes.forgeAutomationEpoch, scope.remoteScopeGeneration),
+        eq(projectGitRemotes.state, "attached"),
+        isNull(projectGitRemotes.repositoryConflictRevision),
+        scope.forgeRepoId === null
+          ? undefined
+          : eq(projectGitRemotes.forgeRepoId, scope.forgeRepoId),
+      ),
+    )
+    .for("no key update");
+  return remote ? { ...remote, repositoryScope: scope } : null;
 }
 /** Authorization is independent of healthy success clearing and adds no statement. */
 export function repositoryRepairAuthorizedSql(admission: ExternalAdmission): SQL<boolean> {
