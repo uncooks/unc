@@ -18,6 +18,8 @@ import {
   resultAttempts,
   tasks,
   todos,
+  validations,
+  resultMemberMergeCommands,
 } from "@/server/db/schema";
 import { reportFinding } from "@/server/engine/findings";
 import { settleReservedMemberMerge as acceptAndMergeResult } from "../helpers/member-merge";
@@ -52,7 +54,10 @@ import { deadlockCount } from "../helpers/postgres-lock-probes";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import { completeValidationPass } from "@/server/engine/validation";
 import { openRound } from "@/server/engine/validation-rounds";
-import { pinnedProvider } from "@/server/git/remote-credentials";
+import { sendRuntimeCommand } from "@/server/runtime/commands";
+import { CommandAckLostError } from "@/server/runtime/command-errors";
+import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
+import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
 import type { Tx } from "@/server/task-state/tx";
 import { createValidatorTopology, scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
 import {
@@ -76,10 +81,6 @@ vi.mock("@/server/runtime/connection", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
   isRuntimeConnected: vi.fn(() => true),
   runtimeHasCapability: vi.fn(() => true),
-}));
-vi.mock("@/server/git/remote-credentials", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/git/remote-credentials")>()),
-  pinnedProvider: vi.fn(),
 }));
 vi.mock("@/server/runtime/commands", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
@@ -138,7 +139,7 @@ describePostgres("Result decisions override running validation", () => {
   });
 
   beforeEach(() => {
-    vi.mocked(pinnedProvider).mockReset();
+    vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
   });
 
   it.each(["submitted", "goal-child", "goal-fallback"] as const)(
@@ -178,7 +179,9 @@ describePostgres("Result decisions override running validation", () => {
 
         let taskId = task.taskId;
         if (kind === "goal-fallback") {
-          await updateTaskPolicy(seed.db, task.taskId, { kind: "goal" });
+          const [goal] = await updateTaskPolicy(seed.db, task.taskId, { kind: "goal" });
+          if (!goal?.remoteId || !goal.baseBranch)
+            throw new Error("Goal fixture requires an exact repository pin");
           taskId = ulid();
           await createTaskWithLifecycle(seed.db, {
             task: withTaskExecutionPolicy({
@@ -192,6 +195,9 @@ describePostgres("Result decisions override running validation", () => {
               workflowId: task.workflowId,
               goalTaskId: task.taskId,
               parentTaskId: task.taskId,
+              deliveryCode: "required",
+              remoteId: goal.remoteId,
+              baseBranch: goal.baseBranch,
             }),
             commandId: ulid(),
             ingress: "browser",
@@ -266,8 +272,17 @@ describePostgres("Result decisions override running validation", () => {
     });
     const pass = opened.validations[0];
     if (!pass?.todoId) throw new Error("validation pass missing");
+    const [assigned] = await seed.db
+      .select({ agent: agents })
+      .from(validations)
+      .innerJoin(agents, eq(agents.id, validations.validatorAgentId))
+      .where(eq(validations.id, pass.validationId));
+    if (!assigned) throw new Error("Missing assigned validator");
     return {
-      reviewer,
+      reviewer: {
+        ...reviewer,
+        agent: { ...reviewer.agent, id: assigned.agent.id, wireName: assigned.agent.wireName },
+      },
       roundId: opened.roundId,
       validationId: pass.validationId,
       todoId: pass.todoId,
@@ -281,11 +296,10 @@ describePostgres("Result decisions override running validation", () => {
       withWorker: false,
       taskNumber,
       taskSlug: `override-race-${String(taskNumber)}`,
+      repository: false,
     });
-    await updateTaskPolicy(seed.db, task.taskId, {
-      deliveryCode: "not_required",
-      resultRequirement: "required",
-    });
+    const runtime = await createTestRuntime(seed.db, { accountId: task.accountId });
+    await connectTestRuntime(seed.db, runtime.runtimeId);
     const result = await seedSubmittedResultV2(seed.db, task.taskId);
     const round = await openResultRound(task, result);
     return { task, result, ...round };
@@ -547,7 +561,10 @@ describePostgres("Result decisions override running validation", () => {
     const runtime = await createTestRuntime(seed.db, {
       accountId: task.accountId,
     });
-    const session = registerStubRuntimeSocket(runtime.runtimeId, ["pinned-merge-v1"]);
+    const session = registerStubRuntimeSocket(runtime.runtimeId, [
+      "pinned-merge-v1",
+      "repository-bound-reads-v1",
+    ]);
     await connectTestRuntime(seed.db, runtime.runtimeId, { session });
     const branch = `override-merge-race-${String(n)}`;
     const submittedHeadSha = n.toString(16).padStart(40, "1").slice(-40);
@@ -614,21 +631,47 @@ describePostgres("Result decisions override running validation", () => {
     const round = await openResultRound(task, attempt);
     // The merge request goes out and its response is lost: the command stays
     // open until the provider's terminal receipt settles it.
-    vi.mocked(pinnedProvider).mockReturnValue({
-      getPullRequestStatus: vi.fn().mockResolvedValue({
-        id: providerPullRequestId,
-        number: prNumber,
-        state: "open",
-        webUrl: `https://github.com/o/r/pull/${String(prNumber)}`,
-        sourceRepositoryId: "123",
-        targetRepositoryId: "123",
-        mergeable: true,
-        targetBranch: "main",
-        headBranch: branch,
-        headSha: submittedHeadSha,
-      }),
-      mergePullRequest: vi.fn().mockRejectedValue(new Error("socket hang up")),
-    } as never);
+    const providerCalls: string[] = [];
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      const command = args[1];
+      if (command.type !== "ProviderOp") return acceptRuntimeCommand(...args);
+      await runSendBoundary(args);
+      providerCalls.push(command.op.type);
+      if (command.op.type === "mergePullRequest") {
+        throw new CommandAckLostError({
+          runtimeId: args[0],
+          commandId: args[4] ?? "member-merge",
+          commandType: command.type,
+          dispatchedAt: new Date(),
+          message: "provider response lost after merge",
+        });
+      }
+      if (command.op.type !== "getPullRequest")
+        throw new Error(`Unexpected provider command: ${command.op.type}`);
+      return {
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck",
+        commandId: args[4] ?? "member-status",
+        accepted: true,
+        result: {
+          ok: true,
+          value: {
+            id: providerPullRequestId,
+            number: prNumber,
+            state: "open",
+            webUrl: `https://github.com/o/r/pull/${String(prNumber)}`,
+            sourceRepositoryId: "123",
+            targetRepositoryId: "123",
+            mergeable: true,
+            targetBranch: "main",
+            headBranch: branch,
+            headSha: submittedHeadSha,
+            mergeCommitSha: null,
+            mergedAt: null,
+          },
+        },
+      };
+    });
     await expect(
       acceptAndMergeResult(seed.db, {
         projectId: task.projectId,
@@ -639,8 +682,14 @@ describePostgres("Result decisions override running validation", () => {
         actorUserId: task.userId,
         commandId: `merge-race-${String(n)}`,
       }),
-    ).rejects.toThrow();
-    vi.mocked(pinnedProvider).mockReset();
+    ).rejects.toThrow("provider_merge_unresolved");
+    expect(providerCalls).toEqual(["getPullRequest", "mergePullRequest"]);
+    const [command] = await seed.db
+      .select()
+      .from(resultMemberMergeCommands)
+      .where(eq(resultMemberMergeCommands.attemptId, attempt.attemptId));
+    expect(command).toMatchObject({ state: "pending", providerMutationState: "ambiguous" });
+    vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
     const merged: ProviderTerminalIngressInput = {
       projectId: task.projectId,
       provider: "github",
@@ -720,12 +769,8 @@ describePostgres("transactional member Result decision races", () => {
   });
 
   async function reviewFixture() {
-    const task = await scaffoldTask(seed.db, { withWorker: false });
-    await updateTaskPolicy(seed.db, task.taskId, {
-      deliveryCode: "not_required",
-      resultRequirement: "required",
-      validationEffort: "off",
-    });
+    const task = await scaffoldTask(seed.db, { withWorker: false, repository: false });
+    await updateTaskPolicy(seed.db, task.taskId, { validationEffort: "off" });
     const result = await seedSubmittedResultV2(seed.db, task.taskId);
     return { task, result };
   }
@@ -850,9 +895,9 @@ describePostgres("transactional member Result decision races", () => {
   for (const leader of ["accept", "cancel"] as const) {
     it(`member accept and task cancellation share the running-round owner prefix, ${leader} first`, async () => {
       const f = await reviewFixture();
-      const topology = await createValidatorTopology(seed.db, f.task, { count: 1 });
-      const reviewer = topology.validators[0];
-      if (!reviewer) throw new Error("validator missing");
+      const runtime = await createTestRuntime(seed.db, { accountId: f.task.accountId });
+      await connectTestRuntime(seed.db, runtime.runtimeId);
+      await createValidatorTopology(seed.db, f.task, { count: 1 });
       const opened = await openRound(seed.db, {
         target: { kind: "result", taskId: f.task.taskId, ...f.result },
         requester: { kind: "system", validatorOwnerTaskId: f.task.taskId },
@@ -864,7 +909,14 @@ describePostgres("transactional member Result decision races", () => {
         decision: "accept",
       });
       expect(prepared.cancellationRequest?.roundId).toBe(opened.roundId);
-      expect(prepared.validatorAgentIds).toContain(reviewer.agent.id);
+      const validationId = opened.validations[0]?.validationId;
+      if (!validationId) throw new Error("Missing admitted validation pass");
+      const [pass] = await seed.db
+        .select({ agentId: validations.validatorAgentId })
+        .from(validations)
+        .where(eq(validations.id, validationId));
+      if (!pass?.agentId) throw new Error("Missing assigned validator");
+      expect(prepared.validatorAgentIds).toContain(pass.agentId);
       const beforeDeadlocks = await deadlockCount(env, [first, second]);
       const gate = gateBeforeCommit(first, [], leader === "accept" ? "outcome" : "eventId");
       const cancel = (db: AppDb) =>

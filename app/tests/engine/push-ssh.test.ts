@@ -9,13 +9,12 @@ import {
   events,
   gitPushRequests,
   projectBranchRules,
-  projects,
   secrets,
   taskEffects,
   tasks,
 } from "@/server/db/schema";
 import { SIGNED_COMMITS_REQUIRED } from "@/lib/connection-label";
-import { insertProjectRemote } from "@/server/git/project-remotes";
+import { defaultProjectRemote, insertProjectRemote } from "@/server/git/project-remotes";
 import { pushCoordinatorWithSshKey } from "@/server/engine/push";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask as scaffoldTaskFixture } from "../helpers/fixtures";
@@ -31,14 +30,19 @@ const worktreePath = "/worktrees/verified/b1";
 const spawnIncarnationId = "88b86144-db2e-4197-9e83-422f4b78339b";
 
 async function scaffoldSshTask(db: Awaited<ReturnType<typeof createTestDatabase>>["db"]) {
-  const task = await scaffoldTaskFixture(db, { coordinatorState: "idle" });
+  const task = await scaffoldTaskFixture(db, {
+    coordinatorState: "idle",
+    repository: { repoUrl: route.repoUrl, forgeRepoId: route.verifiedOwner.repositoryId },
+  });
   await seedVerifiedGitCoordinator(db, task, route);
   const { runtimeId } = await createTestRuntime(db, { accountId: task.accountId });
   await db
     .update(agents)
     .set({ runtimeId, worktreePath, turnIncarnationId: spawnIncarnationId })
     .where(eq(agents.id, task.coordinator.id));
-  return { ...task, runtimeId };
+  const remote = await defaultProjectRemote(db, task);
+  if (!remote) throw new Error("Missing SSH fixture attachment");
+  return { ...task, runtimeId, remote };
 }
 
 vi.mock("@/server/runtime/connection", async (importOriginal) => {
@@ -67,26 +71,6 @@ vi.mock("@/server/runtime/commands", async () => {
   checkedSpyOn(actual, "sendRuntimeCommand").mockImplementation(acceptRuntimeCommand);
   return actual;
 });
-
-// Stub PR auto-creation network call so the happy path completes without
-// touching GitHub / GitLab. The artifact-insert + ArtifactCreated event
-// remain produced by the engine helper.
-vi.mock("@/server/git/provider", () => ({
-  prepareForgeRuntimeProvider: vi.fn(),
-  createGitProviderForProject: vi.fn(() => ({
-    findPullRequests: vi.fn(() => Promise.resolve([])),
-    createPullRequest: vi.fn(() =>
-      Promise.resolve({
-        id: 1,
-        number: 42,
-        webUrl: "https://example.com/pr/42",
-        sourceRepositoryId: "7",
-        targetRepositoryId: "7",
-        headSha: "b".repeat(40),
-      }),
-    ),
-  })),
-}));
 
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 
@@ -232,27 +216,6 @@ describe("pushCoordinatorWithSshKey", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const s = await scaffoldSshTask(db);
-        const remote = await db.transaction((tx) =>
-          insertProjectRemote(tx, {
-            state: "attached",
-            accountId: s.accountId,
-            projectId: s.projectId,
-            gitProvider: route.verifiedOwner.provider,
-            repoUrl: route.repoUrl,
-            origin: route.verifiedOwner.forgeOrigin,
-            forgeRepoId: route.verifiedOwner.repositoryId,
-            defaultBranch: "main",
-          }),
-        );
-        await db
-          .update(tasks)
-          .set({ remoteId: remote.id, baseBranch: "main" })
-          .where(eq(tasks.id, s.taskId));
-        await db
-          .update(projects)
-          .set({ repoUrl: null, gitProvider: null, defaultBranch: null })
-          .where(eq(projects.id, s.projectId));
-        await db.delete(secrets).where(eq(secrets.scopeId, s.projectId));
         if (policy !== "absent") {
           const policyRemote =
             policy === "sibling remote"
@@ -269,7 +232,7 @@ describe("pushCoordinatorWithSshKey", () => {
                     defaultBranch: "main",
                   }),
                 )
-              : remote;
+              : s.remote;
           await db.insert(projectBranchRules).values({
             projectId: s.projectId,
             remoteId: policyRemote.id,
@@ -306,17 +269,10 @@ describe("pushCoordinatorWithSshKey", () => {
   );
 
   describe("connection readiness", () => {
-    async function sshReadyTask(db: Awaited<ReturnType<typeof createTestDatabase>>["db"]) {
-      const s = await scaffoldSshTask(db);
-      // The project's only automation credential is gone.
-      await db.delete(secrets).where(eq(secrets.scopeId, s.projectId));
-      return s;
-    }
-
     it("pushes with the user's key when the only problem is a missing credential", async () => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const s = await sshReadyTask(db);
+        const s = await scaffoldSshTask(db);
         await pushCoordinatorWithSshKey(
           db,
           s.taskId,
@@ -346,10 +302,11 @@ describe("pushCoordinatorWithSshKey", () => {
     it("refuses confirmed signed-commit policy with no automation credential", async () => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const s = await sshReadyTask(db);
+        const s = await scaffoldSshTask(db);
         await db.update(tasks).set({ dirty: true }).where(eq(tasks.id, s.taskId));
         await db.insert(projectBranchRules).values({
           projectId: s.projectId,
+          remoteId: s.remote.id,
           repoUrl: route.repoUrl,
           gitProvider: "github",
           branch: "main",
@@ -397,11 +354,25 @@ describe("pushCoordinatorWithSshKey", () => {
     it("does not apply affirmative rules for another repository or branch", async () => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const s = await sshReadyTask(db);
+        const s = await scaffoldSshTask(db);
+        const other = await db.transaction((tx) =>
+          insertProjectRemote(tx, {
+            state: "attached",
+            accountId: s.accountId,
+            projectId: s.projectId,
+            gitProvider: "github",
+            name: "other",
+            repoUrl: "https://github.com/o/old",
+            origin: route.verifiedOwner.forgeOrigin,
+            forgeRepoId: "9",
+            defaultBranch: "main",
+          }),
+        );
         await db.insert(projectBranchRules).values([
           {
             projectId: s.projectId,
-            repoUrl: "https://github.com/o/old",
+            remoteId: other.id,
+            repoUrl: other.repoUrl,
             gitProvider: "github",
             branch: "main",
             requiresSignedCommits: true,
@@ -409,6 +380,7 @@ describe("pushCoordinatorWithSshKey", () => {
           },
           {
             projectId: s.projectId,
+            remoteId: s.remote.id,
             repoUrl: route.repoUrl,
             gitProvider: "github",
             branch: "old-base",
@@ -439,7 +411,7 @@ describe("pushCoordinatorWithSshKey", () => {
     it("does not send from a checkout without a frozen incarnation", async () => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const s = await sshReadyTask(db);
+        const s = await scaffoldSshTask(db);
         await db
           .update(agents)
           .set({ turnIncarnationId: null })
@@ -496,9 +468,10 @@ describe("pushCoordinatorWithSshKey", () => {
         KEY,
         sshKeyBinding("https://github.com/o/r"),
       );
+      const before = await db.select().from(secrets).where(eq(secrets.accountId, s.accountId));
       await pushCoordinatorWithSshKey(db, s.taskId, sealedKey.envelope);
       const stored = await db.select().from(secrets).where(eq(secrets.accountId, s.accountId));
-      expect(stored.map((row) => row.name)).toEqual(["git_token"]);
+      expect(stored).toEqual(before);
       expect(JSON.stringify(stored)).not.toContain(sealedKey.envelope.ct);
       expect(JSON.stringify(stored)).not.toContain(KEY);
 

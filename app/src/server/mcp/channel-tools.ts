@@ -318,6 +318,8 @@ export function registerChannelTools(
               }
             }
             return toolDb.transaction(async (tx) => {
+              // A root writer has no enclosing runtime mutation fence to retain the reply authority.
+              if ("$client" in toolDb) await prelockChannelReply(tx, session, input.channel);
               await assertTaskChannelSession(tx, session);
               await tx.select().from(tasks).where(eq(tasks.id, session.taskId)).for(TASK_ROW_LOCK);
               const [channel] = await tx

@@ -8,8 +8,9 @@ import {
   contentionRetryTime,
 } from "../helpers/postgres-task-state";
 import { waitFor } from "../helpers/assert";
-import { GitProviderError } from "@/server/git/errors";
+import { CommandAckLostError } from "@/server/runtime/command-errors";
 import { retryResultPublication } from "@/server/engine/results/publication";
+import { pinnedKey } from "@/server/engine/results/pinned-pr-key";
 import { collectResultItems } from "@/server/engine/results/items";
 import { resolveResultPolicy } from "@/server/engine/results/policy";
 import { mcpSetTaskProgress } from "@/server/engine/goal-tools";
@@ -63,7 +64,7 @@ import { expireLease } from "../helpers/postgres-task-state";
 import { seedProviderProposal } from "../helpers/provider-proposal-fixtures";
 import { seedSlackIntegration } from "../helpers/slack";
 import { updateTaskPolicy } from "../helpers/fixtures";
-import { runSendBoundary } from "../helpers/runtime-command-mocks";
+import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -72,6 +73,8 @@ import {
   agents,
   documents,
   events,
+  forgeSelfOperations,
+  resultMemberMergeCommands,
   documentProposals,
   documentRevisions,
   goalDocumentHeads,
@@ -88,7 +91,6 @@ import {
 } from "@/server/db/schema";
 import { submitResult } from "@/server/engine/results/service";
 import { settleGitPush, startCoordinatorPush } from "@/server/engine/git-push-requests";
-import { pinnedProvider } from "@/server/git/remote-credentials";
 import { retireProjectRemote } from "@/server/git/project-remotes";
 import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
@@ -129,10 +131,6 @@ vi.mock("@/server/runtime/commands", async (importOriginal) => {
     sendRuntimeCommand: checkedRuntimeCommandMock(),
   };
 });
-vi.mock("@/server/git/remote-credentials", async (original) => ({
-  ...(await original<typeof import("@/server/git/remote-credentials")>()),
-  pinnedProvider: vi.fn(),
-}));
 
 describePostgres("exact Result publication under real concurrency", () => {
   let env: PostgresTestEnv;
@@ -155,7 +153,7 @@ describePostgres("exact Result publication under real concurrency", () => {
   });
 
   const busyPublicationCases = ["retry", "supersede", "retire remote"] as const;
-  function fixturePublicationStatus(headSha: string) {
+  function fixturePublicationStatus(headSha: string, branch: string) {
     return {
       id: "provider-91",
       number: 91,
@@ -164,7 +162,7 @@ describePostgres("exact Result publication under real concurrency", () => {
       sourceRepositoryId: "123",
       targetRepositoryId: "123",
       mergeable: null,
-      headBranch: "b1",
+      headBranch: branch,
       targetBranch: "main",
       headSha,
       mergeCommitSha: null,
@@ -175,6 +173,7 @@ describePostgres("exact Result publication under real concurrency", () => {
   it.each(busyPublicationCases)("handles busy publication %s", async (next) => {
     const s = await scaffoldTask(seeder.db, { withWorker: false, coordinatorState: "working" });
     await seedVerifiedGitCoordinator(seeder.db, s);
+    const branch = `publication-${s.taskId.toLowerCase()}`;
     const [pinnedTask] = await seeder.db
       .select({ remoteId: tasks.remoteId })
       .from(tasks)
@@ -195,7 +194,7 @@ describePostgres("exact Result publication under real concurrency", () => {
         agentId: s.coordinator.id,
         type: "commit",
         title: "Frozen push head",
-        refData: { sha: headSha, branch: "b1", message: "Frozen push head" },
+        refData: { sha: headSha, branch, message: "Frozen push head" },
       });
     await recordHead();
     const { runtimeId } = await createTestRuntime(seeder.db, {
@@ -209,7 +208,7 @@ describePostgres("exact Result publication under real concurrency", () => {
     await connectTestRuntime(seeder.db, runtimeId, { session: authority });
     await seeder.db
       .update(agents)
-      .set({ runtimeId, turnIncarnationId: crypto.randomUUID() })
+      .set({ runtimeId, branchName: branch, turnIncarnationId: crypto.randomUUID() })
       .where(eq(agents.id, s.coordinator.id));
     const holder = await env.session("publication push holder");
     const worker = await env.session("publication push worker");
@@ -271,7 +270,7 @@ describePostgres("exact Result publication under real concurrency", () => {
         ).resolves.toMatchObject({ settled: true });
       }
       if (args[1].type === "ProviderOp") {
-        const pr = fixturePublicationStatus(headSha);
+        const pr = fixturePublicationStatus(headSha, branch);
         let value: object;
         switch (args[1].op.type) {
           case "findPullRequests":
@@ -311,14 +310,14 @@ describePostgres("exact Result publication under real concurrency", () => {
             ? {
                 gitBacked: true,
                 head: headSha,
-                branch: "b1",
+                branch,
                 dirty: false,
-                assignedBranch: "b1",
+                assignedBranch: branch,
                 assignedBranchHead: headSha,
               }
             : args[1].type === "GitPush"
               ? { pushId: args[4], started: true }
-              : { branch: "b1", headSha },
+              : { branch, headSha },
       };
     });
     let sweep: ReturnType<typeof runEffectSweep> | undefined;
@@ -501,6 +500,7 @@ describePostgres("exact Result publication under real concurrency", () => {
         coordinatorState: "working",
       });
       await seedVerifiedGitCoordinator(seeder.db, seeded);
+      const branch = `publication-${seeded.taskId.toLowerCase()}`;
       const headSha = "a".repeat(40);
       await updateTaskPolicy(seeder.db, seeded.taskId, {
         deliveryCode: "required",
@@ -514,7 +514,7 @@ describePostgres("exact Result publication under real concurrency", () => {
         agentId: seeded.coordinator.id,
         type: "commit",
         title: "Exact head",
-        refData: { sha: headSha, branch: "b1", message: "Exact head" },
+        refData: { sha: headSha, branch, message: "Exact head" },
       });
       const { runtimeId } = await createTestRuntime(seeder.db, {
         accountId: seeded.accountId,
@@ -535,7 +535,7 @@ describePostgres("exact Result publication under real concurrency", () => {
       });
       await seeder.db
         .update(agents)
-        .set({ runtimeId, turnIncarnationId: crypto.randomUUID() })
+        .set({ runtimeId, branchName: branch, turnIncarnationId: crypto.randomUUID() })
         .where(eq(agents.id, seeded.coordinator.id));
 
       const createEntered = barrier();
@@ -547,9 +547,12 @@ describePostgres("exact Result publication under real concurrency", () => {
         Parameters<typeof sendRuntimeCommand>[1],
         { type: "ProviderOp" }
       >["op"];
-      async function providerReply(op: ProviderOperation): Promise<object> {
+      async function providerReply(
+        op: ProviderOperation,
+        sent: { runtimeId: string; commandId: string },
+      ): Promise<object> {
         providerCalls.push(op.type);
-        const pr = fixturePublicationStatus(headSha);
+        const pr = fixturePublicationStatus(headSha, branch);
         const at = "2026-09-06T06:00:00.000Z";
         const summary = {
           targetKind: "pr",
@@ -568,7 +571,12 @@ describePostgres("exact Result publication under real concurrency", () => {
             createEntered.release();
             await releaseCreate.wait;
             remoteBody = op.body ?? null;
-            throw new GitProviderError("provider response lost", null, "ambiguous");
+            throw new CommandAckLostError({
+              ...sent,
+              commandType: "ProviderOp",
+              dispatchedAt: new Date(),
+              message: "provider response lost after CREATE",
+            });
           case "listForgeItems":
             postCreateLookups += 1;
             return {
@@ -591,7 +599,10 @@ describePostgres("exact Result publication under real concurrency", () => {
       vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
         await runSendBoundary(args);
         if (args[1].type === "ProviderOp") {
-          const value = await providerReply(args[1].op);
+          const value = await providerReply(args[1].op, {
+            runtimeId: args[0],
+            commandId: args[4] ?? "provider",
+          });
           return {
             v: RUNTIME_PROTOCOL_VERSION,
             kind: "commandAck",
@@ -632,12 +643,12 @@ describePostgres("exact Result publication under real concurrency", () => {
               ? {
                   gitBacked: true,
                   head: headSha,
-                  branch: "b1",
+                  branch,
                   dirty: false,
-                  assignedBranch: "b1",
+                  assignedBranch: branch,
                   assignedBranchHead: headSha,
                 }
-              : { branch: "b1", headSha },
+              : { branch, headSha },
         };
       });
 
@@ -747,10 +758,24 @@ describePostgres("exact Result publication under real concurrency", () => {
         rearmed: 1,
       });
       const [recovered] = await seeder.db
-        .select({ state: taskEffects.state, stage: taskEffects.resultPublishStage })
+        .select({ state: taskEffects.state })
         .from(taskEffects)
         .where(eq(taskEffects.id, effect.id));
-      expect(recovered).toEqual({ state: "pending", stage: "ambiguous_reconciliation" });
+      expect(recovered).toEqual({ state: "pending" });
+      const [journal] = await seeder.db
+        .select()
+        .from(forgeSelfOperations)
+        .where(
+          and(
+            eq(forgeSelfOperations.taskId, seeded.taskId),
+            eq(forgeSelfOperations.kind, "pr_open"),
+          ),
+        );
+      if (!journal) throw new Error("Missing possible CREATE journal");
+      expect(journal.ownerKey).toBe(pinnedKey("possible", journal.id));
+      expect(journal.prEvidence?.knownUnsent).toBeUndefined();
+      expect(journal.prEvidence?.request).toBeUndefined();
+      expect(journal.prEvidence?.firstPushId).toBe(runtimeCommandIds[0]);
       const reviewBeforeRetry = await seeder.db.transaction((tx) =>
         recomputeTaskEntityFields(tx, seeded.taskId, {
           entityFields: [],
@@ -960,11 +985,20 @@ describePostgres("frozen goal document publication races", () => {
     async function goalAcceptance() {
       await seedVerifiedGitCoordinator(seed.db, goal);
       await updateTaskPolicy(seed.db, goal.taskId, { deliveryCode: "required" });
-      const branch = "goal-publication";
+      const branch = `goal-publication-${goal.taskId.toLowerCase()}`;
       const headSha = "a".repeat(40);
       const runtime = await createTestRuntime(seed.db, {
         accountId: goal.accountId,
       });
+      const session = registerStubRuntimeSocket(runtime.runtimeId, [
+        "pinned-merge-v1",
+        "repository-bound-reads-v1",
+      ]);
+      const { authorityForRuntime: currentAuthority } = await vi.importActual<
+        typeof import("@/server/runtime/connection")
+      >("@/server/runtime/connection");
+      vi.mocked(authorityForRuntime).mockImplementation(currentAuthority);
+      await connectTestRuntime(seed.db, runtime.runtimeId, { session });
       await seed.db
         .update(agents)
         .set({ runtimeId: runtime.runtimeId, branchName: branch })
@@ -1040,11 +1074,25 @@ describePostgres("frozen goal document publication races", () => {
         headBranch: branch,
         headSha,
         mergeCommitSha: state === "merged" ? "b".repeat(40) : null,
+        mergedAt: state === "merged" ? new Date().toISOString() : null,
       });
-      vi.mocked(pinnedProvider).mockReturnValue({
-        getPullRequestStatus: vi.fn().mockResolvedValue(status("open")),
-        mergePullRequest: vi.fn().mockResolvedValue(status("merged")),
-      } as never);
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        const command = args[1];
+        if (command.type !== "ProviderOp") return acceptRuntimeCommand(...args);
+        await runSendBoundary(args);
+        if (command.op.type !== "getPullRequest" && command.op.type !== "mergePullRequest")
+          throw new Error(`Unexpected goal provider command: ${command.op.type}`);
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: args[4] ?? "goal-merge",
+          accepted: true,
+          result: {
+            ok: true,
+            value: status(command.op.type === "mergePullRequest" ? "merged" : "open"),
+          },
+        };
+      });
       const acceptance = {
         projectId: goal.projectId,
         taskId: goal.taskId,
@@ -1359,7 +1407,23 @@ describePostgres("frozen goal document publication races", () => {
       | ReturnType<typeof observe<Awaited<ReturnType<typeof acceptResultAttempt>>>>
       | undefined;
     try {
-      expect(await env.waitUntilBlocked(publisher)).toContain(holder.pid);
+      const blockers = await Promise.race([
+        env.waitUntilBlocked(publisher),
+        publishing.then(async (outcome) => {
+          const [command] = await seed.db
+            .select({
+              state: resultMemberMergeCommands.state,
+              mutation: resultMemberMergeCommands.providerMutationState,
+              error: resultMemberMergeCommands.lastErrorCode,
+            })
+            .from(resultMemberMergeCommands)
+            .where(eq(resultMemberMergeCommands.id, merge.effect.target));
+          throw new Error(
+            `Member merge finished before the manifest insert: ${JSON.stringify({ outcome, command })}`,
+          );
+        }),
+      ]);
+      expect(blockers).toContain(holder.pid);
       accepting = observe(acceptResultAttempt(accepter.db, f.acceptance(late.taskId, submitted)));
       expect(await env.waitUntilBlocked(accepter)).not.toHaveLength(0);
     } finally {
