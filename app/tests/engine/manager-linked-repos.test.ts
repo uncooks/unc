@@ -58,7 +58,6 @@ import { connectTestRuntime } from "../helpers/runtime-fixtures";
  */
 import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
-import { NO_CREDENTIAL_MESSAGE } from "@/lib/connection-label";
 import { ulid } from "ulid";
 import {
   accountIntegrations,
@@ -633,24 +632,21 @@ describe("resolveLinkedRepoWorkspaces", () => {
     }
   });
 
-  it("refuses a credential-ready link without a verified owner", async () => {
+  it("omits a quarantined link without a verified owner", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffold(db);
       const beId = s.linkedIds.be ?? "";
       await db
         .update(projectGitRemotes)
-        .set({ forgeRepoId: null })
+        .set({ forgeRepoId: null, isDefault: false, state: "quarantined" })
         .where(eq(projectGitRemotes.id, (await defaultRef(db, beId)).remoteId));
       await expect(
         resolveLinkedRepoWorkspaces(db, {
           hostProject: await hostProject(db, s.hostId),
           runtimeId: s.runtimeId,
         }),
-      ).rejects.toMatchObject({
-        name: "SessionSupersededError",
-        message: "Linked repository verified identity is unavailable",
-      });
+      ).resolves.toMatchObject([{ dirName: "fe" }]);
       expect(gitCredentials.verifyGitTransportOwner).not.toHaveBeenCalled();
       expect(commands.sendRuntimeCommand).not.toHaveBeenCalled();
     } finally {
@@ -994,7 +990,10 @@ describe("the manager spawn", () => {
           effort: undefined,
           runtimeId: s.runtimeId,
         }),
-      ).rejects.toMatchObject({ code: "PRECONDITION_FAILED", message: NO_CREDENTIAL_MESSAGE });
+      ).rejects.toMatchObject({
+        code: "PRECONDITION_FAILED",
+        message: "No eligible credential. Check repository coverage in Integrations.",
+      });
       expect(executeSpawnWorker).not.toHaveBeenCalled();
       const owners = await db
         .select({
@@ -1784,7 +1783,8 @@ describe("linked credential expiry metadata", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffold(db);
-      const routes = [fixtureRoute("be"), fixtureRoute("fe")];
+      const backend = fixtureRoute("be");
+      const routes = [backend, fixtureRoute("fe")];
       await storeGithubCoverage(db, s.accountId, routes, "1001", "Expiry fixture");
       const issuer = installFixtureIssuer(db, s.accountId, routes);
       issuer.credentialLifetimeMs = 30_000;
@@ -1801,11 +1801,11 @@ describe("linked credential expiry metadata", () => {
       const replacement = await refreshFrozenLinkedRepoCredentials(
         db,
         original,
-        credentialRepoIdentity(routes[0]!.repoUrl),
+        credentialRepoIdentity(backend.repoUrl),
       );
       expect(replacement[0]?.expiresAt?.getTime()).toBeGreaterThanOrEqual(before + 3600_000);
       expect(replacement[1]).toEqual(original[1]);
-      expect(issuer.fresh).toEqual([routes[0]?.repoUrl]);
+      expect(issuer.fresh).toEqual([backend.repoUrl]);
     } finally {
       setCoverageSourcesForTests(null);
       await destroyTestDatabase(pglite);

@@ -878,6 +878,7 @@ describe("collab child-workflow policy", () => {
       userId: s.userId,
       withWorker: false,
       taskNumber: 1,
+      repository: false,
     });
     const linkId = ulid();
     await db.insert(projectLinks).values({
@@ -1031,10 +1032,6 @@ describe("collab child-workflow policy", () => {
         coordinatorRoleId: t.coordinatorRoleId,
         isGoalWorkflow: true,
       });
-      await db
-        .update(projects)
-        .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
-        .where(eq(projects.id, t.projectId));
       await expect(
         write(
           { ...own, ...linked, [`${goalWf}:${t.coordinatorRoleId}`]: cfg },
