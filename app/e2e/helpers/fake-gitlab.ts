@@ -1209,26 +1209,44 @@ export async function startFakeGitLabProvider(
 
         if (
           method === "GET" &&
-          (requestPath === PROJECT_API_PATH || requestPath === "/api/v4/user")
+          (requestPath === PROJECT_API_PATH ||
+            requestPath === "/api/v4/user" ||
+            requestPath === "/api/v4/personal_access_tokens/self")
         ) {
           if (!hasPrivateToken(request)) {
             record(method, requestPath, body, 401, response, { message: "Invalid setup token" });
             return;
           }
-          record(
-            method,
-            requestPath,
-            body,
-            200,
-            response,
+          const value =
             requestPath === PROJECT_API_PATH
-              ? { id: 1, path_with_namespace: "fixture/repository", default_branch: "main" }
-              : { id: 1, username: "fixture-owner", email: "fixture-owner@unc.invalid" },
-          );
+              ? {
+                  id: 1,
+                  path_with_namespace: "fixture/repository",
+                  web_url: repoUrl,
+                  default_branch: "main",
+                  archived: false,
+                  repository_access_level: "private",
+                  namespace: { id: 7, full_path: "fixture", kind: "group", parent_id: null },
+                }
+              : requestPath === "/api/v4/user"
+                ? {
+                    id: 1,
+                    username: "fixture-owner",
+                    email: "fixture-owner@unc.invalid",
+                    bot: false,
+                  }
+                : {
+                    user_id: 1,
+                    active: true,
+                    revoked: false,
+                    expires_at: null,
+                    scopes: ["api", "write_repository"],
+                  };
+          record(method, requestPath, body, 200, response, value);
           return;
         }
 
-        const member = new RegExp(`^${PROJECT_API_PATH}/members/all/([1-9][0-9]*)$`).exec(
+        const member = new RegExp(`^${PROJECT_API_PATH}/members/(?:all/)?([1-9][0-9]*)$`).exec(
           requestPath,
         );
         if (method === "GET" && member) {
@@ -1253,7 +1271,13 @@ export async function startFakeGitLabProvider(
             response,
             accessLevel === undefined
               ? { message: "Member not found" }
-              : { id: Number(member[1]), access_level: accessLevel },
+              : {
+                  id: Number(member[1]),
+                  access_level: accessLevel,
+                  state: "active",
+                  created_at: "2020-01-01T00:00:00.000Z",
+                  expires_at: null,
+                },
             accessLevel === undefined,
           );
           return;
