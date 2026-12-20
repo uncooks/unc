@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { seedProjectGitToken } from "../helpers/secrets";
 /* eslint-disable @typescript-eslint/no-restricted-types */
@@ -85,10 +86,12 @@ it("projects every memory read and changelog while writes remain host-scoped", a
       id: targetId,
       accountId: s.accountId,
       slug: "be",
-      repoUrl: "https://x/be",
-      defaultBranch: "main",
-      gitProvider: "github",
     });
+    await attachFixtureRepository(
+      db,
+      { accountId: s.accountId, projectId: targetId },
+      { repoUrl: "https://github.com/x/be", defaultBranch: "main", forgeRepoId: "123" },
+    );
     await seedProjectGitToken(db, { accountId: s.accountId, projectId: targetId, plaintext: "t" });
     await db.insert(projectLinks).values({
       id: ulid(),
@@ -395,10 +398,12 @@ it("keeps projected target task memory hidden from managers and inbound-link met
       id: targetId,
       accountId: s.accountId,
       slug: "be",
-      repoUrl: "https://x/be",
-      defaultBranch: "main",
-      gitProvider: "github",
     });
+    await attachFixtureRepository(
+      db,
+      { accountId: s.accountId, projectId: targetId },
+      { repoUrl: "https://github.com/x/be", defaultBranch: "main", forgeRepoId: "123" },
+    );
     await seedProjectGitToken(db, { accountId: s.accountId, projectId: targetId, plaintext: "t" });
     await db.insert(projectLinks).values({
       id: ulid(),
@@ -486,12 +491,18 @@ it("pages a projected target-then-host union by the host default without gaps or
       id: targetId,
       accountId: s.accountId,
       slug: "be",
-      repoUrl: "https://x/be",
-      defaultBranch: "main",
-      gitProvider: "github",
       // The linked target's own default must not size the host-owned agent's page.
       memorySettings: { search_maxResults: 2 },
     });
+    await attachFixtureRepository(
+      db,
+      { accountId: s.accountId, projectId: targetId },
+      {
+        repoUrl: "https://github.com/x/be",
+        defaultBranch: "main",
+        forgeRepoId: "123",
+      },
+    );
     await seedProjectGitToken(db, { accountId: s.accountId, projectId: targetId, plaintext: "t" });
     await db
       .update(projects)
@@ -574,19 +585,23 @@ describe("project selector validation", () => {
           id: targetId,
           accountId: s.accountId,
           slug: "be",
-          repoUrl: "https://x/be",
-          defaultBranch: "main",
-          gitProvider: "github",
         },
         {
           id: thirdId,
           accountId: s.accountId,
           slug: "billing",
-          repoUrl: "https://x/billing",
-          defaultBranch: "main",
-          gitProvider: "github",
         },
       ]);
+      await attachFixtureRepository(
+        db,
+        { accountId: s.accountId, projectId: targetId },
+        { repoUrl: "https://github.com/x/be", defaultBranch: "main", forgeRepoId: "123" },
+      );
+      await attachFixtureRepository(
+        db,
+        { accountId: s.accountId, projectId: thirdId },
+        { repoUrl: "https://github.com/x/billing", defaultBranch: "main", forgeRepoId: "123" },
+      );
       await seedProjectGitToken(db, {
         accountId: s.accountId,
         projectId: targetId,
@@ -783,10 +798,12 @@ it("journals linked memory provenance on the real MCP tool journal", async () =>
       id: targetId,
       accountId: s.accountId,
       slug: "be",
-      repoUrl: "https://x/be",
-      defaultBranch: "main",
-      gitProvider: "github",
     });
+    await attachFixtureRepository(
+      db,
+      { accountId: s.accountId, projectId: targetId },
+      { repoUrl: "https://github.com/x/be", defaultBranch: "main", forgeRepoId: "123" },
+    );
     await seedProjectGitToken(db, { accountId: s.accountId, projectId: targetId, plaintext: "t" });
     await db.insert(projectLinks).values({
       id: ulid(),

@@ -9,6 +9,7 @@ import { ulid } from "ulid";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   agents,
+  artifacts,
   events,
   forkSpawnAttempts,
   validations,
@@ -124,6 +125,144 @@ async function makeDormant(f: Awaited<ReturnType<typeof setup>>) {
 }
 
 describe("execution pause command ownership", () => {
+  it.each(["exact", "other repository", "no evidence"] as const)(
+    "prepares a converted parked checkout for Browser Resume only with exact evidence: %s",
+    async (evidence) => {
+      const f = await setup();
+      const id = f.coordinator.id;
+      const branchName = "unc/retained-coordinator";
+      const worktreePath = `/runtime/worktrees/retained/${String(id)}`;
+      const repoUrl = "https://github.com/o/r";
+      const head = "b".repeat(40);
+      await f.db
+        .update(agents)
+        .set({
+          source: "runtime",
+          branchName,
+          sessionId: "retained-session",
+          worktreePath,
+          executionProjectId: f.projectId,
+          executionRepo: {
+            kind: "git",
+            projectId: f.projectId,
+            repoUrl,
+            gitProvider: "github",
+            defaultBranch: "main",
+            readOnly: false,
+          },
+        })
+        .where(eq(agents.id, id));
+      const prior = await readPauseAgent(f.db, id);
+      await f.db.transaction((tx) =>
+        appendAndProjectAgentLifecycle(tx, {
+          taskId: f.taskId,
+          agentId: id,
+          previousLifecycleEventId: prior.lastLifecycleEventId,
+          dedupeKey: `fixture-park-tip:${f.taskId}`,
+          source: "runtime",
+          payload: {
+            type: "WorktreeChanged",
+            agentId: id,
+            runtimeId: f.runtimeId,
+            executionGeneration: prior.executionGeneration,
+            spawnIncarnationId: prior.turnIncarnationId,
+            assignedBranch: branchName,
+            assignedBranchHead: head,
+            changedFileCount: 0,
+            dirty: false,
+            uncommittedOnly: true,
+          },
+        }),
+      );
+      if (evidence !== "no evidence")
+        await f.db.insert(artifacts).values({
+          id: ulid(),
+          taskId: f.taskId,
+          projectId: f.projectId,
+          agentId: id,
+          type: "pr",
+          title: "Original review",
+          prNumber: 1,
+          prUrl: `${repoUrl}/pull/1`,
+          refData: {
+            repository: {
+              provider: "github",
+              host: "github.com",
+              forgeRepoId: evidence === "exact" ? "123" : "456",
+            },
+          },
+        });
+      await pauseTaskExecution(f.db, {
+        taskId: f.taskId,
+        userId: f.userId,
+        commandId: "pause-converted-worktree",
+      });
+      const ownerId = await proveStop(f.db, id);
+      const stopped = await readPauseAgent(f.db, id);
+      expect(stopped.pid).toBeNull();
+      await resumeTaskExecution(f.db, {
+        taskId: f.taskId,
+        userId: f.userId,
+        commandId: "resume-converted-worktree",
+      });
+      const repair = await reconcileAdmittedTaskResumeOwner(f.db, ownerId);
+      const after = await readPauseAgent(f.db, id);
+      const launches = await f.db
+        .select()
+        .from(taskEffects)
+        .where(and(eq(taskEffects.taskId, f.taskId), eq(taskEffects.effectKind, "runtime_spawn")));
+      if (evidence !== "exact") {
+        expect(repair).toMatchObject({
+          outcome: "waiting",
+          reason: /original repository or execution/,
+        });
+        expect(launches).toEqual([]);
+        expect(after).toMatchObject({
+          executionGeneration: stopped.executionGeneration,
+          turnIncarnationId: stopped.turnIncarnationId,
+          executionRepo: stopped.executionRepo,
+          worktreePath,
+        });
+        return;
+      }
+      expect(repair).toEqual({ outcome: "succeeded" });
+      expect(launches).toMatchObject([
+        {
+          runtimeId: f.runtimeId,
+          agentId: String(id),
+          executionGeneration: stopped.executionGeneration + 1,
+          spawnIncarnationId: after.turnIncarnationId,
+          payload: { firstStart: false },
+        },
+      ]);
+      expect(after).toMatchObject({
+        runtimeId: f.runtimeId,
+        executionGeneration: stopped.executionGeneration + 1,
+        branchName,
+        sessionId: "retained-session",
+        worktreePath,
+        executionRepo: {
+          effectiveRepoUrl: repoUrl,
+          verifiedOwner: {
+            provider: "github",
+            forgeOrigin: "https://github.com",
+            repositoryId: "123",
+          },
+          legacyPark: {
+            frozenRepoUrl: repoUrl,
+            runtimeId: f.runtimeId,
+            worktreePath,
+            localBranch: { branch: branchName, headSha: head },
+            spawnIncarnationId: stopped.turnIncarnationId,
+            executionGeneration: stopped.executionGeneration,
+            wakeGeneration: stopped.executionGeneration + 1,
+          },
+        },
+      });
+      expect(after.turnIncarnationId).not.toEqual(stopped.turnIncarnationId);
+    },
+  );
+
   it("preserves the paused predecessor through Plan approval and resumes with owned Continue plus the approval notice", async () => {
     const f = await setup(false, true, "planning");
     const planId = ulid();

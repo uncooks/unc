@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { runRuntimeReconciliationFollowups } from "@/server/task-state/seams/runtime-reconciliation";
 import { waitFor } from "../helpers/assert";
 import { makeGate } from "../helpers/db-gate";
@@ -75,10 +76,12 @@ async function seedAccountProjectRole(
     id: projectId,
     slug: `p-${projectId.slice(0, 8)}`,
     accountId,
-    repoUrl: "https://github.com/o/r",
-    defaultBranch: "main",
-    gitProvider: "github",
   });
+  await attachFixtureRepository(
+    db,
+    { accountId: accountId, projectId: projectId },
+    { repoUrl: "https://github.com/o/r", defaultBranch: "main", forgeRepoId: "123" },
+  );
   const roleId = ulid();
   await db.insert(roles).values({
     id: roleId,

@@ -914,7 +914,9 @@ async function finishPinnedPublication(
     coordinatorAgentId: payload.coordinatorAgentId,
     producer: { kind: "result", effect: { id: effect.id, leaseToken: effect.leaseToken } },
   };
-  const prepared = await preparePinnedFence(db, source);
+  const prepared = await withUnsentDispatchContention("pinned publication preparation", () =>
+    preparePinnedFence(db, source),
+  );
   if (task.codeTarget) {
     const number = await linkedRequestNumber(db, task, prepared.anchor);
     const status = number && (await inspectLinkedRequest(db, prepared, number));

@@ -328,7 +328,7 @@ describe("text search migration", () => {
       const seedDefinitions = async (database: PGlite) => {
         const functions =
           await database.query(`SELECT proname, pg_get_functiondef(oid) AS definition
-          FROM pg_proc WHERE proname IN ('unc_dirty_loop_seeds', 'unc_loop_seed_input_changed', 'unc_loop_seed_installation_semantics', 'unc_dirty_loop_seed_installation') ORDER BY proname`);
+          FROM pg_proc WHERE proname IN ('unc_dirty_loop_seeds', 'unc_dirty_loop_seed_installation', 'unc_dirty_remote_loop_seeds', 'unc_dirty_remote_loop_seed_installation', 'unc_dirty_slack_loop_seeds', 'unc_loop_seed_input_changed', 'unc_loop_seed_installation_semantics') ORDER BY proname`);
         const triggers =
           await database.query(`SELECT tgrelid::regclass::text AS table_name, pg_get_triggerdef(oid) AS definition
           FROM pg_trigger WHERE tgname = 'unc_loop_seed_input_changed' ORDER BY tgrelid::regclass::text`);

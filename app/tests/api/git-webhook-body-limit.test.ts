@@ -293,7 +293,10 @@ describe("GitLab Standard Webhooks authentication", () => {
       `v2,unsupported v1,invalid ${request.headers.get("webhook-signature") ?? ""}`,
     );
     expect((await post(request)).status).toBe(200);
-    expect(await receipts()).toMatchObject([{ deliveryId: "message-42", status: "done" }]);
+    const rows = await receipts();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.status).toBe("done");
+    expect(rows[0]?.deliveryId).toMatch(/^gitlab-local:[a-f0-9]{64}$/);
   });
 
   it.each(["webhook-id", "webhook-timestamp", "webhook-signature"])(

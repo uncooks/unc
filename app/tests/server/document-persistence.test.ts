@@ -783,7 +783,6 @@ describe("goal document terminal lifecycle", () => {
         await archiveFailedTaskClosure(db, {
           taskId: goal.taskId,
           projectId: goal.projectId,
-          repoUrl: null,
           commandId: ulid(),
           ingress: "browser",
           actionOwner: { ownerKind: "task", ownerId: null },

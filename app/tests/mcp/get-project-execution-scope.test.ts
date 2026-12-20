@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { observeTestDatabase } from "../helpers/db";
 import { pinConvertedTask } from "../helpers/converted-task";
 import { readCoordinationText } from "../helpers/mcp-text";
@@ -95,10 +96,16 @@ async function scopeCoordinatorTo(
     id: projectId,
     accountId: s.accountId,
     slug,
-    repoUrl: "https://x/backend",
-    defaultBranch: "trunk",
-    gitProvider: "gitlab",
   });
+  await attachFixtureRepository(
+    db,
+    { accountId: s.accountId, projectId: projectId },
+    {
+      repoUrl: "https://gitlab.example.test/example/backend",
+      defaultBranch: "trunk",
+      forgeRepoId: "123",
+    },
+  );
   await seedProjectGitToken(db, { accountId: s.accountId, projectId: projectId, plaintext: "t" });
   await db.insert(projectLinks).values({
     id: ulid(),
@@ -112,7 +119,7 @@ async function scopeCoordinatorTo(
       executionRepo: {
         kind: "git",
         projectId,
-        repoUrl: "https://x/backend",
+        repoUrl: "https://gitlab.example.test/example/backend",
         defaultBranch: "trunk",
         gitProvider: "gitlab",
         readOnly: true,
@@ -132,7 +139,7 @@ describe("get_project", () => {
 
       const payload = await getProject(await coordinatorToken(s));
 
-      expect(payload.repo_url).toBe("https://x/backend");
+      expect(payload.repo_url).toBe("https://gitlab.example.test/example/backend");
       expect(payload.default_branch).toBe("trunk");
       expect(payload.git_provider).toBe("gitlab");
       expect(payload.execution_project).toBe(backend.slug);

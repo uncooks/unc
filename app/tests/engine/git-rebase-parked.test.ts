@@ -1,4 +1,3 @@
-import { saveStableBranch } from "../helpers/remote-branch-edit";
 import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
 import { commitGitSync } from "@/server/engine/git-sync-action";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -6,7 +5,6 @@ import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 import { ulid } from "ulid";
 import { updateTaskPolicy } from "../helpers/fixtures";
-import { projectRepoSelection } from "@/server/engine/repo";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import {
@@ -15,11 +13,16 @@ import {
   agents,
   events,
   pendingAgentInputs,
+  projectGitRemotes,
   projects,
   tasks,
 } from "@/server/db/schema";
 import { checkSelectedBaseBranch } from "@/server/engine/runtime-pinning";
-import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
+import {
+  defaultProjectRemote,
+  insertProjectRemote,
+  setDefaultProjectRemote,
+} from "@/server/git/project-remotes";
 import { repositoryCoordinates } from "@/server/git/repo-url";
 import { FIXTURE_GIT_ROUTE, scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
 import { sealTestSecret, unverifiedPat } from "../helpers/secrets";
@@ -33,11 +36,7 @@ import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtur
 import * as spawnRepair from "@/server/engine/spawn-repair";
 import type { AppDb } from "@/server/db/client";
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/runtime/connection")>();
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(actual, { runtimeHasCapability: vi.fn(() => true) });
-});
+vi.mock("@/server/runtime/connection", { spy: true });
 vi.mock("@/server/runtime/commands", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
   const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
@@ -71,14 +70,15 @@ import { isRuntimeConnected } from "@/server/runtime/connection";
 
 beforeEach(() => {
   process.env.VITEST = "true";
-  vi.mocked(sendRuntimeCommand).mockClear();
+  vi.mocked(sendRuntimeCommand).mockReset();
   vi.mocked(checkSelectedBaseBranch).mockReset().mockResolvedValue({ exists: true });
-  vi.mocked(isRuntimeConnected).mockReturnValue(true);
+  vi.mocked(isRuntimeConnected).mockReset();
 });
 
 async function parked(db: AppDb, kind: "regular" | "goal" = "regular") {
   const s = await scaffoldVerifiedGitTask(db, { withWorker: false, taskStatus: "running" });
   const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+  await connectTestRuntime(db, runtimeId);
   await updateTaskPolicy(db, s.taskId, { runtimeId, kind, baseBranch: "old-base" });
   await db
     .update(agents)
@@ -93,7 +93,7 @@ async function parked(db: AppDb, kind: "regular" | "goal" = "regular") {
     .where(eq(agents.id, s.coordinator.id));
   const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
   const [project] = await db
-    .select(projectRepoSelection())
+    .select({ id: projects.id, accountId: projects.accountId })
     .from(projects)
     .where(eq(projects.id, s.projectId));
   if (!task || !project) throw new Error("missing git action owner");
@@ -112,11 +112,11 @@ async function pinRepository(db: AppDb, s: ScaffoldResult) {
     origin: verifiedOwner.forgeOrigin,
   };
   const remote = await db.transaction(async (tx) => {
-    const pinned = await insertProjectRemote(tx, {
-      ...repo,
-      defaultBranch: "main",
-      state: "attached",
-    });
+    const pinned = await defaultProjectRemote(tx, { projectId, accountId });
+    if (!pinned) throw new Error("Missing Git fixture repository");
+    await tx
+      .delete(accountIntegrationProjects)
+      .where(eq(accountIntegrationProjects.projectId, projectId));
     const newlyDefault = await insertProjectRemote(tx, {
       ...repo,
       name: "replacement",
@@ -217,7 +217,6 @@ async function queuedChat(db: AppDb, s: ScaffoldResult) {
 describe("git actions for a parked coordinator", () => {
   it("prefetches the pinned repo and durably queues interrupting UserChat without addressing the missing process", async () => {
     const { db, pglite } = await createTestDatabase();
-    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     try {
       const { s, project } = await parked(db);
       const { task, remote, gitToken } = await pinRepository(db, s);
@@ -247,7 +246,6 @@ describe("git actions for a parked coordinator", () => {
         (await db.select().from(agents).where(eq(agents.id, s.coordinator.id)))[0]?.state,
       ).toBe("unknown");
     } finally {
-      vi.unstubAllEnvs();
       await destroyTestDatabase(pglite);
     }
   });
@@ -261,7 +259,6 @@ describe("git actions for a parked coordinator", () => {
     "checks default freshness %s only for blank amendments (blank: %s)",
     async (timing, blank) => {
       const { db, pglite } = await createTestDatabase();
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       try {
         const { s, project, runtimeId } = await parked(db, blank ? "goal" : "regular");
         await connectTestRuntime(db, runtimeId);
@@ -279,7 +276,12 @@ describe("git actions for a parked coordinator", () => {
           requestId: ulid(),
           ...(blank ? { proposedBaseBranch: null } : {}),
         };
-        const save = () => saveStableBranch(db, s.userId, remote);
+        // Change just the locked owner field that the queued fetch witnesses.
+        const save = () =>
+          db
+            .update(projectGitRemotes)
+            .set({ defaultBranch: "stable/v2" })
+            .where(eq(projectGitRemotes.id, remote.id));
         const sent: string[] = [];
         const expectFetch = (edit: boolean) =>
           vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
@@ -328,7 +330,6 @@ describe("git actions for a parked coordinator", () => {
         expect(queued).toHaveLength(1);
         expect(queued[0]?.payload).toContain("origin/" + baseBranch);
       } finally {
-        vi.unstubAllEnvs();
         await destroyTestDatabase(pglite);
       }
     },
@@ -338,7 +339,6 @@ describe("git actions for a parked coordinator", () => {
     "refuses %s sync if the only grant is revoked after fetch",
     async (kind) => {
       const { db, pglite } = await createTestDatabase();
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       try {
         const { s, project, runtimeId } = await parked(db, kind);
         await connectTestRuntime(db, runtimeId);
@@ -389,7 +389,6 @@ describe("git actions for a parked coordinator", () => {
           await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, task.id)),
         ).toHaveLength(0);
       } finally {
-        vi.unstubAllEnvs();
         await destroyTestDatabase(pglite);
       }
     },
@@ -418,7 +417,6 @@ describe("git actions for a parked coordinator", () => {
       const input = await queuedChat(db, s);
       expect(input?.payload).toContain("origin/new-base");
       expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command.type)).toEqual([
-        "ProviderOp",
         "FetchRepo",
       ]);
       expect((await db.select().from(tasks).where(eq(tasks.id, s.taskId)))[0]?.baseBranch).toBe(
@@ -449,6 +447,7 @@ describe("git actions for a parked coordinator", () => {
         kind: "regular",
         workflowId: s.workflowId,
         createdBy: s.userId,
+        remoteId: goal.remoteId,
         goalTaskId: goal.id,
         parentTaskId: goal.id,
         runtimeId: goalie.runtimeId,
@@ -533,7 +532,6 @@ describe("git actions for a parked coordinator", () => {
         "old-base",
       );
       expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command.type)).toEqual([
-        "ProviderOp",
         "FetchRepo",
       ]);
     } finally {

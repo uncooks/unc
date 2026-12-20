@@ -1143,10 +1143,6 @@ it("selects different repositories served by the same installation", () => {
   const b = makeOption("102", false);
   const type = { type: "request", hasConnections: true };
   expect(connectionOptionValue(a)).not.toBe(connectionOptionValue(b));
-  expect(connectionOptionKey(b.authorityConfig as JsonObject, [a, b])).toBe(
-    connectionOptionValue(b),
-  );
-  expect(loopEventAvailability(type, b.authorityConfig as JsonObject, [a, b])?.state).toBe(
-    "unavailable",
-  );
+  expect(connectionOptionKey(b.authorityConfig, [a, b])).toBe(connectionOptionValue(b));
+  expect(loopEventAvailability(type, b.authorityConfig, [a, b])?.state).toBe("unavailable");
 });

@@ -1,12 +1,12 @@
+import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { attachTestRemote } from "../helpers/postgres-task-state";
-import { retireProjectRemote } from "@/server/git/project-remotes";
 import { readCoordinationText, readTaskText } from "../helpers/mcp-text";
 import { readPresentationFields } from "../helpers/runtime-materialization";
 import { observeCreation } from "../helpers/creation-publication";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
-import { deleteSecrets, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { provisionTestAccountKeys, seedProjectGitToken } from "../helpers/secrets";
 import { formatTaskRef, parseUncRef } from "@/lib/unc-ref";
 import { getMcpJwtSecret, signMcpJwt } from "@/server/mcp/auth";
@@ -171,10 +171,12 @@ async function scaffoldManagerWithPat(
     id: projectId,
     slug: projectSlug,
     accountId,
-    repoUrl: "https://github.com/o/r",
-    defaultBranch: "main",
-    gitProvider: "github",
   });
+  await attachFixtureRepository(
+    db,
+    { accountId: accountId, projectId: projectId },
+    { repoUrl: "https://github.com/o/r", defaultBranch: "main", forgeRepoId: "123" },
+  );
   await provisionTestAccountKeys(db, accountId);
   await seedProjectGitToken(db, { accountId: accountId, projectId: projectId, plaintext: "t" });
 
@@ -378,10 +380,12 @@ describe("manager task MCP tools — update_task", () => {
         id: otherProjectId,
         slug: `other-${otherProjectId.slice(0, 6).toLowerCase()}`,
         accountId: m.accountId,
-        repoUrl: "https://github.com/o/other",
-        defaultBranch: "main",
-        gitProvider: "github",
       });
+      await attachFixtureRepository(
+        db,
+        { accountId: m.accountId, projectId: otherProjectId },
+        { repoUrl: "https://github.com/o/other", defaultBranch: "main", forgeRepoId: "123" },
+      );
       await seedProjectGitToken(db, {
         accountId: m.accountId,
         projectId: otherProjectId,
@@ -1016,11 +1020,12 @@ describe("manager task MCP tools — create_task", () => {
     try {
       const m = await scaffoldManagerWithPat(db);
       await insertGoalWorkflow(db, m.projectId);
-      await db
-        .update(projects)
-        .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
-        .where(eq(projects.id, m.projectId));
-      await deleteSecrets(db, "project", m.projectId, [SECRET_NAMES.gitToken]);
+      await db.transaction(async (tx) => {
+        const remote = await defaultProjectRemote(tx, m);
+        if (!remote) throw new Error("Missing Git fixture repository");
+        await retireProjectRemote(tx, remote, "retiring");
+        await retireProjectRemote(tx, remote, "retired");
+      });
 
       const regular = await callTool(m.rawToken, "create_task", {
         slug: "repo-less-task",

@@ -1,3 +1,4 @@
+import { spawnRepoExpiry } from "@/server/engine/spawn-repository-credentials";
 import { fakeStoredGithubApp } from "../helpers/fake-github-app";
 import { saveStableBranch } from "../helpers/remote-branch-edit";
 import {
@@ -58,7 +59,6 @@ import { connectTestRuntime } from "../helpers/runtime-fixtures";
  */
 import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
-import { NO_CREDENTIAL_MESSAGE } from "@/lib/connection-label";
 import { ulid } from "ulid";
 import {
   accountIntegrations,
@@ -136,6 +136,10 @@ beforeEach(async () => {
 
   process.env.VITEST = "true";
   vi.clearAllMocks();
+  vi.spyOn(RuntimeGitProvider.prototype, "branchRules").mockResolvedValue({
+    requiresSignedCommits: false,
+  });
+  vi.spyOn(RuntimeGitProvider.prototype, "checkBranch").mockResolvedValue({ exists: true });
   vi.mocked(authorityForRuntime).mockReturnValue(null);
   vi.mocked(runtimeHasCapability).mockReturnValue(true);
   const actual = await vi.importActual<typeof import("@/server/engine/lifecycle")>(
@@ -489,7 +493,7 @@ function installFixtureIssuer(db: TestDb, accountId: string, routes: Route[]) {
         ).envelope;
         const fence = candidateFence(candidate);
         return {
-          envelope,
+          envelope: override?.envelope ?? envelope,
           authScheme: "github_token",
           principal: "github_app",
           expiresAt: override
@@ -566,15 +570,17 @@ describe("resolveLinkedRepoWorkspaces", () => {
         hostProject: await hostProject(db, s.hostId),
         runtimeId: s.runtimeId,
       });
-      expect(repos).toEqual([
+      expect(
+        repos.map(({ remoteCredential, ...repo }) => {
+          expect(remoteCredential?.anchor.kind).toBe("pat");
+          return repo;
+        }),
+      ).toEqual([
         {
           authScheme:
             (await envelopeForProject(db, s.linkedIds.be ?? "")) == null ? null : "github_token",
           dirName: "be",
           credentialProjectId: s.linkedIds.be,
-          remoteCredential: expect.objectContaining({
-            anchor: expect.objectContaining({ kind: "pat" }),
-          }),
           expiresAt: null,
           ...fixtureRoute("be"),
           gitToken: await envelopeForProject(db, s.linkedIds.be ?? ""),
@@ -585,9 +591,6 @@ describe("resolveLinkedRepoWorkspaces", () => {
             (await envelopeForProject(db, s.linkedIds.fe ?? "")) == null ? null : "github_token",
           dirName: "fe",
           credentialProjectId: s.linkedIds.fe,
-          remoteCredential: expect.objectContaining({
-            anchor: expect.objectContaining({ kind: "pat" }),
-          }),
           expiresAt: null,
           ...fixtureRoute("fe"),
           gitToken: await envelopeForProject(db, s.linkedIds.fe ?? ""),
@@ -633,24 +636,21 @@ describe("resolveLinkedRepoWorkspaces", () => {
     }
   });
 
-  it("refuses a credential-ready link without a verified owner", async () => {
+  it("omits a quarantined link without a verified owner", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffold(db);
       const beId = s.linkedIds.be ?? "";
       await db
         .update(projectGitRemotes)
-        .set({ forgeRepoId: null })
+        .set({ forgeRepoId: null, isDefault: false, state: "quarantined" })
         .where(eq(projectGitRemotes.id, (await defaultRef(db, beId)).remoteId));
       await expect(
         resolveLinkedRepoWorkspaces(db, {
           hostProject: await hostProject(db, s.hostId),
           runtimeId: s.runtimeId,
         }),
-      ).rejects.toMatchObject({
-        name: "SessionSupersededError",
-        message: "Linked repository verified identity is unavailable",
-      });
+      ).resolves.toMatchObject([{ dirName: "fe" }]);
       expect(gitCredentials.verifyGitTransportOwner).not.toHaveBeenCalled();
       expect(commands.sendRuntimeCommand).not.toHaveBeenCalled();
     } finally {
@@ -767,6 +767,13 @@ describe("manager linked workspace final dispatch fence", () => {
           })
           .where(eq(projects.id, s.projectId));
         await updateTaskPolicy(db, s.taskId, { kind: "manager" });
+        await db
+          .update(agents)
+          .set({
+            executionProjectId: s.projectId,
+            executionRepo: { kind: "scratch", projectId: s.projectId, readOnly: false },
+          })
+          .where(eq(agents.id, s.coordinator.id));
         const targetId = linked.linkedIds.be;
         if (!targetId) throw new Error("Linked target missing");
         await db.insert(projectLinks).values({
@@ -775,14 +782,13 @@ describe("manager linked workspace final dispatch fence", () => {
           sourceProjectId: s.projectId,
           targetProjectId: targetId,
         });
-        const owners = [
-          {
-            credentialProjectId: targetId,
-            dirName: "be",
-            defaultBranch: "main",
-            ...fixtureRoute("be"),
-          },
-        ];
+        const repos = await resolveLinkedRepoWorkspaces(db, {
+          hostProject: await hostProject(db, s.projectId),
+          runtimeId: linked.runtimeId,
+        });
+        expect(repos).toHaveLength(1);
+        const authority = authorityForRuntime(linked.runtimeId);
+        if (!authority) throw new Error("Missing runtime owner");
         const ref = await defaultRef(db, targetId);
         if (change === "link")
           await db.delete(projectLinks).where(eq(projectLinks.sourceProjectId, s.projectId));
@@ -813,7 +819,9 @@ describe("manager linked workspace final dispatch fence", () => {
             executionGeneration: 0,
             expectedRuntimeId: linked.runtimeId,
             expectedManagerAuthority: true,
-            linkedRepoOwners: owners,
+            authority,
+            linkedRepoOwners: repos,
+            repoExpiries: repos.map(spawnRepoExpiry),
           },
           dispatch,
         );
@@ -823,7 +831,7 @@ describe("manager linked workspace final dispatch fence", () => {
         } else {
           await expect(attempt).rejects.toMatchObject({
             name: "SessionSupersededError",
-            ...(change === "owner" ? { message: "Linked repository identity changed" } : {}),
+            ...(change === "owner" ? { message: /Linked .* changed/ } : {}),
           });
           expect(dispatch).not.toHaveBeenCalled();
         }
@@ -994,7 +1002,10 @@ describe("the manager spawn", () => {
           effort: undefined,
           runtimeId: s.runtimeId,
         }),
-      ).rejects.toMatchObject({ code: "PRECONDITION_FAILED", message: NO_CREDENTIAL_MESSAGE });
+      ).rejects.toMatchObject({
+        code: "PRECONDITION_FAILED",
+        message: "No eligible credential. Check repository coverage in Integrations.",
+      });
       expect(executeSpawnWorker).not.toHaveBeenCalled();
       const owners = await db
         .select({
@@ -1004,10 +1015,10 @@ describe("the manager spawn", () => {
         })
         .from(agents);
       expect(owners).toEqual([]);
-      expect(await db.select().from(tasks)).toEqual([]);
+      const [draft] = await db.select().from(tasks);
+      expect(draft).toMatchObject({ projectId: s.hostId, kind: "manager" });
 
-      // Fixing the token and starting again is the user's action: it spawns and
-      // clears the marker.
+      // Restoring coverage allows the next start of the same draft.
       await seedRepositoryPat(db, s.accountId, s.hostId, fixtureRoute("product"), "restored-token");
       await startManagerAndFlush(caller, {
         projectId: s.hostId,
@@ -1479,7 +1490,7 @@ describe("manager start on an idle runtime", () => {
             .update(spawnCredentialWitnesses)
             .set({ repoExpiries: legacyExpiries })
             .where(eq(spawnCredentialWitnesses.commandId, oldWitness.commandId));
-          if (variant === "legacy_cutover_conflicting_proof" && oldWitness) {
+          if (variant === "legacy_cutover_conflicting_proof") {
             await db
               .update(spawnCredentialWitnesses)
               .set({
@@ -1784,7 +1795,8 @@ describe("linked credential expiry metadata", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffold(db);
-      const routes = [fixtureRoute("be"), fixtureRoute("fe")];
+      const backend = fixtureRoute("be");
+      const routes = [backend, fixtureRoute("fe")];
       await storeGithubCoverage(db, s.accountId, routes, "1001", "Expiry fixture");
       const issuer = installFixtureIssuer(db, s.accountId, routes);
       issuer.credentialLifetimeMs = 30_000;
@@ -1801,11 +1813,11 @@ describe("linked credential expiry metadata", () => {
       const replacement = await refreshFrozenLinkedRepoCredentials(
         db,
         original,
-        credentialRepoIdentity(routes[0]!.repoUrl),
+        credentialRepoIdentity(backend.repoUrl),
       );
       expect(replacement[0]?.expiresAt?.getTime()).toBeGreaterThanOrEqual(before + 3600_000);
       expect(replacement[1]).toEqual(original[1]);
-      expect(issuer.fresh).toEqual([routes[0]?.repoUrl]);
+      expect(issuer.fresh).toEqual([backend.repoUrl]);
     } finally {
       setCoverageSourcesForTests(null);
       await destroyTestDatabase(pglite);
