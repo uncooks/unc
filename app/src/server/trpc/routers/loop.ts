@@ -1,3 +1,7 @@
+import {
+  forgeAuthorityKind,
+  forgeRemoteSubscriptionConfigSchema,
+} from "@/server/integrations/forge/contracts";
 import { publishLoopChanged } from "@/server/engine/user-signals";
 import {
   currentLoopInvalidReason,
@@ -746,12 +750,26 @@ export const loopRouter = router({
         ? await ctx.db.transaction(async (tx) => {
             const authority = getAuthorityKind(subscription.authorityKind);
             if (!authority.listConnections) return null;
+            const forge = (["github", "gitlab"] as const).some(
+              (provider) => forgeAuthorityKind(provider) === subscription.authorityKind,
+            );
+            const pin = forge
+              ? forgeRemoteSubscriptionConfigSchema.safeParse(subscription.authorityConfig).data
+                  ?.repository
+              : undefined;
             const connection = (
               await authority.listConnections(tx, {
                 accountId: subscription.accountId,
                 projectId: head.projectId,
               })
-            ).find((option) => option.key === subscription.connectionKey);
+            ).find((option) => {
+              if (option.key !== subscription.connectionKey) return false;
+              if (!forge) return true;
+              const candidate = forgeRemoteSubscriptionConfigSchema.safeParse(
+                option.authorityConfig,
+              ).data?.repository;
+              return !!pin && candidate?.host === pin.host && candidate.id === pin.id;
+            });
             return connection
               ? Object.fromEntries(
                   Object.entries(
