@@ -179,7 +179,9 @@ describePostgres("Result decisions override running validation", () => {
 
         let taskId = task.taskId;
         if (kind === "goal-fallback") {
-          await updateTaskPolicy(seed.db, task.taskId, { kind: "goal" });
+          const [goal] = await updateTaskPolicy(seed.db, task.taskId, { kind: "goal" });
+          if (!goal?.remoteId || !goal.baseBranch)
+            throw new Error("Goal fixture requires an exact repository pin");
           taskId = ulid();
           await createTaskWithLifecycle(seed.db, {
             task: withTaskExecutionPolicy({
@@ -193,6 +195,9 @@ describePostgres("Result decisions override running validation", () => {
               workflowId: task.workflowId,
               goalTaskId: task.taskId,
               parentTaskId: task.taskId,
+              deliveryCode: "required",
+              remoteId: goal.remoteId,
+              baseBranch: goal.baseBranch,
             }),
             commandId: ulid(),
             ingress: "browser",
@@ -291,11 +296,10 @@ describePostgres("Result decisions override running validation", () => {
       withWorker: false,
       taskNumber,
       taskSlug: `override-race-${String(taskNumber)}`,
+      repository: false,
     });
-    await updateTaskPolicy(seed.db, task.taskId, {
-      deliveryCode: "not_required",
-      resultRequirement: "required",
-    });
+    const runtime = await createTestRuntime(seed.db, { accountId: task.accountId });
+    await connectTestRuntime(seed.db, runtime.runtimeId);
     const result = await seedSubmittedResultV2(seed.db, task.taskId);
     const round = await openResultRound(task, result);
     return { task, result, ...round };
@@ -765,12 +769,8 @@ describePostgres("transactional member Result decision races", () => {
   });
 
   async function reviewFixture() {
-    const task = await scaffoldTask(seed.db, { withWorker: false });
-    await updateTaskPolicy(seed.db, task.taskId, {
-      deliveryCode: "not_required",
-      resultRequirement: "required",
-      validationEffort: "off",
-    });
+    const task = await scaffoldTask(seed.db, { withWorker: false, repository: false });
+    await updateTaskPolicy(seed.db, task.taskId, { validationEffort: "off" });
     const result = await seedSubmittedResultV2(seed.db, task.taskId);
     return { task, result };
   }
@@ -895,9 +895,9 @@ describePostgres("transactional member Result decision races", () => {
   for (const leader of ["accept", "cancel"] as const) {
     it(`member accept and task cancellation share the running-round owner prefix, ${leader} first`, async () => {
       const f = await reviewFixture();
-      const topology = await createValidatorTopology(seed.db, f.task, { count: 1 });
-      const reviewer = topology.validators[0];
-      if (!reviewer) throw new Error("validator missing");
+      const runtime = await createTestRuntime(seed.db, { accountId: f.task.accountId });
+      await connectTestRuntime(seed.db, runtime.runtimeId);
+      await createValidatorTopology(seed.db, f.task, { count: 1 });
       const opened = await openRound(seed.db, {
         target: { kind: "result", taskId: f.task.taskId, ...f.result },
         requester: { kind: "system", validatorOwnerTaskId: f.task.taskId },
@@ -909,7 +909,14 @@ describePostgres("transactional member Result decision races", () => {
         decision: "accept",
       });
       expect(prepared.cancellationRequest?.roundId).toBe(opened.roundId);
-      expect(prepared.validatorAgentIds).toContain(reviewer.agent.id);
+      const validationId = opened.validations[0]?.validationId;
+      if (!validationId) throw new Error("Missing admitted validation pass");
+      const [pass] = await seed.db
+        .select({ agentId: validations.validatorAgentId })
+        .from(validations)
+        .where(eq(validations.id, validationId));
+      if (!pass?.agentId) throw new Error("Missing assigned validator");
+      expect(prepared.validatorAgentIds).toContain(pass.agentId);
       const beforeDeadlocks = await deadlockCount(env, [first, second]);
       const gate = gateBeforeCommit(first, [], leader === "accept" ? "outcome" : "eventId");
       const cancel = (db: AppDb) =>
