@@ -1065,15 +1065,15 @@ export async function reconcileAdmittedTaskResumeOwner(
               // The admitted owner still identifies the stopped predecessor here.
               // Prepare its retained checkout before rotating the incarnation; the
               // successor's mark/send checks consume the generation-bound proof.
-              const parked =
-                mode === "continue" && task && !proof.id.startsWith("unsent:")
-                  ? await legacyParkedResume(tx, task, agent, owner.runtimeId, true).catch(
-                      (error: unknown) => {
-                        if (error instanceof TaskRepositoryUnavailable) return null;
-                        throw error;
-                      },
-                    )
-                  : undefined;
+              let parked: Awaited<ReturnType<typeof legacyParkedResume>>;
+              if (mode === "continue" && task && !proof.id.startsWith("unsent:")) {
+                try {
+                  parked = await legacyParkedResume(tx, task, agent, owner.runtimeId, true);
+                } catch (error) {
+                  if (!(error instanceof TaskRepositoryUnavailable)) throw error;
+                  parked = null;
+                }
+              }
               if (parked === null)
                 return {
                   outcome: "waiting" as const,
