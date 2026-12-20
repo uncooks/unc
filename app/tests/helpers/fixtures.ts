@@ -501,7 +501,7 @@ async function scaffoldTaskImpl(db: AppDb, opts?: ScaffoldOpts): Promise<Scaffol
 
   const taskId = ulid();
   const remote =
-    repository === false || opts.legacyResultAuthoritySchema
+    repository === false || opts?.legacyResultAuthoritySchema
       ? null
       : await attachFixtureRepository(
           db,
