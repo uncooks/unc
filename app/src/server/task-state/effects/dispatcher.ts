@@ -58,6 +58,7 @@ import {
 } from "./routing";
 import {
   recheckEffectExecution,
+  recheckRuntimeSpawnBeforeDispatch,
   runtimeEffectExecutionPaused,
   type EffectExecutionFenceFailure,
 } from "./pre-execution";
@@ -393,7 +394,15 @@ export async function runEffectSweep(
     const witness = createSendWitness();
     let handlerEntered = false;
     try {
-      if (await runtimeEffectExecutionPaused(db, claimed)) {
+      const startFence =
+        fence === undefined && claimed.effectKind === "runtime_spawn"
+          ? await recheckRuntimeSpawnBeforeDispatch(db, claimed)
+          : undefined;
+      if (
+        startFence
+          ? startFence.outcome === "paused"
+          : await runtimeEffectExecutionPaused(db, claimed)
+      ) {
         const settled =
           claimed.dispatchedAt === null
             ? await settleEffectOwnerMutation(db, claimed, (tx) =>
@@ -414,7 +423,7 @@ export async function runEffectSweep(
         return;
       }
       if (fence === undefined) {
-        const executionFence = await recheckEffectExecution(db, claimed);
+        const executionFence = startFence ?? (await recheckEffectExecution(db, claimed));
         if (executionFence.outcome === "rejected") {
           await rejectExecution(claimed, executionFence);
           return;

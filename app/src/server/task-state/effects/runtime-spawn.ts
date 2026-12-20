@@ -193,6 +193,7 @@ import {
 import {
   readTaskResumeBoundLaunch,
   recheckEffectExecution,
+  recheckRuntimeSpawnBeforeDispatch,
   runtimeEffectExecutionPaused,
   validateFirstStartRuntimeSpawnOwner,
 } from "./pre-execution";
@@ -606,9 +607,10 @@ async function readLockedFirstStartSpawnOwners(
 async function readFirstStartProvision(
   db: AppDb,
   effect: TaskEffectRow,
-): Promise<{ provision: TaskEffectRow | undefined } | null> {
+): Promise<{ paused: true } | { provision: TaskEffectRow | undefined } | null> {
   const payload = payloadSchema.parse(effect.payload);
   const recovery = payload.firstStartRecovery;
+  if (recovery && (await runtimeEffectExecutionPaused(db, effect))) return { paused: true };
   if (recovery?.provisionEffectId === null) return { provision: undefined };
   if (recovery) {
     const [provision] = await db
@@ -640,8 +642,16 @@ async function readFirstStartProvision(
   const lifecycleOriginId = effect.originKey.startsWith("lifecycle:")
     ? effect.originKey.slice("lifecycle:".length)
     : "";
+  const agentId = Number(effect.agentId ?? effect.target.split(":")[0]);
   const [own] = await db
-    .select({ provision: taskEffects, taskStartOriginId: events.id })
+    .select({
+      provision: taskEffects,
+      taskStartOriginId: events.id,
+      unpaused: taskExecutionUnpausedSql({
+        taskId: sql`${effect.taskId}`,
+        ...(Number.isSafeInteger(agentId) && agentId > 0 ? { agentId: sql`${agentId}` } : {}),
+      }),
+    })
     .from(tasks)
     .leftJoin(taskEffects, provisionAt(effect.originKey))
     .leftJoin(
@@ -654,6 +664,8 @@ async function readFirstStartProvision(
     )
     .where(eq(tasks.id, effect.taskId))
     .limit(1);
+  if (own?.unpaused === false || (!own && (await runtimeEffectExecutionPaused(db, effect))))
+    return { paused: true };
   if (own?.provision || own?.taskStartOriginId != null) return result(own.provision ?? undefined);
   const owner = await readTaskResumeBoundLaunch(db, effect);
   if (!owner || effect.agentId === null) return result(undefined);
@@ -746,8 +758,15 @@ export async function handleRuntimeSpawnEffect(
   effect: TaskEffectRow,
   context?: EffectHandlerContext,
 ): Promise<EffectHandlerResult> {
-  if (await runtimeEffectExecutionPaused(db, effect)) return pausedRuntimeStartResult(effect);
-  const attempt = runtimeSpawnAttemptFromEffect(effect);
+  let attempt;
+  try {
+    attempt = runtimeSpawnAttemptFromEffect(effect);
+  } catch (error) {
+    if (await runtimeEffectExecutionPaused(db, effect)) return pausedRuntimeStartResult(effect);
+    throw error;
+  }
+  if (!attempt.firstStart && (await runtimeEffectExecutionPaused(db, effect)))
+    return pausedRuntimeStartResult(effect);
   if (attempt.firstStart) {
     // One read checkout resolves the provision and, for a Resume launch, its original origin.
     const lookup = await withReadConnection(db, (reader) =>
@@ -755,6 +774,7 @@ export async function handleRuntimeSpawnEffect(
     );
     if (lookup === null)
       return refuseFirstStartPrerequisite(db, effect, attempt, LOST_ORIGINAL_FIRST_START);
+    if ("paused" in lookup) return pausedRuntimeStartResult(effect);
     const provision = lookup.provision;
     if (provision && provision.state !== "succeeded") {
       if (provision.state === "dead" || provision.state === "ambiguous")
@@ -1684,89 +1704,93 @@ async function handleRuntimeStartAttempt(
       (preflight?.unpaused === undefined && (await runtimeEffectExecutionPaused(db, effect)))
     )
       return pausedRuntimeStartResult(effect);
-    const preparationRefusal = await withReadConnection(
-      db,
-      async (db): Promise<EffectHandlerResult | undefined> => {
-        if (attempt.codeTargetLaunch?.mode === "adopt") {
-          const [push] = await db
-            .select({ id: gitPushRequests.id })
-            .from(gitPushRequests)
-            .where(
-              and(
-                eq(gitPushRequests.taskId, attempt.taskId),
-                inArray(gitPushRequests.state, ["dispatching", "awaiting_result", "running"]),
-              ),
-            )
-            .limit(1);
-          const [cleanup] = await db
-            .select({ id: taskEffects.id })
-            .from(taskEffects)
-            .where(
-              and(
-                eq(taskEffects.taskId, attempt.taskId),
-                eq(taskEffects.effectKind, "worktree_cleanup"),
-                eq(taskEffects.target, String(attempt.agentId)),
-                inArray(taskEffects.state, ["pending", "leased", "ambiguous"]),
-              ),
-            )
-            .limit(1);
-          if (push || cleanup)
-            return {
-              outcome: "waiting",
-              reason: "Code target reopen waits for push and worktree cleanup",
-            };
-        }
-        if (!preflight?.connected) {
+    const resolvePreparationRefusal = async (
+      db: AppDb,
+    ): Promise<EffectHandlerResult | undefined> => {
+      if (attempt.codeTargetLaunch?.mode === "adopt") {
+        const [push] = await db
+          .select({ id: gitPushRequests.id })
+          .from(gitPushRequests)
+          .where(
+            and(
+              eq(gitPushRequests.taskId, attempt.taskId),
+              inArray(gitPushRequests.state, ["dispatching", "awaiting_result", "running"]),
+            ),
+          )
+          .limit(1);
+        const [cleanup] = await db
+          .select({ id: taskEffects.id })
+          .from(taskEffects)
+          .where(
+            and(
+              eq(taskEffects.taskId, attempt.taskId),
+              eq(taskEffects.effectKind, "worktree_cleanup"),
+              eq(taskEffects.target, String(attempt.agentId)),
+              inArray(taskEffects.state, ["pending", "leased", "ambiguous"]),
+            ),
+          )
+          .limit(1);
+        if (push || cleanup)
           return {
             outcome: "waiting",
-            reason: `Runtime offline before spawn dispatch: ${attempt.runtimeId}`,
+            reason: "Code target reopen waits for push and worktree cleanup",
           };
-        }
-        const task =
-          preflight.task === null
-            ? undefined
-            : { ...preflight.task, accountId: preflight.accountId ?? undefined };
-        if (attempt.goalStartWitness !== undefined) {
-          if (task === undefined) {
-            return {
-              outcome: "compensated",
-              error: "First-start task owner is missing",
-            };
-          }
-          try {
-            const current = await resolveGoalStartWitness(db, task);
-            if (JSON.stringify(current) !== JSON.stringify(attempt.goalStartWitness)) {
-              return {
-                outcome: "compensated",
-                error: "Goal child owner changed before spawn dispatch",
-              };
-            }
-          } catch {
-            return {
-              outcome: "compensated",
-              error: "Goal child owner is no longer authorized",
-            };
-          }
-        }
-        if (task === undefined || !preflight.eligible) {
-          if (attempt.recoveryRequestId !== undefined) {
-            return {
-              outcome: "compensated",
-              error:
-                task === undefined
-                  ? "Recovery task disappeared before spawn dispatch"
-                  : "Recovery runtime is no longer reachable by the task project",
-            };
-          }
+      }
+      if (!preflight?.connected) {
+        return {
+          outcome: "waiting",
+          reason: `Runtime offline before spawn dispatch: ${attempt.runtimeId}`,
+        };
+      }
+      const task =
+        preflight.task === null
+          ? undefined
+          : { ...preflight.task, accountId: preflight.accountId ?? undefined };
+      if (attempt.goalStartWitness !== undefined) {
+        if (task === undefined) {
           return {
-            outcome: "retryable",
-            error:
-              "Runtime placement denied: a dedicated runtime must be assigned to the task creator",
+            outcome: "compensated",
+            error: "First-start task owner is missing",
           };
         }
-        return undefined;
-      },
-    );
+        try {
+          const current = await resolveGoalStartWitness(db, task);
+          if (JSON.stringify(current) !== JSON.stringify(attempt.goalStartWitness)) {
+            return {
+              outcome: "compensated",
+              error: "Goal child owner changed before spawn dispatch",
+            };
+          }
+        } catch {
+          return {
+            outcome: "compensated",
+            error: "Goal child owner is no longer authorized",
+          };
+        }
+      }
+      if (task === undefined || !preflight.eligible) {
+        if (attempt.recoveryRequestId !== undefined) {
+          return {
+            outcome: "compensated",
+            error:
+              task === undefined
+                ? "Recovery task disappeared before spawn dispatch"
+                : "Recovery runtime is no longer reachable by the task project",
+          };
+        }
+        return {
+          outcome: "retryable",
+          error:
+            "Runtime placement denied: a dedicated runtime must be assigned to the task creator",
+        };
+      }
+      return undefined;
+    };
+    const preparationRefusal =
+      attempt.codeTargetLaunch?.mode === "adopt" ||
+      (attempt.goalStartWitness !== undefined && preflight?.task?.goalTaskId != null)
+        ? await withReadConnection(db, resolvePreparationRefusal)
+        : await resolvePreparationRefusal(db);
     if (preparationRefusal) return preparationRefusal;
     if (
       processEvidence?.path &&
@@ -2477,7 +2501,8 @@ export async function dispatchArmedRuntimeSpawn(
   const leaseToken = claimed.leaseToken;
   const witness = createSendWitness();
   try {
-    if (await runtimeEffectExecutionPaused(db, claimed)) {
+    const fence = await recheckRuntimeSpawnBeforeDispatch(db, claimed);
+    if (fence.outcome === "paused") {
       const result = pausedRuntimeStartResult(claimed);
       if (result.outcome === "ambiguous") {
         const mutation = await markAmbiguous(db, { id: claimed.id, leaseToken }, result.detail);
@@ -2495,7 +2520,6 @@ export async function dispatchArmedRuntimeSpawn(
       return "retryable";
     }
 
-    const fence = await recheckEffectExecution(db, claimed);
     if (fence.outcome === "rejected") {
       const error = `runtime_spawn ${fence.field} fence rejected the armed effect`;
       if (attempt.recoveryRequestId !== undefined) {
