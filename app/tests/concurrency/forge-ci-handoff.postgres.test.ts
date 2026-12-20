@@ -229,7 +229,7 @@ describePostgres("CI outcome handoff commits", () => {
   });
 
   it.each([false, true])(
-    "serializes CI demand behind expired head replacement (pending attempt: %s)",
+    "serializes CI demand behind expiry or retains a live attempt (pending attempt: %s)",
     async (withPendingAttempt) => {
       const fixture = await seedPreparing();
       const now = new Date();
@@ -275,6 +275,7 @@ describePostgres("CI outcome handoff commits", () => {
             .where(eq(taskResults.id, resultId));
         });
       }
+      await seeder.db.delete(artifacts).where(eq(artifacts.id, `handoff-${fixture.taskId}`));
       const [head] = await seeder.db
         .update(forgeCiHeadStates)
         .set({
@@ -320,18 +321,20 @@ describePostgres("CI outcome handoff commits", () => {
       );
       const results = Promise.allSettled([expiry, merge]);
       try {
-        expect(await env.waitUntilBlocked(reader, { operation: merge })).toContain(writer.pid);
+        if (!withPendingAttempt)
+          expect(await env.waitUntilBlocked(reader, { operation: merge })).toContain(writer.pid);
       } finally {
         commit.release();
         await results;
       }
-      expect((await expiry).byTable.forge_ci_head_states).toBe(1);
+      expect((await expiry).byTable.forge_ci_head_states).toBe(withPendingAttempt ? 0 : 1);
       await merge;
       const [recreated] = await seeder.db
         .select()
         .from(forgeCiHeadStates)
         .where(eq(forgeCiHeadStates.accountId, fixture.accountId));
-      expect(recreated?.id).not.toBe(head.id);
+      if (withPendingAttempt) expect(recreated?.id).toBe(head.id);
+      else expect(recreated?.id).not.toBe(head.id);
       expect(recreated).toMatchObject({
         generation: 0,
         observationRevision: 1,
@@ -341,7 +344,7 @@ describePostgres("CI outcome handoff commits", () => {
     },
   );
 
-  it("keeps the CI head behind a producer that passed its conflict-no-op insert", async () => {
+  it("expiry skips a head whose demand producer holds the identity, then retries", async () => {
     const fixture = await seedPreparing();
     const now = new Date();
     const [head] = await seeder.db
@@ -350,6 +353,7 @@ describePostgres("CI outcome handoff commits", () => {
       .where(eq(forgeCiHeadStates.accountId, fixture.accountId))
       .returning();
     if (!head) throw new Error("CI head missing");
+    await seeder.db.delete(artifacts).where(eq(artifacts.id, `handoff-${fixture.taskId}`));
     const holder = await env.session("hold CI row before merge select");
     await holder.query("BEGIN");
     await holder.query("SELECT id FROM forge_ci_head_states WHERE id = $1 FOR UPDATE", [head.id]);
@@ -369,16 +373,14 @@ describePostgres("CI outcome handoff commits", () => {
         [writer.pid],
       );
       expect(activity?.query).toMatch(/^select .*forge_ci_head_states.*for update/i);
-      const expiry = runTasklessExpiry(reader.db, { tables: ["forge_ci_head_states"], now });
-      const finished = Promise.allSettled([producer, expiry]);
-      try {
-        expect(await env.waitUntilBlocked(reader, { operation: expiry })).toContain(writer.pid);
-      } finally {
-        await holder.query("COMMIT");
-        await finished;
-      }
+      expect(
+        await runTasklessExpiry(reader.db, { tables: ["forge_ci_head_states"], now }),
+      ).toMatchObject({ deleted: 0 });
+      await holder.query("COMMIT");
       await producer;
-      expect(await expiry).toMatchObject({ deleted: 1 });
+      expect(
+        await runTasklessExpiry(reader.db, { tables: ["forge_ci_head_states"], now }),
+      ).toMatchObject({ deleted: 1 });
     } finally {
       await holder.query("ROLLBACK");
       await producerDone;
@@ -386,7 +388,7 @@ describePostgres("CI outcome handoff commits", () => {
     }
   });
 
-  it("publishes the expired CI head for an open reader in a different project", async () => {
+  it("retains a CI head for an open reader in a different project", async () => {
     const fixture = await seedPreparing();
     const peer = await scaffoldTask(seeder.db, {
       accountId: fixture.accountId,
@@ -411,6 +413,7 @@ describePostgres("CI outcome handoff commits", () => {
       prNumber: artifact.prNumber,
       refData: artifact.refData,
     });
+    await seeder.db.delete(artifacts).where(eq(artifacts.id, artifact.id));
     const now = new Date();
     await seeder.db
       .update(forgeCiHeadStates)
@@ -427,9 +430,11 @@ describePostgres("CI outcome handoff commits", () => {
     });
     expect(
       await runTasklessExpiry(writer.db, { tables: ["forge_ci_head_states"], now }),
-    ).toMatchObject({ deleted: 1 });
-    expect(await peerChanges()).toHaveLength(before.length + 1);
-    expect((await readHandoff(peer.taskId))?.ciOutcomeHandoff).toBeNull();
+    ).toMatchObject({ deleted: 0 });
+    expect(await peerChanges()).toEqual(before);
+    expect((await readHandoff(peer.taskId))?.ciOutcomeHandoff).toMatchObject({
+      stage: "preparing",
+    });
   });
 
   it("admission shows sending only once the delivery and the settled demand commit", async () => {
@@ -621,7 +626,7 @@ describePostgres("parked CI head wake and claim cost", () => {
       id: string;
       source: string;
       action: string | null;
-    }>(discover("parked", undefined, available.headId));
+    }>(discover("parked", undefined, available.accountId));
     expect(rows.filter(({ action }) => action)).toEqual(
       expect.arrayContaining([expect.objectContaining({ id: available.headId, source: "hint" })]),
     );
@@ -647,10 +652,11 @@ describePostgres("parked CI head wake and claim cost", () => {
       .update(forgeCiHeadStates)
       .set({ dueAt: new Date(Date.now() - 3600_000), runtimeUnplaceableSince: null })
       .where(eq(forgeCiHeadStates.accountId, backlog.accountId));
-    await session.query("ANALYZE forge_ci_head_states");
+    await session.query("VACUUM (ANALYZE, INDEX_CLEANUP ON) forge_ci_head_states");
     const claim = () => work(discover("ci"));
     const overdue = await claim();
     await park(eq(forgeCiHeadStates.accountId, backlog.accountId));
+    await session.query("VACUUM (ANALYZE, INDEX_CLEANUP ON) forge_ci_head_states");
     const parked = await claim();
     expect(parked.buffers).toBeLessThanOrEqual(overdue.buffers);
     expect(parked.headRows).toBeLessThanOrEqual(overdue.headRows);
