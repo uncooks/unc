@@ -377,7 +377,7 @@ function decide(rows: Row[], purpose: RemoteAnchor["purpose"]): Result | null {
       native.set(match.anchor.integrationId, match);
   }
   const candidates = Array.from(native.values()).flatMap((m) => (m.candidate ? [m.candidate] : []));
-  let connection = decideConnection(candidates, [], { hasPat: pats.length > 0 });
+  let connection = decideConnection(candidates, pats.length > 0);
   if (
     purpose === "webhook_admin" &&
     denied &&
@@ -385,7 +385,7 @@ function decide(rows: Row[], purpose: RemoteAnchor["purpose"]): Result | null {
     denied.integrationId === connection.integrationId &&
     denied.lifecycleRevision === connection.candidate.lifecycleRevision
   )
-    connection = decideConnection([], [], { hasPat: pats.length > 0 });
+    connection = decideConnection([], pats.length > 0);
   const originals = pats.filter(
     ({ anchor }) =>
       originalPat(anchor) &&

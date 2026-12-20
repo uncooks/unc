@@ -4,10 +4,15 @@ import { CoverageChangedError } from "./coverage-changed-error";
 export { CONNECTION_CHANGED_MESSAGE, CoverageChangedError } from "./coverage-changed-error";
 import { githubAppCoverageSource } from "./github-app/coverage-source";
 import { sql, type SQL } from "drizzle-orm";
-import type {
-  ConnectionLabelParts,
-  CoverageFence,
-  CoverageSourceKind,
+import {
+  AMBIGUOUS_COVERAGE_MESSAGE,
+  AMBIGUOUS_COVERAGE_PROBLEM,
+  formatConnectionLabel,
+  NO_CREDENTIAL_MESSAGE,
+  NO_CREDENTIAL_PROBLEM,
+  type ConnectionLabelParts,
+  type CoverageFence,
+  type CoverageSourceKind,
 } from "@/lib/connection-label";
 import { GitProviderError } from "./errors";
 import type { GitCredentialIssueInput, ResolvedGitCredential } from "@/server/git/credentials";
@@ -63,6 +68,29 @@ export function coverageSource(kind: CoverageSourceKind): CoverageSource {
   );
   if (!source) throw new GitProviderError(`No ${kind} coverage source is registered`);
   return source;
+}
+
+/** Decide native precedence for one attachment. A tie must not fall through to a PAT. */
+export function decideConnection(candidates: readonly CoverageCandidate[], hasPat: boolean) {
+  const best = Math.max(...candidates.map(({ specificity }) => specificity));
+  const top = candidates.filter(({ specificity }) => specificity === best);
+  const candidate = top.length === 1 ? (top[0] ?? null) : null;
+  const pat = top.length === 0 && hasPat;
+  const labelParts: ConnectionLabelParts | null =
+    candidate?.labelParts ?? (pat ? { kind: "pat" } : null);
+  const problems =
+    top.length > 1
+      ? [{ code: AMBIGUOUS_COVERAGE_PROBLEM, message: AMBIGUOUS_COVERAGE_MESSAGE }]
+      : candidate || pat
+        ? []
+        : [{ code: NO_CREDENTIAL_PROBLEM, message: NO_CREDENTIAL_MESSAGE }];
+  return {
+    kind: candidate?.kind ?? (pat ? ("pat" as const) : null),
+    integrationId: candidate?.integrationId ?? null,
+    label: formatConnectionLabel(labelParts),
+    candidate,
+    problems,
+  };
 }
 
 export function candidateFence(candidate: CoverageCandidate): CoverageFence {

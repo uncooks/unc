@@ -162,6 +162,7 @@ interface ProviderSnapshot {
   replyDeletion?: { requestId: string; token: string };
   ciRead?: CiReadFence | RequestFence;
   onRequestResponse?: () => void;
+  onCredentialUsed?: (op: ProviderOperation, credential: ResolvedGitCredential) => void;
   remote?: RemoteAnchor;
   publication?: PinnedCall;
   baseProvision?: { taskId: string; recipe: BaseBranchProvisionPayload };
@@ -725,6 +726,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
             });
           throw failure;
         }
+        this.snapshot.onCredentialUsed?.(op, credential);
         return result.data.value;
       };
       try {
