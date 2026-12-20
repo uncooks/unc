@@ -20,8 +20,9 @@ import type { Tx } from "@/server/task-state/tx";
 
 import { isUniqueViolation } from "@/server/db/errors";
 
-import { accounts, events, projects, runtimes, taskHandoffs, tasks } from "@/server/db/schema";
-import { codeDeliverableNotReady, projectRepoSelection, hasRepo } from "@/server/engine/repo";
+import { events, projects, runtimes, taskHandoffs, tasks } from "@/server/db/schema";
+import { defaultProjectRemote } from "@/server/git/project-remotes";
+import { remoteCredentialReadiness } from "@/server/git/remote-connection";
 
 import { insertArtifact, reserveArtifactInsert } from "@/server/engine/artifacts";
 
@@ -190,26 +191,19 @@ export async function seedDevTaskHandoff(
             targetProjectId: input.target_project_id,
           });
           await lockNormalWorkProjects(tx, [session.projectId, input.target_project_id]);
-          const [target] = await tx
-            .select({ project: projectRepoSelection(), accountSlug: accounts.slug })
-            .from(projects)
-            .innerJoin(accounts, eq(accounts.id, projects.accountId))
-            .where(
-              and(
-                eq(projects.id, input.target_project_id),
-                eq(projects.accountId, session.accountId),
-              ),
-            )
-            .limit(1);
-          if (!target || !hasRepo(target.project))
+          const ref = { accountId: session.accountId, projectId: input.target_project_id };
+          const remote = await defaultProjectRemote(tx, ref);
+          if (!remote?.forgeRepoId)
             throw new Error("linked target project not found or has no configured repository");
-          const notReady = await codeDeliverableNotReady(tx, target.project, "code");
-          if (notReady) throw new Error(notReady.message);
+          const [credential] = await remoteCredentialReadiness(tx, [
+            { ...ref, remoteId: remote.id },
+          ]);
+          if (!credential?.ready) throw new Error("Target repository credentials are not ready");
           await lockProjectInsertFence(tx, input.target_project_id);
           const [targetLabel] = await tx
             .select({ slug: projects.slug })
             .from(projects)
-            .where(eq(projects.id, input.target_project_id));
+            .where(and(eq(projects.id, ref.projectId), eq(projects.accountId, ref.accountId)));
           if (!targetLabel) throw new Error("target project unavailable");
           const workflow = await lockWorkflowForKind(tx, input.workflow_id, "share");
           if (
@@ -243,7 +237,8 @@ export async function seedDevTaskHandoff(
               title: input.title,
               content: input.brief,
               brief: input.brief,
-              baseBranch: target.project.defaultBranch,
+              remoteId: remote.id,
+              baseBranch: remote.defaultBranch,
               requirePlanApproval: true,
               createdBy: authority.principalUserId,
             }),
