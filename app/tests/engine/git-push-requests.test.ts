@@ -413,7 +413,13 @@ function webRepoSpelling(url: string): string {
 }
 
 describe("git push requests", () => {
-  it.each(["live", "legacy", "unlink before send"] as const)(
+  it.each([
+    "live",
+    "legacy",
+    "unlink before send",
+    "auth rejection",
+    "lost ACK then unlink",
+  ] as const)(
     "fences a linked GitLab writer and its independent exact probe (%s)",
     async (mode) => {
       const { db, pglite } = await createTestDatabase();
@@ -500,6 +506,18 @@ describe("git push requests", () => {
             throw new Error("Unlinked GitLab writer reached the wire");
           });
         }
+        if (mode === "lost ACK then unlink") {
+          vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+            await runSendBoundary(args, physicalSend);
+            throw new CommandAckLostError({
+              runtimeId: args[0],
+              commandId: started.pushId,
+              commandType: "GitPush",
+              dispatchedAt: new Date(),
+              message: "lost initial push acknowledgement",
+            });
+          });
+        }
         await driveGitPush(db, started.pushId, { credential: { kind: "token" } });
         expect(verify).not.toHaveBeenCalled();
         if (mode === "legacy") {
@@ -513,7 +531,14 @@ describe("git push requests", () => {
         }
         if (mode === "unlink before send") {
           expect(physicalSend).not.toHaveBeenCalled();
-          expect(await onlyRow(db)).toMatchObject({ sendAttempts: 0 });
+          await runDueEffects(db, ["git_push"]);
+          expect(await onlyRow(db)).toMatchObject({
+            id: started.pushId,
+            credentialPrincipal: "user:link",
+            credentialReissueOf: null,
+          });
+          expect(writer).toHaveBeenCalledOnce();
+          expect(gitPushCalls()).toHaveLength(1);
           expect(await prArtifacts(db, fixture.taskId)).toEqual([]);
           return;
         }
@@ -531,6 +556,59 @@ describe("git push requests", () => {
           credentialUserFence: userFence,
           command: { probeAuthority: readCredential.authority },
         });
+        if (mode === "auth rejection") {
+          const saved = await onlyRow(db);
+          await signal(fixture.runtimeId, {
+            type: "GitPushFinished",
+            pushId: started.pushId,
+            branch: "b1",
+            error: "linked writer refused",
+            errorClass: "auth_rejected",
+          });
+          expect(await onlyRow(db)).toMatchObject({
+            id: saved.id,
+            state: "failed",
+            errorClass: "credential_rejected",
+            credentialPrincipal: "user:link",
+            credentialReissueOf: null,
+            command: saved.command,
+          });
+          expect(gitPushCalls()).toHaveLength(1);
+          expect(writer).toHaveBeenCalledOnce();
+          expect(await prArtifacts(db, fixture.taskId)).toEqual([]);
+          return;
+        }
+        if (mode === "lost ACK then unlink") {
+          expect(physicalSend).toHaveBeenCalledOnce();
+          const saved = await onlyRow(db);
+          expect(saved).toMatchObject({ state: "awaiting_result", sendAttempts: 1 });
+          await db.delete(credentialAccounts).where(eq(credentialAccounts.id, link.id));
+          await driveGitPush(db, started.pushId, { credential: { kind: "token" } });
+          await runDueEffects(db, ["git_push"]);
+          expect(await onlyRow(db)).toMatchObject({
+            id: saved.id,
+            state: "awaiting_result",
+            sendAttempts: 1,
+            command: saved.command,
+          });
+          expect(gitPushCalls()).toHaveLength(1);
+          expect(writer).toHaveBeenCalledOnce();
+          await signal(fixture.runtimeId, {
+            type: "GitPushFinished",
+            pushId: started.pushId,
+            branch: "b1",
+            headSha: HEAD,
+          });
+          expect(await onlyRow(db)).toMatchObject({
+            id: saved.id,
+            state: "succeeded",
+            headSha: HEAD,
+            command: saved.command,
+          });
+          expect(await branchPushed(db, fixture.taskId)).toHaveLength(1);
+          expect(gitPushCalls()).toHaveLength(1);
+          return;
+        }
         const input = {
           runtimeId: fixture.runtimeId,
           pushId: started.pushId,
