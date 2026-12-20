@@ -4,6 +4,12 @@ import { eq } from "drizzle-orm";
 import { projects } from "@/server/db/schema";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 
+const projectWriteLocks = new WeakMap<AppDbOrTx, Set<string>>();
+
+export function holdsProjectWriteLock(db: AppDbOrTx, projectId: string): boolean {
+  return projectWriteLocks.get(db)?.has(projectId) ?? false;
+}
+
 /**
  * Lock one project row ahead of any task row in the same transaction.
  *
@@ -43,6 +49,11 @@ export async function lockProjectRow(
             ),
         })
       : await query.for(mode, options.skipLocked ? { skipLocked: true } : undefined);
+    if (project && mode === "no key update" && !("$client" in db)) {
+      const locks = projectWriteLocks.get(db) ?? new Set<string>();
+      locks.add(project.id);
+      projectWriteLocks.set(db, locks);
+    }
     return project ?? null;
   });
 }

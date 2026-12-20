@@ -7,6 +7,8 @@ import { z } from "zod";
 import { applicableForgeAutomation } from "@/lib/forge-automation";
 import type { AppDb } from "@/server/db/client";
 import { assertNormalProviderDispatch } from "@/server/db/provider-dispatch-lease";
+import { assertHeldNormalDispatchAuthority } from "@/server/db/normal-work-authority";
+import type { ProviderTerminalTaskLock } from "./provider-terminal";
 import {
   agents,
   gitPushRequests,
@@ -213,7 +215,10 @@ async function fencePinnedOwner(
   tx: Tx,
   anchor: RemoteAnchor,
   o: PinnedOwner,
-  usePostLockClock = false,
+  options: {
+    usePostLockClock?: true;
+    terminalTask?: { task: typeof tasks.$inferSelect; lock: ProviderTerminalTaskLock };
+  } = {},
 ) {
   if (
     !anchor.remoteId ||
@@ -222,9 +227,21 @@ async function fencePinnedOwner(
     anchor.purpose !== "publication"
   )
     return refuse();
-  await assertNormalProviderDispatch(tx, anchor.accountId, o.projectId);
   const remoteId = anchor.remoteId;
   const member = "terminal" in o && o.producer.kind === "member";
+  const terminalTask =
+    member &&
+    options.terminalTask?.task.id === o.taskId &&
+    options.terminalTask.lock.holds(tx, o.taskId)
+      ? options.terminalTask.task
+      : undefined;
+  if (
+    !terminalTask ||
+    !(await assertHeldNormalDispatchAuthority(tx, anchor.accountId, o.projectId, {
+      terminalProjectWriteLock: true,
+    }))
+  )
+    await assertNormalProviderDispatch(tx, anchor.accountId, o.projectId);
   const remote = member
     ? await lockMemberPublicationRemote(tx, {
         accountId: anchor.accountId,
@@ -239,7 +256,9 @@ async function fencePinnedOwner(
           .where(eq(projectGitRemotes.id, remoteId));
         return row;
       })();
-  const [task] = await tx.select().from(tasks).where(eq(tasks.id, o.taskId)).for(TASK_ROW_LOCK);
+  const task =
+    terminalTask ??
+    (await tx.select().from(tasks).where(eq(tasks.id, o.taskId)).for(TASK_ROW_LOCK))[0];
   const [state] = await tx
     .select()
     .from(taskStates)
@@ -268,7 +287,9 @@ async function fencePinnedOwner(
   const ref = o.producer.effect;
   const held = ref
     ? await (
-        usePostLockClock && member ? lockActiveEffectLeaseAtGrant : lockActiveEffectLeaseForCommit
+        options.usePostLockClock && member
+          ? lockActiveEffectLeaseAtGrant
+          : lockActiveEffectLeaseForCommit
       )(tx, ref)
     : null;
   const effect = held?.outcome === "applied" ? held.effect : null;
@@ -580,13 +601,13 @@ async function fencePinnedOwner(
 export async function lockPinnedPublication(
   tx: Tx,
   f: PinnedFence,
-  options: { usePostLockClock?: true } = {},
+  options: NonNullable<Parameters<typeof fencePinnedOwner>[3]> = {},
 ) {
   const member = "terminal" in f.owner && f.owner.producer.kind === "member";
   // A member status may settle inside terminal ingress, which already owns full coverage.
   if (!member || !hasRemoteCoverageHeld(tx, f.anchor.accountId))
     await lockRemoteCoverage(tx, f.anchor.accountId);
-  const live = await fencePinnedOwner(tx, f.anchor, f.owner, options.usePostLockClock);
+  const live = await fencePinnedOwner(tx, f.anchor, f.owner, options);
   if (member) {
     // The exact project and remote remain share-locked; the credential winner is still fresh.
     await currentRemoteSelection(tx, f.anchor, { branchIndependent: true });
