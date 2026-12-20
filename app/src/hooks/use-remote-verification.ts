@@ -2,7 +2,6 @@
 
 import { useCallback, useState } from "react";
 import { trpc } from "@/components/providers";
-import { isMissingProcedure } from "@/hooks/use-remote-surfaces";
 import { verificationFailure } from "@/lib/write-outcome";
 
 /** What a refused verification shows beside the form's actions. */
@@ -32,7 +31,6 @@ export function useRemoteVerification(accountId: string) {
   const refuse = useCallback(
     // eslint-disable-next-line @typescript-eslint/no-restricted-types -- classifies caught values.
     (error: unknown, scope: { repoUrl: string | null; projectId?: string }): boolean => {
-      if (isMissingProcedure(error)) void utils.remoteCutover.surfaces.invalidate();
       const verdict = verificationFailure(error);
       if (verdict.kind === "uncertain") return false;
       setFailure(

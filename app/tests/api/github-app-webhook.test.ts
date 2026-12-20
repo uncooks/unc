@@ -69,7 +69,7 @@ import { resumeIdentityHolds } from "@/server/integrations/routing/identity-hold
 import { processIntegrationDelivery } from "@/server/integrations/routing/processor";
 import { FAKE_GITHUB_ROUTED_EVENTS } from "../helpers/fake-forge-webhooks";
 import { handleGithubAppWebhook } from "@/server/git/github-app/app-webhook";
-import { GITHUB_APP_ROUTED_EVENTS } from "@/server/git/github-app/project-fanout";
+import { GITHUB_APP_ROUTED_EVENTS } from "@/server/git/github-app/routed-events";
 import { createAppHookRedeliverer } from "@/server/git/github-app/hook-redelivery";
 import { finishWithoutEffect } from "@/server/git/github-app/installation-lifecycle";
 import { bumpInstallationReconcile } from "@/server/git/github-app/reconcile-pending";

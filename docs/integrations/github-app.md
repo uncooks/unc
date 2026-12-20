@@ -94,9 +94,9 @@ A private App installs only on its owner's GitHub account. To install it elsewhe
 
 ## Repositories and webhooks
 
-When an installation covers a project's repository, unc uses the App and ignores the project's personal access token. If two installations cover the same repository, git operations stop until you narrow one installation's **Project access**.
+A GitHub App with a matching repository and project grant takes precedence over a PAT. If two installations are equally eligible, narrow one installation’s **Project access**. Only **All projects** coverage applies during new project creation. For repositories outside the App’s coverage, add and verify a PAT in **Organization settings → Integrations**. **Selected projects** grants apply to existing projects.
 
-The App delivers the repository's events, so unc deletes the project's own webhook. Deleting it needs the project's personal access token and a connected runtime. If unc can't confirm the deletion, it logs `ORPHANED HOOK (UNCONFIRMED)`. Delete the old webhook in the repository's settings on GitHub.
+The App delivers the repository’s events. If a direct webhook needs cleanup after cutover, unc checks the original registration and credential. A different token does not establish ownership. If settings report a possible orphan, inspect the repository’s webhook settings on GitHub.
 
 To resend an event, open the App's **Advanced → Recent Deliveries** on GitHub and click **Redeliver**.
 
