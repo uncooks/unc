@@ -44,10 +44,12 @@ export async function assertFrozenInputsUnchanged(
   attempt: typeof resultAttempts.$inferSelect,
   frozenItems: readonly (typeof resultItems.$inferSelect)[],
   exclusions?: FrozenInputChangeExclusions,
+  assertDiscoveredBindings?: (ids: ReadonlySet<string>) => void,
 ): Promise<void> {
   await resultInvalidation.lockFrozenResultInputCursors(tx, attempt.id, {
     items: frozenItems,
     attempt,
+    assertDiscoveredBindings,
   });
   const change = await resultInvalidation.findFrozenInputChange(
     tx,
@@ -81,19 +83,21 @@ export async function assertMemberMergeAcceptanceGates(
 ): Promise<void> {
   const owner = { taskId: attempt.taskId, attemptId: attempt.id };
   const { frozenItems } = prelocked;
-  // A binding attached since the prelock would take its provider authority
-  // after the task row; retry so the prelock covers it.
-  const bindingIds = await resultInvalidation.frozenResultInputBindingIds(tx, frozenItems);
-  if (bindingIds.some((id) => !prelocked.bindingIds.has(id))) {
-    throw new ResultReviewPreparationStaleError(
-      `Result attempt ${attempt.id} gained an input binding while its merge was being locked; retry`,
+  await assertFrozenInputsUnchanged(tx, attempt, frozenItems, undefined, (bindingIds) => {
+    // Check exactly the discovered set the gate will lock. A new binding's
+    // provider authority must be acquired by a fresh attempt, before the task.
+    for (const id of bindingIds) {
+      if (!prelocked.bindingIds.has(id)) {
+        throw new ResultReviewPreparationStaleError(
+          `Result attempt ${attempt.id} gained an input binding while its merge was being locked; retry`,
+        );
+      }
+    }
+    assertDocumentSourcesAvailable(
+      frozenItems.filter((item) => item.role === "primary"),
+      owner,
     );
-  }
-  assertDocumentSourcesAvailable(
-    frozenItems.filter((item) => item.role === "primary"),
-    owner,
-  );
-  await assertFrozenInputsUnchanged(tx, attempt, frozenItems);
+  });
   if (attempt.coordinatorAgentId === null) return;
   const blocker = await resultAssessmentSafetyBlocker(tx, {
     taskId: attempt.taskId,
