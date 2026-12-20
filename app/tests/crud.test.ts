@@ -1,5 +1,3 @@
-import { sealTestSecret } from "./helpers/secrets";
-import { getDb } from "@/server/db/client";
 import { describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { GLOBAL_READ_ONLY_MEMORY_ERROR } from "@/lib/agent-rules";
@@ -36,13 +34,9 @@ describe("CRUD routers", () => {
     try {
       const { caller, organizationId } = await adminCaller();
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "tw",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(getDb(), organizationId, "tok"),
         }),
         "project",
       );
@@ -85,13 +79,9 @@ describe("CRUD routers", () => {
     try {
       const { caller, organizationId } = await adminCaller();
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "p-1",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(getDb(), organizationId, "tok"),
         }),
         "project create",
       );
@@ -126,13 +116,9 @@ describe("CRUD routers", () => {
     try {
       const { caller, organizationId } = await adminCaller();
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "mp",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "gitlab",
-          gitToken: await sealTestSecret(getDb(), organizationId, "tok"),
         }),
         "project",
       );
@@ -219,13 +205,9 @@ describe("CRUD routers", () => {
     try {
       const { caller, organizationId } = await adminCaller();
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "glob",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(getDb(), organizationId, "tok"),
           defaultKinds: false,
         }),
         "project",
@@ -276,13 +258,9 @@ describe("CRUD routers", () => {
     try {
       const { caller, organizationId } = await adminCaller();
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "enf",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(getDb(), organizationId, "tok"),
         }),
         "project",
       );
@@ -334,13 +312,9 @@ describe("CRUD routers", () => {
     try {
       const { caller, organizationId } = await adminCaller();
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "nd",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(getDb(), organizationId, "tok"),
         }),
         "project",
       );
@@ -409,13 +383,9 @@ describe("CRUD routers", () => {
     try {
       const { caller, organizationId } = await adminCaller();
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "wf",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(getDb(), organizationId, "tok"),
         }),
         "project",
       );
@@ -468,13 +438,9 @@ describe("CRUD routers", () => {
     try {
       const { caller, organizationId } = await adminCaller();
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "p-cascade",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(getDb(), organizationId, "tok"),
         }),
         "project",
       );
@@ -526,7 +492,7 @@ describe("CRUD routers", () => {
         roleId: coord.id,
         state: "working",
         agentConfig: { type: "claude", model: "opus" },
-        worktreePath: "/w",
+        worktreePath: "",
         branchName: "b",
         wireName: "coord",
         instanceIndex: 1,

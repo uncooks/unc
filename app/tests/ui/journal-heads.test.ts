@@ -1,4 +1,3 @@
-import { sealTestSecret } from "../helpers/secrets";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import type { PGlite } from "@electric-sql/pglite";
@@ -61,13 +60,9 @@ async function seed(): Promise<Fixture> {
   const { appRouter } = await import("@/server/trpc/router");
   const caller = appRouter.createCaller(await createTRPCContext(callerHeaders));
   const project = must(
-    await caller.project.createForAccount({
+    await caller.projectRemotes.createForAccount({
       accountId: owner.organizationId,
       slug: `heads-proj-${String(seq)}`,
-      repoUrl: "https://github.com/o/r",
-      defaultBranch: "main",
-      gitProvider: "github",
-      gitToken: await sealTestSecret(getDb(), owner.organizationId, "tok"),
     }),
     "project",
   );

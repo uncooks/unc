@@ -1,4 +1,3 @@
-import { sealTestSecret } from "./helpers/secrets";
 /**
  * `upNext` — the per-user manual membership behind the left sidebar's up-next
  * group. `add` and `remove` are idempotent per task and refuse a task from
@@ -37,13 +36,9 @@ async function makeProject(
   },
 ) {
   return must(
-    await caller.project.createForAccount({
+    await caller.projectRemotes.createForAccount({
       accountId: args.accountId,
       slug: args.slug,
-      repoUrl: "https://github.com/o/r",
-      defaultBranch: "main",
-      gitProvider: "github",
-      gitToken: await sealTestSecret(getDb(), args.accountId, "tok"),
     }),
     `project ${args.slug}`,
   );
