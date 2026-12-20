@@ -230,23 +230,21 @@ function encodeEventCursor(row: { sortAt: string; delivery: { id: string } } | u
 }
 
 function forgeRefusalScope(accountId: string, projectId: string) {
-  // Project selection failed before any loop could own this copy. A matching
-  // sibling subscription cannot confer visibility into another attachment.
+  // Admission freezes the refusal before settlement writes a delivery reason.
+  // A sibling subscription cannot confer visibility into another attachment.
   const frozen = sql`${integrationInbox.accessTarget}->'frozen'`;
   const anchor = sql`${frozen}->'authority'->'anchor'`;
   const sourceRefusal = sql<boolean | null>`(${integrationInbox.provider} IN ('github', 'gitlab')
     AND ${integrationInboxDeliveries.destinationProjectId} IS NULL
     AND ${integrationInboxDeliveries.createProjectId} IS NULL
-    AND ${integrationInboxDeliveries.reason} = 'forge_automation_not_configured'
     AND ${frozen}->>'mode' = 'remote_ingress'
     AND ${frozen}->'routing'->>'createProjectId' IS NULL
     AND ${frozen}->'routing'->'owner'->>'projectId' IS NULL
-    AND (${integrationInboxDeliveries.candidates} = '[]'::jsonb OR (
-      ${integrationInboxDeliveries.status} = 'settled'
-      AND ${integrationInboxDeliveries.decision} = 'ignored'
-      AND ${integrationInboxDeliveries.taskId} IS NULL
-      AND ${integrationInboxDeliveries.selectedLoopId} IS NULL
-      AND ${frozen}->'routing'->>'projectRefusal' = 'forge_automation_not_configured')))`;
+    AND ${integrationInboxDeliveries.taskId} IS NULL
+    AND ${integrationInboxDeliveries.selectedLoopId} IS NULL
+    AND (${frozen}->'routing'->>'projectRefusal' = 'forge_automation_not_configured'
+      OR (${integrationInboxDeliveries.candidates} = '[]'::jsonb
+        AND ${integrationInboxDeliveries.reason} = 'forge_automation_not_configured')))`;
   const localCopy = sql`${integrationInboxDeliveries.accountId} = ${accountId}
     AND ${integrationInbox.accountId} = ${accountId}
     AND ${frozen}->'authority'->>'accountId' = ${accountId}

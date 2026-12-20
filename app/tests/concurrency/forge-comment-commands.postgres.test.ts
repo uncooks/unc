@@ -788,6 +788,51 @@ describePostgres("forge comment command commit order", () => {
           });
       }
     }
+    async function checkRefusalEvents(status: "pending" | "settled") {
+      const outcome =
+        status === "pending"
+          ? { status, decision: null, reason: null }
+          : { status, decision: "ignored", reason: "forge_automation_not_configured" };
+      for (const { authority, delivery: local } of copies) {
+        const projectId = authority.anchor.projectId;
+        const expected = {
+          id: local.id,
+          inboxId: local.inboxId,
+          receiptId: local.receiptId,
+          ...outcome,
+        };
+        const { events } = await caller.listProjectForgeEvents({ projectId });
+        expect(events).toMatchObject([expected]);
+        expect(events[0]?.candidates).toEqual(
+          local.candidates.filter((c) => c.projectId === projectId),
+        );
+        if (projectId === fixture.projectId) {
+          const candidate = must(local.candidates[0], "missing A deployment candidate");
+          const history = await caller.listEvents({ loopId: candidate.loopId });
+          expect(history.events).toMatchObject([expected]);
+          expect(history.events[0]?.candidates).toEqual(local.candidates);
+          expect(JSON.stringify(history.events)).not.toContain(other.projectId);
+        } else {
+          const unrelated = must((await caller.list({ projectId }))[0], "missing B loop");
+          expect((await caller.listEvents({ loopId: unrelated.id })).events).toEqual([]);
+        }
+        if (!single) {
+          expect(local.candidates.length).toBeGreaterThan(0);
+          expect(local.candidates.every((c) => c.projectId === fixture.projectId)).toBe(true);
+          expect(JSON.stringify(events)).not.toContain(
+            projectId === fixture.projectId ? other.projectId : fixture.projectId,
+          );
+        }
+      }
+    }
+    if (catalogCase && !activatedDefault) {
+      for (const { access } of deliveries) {
+        expect(forgeRoutingEvidenceSchema.parse(access.frozen).routing.projectRefusal).toBe(
+          "forge_automation_not_configured",
+        );
+      }
+      await checkRefusalEvents("pending");
+    }
     if (preferredCreateId) {
       const heads = await seed.db.select().from(projectLoops);
       const create = must(
@@ -897,46 +942,7 @@ describePostgres("forge comment command commit order", () => {
         expect(
           (await caller.listProjectForgeEvents({ projectId: noCopy.projectId })).events,
         ).toEqual([]);
-        for (const { authority, delivery: local } of copies) {
-          const { events } = await caller.listProjectForgeEvents({
-            projectId: authority.anchor.projectId,
-          });
-          expect(events).toMatchObject([
-            { id: local.id, decision: "ignored", reason: "forge_automation_not_configured" },
-          ]);
-          expect(events[0]?.candidates).toEqual(
-            local.candidates.filter((c) => c.projectId === authority.anchor.projectId),
-          );
-          if (authority.anchor.projectId === fixture.projectId) {
-            const candidate = must(local.candidates[0], "missing A deployment candidate");
-            const history = await caller.listEvents({ loopId: candidate.loopId });
-            expect(history.events).toMatchObject([
-              {
-                id: local.id,
-                inboxId: local.inboxId,
-                decision: "ignored",
-                reason: "forge_automation_not_configured",
-              },
-            ]);
-            expect(history.events[0]?.candidates).toEqual(local.candidates);
-            expect(JSON.stringify(history.events)).not.toContain(other.projectId);
-          } else {
-            const unrelated = must(
-              (await caller.list({ projectId: other.projectId }))[0],
-              "missing B loop",
-            );
-            expect((await caller.listEvents({ loopId: unrelated.id })).events).toEqual([]);
-          }
-          if (!single) {
-            expect(local.candidates.length).toBeGreaterThan(0);
-            expect(local.candidates.every((c) => c.projectId === fixture.projectId)).toBe(true);
-            expect(JSON.stringify(events)).not.toContain(
-              authority.anchor.projectId === fixture.projectId
-                ? other.projectId
-                : fixture.projectId,
-            );
-          }
-        }
+        await checkRefusalEvents("settled");
         expect(loopReasonLabel(must(event?.reason, "Missing Events reason"))).toBe(
           "Forge automation isn't connected for this project. Connect it in Project Settings → Repository & Git.",
         );
