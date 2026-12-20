@@ -8,8 +8,11 @@ import {
 import { RepoNotReadyError } from "@/server/git/repo-not-ready";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import {
+  accountIntegrationProjects,
+  accountIntegrations,
   agents,
   events,
+  projectGitRemotes,
   projects,
   runtimes,
   spawnCredentialWitnesses,
@@ -19,7 +22,9 @@ import {
 } from "@/server/db/schema";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { spawnCoordinatorAndDeliverTask } from "@/server/engine/scheduled-dispatch";
-import { resolveGitCredential, setGitCredentialResolverForTests } from "@/server/git/credentials";
+import * as remoteCredentials from "@/server/git/remote-credentials";
+import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
+import { GITHUB_APP_OPERATION_PERMISSIONS } from "@/server/git/github-app/operation-permissions";
 import { restoreRuntimeRelayError } from "@/server/replica/runtime";
 import { RuntimeDrainingError } from "@/server/runtime/command-errors";
 import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/commands";
@@ -69,7 +74,6 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   vi.restoreAllMocks();
-  setGitCredentialResolverForTests(null);
   await flushBackgroundWork();
   await destroyTestDatabase(pglite);
 });
@@ -111,8 +115,15 @@ async function fixture(target = false, proof: "verified" | "missing" | "conflict
   markRuntimeReady(runtimeId, `test:${runtimeId}`, 1);
   if (proof !== "missing") await seedVerifiedGitCoordinator(db, s);
   if (proof === "conflicting")
-    await db.update(projects).set({ forgeRepoId: "456" }).where(eq(projects.id, s.projectId));
+    await db
+      .update(projectGitRemotes)
+      .set({ forgeRepoId: "456" })
+      .where(eq(projectGitRemotes.projectId, s.projectId));
   vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(fixtureGitProbe);
+  vi.spyOn(RuntimeGitProvider.prototype, "branchRules").mockResolvedValue({
+    requiresSignedCommits: false,
+  });
+  vi.spyOn(RuntimeGitProvider.prototype, "checkBranch").mockResolvedValue({ exists: true });
   if (target)
     await installTestCodeTarget(db, s.taskId, {
       forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
@@ -260,7 +271,9 @@ describe("first-start transient SpawnFailed", () => {
 
   it("does not duplicate a repo_not_ready spawn marker with a preparation row", async () => {
     const s = await fixture();
-    setGitCredentialResolverForTests(() => Promise.reject(new RepoNotReadyError("test-repo", [])));
+    vi.spyOn(remoteCredentials, "prepareExecutionFetchCredential").mockRejectedValueOnce(
+      new RepoNotReadyError("test-repo", []),
+    );
     await dispatchRuntimeSpawnEffectById(db, s.spawn.id);
     const [agent] = await db
       .select({ errorType: agents.errorType })
@@ -489,26 +502,52 @@ describe("first-start transient SpawnFailed", () => {
   );
 });
 
+async function mintSpawnCredential(
+  { projectId, accountId }: { projectId: string; accountId: string },
+  timeToExpiry: number,
+) {
+  await db
+    .delete(accountIntegrationProjects)
+    .where(eq(accountIntegrationProjects.projectId, projectId));
+  await db.insert(accountIntegrations).values({
+    id: ulid(),
+    accountId,
+    provider: "github_app",
+    externalId: "1777",
+    displayName: "Spawn installation",
+    config: {
+      targetLogin: "o",
+      targetType: "Organization",
+      repositorySelection: "selected",
+      suspendedAt: null,
+      boundByUserId: null,
+      coverageSyncedAt: null,
+      capabilities: {
+        events: null,
+        appPermissions: null,
+        permissions: GITHUB_APP_OPERATION_PERMISSIONS.push,
+        checkedAt: new Date().toISOString(),
+      },
+    },
+    coverage: [{ repoId: "123", key: "o/r", fullName: "o/r" }],
+  });
+  return vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockImplementation((_id, opts) =>
+    Promise.resolve({
+      token: opts?.fresh ? "replacement" : "initial",
+      expiresAt: new Date(Date.now() + (opts?.fresh ? 3600_000 : timeToExpiry)),
+      permissions: { contents: "read", metadata: "read" },
+      repositoryIds: [123],
+      repositorySelection: "selected",
+    }),
+  );
+}
+
 describe("spawn credential expiry", () => {
   it.each([false, true])(
     "reissues one expired credential with a new command, failure while leased=%s",
     async (leased) => {
       const s = await fixture();
-      const base = await resolveGitCredential(db, {
-        projectId: s.projectId,
-        op: "fetch",
-        actor: null,
-      });
-      const requests: boolean[] = [];
-      setGitCredentialResolverForTests((_db, request) => {
-        requests.push(request.fresh === true);
-        return Promise.resolve({
-          ...base,
-          expiresAt: new Date(request.fresh ? Date.now() + 3600_000 : Date.now() - 1),
-        });
-      });
-      const [project] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
-      expect(project).toBeDefined();
+      const mint = await mintSpawnCredential(s, 30_000);
       if (leased) {
         vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
           await runSendBoundary(args);
@@ -537,7 +576,7 @@ describe("spawn credential expiry", () => {
       expect(witnesses).toHaveLength(2);
       expect(witnesses.every((w) => w.reissued)).toBe(true);
       expect(new Set(witnesses.map((w) => w.commandId)).size).toBe(2);
-      expect(requests).toEqual([false, true]);
+      expect(mint.mock.calls.map(([, options]) => options?.fresh === true)).toEqual([false, true]);
       // A second auth failure is terminal even if its replacement token expired.
       await db
         .update(spawnCredentialWitnesses)
@@ -555,20 +594,8 @@ describe("spawn credential expiry", () => {
     "keeps %s authentication failures terminal",
     async (reason) => {
       const s = await fixture();
-      const base = await resolveGitCredential(db, {
-        projectId: s.projectId,
-        op: "fetch",
-        actor: null,
-      });
-      setGitCredentialResolverForTests(() =>
-        Promise.resolve({
-          ...base,
-          expiresAt:
-            reason === "nonexpiring"
-              ? null
-              : new Date(Date.now() + (reason === "unexpired" ? 3600_000 : -1)),
-        }),
-      );
+      if (reason !== "nonexpiring")
+        await mintSpawnCredential(s, reason === "unexpired" ? 3600_000 : 30_000);
       await dispatchRuntimeSpawnEffectById(db, s.spawn.id);
       const [witness] = await db.select().from(spawnCredentialWitnesses);
       await fail(

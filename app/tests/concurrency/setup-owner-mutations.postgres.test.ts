@@ -526,7 +526,6 @@ describePostgres("setup task owner mutation authority", () => {
   }
 
   it("holds bound branch work for a capable host and records only the selected remote's failure", async () => {
-    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const { registerStubRuntimeSocket, resetRuntimeConnectionsForTests } =
       await import("@/server/runtime/connection");
     const commands = await import("@/server/runtime/commands");
@@ -742,7 +741,6 @@ describePostgres("setup task owner mutation authority", () => {
   it.each(["edit first", "start first"] as const)(
     "serializes a converted setup pair edit against first-start admission: %s",
     async (order) => {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const { resetRuntimeConnectionsForTests } = await import("@/server/runtime/connection");
       const commands = await import("@/server/runtime/commands");
       const send = checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(
@@ -886,7 +884,6 @@ describePostgres("setup task owner mutation authority", () => {
   it.each(["new default", "credential revoked", "send before default switch"] as const)(
     "rechecks the original pin and credential at the physical spawn boundary: %s",
     async (change) => {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const { resetRuntimeConnectionsForTests } = await import("@/server/runtime/connection");
       const commands = await import("@/server/runtime/commands");
       const readyToSend = barrier();

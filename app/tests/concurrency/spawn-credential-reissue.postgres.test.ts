@@ -30,6 +30,7 @@ import {
 import { rearmSpawnAfterCredentialExpiry } from "@/server/runtime/signals/spawn-failure";
 import { rearmForkAfterCredentialExpiry } from "@/server/engine/fork-spawn-reissue";
 import { derivedWireCommandId } from "@/server/runtime/derived-command-id";
+import { seedProjectGitToken } from "../helpers/secrets";
 import { scaffoldTask } from "../helpers/fixtures";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import {
@@ -269,7 +270,6 @@ describePostgres("spawn credential reissue CAS", () => {
   it.each(["same owner", "replaced owner"] as const)(
     "rechecks the frozen checkout after closed PR follow-up preflight: %s",
     async (change) => {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const { reopenCompletedTaskForAgent } = await import("@/server/engine/review");
       const { CodeTargetRepositoryMismatchError } =
         await import("@/server/engine/code-target-launch");
@@ -288,6 +288,7 @@ describePostgres("spawn credential reissue CAS", () => {
         repositoryId: "42",
       } as const;
       await seedVerifiedGitCoordinator(seed.db, f, { repoUrl, verifiedOwner });
+      await seedProjectGitToken(seed.db, f);
       const { runtimeId } = await createTestRuntime(seed.db, { accountId: f.accountId });
       await seed.db
         .update(runtimes)
