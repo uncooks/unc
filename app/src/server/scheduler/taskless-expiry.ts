@@ -272,7 +272,10 @@ async function expirePage(
   return deleted;
 }
 
-function expiryPlanCases(entry: TasklessExpiryEntry): PlanCase[] {
+export function tasklessExpiryPlanCases(
+  entry: TasklessExpiryEntry,
+  job = "taskless-expiry",
+): PlanCase[] {
   const table = getTableName(entry.table);
   const now = expiryClock();
   const cursor = {
@@ -288,7 +291,7 @@ function expiryPlanCases(entry: TasklessExpiryEntry): PlanCase[] {
   const discovery = [`${table}.${entry.createdColumn.name}`];
   const lookup = entry.keyColumns.map((key) => `${table}.${key.name}`);
   const key = (name: string) =>
-    `taskless-expiry:${table}:${entry.planQualifier ? `${entry.planQualifier}:` : ""}${name}`;
+    `${job}:${table}:${entry.planQualifier ? `${entry.planQualifier}:` : ""}${name}`;
   return [
     {
       key: key("discover"),
@@ -400,7 +403,7 @@ export function createTasklessExpiryJob(
     concurrency: 1,
     drainBacklog: true,
     onScheduledPoll: poll.startPoll,
-    planCases: () => tables.flatMap(expiryPlanCases),
+    planCases: () => tables.flatMap((entry) => tasklessExpiryPlanCases(entry)),
     claim: (connection, { now }) =>
       includePlanCatalog || process.uptime() * 1000 >= TASKLESS_EXPIRY_START_DELAY_MS
         ? poll.claim(connection, now)
