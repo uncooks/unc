@@ -26,10 +26,11 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { Client, Pool } from "pg";
 import { z } from "zod";
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
 import {
   describePostgres,
   createPostgresTestEnv,
+  instrumentPostgresPool,
   trackPostgresPoolClosure,
   runPostgresCleanup,
   postgresTestUrl,
@@ -255,14 +256,11 @@ describePostgres("migration runner", () => {
       "20261220074419_retire_scalar_repository_seed_triggers",
       "20261220074532_drop_scalar_project_git_columns",
     ];
-    expect(ledger.slice(-tail.length)).toEqual(
+    expect(ledger.slice(-tail.length).map(({ name, hash }) => ({ name, hash }))).toEqual(
       await Promise.all(
         tail.map(async (name) => {
           const ddl = await readFile(join(MIGRATIONS, name, "migration.sql"));
-          return expect.objectContaining({
-            name,
-            hash: createHash("sha256").update(ddl).digest("hex"),
-          });
+          return { name, hash: createHash("sha256").update(ddl).digest("hex") };
         }),
       ),
     );
@@ -307,12 +305,8 @@ describePostgres("migration runner", () => {
     const { rows: triggers } = await client.query<{ tgname: string; definition: string }>(`
       select tgname, pg_get_triggerdef(oid) as definition from pg_trigger where tgrelid='public.projects'::regclass
         and tgname in ('unc_loop_seed_input_changed', 'task_retention_project_policy')`);
-    expect(triggers).toEqual([
-      {
-        tgname: "task_retention_project_policy",
-        definition: expect.stringContaining("task_data_retention_days"),
-      },
-    ]);
+    expect(triggers.map(({ tgname }) => tgname)).toEqual(["task_retention_project_policy"]);
+    expect(triggers[0]?.definition).toContain("task_data_retention_days");
     expect(triggers[0]?.definition).not.toContain("repo_url");
     const { rows: keptIndexes } = await client.query<{ relname: string; valid: boolean }>(`
       select c.relname, i.indisvalid as valid from pg_class c join pg_index i on i.indexrelid=c.oid
@@ -1073,6 +1067,8 @@ describePostgres("migration runner", () => {
             }
           },
         );
+        const trace = instrumentPostgresPool(appPool);
+        trace.start();
         try {
           const effectDb = withDispatchCollection(db);
           const push = await withProviderEffectDispatch(
@@ -1082,7 +1078,18 @@ describePostgres("migration runner", () => {
           );
           expect(push, JSON.stringify(push)).toMatchObject({ outcome: "succeeded" });
           expect(operations).toEqual(["findPullRequests", "createPullRequest", "getPullRequest"]);
+          const gates = trace.queries.filter(({ sql }) =>
+            /^with external_key as/i.test(sql.trimStart()),
+          );
+          expect(gates).toHaveLength(operations.length);
+          expect(gates.every(({ transaction }) => transaction === null)).toBe(true);
+          expect(
+            trace.queries.filter(({ sql }) =>
+              /(?:insert into|update) "?external_failure_/i.test(sql),
+            ),
+          ).toEqual([]);
         } finally {
+          trace.restore();
           send.mockRestore();
         }
         expect(
