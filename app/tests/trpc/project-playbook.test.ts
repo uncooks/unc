@@ -99,7 +99,7 @@ async function createWithRepository(env: Env, input: Partial<CreateInput> = {}) 
     },
     {
       hasRepository: true,
-      lock: async () => {},
+      lock: () => Promise.resolve(),
       attach: async (tx, projectId) => {
         await insertProjectRemote(tx, {
           projectId,

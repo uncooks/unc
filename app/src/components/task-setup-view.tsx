@@ -1406,11 +1406,10 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     task.hasCodeTarget !== true;
   const codeUnavailable =
     converted && repository.confirmed ? codeUnavailableReason(converted) : null;
-  const codeReady =
-    converted !== null &&
-    repository.confirmed &&
-    repositoryLayout !== "none" &&
-    codeUnavailable === null;
+  // Keep the choice mounted during a recheck of attached remotes. A held
+  // read still controls the preview and any write.
+  const codeOffered = repositoryLayout !== null && repositoryLayout !== "none";
+  const codeReady = codeOffered && repository.confirmed && codeUnavailable === null;
   const codeUnavailableId = useId();
   const identityWrite = useRef<RepositorySetup["identity"] | null>(null);
   const identityCtl = useAsyncControl<IdentityChoice>({
@@ -2569,7 +2568,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   const typeOptions = identityEditable
     ? offeredTypes({
         workflows: workflowList,
-        codeReady,
+        codeReady: codeOffered,
         codeUnavailable: codeUnavailable !== null,
         current: displayedType,
       })

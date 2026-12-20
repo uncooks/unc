@@ -10,10 +10,6 @@ import { TRPCClientError } from "@trpc/client";
 import { CancelledError } from "@tanstack/react-query";
 
 type HookValue = object | string | number | boolean | null;
-interface MutationOptions {
-  onError?: (error: Error) => void;
-  onSuccess?: () => Promise<void> | void;
-}
 interface ElementProps {
   children?: ReactNode;
   onSubmit?: (event: SyntheticEvent<HTMLFormElement>) => void;
@@ -74,20 +70,7 @@ const mocks = vi.hoisted(() => {
     problems: [],
     warnings: [],
   };
-  const storedToken = (): { last4: string } | null => ({ last4: "test" });
   return {
-    surfaces: { remotes: false, removal: false, branchEditing: false },
-    /** Overrides the capability read: pending, failed, or a value other than `surfaces`. */
-    surfacesQuery: null as { data?: object; isPending: boolean; error: Error | null } | null,
-    surfacesFetch: vi.fn(),
-    surfacesCancel: vi.fn(),
-    surfacesSetData: vi.fn(),
-    /** The cached surfaces answer the fence compares around its forced read. */
-    surfacesCached: undefined as object | undefined,
-    /** Whether the page's own surfaces read is out, and joining it. */
-    surfacesFetching: false,
-    surfacesJoin: vi.fn(() => Promise.resolve()),
-    surfacesRefetch: vi.fn(),
     /** Opens a settings subview and returns its entry id, as the shell does. */
     subviewOpen: vi.fn((view: { content: ReactNode }) => {
       mocks.content = view.content;
@@ -95,10 +78,7 @@ const mocks = vi.hoisted(() => {
       return entries.count;
     }),
     runtimeInvalidate: vi.fn(() => Promise.resolve()),
-    surfacesInvalidate: vi.fn(() => Promise.resolve()),
     integrationsInvalidate: vi.fn(() => Promise.resolve()),
-    /** When set, answers every scalar mutation instead of the synthetic failure. */
-    scalarReply: null as ((input: object) => Promise<object>) | null,
     /** When set, the debounced value the coverage hook reads. */
     debounced: null as string | null,
     accountProjects: vi.fn(),
@@ -137,8 +117,6 @@ const mocks = vi.hoisted(() => {
     subviewClose: vi.fn(),
     states: [] as HookValue[],
     connected: true,
-    onboardingProbe: vi.fn(),
-    onboardingCreate: vi.fn(),
     runtimeQuery: vi.fn(),
     statefulHooks: false,
     mutate: vi.fn(),
@@ -147,10 +125,6 @@ const mocks = vi.hoisted(() => {
     fail: new Error("Synthetic request failed"),
     publicKey: vi.fn(() => Promise.resolve({ kid: "synthetic-kid", publicKey: "synthetic-key" })),
     content: null as ReactNode,
-    webhookAuthentication: undefined as "signed" | "secret_token" | undefined,
-    webhookSource: null as "github_app" | "project" | null,
-    coverage: null as { kind: string; label: string; integrationId: string } | null,
-    coverageFetching: false,
     probe: vi.fn(),
     project: {
       id: "synthetic-project",
@@ -161,9 +135,6 @@ const mocks = vi.hoisted(() => {
       defaultBranch: "main",
       branchNameTemplate: null,
       gitProvider: "github",
-      gitToken: storedToken(),
-      gitTokenLogin: null,
-      gitTokenEmail: null,
     },
   };
 });
@@ -195,7 +166,6 @@ vi.mock("@tanstack/react-query", async (original) => ({
       ({
         remotes: mocks.remotesFetching,
         projects: mocks.projectsFetching,
-        surfaces: mocks.surfacesFetching,
       })[cachedQuery(queryKey)]
         ? 1
         : 0,
@@ -203,7 +173,6 @@ vi.mock("@tanstack/react-query", async (original) => ({
       ({
         remotes: () => queryState(mocks.remotesView ?? undefined, mocks.remotesInvalidated),
         projects: () => queryState(mocks.projectsCached, mocks.projectsInvalidated),
-        surfaces: () => queryState(mocks.surfacesCached, false),
       })[cachedQuery(queryKey)](),
     getQueryCache: () => ({
       find: ({ queryKey }: { queryKey: CachedQueryKey }) => ({
@@ -211,7 +180,6 @@ vi.mock("@tanstack/react-query", async (original) => ({
           ({
             remotes: mocks.remotesObserved,
             projects: mocks.projectsObserved,
-            surfaces: true,
           })[cachedQuery(queryKey)],
       }),
     }),
@@ -219,9 +187,8 @@ vi.mock("@tanstack/react-query", async (original) => ({
 }));
 type CachedQueryKey = [object | undefined];
 /** Which cached read a query key names: the mocked keys carry only the input. */
-function cachedQuery([input]: CachedQueryKey): "remotes" | "projects" | "surfaces" {
-  if (!input) return "surfaces";
-  return "projectId" in input ? "remotes" : "projects";
+function cachedQuery([input]: CachedQueryKey): "remotes" | "projects" {
+  return input && "projectId" in input ? "remotes" : "projects";
 }
 interface QueryStateFixture {
   data: object | undefined;
@@ -274,40 +241,11 @@ vi.mock("@/components/settings/settings-modal-shell", async (original) => {
   };
 });
 vi.mock("@/components/providers", () => {
-  const useMutation = (options?: MutationOptions) => ({
-    mutate: mocks.mutate,
-    isError: false,
-    isPending: false,
-    mutateAsync: async (input: object) => {
-      mocks.probe(input);
-      if (mocks.scalarReply) {
-        try {
-          const result = await mocks.scalarReply(input);
-          await options?.onSuccess?.();
-          return result;
-        } catch (error) {
-          options?.onError?.(error as Error);
-          throw error;
-        }
-      }
-      options?.onError?.(mocks.fail);
-      throw mocks.fail;
-    },
-  });
   const invalidate = { invalidate: () => Promise.resolve() };
   return {
     trpc: {
       useUtils: () => ({
         account: { publicKey: { fetch: mocks.publicKey } },
-        remoteCutover: {
-          surfaces: {
-            cancel: mocks.surfacesCancel,
-            setData: mocks.surfacesSetData,
-            getData: () => mocks.surfacesCached,
-            fetch: mocks.surfacesJoin,
-            invalidate: mocks.surfacesInvalidate,
-          },
-        },
         projectRemotes: {
           coverage: { invalidate: mocks.coverageInvalidate },
           list: invalidate,
@@ -323,10 +261,7 @@ vi.mock("@/components/providers", () => {
         playbook: { listForProject: { invalidate: mocks.libraryInvalidate } },
         directory: { listAccountIntegrations: { invalidate: mocks.integrationsInvalidate } },
         client: {
-          remoteCutover: { surfaces: { query: mocks.surfacesFetch } },
           project: {
-            probeRepository: { mutate: mocks.onboardingProbe },
-            createForAccount: { mutate: mocks.onboardingCreate },
             listForAccount: { query: mocks.accountProjects },
           },
           // Only the direct client: no project remotes call has a mutation cache entry.
@@ -353,22 +288,12 @@ vi.mock("@/components/providers", () => {
             setData: mocks.projectsSetData,
           },
           get: { ...invalidate, cancel: vi.fn() },
-          getWebhookStatus: invalidate,
-          forgeAutomation: invalidate,
         },
         loop: { list: invalidate, get: invalidate, triggerCatalog: invalidate },
         runtime: { repositoryStatus: { invalidate: mocks.runtimeInvalidate } },
       }),
       playbook: { list: { useQuery: () => ({ data: [], isLoading: false, error: null }) } },
       runtime: { repositoryStatus: { useQuery: mocks.runtimeQuery } },
-      remoteCutover: {
-        surfaces: {
-          useQuery: () => ({
-            ...(mocks.surfacesQuery ?? { data: mocks.surfaces, isPending: false, error: null }),
-            refetch: mocks.surfacesRefetch,
-          }),
-        },
-      },
       projectRemotes: {
         coverage: { useQuery: mocks.remotesCoverage },
         get: {
@@ -381,30 +306,7 @@ vi.mock("@/components/providers", () => {
         },
       },
       project: {
-        getWebhookStatus: {
-          useQuery: () => ({
-            data: {
-              isSet: mocks.webhookSource !== null,
-              source: mocks.webhookSource,
-              authentication: mocks.webhookAuthentication,
-            },
-          }),
-        },
-        refreshBranchRules: { useMutation },
-        setupWebhook: { useMutation },
-        probeRepository: { useMutation },
-        createForAccount: { useMutation },
-        update: { useMutation },
         get: { useQuery: () => ({ data: mocks.project, isLoading: false }) },
-        repositoryCoverage: {
-          useQuery: () => ({
-            data: mocks.coverage,
-            isFetching: mocks.coverageFetching,
-            isPlaceholderData: false,
-            isSuccess: !mocks.coverageFetching,
-            isError: false,
-          }),
-        },
       },
     },
   };
@@ -424,29 +326,13 @@ import {
   type OnboardingDraft,
   type OnboardingDraftPatch,
 } from "@/lib/onboarding";
-import {
-  localAttachErrors,
-  ProjectConnectionRow,
-  ProjectSettingsRepository,
-  WebhookRow,
-} from "@/components/project-settings-repository";
-import { type ProjectConnectionView, UNCOVERED_REPOSITORY_MESSAGE } from "@/lib/connection-label";
+import { type ProjectConnectionView } from "@/lib/connection-label";
 import {
   GitTokenRow as GitTokenRowComponent,
-  repositoryUrlError,
   useRepositoryCoverage,
 } from "@/components/repository-fields";
-import {
-  ReconcileRetry,
-  RemoteSurfacesRetry,
-  StaleRepositoryForm,
-} from "@/components/repository-cutover";
+import { ReconcileRetry } from "@/components/repository-form-feedback";
 import { openOwnSubview } from "@/components/settings/settings-modal-shell";
-import {
-  RemoteSurfacesCheckError,
-  StaleRepositoryFormError,
-  SupersededActionError,
-} from "@/hooks/use-remote-surfaces";
 import { ProjectRemotesSection } from "@/components/project-settings-remotes";
 import { addRemote, removeRemote, replaceColdRead } from "@/lib/project-remote-writes";
 import { verificationFailure, writeOutcome } from "@/lib/write-outcome";
@@ -516,8 +402,6 @@ function create(connectRepository = true, gitToken = "synthetic-token") {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mocks.surfaces = { remotes: false, removal: false, branchEditing: false };
-  mocks.surfacesQuery = null;
   mocks.remotesFetching = false;
   mocks.remotesInvalidated = false;
   mocks.remotesObserved = true;
@@ -530,11 +414,6 @@ beforeEach(() => {
   mocks.projectsCached = undefined;
   mocks.projectsInvalidated = false;
   mocks.projectsFetching = false;
-  mocks.surfacesFetch.mockImplementation(() => Promise.resolve(mocks.surfaces));
-  mocks.surfacesCancel.mockImplementation(() => Promise.resolve());
-  mocks.surfacesCached = undefined;
-  mocks.surfacesFetching = false;
-  mocks.scalarReply = null;
   mocks.debounced = null;
   mocks.accountProjects.mockResolvedValue([]);
   mocks.remotesRead.mockImplementation(() => Promise.resolve(mocks.remotesView));
@@ -545,11 +424,9 @@ beforeEach(() => {
   mocks.content = null;
   mocks.connected = true;
   mocks.runtimeQuery.mockImplementation(() => ({ data: { connected: mocks.connected } }));
-  mocks.onboardingProbe.mockResolvedValue({ defaultBranch: "trunk", gitProvider: "github" });
-  mocks.onboardingCreate.mockResolvedValue({ id: "created", slug: "synthetic-project" });
+  mocks.remotes.probeOnboarding.mockResolvedValue(PREVIEW);
+  mocks.remotes.createOnboarding.mockResolvedValue({ id: "created", slug: "synthetic-project" });
   mocks.fail = new Error("Synthetic request failed");
-  mocks.coverage = null;
-  mocks.coverageFetching = false;
   mocks.project.connection = {
     kind: "pat",
     integrationId: null,
@@ -641,7 +518,6 @@ describe("project creation fields", () => {
       "new-project-description",
       "new-project-connect-repository",
       "new-project-repo",
-      "new-project-token",
       "new-project-memory",
       "new-project-default-kinds",
       "workflows",
@@ -705,7 +581,7 @@ describe("project creation fields", () => {
     "refreshes onboarding progress after a stale Project create (repository=%s)",
     async (hasRepository) => {
       mocks.statefulHooks = true;
-      mocks.onboardingCreate.mockRejectedValue(
+      mocks.remotes.createOnboarding.mockRejectedValue(
         new TRPCClientError("Onboarding progress changed", {
           result: {
             error: {
@@ -724,7 +600,7 @@ describe("project creation fields", () => {
       await vi.waitFor(() => {
         expect(form.refresh).toHaveBeenCalledOnce();
       });
-      expect(mocks.onboardingCreate).toHaveBeenCalledOnce();
+      expect(mocks.remotes.createOnboarding).toHaveBeenCalledOnce();
       expect(form.onCreated).not.toHaveBeenCalled();
       expect(form.onCreatingChange.mock.calls).toEqual([[true], [false]]);
     },
@@ -737,28 +613,25 @@ describe("project creation fields", () => {
     await vi.waitFor(() => {
       expect(form.onCreated).toHaveBeenCalledExactlyOnceWith({ id: "created", slug: draft.slug });
     });
-    expect(mocks.onboardingProbe).toHaveBeenCalledExactlyOnceWith({
+    expect(mocks.remotes.probeOnboarding).toHaveBeenCalledExactlyOnceWith({
       accountId: "synthetic-account",
       repoUrl,
-      connection: repository.connection,
+      revision: 1,
+      step: "project",
       gitToken: repository.gitToken,
     });
-    expect(mocks.onboardingCreate).toHaveBeenCalledExactlyOnceWith({
+    expect(mocks.remotes.createOnboarding).toHaveBeenCalledExactlyOnceWith({
       accountId: "synthetic-account",
-      repoUrl,
-      connection: repository.connection,
+      preview: PREVIEW,
       gitToken: repository.gitToken,
       slug: draft.slug,
       description: draft.description,
-      defaultBranch: "trunk",
-      gitProvider: "github",
       memoryEnabled: true,
       defaultKinds: true,
       playbookIds: draft.playbookIds,
-      onboarding: { revision: 1 },
+      revision: 1,
     });
     expect(mocks.publicKey).not.toHaveBeenCalled();
-    expect(mocks.probe).not.toHaveBeenCalled();
     expect(form.onCreatingChange.mock.calls).toEqual([[true], [false]]);
 
     const beforeRedirect = form.render();
@@ -767,8 +640,8 @@ describe("project creation fields", () => {
     expect(actions.disabled).toBe(true);
     submit(beforeRedirect);
     expect(form.saveDraft).toHaveBeenCalledOnce();
-    expect(mocks.onboardingProbe).toHaveBeenCalledOnce();
-    expect(mocks.onboardingCreate).toHaveBeenCalledOnce();
+    expect(mocks.remotes.probeOnboarding).toHaveBeenCalledOnce();
+    expect(mocks.remotes.createOnboarding).toHaveBeenCalledOnce();
 
     // The page clears the staged token while navigation is pending.
     const cleared = form.render({ ...repository, gitToken: undefined });
@@ -816,15 +689,15 @@ describe("project creation fields", () => {
     await vi.waitFor(() => {
       expect(skipped.onCreated).toHaveBeenCalledTimes(1);
     });
-    expect(mocks.onboardingProbe).not.toHaveBeenCalled();
-    expect(mocks.onboardingCreate).toHaveBeenCalledExactlyOnceWith({
+    expect(mocks.remotes.probeOnboarding).not.toHaveBeenCalled();
+    expect(mocks.remotes.createOnboarding).toHaveBeenCalledExactlyOnceWith({
       accountId: "synthetic-account",
       slug: draft.slug,
       description,
       memoryEnabled: true,
       defaultKinds: true,
       playbookIds: [],
-      onboarding: { revision: 1 },
+      revision: 1,
     });
   });
 
@@ -861,8 +734,8 @@ describe("project creation fields", () => {
         false,
       );
       submit(tree);
-      expect(mocks.onboardingProbe).not.toHaveBeenCalled();
-      expect(mocks.onboardingCreate).not.toHaveBeenCalled();
+      expect(mocks.remotes.probeOnboarding).not.toHaveBeenCalled();
+      expect(mocks.remotes.createOnboarding).not.toHaveBeenCalled();
     },
   );
 
@@ -887,7 +760,7 @@ describe("project creation fields", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(form.saveDraft).not.toHaveBeenCalled();
     expect(form.onBack).not.toHaveBeenCalled();
-    expect(mocks.onboardingProbe).not.toHaveBeenCalled();
+    expect(mocks.remotes.probeOnboarding).not.toHaveBeenCalled();
     expect(mocks.error).not.toHaveBeenCalled();
 
     field(form.render(), "new-project-slug").onChange("a".repeat(128));
@@ -931,10 +804,12 @@ describe("project creation fields", () => {
     await vi.waitFor(() => {
       expect(field(empty.render(), "new-project-slug").error).toBe("Slug is required");
     });
-    expect(mocks.onboardingProbe).not.toHaveBeenCalled();
+    expect(mocks.remotes.probeOnboarding).not.toHaveBeenCalled();
     harness.dispose();
 
-    mocks.onboardingCreate.mockRejectedValue(inputRefusal({ slug: "This name is reserved" }));
+    mocks.remotes.createOnboarding.mockRejectedValue(
+      inputRefusal({ slug: "This name is reserved" }),
+    );
     const form = mountForm(draft, repository);
     submit(form.render());
     await vi.waitFor(() => {
@@ -963,513 +838,6 @@ describe("project creation fields", () => {
         playbookIds: draft.playbookIds,
       },
       1,
-    );
-  });
-});
-
-describe("git secret form failures", () => {
-  it("disables repository verification without a connected runtime", async () => {
-    mocks.connected = false;
-    const tree = create();
-    expect(find(tree, (props) => props.submitTestId === "new-project-save").disabled).toBe(true);
-    submit(tree);
-    expect(mocks.publicKey).not.toHaveBeenCalled();
-    await vi.waitFor(() => {
-      expect(mocks.error).toHaveBeenCalledWith("Connect a runtime to verify the repository.");
-    });
-    expect(find(create(false), (props) => props.submitTestId === "new-project-save").disabled).toBe(
-      false,
-    );
-  });
-  it("uses the offline instructions for a probe PRECONDITION_FAILED", async () => {
-    mocks.fail = Object.assign(new Error("Connect a runtime to reach the repository."), {
-      data: { code: "PRECONDITION_FAILED" },
-    });
-    submit(create());
-    await vi.waitFor(() => {
-      expect(mocks.error).toHaveBeenCalledWith("Connect a runtime to verify the repository.");
-    });
-  });
-  it("opens an atomic URL and token form when the repository origin changes", () => {
-    const root = ProjectSettingsRepository({ projectId: mocks.project.id });
-    if (!isValidElement<ElementProps>(root)) throw new Error("Settings missing");
-    const rows = renderFunction(root.props.children);
-    const decide = vi.fn();
-    find(rows, (props) => props.id === "project-repo-url").requestSave?.(
-      "https://another.example.test/o/r",
-      decide,
-    );
-    expect(decide).toHaveBeenCalledExactlyOnceWith(false);
-    expect(mocks.content).not.toBeNull();
-    expect(mocks.mutate).not.toHaveBeenCalled();
-    mocks.index = 0;
-    mocks.states = [1, "https://another.example.test/o/r", "", "", null, [], false, false];
-    mocks.connected = false;
-    const form = renderFunction(mocks.content);
-    expect(find(form, (props) => props.submitTestId === "project-repo-attach-next").disabled).toBe(
-      true,
-    );
-  });
-  it("allows a same-origin URL to use a single-field update", async () => {
-    const root = ProjectSettingsRepository({ projectId: mocks.project.id });
-    if (!isValidElement<ElementProps>(root)) throw new Error("Settings missing");
-    const field = find(
-      renderFunction(root.props.children),
-      (props) => props.id === "project-repo-url",
-    );
-    const value = "https://git.example.test/o/new";
-    const decide = vi.fn();
-    field.requestSave?.(value, decide);
-    expect(decide).toHaveBeenCalledExactlyOnceWith(true);
-    await expect(field.save?.(value)).rejects.toBe(mocks.fail);
-    expect(mocks.probe).toHaveBeenCalledExactlyOnceWith({
-      id: mocks.project.id,
-      repoUrl: value,
-    });
-    expect(mocks.content).toBeNull();
-  });
-  it.each([
-    ["repository URL", "project-repo-url", "https://git.example.test/o/new"],
-    ["default branch", "project-default-branch", "release"],
-  ])(
-    "sends no scalar %s save once the served contract moved to remotes",
-    async (_label, id, value) => {
-      mocks.surfacesFetch.mockResolvedValue({ remotes: true, removal: true, branchEditing: true });
-      const root = ProjectSettingsRepository({ projectId: mocks.project.id });
-      if (!isValidElement<ElementProps>(root)) throw new Error("Settings missing");
-      const field = find(renderFunction(root.props.children), (props) => props.id === id);
-      await expect(field.save?.(value)).rejects.toBeInstanceOf(StaleRepositoryFormError);
-      expect(mocks.surfacesFetch).toHaveBeenCalledOnce();
-      expect(mocks.surfacesSetData).toHaveBeenCalledWith(undefined, {
-        remotes: true,
-        removal: true,
-        branchEditing: true,
-      });
-      expect(mocks.probe).not.toHaveBeenCalled();
-    },
-  );
-  it("keeps a scalar save unsent and says why when the served contract cannot be read", async () => {
-    mocks.surfacesFetch.mockRejectedValue(new Error("offline"));
-    const root = ProjectSettingsRepository({ projectId: mocks.project.id });
-    if (!isValidElement<ElementProps>(root)) throw new Error("Settings missing");
-    const field = find(
-      renderFunction(root.props.children),
-      (props) => props.id === "project-default-branch",
-    );
-    const failure = field.save?.("release");
-    await expect(failure).rejects.toBeInstanceOf(RemoteSurfacesCheckError);
-    await expect(failure).rejects.toThrow("Couldn't check repository setup.");
-    expect(mocks.probe).not.toHaveBeenCalled();
-  });
-  it("toasts once on the first failed create", async () => {
-    submit(create());
-    await vi.waitFor(() => {
-      expect(mocks.error).toHaveBeenCalledTimes(1);
-    });
-    expect(mocks.error).toHaveBeenCalledWith("Synthetic request failed");
-  });
-  it("omits hidden repository details and toasts once on a refused repo-less create", async () => {
-    mocks.fail = trpcFailure("CONFLICT", "Synthetic request failed");
-    submit(create(false));
-    await vi.waitFor(() => {
-      expect(mocks.error).toHaveBeenCalledTimes(1);
-    });
-    expect(mocks.publicKey).not.toHaveBeenCalled();
-    expect(mocks.probe).toHaveBeenCalledExactlyOnceWith({
-      accountId: "synthetic-account",
-      slug: "synthetic-project",
-      description: "",
-      memoryEnabled: true,
-      defaultKinds: true,
-      playbookIds: [],
-      onboarding: undefined,
-    });
-  });
-  it("toasts once on the first failed token replacement", async () => {
-    const root = ProjectSettingsRepository({ projectId: mocks.project.id });
-    if (!isValidElement<ElementProps>(root)) throw new Error("Settings missing");
-    const rows = renderFunction(root.props.children);
-    find(rows, (props) => props["data-testid"] === "settings-git-token-open").onClick?.();
-    mocks.index = 0;
-    mocks.states = ["synthetic-token", false];
-    submit(renderFunction(mocks.content));
-    await vi.waitFor(() => {
-      expect(mocks.error).toHaveBeenCalledTimes(1);
-    });
-    expect(mocks.error).toHaveBeenCalledWith("Synthetic request failed");
-  });
-});
-
-function rowsFor(connection: typeof mocks.project.connection): ReactNode {
-  mocks.project.connection = connection;
-  const root = ProjectSettingsRepository({ projectId: mocks.project.id });
-  if (!isValidElement<ElementProps>(root)) throw new Error("Settings missing");
-  return renderFunction(root.props.children);
-}
-
-function has(tree: ReactNode, predicate: (props: ElementProps) => boolean): boolean {
-  try {
-    find(tree, predicate);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-describe("project connection row", () => {
-  const app = {
-    kind: "github_app" as const,
-    integrationId: "int-app",
-    label: "GitHub App · installation acme",
-    ready: true,
-    problems: [],
-    warnings: [],
-  };
-  const bot = {
-    kind: "gitlab_bot" as const,
-    integrationId: "int-bot",
-    label: "GitLab bot · @unc-bot (group acme/platform)",
-    ready: true,
-    problems: [],
-    warnings: [],
-  };
-  const pat = {
-    kind: "pat" as const,
-    integrationId: null,
-    label: "Personal access token (fallback)",
-    ready: true,
-    problems: [],
-    warnings: [],
-  };
-  const none = {
-    kind: null,
-    integrationId: null,
-    label: "Not connected",
-    ready: false,
-    problems: [{ code: "no_credential", message: "Nothing can clone or push." }],
-    warnings: [],
-  };
-
-  it.each([app, bot, pat])("renders $label with Open only for an App or bot", (connection) => {
-    const opened = vi.fn();
-    const tree = ProjectConnectionRow({ connection, onOpenIntegration: opened });
-    const label = find(tree, (props) => props["data-testid"] === "settings-connection-label");
-    expect(label.children).toBe(connection.label);
-    const row = find(tree, (props) => props["data-testid"] === "settings-connection-row");
-    expect(row.className).toContain("max-sm:flex-col");
-    const open = has(tree, (props) => props["data-testid"] === "settings-connection-open");
-    expect(open).toBe(connection.kind !== "pat");
-    if (open) {
-      find(tree, (props) => props["data-testid"] === "settings-connection-open").onClick?.();
-      expect(opened).toHaveBeenCalledWith(connection.integrationId);
-    }
-  });
-
-  it("shows the signed-commit callout and Refresh pending state", () => {
-    const refresh = vi.fn();
-    const message =
-      "Branch main requires signed commits; unc cannot push to it. Remove the rule or change the default branch, then Refresh.";
-    const tree = ProjectConnectionRow({
-      connection: {
-        ...pat,
-        ready: false,
-        problems: [{ code: "signed_commits_required", message }],
-      },
-      onRefresh: refresh,
-      refreshing: true,
-    });
-    expect(
-      find(
-        tree,
-        (props) => props["data-testid"] === "settings-connection-problem-signed_commits_required",
-      ).children,
-    ).toBe(message);
-    expect(
-      find(tree, (props) => props["data-testid"] === "settings-connection-refresh").disabled,
-    ).toBe(true);
-    const button = find(tree, (props) => props["data-testid"] === "settings-connection-refresh");
-    expect(
-      Children.toArray(button.children)
-        .filter((child) => typeof child === "string")
-        .join("")
-        .trim(),
-    ).toBe("Refresh");
-    expect(has(button.children, (props) => props.className === "size-3.5")).toBe(true);
-    const ready = ProjectConnectionRow({ connection: pat, onRefresh: refresh });
-    find(ready, (props) => props["data-testid"] === "settings-connection-refresh").onClick?.();
-    expect(refresh).toHaveBeenCalledOnce();
-  });
-
-  it("renders a no_credential callout with the settings copy", () => {
-    const tree = ProjectConnectionRow({ connection: none });
-    const callout = find(
-      tree,
-      (props) => props["data-testid"] === "settings-connection-problem-no_credential",
-    );
-    expect(callout.children).toBe(
-      "Nothing can clone or push to this repository. Set a Git token below, or install the App or add the bot in org integrations.",
-    );
-  });
-
-  it("renders rule warnings under Connection and keeps webhook warnings separate", () => {
-    const message =
-      "Couldn't read branch rules for main with this credential. Signed-commit requirements are unchecked.";
-    const connection = {
-      ...pat,
-      warnings: [
-        { code: "branch_rules_unchecked", message },
-        {
-          code: "gitlab_bot_webhook_denied",
-          message: "Webhook administration needs Maintainer access.",
-        },
-      ],
-    };
-    const tree = ProjectConnectionRow({ connection });
-    expect(
-      find(
-        tree,
-        (props) => props["data-testid"] === "settings-connection-warning-branch_rules_unchecked",
-      ).children,
-    ).toBe(message);
-    expect(
-      has(
-        tree,
-        (props) => props["data-testid"] === "settings-connection-problem-branch_rules_unchecked",
-      ),
-    ).toBe(false);
-    const rows = rowsFor(connection);
-    expect(
-      has(
-        rows,
-        (props) => props["data-testid"] === "settings-webhook-warning-branch_rules_unchecked",
-      ),
-    ).toBe(false);
-    expect(
-      find(
-        rows,
-        (props) => props["data-testid"] === "settings-webhook-warning-gitlab_bot_webhook_denied",
-      ).children,
-    ).toBe("Webhook administration needs Maintainer access.");
-    expect(
-      has(
-        tree,
-        (props) => props["data-testid"] === "settings-connection-warning-gitlab_bot_webhook_denied",
-      ),
-    ).toBe(false);
-  });
-
-  it("shows Token belongs to only for a PAT connection", () => {
-    expect(has(rowsFor(pat), (props) => props.label === "Token belongs to")).toBe(true);
-    expect(has(rowsFor(app), (props) => props.label === "Token belongs to")).toBe(false);
-    expect(has(rowsFor(bot), (props) => props.label === "Token belongs to")).toBe(false);
-  });
-
-  it("tones the Git token button by connection", () => {
-    mocks.project.gitToken = null;
-    try {
-      const button = (connection: typeof mocks.project.connection) =>
-        find(rowsFor(connection), (props) => props["data-testid"] === "settings-git-token-open")
-          .className;
-      expect(button(app)).toBe("btn");
-      expect(button(none)).toBe("btn btn-success");
-    } finally {
-      mocks.project.gitToken = { last4: "test" };
-    }
-    expect(
-      find(rowsFor(app), (props) => props["data-testid"] === "settings-git-token-open").className,
-    ).toBe("btn btn-attention");
-  });
-});
-
-describe("coverage-aware repository forms", () => {
-  const uncovered = {
-    coveredBy: null,
-    pending: false,
-    uncovered: true,
-    kind: null,
-    integrationId: null,
-    error: null,
-  };
-  it("asks for a token only once coverage resolved to nothing", () => {
-    expect(localAttachErrors("https://github.com/o/r", "", uncovered)).toEqual([
-      UNCOVERED_REPOSITORY_MESSAGE,
-    ]);
-    expect(
-      localAttachErrors("https://github.com/o/r", "", {
-        coveredBy: "GitHub App · installation acme",
-        kind: "github_app",
-        integrationId: "int-app",
-        error: null,
-        pending: false,
-        uncovered: false,
-      }),
-    ).toEqual([]);
-    expect(
-      localAttachErrors("https://github.com/o/r", "", {
-        coveredBy: null,
-        kind: null,
-        integrationId: null,
-        error: null,
-        pending: true,
-        uncovered: false,
-      }),
-    ).toEqual([]);
-    expect(localAttachErrors("https://github.com/o/r", "pat", uncovered)).toEqual([]);
-  });
-
-  it("creates a covered project without a token and probes without one", async () => {
-    mocks.coverage = {
-      kind: "github_app",
-      label: "GitHub App · installation acme",
-      integrationId: "int-app",
-    };
-    submit(create(true, ""));
-    await vi.waitFor(() => {
-      expect(mocks.probe).toHaveBeenCalledTimes(1);
-    });
-    expect(mocks.probe).toHaveBeenCalledWith(expect.objectContaining({ gitToken: undefined }));
-    expect(mocks.publicKey).not.toHaveBeenCalled();
-  });
-
-  function mountSettings(repoUrl: string, gitToken = "") {
-    mocks.statefulHooks = true;
-    const render = harness.mount();
-    const view = () => render(() => ProjectCreateForm({ accountId: "synthetic-account" }));
-    field(view(), "new-project-repo").onChange(repoUrl);
-    if (gitToken) field(view(), "new-project-token").onChange(gitToken);
-    return view;
-  }
-
-  it("shows an uncovered create without a token under Git token with the both-ways-out copy", async () => {
-    try {
-      const view = mountSettings("https://git.example.test/o/r");
-      submit(view());
-      await vi.waitFor(() => {
-        expect(field(view(), "new-project-token").error).toBe(UNCOVERED_REPOSITORY_MESSAGE);
-      });
-      expect(mocks.probe).not.toHaveBeenCalled();
-      expect(mocks.error).not.toHaveBeenCalled();
-      field(view(), "new-project-token").onChange("synthetic-token");
-      expect(field(view(), "new-project-token").error).toBeNull();
-      field(view(), "new-project-token").onChange("");
-      submit(view());
-      await vi.waitFor(() => {
-        expect(field(view(), "new-project-token").error).toBe(UNCOVERED_REPOSITORY_MESSAGE);
-      });
-      // The refusal judged that repository's coverage, so another repository retires it.
-      field(view(), "new-project-repo").onChange("https://git.example.test/o/other");
-      expect(field(view(), "new-project-token").error).toBeNull();
-    } finally {
-      harness.dispose();
-      mocks.statefulHooks = false;
-    }
-  });
-
-  it.each([
-    [
-      "the server's missing-token refusal while coverage is pending",
-      new TRPCClientError(UNCOVERED_REPOSITORY_MESSAGE, {
-        result: {
-          error: {
-            code: -32600,
-            message: UNCOVERED_REPOSITORY_MESSAGE,
-            data: { code: "BAD_REQUEST", httpStatus: 400, inputErrors: null },
-          },
-        },
-      }),
-      "new-project-token",
-      UNCOVERED_REPOSITORY_MESSAGE,
-    ],
-    [
-      "a repository URL refusal",
-      inputRefusal({ repoUrl: "GitHub repo URL must include owner and repository" }),
-      "new-project-repo",
-      "GitHub repo URL must include owner and repository",
-    ],
-  ])("shows %s under its field", async (_, refusal, testId, message) => {
-    try {
-      mocks.coverageFetching = true;
-      mocks.fail = refusal;
-      const view = mountSettings("https://github.com/acme/project");
-      submit(view());
-      await vi.waitFor(() => {
-        expect(field(view(), testId).error).toBe(message);
-      });
-      expect(mocks.probe).toHaveBeenCalledOnce();
-      expect(mocks.error).not.toHaveBeenCalled();
-    } finally {
-      harness.dispose();
-      mocks.statefulHooks = false;
-    }
-  });
-
-  it.each([
-    ["a settled uncovered URL that names no repository", "https://github.com/acme", ""],
-    ["an ssh:// URL with a token", "ssh://git@github.com/acme/project", "synthetic-token"],
-  ])("shows %s under Repository URL before any token check", async (_, repoUrl, gitToken) => {
-    try {
-      const view = mountSettings(repoUrl, gitToken);
-      submit(view());
-      await vi.waitFor(() => {
-        expect(field(view(), "new-project-repo").error).toBe(repositoryUrlError(repoUrl));
-      });
-      expect(repositoryUrlError(repoUrl)).not.toBeNull();
-      expect(field(view(), "new-project-token").error).toBeNull();
-      expect(mocks.probe).not.toHaveBeenCalled();
-      expect(mocks.publicKey).not.toHaveBeenCalled();
-      expect(mocks.error).not.toHaveBeenCalled();
-    } finally {
-      harness.dispose();
-      mocks.statefulHooks = false;
-    }
-  });
-
-  it("shows a URL the token cannot be bound to under Repository URL without probing", async () => {
-    try {
-      const view = mountSettings("https://user@github.com/acme/project", "synthetic-token");
-      submit(view());
-      await vi.waitFor(() => {
-        // The URL parser refuses user-info before the token binding would.
-        expect(field(view(), "new-project-repo").error).toContain("username or password");
-      });
-      expect(mocks.probe).not.toHaveBeenCalled();
-      expect(mocks.publicKey).not.toHaveBeenCalled();
-      expect(mocks.error).not.toHaveBeenCalled();
-    } finally {
-      harness.dispose();
-      mocks.statefulHooks = false;
-    }
-  });
-});
-
-describe("webhook delivery source", () => {
-  it.each([
-    ["signed", "Signed"],
-    ["secret_token", "Secret token"],
-  ] as const)("shows the read-only %s label", (authentication, label) => {
-    mocks.webhookSource = "project";
-    mocks.webhookAuthentication = authentication;
-    const tree = WebhookRow({ projectId: mocks.project.id });
-    expect(find(tree, (props) => props.children === label)).toBeDefined();
-    expect(find(tree, (props) => props["data-testid"] === "settings-webhook-setup").disabled).toBe(
-      false,
-    );
-    mocks.webhookAuthentication = undefined;
-  });
-
-  it("shows App delivery without a registration button", () => {
-    mocks.webhookSource = "github_app";
-    const tree = WebhookRow({ projectId: mocks.project.id });
-    expect(find(tree, (props) => props.children === "Delivered by GitHub App")).toBeDefined();
-    expect(() => find(tree, (props) => props["data-testid"] === "settings-webhook-setup")).toThrow(
-      "Element missing",
-    );
-  });
-  it("offers registration for a project hook", () => {
-    mocks.webhookSource = "project";
-    const tree = WebhookRow({ projectId: mocks.project.id });
-    expect(find(tree, (props) => props["data-testid"] === "settings-webhook-setup").disabled).toBe(
-      false,
     );
   });
 });
@@ -1614,7 +982,6 @@ describe("project remotes contract", () => {
   describe("New project", () => {
     function mountNewProject() {
       mocks.statefulHooks = true;
-      mocks.surfaces = { remotes: true, removal: true, branchEditing: false };
       const render = harness.mount();
       const onOpenIntegrations = vi.fn();
       const view = () =>
@@ -1626,64 +993,6 @@ describe("project remotes contract", () => {
     }
     const saveButton = (tree: ReactNode) =>
       find(tree, (props) => props.submitTestId === "new-project-save");
-
-    it("waits for the capability before Create, with or without Git, and offers Retry on failure", async () => {
-      mocks.statefulHooks = true;
-      mocks.surfacesQuery = { data: undefined, isPending: true, error: null };
-      const render = harness.mount();
-      const view = () => render(() => ProjectCreateForm({ accountId: "synthetic-account" }));
-      field(view(), "new-project-slug").onChange("synthetic-project");
-      field(view(), "new-project-repo").onChange(COVERED_URL);
-      expect(saveButton(view()).disabled).toBe(true);
-      expect(jsxNodes(view()).some((node) => node.type === GitTokenRowComponent)).toBe(false);
-      submit(view());
-      find(
-        view(),
-        (props) => props["data-testid"] === "new-project-connect-repository",
-      ).onCheckedChange?.(false);
-      expect(saveButton(view()).disabled).toBe(true);
-      submit(view());
-      await Promise.resolve();
-      expect(mocks.probe).not.toHaveBeenCalled();
-      expect(mocks.remotes.probe).not.toHaveBeenCalled();
-      expect(mocks.remotes.createForAccount).not.toHaveBeenCalled();
-
-      mocks.surfacesQuery = { data: undefined, isPending: false, error: new Error("offline") };
-      const retry = jsxNodes<{ children?: ReactNode; onRetry?: () => void }>(view()).find(
-        (node) => node.type === RemoteSurfacesRetry,
-      );
-      expect(retry).toBeDefined();
-      retry?.props.onRetry?.();
-      expect(mocks.surfacesRefetch).toHaveBeenCalledOnce();
-      expect(saveButton(view()).disabled).toBe(true);
-    });
-
-    it("sends no create when the served contract cannot be read, and Retry sends it", async () => {
-      coverageAnswers(new Map([[COVERED_URL, { data: READY, at: 1 }]]));
-      mocks.remotes.probe.mockResolvedValue(PREVIEW);
-      mocks.remotes.createForAccount.mockResolvedValue({
-        id: "created",
-        slug: "synthetic-project",
-      });
-      const { view } = mountNewProject();
-      mocks.surfacesFetch.mockRejectedValueOnce(new Error("offline"));
-      submit(view());
-      const retry = await vi.waitFor(() => {
-        const found = jsxNodes<{ onRetry: () => void; children?: ReactNode }>(view()).find(
-          (node) => node.type === RemoteSurfacesRetry,
-        );
-        if (!found) throw new Error("Retry missing");
-        return found;
-      });
-      expect(mocks.remotes.probe).not.toHaveBeenCalled();
-      expect(mocks.remotes.createForAccount).not.toHaveBeenCalled();
-      expect(hasTestId(view(), "new-project-unconfirmed")).toBe(false);
-      retry.props.onRetry();
-      await vi.waitFor(() => {
-        expect(mocks.remotes.createForAccount).toHaveBeenCalledOnce();
-      });
-      expect(mocks.remotes.probe).toHaveBeenCalledOnce();
-    });
 
     it("creates with the exact verified preview and no token field", async () => {
       coverageAnswers(new Map([[COVERED_URL, { data: READY, at: 1 }]]));
@@ -1707,7 +1016,6 @@ describe("project remotes contract", () => {
       const sent = mocks.remotes.createForAccount.mock.lastCall?.[0] as { preview: object };
       expect(sent.preview).toBe(PREVIEW);
       expect(JSON.stringify(mocks.remotes.createForAccount.mock.calls)).not.toContain("gitToken");
-      expect(mocks.probe).not.toHaveBeenCalled();
     });
 
     it("drops Ready after a setup conflict until a fresh answer, and shows the blocked answer", async () => {
@@ -1803,49 +1111,6 @@ describe("project remotes contract", () => {
       expect(field(view(), "new-project-repo").value).toBe(COVERED_URL);
       expect(mocks.remotes.createForAccount).not.toHaveBeenCalled();
     });
-
-    it("stops between probe and create when the served contract changes", async () => {
-      coverageAnswers(new Map([[COVERED_URL, { data: READY, at: 1 }]]));
-      mocks.remotes.probe.mockResolvedValue(PREVIEW);
-      mocks.surfacesFetch
-        .mockResolvedValueOnce({ remotes: true, removal: true, branchEditing: false })
-        .mockResolvedValueOnce({ remotes: false, removal: false, branchEditing: false });
-      const { view } = mountNewProject();
-      submit(view());
-      await vi.waitFor(() => {
-        expect(mocks.surfacesFetch).toHaveBeenCalledTimes(2);
-      });
-      await Promise.resolve();
-      expect(mocks.remotes.probe).toHaveBeenCalledOnce();
-      expect(mocks.remotes.createForAccount).not.toHaveBeenCalled();
-      expect(jsxNodes(view()).some((node) => node.type === StaleRepositoryForm)).toBe(true);
-    });
-
-    it("sends no legacy write once the served contract moved to remotes", async () => {
-      mocks.statefulHooks = true;
-      mocks.coverage = { kind: "github_app", label: "GitHub App", integrationId: "int-app" };
-      mocks.surfacesFetch.mockResolvedValue({ remotes: true, removal: true, branchEditing: false });
-      const render = harness.mount();
-      const view = () => render(() => ProjectCreateForm({ accountId: "synthetic-account" }));
-      field(view(), "new-project-slug").onChange("synthetic-project");
-      field(view(), "new-project-repo").onChange(COVERED_URL);
-      submit(view());
-      await vi.waitFor(() => {
-        expect(mocks.surfacesFetch).toHaveBeenCalledOnce();
-      });
-      await Promise.resolve();
-      expect(mocks.probe).not.toHaveBeenCalled();
-      expect(mocks.remotes.probe).not.toHaveBeenCalled();
-      expect(jsxNodes(view()).some((node) => node.type === StaleRepositoryForm)).toBe(true);
-      // The fence sends its own read rather than reusing one in flight, and
-      // caches the answer it acted on without cancelling the page's reads.
-      expect(mocks.surfacesCancel).not.toHaveBeenCalled();
-      expect(mocks.surfacesSetData).toHaveBeenCalledExactlyOnceWith(undefined, {
-        remotes: true,
-        removal: true,
-        branchEditing: false,
-      });
-    });
   });
 
   describe("onboarding Project step", () => {
@@ -1860,7 +1125,6 @@ describe("project remotes contract", () => {
       flushed: number | null = 7,
     ) {
       mocks.statefulHooks = true;
-      mocks.surfaces = { remotes: true, removal: true, branchEditing: false };
       const render = harness.mount();
       const saveDraft = vi
         .fn<(patch: OnboardingDraftPatch, composedRevision: number) => Promise<number | null>>()
@@ -1935,7 +1199,6 @@ describe("project remotes contract", () => {
         expect(sent.revision).toBe(7);
         expect(sent.gitToken).toBe(carriesToken ? token : undefined);
         // Nothing went through a mutation hook.
-        expect(mocks.probe).not.toHaveBeenCalled();
         // The page navigates to the project; a status refresh would send it home first.
         expect(form.refresh).not.toHaveBeenCalled();
       },
@@ -1952,29 +1215,6 @@ describe("project remotes contract", () => {
       const sent = mocks.remotes.createOnboarding.mock.lastCall?.[0] as object;
       expect(sent).not.toHaveProperty("preview");
       expect(sent).not.toHaveProperty("gitToken");
-    });
-
-    it("sends no create when the served contract cannot be read, and Retry sends it", async () => {
-      mocks.remotes.createOnboarding.mockResolvedValue({ id: "created", slug: draft.slug });
-      const form = mountOnboarding(null);
-      mocks.surfacesFetch.mockRejectedValueOnce(new Error("offline"));
-      submit(form.view());
-      const retry = await vi.waitFor(() => {
-        const found = jsxNodes<{ onRetry: () => void; children?: ReactNode }>(form.view()).find(
-          (node) => node.type === RemoteSurfacesRetry,
-        );
-        if (!found) throw new Error("Retry missing");
-        return found;
-      });
-      expect(mocks.remotes.createOnboarding).not.toHaveBeenCalled();
-      expect(hasTestId(form.view(), "new-project-unconfirmed")).toBe(false);
-      // Nothing was sent, so progress cannot have moved.
-      expect(form.refresh).not.toHaveBeenCalled();
-      retry.props.onRetry();
-      await vi.waitFor(() => {
-        expect(mocks.remotes.createOnboarding).toHaveBeenCalledOnce();
-      });
-      expect(jsxNodes(form.view()).some((node) => node.type === RemoteSurfacesRetry)).toBe(false);
     });
 
     it("asks to verify again after an uncertain probe, and calls only a sent create unconfirmed", async () => {
@@ -2098,13 +1338,6 @@ describe("project remotes contract", () => {
         expect(form.refresh).not.toHaveBeenCalled();
       }
     });
-
-    it("keeps Skip→Create disabled while the capability is unresolved", () => {
-      const form = mountOnboarding(null);
-      mocks.surfacesQuery = { data: undefined, isPending: true, error: null };
-      const tree = form.view();
-      expect(find(tree, (props) => props.submitTestId === "new-project-save").disabled).toBe(true);
-    });
   });
 
   describe("Repository & Git settings", () => {
@@ -2153,7 +1386,6 @@ describe("project remotes contract", () => {
 
     beforeEach(() => {
       mocks.statefulHooks = true;
-      mocks.surfaces = { remotes: true, removal: true, branchEditing: true };
     });
 
     it("sends nothing for a branch draft typed before the settings version moved", async () => {
@@ -2193,44 +1425,6 @@ describe("project remotes contract", () => {
         remoteId: "remote-origin",
         defaultBranch: "develop",
       });
-    });
-
-    it("sends no default switch when the served contract cannot be read, and Retry sends it", async () => {
-      mocks.remotesView = viewOf("v1", [
-        remote("origin", true, COVERED_URL),
-        remote("api", false, "https://github.com/acme/api"),
-      ]);
-      const view = section();
-      const rowMount = harness.mount();
-      const row = () => {
-        const element = child<{ remote?: { name: string }; onManage?: () => void }>(
-          view(),
-          (props) => props.remote?.name === "api" && props.onManage !== undefined,
-        );
-        return rowMount(() => renderFunction(element));
-      };
-      const retry = () =>
-        jsxNodes<{ onRetry: () => void; children?: ReactNode }>(row()).find(
-          (node) => node.type === RemoteSurfacesRetry,
-        )?.props;
-      expect(retry()).toBeUndefined();
-      mocks.surfacesFetch.mockRejectedValueOnce(new Error("offline"));
-      find(row(), (props) => props["data-testid"] === "project-remote-set-default-api").onClick?.();
-      await vi.waitFor(() => {
-        expect(retry()).toBeDefined();
-      });
-      expect(mocks.remotes.setDefault).not.toHaveBeenCalled();
-
-      mocks.remotes.setDefault.mockResolvedValue({});
-      retry()?.onRetry();
-      await vi.waitFor(() => {
-        expect(mocks.remotes.setDefault).toHaveBeenCalledExactlyOnceWith({
-          ...owner,
-          version: "v1",
-          remoteId: "remote-api",
-        });
-      });
-      expect(retry()).toBeUndefined();
     });
 
     describe("removal dialog", () => {
@@ -2448,25 +1642,6 @@ describe("project remotes contract", () => {
           ).toMatchObject([{ props: { children: blocker } }]);
         });
         expect(removal.removeButton().disabled).toBe(true);
-      });
-
-      it("sends no removal once the dialog closed during its contract check", async () => {
-        mocks.preflightQuery.mockImplementation(answer("preflight", [clean]));
-        const removal = openRemoval();
-        await vi.waitFor(() => {
-          expect(removal.removeButton().disabled).toBe(false);
-        });
-        const surfaces = Promise.withResolvers<object>();
-        mocks.surfacesFetch.mockReturnValueOnce(surfaces.promise);
-        submit(removal.dialog());
-        removal.cancel();
-        surfaces.resolve(mocks.surfaces);
-        await surfaces.promise;
-        await vi.waitFor(() => {
-          expect(mocks.surfacesSetData).toHaveBeenCalled();
-        });
-        await Promise.resolve();
-        expect(mocks.remotes.remove).not.toHaveBeenCalled();
       });
 
       it("sends one removal for a double press", async () => {
@@ -3032,7 +2207,6 @@ describe("project remotes contract", () => {
             get: { invalidate: vi.fn(() => Promise.resolve()), cancel: vi.fn() },
           },
           playbook: { listForProject: { invalidate: vi.fn(() => Promise.resolve()) } },
-          remoteCutover: { surfaces: { invalidate: vi.fn(() => Promise.resolve()) } },
         };
         const target = { ...owner, version: "v1", remoteId: "remote-origin" };
         const added = await addRemote(fake as never, {
@@ -3069,24 +2243,22 @@ describe("actions bound to the form that started them", () => {
     mocks.statefulHooks = false;
   });
 
-  it("never sends a URL debounced on the legacy contract to the scoped lookup", () => {
+  it("excludes credential URLs from coverage lookup and query keys", () => {
     const secret = "https://user:synthetic-secret@github.com/acme/project";
     function Lookup({ repoUrl }: { repoUrl: string }) {
-      return useRepositoryCoverage({ accountId: "synthetic-account", repoUrl, path: "remotes" });
+      return useRepositoryCoverage({ accountId: "synthetic-account", repoUrl });
     }
     const lookup = (debounced: string, repoUrl: string) => {
       mocks.debounced = debounced;
       return Lookup({ repoUrl });
     };
-    // Typed and settled on the scalar contract, then the form moved to remotes.
-    expect(lookup(`legacy\n${secret}`, secret).pending).toBe(true);
-    // Settled on remotes, the credential URL still keys nothing.
-    lookup(`remotes\n${secret}`, secret);
+    expect(lookup("", secret).pending).toBe(true);
+    lookup(secret, secret);
     expect(JSON.stringify(mocks.remotesCoverage.mock.calls)).not.toContain("synthetic-secret");
     expect(
       mocks.remotesCoverage.mock.calls.map(([input]) => (input as { repoUrl: string }).repoUrl),
     ).toEqual(["", ""]);
-    lookup(`remotes\n${COVERED_URL}`, COVERED_URL);
+    lookup(COVERED_URL, COVERED_URL);
     expect(mocks.remotesCoverage).toHaveBeenLastCalledWith(
       { accountId: "synthetic-account", repoUrl: COVERED_URL },
       expect.objectContaining({ enabled: true }),
@@ -3096,7 +2268,6 @@ describe("actions bound to the form that started them", () => {
   describe("New project on the remotes contract", () => {
     function mountNewProject() {
       mocks.statefulHooks = true;
-      mocks.surfaces = { remotes: true, removal: true, branchEditing: false };
       coverageAnswers(new Map([[COVERED_URL, { data: READY, at: 1 }]]));
       const render = harness.mount();
       const onCancel = vi.fn();
@@ -3109,58 +2280,6 @@ describe("actions bound to the form that started them", () => {
     }
     const gitSwitch = (tree: ReactNode) =>
       find(tree, (props) => props["data-testid"] === "new-project-connect-repository");
-
-    it.each([
-      ["answered", false],
-      ["queued behind it", true],
-    ])(
-      "sends no remotes create when a newer capability read %s shows the rollback",
-      async (_label, queued) => {
-        const remotes = { remotes: true, removal: true, branchEditing: false };
-        const rollback = { remotes: false, removal: false, branchEditing: false };
-        mocks.remotes.probe.mockResolvedValue(PREVIEW);
-        const held = Promise.withResolvers<object>();
-        // The check before the probe answers; the final one before the create is held.
-        mocks.surfacesFetch
-          .mockImplementationOnce(() => Promise.resolve(mocks.surfaces))
-          .mockReturnValueOnce(held.promise);
-        const focus = Promise.withResolvers<undefined>();
-        if (queued)
-          mocks.surfacesJoin.mockImplementationOnce(() =>
-            focus.promise.then(() => {
-              mocks.surfacesCached = rollback;
-              mocks.surfacesFetching = false;
-            }),
-          );
-        const form = mountNewProject();
-        submit(form.view());
-        await vi.waitFor(() => {
-          expect(mocks.surfacesFetch).toHaveBeenCalledTimes(2);
-        });
-        expect(mocks.remotes.probe).toHaveBeenCalledOnce();
-        mocks.surfacesSetData.mockClear();
-        // The server rolled back while the final check was out; this tab read it again.
-        mocks.surfaces = rollback;
-        if (queued) mocks.surfacesFetching = true;
-        else mocks.surfacesCached = rollback;
-        held.resolve(remotes);
-        if (queued) {
-          await vi.waitFor(() => {
-            expect(mocks.surfacesJoin).toHaveBeenCalledOnce();
-          });
-          expect(mocks.surfacesSetData).not.toHaveBeenCalled();
-          expect(mocks.surfacesFetch).toHaveBeenCalledTimes(2);
-          focus.resolve(undefined);
-        }
-        await vi.waitFor(() => {
-          expect(mocks.surfacesSetData.mock.calls).toEqual([[undefined, rollback]]);
-        });
-        expect(mocks.surfacesFetch).toHaveBeenCalledTimes(3);
-        expect(mocks.surfacesCancel).not.toHaveBeenCalled();
-        expect(mocks.remotes.createForAccount).not.toHaveBeenCalled();
-        expect(mocks.remotes.probe).toHaveBeenCalledOnce();
-      },
-    );
 
     it.each([
       [
@@ -3187,8 +2306,6 @@ describe("actions bound to the form that started them", () => {
       await vi.waitFor(() => {
         expect(saveButton(form.view()).pending).toBe(false);
       });
-      // The action ended before its second check, so nothing more was read or sent.
-      expect(mocks.surfacesFetch).toHaveBeenCalledOnce();
       expect(mocks.remotes.createForAccount).not.toHaveBeenCalled();
     });
 
@@ -3268,220 +2385,6 @@ describe("actions bound to the form that started them", () => {
     });
   });
 
-  describe("New project on the scalar contract", () => {
-    function mountScalar(connect: boolean, token = "") {
-      mocks.statefulHooks = true;
-      mocks.coverage = { kind: "github_app", label: "GitHub App", integrationId: "int-app" };
-      const render = harness.mount();
-      const view = () => render(() => ProjectCreateForm({ accountId: "synthetic-account" }));
-      view();
-      field(view(), "new-project-slug").onChange("synthetic-project");
-      if (connect) {
-        field(view(), "new-project-repo").onChange(COVERED_URL);
-        if (token) field(view(), "new-project-token").onChange(token);
-      } else
-        find(
-          view(),
-          (props) => props["data-testid"] === "new-project-connect-repository",
-        ).onCheckedChange?.(false);
-      return view;
-    }
-    const creates = () =>
-      mocks.probe.mock.calls.filter(([input]) => "slug" in (input as object)).length;
-
-    it.each([
-      ["with Git", true],
-      ["without Git", false],
-    ])("reads the project list after an unknown create %s, read-only", async (_label, connect) => {
-      mocks.scalarReply = (input) =>
-        "slug" in input
-          ? Promise.reject(uncertain())
-          : Promise.resolve({ defaultBranch: "main", gitProvider: "github" });
-      mocks.accountProjects
-        .mockRejectedValueOnce(new Error("offline"))
-        .mockResolvedValueOnce([{ id: "created", slug: "synthetic-project" }]);
-      const view = mountScalar(connect);
-      submit(view());
-      const retry = await vi.waitFor(() => {
-        const found = jsxNodes<{ onRetry: () => void; children?: ReactNode }>(view()).find(
-          (node) => node.type === ReconcileRetry,
-        );
-        if (!found) throw new Error("Retry missing");
-        return found;
-      });
-      expect(saveButton(view()).disabled).toBe(true);
-      expect(mocks.error).not.toHaveBeenCalled();
-      retry.props.onRetry();
-      await vi.waitFor(() => {
-        expect(saveButton(view()).disabled).toBe(false);
-      });
-      expect(hasTestId(view(), "new-project-unconfirmed")).toBe(true);
-      expect(mocks.accountProjects).toHaveBeenCalledTimes(2);
-      expect(creates()).toBe(1);
-    });
-
-    it.each([
-      ["answered", false],
-      ["still out", true],
-    ])(
-      "keeps a newer project list another read %s over the delayed read after an unknown create",
-      async (_label, inFlight) => {
-        mocks.scalarReply = (input) =>
-          "slug" in input
-            ? Promise.reject(uncertain())
-            : Promise.resolve({ defaultBranch: "main", gitProvider: "github" });
-        const shown = [{ id: "other", slug: "old-name" }];
-        // Another tab renamed a project; the Projects table read it again.
-        const renamed = [{ id: "other", slug: "new-name" }];
-        mocks.projectsCached = shown;
-        const held = Promise.withResolvers<object[]>();
-        mocks.accountProjects.mockReturnValueOnce(held.promise).mockResolvedValueOnce(renamed);
-        const table = Promise.withResolvers<undefined>();
-        if (inFlight)
-          mocks.projectsFetch.mockImplementationOnce(() =>
-            table.promise.then(() => {
-              mocks.projectsCached = renamed;
-              mocks.projectsFetching = false;
-            }),
-          );
-        const view = mountScalar(false);
-        submit(view());
-        await vi.waitFor(() => {
-          expect(mocks.accountProjects).toHaveBeenCalledOnce();
-        });
-        if (inFlight) mocks.projectsFetching = true;
-        else mocks.projectsCached = renamed;
-        held.resolve(shown);
-        if (inFlight) {
-          // The table's read queued behind this one: it is waited for, not cancelled.
-          await vi.waitFor(() => {
-            expect(mocks.projectsFetch).toHaveBeenCalledOnce();
-          });
-          expect(mocks.accountProjects).toHaveBeenCalledOnce();
-          expect(mocks.projectsSetData).not.toHaveBeenCalled();
-          table.resolve(undefined);
-        }
-        await vi.waitFor(() => {
-          expect(saveButton(view()).disabled).toBe(false);
-        });
-        // The lists disagree, so one read sent after both decides.
-        expect(mocks.accountProjects).toHaveBeenCalledTimes(2);
-        expect(mocks.projectsSetData.mock.calls).toEqual([
-          [{ accountId: "synthetic-account" }, renamed],
-        ]);
-        expect(hasTestId(view(), "new-project-unconfirmed")).toBe(true);
-        expect(field(view(), "new-project-slug").value).toBe("synthetic-project");
-        expect(mocks.projectsFetch).toHaveBeenCalledTimes(inFlight ? 1 : 0);
-        expect(creates()).toBe(1);
-      },
-    );
-
-    it.each([
-      ["marked stale while the read was out", false],
-      ["already stale when the read went out", true],
-    ])(
-      "never publishes over a closed Projects list %s, so a later mark stands",
-      async (_label, alreadyStale) => {
-        mocks.scalarReply = (input) =>
-          "slug" in input
-            ? Promise.reject(uncertain())
-            : Promise.resolve({ defaultBranch: "main", gitProvider: "github" });
-        const shown = [{ id: "other", slug: "old-name" }];
-        mocks.projectsCached = shown;
-        // Projects is closed: the create's own signal only marks the list stale.
-        mocks.projectsInvalidated = alreadyStale;
-        const held = Promise.withResolvers<object[]>();
-        mocks.accountProjects
-          .mockReturnValueOnce(held.promise)
-          .mockResolvedValueOnce([{ id: "other", slug: "new-name" }]);
-        const view = mountScalar(false);
-        submit(view());
-        await vi.waitFor(() => {
-          expect(mocks.accountProjects).toHaveBeenCalledOnce();
-        });
-        // A rename in another tab marks it again; a second mark changes nothing cached.
-        mocks.projectsInvalidated = true;
-        held.resolve(shown);
-        await vi.waitFor(() => {
-          expect(saveButton(view()).disabled).toBe(false);
-        });
-        // A mark seen while the read was out is checked with one read sent after it.
-        expect(mocks.accountProjects).toHaveBeenCalledTimes(alreadyStale ? 1 : 2);
-        // Publishing would clear the mark: reopening Projects reads the list itself.
-        expect(mocks.projectsSetData).not.toHaveBeenCalled();
-        expect(mocks.projectsFetch).not.toHaveBeenCalled();
-        expect(hasTestId(view(), "new-project-unconfirmed")).toBe(true);
-        expect(field(view(), "new-project-slug").value).toBe("synthetic-project");
-        expect(creates()).toBe(1);
-      },
-    );
-
-    it("stops a token create when the contract moves while the token is sealed", async () => {
-      const key = Promise.withResolvers<{ kid: string; publicKey: string }>();
-      mocks.publicKey.mockReturnValueOnce(key.promise);
-      const view = mountScalar(true, "synthetic-token");
-      submit(view());
-      await vi.waitFor(() => {
-        expect(mocks.publicKey).toHaveBeenCalledOnce();
-      });
-      mocks.surfaces = { remotes: true, removal: true, branchEditing: false };
-      key.resolve({ kid: "synthetic-kid", publicKey: "synthetic-key" });
-      await vi.waitFor(() => {
-        expect(mocks.surfacesFetch).toHaveBeenCalledOnce();
-      });
-      await Promise.resolve();
-      expect(mocks.probe).not.toHaveBeenCalled();
-    });
-
-    it.each([
-      ["answered", false],
-      ["queued behind it", true],
-    ])(
-      "sends no legacy create when a newer capability read %s shows the cutover",
-      async (_label, queued) => {
-        const legacy = { remotes: false, removal: false, branchEditing: false };
-        const cutover = { remotes: true, removal: true, branchEditing: false };
-        const held = Promise.withResolvers<object>();
-        mocks.surfacesFetch.mockReturnValueOnce(held.promise);
-        const focus = Promise.withResolvers<undefined>();
-        if (queued)
-          mocks.surfacesJoin.mockImplementationOnce(() =>
-            focus.promise.then(() => {
-              mocks.surfacesCached = cutover;
-              mocks.surfacesFetching = false;
-            }),
-          );
-        const view = mountScalar(false);
-        submit(view());
-        await vi.waitFor(() => {
-          expect(mocks.surfacesFetch).toHaveBeenCalledOnce();
-        });
-        // The server cut over while the final check was out; this tab read it again.
-        mocks.surfaces = cutover;
-        if (queued) mocks.surfacesFetching = true;
-        else mocks.surfacesCached = cutover;
-        held.resolve(legacy);
-        if (queued) {
-          // The focus read was sent after the check: it is waited for, not cancelled.
-          await vi.waitFor(() => {
-            expect(mocks.surfacesJoin).toHaveBeenCalledOnce();
-          });
-          expect(mocks.surfacesSetData).not.toHaveBeenCalled();
-          expect(mocks.surfacesFetch).toHaveBeenCalledOnce();
-          focus.resolve(undefined);
-        }
-        // The reads disagreed, so one sent after both decided: the path moved.
-        await vi.waitFor(() => {
-          expect(mocks.surfacesSetData.mock.calls).toEqual([[undefined, cutover]]);
-        });
-        expect(mocks.surfacesFetch).toHaveBeenCalledTimes(2);
-        expect(jsxNodes(view()).some((node) => node.type === StaleRepositoryForm)).toBe(true);
-        expect(mocks.surfacesCancel).not.toHaveBeenCalled();
-        expect(mocks.probe).not.toHaveBeenCalled();
-      },
-    );
-  });
-
   describe("onboarding Project step", () => {
     const draft: OnboardingDraft = {
       ...EMPTY_ONBOARDING_DRAFT,
@@ -3493,13 +2396,8 @@ describe("actions bound to the form that started them", () => {
       repoUrl: COVERED_URL,
       connection: { kind: "github_app", integrationId: "int-app" },
     };
-    function mountOnboarding(
-      remotes: boolean,
-      repository: OnboardingProjectRepository | null,
-      flushed = 7,
-    ) {
+    function mountOnboarding(repository: OnboardingProjectRepository | null, flushed = 7) {
       mocks.statefulHooks = true;
-      mocks.surfaces = { remotes, removal: remotes, branchEditing: false };
       const render = harness.mount();
       const saveDraft = vi
         .fn<(patch: OnboardingDraftPatch, composedRevision: number) => Promise<number | null>>()
@@ -3530,71 +2428,22 @@ describe("actions bound to the form that started them", () => {
     }
 
     it("binds Skip to the revision shown on mount despite a newer live revision", () => {
-      const form = mountOnboarding(false, native);
+      const form = mountOnboarding(native);
       form.view();
       form.revision.mockReturnValue(10);
       saveButton(form.view()).onCancel?.();
       expect(form.onCancel).toHaveBeenCalledExactlyOnceWith(9);
     });
 
-    it.each(["probeRepository", "createForAccount"])(
-      "refreshes progress and capability on retired legacy %s",
-      async (procedure) => {
-        const call =
-          procedure === "probeRepository" ? mocks.onboardingProbe : mocks.onboardingCreate;
-        call.mockRejectedValueOnce(trpcFailure("NOT_FOUND", "Procedure missing"));
-        const form = mountOnboarding(false, native);
-        submit(form.view());
-        await vi.waitFor(() => {
-          expect(call).toHaveBeenCalledOnce();
-          expect(mocks.surfacesInvalidate).toHaveBeenCalledOnce();
-          expect(form.refresh).toHaveBeenCalledOnce();
-        });
-        expect(form.reconcile).not.toHaveBeenCalled();
-      },
-    );
-
-    it("binds a scalar create to its flushed revision, not the live one", async () => {
-      const form = mountOnboarding(false, null, 3);
-      submit(form.view());
-      await vi.waitFor(() => {
-        expect(mocks.onboardingCreate).toHaveBeenCalledOnce();
-      });
-      expect(mocks.onboardingCreate).toHaveBeenCalledWith(
-        expect.objectContaining({ onboarding: { revision: 3 } }),
-      );
-    });
-
     it.each([
-      ["probeOnboarding", native],
-      ["createOnboarding", null],
-    ])("re-reads the served contract when %s is missing", async (procedure, repository) => {
-      const missing = trpcFailure("NOT_FOUND", `No procedure ${procedure}`);
-      if (procedure === "probeOnboarding") mocks.remotes.probeOnboarding.mockRejectedValue(missing);
-      else mocks.remotes.createOnboarding.mockRejectedValue(missing);
-      const form = mountOnboarding(true, repository);
-      submit(form.view());
-      await vi.waitFor(() => {
-        expect(mocks.surfacesInvalidate).toHaveBeenCalledOnce();
-      });
-      expect(form.reconcile).not.toHaveBeenCalled();
-    });
-
-    const sends = {
-      remotes: () => mocks.remotes.createOnboarding,
-      scalar: () => mocks.onboardingCreate,
-    };
-    it.each([
-      ["remotes", "with Git", native],
-      ["remotes", "without Git", null],
-      ["scalar", "with Git", native],
-      ["scalar", "without Git", null],
+      ["with Git", native],
+      ["without Git", null],
     ] as const)(
-      "settles an unknown %s create %s from setup status alone",
-      async (path, _label, repository) => {
+      "settles an unknown create %s from setup status alone",
+      async (_label, repository) => {
         mocks.remotes.probeOnboarding.mockResolvedValue(PREVIEW);
-        sends[path]().mockRejectedValue(uncertain());
-        const form = mountOnboarding(path === "remotes", repository);
+        mocks.remotes.createOnboarding.mockRejectedValue(uncertain());
+        const form = mountOnboarding(repository);
         // A failed status read, then unfinished, then completed.
         form.reconcile
           .mockRejectedValueOnce(new Error("offline"))
@@ -3614,7 +2463,7 @@ describe("actions bound to the form that started them", () => {
           expect(hasTestId(form.view(), "new-project-unconfirmed")).toBe(true);
         });
         expect(form.reconcile).toHaveBeenCalledTimes(2);
-        expect(sends[path]()).toHaveBeenCalledOnce();
+        expect(mocks.remotes.createOnboarding).toHaveBeenCalledOnce();
         // Unfinished: Create is offered again, and only the user sends it.
         expect(saveButton(form.view()).disabled).toBe(false);
 
@@ -3623,168 +2472,9 @@ describe("actions bound to the form that started them", () => {
         await vi.waitFor(() => {
           expect(form.reconcile).toHaveBeenCalledTimes(3);
         });
-        expect(sends[path]()).toHaveBeenCalledTimes(2);
+        expect(mocks.remotes.createOnboarding).toHaveBeenCalledTimes(2);
         expect(form.refresh).not.toHaveBeenCalled();
       },
     );
-  });
-
-  describe("legacy repository settings", () => {
-    function mountRows() {
-      mocks.statefulHooks = true;
-      const render = harness.mount();
-      return () =>
-        render(() => {
-          const root = ProjectSettingsRepository({ projectId: mocks.project.id });
-          if (!isValidElement<ElementProps>(root)) throw new Error("Settings missing");
-          return renderFunction(root.props.children);
-        });
-    }
-    const updates = () =>
-      mocks.probe.mock.calls.filter(
-        ([input]) => "id" in (input as object) && !("accountId" in (input as object)),
-      );
-
-    it.each([
-      ["repository URL", "project-repo-url", "https://git.example.test/o/new"],
-      ["default branch", "project-default-branch", "release"],
-    ])("sends no %s save once the rows unmounted during the check", async (_label, id, value) => {
-      const rows = mountRows();
-      const inline = find(rows(), (props) => props.id === id);
-      const held = Promise.withResolvers<object>();
-      mocks.surfacesFetch.mockReturnValueOnce(held.promise);
-      const saved = inline.save?.(value);
-      harness.dispose();
-      held.resolve(mocks.surfaces);
-      await expect(saved).rejects.toBeInstanceOf(SupersededActionError);
-      expect(mocks.probe).not.toHaveBeenCalled();
-    });
-
-    function openAttach() {
-      mocks.coverage = null;
-      const rows = mountRows();
-      find(rows(), (props) => props.id === "project-repo-url").requestSave?.(
-        "https://another.example.test/o/r",
-        vi.fn(),
-      );
-      const entry = mocks.subviewOpen.mock.results.at(-1)?.value as number;
-      const content = mocks.content;
-      const formMount = harness.mount();
-      const form = () => formMount(() => renderFunction(content));
-      field(form(), "project-repo-attach-token").onChange("synthetic-token");
-      const confirm = () => {
-        const dialog = jsxNodes<{
-          onConfirm?: () => void;
-          onClose?: () => void;
-          open?: boolean;
-          pending?: boolean;
-          children?: ReactNode;
-        }>(form()).find((node) => node.props.onConfirm !== undefined);
-        if (!dialog) throw new Error("Confirmation missing");
-        return dialog.props;
-      };
-      return { form, confirm, entry };
-    }
-
-    it("stops a probe when the contract moves while the token is sealed", async () => {
-      const attach = openAttach();
-      const key = Promise.withResolvers<{ kid: string; publicKey: string }>();
-      mocks.publicKey.mockReturnValueOnce(key.promise);
-      submit(attach.form());
-      await vi.waitFor(() => {
-        expect(mocks.publicKey).toHaveBeenCalledOnce();
-      });
-      mocks.surfaces = { remotes: true, removal: true, branchEditing: false };
-      key.resolve({ kid: "synthetic-kid", publicKey: "synthetic-key" });
-      await vi.waitFor(() => {
-        expect(mocks.surfacesFetch).toHaveBeenCalledOnce();
-      });
-      await Promise.resolve();
-      expect(mocks.probe).not.toHaveBeenCalled();
-    });
-
-    async function toConfirmation() {
-      mocks.scalarReply = (input) =>
-        "accountId" in input
-          ? Promise.resolve({ defaultBranch: "main", gitProvider: "github" })
-          : Promise.resolve({});
-      const attach = openAttach();
-      submit(attach.form());
-      await vi.waitFor(() => {
-        expect(
-          find(attach.form(), (props) => props.submitTestId === "project-repo-attach-submit"),
-        ).toBeDefined();
-      });
-      submit(attach.form());
-      expect(attach.confirm().open).toBe(true);
-      return attach;
-    }
-
-    it.each([
-      ["sealing", "publicKey"],
-      ["the contract check", "surfaces"],
-    ])("sends nothing once the confirmation is dismissed during %s", async (_label, stage) => {
-      const attach = await toConfirmation();
-      const held = Promise.withResolvers<object>();
-      if (stage === "publicKey") mocks.publicKey.mockReturnValueOnce(held.promise as never);
-      else mocks.surfacesFetch.mockReturnValueOnce(held.promise);
-      attach.confirm().onConfirm?.();
-      await vi.waitFor(() => {
-        expect(attach.confirm().pending).toBe(true);
-      });
-      attach.confirm().onClose?.();
-      expect(attach.confirm().open).toBe(false);
-      held.resolve(
-        stage === "publicKey"
-          ? { kid: "synthetic-kid", publicKey: "synthetic-key" }
-          : mocks.surfaces,
-      );
-      await held.promise;
-      await vi.waitFor(() => {
-        expect(attach.confirm().pending).toBe(false);
-      });
-      expect(updates()).toHaveLength(0);
-    });
-
-    it("sends one attach for a double confirmation", async () => {
-      const attach = await toConfirmation();
-      const key = Promise.withResolvers<{ kid: string; publicKey: string }>();
-      mocks.publicKey.mockReturnValueOnce(key.promise);
-      attach.confirm().onConfirm?.();
-      attach.confirm().onConfirm?.();
-      key.resolve({ kid: "synthetic-kid", publicKey: "synthetic-key" });
-      await vi.waitFor(() => {
-        expect(mocks.subviewClose).toHaveBeenCalledExactlyOnceWith(attach.entry);
-      });
-      expect(updates()).toHaveLength(1);
-      expect(updates()[0]?.[0]).toMatchObject({
-        id: mocks.project.id,
-        repoUrl: "https://another.example.test/o/r",
-        defaultBranch: "main",
-      });
-    });
-
-    it("stops a token replacement when the contract moves while it is sealed", async () => {
-      const rows = mountRows();
-      find(rows(), (props) => props["data-testid"] === "settings-git-token-open").onClick?.();
-      const content = mocks.content;
-      const formMount = harness.mount();
-      const form = () => formMount(() => renderFunction(content));
-      field(form(), "settings-git-token-input").onChange("synthetic-token");
-      const key = Promise.withResolvers<{ kid: string; publicKey: string }>();
-      mocks.publicKey.mockReturnValueOnce(key.promise);
-      submit(form());
-      await vi.waitFor(() => {
-        expect(mocks.publicKey).toHaveBeenCalledOnce();
-      });
-      mocks.surfaces = { remotes: true, removal: true, branchEditing: false };
-      key.resolve({ kid: "synthetic-kid", publicKey: "synthetic-key" });
-      await vi.waitFor(() => {
-        expect(mocks.surfacesFetch).toHaveBeenCalledOnce();
-      });
-      await Promise.resolve();
-      expect(mocks.probe).not.toHaveBeenCalled();
-      expect(mocks.error).not.toHaveBeenCalled();
-    });
   });
 });

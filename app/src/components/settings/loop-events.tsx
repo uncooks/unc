@@ -266,7 +266,7 @@ function TestMatchView({ projectId, loop }: { projectId: string; loop: SettingsL
   const [result, setResult] = useState<MatchResult | null>(null);
   const runAsUserId = result?.runAsUserId ?? loop.revision?.runAsUserId;
   const match = trpc.loop.testMatch.useMutation();
-  const catalog = trpc.loop.triggerCatalog.useQuery({ projectId });
+  const catalog = trpc.loop.triggerCatalog.useQuery({ projectId, loopId: loop.id });
   const members = trpc.member.list.useQuery({ accountId: loop.accountId });
   const schema: PayloadSchema = loop.subscription?.payloadSchemas[eventType] ?? {
     type: "object",
@@ -569,7 +569,7 @@ export function LoopEventsView({
   const [error, setError] = useState<string | null>(null);
   const [pendingId, setPendingId] = useState<string | null>(null);
   const capabilities = trpc.directory.integrationCapabilities.useQuery({ projectId });
-  const catalog = trpc.loop.triggerCatalog.useQuery({ projectId });
+  const catalog = trpc.loop.triggerCatalog.useQuery({ projectId, loopId: loop?.id });
   const canManage = capabilities.data?.canManage === true;
   const now = useNow(60000);
   const deliveries = trpc.loop.listEvents.useInfiniteQuery(
