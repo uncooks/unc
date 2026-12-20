@@ -313,7 +313,7 @@ function provider(
       provider: anchor.provider,
       repoUrl: anchor.repoUrl,
       forgeRepoId: anchor.forgeRepoId,
-      resolve: (op, operation, fresh, targetKind) =>
+      resolve: (op, operation, fresh, targetKind, reader) =>
         operation === "probe" && anchor.kind === "github_app"
           ? issue(db, anchor, {
               op: "push",
@@ -323,7 +323,7 @@ function provider(
               mintFence,
             })
           : issue(
-              db,
+              reader ?? db,
               anchor,
               { op, operation, fresh, actor: null, targetKind, mintFence },
               deletion

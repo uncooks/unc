@@ -1,3 +1,8 @@
+import { drizzle } from "drizzle-orm/node-postgres";
+import { Pool, type PoolClient, type QueryConfig, type QueryResult } from "pg";
+import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
+import { lockGitCoverageChange } from "@/server/git/coverage-gates";
+import { seedGithubAppInstallationFixture } from "@/server/integrations/github-app-e2e-fixtures";
 import { must } from "../helpers/assert";
 import {
   deliveryBacklog,
@@ -110,6 +115,7 @@ import {
   renewRemoteCredential,
   createRemoteProvider,
   checkRemoteBranch,
+  type SelectedBranchProvider,
   confirmRemoteProbe,
   probeRemote,
 } from "@/server/git/remote-credentials";
@@ -124,6 +130,7 @@ import { gitTokenBinding, sshKeyBinding } from "@/lib/sealed-secret";
 import { setTestDb, type AppDb } from "@/server/db/client";
 import { gitPatConfigSchema, gitPatCoverageSchema } from "@/server/db/json-types";
 import {
+  appRelations,
   onboardingProgress,
   accountIntegrationProjects,
   accountIntegrations,
@@ -158,7 +165,7 @@ import {
   sendGitPushSshPermission,
   startCoordinatorPush,
 } from "@/server/engine/git-push-requests";
-import { refreshRemoteBranchRules } from "@/server/git/remote-branch-rules";
+import { refreshRemoteBranchRules, settleFirstStartBranch } from "@/server/git/remote-branch-rules";
 import { effectiveGitRepoUrl, repositoryCoordinates } from "@/server/git/repo-url";
 import { readEligibleAccountPats } from "@/server/git/pat-eligibility";
 import {
@@ -179,6 +186,7 @@ import {
 import { convertPins, validateRoot } from "../../scripts/convert-pins";
 import { verifiedPatCoverage } from "@/server/git/pat-storage";
 import {
+  defaultProjectRemote,
   insertProjectRemote,
   readProjectRemote,
   setDefaultProjectRemote,
@@ -22934,5 +22942,244 @@ describePostgres("account Git PAT authority races", () => {
     }
     await expect(exactB).resolves.toBeNull();
     expect(await conflictRevision(ref.remoteId)).toEqual(expect.any(String));
+  });
+});
+
+describePostgres("pinned Start signing settlement", () => {
+  it.each([
+    "selected",
+    "all",
+    "competitor before CAS",
+    "competitor after gate",
+    "replaced grant",
+    "changed access mode",
+    "retired key",
+    "expired PAT",
+    "superseded rule",
+    "contended key",
+    "unknown unlock",
+    "unknown write",
+  ] as const)("reproves independent signing settlement: %s", async (mode) => {
+    const env = await createPostgresTestEnv({
+      label: "start_signing_cas",
+      schema: { kind: "app" },
+    });
+    const seed = await env.session("signing-seed");
+    const writer = await env.session("signing-writer", { eager: true });
+    const pool = new Pool({ connectionString: env.url, max: 1 });
+    const db = drizzle({ client: pool, relations: appRelations });
+    const providerReply = makeGate();
+    const settlementGate = makeGate();
+    let settlementPid = 0;
+    let roots = 0;
+    let dmlCompleted = false;
+
+    pool.on("connect", (client: PoolClient) => {
+      // Driver fault and hold injection only at the two new autocommit cuts.
+      const query = client.query.bind(client);
+      const intercept = (statement: string | QueryConfig, ...args: never[]) => {
+        const name = typeof statement === "string" ? statement : statement.text;
+        const forward = () =>
+          Reflect.apply(query, client, [statement, ...args]) as Promise<QueryResult>;
+        if (name === "begin") roots++;
+        if (name.startsWith("WITH start_pat_account AS")) {
+          settlementPid =
+            "processID" in client && typeof client.processID === "number" ? client.processID : 0;
+          settlementGate.arrive();
+          if (mode === "competitor after gate" || mode === "contended key")
+            return settlementGate.released.then(forward);
+          if (mode === "unknown write")
+            return forward().then(() => {
+              dmlCompleted = true;
+              throw new Error("Injected loss of signing write result");
+            });
+        }
+        if (mode === "unknown unlock" && name.startsWith("SELECT pg_advisory_unlock_shared"))
+          throw new Error("Injected loss of signing unlock result");
+        return forward();
+      };
+      Object.defineProperty(client, "query", { value: intercept, configurable: true });
+    });
+
+    try {
+      const fixture = await scaffoldTask(seed.db);
+      const remote = must(await defaultProjectRemote(seed.db, fixture), "fixture remote");
+      const { accountId, projectId, taskId, userId } = fixture;
+      const ref = { accountId, projectId, remoteId: remote.id };
+      if (mode === "all")
+        await writer.query(
+          "update account_integrations set access_mode='all_projects' where account_id=$1",
+          [accountId],
+        );
+      const { anchor } = await requireRemoteSelection(seed.db, ref);
+      const slot = must(anchor.slot, "fixture credential slot");
+      const unused = () => {
+        throw new Error("Start must use the single checkStartBranch operation");
+      };
+      const checkStartBranch = vi.fn<SelectedBranchProvider["provider"]["checkStartBranch"]>(
+        async () => {
+          providerReply.arrive();
+          await providerReply.released;
+          return {
+            signing: { ok: true, value: { requiresSignedCommits: false } },
+            existence: { ok: true, value: { exists: true } },
+          };
+        },
+      );
+      const operation = settleFirstStartBranch(
+        db,
+        {
+          anchor,
+          provider: {
+            checkStartBranch,
+            branchPolicyEvidence: unused,
+            branchRules: unused,
+            checkBranch: unused,
+            pushBranch: unused,
+          },
+        },
+        { branch: "main", taskId, runtimeId: "provider-response" },
+      );
+      const outcome = operation.then(
+        () => "started",
+        () => "refused",
+      );
+      const accountCoverageKey = JSON.stringify(["git-coverage-v1", accountId, null]);
+      const expectKeyFree = async () => {
+        expect(
+          await writer.query("select pg_try_advisory_xact_lock(hashtextextended($1,0)) AS free", [
+            accountCoverageKey,
+          ]),
+        ).toEqual([{ free: true }]);
+      };
+      vi.stubEnv("E2E_DB", "postgres");
+      const insert = () =>
+        seedGithubAppInstallationFixture(writer.db, userId, {
+          accountId,
+          installationId: 870,
+          targetLogin: "fixture",
+          targetType: "User",
+          repositorySelection: "selected",
+          repositories: ["unrelated/remote"],
+          state: "active",
+        });
+
+      try {
+        await awaitGateBeforeSettle(providerReply, operation, "provider response");
+        expect(pool.idleCount).toBe(1);
+        await expectKeyFree();
+        if (mode === "competitor before CAS") await insert();
+        if (mode === "replaced grant")
+          await writer.db.transaction(async (tx) => {
+            await lockAccountDeletionAuthority(tx, accountId);
+            await lockGitCoverageChange(tx, accountId, projectId);
+            await tx
+              .delete(accountIntegrationProjects)
+              .where(
+                and(
+                  eq(accountIntegrationProjects.accountIntegrationId, anchor.integrationId),
+                  eq(accountIntegrationProjects.projectId, projectId),
+                ),
+              );
+            await tx.insert(accountIntegrationProjects).values({
+              accountId,
+              accountIntegrationId: anchor.integrationId,
+              projectId,
+            });
+          });
+        if (mode === "changed access mode")
+          await setGitPatAccess(writer.db, {
+            accountId,
+            actorUserId: userId,
+            integrationId: anchor.integrationId,
+            lifecycleRevision: anchor.lifecycleRevision,
+            accessRevision: anchor.accessRevision,
+            access: { mode: "all_projects" },
+          });
+        if (mode === "retired key")
+          await writer.query("update account_keys set retire_requested_at=now() where id=$1", [
+            slot.kid,
+          ]);
+        if (mode === "expired PAT")
+          await writer.query(
+            "update account_integrations set config=jsonb_set(config,'{expiresAt}',to_jsonb('2020-01-01T00:00:00.000Z'::text)) where id=$1",
+            [anchor.integrationId],
+          );
+        if (mode === "superseded rule")
+          await writer.query(
+            "update project_branch_rules set checked_at=checked_at+interval '1 second', requires_signed_commits=true where remote_id=$1",
+            [remote.id],
+          );
+
+        const beforeSettlement = roots;
+        providerReply.release();
+        if (mode === "competitor after gate") {
+          await awaitGateBeforeSettle(settlementGate, operation, "CAS owns the competitor barrier");
+          const mutation = insert();
+          try {
+            expect(await env.waitUntilBlocked(writer, { operation: mutation })).toContain(
+              settlementPid,
+            );
+          } finally {
+            settlementGate.release();
+            await mutation;
+          }
+        }
+        if (mode === "contended key") {
+          await awaitGateBeforeSettle(settlementGate, operation, "CAS before key lock");
+          await writer.query("begin");
+          try {
+            await writer.query("select id from account_keys where id=$1 for update", [slot.kid]);
+            settlementGate.release();
+            expect(await outcome).toBe("refused");
+          } finally {
+            await writer.query("rollback");
+          }
+        }
+        const committedNoReply = mode === "unknown unlock" || mode === "unknown write";
+        const refused = [
+          "changed access mode",
+          "retired key",
+          "expired PAT",
+          "superseded rule",
+          "contended key",
+          "unknown unlock",
+          "unknown write",
+        ].includes(mode);
+        expect(await outcome).toBe(refused ? "refused" : "started");
+        expect(settlementGate.wasReached()).toBe(true);
+        expect(checkStartBranch).toHaveBeenCalledTimes(1);
+        const fast = mode === "selected" || mode === "all" || mode === "competitor after gate";
+        expect(roots - beforeSettlement).toBe(fast || committedNoReply ? 0 : 1);
+        if (committedNoReply) {
+          const next = await pool.query<{ pid: number }>("select pg_backend_pid() AS pid");
+          expect(next.rows[0]?.pid).not.toBe(settlementPid);
+          if (mode === "unknown write") expect(dmlCompleted).toBe(true);
+        }
+        await expectKeyFree();
+        expect(
+          await env.readCommitted(
+            "select requires_signed_commits from project_branch_rules where remote_id=$1",
+            [remote.id],
+          ),
+        ).toEqual([
+          {
+            requires_signed_commits:
+              mode === "superseded rule" ? true : refused && !committedNoReply ? null : false,
+          },
+        ]);
+      } finally {
+        providerReply.release();
+        settlementGate.release();
+        await outcome;
+        vi.unstubAllEnvs();
+      }
+    } finally {
+      try {
+        await pool.end();
+      } finally {
+        await env.destroy();
+      }
+    }
   });
 });
