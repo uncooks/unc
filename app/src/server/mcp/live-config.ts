@@ -290,16 +290,27 @@ async function queueLiveMcpConfigs(db: AppDb, scope: LiveMcpScope): Promise<void
   wakeDueWorkJobs(["mcp-config-delivery"]);
 }
 
-export async function deliverMcpConfig(db: AppDb, delivery: Delivery): Promise<void> {
-  const owner = await execution(db, delivery.agentId);
-  // AgentSpawned re-arms the desired set once the runtime has registered this incarnation.
-  if (!owner || owner.pid === null || !matches(owner, delivery)) return;
-  const [pending] = await db
-    .select({ revision: mcpConfigDeliveries.revision })
-    .from(mcpConfigDeliveries)
-    .where(eq(mcpConfigDeliveries.agentId, delivery.agentId))
+async function executionWithDelivery(db: AppDb, agentId: number) {
+  const [row] = await db
+    .select({ owner: agents, revision: mcpConfigDeliveries.revision })
+    .from(agents)
+    .leftJoin(mcpConfigDeliveries, eq(mcpConfigDeliveries.agentId, agents.id))
+    .where(eq(agents.id, agentId))
     .limit(1);
-  if (pending?.revision !== delivery.revision) return;
+  return row?.owner.runtimeId && row.owner.turnIncarnationId ? row : null;
+}
+
+export async function deliverMcpConfig(db: AppDb, delivery: Delivery): Promise<void> {
+  const pending = await executionWithDelivery(db, delivery.agentId);
+  // AgentSpawned re-arms the desired set once the runtime has registered this incarnation.
+  if (
+    !pending ||
+    pending.owner.pid === null ||
+    !matches(pending.owner, delivery) ||
+    pending.revision !== delivery.revision
+  )
+    return;
+  const { owner } = pending;
   // Settle without reading secrets when the host no longer reaches the task's account.
   const [host] = await db
     .select({ projectId: tasks.projectId, accountId: projects.accountId })
@@ -320,14 +331,14 @@ export async function deliverMcpConfig(db: AppDb, delivery: Delivery): Promise<v
     await queueAgentMcpConfig(db, delivery.agentId);
     return;
   }
-  const readyOwner = await execution(db, delivery.agentId);
-  if (!readyOwner || readyOwner.pid === null || !matches(readyOwner, delivery)) return;
-  const [readyDelivery] = await db
-    .select({ revision: mcpConfigDeliveries.revision })
-    .from(mcpConfigDeliveries)
-    .where(eq(mcpConfigDeliveries.agentId, delivery.agentId))
-    .limit(1);
-  if (readyDelivery?.revision !== delivery.revision) return;
+  const ready = await executionWithDelivery(db, delivery.agentId);
+  if (
+    !ready ||
+    ready.owner.pid === null ||
+    !matches(ready.owner, delivery) ||
+    ready.revision !== delivery.revision
+  )
+    return;
   const authority = authorityForRuntime(delivery.runtimeId);
   if (!authority) {
     throw new Error(

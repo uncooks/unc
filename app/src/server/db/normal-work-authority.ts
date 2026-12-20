@@ -14,6 +14,8 @@ import {
 
 /** Projects this transaction holds FOR SHARE or stronger, mapped to their account. */
 const normalProjects = new WeakMap<Tx, Map<string, string>>();
+type NormalProjectIdentity = Pick<typeof projects.$inferSelect, "id" | "accountId" | "slug">;
+const normalProjectIdentities = new WeakMap<Tx, Map<string, NormalProjectIdentity>>();
 
 export class NormalWorkPreparationChangedError extends Error {
   constructor() {
@@ -177,7 +179,7 @@ export async function lockNormalWorkProjects(
   tx: Tx,
   projectIds: readonly string[],
   projectRowLock: NormalProjectRowLock = "share",
-  options: Readonly<{ nonWaiting?: true }> = {},
+  options: Readonly<{ nonWaiting?: true; retainIdentity?: true }> = {},
 ): Promise<void> {
   const ids = [...new Set(projectIds)].sort();
   const participants = normalParticipants.get(tx);
@@ -196,6 +198,7 @@ export async function lockNormalWorkProjects(
       deletionStartedAt: projects.canvasDeletionStartedAt,
       flags: projects.flags,
       accountDeletionStartedAt: accounts.deletionStartedAt,
+      ...(options.retainIdentity ? { slug: projects.slug } : {}),
     })
     .from(projects)
     .innerJoin(accounts, eq(accounts.id, projects.accountId))
@@ -238,6 +241,16 @@ export async function lockNormalWorkProjects(
     const held = normalProjects.get(tx) ?? new Map<string, string>();
     held.set(project.id, project.accountId);
     normalProjects.set(tx, held);
+    if (project.slug !== undefined) {
+      const identities =
+        normalProjectIdentities.get(tx) ?? new Map<string, NormalProjectIdentity>();
+      identities.set(project.id, {
+        id: project.id,
+        accountId: project.accountId,
+        slug: project.slug,
+      });
+      normalProjectIdentities.set(tx, identities);
+    }
   }
 }
 
@@ -249,6 +262,11 @@ export function isNormalWorkProjectAuthorityHeld(tx: Tx, projectId: string): boo
 /** The account of a project this exact transaction holds through `lockNormalWorkProjects`. */
 export function normalWorkProjectAccount(tx: Tx, projectId: string): string | undefined {
   return normalProjects.get(tx)?.get(projectId);
+}
+
+/** Scope and slug retained by an exact project row lock, not repository evidence. */
+export function normalWorkProjectIdentity(tx: Tx, projectId: string) {
+  return normalProjectIdentities.get(tx)?.get(projectId);
 }
 
 /** Leaf constructors can recheck retained authority, never acquire an earlier project/account lock. */

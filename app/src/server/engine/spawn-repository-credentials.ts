@@ -3,6 +3,7 @@ import type { RuntimeSpawnAttempt } from "@/server/task-state/effects/runtime-sp
 import { and, eq, inArray, or } from "drizzle-orm";
 import { SLUG_REGEX } from "@/lib/slug-regex";
 import type { AppDb } from "@/server/db/client";
+import { normalWorkProjectIdentity } from "@/server/db/normal-work-authority";
 import type { SpawnRepoExpiry } from "@/server/db/json-types";
 import type { AgentExecutionRepo } from "@/server/db/schema";
 import {
@@ -177,7 +178,12 @@ export async function assertSpawnRepositoryCredentials(
   if (linked.length) await assertLinkedRepoScratchHost(tx, task.projectId);
   const credentials = [];
   if (snapshot?.kind === "git") {
-    const target = await resolveAgentSnapshotTarget(tx, task, snapshot);
+    const target = await resolveAgentSnapshotTarget(
+      tx,
+      task,
+      snapshot,
+      normalWorkProjectIdentity(tx, task.projectId),
+    );
     if (target.pinnedRepository) {
       const main = bound.filter(({ remote }) => remote?.linkedBranch === undefined);
       const entry = main[0];
@@ -244,7 +250,7 @@ export async function assertSpawnRepositoryCredentials(
       ),
     );
   }
-  await assertExecutionCredentialFences(tx, credentials);
+  await assertExecutionCredentialFences(tx, credentials, { useHeldNormalProject: true });
 }
 
 export function restoreSpawnRepoCredential(target: AgentExecutionTarget, expiry: SpawnRepoExpiry) {

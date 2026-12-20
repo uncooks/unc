@@ -97,20 +97,24 @@ export async function checkSelectedBaseBranch(
 
 export async function checkPinnedFirstStartBranch(
   db: AppDb,
-  selected: PinnedExecutionRepository,
+  selected: PinnedExecutionRepository & { prepareProvider?: () => SelectedBranchProvider },
   runtimeId: string,
 ) {
   const { baseBranch: branch, taskWitness } = selected;
   const normalized = normalizeBranchName(branch);
   if (!normalized.ok || normalized.value !== branch || !taskWitness)
     throw new GitProviderError("Invalid base branch.");
-  const { createSelectedBranchProvider } = await import("@/server/git/remote-credentials");
   const { settleFirstStartBranch } = await import("@/server/git/remote-branch-rules");
-  return settleFirstStartBranch(db, await createSelectedBranchProvider(db, selected), {
-    branch,
-    runtimeId,
-    taskId: taskWitness.id,
-  });
+  const { createSelectedBranchProvider } = await import("@/server/git/remote-credentials");
+  return settleFirstStartBranch(
+    db,
+    selected.prepareProvider?.() ?? (await createSelectedBranchProvider(db, selected)),
+    {
+      branch,
+      runtimeId,
+      taskId: taskWitness.id,
+    },
+  );
 }
 
 /** Retry by lookup, never by blindly replaying the potentially accepted creation. */

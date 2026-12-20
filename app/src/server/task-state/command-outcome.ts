@@ -470,22 +470,16 @@ async function replayResponse(
   }
 
   if (["startTask", "spawnCoordinator"].includes(outcome.kind) && outcome.eventId) {
-    const [event] = await db
-      .select({ agentId: events.agentId })
-      .from(events)
-      .where(eq(events.id, outcome.eventId))
+    const [owner] = await db
+      .select({ eventAgent: events.agentId, effectAgent: taskEffects.agentId })
+      .from(sql`(SELECT 1) AS retained_start`)
+      .leftJoin(events, eq(events.id, outcome.eventId))
+      .leftJoin(taskEffects, outcome.attemptId ? eq(taskEffects.id, outcome.attemptId) : sql`false`)
       .limit(1);
-    const [effect] = outcome.attemptId
-      ? await db
-          .select({ agentId: taskEffects.agentId })
-          .from(taskEffects)
-          .where(eq(taskEffects.id, outcome.attemptId))
-          .limit(1)
-      : [];
     return {
       ...response,
       spawned: true,
-      agentId: event?.agentId ?? (effect?.agentId ? Number(effect.agentId) : undefined),
+      agentId: owner?.eventAgent ?? (owner?.effectAgent ? Number(owner.effectAgent) : undefined),
     };
   }
   if (outcome.kind === "reviewResult" || outcome.kind === "submitReviewComments") {

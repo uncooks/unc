@@ -54,6 +54,7 @@ import {
   originalReplySelection,
   finishRemoteFence,
   lockRemoteCoverage,
+  readRemoteCredentialConnectionAndAnchor,
   requireRemoteSelection,
   type RemoteAnchor,
   type RemoteRef,
@@ -475,7 +476,27 @@ export async function createSelectedBranchProvider(
   recipe?: BaseBranchProvisionPayload,
 ): Promise<SelectedBranchProvider> {
   const { anchor } = await requireRemoteSelection(db, selected.ref);
+  return bindSelectedBranchProvider(db, selected, anchor, recipe);
+}
+
+/** Pinned Start uses one matching advisory readiness and credential snapshot. Its
+ * provider still obtains independent reservation and socket authority. */
+export async function readSelectedStartBranch(db: AppDb, selected: PinnedExecutionRepository) {
+  const resolved = await readRemoteCredentialConnectionAndAnchor(db, selected.ref);
+  return {
+    connection: resolved?.connection ?? null,
+    provider: () => bindSelectedBranchProvider(db, selected, resolved?.anchor ?? null),
+  };
+}
+
+function bindSelectedBranchProvider(
+  db: AppDb,
+  selected: PinnedExecutionRepository,
+  anchor: RemoteAnchor | null,
+  recipe?: BaseBranchProvisionPayload,
+): SelectedBranchProvider {
   if (
+    !anchor ||
     anchor.repoUrl !== selected.repoUrl ||
     anchor.provider !== selected.verifiedOwner.provider ||
     anchor.forgeRepoId !== selected.verifiedOwner.repositoryId
@@ -713,20 +734,23 @@ export async function lockExecutionCredentialCoverage(
   credentials: readonly { anchor: { accountId: string } }[],
   assertSessionGate: () => Promise<void>,
   routedProjects?: readonly string[],
+  options?: { batchSpawnCredentialLocks?: true },
 ) {
   if (credentials.some(({ anchor }) => anchor.accountId !== accountId))
     throw new CoverageChangedError();
   if (routedProjects)
-    await lockProjectCoverage(tx, accountId, routedProjects, { sessionGate: assertSessionGate });
-  else if (credentials.length)
-    await lockRemoteCoverage(tx, accountId, { sessionGate: assertSessionGate });
-  else await assertSessionGate();
+    return lockProjectCoverage(tx, accountId, routedProjects, { sessionGate: assertSessionGate });
+  if (credentials.length)
+    return lockRemoteCoverage(tx, accountId, { ...options, sessionGate: assertSessionGate });
+  await assertSessionGate();
+  return null;
 }
 
 /** @public After runtime admission and before synchronous send. Fetch never uses linked-user tokens. */
 export async function assertExecutionCredentialFences(
   tx: Tx,
   credentials: readonly ExecutionFetchCredential[],
+  options?: { useHeldNormalProject?: true },
 ) {
   for (const { anchor, witness, envelope, expiresAt } of credentials) {
     await validateGitCredentialEnvelope(tx, {
@@ -734,7 +758,10 @@ export async function assertExecutionCredentialFences(
       repoUrl: witness.transportUrl,
       envelope,
     });
-    const now = await finishRemoteFence(tx, anchor, undefined, "read", branchIndependent);
+    const now = await finishRemoteFence(tx, anchor, undefined, "read", {
+      ...branchIndependent,
+      ...options,
+    });
     if (expiresAt && expiresAt.getTime() <= now) throw new CoverageChangedError();
   }
 }
