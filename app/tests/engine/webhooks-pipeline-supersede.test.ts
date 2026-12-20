@@ -147,9 +147,12 @@ describe("CI projection for an exact GitLab request", () => {
         { id: 12, name: "deploy", status: "created" },
       ]);
       const retried = await f.read();
-      expect(retried.ciRun?.jobs).toEqual({
-        test: { id: 13, name: "test", status: "queued" },
-        deploy: { id: 12, name: "deploy", status: "queued" },
+      expect(retried.ciRun).toEqual({
+        pipelineId: 900,
+        jobs: {
+          test: { id: 13, name: "test", status: "queued" },
+          deploy: { id: 12, name: "deploy", status: "queued" },
+        },
       });
     } finally {
       await destroyTestDatabase(pglite);

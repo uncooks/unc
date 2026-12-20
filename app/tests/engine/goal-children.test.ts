@@ -1232,7 +1232,6 @@ describe("closed child notices to the parent coordinator", () => {
     archiveFailedTaskClosure(db, {
       taskId: child.taskId,
       projectId: parent.projectId,
-      repoUrl: null,
       commandId: ulid(),
       ingress: "browser",
       actionOwner: { ownerKind: "task", ownerId: null },

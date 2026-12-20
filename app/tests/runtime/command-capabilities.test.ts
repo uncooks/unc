@@ -1291,7 +1291,6 @@ describe("runtime command dispatch", () => {
     const { db, pglite } = await createTestDatabase();
     const server = await startRuntimeWsTestServer();
     let ws: WebSocket | undefined;
-    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const prepare = remoteCredentials.prepareExecutionFetchCredential;
     const barrier = vi.spyOn(remoteCredentials, "prepareExecutionFetchCredential");
     try {
@@ -1366,7 +1365,6 @@ describe("runtime command dispatch", () => {
     const { db, pglite } = await createTestDatabase();
     const server = await startRuntimeWsTestServer();
     let ws: WebSocket | undefined;
-    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     try {
       const first = await scaffoldVerifiedGitTask(db, { withWorker: false });
       const { accountId, userId } = first;

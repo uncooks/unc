@@ -6,7 +6,6 @@ import { lockTaskBatch, taskNotClosedSql } from "@/server/task-state/task-batch-
 import { recomputeTaskEntityFieldsBatch } from "@/server/task-state/entity-recompute";
 import { CI_KEY } from "./machine-inbox";
 import { and, asc, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
-import { getDb, type AppDb } from "@/server/db/client";
 import {
   integrationInbox as inbox,
   integrationInboxDeliveries as work,
@@ -188,28 +187,6 @@ export async function ciHandoffTaskIdsForDelivery(
 export async function declareCiHandoffSettled(tx: Tx, deliveryId: string): Promise<void> {
   for (const taskId of await ciHandoffTaskIdsForDelivery(tx, deliveryId))
     await declareTaskEntitySources(tx, taskId, ["integration_inbox_deliveries"]);
-}
-
-/**
- * The webhook core stages each task's frame before its head demand is merged,
- * so that frame would show the red badge without the `preparing` handoff.
- * Re-read the tasks the cores staged in this transaction on their own pending
- * cursor: the capture replaces the staged install instead of adding a version,
- * so the one published frame carries the badge and the handoff together.
- */
-export async function recaptureCiHeadTasks(
-  tx: Tx,
-  head: CiHandoffHead,
-  db: AppDb = getDb(),
-): Promise<void> {
-  const staged = (await ciHandoffTaskIds(tx, head)).filter(
-    (taskId) => latestTaskCardCursor(tx, taskId) !== undefined,
-  );
-  if (!staged.length) return;
-  await productionTaskEntityMutationBoundary(db).captureCommittedBatchInTransaction(
-    tx,
-    staged.map((taskId) => ({ taskId, sources: ["forge_ci_head_states"] as const })),
-  );
 }
 
 /** Projection readers need no provider credential. Hold their task prefix before

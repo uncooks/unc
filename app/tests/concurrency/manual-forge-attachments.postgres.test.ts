@@ -338,6 +338,8 @@ describePostgres("manual forge attachment lock order", () => {
         .from(taskChannels)
         .where(eq(taskChannels.id, channelId));
       const saved = must(channel, "attached channel");
+      const { connectionKey } = saved.coordinates;
+      if (typeof connectionKey !== "string") throw new Error("Missing exact channel connection");
       await seed.db.insert(integrationOutbox).values({
         accountId: s.accountId,
         projectId: s.projectId,
@@ -351,7 +353,7 @@ describePostgres("manual forge attachment lock order", () => {
           connection: {
             accountId: s.accountId,
             provider: saved.provider,
-            connectionKey: String(saved.coordinates.connectionKey),
+            connectionKey,
           },
         },
         accessRevision: saved.accessRevision,

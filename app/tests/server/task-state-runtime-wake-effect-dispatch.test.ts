@@ -1,4 +1,11 @@
-import { accountIntegrations, projectGitRemotes, projects } from "@/server/db/schema";
+import {
+  accountIntegrationProjects,
+  accountIntegrations,
+  projectGitRemotes,
+  projects,
+} from "@/server/db/schema";
+import * as commands from "@/server/runtime/commands";
+import { checkedSpyOn, runSendBoundary, wireEnvelopeOf } from "../helpers/runtime-command-mocks";
 import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
 import { GITHUB_APP_OPERATION_PERMISSIONS } from "@/server/git/github-app/operation-permissions";
 import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
@@ -7,12 +14,11 @@ import { installTestCodeTarget } from "../helpers/code-target";
 import { freezeCodeTargetLaunch } from "@/server/engine/code-target-launch";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { setRuntimeStateStream } from "../helpers/runtime-fixtures";
-import { resolveGitCredential, setGitCredentialResolverForTests } from "@/server/git/credentials";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { spawnCredentialWitnesses } from "@/server/db/schema";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
-import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
+import { HOST_RUNTIME_CAPABILITIES, RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -42,6 +48,8 @@ vi.mock("@/server/runtime/connection", async (importOriginal) => {
     runtimeHasCapability: vi.fn(() => true),
   };
 });
+
+vi.mock("@/server/runtime/commands", { spy: true });
 
 vi.mock("@/server/mcp/auth", () => ({
   signMcpJwt: vi.fn(() => Promise.resolve("runtime-wake-test-jwt")),
@@ -123,8 +131,9 @@ async function insertWakeEffect(options: { lifecycleOrigin?: boolean } = {}) {
   const runtime = await createTestRuntime(db, {
     accountId: scaffold.accountId,
   });
-  const connectionId = crypto.randomUUID();
-  const authority = sessionAuthority(runtime.runtimeId, connectionId, 1);
+  const { registerStubRuntimeSocket } = await import("@/server/runtime/connection");
+  const authority = registerStubRuntimeSocket(runtime.runtimeId, HOST_RUNTIME_CAPABILITIES);
+  const { connectionId } = authority;
   const spawnIncarnationId = crypto.randomUUID();
   runtimeMocks.authority = authority;
 
@@ -175,6 +184,7 @@ async function insertWakeEffect(options: { lifecycleOrigin?: boolean } = {}) {
 
   return {
     effect,
+    scope: scaffold,
     authority,
     taskId: scaffold.taskId,
     agentId: scaffold.coordinator.id,
@@ -483,7 +493,6 @@ describe("runtime_wake SpawnAgent dispatch", () => {
   it.each(["default", "credential", "base"] as const)(
     "revalidates a non-default pinned wake after the dispatch marker (%s)",
     async (change) => {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const mint = vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
         token: "pinned-wake-token",
         expiresAt: new Date(Date.now() + 3_600_000),
@@ -998,6 +1007,48 @@ describe("runtime_wake SpawnAgent dispatch", () => {
   });
 });
 
+let wakeInstallationSerial = 0;
+
+async function mintSpawnCredential(
+  { projectId, accountId }: { projectId: string; accountId: string },
+  timeToExpiry: number,
+) {
+  await db
+    .delete(accountIntegrationProjects)
+    .where(eq(accountIntegrationProjects.projectId, projectId));
+  await db.insert(accountIntegrations).values({
+    id: ulid(),
+    accountId,
+    provider: "github_app",
+    externalId: String(1750 + ++wakeInstallationSerial),
+    displayName: "Spawn installation",
+    config: {
+      targetLogin: "o",
+      targetType: "Organization",
+      repositorySelection: "selected",
+      suspendedAt: null,
+      boundByUserId: null,
+      coverageSyncedAt: null,
+      capabilities: {
+        events: null,
+        appPermissions: null,
+        permissions: GITHUB_APP_OPERATION_PERMISSIONS.push,
+        checkedAt: new Date().toISOString(),
+      },
+    },
+    coverage: [{ repoId: "123", key: "o/r", fullName: "o/r" }],
+  });
+  return vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockImplementation((_id, opts) =>
+    Promise.resolve({
+      token: opts?.fresh ? "replacement" : "initial",
+      expiresAt: new Date(Date.now() + (opts?.fresh ? 3600_000 : timeToExpiry)),
+      permissions: { contents: "read", metadata: "read" },
+      repositoryIds: [123],
+      repositorySelection: "selected",
+    }),
+  );
+}
+
 describe("failed wake settlement and historical reconciliation", () => {
   async function failedSignal(
     fixture: Awaited<ReturnType<typeof insertWakeEffect>>,
@@ -1046,25 +1097,29 @@ describe("failed wake settlement and historical reconciliation", () => {
           })
           .where(eq(taskEffects.id, fixture.effect.id));
       }
-      const [task] = await db.select().from(tasks).where(eq(tasks.id, fixture.effect.taskId));
-      if (!task) throw new Error("missing wake task");
-      const base = await resolveGitCredential(db, {
-        projectId: task.projectId,
-        op: "fetch",
-        actor: null,
-      });
-      const requests: boolean[] = [];
-      setGitCredentialResolverForTests((_db, request) => {
-        requests.push(request.fresh === true);
-        return Promise.resolve({
-          ...base,
-          expiresAt: new Date(request.fresh ? Date.now() + 3600_000 : Date.now() - 1),
+      const { projectId, accountId } = fixture.scope;
+      const mint = await mintSpawnCredential({ projectId, accountId }, 30_000);
+      const outbound: ControlPlaneToRuntimeMessage[] = [];
+      checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(async (...args) => {
+        const message = wireEnvelopeOf(args);
+        await runSendBoundary(args, () => {
+          outbound.push(message);
         });
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: message.commandId,
+          accepted: true,
+        };
       });
       try {
-        const sends = countSends();
+        const sends = () => outbound.length;
         await runEffectSweep(db, { effectIds: [fixture.effect.id] });
-        expect(sends()).toBe(1);
+        const [dispatched] = await db
+          .select()
+          .from(taskEffects)
+          .where(eq(taskEffects.id, fixture.effect.id));
+        expect(sends(), dispatched?.lastError ?? undefined).toBe(1);
         const [witness] = await db
           .select()
           .from(spawnCredentialWitnesses)
@@ -1088,8 +1143,10 @@ describe("failed wake settlement and historical reconciliation", () => {
         });
         await runEffectSweep(db, { effectIds: [fixture.effect.id] });
         expect(sends()).toBe(2);
-        expect(requests).toEqual([false, true]);
-        const outbound = runtimeMocks.sendCommandWithAck.mock.calls.map(([, message]) => message);
+        expect(mint.mock.calls.map(([, options]) => options?.fresh === true)).toEqual([
+          false,
+          true,
+        ]);
         expect(new Set(outbound.map((message) => message.commandId)).size).toBe(2);
         if (isFollowup) {
           for (const message of outbound) {
@@ -1123,9 +1180,12 @@ describe("failed wake settlement and historical reconciliation", () => {
         expect(terminal?.state).toBe("dead");
         await runEffectSweep(db, { effectIds: [fixture.effect.id] });
         expect(sends()).toBe(2);
-        expect(requests).toEqual([false, true]);
+        expect(mint.mock.calls.map(([, options]) => options?.fresh === true)).toEqual([
+          false,
+          true,
+        ]);
       } finally {
-        setGitCredentialResolverForTests(null);
+        mint.mockRestore();
       }
     },
   );

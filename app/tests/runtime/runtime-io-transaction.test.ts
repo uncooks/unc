@@ -9,7 +9,6 @@ import {
   signalEnvelope,
   TEST_RUNTIME_INSTANCE_ID,
 } from "../helpers/runtime-signal";
-import { waitFor } from "../helpers/assert";
 import { ulid } from "ulid";
 import {
   RuntimeIoInTransactionError,
@@ -21,9 +20,11 @@ import {
   resetRuntimeConnectionsForTests,
   sendCommandWithAck,
   authorityForRuntime,
-  isRuntimeConnected,
 } from "@/server/runtime/connection";
-import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
+import {
+  REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+  RUNTIME_PROTOCOL_VERSION,
+} from "@/server/runtime/protocol";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 
 function latch() {
@@ -216,22 +217,23 @@ describe("runtime command dispatch fence", () => {
   });
 });
 
-it("renews a linked-user push after commit through production send and transaction fences", async () => {
+it("replays a linked-user push credential after commit through production send and transaction fences", async () => {
   const { db, pglite } = await createTestDatabase();
   const server = await startRuntimeWsTestServer();
   let ws: WebSocket | undefined;
   try {
-    const { scaffoldTask } = await import("../helpers/fixtures");
-    const { agents, tasks, projects, credentialAccounts, gitPushRequests } =
+    const { scaffoldVerifiedGitTask } = await import("../helpers/verified-git-execution");
+    const { agents, tasks, credentialAccounts, gitPushRequests } =
       await import("@/server/db/schema");
     const { encryptAppSecret } = await import("@/server/app-secrets");
     const { getForgeTokenMinter } = await import("@/server/git/forge-token-minter");
-    const { resolveGitCredential } = await import("@/server/git/credentials");
-    const { gitPushCommand } = await import("@/server/runtime/commands");
-    const { insertGitPushRequest, prepareGitPushCredentialRenewal, sendGitPushCredentialRenewal } =
-      await import("@/server/engine/git-push-requests");
-    const f = await scaffoldTask(db, { withWorker: false, coordinatorState: "idle" });
-    await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, f.projectId));
+    const {
+      driveGitPush,
+      startCoordinatorPush,
+      prepareGitPushCredentialRenewal,
+      sendGitPushCredentialRenewal,
+    } = await import("@/server/engine/git-push-requests");
+    const f = await scaffoldVerifiedGitTask(db, { withWorker: false, coordinatorState: "idle" });
     const { runtimeId, apiKey } = await createTestRuntime(db, {
       accountId: f.accountId,
     });
@@ -280,15 +282,15 @@ it("renews a linked-user push after commit through production send and transacti
           connectionId,
           apiKey,
           version: "guard-test",
-          capabilities: ["sealedSecretsV1"],
+          capabilities: [
+            "sealedSecretsV1",
+            "pinned_push_v1",
+            ...REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+          ],
           availableAdapters: [{ id: "claude", name: "Claude", models: [] }],
         }),
       ),
     );
-    await waitFor(() => isRuntimeConnected(runtimeId), {
-      timeout: 5_000,
-      message: "runtime did not connect",
-    });
     await runtime.waitForAdmission();
     runtime.send(JSON.stringify(signalEnvelope(activeAgentsSignal([], connectionId))));
     await runtime.waitForReady();
@@ -302,7 +304,10 @@ it("renews a linked-user push after commit through production send and transacti
     await expect(sendRuntimeCommand(runtimeId, command, 1_000, authority)).resolves.toMatchObject({
       accepted: true,
     });
-    await db.update(agents).set({ runtimeId }).where(eq(agents.id, f.coordinator.id));
+    await db
+      .update(agents)
+      .set({ runtimeId, branchName: "b1", turnIncarnationId: crypto.randomUUID(), pid: 123 })
+      .where(eq(agents.id, f.coordinator.id));
     await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, f.taskId));
     const minter = getForgeTokenMinter();
     vi.spyOn(minter, "resolveOAuthClient").mockImplementation((provider) =>
@@ -341,57 +346,21 @@ it("renews a linked-user push after commit through production send and transacti
       ),
       accessTokenExpiresAt: new Date(Date.now() + 3600_000),
     });
-    const { createGitProviderForProject } = await import("@/server/git/provider");
-    const provider = await createGitProviderForProject(db, { projectId: f.projectId, actor: null });
-    expect(await provider.checkUserPushAccess({ userId: "42", login: "actor" })).toEqual({
-      allowed: true,
+    const started = await startCoordinatorPush(db, {
+      taskId: f.taskId,
+      origin: "manual",
+      actorUserId: f.userId,
     });
-    const user = await resolveGitCredential(db, {
-      projectId: f.projectId,
-      op: "push",
-      actor: { userId: f.userId },
+    if (!started.started) throw new Error(started.reason);
+    const { pushId } = started;
+    const owner = await driveGitPush(db, pushId, { credential: { kind: "token" } });
+    expect(owner, owner?.failureCause ?? owner?.error ?? "missing push request").toMatchObject({
+      state: "awaiting_result",
+      credentialPrincipal: "user:guard-link",
+      sendAttempts: 1,
     });
-    expect(user.principal).toBe("user:guard-link");
-    const { projectRepoSelection } = await import("@/server/engine/repo");
-    const [project] = await db
-      .select(projectRepoSelection())
-      .from(projects)
-      .where(eq(projects.id, f.projectId));
-    if (!project?.repoUrl) throw new Error("Missing repository");
-    const pushId = ulid();
-    await db.transaction((tx) =>
-      insertGitPushRequest(tx, {
-        pushId,
-        origin: "auto",
-        taskId: f.taskId,
-        project,
-        coordinator: { id: f.coordinator.id, branchName: "b1" },
-        runtimeId,
-        ownerEffectId: null,
-      }),
-    );
-    await db
-      .update(gitPushRequests)
-      .set({
-        state: "running",
-        sendAttempts: 1,
-        credentialPrincipal: user.principal,
-        credentialUserFence: user.userFence,
-        command: gitPushCommand(String(f.coordinator.id), project.repoUrl, user, "b1", {
-          pushId,
-          prePushHookTimeoutSecs: 600,
-          verifiedOwner: {
-            provider: "github",
-            forgeOrigin: new URL(project.repoUrl).origin,
-            repositoryId: "7",
-          },
-        }),
-      })
-      .where(eq(gitPushRequests.id, pushId));
-    await db
-      .update(credentialAccounts)
-      .set({ accessTokenExpiresAt: new Date(0) })
-      .where(eq(credentialAccounts.id, "guard-link"));
+    const envelope = owner?.command?.gitToken;
+    if (!envelope) throw new Error("Missing retained writer envelope");
     const input = { runtimeId, pushId, renewalId: crypto.randomUUID() };
     await db.transaction(async (tx) => {
       expect(await prepareGitPushCredentialRenewal(tx, input)).toBe(true);
@@ -401,11 +370,12 @@ it("renews a linked-user push after commit through production send and transacti
     });
     await sendGitPushCredentialRenewal(db, input);
     await sendGitPushCredentialRenewal(db, input);
-    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(refresh).not.toHaveBeenCalled();
     const renewals = commands.filter((c) => c.type === "RenewGitPushCredential");
     expect(renewals).toHaveLength(2);
     expect(renewals[0]).toEqual(renewals[1]);
-    expect(JSON.stringify(renewals)).not.toContain("guard-renewed-user-token");
+    expect(renewals[0]?.gitToken).toEqual(envelope);
+    expect(JSON.stringify(renewals)).not.toContain("guard-user-token");
     expect(
       (await db.select().from(gitPushRequests).where(eq(gitPushRequests.id, pushId)))[0]
         ?.credentialPrincipal,

@@ -82,6 +82,7 @@ async function selectReplacementDefault(
   const replacement = await attachFixtureRepository(db, owner, {
     repoUrl: "https://github.com/o/replacement",
     forgeRepoId: "8",
+    name: "replacement",
   });
   await db.transaction((tx) => setDefaultProjectRemote(tx, replacement));
   return replacement.repoUrl;

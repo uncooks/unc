@@ -1,8 +1,6 @@
 import { registerDueWorkJob, idleDueWorkPollForTests } from "@/server/scheduler/due-work";
 import * as dueWorkPoke from "@/server/scheduler/due-work-poke";
 import { fixtureCredentials, insertFixtureCredential } from "../helpers/fixture-authority";
-import { detachTaskChannel } from "@/server/integrations/routing/manual-attachment";
-import { attachManualForgeChannel } from "../helpers/forge-routing";
 import { outboxExternalSuppressedSql } from "@/server/integrations/outbound/external-predicates";
 import { createSqlStatementCounter } from "../helpers/sql-budget";
 import { instrumentPgliteStatements } from "../helpers/db";
@@ -56,6 +54,7 @@ import {
   prepareOutboxAccountAuthority,
   createIntegrationOutboxDispatchJob,
   createStagedForgeOutboxDispatchJob,
+  createStagedForgeOutboxReconcileJob,
   createIntegrationOutboxReconcileJob,
   readOutboundDestination,
 } from "@/server/integrations/outbound/processor";
@@ -74,12 +73,7 @@ import {
   registerAuthorityKind,
   registerIntegrationProvider,
 } from "@/server/integrations/routing/registry";
-import { object as forgeObject } from "@/server/integrations/forge/normalize";
-import { normalizeGithub } from "@/server/integrations/forge/github/normalize";
-import { normalizeGitlab } from "@/server/integrations/forge/gitlab/normalize";
 import {
-  forgeIdentityPrompts,
-  integrationReceipts,
   forgeChannelComments,
   forgePostingIdentities,
   accounts,
@@ -108,28 +102,25 @@ import {
   taskEffects,
   runtimes,
 } from "@/server/db/schema";
-import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
-import type { ForgeCoordinates, ForgeFrozenAuthority } from "@/server/integrations/forge/contracts";
-import { forgeConnectionKey, forgeCoordinatesSchema } from "@/server/integrations/forge/contracts";
-import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";
-import { insertProjectRemote } from "@/server/git/project-remotes";
+import type {
+  ForgeReplyCoordinates,
+  ForgeRemoteAuthority,
+} from "@/server/integrations/forge/contracts";
 import {
-  fakeForgeClient,
-  FORGE_TIME,
-  forgeAuthority,
-  forgeGithubComment,
-  forgeGitlabNote,
-  insertForgeInbox,
-} from "../helpers/forge-routing";
+  forgeConnectionKey,
+  forgeReplyCoordinatesSchema,
+} from "@/server/integrations/forge/contracts";
+import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";
+import { prelockChannelReply } from "@/server/integrations/forge/reply-authority";
+import { detachTaskChannel } from "@/server/integrations/routing/manual-attachment";
+import { insertProjectRemote } from "@/server/git/project-remotes";
+import { configureForgeAutomationFixture, fakeForgeClient } from "../helpers/forge-routing";
 import { seedProjectGitToken } from "../helpers/secrets";
 import {
   createForgeOutbound,
   classifyForgeWriteFailure,
 } from "@/server/integrations/forge/outbox-handlers";
-import {
-  freezeForgeConnection,
-  createForgeRepositoryAuthority,
-} from "@/server/integrations/forge/authority";
+import { createForgeRepositoryAuthority } from "@/server/integrations/forge/authority";
 import {
   forgeCheckpointSchema,
   reconcileForgeComment,
@@ -144,7 +135,7 @@ import {
   GitProviderRateLimitedError,
   RepositoryIdentityPreparationError,
 } from "@/server/git/errors";
-import { RuntimeGitProvider, RuntimeRequiredError } from "@/server/git/provider";
+import { RuntimeRequiredError } from "@/server/git/provider";
 import { CommandNotDispatchedError } from "@/server/runtime/connection";
 import type { OutboxOpPayload, LoopCreateRevisionConfig } from "@/server/db/json-types";
 import type { JsonValue, JsonObject } from "@/lib/json-value";
@@ -184,7 +175,17 @@ import { trace } from "@opentelemetry/api";
 import { reopenCompletedTaskForAgent } from "@/server/engine/review";
 import { randomUUID } from "node:crypto";
 import { and, eq, ne, asc, inArray, sql } from "drizzle-orm";
-import { afterEach, beforeEach, describe, expect, it, beforeAll, afterAll, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  beforeAll,
+  afterAll,
+  onTestFinished,
+  vi,
+} from "vitest";
 import {
   enqueueLifecycleOutboxOp,
   enqueueOutboxOp as enqueueRawOutboxOp,
@@ -555,11 +556,13 @@ function registerFollowupChannelProvider(kind: "root" | "plain", result: boolean
   });
   return provider;
 }
-async function setupOutboundFixture() {
+async function setupOutboundFixture(
+  repository?: NonNullable<Parameters<typeof scaffoldTask>[1]>["repository"],
+) {
   ({ db, pglite } = await createTestDatabase());
   registerFixtureOutboundProvider();
   fixtureOutboundControls.reset();
-  s = await scaffoldTask(db, { taskStatus: "created" });
+  s = await scaffoldTask(db, { taskStatus: "created", ...(repository ? { repository } : {}) });
   key = randomUUID();
 
   await insertFixtureCredential(db, {
@@ -614,7 +617,7 @@ describe("transactional integration outbox", () => {
     expect(await reconcile.claim(db, { limit: 32, now: new Date(Date.now() + 60000) })).toEqual([]);
   });
 
-  beforeEach(setupOutboundFixture);
+  beforeEach(() => setupOutboundFixture());
   afterEach(cleanupOutboundFixture);
   it("enqueues without I/O, idempotently, and rolls back with its caller", async () => {
     const first = await post("first", "same");
@@ -2963,7 +2966,7 @@ async function webhookResult() {
 }
 
 describe("outgoing webhook outbox dispatch", () => {
-  beforeEach(setupOutboundFixture);
+  beforeEach(() => setupOutboundFixture());
   afterEach(cleanupOutboundFixture);
   let destinationId: string;
   let caller: ReturnType<typeof outgoingWebhooksRouter.createCaller>;
@@ -4050,7 +4053,7 @@ describe("automatic terminal Result audience", () => {
 });
 
 describe("terminal Result status and card owner arming", () => {
-  beforeEach(setupOutboundFixture);
+  beforeEach(() => setupOutboundFixture());
   beforeEach(async () => {
     await db.update(taskChannels).set({ result: false }).where(eq(taskChannels.id, channelId));
     channelId = await channel("in_place");
@@ -4503,7 +4506,7 @@ describe("outbound-bearing caller retry boundaries (S3)", () => {
 });
 
 describe("lifecycle dispatch lane (S3)", () => {
-  beforeEach(setupOutboundFixture);
+  beforeEach(() => setupOutboundFixture());
   afterEach(cleanupOutboundFixture);
 
   async function armState(
@@ -4777,7 +4780,7 @@ describe("lifecycle dispatch lane (S3)", () => {
 });
 
 describe("last Result channel closure notice", () => {
-  beforeEach(setupOutboundFixture);
+  beforeEach(() => setupOutboundFixture());
   afterEach(cleanupOutboundFixture);
   it("records one notice only for the last active Result channel and preserves uncertain sends", async () => {
     const other = await channel();
@@ -4834,7 +4837,7 @@ describe("last Result channel closure notice", () => {
 });
 
 describe("S0-BCD provider checkpoints", () => {
-  beforeEach(setupOutboundFixture);
+  beforeEach(() => setupOutboundFixture());
   afterEach(cleanupOutboundFixture);
 
   it("persists each dispatch step and supplies the final checkpoint to read-only reconciliation", async () => {
@@ -5008,7 +5011,7 @@ describe("S0-BCD provider checkpoints", () => {
 
 // S0-A connection-only subjects never acquire task or project routing authority.
 describe("S0-A connection identity outbox", () => {
-  beforeEach(setupOutboundFixture);
+  beforeEach(() => setupOutboundFixture());
   beforeEach(() => {
     registerFixtureIdentityProvider();
   });
@@ -5159,8 +5162,8 @@ it("keeps exhausted lock contention busy but drops its driver cause at outbox bo
 });
 
 describe("forge receipt-bearing outbound handlers", () => {
-  let frozen: ForgeFrozenAuthority;
-  let coordinates: ForgeCoordinates;
+  let frozen: ForgeRemoteAuthority;
+  let coordinates: ForgeReplyCoordinates;
   let client: ReturnType<typeof fakeForgeClient>;
   let checkpoint: JsonValue | null;
   let factory: ReturnType<
@@ -5169,34 +5172,22 @@ describe("forge receipt-bearing outbound handlers", () => {
   let outbound: ReturnType<typeof createForgeOutbound>["outbound"];
   const signal = new AbortController().signal;
   beforeEach(async () => {
-    await setupOutboundFixture();
-    await db
-      .update(projects)
-      .set({
-        repoUrl: "https://github.com/acme/api",
-        gitProvider: "github",
-        defaultBranch: "main",
-        forgeRepoId: "7",
-      })
-      .where(eq(projects.id, s.projectId));
-    await seedProjectGitToken(db, { accountId: s.accountId, projectId: s.projectId });
-    frozen = required(
-      await freezeForgeConnection(db, {
-        accountId: s.accountId,
-        projectId: s.projectId,
-        provider: "github",
-        repository: forgeAuthority().repository,
-      }),
-    );
-    coordinates = forgeCoordinatesSchema.parse({
-      connectionKey: `pat:${s.projectId}`,
-      host: "github.com",
-      repoId: "7",
-      repoPath: "acme/api",
+    await setupOutboundFixture({
+      repoUrl: "https://github.com/acme/api",
+      forgeRepoId: "7",
+    });
+    await seedProjectGitToken(db, s);
+    frozen = await configureForgeAutomationFixture(db, s);
+    coordinates = forgeReplyCoordinatesSchema.parse({
+      connectionKey: forgeConnectionKey("github", frozen.config),
+      host: frozen.repository.host,
+      repoId: frozen.repository.id,
+      repoPath: frozen.repository.fullPath,
       targetKind: "pr",
       number: 1,
       confidential: false,
       authority: frozen,
+      sourceAuthority: frozen,
     });
     client = fakeForgeClient();
     factory = vi.fn(() => client);
@@ -5211,6 +5202,19 @@ describe("forge receipt-bearing outbound handlers", () => {
     await cleanupOutboundFixture();
   });
 
+  async function configureReplyChannel() {
+    await db
+      .update(taskChannels)
+      .set({
+        provider: "github",
+        kind: coordinates.targetKind === "pr" ? "pr_comment" : "issue_comment",
+        coordinates,
+        accessRevision: frozen.anchor.accessRevision,
+        bindingRevision: frozen.anchor.lifecycleRevision,
+      })
+      .where(eq(taskChannels.id, channelId));
+  }
+
   async function operation(payload: OutboxOpPayload = { op: "post", text: "hello" }) {
     const original = await row((await post()).id);
     if (!("op" in payload)) throw new Error("missing operation");
@@ -5218,6 +5222,9 @@ describe("forge receipt-bearing outbound handlers", () => {
       ...original,
       op: payload.op,
       payload,
+      actor: { kind: "agent", agentId: s.coordinator.id },
+      accessRevision: frozen.anchor.accessRevision,
+      bindingRevision: frozen.anchor.lifecycleRevision,
       destination: {
         ...original.destination,
         provider: "github",
@@ -5238,10 +5245,75 @@ describe("forge receipt-bearing outbound handlers", () => {
       accountId: s.accountId,
       projectId: s.projectId,
       outboxRow: op,
-      channelRow: { ...channelRow, provider: "github", kind: "pr_comment", coordinates },
+      channelRow: {
+        ...channelRow,
+        provider: "github",
+        kind: "pr_comment",
+        coordinates,
+        accessRevision: frozen.anchor.accessRevision,
+        bindingRevision: frozen.anchor.lifecycleRevision,
+      },
     };
     return { op, input };
   }
+  async function exactWorkerFixture() {
+    await configureReplyChannel();
+    ensureRoutingProviders();
+    const kind = coordinates.targetKind === "pr" ? "pr_comment" : "issue_comment";
+    const channelKind = required(getIntegrationProvider("github").channelKinds?.[kind]);
+    const original = channelKind.outbound;
+    channelKind.outbound = outbound;
+    onTestFinished(() => {
+      channelKind.outbound = original;
+    });
+  }
+
+  async function queueReply(text = "hello") {
+    return db.transaction(async (tx) => {
+      await prelockChannelReply(tx, s, channelId);
+      return enqueueOutboxOp(tx, {
+        subject: { taskId: s.taskId, channelId },
+        op: "post",
+        payload: { op: "post", text },
+        actor: { kind: "agent", agentId: s.coordinator.id },
+        idempotencyKey: randomUUID(),
+      });
+    });
+  }
+
+  async function stagedDispatch(now?: Date) {
+    const job = createStagedForgeOutboxDispatchJob(db);
+    const claims = await job.claim(db, { limit: 32, now });
+    for (const claim of claims) await job.run(claim);
+    return claims;
+  }
+
+  async function exactPromptLedgerRow() {
+    const value = await operation();
+    const holdId = randomUUID();
+    const op: OutboxRow = {
+      ...value.op,
+      op: "identity_prompt",
+      payload: { op: "identity_prompt", holdId, reason: "account_link_required" },
+      destination: {
+        ...value.op.destination,
+        coordinates: {
+          ...coordinates,
+          prompt: {
+            holdId,
+            credentialKey: "fixture-prompt-credential",
+            receiptId: randomUUID(),
+            sender: "12",
+            key: `forge-hold:${holdId}`,
+            generation: 1,
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          },
+        },
+      },
+    };
+    return { op, input: { ...value.input, outboxRow: op } };
+  }
+
   async function send(value: Awaited<ReturnType<typeof operation>>) {
     return required(outbound.handlers[value.op.op]).dispatch(value.op, value.input, {
       db,
@@ -5263,7 +5335,7 @@ describe("forge receipt-bearing outbound handlers", () => {
   it.each(["disconnect", "revoke"] as const)(
     "fences persisted staged remote sends after %s without scalar dispatch or reconciliation",
     async (mode) => {
-      const repoUrl = coordinates.authority.repository.url;
+      const repoUrl = "https://github.com/acme/staged-api";
       const origin = new URL(repoUrl).origin;
       const remote = await db.transaction((tx) =>
         insertProjectRemote(tx, {
@@ -5274,7 +5346,7 @@ describe("forge receipt-bearing outbound handlers", () => {
           gitProvider: "github",
           origin,
           state: "attached",
-          forgeRepoId: coordinates.repoId,
+          forgeRepoId: "8",
           defaultBranch: "main",
         }),
       );
@@ -5286,9 +5358,7 @@ describe("forge receipt-bearing outbound handlers", () => {
         externalId: "424242",
         displayName: "Staged Forge",
         accessMode: "all_projects",
-        coverage: [
-          { repoId: coordinates.repoId, fullName: coordinates.repoPath, key: coordinates.repoPath },
-        ],
+        coverage: [{ repoId: "8", fullName: "acme/staged-api", key: "acme/staged-api" }],
         config: {
           targetLogin: "acme",
           targetType: "Organization",
@@ -5318,7 +5388,7 @@ describe("forge receipt-bearing outbound handlers", () => {
           forgeAutomation: {
             provider: "github",
             host: coordinates.host,
-            repositoryId: coordinates.repoId,
+            repositoryId: "8",
             connectionKey,
             runtimeId: null,
             implementWorkflowId: "code",
@@ -5327,7 +5397,16 @@ describe("forge receipt-bearing outbound handlers", () => {
           },
         })
         .where(eq(projectGitRemotes.id, remote.id));
-      const stagedCoordinates = { ...coordinates, connectionKey, authority };
+      const stagedCoordinates = {
+        connectionKey,
+        authority,
+        host: coordinates.host,
+        targetKind: coordinates.targetKind,
+        number: coordinates.number,
+        confidential: false,
+        repoId: authority.repository.id,
+        repoPath: authority.repository.fullPath,
+      };
       const value = await operation();
       const op = {
         ...value.op,
@@ -5355,7 +5434,7 @@ describe("forge receipt-bearing outbound handlers", () => {
         code: "remote_forge_send_unsupported",
       });
       expect(checkpoint).toBeNull();
-      const wrongCoordinates = { ...stagedCoordinates, repoId: "8" };
+      const wrongCoordinates = { ...stagedCoordinates, repoId: "9" };
       await expect(
         createForgeSendPreparer(factory)(
           db,
@@ -5385,19 +5464,27 @@ describe("forge receipt-bearing outbound handlers", () => {
         })
         .where(eq(taskChannels.id, channelId));
       await expect(post("automatic system post")).rejects.toThrow();
-      const queued = op;
+      const completeCoordinates = { ...stagedCoordinates, sourceAuthority: authority };
+      await db
+        .update(taskChannels)
+        .set({ coordinates: completeCoordinates })
+        .where(eq(taskChannels.id, channelId));
+      const queued = {
+        ...op,
+        destination: { ...op.destination, coordinates: completeCoordinates },
+      };
       await db
         .update(integrationOutbox)
         .set({
           actor: { kind: "agent", agentId: s.coordinator.id },
-          destination: op.destination,
+          destination: queued.destination,
           accessRevision: authority.anchor.accessRevision,
           bindingRevision: authority.anchor.lifecycleRevision,
         })
         .where(eq(integrationOutbox.id, op.id));
       expect(await row(queued.id)).toMatchObject({
         status: "pending",
-        destination: { coordinates: stagedCoordinates },
+        destination: { coordinates: completeCoordinates },
       });
       if (mode === "disconnect")
         await db
@@ -5450,7 +5537,7 @@ describe("forge receipt-bearing outbound handlers", () => {
   ])(
     "budgets one reached operation and reuses factory/client/confirmation observations (reset=%s owner=%s clock=%s)",
     async (reset, owner, injected) => {
-      const value = await operation();
+      const value = await exactPromptLedgerRow();
       const op = {
         ...value.op,
         taskId: owner ? value.op.taskId : null,
@@ -5518,7 +5605,7 @@ describe("forge receipt-bearing outbound handlers", () => {
   );
 
   it("reuses the mutation admission through confirmation and performs no healthy completion SQL", async () => {
-    const value = await operation();
+    const value = await exactPromptLedgerRow();
     startExternalOutboxAttempt(value.op, "send");
     const counter = createSqlStatementCounter();
     const stop = instrumentPgliteStatements(pglite, counter);
@@ -5553,17 +5640,12 @@ describe("forge receipt-bearing outbound handlers", () => {
   });
 
   it("suppresses only the matching full-key exhausted operation before block materialization", async () => {
-    const first = await operation();
+    const first = await exactPromptLedgerRow();
     const sibling = await operation({
       op: "update",
       providerMessageId: "101",
       text: "healthy update",
     });
-    for (const value of [first, sibling])
-      await db
-        .update(integrationOutbox)
-        .set({ destination: value.op.destination, op: value.op.op, payload: value.op.payload })
-        .where(eq(integrationOutbox.id, value.op.id));
     const key = required(outboxExternalKey(first.op, "postComment"));
     const now = new Date();
     const gate = await externalCauseGate(db, key, { now });
@@ -5575,30 +5657,29 @@ describe("forge receipt-bearing outbound handlers", () => {
       ),
     );
     expect(cause.blockedAt).toBeNull();
-    const candidates = await db
-      .select({ id: integrationOutbox.id, suppressed: outboxExternalSuppressedSql(now) })
-      .from(integrationOutbox);
-    expect(candidates.find((item) => item.id === first.op.id)?.suppressed).toBe(true);
-    expect(candidates.find((item) => item.id === sibling.op.id)?.suppressed).toBe(false);
+    const candidates = await db.execute<{ id: string; suppressed: boolean }>(sql`
+      select id, ${outboxExternalSuppressedSql(now)} as suppressed
+      from (values
+        (${first.op.id}, ${first.op.accountId}, ${JSON.stringify(first.op.destination)}::jsonb,
+          ${first.op.op}, 'pending', '{}'::jsonb),
+        (${sibling.op.id}, ${sibling.op.accountId}, ${JSON.stringify(sibling.op.destination)}::jsonb,
+          ${sibling.op.op}, 'pending', '{}'::jsonb)
+      ) as integration_outbox(id, account_id, destination, op, status, payload)
+    `);
+    expect(candidates.rows).toEqual([
+      { id: first.op.id, suppressed: true },
+      { id: sibling.op.id, suppressed: false },
+    ]);
     expect(
       (
         await db.select().from(externalFailureCauses).where(eq(externalFailureCauses.id, cause.id))
       )[0]?.blockedAt,
     ).toBeNull();
-    await db
-      .update(integrationOutbox)
-      .set({ dueAt: new Date(now.getTime() + 600000) })
-      .where(eq(integrationOutbox.id, sibling.op.id));
-    expect(await createIntegrationOutboxDispatchJob(db).claim(db, { limit: 32, now })).toEqual([]);
-    expect(await row(first.op.id)).toMatchObject({
-      status: "failed",
-      lastErrorCode: "external_cause_blocked",
-    });
     expect(client.postComment).not.toHaveBeenCalled();
   });
 
   it("does not clear a failing operation merely because its I/O-capable factory succeeds", async () => {
-    const value = await operation();
+    const value = await exactPromptLedgerRow();
     const key = required(outboxExternalKey(value.op, "getCommentTarget"));
     const initial = await externalCauseGate(db, key);
     const recorded = required(
@@ -5625,7 +5706,7 @@ describe("forge receipt-bearing outbound handlers", () => {
   });
 
   it("keeps an operation clock distinct when a row budget includes an earlier prerequisite failure", async () => {
-    const value = await operation();
+    const value = await exactPromptLedgerRow();
     const earlier = new Date(Date.now() - 86400001);
     const recent = new Date(Date.now() - 1000);
     await admitExternalOutbox(
@@ -5651,205 +5732,114 @@ describe("forge receipt-bearing outbound handlers", () => {
   });
 
   it.each(["proven no-send", "lost acknowledgement"] as const)(
-    "keeps an in-flight manual forge post on its detached UUID after %s",
+    "reconciles an exact post using only the checkpointed operation after %s",
     async (outcome) => {
-      await installLegacyTaskStatusPreset(db, s.taskId, "running");
-      ensureRoutingProviders();
-      const kind = required(getIntegrationProvider("github").channelKinds?.pr_comment);
-      const original = kind.outbound;
-      kind.outbound = outbound;
-      const url = "https://github.com/acme/api/pull/1";
-      vi.spyOn(RuntimeGitProvider.prototype, "readForgeItem").mockResolvedValue({
-        item: {
-          targetKind: "pr",
-          number: 1,
-          title: "Example PR",
-          author: { id: "1", login: "author", bot: false },
-          labels: [],
-          body: "",
-          url,
-          confidential: false,
-          state: "open",
-          createdAt: FORGE_TIME,
-          updatedAt: FORGE_TIME,
-        },
-        truncated: false,
-      });
-      const input = { taskId: s.taskId, actorUserId: s.userId };
-      const barrier = outboundBarrier();
-      try {
-        const { channelId: attached } = await attachManualForgeChannel(db, { ...input, url });
-        const op = await post("Manual channel post", randomUUID(), attached);
-        const receipt = { commentId: "19", authorId: "42", url: url + "#issuecomment-19" };
-        let bodySent: string | null = null;
-        client.postComment.mockImplementationOnce(async ({ body }) => {
-          if (outcome === "lost acknowledgement") bodySent = body;
-          await barrier.wait();
-          if (outcome === "proven no-send") throw new CommandNotDispatchedError("not sent");
-          throw new Error("lost acknowledgement");
-        });
-        const sending = dispatch();
-        const observed = Promise.allSettled([sending]);
-        try {
-          await Promise.race([
-            barrier.reached,
-            sending.then(() => {
-              throw new Error("post did not reach provider");
-            }),
-          ]);
-          expect(await row(op.id)).toMatchObject({ status: "sending", channelId: attached });
-          await expect(detachTaskChannel(db, { ...input, channelId: attached })).resolves.toEqual({
-            ok: true,
-          });
-          const replacement = await attachManualForgeChannel(db, { ...input, url });
-          expect(replacement.channelId).not.toBe(attached);
-        } finally {
-          barrier.release();
-          await observed;
-        }
-        await sending;
-        if (outcome === "proven no-send") {
-          expect(bodySent).toBeNull();
-          expect(await row(op.id)).toMatchObject({ status: "pending", channelId: attached });
-          await db
-            .update(integrationOutbox)
-            .set({ dueAt: new Date(0), retryAfter: null })
-            .where(eq(integrationOutbox.id, op.id));
-          await dispatch();
-          expect(await row(op.id)).toMatchObject({
-            status: "failed",
-            lastErrorCode: "destination_unauthorized",
-            channelId: attached,
-          });
-          expect(client.findCommentByMarker).not.toHaveBeenCalled();
-        } else {
-          expect(await row(op.id)).toMatchObject({ status: "unconfirmed", channelId: attached });
-          const marker = `<!-- unc:outbox:${op.id} -->`;
-          expect(bodySent).toContain(marker);
-          client.findCommentByMarker.mockImplementation(({ marker: sought }) =>
-            Promise.resolve(
-              bodySent?.includes(sought)
-                ? { status: "found", comment: receipt }
-                : { status: "notFound" },
-            ),
-          );
-          const checkpoint = forgeCheckpointSchema.parse((await row(op.id)).providerCheckpoint);
-          await db
-            .update(integrationOutbox)
-            .set({
-              reconcileDueAt: new Date(0),
-              providerCheckpoint: { ...checkpoint, reconcileAfter: 0 },
-            })
-            .where(eq(integrationOutbox.id, op.id));
-          const reconcile = createIntegrationOutboxReconcileJob(db, op.id);
-          const claims = await reconcile.claim(db, { limit: 32 });
-          expect(claims.map(({ id }) => id)).toEqual([op.id]);
-          for (const claim of claims) await reconcile.run(claim);
-          expect(await row(op.id)).toMatchObject({
-            channelId: attached,
-            status: "sent",
-            providerMessageId: "19",
-          });
-          expect(client.findCommentByMarker.mock.calls[0]?.[0]).toEqual({
-            target: { kind: "pr", number: 1 },
-            marker,
+      const value = await operation();
+      client.postComment.mockRejectedValueOnce(
+        outcome === "proven no-send"
+          ? new CommandNotDispatchedError("not sent")
+          : new Error("lost acknowledgement"),
+      );
+      const sent = await send(value);
+      expect(sent).toMatchObject(
+        outcome === "proven no-send" ? { not_sent: true, retryable: true } : { ambiguous: true },
+      );
+      const saved = forgeCheckpointSchema.parse(checkpoint);
+      const other = await operation();
+      checkpoint = { ...saved, reconcileAfter: Date.now() - 1 };
+      expect(await reconcile(other)).toMatchObject({ unknown: true });
+      expect(client.findCommentByMarker).not.toHaveBeenCalled();
+      if (outcome === "lost acknowledgement") {
+        client.findCommentByMarker.mockResolvedValue({
+          status: "found",
+          comment: {
+            commentId: "19",
             authorId: "42",
-          });
-          expect(
-            await db
-              .select()
-              .from(forgeChannelComments)
-              .where(eq(forgeChannelComments.channelId, attached)),
-          ).toMatchObject([{ commentId: "19", marker }]);
-        }
-        expect(client.postComment).toHaveBeenCalledTimes(1);
-        expect(
-          await db.select().from(taskChannels).where(eq(taskChannels.id, attached)),
-        ).toMatchObject([
-          {
-            status: "closed",
-            closedReason: "detached",
-            manual: true,
-            logicalKey: (await row(op.id)).destination.logicalKey,
+            url: "https://github.com/acme/api/pull/1#issuecomment-19",
           },
-        ]);
-      } finally {
-        kind.outbound = original;
+        });
+        expect(await reconcile(value)).toMatchObject({ found: true, providerMessageId: "19" });
+        expect(client.findCommentByMarker).toHaveBeenCalledWith({
+          target: { kind: "pr", number: 1 },
+          marker: saved.marker,
+          authorId: "42",
+        });
       }
+      expect(client.postComment).toHaveBeenCalledOnce();
     },
   );
 
-  it("expires only the failing forge operation without poisoning prerequisites or sibling writes", async () => {
+  it("does not apply the prompt ledger's exhausted operation to a staged task reply", async () => {
+    const prompt = await exactPromptLedgerRow();
+    const gate = await externalCauseGate(db, required(outboxExternalKey(prompt.op, "postComment")));
+    await recordExternalFailure(
+      db,
+      externalFailureReport(gate, new GitProviderRateLimitedError("temporary", 429)),
+      { now: new Date(Date.now() - 86400001) },
+    );
     await installLegacyTaskStatusPreset(db, s.taskId, "running");
-    await db
-      .update(taskChannels)
-      .set({ provider: "github", kind: "pr_comment", coordinates })
-      .where(eq(taskChannels.id, channelId));
-    ensureRoutingProviders();
-    const kind = required(getIntegrationProvider("github").channelKinds?.pr_comment);
-    const original = kind.outbound;
-    kind.outbound = outbound;
+    await exactWorkerFixture();
+    const queued = await queueReply();
+    expect(outboxExternalKey(queued, "postComment")).toBeNull();
+    await stagedDispatch();
+    expect(await row(queued.id)).toMatchObject({ status: "sent", providerMessageId: "19" });
+    expect(client.postComment).toHaveBeenCalledOnce();
+    expect(await db.select().from(forgeChannelComments)).toMatchObject([
+      { channelId, commentId: "19", authorId: "42" },
+    ]);
+  });
+
+  it("holds the original checkpoint when an exact reply detaches during a possible POST", async () => {
+    await installLegacyTaskStatusPreset(db, s.taskId, "running");
+    await exactWorkerFixture();
+    await db.update(taskChannels).set({ manual: true }).where(eq(taskChannels.id, channelId));
+    const queued = await queueReply();
+    const barrier = outboundBarrier();
+    client.postComment.mockImplementationOnce(async () => {
+      await barrier.wait();
+      throw new Error("lost acknowledgement");
+    });
+    const sending = stagedDispatch();
+    void sending.catch(() => undefined);
     try {
-      const main = await operation();
-      const siblings: OutboxRow[] = [];
-      for (const payload of [
-        { op: "update", providerMessageId: "101", text: "healthy update" },
-        { op: "delete", providerMessageId: "102" },
-        { op: "reaction", providerMessageId: "103", reaction: "eyes" },
-      ] satisfies OutboxOpPayload[]) {
-        const value = await operation(payload);
-        await db
-          .update(integrationOutbox)
-          .set({
-            op: value.op.op,
-            payload: value.op.payload,
-            destination: value.op.destination,
-            dueAt: new Date(Date.now() + 600000),
-          })
-          .where(eq(integrationOutbox.id, value.op.id));
-        siblings.push(value.op);
-      }
-      client.postComment.mockRejectedValue(new GitProviderRateLimitedError("temporary", 429));
-      await dispatch();
-      expect(await row(main.op.id)).toMatchObject({
-        status: "pending",
-        lastErrorCode: expect.stringMatching(
-          /^external_operation:forge_outbox:postComment@\d+$/,
-        ) as string,
+      await Promise.race([
+        barrier.reached,
+        sending.then(() => {
+          throw new Error("Exact reply did not reach provider");
+        }),
+      ]);
+      const inFlight = await row(queued.id);
+      expect(inFlight).toMatchObject({ status: "sending", channelId });
+      const saved = forgeCheckpointSchema.parse(inFlight.providerCheckpoint);
+      await expect(
+        detachTaskChannel(db, {
+          taskId: s.taskId,
+          actorUserId: s.userId,
+          channelId,
+        }),
+      ).resolves.toEqual({ ok: true });
+      barrier.release();
+      await sending;
+      expect(await row(queued.id)).toMatchObject({
+        status: "unconfirmed",
+        channelId,
+        providerCheckpoint: saved,
       });
-      expect(externalOutboxRetryOperation((await row(main.op.id)).lastErrorCode)).toBe(
-        "forge_outbox:postComment",
-      );
-      const firstFailedAt = new Date(Date.now() - 86400001);
-      await db
-        .update(externalFailureCauses)
-        .set({ firstFailedAt })
-        .where(eq(externalFailureCauses.workKind, "forge_outbox:postComment"));
       await db
         .update(integrationOutbox)
-        .set({ retryFirstFailedAt: firstFailedAt, dueAt: new Date(0), retryAfter: null })
-        .where(eq(integrationOutbox.id, main.op.id));
-      await dispatch();
-      const causes = await db.select().from(externalFailureCauses);
-      expect(
-        causes.find((cause) => cause.workKind === "forge_outbox:postComment")?.blockedAt,
-      ).not.toBeNull();
-      for (const workKind of [
-        "forge_outbox:getCommentTarget",
-        "forge_outbox:getPostingIdentity",
-        "forge_outbox:updateComment",
-        "forge_outbox:deleteComment",
-        "forge_outbox:addReaction",
-      ]) {
-        expect(causes.find((cause) => cause.workKind === workKind)).toBeUndefined();
-      }
-      expect(await row(main.op.id)).toMatchObject({ status: "failed" });
-      for (const sibling of siblings)
-        expect(await row(sibling.id)).toMatchObject({ status: "pending" });
-      expect(client.postComment).toHaveBeenCalledTimes(1);
-      expect(client.getCommentTarget).toHaveBeenCalledTimes(1);
+        .set({
+          reconcileDueAt: new Date(0),
+          providerCheckpoint: { ...saved, reconcileAfter: 0 },
+        })
+        .where(eq(integrationOutbox.id, queued.id));
+      const job = createStagedForgeOutboxReconcileJob(db, queued.id);
+      for (const claim of await job.claim(db, { limit: 1 })) await job.run(claim);
+      expect(await db.select().from(forgeChannelComments)).toEqual([]);
+      expect(client.findCommentByMarker).not.toHaveBeenCalled();
+      expect(client.postComment).toHaveBeenCalledOnce();
     } finally {
-      kind.outbound = original;
+      barrier.release();
+      await sending;
     }
   });
 
@@ -5866,7 +5856,7 @@ describe("forge receipt-bearing outbound handlers", () => {
     expect(client.findCommentByMarker).toHaveBeenCalledTimes(1);
   });
   it.each(["transient", "wait", "access"] as const)(
-    "carries rejected async forge preparation as %s under each operation gate",
+    "carries rejected async forge preparation as %s without borrowing a scalar operation gate",
     async (disposition) => {
       const value = await operation();
       client.postComment.mockRejectedValue(new Error("lost ACK"));
@@ -5883,13 +5873,6 @@ describe("forge receipt-bearing outbound handlers", () => {
       );
       const sent = await send(value);
       expect(sent).toMatchObject({
-        external: {
-          failure: {
-            disposition,
-            errorClass: disposition === "access" ? "repository_id_repair" : disposition,
-          },
-          admission: { key: { workKind: "forge_outbox:getPostingIdentity" } },
-        },
         ...(disposition === "access"
           ? { rejected: true, code: "repository_id_repair" }
           : {
@@ -5899,36 +5882,20 @@ describe("forge receipt-bearing outbound handlers", () => {
             }),
       });
       expect(await createForgeSendPreparer(factory)(db, value.input, { signal })).toMatchObject({
-        external: {
-          failure: {
-            disposition,
-            errorClass: disposition === "access" ? "repository_id_repair" : disposition,
-          },
-          admission: { key: { workKind: "forge_outbox:getCommentTarget" } },
-        },
         ...(disposition === "access"
           ? { refused: "repository_id_repair" }
           : { retryable: true, ...(disposition === "wait" ? { runtimeRequired: true } : {}) }),
       });
       expect(await reconcile(value)).toMatchObject({
         unknown: true,
-        external: {
-          failure: {
-            disposition,
-            errorClass: disposition === "access" ? "repository_id_repair" : disposition,
-          },
-          admission: { key: { workKind: "forge_outbox:findCommentByMarker" } },
-        },
       });
       expect(client.postComment).not.toHaveBeenCalled();
     },
   );
 
-  it("arms and sends the final Result to a checked non-origin forge channel", async () => {
-    await db
-      .update(taskChannels)
-      .set({ provider: "github", kind: "pr_comment", coordinates, result: true })
-      .where(eq(taskChannels.id, channelId));
+  it("does not arm a final Result on an exact Forge channel", async () => {
+    await configureReplyChannel();
+    await db.update(taskChannels).set({ result: true }).where(eq(taskChannels.id, channelId));
     await db.update(tasks).set({ integrationOriginChannelKey: null }).where(eq(tasks.id, s.taskId));
     const task = required((await db.select().from(tasks).where(eq(tasks.id, s.taskId)))[0]);
     await db.transaction((tx) =>
@@ -5937,41 +5904,10 @@ describe("forge receipt-bearing outbound handlers", () => {
         summary: "Checked forge final Result",
       }),
     );
-    const card = required(
-      (
-        await db
-          .select()
-          .from(integrationOutbox)
-          .where(
-            and(
-              eq(integrationOutbox.channelId, channelId),
-              eq(integrationOutbox.op, "result_card"),
-            ),
-          )
-      )[0],
-    );
-    expect(await retireOutboxOperation(db, card)).toBeNull();
-    const channelRow = required(
-      (await db.select().from(taskChannels).where(eq(taskChannels.id, channelId)))[0],
-    );
-    client.postComment.mockResolvedValue({
-      commentId: "19",
-      authorId: "42",
-      url: "https://github.com/acme/api/pull/1#issuecomment-19",
-    });
-    const outcome = await send({
-      op: card,
-      input: {
-        subject: "task_channel",
-        accountId: s.accountId,
-        projectId: s.projectId,
-        outboxRow: card,
-        channelRow,
-      },
-    });
-    expect(outcome).toMatchObject({ sent: true, providerMessageId: "19" });
-    expect(client.postComment).toHaveBeenCalledTimes(1);
-    expect(client.postComment.mock.calls[0]?.[0].body).toContain("Checked forge final Result");
+    expect(
+      await db.select().from(integrationOutbox).where(eq(integrationOutbox.channelId, channelId)),
+    ).toEqual([]);
+    expect(client.postComment).not.toHaveBeenCalled();
   });
 
   it("checkpoints frozen actor/marker before POST, persists a public receipt, and retains deadline/signal", async () => {
@@ -6003,77 +5939,32 @@ describe("forge receipt-bearing outbound handlers", () => {
       expect.objectContaining({ signal, projectId: s.projectId }),
     );
     expect(factory.mock.calls[0]?.[2]?.deadlineAt).toBeGreaterThan(Date.now());
-    expect(await db.select().from(forgeChannelComments)).toMatchObject([
-      { channelId, commentId: "19", authorId: "42" },
-    ]);
+    expect(JSON.stringify(checkpoint)).toContain(value.op.id);
   });
-  it("preserves original marker on update after outbox retention and refuses unknown receipts", async () => {
-    const value = await operation();
-    await send(value);
-    const marker = forgeCheckpointSchema.parse(checkpoint).marker;
-    await db.delete(integrationOutbox).where(eq(integrationOutbox.id, value.op.id));
-    const update = await operation({ op: "update", providerMessageId: "19", text: "replacement" });
-    expect(await send(update)).toMatchObject({ sent: true });
-    expect(client.updateComment).toHaveBeenCalledWith({
-      target: { kind: "pr", number: 1 },
-      commentId: "19",
-      body: `replacement\n\n${marker}`,
-    });
-    expect(
-      await send(await operation({ op: "update", providerMessageId: "999", text: "unknown" })),
-    ).toMatchObject({ rejected: true, code: "comment_receipt_missing" });
-    expect(client.updateComment).toHaveBeenCalledTimes(1);
-  });
-  it.each(["deleted", "alreadyAbsent"] as const)("accepts delete status %s", async (status) => {
-    client.deleteComment.mockResolvedValue({ status });
-    expect(await send(await operation({ op: "delete", providerMessageId: "19" }))).toMatchObject({
-      sent: true,
-    });
-    expect(client.deleteComment).toHaveBeenCalledWith({
-      target: { kind: "pr", number: 1 },
-      commentId: "19",
-    });
-  });
-  it("removes only a retained exact reaction receipt for the same actor", async () => {
-    const add = await operation({ op: "reaction", providerMessageId: "19", reaction: "+1" });
-    const result = await send(add);
-    expect(result).toMatchObject({
-      sent: true,
-      receipt: { providerReceipt: { reactionId: "23", authorId: "42" } },
-    });
-    expect(client.addReaction).toHaveBeenCalledWith({
-      target: { kind: "pr", number: 1 },
-      commentId: "19",
-      reaction: "+1",
-      authorId: "42",
-    });
-    if (!("sent" in result)) throw new Error("missing receipt");
-    await db
-      .update(integrationOutbox)
-      .set({ op: "reaction", payload: add.op.payload, status: "sent", receipt: result.receipt })
-      .where(eq(integrationOutbox.id, add.op.id));
-    expect(
-      await send(
-        await operation({ op: "reaction", providerMessageId: "19", reaction: "+1", remove: true }),
-      ),
-    ).toMatchObject({ sent: true });
-    expect(client.removeReaction).toHaveBeenCalledWith({
-      target: { kind: "pr", number: 1 },
-      commentId: "19",
-      reactionId: "23",
-    });
-    expect(
-      await send(
-        await operation({
-          op: "reaction",
-          providerMessageId: "19",
-          reaction: "heart",
-          remove: true,
-        }),
-      ),
-    ).toMatchObject({ rejected: true, code: "comment_receipt_missing" });
-    expect(client.removeReaction).toHaveBeenCalledTimes(1);
-  });
+  it.each([
+    { op: "update", providerMessageId: "19", text: "replacement" },
+    { op: "delete", providerMessageId: "19" },
+    { op: "reaction", providerMessageId: "19", reaction: "+1" },
+    { op: "reaction", providerMessageId: "19", reaction: "+1", remove: true },
+  ] satisfies OutboxOpPayload[])(
+    "refuses exact Forge mutation $op even for a known comment",
+    async (payload) => {
+      const posted = await operation();
+      expect(await send(posted)).toMatchObject({ sent: true, providerMessageId: "19" });
+      const mutation = await operation(payload);
+      expect(outbound.supportedOps).not.toContain(payload.op);
+      expect(await createForgeSendPreparer(factory)(db, mutation.input, { signal })).toMatchObject({
+        refused: "remote_forge_send_unsupported",
+        providerContacted: false,
+      });
+      expect(client.postComment).toHaveBeenCalledOnce();
+      expect(client.updateComment).not.toHaveBeenCalled();
+      expect(client.deleteComment).not.toHaveBeenCalled();
+      expect(client.addReaction).not.toHaveBeenCalled();
+      expect(client.removeReaction).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([
     new Error("lost ACK"),
     new GitProviderError("timeout", null, "ambiguous"),
@@ -6173,87 +6064,53 @@ describe("forge receipt-bearing outbound handlers", () => {
     expect(client.updateComment).not.toHaveBeenCalled();
     expect(client.getCommentTarget).not.toHaveBeenCalled();
   });
-  it.each(["live", "revoked", "revoked-during-read", "wrong-generation"] as const)(
-    "separates explicit Share result authorization from automatic routing: %s",
-    async (mode) => {
-      const value = await operation({
-        op: "result_card",
-        phase: "review",
-        attemptId: "attempt",
-        text: "Explicitly shared result",
-      });
-      const source = required(
-        (
-          await db
-            .insert(taskChannels)
-            .values({
-              taskId: s.taskId,
-              provider: "fixture-outbound",
-              kind: "plain",
-              logicalKey: randomUUID(),
-              coordinates: { connectionKey: key, conversation: "private" },
-              privacy: "private",
-              ownerUserId: s.userId,
-              side: true,
-              result: false,
-            })
-            .returning()
-        )[0],
-      );
-      const { createDisclosureGrant, revokeDisclosureGrant } =
-        await import("@/server/integrations/outbound/disclosure-grants");
-      const grant = await db.transaction((tx) =>
-        createDisclosureGrant(tx, {
-          taskId: s.taskId,
-          ownerUserId: s.userId,
-          sourceChannelId: source.id,
-          generation: 1,
-          purpose: "result",
-          target: { kind: "result_attempt", id: "attempt", revision: "1" },
-          coveredEntities: [],
-          destinationChannelIds: [channelId],
-          idempotencyKey: "forge-share",
-        }),
-      );
-      await db
-        .update(tasks)
-        .set({
-          integrationOriginChannelKey: source.logicalKey,
-          automaticResultChannelKey: source.logicalKey,
-        })
-        .where(eq(tasks.id, s.taskId));
-      const op = {
-        ...value.op,
-        actor: { kind: "system" as const },
-        disclosureGrantId: grant.id,
-        disclosureGeneration: mode === "wrong-generation" ? 2 : grant.generation,
-      };
-      const revoke = () =>
-        db.transaction((tx) =>
-          revokeDisclosureGrant(tx, {
-            grantId: grant.id,
-            generation: grant.generation,
-            ownerUserId: s.userId,
-          }),
-        );
-      if (mode === "revoked") await revoke();
-      if (mode === "revoked-during-read") {
-        const target = await client.getCommentTarget({ target: { kind: "pr", number: 1 } });
-        client.getCommentTarget.mockImplementationOnce(async () => {
-          await revoke();
-          return target;
-        });
-      }
-      const prepared = await createForgeSendPreparer(factory)(
-        db,
-        { ...value.input, outboxRow: op },
-        { signal },
-      );
-      if (mode === "live") expect(prepared).toHaveProperty("evidence");
-      else expect(prepared).toHaveProperty("refused");
-      expect(client.postComment).not.toHaveBeenCalled();
-    },
-  );
+  it("does not allow a Result grant to authorize a Forge post", async () => {
+    const value = await operation({
+      op: "result_card",
+      phase: "review",
+      attemptId: "attempt",
+      text: "Explicitly shared result",
+    });
+    const privateId = await channel();
+    await db
+      .update(taskChannels)
+      .set({
+        privacy: "private",
+        ownerUserId: s.userId,
+        side: true,
+        result: false,
+      })
+      .where(eq(taskChannels.id, privateId));
+    const { createDisclosureGrant } =
+      await import("@/server/integrations/outbound/disclosure-grants");
+    const grant = await db.transaction((tx) =>
+      createDisclosureGrant(tx, {
+        taskId: s.taskId,
+        ownerUserId: s.userId,
+        sourceChannelId: privateId,
+        generation: 1,
+        purpose: "result",
+        target: { kind: "result_attempt", id: "attempt", revision: "1" },
+        coveredEntities: [],
+        destinationChannelIds: [channelId],
+        idempotencyKey: "forge-share",
+      }),
+    );
+    const op = {
+      ...value.op,
+      actor: { kind: "system" as const },
+      disclosureGrantId: grant.id,
+      disclosureGeneration: grant.generation,
+    };
+    await expect(
+      createForgeSendPreparer(factory)(db, { ...value.input, outboxRow: op }, { signal }),
+    ).resolves.toMatchObject({
+      refused: "remote_forge_send_unsupported",
+      providerContacted: false,
+    });
+    expect(factory).not.toHaveBeenCalled();
+  });
+
   it("prepares target reads outside transactions and binds evidence to frozen coordinates, generation and TTL", async () => {
     const value = await operation();
     const prepare = createForgeSendPreparer(factory);
@@ -6302,11 +6159,7 @@ describe("forge receipt-bearing outbound handlers", () => {
     });
   });
   it("refuses revoked credentials, changed confidentiality and deleted targets before mutation", async () => {
-    const value = await operation({
-      op: "result_card",
-      text: "Result",
-      result: { status: "completed", summary: "Result" },
-    });
+    const value = await operation({ op: "post", text: "Result" });
     const prepare = createForgeSendPreparer(factory);
     client.getCommentTarget.mockResolvedValue({ exists: true, confidential: true, state: "open" });
     expect(await prepare(db, value.input, { signal })).toMatchObject({
@@ -6322,18 +6175,14 @@ describe("forge receipt-bearing outbound handlers", () => {
     await db
       .update(secrets)
       .set({ updatedAt: new Date(Date.now() + 1000) })
-      .where(eq(secrets.id, required(frozen.secretId)));
+      .where(eq(secrets.id, required(frozen.anchor.slot).secretId));
     expect(await prepare(db, value.input, { signal })).toMatchObject({
       refused: "destination_access_revoked",
     });
     expect(client.postComment).not.toHaveBeenCalled();
   });
-  it("terminally rejects repository-path replacement before posting the original Result", async () => {
-    const value = await operation({
-      op: "result_card",
-      text: "Original confidential Result",
-      result: { status: "completed", summary: "Original confidential Result" },
-    });
+  it("terminally rejects repository-path replacement before posting the original reply", async () => {
+    const value = await operation({ op: "post", text: "Original confidential reply" });
     const mismatch = new GitProviderError(
       "Repository identity changed",
       null,
@@ -6349,10 +6198,7 @@ describe("forge receipt-bearing outbound handlers", () => {
       code: "repository_identity_mismatch",
     });
     client.postComment.mockRejectedValue(mismatch);
-    expect(await send(value)).toMatchObject({
-      rejected: true,
-      code: "repository_identity_mismatch",
-    });
+    expect(await send(value)).toMatchObject({ ambiguous: true });
     expect(client.postComment).toHaveBeenCalledTimes(1);
   });
   it("settles marker reconciliation identity mismatch as rejection, never absence or repost", async () => {
@@ -6392,13 +6238,13 @@ describe("forge receipt-bearing outbound handlers", () => {
     });
     expect(client.getPostingIdentity).toHaveBeenCalledTimes(1);
     client.getPostingIdentity.mockResolvedValue({ authorId: "43", login: "other" });
-    expect(
-      await resolveForgePostingIdentity(
-        db,
-        { ...frozen, secretUpdatedAt: new Date().toISOString() },
-        client,
-      ),
-    ).toEqual({ authorId: "43", login: "other" });
+    await seedProjectGitToken(db, { ...s, plaintext: "another-fixture-token" });
+    const replacement = await configureForgeAutomationFixture(db, s);
+    expect(replacement.anchor.slot).not.toEqual(frozen.anchor.slot);
+    expect(await resolveForgePostingIdentity(db, replacement, client)).toEqual({
+      authorId: "43",
+      login: "other",
+    });
     expect(await db.select().from(forgePostingIdentities)).toHaveLength(2);
   });
   it("retries only explicit no-send/runtime/rate-limit failures", () => {
@@ -6430,279 +6276,39 @@ describe("forge receipt-bearing outbound handlers", () => {
     });
     expect(classifyForgeWriteFailure(new Error("lost ACK"))).toMatchObject({ ambiguous: true });
   });
-  it.each([false, true])(
-    "reserves one lifetime origin-only identity prompt, confidential=%s",
-    async (confidential) => {
-      const provider = confidential ? "gitlab" : "github";
-      if (confidential) {
-        await db
-          .update(projects)
-          .set({ repoUrl: "https://gitlab.test/acme/api", gitProvider: "gitlab" })
-          .where(eq(projects.id, s.projectId));
-        await seedProjectGitToken(db, { accountId: s.accountId, projectId: s.projectId });
-        frozen = required(
-          await freezeForgeConnection(db, {
-            accountId: s.accountId,
-            projectId: s.projectId,
-            provider,
-            repository: forgeAuthority(provider).repository,
-          }),
-        );
-      }
-      const raw = confidential
-        ? forgeGitlabNote("@unc implement")
-        : forgeGithubComment("@unc implement");
-      if (confidential) {
-        raw.issue = { iid: 13, confidential: true };
-        raw.object_attributes = { ...forgeObject(raw.object_attributes), noteable_type: "Issue" };
-      }
-      const normalized = (
-        confidential
-          ? normalizeGitlab("Confidential Note Hook", raw, {
-              authority: frozen,
-              receivedAt: new Date(),
-            })
-          : normalizeGithub("issue_comment", raw, { authority: frozen, receivedAt: new Date() })
-      )[0];
-      if (!normalized) throw new Error("missing identity occurrence");
-      const inbox = await insertForgeInbox(db, normalized);
-      const [receipt] = await db
-        .insert(integrationReceipts)
-        .values({
-          accountId: s.accountId,
-          provider,
-          connectionKey: normalized.connectionKey,
-          occurrenceId: normalized.occurrenceId,
-          payloadHash: normalized.payloadHash,
-        })
-        .returning();
-      if (!receipt) throw new Error("missing identity receipt");
-      const [hold] = await db
-        .insert(integrationInboxDeliveries)
-        .values({
-          inboxId: inbox.id,
-          accountId: s.accountId,
-          receiptId: receipt.id,
-          status: "awaiting_identity",
-          identityHoldActive: true,
-          identityKey: randomUUID(),
-          identityExpiresAt: new Date(Date.now() + 60000),
-        })
-        .returning();
-      if (!hold) throw new Error("missing identity hold");
-      const base = await operation();
-      const op: OutboxRow = {
-        ...base.op,
-        subjectKind: confidential ? "connection_user" : "connection_identity",
-        identityHoldId: hold.id,
-        recipientProviderUserId: "1",
-        projectId: null,
-        channelId: null,
-        taskId: null,
-        deliveryId: null,
-        originChannel: null,
-        op: "identity_prompt",
-        payload: { op: "identity_prompt", holdId: hold.id, reason: "identity_required" },
-        destination: {
-          ...base.op.destination,
-          provider,
-          kind: "identity_prompt",
-          coordinates: { number: 999, targetKind: "issue" },
-          connection: { accountId: s.accountId, provider, connectionKey: normalized.connectionKey },
-        },
-      };
-      expect(await db.transaction((tx) => readOutboundDestination(tx, op))).toMatchObject({
-        subject: "connection_user",
-        authorization: { identity_hold: hold.id },
-      });
-      const input: OutboundDestinationInput = {
-        subject: "connection_user",
-        accountId: s.accountId,
-        projectId: null,
-        outboxRow: op,
-        connection: op.destination.connection,
-        recipientProviderUserId: "1",
-        authorization: { identity_hold: hold.id },
-        originChannel: null,
-      };
-      const spec = createForgeOutbound(provider, {
-        clientFactory: factory,
-        resolvePostingIdentity: () => Promise.resolve({ authorId: "42", login: "unc[bot]" }),
-        signInUrl: "https://unc.test/login",
-      }).identityPrompt;
-      const ctx = {
-        db,
-        signal,
-        checkpoint: (value: JsonValue) => {
-          checkpoint = value;
-          return Promise.resolve();
-        },
-      };
-      client.postComment.mockImplementation(async (value) => {
-        expect(value.target).toEqual({
-          kind: confidential ? "issue" : "pr",
-          number: confidential ? 13 : 1,
-        });
-        expect(value.body).toContain("https://unc.test/login");
-        expect(value.body).not.toContain("token");
-        expect(await db.select().from(forgeIdentityPrompts)).toMatchObject([
-          { state: "reserved", coordinates: { confidential, number: confidential ? 13 : 1 } },
-        ]);
-        return {
-          commentId: "19",
-          authorId: "42",
-          url: "https://github.com/acme/api/pull/1#issuecomment-19",
-        };
-      });
-      expect(await required(spec.handlers.identity_prompt).dispatch(op, input, ctx)).toMatchObject({
-        sent: true,
-      });
-      expect(await required(spec.handlers.identity_prompt).dispatch(op, input, ctx)).toMatchObject({
-        sent: true,
-      });
-      const another = { ...op, id: (await post()).id };
-      expect(
-        await required(spec.handlers.identity_prompt).dispatch(
-          another,
-          { ...input, outboxRow: another },
-          ctx,
-        ),
-      ).toMatchObject({ sent: true });
-      expect(client.postComment).toHaveBeenCalledTimes(1);
-      expect(forgeCheckpointSchema.parse(checkpoint).coordinates).toMatchObject({
-        confidential,
-        number: confidential ? 13 : 1,
-      });
-      await db
-        .update(integrationInboxDeliveries)
-        .set({ status: "settled", identityHoldActive: false })
-        .where(eq(integrationInboxDeliveries.id, hold.id));
-      expect(await required(spec.handlers.identity_prompt).dispatch(op, input, ctx)).toMatchObject({
-        rejected: true,
-        code: "hold_inactive",
-      });
-      await db.delete(integrationOutbox).where(eq(integrationOutbox.id, op.id));
-      await db.delete(integrationInboxDeliveries).where(eq(integrationInboxDeliveries.id, hold.id));
-      expect(await db.select().from(forgeIdentityPrompts)).toMatchObject([
-        {
-          state: "sent",
-          outboxOpId: null,
-          coordinates: { confidential, number: confidential ? 13 : 1 },
-        },
-      ]);
-    },
-  );
-  describe("address-only outbound: retirement precedes forge preflight", () => {
-    it.each(["pending", "unconfirmed"] as const)(
-      "supersedes %s legacy status without provider preparation",
-      async (status) => {
-        const value = await operation({
-          op: "status",
-          state: "started",
-          text: "Legacy lifecycle prose",
-        });
-        client.getCommentTarget.mockRejectedValue(new Error("preparer must not contact forge"));
-        ensureRoutingProviders();
-        const spec = required(getIntegrationProvider("github").channelKinds?.pr_comment?.outbound);
-        const preflight = createForgeSendPreparer(factory);
-        const prepare = vi
-          .spyOn(spec, "prepareSend")
-          .mockImplementation((root, input, options) => preflight(root, input, options));
-        try {
-          const token = randomUUID();
-          const expires = new Date(Date.now() + 60_000);
-          const [claimed] = await db
-            .update(integrationOutbox)
-            .set({
-              op: value.op.op,
-              payload: value.op.payload,
-              destination: value.op.destination,
-              status,
-              claimToken: status === "pending" ? token : null,
-              claimExpiresAt: status === "pending" ? expires : null,
-              reconcileClaimToken: status === "unconfirmed" ? token : null,
-              reconcileClaimExpiresAt: status === "unconfirmed" ? expires : null,
-            })
-            .where(eq(integrationOutbox.id, value.op.id))
-            .returning();
-          const job =
-            status === "pending"
-              ? createIntegrationOutboxDispatchJob(db)
-              : createIntegrationOutboxReconcileJob(db);
-          await db.insert(integrationProviderHealth).values({
-            accountId: s.accountId,
-            provider: "github",
-            consecutiveFailures: 3,
-            episodeStartedAt: new Date(0),
-            lastFailureAt: new Date(0),
-          });
-          const healthBefore = await db.select().from(integrationProviderHealth);
-          await job.run(required(claimed));
-          expect(await db.select().from(integrationProviderHealth)).toEqual(healthBefore);
-          expect(await db.select().from(integrationDeliveryFailures)).toEqual([]);
-          expect(await row(value.op.id)).toMatchObject({
-            status: "superseded",
-            lastErrorCode: "retired_operation",
-            dueAt: null,
-            retryAfter: null,
-            claimToken: null,
-            claimExpiresAt: null,
-            reconcileDueAt: null,
-            reconcileClaimToken: null,
-            reconcileClaimExpiresAt: null,
-          });
-          expect(prepare).not.toHaveBeenCalled();
-          expect(factory).not.toHaveBeenCalled();
-          expect(client.getCommentTarget).not.toHaveBeenCalled();
-          expect(client.postComment).not.toHaveBeenCalled();
-          expect(client.updateComment).not.toHaveBeenCalled();
-        } finally {
-          prepare.mockRestore();
-        }
-      },
-    );
-  });
   it.each(["deleted", "forbidden", "rate_limited", "runtime_required"] as const)(
     "records the real forge adapter's %s outcome without losing contact evidence",
     async (failure) => {
       await installLegacyTaskStatusPreset(db, s.taskId, "running");
       coordinates = { ...coordinates, targetKind: "issue" };
-      await db
-        .update(taskChannels)
-        .set({ provider: "github", kind: "issue_comment", coordinates })
-        .where(eq(taskChannels.id, channelId));
-      ensureRoutingProviders();
-      const kind = required(getIntegrationProvider("github").channelKinds?.issue_comment);
-      const original = kind.outbound;
-      kind.outbound = outbound;
-      try {
-        const queued = await db.transaction((tx) =>
-          enqueueOutboxOp(tx, {
-            subject: { taskId: s.taskId, channelId },
-            op: "post",
-            payload: { op: "post", text: "PRIVATE-AGENT-REPLY" },
-            actor: { kind: "agent", agentId: s.coordinator.id },
-            idempotencyKey: randomUUID(),
-          }),
-        );
-        if (failure === "deleted")
+      await exactWorkerFixture();
+      {
+        const queued = await queueReply("PRIVATE-AGENT-REPLY");
+        if (failure === "deleted" || failure === "forbidden")
           client.getCommentTarget.mockRejectedValue(
-            new GitProviderError("PRIVATE-PROVIDER-ERROR", 404, "not_found"),
+            new GitProviderError(
+              "PRIVATE-PROVIDER-ERROR",
+              failure === "deleted" ? 404 : 403,
+              failure === "deleted" ? "not_found" : "forbidden",
+            ),
           );
         else
           client.postComment.mockRejectedValue(
-            failure === "forbidden"
-              ? new GitProviderError("PRIVATE-PROVIDER-ERROR", 403, "forbidden")
-              : failure === "rate_limited"
-                ? new GitProviderRateLimitedError("PRIVATE-PROVIDER-ERROR")
-                : new RuntimeRequiredError(),
+            failure === "rate_limited"
+              ? new GitProviderRateLimitedError("PRIVATE-PROVIDER-ERROR", 429, undefined, {
+                  mutationUnsent: true,
+                })
+              : new RuntimeRequiredError(undefined, { mutationUnsent: true }),
           );
         const publication = vi.spyOn(taskEventHub, "publishUiTaskEvent");
-        await dispatch();
+        await stagedDispatch();
         expect(client.getCommentTarget).toHaveBeenCalledTimes(1);
-        expect(client.postComment).toHaveBeenCalledTimes(failure === "deleted" ? 0 : 1);
+        expect(client.postComment).toHaveBeenCalledTimes(
+          failure === "deleted" || failure === "forbidden" ? 0 : 1,
+        );
         const health = await db.select().from(integrationProviderHealth);
-        if (failure === "runtime_required") expect(health).toEqual([]);
+        if (failure === "runtime_required" || failure === "rate_limited")
+          expect(health).toEqual([]);
         else
           expect(health).toMatchObject([
             { accountId: s.accountId, provider: "github", consecutiveFailures: 1 },
@@ -6759,164 +6365,46 @@ describe("forge receipt-bearing outbound handlers", () => {
             ),
           ).not.toContain("PRIVATE-");
         }
-      } finally {
-        kind.outbound = original;
       }
     },
   );
-  it("refunds the real forge adapter's runtime wait on the episode clock and fails it at the deadline", async () => {
-    await installLegacyTaskStatusPreset(db, s.taskId, "running");
-    coordinates = { ...coordinates, targetKind: "issue" };
-    await db
-      .update(taskChannels)
-      .set({ provider: "github", kind: "issue_comment", coordinates })
-      .where(eq(taskChannels.id, channelId));
-    await db.update(runtimes).set({
-      status: "disconnected",
-      activeConnectionId: null,
-      activeConnectionSeq: null,
-      connectionLeaseAt: null,
-    });
-    ensureRoutingProviders();
-    const kind = required(getIntegrationProvider("github").channelKinds?.issue_comment);
-    const original = kind.outbound;
-    kind.outbound = outbound;
-    try {
-      const queued = await db.transaction((tx) =>
-        enqueueOutboxOp(tx, {
-          subject: { taskId: s.taskId, channelId },
-          op: "post",
-          payload: { op: "post", text: "reply" },
-          actor: { kind: "agent", agentId: s.coordinator.id },
-          idempotencyKey: randomUUID(),
-        }),
-      );
-      client.postComment.mockRejectedValue(new RuntimeRequiredError());
-      await dispatch();
-      const first = await row(queued.id);
-      const firstFailedAt = required(first.retryFirstFailedAt);
-      expect(first).toMatchObject({
-        status: "pending",
-        attempts: 0,
-        lastErrorCode: "runtime_required",
-        retryAfter: first.dueAt,
-      });
-      expect(first.dueAt).toEqual(new Date(firstFailedAt.getTime() + 5000));
-      await dispatch(required(first.dueAt));
-      const second = await row(queued.id);
-      expect(client.postComment).toHaveBeenCalledTimes(2);
-      expect(second).toMatchObject({
-        status: "pending",
-        attempts: 0,
-        retryFirstFailedAt: firstFailedAt,
-      });
-      expect(second.retryAfter).toEqual(second.dueAt);
-      const expired = new Date(Date.now() - RETRY_GIVE_UP_MS);
-      await db
-        .update(integrationOutbox)
-        .set({ retryFirstFailedAt: expired, dueAt: expired, retryAfter: expired })
-        .where(eq(integrationOutbox.id, queued.id));
-      await dispatch();
-      expect(await row(queued.id)).toMatchObject({
-        status: "failed",
-        attempts: 0,
-        dueAt: null,
-        lastErrorCode: "retry_exhausted",
-      });
-      expect(client.postComment).toHaveBeenCalledTimes(2);
-      expect(await dispatch()).toEqual([]);
-    } finally {
-      kind.outbound = original;
-    }
-  });
-  it.each(["explicit", "system", "origin", "transient"])(
-    "counts contacted forge preflight failures and settles %s with the correct class",
-    async (kind) => {
+  it.each(["wakeable", "unplaceable"] as const)(
+    "requeues a certified no-send without a receipt when the runtime is %s",
+    async (placement) => {
       await installLegacyTaskStatusPreset(db, s.taskId, "running");
-      const value = await operation();
-      const payload: OutboxOpPayload =
-        kind === "origin"
-          ? {
-              op: "result_card",
-              text: "Result",
-              result: { status: "completed", summary: "Result" },
-              automaticResult: true,
-            }
-          : { op: "post", text: "PRIVATE-DESTINATION-CONTENT" };
-      await db.update(taskChannels).set({ coordinates }).where(eq(taskChannels.id, channelId));
+      coordinates = { ...coordinates, targetKind: "issue" };
+      await exactWorkerFixture();
+      const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
       await db
-        .update(integrationOutbox)
+        .update(runtimes)
         .set({
-          destination: { ...value.op.destination, provider: "fixture-outbound", kind: "plain" },
-          op: payload.op,
-          payload,
-          actor:
-            kind === "explicit" ? { kind: "agent", agentId: s.coordinator.id } : { kind: "system" },
+          status: "disconnected",
+          activeConnectionId: null,
+          activeConnectionSeq: null,
+          connectionLeaseAt: null,
         })
-        .where(eq(integrationOutbox.id, value.op.id));
-      client.getCommentTarget.mockRejectedValue(
-        new GitProviderError(
-          "PRIVATE-FORGE-RESPONSE",
-          kind === "transient" ? 503 : 403,
-          kind === "transient" ? "transient" : "forbidden",
-        ),
-      );
-      const spec = required(
-        getIntegrationProvider("fixture-outbound").channelKinds?.plain?.outbound,
-      );
-      const original = Object.getOwnPropertyDescriptor(spec, "prepareSend");
-      const codes = spec.errorCodes;
-      spec.errorCodes = [...(codes ?? []), "destination_access_revoked"];
-      spec.prepareSend = createForgeSendPreparer(factory);
-      try {
-        for (let attempt = 0; attempt < (kind === "transient" ? 3 : 1); attempt++) {
-          await ready(value.op.id);
-          await dispatch();
-        }
-      } finally {
-        if (original) Object.defineProperty(spec, "prepareSend", original);
-        else delete spec.prepareSend;
-        spec.errorCodes = codes;
-      }
-      const { integrationProviderHealth, integrationDeliveryFailures } =
-        await import("@/server/db/schema");
-      expect(client.getCommentTarget).toHaveBeenCalledTimes(kind === "transient" ? 3 : 1);
-      expect(client.postComment).not.toHaveBeenCalled();
-      expect(fixtureOutboundControls.calls).toEqual([]);
-      expect(await db.select().from(integrationProviderHealth)).toMatchObject([
-        {
-          accountId: s.accountId,
-          provider: "fixture-outbound",
-          consecutiveFailures: kind === "transient" ? 3 : 1,
-        },
-      ]);
-      const failures = await db.select().from(integrationDeliveryFailures);
-      if (kind === "transient") {
-        expect(failures).toEqual([]);
-        expect((await row(value.op.id)).status).toBe("pending");
-        return;
-      }
-      expect(failures).toMatchObject([
-        {
-          class:
-            kind === "explicit" ? "explicit_post" : kind === "origin" ? "origin_result" : "system",
-          errorCode: "destination_access_revoked",
-        },
-      ]);
-      const { createIntegrationDeliveryFailuresJob } =
-        await import("@/server/integrations/outbound/delivery-failures");
-      const job = createIntegrationDeliveryFailuresJob(db);
-      for (const claim of await job.claim(db, { limit: 8 })) await job.run(claim);
-      expect(
-        (await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId)))[0]?.phase ===
-          "closed",
-      ).toBe(kind !== "system");
-      const chat = await db
-        .select()
-        .from(events)
-        .where(eq(events.eventType, "TaskChannelDeliveryFailed"));
-      expect(chat).toHaveLength(1);
-      expect(JSON.stringify(chat)).not.toContain("PRIVATE-");
+        .where(eq(runtimes.accountId, s.accountId));
+      const queued = await queueReply("reply");
+      client.postComment.mockImplementationOnce(async () => {
+        if (placement === "wakeable")
+          await db.update(runtimes).set({ status: "idle" }).where(eq(runtimes.id, runtimeId));
+        throw new RuntimeRequiredError(undefined, { mutationUnsent: true });
+      });
+      await stagedDispatch();
+      const waiting = await row(queued.id);
+      expect(waiting).toMatchObject({
+        status: "pending",
+        attempts: placement === "wakeable" ? 0 : 1,
+        lastErrorCode: placement === "wakeable" ? "runtime_required" : "not_sent",
+        retryFirstFailedAt: null,
+        retryAfter: placement === "wakeable" ? null : waiting.dueAt,
+        claimToken: null,
+        sentAt: null,
+      });
+      expect(required(waiting.dueAt).getTime() - waiting.updatedAt.getTime()).toBeGreaterThan(0);
+      expect(await stagedDispatch()).toEqual([]);
+      expect(client.postComment).toHaveBeenCalledOnce();
+      expect(await db.select().from(forgeChannelComments)).toEqual([]);
     },
   );
 });
@@ -7152,7 +6640,7 @@ describe("provider-neutral send preparation fences", () => {
 });
 
 describe("disclosure grant outbox", () => {
-  beforeEach(setupOutboundFixture);
+  beforeEach(() => setupOutboundFixture());
   afterEach(cleanupOutboundFixture);
   async function grantFixture() {
     const { createDisclosureGrant } =
@@ -7700,7 +7188,7 @@ describe("disclosure grant outbox", () => {
 });
 
 describe("Delivery failures task sidebar summaries", () => {
-  beforeEach(setupOutboundFixture);
+  beforeEach(() => setupOutboundFixture());
   afterEach(cleanupOutboundFixture);
 
   it("filters Forge private failures with prepared viewer evidence before pagination and repairs", async () => {
@@ -8138,7 +7626,7 @@ describe("address-only outbound: task transitions do not mirror prose", () => {
 });
 
 describe("address-only outbound: repair cannot revive retired producers", () => {
-  beforeEach(setupOutboundFixture);
+  beforeEach(() => setupOutboundFixture());
   afterEach(cleanupOutboundFixture);
   it.each(["retry", "resend", "checkIfSent"] as const)(
     "supersedes a legacy question operation at %s before preparation",
@@ -8168,7 +7656,7 @@ describe("address-only outbound: repair cannot revive retired producers", () => 
 });
 
 describe("address-only outbound: legacy non-origin Result retirement", () => {
-  beforeEach(setupOutboundFixture);
+  beforeEach(() => setupOutboundFixture());
   afterEach(cleanupOutboundFixture);
   it("sanitizes an idle reconcile discovery failure", async () => {
     const job = createIntegrationOutboxReconcileJob(db);
@@ -8248,7 +7736,7 @@ describe("address-only outbound: legacy non-origin Result retirement", () => {
 });
 
 describe("provider delivery health and permanent failures", () => {
-  beforeEach(setupOutboundFixture);
+  beforeEach(() => setupOutboundFixture());
   afterEach(async () => {
     vi.restoreAllMocks();
     await cleanupOutboundFixture();

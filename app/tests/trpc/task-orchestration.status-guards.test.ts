@@ -1,9 +1,14 @@
-import { createHmac } from "node:crypto";
-import { encryptAppSecret } from "@/server/app-secrets";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
 import { GitProviderError } from "@/server/git/errors";
-import { repositoryScopeKey } from "@/server/external-failure";
-import { insertProjectRemote } from "@/server/git/project-remotes";
+import { pinnedKey, pinnedPrCauseCoordinates } from "@/server/engine/results/pinned-pr-key";
+import { requireRemoteSelection } from "@/server/git/remote-connection";
+import { REQUEST_KEY } from "@/server/integrations/forge/machine-inbox";
+import {
+  defaultProjectRemote,
+  insertProjectRemote,
+  retireProjectRemote,
+  setDefaultProjectRemote,
+} from "@/server/git/project-remotes";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
@@ -15,7 +20,7 @@ import { updateTaskPolicy } from "../helpers/fixtures";
  * version-free exact task action, closes through the terminal lifecycle writer,
  * and replays an already committed command without firing cleanup twice.
  */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi, onTestFinished } from "vitest";
 import { and, eq, inArray } from "drizzle-orm";
 import {
   events,
@@ -35,14 +40,14 @@ import {
   resultAttempts,
   resultItems,
   runtimes,
-  secrets,
+  integrationInbox,
   taskEffects,
   taskStates,
   tasks,
 } from "@/server/db/schema";
 import { ulid } from "ulid";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
-import { scaffoldTask } from "../helpers/fixtures";
+import { attachFixtureRepository, scaffoldTask } from "../helpers/fixtures";
 import { acceptConversationResult, submitConversationResult } from "../helpers/result-fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { markRuntimeReady, registerStubRuntimeSocket } from "@/server/runtime/connection";
@@ -53,13 +58,6 @@ vi.mock("@/server/engine/worktree-cleanup", async () => {
     "@/server/engine/worktree-cleanup",
   );
   return { ...actual, cleanupTaskWorktrees: vi.fn(() => Promise.resolve()) };
-});
-
-vi.mock("@/server/git/provider", async () => {
-  const actual =
-    await vi.importActual<typeof import("@/server/git/provider")>("@/server/git/provider");
-  vi.spyOn(actual, "createGitProviderForProject").mockImplementation(vi.fn());
-  return actual;
 });
 
 vi.mock("@/server/runtime/connection", async (importOriginal) => {
@@ -122,7 +120,7 @@ import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestratio
 import { reopenCompletedTaskForAgent } from "@/server/engine/review";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
-import { createGitProviderForProject, RuntimeGitProvider } from "@/server/git/provider";
+import { RuntimeGitProvider } from "@/server/git/provider";
 import type { PullRequestStatus } from "@/server/git/provider-types";
 import {
   ingestProviderTerminalEvent,
@@ -153,6 +151,7 @@ import {
   FIXTURE_GIT_ROUTE,
   seedPinnedGithubCredential,
   seedVerifiedGitCoordinator,
+  verifiedGitExecution,
 } from "../helpers/verified-git-execution";
 
 beforeEach(() => {
@@ -160,6 +159,28 @@ beforeEach(() => {
   vi.mocked(cleanupTaskWorktrees).mockClear();
   vi.mocked(sendRuntimeCommand).mockClear();
 });
+
+function mockForgeCalls({
+  getPullRequestStatus,
+  updatePullRequest,
+}: Partial<Pick<RuntimeGitProvider, "getPullRequestStatus" | "updatePullRequest">>) {
+  if (getPullRequestStatus) {
+    const read = vi
+      .spyOn(RuntimeGitProvider.prototype, "getPullRequestStatus")
+      .mockImplementation(getPullRequestStatus);
+    onTestFinished(() => {
+      read.mockRestore();
+    });
+  }
+  if (updatePullRequest) {
+    const update = vi
+      .spyOn(RuntimeGitProvider.prototype, "updatePullRequest")
+      .mockImplementation(updatePullRequest);
+    onTestFinished(() => {
+      update.mockRestore();
+    });
+  }
+}
 
 function buildCtx(db: TestDb, s: Awaited<ReturnType<typeof scaffoldTask>>) {
   return {
@@ -630,9 +651,8 @@ async function seedPublishedReview(
 ) {
   const { repoUrl, forgeRepoId } = pinned ?? {
     repoUrl: "https://github.com/o/r",
-    forgeRepoId: "7",
+    forgeRepoId: "123",
   };
-  if (!pinned) await db.update(projects).set({ forgeRepoId }).where(eq(projects.id, s.projectId));
   const prUrl = `${repoUrl}/pull/91`;
   const branch = "archive-merged-91";
   await updateTaskPolicy(db, s.taskId, {
@@ -640,6 +660,7 @@ async function seedPublishedReview(
     resultRequirement: "required",
     validationEffort: "off",
   });
+  if (!pinned) await seedVerifiedGitCoordinator(db, s);
   await db.update(agents).set({ branchName: branch }).where(eq(agents.id, s.coordinator.id));
   const sourceArtifactId = ulid();
   await db.insert(artifacts).values({
@@ -730,21 +751,24 @@ async function seedPublishedReview(
 
 describe("ordinary Archive on a non-default pinned repository", () => {
   it.each([
-    ["completes and replays with the scalar default", true, "valid"],
-    ["completes and replays without scalar Git configuration", false, "valid"],
-    ["settles an advanced head without scalar Git configuration", false, "advanced head"],
-    ["settles an advanced head despite a blocked scalar default", true, "advanced head"],
+    ["completes and replays with a sibling default", true, "valid"],
+    ["completes and replays with the pinned default", false, "valid"],
+    ["settles an advanced head with the pinned default", false, "advanced head"],
+    ["settles an advanced head despite a blocked sibling default", true, "advanced head"],
     ["does not guess between publications for an unproven advanced head", false, "ambiguous"],
     ["refuses the same PR number from the default repository", true, "wrong repository"],
     ["refuses stale merge evidence after the task is repinned", false, "repinned"],
-  ] as const)("%s", async (_label, scalarDefault, evidence) => {
+  ] as const)("%s", async (_label, siblingDefault, evidence) => {
     const { db, pglite } = await createTestDatabase();
     const retentionDays = 3;
     const getStatus = vi.spyOn(RuntimeGitProvider.prototype, "getPullRequestStatus");
-    vi.mocked(createGitProviderForProject).mockClear();
     try {
-      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
-      const repoA = { repoUrl: FIXTURE_GIT_ROUTE.repoUrl, forgeRepoId: "7" };
+      const s = await scaffoldTask(db, {
+        withWorker: false,
+        coordinatorState: "working",
+        repository: false,
+      });
+      const repoA = { repoUrl: FIXTURE_GIT_ROUTE.repoUrl, forgeRepoId: "123" };
       const repoB = { repoUrl: "https://github.com/o/secondary", forgeRepoId: "42" };
       const common = {
         accountId: s.accountId,
@@ -764,15 +788,20 @@ describe("ordinary Archive on a non-default pinned repository", () => {
       expect(a).toMatchObject({ state: "attached", isDefault: true });
       expect(b).toMatchObject({ state: "attached", isDefault: false });
       await seedPinnedGithubCredential(db, s.accountId, [a, b]);
-      await seedVerifiedGitCoordinator(db, s, {
-        repoUrl: repoB.repoUrl,
-        verifiedOwner: { ...FIXTURE_GIT_ROUTE.verifiedOwner, repositoryId: repoB.forgeRepoId },
-      });
+      await db
+        .update(agents)
+        .set(
+          verifiedGitExecution(s.projectId, {
+            repoUrl: repoB.repoUrl,
+            verifiedOwner: { ...FIXTURE_GIT_ROUTE.verifiedOwner, repositoryId: repoB.forgeRepoId },
+          }),
+        )
+        .where(eq(agents.id, s.coordinator.id));
       await db
         .update(tasks)
         .set({ remoteId: b.id, baseBranch: "main" })
         .where(eq(tasks.id, s.taskId));
-      // Publication evidence is historical and keeps B's identity across scalar changes.
+      // Publication evidence retains repository B across default changes.
       let { attempt, status } = await seedPublishedReview(db, s, repoB);
       if (evidence === "ambiguous") {
         await db
@@ -803,39 +832,19 @@ describe("ordinary Archive on a non-default pinned repository", () => {
       const publication = publications.find((p) => p.attemptId === attempt.attemptId);
       if (!publication) throw new Error("Missing archive publication");
       const lastPublishedAt = Math.max(...publications.map((p) => p.createdAt.getTime()));
-      await db
-        .update(projects)
-        .set(
-          scalarDefault
-            ? { ...repoA, gitProvider: "github", defaultBranch: "main" }
-            : { repoUrl: null, forgeRepoId: null, gitProvider: null, defaultBranch: null },
-        )
-        .where(eq(projects.id, s.projectId));
-      if (evidence === "advanced head" && scalarDefault) {
-        const [projectToken] = await db
-          .select({ id: secrets.id })
-          .from(secrets)
-          .where(
-            and(
-              eq(secrets.scope, "project"),
-              eq(secrets.scopeId, s.projectId),
-              eq(secrets.name, "git_token"),
-            ),
-          );
-        if (!projectToken) throw new Error("Missing scalar repository token");
+      if (!siblingDefault) await db.transaction((tx) => setDefaultProjectRemote(tx, b));
+      if (evidence === "advanced head" && siblingDefault) {
+        const { anchor } = await requireRemoteSelection(
+          db,
+          { accountId: s.accountId, projectId: s.projectId, remoteId: a.id },
+          "publication",
+        );
         const blockedAt = new Date(lastPublishedAt);
         await db.insert(externalFailureCauses).values({
+          ...pinnedPrCauseCoordinates(anchor),
           id: ulid(),
-          accountId: s.accountId,
           projectId: s.projectId,
-          system: "github",
-          scopeKey: repositoryScopeKey({
-            provider: "github",
-            repoUrl: repoA.repoUrl,
-            repoId: repoA.forgeRepoId,
-          }),
-          workKind: "provider_merge_reconcile:getPullRequest",
-          credentialKey: `pat:${projectToken.id}`,
+          workKind: "forge_publish:getPullRequest",
           disposition: "access",
           blockedAt,
           firstFailedAt: blockedAt,
@@ -914,7 +923,6 @@ describe("ordinary Archive on a non-default pinned repository", () => {
       const assertRead = () => {
         expect(getStatus).toHaveBeenCalledExactlyOnceWith({ number: 91 });
         expect(reads).toEqual([{ accountId: s.accountId, provider: "github", ...repoB }]);
-        expect(createGitProviderForProject).not.toHaveBeenCalled();
         expect(
           vi
             .mocked(sendRuntimeCommand)
@@ -1092,7 +1100,7 @@ describe("updateStatus on a merged pull request", () => {
       accountId: s.accountId,
       provider: "github",
       host: "github.com",
-      repoId: "7",
+      repoId: "123",
       taskId: s.taskId,
       kind: "pr_open",
       ownerKey: "archive-published-request",
@@ -1109,8 +1117,8 @@ describe("updateStatus on a merged pull request", () => {
           id: status.id,
           number: status.number,
           url: status.webUrl,
-          sourceRepositoryId: "7",
-          targetRepositoryId: "7",
+          sourceRepositoryId: "123",
+          targetRepositoryId: "123",
         },
       },
     });
@@ -1121,22 +1129,26 @@ describe("updateStatus on a merged pull request", () => {
     "verifies only the PR's original repository: %s",
     async (scenario) => {
       const { db, pglite } = await createTestDatabase();
-      const factory = vi.mocked(createGitProviderForProject);
-      factory.mockClear();
+      const liveStatus = vi.spyOn(RuntimeGitProvider.prototype, "getPullRequestStatus");
+      onTestFinished(() => {
+        liveStatus.mockRestore();
+      });
       try {
         const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
         const { status } = await seedPublishedReview(db, s);
         if (scenario !== "artifact repoint") await retainOnlyPublication(db, s, status);
         const otherUrl =
           scenario === "publication replacement"
-            ? "https://github.com/o/r"
+            ? "https://github.com/o/replacement"
             : "https://github.com/o/b";
-        const originalStatus = vi.fn().mockResolvedValue({
-          ...status,
-          state: "merged",
-          mergeCommitSha: "d".repeat(40),
-          mergedAt: new Date(Date.now() + 60_000).toISOString(),
-        });
+        const originalStatus = vi
+          .fn<RuntimeGitProvider["getPullRequestStatus"]>()
+          .mockResolvedValue({
+            ...status,
+            state: "merged",
+            mergeCommitSha: "d".repeat(40),
+            mergedAt: new Date(Date.now() + 60_000).toISOString(),
+          });
         const replacementStatus = vi.fn().mockResolvedValue({
           ...status,
           id: "191",
@@ -1144,11 +1156,15 @@ describe("updateStatus on a merged pull request", () => {
           sourceRepositoryId: "8",
           targetRepositoryId: "8",
         });
-        await db
-          .update(projects)
-          .set({ repoUrl: otherUrl, forgeRepoId: "8" })
-          .where(eq(projects.id, s.projectId));
-        factory.mockReturnValue({ getPullRequestStatus: replacementStatus } as never);
+        const original = await defaultProjectRemote(db, s);
+        if (!original) throw new Error("Missing original fixture remote");
+        const sibling = await attachFixtureRepository(db, s, {
+          repoUrl: otherUrl,
+          forgeRepoId: "8",
+          name: "replacement",
+        });
+        await db.update(tasks).set({ remoteId: sibling.id }).where(eq(tasks.id, s.taskId));
+        liveStatus.mockImplementation(replacementStatus);
         const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
         const input = {
           projectId: s.projectId,
@@ -1158,22 +1174,21 @@ describe("updateStatus on a merged pull request", () => {
         await expect(caller.updateStatus(input)).rejects.toMatchObject({
           code: "PRECONDITION_FAILED",
         });
-        expect(factory).not.toHaveBeenCalled();
+        expect(liveStatus).not.toHaveBeenCalled();
         expect(replacementStatus).not.toHaveBeenCalled();
         expect(await resolveTaskState(db, s.taskId)).toMatchObject({ phase: "assess" });
         expect(await projectReceipts(db, s.projectId)).toEqual([]);
 
-        await db
-          .update(projects)
-          .set({ repoUrl: "https://github.com/o/r", forgeRepoId: "7" })
-          .where(eq(projects.id, s.projectId));
-        factory.mockReturnValue({ getPullRequestStatus: originalStatus } as never);
-        await expect(caller.updateStatus(input)).resolves.toMatchObject({ outcome: "success" });
-        expect(factory.mock.calls[0]?.[1].expectedRepository).toMatchObject({
-          provider: "github",
-          forgeRepoId: "7",
-          repoUrl: "https://github.com/o/r",
+        await db.update(tasks).set({ remoteId: original.id }).where(eq(tasks.id, s.taskId));
+        liveStatus.mockImplementation(function (this: RuntimeGitProvider, ...args) {
+          expect(this.repository).toMatchObject({
+            provider: "github",
+            forgeRepoId: "123",
+            repoUrl: "https://github.com/o/r",
+          });
+          return originalStatus(...args);
         });
+        await expect(caller.updateStatus(input)).resolves.toMatchObject({ outcome: "success" });
         expect(originalStatus).toHaveBeenCalledExactlyOnceWith({ number: status.number });
       } finally {
         await destroyTestDatabase(pglite);
@@ -1200,7 +1215,7 @@ describe("updateStatus on a merged pull request", () => {
             mergedAt: new Date(Date.now() + 60_000).toISOString(),
           };
         });
-        vi.mocked(createGitProviderForProject).mockReturnValue({ getPullRequestStatus } as never);
+        mockForgeCalls({ getPullRequestStatus });
         const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
         await expect(
           caller.updateStatus({
@@ -1223,7 +1238,6 @@ describe("updateStatus on a merged pull request", () => {
     async (evidence) => {
       const { db, pglite } = await createTestDatabase();
       const readStatus = vi.spyOn(RuntimeGitProvider.prototype, "getPullRequestStatus");
-      vi.mocked(createGitProviderForProject).mockClear();
       try {
         const setup = evidence === "no reference";
         const s = await scaffoldTask(
@@ -1243,23 +1257,9 @@ describe("updateStatus on a merged pull request", () => {
               .delete(artifacts)
               .where(and(eq(artifacts.taskId, s.taskId), eq(artifacts.type, "pr")));
         }
-        const remote = await db.transaction((tx) =>
-          insertProjectRemote(tx, {
-            accountId: s.accountId,
-            projectId: s.projectId,
-            defaultBranch: "main",
-            state: "attached",
-            origin: "https://github.com",
-            gitProvider: "github",
-            repoUrl: "https://github.com/o/r",
-            forgeRepoId: "7",
-          }),
-        );
-        await updateTaskPolicy(db, s.taskId, { deliveryCode: "required" });
-        await db
-          .update(tasks)
-          .set({ remoteId: remote.id, baseBranch: "main" })
-          .where(eq(tasks.id, s.taskId));
+        const remote = await defaultProjectRemote(db, s);
+        if (!remote) throw new Error("Missing fixture attachment");
+        await db.transaction((tx) => retireProjectRemote(tx, remote, "retiring"));
         const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
         const request = {
           projectId: s.projectId,
@@ -1280,12 +1280,11 @@ describe("updateStatus on a merged pull request", () => {
         } else {
           await expect(caller.updateStatus(request)).rejects.toMatchObject({
             code: "PRECONDITION_FAILED",
-            message: "Pinned task repositories require upgraded Git consumers",
+            message: "Task repository or base branch is unavailable",
           });
           expect(await resolveTaskState(db, s.taskId)).toMatchObject({ phase: "assess" });
           expect(await cancellations()).toHaveLength(0);
         }
-        expect(createGitProviderForProject).not.toHaveBeenCalled();
         expect(readStatus).not.toHaveBeenCalled();
       } finally {
         readStatus.mockRestore();
@@ -1306,7 +1305,7 @@ describe("updateStatus on a merged pull request", () => {
         mergeCommitSha: "d".repeat(40),
         mergedAt,
       });
-      vi.mocked(createGitProviderForProject).mockReturnValue({ getPullRequestStatus } as never);
+      mockForgeCalls({ getPullRequestStatus });
       const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
       const credentials = await abandonActionCredentials(db, s.taskId, "archive-merged-once");
 
@@ -1391,9 +1390,9 @@ describe("updateStatus on a merged pull request", () => {
         resolution: "unmatched",
         resolvedAt: new Date("2026-09-01T00:00:01.000Z"),
       });
-      vi.mocked(createGitProviderForProject).mockReturnValue({
+      mockForgeCalls({
         getPullRequestStatus: vi.fn().mockResolvedValue(status),
-      } as never);
+      });
       const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
 
       await expect(
@@ -1413,7 +1412,7 @@ describe("updateStatus on a merged pull request", () => {
     try {
       const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
       const { attempt } = await seedPublishedReview(db, s);
-      vi.mocked(createGitProviderForProject).mockReturnValue({
+      mockForgeCalls({
         getPullRequestStatus: vi.fn().mockRejectedValue(
           new GitProviderError("unselected body", 405, "invalid", {
             wireProvider: "github",
@@ -1424,7 +1423,7 @@ describe("updateStatus on a merged pull request", () => {
             },
           }),
         ),
-      } as never);
+      });
       const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
       const credentials = await abandonActionCredentials(db, s.taskId, "archive-provider-down");
 
@@ -1449,6 +1448,43 @@ describe("updateStatus on a merged pull request", () => {
     }
   });
 
+  async function seedKnownCleanupOperation(
+    db: TestDb,
+    s: Awaited<ReturnType<typeof scaffoldTask>>,
+    status: PullRequestStatus,
+  ) {
+    const id = crypto.randomUUID();
+    const recordedAt = new Date().toISOString();
+    await db.insert(forgeSelfOperations).values({
+      id,
+      accountId: s.accountId,
+      taskId: s.taskId,
+      ownerKey: pinnedKey("possible", id),
+      provider: "github",
+      host: "github.com",
+      repoId: "123",
+      kind: "pr_open",
+      target: status.headBranch,
+      sha: status.headSha,
+      prEvidence: {
+        projectId: s.projectId,
+        cycle: 1,
+        repoUrl: "https://github.com/o/r",
+        headBranch: status.headBranch,
+        baseBranch: status.targetBranch,
+        deadlineAt: recordedAt,
+        completedAt: recordedAt,
+        request: {
+          id: status.id,
+          number: status.number,
+          url: status.webUrl,
+          sourceRepositoryId: "123",
+          targetRepositoryId: "123",
+        },
+      },
+    });
+  }
+
   it.each(["cancel", "failed archive", "lost close response", "retargeted known request"] as const)(
     "closes the task-owned open request after %s and preserves its terminal owner",
     async (mode) => {
@@ -1457,35 +1493,7 @@ describe("updateStatus on a merged pull request", () => {
         const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
         const { status } = await seedPublishedReview(db, s);
         let live: PullRequestStatus = status;
-        if (mode === "retargeted known request") {
-          await db.insert(forgeSelfOperations).values({
-            accountId: s.accountId,
-            taskId: s.taskId,
-            ownerKey: "retargeted-create",
-            provider: "github",
-            host: "github.com",
-            repoId: "7",
-            kind: "pr_open",
-            target: status.headBranch,
-            sha: status.headSha,
-            prEvidence: {
-              projectId: s.projectId,
-              cycle: 1,
-              repoUrl: "https://github.com/o/r",
-              headBranch: status.headBranch,
-              baseBranch: status.targetBranch,
-              deadlineAt: new Date().toISOString(),
-              request: {
-                id: status.id,
-                number: status.number,
-                url: status.webUrl,
-                sourceRepositoryId: "7",
-                targetRepositoryId: "7",
-              },
-            },
-          });
-          live = { ...status, targetBranch: "release" };
-        }
+        await seedKnownCleanupOperation(db, s, status);
         const getPullRequestStatus = vi.fn(() => Promise.resolve(live));
         const updatePullRequest = vi.fn(() => {
           live = {
@@ -1497,10 +1505,10 @@ describe("updateStatus on a merged pull request", () => {
             ? Promise.reject(new Error("Close response lost"))
             : Promise.resolve();
         });
-        vi.mocked(createGitProviderForProject).mockReturnValue({
+        mockForgeCalls({
           getPullRequestStatus,
           updatePullRequest,
-        } as never);
+        });
         const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
         if (mode === "failed archive") {
           await claimTaskCloseTransition(db, s.taskId, {
@@ -1524,6 +1532,7 @@ describe("updateStatus on a merged pull request", () => {
             ...(await abandonActionCredentials(db, s.taskId)),
           });
         }
+        if (mode === "retargeted known request") live = { ...status, targetBranch: "release" };
         const [priorState] = await db
           .select()
           .from(taskStates)
@@ -1574,66 +1583,53 @@ describe("updateStatus on a merged pull request", () => {
             new Date("2026-01-01T05:00:00Z"),
           ),
         ).toBe(true);
-        const { POST } = await import("@/app/api/webhooks/[projectId]/route");
-        const { drainForgeStateFacts } = await import("../helpers/forge-routing");
-        const { createPrReconcileJob } = await import("@/server/scheduler/due-work-jobs");
-        const secret = "cleanup-close-test-secret";
-        await db
-          .update(projects)
-          .set({
-            webhookSecret: encryptAppSecret(
-              {
-                table: "projects",
-                column: "webhook_secret_ciphertext",
-                rowId: s.projectId,
-              },
-              secret,
-            ),
-          })
-          .where(eq(projects.id, s.projectId));
-        const body = JSON.stringify({
-          repository: { id: 7, full_name: "o/r", html_url: "https://github.com/o/r" },
-          action: "closed",
-          number: live.number,
-          pull_request: {
-            id: Number(live.id),
+        const { ingestAndDrainForgeFacts } = await import("../helpers/forge-routing");
+        const admitted = await ingestAndDrainForgeFacts(db, {
+          route: "project",
+          event: "pull_request",
+          deliveryId: "cleanup-closed",
+          payloadHash: "a".repeat(64),
+          project: {
+            id: s.projectId,
+            accountId: s.accountId,
+            gitProvider: "github",
+            repoUrl: "https://github.com/o/r",
+            forgeRepoId: "123",
+          },
+          payload: {
+            repository: { id: 123, full_name: "o/r", html_url: "https://github.com/o/r" },
+            action: "closed",
             number: live.number,
-            state: "closed",
-            merged: false,
-            merged_at: null,
-            closed_at: live.closedAt,
-            updated_at: live.closedAt,
-            merge_commit_sha: null,
-            head: { ref: live.headBranch, sha: live.headSha, repo: { id: 7 } },
-            base: { ref: live.targetBranch, repo: { id: 7 } },
+            pull_request: {
+              id: Number(live.id),
+              number: live.number,
+              state: "closed",
+              merged: false,
+              merged_at: null,
+              closed_at: live.closedAt,
+              updated_at: live.closedAt,
+              merge_commit_sha: null,
+              head: { ref: live.headBranch, sha: live.headSha, repo: { id: 123 } },
+              base: { ref: live.targetBranch, repo: { id: 123 } },
+            },
           },
         });
-        const response = await POST(
-          new Request(`https://unc.test/api/webhooks/${s.projectId}`, {
-            method: "POST",
-            headers: {
-              "x-github-event": "pull_request",
-              "x-github-delivery": "cleanup-closed",
-              "x-hub-signature-256": `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`,
-            },
-            body,
-          }),
-          { params: Promise.resolve({ projectId: s.projectId }) },
-        );
-        expect(response.status).toBe(200);
-        await drainForgeStateFacts(db);
-        const job = createPrReconcileJob(db);
-        const [claimed] = await job.claim(db, { limit: 1 });
-        if (!claimed) throw new Error("Missing close webhook demand");
-        await job.complete(claimed, await job.run(claimed));
+        expect(admitted).toMatchObject({ outcome: "done" });
+        // A terminal task is not a live request-poll owner. The signed
+        // close cannot rearm it, even though cleanup recorded the exact PR.
         expect(
           await db
-            .select()
-            .from(providerEventReceipts)
-            .where(eq(providerEventReceipts.taskId, s.taskId)),
-        ).toMatchObject([{ resolution: "ignored", ingressLifecycleEventId: null }]);
+            .select({ id: integrationInbox.id })
+            .from(integrationInbox)
+            .where(
+              and(
+                eq(integrationInbox.connectionKey, REQUEST_KEY),
+                eq(integrationInbox.taskId, s.taskId),
+              ),
+            ),
+        ).toEqual([]);
         const receipt = providerStatusTerminalInput({
-          repository: { host: "github.com", forgeRepoId: "7" },
+          repository: { host: "github.com", forgeRepoId: "123" },
           projectId: s.projectId,
           provider: "github",
           commandRowId: "cleanup-receipt",
@@ -1673,7 +1669,7 @@ describe("updateStatus on a merged pull request", () => {
           await ingestProviderTerminalEvent(
             db,
             providerStatusTerminalInput({
-              repository: { host: "github.com", forgeRepoId: "7" },
+              repository: { host: "github.com", forgeRepoId: "123" },
               projectId: s.projectId,
               provider: "github",
               commandRowId: "external-reclose",
@@ -1701,22 +1697,25 @@ describe("updateStatus on a merged pull request", () => {
       try {
         const s = await scaffoldTask(db, { withWorker: false });
         const { status } = await seedPublishedReview(db, s);
+        await seedKnownCleanupOperation(db, s, status);
         let live: PullRequestStatus = status;
         const getPullRequestStatus = vi.fn(() => Promise.resolve(live));
         const updatePullRequest = vi.fn(() => Promise.resolve());
-        vi.mocked(createGitProviderForProject).mockReturnValue({
+        mockForgeCalls({
           getPullRequestStatus,
           updatePullRequest,
-        } as never);
+        });
         const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
         await caller.updateStatus({
           projectId: s.projectId,
           id: s.taskId,
           ...(await abandonActionCredentials(db, s.taskId)),
         });
-        if (mode === "repository changed")
-          await db.update(projects).set({ forgeRepoId: "8" }).where(eq(projects.id, s.projectId));
-        else if (mode === "mismatched") live = { ...status, sourceRepositoryId: "8" };
+        if (mode === "repository changed") {
+          const remote = await defaultProjectRemote(db, s);
+          if (!remote) throw new Error("Missing fixture attachment");
+          await db.transaction((tx) => retireProjectRemote(tx, remote, "retiring"));
+        } else if (mode === "mismatched") live = { ...status, sourceRepositoryId: "8" };
         else live = { ...status, state: mode };
         getPullRequestStatus.mockClear();
         await runEffectSweep(db, { kinds: ["pr_close"], limit: 1 });
@@ -1727,7 +1726,13 @@ describe("updateStatus on a merged pull request", () => {
             .select()
             .from(taskEffects)
             .where(and(eq(taskEffects.taskId, s.taskId), eq(taskEffects.effectKind, "pr_close"))),
-        ).toMatchObject([{ state: "succeeded" }]);
+        ).toMatchObject([
+          mode === "mismatched"
+            ? { state: "pending", lastError: "Request identity changed" }
+            : mode === "repository changed"
+              ? { state: "pending", lastError: "Repository connection changed during publication" }
+              : { state: "succeeded", lastError: null },
+        ]);
       } finally {
         await destroyTestDatabase(pglite);
       }
@@ -1744,13 +1749,17 @@ describe("updateStatus on a merged pull request", () => {
     try {
       const s = await scaffoldTask(db, { withWorker: false });
       const { status } = await seedPublishedReview(db, s);
+      await seedKnownCleanupOperation(db, s, status);
+      const repoId = mode === "other repository code target" ? "8" : "123";
       const peer = await scaffoldTask(db, {
         withWorker: false,
         accountId: s.accountId,
         userId: s.userId,
+        repository: {
+          repoUrl: repoId === "8" ? "https://github.com/o/elsewhere" : "https://github.com/o/r",
+          forgeRepoId: repoId,
+        },
       });
-      const repoId = mode === "other repository code target" ? "8" : "7";
-      await db.update(projects).set({ forgeRepoId: repoId }).where(eq(projects.id, peer.projectId));
       if (mode.includes("code target")) {
         const binding = await installTestCodeTarget(db, peer.taskId, { branch: status.headBranch });
         await db
@@ -1786,8 +1795,8 @@ describe("updateStatus on a merged pull request", () => {
                     id: status.id,
                     number: status.number,
                     url: status.webUrl,
-                    sourceRepositoryId: "7",
-                    targetRepositoryId: "7",
+                    sourceRepositoryId: "123",
+                    targetRepositoryId: "123",
                   },
                 }
               : {}),
@@ -1799,10 +1808,10 @@ describe("updateStatus on a merged pull request", () => {
         live = { ...live, state: "closed" };
         return Promise.resolve();
       });
-      vi.mocked(createGitProviderForProject).mockReturnValue({
+      mockForgeCalls({
         getPullRequestStatus: vi.fn(() => Promise.resolve(live)),
         updatePullRequest,
-      } as never);
+      });
       const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
       await caller.updateStatus({
         projectId: s.projectId,
@@ -1829,9 +1838,9 @@ describe("updateStatus on a merged pull request", () => {
     try {
       const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
       const { status } = await seedPublishedReview(db, s);
-      vi.mocked(createGitProviderForProject).mockReturnValue({
+      mockForgeCalls({
         getPullRequestStatus: vi.fn().mockResolvedValue(status),
-      } as never);
+      });
       const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
       const credentials = await abandonActionCredentials(db, s.taskId, "archive-open-pr");
 
@@ -1967,7 +1976,7 @@ describe("updateStatus on a reopened task", () => {
     await pinConnectedRuntime(db, s);
     await seedVerifiedGitCoordinator(db, s, {
       ...FIXTURE_GIT_ROUTE,
-      verifiedOwner: { ...FIXTURE_GIT_ROUTE.verifiedOwner, repositoryId: "7" },
+      verifiedOwner: { ...FIXTURE_GIT_ROUTE.verifiedOwner, repositoryId: "123" },
     });
     return seedPublishedReview(db, s);
   }
@@ -1985,7 +1994,7 @@ describe("updateStatus on a reopened task", () => {
         mergedAt: new Date(Date.now() - 60_000).toISOString(),
       };
       const getPullRequestStatus = vi.fn().mockResolvedValue(merged);
-      vi.mocked(createGitProviderForProject).mockReturnValue({ getPullRequestStatus } as never);
+      mockForgeCalls({ getPullRequestStatus });
       const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
       await expect(
         caller.updateStatus({
@@ -2048,7 +2057,7 @@ describe("updateStatus on a reopened task", () => {
         resolvedAt: new Date(),
       });
       const reopenedAt = await reopenClosedTask(db, s);
-      vi.mocked(createGitProviderForProject).mockReturnValue({
+      mockForgeCalls({
         getPullRequestStatus: vi.fn().mockResolvedValue({
           ...status,
           state: "merged",
@@ -2056,7 +2065,7 @@ describe("updateStatus on a reopened task", () => {
           targetBranch: "main",
           mergedAt: new Date(reopenedAt.getTime() + 60_000).toISOString(),
         }),
-      } as never);
+      });
       const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
 
       await expect(
@@ -2081,7 +2090,7 @@ describe("updateStatus on a reopened task", () => {
       const { status } = await seedReopenArchive(db, s);
       await completeByUser(db, s.taskId);
       const reopenedAt = await reopenClosedTask(db, s);
-      vi.mocked(createGitProviderForProject).mockReturnValue({
+      mockForgeCalls({
         getPullRequestStatus: vi.fn().mockResolvedValue({
           ...status,
           state: "merged",
@@ -2089,7 +2098,7 @@ describe("updateStatus on a reopened task", () => {
           targetBranch: "main",
           mergedAt: new Date(reopenedAt.getTime() - 60_000).toISOString(),
         }),
-      } as never);
+      });
       const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
 
       await expect(
@@ -2124,7 +2133,7 @@ describe("updateStatus on a reopened task", () => {
           providerId: "92",
           headBranch: branch,
           headSha,
-          repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
+          repository: { provider: "github", host: "github.com", forgeRepoId: "123" },
         },
         prNumber: 92,
         prUrl: "https://github.com/o/r/pull/92",
@@ -2141,7 +2150,7 @@ describe("updateStatus on a reopened task", () => {
         targetBranch: "main",
         mergedAt: new Date(reopenedAt.getTime() + 60_000).toISOString(),
       });
-      vi.mocked(createGitProviderForProject).mockReturnValue({ getPullRequestStatus } as never);
+      mockForgeCalls({ getPullRequestStatus });
       const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
 
       await expect(
@@ -2199,10 +2208,13 @@ describe("member Close conversation", () => {
   it("closes a follow-up-reopened task on its previous-cycle accepted Result, publishing staged memories directly", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+      const s = await scaffoldTask(db, {
+        withWorker: false,
+        coordinatorState: "working",
+        repository: false,
+      });
       await pinConnectedRuntime(db, s);
       await bindTaskToSlackConversation(db, s, (await seedSlackIntegration(db, s)).binding);
-      await db.update(projects).set({ repoUrl: null }).where(eq(projects.id, s.projectId));
       const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
       if (!task) throw new Error("Task missing");
       await updateTaskPolicy(db, s.taskId, {
@@ -2394,9 +2406,12 @@ describe("member Close conversation", () => {
   it("a cycle closed without a closing Result never resolves an earlier cycle's accepted Result", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+      const s = await scaffoldTask(db, {
+        withWorker: false,
+        coordinatorState: "working",
+        repository: false,
+      });
       await pinConnectedRuntime(db, s);
-      await db.update(projects).set({ repoUrl: null }).where(eq(projects.id, s.projectId));
       await updateTaskPolicy(db, s.taskId, {
         deliveryCode: "not_required",
         resultRequirement: "required",

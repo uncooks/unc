@@ -65,6 +65,7 @@ import { runningTimeFor, stoppedAtFor } from "@/server/db/lifecycle";
 import { authorityForRuntime } from "@/server/runtime/connection";
 import type { AppDbOrTx, SessionAuthority } from "@/server/runtime/session-authority";
 import { mutateTaskPresentationInTransaction } from "@/server/task-state/presentation-mutation";
+import { canonicalOwnerMutationDate } from "@/server/task-state/owner-mutations";
 import { serializeProjectionMutationInput } from "@/server/task-state/transition-input";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { commitOptionalTaskCardMutation } from "@/server/task-state/card-publication";
@@ -1168,7 +1169,7 @@ async function armExecutionInvalidationReconciliationStop(
             executionGeneration: current.executionGeneration,
             turnIncarnationId: current.turnIncarnationId,
             errorType: current.errorType,
-            retryNotBefore: current.retryNotBefore,
+            retryNotBefore: canonicalOwnerMutationDate(current.retryNotBefore),
             retryReason: current.retryReason,
             worktreePath: current.worktreePath,
           },
@@ -1305,13 +1306,13 @@ async function armExecutionInvalidationStop(
           state: agent.state,
           pid: agent.pid,
           errorType: agent.errorType,
-          retryNotBefore: agent.retryNotBefore,
+          retryNotBefore: canonicalOwnerMutationDate(agent.retryNotBefore),
           retryReason: agent.retryReason,
-          intentionalStopAt: agent.intentionalStopAt,
+          intentionalStopAt: canonicalOwnerMutationDate(agent.intentionalStopAt),
           stopReason: agent.stopReason,
-          stoppedAt: agent.stoppedAt,
+          stoppedAt: canonicalOwnerMutationDate(agent.stoppedAt),
           runningMs: agent.runningMs,
-          runningSince: agent.runningSince,
+          runningSince: canonicalOwnerMutationDate(agent.runningSince),
         },
         changes: {
           runtimeId: agent.runtimeId,
@@ -1324,9 +1325,9 @@ async function armExecutionInvalidationStop(
           // for the retry pass to resume.
           retryNotBefore: null,
           retryReason: null,
-          intentionalStopAt: now,
+          intentionalStopAt: canonicalOwnerMutationDate(now),
           stopReason: EXECUTION_REPO_INVALIDATED,
-          stoppedAt: now,
+          stoppedAt: canonicalOwnerMutationDate(now),
           runningMs,
           runningSince: null,
         },

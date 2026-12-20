@@ -71,17 +71,19 @@ export function withUnsentDispatchContentionRetry<T>(
   site: string,
   run: (dispatch: (() => void) | undefined) => Promise<T>,
   dispatch: () => void,
-  nonWaiting?: true,
+  mode?: true | "nowait_read",
 ): Promise<T> {
   const witness = createSendWitness();
   const attempt = () => withUnsentDispatchContention(site, run, dispatch, witness);
-  return nonWaiting
+  return mode === true
     ? attempt()
     : retryWhileBusy(attempt, {
-        ...LOCK_TIMEOUT_CONTENTION_RETRY,
+        ...(mode === "nowait_read" ? {} : LOCK_TIMEOUT_CONTENTION_RETRY),
         isBusy: (error) =>
           !witness.sendStarted &&
           error instanceof UnsentDispatchContentionError &&
-          error.cause instanceof RowLockBusyError,
+          (mode === "nowait_read"
+            ? error.contentionKind === "55P03"
+            : error.cause instanceof RowLockBusyError),
       });
 }
