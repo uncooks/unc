@@ -997,9 +997,13 @@ describePostgres("member merge publish races", () => {
       number: f.merged.eventPayload.number,
       state: "merged",
       targetBranch: "main",
+      webUrl: `https://github.com/o/r/pull/${String(f.merged.eventPayload.number)}`,
+      sourceRepositoryId: "123",
+      targetRepositoryId: "123",
       headBranch: f.merged.eventPayload.headBranch,
       headSha: f.merged.eventPayload.terminalHeadSha,
       mergeCommitSha: f.merged.eventPayload.mergeCommitSha,
+      mergedAt: f.merged.eventPayload.occurredAt,
       mergeable: true,
     };
     const getPullRequestStatus = vi
@@ -1018,7 +1022,12 @@ describePostgres("member merge publish races", () => {
     });
     const observed = Promise.allSettled([firstAttempt]);
     try {
-      await claimed.wait;
+      await Promise.race([
+        claimed.wait,
+        firstAttempt.then(() => {
+          throw new Error("Merge settled before entering its claimed command");
+        }),
+      ]);
       await expect(acceptAndMergeResult(second.db, f.input)).rejects.toThrow(
         RESULT_MERGE_IN_PROGRESS_MESSAGE,
       );
