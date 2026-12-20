@@ -2829,11 +2829,12 @@ describePostgres("product SQL budgets", () => {
         // Status-refresh discovery shares the task-lock checkout.
         // Exact prior-exit, retirement-witness and pass-capture reads: +3 in teardown.
         // The close retires the task's ambiguous runtime inputs: +1 statement.
-        statements: 1171,
+        // Direct Accept binds under the exact task lock and projects the round per discovery.
+        statements: 1163,
         transactions: 97,
         savepoints: 19,
         releases: 19,
-        checkouts: 319,
+        checkouts: 318,
       });
       finals.push(unscopedPublicationFinals(m).length);
     }
@@ -2878,11 +2879,12 @@ describePostgres("product SQL budgets", () => {
         // Status-refresh discovery shares the task-lock checkout in either order.
         // Exact prior-exit, retirement-witness and pass-capture reads: +3 in teardown.
         // The close retires the task's ambiguous runtime inputs: +1 statement.
-        statements: order === "ack-first" ? 1171 : 1175,
+        // Direct Accept binds under its exact task lock in either stop order.
+        statements: order === "ack-first" ? 1163 : 1167,
         transactions: 97,
         savepoints: 19,
         releases: 19,
-        checkouts: 319,
+        checkouts: 318,
       });
       expect(sqlCounts(due.queries, due.checkouts)).toMatchObject({
         // One required postcommit slot wake adds 4 statements / 1 transaction,
@@ -2978,9 +2980,10 @@ describePostgres("product SQL budgets", () => {
         // reuse their locked owner facts. Refresh discovery shares its lock query.
         const cold = run === "cold";
         expect(sqlCounts(due.queries, due.checkouts)).toMatchObject({
-          statements: merging ? 550 : 328,
-          transactions: merging ? 58 : 39,
-          checkouts: merging ? 134 : 101,
+          // Direct cancellation retires the round's unleased obsolete-repair demand.
+          statements: merging ? 539 : 328,
+          transactions: merging ? 56 : 39,
+          checkouts: merging ? 130 : 101,
           savepoints: merging ? 5 : 4,
           releases: merging ? 5 : 4,
           rollbacks: 0,
@@ -3079,26 +3082,24 @@ describePostgres("product SQL budgets", () => {
           { state: "succeeded", lastError: null },
           { state: "succeeded", lastError: null },
         ]);
-        if (merging) {
-          expect(response).toMatchObject({
-            commandOutcome: {
-              replayed: false,
-              state: expect.stringMatching(/^accepted/) as unknown,
-            },
-          });
-          expect(await acceptanceState(f)).toMatchObject({
-            ...ACCEPTED,
-            ...RESOLVED_NOTICE,
-            merge_command: "committed",
-          });
-          const merge = must(f.merge, "provider merge");
-          expect(merge).toHaveBeenCalledTimes(1);
-          const replay = await acceptReplay(flow, f, invoke, [f.fixture.scaffold.taskId]);
-          expect(replay.response).toMatchObject({ commandOutcome: { replayed: true } });
-          expect(replay.after, "replay created nothing").toEqual(replay.counts);
-          expect(merge, "replay did not merge again").toHaveBeenCalledTimes(1);
-          assertBudgets(replay.m);
-        }
+        expect(response).toMatchObject({
+          commandOutcome: {
+            replayed: false,
+            state: expect.stringMatching(/^accepted/) as unknown,
+          },
+        });
+        expect(await acceptanceState(f)).toMatchObject({
+          ...ACCEPTED,
+          ...RESOLVED_NOTICE,
+          ...(merging ? { merge_command: "committed" } : {}),
+        });
+        const merge = merging ? must(f.merge, "provider merge") : undefined;
+        if (merge) expect(merge).toHaveBeenCalledTimes(1);
+        const replay = await acceptReplay(flow, f, invoke, [f.fixture.scaffold.taskId]);
+        expect(replay.response).toMatchObject({ commandOutcome: { replayed: true } });
+        expect(replay.after, "replay created nothing").toEqual(replay.counts);
+        if (merge) expect(merge, "replay did not merge again").toHaveBeenCalledTimes(1);
+        assertBudgets(replay.m);
         console.log(
           `VALIDATOR_ORDER_PROOF ${JSON.stringify({ flow, run, order, total: sqlCounts(total.queries, total.checkouts), due: sqlCounts(due.queries, due.checkouts), actions })}`,
         );
@@ -3108,9 +3109,9 @@ describePostgres("product SQL budgets", () => {
           // The close retires the task's ambiguous runtime inputs: +1 statement.
           // The merge's memory graph refresh scans the project for short chunks
           // in its own statement: +1 statement and checkout.
-          statements: merging ? (cold ? 1352 : 1345) : cold ? 884 : 877,
-          transactions: merging ? (cold ? 112 : 111) : cold ? 74 : 73,
-          checkouts: merging ? (cold ? 340 : 338) : cold ? 245 : 243,
+          statements: merging ? (cold ? 1341 : 1334) : cold ? 876 : 869,
+          transactions: merging ? (cold ? 110 : 109) : cold ? 74 : 73,
+          checkouts: merging ? (cold ? 336 : 334) : cold ? 244 : 242,
           savepoints: merging ? 12 : 11,
           releases: merging ? 12 : 11,
           rollbacks: 0,

@@ -234,6 +234,7 @@ import { acceptAndMergeResult } from "@/server/engine/results/member-merge";
 import {
   acceptResultAsMember,
   bindExactTaskAction,
+  MemberReviewTaskNotFoundError,
   requestResultChangesAsMember,
 } from "@/server/engine/results/member-decision";
 import { retryResultPublication } from "@/server/engine/results/publication";
@@ -4527,18 +4528,21 @@ export const taskOrchestrationRouter = router({
             throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
           }
           try {
-            const state = await resolveTaskState(ctx.db, input.taskId);
-            if (!state) throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
-            const action = bindExactTaskAction(state, input.action);
-            if (
-              input.action.kind !==
-                (input.decision === "approve" ? "approve_deliverable" : "accept_deliverable") ||
-              input.action.ownerKind !== "result" ||
-              input.action.ownerId !== input.attemptId
-            ) {
+            const exactAction =
+              input.action.kind ===
+                (input.decision === "approve" ? "approve_deliverable" : "accept_deliverable") &&
+              input.action.ownerKind === "result" &&
+              input.action.ownerId === input.attemptId;
+            const closeTask = "closeTask" in input ? input.closeTask : undefined;
+            // Direct Accept binds the original action under its write locks.
+            // Keep the eager task/projection check on other or malformed actions.
+            const bindsInWriter = input.decision === "accept" && !closeTask && exactAction;
+            const state = bindsInWriter ? null : await resolveTaskState(ctx.db, input.taskId);
+            if (!bindsInWriter && !state)
+              throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
+            if (!exactAction) {
               throw new TRPCError({ code: "BAD_REQUEST", message: "Expected exact Result action" });
             }
-            const closeTask = "closeTask" in input ? input.closeTask : undefined;
             if (closeTask && input.decision !== "accept") {
               throw new TRPCError({
                 code: "BAD_REQUEST",
@@ -4557,6 +4561,8 @@ export const taskOrchestrationRouter = router({
                   message: "Accept and merge requires the exact Result publication",
                 });
               }
+              if (!state) throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
+              const action = bindExactTaskAction(state, input.action);
               return await acceptAndMergeResult(ctx.db, {
                 projectId: input.projectId,
                 taskId: input.taskId,
@@ -4585,6 +4591,8 @@ export const taskOrchestrationRouter = router({
               ...(closeTask ? { closeTask } : {}),
             });
           } catch (error) {
+            if (input.decision === "accept" && error instanceof MemberReviewTaskNotFoundError)
+              throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
             if (error instanceof Error && isMcpToolError(error) && !error.failure) {
               throw new TRPCError({ code: "CONFLICT", message: error.message });
             }

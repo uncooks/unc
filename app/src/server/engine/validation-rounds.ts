@@ -895,12 +895,14 @@ export interface ReadValidationCancellationOwnerHints {
  * `known` is the caller's already-read live round witness for `taskId`; it is
  * reused when its policy selects the same owners as an invalidation.
  * `knownGoalTaskId` is the task's goal read by the caller in the same discovery.
+ * The joined projection changes only the unlocked discovery reads.
  */
 export async function readResultInvalidationOwners(
   db: AppDb | Tx,
   taskId: string,
   known?: ValidationCancellationRequest | null,
   knownGoalTaskId?: string | null,
+  options?: { projectOwners: boolean },
 ): Promise<ResultInvalidationOwners> {
   const request =
     known !== undefined &&
@@ -912,7 +914,9 @@ export async function readResultInvalidationOwners(
         });
   // A round that settles between these unlocked reads has no owners left to
   // lock. The fence rediscovers under its task lock and retries on a change.
-  const discovery = request ? await tryReadValidationCancellationOwnerHints(db, request) : null;
+  const discovery = request
+    ? await tryReadValidationCancellationOwnerHints(db, request, options?.projectOwners)
+    : null;
   const hints = discovery && "owners" in discovery ? discovery.owners : null;
   if (hints && request) {
     // The hints' prefix already carries the goal task.
@@ -1687,6 +1691,10 @@ export async function applyLockedValidationCancellation(
         status: "cancelled",
         settlementReason: request.reason,
         settledAt: now,
+        // An obsolete-target repair needs a running round. A leased callback
+        // still owns its deadline until token-guarded completion or recovery.
+        repairDueAt: sql`CASE WHEN ${validationRounds.repairClaimToken} IS NULL
+          THEN NULL ELSE ${validationRounds.repairDueAt} END`,
         ...(request.replanning ? { noticeSentAt: now } : {}),
         ...(request.replay
           ? {
@@ -1738,22 +1746,21 @@ export async function cancelValidationRoundInTransaction(
   return applyLockedValidationCancellation(tx, locked);
 }
 
-/** Read the exact live Result round witness without taking owner locks. */
-export async function readCurrentResultValidationCancellationRequest(
-  db: AppDb | Tx,
-  input: {
-    taskId: string;
-    reason: string;
-    policy?: "obsolete_target_wide" | "result_changes_exact_round";
-    findingClosedReason?: "cancelled" | "accepted";
-    replanning?: boolean;
-  },
-): Promise<ValidationCancellationRequest | null> {
-  const [row] = await db
+interface CurrentResultValidationInput {
+  taskId: string;
+  reason: string;
+  policy?: "obsolete_target_wide" | "result_changes_exact_round";
+  findingClosedReason?: "cancelled" | "accepted";
+  replanning?: boolean;
+}
+
+/** The exact live Result round witness; also used within an advisory projection. */
+export function currentResultValidationRoundQuery(db: AppDb | Tx, taskId: string) {
+  return db
     .select({
-      roundId: validationRounds.id,
-      resultId: taskResults.id,
-      attemptId: resultAttempts.id,
+      roundId: sql<string>`${validationRounds.id}`.as("review_round_id"),
+      resultId: sql<string>`${taskResults.id}`.as("review_result_id"),
+      attemptId: sql<string>`${resultAttempts.id}`.as("review_attempt_id"),
     })
     .from(taskResults)
     .innerJoin(
@@ -1773,9 +1780,18 @@ export async function readCurrentResultValidationCancellationRequest(
         eq(validationRounds.status, "running"),
       ),
     )
-    .where(and(eq(taskResults.taskId, input.taskId), eq(taskResults.state, "open")))
+    .where(and(eq(taskResults.taskId, taskId), eq(taskResults.state, "open")))
     .limit(1);
-  if (!row) return null;
+}
+
+export function currentResultValidationCancellationRequest(
+  input: CurrentResultValidationInput,
+  row:
+    | { roundId: string | null; resultId: string | null; attemptId: string | null }
+    | null
+    | undefined,
+): ValidationCancellationRequest | null {
+  if (!row?.roundId || !row.resultId || !row.attemptId) return null;
   return {
     roundId: row.roundId,
     target: {
@@ -1789,6 +1805,15 @@ export async function readCurrentResultValidationCancellationRequest(
     ...(input.replanning ? { replanning: true } : {}),
     ...(input.findingClosedReason ? { findingClosedReason: input.findingClosedReason } : {}),
   };
+}
+
+/** Read the exact live Result round witness without taking owner locks. */
+export async function readCurrentResultValidationCancellationRequest(
+  db: AppDb | Tx,
+  input: CurrentResultValidationInput,
+): Promise<ValidationCancellationRequest | null> {
+  const [row] = await currentResultValidationRoundQuery(db, input.taskId);
+  return currentResultValidationCancellationRequest(input, row);
 }
 
 type ExactRoundCancellationInput = Omit<ValidationCancellationRequest, "policy" | "replay">;

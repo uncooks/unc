@@ -42,7 +42,7 @@ import {
 import { isMcpToolError } from "@/server/engine/mcp-tool-error";
 import { runAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
 import { armTaskDataRetention } from "@/server/scheduler/due-work-producers";
-import { resolveRepoRuntimeTarget, sendRepoRuntimeCommand } from "@/server/engine/repo-runtime";
+import { resolveGoalChildLineageRoute, sendRepoRuntimeCommand } from "@/server/engine/repo-runtime";
 import {
   executionGitRepository,
   sameVerifiedGitRepository,
@@ -177,7 +177,6 @@ import {
   assertGoalChildResultReviewAuthority,
   findGoalCompletionReviewReplay,
   goalCompletionReviewRequestHash,
-  preflightGoalChildResultAcceptance,
   requestGoalChildResultChanges,
   reserveGoalCompletionReviewCommand,
   GOAL_CHILD_RESULT_ATTEMPT_CAP,
@@ -2189,28 +2188,20 @@ async function verifyGoalChildLineage(
     const childRepository = executionGitRepository(childCoordinator.executionRepo);
     if (!repository || !childRepository || !sameVerifiedGitRepository(repository, childRepository))
       throw new McpToolError("goal and child repository ownership could not be verified");
-    const [goalTask] = await db
-      .select()
-      .from(tasks)
-      .where(eq(tasks.id, session.scopeTaskId))
-      .limit(1);
-    if (!goalTask || goalTask.runtimeId !== goalie.runtimeId)
+    const resolution = await resolveGoalChildLineageRoute(
+      db,
+      session.scopeTaskId,
+      goalie.runtimeId,
+      goalie.executionRepo,
+    );
+    if (resolution.outcome === "owner-unavailable")
       throw new McpToolError("goal repository owner is unavailable");
-    const selected = await readTaskExecutionRepository(db, goalTask).catch((error: Error) => {
-      if (!(error instanceof TaskRepositoryUnavailable)) throw error;
+    if (resolution.outcome === "invalid-pin")
       throw new McpToolError("goal worktree repository pin could not be verified", {
-        cause: error,
+        cause: resolution.cause,
       });
-    });
-    if (
-      selected.kind !== "pinned" ||
-      !goalie.executionRepo ||
-      goalie.executionRepo.readOnly ||
-      !pinnedRepositoryMatchesSnapshot(selected, goalie.executionRepo)
-    )
-      throw new McpToolError("goal worktree repository pin could not be verified");
-    const resolution = await resolveRepoRuntimeTarget(db, goalTask);
     if (resolution.outcome !== "available") throw new McpToolError(resolution.reason);
+    const selected = resolution.pinned;
     const lineageAck = await sendRepoRuntimeCommand(
       db,
       resolution.target,
@@ -2372,14 +2363,6 @@ export async function mcpAcceptResult(
     if (safetyBlocker !== null) {
       throw new McpToolError(resultAssessmentSafetyMessage(safetyBlocker));
     }
-    await preflightGoalChildResultAcceptance(db, {
-      taskId: child.id,
-      resultId: attempt.resultId,
-      attemptId: attempt.attemptId,
-      goalTaskId,
-      goalieAgentId: session.agentId,
-      goalieProcess,
-    });
     const reserved = await reserveGoalCompletionReviewCommand(db, {
       taskId: child.id,
       resultId: attempt.resultId,
@@ -2408,7 +2391,9 @@ export async function mcpAcceptResult(
       ? hooks.freezeWriter(freezeInput)
       : freezeGoalChildWriter(db, freezeInput));
     await hooks?.beforeLineageIo?.();
-    await assertGoalChildResultReviewAuthority(db, reviewAuthority);
+    if (hooks?.verifyResultLineage) {
+      await assertGoalChildResultReviewAuthority(db, reviewAuthority);
+    }
     lineage = await (
       hooks?.verifyResultLineage ??
       ((verifyInput) =>

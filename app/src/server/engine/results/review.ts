@@ -1,3 +1,4 @@
+import type { OwnerContext } from "@/server/task-state/owner-context";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import {
   applyParentAgentTaskRefsInTransaction,
@@ -342,6 +343,7 @@ export interface AcceptResultAttemptTransactionOptions {
    * while holding the task lock, so no other claim can have changed it.
    */
   heldReviewCommand?: { review: typeof resultReviews.$inferSelect | null };
+  memberReviewTaskOwners?: OwnerContext;
 }
 
 function reviewRequestHash(input: {
@@ -755,6 +757,8 @@ export async function reserveGoalCompletionReviewCommand(
         projectId: tasks.projectId,
         goalTaskId: tasks.goalTaskId,
         relatedTaskId: tasks.relatedTaskId,
+        parentTaskId: tasks.parentTaskId,
+        userManaged: tasks.userManaged,
       })
       .from(tasks)
       .where(eq(tasks.id, input.taskId))
@@ -768,6 +772,8 @@ export async function reserveGoalCompletionReviewCommand(
       .for("update")
       .limit(1);
     await loadLockedAttempt(tx, input);
+    await assertNoLiveReplacementForAttempt(tx, input.attemptId);
+    await assertGoalChildMemberApproval(tx, task, input.attemptId);
     if (
       task.goalTaskId !== input.goalTaskId ||
       task.relatedTaskId !== input.goalTaskId ||
@@ -831,57 +837,6 @@ async function assertNoPendingFindingDecisions(db: AppDb, taskId: string): Promi
       `accept_pending_finding_decisions:${(await findingRefs(db, pending)).join(",")}`,
     );
   }
-}
-
-export async function preflightGoalChildResultAcceptance(
-  db: AppDb,
-  input: GoalChildResultReviewAuthority & {},
-): Promise<void> {
-  await db.transaction(async (rawTx) => {
-    // eslint-disable-next-line @typescript-eslint/no-restricted-types -- Drizzle transactions intentionally omit only the root handle marker.
-    const tx = rawTx as unknown as AppDb;
-    const { goalie } = await lockGoalChildParentRows(rawTx, {
-      goalTaskId: input.goalTaskId,
-      goalieAgentId: input.goalieAgentId,
-    });
-    const [relation] = await tx
-      .select({
-        goalTaskId: tasks.goalTaskId,
-        relatedTaskId: tasks.relatedTaskId,
-        parentTaskId: tasks.parentTaskId,
-        userManaged: tasks.userManaged,
-      })
-      .from(tasks)
-      .where(eq(tasks.id, input.taskId))
-      .for(TASK_ROW_LOCK)
-      .limit(1);
-    const [state] = await tx
-      .select({
-        phase: taskStates.phase,
-        assessMode: taskStates.assessMode,
-      })
-      .from(taskStates)
-      .where(eq(taskStates.taskId, input.taskId))
-      .for("update")
-      .limit(1);
-    await loadLockedAttempt(tx, input);
-    await assertNoLiveReplacementForAttempt(tx, input.attemptId);
-    if (relation) await assertGoalChildMemberApproval(tx, relation, input.attemptId);
-    if (
-      relation?.goalTaskId !== input.goalTaskId ||
-      relation.relatedTaskId !== input.goalTaskId ||
-      state?.phase !== "assess" ||
-      !(await assessModeAdmitsResultDecision(tx, input.taskId, state.assessMode)) ||
-      !goalie ||
-      goalie.taskId !== input.goalTaskId ||
-      goalie.wireName !== "coordinator" ||
-      goalie.executionGeneration !== input.goalieProcess.executionGeneration ||
-      goalie.turnIncarnationId !== input.goalieProcess.spawnIncarnationId ||
-      !LIVE_AGENT_STATES.includes(goalie.state as never)
-    ) {
-      throw new McpToolError("goal-child Result review authority is stale");
-    }
-  });
 }
 
 export async function assertGoalChildResultReviewAuthority(
@@ -2679,12 +2634,21 @@ async function acceptResultAttemptInTransactionBody(
     : cancellationRequest
       ? await prelockValidationCancellationOwners(rawTx, cancellationRequest)
       : null;
-  const [lockedTask] = await tx
-    .select()
-    .from(tasks)
-    .where(eq(tasks.id, input.taskId))
-    .for(TASK_ROW_LOCK)
-    .limit(1);
+  const memberReviewTaskOwners = options.memberReviewTaskOwners;
+  const heldMemberTask =
+    memberReviewTaskOwners?.tx === rawTx &&
+    input.actor.kind === "user" &&
+    input.documentPublication === undefined &&
+    input.memberMergeEvidence === undefined
+      ? memberReviewTaskOwners.heldTaskRow(rawTx, input.taskId, "no_key_update")
+      : null;
+  // The proof is for the admission reads, not downstream lifecycle writers.
+  if (heldMemberTask) memberReviewTaskOwners?.invalidate(rawTx, "task", input.taskId, "all");
+  const lockedTask =
+    heldMemberTask ??
+    (
+      await tx.select().from(tasks).where(eq(tasks.id, input.taskId)).for(TASK_ROW_LOCK).limit(1)
+    )[0];
   if (!lockedTask) throw new McpToolError("task not found");
   if (input.goalAcceptance !== undefined && input.actor.kind === "agent") {
     if (lockedTask.parentTaskId !== input.goalAcceptance.goalTaskId)
@@ -3377,7 +3341,10 @@ async function readAcceptedPublicationFacts(
 export async function acceptResultAttemptWithPostcommitInTransaction(
   tx: Tx,
   input: AcceptResultAttemptInput,
-  options: Pick<AcceptResultAttemptTransactionOptions, "heldReviewCommand"> = {},
+  options: Pick<
+    AcceptResultAttemptTransactionOptions,
+    "heldReviewCommand" | "memberReviewTaskOwners"
+  > = {},
 ): Promise<ResultReviewTransaction<ResultAcceptanceTransactionResult>> {
   const validationCancelledEvents: (typeof events.$inferSelect)[] = [];
   const outcome = await acceptResultAttemptInTransaction(tx, input, {

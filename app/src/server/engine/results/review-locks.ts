@@ -49,6 +49,8 @@ import {
 } from "@/server/db/schema";
 import type { Tx } from "@/server/task-state/tx";
 import {
+  currentResultValidationCancellationRequest,
+  currentResultValidationRoundQuery,
   prelockValidationCancellationOwners,
   readResultInvalidationOwners,
   readValidationCancellationOwnerHints,
@@ -96,8 +98,24 @@ export async function prepareResultReviewTransaction(
   db: AppDb | Tx,
   input: PrepareResultReviewTransactionInput,
 ) {
-  const [task] = await db
+  const projectOwners =
+    input.decision === "accept" &&
+    input.actorUserId !== undefined &&
+    input.publicationAdmission === undefined;
+  const round = projectOwners
+    ? currentResultValidationRoundQuery(db, input.taskId).as("review_round")
+    : null;
+  const query = db
     .select({
+      ...(round
+        ? {
+            currentRound: {
+              roundId: round.roundId,
+              resultId: round.resultId,
+              attemptId: round.attemptId,
+            },
+          }
+        : {}),
       bindingAuthorityIds: sql<string[]>`ARRAY(
         SELECT ${documentBindings.id} FROM ${resultItems}
         JOIN ${documentBindings} ON ${documentBindings.documentId} = ${resultItems.documentId}
@@ -122,10 +140,11 @@ export async function prepareResultReviewTransaction(
         eq(resultAttempts.resultId, input.resultId),
         eq(resultAttempts.taskId, tasks.id),
       ),
-    )
+    );
+  const [task] = await (round ? query.leftJoinLateral(round, sql`true`) : query)
     .where(eq(tasks.id, input.taskId))
     .limit(1);
-  const cancellationRequest = await readCurrentResultValidationCancellationRequest(db, {
+  const cancellationInput = {
     taskId: input.taskId,
     reason:
       input.decision === "accept"
@@ -134,7 +153,10 @@ export async function prepareResultReviewTransaction(
     ...(input.decision === "accept"
       ? { findingClosedReason: "accepted" as const }
       : { policy: "result_changes_exact_round" as const }),
-  });
+  };
+  const cancellationRequest = round
+    ? currentResultValidationCancellationRequest(cancellationInput, task?.currentRound)
+    : await readCurrentResultValidationCancellationRequest(db, cancellationInput);
   const documentGoal = task ? await resolveDocumentGoalContextFromTask(db, task) : null;
   const parentTaskIds = [
     ...new Set(
@@ -158,6 +180,7 @@ export async function prepareResultReviewTransaction(
     input.taskId,
     input.decision === "accept" ? cancellationRequest : undefined,
     task ? (task.goalTaskId ?? null) : undefined,
+    { projectOwners },
   );
   addOwners(ownOwners);
   const ownCancellationHints =
