@@ -1,7 +1,7 @@
 import { changedRemotes } from "@/server/integrations/change-events";
 import { boundWait, busy } from "./forge-recovery";
 import { hookEndpoint } from "./legacy-authority";
-import { and, asc, eq, gt, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { AccountDeletionStartedError } from "@/server/db/account-deletion-authority";
 import { describeDbError } from "@/server/db/error";
@@ -415,54 +415,53 @@ interface ClaimItem<Row> {
   expired: boolean;
 }
 
-function dueAt(
-  due: typeof reconciles.dueAt | typeof cleanups.dueAt,
-  retry: typeof reconciles.retryNotBefore | typeof cleanups.retryNotBefore,
-  at: Date | SQL,
-) {
-  return sql`${due} IS NOT NULL AND greatest(${due}, coalesce(${retry}, ${due})) <= ${at}::timestamptz`;
-}
-
-function remoteHookReconcileCandidates(db: AppDbOrTx, limit: number, at: Date | SQL, lock = true) {
-  const query = db
-    .select({
-      id: remotes.id,
-      // Producer demand on a leased row belongs to its newer generation.
-      expired: sql<boolean>`(${reconciles.claimUntil} <= ${at}::timestamptz AND ${reconciles.dueAt} IS NULL) IS TRUE`,
-    })
-    .from(reconciles)
-    .innerJoin(remotes, eq(remotes.id, reconciles.remoteId))
-    .innerJoin(projects, eq(projects.id, remotes.projectId))
-    .innerJoin(accounts, eq(accounts.id, remotes.accountId))
-    .where(
-      and(
-        eq(remotes.state, "attached"),
-        isNull(projects.canvasDeletionStartedAt),
-        isNull(accounts.deletionStartedAt),
-        isNull(reconciles.retryGaveUpAt),
-        or(
-          and(
-            isNull(reconciles.claimToken),
-            dueAt(reconciles.dueAt, reconciles.retryNotBefore, at),
-          ),
-          sql`${reconciles.claimUntil} <= ${at}::timestamptz and (${reconciles.dueAt} is null or ${reconciles.dueAt}<=${at}::timestamptz) and (${reconciles.retryNotBefore} is null or ${reconciles.retryNotBefore}<=${at}::timestamptz)`,
-        ),
-      ),
-    )
-    .orderBy(asc(reconciles.dueAt), asc(reconciles.remoteId))
-    .limit(limit);
-  return lock ? query.for("update", { of: reconciles, skipLocked: true }) : query;
+function remoteHookReconcileCandidates(limit: number, at: Date | SQL, lock = true) {
+  const clock = sql`${at}::timestamptz`;
+  const due = effectiveDueAtSql(reconciles.dueAt, reconciles.retryNotBefore);
+  const ready = sql`${reconciles.claimToken} IS NULL AND ${reconciles.dueAt} IS NOT NULL AND ${due} <= ${clock}`;
+  const expired = sql`${reconciles.claimUntil} <= ${clock}
+    AND (${reconciles.dueAt} IS NULL OR ${reconciles.dueAt} <= ${clock})
+    AND (${reconciles.retryNotBefore} IS NULL OR ${reconciles.retryNotBefore} <= ${clock})`;
+  const scope = sql`${reconciles.remoteId} IS NOT NULL AND ${reconciles.retryGaveUpAt} IS NULL`;
+  const range = (predicate: SQL, order: SQL) => sql`(SELECT ${reconciles}.ctid AS row_tid,
+    ${reconciles.dueAt} AS original_due, ${reconciles.remoteId} AS id FROM ${reconciles}
+    WHERE ${predicate} AND ${scope} ORDER BY ${order})`;
+  // Discover from the queue clocks before touching attachments. A live newer
+  // generation on a leased row still orders by its original due timestamp.
+  return sql`SELECT candidate.id, candidate.expired FROM (
+    SELECT row_tid, original_due, id FROM (
+      ${range(ready, sql`${due}, ${reconciles.remoteId}`)}
+      UNION ALL
+      ${range(expired, sql`${reconciles.claimUntil}`)}
+    ) AS ranges ORDER BY original_due, id OFFSET 0
+  ) AS work
+  CROSS JOIN LATERAL (
+    SELECT ${reconciles}.ctid AS row_tid, ${reconciles.remoteId} AS id,
+      (${reconciles.claimUntil} <= ${clock} AND ${reconciles.dueAt} IS NULL) IS TRUE AS expired
+    FROM ${reconciles}
+    JOIN ${remotes} ON ${remotes.id} = ${reconciles.remoteId}
+    JOIN ${projects} ON ${projects.id} = ${remotes.projectId}
+    JOIN ${accounts} ON ${accounts.id} = ${remotes.accountId}
+    WHERE ${reconciles}.ctid = work.row_tid
+      AND ${remotes.state} = 'attached'
+      AND ${projects.canvasDeletionStartedAt} IS NULL AND ${accounts.deletionStartedAt} IS NULL
+      AND (SELECT (${scope} AND (${ready} OR ${expired}))) IS TRUE
+    LIMIT 1 ${lock ? sql`FOR UPDATE OF ${reconciles} SKIP LOCKED` : sql.empty()}
+  ) AS candidate WHERE candidate.row_tid = work.row_tid
+  ORDER BY work.original_due, work.id LIMIT ${limit}`;
 }
 
 async function claimReconciles(db: AppDb, limit: number, now?: Date) {
   if (
     idleClaimProbe(db) &&
-    !(await remoteHookReconcileCandidates(db, 1, now ?? dbNow(), false)).length
+    !(await db.execute(remoteHookReconcileCandidates(1, now ?? dbNow(), false))).rows.length
   )
     return [];
   return db.transaction(async (tx) => {
     const at = await dueWorkTime(tx, now);
-    const rows = await remoteHookReconcileCandidates(tx, limit, at);
+    const { rows } = await tx.execute<{ id: string; expired: boolean }>(
+      remoteHookReconcileCandidates(limit, at),
+    );
     if (!rows.length) return [];
     const claimed = await tx
       .update(reconciles)
@@ -501,6 +500,7 @@ function remoteHookCleanupCandidates(
     target && eq(cleanups.accountId, target.accountId),
     target && eq(cleanups.projectId, target.projectId),
     target && eq(cleanups.remoteId, target.remoteId),
+    isNotNull(cleanups.remoteId),
     isNull(cleanups.deletionRequestId),
     isNull(cleanups.completedAt),
     isNull(cleanups.retryGaveUpAt),
@@ -1053,7 +1053,12 @@ export function createRemoteHookReconcileJob(
       {
         key: "remote-hook-reconcile:claim",
         selectiveOn: ["project_hook_reconciles.due_at", "project_hook_reconciles.claim_until"],
-        build: (db) => remoteHookReconcileCandidates(db, 2, new Date()).getSQL(),
+        build: () => remoteHookReconcileCandidates(2, new Date()),
+      },
+      {
+        key: "remote-hook-reconcile:candidate",
+        selectiveOn: ["project_hook_reconciles.due_at", "project_hook_reconciles.claim_until"],
+        build: () => remoteHookReconcileCandidates(1, new Date(), false),
       },
     ],
     claim: (connection, { limit, now }) => claimReconciles(connection, limit, now),
