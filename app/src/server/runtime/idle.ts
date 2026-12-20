@@ -2,7 +2,9 @@ import { eq, sql, type SQL } from "drizzle-orm";
 import { runtimes } from "@/server/db/schema";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { withoutJit } from "@/server/db/jit";
-import { remoteHookDemand } from "@/server/git/remote-hook-runtime";
+import { compiledSql, type SqlArgs } from "@/server/db/compiled-sql";
+import { compiledClockArg } from "@/server/db/clock-arg";
+import { remoteHookCandidateSql, remoteHookDemand } from "@/server/git/remote-hook-runtime";
 import { ACTIVE_GIT_PUSH_STATES } from "@/server/engine/git-push-requests";
 import { runtimeDueWorkArmsSql } from "@/server/scheduler/due-work-jobs";
 import { effectRoutingSql } from "@/server/task-state/effects/lanes";
@@ -142,37 +144,79 @@ export async function clearRuntimeQueued(
   return true;
 }
 
-/** Hosted poll with remote hook recovery and pinned CI demand. */
-function repositoryIdlePoll(
-  hookDemand: (tx: Tx, id: string, now: Date, quiet: boolean) => Promise<boolean>,
-) {
-  function needed(db: AppDbOrTx, id: string, now: Date, quiet: boolean) {
-    return withoutJit(db, async (tx) => {
-      const base = quiet
-        ? sql`${liveRuntimeAgentSql(id)} OR ${runtimeReservationCountSql({ runtimeId: id, dbNow: now })}>0 OR ${runtimeInFlightOperationSql(id, now)}`
-        : sql`false`;
-      const screen = await tx.execute<{ busy: boolean; candidate: boolean }>(sql`select
-        (${base} OR ${runtimeDueWorkArmsSql(id, now)}) busy,
-        ${runtimeRepositoryDemandSql(id, now, "candidate")} candidate
-        from runtimes where id=${id}`);
-      const row = screen.rows[0];
-      if (!row) return quiet;
-      if (row.busy || (await hookDemand(tx, id, now, quiet))) return true;
-      if (!row.candidate) return false;
-      const check = await tx.execute(
-        sql`select 1 where ${runtimeRepositoryDemandSql(id, now, "exact")}`,
-      );
-      return check.rows.length > 0;
-    });
-  }
-  const quiet = async (db: AppDbOrTx, id: string, now = new Date()) =>
-    !(await needed(db, id, now, true));
-  return {
-    hasRuntimeDueWork: (db: AppDbOrTx, id: string, now = new Date()) => needed(db, id, now, false),
-    isRuntimeQuiet: quiet,
-    markRuntimeIdleIfQuiet,
-  };
+type PollSlots = SqlArgs<{ runtimeId: string; now: Date }>;
+type PollVariant = "wake" | "wake-bound" | "quiet";
+
+const pollScreen = compiledSql(
+  "runtimePollScreen",
+  (variant: PollVariant, args: PollSlots) => {
+    const quiet = variant === "quiet";
+    const id = args.runtimeId;
+    const now = variant === "wake" ? undefined : compiledClockArg(args.now);
+    return sql`SELECT CASE
+      ${quiet ? sql`WHEN ${liveRuntimeAgentSql(id)} OR ${activePushSql(id)} THEN true` : sql``}
+      WHEN ${runtimeDueWorkArmsSql(id, now, !quiet)} THEN true
+      WHEN ${runtimeRepositoryDemandSql(id, now, "candidate")} THEN NULL
+      ${
+        quiet
+          ? sql`WHEN ${runtimeReservationCandidateSql(id)}
+        OR EXISTS (SELECT 1 FROM task_effects WHERE state = 'leased') THEN NULL
+        WHEN ${runtimeRepositoryInFlightSql(id, now, "none-leased")} THEN true`
+          : sql``
+      }
+      ELSE false END AS busy, ${remoteHookCandidateSql(id, now)} AS "hookCandidate"
+      FROM ${runtimes} WHERE ${runtimes.id} = ${id}`;
+  },
+  (variant) => variant,
+);
+
+const exactWake = compiledSql(
+  "hasRuntimeDueWork",
+  (variant: "wake" | "wake-bound", args: PollSlots) =>
+    sql`SELECT 1 FROM ${runtimes} WHERE ${runtimes.id} = ${args.runtimeId}
+      AND ${runtimeHasDueWorkSql(args.runtimeId, variant === "wake" ? undefined : compiledClockArg(args.now))} LIMIT 1`,
+  (variant) => variant,
+);
+
+const exactQuiet = compiledSql(
+  "isRuntimeQuiet",
+  (_variant: null, args: PollSlots) =>
+    sql`SELECT ${runtimeQuietSql(args.runtimeId, compiledClockArg(args.now))} AS "quiet"`,
+  () => "quiet",
+);
+
+function runtimeNeeded(db: AppDbOrTx, runtimeId: string, now: Date | undefined, quiet: boolean) {
+  return withoutJit(db, async (tx) => {
+    const args = now === undefined ? { runtimeId } : { runtimeId, now };
+    const wake = now === undefined ? "wake" : "wake-bound";
+    // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- A compiled read-only SELECT.
+    const screen = await tx.execute<{ busy: boolean | null; hookCandidate: boolean }>(
+      pollScreen(tx, quiet ? "quiet" : wake, args),
+    );
+    const row = screen.rows[0];
+    if (!row) return quiet;
+    if (row.busy === true) return true;
+    if (row.busy === null) {
+      if (quiet) {
+        // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- A compiled read-only SELECT.
+        const check = await tx.execute<{ quiet: boolean }>(exactQuiet(tx, null, args));
+        if (check.rows[0]?.quiet !== true) return true;
+      } else {
+        // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- A compiled read-only SELECT.
+        const check = await tx.execute(exactWake(tx, wake, args));
+        if (check.rows.length > 0) return true;
+      }
+    }
+    return (
+      row.hookCandidate && remoteHookDemand(tx, runtimeId, now ?? (await taskStateDbNow(tx)), quiet)
+    );
+  });
 }
 
-export const repositoryIdle = repositoryIdlePoll(remoteHookDemand);
-export const { hasRuntimeDueWork, isRuntimeQuiet } = repositoryIdle;
+export const hasRuntimeDueWork = (db: AppDbOrTx, id: string, now?: Date) =>
+  runtimeNeeded(db, id, now, false);
+
+export const isRuntimeQuiet = async (db: AppDbOrTx, id: string, now = new Date()) =>
+  !(await runtimeNeeded(db, id, now, true));
+
+export const repositoryIdle = { hasRuntimeDueWork, isRuntimeQuiet, markRuntimeIdleIfQuiet };

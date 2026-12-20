@@ -2155,7 +2155,7 @@ describe("repository reach claim gates", () => {
     },
   );
 
-  it("folds a binding-repair producer observation into its baseline write", async () => {
+  it("arms binding repair without acquiring an external operation key", async () => {
     const { f } = await servedTask();
     const receiptId = await seedBindingReceipt(f);
     const counter = createSqlStatementCounter();
