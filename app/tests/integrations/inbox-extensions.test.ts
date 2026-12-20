@@ -70,7 +70,7 @@ import { attachTaskPullRequest } from "@/server/integrations/routing/pr-attachme
 import { revalidateResolverOwner } from "@/server/integrations/routing/owner-delivery";
 import { validateIntegrationReopenEvidence } from "@/server/integrations/routing/reopen-evidence";
 import { effectiveInbox } from "@/server/integrations/routing/occurrence-preparation";
-import type { JsonObject } from "@/lib/json-value";
+import type { JsonObject, JsonValue } from "@/lib/json-value";
 import { resumeForgeIdentityHolds } from "@/server/integrations/forge/identity-holds";
 import { WEBHOOK_EVENTS_VERSION } from "@/server/git/hook-policy";
 import { createHash } from "node:crypto";
@@ -116,7 +116,6 @@ import {
 import {
   resolveCodeOwnership,
   codeOwnershipFollowUpOwner,
-  CodeOwnershipObservationChanged,
 } from "@/server/integrations/routing/code-ownership";
 import { gitPushRequests, credentialAccounts, users } from "@/server/db/schema";
 import {
@@ -384,7 +383,7 @@ import {
   linkDeliveryAttachments,
   ATTACHMENT_MAX_ATTEMPTS,
 } from "@/server/integrations/routing/attachments";
-import { RoutingRetry } from "@/server/integrations/routing/settlement";
+import { RoutingRefusal, RoutingRetry } from "@/server/integrations/routing/settlement";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 
 const descriptor = { ref: "fixture:file", name: "evidence.txt", size: 3, mime: "text/plain" };
@@ -3353,11 +3352,18 @@ describe("forge frozen ownership and enrichment seams", () => {
     if (!row) throw new Error("missing successful push");
     return row;
   }
-  async function pinOtherOwner(other: ScaffoldResult) {
+  async function competingCodeOwner() {
+    const other = await scaffoldTask(db, {
+      accountId: s.accountId,
+      userId: s.userId,
+      withWorker: false,
+      repository: { repoUrl: frozen.repository.url, forgeRepoId: frozen.repository.id },
+    });
     await seedVerifiedGitCoordinator(db, other, {
       repoUrl: frozen.repository.url,
       verifiedOwner: { provider: "github", forgeOrigin: "https://github.com", repositoryId: "7" },
     });
+    return other;
   }
   async function owner(
     changes: Partial<
@@ -3734,12 +3740,8 @@ describe("forge frozen ownership and enrichment seams", () => {
               : {},
         );
       if (mode === "ambiguous") {
-        const other = await scaffoldTask(db, {
-          accountId: s.accountId,
-          userId: s.userId,
-          withWorker: false,
-        });
-        await pinOtherOwner(other);
+        const other = await competingCodeOwner();
+
         await record({ taskId: other.taskId });
       }
       const inbox = await preparedForgeInbox(
@@ -3785,12 +3787,8 @@ describe("forge frozen ownership and enrichment seams", () => {
       { repoId: "" },
     ])
       expect(await owner({ ...lookup, ...changed })).toEqual({ kind: "none" });
-    const second = await scaffoldTask(db, {
-      accountId: s.accountId,
-      userId: s.userId,
-      withWorker: false,
-    });
-    await pinOtherOwner(second);
+    const second = await competingCodeOwner();
+
     await record({ taskId: second.taskId });
     expect(await owner(lookup)).toEqual({ kind: "ambiguous", reason: "ambiguous_owner" });
     // A merge record at the tagged commit never owns the tag.
@@ -4226,14 +4224,9 @@ describe("forge frozen ownership and enrichment seams", () => {
       let taskId = s.taskId;
       let projectId = s.projectId;
       if (kind === "task") {
-        const other = await scaffoldTask(db, {
-          accountId: s.accountId,
-          userId: s.userId,
-          withWorker: false,
-        });
+        const other = await competingCodeOwner();
         taskId = other.taskId;
         projectId = other.projectId;
-        await pinOtherOwner(other);
       }
       await push({
         taskId,
@@ -4365,7 +4358,7 @@ describe("forge frozen ownership and enrichment seams", () => {
       });
       expect(await followUp(inbox)).toEqual({ taskId: s.taskId });
       await observeArtifact(artifact.id, h3);
-      await expect(followUp(inbox)).rejects.toBeInstanceOf(CodeOwnershipObservationChanged);
+      await expect(followUp(inbox)).resolves.toEqual({ refused: "stale_head" });
       expect(
         client.getPullRequestTarget.mock.calls.length +
           client.listOpenPullRequestsByHead.mock.calls.length,
@@ -4388,15 +4381,15 @@ describe("forge frozen ownership and enrichment seams", () => {
     },
   );
   it.each(["push", "pull_request"] as const)(
-    "requires a fresh observation for legacy %s proof unless the artifact equals live",
+    "requires a bound artifact observation for %s unless the artifact equals live",
     async (event) => {
       const artifact = await liveHeadHistory();
       await setLiveHead();
       const inbox = await preparedForgeInbox(headEvent(event), event);
-      const legacy = { ...inbox, payload: withoutArtifactObservations(inbox.payload) };
-      await expect(followUp(legacy)).rejects.toBeInstanceOf(CodeOwnershipObservationChanged);
+      const unobserved = { ...inbox, payload: withoutArtifactObservations(inbox.payload) };
+      await expect(followUp(unobserved)).resolves.toEqual({ refused: "stale_head" });
       await observeArtifact(artifact.id, h2);
-      expect(await followUp(legacy)).toEqual({ taskId: s.taskId });
+      expect(await followUp(unobserved)).toEqual({ taskId: s.taskId });
     },
   );
   it.each([h3, h2])("checks replacement artifact identity at head %s", async (headSha) => {
@@ -4407,7 +4400,7 @@ describe("forge frozen ownership and enrichment seams", () => {
     const replacement = await laggingPr(headSha);
     expect(replacement.id).not.toBe(artifact.id);
     if (headSha === h2) expect(await followUp(inbox)).toEqual({ taskId: s.taskId });
-    else await expect(followUp(inbox)).rejects.toBeInstanceOf(CodeOwnershipObservationChanged);
+    else await expect(followUp(inbox)).resolves.toEqual({ refused: "stale_head" });
   });
   it("does not borrow another artifact's matching observation", async () => {
     const artifact = await liveHeadHistory();
@@ -4417,7 +4410,7 @@ describe("forge frozen ownership and enrichment seams", () => {
     await db.delete(artifacts).where(eq(artifacts.id, artifact.id));
     await db.delete(artifacts).where(eq(artifacts.id, other.id));
     await laggingPr(h3);
-    await expect(followUp(inbox)).rejects.toBeInstanceOf(CodeOwnershipObservationChanged);
+    await expect(followUp(inbox)).resolves.toEqual({ refused: "stale_head" });
   });
   it.each([null, h1.toUpperCase()])(
     "matches nullable/case-insensitive artifact head %s",
@@ -4434,12 +4427,12 @@ describe("forge frozen ownership and enrichment seams", () => {
     },
   );
 
-  async function runStagedDelivery(id: string, runtimeWait = false) {
+  async function runStagedDelivery(id: string, expectedRetry = false) {
     const { errors } = await drainDueJob(db, "staged-forge-inbox-delivery", undefined, {
       limit: 1,
       maxBatches: 1,
     });
-    if (runtimeWait) {
+    if (expectedRetry) {
       expect(errors).toHaveLength(1);
       expect(errors[0]?.message).toBe((await delivery(id))?.retryLastError);
     } else expect(errors).toEqual([]);
@@ -4541,7 +4534,7 @@ describe("forge frozen ownership and enrichment seams", () => {
             status === 503 ? "transient" : status === 404 ? "not_found" : "forbidden",
           ),
         );
-        await runStagedDelivery(first.deliveryId);
+        await runStagedDelivery(first.deliveryId, status === 503);
         const failures = await db.select().from(externalFailureCauses);
         expect(JSON.stringify(failures)).not.toContain("secret-token");
         expect(JSON.stringify(await delivery(first.deliveryId))).not.toContain("secret-token");
@@ -4553,6 +4546,10 @@ describe("forge frozen ownership and enrichment seams", () => {
         }
         expect(active).toHaveLength(1);
         if (status === 503) {
+          expect(await delivery(first.deliveryId)).toMatchObject({
+            status: "deferred",
+            retryLastError: "deferred:delivery_deferred",
+          });
           await db
             .update(externalFailureCauses)
             .set({ firstFailedAt: new Date(Date.now() - 2 * 86400000) })
@@ -4638,7 +4635,7 @@ describe("forge frozen ownership and enrichment seams", () => {
         client.listOpenPullRequestsByHead.mock.calls.length
       );
     }
-    async function savedDelivery(event: "push" | "pull_request", legacy = false) {
+    async function savedDelivery(event: "push" | "pull_request", omitArtifactObservations = false) {
       const raw = headEvent(event);
       if (event === "pull_request")
         raw.pull_request = {
@@ -4656,7 +4653,9 @@ describe("forge frozen ownership and enrichment seams", () => {
         .set({
           preparedOccurrence: {
             ...projection,
-            payload: legacy ? withoutArtifactObservations(projection.payload) : projection.payload,
+            payload: omitArtifactObservations
+              ? withoutArtifactObservations(projection.payload)
+              : projection.payload,
           },
         })
         .where(eq(integrationInboxDeliveries.id, admitted.deliveryId));
@@ -4878,19 +4877,20 @@ describe("forge frozen ownership and enrichment seams", () => {
       { event: "pull_request", live: h3 },
       { event: "push", live: h2 },
       { event: "pull_request", live: h2 },
-    ] as const)("refreshes legacy $event proof with provider $live", async ({ event, live }) => {
-      await exactLiveHeadHistory();
-      await setLiveHead();
-      const saved = await savedDelivery(event, true);
-      await setLiveHead(live);
-      await runStagedDelivery(saved.id);
-      if (live === h3) await noOwnerMutations(saved.id);
-      else
-        expect(await delivery(saved.id)).toMatchObject({ status: "settled", decision: "followup" });
-      expect(readCount()).toBe(2);
-    });
+    ] as const)(
+      "refuses unobserved $event proof without reading provider head $live",
+      async ({ event, live }) => {
+        await exactLiveHeadHistory();
+        await setLiveHead();
+        const saved = await savedDelivery(event, true);
+        await setLiveHead(live);
+        await runStagedDelivery(saved.id);
+        await noOwnerMutations(saved.id);
+        expect(readCount()).toBe(1);
+      },
+    );
     it.each(["pull_request"] as const)(
-      "rolls back stale %s locked attachment before refreshing",
+      "rolls back stale %s locked attachment without refreshing",
       async (event) => {
         const artifact = await exactLiveHeadHistory();
         await setLiveHead();
@@ -4908,8 +4908,10 @@ describe("forge frozen ownership and enrichment seams", () => {
           try {
             await attach(tx, input);
           } catch (error) {
-            expect(error).toBeInstanceOf(CodeOwnershipObservationChanged);
+            expect(error).toMatchObject({ reason: "stale_head" });
+            expect(error).toBeInstanceOf(RoutingRefusal);
             const payload = forgePayloadSchema.parse(input.inbox.payload);
+            if (payload.kind !== "pr") throw new Error("Missing exact PR proof");
             await expect(
               attachTaskPullRequest(tx, {
                 task: input.task,
@@ -4919,16 +4921,18 @@ describe("forge frozen ownership and enrichment seams", () => {
                   host: frozen.repository.host,
                   repoId: "7",
                   repoUrl: frozen.repository.url,
+                  remoteMode: true,
                 },
                 prNumber: 1,
                 headSha: h2,
                 branch: "feature/test",
-                livePullRequestHead:
-                  "livePullRequestHead" in payload ? payload.livePullRequestHead : undefined,
-                requireConfirmedPush: false,
+                livePullRequestHead: payload.livePullRequestHead,
+                requireConfirmedPush: true,
+                expectedPushOwner: payload.livePullRequestHead?.owner,
+                taskAlreadyLocked: true,
                 attachmentProof: input.attachmentProof,
               }),
-            ).rejects.toBeInstanceOf(CodeOwnershipObservationChanged);
+            ).rejects.toMatchObject({ reason: "stale_head" });
             throw error;
           }
           throw new Error("stale attachment unexpectedly accepted");
@@ -4936,7 +4940,7 @@ describe("forge frozen ownership and enrichment seams", () => {
         await runStagedDelivery(saved.id);
         expect(attempts).toBe(1);
         await noOwnerMutations(saved.id);
-        expect(readCount()).toBe(2);
+        expect(readCount()).toBe(1);
         // The attachment transaction's writes roll back with its failed check.
         expect(
           (await db.select().from(artifacts).where(eq(artifacts.id, artifact.id)))[0]?.refData
@@ -4969,7 +4973,7 @@ describe("forge frozen ownership and enrichment seams", () => {
         await runStagedDelivery(saved.id);
         expect(resolutions).toBe(2);
         await noOwnerMutations(saved.id);
-        expect(readCount()).toBe(2);
+        expect(readCount()).toBe(1);
       },
     );
     it.each([
@@ -5027,7 +5031,7 @@ describe("forge frozen ownership and enrichment seams", () => {
                 basis: { kind: "resolver", revisionId: revision!.id, ownerTaskId: s.taskId },
               });
           }),
-        ).rejects.toBeInstanceOf(CodeOwnershipObservationChanged);
+        ).rejects.toMatchObject({ reason: "stale_head" });
         expect(await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId))).toEqual(
           stateBefore,
         );
@@ -5055,7 +5059,7 @@ describe("forge frozen ownership and enrichment seams", () => {
           .where(eq(integrationInboxDeliveries.id, saved.id));
         await runStagedDelivery(saved.id);
         await noOwnerMutations(saved.id);
-        expect(readCount()).toBe(2);
+        expect(readCount()).toBe(1);
       },
     );
     async function taskAwareForgeCandidates(id: string, title?: string) {
@@ -5215,7 +5219,7 @@ describe("forge frozen ownership and enrichment seams", () => {
     });
 
     it.each(["push", "pull_request"] as const)(
-      "refreshes stale %s during canonical reopen",
+      "refuses stale %s during canonical reopen without refreshing",
       async (event) => {
         const artifact = await exactLiveHeadHistory();
         await setLiveHead();
@@ -5244,20 +5248,19 @@ describe("forge frozen ownership and enrichment seams", () => {
         try {
           await runStagedDelivery(saved.id);
           expect(spy).toHaveBeenCalledOnce();
-          if (!(reopenError instanceof CodeOwnershipObservationChanged))
-            throw reopenError ?? new Error("canonical reopen did not report changed observation");
+          expect(reopenError).toMatchObject({ message: "stale_head" });
           await noOwnerMutations(saved.id);
           expect(
             (await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId)))[0],
           ).toMatchObject({ phase: "closed", cycle: 1 });
-          expect(readCount()).toBe(2);
+          expect(readCount()).toBe(1);
         } finally {
           spy.mockRestore();
         }
       },
     );
     it.each(["push", "pull_request"] as const)(
-      "bounds saved %s observation churn at three attempts",
+      "does not re-enrich saved %s after its artifact observation changes",
       async (event) => {
         const artifact = await exactLiveHeadHistory();
         await setLiveHead();
@@ -5273,8 +5276,8 @@ describe("forge frozen ownership and enrichment seams", () => {
         };
         await runStagedDelivery(saved.id);
         await noOwnerMutations(saved.id);
-        expect(refreshes).toBe(2);
-        expect(readCount()).toBe(3);
+        expect(refreshes).toBe(0);
+        expect(readCount()).toBe(1);
         expect((await delivery(saved.id))?.routingTrace).not.toContainEqual(
           expect.objectContaining({ reason: "enrichment_pending" }),
         );
@@ -5301,27 +5304,31 @@ describe("forge frozen ownership and enrichment seams", () => {
             await observeArtifact(artifact.id, h3);
             return { ...baseline, headSha: h2 };
           });
-        await expect(preparedForgeInbox(headEvent(event), event)).rejects.toBeInstanceOf(
-          CodeOwnershipObservationChanged,
-        );
+        const stale = await preparedForgeInbox(headEvent(event), event);
+        expect(stale.payload).toMatchObject({ routingRefusal: "stale_head" });
+        expect(await followUp(stale)).toEqual({ refused: "stale_head" });
         expect(readCount()).toBe(1);
-        const [original] = await db
-          .select()
-          .from(integrationInbox)
-          .where(eq(integrationInbox.provider, "github"));
-        const renewed = await getIntegrationProvider("github").enrichOccurrence!(db, {
-          inbox: original!,
-          signal: new AbortController().signal,
-        });
+
+        // A distinct signed event may bind the new artifact observation.
+        const raw = headEvent(event);
+        if (event === "push")
+          raw.repository = { ...importObject(raw.repository), pushed_at: "2026-10-24T00:02:00Z" };
+        else
+          raw.pull_request = {
+            ...importObject(raw.pull_request),
+            updated_at: "2026-10-24T00:02:00Z",
+          };
+        const renewed = await preparedForgeInbox(raw, event);
+        expect(renewed.id).not.toBe(stale.id);
         expect(renewed.payload).toMatchObject({
           livePullRequestHead: { artifactHeads: [{ artifactId: artifact.id, headSha: h3 }] },
         });
-        expect(await followUp({ ...original!, ...renewed })).toEqual({ taskId: s.taskId });
+        expect(await followUp(renewed)).toEqual({ taskId: s.taskId });
         expect(readCount()).toBe(2);
       },
     );
     it.each(["push", "pull_request"] as const)(
-      "propagates %s enrichment churn instead of deferring",
+      "settles displaced %s enrichment without refreshing or deferring",
       async (event) => {
         const artifact = await exactLiveHeadHistory();
         await setLiveHead();
@@ -5348,8 +5355,8 @@ describe("forge frozen ownership and enrichment seams", () => {
         const admitted = await signedFreshDelivery(headEvent(event), event);
         await runStagedDelivery(admitted.deliveryId);
         await noOwnerMutations(admitted.deliveryId);
-        expect(preparations).toBe(3);
-        expect(readCount()).toBe(3);
+        expect(preparations).toBe(1);
+        expect(readCount()).toBe(1);
         expect((await delivery(admitted.deliveryId))?.routingTrace).not.toContainEqual(
           expect.objectContaining({ reason: "enrichment_pending" }),
         );
@@ -5427,12 +5434,8 @@ describe("forge frozen ownership and enrichment seams", () => {
         .update(gitPushRequests)
         .set({ forgeRepoId: kind === "missing_repository" ? null : "8" });
     if (kind === "ambiguous") {
-      const other = await scaffoldTask(db, {
-        accountId: s.accountId,
-        userId: s.userId,
-        withWorker: false,
-      });
-      await pinOtherOwner(other);
+      const other = await competingCodeOwner();
+
       await push({ taskId: other.taskId, projectId: other.projectId, headSha: h2 });
     }
     expect(
@@ -8356,6 +8359,7 @@ describe("forge activated webhook to task", () => {
           state: "working",
           agentConfig: { type: "claude", model: "sonnet" },
           worktreePath: "/work/manual-mr",
+          branchName: "manual-mr",
         })
         .returning();
       const post = await db.transaction(async (tx) => {
@@ -9969,7 +9973,7 @@ describe("forge activated webhook to task", () => {
       status: "pending",
       attempts: 0,
       lastErrorCode: "runtime_required",
-      retryAfter: null,
+      retryAfter: row.dueAt,
     });
     expect(row.dueAt?.getTime()).toBeGreaterThanOrEqual(before + 5000);
     expect(row.dueAt?.getTime()).toBeLessThan(Date.now() + 6000);
