@@ -88,9 +88,11 @@ import {
   memories,
   memoryKinds,
   pendingAgentInputs,
+  projectBranchRules,
   runtimes,
   runtimeSignalReceipts,
   resultItems,
+  spawnCredentialWitnesses,
   taskEffects,
   taskEffectOrigins,
   taskStates,
@@ -165,6 +167,7 @@ import {
   type Measurement,
   type OpenRun,
   type RunScope,
+  type RuntimeFrame,
 } from "../helpers/sql-budget-harness";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 import {
@@ -2906,14 +2909,15 @@ describePostgres("product SQL budgets", () => {
   );
 
   it.each([
-    ["accept", "ack-first"],
-    ["accept", "exit-first"],
-    ["accept-merge", "ack-first"],
-    ["accept-merge", "exit-first"],
+    ["accept", "ack-first", "cold/warm", ["cold", "warm"]],
+    ["accept", "exit-first", "cold/warm", ["cold", "warm"]],
+    ...(["ack-first", "exit-first"] as const).flatMap((order) =>
+      (["cold", "warm"] as const).map((run) => ["accept-merge", order, run, [run]] as const),
+    ),
   ] as const)(
-    "socket validator recycle %s / %s converges with one publication and exact closed costs",
-    async (flow, order) => {
-      for (const run of ["cold", "warm"] as const) {
+    "socket validator recycle %s / %s / %s converges with one publication and exact closed costs",
+    async (flow, order, _runName, runs) => {
+      for (const run of runs) {
         const f =
           flow === "accept-merge"
             ? await heavyAcceptFixture()
@@ -2924,14 +2928,15 @@ describePostgres("product SQL budgets", () => {
           flow === "accept-merge" ? "accept_and_merge" : "accept",
           ulid(),
         );
-        const { m } = await acceptRun(flow, run, f, invoke);
+        const { m, response } = await acceptRun(flow, run, f, invoke);
+        const merging = flow === "accept-merge";
         const audit = process.env.UNC_SQL_BUDGET_AUDIT;
         if (audit)
           writeFileSync(
             `${audit}.validator-${order}.${flow}.${run}.json`,
             readFileSync(`${audit}.${flow}.${run}.json`),
           );
-        assertBudgets(m, { teardown: true });
+        if (!merging) assertBudgets(m, { teardown: true });
         const total = must(m.buckets.total, "recycle closed total");
         const due = must(m.buckets.due, "recycle due");
         // Empty integration-change-event and runtime-effect inventory polls are
@@ -2971,20 +2976,7 @@ describePostgres("product SQL budgets", () => {
         // in either order, without a recycle confirmation or card publication.
         // Notification snapshots skip unchanged mutations; retained state signals
         // reuse their locked owner facts. Refresh discovery shares its lock query.
-        const merging = flow === "accept-merge";
         const cold = run === "cold";
-        expect(sqlCounts(total.queries, total.checkouts)).toMatchObject({
-          // Three owner-locked loss-decision reads on the ordinary coordinator exit.
-          // The close retires the task's ambiguous runtime inputs: +1 statement.
-          // The merge's memory graph refresh scans the project for short chunks
-          // in its own statement: +1 statement and checkout.
-          statements: merging ? (cold ? 1354 : 1347) : cold ? 884 : 877,
-          transactions: merging ? (cold ? 112 : 111) : cold ? 74 : 73,
-          checkouts: merging ? (cold ? 344 : 342) : cold ? 245 : 243,
-          savepoints: merging ? 12 : 11,
-          releases: merging ? 12 : 11,
-          rollbacks: 0,
-        });
         expect(sqlCounts(due.queries, due.checkouts)).toMatchObject({
           statements: merging ? 550 : 328,
           transactions: merging ? 58 : 39,
@@ -3087,9 +3079,42 @@ describePostgres("product SQL budgets", () => {
           { state: "succeeded", lastError: null },
           { state: "succeeded", lastError: null },
         ]);
+        if (merging) {
+          expect(response).toMatchObject({
+            commandOutcome: {
+              replayed: false,
+              state: expect.stringMatching(/^accepted/) as unknown,
+            },
+          });
+          expect(await acceptanceState(f)).toMatchObject({
+            ...ACCEPTED,
+            ...RESOLVED_NOTICE,
+            merge_command: "committed",
+          });
+          const merge = must(f.merge, "provider merge");
+          expect(merge).toHaveBeenCalledTimes(1);
+          const replay = await acceptReplay(flow, f, invoke, [f.fixture.scaffold.taskId]);
+          expect(replay.response).toMatchObject({ commandOutcome: { replayed: true } });
+          expect(replay.after, "replay created nothing").toEqual(replay.counts);
+          expect(merge, "replay did not merge again").toHaveBeenCalledTimes(1);
+          assertBudgets(replay.m);
+        }
         console.log(
           `VALIDATOR_ORDER_PROOF ${JSON.stringify({ flow, run, order, total: sqlCounts(total.queries, total.checkouts), due: sqlCounts(due.queries, due.checkouts), actions })}`,
         );
+        if (merging) assertBudgets(m, { teardown: true });
+        expect(sqlCounts(total.queries, total.checkouts)).toMatchObject({
+          // Three owner-locked loss-decision reads on the ordinary coordinator exit.
+          // The close retires the task's ambiguous runtime inputs: +1 statement.
+          // The merge's memory graph refresh scans the project for short chunks
+          // in its own statement: +1 statement and checkout.
+          statements: merging ? (cold ? 1352 : 1345) : cold ? 884 : 877,
+          transactions: merging ? (cold ? 112 : 111) : cold ? 74 : 73,
+          checkouts: merging ? (cold ? 340 : 338) : cold ? 245 : 243,
+          savepoints: merging ? 12 : 11,
+          releases: merging ? 12 : 11,
+          rollbacks: 0,
+        });
       }
     },
     180_000,
@@ -3865,6 +3890,7 @@ describePostgres("product SQL budgets", () => {
     expected: Record<string, unknown>;
     /** The run's own runtime command (default: the SendInput of the one input it created). */
     frame?: (run: OpenRun) => SqlMark;
+    startPin?: { remoteId: string; baseBranch: string };
   }
 
   async function approvePlanFixture(): Promise<MutationFixture> {
@@ -4113,6 +4139,7 @@ describePostgres("product SQL budgets", () => {
         sockets: [ui.ws, fixture.user],
       },
       taskId,
+      startPin: pin,
       // Planning started: the coordinator is spawned (the runtime's pid) and got its start notice.
       expected: {
         phase: "plan",
@@ -4169,84 +4196,250 @@ describePostgres("product SQL budgets", () => {
     return must(row, "task state");
   }
 
-  /** Charge the ownership probe only on a fresh Start, inside the spawn owner.
-   * Keep the physical write between the locked authority read and its commit. */
-  function assertGitOwnershipProbe(m: Measurement, sentAt: number) {
+  async function assertGitOwnershipProbe(
+    m: Measurement,
+    f: MutationFixture,
+    probe: RuntimeFrame,
+    spawn: RuntimeFrame,
+  ): Promise<Measurement> {
     const settled = must(m.buckets.toSettled, "first-start settlement");
     const audit = process.env.UNC_FIRST_START_AUDIT;
     if (audit) writeFileSync(`${audit}.${m.run}.raw.json`, JSON.stringify(m));
-    const owner = "effect:runtime_spawn";
-    const queries = settled.queries.filter((q) => q.label === owner);
-    const writes = queries.filter((q) =>
-      q.sql.startsWith('update "task_effects" set "provider_dispatch_started_at"'),
-    );
-    expect(writes).toHaveLength(1);
-    const leaseId = must(writes[0], "provider lease").transaction;
-    expect(leaseId).not.toBeNull();
-    const lease = queries.filter((q) => q.transaction === leaseId);
-    expect(lease.some((q) => q.sql.includes("WITH dispatch_clock"))).toBe(true);
-    const gate = queries.filter(
-      (q) =>
-        q.sql.includes('from "runtime_authority_gates"') &&
-        (q.completedAt ?? Infinity) <= sentAt &&
-        queries.some(
-          (c) => c.kind === "commit" && c.transaction === q.transaction && c.issuedAt >= sentAt,
-        ),
-    );
-    expect(gate).toHaveLength(1);
-    const authority = must(gate[0], "provider send authority");
-    expect(authority.sql).toMatch(/for share/i);
-    const fence = queries.filter((q) => q.transaction === authority.transaction);
-    const start = queries.indexOf(must(lease[0], "lease begin"));
-    const end = queries.indexOf(must(fence.at(-1), "socket commit"));
-    const reads = queries.slice(start + lease.length, end + 1 - fence.length);
-    expect(reads.map((q) => q.sql)).toEqual([
-      expect.stringContaining("EXTRACT(EPOCH"),
-      expect.stringContaining('from "runtimes"'),
-      expect.stringContaining('from "account_keys"'),
-    ]);
-    const checkouts = settled.checkouts.filter((c) => c.label === owner);
-    const cuts = [lease, reads, fence].map((part) => {
-      const before = must(
-        queries[queries.indexOf(must(part[0], "probe start")) - 1],
-        "preceding query",
-      );
-      const last = must(part.at(-1), "probe end");
-      return {
-        queries: part,
-        checkouts: checkouts.filter(
-          (c) => c.issuedAt > before.issuedAt && c.issuedAt <= last.issuedAt,
-        ),
-      };
-    });
-    const costs = cuts.map(({ queries, checkouts }) => {
-      const counts = sqlCounts(queries, checkouts);
-      return [
-        counts.statements,
-        counts.transactions,
-        guardrailQueries(queries).size,
-        counts.checkouts,
-      ];
-    });
-    expect(costs).toEqual([
-      [14, 1, 0, 1],
-      [3, 0, 0, 3],
-      [12, 1, 1, 1],
-    ]);
-    const proofQueries = new Set(cuts.flatMap((cut) => cut.queries));
-    const proofCheckouts = new Set(cuts.flatMap((cut) => cut.checkouts));
-    expect(queries.slice(start, end + 1)).toEqual([...proofQueries]);
-    expect(proofCheckouts.size).toBe(5);
-    expect(sqlCounts([...proofQueries], [...proofCheckouts])).toMatchObject({
-      statements: 29,
-      transactions: 2,
-      commits: 2,
-      rollbacks: 0,
-      checkouts: 5,
+    const pin = must(f.startPin, "saved Start repository and branch");
+    expect(probe.sqlPhase).toBe("pre-tx");
+    expect(probe.command).toMatchObject({
+      repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+      provider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+      op: {
+        type: "checkStartBranch",
+        branch: pin.baseBranch,
+        expectedRepositoryId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+      },
     });
 
-    // Subtract the actual observations before existing dev categories are applied:
-    // the probe's one authority gate must not also receive ordinary guardrail credit.
+    const one = (queries: readonly SqlQuery[], pattern: RegExp, name: string, rows = 1) => {
+      const matches = queries.filter((q) => pattern.test(q.sql));
+      expect(matches, name).toHaveLength(1);
+      const query = must(matches[0], name);
+      expect(query.rowCount, name).toBe(rows);
+      return query;
+    };
+    const completed = (q: SqlQuery) => must(q.completedAt, "SQL completed");
+    const inTx = (anchor: SqlQuery) => {
+      expect(anchor.transaction, "physical transaction").not.toBeNull();
+      const queries = settled.queries.filter((q) => q.transaction === anchor.transaction);
+      const begin = must(queries[0], "transaction begin");
+      const commit = must(queries.at(-1), "transaction commit");
+      expect(begin.kind).toBe("begin");
+      expect(commit.kind).toBe("commit");
+      expect(queries.map((q) => q.label)).toEqual(queries.map(() => anchor.label));
+      return { queries, begin, commit };
+    };
+    const socketTx = (queries: readonly SqlQuery[], frame: RuntimeFrame) => {
+      const gates = queries.filter(
+        (q) =>
+          q.sql.includes('from "runtime_authority_gates"') &&
+          /for share/i.test(q.sql) &&
+          completed(q) <= frame.sentAt &&
+          settled.queries.some(
+            (c) =>
+              c.kind === "commit" && c.transaction === q.transaction && c.issuedAt >= frame.sentAt,
+          ),
+      );
+      expect(gates.length, `${frame.type}: locked socket authority`).toBeGreaterThan(0);
+      expect(new Set(gates.map((q) => q.transaction)).size).toBe(1);
+      for (const gate of gates) expect(gate.rowCount).toBe(1);
+      const tx = inTx(must(gates[0], "socket gate"));
+      expect(completed(must(tx.queries.at(-2), "last socket-fence query"))).toBeLessThanOrEqual(
+        frame.sentAt,
+      );
+      one(
+        tx.queries,
+        /join "runtime_state_stream_cursors".*"active_connection_seq"/,
+        "live session",
+      );
+      return { ...tx, gates };
+    };
+
+    const pre = settled.queries.filter((q) => q.label === "pre-tx");
+    const coverage = (queries: readonly SqlQuery[]) =>
+      queries.filter((q) => q.sql.includes("WITH targets AS") && q.rowCount === 1);
+    const revision = (queries: readonly SqlQuery[]) =>
+      one(queries, /access_revision IS DISTINCT FROM/, "unchanged access revision", 0);
+    const write = one(
+      pre,
+      /^insert into "project_branch_rules".*on conflict \("remote_id","branch"\) do update/,
+      "reserve exact branch rules",
+    );
+    const reserve = inTx(write);
+    expect(write.sql).toMatch(/greatest\(.*"project_branch_rules"\."checked_at" \+/);
+    expect(coverage(reserve.queries)).toHaveLength(1);
+    expect(revision(reserve.queries).issuedAt).toBeGreaterThan(completed(write));
+    const stamp = one(
+      reserve.queries,
+      /^select to_char\("checked_at".*from "project_branch_rules"/,
+      "read reservation stamp",
+    );
+    expect(stamp.issuedAt).toBeGreaterThan(completed(write));
+
+    const send = socketTx(pre, probe);
+    expect(completed(reserve.commit)).toBeLessThan(send.begin.issuedAt);
+    expect(send.gates).toHaveLength(2);
+    expect(guardrailQueries(send.queries).size).toBe(2);
+    one(
+      send.queries,
+      /from "tasks" where .*"tasks"\."id".*"project_id".*"remote_id".*"base_branch".*"runtime_id".*for share nowait/,
+      "exact task/project/remote/branch eligibility",
+    );
+    one(
+      send.queries,
+      /from "runtimes" where .*'connected'.*"connection_lease_at"/,
+      "connected runtime",
+    );
+    one(send.queries, /FROM project_git_remotes WHERE .* FOR SHARE NOWAIT/, "pinned remote");
+    one(
+      send.queries,
+      /from "account_keys" where .*"account_keys"\."account_id"/,
+      "send credential authority",
+    );
+    expect(coverage(send.queries)).toHaveLength(2);
+    revision(send.queries);
+
+    const update = one(
+      pre,
+      /^update "project_branch_rules" set "requires_signed_commits".*"project_id".*"remote_id".*"branch".*"checked_at" = \$\d+::timestamptz.* returning /,
+      "apply signing result only for the reserved stamp",
+    );
+    const cas = inTx(update);
+    expect(completed(send.commit)).toBeLessThan(cas.begin.issuedAt);
+    expect(completed(must(coverage(cas.queries)[0], "CAS coverage"))).toBeLessThan(update.issuedAt);
+    expect(revision(cas.queries).issuedAt).toBeGreaterThan(completed(update));
+    const [actor, member] = firstStartActorLockQueries(m, pre);
+    const admission = inTx(must(actor, "Start runtime actor lock"));
+    expect(actor?.rowCount).toBe(1);
+    expect(member?.rowCount).toBe(1);
+    one(admission.queries, /with "armed_start" as \(insert into "task_effects"/, "arm spawn");
+    expect(completed(cas.commit)).toBeLessThan(admission.begin.issuedAt);
+    expect(completed(admission.commit)).toBeLessThan(spawn.sentAt);
+    expect(
+      await h.observer
+        .select()
+        .from(projectBranchRules)
+        .where(
+          and(
+            eq(projectBranchRules.projectId, f.fixture.scaffold.projectId),
+            eq(projectBranchRules.remoteId, pin.remoteId),
+            eq(projectBranchRules.branch, pin.baseBranch),
+          ),
+        ),
+    ).toMatchObject([
+      {
+        remoteId: pin.remoteId,
+        branch: pin.baseBranch,
+        repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+        requiresSignedCommits: false,
+        readError: null,
+      },
+    ]);
+
+    expect(spawn.sqlPhase).toBe("effect:runtime_spawn");
+    const owner = settled.queries.filter((q) => q.label === spawn.sqlPhase);
+    const dispatch = socketTx(owner, spawn);
+    const witness = one(
+      owner,
+      /^insert into "spawn_credential_witnesses"/,
+      "persist spawn witness",
+    );
+    expect(completed(admission.commit)).toBeLessThan(inTx(witness).begin.issuedAt);
+    expect(completed(inTx(witness).commit)).toBeLessThan(dispatch.begin.issuedAt);
+    one(
+      dispatch.queries,
+      /from "task_effects" where "task_effects"\."id" = \$\d+ for update/,
+      "exact spawn effect",
+    );
+    one(dispatch.queries, /from "spawn_credential_witnesses".*for share/, "exact spawn witness");
+    expect(
+      owner.some((q) =>
+        q.sql.startsWith('update "task_effects" set "provider_dispatch_started_at"'),
+      ),
+    ).toBe(false);
+
+    const command = runtimeCommandBodySchema.parse(spawn.command);
+    if (command.type !== "SpawnAgent") throw new Error("expected SpawnAgent");
+    expect(command.taskId).toBe(f.taskId);
+    expect(command.gitConfig).toMatchObject(FIXTURE_GIT_ROUTE);
+    const wire = f.fixture.peer.commands.filter(
+      (c) => c.type === "SpawnAgent" && c.command.agentId === command.agentId,
+    );
+    expect(wire).toHaveLength(1);
+    const commandId = must(wire[0], "received SpawnAgent").commandId;
+    expect(
+      await h.observer
+        .select({
+          witness: spawnCredentialWitnesses,
+          effect: { effectKind: taskEffects.effectKind, state: taskEffects.state },
+        })
+        .from(spawnCredentialWitnesses)
+        .innerJoin(taskEffects, eq(taskEffects.id, spawnCredentialWitnesses.effectId))
+        .where(eq(spawnCredentialWitnesses.commandId, commandId)),
+    ).toMatchObject([
+      {
+        witness: {
+          rootCommandId: commandId,
+          taskId: f.taskId,
+          agentId: Number(command.agentId),
+          runtimeId: f.fixture.runtime.runtimeId,
+          generation: command.executionGeneration,
+          incarnation: command.spawnIncarnationId,
+          reissued: false,
+          kind: "start",
+        },
+        effect: { effectKind: "runtime_spawn", state: "succeeded" },
+      },
+    ]);
+
+    const reads = pre.filter(
+      (q) => q.issuedAt > completed(reserve.commit) && q.issuedAt < send.begin.issuedAt,
+    );
+    expect(reads.map((q) => q.sql)).toEqual([
+      expect.stringContaining('from "runtimes"'),
+      expect.stringContaining("WITH targets AS"),
+      expect.stringContaining('from "account_keys"'),
+      expect.stringContaining('from "account_keys"'),
+    ]);
+    expect(reads.every((q) => q.transaction === null)).toBe(true);
+    const checkouts = settled.checkouts.filter((c) => c.label === "pre-tx");
+    const cuts = Object.fromEntries(
+      Object.entries({
+        reserve: reserve.queries,
+        credentialReads: reads,
+        send: send.queries,
+        cas: cas.queries,
+      }).map(([name, queries]) => {
+        const first = pre.indexOf(must(queries[0], name));
+        const previous = must(pre[first - 1], "preceding pre-admission query");
+        const last = must(queries.at(-1), "last pre-admission query");
+        return [
+          name,
+          {
+            queries,
+            checkouts: checkouts.filter(
+              (c) => c.issuedAt > completed(previous) && c.issuedAt <= last.issuedAt,
+            ),
+          },
+        ];
+      }),
+    );
+    const proofQueries = new Set(Object.values(cuts).flatMap((cut) => cut.queries));
+    const proofCheckouts = new Set(Object.values(cuts).flatMap((cut) => cut.checkouts));
+    expect(pre.slice(pre.indexOf(reserve.begin), pre.indexOf(cas.commit) + 1)).toEqual([
+      ...proofQueries,
+    ]);
+    const probeCost = sqlCounts([...proofQueries], [...proofCheckouts]);
+
+    // The operation and the rest of Start each keep their own strict gate.
+    // Charge every observation once; a gate in the branch check earns no
+    // ordinary Start guardrail credit.
     const buckets = Object.fromEntries(
       Object.entries(m.buckets).map(([name, bucket]) => [
         name,
@@ -4256,21 +4449,39 @@ describePostgres("product SQL budgets", () => {
         },
       ]),
     );
-    const remaining = must(buckets.toSettled, "settled outside repository probe");
+    const total = must(buckets.total, "total outside branch check");
     console.info(
       "PRODUCT_START_GIT_PROBE",
       m.run,
       JSON.stringify({
-        cuts: costs,
-        raw: sqlCounts(settled.queries, settled.checkouts),
-        remaining: sqlCounts(remaining.queries, remaining.checkouts),
+        cuts: Object.fromEntries(
+          Object.entries(cuts).map(([name, cut]) => [name, sqlCounts(cut.queries, cut.checkouts)]),
+        ),
+        probe: probeCost,
+        raw: Object.fromEntries(
+          Object.entries(m.buckets).map(([name, bucket]) => [
+            name,
+            sqlCounts(bucket.queries, bucket.checkouts),
+          ]),
+        ),
+        remaining: Object.fromEntries(
+          Object.entries(buckets).map(([name, bucket]) => [
+            name,
+            sqlCounts(bucket.queries, bucket.checkouts),
+          ]),
+        ),
       }),
     );
-    return {
-      ...m,
-      buckets,
-      checkouts: must(buckets.total, "total outside repository probe").checkouts.length,
-    };
+    expect(probeCost.rollbacks).toBe(0);
+    // Keep reporting settlement/replay and the ordinary Start ceiling even if
+    // the separately charged pre-admission work fails its original gate.
+    expect.soft(probeCost, `${m.run}: pre-admission branch-check SQL budget`).toMatchObject({
+      statements: 29,
+      transactions: 2,
+      commits: 2,
+      checkouts: 5,
+    });
+    return { ...m, buckets, checkouts: total.checkouts.length };
   }
 
   async function mutationRun(
@@ -4303,18 +4514,25 @@ describePostgres("product SQL budgets", () => {
     });
     assertClassified(measured.m);
     if (flow !== "start-task" || run === "replay") return measured;
-    const probes = h.runFrames(measured.run).filter((frame) => frame.type === "ProviderOp");
-    expect(probes).toHaveLength(1);
+    const frames = h.runFrames(measured.run);
+    const probes = frames.filter((frame) => frame.type === "ProviderOp");
+    const spawns = frames.filter((frame) => frame.type === "SpawnAgent");
+    expect(probes, "one Start branch check").toHaveLength(1);
+    expect(spawns, "one independent SpawnAgent").toHaveLength(1);
     return {
       ...measured,
-      m: assertGitOwnershipProbe(measured.m, must(probes[0], "Git ownership check").sentAt),
+      m: await assertGitOwnershipProbe(
+        measured.m,
+        f,
+        must(probes[0], "Start branch check"),
+        must(spawns[0], "SpawnAgent"),
+      ),
     };
   }
 
   const MUTATIONS: [MutationFlow, () => Promise<MutationFixture>][] = [
     ["approve-plan", approvePlanFixture],
     ["answer-question", answerQuestionFixture],
-    ["start-task", startTaskFixture],
   ];
 
   it.each([false, true])(
@@ -4483,6 +4701,34 @@ describePostgres("product SQL budgets", () => {
     },
     300_000,
   );
+  it.each(["cold", "warm"] as const)(
+    "start-task: %s checks the pinned branch once before admission and spawn",
+    async (run) => {
+      const f = await startTaskFixture();
+      const invoke = await f.request(ulid());
+      const { m } = await mutationRun("start-task", run, f, invoke);
+      expect(await mutationState(f), `start-task/${run}: settled state`).toMatchObject(f.expected);
+      if (run === "warm") {
+        const taskIds = f.scope.taskIds;
+        const counts = await rowCounts(taskIds);
+        const replay = await measure({
+          flow: "start-task",
+          run: "replay",
+          fixture: f.fixture,
+          scope: f.scope,
+          invoke,
+          cut: responseCut,
+        });
+        expect(runCommandTypes(replay.run), "replay wrote no runtime command").toEqual([]);
+        expect(replay.response).toMatchObject({ commandOutcome: { replayed: true } });
+        expect(await rowCounts(taskIds), "replay created nothing").toEqual(counts);
+        assertBudgets(replay.m);
+      }
+      assertBudgets(m);
+    },
+    300_000,
+  );
+
   it("start-task: no repository identity stops Start before dispatch", async () => {
     const f = await startTaskFixture(0, false);
     const run = await h.openRun(f.scope);
