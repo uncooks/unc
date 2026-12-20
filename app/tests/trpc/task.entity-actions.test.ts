@@ -5,7 +5,7 @@ import type { TestDb } from "../helpers/db";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
 import { TASK_BRIEF_EXCERPT_MAX_LENGTH, taskEntitySchema } from "@/lib/task-state/entity";
-import { agents, projects, tasks } from "@/server/db/schema";
+import { agents, tasks } from "@/server/db/schema";
 import { applyDormancyPark } from "@/server/task-state/seams/dormancy";
 import { taskRouter } from "@/server/trpc/routers/task";
 
@@ -90,8 +90,8 @@ describe("task.actions", () => {
         withWorker: false,
         taskStatus: "running",
         coordinatorState: "unknown",
+        repository: false,
       });
-      await db.update(projects).set({ repoUrl: null }).where(eq(projects.id, fixture.projectId));
       await updateTaskPolicy(db, fixture.taskId, {
         deliveryCode: "not_required",
         resultRequirement: "optional",

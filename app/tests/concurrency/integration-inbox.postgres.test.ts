@@ -9308,9 +9308,12 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
         .select()
         .from(agents)
         .where(eq(agents.id, f.coordinator.id));
-      const { projectRepoSelection } = await import("@/server/engine/repo");
       const [project] = await seed.db
-        .select(projectRepoSelection())
+        .select({
+          id: schema.projects.id,
+          accountId: schema.projects.accountId,
+          nudgeOnMergeConflict: schema.projects.nudgeOnMergeConflict,
+        })
         .from(schema.projects)
         .where(eq(schema.projects.id, f.projectId));
       if (!task || !coordinator || !project || !artifact || !event)

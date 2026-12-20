@@ -16,7 +16,11 @@ import { RuntimeRequiredError } from "@/server/git/runtime-required";
 import type { ForgeRuntimeProvider } from "@/server/git/provider-types";
 import type { ForgeRoutingClient } from "@/server/integrations/forge/client";
 import type { JsonObject } from "@/lib/json-value";
-import type { ForgeFrozenAuthority, ForgeProvider } from "@/server/integrations/forge/contracts";
+import type {
+  ForgeFrozenAuthority,
+  ForgeProvider,
+  ForgeRoutingAuthority,
+} from "@/server/integrations/forge/contracts";
 import type { ForgeNormalizationContext } from "@/server/integrations/forge/normalize";
 import { object } from "@/server/integrations/forge/normalize";
 import { githubWebhookPayload, gitlabWebhookPayload } from "./fake-forge-webhooks";
@@ -258,7 +262,15 @@ export async function seedForgeItemReads(
           updatedAt: FORGE_TIME,
           confidential: false,
           body: "Item body",
-          url: `${repoUrl}/${targetKind === "issue" ? "issues" : "pull"}/${number}`,
+          url: `${repoUrl.replace(/\.git$/, "")}/${
+            remote.gitProvider === "gitlab"
+              ? targetKind === "issue"
+                ? "-/issues"
+                : "-/merge_requests"
+              : targetKind === "issue"
+                ? "issues"
+                : "pull"
+          }/${number}`,
         },
         truncated: false,
       }),
@@ -336,11 +348,16 @@ export async function seedForgeTaskContinuation(
     workflowId: string;
     userId: string;
     number: number;
-    frozen: ForgeFrozenAuthority;
+    frozen: ForgeRoutingAuthority;
+    remoteId?: string;
     kind?: "issue" | "pr";
   },
 ) {
-  await configureForgeAutomationFixture(db, input);
+  const current = await configureForgeAutomationFixture(db, {
+    ...input,
+    remoteId:
+      input.remoteId ?? ("anchor" in input.frozen ? input.frozen.anchor.remoteId : undefined),
+  });
   const { randomUUID } = await import("node:crypto");
   const { projectLoops, projectLoopRevisions, taskChannels, taskSubscriptions, workflows } =
     await import("@/server/db/schema");
@@ -348,8 +365,12 @@ export async function seedForgeTaskContinuation(
   ensureRoutingProviders();
   const { channelLogicalKey } = await import("@/server/integrations/routing/channel-identity");
   const { scopedKey } = await import("@/server/integrations/routing/registry");
-  const { forgeCoordinatesSchema, forgeConnectionKey, forgeConversationKey } =
-    await import("@/server/integrations/forge/contracts");
+  const {
+    forgeCoordinatesSchema,
+    forgeReplyCoordinatesSchema,
+    forgeConnectionKey,
+    forgeConversationKey,
+  } = await import("@/server/integrations/forge/contracts");
   const { eq } = await import("drizzle-orm");
   const { resolveTaskKindForWorkflow } = await import("@/server/engine/workflow-kind");
   const [workflow] = await db.select().from(workflows).where(eq(workflows.id, input.workflowId));
@@ -357,20 +378,31 @@ export async function seedForgeTaskContinuation(
   const workflowKind = resolveTaskKindForWorkflow(workflow);
   if (workflowKind === "goal" || workflowKind === "manager")
     throw new Error("Forge continuation requires a regular or collab workflow");
-  const provider = input.frozen.provider;
-  const connectionKey = forgeConnectionKey(provider, input.frozen.config);
+  const authority = "anchor" in input.frozen ? current : input.frozen;
+  const provider = authority.provider;
+  const connectionKey = forgeConnectionKey(provider, authority.config);
   const kind = input.kind ?? "pr";
   const channelKind = kind === "pr" ? "pr_comment" : "issue_comment";
-  const coordinates = forgeCoordinatesSchema.parse({
+  const configCoordinates = {
     connectionKey,
-    authority: input.frozen,
-    host: input.frozen.repository.host,
-    repoId: input.frozen.repository.id,
-    repoPath: input.frozen.repository.fullPath,
+    authority,
+    host: authority.repository.host,
+    repoId: authority.repository.id,
+    repoPath: authority.repository.fullPath,
     targetKind: kind,
     number: input.number,
     confidential: false,
-  });
+  };
+  const remote = "mode" in authority ? authority : null;
+  if (
+    remote &&
+    (remote.anchor.projectId !== input.projectId || remote.accountId !== input.accountId)
+  )
+    throw new Error("Forge continuation witness does not own this project");
+  const coordinates = remote
+    ? forgeReplyCoordinatesSchema.parse({ ...configCoordinates, sourceAuthority: remote })
+    : forgeCoordinatesSchema.parse(configCoordinates);
+  const { forgeChannelRevisions } = await import("@/server/integrations/forge/authority");
   const loopId = randomUUID(),
     revisionId = randomUUID(),
     channelId = randomUUID();
@@ -443,6 +475,7 @@ export async function seedForgeTaskContinuation(
       triggerOrigin: true,
     }),
     coordinates,
+    ...forgeChannelRevisions(authority),
     result: true,
     privacy: "public",
   });
@@ -462,7 +495,7 @@ export async function seedForgeTaskContinuation(
       "conversation",
       channelKind,
     ),
-    key: forgeConversationKey(input.frozen.repository, { kind, number: input.number }),
+    key: forgeConversationKey(authority.repository, { kind, number: input.number }),
     channelId,
     acceptance: { eventTypes: [type] },
   });

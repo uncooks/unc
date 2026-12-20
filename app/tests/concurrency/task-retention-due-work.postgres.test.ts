@@ -986,7 +986,7 @@ describePostgres("task-owned retention concurrency", () => {
         "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
       );
       const item = must((await restarted.claim(seed.db, { limit: 1 }))[0], "reclaimed deletion");
-      await restarted.complete(item, await restarted.run(item));
+      await restarted.run(item);
       expect(
         await env.readCommitted("select id from projects where id=$1", [s.projectId]),
       ).toHaveLength(0);
@@ -3012,7 +3012,7 @@ describePostgres("task-owned retention concurrency", () => {
           );
           await tx
             .update(projects)
-            .set({ repoUrl: "https://example.test/aggregate-writer.git" })
+            .set({ nudgeOnMergeConflict: false })
             .where(eq(projects.id, f.task.projectId));
         });
         await writer.db

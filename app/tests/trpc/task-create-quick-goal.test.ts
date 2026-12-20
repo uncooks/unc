@@ -1,4 +1,4 @@
-import { deleteSecrets, SECRET_NAMES } from "@/server/kbs/secrets-store";
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { seedProjectGitToken } from "../helpers/secrets";
 /**
  * Tests for `task.createQuick`'s goal variant (Goals B1 step 5):
@@ -32,22 +32,26 @@ import { signUpAndCreateOrganization } from "../helpers/fixtures";
 /** Seed a bare project, a coordinator role, and one workflow of each kind. */
 async function scaffoldProjectWithWorkflows(
   db: TestDb,
-  opts: { accountId: string; userId: string },
+  opts: { accountId: string; userId: string; repository?: boolean },
 ): Promise<{ projectId: string; regularWorkflowId: string; goalWorkflowId: string }> {
   const projectId = ulid();
   await db.insert(projects).values({
     id: projectId,
     slug: `p-${projectId.slice(0, 8)}`,
     accountId: opts.accountId,
-    repoUrl: "https://github.com/o/r",
-    defaultBranch: "main",
-    gitProvider: "github",
   });
-  await seedProjectGitToken(db, {
-    accountId: opts.accountId,
-    projectId,
-    plaintext: "t",
-  });
+  if (opts.repository !== false) {
+    await attachFixtureRepository(
+      db,
+      { accountId: opts.accountId, projectId },
+      { repoUrl: "https://github.com/o/r", forgeRepoId: "123" },
+    );
+    await seedProjectGitToken(db, {
+      accountId: opts.accountId,
+      projectId,
+      plaintext: "t",
+    });
+  }
   const coordRoleId = ulid();
   await db.insert(roles).values({
     id: coordRoleId,
@@ -102,16 +106,12 @@ describe("task.createQuick — goal variant", () => {
       const { projectId, regularWorkflowId } = await scaffoldProjectWithWorkflows(db, {
         accountId: organizationId,
         userId,
+        repository: false,
       });
       await db
         .update(workflows)
         .set({ isCollabWorkflow: true })
         .where(eq(workflows.id, regularWorkflowId));
-      await db
-        .update(projects)
-        .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
-        .where(eq(projects.id, projectId));
-      await deleteSecrets(db, "project", projectId, [SECRET_NAMES.gitToken]);
       const ctx = await createTRPCContext(headers);
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);

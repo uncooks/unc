@@ -361,7 +361,7 @@ describePostgres("project remote storage", () => {
       .values(["one", "two"].map((id) => ({ id, slug: id, accountId: owner.accountId })));
   }
 
-  async function usePublishedPrefix() {
+  async function resetToPublishedPrefix() {
     await env.destroy();
     env = await createPostgresTestEnv({
       label: "project_remotes_prefix",
@@ -469,7 +469,7 @@ describePostgres("project remote storage", () => {
   }
 
   it("keeps historical task bases across default changes and a repository repoint", async () => {
-    await usePublishedPrefix();
+    await resetToPublishedPrefix();
     const f = await seedProjectFixture(first);
     const { db } = first;
     const repoUrl = "https://github.com/team/previous";
@@ -535,7 +535,7 @@ describePostgres("project remote storage", () => {
   it.each([80, 443])(
     "uses the exact TLS port %i for a converted logical GitLab PAT and signed callback",
     async (port) => {
-      await usePublishedPrefix();
+      await resetToPublishedPrefix();
       vi.stubEnv("UNC_PUBLIC_URL", "https://control.test");
       const { db } = first;
       const logical = `http://gitlab.example:${port}/team/repo`;
@@ -781,7 +781,7 @@ describePostgres("project remote storage", () => {
   );
 
   it("authenticates the original callback across the drain and explicitly abandons unproved custody", async () => {
-    await usePublishedPrefix();
+    await resetToPublishedPrefix();
     const { db } = first;
     vi.stubEnv("UNC_PUBLIC_URL", "https://control.test");
     const callback = "https://control.test/api/webhooks/one";
@@ -895,7 +895,7 @@ describePostgres("project remote storage", () => {
   });
 
   it("registers converted GitLab jobs and browser requests on the original TLS port", async () => {
-    await usePublishedPrefix();
+    await resetToPublishedPrefix();
     vi.stubEnv("UNC_PUBLIC_URL", "https://control.test");
     const { db } = first;
     const logical = "http://gitlab.example:80/team/repo";
@@ -1075,7 +1075,7 @@ describePostgres("project remote storage", () => {
   ] as const)(
     "runs only the live %s hook episode after both original lease deadlines",
     async (mode) => {
-      await usePublishedPrefix();
+      await resetToPublishedPrefix();
       const { db } = first;
       vi.stubEnv("UNC_PUBLIC_URL", "https://control.test");
       const gitProvider = mode === "gitlab" ? "gitlab" : "github";
@@ -1992,7 +1992,7 @@ describePostgres("project remote storage", () => {
   });
 
   async function observationFixture(provider: "github" | "gitlab", rawFixture = false) {
-    await usePublishedPrefix();
+    await resetToPublishedPrefix();
     const { db } = first;
     const isGitlab = provider === "gitlab";
     const signingKey = isGitlab ? `whsec_${Buffer.alloc(32, 7).toString("base64")}` : "hook-value";
@@ -3409,15 +3409,26 @@ describePostgres("project remote storage", () => {
         lifecycleSubjectKind: "task",
         lifecycleTaskId: taskId,
       });
+      const startEventId = mintTaskEventId();
+      await db.insert(events).values({
+        id: startEventId,
+        taskId,
+        eventType: "TaskExecutionStarted",
+        source: "system",
+        payload: { type: "TaskExecutionStarted", cycle: 1, planId: null },
+        lifecycleSubjectKind: "task",
+        lifecycleTaskId: taskId,
+        previousLifecycleEventId: eventId,
+      });
       await db.insert(taskStates).values({
         taskId,
-        lifecycleVersion: 1,
+        lifecycleVersion: 2,
         cycle: 1,
-        phase: "setup",
+        phase: "execute",
         planGate: "none",
         assessMode: "none",
         phaseChangedAt: new Date(verifiedAt),
-        lastLifecycleEventId: eventId,
+        lastLifecycleEventId: startEventId,
         lastLifecycleSubjectKind: "task",
       });
       await db.insert(taskParticipants).values({ taskId, userId, role: "owner" });
@@ -3546,6 +3557,7 @@ describePostgres("project remote storage", () => {
       payload: legacyComment.comment.body,
       kind: "integration_delivery",
       integrationDeliveryId: deliveryId,
+      dispatchGuard: { kind: "integration_input", slotId: null, deliveryId, staged: false },
     });
     const [legacySlot] = await db
       .insert(integrationSubjects)
@@ -4101,7 +4113,7 @@ describePostgres("project remote storage", () => {
   }
 
   async function assertSignedRemoteRouting(baseMode: "trigger head" | "frozen default") {
-    await usePublishedPrefix();
+    await resetToPublishedPrefix();
     stubFakeGithubAppEnv(vi.stubEnv);
     const mint = vi
       .spyOn(getForgeTokenMinter(), "mintInstallationToken")
