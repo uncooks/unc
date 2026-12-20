@@ -18,8 +18,15 @@ import {
   tasks,
   todos,
 } from "@/server/db/schema";
-import { sessionAuthority, type SessionAuthority } from "@/server/runtime/session-authority";
-import type { LocalReadySession } from "@/server/runtime/connection";
+import {
+  markRuntimeReady,
+  markRuntimeUnready,
+  registerStubRuntimeSocket,
+  resetRuntimeConnectionsForTests,
+  stubRuntimeSocketForTests,
+  type LocalReadySession,
+} from "@/server/runtime/connection";
+import WebSocket from "ws";
 import { RUNTIME_PROTOCOL_VERSION, serializeControlPlaneMessage } from "@/server/runtime/protocol";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { startSchedulerWorker } from "@/server/scheduler/worker";
@@ -60,40 +67,36 @@ import { retryResultPublication } from "@/server/engine/results/publication";
 import { invalidateChangedFrozenResultInputs } from "@/server/engine/results/invalidation";
 import { seedProjectGitToken } from "../helpers/secrets";
 import { hostExecutionTarget, type TestRepository } from "../helpers/fixtures";
+import { prepareValidatorInstance } from "@/server/engine/goal-validator-instances";
 import { openRound } from "@/server/engine/validation-rounds";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { NOW, at } from "../helpers/scheduler-foundation";
 
-const localSockets = new Map<string, SessionAuthority>();
-vi.mock("@/server/runtime/connection", async (original) => {
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  const readySessions = () =>
-    [...localSockets.values()].map(({ runtimeId, connectionId, activeConnectionSeq }) => ({
-      runtimeId,
-      connectionId,
-      activeConnectionSeq,
-    }));
-  return {
-    ...currentRuntimeConnectionMock(
-      await original<typeof import("@/server/runtime/connection")>(),
-      {
-        authorityForRuntime: (id) => localSockets.get(id) ?? null,
-        isRuntimeConnected: (id) => localSockets.has(id),
-        runtimeHasCapability: (_id, capability) =>
-          [
-            "mcp-stdio-v1",
-            "repository-bound-reads-v1",
-            "repository-bound-push-v1",
-            "pinned-publication-v1",
-          ].includes(capability),
-      },
-    ),
-    localReadySessions: readySessions,
-    readyRuntimeSessions: readySessions,
-  };
-});
+const sessions: LocalReadySession[] = [];
+const capabilities = [
+  "mcp-stdio-v1",
+  "repository-bound-reads-v1",
+  "repository-bound-push-v1",
+  "pinned-publication-v1",
+  "pinned-merge-v1",
+];
+function exposeLocalSession(selected: LocalReadySession) {
+  // Both replicas' sessions remain current in PostgreSQL. Only the replica
+  // under test may see its socket and execute a local pass.
+  for (const session of sessions) {
+    const { runtimeId, connectionId, activeConnectionSeq } = session;
+    const socket = stubRuntimeSocketForTests(runtimeId);
+    if (!socket) throw new Error("Missing replica's test socket");
+    const local = session === selected;
+    Object.defineProperty(socket, "readyState", {
+      value: local ? WebSocket.OPEN : WebSocket.CLOSED,
+    });
+    if (local) markRuntimeReady(runtimeId, connectionId, activeConnectionSeq);
+    else markRuntimeUnready(runtimeId, connectionId, activeConnectionSeq);
+  }
+}
 vi.mock("@/server/runtime/commands", async (original) => {
   const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
   return {
@@ -105,7 +108,8 @@ let db: TestDb;
 let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
 beforeEach(async () => {
   ({ db, pglite } = await createTestDatabase());
-  localSockets.clear();
+  sessions.length = 0;
+  resetRuntimeConnectionsForTests();
   vi.mocked(sendRuntimeCommand).mockReset();
   vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
     serializeControlPlaneMessage({
@@ -123,12 +127,13 @@ beforeEach(async () => {
   vi.setSystemTime(NOW);
 });
 afterEach(async () => {
-  localSockets.clear();
+  sessions.length = 0;
+  resetRuntimeConnectionsForTests();
   vi.useRealTimers();
   await destroyTestDatabase(pglite);
 });
 
-async function fixture(withWorker = false, repository?: TestRepository) {
+async function fixture(withWorker = false, repository?: TestRepository | false) {
   const f = await scaffoldTask(db, {
     withWorker,
     coordinatorState: "idle",
@@ -136,19 +141,19 @@ async function fixture(withWorker = false, repository?: TestRepository) {
     requirePlanApproval: false,
     repository,
   });
-  const sessions: LocalReadySession[] = [];
-  for (const label of ["a", "b"]) {
+  for (let replica = 0; replica < 2; replica++) {
     const { runtimeId } = await createTestRuntime(db, {
       accountId: f.accountId,
     });
-    const session = { runtimeId, connectionId: `producer-${label}`, activeConnectionSeq: 1 };
+    const session = registerStubRuntimeSocket(runtimeId, capabilities);
     await db
       .update(runtimes)
       .set({
         status: "connected",
         activeConnectionId: session.connectionId,
-        activeConnectionSeq: 1,
+        activeConnectionSeq: session.activeConnectionSeq,
         connectionLeaseAt: NOW,
+        capabilities,
         availableAdapters: [
           {
             id: "claude",
@@ -169,6 +174,11 @@ async function fixture(withWorker = false, repository?: TestRepository) {
   const a = sessions[0],
     b = sessions[1];
   if (!a || !b) throw new Error("missing sessions");
+  const execution = await hostExecutionTarget(db, f.projectId);
+  await db
+    .update(agents)
+    .set({ executionRepo: execution.snapshot, executionProjectId: execution.project.id })
+    .where(eq(agents.taskId, f.taskId));
   const incarnation = crypto.randomUUID();
   await db
     .update(agents)
@@ -184,15 +194,11 @@ async function fixture(withWorker = false, repository?: TestRepository) {
   const [coordinator] = await db.select().from(agents).where(eq(agents.id, f.coordinator.id));
   if (!coordinator) throw new Error("missing coordinator");
   await db.delete(schedulerWakeups);
-  localSockets.set(a.runtimeId, sessionAuthority(a.runtimeId, a.connectionId, 1));
+  exposeLocalSession(a);
   return { ...f, a, b, coordinator, incarnation };
 }
 async function poll(session: LocalReadySession, now = NOW) {
-  localSockets.clear();
-  localSockets.set(
-    session.runtimeId,
-    sessionAuthority(session.runtimeId, session.connectionId, session.activeConnectionSeq),
-  );
+  exposeLocalSession(session);
   const errors: Error[] = [],
     logs: string[] = [];
   const worker = startSchedulerWorker(db, {
@@ -708,6 +714,27 @@ describe("foreign recovery producers commit their wakeups", () => {
             },
           },
         };
+      if (command.op.type === "getPullRequest")
+        return {
+          ...ack,
+          result: {
+            ok: true,
+            value: {
+              id: "foreign-pr",
+              number: 73,
+              webUrl: "https://github.com/o/r/pull/73",
+              state: "open",
+              headBranch: f.coordinator.branchName,
+              targetBranch: "main",
+              sourceRepositoryId: "7",
+              targetRepositoryId: "7",
+              headSha,
+              mergeable: null,
+              mergeCommitSha: null,
+              mergedAt: null,
+            },
+          },
+        };
       throw new Error("Unexpected provider operation");
     });
     await poll(f.b);
@@ -722,7 +749,7 @@ describe("foreign recovery producers commit their wakeups", () => {
   });
 
   it("Result invalidation on A rolls back its B recovery owner and B wakeup together", async () => {
-    const f = await fixture();
+    const f = await fixture(false, false);
     await updateTaskPolicy(db, f.taskId, {
       deliveryCode: "not_required",
       resultRequirement: "required",
@@ -813,6 +840,8 @@ describe("foreign recovery producers commit their wakeups", () => {
     const validator = topology.validators[0];
     if (!validator) throw new Error("missing validator");
     await updateTaskPolicy(db, f.taskId, { kind: "goal" });
+    const remote = (await hostExecutionTarget(db, f.projectId)).pinnedRepository;
+    if (!remote) throw new Error("Missing exact goal child repository");
     const child = { taskId: ulid() };
     await createTaskWithLifecycle(db, {
       task: withTaskExecutionPolicy({
@@ -821,11 +850,13 @@ describe("foreign recovery producers commit their wakeups", () => {
         workflowId: f.workflowId,
         number: 2,
         slug: "reserved-child",
-        deliveryCode: "not_required",
+        deliveryCode: "required",
         resultRequirement: "required",
         title: "Child",
         content: "",
         brief: "",
+        remoteId: remote.ref.remoteId,
+        baseBranch: remote.baseBranch,
         goalTaskId: f.taskId,
         parentTaskId: f.taskId,
         createdBy: f.userId,
@@ -847,6 +878,7 @@ describe("foreign recovery producers commit their wakeups", () => {
         agentConfig: f.coordinator.agentConfig,
         branchName: "reserved-child",
         worktreePath: "/tmp/reserved-child",
+        executionRepo: (await hostExecutionTarget(db, f.projectId)).snapshot,
       })
       .returning();
     if (!childCoordinator) throw new Error("missing child coordinator");
@@ -858,6 +890,17 @@ describe("foreign recovery producers commit their wakeups", () => {
         source: "system",
       }),
     );
+    const prepared = await prepareValidatorInstance(db, {
+      targetTaskId: child.taskId,
+      ownerTaskId: f.taskId,
+    });
+    await db
+      .update(agents)
+      .set({
+        executionRepo: prepared.executionRepo,
+        executionProjectId: prepared.executionRepo.projectId,
+      })
+      .where(eq(agents.id, validator.agent.id));
     const result = await seedSubmittedResultV2(db, child.taskId);
     await openRound(db, {
       target: {
