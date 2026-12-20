@@ -9,9 +9,35 @@ import {
 import { defineDispatchOwnerPolicy } from "@/server/runtime/dispatch-policy-registry";
 import type { DispatchPolicy } from "@/server/runtime/dispatch-policy-schema";
 import type { RuntimeCommandBody } from "@/server/runtime/protocol";
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { RepoRuntimeTarget } from "./repo-runtime";
 
 export const GOAL_CHILD_LINEAGE_OWNER = "goal-child-lineage-owner";
+
+export type GoalChildLineageAgentLock = Pick<
+  typeof agents.$inferSelect,
+  "id" | "taskId" | "executionRepo" | "runtimeId"
+>;
+const capturing = new WeakMap<AppDbOrTx, { agent?: GoalChildLineageAgentLock }>();
+
+/** Capture only a lock obtained by the lineage policy on this dispatch transaction. */
+export async function captureGoalChildLineageAgentLock(
+  tx: AppDbOrTx,
+  check: () => Promise<void> | undefined,
+): Promise<GoalChildLineageAgentLock | undefined> {
+  const slot: { agent?: GoalChildLineageAgentLock } = {};
+  if ("$client" in tx || capturing.has(tx)) {
+    await check();
+    return undefined;
+  }
+  capturing.set(tx, slot);
+  try {
+    await check();
+    return slot.agent;
+  } finally {
+    capturing.delete(tx);
+  }
+}
 
 const ownerSchema = z.strictObject({
   review: z.strictObject({
@@ -97,5 +123,7 @@ export const goalChildLineageDispatchOwner = defineDispatchOwnerPolicy(
     ) {
       throw new ProjectRepositoryMismatchError();
     }
+    const slot = capturing.get(tx);
+    if (slot) slot.agent = goalie;
   },
 );
