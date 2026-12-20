@@ -1935,8 +1935,8 @@ const pinnedPolicy = defineDispatchPolicy(
           : !!lease)
     )
       throw new CoverageChangedError();
-    const witness = { sent: false };
-    const run = (promote: boolean) =>
+    const witness = createSendWitness();
+    const run = (promote: boolean, send?: () => void) =>
       withLockSite("pinned publication dispatch", () =>
         db.transaction(async (tx) => {
           await lockRemoteCoverage(tx, anchor.accountId, {
@@ -1966,21 +1966,26 @@ const pinnedPolicy = defineDispatchPolicy(
           });
           if ((expiresAt !== null && now >= expiresAt) || Date.now() >= deadlineAt)
             throw new CoverageChangedError();
-          if (!promote) {
-            dispatch();
-            witness.sent = true;
-          }
+          if (!promote) send?.();
         }),
       );
-    const create = command.op.type === "createPullRequest";
-    if (create) await run(true);
-    try {
-      await run(false);
-    } catch (error) {
-      // Only the promotion winner reaches this catch. A commit error after send is ambiguous.
-      if (create && !witness.sent && call.operationId) await releasePossible(db, call.operationId);
-      throw error;
-    }
+    return withUnsentDispatchContention(
+      "pinned publication dispatch",
+      async (send) => {
+        const create = command.op.type === "createPullRequest";
+        if (create) await run(true);
+        try {
+          await run(false, send);
+        } catch (error) {
+          // A failed commit after the socket callback cannot certify no send.
+          if (create && !witness.sendStarted && call.operationId)
+            await releasePossible(db, call.operationId);
+          throw error;
+        }
+      },
+      dispatch,
+      witness,
+    );
   },
 );
 
