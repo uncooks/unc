@@ -69,6 +69,7 @@ import {
 } from "@/server/replica/publication-gate";
 import { describeDbError } from "@/server/db/error";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import { chatRoutingContext } from "@/server/engine/chat-routing-context";
 import { goalChildInputIsCurrent } from "./goal-child-inputs";
 import { draftNoticeIsCurrent, lockDraftNoticeSource } from "./draft-notice";
 import { McpToolError } from "./mcp-tool-error";
@@ -123,6 +124,7 @@ import {
   OwnerContext,
   RUNTIME_OWNER_COLUMNS,
   lockAgentInputOwner,
+  lockTaskOwnerRow,
   type AgentOwner,
   type RuntimeOwner,
 } from "@/server/task-state/owner-context";
@@ -1548,12 +1550,18 @@ async function persistPendingInput(
         kind: "queued",
         persisted: { status: "conflict", sourceRefused: true, leaseToken: null, event: undefined },
       };
-    const [task] = await tx
-      .select()
-      .from(tasks)
-      .where(eq(tasks.id, opts.taskId))
-      .for(TASK_ROW_LOCK)
-      .limit(1);
+    const routingTaskLock =
+      chatRoutingContext.getStore()?.taskId === opts.taskId &&
+      (ctx.kind === "assignment" || ctx.kind === "chat_mention_notice") &&
+      opts.reservePendingInputProduction === undefined &&
+      hasDispatchCollection(tx)
+        ? OwnerContext.open(tx)
+        : undefined;
+    const task = routingTaskLock
+      ? await lockTaskOwnerRow(tx, routingTaskLock, opts.taskId, "no_key_update")
+      : (
+          await tx.select().from(tasks).where(eq(tasks.id, opts.taskId)).for(TASK_ROW_LOCK).limit(1)
+        )[0];
     const [state] = await tx
       .select()
       .from(taskStates)
@@ -1594,7 +1602,13 @@ async function persistPendingInput(
               : `conversation-trigger:${ctx.triggeringEventId}`),
         }
       : opts;
-    const pending = await mutatePendingInput(tx, deliveryOpts, ctx, { task, state });
+    const pending = await mutatePendingInput(
+      tx,
+      deliveryOpts,
+      ctx,
+      { task, state },
+      routingTaskLock,
+    );
     // A durable input wins over a not-yet-dispatched polling interrupt.
     await endActivePollGuardrailEpisodeInTransaction(tx, opts.targetAgentId, "pending_input");
     const event = pending.event;
@@ -1812,6 +1826,7 @@ async function mutatePendingInput(
     task: Pick<typeof tasks.$inferSelect, "id" | "projectId" | "kind">;
     state: Pick<typeof taskStates.$inferSelect, "phase" | "outcome"> | undefined;
   },
+  routingTaskLock?: OwnerContext,
 ): Promise<PendingInputMutationResult> {
   const [task] = locked
     ? [locked.task]
@@ -1895,7 +1910,11 @@ async function mutatePendingInput(
       dispatchGuard: opts.dispatchGuard,
     },
     ctx.transcript(),
-    { ignoreConflict: true, reserveForOwner: opts.ownedRows !== undefined },
+    {
+      ignoreConflict: true,
+      reserveForOwner: opts.ownedRows !== undefined,
+      ...(routingTaskLock === undefined ? {} : { routingTaskLock }),
+    },
   );
   if (queued.row === undefined) {
     let existing:

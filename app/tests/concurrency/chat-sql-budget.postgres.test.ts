@@ -48,7 +48,13 @@ import {
   taskEffects,
   taskResults,
   tasks,
+  todos,
 } from "@/server/db/schema";
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import { chatRoutingContext, ChatRoutingCancelled } from "@/server/engine/chat-routing-context";
+import { discardChat } from "@/server/engine/chat-retry";
+import { appendTaskEvent } from "@/server/engine/events";
+import { assignFromUser } from "@/server/engine/task-colleagues";
 import { createDocumentAsHuman } from "@/server/engine/documents";
 import { deliverOrQueueToAgent } from "@/server/engine/delivery";
 import { publishDocumentTaskChanges } from "@/server/engine/document-task-publication";
@@ -85,7 +91,7 @@ import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { must, waitFor } from "../helpers/assert";
-import { describePostgres } from "../helpers/postgres";
+import { barrier, describePostgres } from "../helpers/postgres";
 import {
   assertSqlBudget,
   currentSqlPhase,
@@ -1760,6 +1766,160 @@ describePostgres("chat delivery SQL budgets", () => {
     resetRuntimeConnectionsForTests();
     return createFixture(options);
   }
+
+  it.each([
+    { lane: "assignment", first: "discard" },
+    { lane: "assignment", first: "route" },
+    { lane: "notice", first: "discard" },
+    { lane: "notice", first: "route" },
+  ] as const)("serializes $lane against Discard ($first first)", async ({ lane, first }) => {
+    const fixture = await freshFixture({ liveWorker: lane === "assignment" });
+    const { taskId, projectId, userId, coordinator, worker } = fixture.scaffold;
+    await h.openRun(h.scopeOf(fixture));
+    await h.withReplicaPort(async () => {
+      const event = must(
+        await appendTaskEvent(h.db, {
+          taskId,
+          agentId: null,
+          source: "user",
+          eventType: "UserChat",
+          payload: { type: "UserChat", userId, text: "race with Discard" },
+        }),
+        "chat event",
+      );
+      const [task] = await h.db.select().from(tasks).where(eq(tasks.id, taskId));
+      const recipients = await h.db.select().from(agents).where(eq(agents.taskId, taskId));
+      const operations = {
+        discard: () =>
+          inSqlPhase("discard-race/discard", () =>
+            discardChat(h.db, { taskId, projectId, eventId: event.id }, userId),
+          ),
+        route: () =>
+          inSqlPhase("discard-race/route", () =>
+            chatRoutingContext.run(
+              {
+                taskId,
+                origin: { userChatEventId: event.id, attemptId: event.id, recipient: null },
+              },
+              async () => {
+                if (lane === "assignment")
+                  return assignFromUser(h.db, {
+                    task: must(task, "task"),
+                    coordinator: must(
+                      recipients.find((row) => row.id === coordinator.id),
+                      "coordinator",
+                    ),
+                    agent: must(
+                      recipients.find((row) => row.id === worker?.id),
+                      "worker",
+                    ),
+                    content: "race with Discard",
+                    commandId: event.id,
+                    userId,
+                  });
+                return deliverOrQueueToAgent(h.db, {
+                  taskId,
+                  targetAgentId: coordinator.id,
+                  payload: "colleague joined",
+                  kind: "chat_mention_notice",
+                  assessmentIntent: "preserve",
+                  notificationId: `discard-race:${event.id}`,
+                  interruptAfterInput: false,
+                  forceQueue: true,
+                });
+              },
+            ),
+          ),
+      };
+      // Queue both writers behind a real task lock; observe each wait before
+      // releasing the blocker to make the winner independent of timing.
+      const ready = barrier();
+      const release = barrier();
+      const holder = h.observer.transaction(async (tx) => {
+        await tx
+          .select({ id: tasks.id })
+          .from(tasks)
+          .where(eq(tasks.id, taskId))
+          .for(TASK_ROW_LOCK);
+        ready.release();
+        await release.wait;
+      });
+      void holder.catch(() => {
+        ready.release();
+      });
+      const second = first === "discard" ? "route" : "discard";
+      const results: Partial<Record<"discard" | "route", Promise<PromiseSettledResult<object>[]>>> =
+        {};
+      h.startRecording(false);
+      try {
+        await ready.wait;
+        const waitAtTask = async (side: "discard" | "route") => {
+          await waitFor(
+            async () => {
+              const pid = h.trace.queries.find(
+                (q) =>
+                  q.label === `discard-race/${side}` &&
+                  q.sql.includes('from "tasks"') &&
+                  q.sql.endsWith("for no key update") &&
+                  q.completedAt === undefined,
+              )?.backendPid;
+              if (pid === undefined) return false;
+              const result = await h.observer.execute<{ blocked: boolean }>(
+                sql`select cardinality(pg_blocking_pids(${pid})) > 0 as blocked`,
+              );
+              return result.rows[0]?.blocked === true;
+            },
+            { message: `${side} never waited for the task lock` },
+          );
+        };
+        results[first] = Promise.allSettled([
+          operations[first]().then((outcome): object => outcome),
+        ]);
+        await waitAtTask(first);
+        results[second] = Promise.allSettled([
+          operations[second]().then((outcome): object => outcome),
+        ]);
+        await waitAtTask(second);
+      } finally {
+        release.release();
+        await holder;
+        await Promise.all(Object.values(results));
+        h.trace.stop();
+        h.state.measuring = false;
+      }
+      const discard = (await results.discard)?.[0];
+      expect(discard).toMatchObject({ status: "fulfilled", value: { alreadyDelivered: false } });
+      const route = (await results.route)?.[0];
+      if (first === "discard") {
+        if (route?.status !== "rejected") throw new Error("Discard did not refuse routing");
+        expect(route.reason).toBeInstanceOf(ChatRoutingCancelled);
+      } else if (lane === "notice") {
+        expect(route).toMatchObject({ status: "fulfilled", value: { outcome: "queued" } });
+      }
+      const eventRows = await h.observer.select().from(events).where(eq(events.taskId, taskId));
+      expect(eventRows.filter((row) => row.eventType === "UserChatCancelled")).toHaveLength(1);
+      expect(
+        (await h.observer.select().from(todos).where(eq(todos.taskId, taskId))).filter(
+          (row) => row.kind === "assignment" && row.content === "race with Discard",
+        ),
+      ).toHaveLength(first === "route" && lane === "assignment" ? 1 : 0);
+      if (lane === "notice")
+        expect(
+          eventRows.filter(
+            (row) =>
+              row.payload.type === "SystemInput" && row.payload.kind === "chat_mention_notice",
+          ),
+        ).toHaveLength(first === "route" ? 1 : 0);
+      expect(
+        (
+          await h.observer
+            .select()
+            .from(pendingAgentInputs)
+            .where(eq(pendingAgentInputs.taskId, taskId))
+        ).filter((row) => row.chatOrigin?.userChatEventId === event.id),
+      ).toEqual([]);
+    });
+  });
 
   it("inventories every registered due-work queue", async () => {
     await h.assertInventoryCoverage(SQL_BUDGETS.idleSweep);
