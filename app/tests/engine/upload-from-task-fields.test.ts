@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { storeTestBlob } from "../helpers/upload-storage";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { seedAccount, seedProjectGitToken } from "../helpers/secrets";
@@ -300,10 +301,12 @@ describe("startTask with uploads referenced from task.brief and task.content", (
         id: projectId,
         slug: `proj-${projectId.slice(0, 6).toLowerCase()}`,
         accountId,
-        repoUrl: "https://github.com/o/r",
-        defaultBranch: "main",
-        gitProvider: "github",
       });
+      await attachFixtureRepository(
+        db,
+        { accountId: accountId, projectId: projectId },
+        { repoUrl: "https://github.com/o/r", defaultBranch: "main", forgeRepoId: "123" },
+      );
       await seedProjectGitToken(db, { accountId, projectId: projectId, plaintext: "t" });
 
       const { runtimeId } = await createTestRuntime(db, {
