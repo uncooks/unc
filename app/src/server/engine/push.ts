@@ -1,4 +1,5 @@
 import { beforeTagOwnerChange } from "@/server/integrations/forge/tag-owner";
+import { withUnsentDispatchContention } from "@/server/task-state/effects/lock-contention";
 import type { Tx } from "@/server/task-state/tx";
 import type { ArtifactInsertReservation } from "./artifacts";
 import { recordTaskCardUpsert } from "@/server/task-state/card-publication";
@@ -701,20 +702,22 @@ export async function continuePinnedPublication(
   source: PublicationSource,
   prepared?: PinnedFence,
 ): Promise<PinnedOutcome> {
-  const mode = await db.transaction((tx) => pinnedGoalMode(tx, source));
+  const prepare = <T>(run: () => Promise<T>) =>
+    withUnsentDispatchContention("pinned request preparation", run);
+  const mode = await prepare(() => db.transaction((tx) => pinnedGoalMode(tx, source)));
   if (mode === "skip_goal_owner" || mode === "defer_goal_owner") return { kind: mode };
   let f: PinnedFence;
   try {
-    f = prepared ?? (await preparePinnedFence(db, source));
+    f = prepared ?? (await prepare(() => preparePinnedFence(db, source)));
   } catch (error) {
     if (error instanceof CoverageChangedError) {
-      const current = await db.transaction((tx) => pinnedGoalMode(tx, source));
+      const current = await prepare(() => db.transaction((tx) => pinnedGoalMode(tx, source)));
       if (current !== "publish")
         return { kind: current === "inspect" ? "defer_goal_owner" : current };
     }
     throw error;
   }
-  const live = await db.transaction((tx) => lockPinnedPublication(tx, f));
+  const live = await prepare(() => db.transaction((tx) => lockPinnedPublication(tx, f)));
   if (live.mode === "defer_goal_owner" || live.mode === "skip_goal_owner")
     return { kind: live.mode };
   const title = automaticPullRequestTitle(live.task);
