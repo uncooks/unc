@@ -17,7 +17,6 @@ import {
   type DueClaimPollOptions,
 } from "@/server/scheduler/due-work";
 import { integrationDeliveryColumns } from "@/server/scheduler/due-work-columns";
-import { explicitBatchClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import type { RoutingDeliveryLane } from "./delivery-lane";
 import { deliveryCauseMatchesSql, inboundDeliveryHasBlockedWorkSql } from "./external-failure-sql";
 import type { InboxDelivery } from "./registry";
@@ -58,19 +57,24 @@ function deliveryReady(now: SQL) {
   };
 }
 
-/** Unlocked negative witness. Both ordinary and suppressed candidates reach the locked protocol. */
-function stagedDeliveryCandidate(at?: Date) {
+/** Unlocked negative witnesses. Any ready row, including suppressed work, reaches the locked claim. */
+export function stagedDeliveryCandidates(exhaustion: SQL, at?: Date) {
   const now = at === undefined ? dbNow() : sql`${at}::timestamptz`;
   const { due, expired } = deliveryReady(now);
-  const source = sql`${d} ${laneJoin("staged-forge")}`;
+  // A bounded inbox point seek per delivery; never sweep the inbox to discover a lane.
+  const source = sql`${d} JOIN LATERAL (
+    SELECT * FROM ${inbox} WHERE ${inbox.id} >= ${d.inboxId} ORDER BY ${inbox.id} LIMIT 1
+  ) AS integration_inbox ON ${inbox.id} = ${d.inboxId}
+    AND ${inbox.accessTarget}#>>'{frozen,mode}' = 'remote_ingress'`;
   const eligible = sql`${runnable("staged-forge", at)} AND ${unlinked()}`;
-  return sql`SELECT 1 FROM (
-    (SELECT 1 FROM ${source} WHERE ${due} AND ${eligible}
-      ORDER BY ${effectiveDueAtSql(d.dueAt, d.retryNotBefore)}, ${d.id} LIMIT 1)
-    UNION ALL
-    (SELECT 1 FROM ${source} WHERE ${expired} AND ${eligible}
-      ORDER BY ${d.claimUntil}, ${d.id} LIMIT 1)
-  ) AS staged_candidate LIMIT 1`;
+  return sql`SELECT ready, CASE WHEN ready THEN false ELSE NOT EXISTS (${exhaustion}) END AS "exhaustionEmpty"
+    FROM (SELECT EXISTS (
+      (SELECT 1 FROM ${source} WHERE ${due} AND ${eligible}
+        ORDER BY ${effectiveDueAtSql(d.dueAt, d.retryNotBefore)}, ${d.id} LIMIT 1)
+      UNION ALL
+      (SELECT 1 FROM ${source} WHERE ${expired} AND ${eligible}
+        ORDER BY ${d.claimUntil}, ${d.id} LIMIT 1)
+    ) AS ready OFFSET 0) AS staged_candidate`;
 }
 
 const deliveryClaim = compiledSql<
@@ -119,13 +123,12 @@ function defineDeliveryClaim() {
       name: string,
       private readonly lane: RoutingDeliveryLane,
       externalSettlement: (db: AppDbOrTx, row: InboxDelivery) => Promise<void>,
+      private readonly explicitMiss?: (db: AppDbOrTx, now?: Date) => Promise<boolean>,
     ) {
       super({ ...integrationDeliveryColumns, name, externalSettlement, directRangeClaim: true });
     }
     override async idleMiss(db: AppDbOrTx, now?: Date) {
-      if (this.lane !== "staged-forge" || !explicitBatchClaimProbe(db))
-        return super.idleMiss(db, now);
-      return (await db.execute(stagedDeliveryCandidate(now))).rows.length === 0;
+      return this.explicitMiss ? this.explicitMiss(db, now) : super.idleMiss(db, now);
     }
 
     override query(db: AppDbOrTx, options: DueClaimPollOptions & { at: Date }) {
@@ -142,7 +145,7 @@ function defineDeliveryClaim() {
       );
     }
     override planCases(options: { limit?: number; leaseMs?: number } = {}) {
-      const plans = super.planCases(options).map((item) =>
+      return super.planCases(options).map((item) =>
         item.key.endsWith(":claim")
           ? {
               ...item,
@@ -155,16 +158,6 @@ function defineDeliveryClaim() {
             }
           : item,
       );
-      if (this.lane === "staged-forge")
-        plans.push({
-          key: `${this.definition.name}:explicit-candidate`,
-          build: () => stagedDeliveryCandidate(),
-          selectiveOn: [
-            "integration_inbox_deliveries.due_at",
-            "integration_inbox_deliveries.claim_until",
-          ],
-        });
-      return plans;
     }
   };
 }

@@ -15,7 +15,11 @@ import {
   isForgeRuntimeWaitCode,
   publicRoutingRetryReason,
 } from "./runtime-wait";
-import { deliveryClaimClass, runnableDeliverySql } from "./delivery-claim";
+import {
+  deliveryClaimClass,
+  runnableDeliverySql,
+  stagedDeliveryCandidates,
+} from "./delivery-claim";
 import { explicitBatchClaimProbe, idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import { onCollectorDiscard, runAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
 import { describeDbError } from "@/server/db/error";
@@ -1290,14 +1294,23 @@ function createRoutingDeliveryJob(
   const sweep = routingRecoveryGate("routing exhausted sweep", clock, true);
   const settleSuppressed = routingRecoveryGate("routing suppressed deliveries", clock, false);
   const DeliveryClaim = deliveryClaimClass();
-  const claim = new DeliveryClaim(
-    name,
-    lane,
-    integrationDeliveryExternalClaim(lane, { boundedLocks: true }).externalSettlement,
-  );
+  const { externalSettlement } = integrationDeliveryExternalClaim(lane, { boundedLocks: true });
+  const claim = new DeliveryClaim(name, lane, externalSettlement);
   return {
     planCases: () => [
       ...claim.planCases(),
+      ...(lane === "staged-forge"
+        ? [
+            {
+              key: `${name}:explicit-candidate`,
+              build: () => stagedDeliveryCandidates(exhaustedRoutingProbe()),
+              selectiveOn: [
+                ...exhaustedRoutingPlanRules.selectiveOn,
+                "integration_inbox_deliveries.due_at",
+              ],
+            },
+          ]
+        : []),
       {
         key: `${name}:exhausted`,
         build: (owner) => exhaustedRoutingDeliveryCandidates(owner).getSQL(),
@@ -1332,7 +1345,20 @@ function createRoutingDeliveryJob(
           await expireStagedIdentities(db, limit, signal);
           signal?.throwIfAborted();
         }
-        const claimed = await claimDueRows(owner, claim, {
+        let emptyPage: { scan: ExhaustionScan | undefined } | undefined;
+        const source = explicitBatchClaimProbe(owner)
+          ? new DeliveryClaim(name, lane, externalSettlement, async (root, horizon) => {
+              const scan = exhaustedSweepCursors[lane].get(owner);
+              const [probe] = (
+                await root.execute<{ ready: boolean; exhaustionEmpty: boolean }>(
+                  stagedDeliveryCandidates(exhaustedRoutingProbe(scan?.after), horizon),
+                )
+              ).rows;
+              if (probe?.exhaustionEmpty && !probe.ready) emptyPage = { scan };
+              return probe?.ready === false;
+            })
+          : claim;
+        const claimed = await claimDueRows(owner, source, {
           limit,
           now,
           signal: lane === "staged-forge" ? signal : undefined,
@@ -1344,7 +1370,14 @@ function createRoutingDeliveryJob(
         await sweep(owner, claimed.length > 0, (root) =>
           runWithTickWatchdog(
             { name: "routing exhausted sweep", deadlineMs: BACKGROUND_SWEEP_WATCHDOG_MS },
-            (deadline) => settleRoutingLaneExhaustion(root, lane, deadline),
+            (deadline) =>
+              settleRoutingLaneExhaustion(
+                root,
+                lane,
+                deadline,
+                EXHAUSTED_SWEEP_PAGE_SIZE,
+                emptyPage,
+              ),
           ),
         );
         return claimed;
@@ -1522,10 +1555,14 @@ function lockExhaustedDelivery(
 /** Rows inspected per sweep pass. */
 const EXHAUSTED_SWEEP_PAGE_SIZE = 100;
 
-/** Per-database resume point: the last row a full page inspected. */
+interface ExhaustionScan {
+  after?: ExhaustionCursor;
+}
+
+/** Wrap each actual advance/reset so an in-flight witness cannot survive a cursor change. */
 const exhaustedSweepCursors = {
-  scalar: new WeakMap<AppDb, ExhaustionCursor>(),
-  "staged-forge": new WeakMap<AppDb, ExhaustionCursor>(),
+  scalar: new WeakMap<AppDb, ExhaustionScan>(),
+  "staged-forge": new WeakMap<AppDb, ExhaustionScan>(),
 };
 
 /**
@@ -1546,23 +1583,27 @@ async function settleRoutingLaneExhaustion(
   lane: RoutingDeliveryLane,
   signal?: AbortSignal,
   pageSize = EXHAUSTED_SWEEP_PAGE_SIZE,
+  emptyPage?: { scan: ExhaustionScan | undefined },
 ): Promise<void> {
   signal?.throwIfAborted();
   const cursors = exhaustedSweepCursors[lane];
-  const after = cursors.get(db);
+  const scan = cursors.get(db);
+  const after = scan?.after;
   const page = { after, limit: pageSize };
   if (
-    idleClaimProbe(db) &&
-    !explicitBatchClaimProbe(db) &&
-    !(await db.execute(exhaustedRoutingProbe(after))).rows.length
+    (emptyPage && scan === emptyPage.scan) ||
+    (idleClaimProbe(db) &&
+      !explicitBatchClaimProbe(db) &&
+      !(await db.execute(exhaustedRoutingProbe(after))).rows.length)
   ) {
-    cursors.delete(db);
+    if (after) cursors.set(db, {});
     return;
   }
   const candidates = await withoutJit(db, (tx) => exhaustedRoutingDeliveryCandidates(tx, page));
   const last = candidates.at(-1);
-  if (candidates.length < pageSize || !last) cursors.delete(db);
-  else cursors.set(db, { id: last.inspectedId, claimUntil: last.inspectedClaimUntil });
+  if (candidates.length < pageSize || !last) {
+    if (after) cursors.set(db, {});
+  } else cursors.set(db, { after: { id: last.inspectedId, claimUntil: last.inspectedClaimUntil } });
   const seen = new Set<string>();
   for (const { inspectedId, row, retryGaveUpAtExact, lane: owner } of candidates) {
     if (seen.has(inspectedId)) continue;
