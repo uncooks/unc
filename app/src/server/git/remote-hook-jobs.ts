@@ -14,11 +14,13 @@ import {
   projects,
   projectHookReconciles as reconciles,
 } from "@/server/db/schema";
+import { timestamptzArg } from "@/server/db/clock-arg";
 import { dbNow } from "@/server/db/sql-clock";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { Tx } from "@/server/task-state/tx";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import type { DueWorkJob, DueWorkOutcome, DueWorkPassJob } from "@/server/scheduler/due-work";
+import { remoteHookReachRanges } from "./remote-hook-reach-sql";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { RETRY_GIVE_UP_MS, retryAfterFailure } from "@/server/retry-policy";
 import {
@@ -1146,21 +1148,21 @@ export async function remoteHookRuntimeDemand(
   const repository = remote.project_git_remotes;
   const target = targetOf(repository);
   if (!target) return false;
-  const cleanupRows = await db
-    .select()
-    .from(cleanups)
-    .where(
-      and(
-        eq(cleanups.remoteId, ref.remoteId),
-        deletionRequestId === undefined
-          ? isNull(cleanups.deletionRequestId)
-          : eq(cleanups.deletionRequestId, deletionRequestId),
-        isNull(cleanups.completedAt),
-        isNull(cleanups.retryGaveUpAt),
-        sql`${cleanups.retryLastError} is distinct from 'deletion_dispatch_unknown'`,
-        or(dueAt(cleanups.dueAt, cleanups.retryNotBefore, now), gt(cleanups.claimUntil, now)),
-      ),
-    );
+  const clock = timestamptzArg(now);
+  const cleanupRange = remoteHookReachRanges("project_hook_cleanups", clock);
+  const cleanupOwnerScope = and(
+    eq(cleanups.accountId, ref.accountId),
+    eq(cleanups.projectId, ref.projectId),
+    eq(cleanups.remoteId, ref.remoteId),
+    deletionRequestId === undefined
+      ? isNull(cleanups.deletionRequestId)
+      : eq(cleanups.deletionRequestId, deletionRequestId),
+  );
+  const cleanupQuery = (range: SQL) =>
+    db.select().from(cleanups).where(and(cleanupOwnerScope, range));
+  const cleanupRows = await cleanupQuery(cleanupRange.ready)
+    .unionAll(cleanupQuery(cleanupRange.expired))
+    .unionAll(cleanupQuery(cleanupRange.live));
   for (const row of cleanupRows) {
     const frozen = cleanupTarget(row);
     if (
@@ -1184,14 +1186,14 @@ export async function remoteHookRuntimeDemand(
       return true;
   }
   if (deletionRequestId !== undefined || repository.state !== "attached") return false;
+  const reconcileRange = remoteHookReachRanges("project_hook_reconciles", clock);
   const [row] = await db
     .select()
     .from(reconciles)
     .where(
       and(
         eq(reconciles.remoteId, ref.remoteId),
-        isNull(reconciles.retryGaveUpAt),
-        or(dueAt(reconciles.dueAt, reconciles.retryNotBefore, now), gt(reconciles.claimUntil, now)),
+        or(reconcileRange.ready, reconcileRange.expired, reconcileRange.live),
       ),
     );
   if (

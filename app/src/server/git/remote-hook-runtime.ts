@@ -1,6 +1,5 @@
 import { sql, type SQL } from "drizzle-orm";
 import { timestamptzArg } from "@/server/db/clock-arg";
-import { effectiveDueAtSql } from "@/server/db/effective-due";
 import { dbNow } from "@/server/db/sql-clock";
 import { replyDeletionDemand } from "@/server/integrations/forge/deletion-replies";
 import { REPOSITORY_BOUND_HOOKS_CAPABILITY as capability } from "@/server/runtime/protocol";
@@ -8,41 +7,27 @@ import { repositoryServingRuntimeSql } from "@/server/runtime/repository-reach";
 import type { Tx } from "@/server/task-state/tx";
 import { resolveRemoteHookCleanupWitness } from "./remote-hook-dispatch";
 import { remoteHookRuntimeDemand } from "./remote-hook-jobs";
+import { remoteHookReachRanges } from "./remote-hook-reach-sql";
 
 const witness = { resolveCleanupWitness: resolveRemoteHookCleanupWitness };
-
-function effectiveDue(clock: SQL) {
-  return sql`h.due_at IS NOT NULL AND ${effectiveDueAtSql(sql`h.due_at`, sql`h.retry_not_before`)} <= ${clock}`;
-}
 
 // Keep due, recovery and live lease ranges separate so future retries do not
 // enter owner discovery. Dispatch leases are evidence even on completed work.
 function hookDemandRows(clock: SQL, quiet: boolean) {
   const sources = [];
-  for (const [table, request, open] of [
-    ["project_hook_reconciles", sql`NULL::text`, sql`true`],
-    [
-      "project_hook_cleanups",
-      sql`h.deletion_request_id`,
-      sql`h.completed_at IS NULL AND h.retry_last_error IS DISTINCT FROM 'deletion_dispatch_unknown'`,
-    ],
+  for (const [table, request] of [
+    ["project_hook_reconciles", sql`NULL::text`],
+    ["project_hook_cleanups", sql`h.deletion_request_id`],
   ] as const) {
     const source = sql`FROM ${sql.raw(table)} h WHERE h.remote_id IS NOT NULL`;
-    const eligible = sql`${open} AND h.retry_gave_up_at IS NULL`;
-    const notDispatched =
-      table === "project_hook_cleanups"
-        ? sql`AND (h.provider_dispatch_lease_until IS NULL OR h.provider_dispatch_lease_until <= ${clock})`
-        : sql.empty();
-    for (const range of [
-      sql`h.claim_token IS NULL AND ${effectiveDue(clock)}`,
-      sql`h.claim_until <= ${clock} AND ${effectiveDue(clock)}`,
-    ]) {
-      sources.push(sql`SELECT h.remote_id, ${request} AS request, false AS busy
-        ${source} AND ${eligible} AND ${range} ${notDispatched}`);
+    const ranges = remoteHookReachRanges(table, clock, "h");
+    for (const range of [ranges.ready, ranges.expired]) {
+      sources.push(
+        sql`SELECT h.remote_id, ${request} AS request, false AS busy ${source} AND ${range}`,
+      );
     }
     sources.push(sql`SELECT h.remote_id, ${request} AS request, true AS busy
-      ${source} AND h.claim_until > ${clock}
-      AND ${quiet ? (table === "project_hook_cleanups" ? sql`h.completed_at IS NULL` : sql`true`) : eligible}`);
+      ${source} AND ${quiet ? ranges.busy : ranges.live}`);
   }
   if (quiet) {
     sources.push(sql`SELECT h.remote_id, h.deletion_request_id, true
