@@ -9669,7 +9669,11 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
       userId: f.userId,
       withWorker: false,
       repository: false,
+      taskStatus: "created",
+      coordinatorState: "idle",
     });
+    // The test recipient has never placed a runtime workspace.
+    await seed.db.update(agents).set({ worktreePath: "" }).where(eq(agents.id, s.coordinator.id));
     const schema = await import("@/server/db/schema");
     // The durable proof points across projects without making the ordinary delivery
     // part of the recipient project's routing data.
@@ -9708,15 +9712,44 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
           throw new Error("Deferral did not discover its durable recipient");
         }),
       ]);
-      const deletion = await createRepositoryDeletion(second.db).remove({
-        target: { kind: "project", accountId: s.accountId, projectId: s.projectId },
+      const owner = createRepositoryDeletion(second.db);
+      const target = { kind: "project" as const, accountId: s.accountId, projectId: s.projectId };
+      const deletion = await owner.remove({
+        target,
         actorUserId: s.userId,
         forceAbandonSlackCanvases: false,
         forceAbandonSlackTokens: false,
       });
-      expect(deletion).toEqual({ status: "deleted" });
+      expect(["deleted", "deleting"]).toContain(deletion.status);
       release.release();
       await process;
+      for (let attempt = 0; deletion.status === "deleting" && attempt < 4; attempt++) {
+        const [request] = await second.db
+          .select()
+          .from(schema.hardDeletionRequests)
+          .where(eq(schema.hardDeletionRequests.id, s.projectId));
+        if (!request) break;
+        expect(request.blockedReason, request.retryLastError ?? "deletion blocked").toBeNull();
+        const now = new Date(
+          Math.max(
+            Date.now(),
+            request.dueAt?.getTime() ?? 0,
+            request.retryNotBefore?.getTime() ?? 0,
+            request.claimUntil?.getTime() ?? 0,
+          ) + 1,
+        );
+        const [claim] = await owner.job.claim(second.db, { target, limit: 1, now });
+        if (!claim) throw new Error("Accepted deletion not claimable");
+        await owner.job.run(claim);
+      }
+      const [incomplete] = await second.db
+        .select()
+        .from(schema.hardDeletionRequests)
+        .where(eq(schema.hardDeletionRequests.id, s.projectId));
+      expect(
+        incomplete,
+        incomplete?.retryLastError ?? "project deletion must finish",
+      ).toBeUndefined();
       expect(await deadlockCount(env, [first, second])).toBe(before);
       expect(await seed.db.select().from(tasks).where(eq(tasks.id, s.taskId))).toEqual([]);
       expect(
@@ -9901,12 +9934,11 @@ describePostgres("Forge concurrent CI facts settle one head generation", () => {
         .select()
         .from(integrationInbox)
         .where(
-          and(
-            eq(integrationInbox.eventType, "github.ci"),
-            eq(integrationInbox.connectionKey, CI_KEY),
-          ),
+          and(eq(integrationInbox.eventType, CI_KEY), eq(integrationInbox.connectionKey, CI_KEY)),
         );
-      expect(fresh).toHaveLength(1);
+      expect(fresh).toMatchObject([
+        { payload: { kind: "ci", outcome: "failed", settlement: { generation: 1 } } },
+      ]);
       const event = fresh[0];
       if (!event) throw new Error("Settled CI occurrence missing");
       const deliveries = await seed.db

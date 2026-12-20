@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { encryptAppSecret } from "@/server/app-secrets";
+import { credentialAccountTokenRef } from "@/server/app-secrets/credential-accounts";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import { requireRemoteSelection } from "@/server/git/remote-connection";
 import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";
@@ -125,11 +127,12 @@ import { setDefaultProjectRemote } from "@/server/git/project-remotes";
 import type { PullRequestStatus } from "@/server/git/provider-types";
 import type { PullRequestRef, UpdatePullRequestPatch } from "@/server/git/provider-types";
 import { RuntimeRequiredError } from "@/server/git/runtime-required";
-import { CI_KEY } from "@/server/integrations/forge/machine-inbox";
+import { CI_KEY, REQUEST_KEY } from "@/server/integrations/forge/machine-inbox";
 import { executeDueWorkItem } from "@/server/scheduler/due-work";
 import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
 import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/commands";
 import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
+import { userCredentialFence } from "@/server/git/user-credential-fence";
 import { syncInstallation } from "@/server/git/github-app/installation-sync";
 import { createFakeGithubApp, stubFakeGithubAppEnv } from "../helpers/fake-github-app";
 import {
@@ -138,6 +141,7 @@ import {
   CommandPayloadTooLargeError,
   authorityForRuntime,
   isRuntimeConnected,
+  markRuntimeUnready,
   registerStubRuntimeSocket,
   resetRuntimeConnectionsForTests,
   sendCommandWithAck,
@@ -439,11 +443,13 @@ describe("exact Result publication outbox", () => {
     seeded: Awaited<ReturnType<typeof scaffoldTask>>,
     plaintext = "fixture-linked-writer",
   ): Promise<ResolvedGitCredential> {
-    const userFence = await seedTestUserCredentialFence(db, seeded.userId);
-    await db
+    const seededFence = await seedTestUserCredentialFence(db, seeded.userId);
+    const [link] = await db
       .update(credentialAccounts)
       .set({ forgeLogin: "creator" })
-      .where(eq(credentialAccounts.id, userFence.linkId));
+      .where(eq(credentialAccounts.id, seededFence.linkId))
+      .returning();
+    const userFence = userCredentialFence(must(link, "linked writer"));
     const { anchor } = await requireRemoteSelection(db, seeded.remote, "automation");
     const { envelope } = await sealTestSecret(
       db,
@@ -818,6 +824,7 @@ describe("exact Result publication outbox", () => {
       .update(agents)
       .set({ runtimeId, turnIncarnationId: crypto.randomUUID() })
       .where(eq(agents.id, seeded.coordinator.id));
+    return runtimeId;
   }
 
   async function runPublication(db: AppDb, taskId: string, beforeHandle?: () => void) {
@@ -3557,7 +3564,7 @@ describe("exact Result publication outbox", () => {
         externalFailureReport(admission, new GitProviderError("private", 403, "forbidden")),
       );
       await runPublication(db, seeded.taskId);
-      expect(push.executions()).toBeLessThanOrEqual(1);
+      expect(push.executions()).toBe(1);
       expect(provider.findPullRequests).not.toHaveBeenCalled();
       expect(provider.createPullRequest).not.toHaveBeenCalled();
       expect(await effect(db, seeded.taskId)).toMatchObject({
@@ -4229,7 +4236,7 @@ describe("exact Result publication outbox", () => {
     });
 
     it.each(["failed", "succeeded"] as const)(
-      "neither charges nor clears a push credential selection dropped within the same lease (%s)",
+      "settles only the frozen push cause when a new writer takes over in the same lease (%s)",
       async (outcome) => {
         const { db, pglite, seeded, headSha } = await fixture(2358);
         try {
@@ -4242,17 +4249,28 @@ describe("exact Result publication outbox", () => {
             automation.key,
             new Date(Date.now() - 3600000),
           );
+          let replacementKey: string | undefined;
           pushRuntime(async (pushId) => {
             await replaceProjectToken(db, seeded);
+            const { credential } = await prepareCredential(db, seeded.remote, "push");
+            replacementKey = must(resolvedCredentialIdentity(credential), "selected successor").key;
+            expect(replacementKey).not.toBe(automation.key);
+            await reservePushCause(db, seeded, replacementKey, dayAgo(), 3);
             if (outcome === "failed") await failPush(pushId);
             else await reportSuccessfulPush(db, pushId, headSha);
           });
           providerForHead(headSha);
           await runPublication(db, seeded.taskId);
           expect((await pushRow(db, seeded.taskId)).state).toBe(outcome);
-          expect(await pushCauses(db)).toEqual([
-            expect.objectContaining({ id: cause, failureCount: 1 }),
-          ]);
+          const causes = await pushCauses(db);
+          expect(causes).toHaveLength(2);
+          expect(causes.find(({ id }) => id === cause)).toMatchObject({
+            credentialKey: automation.key,
+            failureCount: outcome === "failed" ? 2 : 0,
+          });
+          expect(
+            causes.find(({ credentialKey }) => credentialKey === replacementKey),
+          ).toMatchObject({ failureCount: 3, blockedAt: null, failureRevision: 0 });
         } finally {
           await destroyTestDatabase(pglite);
         }
@@ -4335,7 +4353,7 @@ describe("exact Result publication outbox", () => {
       }
     });
 
-    it("neither charges nor clears a still-stored PAT once a covering App took over selection", async () => {
+    it("never charges the covering App for failure of an earlier PAT push", async () => {
       const { db, pglite, seeded, headSha } = await fixture(2360);
       try {
         await attachRuntime(db, seeded);
@@ -4348,6 +4366,20 @@ describe("exact Result publication outbox", () => {
         stubFakeGithubAppEnv(vi.stubEnv);
         const github = createFakeGithubApp();
         github.install(42, { login: "o", repos: [{ id: 7, fullName: "o/r" }] });
+        github.setIntercept((request) =>
+          Promise.resolve(
+            request.path === "/app/installations/42"
+              ? Response.json({
+                  id: 42,
+                  account: { login: "o", type: "Organization" },
+                  target_type: "Organization",
+                  repository_selection: "all",
+                  suspended_at: null,
+                  permissions: { contents: "write", workflows: "write", metadata: "read" },
+                })
+              : undefined,
+          ),
+        );
         const bound = await syncInstallation(db, {
           installationId: 42,
           trigger: "bind",
@@ -4360,7 +4392,9 @@ describe("exact Result publication outbox", () => {
         );
         await failPush((await pushRow(db, seeded.taskId)).id);
         await runPublication(db, seeded.taskId);
-        expect(await pushCauses(db)).toEqual([]);
+        expect(await pushCauses(db)).toEqual([
+          expect.objectContaining({ credentialKey: pat.key, failureCount: 1 }),
+        ]);
       } finally {
         await destroyTestDatabase(pglite);
       }
@@ -5222,6 +5256,17 @@ describe("exact Result publication outbox", () => {
         const forgeAuthority = registerStubRuntimeSocket(forge.runtimeId);
         publicationAuthorities.set(forge.runtimeId, forgeAuthority);
         await connectTestRuntime(db, forge.runtimeId, { session: forgeAuthority });
+        const disconnected = must(publicationAuthorities.get(row.runtimeId), "push socket");
+        markRuntimeUnready(
+          row.runtimeId,
+          disconnected.connectionId,
+          disconnected.activeConnectionSeq,
+        );
+        publicationAuthorities.delete(row.runtimeId);
+        await db
+          .update(runtimes)
+          .set({ status: "disconnected" })
+          .where(eq(runtimes.id, row.runtimeId));
         vi.mocked(isRuntimeConnected).mockImplementation((id) => id !== row.runtimeId);
         reportPush(headSha);
         const provider = providerForHead(headSha);
@@ -5449,7 +5494,8 @@ describe("exact Result publication outbox", () => {
         expect(beforeDesignation.labels).toEqual(["Request changes"]);
 
         await flushBackgroundWork();
-        await attachRuntime(db, seeded);
+        const runtimeId = await attachRuntime(db, seeded);
+        await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, seeded.taskId));
         reportPush(headSha);
         providerForHead(headSha);
         const row = await effect(db, seeded.taskId);
@@ -5460,6 +5506,10 @@ describe("exact Result publication outbox", () => {
             now: await effectRetryClock(db, { effectIds: [row.id] }),
           }),
         ).resolves.toMatchObject({ claimed: 1, completed: 1 });
+        expect(await effect(db, seeded.taskId)).toMatchObject({
+          state: "succeeded",
+          lastError: null,
+        });
         const designated = await offered(db, seeded, result.attemptId);
         expect(designated).toMatchObject({ canMemberAccept: true, memberAcceptBlock: null });
         expect(designated.actions).toContain("accept");
@@ -6119,10 +6169,43 @@ describe("exact Result publication outbox", () => {
         providerId: "provider-52",
         headBranch: "b1",
         headSha,
-        merge_conflict: "checking",
-        mergeabilityEpisode: { headSha, checkingObserved: false },
       });
       expect(prs[0]?.refData).not.toHaveProperty("merge_conflict_err");
+      for (const scalar of ["merge_conflict", "mergeabilityEpisode", "ci_test", "ci_test_err"])
+        expect(prs[0]?.refData).not.toHaveProperty(scalar);
+      expect(
+        await db
+          .select({
+            payload: integrationInbox.payload,
+            state: integrationInboxDeliveries.status,
+            access: integrationInbox.accessTarget,
+          })
+          .from(integrationInbox)
+          .innerJoin(
+            integrationInboxDeliveries,
+            eq(integrationInboxDeliveries.inboxId, integrationInbox.id),
+          )
+          .where(
+            and(
+              eq(integrationInbox.taskId, seeded.taskId),
+              eq(integrationInbox.connectionKey, REQUEST_KEY),
+            ),
+          ),
+      ).toMatchObject([
+        {
+          payload: {
+            taskId: seeded.taskId,
+            artifactId: reusedId,
+            number: 52,
+            requestId: "provider-52",
+            remoteId: seeded.remote.remoteId,
+            repoId: "7",
+            sha: headSha,
+          },
+          state: "pending",
+          access: { frozen: { status: "checking" } },
+        },
+      ]);
       expect(provider.getPullRequestStatus).toHaveBeenCalledExactlyOnceWith({ number: 52 });
       expect(provider.findPullRequests).not.toHaveBeenCalled();
       expect(provider.createPullRequest).not.toHaveBeenCalled();
@@ -6968,25 +7051,51 @@ describe("exact Result publication outbox", () => {
         command: { gitToken: first.envelope },
         credentialReissueOf: null,
       });
+      const rotatedToken = "rotated-linked-writer";
       const { envelope } = await sealTestSecret(
         db,
         seeded.accountId,
-        "rotated-linked-writer",
+        rotatedToken,
         first.envelope.bind,
       );
-      current = { ...first, envelope };
+      const [rotated] = await db
+        .update(credentialAccounts)
+        .set({
+          accessToken: encryptAppSecret(
+            credentialAccountTokenRef("access_token_ciphertext", {
+              userId: seeded.userId,
+              providerId: "github",
+              accountId: "42",
+            }),
+            rotatedToken,
+          ),
+        })
+        .where(eq(credentialAccounts.id, "link"))
+        .returning();
+      current = {
+        ...first,
+        envelope,
+        userFence: userCredentialFence(must(rotated, "reauthorized link")),
+      };
       reportPush(headSha);
       await runPublication(db, seeded.taskId);
       expect(await db.select().from(gitPushRequests)).toEqual([old]);
       expect(provider.createPullRequest).not.toHaveBeenCalled();
-      expect(
-        await retryResultPublication(db, {
-          taskId: seeded.taskId,
-          projectId: seeded.projectId,
-          resultId: result.resultId,
-          attemptId: result.attemptId,
-        }),
-      ).toMatchObject({ status: "queued" });
+      const retry = {
+        taskId: seeded.taskId,
+        projectId: seeded.projectId,
+        resultId: result.resultId,
+        attemptId: result.attemptId,
+        actorUserId: seeded.userId,
+      };
+      expect(await retryResultPublication(db, retry)).toMatchObject({
+        status: "queued",
+        replayed: false,
+      });
+      expect(await retryResultPublication(db, retry)).toMatchObject({
+        status: "queued",
+        replayed: true,
+      });
       await runPublication(db, seeded.taskId);
       const rows = await db.select().from(gitPushRequests);
       expect(rows).toHaveLength(2);
@@ -7009,9 +7118,14 @@ describe("exact Result publication outbox", () => {
     }
   });
 
-  it.each(["permission_denied", "credential_rejected"] as const)(
-    "stops only the publication refused with %s, explains the fix and retries under a fresh push",
-    async (refusal) => {
+  it.each([
+    { refusal: "permission_denied", repair: "browser retry" },
+    { refusal: "credential_rejected", repair: "browser retry" },
+    { refusal: "credential_rejected", repair: "rotate after authorization" },
+    { refusal: "credential_rejected", repair: "machine retry" },
+  ] as const)(
+    "reports $refusal on the exact publication and fences credential repair ($repair)",
+    async ({ refusal, repair }) => {
       const { db, pglite, seeded, headSha } = await fixture(2381);
       try {
         await attachRuntime(db, seeded);
@@ -7117,20 +7231,69 @@ describe("exact Result publication outbox", () => {
           projectId: seeded.projectId,
           plaintext: "reconnected-test-pat",
         });
+        const repaired = await requireRemoteSelection(db, seeded.remote, "automation");
+        const repairedSlot = must(repaired.anchor.slot, "reconnected PAT generation");
         refusing = false;
-        await retryResultPublication(db, {
+        await runPublication(db, seeded.taskId);
+        expect(await db.select().from(gitPushRequests)).toEqual(refused);
+        const retry = {
           projectId: seeded.projectId,
           taskId: seeded.taskId,
           resultId: result.resultId,
           attemptId: result.attemptId,
+          ...(repair === "machine retry" ? {} : { actorUserId: seeded.userId }),
+        };
+        expect(await retryResultPublication(db, retry)).toMatchObject({
+          status: "queued",
+          replayed: false,
         });
+        expect(await retryResultPublication(db, retry)).toMatchObject({
+          status: "queued",
+          replayed: true,
+        });
+        const reservations = (await db.select().from(gitPushRequests)).filter(
+          ({ id }) => !refused.some((prior) => prior.id === id),
+        );
+        if (repair === "machine retry") expect(reservations).toEqual([]);
+        else
+          expect(reservations).toMatchObject([
+            {
+              origin: "publication",
+              actorUserId: seeded.userId,
+              command: null,
+              sendAttempts: 0,
+              credentialFence: { generation: { slot: repairedSlot } },
+            },
+          ]);
+        if (repair === "rotate after authorization")
+          await seedProjectGitToken(db, {
+            accountId: seeded.accountId,
+            projectId: seeded.projectId,
+            plaintext: "another-rotation-after-authorization",
+          });
         await runPublication(db, seeded.taskId);
         const rows = await db
           .select()
           .from(gitPushRequests)
           .where(eq(gitPushRequests.taskId, seeded.taskId));
+        if (repair !== "browser retry") {
+          expect(rows.filter(({ sendAttempts }) => sendAttempts > 0).map(({ id }) => id)).toEqual(
+            refused.map(({ id }) => id),
+          );
+          expect(provider.createPullRequest).not.toHaveBeenCalled();
+          expect(await loadResultPublicationView(db, retry)).toMatchObject({
+            state: "failed",
+            designation: null,
+          });
+          return;
+        }
+        expect(rows).toHaveLength(2);
         const succeeded = rows.find((row) => row.state === "succeeded");
-        expect(succeeded).toMatchObject({ headSha, command: { gitToken: reconnected.envelope } });
+        expect(succeeded).toMatchObject({
+          id: reservations[0]?.id,
+          headSha,
+          command: { gitToken: reconnected.envelope },
+        });
         expect(refused.map((row) => row.id)).not.toContain(succeeded?.id);
         expect(provider.createPullRequest).toHaveBeenCalledOnce();
         expect(

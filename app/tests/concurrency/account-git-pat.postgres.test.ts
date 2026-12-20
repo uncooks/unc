@@ -19447,10 +19447,6 @@ describePostgres("account Git PAT authority races", () => {
               const generation = mergeabilityEpisode(
                 (await sidebarArtifact())?.refData ?? {},
               )?.generation;
-              await db
-                .update(artifacts)
-                .set({ mergeabilityNextCheckAt: new Date(0) })
-                .where(eq(artifacts.id, original.id));
               await pollMr();
               const advanced = await sidebarArtifact();
               expect(advanced?.mergeabilityNextCheckAt).toBeNull();
@@ -19540,7 +19536,8 @@ describePostgres("account Git PAT authority races", () => {
             return;
           }
           // The exact cleanup lane must not reuse a mismatched historical request.
-          const unrelated = await seedLegacy("501", 4);
+          if (!staged) throw new Error("Missing adopted request");
+          await seedLegacy("501", 4);
           const stamp = new Date();
           await writer.query(
             "update task_states set phase='closed', outcome='abandoned',closure_cause='user',phase_changed_at=$2,finished_at=$2 where task_id=$1",
@@ -19554,7 +19551,7 @@ describePostgres("account Git PAT authority races", () => {
           });
           expect(
             await db.select().from(taskEffects).where(eq(taskEffects.effectKind, "pr_close")),
-          ).toMatchObject([{ target: "operation:" + unrelated.id }]);
+          ).toMatchObject([{ target: "operation:" + staged.id }]);
           const queuedId = await insertPendingEffect(reader, {
             taskId,
             lifecycleEventId,
@@ -21412,6 +21409,39 @@ describePostgres("account Git PAT authority races", () => {
       branch,
     };
   }
+
+  it.each(["retained", "revoked"] as const)(
+    "rechecks the %s historical commit grant after unsent account lock contention",
+    async (grant) => {
+      const { open, href, integrationId } = await commitHistory();
+      const sends = vi.mocked(sendRuntimeCommand);
+      sends.mockClear();
+      probesSent = 0;
+      const verified = vi.fn((proof: Verification) => Promise.resolve(proof));
+      nextProof = { repoUrl: REPO, resolve: verified };
+      await holder.query("BEGIN");
+      try {
+        await holder.query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE", [accountId]);
+        using retry = vi.spyOn(contentionRetryClock, "sleep").mockImplementationOnce(async () => {
+          expect(probesSent).toBe(0);
+          expect(verified).not.toHaveBeenCalled();
+          if (grant === "revoked") {
+            await holder.query(
+              "DELETE FROM account_integration_projects WHERE account_integration_id=$1 AND project_id=$2",
+              [integrationId, PROJECT],
+            );
+          }
+          await holder.query("COMMIT");
+        });
+        expect(await open()).toBe(grant === "revoked" ? null : href);
+        expect(retry).toHaveBeenCalledOnce();
+        expect(probesSent).toBe(grant === "revoked" ? 0 : 1);
+        expect(verified).toHaveBeenCalledTimes(grant === "revoked" ? 0 : 1);
+      } finally {
+        await holder.query("ROLLBACK");
+      }
+    },
+  );
 
   it("binds historical commit opens to the displayed SHA and exact retained launch", async () => {
     const { api, input, agentId, open, href, snapshot, spawnIncarnationId, runtimeId, branch } =

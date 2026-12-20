@@ -19,7 +19,8 @@ import {
   webhookEffectStages,
 } from "@/server/db/schema";
 import { DORMANCY_PARK_STOP_REASON } from "@/server/engine/dormancy-wake";
-import { projectRepoSelection } from "@/server/engine/repo";
+import { readTaskRepositoryIdentity } from "@/server/git/task-repository";
+import { recordRepositoryObservations } from "@/server/git/repository-conflict";
 import {
   publishProviderSignalReviewPostCommit,
   requestChangesForProviderSignalInTransaction,
@@ -56,27 +57,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { must } from "../helpers/assert";
 import type { TestDb } from "../helpers/db";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
-import { scaffoldTask, signUpAndCreateOrganization, updateTaskPolicy } from "../helpers/fixtures";
+import {
+  attachFixtureRepository,
+  scaffoldTask,
+  signUpAndCreateOrganization,
+  updateTaskPolicy,
+} from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
-import { sealTestSecret } from "../helpers/secrets";
+import { seedProjectGitToken } from "../helpers/secrets";
+import { createProjectInAccount } from "@/server/trpc/routers/project";
 
 vi.mock("@/server/engine/user-signals", { spy: true });
-vi.mock("@/server/git/provider", async () => ({
-  ...(await vi.importActual<typeof import("@/server/git/provider")>("@/server/git/provider")),
-  createGitProviderForProject: vi.fn(() => ({
-    pushBranch: vi.fn(),
-    createPullRequest: vi.fn(),
-    getPullRequestStatus: vi.fn(),
-    updatePullRequest: vi.fn(),
-    createWebhook: vi.fn(() => Promise.resolve({ id: "test-webhook" })),
-    deleteWebhook: vi.fn(() => Promise.resolve({ notFound: false })),
-
-    getCheckRunDetails: vi.fn(() => Promise.resolve({ annotations: [] })),
-    listFiles: vi.fn(() => Promise.resolve({ files: [], truncated: false })),
-    listOpenMergeRequests: vi.fn(() => Promise.resolve([])),
-  })),
-}));
-
 vi.mock("@/server/runtime/commands", async (importOriginal) => {
   const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
   const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
@@ -101,7 +92,7 @@ afterEach(() => {
 async function adminCaller(db: TestDb) {
   const auth = await getAuth();
   const suffix = ulid().toLowerCase();
-  const { headers, organizationId } = await signUpAndCreateOrganization({
+  const { headers, organizationId, userId } = await signUpAndCreateOrganization({
     auth,
     email: `${suffix}@example.com`,
     password: "password12345",
@@ -110,16 +101,28 @@ async function adminCaller(db: TestDb) {
   });
   const ctx = await createTRPCContext(headers);
   ctx.db = db;
-  return { caller: appRouter.createCaller(ctx), organizationId };
+  return { caller: appRouter.createCaller(ctx), organizationId, userId };
+}
+
+const testHead = "a".repeat(40);
+function repository(provider: "github" | "gitlab" = "github") {
+  return {
+    repoUrl: `https://${provider === "github" ? "github.com" : "gitlab.example"}/o/r`,
+    forgeRepoId: "7",
+  };
 }
 
 async function projectRow(db: TestDb, projectId: string) {
-  const [project] = await db
-    .select(projectRepoSelection())
-    .from(projects)
-    .where(eq(projects.id, projectId));
-  if (!project) throw new Error("project missing");
-  return project;
+  const [project] = await db.select().from(projects).where(eq(projects.id, projectId));
+  const [task] = await db.select().from(tasks).where(eq(tasks.projectId, projectId));
+  if (!project || !task) throw new Error("Missing test task/project");
+  const pin = await readTaskRepositoryIdentity(db, task, project);
+  return {
+    ...project,
+    gitProvider: pin.verifiedOwner.provider,
+    forgeRepoId: pin.verifiedOwner.repositoryId,
+    repoUrl: pin.repoUrl,
+  };
 }
 
 async function insertPrArtifact(
@@ -128,26 +131,25 @@ async function insertPrArtifact(
 ) {
   const id = ulid();
   const owner = must((await db.select().from(tasks).where(eq(tasks.id, input.taskId)))[0], "owner");
-  const initialProject = await projectRow(db, owner.projectId);
-  if (!initialProject.forgeRepoId)
-    await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, owner.projectId));
   const project = await projectRow(db, owner.projectId);
   await db.insert(artifacts).values({
     id,
     taskId: input.taskId,
+    projectId: project.id,
     agentId: input.agentId,
     type: "pr",
     title: "Test PR",
     refData: {
       repository: {
-        provider: project.gitProvider ?? "github",
-        host: new URL(project.repoUrl ?? "https://github.com/o/r").host,
-        forgeRepoId: project.forgeRepoId ?? "7",
+        provider: project.gitProvider,
+        host: new URL(project.repoUrl).host,
+        forgeRepoId: project.forgeRepoId,
       },
+      headSha: testHead,
       ...input.refData,
     },
     prNumber: input.prNumber,
-    prUrl: `https://github.com/o/r/pull/${String(input.prNumber)}`,
+    prUrl: `${project.repoUrl}/${project.gitProvider === "github" ? "pull" : "-/merge_requests"}/${String(input.prNumber)}`,
   });
   return id;
 }
@@ -162,15 +164,12 @@ describe("project nudge toggles", () => {
   it("persists all project toggles through project.update", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const { caller, organizationId } = await adminCaller(db);
+      const { caller, organizationId, userId } = await adminCaller(db);
       const project = must(
-        await caller.project.createForAccount({
-          accountId: organizationId,
+        await createProjectInAccount(db, organizationId, {
           slug: `toggle-${ulid().toLowerCase()}`,
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
+          createdBy: userId,
+          onboardingManagerTasks: false,
         }),
         "project",
       );
@@ -194,7 +193,7 @@ describe("project nudge toggles", () => {
   it("records failed CI without an out-of-loop nudge", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false });
+      const s = await scaffoldTask(db, { repository: repository(), withWorker: false });
       const artifactId = await insertPrArtifact(db, {
         taskId: s.taskId,
         agentId: s.coordinator.id,
@@ -202,6 +201,7 @@ describe("project nudge toggles", () => {
       });
       await handleCheckCompleted(await projectRow(db, s.projectId), {
         prNumber: 99,
+        headSha: testHead,
         succeeded: [],
         failed: ["Tests"],
         errorByCheck: { Tests: "Build failed" },
@@ -230,7 +230,7 @@ describe("project nudge toggles", () => {
   it("leaves CI delivery to follow-up loops", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false });
+      const s = await scaffoldTask(db, { repository: repository(), withWorker: false });
       await insertPrArtifact(db, {
         taskId: s.taskId,
         agentId: s.coordinator.id,
@@ -238,6 +238,7 @@ describe("project nudge toggles", () => {
       });
       await handleCheckCompleted(await projectRow(db, s.projectId), {
         prNumber: 88,
+        headSha: testHead,
         succeeded: [],
         failed: ["Tests"],
         errorByCheck: { Tests: "Build failed" },
@@ -257,7 +258,7 @@ describe("project nudge toggles", () => {
   it("moves CI projection through running and cleared without a nudge", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false });
+      const s = await scaffoldTask(db, { repository: repository(), withWorker: false });
       const artifactId = await insertPrArtifact(db, {
         taskId: s.taskId,
         agentId: s.coordinator.id,
@@ -267,12 +268,13 @@ describe("project nudge toggles", () => {
       const project = await projectRow(db, s.projectId);
       const surfacePublisher = vi.mocked(publishCommittedTaskMutation);
       surfacePublisher.mockClear();
-      await handleCheckStarted(project, { prNumber: 70, running: ["Tests"] });
+      await handleCheckStarted(project, { prNumber: 70, headSha: testHead, running: ["Tests"] });
       expect(await artifactRefData(db, artifactId)).toMatchObject({ ci_tests: "running" });
       expect(await artifactRefData(db, artifactId)).not.toHaveProperty("ci_tests_err");
-      await handleCheckCleared(project, { prNumber: 70, cleared: ["Tests"] });
+      await handleCheckCleared(project, { prNumber: 70, headSha: testHead, cleared: ["Tests"] });
       expect(await artifactRefData(db, artifactId)).toEqual({
         other: "keep",
+        headSha: testHead,
         repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
       });
       expect(surfacePublisher).toHaveBeenCalledTimes(2);
@@ -284,7 +286,7 @@ describe("project nudge toggles", () => {
   it("gates merge-conflict writes when the merge toggle is disabled", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false });
+      const s = await scaffoldTask(db, { repository: repository(), withWorker: false });
       const artifactId = await insertPrArtifact(db, {
         taskId: s.taskId,
         agentId: s.coordinator.id,
@@ -300,6 +302,7 @@ describe("project nudge toggles", () => {
         targetBranch: "main",
       });
       expect(await artifactRefData(db, artifactId)).toEqual({
+        headSha: testHead,
         repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
       });
       expect(
@@ -318,7 +321,11 @@ describe("project nudge toggles", () => {
     const delivery = await import("@/server/engine/delivery");
     const deliver = vi.spyOn(delivery, "deliverOrQueueToAgent");
     try {
-      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+      const s = await scaffoldTask(db, {
+        repository: repository(),
+        withWorker: false,
+        coordinatorState: "working",
+      });
       const artifactId = await insertPrArtifact(db, {
         taskId: s.taskId,
         agentId: s.coordinator.id,
@@ -387,7 +394,11 @@ describe("project nudge toggles", () => {
       const requestSpy = vi.spyOn(review, "requestChangesForProviderSignal");
       const checkpoint = vi.fn();
       try {
-        const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+        const s = await scaffoldTask(db, {
+          repository: repository(),
+          withWorker: false,
+          coordinatorState: "working",
+        });
         const headSha = "c".repeat(40);
         const attempt =
           window === "before_review"
@@ -462,7 +473,7 @@ describe("project nudge toggles", () => {
   it("records and clears merge conflicts when the merge toggle is enabled", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false });
+      const s = await scaffoldTask(db, { repository: repository(), withWorker: false });
       const artifactId = await insertPrArtifact(db, {
         taskId: s.taskId,
         agentId: s.coordinator.id,
@@ -490,24 +501,36 @@ describe("project nudge toggles", () => {
 async function seedReviewedPublication(
   db: TestDb,
   s: Awaited<ReturnType<typeof scaffoldTask>>,
-  input: { prNumber: number; headSha: string; provider?: "github" | "gitlab" },
+  input: { prNumber: number; headSha: string },
 ) {
-  const provider = input.provider ?? "github";
-  const repoUrl = `https://${provider === "github" ? "github.com" : "gitlab.example"}/o/r`;
-  await db
-    .update(projects)
-    .set({ gitProvider: provider, repoUrl })
-    .where(eq(projects.id, s.projectId));
-  const { seedProjectGitToken } = await import("../helpers/secrets");
-  await seedProjectGitToken(db, { accountId: s.accountId, projectId: s.projectId });
+  const project = await projectRow(db, s.projectId);
+  const { gitProvider: provider, repoUrl, forgeRepoId } = project;
+  await seedProjectGitToken(db, s);
   const branch = `reviewed-${String(input.prNumber)}`;
-  await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
   await updateTaskPolicy(db, s.taskId, {
     deliveryCode: "required",
     resultRequirement: "required",
     validationEffort: "off",
   });
-  await db.update(agents).set({ branchName: branch }).where(eq(agents.id, s.coordinator.id));
+  const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+  const pin = await readTaskRepositoryIdentity(db, must(task, "pinned reviewed task"));
+  await db
+    .update(agents)
+    .set({
+      branchName: branch,
+      executionProjectId: s.projectId,
+      executionRepo: {
+        kind: "git",
+        projectId: s.projectId,
+        repoUrl: pin.savedUrl,
+        effectiveRepoUrl: pin.repoUrl,
+        defaultBranch: pin.baseBranch,
+        gitProvider: pin.verifiedOwner.provider,
+        verifiedOwner: pin.verifiedOwner,
+        readOnly: false,
+      },
+    })
+    .where(eq(agents.id, s.coordinator.id));
   const sourceArtifactId = ulid();
   await db.insert(artifacts).values({
     id: sourceArtifactId,
@@ -564,7 +587,7 @@ async function seedReviewedPublication(
       runtimeId: runtime.runtimeId,
       coordinatorAgentId: s.coordinator.id,
       repoUrl,
-      forgeRepoId: "7",
+      forgeRepoId,
       gitProvider: provider,
       defaultBranch: "main",
       branch,
@@ -678,7 +701,11 @@ describe("provider signals on a reviewed Result attempt", () => {
     async (signal, change) => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+        const s = await scaffoldTask(db, {
+          repository: repository(),
+          withWorker: false,
+          coordinatorState: "working",
+        });
         const attempt = await seedReviewedPublication(db, s, {
           prNumber: 80,
           headSha: reviewedHead,
@@ -819,7 +846,11 @@ describe("provider signals on a reviewed Result attempt", () => {
     const notify = await import("@/server/engine/review-notify");
     const notifySpy = vi.spyOn(notify, "maybeNotifyTaskReview");
     try {
-      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "idle" });
+      const s = await scaffoldTask(db, {
+        repository: repository(),
+        withWorker: false,
+        coordinatorState: "idle",
+      });
       await seedReviewedPublication(db, s, { prNumber: 81, headSha: reviewedHead });
       const { runtimeId } = await createTestRuntime(db, {
         accountId: s.accountId,
@@ -862,30 +893,42 @@ describe("provider signals on a reviewed Result attempt", () => {
     async (scenario) => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const s = await scaffoldTask(db, { withWorker: false });
+        const s = await scaffoldTask(db, { repository: repository(), withWorker: false });
         const attempt = await seedReviewedPublication(db, s, {
           prNumber: 77,
           headSha: reviewedHead,
         });
-        await insertPrArtifact(db, {
+        const artifactId = await insertPrArtifact(db, {
           taskId: s.taskId,
           agentId: s.coordinator.id,
           prNumber: 77,
           refData: { headSha: reviewedHead, ci_tests: "running" },
         });
-        if (scenario === "foreign")
-          await db
-            .update(projects)
-            .set({ forgeRepoId: "8", repoUrl: "https://github.com/o/fork" })
-            .where(eq(projects.id, s.projectId));
         const project = await projectRow(db, s.projectId);
+        const exactArtifact = must(
+          (await db.select().from(artifacts).where(eq(artifacts.id, artifactId)))[0],
+          "check artifact",
+        );
+        const source = {
+          provider: project.gitProvider,
+          host: new URL(project.repoUrl).host,
+          repoUrl: scenario === "foreign" ? "https://github.com/o/fork" : project.repoUrl,
+          forgeRepoId: scenario === "foreign" ? "8" : project.forgeRepoId,
+        };
         const result = await db.transaction((tx) =>
-          handleCheckCompletedInTransaction(tx, project, {
-            prNumber: 77,
-            succeeded: [],
-            failed: ["Tests"],
-            headSha: reviewedHead,
-          }),
+          handleCheckCompletedInTransaction(
+            tx,
+            { exactArtifact, source },
+            {
+              prNumber: scenario === "unbound" ? undefined : 77,
+              succeeded: [],
+              failed: ["Tests"],
+              headSha: scenario === "delayed" ? "b".repeat(40) : reviewedHead,
+            },
+          ),
+        );
+        expect((await artifactRefData(db, artifactId)).ci_tests).toBe(
+          scenario === "matching" ? "failure" : "running",
         );
         expect(result.effectIds).toHaveLength(0);
         expect(await attemptState(db, attempt.attemptId)).toBe("submitted");
@@ -901,7 +944,7 @@ describe("provider signals on a reviewed Result attempt", () => {
   it("fences transactional CI decisions to the pending attempt, even on the same head", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false });
+      const s = await scaffoldTask(db, { repository: repository(), withWorker: false });
       const attempt = await seedReviewedPublication(db, s, { prNumber: 77, headSha: reviewedHead });
       const decision = await db.transaction((tx) =>
         requestChangesForProviderSignalInTransaction(
@@ -934,7 +977,11 @@ describe("provider signals on a reviewed Result attempt", () => {
   it("rolls a fenced state-only decision back with the caller and publishes only after commit", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+      const s = await scaffoldTask(db, {
+        repository: repository(),
+        withWorker: false,
+        coordinatorState: "working",
+      });
       const attempt = await seedReviewedPublication(db, s, { prNumber: 77, headSha: reviewedHead });
       const input = {
         taskId: s.taskId,
@@ -985,7 +1032,7 @@ describe("provider signals on a reviewed Result attempt", () => {
   it("preserves the canonical park stop in a state-only decision without feedback or spawn", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false });
+      const s = await scaffoldTask(db, { repository: repository(), withWorker: false });
       const attempt = await seedReviewedPublication(db, s, { prNumber: 77, headSha: reviewedHead });
       const intentionalStopAt = new Date();
       await db
@@ -1021,7 +1068,7 @@ describe("provider signals on a reviewed Result attempt", () => {
   it("includes feedback delivery policy in the durable review command identity", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false });
+      const s = await scaffoldTask(db, { repository: repository(), withWorker: false });
       const attempt = await seedReviewedPublication(db, s, { prNumber: 77, headSha: reviewedHead });
       const input = {
         taskId: s.taskId,
@@ -1050,7 +1097,11 @@ describe("provider signals on a reviewed Result attempt", () => {
   it("keeps review intact when a per-check webhook fails on the reviewed head", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+      const s = await scaffoldTask(db, {
+        repository: repository(),
+        withWorker: false,
+        coordinatorState: "working",
+      });
       const attempt = await seedReviewedPublication(db, s, { prNumber: 77, headSha: reviewedHead });
       await insertPrArtifact(db, { taskId: s.taskId, agentId: s.coordinator.id, prNumber: 77 });
       await handleCheckCompleted(await projectRow(db, s.projectId), {
@@ -1087,7 +1138,11 @@ describe("provider signals on a reviewed Result attempt", () => {
   it("keeps another submitted head under review without plain-input fallback", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+      const s = await scaffoldTask(db, {
+        repository: repository(),
+        withWorker: false,
+        coordinatorState: "working",
+      });
       const attempt = await seedReviewedPublication(db, s, { prNumber: 78, headSha: reviewedHead });
       await insertPrArtifact(db, { taskId: s.taskId, agentId: s.coordinator.id, prNumber: 78 });
       await handleCheckCompleted(await projectRow(db, s.projectId), {
@@ -1113,7 +1168,11 @@ describe("provider signals on a reviewed Result attempt", () => {
   it("requests changes as the system when the reviewed head conflicts with the target", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+      const s = await scaffoldTask(db, {
+        repository: repository(),
+        withWorker: false,
+        coordinatorState: "working",
+      });
       const attempt = await seedReviewedPublication(db, s, { prNumber: 79, headSha: reviewedHead });
       await insertPrArtifact(db, {
         taskId: s.taskId,
@@ -1143,124 +1202,70 @@ describe("provider signals on a reviewed Result attempt", () => {
   });
 });
 
-it.each(
-  (["github", "gitlab"] as const).flatMap((provider) =>
-    ["fork", "replacement"].flatMap((change) =>
-      ["push", "claim", "delayed"].map((phase) => ({ provider, change, phase })),
-    ),
-  ),
-)(
-  "fences mergeability across real repoint ($provider, $change, $phase)",
-  async ({ provider, change, phase }) => {
+it.each(["github", "gitlab"] as const)(
+  "rejects a delayed merge-conflict notice after contrary identity at its pinned URL: %s",
+  async (provider) => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
-      const head = "a".repeat(40);
-      const attempt = await seedReviewedPublication(db, s, {
-        prNumber: 79,
-        headSha: head,
-        provider,
+      const s = await scaffoldTask(db, {
+        repository: repository(provider),
+        withWorker: false,
+        coordinatorState: "working",
       });
+      const attempt = await seedReviewedPublication(db, s, { prNumber: 79, headSha: testHead });
       const project = await projectRow(db, s.projectId);
-      const source = { provider, host: new URL(project.repoUrl ?? "").host, forgeRepoId: "7" };
       const artifactId = await insertPrArtifact(db, {
         taskId: s.taskId,
         agentId: s.coordinator.id,
         prNumber: 79,
-        refData: { providerId: "79", headSha: head },
+        refData: { providerId: "79", headSha: testHead },
       });
-      const { ingestPushInTransaction } = await import("@/server/integrations/forge/push-state");
       const { applyMergeabilityStatusInTransaction } =
         await import("@/server/integrations/forge/artifact-state");
-      let effects: string[] = [];
-      if (phase !== "push")
-        await db.transaction((tx) => ingestPushInTransaction(tx, project, "main"));
-      if (phase === "delayed") {
-        const artifact = must(
-          (await db.select().from(artifacts).where(eq(artifacts.id, artifactId)))[0],
-          "artifact",
-        );
-        effects = (
-          await db.transaction((tx) =>
-            applyMergeabilityStatusInTransaction(tx, project, artifact, "conflict", {
-              evidence: "git",
-              prNumber: 79,
-              targetBranch: "main",
-            }),
-          )
-        ).effectIds;
-        expect(effects).toHaveLength(1);
-      }
-      const { repointProjectRepository } = await import("@/server/git/webhook-setup");
-      const { invalidateAgentExecutionTargets } =
-        await import("@/server/engine/agent-execution-repo");
-      const url = `https://${source.host}/o/${change === "fork" ? "fork" : "r"}`;
-      expect(
-        await repointProjectRepository(db, project, { repoUrl: url, forgeRepoId: "8" }, () =>
-          invalidateAgentExecutionTargets(db, { executionProjectId: s.projectId }),
-        ),
-      ).toBe("ok");
-      const before = await artifactRefData(db, artifactId);
-      const { RuntimeGitProvider } = await import("@/server/git/provider");
-      const read = vi
-        .spyOn(RuntimeGitProvider.prototype, "getPullRequestStatus")
-        .mockResolvedValue({
-          id: "890",
-          number: 79,
-          state: "open",
-          headSha: head,
-          headBranch: "unrelated",
+      const artifact = must(
+        (await db.select().from(artifacts).where(eq(artifacts.id, artifactId)))[0],
+        "artifact",
+      );
+      const { effectIds } = await db.transaction((tx) =>
+        applyMergeabilityStatusInTransaction(tx, project, artifact, "conflict", {
+          evidence: "git",
+          prNumber: 79,
           targetBranch: "main",
-          webUrl: `${url}/${provider === "github" ? "pull" : "-/merge_requests"}/79`,
-          mergeable: false,
-          mergeCommitSha: null,
-          mergedAt: null,
-        });
-      try {
-        if (phase === "push") {
-          const currentProject = await projectRow(db, s.projectId);
-          const result = await db.transaction((tx) =>
-            ingestPushInTransaction(tx, currentProject, "main"),
-          );
-          expect(result.effectIds).toHaveLength(0);
-        } else if (phase === "claim") {
-          const [claimed] = await db
-            .update(artifacts)
-            .set({
-              mergeabilityClaimToken: "foreign-claim",
-              mergeabilityClaimUntil: new Date(Date.now() + 60_000),
-              mergeabilityNextCheckAt: null,
-            })
-            .where(eq(artifacts.id, artifactId))
-            .returning();
-          const { runMergeabilityRecheck } = await import("@/server/engine/mergeability-recheck");
-          await runMergeabilityRecheck(db, must(claimed, "claim"));
-          expect(read).not.toHaveBeenCalled();
-        } else {
-          const [effect] = await db
-            .update(taskEffects)
-            .set({
-              state: "leased",
-              leaseToken: ulid(),
-              leaseExpiresAt: new Date(Date.now() + 60_000),
-            })
-            .where(eq(taskEffects.id, must(effects[0], "effect id")))
-            .returning();
-          const { handleWebhookMergeConflictNotice } =
-            await import("@/server/task-state/effects/webhook-followups");
-          expect(await handleWebhookMergeConflictNotice(db, must(effect, "effect"))).toEqual({
-            outcome: "succeeded",
-          });
-        }
-        expect(await artifactRefData(db, artifactId)).toEqual(before);
-        expect(await attemptState(db, attempt.attemptId)).toBe("submitted");
-        expect(await changeRequests(db, s.taskId)).toHaveLength(0);
-        expect(
-          await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, s.taskId)),
-        ).toHaveLength(0);
-      } finally {
-        read.mockRestore();
-      }
+        }),
+      );
+      const [effect] = await db
+        .update(taskEffects)
+        .set({ state: "leased", leaseToken: ulid(), leaseExpiresAt: new Date(Date.now() + 60_000) })
+        .where(eq(taskEffects.id, must(effectIds[0], "notice effect")))
+        .returning();
+
+      expect(
+        await recordRepositoryObservations(db, s.accountId, [
+          {
+            gitProvider: provider,
+            repoId: "8",
+            repoUrl: project.repoUrl,
+          },
+        ]),
+      ).toBe(1);
+      await attachFixtureRepository(db, s, {
+        repoUrl: `https://${new URL(project.repoUrl).host}/o/other`,
+        forgeRepoId: "8",
+        name: "unrelated",
+      });
+
+      const before = await artifactRefData(db, artifactId);
+      const { handleWebhookMergeConflictNotice } =
+        await import("@/server/task-state/effects/webhook-followups");
+      expect(await handleWebhookMergeConflictNotice(db, must(effect, "leased notice"))).toEqual({
+        outcome: "succeeded",
+      });
+      expect(await artifactRefData(db, artifactId)).toEqual(before);
+      expect(await attemptState(db, attempt.attemptId)).toBe("submitted");
+      expect(await changeRequests(db, s.taskId)).toEqual([]);
+      expect(
+        await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, s.taskId)),
+      ).toEqual([]);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -1272,12 +1277,15 @@ it.each(["github", "gitlab"] as const)(
   async (provider) => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+      const s = await scaffoldTask(db, {
+        repository: repository(provider),
+        withWorker: false,
+        coordinatorState: "working",
+      });
       const head = "a".repeat(40);
       const attempt = await seedReviewedPublication(db, s, {
         prNumber: 79,
         headSha: head,
-        provider,
       });
       await insertPrArtifact(db, {
         taskId: s.taskId,
@@ -1311,12 +1319,15 @@ it.each(["github", "gitlab"] as const)(
 it("retains a same-head conflict obligation through checking and sends its deduplicated notice once", async () => {
   const { db, pglite } = await createTestDatabase();
   try {
-    const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+    const s = await scaffoldTask(db, {
+      repository: repository("gitlab"),
+      withWorker: false,
+      coordinatorState: "working",
+    });
     const head = "a".repeat(40);
     const attempt = await seedReviewedPublication(db, s, {
       prNumber: 79,
       headSha: head,
-      provider: "gitlab",
     });
     const artifactId = await insertPrArtifact(db, {
       taskId: s.taskId,

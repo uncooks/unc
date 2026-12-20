@@ -7540,6 +7540,7 @@ describe("address-only outbound: task transitions do not mirror prose", () => {
           taskStatus:
             transition === "start" ? "created" : transition === "plan" ? "planning" : "running",
           withWorker: false,
+          ...(transition === "start" ? { repository: false as const } : {}),
           coordinatorState: transition === "start" ? "unknown" : "working",
           requirePlanApproval: true,
         });
@@ -7549,7 +7550,6 @@ describe("address-only outbound: task transitions do not mirror prose", () => {
           .set({ integrationOriginChannelKey: origin })
           .where(eq(tasks.id, fixture.taskId));
         if (transition === "start") {
-          await seedVerifiedGitCoordinator(db, fixture);
           const { runtimeId } = await createTestRuntime(db, {
             accountId: fixture.accountId,
           });
