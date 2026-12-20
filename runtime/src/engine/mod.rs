@@ -19286,8 +19286,10 @@ esac
             std::fs::create_dir_all(path.join("target")).unwrap();
         }
 
+        // Explicit cancellation releases the bucket. The finite lifetime only
+        // bounds the child if the watchdog drops the runtime before cancellation.
         engine
-            .handle_command(clean_command(&wt, "77", "exec tail -f /dev/null", 300))
+            .handle_command(clean_command(&wt, "77", "exec sleep 30", 300))
             .await
             .unwrap();
         let lock = engine.repo_locks.try_lock_normalized("repo").await;
