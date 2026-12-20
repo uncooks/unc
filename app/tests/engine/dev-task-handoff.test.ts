@@ -74,7 +74,7 @@ import { createHash, randomUUID } from "node:crypto";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { seedDevTaskHandoff } from "@/server/e2e/dev-task-handoff-seed";
 
 import { listLinkedDevTargets } from "@/server/engine/linked-dev-targets";
@@ -2230,12 +2230,25 @@ it("records target label history atomically through project writes", async () =>
       .update(taskHandoffs)
       .set({ returnState: "exempted", coordinatorExemption: "source_failed" })
       .where(eq(taskHandoffs.targetTaskIdentity, second.taskId));
-    await createRepositoryDeletion(db).remove({
+    // This project fixture has not launched its placeholder agent.
+    await db
+      .update(agents)
+      .set({ worktreePath: "" })
+      .where(
+        and(
+          eq(agents.id, f.target.coordinator.id),
+          isNull(agents.runtimeId),
+          isNull(agents.sessionId),
+          isNull(agents.pid),
+        ),
+      );
+    const deletion = await createRepositoryDeletion(db).remove({
       target: { kind: "project", accountId: f.source.accountId, projectId: f.target.projectId },
       actorUserId: f.source.userId,
       forceAbandonSlackCanvases: false,
       forceAbandonSlackTokens: false,
     });
+    expect(deletion).toEqual({ status: "deleted" });
     const deleted = await load();
     expect(deleted.returnState).toBe("consumed");
     expect(deleted.consumedAt).not.toBeNull();
