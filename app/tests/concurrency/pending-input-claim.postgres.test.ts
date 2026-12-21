@@ -673,20 +673,23 @@ describePostgres("pending input conditional claims", () => {
           await resume.reached;
         };
         const first = requestPendingInputDrain(db, agentId, { kind: "ensure" });
-        await atExit.reached;
-        // The second input commits and requests a drain while the first pass is exiting.
-        await db.transaction(async (tx) => {
-          await tx.insert(pendingAgentInputs).values({
-            id: ulid(),
-            taskId,
-            targetAgentId: agentId,
-            kind: "review_notice",
-            payload: "second",
+        try {
+          await atExit.reached;
+          // The second input commits and requests a drain while the first pass is exiting.
+          await db.transaction(async (tx) => {
+            await tx.insert(pendingAgentInputs).values({
+              id: ulid(),
+              taskId,
+              targetAgentId: agentId,
+              kind: "review_notice",
+              payload: "second",
+            });
+            deferPendingInputDrain(agentId);
           });
-          deferPendingInputDrain(agentId);
-        });
-        resume.release();
-        await expect(first).resolves.toBe("sent");
+        } finally {
+          resume.release();
+          await expect(first).resolves.toBe("sent");
+        }
         await waitFor(() => (sentTexts(runtime).length === 2 ? true : null), {
           message: "the second input was never sent",
         });
@@ -1400,34 +1403,42 @@ describePostgres("pending input conditional claims", () => {
           await resumeExit.reached;
         };
         const busy = requestPendingInputDrain(db, agentId, { kind: "dispatch" });
-        await atExit.reached;
-        await expect(requestPendingInputDrain(db, agentId, { kind: "dispatch" })).resolves.toBe(
-          "queue",
-        );
+        let delivery: ReturnType<typeof deliverOrQueueToAgent> | undefined;
         let settled = false;
-        const delivery = deliverOrQueueToAgent(db, {
-          kind: "review_notice",
-          taskId,
-          targetAgentId: agentId,
-          payload: "own reserved row",
-          interruptAfterInput: false,
-          reservedNotificationId: "reserved-owner:own",
-          reservation: ownReservation,
-          throwOnDirectFailure: true,
-        }).finally(() => {
-          settled = true;
-        });
-        resumeExit.release();
-        await expect(busy).resolves.toBe("queue");
-        // The owner's direct job parks at the earlier owner's row; it never
-        // yields to its own row, and the coalesced unowned pass sends nothing.
-        await waitFor(() => (parkedDrainJobsForTests(agentId) === 1 ? true : null));
-        expect(passes.filter((kind) => kind === "direct").length).toBeGreaterThanOrEqual(2);
-        expect(settled).toBe(false);
-        await socketCheckpoint(runtime.ws);
-        expect(sentTexts(runtime)).toEqual([]);
-
-        releasePendingInputReservation(earlierReservation);
+        try {
+          try {
+            await atExit.reached;
+            await expect(requestPendingInputDrain(db, agentId, { kind: "dispatch" })).resolves.toBe(
+              "queue",
+            );
+            delivery = deliverOrQueueToAgent(db, {
+              kind: "review_notice",
+              taskId,
+              targetAgentId: agentId,
+              payload: "own reserved row",
+              interruptAfterInput: false,
+              reservedNotificationId: "reserved-owner:own",
+              reservation: ownReservation,
+              throwOnDirectFailure: true,
+            }).finally(() => {
+              settled = true;
+            });
+          } finally {
+            resumeExit.release();
+            await expect(busy).resolves.toBe("queue");
+          }
+          // The owner's direct job parks at the earlier owner's row; it never
+          // yields to its own row, and the coalesced unowned pass sends nothing.
+          await waitFor(() => (parkedDrainJobsForTests(agentId) === 1 ? true : null));
+          expect(passes.filter((kind) => kind === "direct").length).toBeGreaterThanOrEqual(2);
+          expect(settled).toBe(false);
+          await socketCheckpoint(runtime.ws);
+          expect(sentTexts(runtime)).toEqual([]);
+        } finally {
+          releasePendingInputReservation(earlierReservation);
+          if (delivery) await delivery;
+          else releasePendingInputReservation(ownReservation);
+        }
         await expect(delivery).resolves.toEqual({ outcome: "sent" });
         await flushBackgroundWork();
         await socketCheckpoint(runtime.ws);
