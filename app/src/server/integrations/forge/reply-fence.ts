@@ -22,7 +22,7 @@ import { forgeReplyCoordinatesSchema } from "./contracts";
 import { lockReplyAttachments, verifiedReply } from "./reply-authority";
 import { forgeCheckpointSchema } from "./outbox-reconcile";
 
-export async function lockReplyOwner(tx: Tx, row: OutboxRow) {
+export async function lockReplyOwner(tx: Tx, row: OutboxRow, purpose: "send" | "receipt") {
   const c = forgeReplyCoordinatesSchema.safeParse(row.destination.coordinates).data;
   if (
     !c ||
@@ -61,6 +61,8 @@ export async function lockReplyOwner(tx: Tx, row: OutboxRow) {
         task.id,
       );
       if (
+        grant.accountId !== row.accountId ||
+        !grant.destinationChannelIds.includes(row.channelId) ||
         !channel.result ||
         channel.privacy !== "public" ||
         channel.side ||
@@ -83,7 +85,7 @@ export async function lockReplyOwner(tx: Tx, row: OutboxRow) {
     )
       return false;
   }
-  await assertDisclosureSend(tx, row);
+  if (purpose === "send") await assertDisclosureSend(tx, row);
   return true;
 }
 export function checkpoint(row: OutboxRow) {
@@ -112,7 +114,15 @@ export async function checkReplyFrame(
   const coordinates = prompt
     ? await authorizePrompt(tx, snapshot, snapshot.status === "unconfirmed" ? "reconcile" : "send")
     : null;
-  if (prompt ? !coordinates : !(await lockReplyOwner(tx, snapshot)))
+  if (
+    prompt
+      ? !coordinates
+      : !(await lockReplyOwner(
+          tx,
+          snapshot,
+          op.type === "findCommentByMarker" ? "receipt" : "send",
+        ))
+  )
     throw new CoverageChangedError();
   const [row] = await tx
     .select()

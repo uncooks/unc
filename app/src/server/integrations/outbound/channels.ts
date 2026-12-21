@@ -250,7 +250,9 @@ export async function automaticDeliveryChannels(
   if (!record || !task) return [];
   channels = channels.filter(
     (channel) =>
-      !remoteCoordinates(channel.coordinates) ||
+      (channel.provider !== "github" &&
+        channel.provider !== "gitlab" &&
+        !remoteCoordinates(channel.coordinates)) ||
       (resultAudience && !!verifiedReply(channel, record.accountId, task.projectId)),
   );
   if (!resultAudience && !originKey) return channels;

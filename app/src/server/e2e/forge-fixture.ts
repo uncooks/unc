@@ -68,6 +68,7 @@ import {
   taskInputMailbox,
   taskStates,
   taskSubscriptions,
+  taskResults,
   resultAttempts,
   resultItems,
   resultReviews,
@@ -86,7 +87,11 @@ import { insertArtifact } from "@/server/engine/artifacts";
 import { manualSignUp } from "@/server/auth/manual-signup";
 import { loadGithubAppCredentials } from "@/server/git/github-app/config";
 
-import { forgeCoordinatesSchema, forgeHostSchema } from "@/server/integrations/forge/contracts";
+import {
+  forgeReplyCoordinatesSchema,
+  forgeCoordinatesSchema,
+  forgeHostSchema,
+} from "@/server/integrations/forge/contracts";
 import { channelLogicalKey } from "@/server/integrations/routing/channel-identity";
 import {
   productionTaskEntityMutationBoundary,
@@ -1209,8 +1214,9 @@ export const forgeE2eProcedures = {
         : [];
       if (!task || !origin) throw new TRPCError({ code: "NOT_FOUND" });
       const coordinates = {
-        ...forgeCoordinatesSchema.parse(origin.coordinates),
+        ...forgeReplyCoordinatesSchema.parse(origin.coordinates),
         number: 99,
+        targetKind: "pr" as const,
         confidential: false,
       };
       const publicId = randomUUID();
@@ -1232,6 +1238,7 @@ export const forgeE2eProcedures = {
             await ownerTx.insert(taskChannels).values({
               ...origin,
               id: publicId,
+              kind: "pr_comment",
               coordinates,
               privacy: "public",
               ownerUserId: null,
@@ -1240,7 +1247,7 @@ export const forgeE2eProcedures = {
               lifecycleSeq: 0,
               logicalKey: channelLogicalKey({
                 provider: origin.provider,
-                kind: origin.kind,
+                kind: "pr_comment",
                 destination: coordinates,
                 triggerOrigin: false,
                 result: true,
@@ -1257,6 +1264,7 @@ export const forgeE2eProcedures = {
     .input(
       projectInput.extend({
         taskId: z.string().min(1),
+        attemptId: z.string().min(1),
         sourceId: z.uuid(),
         destinationId: z.uuid(),
         probe: z.enum(["unbound", "system", "revoked"]).optional(),
@@ -1265,21 +1273,33 @@ export const forgeE2eProcedures = {
     .mutation(async ({ ctx, input }) => {
       assertForgeE2eGate();
       await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
-      const [task] = await ctx.db
-        .select()
-        .from(tasks)
-        .where(and(eq(tasks.id, input.taskId), eq(tasks.projectId, input.projectId)));
-      const [attempt] = task
-        ? await ctx.db
-            .select()
-            .from(resultAttempts)
-            .where(eq(resultAttempts.taskId, task.id))
-            .orderBy(sql`${resultAttempts.attemptNumber} desc`)
-            .limit(1)
-        : [];
-      if (!task || !attempt) throw new TRPCError({ code: "NOT_FOUND" });
-
       return ctx.db.transaction(async (tx) => {
+        const [task] = await tx
+          .select()
+          .from(tasks)
+          .where(and(eq(tasks.id, input.taskId), eq(tasks.projectId, input.projectId)))
+          .for("no key update");
+        if (!task) throw new TRPCError({ code: "NOT_FOUND" });
+        const [current] = await tx
+          .select({ attempt: resultAttempts })
+          .from(taskResults)
+          .innerJoin(
+            resultAttempts,
+            and(
+              eq(resultAttempts.id, taskResults.currentAttemptId),
+              eq(resultAttempts.resultId, taskResults.id),
+            ),
+          )
+          .where(
+            and(
+              eq(taskResults.taskId, task.id),
+              eq(resultAttempts.id, input.attemptId),
+              inArray(taskResults.state, ["open", "accepted"]),
+            ),
+          );
+        if (!current)
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Stale Result attempt" });
+        const { attempt } = current;
         const grant = await createDisclosureGrant(tx, {
           taskId: task.id,
           ownerUserId: ctx.session.user.id,

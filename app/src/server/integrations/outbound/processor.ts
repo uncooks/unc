@@ -1301,7 +1301,7 @@ async function settleDispatchTransaction(
     }
     const retracted = "not_sent" in outcome && (await promptRetracted(tx, op));
     const checking = stagedOperation(op) && "sent" in outcome;
-    const allowed = !checking || stagedPrompt(op) || (await lockReplyOwner(tx, op));
+    const allowed = !checking || stagedPrompt(op) || (await lockReplyOwner(tx, op, "receipt"));
     const destination = await readOutboundDestination(tx, op);
     if (op.op === "create_root" && "sent" in outcome) await settleOutboxRoot(tx, null, op, outcome);
     else if (destination.subject === "task_channel") {
@@ -2177,7 +2177,7 @@ async function settleReconcile(
 ): Promise<void> {
   await db.transaction(async (tx) => {
     const checking = stagedOperation(op) && "found" in outcome;
-    const allowed = !checking || stagedPrompt(op) || (await lockReplyOwner(tx, op));
+    const allowed = !checking || stagedPrompt(op) || (await lockReplyOwner(tx, op, "receipt"));
     const destination = await readOutboundDestination(tx, op);
     if ("found" in outcome && op.op === "create_root")
       await settleOutboxRoot(tx, null, op, {

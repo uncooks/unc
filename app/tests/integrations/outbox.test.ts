@@ -5917,6 +5917,28 @@ describe("forge receipt-bearing outbound handlers", () => {
       );
     const operations = () =>
       db.select().from(integrationOutbox).where(eq(integrationOutbox.channelId, channelId));
+    for (const kind of ["issue_comment", "pr_comment"]) {
+      await db
+        .update(tasks)
+        .set({ integrationOriginChannelKey: kind === "issue_comment" ? channel.logicalKey : null })
+        .where(eq(tasks.id, s.taskId));
+      await db
+        .update(taskChannels)
+        .set({
+          kind,
+          result: true,
+          coordinates: {
+            host: "github.com",
+            repoId: "7",
+            number: 1,
+            targetKind: kind === "issue_comment" ? "issue" : "pr",
+          },
+        })
+        .where(eq(taskChannels.id, channelId));
+      await arm();
+      expect(await operations()).toEqual([]);
+    }
+    await configureReplyChannel();
     await db.update(taskChannels).set({ result: false }).where(eq(taskChannels.id, channelId));
     await arm();
     expect(await operations()).toEqual([]);

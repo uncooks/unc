@@ -402,6 +402,7 @@ test.describe("Forge real-runtime producer fences", () => {
                   ).length;
                   const share = (probe?: "unbound" | "system" | "revoked") =>
                     inbox.client.e2e.shareForgeResult.mutate({
+                      attemptId,
                       projectId: inbox.projectId,
                       taskId: task.id,
                       sourceId: source.id,
@@ -438,6 +439,20 @@ test.describe("Forge real-runtime producer fences", () => {
                   ).toHaveLength(before + 1);
                   expect(bridge.operations).toContain("getCommentTarget");
                   expect(bridge.operations).toContain("getPostingIdentity");
+                  await inbox.client.task.sendCoordinatorInput.mutate({
+                    ...state.owner,
+                    text: "Replace the producer Result",
+                    commandId: crypto.randomUUID(),
+                  });
+                  const replacement = await state.waitForAttempts(2, 90000);
+                  expect(replacement?.currentAttemptId).not.toBe(attemptId);
+                  await expect(share()).rejects.toMatchObject({ message: "Stale Result attempt" });
+                  await forge.route();
+                  expect(
+                    forge.rest.comments.some((row) =>
+                      row.body.includes("Replacement producer summary"),
+                    ),
+                  ).toBe(false);
                 }
               }
             }

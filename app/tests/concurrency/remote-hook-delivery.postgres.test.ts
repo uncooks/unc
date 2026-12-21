@@ -9867,9 +9867,20 @@ describePostgres("remote webhook transport", () => {
         (provider) => exerciseDrain(provider, mode),
       );
 
+    const resultModes = [
+      "terminalDelete",
+      "shareDelete",
+      "shareQueued",
+      "shareLate",
+      "shareMarker",
+      "shareSent",
+    ] as const;
+    it.each(resultModes)("Forge Result receipt %s", (mode) => exerciseDrain("github", mode));
+
     async function exerciseDrain(
       provider: "github" | "gitlab",
       mode:
+        | (typeof resultModes)[number]
         | "scalarSend"
         | "scalarEditBeforeClose"
         | "scalarCorrection"
@@ -9926,7 +9937,9 @@ describePostgres("remote webhook transport", () => {
       grantCount?: number,
     ) {
       const row = await remote("a", "ra", "shared", provider);
+      const resultMode = resultModes.some((v) => v === mode);
       const replying =
+        resultMode ||
         mode === "deleteReply" ||
         mode === "deleteReplyParked" ||
         mode === "revokedGrant" ||
@@ -10255,7 +10268,72 @@ describePostgres("remote webhook transport", () => {
           expect(await first.db.$count(integrationOutbox)).toBe(1);
           return;
         }
-        await invoke();
+        let revokeShare: (() => Promise<void>) | undefined;
+        if (resultMode) {
+          const { seedSubmittedResult } = await import("../helpers/result-fixtures");
+          const summary = "Verified release Result";
+          await first.query("update task_states set phase='execute' where task_id=$1", [task.id]);
+          const { attemptId } = await seedSubmittedResult(first.db, task.id, summary);
+          const { armChannelTerminalResult } =
+            await import("@/server/integrations/outbound/lifecycle");
+          const { createDisclosureGrant, enqueueDisclosureOutbox, revokeDisclosureGrant } =
+            await import("@/server/integrations/outbound/disclosure-grants");
+          await first.db.transaction(async (tx) => {
+            if (mode === "terminalDelete") {
+              await armChannelTerminalResult(
+                tx,
+                task,
+                "release",
+                { status: "completed", summary },
+                { hasResult: true, attemptId },
+              );
+              return;
+            }
+            const destination = randomUUID();
+            await tx
+              .update(taskChannels)
+              .set({ privacy: "private", ownerUserId: userId })
+              .where(eq(taskChannels.id, channel.id));
+            await tx.insert(taskChannels).values({
+              ...channel,
+              id: destination,
+              logicalKey: "shared-pr",
+              result: true,
+              kind: "pr_comment",
+              coordinates: { ...channel.coordinates, targetKind: "pr" },
+            });
+            const grant = await createDisclosureGrant(tx, {
+              taskId: task.id,
+              ownerUserId: userId,
+              sourceChannelId: channel.id,
+              generation: 1,
+              purpose: "result",
+              target: { kind: "result_attempt", id: attemptId, revision: "1" },
+              coveredEntities: [],
+              consentSnapshot: {
+                taskTitle: task.title,
+                resultSummary: summary,
+                hasDocumentProposals: false,
+                documents: [],
+              },
+              destinationChannelIds: [destination],
+              idempotencyKey: "share:" + attemptId,
+            });
+            const disclosure = { grantId: grant.id, generation: grant.generation };
+            await enqueueDisclosureOutbox(tx, {
+              subject: { taskId: task.id, channelId: destination },
+              op: "result_card",
+              payload: { op: "result_card", phase: "review", attemptId, text: summary },
+              actor: { kind: "system" },
+              idempotencyKey: "result-disclosure:" + grant.id + ":" + destination,
+              disclosure,
+            });
+            revokeShare = () =>
+              second.db.transaction(async (ownerTx) => {
+                await revokeDisclosureGrant(ownerTx, { ...disclosure, ownerUserId: userId });
+              });
+          });
+        } else await invoke();
         const journal = async () =>
           must((await first.db.select().from(integrationOutbox))[0], "reply");
         const op = await journal();
@@ -10271,6 +10349,89 @@ describePostgres("remote webhook transport", () => {
             forceAbandonSlackCanvases: false,
             forceAbandonSlackTokens: false,
           });
+        if (resultMode) {
+          expect(op.op).toBe("result_card");
+          const posts = () => operations.filter((x) => x.op.type === "postComment");
+          const markers = () => operations.filter((x) => x.op.type === "findCommentByMarker");
+          if (mode === "shareQueued") {
+            await revokeShare?.();
+            await job.complete(claimed, await job.run(claimed));
+            expect((await journal()).status).toBe("superseded");
+            expect(posts()).toHaveLength(0);
+            return;
+          }
+          if (mode === "shareLate" || mode === "shareSent") {
+            acknowledgePost = true;
+            const paused = Promise.withResolvers<() => void>();
+            pausePost = paused.resolve;
+            const running = job.run(claimed);
+            const ack = await Promise.race([
+              paused.promise,
+              running.then(() => {
+                throw Error("no Share POST");
+              }),
+            ]);
+            try {
+              if (mode === "shareLate") await revokeShare?.();
+            } finally {
+              ack();
+              await job.complete(claimed, await running);
+            }
+            if (mode === "shareSent") await revokeShare?.();
+          } else {
+            await job.complete(claimed, await job.run(claimed));
+            expect(await journal(), JSON.stringify(operations)).toMatchObject({
+              status: "unconfirmed",
+              providerCheckpoint: { opId: op.id },
+            });
+            await socketClosed;
+            await reconnect();
+            await revokeShare?.();
+            const ready = () =>
+              first.query(
+                "update integration_outbox set provider_checkpoint=jsonb_set(provider_checkpoint,'{reconcileAfter}','1'),reconcile_due_at=to_timestamp(1),provider_dispatch_lease_until=null,reconcile_retry_after=null",
+              );
+            await ready();
+            if (mode === "shareMarker") {
+              const recovery = createStagedForgeOutboxReconcileJob(second.db, op.id);
+              const item = must((await recovery.claim(second.db, { limit: 1 }))[0], "Share marker");
+              await recovery.complete(item, await recovery.run(item));
+            } else {
+              await first.query(
+                "update project_git_remotes set webhook_id=null,webhook_secret_ciphertext=null,webhook_installed_generation=null,webhook_credential_witness=null,webhook_integration_id=null,webhook_registrar_kind=null,webhook_callback_url=null where project_id='a'",
+              );
+              markerResult = "ambiguous";
+              expect(await remove()).toEqual({ status: "deleting" });
+              expect(markers()).toHaveLength(1);
+              expect(await journal()).toMatchObject({
+                status: "unconfirmed",
+                providerMessageId: null,
+              });
+              expect(await first.db.$count(forgeChannelComments)).toBe(0);
+              await ready();
+              markerResult = "found";
+              await first.query(
+                "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
+              );
+              const worker = createRemoteAutomation(second.db).jobs.deletion;
+              await worker.run(
+                must((await worker.claim(second.db, { limit: 1 }))[0], "Result recovery"),
+              );
+              expect(markers()).toHaveLength(2);
+            }
+          }
+          expect(await journal()).toMatchObject({
+            id: op.id,
+            status: "sent",
+            providerMessageId: "851",
+            resendCount: 0,
+          });
+          expect(await first.db.$count(forgeChannelComments)).toBe(1);
+          expect(await first.db.$count(integrationOutbox)).toBe(1);
+          expect(await job.claim(first.db, { limit: 1 })).toEqual([]);
+          expect(posts()).toHaveLength(1);
+          return;
+        }
         if (mode === "lateReply" || mode === "lateUnsent" || mode === "lateMismatch") {
           refusePost = mode === "lateUnsent";
           acknowledgePost = true;
