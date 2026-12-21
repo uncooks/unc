@@ -6511,9 +6511,9 @@ describe("forge activated webhook to task", () => {
 
   it.each([
     ["human-only", ["github.comment.created"], []],
-    ["also CI", ["github.comment.created", "github.ci"], ["open", "open"]],
+    ["also declares github.ci", ["github.comment.created", "github.ci"], ["open", "open"]],
   ] as const)(
-    "rebuilds browser Retry business claims without sign-in only for a loop machine events can run (%s)",
+    "rebuilds browser Retry business claims without sign-in only for a loop declaring a machine-authenticated event (%s)",
     async (_loop, eventTypes, statuses) => {
       await setup();
       const loop = await loopApi().create({
