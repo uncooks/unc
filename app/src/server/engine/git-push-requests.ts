@@ -3193,8 +3193,8 @@ export async function reconcileMissingReport(
  * settlement uses, so a settlement that commits first is seen here (`settled`)
  * and one that commits after finds the effect pending and wakes it. An
  * `ownerWait` runs before the charge, under the task row taken without waiting
- * (renewal locks push, then task). A busy task row or an `ownerWait` throw rolls
- * the charge back; an owner change that committed first is seen.
+ * (renewal locks push, then task). A busy task row or an `ownerWait` throw
+ * leaves the effect uncharged; an owner change that committed first is seen.
  */
 export async function deferUntilGitPushSettles(
   db: AppDb,
