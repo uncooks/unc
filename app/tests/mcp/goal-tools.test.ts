@@ -5,6 +5,8 @@ import {
   revokeDocumentAttachmentAsHuman,
 } from "@/server/engine/document-attachments";
 import { mcpAskChild } from "@/server/engine/ask-child";
+import { mcpAskUser } from "@/server/engine/todo-create";
+import { mcpCreateTodo } from "@/server/engine/todos";
 import * as findingPacket from "@/server/engine/goal-child-finding-packet";
 import { assertRefReadableInTransaction } from "@/server/engine/ref-read-scope";
 import {
@@ -9358,12 +9360,88 @@ describe("collab child document references", () => {
         approvalStatus: "approved",
       });
       await releaseApprovedPlan(db, { taskId: f.child.taskId });
+      // Everything a committed replan would retire: open todos, the submitted
+      // attempt and its live validation round.
+      const childSession = buildMcpSession(f.child, "coordinator", {
+        contentParentTaskId: f.parent.taskId,
+      });
+      await mcpAskUser(db, childSession, {
+        user: "testuser",
+        questions: [{ content: "Which API version?" }],
+      });
+      await mcpCreateTodo(db, childSession, { content: "Old plan step" });
+      const submitted = await seedSubmittedGoalChildResultFixture(db, f.child.taskId);
+      const round = await seedValidationRound(db, f.child, {
+        target: {
+          targetKind: "result",
+          resultId: submitted.result_id,
+          attemptId: submitted.attempt_id,
+        },
+        passes: [
+          {
+            kind: "result",
+            status: "running",
+            requestedRoleId: f.child.workerRoleId,
+            requestedRoleSlug: "worker",
+            purpose: "fresh",
+            isReverification: false,
+            requesterKind: "user",
+            requesterUserId: f.child.userId,
+          },
+        ],
+      });
       // A coordinator still shutting down refuses the question after the replan applied.
       await db
         .update(agents)
         .set({ shutdownRequestedAt: new Date(), pid: 4242, state: "working" })
         .where(eq(agents.id, f.child.coordinator.id));
-      const before = await resolveTaskState(db, f.child.taskId);
+      await flushBackgroundWork();
+      const taskIds = [f.parent.taskId, f.child.taskId];
+      const snapshot = async () => ({
+        state: await resolveTaskState(db, f.child.taskId),
+        plans: await db.select().from(plans).where(eq(plans.taskId, f.child.taskId)),
+        attempts: await db
+          .select()
+          .from(resultAttempts)
+          .where(eq(resultAttempts.taskId, f.child.taskId)),
+        rounds: await db
+          .select()
+          .from(validationRounds)
+          .where(eq(validationRounds.taskId, f.child.taskId)),
+        todos: await db
+          .select()
+          .from(todos)
+          .where(inArray(todos.taskId, taskIds))
+          .orderBy(todos.id),
+        inputs: await db
+          .select()
+          .from(pendingAgentInputs)
+          .where(inArray(pendingAgentInputs.taskId, taskIds))
+          .orderBy(pendingAgentInputs.id),
+        events: (
+          await db.select().from(events).where(inArray(events.taskId, taskIds)).orderBy(events.id)
+        ).map((row) => row.id),
+        effects: (
+          await db
+            .select()
+            .from(taskEffects)
+            .where(inArray(taskEffects.taskId, taskIds))
+            .orderBy(taskEffects.id)
+        ).map((row) => row.id),
+      });
+      const before = await snapshot();
+      expect(before.state).toMatchObject({ phase: "assess", currentPlanId: planId });
+      expect(before.attempts.map((row) => row.state)).toEqual(["submitted"]);
+      expect(before.rounds).toEqual([
+        expect.objectContaining({ id: round.roundId, status: "running" }),
+      ]);
+      expect(
+        before.todos
+          .filter((row) => row.taskId === f.child.taskId && !row.completed)
+          .map((row) => row.kind)
+          .sort(),
+      ).toEqual(["question", "todo"]);
+      expect(before.inputs.map((row) => row.notificationId)).toContain(`plan-approval:${planId}`);
       const token = await coordinatorToken(f.parent.projectId, f.parent.taskNumber);
       const refused = await callTool(
         token,
@@ -9377,36 +9455,9 @@ describe("collab child document references", () => {
       );
       expect(refused.result?.isError, JSON.stringify(refused)).toBe(true);
       expect(refused.result?.content[0]?.text).toMatch(/is shutting down/);
-      expect(await resolveTaskState(db, f.child.taskId)).toMatchObject({
-        phase: "execute",
-        currentPlanId: planId,
-        revision: before?.revision,
-      });
-      expect((await db.select().from(plans).where(eq(plans.id, planId)))[0]?.approvalStatus).toBe(
-        "approved",
-      );
-      expect(
-        (await db.select().from(events).where(eq(events.taskId, f.child.taskId))).filter(
-          (row) =>
-            (row.dedupeKey?.startsWith("ask-child-replanning:") ?? false) ||
-            (row.payload.type === "SystemInput" && row.payload.kind === "replanning_notice"),
-        ),
-      ).toEqual([]);
-      expect(
-        await db
-          .select()
-          .from(todos)
-          .where(inArray(todos.taskId, [f.parent.taskId, f.child.taskId])),
-      ).toEqual([]);
-      // A committed replan drops the superseded approval input; a rolled-back one keeps it.
-      expect(
-        (
-          await db
-            .select()
-            .from(pendingAgentInputs)
-            .where(eq(pendingAgentInputs.targetAgentId, f.child.coordinator.id))
-        ).map((row) => row.notificationId),
-      ).toEqual([`plan-approval:${planId}`]);
+      await flushBackgroundWork();
+      // No replan, question pair, input, notice, outbox intent or invocation receipt survives.
+      expect(await snapshot()).toEqual(before);
     } finally {
       await flushBackgroundWork();
       vi.restoreAllMocks();

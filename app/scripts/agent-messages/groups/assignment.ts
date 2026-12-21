@@ -587,7 +587,7 @@ export const ASSIGNMENT_GROUP: Group = {
       senders: ["server/engine/replanning.ts"],
       recipient: "the child task's coordinator",
       trigger:
-        "`ask_child` with `return_to_planning: true` reaches a child executing its Plan, in Result review or dormancy, or in a no-Plan follow-up; the parent's question arrives in the same commit",
+        "`ask_child` with `return_to_planning: true` reaches a child executing its Plan, in Result review or dormancy, or in a no-Plan follow-up; the same transaction reserves the parent's question, which drains first",
       branches: [
         {
           id: "B1",
@@ -626,7 +626,7 @@ export const ASSIGNMENT_GROUP: Group = {
         },
       ],
       notes: [
-        "Not re-exported by `index.ts`; `server/engine/replanning.ts` imports it directly. It shares the opening lines of `formatReplanningRequest` and replaces the user's instructions with a pointer to the parent's question, which the same commit delivers first.",
+        "Not re-exported by `index.ts`; `server/engine/replanning.ts` imports it directly. Its instructions name the parent task's ref and the number of the parent's question; that question drains before this notice.",
       ],
     },
   ],

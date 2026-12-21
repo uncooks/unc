@@ -63,9 +63,12 @@ import {
   userNotifications,
   todos,
   taskAttachments,
+  validationFindings,
   validations,
   validationRounds,
 } from "@/server/db/schema";
+import { dispatchValidationCancellationNotices } from "@/server/engine/validation-cancellation-notice";
+import { goalPlanReviewRepairKey } from "@/server/engine/goal-plan-review";
 import { maybeNotifyGoalieOfResultAttempt } from "@/server/engine/results/review";
 import { resultAssessmentSafetyBlocker } from "@/server/engine/results/assessment-safety";
 import { ensureResultAttemptValidation } from "@/server/engine/results/validation";
@@ -78,7 +81,7 @@ import {
   propagateGoalieAnswerToChild,
 } from "@/server/engine/goal-bridge";
 import { mcpAskUser } from "@/server/engine/todo-create";
-import { dismissQuestionAsUser, mcpAnswerQuestion } from "@/server/engine/todos";
+import { dismissQuestionAsUser, mcpAnswerQuestion, mcpCreateTodo } from "@/server/engine/todos";
 import { handleRuntimeSignal } from "@/server/runtime/signals";
 import type { RuntimeSignalContext } from "@/server/runtime/connection";
 import { RETIRED_STOP_REASON } from "@/server/db/lifecycle";
@@ -141,7 +144,7 @@ import {
 import { formatParentReplanningRequest } from "@/server/engine/messages/replanning";
 import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
 import { readLifecycleOwnerIds } from "@/server/engine/task-owner-state";
-import { seedValidationRound } from "../helpers/validation-v2-schema";
+import { seedPendingDecisionFinding, seedValidationRound } from "../helpers/validation-v2-schema";
 import { dispatchParentAnswerPropagation } from "@/server/engine/parent-answer-propagation";
 import { verbosityWhere } from "@/server/ui/verbosity-sql";
 import { projectHandoffEvents } from "@/server/engine/handoff-authority";
@@ -183,6 +186,8 @@ async function setupGoalWithChild(
     childRuntimeId?: string;
     childReview?: boolean;
     childPlanning?: boolean;
+    childSetup?: boolean;
+    childWithWorker?: boolean;
   },
 ): Promise<{ goal: ScaffoldResult; child: ScaffoldResult }> {
   const goal = await scaffoldTask(db, {
@@ -196,10 +201,16 @@ async function setupGoalWithChild(
   const child = await scaffoldTask(db, {
     accountId: goal.accountId,
     userId: goal.userId,
-    withWorker: false,
+    withWorker: opts?.childWithWorker ?? false,
     taskNumber: 2,
     taskSlug: "child-1",
-    taskStatus: opts?.childPlanning ? "planning" : opts?.childReview ? "review" : "running",
+    taskStatus: opts?.childSetup
+      ? "created"
+      : opts?.childPlanning
+        ? "planning"
+        : opts?.childReview
+          ? "review"
+          : "running",
     coordinatorState: opts?.childCoordState ?? "working",
     withRuntime: opts?.childRuntimeId ? { coordinatorRuntimeId: opts.childRuntimeId } : undefined,
   });
@@ -4568,13 +4579,25 @@ describe("ask_child parent-to-child questions", () => {
       return planId;
     }
 
-    /** A goal child executing its Plan, in Result review under a live round, or parked dormant in review. */
+    /**
+     * A goal child executing its Plan with open work, in Result review under a live
+     * round with a decided finding, or parked dormant in review. Its replacement Plan
+     * needs approval.
+     */
     async function goalChildWithPlan(db: TestDb, fixture: "executing" | "review" | "dormant") {
       const { goal, child } = await goalWithDirectChild(db, {
         childPlanning: true,
         childCoordState: "idle",
+        childWithWorker: true,
       });
+      const worker = child.worker;
+      if (!worker) throw new Error("child worker missing");
       const planId = await executeApprovedPlan(db, child.taskId);
+      await updateTaskPolicy(db, child.taskId, { requirePlanApproval: true });
+      const open =
+        fixture === "executing"
+          ? await seedExecutingWork(db, goal, child, worker.id, planId)
+          : null;
       const submitted =
         fixture === "executing" ? null : await seedSubmittedGoalChildResult(db, child.taskId);
       const round =
@@ -4624,7 +4647,50 @@ describe("ask_child parent-to-child questions", () => {
           .set({ intentionalStopAt: new Date(), stopReason: DORMANCY_PARK_STOP_REASON })
           .where(eq(agents.id, child.coordinator.id));
       }
-      return { goal, child, planId, submitted, round };
+      const finding =
+        round?.passes[0] && fixture === "review"
+          ? await seedPendingDecisionFinding(db, child, {
+              validationId: round.passes[0].id,
+              validatorAgentId: worker.id,
+              proposal: "Keep the owner choice open",
+            })
+          : null;
+      return { goal, child, planId, submitted, round, finding, open };
+    }
+
+    /** An open user question, coordinator todo and worker assignment on an executing child. */
+    async function seedExecutingWork(
+      db: TestDb,
+      goal: ScaffoldResult,
+      child: ScaffoldResult,
+      workerId: number,
+      planId: string,
+    ) {
+      const session = childCoordSession(goal, child);
+      const question = await mcpAskUser(db, session, {
+        user: "testuser",
+        questions: [{ content: "Which index?" }],
+      });
+      const step = await mcpCreateTodo(db, session, { content: "Old plan step" });
+      const assignmentId = ulid();
+      await db.insert(todos).values({
+        id: assignmentId,
+        taskId: child.taskId,
+        seq: 101,
+        kind: "assignment",
+        content: "Build the index",
+        targetType: "agent",
+        targetAgentId: workerId,
+        createdByAgentId: child.coordinator.id,
+      });
+      expect(
+        await db
+          .select({ id: pendingAgentInputs.id })
+          .from(pendingAgentInputs)
+          .where(eq(pendingAgentInputs.notificationId, `plan-approval:${planId}`)),
+      ).toHaveLength(1);
+      const [worker] = await db.select().from(agents).where(eq(agents.id, workerId));
+      return { questionId: question.todoId, stepId: step.todoId, assignmentId, worker };
     }
 
     /** The child's question and replanning notice, in drain order. */
@@ -4639,6 +4705,45 @@ describe("ask_child parent-to-child questions", () => {
           ),
         )
         .orderBy(pendingAgentInputs.createdAt, pendingAgentInputs.id);
+    }
+
+    /** The replacement Plan waits for the parent coordinator, never a member notification. */
+    async function expectHeldForParentApproval(
+      db: TestDb,
+      childTaskId: string,
+      replacement: { approval_status: string; planId: string },
+      parentTaskId: string,
+    ) {
+      expect(replacement.approval_status).toBe("pending");
+      expect(await resolveTaskState(db, childTaskId)).toMatchObject({
+        phase: "plan",
+        currentPlanId: replacement.planId,
+      });
+      expect(
+        (await db.select().from(plans).where(eq(plans.id, replacement.planId)))[0]?.approvalStatus,
+      ).toBe("pending");
+      expect(
+        (await db.select().from(taskEffects).where(eq(taskEffects.taskId, childTaskId))).filter(
+          (effect) => effect.originKey.startsWith("goal_plan_submit"),
+        ),
+      ).toEqual([
+        expect.objectContaining({
+          effectKind: "db_repair",
+          target: parentTaskId,
+          payload: { repairKey: goalPlanReviewRepairKey(childTaskId, replacement.planId) },
+        }),
+      ]);
+      expect(
+        await db
+          .select()
+          .from(userNotifications)
+          .where(
+            and(
+              eq(userNotifications.taskId, childTaskId),
+              eq(userNotifications.category, "planApproval"),
+            ),
+          ),
+      ).toEqual([]);
     }
 
     async function replanningNoticeRows(db: TestDb, taskId: string) {
@@ -4658,7 +4763,10 @@ describe("ask_child parent-to-child questions", () => {
       async (fixture) => {
         const { db, pglite } = await createTestDatabase();
         try {
-          const { goal, child, planId, submitted, round } = await goalChildWithPlan(db, fixture);
+          const { goal, child, planId, submitted, round, finding, open } = await goalChildWithPlan(
+            db,
+            fixture,
+          );
           const parentRef = formatTaskRef(goal.projectSlug, goal.taskNumber);
           const content = "Split the migration into two steps before the backfill.";
           const asked = await mcpAskChild(db, goalieSession(goal), {
@@ -4697,10 +4805,22 @@ describe("ask_child parent-to-child questions", () => {
             },
           });
           expect(requested?.payload).not.toHaveProperty("userId");
-          const notice = formatParentReplanningRequest(parentRef, mirror.seq, 0, 0, false);
-          expect(
-            (await childInputs(db, child.coordinator.id)).map((row) => [row.kind, row.payload]),
-          ).toEqual([
+          const notice = formatParentReplanningRequest(
+            parentRef,
+            mirror.seq,
+            open ? 1 : 0,
+            open ? 1 : 0,
+            false,
+          );
+          await dispatchValidationCancellationNotices(db, child.taskId);
+          // The coordinator's whole queue: no superseded Plan approval, no standalone
+          // validation cancellation notice.
+          const queued = await db
+            .select()
+            .from(pendingAgentInputs)
+            .where(eq(pendingAgentInputs.targetAgentId, child.coordinator.id))
+            .orderBy(pendingAgentInputs.createdAt, pendingAgentInputs.id);
+          expect(queued.map((row) => [row.kind, row.payload])).toEqual([
             [
               "question",
               formatParentQuestionLine({
@@ -4713,6 +4833,26 @@ describe("ask_child parent-to-child questions", () => {
             ["replanning_notice", notice],
           ]);
           expect(await replanningNoticeRows(db, child.taskId)).toEqual([notice]);
+          if (open) {
+            const cancelled = "cancelled: The parent task requested a replacement Plan.";
+            for (const id of [open.questionId, open.stepId]) {
+              expect((await db.select().from(todos).where(eq(todos.id, id)))[0]).toMatchObject({
+                completed: true,
+                resolution: cancelled,
+              });
+            }
+            expect(
+              (await db.select().from(todos).where(eq(todos.id, open.assignmentId)))[0],
+            ).toMatchObject({ completed: false, resolution: null });
+            expect(
+              (
+                await db
+                  .select()
+                  .from(agents)
+                  .where(eq(agents.id, open.worker?.id ?? -1))
+              )[0],
+            ).toEqual(open.worker);
+          }
           if (submitted) {
             expect(
               (
@@ -4747,6 +4887,16 @@ describe("ask_child parent-to-child questions", () => {
               )[0]?.status,
             ).toBe("cancelled");
           }
+          if (finding) {
+            expect(
+              (
+                await db
+                  .select()
+                  .from(validationFindings)
+                  .where(eq(validationFindings.id, finding.findingId))
+              )[0],
+            ).toMatchObject({ status: "open", decisionStatus: "pending" });
+          }
           if (fixture === "dormant") {
             expect(
               (await db.select().from(tasks).where(eq(tasks.id, child.taskId)))[0],
@@ -4766,10 +4916,7 @@ describe("ask_child parent-to-child questions", () => {
             commandId: ulid(),
             currentPlanId: planId,
           });
-          // The child's Plan needs no approval here, so the replacement executes.
-          expect((await resolveTaskState(db, child.taskId))?.currentPlanId).toBe(
-            replacement.planId,
-          );
+          await expectHeldForParentApproval(db, child.taskId, replacement, goal.taskId);
         } finally {
           await destroyTestDatabase(pglite);
         }
@@ -4781,6 +4928,7 @@ describe("ask_child parent-to-child questions", () => {
       try {
         const { parent, child, admission } = await linkedFixture(db, false, true);
         const planId = await executeApprovedPlan(db, child.taskId);
+        await updateTaskPolicy(db, child.taskId, { requirePlanApproval: true });
         const parentRef = formatTaskRef(parent.projectSlug, parent.taskNumber);
         const asked = await mcpAskChild(db, collabSession(parent), {
           ref: formatTaskRef(child.projectSlug, child.taskNumber),
@@ -4817,7 +4965,7 @@ describe("ask_child parent-to-child questions", () => {
           currentPlanId: planId,
         });
         expect(replacement.planId).not.toBe(planId);
-        expect((await resolveTaskState(db, child.taskId))?.currentPlanId).toBe(replacement.planId);
+        await expectHeldForParentApproval(db, child.taskId, replacement, parent.taskId);
       } finally {
         await destroyTestDatabase(pglite);
       }
@@ -4915,16 +5063,80 @@ describe("ask_child parent-to-child questions", () => {
       }
     });
 
+    /** Every row a refused return_to_planning could have written, on both tasks. */
+    async function replanSnapshot(db: TestDb, parentTaskId: string, childTaskId: string) {
+      const taskIds = [parentTaskId, childTaskId];
+      return {
+        state: await resolveTaskState(db, childTaskId),
+        plans: await db.select().from(plans).where(eq(plans.taskId, childTaskId)),
+        attempts: await db
+          .select()
+          .from(resultAttempts)
+          .where(eq(resultAttempts.taskId, childTaskId)),
+        rounds: await db
+          .select()
+          .from(validationRounds)
+          .where(eq(validationRounds.taskId, childTaskId)),
+        todos: await db
+          .select()
+          .from(todos)
+          .where(inArray(todos.taskId, taskIds))
+          .orderBy(todos.id),
+        inputs: await db
+          .select()
+          .from(pendingAgentInputs)
+          .where(inArray(pendingAgentInputs.taskId, taskIds))
+          .orderBy(pendingAgentInputs.id),
+        events: (
+          await db.select().from(events).where(inArray(events.taskId, taskIds)).orderBy(events.id)
+        ).map((row) => row.id),
+        effects: (
+          await db
+            .select()
+            .from(taskEffects)
+            .where(inArray(taskEffects.taskId, taskIds))
+            .orderBy(taskEffects.id)
+        ).map((row) => row.id),
+      };
+    }
+
     it.each([
       ["a planless child", "planless", ASK_CHILD_REPLAN_PLANLESS_REFUSAL],
+      ["a child in setup", "setup", formatAskChildReplanPhaseRefusal("setup")],
       ["an executing child without a Plan", "no-plan", ASK_CHILD_REPLAN_NO_PLAN_REFUSAL],
       ["a child authoring its Plan", "planning", formatAskChildReplanPhaseRefusal("plan")],
+      [
+        "a child whose Result review is reserved",
+        "reserved",
+        "A reserved Result review must finish before replanning",
+      ],
     ] as const)("refuses %s and sends no question", async (_label, fixture, refusal) => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const { goal, child } = await goalWithDirectChild(db, {
-          childPlanning: fixture === "planning",
-        });
+        const { goal, child } =
+          fixture === "reserved"
+            ? await goalChildWithPlan(db, "review").then(async (seeded) => {
+                if (!seeded.submitted) throw new Error("submitted attempt missing");
+                await db.insert(resultReviews).values({
+                  id: ulid(),
+                  resultId: seeded.submitted.result_id,
+                  attemptId: seeded.submitted.attempt_id,
+                  taskId: seeded.child.taskId,
+                  projectId: seeded.child.projectId,
+                  decision: "accept",
+                  goalieAgentId: seeded.goal.coordinator.id,
+                  ingress: "mcp_agent",
+                  commandId: "reserved-review",
+                  requestHash: "a".repeat(64),
+                  actionRevision: 1,
+                  state: "pending",
+                });
+                return seeded;
+              })
+            : await goalWithDirectChild(db, {
+                childPlanning: fixture === "planning",
+                childSetup: fixture === "setup",
+              });
         if (fixture === "planless") {
           const [row] = await db.select().from(tasks).where(eq(tasks.id, child.taskId));
           if (!row) throw new Error("child task missing");
@@ -4933,7 +5145,7 @@ describe("ask_child parent-to-child questions", () => {
             .set({ executionPolicy: { ...row.executionPolicy, startMode: "direct" } })
             .where(eq(tasks.id, child.taskId));
         }
-        const before = await resolveTaskState(db, child.taskId);
+        const before = await replanSnapshot(db, goal.taskId, child.taskId);
         await expect(
           mcpAskChild(db, goalieSession(goal), {
             ref: formatTaskRef(goal.projectSlug, child.taskNumber),
@@ -4941,10 +5153,8 @@ describe("ask_child parent-to-child questions", () => {
             return_to_planning: true,
           }),
         ).rejects.toThrow(refusal);
-        expect(await db.select().from(todos).where(eq(todos.taskId, goal.taskId))).toEqual([]);
-        expect(await db.select().from(todos).where(eq(todos.taskId, child.taskId))).toEqual([]);
-        expect(await childInputs(db, child.coordinator.id)).toEqual([]);
-        expect((await resolveTaskState(db, child.taskId))?.phase).toBe(before?.phase);
+        await flushBackgroundWork();
+        expect(await replanSnapshot(db, goal.taskId, child.taskId)).toEqual(before);
       } finally {
         await destroyTestDatabase(pglite);
       }
