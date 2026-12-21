@@ -838,8 +838,6 @@ describe("legacy parked resume", () => {
           await runEffectSweep(db, { effectIds: [childId] });
           return retry;
         };
-        // A cached ID on a URL-only success cannot attest a deleted branch.
-        const { envelope } = await sealTestSecret(db, f.accountId, "test-token");
         const ordinary = [
           "wake",
           "queued",
@@ -872,69 +870,72 @@ describe("legacy parked resume", () => {
           "joint",
         ].includes(mode);
         const published = "b".repeat(40);
-        for (const kind of ["verified", "cached", "wrong-owner"]) {
-          if (mode === "ordered-wakes" || ordinary) continue;
-          if (mode === "missing" && kind === "verified") continue;
-          if (mode !== "conflict" && kind === "wrong-owner") continue;
-          const owner = {
-            provider: "github",
-            forgeOrigin: "https://github.com",
-            repositoryId: kind === "wrong-owner" ? "18" : "17",
-          } as const;
-          const pushId = ulid();
-          const execution = {
-            expectedExecutionGeneration: 0,
-            expectedSpawnIncarnationId: crypto.randomUUID(),
-            worktreePath: bucket + String(f.coordinator.id),
-          };
-          const headSha =
-            kind === "verified" ? published : kind === "cached" ? "c".repeat(40) : "d".repeat(40);
-          await db.insert(gitPushRequests).values({
-            id: pushId,
-            projectId: f.projectId,
-            taskId: f.taskId,
-            runtimeId: rt.id,
-            coordinatorAgentId: f.coordinator.id,
-            gitProvider: "github",
-            repoUrl: remote.repoUrl,
-            forgeRepoId: "17",
-            branch: kind,
-            defaultBranch: "main",
-            origin: "manual",
-            timeoutSeconds: 30,
-            state: "succeeded",
-            headSha,
-            completedAt: new Date(),
-            deadlineAt: new Date(),
-            sendAttempts: 1,
-            dispatchInstanceId: "test",
-            credentialFence: {
-              checkout: { ...execution, verifiedOwner: owner },
-              actorId: null,
-              sourceSha: headSha,
-            },
-            command: {
-              type: "GitPush",
-              pushId,
-              agentId: String(f.coordinator.id),
-              repoUrl: effectiveRepoUrl,
+        if (!ordinary && mode !== "ordered-wakes") {
+          // A cached ID on a URL-only success cannot attest a deleted branch.
+          const { envelope } = await sealTestSecret(db, f.accountId, "test-token");
+          for (const kind of ["verified", "cached", "wrong-owner"]) {
+            if (mode === "missing" && kind === "verified") continue;
+            if (mode !== "conflict" && kind === "wrong-owner") continue;
+            const owner = {
+              provider: "github",
+              forgeOrigin: "https://github.com",
+              repositoryId: kind === "wrong-owner" ? "18" : "17",
+            } as const;
+            const pushId = ulid();
+            const execution = {
+              expectedExecutionGeneration: 0,
+              expectedSpawnIncarnationId: crypto.randomUUID(),
+              worktreePath: bucket + String(f.coordinator.id),
+            };
+            const headSha =
+              kind === "verified" ? published : kind === "cached" ? "c".repeat(40) : "d".repeat(40);
+            await db.insert(gitPushRequests).values({
+              id: pushId,
+              projectId: f.projectId,
+              taskId: f.taskId,
+              runtimeId: rt.id,
+              coordinatorAgentId: f.coordinator.id,
+              gitProvider: "github",
+              repoUrl: remote.repoUrl,
+              forgeRepoId: "17",
               branch: kind,
-              prePushHookTimeoutSecs: 30,
-              pinned: { ...execution, taskId: f.taskId, sourceSha: headSha },
-              verifiedOwner: owner,
-              gitToken: envelope,
-              authScheme: "github_token",
-              credentialExpiresAt: null,
-            },
-          });
-          if (kind === "cached")
-            await db
-              .update(gitPushRequests)
-              .set({
-                command: sql`${gitPushRequests.command} - 'verifiedOwner' - 'pinned'`,
-                credentialFence: null,
-              })
-              .where(eq(gitPushRequests.id, pushId));
+              defaultBranch: "main",
+              origin: "manual",
+              timeoutSeconds: 30,
+              state: "succeeded",
+              headSha,
+              completedAt: new Date(),
+              deadlineAt: new Date(),
+              sendAttempts: 1,
+              dispatchInstanceId: "test",
+              credentialFence: {
+                checkout: { ...execution, verifiedOwner: owner },
+                actorId: null,
+                sourceSha: headSha,
+              },
+              command: {
+                type: "GitPush",
+                pushId,
+                agentId: String(f.coordinator.id),
+                repoUrl: effectiveRepoUrl,
+                branch: kind,
+                prePushHookTimeoutSecs: 30,
+                pinned: { ...execution, taskId: f.taskId, sourceSha: headSha },
+                verifiedOwner: owner,
+                gitToken: envelope,
+                authScheme: "github_token",
+                credentialExpiresAt: null,
+              },
+            });
+            if (kind === "cached")
+              await db
+                .update(gitPushRequests)
+                .set({
+                  command: sql`${gitPushRequests.command} - 'verifiedOwner' - 'pinned'`,
+                  credentialFence: null,
+                })
+                .where(eq(gitPushRequests.id, pushId));
+          }
         }
         await updateTaskPolicy(db, f.taskId, {
           runtimeId: rt.id,

@@ -2924,67 +2924,77 @@ describe("exact Result publication outbox", () => {
     },
   );
 
-  it.each(["identity", "path", "transport", "unsafe", "conflict after probe"])(
-    "refuses a converted checkout before committing a Result: %s",
-    async (reason) => {
-      const { db, pglite, seeded } = await fixture(9997);
-      try {
-        const { a, b } = await pinConvertedTask(db, seeded);
-        await attachRuntime(db, seeded);
-        const { projectId } = seeded;
-        if (reason === "conflict after probe") {
-          vi.mocked(sendRuntimeCommand).mockImplementationOnce(async () => {
-            await db
-              .update(projectGitRemotes)
-              .set({ repositoryConflictRevision: crypto.randomUUID() })
-              .where(eq(projectGitRemotes.id, a.id));
-            return {
-              v: RUNTIME_PROTOCOL_VERSION,
-              kind: "commandAck",
-              commandId: "probe",
-              accepted: true,
-              result: { gitBacked: true },
-            };
-          });
-        } else {
-          const repoUrl =
-            reason === "path"
-              ? b.repoUrl
-              : reason === "unsafe"
-                ? a.repoUrl + "?ref=test"
-                : a.repoUrl;
-          await db
-            .update(agents)
-            .set({
-              executionRepo: {
-                kind: "git",
-                projectId,
-                repoUrl,
-                effectiveRepoUrl: reason === "transport" ? b.repoUrl : repoUrl,
-                gitProvider: "github",
-                defaultBranch: "main",
-                readOnly: false,
-                verifiedOwner: {
-                  provider: "github",
-                  forgeOrigin: "https://github.com",
-                  repositoryId: reason === "identity" ? "8" : "7",
-                },
+  async function expectCheckoutRefusal(
+    db: Parameters<typeof submit>[0],
+    seeded: Awaited<ReturnType<typeof scaffoldTask>>,
+    reason: string,
+  ) {
+    await expect(submit(db, seeded, `invalid-checkout-${reason}`), reason).rejects.toThrow(
+      "Result checkout no longer matches",
+    );
+    expect(await db.select().from(resultAttempts)).toEqual([]);
+    expect(
+      await db.select().from(taskEffects).where(eq(taskEffects.effectKind, "result_publish")),
+    ).toEqual([]);
+  }
+  it("refuses a converted checkout before committing a Result: identity, path, transport or unsafe URL", async () => {
+    const { db, pglite, seeded } = await fixture(9997);
+    try {
+      const { a, b } = await pinConvertedTask(db, seeded);
+      await attachRuntime(db, seeded);
+      const { projectId } = seeded;
+      for (const reason of ["identity", "path", "transport", "unsafe"]) {
+        const repoUrl =
+          reason === "path" ? b.repoUrl : reason === "unsafe" ? a.repoUrl + "?ref=test" : a.repoUrl;
+        await db
+          .update(agents)
+          .set({
+            executionRepo: {
+              kind: "git",
+              projectId,
+              repoUrl,
+              effectiveRepoUrl: reason === "transport" ? b.repoUrl : repoUrl,
+              gitProvider: "github",
+              defaultBranch: "main",
+              readOnly: false,
+              verifiedOwner: {
+                provider: "github",
+                forgeOrigin: "https://github.com",
+                repositoryId: reason === "identity" ? "8" : "7",
               },
-            })
-            .where(eq(agents.id, seeded.coordinator.id));
-        }
-        await expect(submit(db, seeded, "invalid-checkout")).rejects.toThrow(
-          "Result checkout no longer matches",
-        );
-        expect(await db.select().from(resultAttempts)).toEqual([]);
-        expect(
-          await db.select().from(taskEffects).where(eq(taskEffects.effectKind, "result_publish")),
-        ).toEqual([]);
-      } finally {
-        await destroyTestDatabase(pglite);
+            },
+          })
+          .where(eq(agents.id, seeded.coordinator.id));
+        await expectCheckoutRefusal(db, seeded, reason);
       }
-    },
-  );
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("refuses a converted checkout before committing a Result: conflict after probe", async () => {
+    const { db, pglite, seeded } = await fixture(9997);
+    try {
+      const { a } = await pinConvertedTask(db, seeded);
+      await attachRuntime(db, seeded);
+      vi.mocked(sendRuntimeCommand).mockImplementationOnce(async () => {
+        await db
+          .update(projectGitRemotes)
+          .set({ repositoryConflictRevision: crypto.randomUUID() })
+          .where(eq(projectGitRemotes.id, a.id));
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: "probe",
+          accepted: true,
+          result: { gitBacked: true },
+        };
+      });
+      await expectCheckoutRefusal(db, seeded, "conflict");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
 
   it.each(["missing", "retired", "conflict"])(
     "refuses converted Code submission and validation for a %s pin",
@@ -3126,48 +3136,45 @@ describe("exact Result publication outbox", () => {
           token: await sealTestSecret(db, accountId, "test-pat", gitTokenBinding(origin)),
           access: { mode: "selected_projects", projectIds: [projectId] },
         });
-        for (const id of ["7", "8"]) {
-          const causeId = ulid();
-          await db.insert(externalFailureCauses).values({
-            id: causeId,
-            accountId,
-            system: "github",
-            scopeKey: "repo:github:github.com:" + id,
-            credentialKey: "pat:test",
-            workKind: "forge_publish:findPullRequests",
-            firstFailedAt: new Date(),
-            blockedAt: new Date(),
-            failureCount: 1,
-            disposition: "transient",
-          });
-          await db.insert(externalFailureBlockedWork).values({
-            causeId,
-            taskId,
-            projectId,
-            workId: pending.id,
-            workKind: "task_effects",
-            blockedAt: new Date(),
-          });
-        }
         const [slot] = await db
           .select()
           .from(secrets)
           .where(eq(secrets.scopeId, pat.integrationId));
         const key = "pat:" + must(slot, "PAT").id;
-        for (const id of ["7", "8"]) {
-          await db.insert(externalFailureCauses).values({
-            id: ulid(),
-            accountId,
-            system: "github",
-            scopeKey: "repo:github:github.com:" + id,
-            credentialKey: key,
-            workKind: "forge_publish:push",
-            firstFailedAt: new Date(),
-            failureCount: 1,
-            disposition: "transient",
-            blockedAt: id === "8" ? new Date() : null,
-          });
-        }
+        const repos = ["7", "8"].map(
+          (id) =>
+            ({
+              id: ulid(),
+              accountId,
+              system: "github",
+              scopeKey: "repo:github:github.com:" + id,
+              firstFailedAt: new Date(),
+              failureCount: 1,
+              disposition: "transient",
+              blockedAt: id === "8" ? new Date() : null,
+            }) as const,
+        );
+        await db.insert(externalFailureCauses).values(
+          repos.flatMap((cause) => [
+            {
+              ...cause,
+              credentialKey: "pat:test",
+              workKind: "forge_publish:findPullRequests",
+              blockedAt: new Date(),
+            },
+            { ...cause, id: ulid(), credentialKey: key, workKind: "forge_publish:push" },
+          ]),
+        );
+        await db.insert(externalFailureBlockedWork).values(
+          repos.map(({ id }) => ({
+            causeId: id,
+            taskId,
+            projectId,
+            workId: pending.id,
+            workKind: "task_effects" as const,
+            blockedAt: new Date(),
+          })),
+        );
         const links = await db.select().from(externalFailureBlockedWork);
         vi.mocked(sendRuntimeCommand).mockClear();
         const entered = Promise.withResolvers<boolean>();

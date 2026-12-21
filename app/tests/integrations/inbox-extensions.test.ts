@@ -91,7 +91,7 @@ import {
   drainForgeStateFacts,
   seedForgeTaskContinuation,
 } from "../helpers/forge-routing";
-import { seedProjectGitToken } from "../helpers/secrets";
+import { seedProjectGitToken, seedTestGitPat } from "../helpers/secrets";
 import {
   forgeRemoteRef,
   prepareForgeRemoteAuthority,
@@ -995,7 +995,14 @@ async function seedForgeAuthority(provider: "github" | "gitlab") {
     repoUrl,
     verifiedOwner: { provider, forgeOrigin: new URL(repoUrl).origin, repositoryId: "7" },
   });
-  await seedProjectGitToken(db, s);
+  await seedTestGitPat(db, {
+    accountId: s.accountId,
+    gitProvider: provider,
+    origin: remote.origin,
+    plaintext: "synthetic-project-git-token",
+    projectIds: [s.projectId],
+    repositories: [remote],
+  });
   return currentForgeAuthority();
 }
 async function fixtureRemote() {
@@ -1017,27 +1024,41 @@ function patSlot(authority: ForgeRemoteAuthority) {
   return authority.anchor.slot;
 }
 async function setFixtureAutomation(
-  choices: {
-    runtimeId: string;
-    implementWorkflowId: string;
-    converseWorkflowId: string;
-    runAsUserId: string;
-  } | null,
+  authority: ForgeRemoteAuthority,
+  converseWorkflowId: string | null,
 ) {
-  const authority = await currentForgeAuthority();
   await db
     .update(projectGitRemotes)
     .set({
-      forgeAutomation: choices && {
-        ...choices,
-        provider: authority.provider,
-        host: authority.repository.host,
-        repositoryId: authority.repository.id,
-        connectionKey: exactConnection(authority),
-      },
+      forgeAutomation:
+        converseWorkflowId === null
+          ? null
+          : {
+              runtimeId,
+              implementWorkflowId: s.workflowId,
+              converseWorkflowId,
+              runAsUserId: s.userId,
+              provider: authority.provider,
+              host: authority.repository.host,
+              repositoryId: authority.repository.id,
+              connectionKey: exactConnection(authority),
+            },
     })
     .where(eq(projectGitRemotes.id, authority.anchor.remoteId));
-  return authority;
+}
+async function seedFixtureLoops(provider: "github" | "gitlab", authority: ForgeRemoteAuthority) {
+  await db.transaction((tx) =>
+    createForgeSeedLoops(provider)(tx, {
+      projectId: s.projectId,
+      remoteAuthority: authority,
+      createdBy: s.userId,
+      connection: {
+        accountId: s.accountId,
+        provider,
+        connectionKey: exactConnection(authority),
+      },
+    }),
+  );
 }
 async function installForgeConnection(provider: "github" | "gitlab") {
   const host = `${provider}.com`;
@@ -3386,23 +3407,9 @@ describe("forge frozen ownership and enrichment seams", () => {
       name: "Live head conversation",
       isCollabWorkflow: true,
     });
-    await setFixtureAutomation({
-      runtimeId,
-      implementWorkflowId: s.workflowId,
-      converseWorkflowId: converseWorkflowId,
-      runAsUserId: s.userId,
-    });
-    await db.transaction((tx) =>
-      createForgeSeedLoops(provider)(tx, {
-        projectId: s.projectId,
-        createdBy: s.userId,
-        connection: {
-          accountId: s.accountId,
-          provider,
-          connectionKey: exactConnection(frozen),
-        },
-      }),
-    );
+    const authority = await currentForgeAuthority();
+    await setFixtureAutomation(authority, converseWorkflowId);
+    await seedFixtureLoops(provider, authority);
     routingConfigured = true;
   }
   async function preparedForgeInbox(raw: JsonObject, type = "push") {
@@ -4016,26 +4023,32 @@ describe("forge frozen ownership and enrichment seams", () => {
     if (!row) throw new Error("missing PR artifact");
     return row;
   }
-  it.each(["missing", "pending", "wrong_repository", "wrong_branch", "wrong_head"] as const)(
-    "requires the exact succeeded push for a pinned explicit target, even with a merge record (%s)",
-    async (proof) => {
-      const remote = await fixtureRemote();
-      await db
-        .update(tasks)
-        .set({
-          remoteId: remote.id,
-          codeTargetEpoch: 1,
-          codeTarget: {
-            kind: "trigger_pr_head",
-            repository: { forgeRepoId: "7", provider: "github", repoUrl: remote.repoUrl },
-            branch: "feature/test",
-            baseBranch: "main",
-            initialHeadSha: fullGitShaSchema.parse(FORGE_SHA),
-          },
-        })
-        .where(eq(tasks.id, s.taskId));
-      const artifact = await laggingPr();
-      await record({ commitSha: FORGE_SHA });
+  it("requires the exact succeeded push for a pinned explicit target, even with a merge record", async () => {
+    const remote = await fixtureRemote();
+    await db
+      .update(tasks)
+      .set({
+        remoteId: remote.id,
+        codeTargetEpoch: 1,
+        codeTarget: {
+          kind: "trigger_pr_head",
+          repository: { forgeRepoId: "7", provider: "github", repoUrl: remote.repoUrl },
+          branch: "feature/test",
+          baseBranch: "main",
+          initialHeadSha: fullGitShaSchema.parse(FORGE_SHA),
+        },
+      })
+      .where(eq(tasks.id, s.taskId));
+    const artifact = await laggingPr();
+    await record({ commitSha: FORGE_SHA });
+    const lookup = {
+      remoteMode: true as const,
+      pullRequestNumber: 1,
+      requireConfirmedPush: true,
+      capturePushOwner: true as const,
+      livePullRequestHead: { prNumber: 1, headSha: FORGE_SHA },
+    };
+    for (const proof of ["missing", "pending", "wrong_repository", "wrong_branch", "wrong_head"]) {
       if (proof !== "missing")
         await push({
           codeTargetEpoch: 1,
@@ -4044,14 +4057,7 @@ describe("forge frozen ownership and enrichment seams", () => {
           ...(proof === "wrong_branch" ? { branch: "other" } : {}),
           ...(proof === "wrong_head" ? { headSha: "b".repeat(40) } : {}),
         });
-      const lookup = {
-        remoteMode: true as const,
-        pullRequestNumber: 1,
-        requireConfirmedPush: true,
-        capturePushOwner: true as const,
-        livePullRequestHead: { prNumber: 1, headSha: FORGE_SHA },
-      };
-      expect(await owner(lookup)).toMatchObject({
+      expect(await owner(lookup), proof).toMatchObject({
         kind: "stale",
         reason: proof === "wrong_repository" ? "stale_repository" : "stale_head",
       });
@@ -4066,7 +4072,7 @@ describe("forge frozen ownership and enrichment seams", () => {
         pushId: good.id,
         codeTargetEpoch: 1,
       };
-      expect(await owner({ ...lookup, expectedPushOwner: pinned })).toEqual({
+      expect(await owner({ ...lookup, expectedPushOwner: pinned }), proof).toEqual({
         kind: "owner",
         taskId: s.taskId,
         pushOwner: pinned,
@@ -4088,12 +4094,19 @@ describe("forge frozen ownership and enrichment seams", () => {
         ).toEqual({ kind: "stale", reason: "stale_head" });
       }
       await push({ codeTargetEpoch: 1, createdAt: new Date("2026-10-25") });
-      expect(await owner({ ...lookup, expectedPushOwner: pinned })).toEqual({
+      expect(await owner({ ...lookup, expectedPushOwner: pinned }), proof).toEqual({
         kind: "stale",
         reason: "stale_head",
       });
-    },
-  );
+      // Keep the invalid evidence alongside both later pushes until supersession is proved.
+      await db.delete(gitPushRequests).where(eq(gitPushRequests.taskId, s.taskId));
+      if (proof === "missing")
+        await db
+          .update(artifacts)
+          .set({ refData: artifact.refData })
+          .where(eq(artifacts.id, artifact.id));
+    }
+  });
   it("resolves a sibling’s number-only PR and lagging head through the owner’s own pin", async () => {
     const repoUrl = "https://github.com/acme/sibling";
     const remote = await db.transaction((tx) =>
@@ -5668,10 +5681,6 @@ describe("forge frozen ownership and enrichment seams", () => {
     ["none", "tag_history_incomplete"],
     ["late", "tag_history_incomplete"],
     ["conflicting", "tag_commit_unverified"],
-    ["draft", "not_published"],
-    ["created", "not_published"],
-    ["edited", "not_published"],
-    ["missing_time", "not_published"],
   ] as const)("refuses unverified release %s", async (kind, reason) => {
     await push();
     if (kind !== "none")
@@ -5688,14 +5697,24 @@ describe("forge frozen ownership and enrichment seams", () => {
         }),
       );
     }
-    const raw = release(
-      kind === "created" || kind === "edited" ? kind : "published",
-      kind === "missing_time" ? null : undefined,
-    );
-    const payload = kind === "draft" ? { ...raw, release: { ...raw.release, draft: true } } : raw;
-    expect((await proveGithubRelease(payload)).refusal).toBe(reason);
+    expect((await proveGithubRelease()).refusal).toBe(reason);
     expect(await freshForgeInbox("github.release")).toEqual([]);
     if (kind !== "conflicting") expect(client.resolveTagCommit).not.toHaveBeenCalled();
+  });
+  it("refuses unverified releases without publication evidence", async () => {
+    await push();
+    await tagHistory();
+    for (const [index, kind] of ["draft", "created", "edited", "missing_time"].entries()) {
+      const raw = release(
+        kind === "created" || kind === "edited" ? kind : "published",
+        kind === "missing_time" ? null : undefined,
+      );
+      raw.release.id += index;
+      const payload = kind === "draft" ? { ...raw, release: { ...raw.release, draft: true } } : raw;
+      expect((await proveGithubRelease(payload)).refusal, kind).toBe("not_published");
+      expect(await freshForgeInbox("github.release"), kind).toEqual([]);
+      expect(client.resolveTagCommit, kind).not.toHaveBeenCalled();
+    }
   });
   it("refuses a moved release tag", async () => {
     await push();
@@ -6209,13 +6228,7 @@ describe("forge activated webhook to task", () => {
     await db
       .insert(workflows)
       .values({ ...workflow, id: converseWorkflowId, name: "collab", isCollabWorkflow: true });
-    if (seed)
-      await setFixtureAutomation({
-        runtimeId,
-        implementWorkflowId: s.workflowId,
-        converseWorkflowId,
-        runAsUserId: s.userId,
-      });
+    if (seed) await setFixtureAutomation(authority, converseWorkflowId);
     client = fakeForgeClient();
     const factory = () => Promise.resolve(client);
     const { outbound, identityPrompt } = createForgeOutbound(provider, {
@@ -6238,17 +6251,7 @@ describe("forge activated webhook to task", () => {
     );
     restore = () => Object.assign(registered, original);
     if (seed) {
-      await db.transaction((tx) =>
-        createForgeSeedLoops(provider)(tx, {
-          projectId: s.projectId,
-          createdBy: s.userId,
-          connection: {
-            accountId: s.accountId,
-            provider,
-            connectionKey: exactConnection(authority),
-          },
-        }),
-      );
+      await seedFixtureLoops(provider, authority);
       await publishForgePushFollowUpLoop(db, s, provider);
     }
   }
@@ -6311,7 +6314,7 @@ describe("forge activated webhook to task", () => {
 
   it("keeps an unconfigured project refusal ahead of an unsupported human loop", async () => {
     await setup();
-    await setFixtureAutomation(null);
+    await setFixtureAutomation(await currentForgeAuthority(), null);
     disableForgeSignIn();
     await ingest(issueComment("@unc implement this"));
     const [stored] = await db.select().from(integrationInboxDeliveries);
@@ -7521,12 +7524,7 @@ describe("forge activated webhook to task", () => {
     await setup(provider, false);
     const { host, integrationId, frozen } = await installForgeConnection(provider);
     const repository = frozen.repository;
-    await setFixtureAutomation({
-      runtimeId,
-      implementWorkflowId: s.workflowId,
-      converseWorkflowId: s.workflowId,
-      runAsUserId: s.userId,
-    });
+    await setFixtureAutomation(frozen, s.workflowId);
     const entityId = randomUUID();
     await db.insert(accountIntegrationEntities).values({
       id: entityId,
@@ -10819,8 +10817,7 @@ describe("forge activated webhook to task", () => {
     );
     expect(original?.reopenAuthority).toBe(false);
   });
-  it("records a signed tag proof before notifying its immutable code owner", async () => {
-    await setup();
+  async function seedTagOwner(now = new Date()) {
     await db.insert(gitPushRequests).values({
       id: randomUUID(),
       taskId: s.taskId,
@@ -10828,17 +10825,22 @@ describe("forge activated webhook to task", () => {
       runtimeId,
       coordinatorAgentId: s.coordinator.id,
       repoUrl: "https://github.com/acme/api",
-      forgeRepoId: "7",
       gitProvider: "github",
+      forgeRepoId: "7",
       defaultBranch: "main",
       branch: "feature/test",
       origin: "manual",
       timeoutSeconds: 60,
-      deadlineAt: new Date(Date.now() + 60_000),
+      deadlineAt: new Date(now.getTime() + 60_000),
       state: "succeeded",
       headSha: FORGE_SHA,
-      completedAt: new Date(),
+      completedAt: now,
+      createdAt: now,
     });
+  }
+  it("records a signed tag proof before notifying its immutable code owner", async () => {
+    await setup();
+    await seedTagOwner();
     const objectSha = "b".repeat(40);
     const raw = githubWebhookPayload("push");
     raw.repository = {
@@ -11002,25 +11004,7 @@ describe("forge activated webhook to task", () => {
         after: objectSha,
         created: true,
       };
-      await db.insert(gitPushRequests).values({
-        id: randomUUID(),
-        taskId: s.taskId,
-        projectId: s.projectId,
-        runtimeId,
-        coordinatorAgentId: s.coordinator.id,
-        repoUrl: repository.html_url,
-        gitProvider: "github",
-        forgeRepoId: "7",
-        defaultBranch: "main",
-        branch: "feature/test",
-        origin: "manual",
-        timeoutSeconds: 60,
-        deadlineAt: new Date(now.getTime() + 60_000),
-        state: "succeeded",
-        headSha: FORGE_SHA,
-        completedAt: now,
-        createdAt: now,
-      });
+      await seedTagOwner(now);
       const job = tagJob(db, () => Promise.resolve(client));
       const stages = () => db.select().from(integrationInbox).where(tagStages);
       let pendingTagId: string | undefined;
