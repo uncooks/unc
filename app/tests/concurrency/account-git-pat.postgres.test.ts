@@ -414,6 +414,7 @@ describePostgres("SSH final permission against repository replacement and signed
   let atRuleAck: (() => Promise<void>) | undefined;
   let atReplacementAck: (() => Promise<void>) | undefined;
   let allowLinked = false;
+  let prBase: string;
   let patReplacement: boolean;
 
   beforeEach(async () => {
@@ -434,6 +435,7 @@ describePostgres("SSH final permission against repository replacement and signed
     atRuleAck = undefined;
     atReplacementAck = undefined;
     allowLinked = false;
+    prBase = "maintenance/v1";
     patReplacement = false;
     vi.mocked(sendRuntimeCommand).mockReset();
     vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
@@ -533,7 +535,7 @@ describePostgres("SSH final permission against repository replacement and signed
           state: "open",
           headSha: "b".repeat(40),
           headBranch: "b1",
-          targetBranch: "maintenance/v1",
+          targetBranch: prBase,
           mergeable: true,
           mergeCommitSha: null,
           mergedAt: null,
@@ -543,7 +545,7 @@ describePostgres("SSH final permission against repository replacement and signed
         if (command.op.type === "createPullRequest") {
           expect(command.op).toMatchObject({
             headBranch: "b1",
-            baseBranch: "maintenance/v1",
+            baseBranch: prBase,
             expectedHeadSha: status.headSha,
           });
           const { id, number, webUrl, headSha, sourceRepositoryId, targetRepositoryId } = status;
@@ -1220,72 +1222,30 @@ describePostgres("SSH final permission against repository replacement and signed
       .spyOn(getForgeTokenMinter(), "resolveOAuthClient")
       .mockResolvedValue({ provider: "github", clientId: TEST_USER_CREDENTIAL_CLIENT_ID });
     const head = "b".repeat(40);
-    const pr = {
-      id: "500",
-      number: 3,
-      webUrl: REPO + "/pull/3",
-      headSha: head,
-      sourceRepositoryId: "41",
-      targetRepositoryId: "41",
-    };
+    prBase = "main";
     const holder = await env.session("runtime authority gate holder");
     const base = vi.mocked(sendRuntimeCommand).getMockImplementation();
     if (!base) throw new Error("Missing runtime command fixture");
     let probes = 0;
     vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
       const command = args[1];
-      if (command.type !== "ProviderOp") return base(...args);
-      const ack = {
-        v: RUNTIME_PROTOCOL_VERSION,
-        kind: "commandAck" as const,
-        commandId: args[4] ?? "test",
-        accepted: true,
-      };
-      if (command.op.type === "checkUserPushAccess" && probes++ === 0) {
-        // A concurrent pass holds the gate the probe's dispatch fence claims without waiting.
-        await holder.query("BEGIN");
-        try {
-          await holder.query(
-            "SELECT 1 FROM runtime_authority_gates WHERE runtime_id = $1 FOR UPDATE",
-            [f.runtimeId],
-          );
-          return await base(...args);
-        } finally {
-          await holder.query("ROLLBACK");
-        }
+      if (
+        command.type !== "ProviderOp" ||
+        command.op.type !== "checkUserPushAccess" ||
+        probes++ > 0
+      )
+        return base(...args);
+      // A concurrent pass holds the gate the probe's dispatch fence claims without waiting.
+      await holder.query("BEGIN");
+      try {
+        await holder.query(
+          "SELECT 1 FROM runtime_authority_gates WHERE runtime_id = $1 FOR UPDATE",
+          [f.runtimeId],
+        );
+        return await base(...args);
+      } finally {
+        await holder.query("ROLLBACK");
       }
-      if (command.op.type === "findPullRequests") {
-        await runSendBoundary(args);
-        return { ...ack, result: { ok: true, value: [] } };
-      }
-      if (command.op.type === "createPullRequest") {
-        expect(command.op).toMatchObject({
-          headBranch: "b1",
-          baseBranch: "main",
-          expectedHeadSha: head,
-        });
-        await runSendBoundary(args);
-        return { ...ack, result: { ok: true, value: pr } };
-      }
-      if (command.op.type === "getPullRequest") {
-        await runSendBoundary(args);
-        return {
-          ...ack,
-          result: {
-            ok: true,
-            value: {
-              ...pr,
-              state: "open",
-              headBranch: "b1",
-              targetBranch: "main",
-              mergeable: true,
-              mergeCommitSha: null,
-              mergedAt: null,
-            },
-          },
-        };
-      }
-      return base(...args);
     });
     const pushes = () => sent.filter((command) => command.type === "GitPush");
     try {
