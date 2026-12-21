@@ -83,6 +83,7 @@ test("RES-10 CI fails on a parked review", async ({ page }, info) => {
     info,
     {
       fakeGitLab: true,
+      runtimeWsProxy: true,
       scenario: (unique, provider) => {
         const scenario = behavioralScenario(unique, provider);
         const task = required(scenario.tasks[0], "Task");
@@ -204,13 +205,20 @@ test("RES-10 CI fails on a parked review", async ({ page }, info) => {
             .poll(
               async () => {
                 await client.e2e.runForgeRouting.mutate({ projectId });
-                return (await client.e2e.inspectForge.query({ projectId })).ci.find(
-                  (row) => row.headSha === initial.sha,
-                )?.lastOutcome;
+                return (await state.artifacts()).artifacts.find(
+                  (row) => row.type === "pr" && row.refData.headSha === initial.sha,
+                )?.refData;
               },
               { timeout: 90_000 },
             )
-            .toBe("passed");
+            .toMatchObject({
+              gitlabCiProof: {
+                status: "passed",
+                mr: 1,
+                requestId: String(provider.mergeRequest(1).id),
+              },
+              ciRun: { pipelineId: 109, jobs: { [CHECK]: { id: 1091, status: "success" } } },
+            });
           await expect
             .poll(
               async () => {
@@ -251,21 +259,28 @@ test("RES-10 CI fails on a parked review", async ({ page }, info) => {
             id: 110,
             jobs: [{ id: 1101, name: CHECK, status: "failed" }],
           });
-          // A pipeline hook settles at once; the held failed-job log keeps the
-          // handoff in preparing for these reads.
-          const trace = provider.holdNextJobTrace();
-          await hooks.deliver(hooks.pipelineHook());
-          await trace.entered;
-          const prDot = page.getByTestId("pr-row").getByTestId("pr-ci-dot").getByRole("img");
-          await expect(prDot).toHaveAccessibleName(HANDOFF, { timeout: 20_000 });
-          await expect(prDot).toHaveClass(/pulse-soft/);
-          await page.getByTestId("task-section-heading").hover();
-          const tooltip = page.locator('[data-slot="tooltip-content"]');
-          await expect(tooltip).toContainText(/Activity:\s*CI/);
-          await page.getByTestId("pr-row").hover();
-          await expect(tooltip.getByTestId("pr-ci-handoff")).toHaveText(HANDOFF);
-          await page.mouse.move(0, 0);
-          trace.release();
+          // Pinned CI reads logs before committing its verdict. Keep the
+          // coordinator parked at the actual wake command during handoff.
+          const wake = required(fixture.runtimeWsProxy, "Runtime wire").holdNextCommand(
+            "SpawnAgent",
+          );
+          try {
+            const trace = provider.holdNextJobTrace();
+            await hooks.deliver(hooks.pipelineHook());
+            await trace.entered;
+            trace.release();
+            const prDot = page.getByTestId("pr-row").getByTestId("pr-ci-dot").getByRole("img");
+            await expect(prDot).toHaveAccessibleName(HANDOFF, { timeout: 20_000 });
+            await expect(prDot).toHaveClass(/pulse-soft/);
+            await page.getByTestId("task-section-heading").hover();
+            const tooltip = page.locator('[data-slot="tooltip-content"]');
+            await expect(tooltip).toContainText(/Activity:\s*CI/);
+            await page.getByTestId("pr-row").hover();
+            await expect(tooltip.getByTestId("pr-ci-handoff")).toHaveText(HANDOFF);
+            await page.mouse.move(0, 0);
+          } finally {
+            wake.release();
+          }
         });
 
         await test.step("RES-10-Coordinator-Takes-Failure", async () => {

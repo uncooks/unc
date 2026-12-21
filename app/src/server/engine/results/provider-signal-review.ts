@@ -1,3 +1,4 @@
+import { loadGoalPublicationOwner } from "@/server/task-state/effects/goal-publication-owner";
 import { lockProjectCoverage, lockRemoteFenceTarget } from "@/server/git/remote-connection";
 import { readTaskExecutionRepository } from "@/server/git/task-repository";
 import { sameForgeSource } from "@/server/git/source-authority";
@@ -150,6 +151,16 @@ export async function matchesFrozenCiRepository(
         ))
     );
   }
+  // A reached goal lands the reviewed head under the cycle's goal effect.
+  // Its Result inspects that landing rather than issuing another push.
+  let goalOwner;
+  if (publication && task.kind === "goal" && task.remoteId) {
+    const [attempt] = await db
+      .select({ cycle: resultAttempts.cycle })
+      .from(resultAttempts)
+      .where(and(eq(resultAttempts.id, publication.attemptId), eq(resultAttempts.taskId, task.id)));
+    if (attempt) goalOwner = await loadGoalPublicationOwner(db, task.id, attempt.cycle);
+  }
   const pushes = await db
     .select({ push: gitPushRequests })
     .from(gitPushRequests)
@@ -159,9 +170,19 @@ export async function matchesFrozenCiRepository(
         eq(gitPushRequests.taskId, input.taskId),
         eq(gitPushRequests.state, "succeeded"),
         sql`lower(${gitPushRequests.headSha}) = ${input.headSha.toLowerCase()}`,
-        publication
-          ? sql`${taskEffects.payload}->>'attemptId' = ${publication.attemptId} and ${taskEffects.payload}->>'publicationCommandId' = ${publication.publicationCommandId}`
-          : undefined,
+        publication && goalOwner
+          ? and(
+              eq(gitPushRequests.ownerEffectId, goalOwner.id),
+              eq(gitPushRequests.origin, "goal"),
+              eq(gitPushRequests.projectId, publication.projectId),
+              eq(gitPushRequests.branch, publication.headBranch),
+              eq(gitPushRequests.defaultBranch, publication.baseBranch),
+              eq(gitPushRequests.headSha, publication.submittedHeadSha),
+              sql`${gitPushRequests.credentialFence}->'checkout' is not null`,
+            )
+          : publication
+            ? sql`${taskEffects.payload}->>'attemptId' = ${publication.attemptId} and ${taskEffects.payload}->>'publicationCommandId' = ${publication.publicationCommandId}`
+            : undefined,
       ),
     );
   if (

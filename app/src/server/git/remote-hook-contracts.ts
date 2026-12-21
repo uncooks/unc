@@ -75,7 +75,8 @@ export const remoteHookCleanupFenceSchema = z.strictObject({
   cleanupId: id,
   claimToken: z.uuid(),
   deletionRequestId: id.nullable(),
-  deletionClaim: z.uuid().optional(),
+  // Immediate deletion uses a UUID; scheduled completion claims use ULIDs.
+  deletionClaim: z.union([z.uuid(), z.ulid()]).optional(),
   credentialWitness: remoteHookCredentialWitnessSchema,
 });
 export type RemoteHookCleanupFence = z.infer<typeof remoteHookCleanupFenceSchema>;

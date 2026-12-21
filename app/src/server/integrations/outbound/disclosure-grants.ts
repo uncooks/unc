@@ -363,6 +363,12 @@ async function enqueueDelete(
   ref: DisclosureMessageRef,
   source: OutboxRow,
 ): Promise<DisclosureMessageRef> {
+  // Forge Result comments retain provenance but have no withdrawal operation.
+  if (
+    source.op === "result_card" &&
+    (source.destination.provider === "github" || source.destination.provider === "gitlab")
+  )
+    return ref;
   const notice = readOutboundNotice(source);
   if (notice?.kind.enqueueCleanup) {
     const cleanup = await notice.kind.enqueueCleanup(tx, { op: source, data: notice.data });

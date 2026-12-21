@@ -1,3 +1,4 @@
+import { isTRPCClientError } from "@trpc/client";
 import { expect, test } from "@playwright/test";
 import { behavioralScenario, withBehavioralRuntime } from "./helpers/behavioral-runtime";
 import { openAccountSettings, openOrgSettings } from "./helpers/sidebar";
@@ -48,6 +49,8 @@ for (const target of ["project", "account"] as const) {
                 return { settled: true as const };
               },
               (error: Error) => {
+                if (!isTRPCClientError(error)) throw error;
+                expect(error.data).toMatchObject({ code: "PRECONDITION_FAILED" });
                 answered = true;
                 return {
                   settled: true as const,
@@ -63,6 +66,7 @@ for (const target of ["project", "account"] as const) {
           const remote = await held.entered;
           expect(answered).toBe(false);
           expect(remote.url).toContain(callbackPath);
+          expect(Object.values(remote.events).every((enabled) => !enabled)).toBe(true);
           await page.goto("/home");
           await suppressToastPointerEvents(page);
           await openOrgSettings(page, organization, target === "project" ? "projects" : "settings");
@@ -114,8 +118,9 @@ for (const target of ["project", "account"] as const) {
           });
           held.release();
           const completedRegistration = await registration;
-          if (completedRegistration.error)
-            expect(completedRegistration.error).toMatch(/changed|delet|closing|expired|fenced/i);
+          expect(completedRegistration.error).toBe(
+            "Hook setup could not finish. Refresh repository settings.",
+          );
           await test.step(`INB-HardDelete-${target}-Background-Hook-Cleanup`, async () => {
             // Observe actual background completion; no clock override or shortened dispatch high-water.
             await expect
@@ -142,9 +147,14 @@ for (const target of ["project", "account"] as const) {
               provider.requests.filter(
                 (row) =>
                   row.method === "DELETE" &&
-                  row.path === `/api/v4/projects/fixture%2Frepository/hooks/${String(remote.id)}`,
+                  row.path === `/api/v4/projects/1/hooks/${String(remote.id)}`,
               ),
             ).toContainEqual(expect.objectContaining({ status: 204 }));
+            expect(
+              provider.requests.filter(
+                (row) => row.method === "PUT" && row.path.endsWith("/hooks/" + String(remote.id)),
+              ),
+            ).toEqual([]);
             expect(provider.registeredWebhook(callbackPath)).toBeNull();
             const outcomes =
               target === "project"

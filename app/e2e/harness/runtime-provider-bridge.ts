@@ -5,6 +5,7 @@ import { createServer, request as httpRequest } from "node:http";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 import {
   controlPlaneToRuntimeMessageSchema,
+  signalEnvelopeSchema,
   RUNTIME_PROTOCOL_VERSION,
   type ControlPlaneToRuntimeMessage,
 } from "@/server/runtime/protocol";
@@ -16,6 +17,7 @@ export async function startRuntimeProviderBridge(
   gitProxy?: GithubGitProxy,
   options?: {
     scriptGithub?: boolean;
+    beforePushReport?: (pushId: string) => Promise<void>;
     beforeForward?: (message: ControlPlaneToRuntimeMessage) => Promise<void>;
   },
 ) {
@@ -25,7 +27,8 @@ export async function startRuntimeProviderBridge(
   const httpOrigin = new URL(upstream);
   httpOrigin.protocol = "http:";
   const httpServer = createServer((request, response) => {
-    if (!request.url?.startsWith("/api/kbs/v0/")) {
+    const snapshot = request.method === "POST" && request.url === "/api/runtime/diff-snapshots";
+    if (!request.url || (!snapshot && !request.url.startsWith("/api/kbs/v0/"))) {
       response.writeHead(404).end();
       return;
     }
@@ -74,8 +77,24 @@ export async function startRuntimeProviderBridge(
     });
     runtime.on("message", (data) => {
       const chunk = bytes(data);
-      if (remote.readyState === WebSocket.OPEN) remote.send(chunk, { binary: false });
-      else if (remote.readyState === WebSocket.CONNECTING) pending.push(chunk);
+      const forward = () => {
+        if (remote.readyState === WebSocket.OPEN) remote.send(chunk, { binary: false });
+        else if (remote.readyState === WebSocket.CONNECTING) pending.push(chunk);
+      };
+      if (options?.beforePushReport) {
+        const frame = signalEnvelopeSchema.safeParse(JSON.parse(chunk.toString("utf8"))).data;
+        if (frame?.signal.type === "GitPushFinished") {
+          void options
+            .beforePushReport(frame.signal.pushId)
+            .then(forward)
+            .catch((error: Error) => {
+              errors.push(error);
+              runtime.terminate();
+            });
+          return;
+        }
+      }
+      forward();
     });
     remote.on("message", (data) => {
       void (async () => {
@@ -152,7 +171,7 @@ export async function startRuntimeProviderBridge(
     setResults(value: FakeProviderOpResults) {
       results = value;
     },
-    bindRepository(canonical: string, local: string) {
+    bindRepository(canonical: string, local: string, apiOrigin?: string) {
       const source = new URL(canonical);
       const target = new URL(local);
       if (
@@ -170,7 +189,7 @@ export async function startRuntimeProviderBridge(
         );
       if (repositories.has(canonical) && repositories.get(canonical) !== local)
         throw new Error("Fixture repository binding is immutable");
-      gitProxy?.bindRepository(canonical, local);
+      gitProxy?.bindRepository(canonical, local, apiOrigin);
       repositories.set(canonical, local);
       repositories.set(`${canonical}.git`, `${local}.git`);
     },

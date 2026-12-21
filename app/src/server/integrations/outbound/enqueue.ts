@@ -1,5 +1,5 @@
 import { readSendAuthorityProof } from "../routing/registry";
-import { remoteCoordinates } from "./forge-lane";
+import { forgeReplyOperation, remoteCoordinates } from "./forge-lane";
 import { checkReplyAdmission } from "../forge/reply-authority";
 import { remoteRoutingEvidence } from "../forge/remote-routing";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
@@ -256,7 +256,17 @@ async function enqueue(tx: Tx, input: EnqueueOutboxInput, lifecycle: boolean): P
     if (!task || !project || !channel) throw new OutboxError("channel_not_found");
     if (input.actor.kind === "agent" && input.op === "post") checkReplyAdmission(tx, channel);
     if (remoteCoordinates(channel.coordinates)) {
-      if (
+      if (input.op === "result_card") {
+        if (
+          input.actor.kind !== "system" ||
+          !("op" in input.payload) ||
+          input.payload.op !== "result_card" ||
+          (input.payload.phase === "review"
+            ? lifecycle || !input.disclosure || channel.kind !== "pr_comment"
+            : !lifecycle || input.laneRole !== "terminal" || input.disclosure)
+        )
+          throw new OutboxError("unsupported_op");
+      } else if (
         input.op !== "post" ||
         input.actor.kind !== "agent" ||
         input.payload.notice ||
@@ -434,6 +444,8 @@ async function enqueue(tx: Tx, input: EnqueueOutboxInput, lifecycle: boolean): P
       })
       .returning(outboxProjection());
     if (!row) throw new OutboxError("outbox_failed");
+    if (remoteCoordinates(channel.coordinates) && !forgeReplyOperation(row))
+      throw new OutboxError("unsupported_op");
     wakeDueWorkJobs(["integration-outbox-dispatch"]);
     return row;
   }

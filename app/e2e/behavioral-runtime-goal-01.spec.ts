@@ -55,7 +55,7 @@ test("GOAL-01 The goal starts and reviews its first child Plan", async ({ page }
       scenario: (unique, provider) => {
         base = `goal/missing-${unique}`;
         expect(required(provider, "GitLab").branchHead(base)).toBeNull();
-        return goalScenario(unique, provider, { baseBranch: base });
+        return goalScenario(unique, provider);
       },
     },
     async (fixture) => {
@@ -133,8 +133,16 @@ test("GOAL-01 The goal starts and reviews its first child Plan", async ({ page }
       let childA: BehavioralTask | undefined;
       try {
         await fixture.boot();
-        await fixture.go();
         await test.step("GOAL-01-Missing-Base-Provisioned", async () => {
+          await page.getByTestId("task-setup-base-branch").click();
+          const field = page.getByRole("textbox", { name: "Base branch", exact: true });
+          await field.fill(base);
+          await field.press("Enter");
+          await page.getByTestId("task-setup-base-branch-create").click();
+          await expect(page.getByTestId("task-setup-base-branch-error")).toHaveText(
+            "Will be created from main when the goal starts.",
+          );
+          await fixture.go();
           await expect.poll(() => provider.branchHead(base), { timeout: 40_000 }).toBe(main);
           await expect
             .poll(
@@ -166,9 +174,7 @@ test("GOAL-01 The goal starts and reviews its first child Plan", async ({ page }
             provider.requests.filter(
               (row) => row.method === "POST" && row.path.endsWith("/repository/branches"),
             ),
-          ).toEqual([
-            expect.objectContaining({ body: { branch: base, ref: "main" }, status: 201 }),
-          ]);
+          ).toEqual([expect.objectContaining({ body: { branch: base, ref: main }, status: 201 })]);
         });
         await test.step("GOAL-01-Goal-Plan", async () => {
           expect((await state.waitForPlan()).content).toBe(PLAN);

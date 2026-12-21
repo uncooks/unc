@@ -69,6 +69,8 @@ export async function armChannelTerminalResult(
       );
     if (
       origin &&
+      origin.provider !== "github" &&
+      origin.provider !== "gitlab" &&
       !remoteCoordinates(origin.coordinates) &&
       channelOutboundSpec(origin)?.supportedOps.includes("post")
     ) {

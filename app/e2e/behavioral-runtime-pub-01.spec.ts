@@ -350,9 +350,8 @@ test("PUB-01 Publication recovers and CI sends the Result back", async ({ page }
             jobs: [{ id: 1001, name: CHECK, status: "failed" }],
           });
           const failed = await hooks.deliver(hooks.pipelineHook());
-          await expectCiStatus("CI / merge issues");
-          // The red badge can precede the CI verdict. Keep the preview turn
-          // working until the verdict moves the first Result out of review.
+          // While preview holds the coordinator the CI dot shows the handoff.
+          await expectCiStatus("Sending CI failure to the coordinator");
           await state.waitForPhase("execute");
           expect((await state.results()).currentResult?.attempts[0]?.state).toBe(
             "changes_requested",
@@ -362,6 +361,7 @@ test("PUB-01 Publication recovers and CI sends the Result back", async ({ page }
           const notice = await observer.waitForPrompt("coordinator", CI_FAILURE);
           expect(notice.promptText).toContain(`CI check "${CHECK}" failed.`);
           await fixture.waitForGate(repairReady);
+          await expectCiStatus("CI / merge issues");
           expect(await observer.prompts("coordinator", CI_FAILURE)).toHaveLength(1);
           await hooks.replay(failed);
           expect(await observer.prompts("coordinator", CI_FAILURE)).toHaveLength(1);
@@ -580,6 +580,10 @@ test("ordinary Start publishes and settles CI on the saved non-default repositor
             sibling.repoUrl,
           ),
         });
+        // Finish attachment hook setup outside the exact Start frame audit.
+        for (const provider of [original, sibling]) {
+          await createGitLabWebhooks({ provider, baseURL }).ensureRegistered(client, projectId);
+        }
         const setup = () => client.task.repositorySetup.query(state.owner);
         const initial = await setup();
         await client.task.update.mutate({

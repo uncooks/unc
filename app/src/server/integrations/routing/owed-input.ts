@@ -1,3 +1,4 @@
+import { e2eFixturesEnabled } from "@/lib/e2e-mode";
 import { exactTuple } from "./staged-repair";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import type { Tx } from "@/server/task-state/tx";
@@ -33,6 +34,14 @@ import {
 import { prepareRoutingWitness, authorizeRoutingActor, withEffectiveActor } from "./eligibility";
 import { subjectRoutingBasis } from "./subject-basis";
 import { routingCloseEligibility } from "./lifecycle-eligibility";
+
+const registry = globalThis as typeof globalThis & { __uncForgeMailHold?: Set<string> };
+export function holdForgeMailForE2e(taskId: string, hold: boolean) {
+  if (!e2eFixturesEnabled()) throw Error("E2E only");
+  const held = (registry.__uncForgeMailHold ??= new Set());
+  if (hold) held.add(taskId);
+  else held.delete(taskId);
+}
 
 type Slot = typeof mail.$inferSelect;
 export async function lockReplacementSlot(
@@ -169,7 +178,12 @@ export async function retainMailAdmission(
   }
   await tx
     .update(mail)
-    .set({ presentation: { ...entry.presentation, obligation } })
+    .set({
+      presentation: { ...entry.presentation, obligation },
+      ...(e2eFixturesEnabled() && registry.__uncForgeMailHold?.has(entry.taskId)
+        ? { dueAt: sql`clock_timestamp()+interval '1 day'` }
+        : {}),
+    })
     .where(eq(mail.id, entry.id));
   return entry.id;
 }
@@ -387,7 +401,10 @@ export async function prepareMailAuthority(
     const candidate = original.candidates.find(
       (c) => c.revisionId === basis.revisionId && c.subscriptionId === basis.subscriptionId,
     );
+    // A continuation can share a revision with a disabled discovery
+    // candidate. checkMailOwner locks and verifies its exact claim instead.
     if (
+      !basis.claim &&
       candidate &&
       "refused" in (await checkFrozenForgeCandidateRoute(tx, source, candidate, true))
     )

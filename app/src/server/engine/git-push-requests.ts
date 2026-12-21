@@ -149,6 +149,7 @@ import { executionRepoIsReadOnly } from "@/server/engine/agent-execution-repo";
 import { assertCoverageFence, CoverageChangedError } from "@/server/git/connection";
 import {
   RepoRuntimeTargetError,
+  UnsentPushReservationRenewed,
   resolveRepoRuntimeTarget,
   sendRepoRuntimeCommand,
 } from "@/server/engine/repo-runtime";
@@ -178,7 +179,11 @@ import {
   lockActiveEffectLeaseForCommit,
 } from "@/server/task-state/effects/lease";
 import type { EffectHandlerResult } from "@/server/task-state/effects/routing";
-import { hasCurrentResultPublicationOwner } from "@/server/engine/results/publication";
+import { landingHoldForE2e } from "./results/publication-e2e-hold";
+import {
+  hasCurrentResultPublicationOwner,
+  PublicationValidationPending,
+} from "@/server/engine/results/publication";
 import { requestPendingInputDrain } from "@/server/engine/delivery";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import {
@@ -1168,8 +1173,9 @@ async function replacementOwnerMatches(
   tx: Tx,
   row: GitPushRequestRow,
   checkGoalCycle = false,
-  settlement = false,
+  purpose: "dispatch" | "start" | "settlement" | "receipt" | "validationHold" = "dispatch",
 ): Promise<boolean> {
+  const settlement = purpose === "settlement" || purpose === "receipt";
   if (!row.ownerEffectId) return false;
   const [effect] = await tx
     .select()
@@ -1184,6 +1190,7 @@ async function replacementOwnerMatches(
     (effect.state !== "pending" && effect.state !== "leased")
   )
     return false;
+  if (purpose === "validationHold" && effect.effectKind !== "result_publish") return false;
   if (effect.effectKind === "git_push") {
     const payload = effect.payload as { pushId?: string };
     if (!payload.pushId || (await loadGitPushRequest(tx, payload.pushId))?.id !== row.id)
@@ -1194,7 +1201,13 @@ async function replacementOwnerMatches(
   ) {
     if ((await loadCurrentPushId(tx, effect.id, effect.effectKind)) !== row.id) return false;
     if (effect.effectKind === "result_publish") {
-      if (!(await hasCurrentResultPublicationOwner(tx, effect))) return false;
+      const validation =
+        purpose === "dispatch" || purpose === "settlement"
+          ? undefined
+          : purpose === "start"
+            ? "wait"
+            : purpose;
+      if (!(await hasCurrentResultPublicationOwner(tx, effect, validation))) return false;
       if (
         pinnedFence(row) &&
         !settlement &&
@@ -1211,6 +1224,54 @@ async function replacementOwnerMatches(
     }
   } else return false;
   return gitPushOwnerMatches(tx, row, true, settlement ? { sshCheckoutOnly: true } : undefined);
+}
+
+// Only a reservation live when validation acquired the task may receive a
+// new window. Compare database timestamps without rounding through JS.
+function liveAtValidationAdmission(roundId?: string) {
+  return sql`exists(select 1 from validation_rounds v join task_effects e
+    on e.task_id=v.task_id and e.target=v.attempt_id
+    where e.id=${gitPushRequests.ownerEffectId} and e.effect_kind='result_publish'
+    and v.task_id=${gitPushRequests.taskId} and v.opened_at < ${gitPushRequests.deadlineAt}
+    and ${roundId ? sql`v.id=${roundId}` : sql`v.status='running'`})`;
+}
+
+function renewedWindow(row: GitPushRequestRow, now?: Date) {
+  const budget = row.timeoutSeconds + DEADLINE_SLACK_SECONDS;
+  return {
+    deadlineAt: now
+      ? new Date(now.getTime() + budget * 1000)
+      : sql`clock_timestamp()+${budget}*interval '1 second'`,
+    deadlineClaimToken: null,
+    deadlineClaimUntil: null,
+  };
+}
+
+/** Under the task fence after PASS/unavailability or a proven first-send refund. */
+export async function renewReleasedPush(tx: Tx, taskId: string, roundId: string, pushId?: string) {
+  const [row] = await tx
+    .select()
+    .from(gitPushRequests)
+    .where(
+      and(
+        eq(gitPushRequests.taskId, taskId),
+        eq(gitPushRequests.origin, "publication"),
+        eq(gitPushRequests.state, "dispatching"),
+        eq(gitPushRequests.sendAttempts, 0),
+        pushId ? eq(gitPushRequests.id, pushId) : undefined,
+        liveAtValidationAdmission(roundId),
+      ),
+    )
+    .for("update");
+  if (
+    !row?.command?.pinned ||
+    !pinnedFence(row) ||
+    row.linkChangePending ||
+    !(await latestRequest(tx, row)) ||
+    !(await replacementOwnerMatches(tx, row, true))
+  )
+    return;
+  await tx.update(gitPushRequests).set(renewedWindow(row)).where(eq(gitPushRequests.id, row.id));
 }
 
 async function setRowState(
@@ -2089,6 +2150,10 @@ async function driveGitPushInner(
   };
 
   try {
+    if (row.origin === "publication") {
+      const hold = landingHoldForE2e(row.taskId, row.id, "beforeSend");
+      if (hold) await hold;
+    }
     const send = () => {
       // A bridge invocation may dispatch remotely; its owner supplies any unsent proof.
       witness.sendStarted = true;
@@ -2110,7 +2175,8 @@ async function driveGitPushInner(
                   options.leaseToken,
                 );
                 await options.lockOwners?.(tx).catch((error: Error) => {
-                  if (isLockContention(error)) throw error;
+                  if (error instanceof PublicationValidationPending || isLockContention(error))
+                    throw error;
                   console.error("[git-push] owner check failed:", error);
                   throw new GitPushFenceError("Push owner check failed");
                 });
@@ -2134,10 +2200,21 @@ async function driveGitPushInner(
     }
   } catch (error) {
     // Refund only the invocation whose frozen row still matches this observation.
+    const refusedRound =
+      error instanceof PublicationValidationPending && counted.sendAttempts === 1
+        ? error.roundId
+        : undefined;
+    if (refusedRound) await landingHoldForE2e(row.taskId, row.id, "beforeRefund");
     const refundSend = () =>
       withDbRetry(
         () =>
           db.transaction(async (tx) => {
+            if (refusedRound)
+              await tx
+                .select({ id: tasks.id })
+                .from(tasks)
+                .where(eq(tasks.id, row.taskId))
+                .for(TASK_ROW_LOCK);
             const [current] = await tx
               .select()
               .from(gitPushRequests)
@@ -2168,6 +2245,7 @@ async function driveGitPushInner(
                   eq(gitPushRequests.sendAttempts, counted.sendAttempts),
                 ),
               );
+            if (refusedRound) await renewReleasedPush(tx, row.taskId, refusedRound, current.id);
           }),
         { extraRetryableCodes: new Set(["55P03"]), ...LOCK_TIMEOUT_CONTENTION_RETRY },
       ).catch((refundError: Error) => {
@@ -2200,6 +2278,7 @@ async function driveGitPushInner(
         (error.cause instanceof CommandNotDispatchedError && error.cause.sessionUnavailable));
     if (
       error instanceof UnsentDispatchContentionError ||
+      error instanceof PublicationValidationPending ||
       pausedBeforeDispatch ||
       sessionLostBeforeDispatch
     ) {
@@ -2500,13 +2579,51 @@ export async function settleGitPush(
           (await replacementOwnerMatches(ownerTx, candidate));
         // The goal sequence counts failures. Check the owning sequence before changing state.
         const candidatePin = candidate && pinnedFence(candidate);
+        // Only a frozen, never-sent launch may wait past its reservation deadline.
+        // Recheck the live submission under the same locks as terminal settlement.
+        if (
+          input.deadlineClaimToken &&
+          candidate?.deadlineClaimToken === input.deadlineClaimToken &&
+          candidate.origin === "publication" &&
+          candidate.state === "dispatching" &&
+          candidate.sendAttempts === 0 &&
+          candidatePin &&
+          candidate.command?.pinned &&
+          !candidate.linkChangePending &&
+          currentLease &&
+          (await latestRequest(ownerTx, candidate)) &&
+          (await replacementOwnerMatches(ownerTx, candidate, true, "validationHold"))
+        ) {
+          const [renewed] = await ownerTx
+            .update(gitPushRequests)
+            .set(renewedWindow(candidate, input.now))
+            .where(
+              and(
+                eq(gitPushRequests.id, candidate.id),
+                eq(gitPushRequests.deadlineClaimToken, input.deadlineClaimToken),
+                lte(gitPushRequests.deadlineAt, input.now ?? dbNow()),
+                liveAtValidationAdmission(),
+              ),
+            )
+            .returning({ id: gitPushRequests.id });
+          if (renewed) return { value: { settled: false, ownerEffectId: null }, sources: [] };
+        }
         const pinnedOwner =
           !evidenceOnly &&
           candidate &&
           candidatePin &&
           currentLease &&
           (await isCurrentOwner(ownerTx, candidate, { sshCheckoutOnly: true })) &&
-          (await replacementOwnerMatches(ownerTx, candidate, true, true));
+          (await replacementOwnerMatches(
+            ownerTx,
+            candidate,
+            true,
+            report &&
+              candidate.expectedRemoteHeadSha !== null &&
+              (outcome.state === "succeeded" || outcome.errorClass === "remote_head_moved")
+              ? "receipt"
+              : "settlement",
+          ));
         if (outcome.state === "succeeded" && candidate)
           await beforeTagOwnerChange(ownerTx, [candidate.taskId]);
         const settled = await ownerTx
@@ -2919,7 +3036,7 @@ export interface ClaimedGitPushDeadline {
 
 export function gitPushDeadlineCandidatesQuery(
   db: AppDbOrTx,
-  options: { limit: number; now?: Date },
+  options: { limit: number; now?: Date; pushId?: string },
   lock = true,
 ) {
   const query = db
@@ -2928,6 +3045,7 @@ export function gitPushDeadlineCandidatesQuery(
     .where(
       and(
         sql`${gitPushRequests.state} IN ('dispatching', 'awaiting_result', 'running')`,
+        options.pushId ? eq(gitPushRequests.id, options.pushId) : undefined,
         lte(gitPushRequests.deadlineAt, options.now ?? dbNow()),
         sql`(${gitPushRequests.deadlineClaimToken} IS NULL OR ${gitPushRequests.deadlineClaimUntil} < ${options.now ? sql`${options.now}::timestamptz` : dbNow()})`,
       ),
@@ -2939,7 +3057,7 @@ export function gitPushDeadlineCandidatesQuery(
 
 export async function claimGitPushDeadlines(
   db: AppDb,
-  options: { limit: number; now?: Date },
+  options: { limit: number; now?: Date; pushId?: string },
 ): Promise<ClaimedGitPushDeadline[]> {
   if (idleClaimProbe(db)) {
     const candidate = gitPushDeadlineCandidatesQuery(db, { ...options, limit: 1 }, false);
@@ -3014,7 +3132,7 @@ export async function pinnedLandingOwned(tx: AppDbOrTx, row: GitPushRequestRow) 
   if (
     "$client" in tx ||
     !(await isCurrentOwner(tx, row, { sshCheckoutOnly: true })) ||
-    !(await replacementOwnerMatches(tx, row, true, true))
+    !(await replacementOwnerMatches(tx, row, true, "settlement"))
   )
     return false;
   const [task] = await tx.select().from(tasks).where(eq(tasks.id, row.taskId));
@@ -3152,7 +3270,7 @@ async function ownsAmendedDirtyClaim(tx: Tx, row: GitPushRequestRow, task?: Task
   const retained = { ...row, defaultBranch: task.baseBranch };
   return (
     (await isCurrentOwner(tx, retained, { sshCheckoutOnly: true })) &&
-    replacementOwnerMatches(tx, retained, true, true)
+    replacementOwnerMatches(tx, retained, true, "settlement")
   );
 }
 
@@ -4618,9 +4736,16 @@ const pushStartOwnerSchema = z.object({
   codeTargetEpoch: z.number().int().nullable(),
 });
 
-async function assertPinnedSendOwner(tx: AppDbOrTx, row: GitPushRequestRow) {
+async function assertPinnedSendOwner(
+  tx: AppDbOrTx,
+  row: GitPushRequestRow,
+  purpose: "start" | "renewal",
+) {
   if (!pinnedFence(row)) return;
-  if ("$client" in tx || !(await replacementOwnerMatches(tx, row, true)))
+  if (
+    "$client" in tx ||
+    !(await replacementOwnerMatches(tx, row, true, purpose === "start" ? "start" : "dispatch"))
+  )
     throw new GitPushFenceError(GIT_PUSH_OBSOLETE_REASON);
   const [task] = await tx.select().from(tasks).where(eq(tasks.id, row.taskId));
   const anchor = task && pushAnchor(row, task);
@@ -4672,7 +4797,32 @@ async function lockGitPushStartOwner(
     }))
   )
     throw new GitPushFenceError(GIT_PUSH_OBSOLETE_REASON);
-  await assertPinnedSendOwner(tx, locked);
+  try {
+    await assertPinnedSendOwner(tx, locked, "start");
+  } catch (error) {
+    // PASS and the old deadline claim can both win the task lock before the
+    // caller refunds this count. Fence that claim while non-send is certain.
+    if (
+      error instanceof PublicationValidationPending &&
+      error.roundId &&
+      !("$client" in tx) &&
+      locked.origin === "publication" &&
+      sendAttempts === 1 &&
+      locked.sendAttempts === 1 &&
+      locked.command?.pinned &&
+      !locked.linkChangePending &&
+      (await latestRequest(tx, locked)) &&
+      (await replacementOwnerMatches(tx, locked, true, "validationHold"))
+    ) {
+      const [renewed] = await tx
+        .update(gitPushRequests)
+        .set(renewedWindow(locked))
+        .where(and(eq(gitPushRequests.id, locked.id), liveAtValidationAdmission(error.roundId)))
+        .returning({ id: gitPushRequests.id });
+      if (renewed) throw new UnsentPushReservationRenewed(error);
+    }
+    throw error;
+  }
   if (
     !("$client" in tx) &&
     pinnedFence(locked) &&
@@ -4723,7 +4873,7 @@ const gitPushOwnerPolicy = defineDispatchOwnerPolicy(
     await lockGitPushStartOwner(tx, row, sendAttempts, sshExecution, leaseToken);
     if (caller)
       await executeDispatchOwnerPolicy(tx, caller).catch((error: Error) => {
-        if (isLockContention(error)) throw error;
+        if (error instanceof PublicationValidationPending || isLockContention(error)) throw error;
         console.error("[git-push] owner check failed:", error);
         throw new GitPushFenceError("Push owner check failed");
       });
@@ -4754,7 +4904,7 @@ const gitPushRenewalOwnerPolicy = defineDispatchOwnerPolicy(
     )
       throw new GitPushFenceError("push is no longer awaiting this credential");
     if (!input.refusal) {
-      await assertPinnedSendOwner(tx, locked);
+      await assertPinnedSendOwner(tx, locked, "renewal");
       if (
         !locked.renewalCommand ||
         (pinnedFence(locked) && locked.renewalCommand.body.repoUrl !== locked.command?.repoUrl)
