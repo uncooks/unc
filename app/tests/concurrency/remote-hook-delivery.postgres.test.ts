@@ -2019,6 +2019,7 @@ describePostgres("remote webhook transport", () => {
       ["github", "withdraw"],
       ["gitlab", "recover"],
       ["github", "revoked"],
+      ["github", "takeover"],
     ] as const)("repository deletion %s %s prompt", async (provider, mode) => {
       const h = await identityFixture(provider, { beforeArm: false });
       const id = mode === "recover" || mode === "withdraw" ? "b" : "a";
@@ -2027,7 +2028,7 @@ describePostgres("remote webhook transport", () => {
           expect((await h.send(872, "deleted")).status).toBe(500);
         });
 
-      if (mode === "recover" || mode === "revoked") {
+      if (mode !== "withdraw") {
         await h.dispatch(false);
         await socketClosed;
         await reconnect();
@@ -2047,6 +2048,58 @@ describePostgres("remote webhook transport", () => {
           .deletion.procedures.project.createCaller(browserContext())
           .deleteForAccount({ accountId, id });
 
+      if (mode === "takeover") {
+        const prompt = await h.journal();
+        const marker = `<!-- unc:outbox:${prompt.id} -->`;
+        await first.query(
+          "update integration_outbox set provider_dispatch_lease_until=now()+interval '10 minutes'",
+        );
+        expect(await remove()).toEqual({ status: "deleting" });
+        for (const remoteId of ["rb", "rc"]) await detachHook(remoteId);
+        const take = () =>
+          createRemoteAutomation(first.db)
+            .deletion.procedures.account.createCaller(browserContext())
+            .delete({ accountId });
+        expect(await take()).toEqual({ status: "deleting" });
+        await first.query(
+          "update integration_outbox set provider_dispatch_lease_until=null,reconcile_retry_after=null; update hard_deletion_requests set due_at=to_timestamp(1),retry_not_before=null",
+        );
+        const reconciled = await take();
+        if (reconciled.status === "deleting") {
+          expect(
+            await first.query("select status from integration_outbox"),
+            JSON.stringify(operations.map((x) => x.op.type)),
+          ).toEqual([{ status: "sent" }]);
+          // Positive recovery still owns its read lease until the frame window closes.
+          await first.query(
+            "update integration_outbox set provider_dispatch_lease_until=null; update hard_deletion_requests set due_at=to_timestamp(1),retry_not_before=null",
+          );
+          expect(await take()).toEqual({ status: "deleted" });
+        }
+        const posts = operations.filter((x) => x.op.type === "postComment");
+        expect(posts).toHaveLength(1);
+        const post = must(posts[0], "original prompt");
+        if (post.op.type !== "postComment") throw Error("missing original prompt");
+        expect(post.op.body).toContain(marker);
+        expect(operations.filter((x) => x.op.type === "findCommentByMarker")).toEqual([
+          {
+            repoUrl: post.repoUrl,
+            op: {
+              type: "findCommentByMarker",
+              target: post.op.target,
+              expectedRepositoryId: post.op.expectedRepositoryId,
+              authorId: "81",
+              marker,
+            },
+          },
+        ]);
+        expect(
+          await first.query(
+            "select id from forge_identity_prompts union all select id from integration_outbox",
+          ),
+        ).toEqual([]);
+        return;
+      }
       let result = await remove();
       if (mode === "revoked") {
         expect(result.status).toBe("deleting");
@@ -2119,24 +2172,24 @@ describePostgres("remote webhook transport", () => {
       ]);
     });
 
-    it("limits pending withdrawal proof by revision", async () => {
+    it.each(["revision", "destination"])("limits pending withdrawal proof by %s", async (field) => {
       const h = await identityFixture("github", { beforeArm: true });
       const { hasRetraction } = await import("@/server/integrations/routing/mutation-origin");
       const deletion = deletionPayload();
       expect((await signedNative("withdraw", deletion)).status).toBe(200);
       const body = "@unc implement held command";
-      const other = actor;
+      if (field === "destination") await h.elect("c");
 
       expect(
         (
           await signedDirect(h.b, "other-copy", {
             ...comment(65, 872, body),
-            sender: other,
+            sender: actor,
             comment: {
               body,
               id: 872,
-              user: other,
-              updated_at: "2026-10-20T10:00:15.000Z",
+              user: actor,
+              updated_at: field === "revision" ? "2026-10-20T10:00:15.000Z" : revisionTime,
             },
           })
         ).status,
@@ -2165,6 +2218,21 @@ describePostgres("remote webhook transport", () => {
           { original: false, withdrawn: false },
         ]),
       );
+      if (field === "destination") {
+        await detachHook("ra");
+        const remove = createRemoteAutomation(first.db).deletion.procedures.project.createCaller(
+          browserContext(),
+        );
+        expect(await remove.deleteForAccount({ accountId, id: "a" })).toEqual({
+          status: "deleted",
+        });
+        await h.link();
+        await processPending(second.db);
+        await processPending();
+        expect(await first.query("select project_id from tasks"), await reportDeliveries()).toEqual(
+          [{ project_id: "c" }],
+        );
+      }
     });
 
     it("signed copies before workers: withdraw-first", async () => {

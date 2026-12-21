@@ -2977,94 +2977,107 @@ describePostgres("account Git PAT authority races", () => {
     await ci.complete(claim, await ci.run(claim));
   }
 
-  // Prove both held MR positions on first publication. Vary the attempt owner
-  // independently of the position of its inventory in the response.
-  it("pinned CI catches up after publication on a held PR (peer, reverse false)", async () => {
-    const mr = 8;
-    await pinnedFixture("gitlab", { mr: 7 });
-    const held = await pinnedFixture("gitlab", { mr, otherToken: true });
-    const old = await held.attempt();
-    await writer.query(
-      "update forge_ci_head_states set last_outcome='failed',last_fingerprint='failed:dev',generation=3,inventory_status='failed'",
-    );
-    const m = machine();
-    await settleHeldPair(held, false, true);
-    expect((await held.pr())?.gitlabCiProof).toMatchObject({ status: "unknown" });
-    const f = await pinnedFixture("gitlab", { mr });
-    await f.activate();
-    const later = await f.publishing();
-    const inputs = async () =>
-      (await f.db.select().from(pendingAgentInputs))
-        .filter((i) => i.integrationDeliveryId)
-        .map((i) => i.taskId);
-    const state = async (id: string) =>
-      (await f.db.select().from(resultAttempts).where(eq(resultAttempts.id, id)))[0]?.state;
-    const receipts = () =>
-      writer.query(
-        `select i.payload#>'{settlement,attempts}' links,d.decision from integration_inbox i
+  it.each([
+    { mode: "peer", reverse: false },
+    { mode: "superseded", reverse: true },
+  ])(
+    "pinned CI catches up after publication on a held PR ($mode, reverse $reverse)",
+    async ({ mode, reverse }) => {
+      const mr = reverse ? 7 : 8;
+      await pinnedFixture("gitlab", { mr: reverse ? 8 : 7 });
+      const held = await pinnedFixture("gitlab", { mr, otherToken: true });
+      const old = mode === "peer" ? await held.attempt() : null;
+      await writer.query(
+        "update forge_ci_head_states set last_outcome='failed',last_fingerprint='failed:dev',generation=3,inventory_status='failed'",
+      );
+      const m = machine();
+      await settleHeldPair(held, reverse, true);
+      expect((await held.pr())?.gitlabCiProof).toMatchObject({ status: "unknown" });
+      const f = mode === "peer" ? await pinnedFixture("gitlab", { mr }) : held;
+      await f.activate();
+      const later = await f.publishing();
+      const inputs = async () =>
+        (await f.db.select().from(pendingAgentInputs))
+          .filter((i) => i.integrationDeliveryId)
+          .map((i) => i.taskId);
+      const state = async (id: string) =>
+        (await f.db.select().from(resultAttempts).where(eq(resultAttempts.id, id)))[0]?.state;
+      const receipts = () =>
+        writer.query(
+          `select i.payload#>'{settlement,attempts}' links,d.decision from integration_inbox i
         join integration_inbox_deliveries d on d.inbox_id=i.id
         where i.connection_key='forge_machine:ci:v1' and i.access_target#>>'{frozen,mr}'=$1
         order by (i.payload#>>'{settlement,generation}')::int`,
-        [String(mr)],
-      );
-    const baseline = {
-      links: [{ taskId: held.taskId, attemptId: old.attemptId }],
-      decision: "ignored",
-    };
-    await settleHeldPair(f, false);
-    await m.drain();
-    expect(await receipts()).toEqual([baseline]);
-    expect(await inputs()).toEqual([]);
-    expect(await state(later.attemptId)).toBe("submitted");
+          [String(mr)],
+        );
+      const baseline = {
+        links: old ? [{ taskId: held.taskId, attemptId: old.attemptId }] : [],
+        decision: "ignored",
+      };
+      await settleHeldPair(f, reverse);
+      await m.drain();
+      expect(await receipts()).toEqual([baseline]);
+      expect(await inputs()).toEqual([]);
+      expect(await state(later.attemptId)).toBe("submitted");
+      if (mode === "superseded") {
+        await m.committed(f.taskId);
+        await m.drain();
+        expect(await inputs()).toEqual([]);
+        expect(await receipts()).toEqual([baseline]);
+      }
+      const current = mode === "superseded" ? await f.publishing(later.attemptId) : later;
+      if (mode === "superseded") {
+        expect(current.attemptId).not.toBe(later.attemptId);
+        expect(await state(later.attemptId)).toBe("changes_requested");
+      }
+      await current.publish();
+      expect((await f.read()).pendingAttempts).toEqual([]);
+      await m.committed(f.taskId);
+      const link = { taskId: f.taskId, attemptId: current.attemptId };
+      const armed = await f.read();
+      expect(armed.pendingAttempts).toEqual([{ ...link, projectId: f.projectId }]);
+      expect(armed.dueAt).toBeInstanceOf(Date);
+      await settleHeldPair(f, reverse);
+      const catchUp = await receipts();
+      expect(catchUp).toMatchObject([baseline, { links: [link] }]);
+      expect(await state(current.attemptId)).toBe("submitted");
+      expect(await current.request()).toBe(true);
+      expect((await f.read()).pendingAttempts).toEqual([]);
+      await settleHeldPair(f, reverse);
+      expect(await receipts()).toEqual(catchUp);
 
-    const current = later;
-    await current.publish();
-    expect((await f.read()).pendingAttempts).toEqual([]);
-    await m.committed(f.taskId);
-    const link = { taskId: f.taskId, attemptId: current.attemptId };
-    const armed = await f.read();
-    expect(armed.pendingAttempts).toEqual([{ ...link, projectId: f.projectId }]);
-    expect(armed.dueAt).toBeInstanceOf(Date);
-    await settleHeldPair(f, false);
-    const catchUp = await receipts();
-    expect(catchUp).toMatchObject([baseline, { links: [link] }]);
-    expect(await state(current.attemptId)).toBe("submitted");
-    expect(await current.request()).toBe(true);
-    expect((await f.read()).pendingAttempts).toEqual([]);
-    await settleHeldPair(f, false);
-    expect(await receipts()).toEqual(catchUp);
-
-    // Restart drains unclaimed deliveries. Keep the attempt live through replay.
-    const token = randomUUID();
-    const claimed = await writer.query(
-      `update integration_inbox_deliveries d set claim_token=$1,claim_until=now()+interval '1 day'
+      // Restart drains unclaimed deliveries. Keep the attempt live through replay.
+      const token = randomUUID();
+      const claimed = await writer.query(
+        `update integration_inbox_deliveries d set claim_token=$1,claim_until=now()+interval '1 day'
          from integration_inbox i where i.id=d.inbox_id and d.status='pending'
            and i.connection_key='forge_machine:ci:v1' and i.payload#>'{settlement,attempts}'=$2::jsonb
          returning d.id`,
-      [token, JSON.stringify([link])],
-    );
-    expect(claimed).toHaveLength(1);
-    await m.restart();
-    expect(await state(current.attemptId)).toBe("submitted");
-    expect((await f.read()).pendingAttempts).toEqual([]);
-    expect(await receipts()).toEqual(catchUp);
-    expect(await inputs()).toEqual([]);
-    await writer.query(
-      "update integration_inbox_deliveries set claim_token=null,claim_until=null where claim_token=$1",
-      [token],
-    );
-    await m.drain();
-    expect(await inputs()).toEqual([f.taskId]);
-    expect(await state(current.attemptId)).toBe("changes_requested");
-    expect(await state(old.attemptId)).toBe("submitted");
-    const delivered = await receipts();
-    expect(delivered).toMatchObject([baseline, { links: [link] }]);
-    await f.demand();
-    await settleHeldPair(f, false);
-    await m.restart();
-    expect(await receipts()).toEqual(delivered);
-    expect(await inputs()).toEqual([f.taskId]);
-  });
+        [token, JSON.stringify([link])],
+      );
+      expect(claimed).toHaveLength(1);
+      await m.restart();
+      expect(await state(current.attemptId)).toBe("submitted");
+      expect((await f.read()).pendingAttempts).toEqual([]);
+      expect(await receipts()).toEqual(catchUp);
+      expect(await inputs()).toEqual([]);
+      await writer.query(
+        "update integration_inbox_deliveries set claim_token=null,claim_until=null where claim_token=$1",
+        [token],
+      );
+      await m.drain();
+      expect(await inputs()).toEqual([f.taskId]);
+      expect(await state(current.attemptId)).toBe("changes_requested");
+      if (old) expect(await state(old.attemptId)).toBe("submitted");
+      const delivered = await receipts();
+      expect(delivered).toMatchObject([baseline, { links: [link] }]);
+      await f.demand();
+      await settleHeldPair(f, reverse);
+      await m.restart();
+      expect(await receipts()).toEqual(delivered);
+      expect(await inputs()).toEqual([f.taskId]);
+    },
+  );
 
   it("pinned CI binds silence to the held submission on the same PR (original, reverse true)", async () => {
     const mr = 7;
@@ -3348,68 +3361,81 @@ describePostgres("account Git PAT authority races", () => {
     expect((await deliveries()).filter((d) => d.decision === "followup")).toHaveLength(1);
   });
 
-  it("native CI disconnect during App suspension retires the recipient (queued)", async () => {
-    const { disconnectRemoteForgeAutomation } =
-      await import("@/server/integrations/forge/automation");
-    const f = await pinnedFixture("github", { appReader: true });
-    await f.activate();
-    mockAppMint();
-    const { ci } = machine();
-    await f.demand();
-    const claim = await f.claim();
-    f.replies.push(inventory("failure"));
-    await ci.complete(claim, await ci.run(claim));
-    const ref = { accountId, projectId: f.projectId, remoteId: f.remoteId };
-    const grant = await prepareForgeRemoteAuthority(f.db, ref);
-    if (grant?.anchor.kind !== "github_app") throw Error("missing original App");
-    const view = await watchCi(f);
-    expect(view.initial?.ciOutcomeHandoff?.stage).toBe("sending");
-    await machine().drain();
-    await writer.query("delete from account_integration_projects where account_integration_id=$1", [
-      f.baseline.integrationId,
-    ]);
-    await writer.query(
-      "update account_integrations set config=jsonb_set(config,'{suspendedAt}',to_jsonb(now())) where id='99'",
-    );
-    expect(await prepareForgeRemoteAuthority(f.db, ref)).toBeNull();
-    const frames: string[] = [];
-    const [item] = (await f.db.select().from(pendingAgentInputs)).filter(
-      (i) => i.integrationDeliveryId,
-    );
-
-    if (!item) throw Error("missing queued recipient");
-    await f.db.insert(pendingAgentInputs).values({
-      id: ulid(),
-      taskId: f.taskId,
-      targetAgentId: item.targetAgentId,
-      kind: "review_notice",
-      payload: "next coordinator message",
-      createdAt: new Date(item.createdAt.getTime() + 1),
-    });
-    await expect(dispatchMachineInput(f, item, undefined, false, frames)).rejects.toThrow(
-      "installation_temporarily_unavailable",
-    );
-    expect(frames).toEqual([]);
-
-    expect(await f.db.select().from(integrationInboxDeliveries)).toMatchObject([
-      { status: "pending" },
-    ]);
-    const result = await disconnectRemoteForgeAutomation(
-      f.db,
-      { ...ref, expectedEpoch: grant.activationEpoch },
-      actorUserId,
-    );
-    expect(result.epoch).not.toBe(grant.activationEpoch);
-    expect(await dispatchMachineInput(f, item, undefined, false, frames)).toBeUndefined();
-    expect(frames).toEqual(["next coordinator message"]);
-    expect(await f.db.select().from(integrationInboxDeliveries)).toMatchObject([
-      { status: "settled", decision: "ignored" },
-    ]);
-    expect((await f.db.select().from(integrationInbox))[0]?.accessTarget.frozen).toMatchObject({
-      recipients: [{ disposition: "stale" }],
-    });
-    expect(view.frames.at(-1)?.entity).toMatchObject({ ciOutcomeHandoff: null });
-  });
+  it.each(["before enqueue", "queued"] as const)(
+    "native CI disconnect during App suspension retires the recipient (%s)",
+    async (timing) => {
+      const { disconnectRemoteForgeAutomation } =
+        await import("@/server/integrations/forge/automation");
+      const f = await pinnedFixture("github", { appReader: true });
+      await f.activate();
+      mockAppMint();
+      const { ci } = machine();
+      await f.demand();
+      const claim = await f.claim();
+      f.replies.push(inventory("failure"));
+      await ci.complete(claim, await ci.run(claim));
+      const ref = { accountId, projectId: f.projectId, remoteId: f.remoteId };
+      const grant = await prepareForgeRemoteAuthority(f.db, ref);
+      if (grant?.anchor.kind !== "github_app") throw Error("missing original App");
+      const view = await watchCi(f);
+      expect(view.initial?.ciOutcomeHandoff?.stage).toBe("sending");
+      if (timing === "queued") await machine().drain();
+      await writer.query(
+        "delete from account_integration_projects where account_integration_id=$1",
+        [f.baseline.integrationId],
+      );
+      await writer.query(
+        "update account_integrations set config=jsonb_set(config,'{suspendedAt}',to_jsonb(now())) where id='99'",
+      );
+      expect(await prepareForgeRemoteAuthority(f.db, ref)).toBeNull();
+      const frames: string[] = [];
+      const [item] = (await f.db.select().from(pendingAgentInputs)).filter(
+        (i) => i.integrationDeliveryId,
+      );
+      if (timing === "queued") {
+        if (!item) throw Error("missing queued recipient");
+        await f.db.insert(pendingAgentInputs).values({
+          id: ulid(),
+          taskId: f.taskId,
+          targetAgentId: item.targetAgentId,
+          kind: "review_notice",
+          payload: "next coordinator message",
+          createdAt: new Date(item.createdAt.getTime() + 1),
+        });
+        await expect(dispatchMachineInput(f, item, undefined, false, frames)).rejects.toThrow(
+          "installation_temporarily_unavailable",
+        );
+        expect(frames).toEqual([]);
+      } else {
+        expect(item).toBeUndefined();
+        await machine().drain();
+        expect(await f.db.select().from(pendingAgentInputs)).toHaveLength(0);
+      }
+      expect(await f.db.select().from(integrationInboxDeliveries)).toMatchObject([
+        { status: "pending" },
+      ]);
+      const result = await disconnectRemoteForgeAutomation(
+        f.db,
+        { ...ref, expectedEpoch: grant.activationEpoch },
+        actorUserId,
+      );
+      expect(result.epoch).not.toBe(grant.activationEpoch);
+      if (item)
+        expect(await dispatchMachineInput(f, item, undefined, false, frames)).toBeUndefined();
+      else {
+        await machine().drain();
+        expect(await f.db.select().from(pendingAgentInputs)).toHaveLength(0);
+      }
+      expect(frames).toEqual(timing === "queued" ? ["next coordinator message"] : []);
+      expect(await f.db.select().from(integrationInboxDeliveries)).toMatchObject([
+        { status: "settled", decision: "ignored" },
+      ]);
+      expect((await f.db.select().from(integrationInbox))[0]?.accessTarget.frozen).toMatchObject({
+        recipients: [{ disposition: "stale" }],
+      });
+      expect(view.frames.at(-1)?.entity).toMatchObject({ ciOutcomeHandoff: null });
+    },
+  );
   it.each(["refresh", "reconnect", "remove"] as const)(
     "native CI App grant after %s",
     async (change) => {
