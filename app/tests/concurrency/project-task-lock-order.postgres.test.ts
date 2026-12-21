@@ -13,6 +13,7 @@ import {
   scaffoldCollabChildAdmission,
   mcpTaskState,
   childStatusEffects,
+  createValidatorTopology,
 } from "../helpers/fixtures";
 import { seedMemoryStageFixture, stagedWrite } from "../helpers/memory-stage-postgres";
 import { publishTaskEntitySources } from "@/server/engine/user-signals";
@@ -108,13 +109,19 @@ import { seedSubmittedResult, seedSubmittedGoalChildResult } from "../helpers/re
 import { withTaskExecutionPolicy, taskCreationPolicy } from "@/lib/task-policy";
 import { requestResultChanges } from "@/server/engine/results/review";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
+import { requestTaskReplanning } from "@/server/engine/replanning";
+import { releaseApprovedPlan } from "@/server/engine/plan";
+import { seedValidationRound } from "../helpers/validation-v2-schema";
 import { lockTaskBatch } from "@/server/task-state/task-batch-locks";
 import { GENERAL_DOCUMENT_KIND_NAME } from "@/lib/document-markdown";
 import { createDocumentAsHuman } from "@/server/engine/documents";
 import { grantDocumentAttachmentAsHuman } from "@/server/engine/document-attachments";
 import { taskRouter } from "@/server/trpc/routers/task";
 import { createHash } from "node:crypto";
-import { formatGoalChildStatusNotice } from "@/server/engine/messages";
+import {
+  formatAskChildReplanPhaseRefusal,
+  formatGoalChildStatusNotice,
+} from "@/server/engine/messages";
 import { cancelCreatedTask } from "@/server/engine/task-cancel";
 import {
   reportGoalQuestionNotice,
@@ -2659,6 +2666,187 @@ describePostgres("goal child lock order", () => {
           [destination.projectId],
         ),
       ).toEqual([{ document_id: cited.documentId, agent_access: "edit" }]);
+    },
+  );
+
+  /** A child executing an approved Plan whose submitted Result is under a live validation round. */
+  async function reviewedChildUnderValidation(child: ScaffoldResult) {
+    const planId = ulid();
+    await installExactCurrentPlanSnapshot(seeder.db, {
+      taskId: child.taskId,
+      planId,
+      content: "Original plan",
+      approvalStatus: "approved",
+    });
+    await releaseApprovedPlan(seeder.db, { taskId: child.taskId });
+    await updateTaskPolicy(seeder.db, child.taskId, {
+      deliveryCode: "not_required",
+      resultRequirement: "required",
+    });
+    const submitted = await commitResultSubmission(seeder.db, {
+      taskId: child.taskId,
+      projectId: child.projectId,
+      coordinatorAgentId: child.coordinator.id,
+      executionGeneration: 0,
+      expectedCycle: 1,
+      request: { commandId: ulid(), summary: "Reviewed evidence", include: [] },
+      repository: null,
+    });
+    const topology = await createValidatorTopology(seeder.db, child, { count: 1 });
+    const validator = topology.validators[0];
+    if (!validator) throw new Error("validator fixture missing");
+    const round = await seedValidationRound(seeder.db, child, {
+      target: {
+        targetKind: "result",
+        resultId: submitted.resultId,
+        attemptId: submitted.attemptId,
+      },
+      passes: [
+        {
+          kind: "result",
+          status: "running",
+          requestedRoleId: validator.roleId,
+          requestedRoleSlug: validator.roleName,
+          purpose: "fresh",
+          isReverification: false,
+          requesterKind: "system",
+          validatorAgentId: validator.agent.id,
+        },
+      ],
+    });
+    return { planId, roundId: round.roundId };
+  }
+
+  it.each([
+    ["goalie", "ask_child"],
+    ["goalie", "browser Replan"],
+    ["collab", "ask_child"],
+    ["collab", "browser Replan"],
+  ] as const)(
+    "registered %s ask_child(return_to_planning) racing a browser Replan of its child: the first queued (%s) applies alone",
+    async (parentKind, first) => {
+      let parent: ScaffoldResult;
+      let child: ScaffoldResult;
+      let session: ResolvedMcpSession;
+      let content = "Rework the Plan around the new API.";
+      if (parentKind === "goalie") {
+        parent = await scaffoldTask(seeder.db, {
+          withWorker: false,
+          taskNumber: nextTaskNumber++,
+          taskSlug: "replan-goal",
+        });
+        await updateTaskPolicy(seeder.db, parent.taskId, { kind: "goal" });
+        child = await scaffoldTask(seeder.db, {
+          accountId: parent.accountId,
+          userId: parent.userId,
+          withWorker: false,
+          taskNumber: nextTaskNumber++,
+          taskSlug: "replan-goal-child",
+          taskStatus: "planning",
+          coordinatorState: "idle",
+        });
+        await updateTaskPolicy(seeder.db, child.taskId, {
+          projectId: parent.projectId,
+          goalTaskId: parent.taskId,
+          parentTaskId: parent.taskId,
+          relatedTaskId: parent.taskId,
+        });
+        child.projectId = parent.projectId;
+        child.projectSlug = parent.projectSlug;
+        session = buildMcpSession(parent, "coordinator", {
+          taskKind: "goal",
+          isGoalie: true,
+          scopeTaskId: parent.taskId,
+        });
+      } else {
+        const f = await scaffoldCollabChildAdmission(seeder.db, false, true);
+        parent = f.parent;
+        child = f.child;
+        session = f.session;
+        // The cited document's owner joins the collab's ordered owner batch.
+        content = `${(await citedCollabDocument(parent)).citation} and rework the Plan.`;
+      }
+      const { planId, roundId } = await reviewedChildUnderValidation(child);
+      const actor = await caseSession(`${parentKind} ask_child replan`);
+      const browser = await caseSession(`${parentKind} browser replan`);
+      const holder = await caseSession(`${parentKind} child holder`);
+      const before = await deadlockCount(env, [actor, browser, holder]);
+      await holder.query("BEGIN");
+      await holder.query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE", [child.taskId]);
+      const ask = () =>
+        registeredCall(actor, session, "ask_child", {
+          ref: formatTaskRef(child.projectSlug, child.taskNumber),
+          content,
+          return_to_planning: true,
+        });
+      const replan = () =>
+        requestTaskReplanning(browser.db, {
+          taskId: child.taskId,
+          projectId: child.projectId,
+          planId,
+          userId: child.userId,
+          commandId: ulid(),
+          instructions: "Replace the reviewed Plan",
+        });
+      let asked: ReturnType<typeof ask> | undefined;
+      let replanned: ReturnType<typeof replan> | undefined;
+      const pending: Promise<object>[] = [];
+      try {
+        // The first contender queues on the child's task row before the second starts.
+        if (first === "ask_child") {
+          asked = ask();
+          pending.push(asked);
+          void Promise.allSettled([asked]);
+          expect(await env.waitUntilBlocked(actor, { operation: asked })).toEqual([holder.pid]);
+          replanned = replan();
+        } else {
+          replanned = replan();
+          pending.push(replanned);
+          void Promise.allSettled([replanned]);
+          expect(await env.waitUntilBlocked(browser, { operation: replanned })).toEqual([
+            holder.pid,
+          ]);
+          asked = ask();
+        }
+        pending.push(first === "ask_child" ? replanned : asked);
+        void Promise.allSettled(pending);
+        await env.waitUntilBlockedBy([actor, browser], holder);
+      } finally {
+        await holder.query("COMMIT");
+        await Promise.allSettled(pending);
+      }
+      const askApplied = first === "ask_child";
+      const askResponse = await asked;
+      expect(askResponse.error).toBeUndefined();
+      if (askApplied) {
+        expect(askResponse.result?.isError, askResponse.result?.content[0]?.text).not.toBe(true);
+        await expect(replanned).rejects.toThrow(/The executing Plan changed|no longer the current/);
+      } else {
+        await expect(replanned).resolves.toMatchObject({ ok: true });
+        expect(askResponse.result?.isError).toBe(true);
+        expect(askResponse.result?.content[0]?.text).toBe(
+          `error: ${formatAskChildReplanPhaseRefusal("plan")}`,
+        );
+      }
+      expect(await deadlockCount(env, [actor, browser, holder])).toBe(before);
+      expect(
+        await env.readCommitted<{ source: string }>(
+          "SELECT source FROM events WHERE task_id=$1 AND event_type='TaskReplanningRequested'",
+          [child.taskId],
+        ),
+      ).toEqual([{ source: askApplied ? "agent" : "user" }]);
+      expect(
+        await env.readCommitted<{ count: string }>(
+          "SELECT count(*)::text AS count FROM todos WHERE task_id=$1 AND kind='question'",
+          [child.taskId],
+        ),
+      ).toEqual([{ count: askApplied ? "1" : "0" }]);
+      expect(
+        await env.readCommitted("SELECT status FROM validation_rounds WHERE id=$1", [roundId]),
+      ).toEqual([{ status: "cancelled" }]);
+      expect(
+        await env.readCommitted("SELECT phase FROM task_states WHERE task_id=$1", [child.taskId]),
+      ).toEqual([{ phase: "plan" }]);
     },
   );
 

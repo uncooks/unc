@@ -206,6 +206,7 @@ import {
 } from "@/server/engine/validation-rounds";
 import { publishValidationCancellationOwnerTasks } from "@/server/engine/validation-cancellation-publication";
 import { buildPendingUserQuestionClosure } from "@/server/engine/plan-owner-closures";
+import { armQuestionMirrorSettlements } from "@/server/engine/question-mirror-settlement";
 import { resolveTaskRuntime } from "@/server/engine/runtime-pinning";
 import {
   publishAndDispatchArmedSpawns,
@@ -563,6 +564,11 @@ export async function mcpSubmitPlan(
                 },
               });
               await applyTaskOwnerMutations(tx, context.task, ownerMutations);
+              await armQuestionMirrorSettlements(tx, {
+                taskId: session.taskId,
+                cycle: context.state.cycle,
+                questionIds: questionClosure.todoClosures.map((closure) => closure.todoId),
+              });
               for (const notificationId of cancellation.pendingInputNotificationIds) {
                 await deleteExactUndeliveredValidationInput(tx, {
                   taskId: session.taskId,
@@ -2686,6 +2692,11 @@ export async function recordPlanRejection(
                 : []),
             ]),
       ]);
+      await armQuestionMirrorSettlements(tx, {
+        taskId: opts.taskId,
+        cycle: context.state.cycle,
+        questionIds: context.locked.questionClosure.todoClosures.map((closure) => closure.todoId),
+      });
       const coveredAttachmentNotices = await reserveHumanTextAttachmentNoticesInTransaction(
         tx,
         attachments,
@@ -3080,6 +3091,11 @@ async function recordPlanApprovalInBoundary(
           changes: { approvalStatus: "approved", updatedAt: now },
         },
       ]);
+      await armQuestionMirrorSettlements(tx, {
+        taskId: opts.taskId,
+        cycle: context.state.cycle,
+        questionIds: context.locked.questionClosure.todoClosures.map((closure) => closure.todoId),
+      });
       await settleFindingsOnPlanApproval(tx, { taskId: opts.taskId });
       let auditEvent: NonNullable<Awaited<ReturnType<typeof insertTaskEventRow>>> | null = null;
       if (opts.userId.length > 0) {

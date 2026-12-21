@@ -22,8 +22,12 @@ import { describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { requestTaskReplanning } from "@/server/engine/replanning";
-import { formatReplanningRequest } from "@/server/engine/messages/replanning";
+import {
+  formatParentReplanningRequest,
+  formatReplanningRequest,
+} from "@/server/engine/messages/replanning";
 import { replanningInstructionsSchema } from "@/lib/lifecycle-events";
+import { formatTaskRef } from "@/lib/unc-ref";
 import {
   agents,
   events,
@@ -140,6 +144,23 @@ describe("user replanning", () => {
     expect(message).toContain("2 open user questions cancelled; ask new questions if needed.");
     expect(message).not.toContain("rejected");
     expect(formatReplanningRequest("Keep the edits", 0, 0, true)).not.toContain("cancelled");
+  });
+
+  it("names the parent's question as the replanning reason", () => {
+    const parentRef = formatTaskRef("acme", 7);
+    const message = formatParentReplanningRequest(parentRef, 3, 2, 1);
+    expect(message.startsWith("The current plan was rejected. A new plan is needed.")).toBe(true);
+    expect(message).toContain(
+      "2 open todos from the rejected plan were cancelled; create todos for the replacement plan.",
+    );
+    expect(message).toContain("1 open user questions cancelled; ask new questions if needed.");
+    expect(message).toContain(
+      `Parent task (${parentRef}) instructions:\nAnswer its question #3; it explains what the replacement Plan must change.`,
+    );
+    expect(message).not.toContain("User instructions");
+    expect(formatParentReplanningRequest(parentRef, 3, 0, 0, true)).toContain(
+      "Return this follow-up to planning. Submit its first Plan in the current cycle.",
+    );
   });
 
   it.each([
