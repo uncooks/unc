@@ -699,6 +699,7 @@ describe("legacy parked resume", () => {
     "rotated",
     "provisional",
     "coordinator",
+    "adopt",
     "moved",
     "trailing",
     "notices",
@@ -843,6 +844,7 @@ describe("legacy parked resume", () => {
           "rotated",
           "provisional",
           "coordinator",
+          "adopt",
           "moved",
           "trailing",
           "notices",
@@ -935,7 +937,7 @@ describe("legacy parked resume", () => {
                   repository: { forgeRepoId: "17", repoUrl, provider: "github" as const },
                 },
                 codeTargetRemoteHeadSha: sha,
-                codeTargetAdoptFromSha: null,
+                codeTargetAdoptFromSha: mode === "adopt" ? sha : null,
                 codeTargetEpoch: 1,
               }),
         });
@@ -1144,7 +1146,7 @@ describe("legacy parked resume", () => {
             await sendWake();
             return;
           }
-          const coord = ["coordinator", "moved", "drift"].includes(mode);
+          const coord = ["coordinator", "adopt", "moved", "drift"].includes(mode);
           const target = coord ? f.coordinator.id : id;
           const branch = coord && mode !== "moved" ? "feature" : "task/worker";
           const prior = await parkOrdinary(
@@ -1236,7 +1238,7 @@ describe("legacy parked resume", () => {
           if (!request) throw new Error("Missing request");
           await sweepClaims(db);
           const [child] = await spawnChildren(db, f.taskId);
-          if (["pr-wrong", "moved", "trailing"].includes(mode)) {
+          if (["pr-wrong", "adopt", "moved", "trailing"].includes(mode)) {
             expect(child).toBeUndefined();
             const [unchanged] = await db.select().from(agents).where(eq(agents.id, target));
             expect(unchanged).toMatchObject({ turnIncarnationId: prior, executionRepo: snapshot });
