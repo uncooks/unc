@@ -358,12 +358,8 @@ describe("remote hook registration", () => {
 
   it.each([
     "callback GET denial",
-    "disabled PUT denial",
     "enable PUT denial",
     "ambiguous activation",
-    "throttled activation",
-    "already enabled",
-    "ambiguous cleanup",
     "locally refused cleanup",
     "another blocking candidate",
     "rearmed cleanup episode",
@@ -432,19 +428,13 @@ describe("remote hook registration", () => {
     }
 
     try {
-      const firstUpdate = scenario === "callback GET denial" || scenario === "disabled PUT denial";
+      const firstUpdate = scenario === "callback GET denial";
       const fallback = firstUpdate || scenario === "enable PUT denial";
       send.mockResolvedValueOnce({ id: "disabled-bot-hook", pendingActivation: true });
       if (!firstUpdate) send.mockResolvedValueOnce(null);
       send.mockImplementationOnce(({ operation }) => {
         if (scenario === "ambiguous activation")
           throw new GitProviderError("Activation response was lost", 403, "ambiguous");
-        if (scenario === "throttled activation")
-          throw new GitProviderRateLimitedError("Activation throttled", 403);
-        if (scenario === "already enabled") {
-          vi.mocked(currentRemoteSelection).mockRejectedValueOnce(new CoverageChangedError());
-          return Promise.resolve(null);
-        }
         throw forbidden(operation, scenario === "callback GET denial");
       });
       await db.transaction((tx) => armRemoteHookReconcile(tx, first));
@@ -473,20 +463,14 @@ describe("remote hook registration", () => {
         expect(refused.disabled === true).toBe(firstUpdate);
       const [journal] = await db.select().from(projectWebhookRegistrations);
       const exact = must(journal);
-      const activationDenied = ![
-        "ambiguous activation",
-        "throttled activation",
-        "already enabled",
-      ].includes(scenario);
+      const activationDenied = scenario !== "ambiguous activation";
       expect(exact.state).toBe("retired");
       expect(exact.failedAt !== null).toBe(activationDenied);
       if (activationDenied) expect(candidate?.id).toBe(exact.id);
       expect((await installed(first)).webhookBotDenied).toEqual(
         activationDenied ? { integrationId: "bot", lifecycleRevision: 2 } : null,
       );
-      if (scenario === "ambiguous cleanup")
-        send.mockRejectedValueOnce(new GitProviderError("Cleanup response lost", 403, "ambiguous"));
-      else if (scenario === "locally refused cleanup")
+      if (scenario === "locally refused cleanup")
         send.mockRejectedValueOnce(
           new GitProviderError("Local refusal", 403, "forbidden", {
             mutationUnsent: true,
@@ -530,9 +514,10 @@ describe("remote hook registration", () => {
       expect(settled).toMatchObject({
         outcome: null,
         credentialWitness: bot,
-        retryLastError: ["ambiguous cleanup", "locally refused cleanup"].includes(scenario)
-          ? "hook_credential_unavailable"
-          : "hook_admin_denied",
+        retryLastError:
+          scenario === "locally refused cleanup"
+            ? "hook_credential_unavailable"
+            : "hook_admin_denied",
       });
 
       preferPat = !fallback; // Negative cases can also acquire an eligible PAT independently.

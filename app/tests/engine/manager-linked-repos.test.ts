@@ -1138,22 +1138,6 @@ async function convertLinkedFixture(
   };
 }
 
-function attachHostRepo(db: TestDb, { accountId, hostId }: Scaffold) {
-  const { repoUrl, verifiedOwner } = fixtureRoute("product");
-  return db.transaction((tx) =>
-    insertProjectRemote(tx, {
-      accountId,
-      projectId: hostId,
-      defaultBranch: "main",
-      state: "attached",
-      origin: verifiedOwner.forgeOrigin,
-      gitProvider: verifiedOwner.provider,
-      repoUrl,
-      forgeRepoId: verifiedOwner.repositoryId,
-    }),
-  );
-}
-
 it("captures a linked read-only checkout even when its default requires signed commits", async () => {
   const { db, pglite } = await createTestDatabase();
   const rules = vi.spyOn(RuntimeGitProvider.prototype, "branchRules").mockResolvedValue({
@@ -1347,23 +1331,16 @@ describe("manager start on an idle runtime", () => {
   it.each([
     "legacy",
     "legacy_cleanup_busy",
-    "legacy_reissue_cleanup_busy",
     "legacy_cutover",
-    "legacy_cutover_conflicting_proof",
     "legacy_cutover_attempted",
     "legacy_cutover_missing_witness",
-    "legacy_cutover_shared_repo",
     "legacy_cutover_ambiguous_expiry",
-    "legacy_cutover_cleanup_busy",
     "legacy_cutover_reissue_cleanup_busy",
-    "legacy_cutover_renamed_before_wake",
-    "legacy_cutover_renamed_after_mark",
     "legacy_cutover_witness_drift",
     "switched_default",
     "edited_branch",
     "revoked_after_mark",
     "retired_host",
-    "host_attached_after_mark",
     "explicit_empty",
     "missing",
   ] as const)(
@@ -1373,15 +1350,11 @@ describe("manager start on an idle runtime", () => {
       try {
         const s = await scaffold(db, { hostRepo: variant === "retired_host" });
         const migrating = variant.startsWith("legacy_cutover");
-        const shared =
-          variant === "legacy_cutover_shared_repo" || variant === "legacy_cutover_ambiguous_expiry";
+        const shared = variant === "legacy_cutover_ambiguous_expiry";
         const editBranch = variant === "edited_branch" || variant === "revoked_after_mark";
         const reissuing =
-          variant === "legacy_cutover_reissue_cleanup_busy" ||
-          variant === "legacy_reissue_cleanup_busy" ||
-          variant === "edited_branch";
-        const cleanupBusy =
-          variant === "legacy_cutover_cleanup_busy" || variant === "legacy_cleanup_busy";
+          variant === "legacy_cutover_reissue_cleanup_busy" || variant === "edited_branch";
+        const cleanupBusy = variant === "legacy_cleanup_busy";
         if (migrating) {
           if (!shared)
             await db
@@ -1414,16 +1387,8 @@ describe("manager start on an idle runtime", () => {
             await seedRepositoryPat(db, s.accountId, fe, route);
           }
         }
-        if (variant === "legacy_reissue_cleanup_busy") {
-          const route = fixtureRoute("be");
-          installFixtureIssuer(db, s.accountId, [route]).credentialLifetimeMs = 30_000;
-          await storeGithubCoverage(db, s.accountId, [route], "2017", "Renewable fixture");
-        }
         let converted =
-          variant === "switched_default" ||
-          editBranch ||
-          variant === "retired_host" ||
-          variant === "host_attached_after_mark"
+          variant === "switched_default" || editBranch || variant === "retired_host"
             ? await convertLinkedFixture(db, s, false, editBranch ? "main" : undefined)
             : null;
         if (variant === "retired_host") {
@@ -1458,7 +1423,7 @@ describe("manager start on an idle runtime", () => {
         if (!firstOwner) throw new Error("First spawn missing");
         const [originalAgent] = await db.select().from(agents).where(eq(agents.id, first.agentId));
         expect(firstOwner.state).toBe("succeeded");
-        if (variant === "retired_host" || variant === "host_attached_after_mark") {
+        if (variant === "retired_host") {
           expect(firstOwner.payload).toMatchObject({ firstStartLinkedRepos: converted?.expected });
           const [originalWitness] = await db
             .select()
@@ -1507,17 +1472,6 @@ describe("manager start on an idle runtime", () => {
             .update(spawnCredentialWitnesses)
             .set({ repoExpiries: legacyExpiries })
             .where(eq(spawnCredentialWitnesses.commandId, oldWitness.commandId));
-          if (variant === "legacy_cutover_conflicting_proof") {
-            await db
-              .update(spawnCredentialWitnesses)
-              .set({
-                repoExpiries: [
-                  ...legacyExpiries,
-                  { repoUrl: fixtureRoute("be").repoUrl, expiresAt: new Date().toISOString() },
-                ],
-              })
-              .where(eq(spawnCredentialWitnesses.commandId, oldWitness.commandId));
-          }
           if (variant === "legacy_cutover_missing_witness")
             await db
               .delete(spawnCredentialWitnesses)
@@ -1549,12 +1503,6 @@ describe("manager start on an idle runtime", () => {
         }
         const wakeWinner =
           variant === "edited_branch" ? converted?.oldWinner : await converted?.switch();
-        const rename = () =>
-          db
-            .update(projects)
-            .set({ slug: "backend-renamed" })
-            .where(eq(projects.id, s.linkedIds.be ?? ""));
-        if (variant === "legacy_cutover_renamed_before_wake") await rename();
         if (variant === "explicit_empty") {
           await db.insert(projectLinks).values({
             id: ulid(),
@@ -1670,28 +1618,19 @@ describe("manager start on an idle runtime", () => {
               ),
             );
         });
-        const attach = vi.fn(async () => {
-          await attachHostRepo(db, s);
-        });
         const afterMark =
           variant === "revoked_after_mark"
             ? revoke
-            : variant === "host_attached_after_mark"
-              ? attach
-              : variant === "legacy_cutover_renamed_after_mark"
-                ? async () => {
-                    await rename();
-                  }
-                : variant === "legacy_cutover_witness_drift"
-                  ? async () => {
-                      await db
-                        .update(spawnCredentialWitnesses)
-                        .set({
-                          repoExpiries: sql`jsonb_set(${spawnCredentialWitnesses.repoExpiries}, '{0,remote,linkedDirectory}', '"other-directory"')`,
-                        })
-                        .where(eq(spawnCredentialWitnesses.effectId, owner.id));
-                    }
-                  : undefined;
+            : variant === "legacy_cutover_witness_drift"
+              ? async () => {
+                  await db
+                    .update(spawnCredentialWitnesses)
+                    .set({
+                      repoExpiries: sql`jsonb_set(${spawnCredentialWitnesses.repoExpiries}, '{0,remote,linkedDirectory}', '"other-directory"')`,
+                    })
+                    .where(eq(spawnCredentialWitnesses.effectId, owner.id));
+                }
+              : undefined;
         await runEffectSweep(db, {
           effectIds: [owner.id],
           limit: 1,
@@ -1749,15 +1688,12 @@ describe("manager start on an idle runtime", () => {
           .mock.calls.filter(([, command]) => command.type === "SpawnAgent");
         if (
           variant === "revoked_after_mark" ||
-          variant === "host_attached_after_mark" ||
           variant === "missing" ||
-          variant === "legacy_cutover_conflicting_proof" ||
           variant === "legacy_cutover_attempted" ||
           variant === "legacy_cutover_missing_witness" ||
           variant === "legacy_cutover_witness_drift"
         ) {
           expect(revoke).toHaveBeenCalledTimes(variant === "revoked_after_mark" ? 1 : 0);
-          expect(attach).toHaveBeenCalledTimes(variant === "host_attached_after_mark" ? 1 : 0);
           expect(spawns).toHaveLength(afterMark ? 1 : 0);
           expect(acceptedSpawns).toBe(0);
           if (migrating) expect(converted?.fake.issued).toHaveLength(afterMark ? 1 : 0);

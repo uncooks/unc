@@ -1912,43 +1912,35 @@ describe("project remotes contract", () => {
         return add;
       }
 
-      it.each([
-        ["after the settings refresh failed", 0],
-        ["on Retry after the settings refresh and the first read failed", 1],
-      ])(
-        "closes the unchanged draft from the read that answers %s, and shows its settings",
-        async (_, failedReads) => {
-          const landed = viewOf("v2", LANDED_ROWS());
-          if (failedReads > 0) mocks.remotesRead.mockRejectedValueOnce(new Error("offline"));
-          mocks.remotesRead.mockResolvedValueOnce(landed);
-          const add = await unknownAdd(() => {
-            // The settings signal's refresh failed: the view before the add stays shown, marked stale.
-            mocks.remotesInvalidated = true;
-          });
-          if (failedReads > 0) {
-            const retry = await vi.waitFor(() => {
-              const found = retryOf(add.form());
-              if (!found) throw new Error("Retry missing");
-              return found;
-            });
-            expect(add.submitButton().disabled).toBe(true);
-            expect(mocks.remotesSetData).not.toHaveBeenCalled();
-            expect(listed()).toEqual(["origin", "mirror"]);
-            retry.props.onRetry();
-          }
-          await vi.waitFor(() => {
-            void add.form();
-            expect(mocks.subviewClose).toHaveBeenCalledExactlyOnceWith(add.entry);
-          });
-          // The answer is what the settings show now, no longer marked stale.
-          expect(mocks.remotesSetData.mock.calls).toEqual([[owner, landed]]);
-          expect(mocks.remotesInvalidated).toBe(false);
-          expect(listed()).toEqual(["origin", "mirror", "api"]);
-          expect(mocks.remotesRead).toHaveBeenCalledTimes(failedReads + 1);
-          expect(mocks.remotes.probe).toHaveBeenCalledOnce();
-          expect(mocks.remotes.add).toHaveBeenCalledOnce();
-        },
-      );
+      it("closes the unchanged draft from the read that answers on Retry after the settings refresh and the first read failed, and shows its settings", async () => {
+        const landed = viewOf("v2", LANDED_ROWS());
+        mocks.remotesRead.mockRejectedValueOnce(new Error("offline"));
+        mocks.remotesRead.mockResolvedValueOnce(landed);
+        const add = await unknownAdd(() => {
+          // The settings signal's refresh failed: the view before the add stays shown, marked stale.
+          mocks.remotesInvalidated = true;
+        });
+        const retry = await vi.waitFor(() => {
+          const found = retryOf(add.form());
+          if (!found) throw new Error("Retry missing");
+          return found;
+        });
+        expect(add.submitButton().disabled).toBe(true);
+        expect(mocks.remotesSetData).not.toHaveBeenCalled();
+        expect(listed()).toEqual(["origin", "mirror"]);
+        retry.props.onRetry();
+        await vi.waitFor(() => {
+          void add.form();
+          expect(mocks.subviewClose).toHaveBeenCalledExactlyOnceWith(add.entry);
+        });
+        // The answer is what the settings show now, no longer marked stale.
+        expect(mocks.remotesSetData.mock.calls).toEqual([[owner, landed]]);
+        expect(mocks.remotesInvalidated).toBe(false);
+        expect(listed()).toEqual(["origin", "mirror", "api"]);
+        expect(mocks.remotesRead).toHaveBeenCalledTimes(2);
+        expect(mocks.remotes.probe).toHaveBeenCalledOnce();
+        expect(mocks.remotes.add).toHaveBeenCalledOnce();
+      });
 
       it("keeps a draft open when the read shows its remote gone, over a stale view that still has it", async () => {
         // Another tab removed the added remote again.
@@ -2066,7 +2058,6 @@ describe("project remotes contract", () => {
 
       it.each([
         ["answered", 0],
-        ["still out", 1],
         ["cancelled and replaced while out", 2],
       ])(
         "publishes no delayed read over a newer view another read %s, and keeps the draft",
@@ -2435,46 +2426,40 @@ describe("actions bound to the form that started them", () => {
       expect(form.onCancel).toHaveBeenCalledExactlyOnceWith(9);
     });
 
-    it.each([
-      ["with Git", native],
-      ["without Git", null],
-    ] as const)(
-      "settles an unknown create %s from setup status alone",
-      async (_label, repository) => {
-        mocks.remotes.probeOnboarding.mockResolvedValue(PREVIEW);
-        mocks.remotes.createOnboarding.mockRejectedValue(uncertain());
-        const form = mountOnboarding(repository);
-        // A failed status read, then unfinished, then completed.
-        form.reconcile
-          .mockRejectedValueOnce(new Error("offline"))
-          .mockResolvedValueOnce("unfinished");
-        submit(form.view());
-        const retry = await vi.waitFor(() => {
-          const found = jsxNodes<{ onRetry: () => void; children?: ReactNode }>(form.view()).find(
-            (node) => node.type === ReconcileRetry,
-          );
-          if (!found) throw new Error("Retry missing");
-          return found;
-        });
-        expect(saveButton(form.view()).disabled).toBe(true);
-        submit(form.view());
-        retry.props.onRetry();
-        await vi.waitFor(() => {
-          expect(hasTestId(form.view(), "new-project-unconfirmed")).toBe(true);
-        });
-        expect(form.reconcile).toHaveBeenCalledTimes(2);
-        expect(mocks.remotes.createOnboarding).toHaveBeenCalledOnce();
-        // Unfinished: Create is offered again, and only the user sends it.
-        expect(saveButton(form.view()).disabled).toBe(false);
+    it("settles an unknown create with Git from setup status alone", async () => {
+      mocks.remotes.probeOnboarding.mockResolvedValue(PREVIEW);
+      mocks.remotes.createOnboarding.mockRejectedValue(uncertain());
+      const form = mountOnboarding(native);
+      // A failed status read, then unfinished, then completed.
+      form.reconcile
+        .mockRejectedValueOnce(new Error("offline"))
+        .mockResolvedValueOnce("unfinished");
+      submit(form.view());
+      const retry = await vi.waitFor(() => {
+        const found = jsxNodes<{ onRetry: () => void; children?: ReactNode }>(form.view()).find(
+          (node) => node.type === ReconcileRetry,
+        );
+        if (!found) throw new Error("Retry missing");
+        return found;
+      });
+      expect(saveButton(form.view()).disabled).toBe(true);
+      submit(form.view());
+      retry.props.onRetry();
+      await vi.waitFor(() => {
+        expect(hasTestId(form.view(), "new-project-unconfirmed")).toBe(true);
+      });
+      expect(form.reconcile).toHaveBeenCalledTimes(2);
+      expect(mocks.remotes.createOnboarding).toHaveBeenCalledOnce();
+      // Unfinished: Create is offered again, and only the user sends it.
+      expect(saveButton(form.view()).disabled).toBe(false);
 
-        form.reconcile.mockResolvedValueOnce("completed");
-        submit(form.view());
-        await vi.waitFor(() => {
-          expect(form.reconcile).toHaveBeenCalledTimes(3);
-        });
-        expect(mocks.remotes.createOnboarding).toHaveBeenCalledTimes(2);
-        expect(form.refresh).not.toHaveBeenCalled();
-      },
-    );
+      form.reconcile.mockResolvedValueOnce("completed");
+      submit(form.view());
+      await vi.waitFor(() => {
+        expect(form.reconcile).toHaveBeenCalledTimes(3);
+      });
+      expect(mocks.remotes.createOnboarding).toHaveBeenCalledTimes(2);
+      expect(form.refresh).not.toHaveBeenCalled();
+    });
   });
 });

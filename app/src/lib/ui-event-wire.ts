@@ -139,6 +139,8 @@ export const systemInputKindEnum = z.enum([
   "task_notice",
   "finish_task_nudge",
   "validation_assignment",
+  "cross_task_question",
+  "cross_task_answer",
 ]);
 const taskStatusEnum = [
   "created",
@@ -699,6 +701,10 @@ export const controlEventShortSchema = z.discriminatedUnion("type", [
       senderUserId: z.string().optional(),
       todoSeq: z.number().int().optional(),
       body: z.string().optional(),
+      // Cross-task kinds only, which a client receives only after negotiating
+      // them (`UI_CROSS_TASK_KINDS_PARAM`).
+      recipientWire: z.string().optional(),
+      peerProjectId: z.string().optional(),
       integration: integrationInputPresentationWireSchema.optional(),
     })
     .strict(),
@@ -1329,7 +1335,37 @@ export const UI_WIRE_EVENT_TAIL_PARAM = "tail";
  * batch if a survey carries execution fields they do not recognize. */
 export const UI_BOUND_FEEDBACK_PARAM = "boundFeedback";
 
+/** Opt in on both journal transports to the cross-task `SystemInput` kinds. */
+export const UI_CROSS_TASK_KINDS_PARAM = "crossTaskKinds";
+
+/** Every wire capability this client requests, as query params. */
+export const UI_WIRE_CAPABILITY_PARAMS = {
+  [UI_BOUND_FEEDBACK_PARAM]: "1",
+  [UI_CROSS_TASK_KINDS_PARAM]: "1",
+} as const;
+
+/** The capability params the warm-up response applied, comma-separated. */
+export const UI_WIRE_CAPABILITIES_HEADER = "X-Unc-Wire-Capabilities";
+
 export const UI_RESUME_HORIZON_HEADER = "X-Unc-Resume-Horizon";
+
+/** Capability names from the warm-up header; empty when absent. */
+export function parseWireCapabilities(value: string | null): string[] {
+  return value ? value.split(",").filter(Boolean) : [];
+}
+
+/**
+ * A server that applied fewer capabilities than requested omitted rows, so its
+ * horizon does not cover this client's journal: resume from the old cursor.
+ */
+export function certifiedHorizon(
+  horizon: string | null,
+  applied: readonly string[],
+): string | null {
+  return Object.keys(UI_WIRE_CAPABILITY_PARAMS).every((name) => applied.includes(name))
+    ? horizon
+    : null;
+}
 
 /**
  * The replay marker's fields.
@@ -1342,6 +1378,8 @@ export interface UiReplayCompleteFields {
   horizon: string | null;
   head: string | null;
   resync: boolean;
+  /** The capability params the replay applied. */
+  capabilities: string[];
 }
 
 export function parseUiReplayComplete(frame: JsonValue): UiReplayCompleteFields | null {
@@ -1352,6 +1390,9 @@ export function parseUiReplayComplete(frame: JsonValue): UiReplayCompleteFields 
     horizon: cursor(frame.horizon),
     head: cursor(frame.head),
     resync: frame.resync === true,
+    capabilities: Array.isArray(frame.capabilities)
+      ? frame.capabilities.filter((name): name is string => typeof name === "string")
+      : [],
   };
 }
 

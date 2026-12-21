@@ -34,6 +34,7 @@ import {
   isUiReplayComplete,
   parseUiReplayComplete,
   parseUiEventBatchMessage,
+  UI_WIRE_CAPABILITIES_HEADER,
   type UiEventWire,
 } from "@/lib/ui-event-wire";
 import { isJsonObject, type JsonObject, type JsonValue } from "@/lib/json-value";
@@ -2588,6 +2589,92 @@ describe("UI WebSocket /ws/ui", () => {
       await append();
       await settle();
       for (const { check, live } of viewers) check(live());
+    } finally {
+      for (const ws of sockets) ws.close();
+      await close();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("negotiates cross-task kinds on HTTP warm-up, replay and live sockets and echoes the applied capabilities", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const { port, close, settle } = await startUiWsTestServer();
+    const sockets: WebSocket[] = [];
+    try {
+      const { taskId, agentA, cookie } = await seedCatchUpFixture(port, "crosstask");
+      const append = async (body: string) => {
+        await appendTaskEvent(db, {
+          taskId,
+          agentId: agentA,
+          eventType: "SystemInput",
+          source: "system",
+          payload: {
+            type: "SystemInput",
+            kind: "cross_task_answer",
+            text: body,
+            senderWire: "child #2",
+            todoSeq: 1,
+            body,
+            peerProjectId: "linked-project",
+          },
+        });
+        await appendTaskEvent(db, { taskId, ...userChat(`sibling of ${body}`) });
+      };
+      const kinds = (frames: string[]) =>
+        wireEventsFromFrames(frames).flatMap((event) =>
+          event.payload.type === "SystemInput"
+            ? [event.payload.kind]
+            : event.payload.type === "UserChat"
+              ? ["chat"]
+              : [],
+        );
+      await append("replayed");
+      const { GET } = await import("@/app/api/task-events/[taskId]/route");
+      const viewers = [];
+      for (const [params, applied] of [
+        ["", []],
+        ["&boundFeedback=1", ["boundFeedback"]],
+        ["&boundFeedback=1&crossTaskKinds=1", ["boundFeedback", "crossTaskKinds"]],
+      ] as const) {
+        const expected = (applied as readonly string[]).includes("crossTaskKinds")
+          ? ["cross_task_answer", "chat"]
+          : ["chat"];
+        const res = await GET(
+          new Request(`http://localhost/api/task-events/${taskId}?verbose=0${params}`, {
+            headers: { cookie },
+          }),
+          { params: Promise.resolve({ taskId }) },
+        );
+        expect(res.headers.get(UI_WIRE_CAPABILITIES_HEADER)).toBe(applied.join(","));
+        expect(kinds([await res.text()])).toEqual(expected);
+        const ws = new WebSocket(
+          `ws://127.0.0.1:${String(port)}/ws/ui?taskId=${encodeURIComponent(taskId)}&verbose=0${params}`,
+          { headers: { Origin: resolvePublicOrigin(), Cookie: cookie } },
+        );
+        sockets.push(ws);
+        const replay = recordFrames(ws);
+        await new Promise<void>((resolve, reject) => {
+          ws.once("open", resolve);
+          ws.once("error", reject);
+        });
+        await settle();
+        const frames = replay();
+        expect(kinds(frames)).toEqual(expected);
+        const marker = must(
+          parseUiReplayComplete(
+            must(
+              frames.map((frame) => JSON.parse(frame) as JsonValue).find(isUiReplayComplete),
+              "marker",
+            ),
+          ),
+          "marker fields",
+        );
+        expect(marker.capabilities).toEqual(applied);
+        viewers.push({ expected, live: recordFrames(ws) });
+      }
+      await append("live");
+      await settle();
+      for (const { expected, live } of viewers) expect(kinds(live())).toEqual(expected);
     } finally {
       for (const ws of sockets) ws.close();
       await close();

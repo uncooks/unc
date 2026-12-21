@@ -10,6 +10,7 @@ import type { CommandReconciliation, CommandEvidence } from "@/lib/command-recon
 import { jsonValueSchema } from "@/lib/json-value";
 import {
   parseUiEventBatchMessage,
+  UI_WIRE_CAPABILITY_PARAMS,
   UI_WIRE_EVENT_TAIL_PARAM,
   type UiEventWire,
 } from "@/lib/ui-event-wire";
@@ -103,7 +104,10 @@ export function commandEvidenceEventsUrl(
   eventId: string | null,
   verbose: boolean,
 ): string {
-  const params = new URLSearchParams({ verbose: verbose ? "1" : "0" });
+  const params = new URLSearchParams({
+    verbose: verbose ? "1" : "0",
+    ...UI_WIRE_CAPABILITY_PARAMS,
+  });
   if (eventId) {
     params.set(UI_WIRE_EVENT_TAIL_PARAM, "1");
     params.set("after", eventId.slice(0, -1));

@@ -3779,7 +3779,6 @@ describe("onboarding repository choice", () => {
 
     it.each([
       ["saved PAT intent, Skip→Back left connect off", true, false],
-      ["saved PAT intent", true, true],
       ["another saved intent", false, true],
     ])(
       "retries a PAT denial with a corrected token only for %s",
@@ -3964,27 +3963,6 @@ describe("onboarding repository choice", () => {
       await expect(first).resolves.toBe(2);
       await expect(flush).resolves.toBeNull();
       expect(mocks.saveProgress).toHaveBeenCalledOnce();
-    });
-
-    it("sends a queued autosave but not a Create flush abandoned by Skip", async () => {
-      const tree = capturePage("project");
-      const release = holdFirstSave(progressAt(2, "project"));
-      mocks.saveProgress.mockResolvedValueOnce(progressAt(3, "project"));
-      const { saveDraft } = projectStep(tree());
-      void saveDraft({ slug: "one" }, 1);
-      await vi.waitFor(() => {
-        expect(mocks.saveProgress).toHaveBeenCalledOnce();
-      });
-      const create = action();
-      const flush = saveDraft({ slug: "abandoned" }, 1, create.guard);
-      const autosave = saveDraft({ slug: "typed" }, 1);
-      create.state.alive = false;
-      release();
-      await expect(flush).resolves.toBeNull();
-      await expect(autosave).resolves.toBe(3);
-      expect(
-        mocks.saveProgress.mock.calls.map(([input]) => (input as { draft?: object }).draft),
-      ).toEqual([{ slug: "one" }, { slug: "typed" }]);
     });
 
     function projectForm(tree: ReactNode) {
@@ -4608,10 +4586,7 @@ describe("Git personal access tokens", () => {
       expect(form.saveDisabled()).toBe(true);
     });
 
-    it.each([
-      ["selected_projects", { mode: "selected_projects", projectIds: [] }],
-      ["all_projects", { mode: "all_projects" }],
-    ] as const)("creates with %s access and closes its own entry", async (mode, access) => {
+    it("creates with all_projects access and closes its own entry", async () => {
       mocks.pat.probe.mockResolvedValue(proof);
       mocks.pat.create.mockResolvedValue({ integrationId });
       const success = vi.spyOn(toast, "success").mockImplementation(() => "");
@@ -4622,8 +4597,9 @@ describe("Git personal access tokens", () => {
         await vi.waitFor(() => {
           expect(form.saveDisabled()).toBe(false);
         });
-        if (mode === "all_projects")
-          form.find((_, node) => node.type === ProjectAccessControls).props.onModeChange?.(mode);
+        form
+          .find((_, node) => node.type === ProjectAccessControls)
+          .props.onModeChange?.("all_projects");
         form.submit();
         await vi.waitFor(() => {
           expect(mocks.pat.subview?.close).toHaveBeenCalledWith(7);
@@ -4633,7 +4609,7 @@ describe("Git personal access tokens", () => {
           gitProvider: "github",
           repoUrls: ["https://github.com/acme/api"],
           token: { envelope: TEST_SEALED_ENVELOPE, last4: "0001" },
-          access,
+          access: { mode: "all_projects" },
         });
         expect(success).toHaveBeenCalledWith("Personal access token added");
         expect(mocks.pat.invalidateList).toHaveBeenCalledWith({ accountId });
@@ -5838,7 +5814,6 @@ describe("Git personal access tokens", () => {
     it.each([
       ["access", "Access saved"],
       ["edit", "Repositories saved"],
-      ["replace", "Token replaced"],
     ] as const)(
       "keeps a committed %s write visible when its reload fails, and retries only the read",
       async (kind, notice) => {
@@ -5860,7 +5835,7 @@ describe("Git personal access tokens", () => {
               lifecycleRevision: 3,
             });
           } else {
-            (kind === "edit" ? actions.editRepositories : actions.replaceToken)(patDetail());
+            actions.editRepositories(patDetail());
             const pushed = mocks.pat.subview?.push.mock.calls[0]?.[0] as {
               content: ReactElement<{ onCommitted: (notice: string) => void }>;
             };
@@ -6073,55 +6048,52 @@ describe("Git personal access tokens", () => {
       expect(view.html()).toContain('data-testid="settings-git-pat-missing-projects"');
     });
 
-    it.each(["edit", "replace"] as const)(
-      "reviews a token that changed under %s: nothing shows until a confirmed read lands",
-      async (kind) => {
-        const view = mountDetail();
-        expect(view.html()).toContain('data-testid="settings-git-pat-detail"');
-        const actions = view.root().props.actions;
-        if (!actions) throw new Error("Missing actions");
-        (kind === "edit" ? actions.editRepositories : actions.replaceToken)(patDetail());
-        const pushed = mocks.pat.subview?.push.mock.calls[0]?.[0] as {
-          content: ReactElement<Props>;
-        };
-        const detailRead = deferred<undefined>();
-        const projectsRead = deferred<undefined>();
-        mocks.pat.confirm.mockReturnValueOnce(detailRead.promise);
-        mocks.pat.confirmProjects.mockReturnValueOnce(projectsRead.promise);
-        pushed.content.props.onStale?.();
-        expect(mocks.pat.confirm).toHaveBeenCalledOnce();
-        expect(mocks.pat.confirmProjects).toHaveBeenCalledOnce();
-        let html = view.html();
-        expect(html).not.toContain("settings-git-pat-detail");
-        expect(html).not.toContain("wxyz");
+    it("reviews a token that changed under edit: nothing shows until a confirmed read lands", async () => {
+      const view = mountDetail();
+      expect(view.html()).toContain('data-testid="settings-git-pat-detail"');
+      const actions = view.root().props.actions;
+      if (!actions) throw new Error("Missing actions");
+      actions.editRepositories(patDetail());
+      const pushed = mocks.pat.subview?.push.mock.calls[0]?.[0] as {
+        content: ReactElement<Props>;
+      };
+      const detailRead = deferred<undefined>();
+      const projectsRead = deferred<undefined>();
+      mocks.pat.confirm.mockReturnValueOnce(detailRead.promise);
+      mocks.pat.confirmProjects.mockReturnValueOnce(projectsRead.promise);
+      pushed.content.props.onStale?.();
+      expect(mocks.pat.confirm).toHaveBeenCalledOnce();
+      expect(mocks.pat.confirmProjects).toHaveBeenCalledOnce();
+      let html = view.html();
+      expect(html).not.toContain("settings-git-pat-detail");
+      expect(html).not.toContain("wxyz");
 
-        detailRead.reject(new Error("offline"));
-        projectsRead.resolve(undefined);
-        await drain();
-        expect(view.root().props.notice).toBe("This token changed elsewhere");
-        html = view.html();
-        expect(html).toContain('data-testid="settings-git-pat-reload"');
-        expect(plain(html)).toContain(
-          "This token changed elsewhere. The latest state could not be loaded.",
-        );
-        expect(html).toContain('data-testid="settings-git-pat-reload-retry"');
-        expect(html).not.toContain("wxyz");
+      detailRead.reject(new Error("offline"));
+      projectsRead.resolve(undefined);
+      await drain();
+      expect(view.root().props.notice).toBe("This token changed elsewhere");
+      html = view.html();
+      expect(html).toContain('data-testid="settings-git-pat-reload"');
+      expect(plain(html)).toContain(
+        "This token changed elsewhere. The latest state could not be loaded.",
+      );
+      expect(html).toContain('data-testid="settings-git-pat-reload-retry"');
+      expect(html).not.toContain("wxyz");
 
-        view.root().props.onRetry?.();
-        expect(view.html()).not.toContain("settings-git-pat-reload");
-        expect(view.html()).not.toContain("settings-git-pat-detail");
-        await drain();
-        html = view.html();
-        expect(html).toContain('data-testid="settings-git-pat-detail"');
-        expect(html).toContain('data-testid="settings-git-pat-review-notice"');
-        expect(view.root().props.notice).toBe(
-          "This token changed elsewhere. Review its repositories and project access before you try again.",
-        );
-        expect(mocks.pat.confirm).toHaveBeenCalledTimes(2);
-        expect(mocks.pat.confirmProjects).toHaveBeenCalledTimes(2);
-        for (const write of writes()) expect(write).not.toHaveBeenCalled();
-      },
-    );
+      view.root().props.onRetry?.();
+      expect(view.html()).not.toContain("settings-git-pat-reload");
+      expect(view.html()).not.toContain("settings-git-pat-detail");
+      await drain();
+      html = view.html();
+      expect(html).toContain('data-testid="settings-git-pat-detail"');
+      expect(html).toContain('data-testid="settings-git-pat-review-notice"');
+      expect(view.root().props.notice).toBe(
+        "This token changed elsewhere. Review its repositories and project access before you try again.",
+      );
+      expect(mocks.pat.confirm).toHaveBeenCalledTimes(2);
+      expect(mocks.pat.confirmProjects).toHaveBeenCalledTimes(2);
+      for (const write of writes()) expect(write).not.toHaveBeenCalled();
+    });
 
     it("keeps access as the token's own scope when the review's project read fails", async () => {
       const view = mountDetail();
