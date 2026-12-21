@@ -5214,6 +5214,60 @@ describe("ask_child parent-to-child questions", () => {
       },
     );
 
+    it("withdraws the parent's notice when a Plan submission overtakes the parent's answer", async () => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const { goal, child } = await goalWithDirectChild(db, {
+          childPlanning: true,
+          childCoordState: "idle",
+        });
+        const session = childCoordSession(goal, child);
+        const question = await mcpAskUser(db, session, {
+          user: "testuser",
+          questions: [{ content: "Which index?" }],
+        });
+        await flushBackgroundWork();
+        const [mirror] = await db
+          .select()
+          .from(todos)
+          .where(and(eq(todos.taskId, goal.taskId), eq(todos.linkedTodoId, question.todoId)));
+        if (!mirror) throw new Error("missing mirror");
+        const notices = () =>
+          db
+            .select({ id: pendingAgentInputs.id })
+            .from(pendingAgentInputs)
+            .where(eq(pendingAgentInputs.refId, `goal-child-question:${question.todoId}`));
+        // The answer commits on the parent; its propagation to the child has not run yet.
+        vi.mocked(propagateGoalieAnswerToChild).mockRejectedValueOnce(
+          new Error("child write unavailable"),
+        );
+        await mcpAnswerQuestion(db, goalieSession(goal), { id: mirror.seq, answer: "Use btree" });
+        await flushBackgroundWork();
+        expect(await notices()).toHaveLength(1);
+
+        await mcpSubmitPlan(db, session, "Plan A", { commandId: ulid() });
+        await flushBackgroundWork();
+        const settlements = await db
+          .select({ id: taskEffects.id })
+          .from(taskEffects)
+          .where(
+            sql`${taskEffects.payload}->>'repairKey' = ${questionMirrorSettlementRepairKey(question.todoId)}`,
+          );
+        expect(settlements).toHaveLength(1);
+        await runEffectSweep(db, { effectIds: settlements.map((effect) => effect.id) });
+        expect(await notices()).toEqual([]);
+        expect((await db.select().from(todos).where(eq(todos.id, mirror.id)))[0]).toMatchObject({
+          completed: true,
+          resolution: "Use btree",
+        });
+        expect(
+          (await db.select().from(todos).where(eq(todos.id, question.todoId)))[0]?.resolution,
+        ).not.toBe("Use btree");
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    });
+
     /** Every row a refused return_to_planning could have written, on both tasks. */
     async function replanSnapshot(db: TestDb, parentTaskId: string, childTaskId: string) {
       const taskIds = [parentTaskId, childTaskId];

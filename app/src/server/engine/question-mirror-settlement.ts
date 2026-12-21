@@ -1,12 +1,12 @@
 // A Plan submission, Plan decision or Return to planning cancels a child's
-// pending user questions while holding only the child. A parent-routed
-// question has an open mirror and notice on the parent; this effect commits
-// with the cancellation, then takes the parent-first entry and settles them
-// as an answer would.
-import { and, eq, inArray } from "drizzle-orm";
+// pending user questions without holding the parent-child settlement entry.
+// A parent-routed question can leave an open mirror or a pending notice on the
+// parent; this effect commits with the cancellation, then takes the entry in
+// parent-first order and settles them as an answer would.
+import { and, eq, exists, inArray, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { AppDb } from "@/server/db/client";
-import { tasks, todos } from "@/server/db/schema";
+import { pendingAgentInputs, tasks, todos } from "@/server/db/schema";
 import { withNotificationPublicationTransaction } from "@/server/notifications/notifications";
 import {
   armOriginKeyEffects,
@@ -32,8 +32,10 @@ export function parseQuestionMirrorSettlementRepairKey(repairKey: string): strin
 }
 
 /**
- * Arm one settlement per cancelled question whose parent mirror is still open.
- * The caller holds the child and cancels these questions in this transaction.
+ * Arm one settlement per cancelled question whose parent mirror is still open
+ * or whose notice is still pending; a parent answer that the cancellation
+ * overtook leaves the notice behind. The caller cancels these questions in
+ * this transaction.
  */
 export async function armQuestionMirrorSettlements(
   tx: Tx,
@@ -51,20 +53,29 @@ export async function armQuestionMirrorSettlements(
   const questions = await tx
     .select({ id: todos.id })
     .from(todos)
-    .innerJoin(
-      mirror,
-      and(
-        eq(mirror.id, todos.linkedTodoId),
-        eq(mirror.taskId, parentTaskId),
-        eq(mirror.completed, false),
-      ),
-    )
+    .innerJoin(mirror, and(eq(mirror.id, todos.linkedTodoId), eq(mirror.taskId, parentTaskId)))
     .where(
       and(
         eq(todos.taskId, input.taskId),
         eq(todos.kind, "question"),
         eq(todos.targetType, "user"),
         inArray(todos.id, [...input.questionIds]),
+        or(
+          eq(mirror.completed, false),
+          exists(
+            tx
+              .select({ id: pendingAgentInputs.id })
+              .from(pendingAgentInputs)
+              .where(
+                and(
+                  eq(pendingAgentInputs.taskId, parentTaskId),
+                  eq(pendingAgentInputs.sourceChildTaskId, input.taskId),
+                  eq(pendingAgentInputs.kind, "goal_child_notice"),
+                  eq(pendingAgentInputs.refId, sql`'goal-child-question:' || ${todos.id}`),
+                ),
+              ),
+          ),
+        ),
       ),
     );
   for (const question of questions) {
@@ -86,7 +97,7 @@ export async function armQuestionMirrorSettlements(
   }
 }
 
-/** Settle the parent's mirror and notice of a closed child question; a settled pair is a no-op. */
+/** Close the parent's open mirror and withdraw its pending notice of a closed child question; with neither left it is a no-op. */
 export async function reportQuestionMirrorSettlement(
   db: AppDb,
   input: { childTaskId: string; parentTaskId: string; questionId: string },
