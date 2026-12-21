@@ -387,6 +387,10 @@ export async function deliveryBacklog(
       to_timestamp(case when split_part(occurrence_id,':',2)::int<=$2/2 then 1 else 9 end) edge from history) d`,
     [account, size, deadlines, leases],
   );
+  // Flush this backend's pending insert counters first. Flushed after the
+  // ANALYZE, they re-arm autoanalyze mid-case, and statistics refreshed after
+  // the target rows land can move the delivery range to the shared due index.
+  await db.query("select pg_stat_force_next_flush()");
   await db.query("vacuum (analyze) integration_inbox, integration_inbox_deliveries");
 }
 
