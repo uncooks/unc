@@ -1,3 +1,4 @@
+import { validationDuringPublication } from "./helpers/behavioral-result-cases";
 import { configureNativeForgeAutomation } from "./helpers/behavioral-forge-inbox";
 // INB-F02.
 import { writeFile } from "node:fs/promises";
@@ -18,7 +19,12 @@ import {
   submitsResult,
 } from "./helpers/agent-script";
 import { connectInbox, inboxScenario, inboxSlackChannel } from "./helpers/behavioral-inbox";
-import { idleReplies, PLAN_APPROVED } from "./helpers/behavioral-programs";
+import {
+  cleanValidationPass,
+  idleReplies,
+  PLAN_APPROVED,
+  SETTLEMENT,
+} from "./helpers/behavioral-programs";
 import {
   assertScriptedTurns,
   linkedAttachmentText,
@@ -255,6 +261,7 @@ for (const externalMove of [false, true]) {
                     submitsResult({ command_id: "inb-f02-result", summary: SUMMARY }),
                     responds("The release Result awaits exact merge."),
                   )
+                  .on(SETTLEMENT, responds("Release Result validation is complete."))
                   .on(
                     "production deployment",
                     responds("Consumed the deployment on the original release task."),
@@ -404,29 +411,51 @@ for (const externalMove of [false, true]) {
               });
             });
             await test.step("INB-F02-Close", async () => {
-              await hooks.deliver(
-                hooks.noteHook({
-                  id: 4001,
-                  text: "Publish the verified release now",
-                  author: { id: 2, username: "release-owner" },
-                }),
+              const publication = validationDuringPublication(fixture, state, "linkedRead");
+              await fixture.program(
+                "reviewer",
+                idleReplies(
+                  script().turn(
+                    awaitsRelease(publication.reviewer, { busy: true, timeoutMs: 120_000 }),
+                    ...cleanValidationPass(),
+                  ),
+                ).build(),
+                task,
               );
-              await expect
-                .poll(
-                  async () =>
-                    (await turns()).some((turn) =>
-                      turn.toolCalls.some((call) => call.name === "submit_result" && !call.error),
-                    ),
-                  { timeout: 180000 },
-                )
-                .toBe(true);
+              await publication.hold(true);
+              let effectId: string;
+              try {
+                await hooks.deliver(
+                  hooks.noteHook({
+                    id: 4001,
+                    text: "Publish the verified release now",
+                    author: { id: 2, username: "release-owner" },
+                  }),
+                );
+                await expect
+                  .poll(
+                    async () =>
+                      (await turns()).some((turn) =>
+                        turn.toolCalls.some((call) => call.name === "submit_result" && !call.error),
+                      ),
+                    { timeout: 180000 },
+                  )
+                  .toBe(true);
+                effectId = (await publication.retry()).effectId;
+              } finally {
+                await publication.hold(false);
+              }
               const published = await client.e2e.dispatchTaskEffects.mutate({
                 ...state.owner,
                 kinds: ["result_publish"],
                 timeoutMs: 180000,
               });
               expect(published).toContainEqual(
-                expect.objectContaining({ kind: "result_publish", state: "succeeded" }),
+                expect.objectContaining({
+                  id: effectId,
+                  kind: "result_publish",
+                  state: "succeeded",
+                }),
               );
               await state.waitForAttempts(1, 90000);
               await expect
@@ -498,7 +527,7 @@ for (const externalMove of [false, true]) {
                 .toBe(1);
               expect((await inbox.flow(loop.id)).tasks).toHaveLength(1);
               expect((await state.task())?.taskState.cycle).toBe(2);
-              await assertScriptedTurns(fixture, ["coordinator"], task);
+              await assertScriptedTurns(fixture, ["coordinator", "reviewer"], task);
               provider.assertNoErrors();
             });
           } catch (error) {

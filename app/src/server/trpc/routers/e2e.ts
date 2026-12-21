@@ -4055,7 +4055,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
           projectId: z.string().min(1),
           taskId: z.string().min(1),
           hold: z.boolean(),
-          landing: z.literal(true).optional(),
+          landing: z.enum(["push", "linkedRead"]).optional(),
         })
         .strict(),
     )
@@ -4069,7 +4069,10 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         .limit(1);
       if (!task) throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
       if (input.landing)
-        return { held: input.hold, pushId: setLandingHoldForE2e(task.id, input.hold) };
+        return {
+          held: input.hold,
+          pushId: setLandingHoldForE2e(task.id, input.hold, input.landing),
+        };
       setResultPublishHoldForE2e(task.id, input.hold);
       return { held: input.hold };
     }),

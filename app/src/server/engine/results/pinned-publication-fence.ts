@@ -505,7 +505,7 @@ async function fencePinnedOwner(
     if (effect?.effectKind !== "result_publish" || task.goalTaskId) return refuse();
     if (push.credentialFence && "checkout" in push.credentialFence) {
       const { hasCurrentResultPublicationOwner } = await import("./publication");
-      if (!(await hasCurrentResultPublicationOwner(tx, effect))) return refuse();
+      if (!(await hasCurrentResultPublicationOwner(tx, effect, "wait"))) return refuse();
       if (
         mode === "inspect" &&
         push.ownerEffectId !== (await loadGoalPublicationOwner(tx, task.id, o.cycle))?.id

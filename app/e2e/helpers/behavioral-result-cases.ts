@@ -4,6 +4,79 @@ import { approvePlan } from "./behavioral-review";
 import { behavioralState, worktreeHead } from "./behavioral-state";
 import type { BehavioralRuntime } from "./behavioral-runtime";
 
+/** Retry after real provider I/O but before the next locked Result write. */
+export function validationDuringPublication(
+  fixture: BehavioralRuntime,
+  state: ReturnType<typeof behavioralState>,
+  landing: "push" | "linkedRead",
+) {
+  const { client } = fixture.seeded;
+  const reviewer = fixture.gate(`validation-during-${landing}`);
+  const hold = async (value: boolean) => {
+    const result = await client.e2e.setResultPublishHold.mutate({
+      ...state.owner,
+      landing,
+      hold: value,
+    });
+    return "pushId" in result ? (result.pushId ?? null) : null;
+  };
+  const publications = () =>
+    client.e2e.dispatchTaskEffects.mutate({
+      ...state.owner,
+      kinds: ["result_publish"],
+      observe: true,
+    });
+  return {
+    reviewer,
+    hold,
+    async retry() {
+      const result = await state.waitForAttempts(1);
+      const attemptId = required(result?.currentAttemptId, "Submitted attempt");
+      await expect.poll(() => hold(true), { timeout: 40_000 }).not.toBeNull();
+      const original = required((await publications())[0], "Publication effect");
+      expect(original).toMatchObject({ state: "leased", target: attemptId });
+      const retry = await client.task.retryResultValidation.mutate({
+        ...state.owner,
+        resultId: required(result, "Result").id,
+        attemptId,
+        commandId: crypto.randomUUID(),
+      });
+      expect(retry.status).toBe("started");
+      const pushId = required(await hold(false), "Held publication landing");
+      await expect.poll(publications, { timeout: 40_000 }).toMatchObject([
+        {
+          id: original.id,
+          state: "pending",
+          lastError: null,
+          retryAttempts: original.retryAttempts,
+        },
+      ]);
+      await fixture.waitForGate(reviewer);
+      await state.waitForValidation({ kind: "result", status: "running", attemptId });
+      expect((await state.results()).currentResult?.attempts.at(-1)?.publication).toMatchObject({
+        state: "pending",
+        retryable: false,
+        failure: null,
+        designation: null,
+      });
+      expect(
+        (await client.e2e.inspectForge.query({ projectId: state.owner.projectId })).events.filter(
+          (event) =>
+            event.taskId === state.owner.taskId && event.eventType === "ResultPublicationFailed",
+        ),
+      ).toEqual([]);
+      await fixture.release(reviewer);
+      await state.waitForValidation({
+        kind: "result",
+        status: "completed",
+        roundStatus: "settled",
+        attemptId,
+      });
+      return { pushId, effectId: original.id };
+    },
+  };
+}
+
 export async function startResultCase(
   fixture: BehavioralRuntime,
   page: Page,

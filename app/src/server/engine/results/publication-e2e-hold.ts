@@ -1,6 +1,8 @@
 import { e2eFixturesEnabled } from "@/lib/e2e-mode";
 
+type Checkpoint = "push" | "linkedRead";
 interface LandingGate {
+  checkpoint: Checkpoint;
   release: PromiseWithResolvers<undefined>;
   pushId: string | null;
 }
@@ -23,22 +25,26 @@ export function setResultPublishHoldForE2e(taskId: string, hold: boolean): void 
 
 const landingGates = (registry.__unc_e2e_landingGates ??= new Map<string, LandingGate>());
 
-export function setLandingHoldForE2e(taskId: string, hold: boolean) {
+export function setLandingHoldForE2e(taskId: string, hold: boolean, checkpoint: Checkpoint) {
   if (!e2eFixturesEnabled()) throw new Error("E2E-only landing hold");
   const gate = landingGates.get(taskId);
   if (!hold) {
     landingGates.delete(taskId);
     gate?.release.resolve(undefined);
   } else if (!gate) {
-    landingGates.set(taskId, { release: Promise.withResolvers<undefined>(), pushId: null });
+    landingGates.set(taskId, {
+      checkpoint,
+      release: Promise.withResolvers<undefined>(),
+      pushId: null,
+    });
   }
   return gate?.pushId ?? null;
 }
 
-/** Outside transactions, after checking the push and before locking its artifact. */
-export function landingHoldForE2e(taskId: string, pushId: string) {
+/** Outside transactions, after provider I/O and before the next ownership check. */
+export function landingHoldForE2e(taskId: string, pushId: string, checkpoint: Checkpoint) {
   const gate = e2eFixturesEnabled() && landingGates.get(taskId);
-  if (!gate) return;
+  if (!gate || gate.checkpoint !== checkpoint) return;
   gate.pushId = pushId;
   return gate.release.promise;
 }
