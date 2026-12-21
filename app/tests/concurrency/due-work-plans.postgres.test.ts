@@ -1009,7 +1009,7 @@ describePostgres("scattered hook owners on the migrated schema", () => {
     await observer.query("VACUUM (ANALYZE) project_git_remotes, project_hook_reconciles");
     const recorder = instrumentPostgresPool(pool, { captureParameters: () => true });
     try {
-      for (const size of sizes) {
+      const check = async (size: number) => {
         const id = "scatter-" + size;
         for (const variant of ["hosted", "bound", "quiet"]) {
           recorder.start();
@@ -1040,7 +1040,15 @@ describePostgres("scattered hook owners on the migrated schema", () => {
             );
           expectWorkBound(root, ["project_git_remotes"]);
         }
-      }
+      };
+      for (const size of sizes) await check(size);
+      // A routine attachment write clears the visibility bit on the first catalog page.
+      const touched = await observer.query(`
+        UPDATE project_git_remotes SET updated_at=now() WHERE id=(
+          SELECT id FROM project_git_remotes WHERE account_id='scatter-2001-owner-account'
+          ORDER BY project_id,id LIMIT 1)`);
+      expect(touched.rowCount).toBe(1);
+      await check(2001);
     } finally {
       recorder.restore();
     }

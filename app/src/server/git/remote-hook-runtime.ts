@@ -77,13 +77,15 @@ export function remoteHookCandidateSql(now?: Date | SQL, quiet = false): SQL<boo
   // must still see eligible work beyond the sample.
   // Reconciles and registrations have a (project_id, remote_id) FK. Cleanup
   // can outlive its project, so a NULL project bypasses project screening.
-  // Seek small sets by account + project before filtering remote IDs. For
-  // wider sets use one range check, not a separate seek per project.
+  // Seek small sets by account + project before filtering remote IDs.
+  // Read the catalog from its upper end so the same lookahead can rule
+  // out a later project range without another index probe. Overlap is
+  // not ownership: wide samples still require an exact remote ID match.
   return sql<boolean>`(${capability} = ANY(${runtimes.capabilities}) AND (
     WITH s(r,p) AS (${work(true)}),
       l AS NOT MATERIALIZED(
         SELECT id,project_id FROM project_git_remotes WHERE account_id=${runtimes.accountId}
-      ), c AS (TABLE l LIMIT 2)
+      ), c AS (TABLE l ORDER BY project_id DESC LIMIT 2)
     SELECT CASE WHEN EXISTS(TABLE s OFFSET 64)
       AND (NOT EXISTS(TABLE c OFFSET 1) OR EXISTS(TABLE s OFFSET 256))
       THEN EXISTS(SELECT FROM (TABLE c UNION ALL SELECT * FROM l
@@ -92,8 +94,7 @@ export function remoteHookCandidateSql(now?: Date | SQL, quiet = false): SQL<boo
       ) h)
       WHEN NOT(EXISTS(TABLE s OFFSET 9) OR EXISTS(SELECT FROM s WHERE p IS NULL))
       THEN EXISTS(SELECT FROM (SELECT id FROM l WHERE project_id=ANY(ARRAY(SELECT p FROM s)) OFFSET 0) a,s WHERE id=r)
-      ELSE (EXISTS(SELECT FROM s WHERE p IS NULL) OR EXISTS(SELECT FROM l
-        WHERE project_id BETWEEN (SELECT min(p) FROM s) AND (SELECT max(p) FROM s)))
+      ELSE (EXISTS(SELECT FROM s WHERE p IS NULL) OR (SELECT min(p) FROM s)<=(SELECT max(project_id) FROM c))
         AND EXISTS(SELECT FROM l WHERE id=ANY(ARRAY(SELECT r FROM s))) END)
     OR EXISTS(SELECT FROM hard_deletion_requests WHERE blocked_reason IS NULL AND account_id = ${runtimes.accountId}))`;
 }
