@@ -1,4 +1,4 @@
-import { stagedPrompt } from "../outbound/forge-lane";
+import { forgeReplyOperation, stagedPrompt } from "../outbound/forge-lane";
 import { forgePromptCoordinatesSchema } from "./contracts";
 import { preparePromptWriter } from "./prompt";
 import { ExternalAdmissionSupersededError } from "@/server/external-failure/types";
@@ -59,7 +59,7 @@ export function forgeSendCoordinates(input: OutboundDestinationInput): ForgeSend
   );
   return result.success ? result.data : null;
 }
-/** Only explicit posts on a proven pair may use the remote adapter. */
+/** Remote replies require the exact destination and its source authority. */
 export async function remoteForgeSendRefusal(
   db: Parameters<NonNullable<ChannelOutboundSpec["prepareSend"]>>[0],
   input: OutboundDestinationInput,
@@ -114,8 +114,7 @@ export async function remoteForgeSendRefusal(
     return "destination_access_revoked";
   if (
     input.subject !== "task_channel" ||
-    input.outboxRow.op !== "post" ||
-    input.outboxRow.actor?.kind !== "agent" ||
+    !forgeReplyOperation(input.outboxRow) ||
     !saved.data.sourceAuthority
   )
     return "remote_forge_send_unsupported";

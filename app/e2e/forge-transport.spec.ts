@@ -393,7 +393,7 @@ test.describe("Forge signed running-app journeys", () => {
     await expect
       .poll(async () => (await client.task.snapshot.query({ projectId, taskId }))?.taskState.phase)
       .toBe("execute");
-    await client.e2e.submitItemlessResult.mutate({
+    const { attemptId } = await client.e2e.submitItemlessResult.mutate({
       projectId,
       taskId,
       coordinatorAgentId: agentId,
@@ -403,6 +403,7 @@ test.describe("Forge signed running-app journeys", () => {
     await loginViaApi(page, { email: fixture.user.email, password: fixture.user.password });
     await gotoResolved(page, `${origin}/api/go/task/${taskId}`);
     await page.getByTestId("result-accept-primary").first().click();
+    return attemptId;
   }
 
   /** Applying a PR state fact settles its receipt and deletes its inbox row. */
@@ -1892,18 +1893,29 @@ test.describe("Forge signed running-app journeys", () => {
           .toBe(1);
         const task = (await forge.inspect()).tasks[0];
         if (!task) throw new Error("Task missing");
+        // Routed Start revalidates the original channel before the private sharing setup.
+        await expect
+          .poll(
+            async () =>
+              (await forge.inspect()).agents.some(
+                (row) => row.taskId === task.id && row.wireName === "coordinator",
+              ),
+            { timeout: 40000 },
+          )
+          .toBe(true);
         const channels = await client.e2e.prepareForgeResultDisclosure.mutate({
           projectId,
           taskId: task.id,
         });
         const summary = `OWNER-SHARED-${fixture.unique}`;
-        await acceptResult(fixture, page, task.id, origin, summary);
+        const attemptId = await acceptResult(fixture, page, task.id, origin, summary);
         expect(
           forge.rest.comments.filter(
             (comment) => comment.targetNumber === 99 && comment.body.includes(summary),
           ),
         ).toHaveLength(0);
         const shared = await client.e2e.shareForgeResult.mutate({
+          attemptId,
           projectId,
           taskId: task.id,
           ...channels,
@@ -1922,7 +1934,12 @@ test.describe("Forge signed running-app journeys", () => {
             (comment) => comment.targetNumber === 99 && comment.body.includes(summary),
           ),
         ).toHaveLength(1);
-        await client.e2e.shareForgeResult.mutate({ projectId, taskId: task.id, ...channels });
+        await client.e2e.shareForgeResult.mutate({
+          attemptId,
+          projectId,
+          taskId: task.id,
+          ...channels,
+        });
         await forge.route();
         expect(
           forge.rest.comments.filter(

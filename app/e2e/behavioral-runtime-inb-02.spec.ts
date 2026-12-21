@@ -1,3 +1,4 @@
+import { validationDuringPublication } from "./helpers/behavioral-result-cases";
 import { configureNativeForgeAutomation } from "./helpers/behavioral-forge-inbox";
 // INB-F02.
 import { writeFile } from "node:fs/promises";
@@ -18,7 +19,12 @@ import {
   submitsResult,
 } from "./helpers/agent-script";
 import { connectInbox, inboxScenario, inboxSlackChannel } from "./helpers/behavioral-inbox";
-import { idleReplies, PLAN_APPROVED } from "./helpers/behavioral-programs";
+import {
+  cleanValidationPass,
+  idleReplies,
+  PLAN_APPROVED,
+  SETTLEMENT,
+} from "./helpers/behavioral-programs";
 import {
   assertScriptedTurns,
   linkedAttachmentText,
@@ -27,7 +33,7 @@ import {
 import { sendBehavioralChat } from "./helpers/behavioral-dormancy";
 import { behavioralScenario, withBehavioralRuntime } from "./helpers/behavioral-runtime";
 import { behavioralState, worktreeHead } from "./helpers/behavioral-state";
-import { createGitLabWebhooks } from "./helpers/gitlab-webhooks";
+import { connectNativeForgeAutomation, createGitLabWebhooks } from "./helpers/gitlab-webhooks";
 
 const BRANCH = "release/inb-f02";
 const TITLE = "Release audited invoice totals";
@@ -41,20 +47,52 @@ const obj = (value: JsonValue | undefined): JsonObject => {
   return value;
 };
 
-for (const externalMove of [false, true]) {
+for (const variant of [
+  "release",
+  "external",
+  "beforeSend",
+  "releaseFirst",
+  "refundLast",
+  "cancel",
+  "expired",
+  "receipt",
+  "refusal",
+] as const) {
+  const externalMove = variant === "external";
+  const refusal = variant === "refusal";
+  const holdReport = variant === "receipt" || refusal;
+  const order =
+    variant === "releaseFirst" ||
+    variant === "refundLast" ||
+    variant === "cancel" ||
+    variant === "expired"
+      ? variant
+      : undefined;
+  const beforeSend = variant === "beforeSend" || !!order;
+  const pushRace = beforeSend || holdReport;
   test(
-    externalMove
-      ? "INB-F02 Race: triggering release head CAS refuses a concurrent external push"
-      : "INB-F02 Release PR runs on its admitted head, reports to PR and Slack and follows deployment",
+    pushRace
+      ? `INB-F02 Linked Result validation during GitPush: ${variant}`
+      : externalMove
+        ? "INB-F02 Race: triggering release head CAS refuses a concurrent external push"
+        : "INB-F02 Release PR runs on its admitted head, reports to PR and Slack and follows deployment",
     async ({ page }, info) => {
       test.setTimeout(600000);
       let unique = "";
+      let reportId: string | null = null;
+      const resume = Promise.withResolvers<undefined>();
       await withBehavioralRuntime(
         page,
         info,
         {
           fakeGitLab: true,
           bindAgentPrograms: true,
+          beforePushReport: holdReport
+            ? (id) => {
+                reportId = id;
+                return resume.promise;
+              }
+            : undefined,
           coordinatorBranch: BRANCH,
           scenario: (id, provider) => {
             unique = id;
@@ -255,6 +293,7 @@ for (const externalMove of [false, true]) {
                     submitsResult({ command_id: "inb-f02-result", summary: SUMMARY }),
                     responds("The release Result awaits exact merge."),
                   )
+                  .on(SETTLEMENT, responds("Release Result validation is complete."))
                   .on(
                     "production deployment",
                     responds("Consumed the deployment on the original release task."),
@@ -270,12 +309,13 @@ for (const externalMove of [false, true]) {
             if (!agent?.worktreePath) throw new Error("Release worktree missing");
             expect(agent.branchName).toBe(BRANCH);
             expect(await worktreeHead(agent.worktreePath)).toBe(initial);
-            const moved = externalMove ? await provider.advanceBranch(BRANCH) : initial;
+            const moved = externalMove || refusal ? await provider.advanceBranch(BRANCH) : initial;
             await fixture.release(checkout);
             await fixture.waitForGate(commit);
             const observed = await observeAgentCommit(fixture, "coordinator", task);
             await test.step("INB-F02-Work", async () => {
-              await client.task.gitPush.mutate(state.owner);
+              // Race controls leave the real branch movement to the publication push.
+              if (!pushRace) await client.task.gitPush.mutate(state.owner);
               if (externalMove) {
                 await expect
                   .poll(async () => (await state.task())?.task.codeTargetPushRefused, {
@@ -284,7 +324,7 @@ for (const externalMove of [false, true]) {
                   .toBe(true);
                 expect(provider.branchHead(BRANCH)).toBe(moved);
                 expect((await state.results()).currentResult).toBeNull();
-              } else {
+              } else if (!pushRace) {
                 await expect
                   .poll(() => provider.branchHead(BRANCH), { timeout: 90000 })
                   .toBe(observed.sha);
@@ -292,12 +332,24 @@ for (const externalMove of [false, true]) {
               await fixture.release(commit);
               await expect
                 .poll(
-                  async () =>
-                    (await turns()).some(
+                  async () => {
+                    const posted = (await turns()).some(
                       (turn) =>
                         turn.toolCalls.filter((call) => call.name === "post_to_channel").length ===
                         2,
-                    ),
+                    );
+                    if (!posted || externalMove) return posted;
+                    // Both reports must land before the CI delivery takes the account fence.
+                    const { outbox } = await client.e2e.inspectForge.query({ projectId });
+                    return (
+                      outbox.filter(
+                        (row) =>
+                          row.taskId === task.id &&
+                          row.status === "sent" &&
+                          (row.op === "post" || row.op === "create_root"),
+                      ).length === 2
+                    );
+                  },
                   { timeout: 40000 },
                 )
                 .toBe(true);
@@ -316,99 +368,251 @@ for (const externalMove of [false, true]) {
               provider.assertNoErrors();
               return;
             }
-            await test.step("INB-F02-Deploy", async () => {
-              provider.setPipeline({
-                sha: observed.sha,
-                id: 201,
-                jobs: [{ id: 2001, name: "release-scan", status: "failed", trace: LOG }],
+            if (!pushRace)
+              await test.step("INB-F02-Deploy", async () => {
+                provider.setPipeline({
+                  sha: observed.sha,
+                  id: 201,
+                  jobs: [{ id: 2001, name: "release-scan", status: "failed", trace: LOG }],
+                });
+                // Before the Result designates the MR, CI belongs to the branch push.
+                const branchPipeline = () => {
+                  const hook = hooks.pipelineHook();
+                  delete hook.body.merge_request;
+                  return hook;
+                };
+                const pipeline = branchPipeline();
+                // This untrusted payload URL is evidence only; the provider's job read owns the log.
+                obj(pipeline.body.object_attributes).web_url =
+                  "https://example.invalid/never-fetch-this-log";
+                const delivered = await hooks.deliver(pipeline);
+                await hooks.replay(delivered);
+                await expect
+                  .poll(
+                    async () => {
+                      await client.e2e.runForgeRouting.mutate({ projectId });
+                      return (await client.e2e.inspectForge.query({ projectId })).ci.find(
+                        (row) => row.headSha === observed.sha,
+                      )?.lastOutcome;
+                    },
+                    { timeout: 90000 },
+                  )
+                  .toBe("failed");
+                await client.e2e.dispatchTaskEffects.mutate({
+                  ...state.owner,
+                  kinds: ["webhook_ci_completion"],
+                  timeoutMs: 180000,
+                });
+                await expect
+                  .poll(async () => (await turns()).some((turn) => turn.input.includes(LOG_FILE)), {
+                    timeout: 60000,
+                  })
+                  .toBe(true);
+                const evidence = (await turns()).filter((turn) => turn.input.includes(LOG_FILE));
+                expect(evidence).toHaveLength(1);
+                expect(evidence[0]?.input).toContain("<<<external-data");
+                // The input links an attachment containing the failure evidence.
+                expect(evidence[0]?.input).not.toContain("release security evidence");
+                expect(await linkedAttachmentText(evidence[0]?.input ?? "", LOG_FILE)).toContain(
+                  "release security evidence",
+                );
+                expect(
+                  provider.requests.some(
+                    (row) => row.method === "GET" && row.path.includes("/jobs/2001/trace"),
+                  ),
+                ).toBe(true);
+                provider.setPipeline({
+                  sha: observed.sha,
+                  id: 202,
+                  jobs: [{ id: 2002, name: "release-scan", status: "success" }],
+                });
+                await hooks.deliver(branchPipeline());
+                await expect
+                  .poll(
+                    async () => {
+                      await client.e2e.runForgeRouting.mutate({ projectId });
+                      return (await client.e2e.inspectForge.query({ projectId })).ci.find(
+                        (row) => row.headSha === observed.sha,
+                      )?.lastOutcome;
+                    },
+                    { timeout: 90000 },
+                  )
+                  .toBe("passed");
+                await client.e2e.dispatchTaskEffects.mutate({
+                  ...state.owner,
+                  kinds: ["webhook_ci_completion"],
+                  timeoutMs: 180000,
+                });
               });
-              const pipeline = hooks.pipelineHook();
-              // This untrusted payload URL is evidence only; the provider's job read owns the log.
-              obj(pipeline.body.object_attributes).web_url =
-                "https://example.invalid/never-fetch-this-log";
-              const delivered = await hooks.deliver(pipeline);
-              await hooks.replay(delivered);
-              await expect
-                .poll(
-                  async () => {
-                    await client.e2e.runForgeRouting.mutate({ projectId });
-                    return (await client.e2e.inspectForge.query({ projectId })).ci.find(
-                      (row) => row.headSha === observed.sha,
-                    )?.lastOutcome;
-                  },
-                  { timeout: 90000 },
-                )
-                .toBe("failed");
-              await client.e2e.dispatchTaskEffects.mutate({
-                ...state.owner,
-                kinds: ["webhook_ci_completion"],
-                timeoutMs: 180000,
-              });
-              await expect
-                .poll(async () => (await turns()).some((turn) => turn.input.includes(LOG_FILE)), {
-                  timeout: 60000,
-                })
-                .toBe(true);
-              const evidence = (await turns()).filter((turn) => turn.input.includes(LOG_FILE));
-              expect(evidence).toHaveLength(1);
-              expect(evidence[0]?.input).toContain("<<<external-data");
-              // The input links an attachment containing the failure evidence.
-              expect(evidence[0]?.input).not.toContain("release security evidence");
-              expect(await linkedAttachmentText(evidence[0]?.input ?? "", LOG_FILE)).toContain(
-                "release security evidence",
-              );
-              expect(
-                provider.requests.some(
-                  (row) => row.method === "GET" && row.path.includes("/jobs/2001/trace"),
-                ),
-              ).toBe(true);
-              provider.setPipeline({
-                sha: observed.sha,
-                id: 202,
-                jobs: [{ id: 2002, name: "release-scan", status: "success" }],
-              });
-              await hooks.deliver(hooks.pipelineHook());
-              await expect
-                .poll(
-                  async () => {
-                    await client.e2e.runForgeRouting.mutate({ projectId });
-                    return (await client.e2e.inspectForge.query({ projectId })).ci.find(
-                      (row) => row.headSha === observed.sha,
-                    )?.lastOutcome;
-                  },
-                  { timeout: 90000 },
-                )
-                .toBe("passed");
-              await client.e2e.dispatchTaskEffects.mutate({
-                ...state.owner,
-                kinds: ["webhook_ci_completion"],
-                timeoutMs: 180000,
-              });
-            });
             await test.step("INB-F02-Close", async () => {
-              await hooks.deliver(
-                hooks.noteHook({
-                  id: 4001,
-                  text: "Publish the verified release now",
-                  author: { id: 2, username: "release-owner" },
-                }),
+              const publication = validationDuringPublication(
+                fixture,
+                state,
+                holdReport
+                  ? {
+                      report: () => reportId,
+                      release: () => {
+                        resume.resolve(undefined);
+                      },
+                    }
+                  : beforeSend
+                    ? "beforeSend"
+                    : "linkedRead",
               );
-              await expect
-                .poll(
-                  async () =>
-                    (await turns()).some((turn) =>
-                      turn.toolCalls.some((call) => call.name === "submit_result" && !call.error),
-                    ),
-                  { timeout: 180000 },
-                )
-                .toBe(true);
+              const readPush = async () => {
+                const { pushes } = await client.e2e.inspectForge.query({ projectId });
+                const { task: target } = await client.e2e.inspectCodeTargetPushState.query(
+                  state.owner,
+                );
+                return {
+                  lease: target.lease,
+                  pushes: pushes.filter((row) => row.taskId === task.id),
+                };
+              };
+              const checkPush = async (id: string, phase: "held" | "deferred" | "published") => {
+                if (phase === "deferred" && variant === "beforeSend") {
+                  const deadline = await client.e2e.runPublicationPushDeadline.mutate({
+                    ...state.owner,
+                    pushId: id,
+                  });
+                  expect(deadline).toEqual({ id, rearmed: true });
+                }
+                const sent = holdReport || phase === "published";
+                const settled = sent && phase !== "held";
+                const head = settled && !refusal ? observed.sha : initial;
+                await expect.poll(readPush, { timeout: 40_000 }).toMatchObject({
+                  lease: head,
+                  pushes: [
+                    {
+                      id,
+                      expectedRemoteHeadSha: initial,
+                      state: settled
+                        ? refusal
+                          ? "failed"
+                          : "succeeded"
+                        : sent
+                          ? expect.stringMatching(/^(running|awaiting_result|dispatching)$/)
+                          : "dispatching",
+                      sendAttempts: !sent && phase === "deferred" ? 0 : 1,
+                      headSha: settled && !refusal ? observed.sha : null,
+                    },
+                  ],
+                });
+                expect(provider.branchHead(BRANCH)).toBe(
+                  refusal ? moved : sent ? observed.sha : initial,
+                );
+                expect(provider.receivePackAttempts).toHaveLength(sent && !refusal ? 1 : 0);
+                if (refusal) {
+                  const target = await client.e2e.inspectCodeTargetPushState.query(state.owner);
+                  if (phase === "held") expect(target.task.pushRefusedAt).toBeNull();
+                  else {
+                    expect(target.pushes).toMatchObject([{ errorClass: "remote_head_moved" }]);
+                    expect(target.task.pushRefusedAt).not.toBeNull();
+                    expect((await state.task())?.task.codeTargetPushRefused).toBe(true);
+                  }
+                }
+              };
+              await fixture.program(
+                "reviewer",
+                idleReplies(
+                  script().turn(
+                    awaitsRelease(publication.reviewer, { busy: true, timeoutMs: 120_000 }),
+                    ...cleanValidationPass(),
+                  ),
+                ).build(),
+                task,
+              );
+              await publication.hold(true);
+              let effectId: string;
+              let pushId: string;
+              try {
+                await hooks.deliver(
+                  hooks.noteHook({
+                    id: 4001,
+                    text: "Publish the verified release now",
+                    author: { id: 2, username: "release-owner" },
+                  }),
+                );
+                await expect
+                  .poll(
+                    async () =>
+                      (await turns()).some((turn) =>
+                        turn.toolCalls.some((call) => call.name === "submit_result" && !call.error),
+                      ),
+                    { timeout: 180000 },
+                  )
+                  .toBe(true);
+                ({ effectId, pushId } = await publication.retry(
+                  pushRace ? checkPush : undefined,
+                  order,
+                ));
+              } finally {
+                await publication.hold(false);
+                if (order) {
+                  await client.e2e.setResultPublishHold.mutate({
+                    ...state.owner,
+                    landing: "beforeRefund",
+                    hold: false,
+                  });
+                  await client.e2e.setResultPublishHold.mutate({ ...state.owner, hold: false });
+                }
+              }
+              if (order === "expired") {
+                expect((await readPush()).pushes).toMatchObject([
+                  { id: pushId, state: "failed", sendAttempts: 0 },
+                ]);
+                expect(provider.receivePackAttempts).toHaveLength(0);
+                return;
+              }
               const published = await client.e2e.dispatchTaskEffects.mutate({
                 ...state.owner,
                 kinds: ["result_publish"],
                 timeoutMs: 180000,
               });
+              if (refusal) {
+                expect(published).toMatchObject([{ id: effectId, state: "dead" }]);
+                expect(
+                  (await state.results()).currentResult?.attempts.at(-1)?.publication,
+                ).toMatchObject({
+                  state: "failed",
+                  retryable: false,
+                  designation: null,
+                  failure: expect.stringContaining("PR branch moved externally"),
+                });
+                await expect
+                  .poll(
+                    async () =>
+                      (await turns()).filter((turn) =>
+                        turn.input.includes(
+                          "PR branch moved externally; push refused. Archive this task, then send a follow-up to reopen it on the current PR head. Do not retry this push.",
+                        ),
+                      ).length,
+                    { timeout: 40_000 },
+                  )
+                  .toBe(1);
+                await expect(client.task.gitPush.mutate(state.owner)).rejects.toMatchObject({
+                  data: { code: "INTERNAL_SERVER_ERROR" },
+                });
+                await checkPush(pushId, "published");
+                provider.assertNoErrors();
+                return;
+              }
+              if (beforeSend) {
+                expect(published).toMatchObject([{ id: effectId, retryAttempts: 0 }]);
+                const { events } = await client.e2e.inspectForge.query({ projectId });
+                expect(
+                  events.filter(
+                    (event) =>
+                      event.taskId === task.id && event.eventType === "ResultPublicationFailed",
+                  ),
+                ).toEqual([]);
+              }
               expect(published).toContainEqual(
-                expect.objectContaining({ kind: "result_publish", state: "succeeded" }),
+                expect.objectContaining({
+                  id: effectId,
+                  kind: "result_publish",
+                  state: "succeeded",
+                }),
               );
               await state.waitForAttempts(1, 90000);
               await expect
@@ -422,6 +626,11 @@ for (const externalMove of [false, true]) {
                 (await state.results()).currentResult?.attempts.at(-1)?.publication.designation
                   ?.submittedHeadSha,
               ).toBe(observed.sha);
+              if (pushRace) {
+                await checkPush(pushId, "published");
+                provider.assertNoErrors();
+                return;
+              }
               const merged = await provider.mergeOnProvider(1);
               const delivered = await hooks.deliver(hooks.mergeRequestHook());
               await hooks.replay(delivered);
@@ -480,7 +689,7 @@ for (const externalMove of [false, true]) {
                 .toBe(1);
               expect((await inbox.flow(loop.id)).tasks).toHaveLength(1);
               expect((await state.task())?.taskState.cycle).toBe(2);
-              await assertScriptedTurns(fixture, ["coordinator"], task);
+              await assertScriptedTurns(fixture, ["coordinator", "reviewer"], task);
               provider.assertNoErrors();
             });
           } catch (error) {
@@ -611,6 +820,13 @@ test.describe("INB-F14 forge browsing and manual channels", () => {
           ).build(),
         );
         await fixture.boot();
+        await createGitLabWebhooks({
+          provider,
+          baseURL: info.project.use.baseURL ?? "",
+        }).ensureRegistered(client, fixture.seeded.projectId);
+        const actor = await client.user.getSelf.query();
+        if (!actor) throw new Error("Missing Forge user");
+        await connectNativeForgeAutomation(fixture.seeded, fixture.runtimeId, actor.id);
         await fixture.go();
         const turns = () => readAgentTurns(fixture.fakeAgentDir, fixture.branch("coordinator"));
         const calls = async (name: string) =>

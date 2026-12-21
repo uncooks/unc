@@ -52,7 +52,7 @@ test("SLK-04 A GitLab merge applies a repository Result's Canvas proposal", asyn
         baseURL: required(testInfo.project.use.baseURL, "Playwright baseURL"),
       });
       const commitGate = fixture.gate("slk-04-commit");
-      await fixture.boot();
+      await fixture.boot({ deferNavigation: true });
       await hooks.ensureRegistered(client, projectId);
       const slack = await connectSlack(fixture, { unique });
       try {

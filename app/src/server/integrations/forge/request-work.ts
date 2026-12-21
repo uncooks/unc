@@ -679,12 +679,15 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
         await publish();
       }
       await armTaskDueWork(tx, r.taskId);
-      // An adopted artifact's CI projection includes the exact request verdict,
-      // even when conflict nudges leave its stored badges untouched.
+      // Review readiness reads the exact request verdict alongside the CI
+      // proof. An observation timestamp alone does not change that verdict.
+      const prior = current.row.inbox.accessTarget.frozen;
+      const verdictChanged =
+        prior && typeof prior === "object" && !Array.isArray(prior) && prior.status !== state;
       await declareTaskEntitySources(
         tx,
         r.taskId,
-        artifact?.adoptedFromHost
+        artifact?.adoptedFromHost || verdictChanged
           ? ["integration_inbox_deliveries", "artifacts.ci"]
           : ["integration_inbox_deliveries"],
       );

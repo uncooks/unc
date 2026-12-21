@@ -68,7 +68,7 @@ test("RES-07 A staged memory conflict sends the Result back", async ({ page }, i
       const repair = fixture.gate("res-07-repair");
       const repaired = fixture.gate("res-07-repaired");
       const provider = required(fixture.provider, "Provider");
-      await fixture.boot();
+      await fixture.boot({ deferNavigation: true });
       const slack = await connectSlack(fixture, { unique });
       const live = await liveCanvasDocument(fixture, slack, {
         title: "Retry checklist",
@@ -131,6 +131,7 @@ test("RES-07 A staged memory conflict sends the Result back", async ({ page }, i
         ).build(),
       );
       try {
+        await fixture.navigate();
         await fixture.go();
         await releaseObservedCommit(fixture, commit);
         await state.waitForAttempts(1);

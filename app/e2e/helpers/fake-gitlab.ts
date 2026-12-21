@@ -432,7 +432,7 @@ export function createLoopbackTlsCertificate(
   const extensionsPath = path.join(tlsDirectory, "server.ext");
   writeFileSync(
     extensionsPath,
-    `subjectAltName=IP:127.0.0.1${fixtureDnsName ? `,DNS:${fixtureDnsName}` : ""}\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n`,
+    `subjectAltName=IP:127.0.0.1${fixtureDnsName ? `,DNS:${fixtureDnsName},DNS:api.github.com` : ""}\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n`,
   );
   runOpenSsl(
     [
@@ -555,11 +555,14 @@ function hasPrivateToken(request: IncomingMessage): boolean {
 function hasPushCredentials(
   request: IncomingMessage,
   additionalTokens: readonly string[],
+  members: ReadonlyMap<string, number>,
 ): boolean {
   const header = request.headers.authorization;
   if (!header?.startsWith("Basic ")) return false;
   try {
     const credentials = Buffer.from(header.slice(6), "base64").toString("utf8");
+    const linked = /^oauth2:loopback-gitlab-writer-([1-9][0-9]*)$/.exec(credentials)?.[1];
+    if (linked) return (members.get(linked) ?? 0) >= 30;
     return [PRIVATE_TOKEN, ...additionalTokens].some(
       (token) => credentials === `x-access-token:${token}`,
     );
@@ -665,13 +668,14 @@ function serveGit(
   startedAt: number,
   errors: Error[],
   additionalPushTokens: readonly string[],
+  members: ReadonlyMap<string, number>,
 ): Promise<void> {
   return new Promise((resolve) => {
     const operation = route[1];
     const url = new URL(request.url ?? "", "https://127.0.0.1");
     const isReceivePack =
       operation === "git-receive-pack" || url.searchParams.get("service") === "git-receive-pack";
-    if (isReceivePack && !hasPushCredentials(request, additionalPushTokens)) {
+    if (isReceivePack && !hasPushCredentials(request, additionalPushTokens, members)) {
       response.writeHead(401, {
         "www-authenticate": 'Basic realm="UNC e2e GitLab"',
         "content-type": "text/plain",
@@ -1151,7 +1155,7 @@ export async function startFakeGitLabProvider(
             receivePackAttempts.push({ method, path: requestPath, rejected: rejectPushes });
             if (
               pendingPushHold &&
-              hasPushCredentials(request, options.additionalPushTokens ?? [])
+              hasPushCredentials(request, options.additionalPushTokens ?? [], memberAccess)
             ) {
               const hold = pendingPushHold;
               hold.waiting++;
@@ -1191,6 +1195,7 @@ export async function startFakeGitLabProvider(
             startedAt,
             errors,
             options.additionalPushTokens ?? [],
+            memberAccess,
           );
           return;
         }
@@ -1340,7 +1345,7 @@ export async function startFakeGitLabProvider(
               body,
               head ? 200 : 404,
               response,
-              head ? { name, commit: { id: head } } : { message: "Branch missing" },
+              head ? { name, commit: { id: head } } : { message: "404 Branch Not Found" },
               !head,
             );
             return;
@@ -1351,7 +1356,11 @@ export async function startFakeGitLabProvider(
             typeof body !== "object" ||
             typeof body.branch !== "string" ||
             typeof body.ref !== "string" ||
-            !branchHead(body.ref)
+            !(/^[0-9a-f]{40}$/.test(body.ref)
+              ? spawnSync("git", ["-C", bareRepository, "cat-file", "-t", body.ref], {
+                  encoding: "utf8",
+                }).stdout.trim() === "commit"
+              : branchHead(body.ref))
           ) {
             record(method, requestPath, body, 400, response, {
               message: "Invalid branch creation",
@@ -1365,7 +1374,14 @@ export async function startFakeGitLabProvider(
           );
           await runCommand(
             "git",
-            ["--git-dir", bareRepository, "branch", "--", body.branch, `refs/heads/${body.ref}`],
+            [
+              "--git-dir",
+              bareRepository,
+              "branch",
+              "--",
+              body.branch,
+              /^[0-9a-f]{40}$/.test(body.ref) ? body.ref : `refs/heads/${body.ref}`,
+            ],
             startedAt,
           );
           const head = branchHead(body.branch);
@@ -1472,14 +1488,36 @@ export async function startFakeGitLabProvider(
           return;
         }
 
-        if (method === "GET" && TREE_PATHS.has(requestPath)) {
+        const pinnedTree = /^ref=([0-9a-f]{40})&recursive=true&per_page=100&page=1$/.exec(
+          requestPath.startsWith(PROJECT_API_PATH + "/repository/tree?")
+            ? (requestPath.split("?")[1] ?? "")
+            : "",
+        )?.[1];
+        if (method === "GET" && (TREE_PATHS.has(requestPath) || pinnedTree)) {
           if (!hasPrivateToken(request) || body !== null) {
             record(method, requestPath, body, 400, response, { message: "Invalid tree request" });
             return;
           }
-          requests.push({ method, path: requestPath, body, status: 200 });
-          response.writeHead(200, { "content-type": "application/json", "x-next-page": "" });
-          response.end("[]");
+          const paths = pinnedTree
+            ? (
+                await runCommand(
+                  "git",
+                  ["-C", bareRepository, "ls-tree", "-r", "--name-only", pinnedTree],
+                  startedAt,
+                )
+              )
+                .split("\n")
+                .filter(Boolean)
+            : [];
+          response.setHeader("x-next-page", "");
+          record(
+            method,
+            requestPath,
+            body,
+            200,
+            response,
+            paths.map((path) => ({ type: "blob", path })),
+          );
           return;
         }
 
@@ -1565,6 +1603,14 @@ export async function startFakeGitLabProvider(
           const url = new URL(requestPath, "https://127.0.0.1");
           const state = url.searchParams.get("state");
           const keys = [...url.searchParams.keys()];
+          const recovery =
+            state === "all" &&
+            url.searchParams.get("per_page") === "25" &&
+            url.searchParams.get("order_by") === "created_at" &&
+            url.searchParams.get("sort") === "desc" &&
+            !!url.searchParams.get("source_branch") &&
+            /^[1-9][0-9]*$/.test(url.searchParams.get("page") ?? "") &&
+            keys.length === 6;
           const allowed = [
             "state",
             "per_page",
@@ -1577,9 +1623,10 @@ export async function startFakeGitLabProvider(
             !hasPrivateToken(request) ||
             body !== null ||
             !["all", "opened"].includes(state ?? "") ||
-            url.searchParams.get("per_page") !== "100" ||
-            !url.searchParams.get("target_branch") ||
-            keys.some((key) => !allowed.includes(key)) ||
+            (!recovery &&
+              (url.searchParams.get("per_page") !== "100" ||
+                !url.searchParams.get("target_branch") ||
+                keys.some((key) => !allowed.includes(key)))) ||
             (state === "all" && !url.searchParams.get("source_branch"))
           ) {
             record(method, requestPath, body, 400, response, {
@@ -1589,7 +1636,7 @@ export async function startFakeGitLabProvider(
           }
           const matches = mergeRequests.filter(
             (mr) =>
-              mr.target_branch === url.searchParams.get("target_branch") &&
+              (recovery || mr.target_branch === url.searchParams.get("target_branch")) &&
               (!url.searchParams.has("source_branch") ||
                 mr.source_branch === url.searchParams.get("source_branch")) &&
               (state !== "opened" || mergeRequestView(mr).state === "opened"),
@@ -1599,14 +1646,17 @@ export async function startFakeGitLabProvider(
           );
           const page = Number(url.searchParams.get("page") ?? "1");
           const visible = matches.filter((mr) => !hiddenCreated.has(mr.iid));
-          response.setHeader("x-next-page", visible.length > page * 100 ? String(page + 1) : "");
+          // Creation order is monotonic by iid, including ties on created_at.
+          if (recovery) visible.reverse();
+          const size = recovery ? 25 : 100;
+          response.setHeader("x-next-page", visible.length > page * size ? String(page + 1) : "");
           record(
             method,
             requestPath,
             body,
             200,
             response,
-            visible.slice((page - 1) * 100, page * 100).map(mergeRequestView),
+            visible.slice((page - 1) * size, page * size).map(mergeRequestView),
             false,
             affected ? "hidden-mr-status" : undefined,
           );

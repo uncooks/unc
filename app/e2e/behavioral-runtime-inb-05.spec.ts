@@ -51,7 +51,7 @@ test("INB-F05 Labeled issue drives a real GitHub fix publication, attached PR an
       bindAgentPrograms: true,
       scenario: (id, provider) => {
         unique = id;
-        return inboxScenario(id, provider);
+        return inboxScenario(id, provider, true);
       },
     },
     async (fixture) => {
@@ -82,6 +82,13 @@ test("INB-F05 Labeled issue drives a real GitHub fix publication, attached PR an
           (row) => row.name === "Issue labeled unc" && row.subscription?.provider === "github",
         );
         if (!labelLoop) throw new Error("Default issue-label seed missing");
+        const connection = (
+          await client.loop.listConnections.query({
+            projectId,
+            authorityKind: "github_repository",
+          })
+        ).find((row) => row.key === forge.automationInput.connectionKey);
+        if (!connection) throw new Error("Missing pinned GitHub connection");
         await client.loop.publish.mutate({
           loopId: labelLoop.id,
           action: "create",
@@ -92,14 +99,7 @@ test("INB-F05 Labeled issue drives a real GitHub fix publication, attached PR an
           trigger: {
             provider: "github",
             eventTypes: ["github.issue.updated"],
-            authorityConfig: {
-              via: "pat",
-              projectId,
-              repository: {
-                host: forge.automationInput.host,
-                id: forge.automationInput.repositoryId,
-              },
-            },
+            authorityConfig: connection.authorityConfig,
             filter: { subject: { action: "labeled", label: "unc" } },
           },
           config: {
@@ -349,6 +349,13 @@ test("INB-F05 Labeled issue drives a real GitHub fix publication, attached PR an
           expect((await forge.inspect()).tasks).toHaveLength(1);
         });
         await test.step("INB-F05-Merge", async () => {
+          const audience = await forge.inspect();
+          expect(audience.channels.find((row) => row.kind === "issue_comment")).toMatchObject({
+            logicalKey: audience.tasks[0]?.integrationOriginChannelKey,
+            targetNumber: 1,
+            result: true,
+            status: "active",
+          });
           const sha = forge.rest.getPullRequest(2).headSha;
           forge.rest.setPullRequestState({ state: "merged", mergeCommitSha: sha });
           const merged = forge.pr(2);
@@ -369,12 +376,12 @@ test("INB-F05 Labeled issue drives a real GitHub fix publication, attached PR an
           await expect
             .poll(
               () =>
-                forge.rest.comments.some(
+                forge.rest.comments.filter(
                   (comment) => comment.targetKind === "issue" && comment.body.includes(SUMMARY),
-                ),
+                ).length,
               { timeout: 60000 },
             )
-            .toBe(true);
+            .toBe(1);
           const reopen = forge.comment(REOPEN);
           object(reopen.comment).id = 9002;
           expect((await forge.deliver("issue_comment", reopen)).status).toBe(200);

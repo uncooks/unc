@@ -40,7 +40,8 @@ export async function startForgeProducer(
     name: "Forge producer",
     sample: { request: "repository evidence" },
     config: {
-      title: "Verify producer repository evidence",
+      // The physical branch fence spans accounts sharing the same provider repository ID.
+      title: `Verify ${unique} producer repository evidence`,
       brief: "Real producer repository evidence",
       content: "Implement repository evidence using the authenticated runtime.",
       product: "code",
@@ -86,6 +87,14 @@ export async function startForgeProducer(
           PRODUCER_PUBLISH,
           submitsResult({ command_id: "forge-real-producer-result", summary: PRODUCER_SUMMARY }),
           responds("Published the actual producer Result."),
+        )
+        .on(
+          "Replace the producer Result",
+          submitsResult({
+            command_id: "forge-replacement",
+            summary: "Replacement producer summary",
+          }),
+          responds("Replaced."),
         )
         .on(PRODUCER_PLAN, responds("Observed the actual published PR plan body."))
         .onEach(/Channel attached/, responds("Observed the genuine private attachment."))

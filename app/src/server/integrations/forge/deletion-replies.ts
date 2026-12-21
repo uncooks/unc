@@ -1,4 +1,9 @@
-import { stagedPrompt, replyEndpoint, outboundLaneSql } from "../outbound/forge-lane";
+import {
+  forgeReplyOperation,
+  stagedPrompt,
+  replyEndpoint,
+  outboundLaneSql,
+} from "../outbound/forge-lane";
 import { heldTarget, proofDigest } from "./held-route";
 import { supersedePrompt } from "./prompt";
 import { forgePromptCoordinatesSchema } from "./contracts";
@@ -83,8 +88,7 @@ function coordinates(row: OutboxRow) {
     !c ||
     !row.taskId ||
     !row.channelId ||
-    row.actor?.kind !== "agent" ||
-    row.op !== "post" ||
+    !forgeReplyOperation(row) ||
     row.subjectKind !== "task_channel" ||
     row.accountId !== c.authority.accountId ||
     row.accountId !== c.sourceAuthority.accountId ||

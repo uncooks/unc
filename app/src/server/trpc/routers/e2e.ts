@@ -122,7 +122,10 @@ import { IDLE_TODOS_NUDGE_GRACE_MS } from "@/lib/nudge-timings";
 import { terminallyRemovePendingInputsMatching } from "@/server/engine/pending-input-outbox";
 import { latestRuntimeIdleSince } from "@/server/engine/quiescence-nudges";
 import { handleTaskQuiescence } from "@/server/engine/review";
-import { setResultPublishHoldForE2e } from "@/server/engine/results/publication-e2e-hold";
+import {
+  setLandingHoldForE2e,
+  setResultPublishHoldForE2e,
+} from "@/server/engine/results/publication-e2e-hold";
 import { appendUserResultDecision } from "@/server/engine/results/user-decisions";
 import { requestTaskDispatch } from "@/server/engine/scheduler-dispatch";
 import { withNotificationPublicationTransaction } from "@/server/notifications/notifications";
@@ -2196,6 +2199,98 @@ export const e2eRouter = router({
       };
     }),
 
+  setValidationPushWindow: protectedProcedure
+    .input(
+      z.strictObject({
+        projectId: z.string(),
+        taskId: z.string(),
+        pushId: z.string(),
+        expired: z.boolean(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      assertBehavioralE2eGate();
+      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      await assertAdminOfAccount(ctx.db, ctx.session.user.id, project.accountId);
+      const { rows } = await ctx.db.execute<{ deadline: string; round: string }>(sql`
+        update git_push_requests g set deadline_claim_token='e2e:'||v.id,deadline_claim_until=clock_timestamp()+interval '1 day',
+        deadline_at=v.opened_at + ${input.expired ? -1 : 1000} * interval '1 millisecond'
+        from validation_rounds v,task_effects e where v.task_id=${input.taskId} and v.status='running'
+        and e.id=g.owner_effect_id and v.attempt_id=e.target and e.effect_kind='result_publish'
+        and g.task_id=v.task_id and g.project_id=${project.id} and g.id=${input.pushId} and g.state='dispatching'
+        returning g.deadline_at::text deadline,v.id as round`);
+      if (!rows[0]) throw Error("Held reservation missing");
+      return { roundId: rows[0].round, oldDeadline: new Date(rows[0].deadline).getTime() };
+    }),
+  runPublicationPushDeadline: protectedProcedure
+    .input(
+      z.strictObject({
+        projectId: z.string().min(1),
+        taskId: z.string().min(1),
+        pushId: z.string().min(1),
+        probeAt: z.number().optional(),
+        heldRefund: z.object({ roundId: z.string(), oldDeadline: z.number() }).optional(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      assertBehavioralE2eGate();
+      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      await assertAdminOfAccount(ctx.db, ctx.session.user.id, project.accountId);
+      const push = gitPushRequests;
+      const scope = and(
+        eq(push.id, input.pushId),
+        eq(push.taskId, input.taskId),
+        eq(push.projectId, project.id),
+        eq(push.origin, "publication"),
+      );
+      const [row] = await ctx.db.select().from(push).where(scope);
+      if (!row) throw new TRPCError({ code: "NOT_FOUND" });
+      // Advance the clock only for this reservation, never for other tests' live pushes.
+      const { claimGitPushDeadlines, runClaimedGitPushDeadline } =
+        await import("@/server/engine/git-push-requests");
+      if (input.heldRefund) {
+        // Replay the claim reserved by setValidationPushWindow, even if the
+        // socket fence has already invalidated it. The refund is still blocked.
+        const { roundId, oldDeadline } = input.heldRefund;
+        const now = new Date(oldDeadline + 1);
+        await runClaimedGitPushDeadline(ctx.db, {
+          row: { ...row, deadlineClaimToken: "e2e:" + roundId, deadlineAt: new Date(oldDeadline) },
+          now,
+        });
+        const [after] = await ctx.db.select().from(push).where(scope);
+        return {
+          id: input.pushId,
+          rearmed:
+            after?.state === "dispatching" &&
+            after.sendAttempts === 1 &&
+            after.failureCause === null &&
+            after.deadlineAt > now &&
+            after.deadlineClaimToken === null,
+        };
+      }
+      const now = new Date(input.probeAt ?? row.deadlineAt.getTime() + 1);
+      // Reserve the simulated sweep against background workers until release.
+      const [claim] = row.deadlineClaimToken?.startsWith("e2e:")
+        ? [{ row, now }]
+        : await claimGitPushDeadlines(ctx.db, { limit: 1, now, pushId: input.pushId });
+      if (input.probeAt !== undefined) {
+        if (claim || row.sendAttempts !== 0 || row.state !== "dispatching" || row.deadlineAt <= now)
+          throw Error("Reservation did not survive release");
+        return { id: input.pushId, rearmed: true };
+      }
+      if (!claim)
+        throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Deadline not claimed" });
+      await runClaimedGitPushDeadline(ctx.db, claim);
+      const [after] = await ctx.db
+        .select({ deadline: push.deadlineAt, claimed: push.deadlineClaimToken })
+        .from(push)
+        .where(scope);
+      return {
+        id: claim.row.id,
+        rearmed: !!after && after.deadline > now && after.claimed === null,
+      };
+    }),
+
   inspectCodeTargetPushState: protectedProcedure
     .input(z.strictObject({ projectId: z.string().min(1), taskId: z.string().min(1) }))
     .query(async ({ ctx, input }) => {
@@ -4048,7 +4143,13 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
   setResultPublishHold: protectedProcedure
     .input(
       z
-        .object({ projectId: z.string().min(1), taskId: z.string().min(1), hold: z.boolean() })
+        .object({
+          projectId: z.string().min(1),
+          taskId: z.string().min(1),
+          hold: z.boolean(),
+          chainRefund: z.boolean().optional(),
+          landing: z.enum(["beforeRefund", "beforeSend", "push", "linkedRead"]).optional(),
+        })
         .strict(),
     )
     .mutation(async ({ ctx, input }) => {
@@ -4060,6 +4161,11 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         .where(and(eq(tasks.id, input.taskId), eq(tasks.projectId, input.projectId)))
         .limit(1);
       if (!task) throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
+      if (input.landing) {
+        const pushId = setLandingHoldForE2e(task.id, input.hold, input.landing);
+        if (input.chainRefund) setLandingHoldForE2e(task.id, true, "beforeRefund");
+        return { held: input.hold, pushId };
+      }
       setResultPublishHoldForE2e(task.id, input.hold);
       return { held: input.hold };
     }),
@@ -6726,7 +6832,21 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
           (session) =>
             session.runtimeId === input.runtimeId && session.connectionId === connectionId,
         );
-      return { connectionId, ready };
+      // Startup safety and worktree jobs both claim the runtime row needed by hook dispatch.
+      const [runtime] = await ctx.db
+        .select({
+          swept: sql<boolean>`${runtimes.worktreeSweepDueAt} > now()`,
+          safetyReady: sql<boolean>`${runtimes.claimToken} is null and (${runtimes.safetyCheckAt} is null or ${runtimes.safetyCheckAt} > now())`,
+        })
+        .from(runtimes)
+        .where(eq(runtimes.id, input.runtimeId));
+      return {
+        connectionId,
+        ready,
+        hookDispatchReady:
+          runtime?.safetyReady === true &&
+          (process.env.WORKTREE_SWEEP_DISABLED === "true" || runtime.swept),
+      };
     }),
 
   /** The hosting layer's quiet-runtime sleep, for a runtime the caller may use in the project. */

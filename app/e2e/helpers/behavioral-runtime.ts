@@ -90,6 +90,7 @@ export async function withBehavioralRuntime(
     adapters?: readonly ("opencode" | "claude")[];
     runtimeWsProxy?: boolean;
     providerBridge?: boolean;
+    beforePushReport?: (pushId: string) => Promise<void>;
     bindAgentPrograms?: boolean;
     allowPrivateUpstreams?: boolean;
     upstreamCaBundle?: string;
@@ -131,7 +132,7 @@ export async function withBehavioralRuntime(
     if (options.fakeGitLab)
       provider = await startFakeGitLabProvider({
         additionalPushTokens: options.providerBridge
-          ? ["forge-fixture-token-not-a-credential"]
+          ? ["e2e-fixture-token-not-a-credential", "e2e-github-writer-token"]
           : [],
       });
     for (let index = 0; index < (options.extraFakeGitLab ?? 0); index++)
@@ -170,7 +171,7 @@ export async function withBehavioralRuntime(
       if (!runtime) throw new Error("Runtime has not booted");
       return runtime;
     };
-    const waitForConnection = async (connected: boolean) => {
+    const waitForConnection = async (connected: boolean, startingGitLab = false) => {
       const id = requireRuntime().runtimeId;
       await expect
         .poll(
@@ -184,13 +185,13 @@ export async function withBehavioralRuntime(
       // A connected socket takes commands only once its ready snapshot is applied.
       await expect
         .poll(
-          async () =>
-            (
-              await seeded.client.e2e.runtimeRoutingSession.query({
-                projectId: seeded.projectId,
-                runtimeId: id,
-              })
-            ).ready,
+          async () => {
+            const session = await seeded.client.e2e.runtimeRoutingSession.query({
+              projectId: seeded.projectId,
+              runtimeId: id,
+            });
+            return session.ready && (!startingGitLab || session.hookDispatchReady);
+          },
           { timeout: 40_000 },
         )
         .toBe(true);
@@ -277,10 +278,7 @@ export async function withBehavioralRuntime(
           name: `Behavioral ${unique}`,
           accountId: seeded.user.accountId,
         });
-        if (hooks?.beforeConnect) {
-          await navigate();
-          await hooks.beforeConnect(created.id);
-        }
+        await hooks?.beforeConnect?.(created.id);
         await installScriptedOpencode(binDir);
         if (options.adapters?.includes("claude")) await installScriptedClaude(binDir);
         if (options.runtimeWsProxy) {
@@ -298,6 +296,7 @@ export async function withBehavioralRuntime(
           }
           providerBridge = await startRuntimeProviderBridge(upstream.href, githubGitProxy, {
             scriptGithub: options.providerBridge === true,
+            beforePushReport: options.beforePushReport,
             beforeForward: async ({ command }) => {
               if (!options.bindAgentPrograms || command.type !== "SpawnAgent") return;
               // Admission may precede script registration. Hold only the test
@@ -358,11 +357,10 @@ export async function withBehavioralRuntime(
           scenarioUser: seeded.user.userHandle,
           startedAt,
         });
-        await waitForConnection(true);
-        if (hooks?.afterConnect) {
-          await navigate();
-          await hooks.afterConnect(created.id);
-        }
+        const startsWithHookSetup =
+          options.fakeGitLab && !options.providerBridge && (!seededTask || !!hooks?.afterConnect);
+        await waitForConnection(true, startsWithHookSetup);
+        await hooks?.afterConnect?.(created.id);
         if (!hooks?.deferNavigation) await navigate();
       },
       navigate,

@@ -5,6 +5,7 @@ import { automationReaderBatch } from "@/server/git/remote-connection";
 import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
 import type { JsonValue } from "@/lib/json-value";
+import { forgeReplyOperation } from "../outbound/forge-lane";
 import { isStagedForgeDelivery } from "../routing/delivery-lane";
 import { loadIdentityHoldOrigin } from "../routing/identity-holds";
 import {
@@ -132,8 +133,7 @@ async function authorizeForgeSend(
     return { refused: "destination_access_revoked" };
   if (
     input.subject !== "task_channel" ||
-    op.op !== "post" ||
-    op.actor?.kind !== "agent" ||
+    !forgeReplyOperation(op) ||
     !verifiedReply(input.channelRow, input.accountId, input.projectId) ||
     !(await lockReplyAttachments(tx, coordinates.data))
   )
