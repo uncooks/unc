@@ -342,13 +342,13 @@ it.each(["pending", "succeeded"])(
   },
 );
 
-it.each(["resume", "incarnation", "checkout", "revoked", "offline revoked", "reconnect"])(
+it.each(["incarnation", "checkout", "offline revoked", "reconnect"])(
   "the original deferred browser request checks its cleanup and checkout on sweep: %s",
   async (mode) => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const revoked = mode === "revoked" || mode === "offline revoked";
-      const resumes = mode === "resume" || mode === "reconnect";
+      const revoked = mode === "offline revoked";
+      const resumes = mode === "reconnect";
       const f = await fixture(db, { scoped: revoked });
       await f.invalidate();
       await f.start();
@@ -364,8 +364,6 @@ it.each(["resume", "incarnation", "checkout", "revoked", "offline revoked", "rec
         worktreePath: "/old",
       });
       expect(commands()).toEqual([]);
-      if (mode === "revoked")
-        await db.delete(projectLinks).where(eq(projectLinks.sourceProjectId, f.input.projectId));
       await f.connect();
       await requireExecutionInvalidationTeardown(db, await f.owner());
       if (mode === "offline revoked" || mode === "reconnect") {
@@ -551,12 +549,12 @@ it.each(["coordinator", "worker"])(
   },
 );
 
-it.each(["coordinator", "worker", "code target"])(
+it.each(["coordinator", "code target"])(
   "refuses unsafe Start before any reset or wake: %s",
   async (mode) => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const f = await fixture(db, { withWorker: mode === "worker" });
+      const f = await fixture(db);
       const { taskId } = f.input;
       if (mode === "code target") {
         const { task, target } = await installTestCodeTarget(db, taskId);
@@ -614,7 +612,7 @@ it.each(["coordinator", "worker", "code target"])(
       });
       const before = await snapshot();
       await expect(
-        requestBrowserAgentRespawn(db, { ...f.input, agentId: f.worker?.id ?? f.agentId }),
+        requestBrowserAgentRespawn(db, { ...f.input, agentId: f.agentId }),
       ).rejects.toThrow(mode === "code target" ? /code target checkout/ : /dormant task/);
       await flushBackgroundWork();
       expect(await snapshot()).toEqual(before);

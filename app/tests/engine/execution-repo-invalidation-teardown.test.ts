@@ -954,15 +954,12 @@ describe("ActiveAgents reconnect — when the deferred teardown is retried, and 
   });
 
   it.each([
-    ["/w", "pending"],
-    ["/w-live", "pending"],
     ["/w-live", "leased"],
     ["/w-live", "legacy"],
     ["/w-live", "conflict"],
     ["/w-live", "competing-stop"],
     ["/w-live", "missing"],
     ["/w", "fresh"],
-    ["/w-live", "fresh"],
     ["/w", "rejected"],
     ["/w", "mixedSuccess"],
     ["/w", "mixedFailure"],

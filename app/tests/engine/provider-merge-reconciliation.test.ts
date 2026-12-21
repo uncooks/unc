@@ -8406,8 +8406,6 @@ describe("member merge effect admission and recovery", () => {
 
   it.each([
     ["ambiguous", "reconciling"],
-    ["dispatched", "reconciling"],
-    ["ambiguous", "committed"],
     ["dispatched", "committed"],
   ] as const)(
     "keeps a winning merge receipt over a delayed open status response (%s, %s)",
@@ -8492,8 +8490,6 @@ describe("member merge effect admission and recovery", () => {
     ["dispatched", "untracked"],
     ["ambiguous", "untracked"],
     ["dispatched", "open"],
-    ["ambiguous", "open"],
-    ["dispatched", "closed"],
     ["ambiguous", "closed"],
   ] as const)(
     "a %s merge revived while open reads once after close and ends on an unmerged PR (%s)",

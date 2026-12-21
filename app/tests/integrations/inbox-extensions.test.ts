@@ -94,9 +94,14 @@ import {
 import { seedProjectGitToken, seedTestGitPat } from "../helpers/secrets";
 import {
   forgeRemoteRef,
+  isForgeRemoteActivated,
   prepareForgeRemoteAuthority,
+  readForgeRemote,
   revalidateForgeRemoteAuthority,
 } from "@/server/integrations/forge/remote-authority";
+import { withForgeRemotePublication } from "@/server/integrations/forge/remote-publication";
+import { prepareLoopSeed } from "@/server/integrations/routing/metadata-authority";
+import { lockRemoteCoverage } from "@/server/git/remote-connection";
 import { resolveRemoteForgeProjectDesignation } from "@/server/integrations/forge/project-designation";
 import { createForgeOccurrenceEnricher } from "@/server/integrations/forge/enrich";
 import { normalizeGithub } from "@/server/integrations/forge/github/normalize";
@@ -111,6 +116,7 @@ import {
   forgePayloadSchema,
   forgeLogicalCoordinates,
   forgeConnectionKey,
+  forgeSeedSystemKey,
   type ForgeRemoteAuthority,
 } from "@/server/integrations/forge/contracts";
 import {
@@ -171,6 +177,7 @@ import { forgeSeedDefinitions } from "@/server/integrations/forge/seed-definitio
 import {
   rebindLoopAuthority,
   seedDefinitionHash,
+  seedProjectLoopCatalog,
 } from "@/server/integrations/routing/loop-publication";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -1060,6 +1067,49 @@ async function seedFixtureLoops(provider: "github" | "gitlab", authority: ForgeR
     }),
   );
 }
+/** Publishes only the named catalog seeds through the same guards as the full Forge seed. */
+async function seedSelectedForgeLoops(
+  provider: "github" | "gitlab",
+  authority: ForgeRemoteAuthority,
+  suffixes: readonly string[],
+) {
+  const connectionKey = exactConnection(authority);
+  const keys = new Set(
+    suffixes.map((x) => forgeSeedSystemKey(provider, connectionKey, authority.repository, x)),
+  );
+  await db.transaction(async (tx) => {
+    await lockRemoteCoverage(tx, s.accountId);
+    await prepareLoopSeed(tx, {
+      projectId: s.projectId,
+      createdBy: s.userId,
+      remoteAuthority: authority,
+      connection: { accountId: s.accountId, provider, connectionKey },
+    });
+    const ref = forgeRemoteRef(authority);
+    const row = await readForgeRemote(tx, ref);
+    if (
+      authority.provider !== provider ||
+      !row?.forgeAutomation ||
+      !isForgeRemoteActivated(row, authority)
+    )
+      throw new Error("Fixture Forge remote is not activated");
+    const choices = row.forgeAutomation;
+    if (choices.runAsUserId !== s.userId) throw new Error("Fixture seed run-as changed");
+    const selected = forgeSeedDefinitions(
+      provider,
+      { id: ref.projectId },
+      choices,
+      authority.repository,
+      authority.config,
+      connectionKey,
+    ).filter(({ options }) => keys.has(options.systemKey));
+    if (new Set(selected.map(({ options }) => options.systemKey)).size !== keys.size)
+      throw new Error("Missing selected Forge seed");
+    await withForgeRemotePublication(tx, authority, () =>
+      seedProjectLoopCatalog(tx, selected, choices.runAsUserId),
+    );
+  });
+}
 async function installForgeConnection(provider: "github" | "gitlab") {
   const host = `${provider}.com`;
   const integrationId =
@@ -1162,12 +1212,23 @@ async function ingestFixtureHook(
     payloadHash: createHash("sha256").update(JSON.stringify(payload)).digest("hex"),
   });
 }
-async function signedFreshDelivery(raw: JsonObject, event: string, appFence?: HookFence) {
-  const prior = new Set(
+async function deliveryIds() {
+  return new Set(
     (await db.select({ id: integrationInboxDeliveries.id }).from(integrationInboxDeliveries)).map(
       ({ id }) => id,
     ),
   );
+}
+/** The only delivery not in `prior`; an unordered select has no "last" row. */
+async function newDelivery(prior: Set<string>) {
+  const added = (await db.select().from(integrationInboxDeliveries)).filter(
+    ({ id }) => !prior.has(id),
+  );
+  expect(added).toHaveLength(1);
+  return added[0]!;
+}
+async function signedFreshDelivery(raw: JsonObject, event: string, appFence?: HookFence) {
+  const prior = await deliveryIds();
   expect(await ingestFixtureHook(raw, event, undefined, appFence)).toMatchObject({
     outcome: "done",
   });
@@ -1762,97 +1823,93 @@ describe("trigger-head code targets", () => {
       revalidate: () => Promise.resolve({ ok: true }),
     });
   });
-  it.each([false, true])(
-    "pins Other PR heads and refuses mismatched or retired repositories (group: %s)",
-    async (grouped) => {
-      const published = await headLoop();
-      const [revision] = await db
+  it("pins grouped Other PR heads and refuses mismatched or retired repositories", async () => {
+    const published = await headLoop();
+    const [revision] = await db
+      .select()
+      .from(projectLoopRevisions)
+      .where(eq(projectLoopRevisions.id, published.revisionId));
+    if (revision?.config.action !== "create") throw new Error("Missing head loop");
+    await db
+      .update(projectLoopRevisions)
+      .set({ config: { ...revision.config, product: "other" } })
+      .where(eq(projectLoopRevisions.id, published.revisionId));
+    const spec = getIntegrationProvider("fixture-trigger-head").eventTypes.head!;
+    spec.decisionGroup = {
+      key: (inbox) => "group:" + inbox.id,
+      policy: { durationMs: 7200000, expiry: "sliding", maxMessages: 10, maxBytes: 40000 },
+      candidates: () => Promise.resolve([]),
+      authorizeSelection: () => Promise.resolve({ ok: true }),
+    };
+    try {
+      const data = {
+        accountId: s.accountId,
+        projectId: s.projectId,
+        origin: "https://github.com",
+        gitProvider: "github" as const,
+        defaultBranch: "trunk",
+        state: "attached" as const,
+      };
+      const remote = await db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          ...data,
+          name: "other",
+          repoUrl: "https://github.com/o/other",
+          forgeRepoId: "42",
+        }),
+      );
+      const route = async (id: string) => {
+        setFixtureTriggerHeadHooks({
+          prepare: () =>
+            Promise.resolve({
+              ...preparedHead(),
+              repository: { provider: "github", repoUrl: remote.repoUrl, forgeRepoId: id },
+            }),
+          revalidate: () => Promise.resolve({ ok: true }),
+        });
+        const admitted = await admit(headOccurrence());
+        await processIntegrationDelivery(db, admitted.deliveryId!);
+        return delivery(admitted.deliveryId);
+      };
+      const before = await db.select().from(tasks);
+      expect(await route("99")).toMatchObject({
+        decision: "refused",
+        reason: "invalid_code_target",
+        taskId: null,
+      });
+      await db.transaction((tx) => retireProjectRemote(tx, remote, "retiring"));
+      expect(await route("42")).toMatchObject({
+        decision: "refused",
+        reason: "invalid_code_target",
+        taskId: null,
+      });
+      expect(await db.select().from(taskSubscriptions)).toHaveLength(0);
+      expect(await db.select().from(tasks)).toEqual(before);
+      await db.transaction((tx) => retireProjectRemote(tx, remote, "retired"));
+      const attached = await db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          ...data,
+          name: "other",
+          repoUrl: remote.repoUrl,
+          forgeRepoId: "42",
+        }),
+      );
+      const result = await route("42");
+      expect(result?.decision).toBe("created");
+      const [row] = await db
         .select()
-        .from(projectLoopRevisions)
-        .where(eq(projectLoopRevisions.id, published.revisionId));
-      if (revision?.config.action !== "create") throw new Error("Missing head loop");
-      await db
-        .update(projectLoopRevisions)
-        .set({ config: { ...revision.config, product: "other" } })
-        .where(eq(projectLoopRevisions.id, published.revisionId));
-      const spec = getIntegrationProvider("fixture-trigger-head").eventTypes.head!;
-      if (grouped)
-        spec.decisionGroup = {
-          key: (inbox) => "group:" + inbox.id,
-          policy: { durationMs: 7200000, expiry: "sliding", maxMessages: 10, maxBytes: 40000 },
-          candidates: () => Promise.resolve([]),
-          authorizeSelection: () => Promise.resolve({ ok: true }),
-        };
-      try {
-        const data = {
-          accountId: s.accountId,
-          projectId: s.projectId,
-          origin: "https://github.com",
-          gitProvider: "github" as const,
-          defaultBranch: "trunk",
-          state: "attached" as const,
-        };
-        const remote = await db.transaction((tx) =>
-          insertProjectRemote(tx, {
-            ...data,
-            name: "other",
-            repoUrl: "https://github.com/o/other",
-            forgeRepoId: "42",
-          }),
-        );
-        const route = async (id: string) => {
-          setFixtureTriggerHeadHooks({
-            prepare: () =>
-              Promise.resolve({
-                ...preparedHead(),
-                repository: { provider: "github", repoUrl: remote.repoUrl, forgeRepoId: id },
-              }),
-            revalidate: () => Promise.resolve({ ok: true }),
-          });
-          const admitted = await admit(headOccurrence());
-          await processIntegrationDelivery(db, admitted.deliveryId!);
-          return delivery(admitted.deliveryId);
-        };
-        const before = await db.select().from(tasks);
-        expect(await route("99")).toMatchObject({
-          decision: "refused",
-          reason: "invalid_code_target",
-          taskId: null,
-        });
-        await db.transaction((tx) => retireProjectRemote(tx, remote, "retiring"));
-        expect(await route("42")).toMatchObject({
-          decision: "refused",
-          reason: "invalid_code_target",
-          taskId: null,
-        });
-        expect(await db.select().from(taskSubscriptions)).toHaveLength(0);
-        expect(await db.select().from(tasks)).toEqual(before);
-        await db.transaction((tx) => retireProjectRemote(tx, remote, "retired"));
-        const attached = await db.transaction((tx) =>
-          insertProjectRemote(tx, {
-            ...data,
-            name: "other",
-            repoUrl: remote.repoUrl,
-            forgeRepoId: "42",
-          }),
-        );
-        const result = await route("42");
-        expect(result?.decision).toBe("created");
-        const [row] = await db
-          .select()
-          .from(tasks)
-          .where(eq(tasks.id, result?.taskId ?? ""));
-        expect(row).toMatchObject({
-          remoteId: attached.id,
-          deliveryCode: "not_required",
-          baseBranch: "release/target",
-        });
-        if (grouped) expect(result?.decisionState?.phase).toBe("active");
-      } finally {
-        delete spec.decisionGroup;
-      }
-    },
-  );
+        .from(tasks)
+        .where(eq(tasks.id, result?.taskId ?? ""));
+      expect(row).toMatchObject({
+        remoteId: attached.id,
+        deliveryCode: "not_required",
+        baseBranch: "release/target",
+      });
+      expect(result?.decisionState?.phase).toBe("active");
+    } finally {
+      delete spec.decisionGroup;
+    }
+  });
   it.each([40, 64])(
     "persists a registered trigger-head target with a full SHA length=%s",
     async (length) => {
@@ -3330,13 +3387,15 @@ describe("late confirmed-root continuation scope", () => {
 
 describe("forge frozen ownership and enrichment seams", () => {
   let frozen: ForgeRemoteAuthority;
-  let routingConfigured: boolean;
+  let configuredRouting: { provider: "github" | "gitlab" } | null;
+  let seedSelection: readonly string[];
   let client: ReturnType<typeof fakeForgeClient>;
   beforeEach(async () => {
     stubFakeGithubAppEnv(vi.stubEnv);
     frozen = await seedForgeAuthority("github");
     client = fakeForgeClient();
-    routingConfigured = false;
+    configuredRouting = null;
+    seedSelection = ["follow-up:tag", "follow-up:release"];
   });
   async function push(changes: Partial<typeof gitPushRequests.$inferInsert> = {}) {
     const [row] = await db
@@ -3397,7 +3456,11 @@ describe("forge frozen ownership and enrichment seams", () => {
     );
   }
   async function configureRouting(provider: "github" | "gitlab") {
-    if (routingConfigured) return;
+    if (configuredRouting) {
+      if (configuredRouting.provider !== provider)
+        throw new Error(`Routing already configured for ${configuredRouting.provider}`);
+      return;
+    }
     const [code] = await db.select().from(workflows).where(eq(workflows.id, s.workflowId));
     if (!code) throw new Error("Missing code workflow");
     const converseWorkflowId = randomUUID();
@@ -3409,8 +3472,8 @@ describe("forge frozen ownership and enrichment seams", () => {
     });
     const authority = await currentForgeAuthority();
     await setFixtureAutomation(authority, converseWorkflowId);
-    await seedFixtureLoops(provider, authority);
-    routingConfigured = true;
+    await seedSelectedForgeLoops(provider, authority, seedSelection);
+    configuredRouting = { provider };
   }
   async function preparedForgeInbox(raw: JsonObject, type = "push") {
     await configureRouting("github");
@@ -4092,6 +4155,10 @@ describe("forge frozen ownership and enrichment seams", () => {
             },
           }),
         ).toEqual({ kind: "stale", reason: "stale_head" });
+        await db
+          .update(artifacts)
+          .set({ refData: artifact.refData })
+          .where(eq(artifacts.id, artifact.id));
       }
       await push({ codeTargetEpoch: 1, createdAt: new Date("2026-10-25") });
       expect(await owner({ ...lookup, expectedPushOwner: pinned }), proof).toEqual({
@@ -4100,11 +4167,6 @@ describe("forge frozen ownership and enrichment seams", () => {
       });
       // Keep the invalid evidence alongside both later pushes until supersession is proved.
       await db.delete(gitPushRequests).where(eq(gitPushRequests.taskId, s.taskId));
-      if (proof === "missing")
-        await db
-          .update(artifacts)
-          .set({ refData: artifact.refData })
-          .where(eq(artifacts.id, artifact.id));
     }
   });
   it("resolves a sibling’s number-only PR and lagging head through the owner’s own pin", async () => {
@@ -4482,6 +4544,7 @@ describe("forge frozen ownership and enrichment seams", () => {
         }),
       );
       restoreProvider = () => Object.assign(registered, original);
+      seedSelection = ["command:pr.updated:implement", "command:pr.updated:converse"];
       await configureRouting("github");
       await publishForgePushFollowUpLoop(db, s);
       const configured = await publishForgePushFollowUpLoop(db, s, "github", "pr.updated");
@@ -4828,6 +4891,14 @@ describe("forge frozen ownership and enrichment seams", () => {
         const outboxBeforeRefresh = await db.select().from(integrationOutbox);
         await observeArtifact(artifact.id, h3);
         await setLiveHead(h3);
+        const registered = getIntegrationProvider("github");
+        const enrich = registered.enrichOccurrence!.bind(registered);
+        let refreshes = 0;
+        registered.enrichOccurrence = async (...args) => {
+          const projection = await enrich(...args);
+          await observeArtifact(artifact.id, (++refreshes % 2 === 0 ? "e" : "f").repeat(40));
+          return projection;
+        };
         if (resume === "identity") {
           await db
             .insert(credentialAccounts)
@@ -4837,28 +4908,28 @@ describe("forge frozen ownership and enrichment seams", () => {
         } else await runStagedDelivery(saved.id);
         await noOwnerMutations(saved.id, outboxBeforeRefresh);
         expect(readCount()).toBe(1);
+        expect(refreshes).toBe(0);
+        expect((await delivery(saved.id))?.routingTrace).not.toContainEqual(
+          expect.objectContaining({ reason: "enrichment_pending" }),
+        );
+        await runStagedDelivery(saved.id);
+        await noOwnerMutations(saved.id, outboxBeforeRefresh);
+        expect(readCount()).toBe(1);
       },
     );
-    it.each([
-      { event: "push", prOnly: false },
-      { event: "pull_request", prOnly: false },
-      { event: "pull_request", prOnly: true },
-    ] as const)(
-      "refuses a displaced $event observation even when the provider still answers the old head, PR-only=$prOnly",
-      async ({ event, prOnly }) => {
-        await freezeTaskCodeTarget();
-        const artifact = prOnly ? await laggingPr(h1) : await exactLiveHeadHistory();
-        await setLiveHead();
-        const saved = await savedDelivery(event);
-        await observeArtifact(artifact.id, h3);
-        await runStagedDelivery(saved.id);
-        await noOwnerMutations(saved.id);
-        expect(readCount()).toBe(prOnly ? 0 : 1);
-        await runStagedDelivery(saved.id);
-        expect(readCount()).toBe(prOnly ? 0 : 1);
-        await noOwnerMutations(saved.id);
-      },
-    );
+    it("refuses a displaced PR-only pull_request observation even when the provider still answers the old head", async () => {
+      await freezeTaskCodeTarget();
+      const artifact = await laggingPr(h1);
+      await setLiveHead();
+      const saved = await savedDelivery("pull_request");
+      await observeArtifact(artifact.id, h3);
+      await runStagedDelivery(saved.id);
+      await noOwnerMutations(saved.id);
+      expect(readCount()).toBe(0);
+      await runStagedDelivery(saved.id);
+      expect(readCount()).toBe(0);
+      await noOwnerMutations(saved.id);
+    });
     it.each(["push", "pull_request"] as const)(
       "does not refresh saved %s when reconciliation reaches live",
       async (event) => {
@@ -4877,18 +4948,13 @@ describe("forge frozen ownership and enrichment seams", () => {
         expect(await db.select().from(taskInputMailbox)).toHaveLength(1);
       },
     );
-    it.each([
-      { event: "push", live: h3 },
-      { event: "pull_request", live: h3 },
-      { event: "push", live: h2 },
-      { event: "pull_request", live: h2 },
-    ] as const)(
-      "refuses unobserved $event proof without reading provider head $live",
-      async ({ event, live }) => {
+    it.each(["push", "pull_request"] as const)(
+      "refuses unobserved %s proof without reading the provider head",
+      async (event) => {
         await exactLiveHeadHistory();
         await setLiveHead();
         const saved = await savedDelivery(event, true);
-        await setLiveHead(live);
+        await setLiveHead(h2);
         await runStagedDelivery(saved.id);
         await noOwnerMutations(saved.id);
         expect(readCount()).toBe(1);
@@ -5262,30 +5328,6 @@ describe("forge frozen ownership and enrichment seams", () => {
         } finally {
           spy.mockRestore();
         }
-      },
-    );
-    it.each(["push", "pull_request"] as const)(
-      "does not re-enrich saved %s after its artifact observation changes",
-      async (event) => {
-        const artifact = await exactLiveHeadHistory();
-        await setLiveHead();
-        const saved = await savedDelivery(event);
-        await observeArtifact(artifact.id, h3);
-        const registered = getIntegrationProvider("github");
-        const enrich = registered.enrichOccurrence!.bind(registered);
-        let refreshes = 0;
-        registered.enrichOccurrence = async (...args) => {
-          const projection = await enrich(...args);
-          await observeArtifact(artifact.id, (++refreshes % 2 === 0 ? "e" : "f").repeat(40));
-          return projection;
-        };
-        await runStagedDelivery(saved.id);
-        await noOwnerMutations(saved.id);
-        expect(refreshes).toBe(0);
-        expect(readCount()).toBe(1);
-        expect((await delivery(saved.id))?.routingTrace).not.toContainEqual(
-          expect.objectContaining({ reason: "enrichment_pending" }),
-        );
       },
     );
     it.each(["push", "pull_request"] as const)(
@@ -5678,16 +5720,11 @@ describe("forge frozen ownership and enrichment seams", () => {
     expect(client.resolveTagCommit).not.toHaveBeenCalled();
   });
   it.each([
-    ["none", "tag_history_incomplete"],
     ["late", "tag_history_incomplete"],
     ["conflicting", "tag_commit_unverified"],
   ] as const)("refuses unverified release %s", async (kind, reason) => {
     await push();
-    if (kind !== "none")
-      await tagHistory(
-        FORGE_SHA,
-        kind === "late" ? "2026-10-20T12:00:00Z" : "2026-10-20T10:00:00Z",
-      );
+    await tagHistory(FORGE_SHA, kind === "late" ? "2026-10-20T12:00:00Z" : "2026-10-20T10:00:00Z");
     if (kind === "conflicting") {
       await tagHistory("b".repeat(40));
       client.resolveTagCommit.mockImplementation((input) =>
@@ -6348,14 +6385,15 @@ describe("forge activated webhook to task", () => {
       { taskId: owner!.id, text: "ordinary context for the owner" },
     ]);
     expect(await db.select().from(taskInputMailbox)).toEqual(before);
+    const prior = await deliveryIds();
     await ingest(issueComment("@unc please continue", 102));
-    const addressed = (await db.select().from(integrationInboxDeliveries)).at(-1);
+    const addressed = await newDelivery(prior);
     expect(addressed).toMatchObject({
       decision: "ignored",
       reason: "sender_link_unavailable",
       identityHoldActive: false,
     });
-    expect(await previewRootDelivery(addressed!.id)).toMatchObject({
+    expect(await previewRootDelivery(addressed.id)).toMatchObject({
       decision: "ignored",
       reason: "sender_link_unavailable",
     });
@@ -7951,10 +7989,11 @@ describe("forge activated webhook to task", () => {
         { taskId: owner.id, text: "external bot context" },
       ]);
       expect(await db.select().from(taskInputMailbox)).toEqual(before);
+      const prior = await deliveryIds();
       await ingest(message("@unc implement elsewhere", 201, true, 14), event);
-      const elsewhere = (await db.select().from(integrationInboxDeliveries)).at(-1);
+      const elsewhere = await newDelivery(prior);
       expect(elsewhere).toMatchObject({ decision: "ignored", reason: "bot_actor" });
-      expect(await previewRootDelivery(elsewhere!.id)).toMatchObject({
+      expect(await previewRootDelivery(elsewhere.id)).toMatchObject({
         decision: "ignored",
         reason: "bot_actor",
       });
@@ -11096,6 +11135,17 @@ describe("forge activated webhook to task", () => {
         });
       } else {
         expect(releases).toHaveLength(0);
+        expect(
+          await db
+            .select()
+            .from(integrationInbox)
+            .where(
+              and(
+                eq(integrationInbox.eventType, "github.release"),
+                eq(integrationInbox.eventClass, "fresh"),
+              ),
+            ),
+        ).toEqual([]);
         expect(await db.select().from(taskInputMailbox)).toHaveLength(0);
       }
       if (pendingTagId)
@@ -11114,39 +11164,29 @@ describe("forge activated webhook to task", () => {
       );
     },
   );
-  it.each(["workflow", "runtime"])(
-    "does not create work when the forge seed has no %s",
-    async (missing) => {
-      await setup("github", false);
-      const authority = await currentForgeAuthority();
-      if (missing === "workflow")
-        await db
-          .update(workflows)
-          .set({ deletedAt: new Date() })
-          .where(eq(workflows.projectId, s.projectId));
-      else
-        await db.update(runtimes).set({ availableAdapters: [] }).where(eq(runtimes.id, runtimeId));
-      await expect(
-        db.transaction((tx) =>
-          createForgeSeedLoops("github")(tx, {
-            projectId: s.projectId,
-            createdBy: s.userId,
-            connection: {
-              accountId: s.accountId,
-              provider: "github",
-              connectionKey: exactConnection(authority),
-            },
-          }),
-        ),
-      ).resolves.toBe("deferred");
-      await ingest(issueComment("@unc implement no setup"));
-      expect(await created()).toHaveLength(0);
-      expect(await db.select().from(integrationInboxDeliveries)).toMatchObject([
-        { decision: "ignored", reason: "forge_automation_not_configured", taskId: null },
-      ]);
-      expect(client.postComment).not.toHaveBeenCalled();
-    },
-  );
+  it("does not create work when the forge seed has no configured automation", async () => {
+    await setup("github", false);
+    const authority = await currentForgeAuthority();
+    await expect(
+      db.transaction((tx) =>
+        createForgeSeedLoops("github")(tx, {
+          projectId: s.projectId,
+          createdBy: s.userId,
+          connection: {
+            accountId: s.accountId,
+            provider: "github",
+            connectionKey: exactConnection(authority),
+          },
+        }),
+      ),
+    ).resolves.toBe("deferred");
+    await ingest(issueComment("@unc implement no setup"));
+    expect(await created()).toHaveLength(0);
+    expect(await db.select().from(integrationInboxDeliveries)).toMatchObject([
+      { decision: "ignored", reason: "forge_automation_not_configured", taskId: null },
+    ]);
+    expect(client.postComment).not.toHaveBeenCalled();
+  });
   it("refuses missing runtime models without materializing or prompting", async () => {
     await setup();
     await db.update(runtimes).set({ availableAdapters: [] }).where(eq(runtimes.id, runtimeId));

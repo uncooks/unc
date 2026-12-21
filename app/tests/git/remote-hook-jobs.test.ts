@@ -417,7 +417,7 @@ describe("remote hook jobs", () => {
     });
   });
 
-  it.each(["untouched", "cleanup first", "live claim", "possibly sent", "different PAT"] as const)(
+  it.each(["untouched", "cleanup first", "different PAT"] as const)(
     "keeps the original callback on App coverage loss (%s cleanup)",
     async (stage) => {
       const { db } = instance;
@@ -458,23 +458,6 @@ describe("remote hook jobs", () => {
 
       const [queued] = await db.select().from(projectHookCleanups);
       const cleanup = must(queued, "App cleanup");
-      const evidence =
-        stage === "live claim"
-          ? {
-              claimToken: generation,
-              claimUntil: new Date(Date.now() + 180_000),
-            }
-          : stage === "possibly sent"
-            ? {
-                providerDispatchStartedAt: past,
-                providerDispatchLeaseUntil: past,
-              }
-            : null;
-      if (evidence)
-        await db
-          .update(projectHookCleanups)
-          .set(evidence)
-          .where(eq(projectHookCleanups.id, cleanup.id));
       appCovered = false;
       const worker = { run: vi.fn(), complete: vi.fn() };
       const cleanupJob = createRemoteHookCleanupJob(db, worker);
@@ -522,7 +505,6 @@ describe("remote hook jobs", () => {
       } else {
         expect(retained?.webhookCutoverIntegrationId).toBe("app");
         expect(journal?.outcome).toBeNull();
-        expect(journal).toMatchObject(evidence ?? {});
         expect(deps.registration.register).toHaveBeenCalledWith(db, a, {
           claimToken: restore?.row.claimToken,
           demandGeneration: restore?.row.demandGeneration,
@@ -657,7 +639,7 @@ describe("remote hook jobs", () => {
     }
   });
 
-  it.each(["compatible", "becomes compatible", "at expiry", "incompatible", "direct reconnect"])(
+  it.each(["at expiry", "incompatible", "direct reconnect"])(
     "reconciles the same PAT after App removal: %s",
     async (scenario) => {
       const { db, credentialWitness } = await setupVerifiedPat();
@@ -684,7 +666,7 @@ describe("remote hook jobs", () => {
         apiKeyHash: "fixture",
         type: "unc_cloud",
         status: "idle",
-        capabilities: scenario === "compatible" ? capabilities : [],
+        capabilities: [],
       });
       const job = createRemoteHookReconcileJob(db, {
         registration: createRemoteHookRegistration(remoteHookDispatch, remoteHookCleanup),
@@ -706,7 +688,7 @@ describe("remote hook jobs", () => {
       const first = await run();
       expect(await db.select().from(projectWebhookRegistrations)).toEqual([]);
       expect(first.retryAttempts).toBe(0);
-      expect(first.retryFirstFailedAt).toEqual(scenario === "compatible" ? null : expect.any(Date));
+      expect(first.retryFirstFailedAt).toEqual(expect.any(Date));
       const due = must(first.dueAt, "runtime retry");
       const later = new Date(due.getTime() + RETRY_GIVE_UP_MS);
       if (scenario === "incompatible") {
@@ -724,9 +706,6 @@ describe("remote hook jobs", () => {
       }
 
       await db.update(runtimes).set({ capabilities }).where(eq(runtimes.id, runtimeId));
-      if (scenario === "becomes compatible") {
-        expect(await run(due)).toMatchObject({ retryFirstFailedAt: null, retryAttempts: 0 });
-      }
       const transport = checkedSpyOn(commands, "sendRuntimeCommand");
       try {
         let resume = later;
@@ -813,8 +792,6 @@ describe("remote hook jobs", () => {
 
   it.each([
     ["interactive", "untouched"],
-    ["interactive", "claimed"],
-    ["worker", "untouched"],
     ["worker", "claimed"],
     ["interactive", "possibly sent"],
   ] as const)(

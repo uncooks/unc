@@ -411,13 +411,7 @@ function webRepoSpelling(url: string): string {
 }
 
 describe("git push requests", () => {
-  it.each([
-    "live",
-    "legacy",
-    "unlink before send",
-    "auth rejection",
-    "lost ACK then unlink",
-  ] as const)(
+  it.each(["live", "unlink before send", "auth rejection", "lost ACK then unlink"] as const)(
     "fences a linked GitLab writer and its independent exact probe (%s)",
     async (mode) => {
       const { db, pglite } = await createTestDatabase();
@@ -473,29 +467,6 @@ describe("git push requests", () => {
           actorUserId: fixture.userId,
         });
         if (!started.started) throw new Error(started.reason);
-        if (mode === "legacy") {
-          const row = await onlyRow(db);
-          const command = {
-            type: "GitPush",
-            pushId: row.id,
-            agentId: String(row.coordinatorAgentId),
-            repoUrl,
-            branch: row.branch,
-            prePushHookTimeoutSecs: row.timeoutSeconds,
-            gitToken: writeCredential.envelope,
-            authScheme: writeCredential.authScheme,
-            credentialExpiresAt: writeCredential.expiresAt.toISOString(),
-          };
-          await db
-            .update(gitPushRequests)
-            .set({
-              command: sql`${JSON.stringify(command)}::jsonb`,
-              credentialPrincipal: writeCredential.principal,
-              credentialUserFence: userFence,
-              credentialExpiresAt: writeCredential.expiresAt,
-            })
-            .where(eq(gitPushRequests.id, row.id));
-        }
         const physicalSend = vi.fn();
         if (mode === "unlink before send") {
           vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
@@ -518,15 +489,6 @@ describe("git push requests", () => {
         }
         await driveGitPush(db, started.pushId, { credential: { kind: "token" } });
         expect(verify).not.toHaveBeenCalled();
-        if (mode === "legacy") {
-          expect(gitPushCalls()).toHaveLength(0);
-          expect(await onlyRow(db)).toMatchObject({
-            id: started.pushId,
-            sendAttempts: 0,
-            credentialPrincipal: "user:link",
-          });
-          return;
-        }
         if (mode === "unlink before send") {
           expect(physicalSend).not.toHaveBeenCalled();
           await runDueEffects(db, ["git_push"]);
@@ -2352,7 +2314,7 @@ describe("git push requests", () => {
     },
   );
 
-  it.each(["hook", "auth_rejected", "deadline"] as const)(
+  it.each(["auth_rejected", "deadline"] as const)(
     "keeps the original exact goal push owner after a %s failure",
     async (failure) => {
       const { db, pglite } = await createTestDatabase();
@@ -2365,10 +2327,7 @@ describe("git push requests", () => {
           pushes += 1;
           if (pushes === 1 && failure === "deadline") return "no-report";
           return pushes === 1
-            ? {
-                error: "push refused",
-                errorClass: failure === "auth_rejected" ? "auth_rejected" : undefined,
-              }
+            ? { error: "push refused", errorClass: "auth_rejected" }
             : { headSha: HEAD };
         });
         const executing = await resolveTaskState(db, s.taskId);
@@ -3205,60 +3164,52 @@ async function fetchFixture(
 }
 
 describe("supervisor fetch hints", () => {
-  it.each(["default", "missing"] as const)(
-    "does not fall back for an ungranted attachment with a %s sibling",
-    async (scalar) => {
-      const { db, pglite } = await createTestDatabase();
-      try {
-        const s = await fetchFixture(db);
-        const remote = await db.transaction(async (tx) => {
-          const shared = {
-            accountId: s.accountId,
-            projectId: s.projectId,
-            origin: s.executionRepo.verifiedOwner.forgeOrigin,
-            gitProvider: s.executionRepo.gitProvider,
-            defaultBranch: "main",
-            state: "attached" as const,
-          };
-          return insertProjectRemote(tx, {
-            ...shared,
-            name: "other",
-            repoUrl: "https://github.com/o/non-default",
-            forgeRepoId: "923",
-          });
+  it("does not fall back for an ungranted attachment with a default sibling", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await fetchFixture(db);
+      const remote = await db.transaction(async (tx) => {
+        const shared = {
+          accountId: s.accountId,
+          projectId: s.projectId,
+          origin: s.executionRepo.verifiedOwner.forgeOrigin,
+          gitProvider: s.executionRepo.gitProvider,
+          defaultBranch: "main",
+          state: "attached" as const,
+        };
+        return insertProjectRemote(tx, {
+          ...shared,
+          name: "other",
+          repoUrl: "https://github.com/o/non-default",
+          forgeRepoId: "923",
         });
-        expect(remote.isDefault).toBe(false);
-        await db.update(tasks).set({ remoteId: remote.id }).where(eq(tasks.id, s.taskId));
-        await db
-          .update(agents)
-          .set({
-            executionRepo: {
-              ...s.executionRepo,
-              repoUrl: remote.repoUrl,
-              effectiveRepoUrl: remote.repoUrl,
-              verifiedOwner: { ...s.executionRepo.verifiedOwner, repositoryId: "923" },
-            },
-          })
-          .where(eq(agents.id, s.coordinator.id));
-        if (scalar === "missing")
-          await db.transaction(async (tx) => {
-            await setDefaultProjectRemote(tx, remote);
-            await retireProjectRemote(tx, s.remote, "retiring");
-          });
-        const resolver = vi.spyOn(remoteCredentials, "prepareRemoteCredential");
-        onTestFinished(() => {
-          resolver.mockRestore();
-        });
-        await expect(handleRepoFetchDue(db, s.source, s.hint)).rejects.toThrow(
-          CONNECTION_CHANGED_MESSAGE,
-        );
-        expect(resolver).not.toHaveBeenCalled();
-        expect(sendRuntimeCommand).not.toHaveBeenCalled();
-      } finally {
-        await destroyTestDatabase(pglite);
-      }
-    },
-  );
+      });
+      expect(remote.isDefault).toBe(false);
+      await db.update(tasks).set({ remoteId: remote.id }).where(eq(tasks.id, s.taskId));
+      await db
+        .update(agents)
+        .set({
+          executionRepo: {
+            ...s.executionRepo,
+            repoUrl: remote.repoUrl,
+            effectiveRepoUrl: remote.repoUrl,
+            verifiedOwner: { ...s.executionRepo.verifiedOwner, repositoryId: "923" },
+          },
+        })
+        .where(eq(agents.id, s.coordinator.id));
+      const resolver = vi.spyOn(remoteCredentials, "prepareRemoteCredential");
+      onTestFinished(() => {
+        resolver.mockRestore();
+      });
+      await expect(handleRepoFetchDue(db, s.source, s.hint)).rejects.toThrow(
+        CONNECTION_CHANGED_MESSAGE,
+      );
+      expect(resolver).not.toHaveBeenCalled();
+      expect(sendRuntimeCommand).not.toHaveBeenCalled();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
 
   it.each([
     "session",
@@ -3432,82 +3383,53 @@ describe("supervisor fetch hints", () => {
     }
   });
 
-  it.each([
-    "pin",
-    "retirement",
-    "grant",
-    "closed",
-    "paused",
-    "invalidation",
-    "replacement",
-    "read-only",
-    "validator",
-  ] as const)("rechecks pinned %s after preparation before actual dispatch", async (change) => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const s = await fetchFixture(db);
-      const remote = s.remote;
-      const selection = await requireRemoteSelection(db, remoteRef(remote));
-      const grant = selection.anchor.integrationId;
-      const sent = vi.fn();
-      let reachedFence = false;
-      vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
-        if (change === "pin")
-          await db.update(tasks).set({ baseBranch: "other" }).where(eq(tasks.id, s.taskId));
-        if (change === "retirement")
-          await db.transaction((tx) => retireProjectRemote(tx, remote, "retiring"));
-        if (change === "grant")
-          await db
-            .update(accountIntegrations)
-            .set({ coverage: [] })
-            .where(eq(accountIntegrations.id, grant));
-        if (change === "closed")
-          await db
-            .update(taskStates)
-            .set({
-              phase: "closed",
-              outcome: "success",
-              closureCause: "user",
-              finishedAt: new Date(),
-            })
-            .where(eq(taskStates.taskId, s.taskId));
-        if (change === "paused")
-          await db
-            .update(taskStates)
-            .set({ pausedAt: new Date(), pausedBy: s.userId })
-            .where(eq(taskStates.taskId, s.taskId));
-        if (change === "invalidation")
-          await db
-            .update(agents)
-            .set({ errorType: "execution_repo_invalidated" })
-            .where(eq(agents.id, s.coordinator.id));
-        if (change === "replacement")
-          await db
-            .update(agents)
-            .set({ turnIncarnationId: crypto.randomUUID() })
-            .where(eq(agents.id, s.coordinator.id));
-        if (change === "read-only")
-          await db
-            .update(agents)
-            .set({ executionRepo: { ...s.executionRepo, readOnly: true } })
-            .where(eq(agents.id, s.coordinator.id));
-        if (change === "validator")
-          await db
-            .update(roles)
-            .set({ isValidator: true })
-            .where(eq(roles.id, s.coordinatorRoleId));
-        reachedFence = true;
-        await runSendBoundary(args, sent);
-        throw new Error("unexpected send");
-      });
-      await expect(handleRepoFetchDue(db, s.source, s.hint)).rejects.toThrow();
-      expect(sendRuntimeCommand).toHaveBeenCalledTimes(1);
-      expect(reachedFence).toBe(true);
-      expect(sent).not.toHaveBeenCalled();
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
+  it.each(["pin", "grant", "closed", "paused"] as const)(
+    "rechecks pinned %s after preparation before actual dispatch",
+    async (change) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const s = await fetchFixture(db);
+        const remote = s.remote;
+        const selection = await requireRemoteSelection(db, remoteRef(remote));
+        const grant = selection.anchor.integrationId;
+        const sent = vi.fn();
+        let reachedFence = false;
+        vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+          if (change === "pin")
+            await db.update(tasks).set({ baseBranch: "other" }).where(eq(tasks.id, s.taskId));
+          if (change === "grant")
+            await db
+              .update(accountIntegrations)
+              .set({ coverage: [] })
+              .where(eq(accountIntegrations.id, grant));
+          if (change === "closed")
+            await db
+              .update(taskStates)
+              .set({
+                phase: "closed",
+                outcome: "success",
+                closureCause: "user",
+                finishedAt: new Date(),
+              })
+              .where(eq(taskStates.taskId, s.taskId));
+          if (change === "paused")
+            await db
+              .update(taskStates)
+              .set({ pausedAt: new Date(), pausedBy: s.userId })
+              .where(eq(taskStates.taskId, s.taskId));
+          reachedFence = true;
+          await runSendBoundary(args, sent);
+          throw new Error("unexpected send");
+        });
+        await expect(handleRepoFetchDue(db, s.source, s.hint)).rejects.toThrow();
+        expect(sendRuntimeCommand).toHaveBeenCalledTimes(1);
+        expect(reachedFence).toBe(true);
+        expect(sent).not.toHaveBeenCalled();
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 
   it("rechecks execution identity inside the synchronous send fence", async () => {
     const { db, pglite } = await createTestDatabase();

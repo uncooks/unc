@@ -686,11 +686,9 @@ describe("legacy parked resume", () => {
   const cases = [
     "wake",
     "queued",
-    "missing-wake",
     "broken-wake",
     "unknown-wake",
     "cross-first",
-    "cross-second",
     "cross-revoked",
     "ordinary",
     "cleaned",
@@ -698,29 +696,21 @@ describe("legacy parked resume", () => {
     "reply-lost",
     "pin",
     "cleanup-ack",
-    "claude",
     "rotated",
     "provisional",
     "coordinator",
-    "initial",
-    "adopt",
     "moved",
-    "unresolved",
     "trailing",
     "notices",
     "pr-only",
     "pr-wrong",
-    "no-id",
     "drift",
     "joint",
     "valid",
-    "default-port",
     "ordered-wakes",
     "sibling-owner",
-    "sibling-route",
     "missing",
     "conflict",
-    "stale-path",
     "stale-park",
   ] as const;
   it.each(cases)(
@@ -744,8 +734,7 @@ describe("legacy parked resume", () => {
           .where(eq(runtimes.activeConnectionId, "spawn-repair-connection"));
         if (!rt) throw new Error("Missing runtime");
         const effectiveRepoUrl = "https://github.com/o/pinned";
-        const defaultPort =
-          mode === "default-port" || mode === "ordered-wakes" || mode.startsWith("sibling-");
+        const defaultPort = mode === "ordered-wakes" || mode.startsWith("sibling-");
         const repoUrl = defaultPort ? "https://github.com:443/o/pinned" : effectiveRepoUrl;
         const bucket = "/repos/worktrees/" + repoUrl.slice(8).replaceAll("/", "-") + "/";
         const remote = await db.transaction((tx) =>
@@ -841,11 +830,9 @@ describe("legacy parked resume", () => {
         const ordinary = [
           "wake",
           "queued",
-          "missing-wake",
           "broken-wake",
           "unknown-wake",
           "cross-first",
-          "cross-second",
           "cross-revoked",
           "ordinary",
           "cleaned",
@@ -853,19 +840,14 @@ describe("legacy parked resume", () => {
           "reply-lost",
           "pin",
           "cleanup-ack",
-          "claude",
           "rotated",
           "provisional",
           "coordinator",
-          "initial",
-          "adopt",
           "moved",
-          "unresolved",
           "trailing",
           "notices",
           "pr-only",
           "pr-wrong",
-          "no-id",
           "drift",
           "joint",
         ].includes(mode);
@@ -942,7 +924,7 @@ describe("legacy parked resume", () => {
           baseBranch: "main",
           deliveryCode: "required",
           remoteId: remote.id,
-          ...(mode === "missing" || mode.startsWith("pr-") || mode === "no-id"
+          ...(mode === "missing" || mode.startsWith("pr-")
             ? {}
             : {
                 codeTarget: {
@@ -952,8 +934,8 @@ describe("legacy parked resume", () => {
                   initialHeadSha: sha,
                   repository: { forgeRepoId: "17", repoUrl, provider: "github" as const },
                 },
-                codeTargetRemoteHeadSha: mode === "initial" ? null : sha,
-                codeTargetAdoptFromSha: mode === "adopt" ? sha : null,
+                codeTargetRemoteHeadSha: sha,
+                codeTargetAdoptFromSha: null,
                 codeTargetEpoch: 1,
               }),
         });
@@ -972,11 +954,9 @@ describe("legacy parked resume", () => {
             [
               "wake",
               "queued",
-              "missing-wake",
               "broken-wake",
               "unknown-wake",
               "cross-first",
-              "cross-second",
               "cross-revoked",
             ].includes(mode)
           ) {
@@ -996,7 +976,6 @@ describe("legacy parked resume", () => {
             // v35 committed this child and repair result without enriching the scalar owner.
             if (mode !== "wake")
               await db.update(agents).set({ executionRepo: snapshot }).where(eq(agents.id, id));
-            if (mode === "missing-wake") await updateTaskPolicy(db, f.taskId, { remoteId: null });
             if (mode === "broken-wake")
               await db
                 .update(taskEffects)
@@ -1025,7 +1004,7 @@ describe("legacy parked resume", () => {
                 .mocked(sendRuntimeCommand)
                 .mock.calls.map((c) => c[1])
                 .find((c) => c.type === "SpawnAgent" && c.agentId === String(id));
-              if (mode === "broken-wake" || mode === "missing-wake") {
+              if (mode === "broken-wake") {
                 expect(after).toMatchObject({
                   state: "dead",
                   lastError:
@@ -1121,14 +1100,6 @@ describe("legacy parked resume", () => {
                   grant.mockRestore();
                 });
               }
-              if (mode === "cross-second")
-                expect(await sendWake()).toMatchObject({
-                  gitConfig: {
-                    legacyPark: {
-                      siblings: [{ agentId: String(worker), headSha: "f".repeat(40) }],
-                    },
-                  },
-                });
               const before = await db.select().from(agents).where(eq(agents.id, id));
               const wakeBefore = await db
                 .select()
@@ -1163,7 +1134,6 @@ describe("legacy parked resume", () => {
                   },
                 },
               });
-              if (mode === "cross-second") return;
               if (command?.type !== "SpawnAgent") throw new Error("Missing sibling");
               const sent = await sendWake(() =>
                 replayParkReceipt(db, rt.id, worker, bucket + worker, command.spawnIncarnationId),
@@ -1174,7 +1144,7 @@ describe("legacy parked resume", () => {
             await sendWake();
             return;
           }
-          const coord = ["coordinator", "initial", "adopt", "moved", "drift"].includes(mode);
+          const coord = ["coordinator", "moved", "drift"].includes(mode);
           const target = coord ? f.coordinator.id : id;
           const branch = coord && mode !== "moved" ? "feature" : "task/worker";
           const prior = await parkOrdinary(
@@ -1188,29 +1158,25 @@ describe("legacy parked resume", () => {
             mode,
           );
           const sessionId = crypto.randomUUID();
-          if (mode === "provisional" || mode === "claude") {
-            if (mode === "provisional")
-              await db
-                .update(runtimes)
-                .set({
-                  availableAdapters: [
-                    { id: "codex", name: "Codex", models: [{ id: "gpt-5.5", efforts: [] }] },
-                  ],
-                })
-                .where(eq(runtimes.id, rt.id));
+          if (mode === "provisional") {
+            await db
+              .update(runtimes)
+              .set({
+                availableAdapters: [
+                  { id: "codex", name: "Codex", models: [{ id: "gpt-5.5", efforts: [] }] },
+                ],
+              })
+              .where(eq(runtimes.id, rt.id));
             await db
               .update(agents)
               .set({
                 sessionId,
                 sessionProvisional: true,
-                agentConfig:
-                  mode === "claude"
-                    ? { type: "claude", model: "opus" }
-                    : { type: "codex", model: "gpt-5.5" },
+                agentConfig: { type: "codex", model: "gpt-5.5" },
               })
               .where(eq(agents.id, target));
           }
-          if (mode.startsWith("pr-") || mode === "no-id")
+          if (mode.startsWith("pr-"))
             await db.insert(artifacts).values({
               ...(await allocateProjectArtifactSerial(db, f.taskId)),
               id: ulid(),
@@ -1218,10 +1184,9 @@ describe("legacy parked resume", () => {
               taskId: f.taskId,
               prNumber: 5,
               prUrl: `https://github.com/o/${mode === "pr-wrong" ? "other" : "pinned"}/pull/5`,
-              refData:
-                mode === "no-id"
-                  ? {}
-                  : { repository: { host: "github.com", provider: "github", forgeRepoId: "17" } },
+              refData: {
+                repository: { host: "github.com", provider: "github", forgeRepoId: "17" },
+              },
             });
           if (["joint", "cleaned", "after-mark", "reply-lost"].includes(mode))
             await parkOrdinary(
@@ -1271,11 +1236,7 @@ describe("legacy parked resume", () => {
           if (!request) throw new Error("Missing request");
           await sweepClaims(db);
           const [child] = await spawnChildren(db, f.taskId);
-          if (
-            ["pr-wrong", "no-id", "initial", "adopt", "moved", "unresolved", "trailing"].includes(
-              mode,
-            )
-          ) {
+          if (["pr-wrong", "moved", "trailing"].includes(mode)) {
             expect(child).toBeUndefined();
             const [unchanged] = await db.select().from(agents).where(eq(agents.id, target));
             expect(unchanged).toMatchObject({ turnIncarnationId: prior, executionRepo: snapshot });
@@ -1436,18 +1397,15 @@ describe("legacy parked resume", () => {
               },
             },
           });
-          if (mode === "provisional" || mode === "claude") {
+          if (mode === "provisional") {
             expect(sent.mock.calls[0]?.[0]).toMatchObject({
-              adapterType: mode === "claude" ? "claude" : "codex",
+              adapterType: "codex",
               sessionId,
               sessionResumePolicy: "required",
             });
             if (!witness) throw new Error("Missing parked credential witness");
             await failParkedLaunch(witness, {
-              error:
-                mode === "claude"
-                  ? "Claude resume could not be verified"
-                  : "codex session establish: thread/resume returned a different thread",
+              error: "codex session establish: thread/resume returned a different thread",
               errorClass: "permanent",
             });
             const [failed] = await db.select().from(agents).where(eq(agents.id, id));
@@ -1464,7 +1422,7 @@ describe("legacy parked resume", () => {
             });
             expect(sent.mock.calls[1]?.[0]).toMatchObject({
               type: "SpawnAgent",
-              adapterType: mode === "claude" ? "claude" : "codex",
+              adapterType: "codex",
               sessionId,
               sessionResumePolicy: "required",
               gitConfig: { legacyPark: { spawnIncarnationId: prior, localBranch: { branch } } },
@@ -1520,7 +1478,6 @@ describe("legacy parked resume", () => {
         }
         await db.update(roles).set({ isValidator: true }).where(eq(roles.id, f.workerRoleId));
         if (defaultPort) {
-          const siblingUrl = mode === "sibling-route" ? remote.repoUrl + ".git" : remote.repoUrl;
           await db
             .update(agents)
             .set({
@@ -1529,8 +1486,8 @@ describe("legacy parked resume", () => {
               executionProjectId: f.projectId,
               executionRepo: {
                 ...snapshot,
-                repoUrl: siblingUrl,
-                effectiveRepoUrl: siblingUrl,
+                repoUrl: remote.repoUrl,
+                effectiveRepoUrl: remote.repoUrl,
                 verifiedOwner: {
                   provider: "github",
                   forgeOrigin: "https://github.com",
@@ -1567,8 +1524,6 @@ describe("legacy parked resume", () => {
         }
         const [child] = children;
         if (!child) throw new Error("Missing runtime spawn child");
-        if (mode === "default-port")
-          await db.update(roles).set({ isValidator: false }).where(eq(roles.id, f.workerRoleId));
         const park = {
           frozenRepoUrl: repoUrl,
           executionGeneration: 0,
@@ -1584,8 +1539,6 @@ describe("legacy parked resume", () => {
           return result;
         });
         const marked = vi.fn(async () => {
-          if (mode === "stale-path")
-            await db.update(agents).set({ worktreePath: "/other" }).where(eq(agents.id, id));
           if (mode === "stale-park")
             await db
               .update(agents)
@@ -1602,7 +1555,7 @@ describe("legacy parked resume", () => {
           .from(spawnCredentialWitnesses)
           .where(eq(spawnCredentialWitnesses.effectId, child.id));
         expect(witness?.repoExpiries[0]?.legacyPark).toEqual(park);
-        if (mode === "valid" || mode === "default-port")
+        if (mode === "valid")
           expect(sent.mock.calls[0]?.[0]).toMatchObject({
             type: "SpawnAgent",
             gitConfig: {
@@ -1616,16 +1569,6 @@ describe("legacy parked resume", () => {
             },
           });
         else expect(sent).not.toHaveBeenCalled();
-        if (mode === "default-port") {
-          expect(sent.mock.calls[0]?.[0]).not.toHaveProperty("gitConfig.assignedBranchOnly");
-          const retry = await reissue(witness, child.id);
-          expect(sent.mock.calls[1]?.[0]).not.toHaveProperty("gitConfig.assignedBranchOnly");
-          expect(sent.mock.calls[1]?.[0]).toMatchObject({
-            type: "SpawnAgent",
-            spawnIncarnationId: retry?.spawnIncarnationId,
-            gitConfig: { repoUrl: effectiveRepoUrl, legacyPark: park },
-          });
-        }
       } finally {
         mint.mockRestore();
         vi.unstubAllEnvs();

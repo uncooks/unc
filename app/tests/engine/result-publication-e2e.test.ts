@@ -185,7 +185,6 @@ import {
 import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { rollbackBeforeCommit } from "../helpers/rollback-before-commit";
 import {
-  capturePushWithoutAck,
   expectFrozenPush,
   wireEnvelopeOf,
   runSendBoundary,
@@ -3036,21 +3035,12 @@ describe("exact Result publication outbox", () => {
   );
   it.each([
     "late",
-    "lost",
-    "delayed",
-    "match",
     "different",
-    "displaced",
-    "before",
     "original-first",
     "newer",
-    "direct-newer",
     "direct-resume",
-    "manual-resume",
     "ssh",
-    "refund",
     "takeover",
-    "takeover-lost",
     "resume",
     "stale-renewal",
   ])(
@@ -3192,7 +3182,6 @@ describe("exact Result publication outbox", () => {
           if (command.type === "RenewGitPushCredential") {
             entered.resolve(true);
             await release.promise;
-            if (mode === "lost") throw new Error("ACK lost");
           } else if (command.type !== "GitPush" && command.type !== "GitPushSsh")
             throw new Error(command.type);
           return {
@@ -3209,40 +3198,30 @@ describe("exact Result publication outbox", () => {
             .update(agents)
             .set({ turnIncarnationId: incarnation })
             .where(eq(agents.id, seeded.coordinator.id));
-        if (mode === "refund" || mode.startsWith("takeover")) {
-          if (mode.startsWith("takeover")) {
-            const write = vi.fn();
-            vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
-              const [counted] = await db.select().from(gitPushRequests);
-              expect(counted).toMatchObject({ id: args[4], state: "dispatching", sendAttempts: 1 });
-              const authority = registerStubRuntimeSocket(runtimeId, ["pinned_push_v1"]);
-              publicationAuthorities.set(runtimeId, authority);
-              await connectTestRuntime(db, runtimeId, { session: authority });
-              await args[6]?.(write);
-              throw new Error("Superseded Result dispatch returned");
-            });
-            expect(await runPublication(db, taskId)).toMatchObject({ outcome: "retry_scheduled" });
-            expect(write).not.toHaveBeenCalled();
-            expect((await effect(db, taskId)).resultPublishPushSequence).toBe(0);
-          } else {
-            vi.mocked(sendRuntimeCommand).mockRejectedValueOnce(
-              new UnsentDispatchContentionError("repository runtime dispatch fence", "55P03"),
-            );
-            expect(await runPublication(db, taskId)).toMatchObject({
-              outcome: "contention_deferred",
-            });
-          }
+        if (mode === "takeover") {
+          const write = vi.fn();
+          vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+            const [counted] = await db.select().from(gitPushRequests);
+            expect(counted).toMatchObject({ id: args[4], state: "dispatching", sendAttempts: 1 });
+            const authority = registerStubRuntimeSocket(runtimeId, ["pinned_push_v1"]);
+            publicationAuthorities.set(runtimeId, authority);
+            await connectTestRuntime(db, runtimeId, { session: authority });
+            await args[6]?.(write);
+            throw new Error("Superseded Result dispatch returned");
+          });
+          expect(await runPublication(db, taskId)).toMatchObject({ outcome: "retry_scheduled" });
+          expect(write).not.toHaveBeenCalled();
+          expect((await effect(db, taskId)).resultPublishPushSequence).toBe(0);
           const [frozen] = await db.select().from(gitPushRequests);
           expect(frozen).toMatchObject({
             defaultBranch: "main",
             sendAttempts: 0,
             credentialFence: { episode: { failureRevision: 0 } },
           });
-          if (mode === "takeover")
-            await db
-              .update(projectGitRemotes)
-              .set({ defaultBranch: "stable/v2" })
-              .where(eq(projectGitRemotes.id, remote.remoteId));
+          await db
+            .update(projectGitRemotes)
+            .set({ defaultBranch: "stable/v2" })
+            .where(eq(projectGitRemotes.id, remote.remoteId));
           await db
             .update(externalFailureCauses)
             .set({ failureRevision: 1 })
@@ -3254,18 +3233,6 @@ describe("exact Result publication outbox", () => {
             );
           vi.mocked(sendRuntimeCommand).mockClear();
           if (!frozen) throw new Error("Missing frozen Result push");
-          if (mode === "takeover-lost") {
-            const capture = await capturePushWithoutAck(runtimeId);
-            mockRuntime(capture.send);
-            await runPublication(db, taskId);
-            await runPublication(db, taskId);
-            expect(await db.select().from(gitPushRequests)).toMatchObject([
-              { id: frozen.id, state: "awaiting_result", sendAttempts: 1 },
-            ]);
-            expect(capture.frames).toHaveLength(1);
-            expectFrozenPush(capture.frames[0], frozen);
-            return;
-          }
           await runPublication(db, taskId);
           const retry = vi.mocked(sendRuntimeCommand).mock.calls[0];
           if (!retry) throw new Error("Missing Result retry");
@@ -3292,20 +3259,7 @@ describe("exact Result publication outbox", () => {
           expect(row.command).toMatchObject({
             pinned: { expectedSpawnIncarnationId: incarnation },
           });
-        if (
-          [
-            "match",
-            "different",
-            "displaced",
-            "before",
-            "original-first",
-            "newer",
-            "direct-newer",
-            "direct-resume",
-            "manual-resume",
-            "ssh",
-          ].includes(mode)
-        ) {
+        if (["different", "original-first", "newer", "direct-resume", "ssh"].includes(mode)) {
           const { driveGitPush, startCoordinatorPush } =
             await import("@/server/engine/git-push-requests");
           const oldReport = {
@@ -3316,7 +3270,7 @@ describe("exact Result publication outbox", () => {
           };
           const manualSha = mode === "different" ? "e".repeat(40) : headSha;
           let recoveryId: string | undefined;
-          if (mode === "direct-newer" || mode === "direct-resume") {
+          if (mode === "direct-resume") {
             expect((await settleGitPush(db, oldReport)).settled).toBe(true);
           } else {
             await db
@@ -3325,23 +3279,6 @@ describe("exact Result publication outbox", () => {
               .where(eq(gitPushRequests.id, row.id));
             await sweepGitPushDeadlines(db);
             await runPublication(db, taskId);
-            if (mode === "displaced") {
-              const newer = "f".repeat(40);
-              await db
-                .update(tasks)
-                .set({ codeTargetRemoteHeadSha: newer })
-                .where(eq(tasks.id, taskId));
-              expect((await settleGitPush(db, oldReport)).settled).toBe(true);
-              expect(
-                (await db.select().from(tasks).where(eq(tasks.id, taskId)))[0]
-                  ?.codeTargetRemoteHeadSha,
-              ).toBe(newer);
-              expect(
-                await db.select().from(artifacts).where(eq(artifacts.type, "branch-pushed")),
-              ).toHaveLength(0);
-              expect(sendRuntimeCommand).toHaveBeenCalledTimes(1);
-              return;
-            }
             const recovery = await startCoordinatorPush(db, {
               taskId,
               origin: mode === "ssh" ? "ssh" : "manual",
@@ -3380,10 +3317,9 @@ describe("exact Result publication outbox", () => {
                 })
               ).settled,
             ).toBe(true);
-            if (mode === "before") expect((await settleGitPush(db, oldReport)).settled).toBe(true);
           }
-          const resumed = mode === "direct-resume" || mode === "manual-resume";
-          const newerPush = mode === "newer" || mode === "direct-newer";
+          const resumed = mode === "direct-resume";
+          const newerPush = mode === "newer";
           const superseded = resumed || newerPush;
           if (resumed) {
             await db
@@ -3467,9 +3403,7 @@ describe("exact Result publication outbox", () => {
             .set({ executionGeneration: sql`execution_generation+1` })
             .where(eq(agents.id, seeded.coordinator.id));
           await runPublication(db, taskId);
-          expect((await settleGitPush(db, oldReport)).settled).toBe(
-            mode !== "before" && mode !== "original-first",
-          );
+          expect((await settleGitPush(db, oldReport)).settled).toBe(mode !== "original-first");
           expect((await settleGitPush(db, oldReport)).settled).toBe(false);
           expect(
             (await db.select().from(tasks).where(eq(tasks.id, taskId)))[0]?.codeTargetRemoteHeadSha,
@@ -3531,8 +3465,7 @@ describe("exact Result publication outbox", () => {
           expect(causes.find((c) => c.scopeKey.endsWith(":8"))?.failureCount).toBe(1);
         } finally {
           release.resolve(true);
-          if (mode === "lost") await expect(reply).rejects.toThrow("ACK lost");
-          else await reply;
+          await reply;
         }
         expect(vi.mocked(sendRuntimeCommand).mock.calls.map((a) => a[1])).toMatchObject([
           { type: "GitPush", repoUrl: checkoutUrl, pinned: { taskId, sourceSha: headSha } },

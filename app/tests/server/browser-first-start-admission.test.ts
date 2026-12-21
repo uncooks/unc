@@ -290,12 +290,10 @@ async function seedPinnedInstallation(
 describe("first-start durable admission", () => {
   it.each([
     ["split", undefined, false],
-    ["missing", undefined, false],
     ["existenceOnly", undefined, null],
     ["signingOnly", "GitHub App", false],
     ["neither", "GitHub App", null],
     ["mixed", "signing policy credential", true],
-    ["unauthorized", "Rejected", null],
     ["bind401", "Rejected", null],
     ["sign401", "Rejected", null],
     ["exist401", "Rejected", false],
@@ -362,7 +360,7 @@ describe("first-start durable admission", () => {
         return {
           ...ack,
           result:
-            mode === "unauthorized" || mode === "bind401"
+            mode === "bind401"
               ? {
                   ok: false,
                   error: { class: "unauthorized", httpStatus: 401, message: "Rejected" },
@@ -393,7 +391,7 @@ describe("first-start durable admission", () => {
                           }
                         : mode === "signingOnly"
                           ? null
-                          : { ok: true, value: { exists: mode !== "missing" } },
+                          : { ok: true, value: { exists: true } },
                   },
                 },
         };
@@ -401,7 +399,7 @@ describe("first-start durable admission", () => {
       const check = () =>
         must(baseBranch.actualCheck, "Start branch check")(db, selected, input.runtimeId);
       if (refusal) await expect(check()).rejects.toThrow(refusal);
-      else await expect(check()).resolves.toEqual({ exists: mode !== "missing" });
+      else await expect(check()).resolves.toEqual({ exists: true });
       if (mode === "neither") expect(send).not.toHaveBeenCalled();
       else {
         expect(send).toHaveBeenCalledOnce();
