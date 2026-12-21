@@ -166,6 +166,16 @@ test.describe("Forge real-runtime producer fences", () => {
                 await expect
                   .poll(async () => (await prArtifact())?.refData.ci_tests, { timeout: 40000 })
                   .toBe("running");
+                const pending = async () =>
+                  (await forge.inspect()).ci.find(
+                    (row) =>
+                      row.headSha === observed.sha &&
+                      row.inventoryStatus === "pending" &&
+                      row.dueAt,
+                  );
+                await expect.poll(pending, { timeout: 40000 }).toBeDefined();
+                const head = await pending();
+                if (!head) throw Error("Missing pending CI safety deadline");
                 configureForgeChecks(
                   forge,
                   "failure",
@@ -173,18 +183,13 @@ test.describe("Forge real-runtime producer fences", () => {
                   "FAIL tests\nproducer recovery evidence\n",
                 );
                 const reads = bridge.operations.filter((op) => op === "readCommitChecks").length;
+                await inbox.client.e2e.runForgeRouting.mutate({
+                  projectId: inbox.projectId,
+                  ciRecoveryOnly: true,
+                  pendingRead: { taskId: task.id, sha: observed.sha, id: head.id },
+                });
                 await expect
-                  .poll(
-                    async () => {
-                      await inbox.client.e2e.runForgeRouting.mutate({
-                        projectId: inbox.projectId,
-                        ciRecoveryOnly: true,
-                        pendingHead: observed.sha,
-                      });
-                      return (await prArtifact())?.refData.ci_tests;
-                    },
-                    { timeout: 60000 },
-                  )
+                  .poll(async () => (await prArtifact())?.refData.ci_tests, { timeout: 60000 })
                   .toBe("failure");
                 expect(
                   bridge.operations.filter((op) => op === "readCommitChecks").length,

@@ -79,6 +79,22 @@ test("RES-06 Worker work is not integrated", async ({ page }, testInfo) => {
       const integrate = fixture.gate("res-06-integrate");
       const merged = fixture.gate("res-06-merged");
       const stopWorker = fixture.gate("res-06-stop-worker");
+      const reviewGate = fixture.gate("res-06-validation");
+      const holdLanding = async (hold: boolean) => {
+        const result = await fixture.seeded.client.e2e.setResultPublishHold.mutate({
+          ...state.owner,
+          landing: true,
+          hold,
+        });
+        return "pushId" in result ? (result.pushId ?? null) : null;
+      };
+      const publications = () =>
+        fixture.seeded.client.e2e.dispatchTaskEffects.mutate({
+          ...state.owner,
+          kinds: ["result_publish"],
+          observe: true,
+        });
+      let landingId: string | null = null;
       const workerReview = fixture.gate("res-06-worker-review");
       await fixture.program(
         "coordinator",
@@ -165,7 +181,10 @@ test("RES-06 Worker work is not integrated", async ({ page }, testInfo) => {
       await fixture.program(
         "reviewer",
         idleReplies(
-          script().turn(...cleanValidationPass("The integrated repository is clean.")),
+          script().turn(
+            awaitsRelease(reviewGate, { busy: true, timeoutMs: 120_000 }),
+            ...cleanValidationPass("The integrated repository is clean."),
+          ),
         ).build(),
       );
       try {
@@ -226,15 +245,29 @@ test("RES-06 Worker work is not integrated", async ({ page }, testInfo) => {
             (row) => row.type === "commit" && row.refData.sha === worker.sha,
           );
           expect(workerShaRows.map((row) => row.agentId)).toEqual([worker.agent.id]);
+          await holdLanding(true);
           await fixture.release(merged);
           const result = await state.waitForAttempts(1);
           if (!result?.currentAttemptId) throw new Error("Merged Result missing");
-          await fixture.seeded.client.task.retryResultValidation.mutate({
+          await expect.poll(() => holdLanding(true), { timeout: 40_000 }).not.toBeNull();
+          const [original] = await publications();
+          expect(original).toMatchObject({ state: "leased", target: result.currentAttemptId });
+          const retry = await fixture.seeded.client.task.retryResultValidation.mutate({
             ...state.owner,
             resultId: result.id,
             attemptId: result.currentAttemptId,
             commandId: crypto.randomUUID(),
           });
+          expect(retry.status).toBe("started");
+          landingId = await holdLanding(false);
+          await expect.poll(publications, { timeout: 40_000 }).toMatchObject([
+            {
+              id: original?.id,
+              state: "pending",
+              lastError: "waiting for Result validation",
+            },
+          ]);
+          await fixture.release(reviewGate);
           await state.waitForValidation({
             kind: "result",
             status: "completed",
@@ -252,6 +285,23 @@ test("RES-06 Worker work is not integrated", async ({ page }, testInfo) => {
               { timeout: 40_000 },
             )
             .toBe("designated");
+          const { pushes } = await fixture.seeded.client.e2e.inspectForge.query({
+            projectId: state.owner.projectId,
+          });
+          const landings = pushes.filter(
+            (push) =>
+              push.taskId === fixture.task.id && push.branch === fixture.branch("coordinator"),
+          );
+          expect(landings).toMatchObject([{ id: landingId, state: "succeeded", sendAttempts: 1 }]);
+          const { operations } = await fixture.seeded.client.e2e.inspectPinnedPublication.query(
+            state.owner,
+          );
+          expect(operations).toMatchObject([
+            {
+              sha: landings[0]?.headSha,
+              evidence: { firstPushId: landings[0]?.id },
+            },
+          ]);
           const credentials = await renderedTaskActionCredentials(
             fixture.seeded.client,
             fixture.seeded.projectId,
@@ -386,6 +436,7 @@ test("RES-06 Worker work is not integrated", async ({ page }, testInfo) => {
         expect(await observer.prompts("coordinator", INCOMPLETE_TODOS)).toHaveLength(1);
         await assertScriptedTurns(fixture, ["coordinator", "worker", "reviewer"]);
       } finally {
+        await holdLanding(false);
         observer.dispose();
       }
     },

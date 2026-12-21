@@ -1,3 +1,4 @@
+import { isRevocableDisclosureDestination } from "@/server/integrations/slack/result-card-disclosure";
 import { registerDueWorkJob, idleDueWorkPollForTests } from "@/server/scheduler/due-work";
 import * as dueWorkPoke from "@/server/scheduler/due-work-poke";
 import { fixtureCredentials, insertFixtureCredential } from "../helpers/fixture-authority";
@@ -5893,21 +5894,48 @@ describe("forge receipt-bearing outbound handlers", () => {
     },
   );
 
-  it("does not arm a final Result on an exact Forge channel", async () => {
-    await configureReplyChannel();
-    await db.update(taskChannels).set({ result: true }).where(eq(taskChannels.id, channelId));
+  it("delivers a completed terminal Result once to the checked Forge PR only", async () => {
+    ensureRoutingProviders();
+    const channel = required(
+      (await db.select().from(taskChannels).where(eq(taskChannels.id, channelId)))[0],
+    );
+    for (const provider of ["github", "gitlab"]) {
+      for (const kind of ["issue_comment", "pr_comment"]) {
+        expect(isRevocableDisclosureDestination({ ...channel, provider, kind })).toBe(false);
+      }
+    }
+    await exactWorkerFixture();
     await db.update(tasks).set({ integrationOriginChannelKey: null }).where(eq(tasks.id, s.taskId));
     const task = required((await db.select().from(tasks).where(eq(tasks.id, s.taskId)))[0]);
-    await db.transaction((tx) =>
-      armChannelTerminalResult(tx, task, "checked-forge-result", {
-        status: "completed",
-        summary: "Checked forge final Result",
-      }),
-    );
-    expect(
-      await db.select().from(integrationOutbox).where(eq(integrationOutbox.channelId, channelId)),
-    ).toEqual([]);
+    const summary = "Checked forge final Result";
+    const arm = () =>
+      db.transaction((tx) =>
+        armChannelTerminalResult(tx, task, "checked-forge-result", {
+          status: "completed",
+          summary,
+        }),
+      );
+    const operations = () =>
+      db.select().from(integrationOutbox).where(eq(integrationOutbox.channelId, channelId));
+    await db.update(taskChannels).set({ result: false }).where(eq(taskChannels.id, channelId));
+    await arm();
+    expect(await operations()).toEqual([]);
     expect(client.postComment).not.toHaveBeenCalled();
+
+    await db.update(taskChannels).set({ result: true }).where(eq(taskChannels.id, channelId));
+    await arm();
+    await stagedDispatch();
+    await arm();
+    expect(await stagedDispatch()).toEqual([]);
+    const sent = await operations();
+    expect(sent).toMatchObject([
+      { op: "result_card", laneRole: "terminal", status: "sent", providerMessageId: "19" },
+    ]);
+    expect(client.postComment).toHaveBeenCalledOnce();
+    expect(client.postComment).toHaveBeenCalledWith({
+      target: { kind: "pr", number: 1 },
+      body: `${summary}\n\n<!-- unc:outbox:${required(sent[0]).id} -->`,
+    });
   });
 
   it("checkpoints frozen actor/marker before POST, persists a public receipt, and retains deadline/signal", async () => {

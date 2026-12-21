@@ -1,8 +1,11 @@
 import { enqueueOutboxOp } from "@/server/integrations/outbound/enqueue";
 import { OutboxError } from "@/server/integrations/outbound/errors";
-import { getRepositoryRoot } from "@/server/trpc/repository-root";
+import { REQUEST_KEY } from "@/server/integrations/forge/machine-inbox";
+import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
 import { credentialAccountTokenRef } from "@/server/app-secrets/credential-accounts";
-import type { RequestProof } from "@/server/integrations/forge/request-fence";
+import { lockedCiTask } from "@/server/integrations/forge/ci-pinned-owners";
+import { armOwnedRequest } from "@/server/integrations/forge/request-work";
+import { requestsFor, type RequestProof } from "@/server/integrations/forge/request-fence";
 import { FORGE_STAGED_FACT_CONNECTION_KEY } from "@/server/integrations/forge/staged-fact-namespace";
 import { prepareFixtureRepository } from "./repository-fixture";
 import {
@@ -903,6 +906,67 @@ export const forgeE2eProcedures = {
         : [],
     };
   }),
+  gatePinnedRequest: protectedProcedure
+    .input(
+      projectInput.extend({
+        taskId: z.string().min(1),
+        sha: z.string().regex(/^[a-f0-9]{40}$/),
+        requestId: z.string().min(1),
+        release: z.object({ deliveryId: z.uuid(), factId: z.uuid() }).optional(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      assertForgeE2eGate();
+      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      await assertAdminOfAccount(ctx.db, ctx.session.user.id, project.accountId);
+      const scope = sql`d.inbox_id=i.id and i.account_id=${project.accountId}
+        and i.task_id=${input.taskId} and i.connection_key=${REQUEST_KEY}
+        and i.payload->>'projectId'=${project.id} and i.payload->>'sha'=${input.sha}
+        and i.payload->>'requestId'=${input.requestId} and ${liveRequestOwnerSql(sql`i`)}
+        and d.machine_kind='request' and d.status='pending' and d.claim_token is null
+        and d.retry_gave_up_at is null`;
+      // Park a future periodic poll. An urgent handoff changes due_at but
+      // cannot be consumed until we release the independent scheduling floor.
+      const gate = sql`timestamptz '2099-01-01 00:00:00+00'`;
+      if (!input.release) {
+        return ctx.db.transaction(async (tx) => {
+          // Changes requested retires the designation. Establish a normal
+          // periodic poll on the current artifact proof before the push.
+          const [task] = await tx
+            .select({ base: tasks.baseBranch })
+            .from(tasks)
+            .where(and(eq(tasks.id, input.taskId), eq(tasks.projectId, project.id)));
+          if (!task) throw new TRPCError({ code: "NOT_FOUND" });
+          const owner = await lockedCiTask(tx, input.taskId, input.sha);
+          if (!owner) return null;
+          const proof = requestsFor(owner, input.sha, task.base).find(
+            (r) => r.requestId === input.requestId,
+          );
+          if (!proof) return null;
+          const id = await armOwnedRequest(tx, proof, owner.pin);
+          if (!id) return null;
+          const { rows } = await tx.execute<{ id: string }>(sql`
+            update integration_inbox_deliveries d set due_at=${gate}, retry_not_before=${gate}
+            from integration_inbox i where ${scope}
+            and d.id=${id} and d.retry_not_before is null and d.due_at is not null returning d.id`);
+          return rows[0]?.id ?? null;
+        });
+      }
+      // The exact proof must have become due in the fact's own handoff
+      // transaction, not via a periodic refresh or a separate observation.
+      const { rows } = await ctx.db.execute<{ id: string }>(sql`
+        update integration_inbox_deliveries d set retry_not_before=null
+        from integration_inbox i, integration_inbox f where ${scope}
+          and d.id=${input.release.deliveryId} and d.retry_not_before=${gate}
+          and d.due_at <= statement_timestamp() and d.xmin=f.xmin
+          and f.id=${input.release.factId} and f.account_id=i.account_id
+          and f.connection_key=${FORGE_STAGED_FACT_CONNECTION_KEY}
+          and f.access_target#>>'{frozen,completion,kind}'='handed_off'
+          and jsonb_path_query_array(f.access_target, '$.frozen.machine.recipients[*].requests[*]') @> jsonb_build_array(i.payload)
+        returning d.id`);
+      if (rows.length) wakeDueWorkJobs(["forge-pinned-delivery"]);
+      return rows[0]?.id ?? null;
+    }),
   inspectPinnedPublication: protectedProcedure
     .input(projectInput.extend({ taskId: z.string().min(1) }))
     .query(async ({ ctx, input }) => {
@@ -1013,9 +1077,12 @@ export const forgeE2eProcedures = {
     .input(
       projectInput.extend({
         ciRecoveryOnly: z.boolean().optional(),
-        pendingHead: z
-          .string()
-          .regex(/^[a-f0-9]{40}$/)
+        pendingRead: z
+          .object({
+            taskId: z.string().min(1),
+            id: z.uuid(),
+            sha: z.string().regex(/^[a-f0-9]{40}$/),
+          })
           .optional(),
       }),
     )
@@ -1023,27 +1090,41 @@ export const forgeE2eProcedures = {
       assertForgeE2eGate();
       const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
       await assertAdminOfAccount(ctx.db, ctx.session.user.id, project.accountId);
-      if (input.ciRecoveryOnly && input.pendingHead) {
-        // Use the real CI owner's clock at its pending safety deadline.
-        // No completion event, inventory mutation or retry acceleration.
-        const [head] = await ctx.db
-          .select({ id: forgeCiHeadStates.id, dueAt: forgeCiHeadStates.dueAt })
-          .from(forgeCiHeadStates)
-          .where(
-            and(
-              eq(forgeCiHeadStates.accountId, project.accountId),
-              sql`${project.id} = ANY(${forgeCiHeadStates.projectIds})`,
-              eq(forgeCiHeadStates.headSha, input.pendingHead),
-              eq(forgeCiHeadStates.inventoryStatus, "pending"),
-              isNull(forgeCiHeadStates.claimToken),
-              isNull(forgeCiHeadStates.retryNotBefore),
-            ),
-          );
-        if (head?.dueAt) {
-          const ci = getRepositoryRoot(ctx.db).machine.ci;
-          const claim = await ci.claim(head.id, head.dueAt);
-          if (claim) await ci.complete(claim, await ci.run(claim));
-        }
+      const pending = input.pendingRead;
+      if (input.ciRecoveryOnly && pending) {
+        // Only move the existing pending safety deadline. The scheduler must
+        // discover, lease and run the head without a completion webhook.
+        const h = forgeCiHeadStates;
+        const [owner] = await ctx.db
+          .select({ id: tasks.id })
+          .from(tasks)
+          .where(and(eq(tasks.id, pending.taskId), eq(tasks.projectId, project.id)));
+        if (!owner) throw new TRPCError({ code: "NOT_FOUND" });
+        const boundary = productionTaskEntityMutationBoundary(ctx.db);
+        await boundary.settle(
+          ctx.db.transaction((tx) =>
+            boundary.mutateInTransaction(tx, owner.id, async (ownerTx) => {
+              await ownerTx
+                .update(h)
+                .set({ dueAt: sql`statement_timestamp()` })
+                .where(
+                  and(
+                    eq(h.accountId, project.accountId),
+                    sql`${project.id} = ANY(${h.projectIds})`,
+                    eq(h.id, pending.id),
+                    eq(h.headSha, pending.sha),
+                    eq(h.inventoryStatus, "pending"),
+                    sql`${h.dueAt} > statement_timestamp()`,
+                    isNull(h.claimToken),
+                    isNull(h.retryNotBefore),
+                    isNull(h.retryGaveUpAt),
+                  ),
+                );
+              return { value: undefined, sources: ["forge_ci_head_states"] as const };
+            }),
+          ),
+          [owner.id],
+        );
       }
       wakeDueWorkJobs(
         input.ciRecoveryOnly

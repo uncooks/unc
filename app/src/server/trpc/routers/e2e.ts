@@ -122,7 +122,10 @@ import { IDLE_TODOS_NUDGE_GRACE_MS } from "@/lib/nudge-timings";
 import { terminallyRemovePendingInputsMatching } from "@/server/engine/pending-input-outbox";
 import { latestRuntimeIdleSince } from "@/server/engine/quiescence-nudges";
 import { handleTaskQuiescence } from "@/server/engine/review";
-import { setResultPublishHoldForE2e } from "@/server/engine/results/publication-e2e-hold";
+import {
+  setLandingHoldForE2e,
+  setResultPublishHoldForE2e,
+} from "@/server/engine/results/publication-e2e-hold";
 import { appendUserResultDecision } from "@/server/engine/results/user-decisions";
 import { requestTaskDispatch } from "@/server/engine/scheduler-dispatch";
 import { withNotificationPublicationTransaction } from "@/server/notifications/notifications";
@@ -4048,7 +4051,12 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
   setResultPublishHold: protectedProcedure
     .input(
       z
-        .object({ projectId: z.string().min(1), taskId: z.string().min(1), hold: z.boolean() })
+        .object({
+          projectId: z.string().min(1),
+          taskId: z.string().min(1),
+          hold: z.boolean(),
+          landing: z.literal(true).optional(),
+        })
         .strict(),
     )
     .mutation(async ({ ctx, input }) => {
@@ -4060,6 +4068,8 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         .where(and(eq(tasks.id, input.taskId), eq(tasks.projectId, input.projectId)))
         .limit(1);
       if (!task) throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
+      if (input.landing)
+        return { held: input.hold, pushId: setLandingHoldForE2e(task.id, input.hold) };
       setResultPublishHoldForE2e(task.id, input.hold);
       return { held: input.hold };
     }),

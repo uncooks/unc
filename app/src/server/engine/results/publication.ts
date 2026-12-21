@@ -1,3 +1,4 @@
+import { landingHoldForE2e } from "./publication-e2e-hold";
 import { resultCheckoutBinding } from "./publication-intent";
 import { continuePinnedPublication, upsertRequestArtifact } from "../push";
 import { reserveArtifactInsert } from "../artifacts";
@@ -384,7 +385,7 @@ class PublicationOwnerStaleError extends Error {}
 
 // A retry or memory re-verification can start after this attempt has
 // already armed its unique publication. Keep the same effect until release.
-async function requireDispatchOwner(
+async function dispatchOwnerOrWait(
   tx: AppDbOrTx,
   effect: TaskEffectRow,
   payload: ResultPublishPayload,
@@ -396,6 +397,16 @@ async function requireDispatchOwner(
       .validationStanding === "running"
   )
     throw new PublicationValidationPending();
+  return null;
+}
+
+async function requireDispatchOwner(
+  tx: AppDbOrTx,
+  effect: TaskEffectRow,
+  payload: ResultPublishPayload,
+) {
+  const owner = await dispatchOwnerOrWait(tx, effect, payload);
+  if (owner) return owner;
   throw new PublicationOwnerStaleError("Result publication owner is stale");
 }
 
@@ -791,7 +802,7 @@ async function settlePublicationSuccess(
     });
     if (lease.outcome === "lost_lease") return { outcome: "lost_lease" as const, event: undefined };
     await lockProjectArtifactSerial(tx, payload.projectId);
-    const owner = await loadExactPublishOwners(tx, effect, payload);
+    const owner = await dispatchOwnerOrWait(tx, lease.effect, payload);
     if (!owner) {
       return { outcome: "stale" as const, event: undefined };
     }
@@ -1370,6 +1381,8 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
 
     if (pin) {
       const landed = row;
+      const hold = landingHoldForE2e(payload.taskId, landed.id);
+      if (hold) await hold;
       const artifact = await recordBranchPushArtifact(db, {
         taskId: payload.taskId,
         project: fence.project,
@@ -1389,7 +1402,7 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
           });
           if (lease.outcome === "lost_lease") throw new PublicationLeaseLostError();
           return (
-            !!(await loadExactPublishOwners(tx, lease.effect, payload)) &&
+            !!(await dispatchOwnerOrWait(tx, lease.effect, payload)) &&
             (recovery
               ? await manualLandingCurrent(tx, landed)
               : await pinnedLandingOwned(tx, landed))

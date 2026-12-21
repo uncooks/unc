@@ -118,25 +118,41 @@ for (const trigger of ["refusal", "base-push"] as const) {
               ? facts.map((f) => f.id)
               : null;
           };
-          const expectRecheck = async (before: number, count: number) => {
+          const request = {
+            ...state.owner,
+            sha: initial.sha,
+            requestId: String(provider.mergeRequest(1).id),
+          };
+          const gate = fixture.seeded.client.e2e.gatePinnedRequest;
+          const holdPoll = async () => {
+            let id: string | null = null;
             await expect
-              .poll(() => provider.requests.slice(before), { timeout: 120_000 })
-              .toContainEqual(
-                expect.objectContaining({
-                  method: "GET",
-                  path: expect.stringMatching(MERGEABILITY_PATH),
-                  status: 200,
-                }),
-              );
-            expect(await pushes()).toMatchObject(
+              .poll(
+                async () => {
+                  id = await gate.mutate(request);
+                  return id;
+                },
+                { timeout: 120_000 },
+              )
+              .not.toBeNull();
+            return required<string>(id, "Periodic MR poll");
+          };
+          const deliverAndRecheck = async (
+            before: string,
+            after: string,
+            deliveryId: string,
+            count: number,
+          ) => {
+            const previous = (await pushes()).map((f) => f.id);
+            expect(previous).toHaveLength(count - 1);
+            const delivery = await hooks.deliver(hooks.pushHook({ before, after }));
+            await expect.poll(pushes, { timeout: 120_000 }).toMatchObject(
               Array.from({ length: count }, () => ({
                 completion: "handed_off",
                 requests: [
                   {
-                    taskId: fixture.task.id,
+                    ...request,
                     number: 1,
-                    requestId: String(provider.mergeRequest(1).id),
-                    sha: initial.sha,
                     branch: fixture.branch("coordinator"),
                     base: "main",
                     repoId: "1",
@@ -144,7 +160,26 @@ for (const trigger of ["refusal", "base-push"] as const) {
                 ],
               })),
             );
+            const fact = required(
+              (await pushes()).find((f) => !previous.includes(f.id)),
+              "New base push",
+            );
+            const start = provider.requests.length;
+            expect(
+              await gate.mutate({ ...request, release: { deliveryId, factId: fact.id } }),
+            ).toBe(deliveryId);
+            await expect
+              .poll(() => provider.requests.slice(start), { timeout: 120_000 })
+              .toContainEqual(
+                expect.objectContaining({
+                  method: "GET",
+                  path: expect.stringMatching(MERGEABILITY_PATH),
+                  status: 200,
+                }),
+              );
+            return delivery;
           };
+          const initialPoll = trigger === "base-push" ? await holdPoll() : null;
           if (trigger === "refusal") {
             // Keep automatic observations clean until the browser command owns the refusal.
             provider.setMergeability(1, {
@@ -251,9 +286,12 @@ for (const trigger of ["refusal", "base-push"] as const) {
               detailedMergeStatus: "conflict",
             });
             await test.step(`${caseId}-Automatic-Conflict`, async () => {
-              const start = provider.requests.length;
-              await hooks.deliver(hooks.pushHook({ before: mainBefore, after: drifted }));
-              await expectRecheck(start, 1);
+              await deliverAndRecheck(
+                mainBefore,
+                drifted,
+                required(initialPoll, "Initial poll"),
+                1,
+              );
               await observer.waitForPrompt("coordinator", CONFLICT_NOTICE);
               await fixture.waitForGate(repair);
               await state.waitForPhase("execute");
@@ -292,9 +330,12 @@ for (const trigger of ["refusal", "base-push"] as const) {
               });
               expect(drifted).not.toBe(before);
             }
-            const requestsBeforePush = provider.requests.length;
-            const delivery = await hooks.deliver(hooks.pushHook({ before, after: drifted }));
-            await expectRecheck(requestsBeforePush, trigger === "base-push" ? 2 : 1);
+            const delivery = await deliverAndRecheck(
+              before,
+              drifted,
+              await holdPoll(),
+              trigger === "base-push" ? 2 : 1,
+            );
             const notice = await observer.waitForPrompt("coordinator", CONFLICT_NOTICE);
             expect(notice.promptText).toContain(
               "The latest `origin/main` has already been fetched into your worktree.",
