@@ -3,6 +3,7 @@ import { readTaskLifecycleState } from "@/server/engine/task-lifecycle-state";
 import { withReviewExitPrelockRetry } from "@/server/engine/review";
 import { buildPendingUserQuestionClosure } from "@/server/engine/plan-owner-closures";
 import { settleGoalQuestionInput } from "@/server/engine/goal-child-input-settlement";
+import { armQuestionMirrorSettlements } from "@/server/engine/question-mirror-settlement";
 import { buildSystemInputPayload } from "@/server/engine/system-input-payload";
 import { DORMANCY_PARK_STOP_REASON } from "@/server/engine/dormancy-wake";
 import {
@@ -413,6 +414,11 @@ async function applyReplanningInTransaction(
             mirrorId: question.linkedTodoId,
           });
       }
+      await armQuestionMirrorSettlements(ownerTx, {
+        taskId: task.id,
+        cycle: context.state.cycle,
+        questionIds: questions.todoClosures.map((closure) => closure.todoId),
+      });
       if (context.locked.resultReview) {
         await retireLockedResultForReplanning(ownerTx, context.locked.resultReview, event.id);
         sources.add("result_attempts");

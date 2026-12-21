@@ -1,7 +1,14 @@
 import { createWireframe as createNeutralElements, wireframeCopy } from "@/lib/wireframe/model";
 import { associateWireframeWithTask, createWireframe } from "@/server/engine/wireframes";
 import { assertRefReadableInTransaction } from "@/server/engine/ref-read-scope";
-import { mcpSubmitPlan, releaseApprovedPlan } from "@/server/engine/plan";
+import {
+  mcpSubmitPlan,
+  recordGoaliePlanApproval,
+  recordGoaliePlanRejection,
+  releaseApprovedPlan,
+} from "@/server/engine/plan";
+import { requestTaskReplanning } from "@/server/engine/replanning";
+import { questionMirrorSettlementRepairKey } from "@/server/engine/question-mirror-settlement";
 import { createDocumentAsHuman } from "@/server/engine/documents";
 import { GENERAL_DOCUMENT_KIND_NAME } from "@/lib/document-markdown";
 import { decideFinding, reportFinding } from "@/server/engine/findings";
@@ -4919,6 +4926,15 @@ describe("ask_child parent-to-child questions", () => {
                 .from(pendingAgentInputs)
                 .where(eq(pendingAgentInputs.refId, `goal-child-question:${open.questionId}`)),
             ).toEqual([]);
+            // Settled in the same transaction: nothing is left for a post-commit settlement.
+            expect(
+              await db
+                .select({ id: taskEffects.id })
+                .from(taskEffects)
+                .where(
+                  sql`${taskEffects.payload}->>'repairKey' = ${questionMirrorSettlementRepairKey(open.questionId)}`,
+                ),
+            ).toEqual([]);
             expect(
               (
                 await db
@@ -5089,6 +5105,114 @@ describe("ask_child parent-to-child questions", () => {
         await destroyTestDatabase(pglite);
       }
     });
+
+    it.each([
+      "browser Return to planning",
+      "submit_plan",
+      "goalie Plan rejection",
+      "goalie Plan approval",
+    ] as const)(
+      "settles the parent's mirror and notice when %s cancels a child's user question",
+      async (writer) => {
+        const { db, pglite } = await createTestDatabase();
+        try {
+          const { goal, child } = await goalWithDirectChild(db, {
+            childPlanning: true,
+            childCoordState: "idle",
+          });
+          await updateTaskPolicy(db, child.taskId, { requirePlanApproval: true });
+          const session = childCoordSession(goal, child);
+          const planId =
+            writer === "browser Return to planning"
+              ? await executeApprovedPlan(db, child.taskId)
+              : writer === "submit_plan"
+                ? null
+                : (await mcpSubmitPlan(db, session, "Plan A", { commandId: ulid() })).planId;
+          const question = await mcpAskUser(db, session, {
+            user: "testuser",
+            questions: [{ content: "Which index?" }],
+          });
+          await flushBackgroundWork();
+          const mirrorState = () =>
+            db
+              .select({ completed: todos.completed, resolution: todos.resolution })
+              .from(todos)
+              .where(and(eq(todos.taskId, goal.taskId), eq(todos.linkedTodoId, question.todoId)));
+          const notices = () =>
+            db
+              .select({ id: pendingAgentInputs.id })
+              .from(pendingAgentInputs)
+              .where(eq(pendingAgentInputs.refId, `goal-child-question:${question.todoId}`));
+          expect(await mirrorState()).toEqual([{ completed: false, resolution: null }]);
+          expect(await notices()).toHaveLength(1);
+
+          const [goalie] = await db.select().from(agents).where(eq(agents.id, goal.coordinator.id));
+          if (!goalie) throw new Error("goalie missing");
+          const actor = {
+            goalTaskId: goal.taskId,
+            goalieAgentId: goalie.id,
+            goalieExecutionGeneration: goalie.executionGeneration,
+          };
+          if (writer === "browser Return to planning" && planId)
+            await requestTaskReplanning(db, {
+              taskId: child.taskId,
+              projectId: child.projectId,
+              planId,
+              userId: child.userId,
+              commandId: ulid(),
+              instructions: "Plan around the new index.",
+            });
+          else if (writer === "submit_plan")
+            await mcpSubmitPlan(db, session, "Plan A", { commandId: ulid() });
+          else if (writer === "goalie Plan rejection" && planId)
+            await recordGoaliePlanRejection(db, {
+              taskId: child.taskId,
+              planId,
+              commandId: ulid(),
+              actor,
+              feedback: "Plan around the new index.",
+            });
+          else if (planId)
+            await recordGoaliePlanApproval(db, {
+              taskId: child.taskId,
+              planId,
+              commandId: ulid(),
+              actor,
+            });
+          await flushBackgroundWork();
+          expect(
+            (await db.select().from(todos).where(eq(todos.id, question.todoId)))[0]?.completed,
+          ).toBe(true);
+          const settlements = await db
+            .select()
+            .from(taskEffects)
+            .where(
+              and(
+                eq(taskEffects.taskId, child.taskId),
+                eq(taskEffects.effectKind, "db_repair"),
+                eq(taskEffects.target, goal.taskId),
+                sql`${taskEffects.payload}->>'repairKey' = ${questionMirrorSettlementRepairKey(question.todoId)}`,
+              ),
+            );
+          expect(settlements).toHaveLength(1);
+          await runEffectSweep(db, { effectIds: settlements.map((effect) => effect.id) });
+          expect(await mirrorState()).toEqual([
+            { completed: true, resolution: "cancelled: source question completed" },
+          ]);
+          expect(await notices()).toEqual([]);
+          expect(
+            (
+              await db
+                .select()
+                .from(taskEffects)
+                .where(eq(taskEffects.id, settlements[0]?.id ?? ""))
+            )[0]?.state,
+          ).toBe("succeeded");
+        } finally {
+          await destroyTestDatabase(pglite);
+        }
+      },
+    );
 
     /** Every row a refused return_to_planning could have written, on both tasks. */
     async function replanSnapshot(db: TestDb, parentTaskId: string, childTaskId: string) {
