@@ -1206,6 +1206,153 @@ describePostgres("SSH final permission against repository replacement and signed
     },
   );
 
+  it("manual linked push defers a busy permission probe unsent and lands one send", async () => {
+    const { contentionRetryTime } = await import("../helpers/postgres-task-state");
+    const { pushCoordinator } = await import("@/server/engine/push");
+    const { runEffectSweep } = await import("@/server/task-state/effects/dispatcher");
+    const { seedTestUserCredentialFence, TEST_USER_CREDENTIAL_CLIENT_ID } =
+      await import("../helpers/secrets");
+    const f = await pinnedFixture();
+    await seedTestUserCredentialFence(writer.db, f.userId);
+    await writer.query("UPDATE credential_accounts SET forge_login='writer' WHERE id='link'");
+    allowLinked = true;
+    const client = vi
+      .spyOn(getForgeTokenMinter(), "resolveOAuthClient")
+      .mockResolvedValue({ provider: "github", clientId: TEST_USER_CREDENTIAL_CLIENT_ID });
+    const head = "b".repeat(40);
+    const pr = {
+      id: "500",
+      number: 3,
+      webUrl: REPO + "/pull/3",
+      headSha: head,
+      sourceRepositoryId: "41",
+      targetRepositoryId: "41",
+    };
+    const holder = await env.session("runtime authority gate holder");
+    const base = vi.mocked(sendRuntimeCommand).getMockImplementation();
+    if (!base) throw new Error("Missing runtime command fixture");
+    let probes = 0;
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      const command = args[1];
+      if (command.type !== "ProviderOp") return base(...args);
+      const ack = {
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck" as const,
+        commandId: args[4] ?? "test",
+        accepted: true,
+      };
+      if (command.op.type === "checkUserPushAccess" && probes++ === 0) {
+        // A concurrent pass holds the gate the probe's dispatch fence claims without waiting.
+        await holder.query("BEGIN");
+        try {
+          await holder.query(
+            "SELECT 1 FROM runtime_authority_gates WHERE runtime_id = $1 FOR UPDATE",
+            [f.runtimeId],
+          );
+          return await base(...args);
+        } finally {
+          await holder.query("ROLLBACK");
+        }
+      }
+      if (command.op.type === "findPullRequests") {
+        await runSendBoundary(args);
+        return { ...ack, result: { ok: true, value: [] } };
+      }
+      if (command.op.type === "createPullRequest") {
+        expect(command.op).toMatchObject({
+          headBranch: "b1",
+          baseBranch: "main",
+          expectedHeadSha: head,
+        });
+        await runSendBoundary(args);
+        return { ...ack, result: { ok: true, value: pr } };
+      }
+      if (command.op.type === "getPullRequest") {
+        await runSendBoundary(args);
+        return {
+          ...ack,
+          result: {
+            ok: true,
+            value: {
+              ...pr,
+              state: "open",
+              headBranch: "b1",
+              targetBranch: "main",
+              mergeable: true,
+              mergeCommitSha: null,
+              mergedAt: null,
+            },
+          },
+        };
+      }
+      return base(...args);
+    });
+    const pushes = () => sent.filter((command) => command.type === "GitPush");
+    try {
+      await pushCoordinator(seed.db, f.taskId, f.userId);
+      expect(probes).toBe(1);
+      const [row] = await writer.db
+        .select()
+        .from(gitPushRequests)
+        .where(eq(gitPushRequests.taskId, f.taskId));
+      if (!row?.ownerEffectId) throw new Error("Missing manual push owner");
+      expect(row).toMatchObject({
+        origin: "manual",
+        state: "dispatching",
+        sendAttempts: 0,
+        command: null,
+      });
+      expect(pushes()).toEqual([]);
+      expect(
+        await writer.db
+          .select({ id: events.id })
+          .from(events)
+          .where(and(eq(events.taskId, f.taskId), eq(events.eventType, "SystemPushFailed"))),
+      ).toEqual([]);
+      const [owner] = await writer.db
+        .select()
+        .from(taskEffects)
+        .where(eq(taskEffects.id, row.ownerEffectId));
+      if (!owner) throw new Error("Missing owner effect");
+      expect(owner).toMatchObject({ state: "pending", attempts: 0, dispatchedAt: null });
+      const delay = owner.availableAt.getTime() - owner.updatedAt.getTime();
+      expect(delay).toBeGreaterThanOrEqual(1000);
+      expect(delay).toBeLessThanOrEqual(5000);
+
+      const sweep = async () =>
+        runEffectSweep(seed.db, {
+          kinds: ["git_push"],
+          effectIds: [row.ownerEffectId ?? ""],
+          limit: 1,
+          now: await contentionRetryTime(writer, row.ownerEffectId ?? ""),
+        });
+      await sweep();
+      expect(probes).toBe(2);
+      expect(pushes()).toMatchObject([{ type: "GitPush", pushId: row.id }]);
+      expect(await loadGitPushRequest(writer.db, row.id)).toMatchObject({
+        state: "running",
+        sendAttempts: 1,
+        credentialPrincipal: "user:link",
+      });
+
+      await signal(f, { type: "GitPushFinished", branch: "b1", pushId: row.id, headSha: head });
+      await sweep();
+      expect(await loadGitPushRequest(writer.db, row.id)).toMatchObject({
+        state: "succeeded",
+        sendAttempts: 1,
+      });
+      expect(
+        await writer.db
+          .select({ state: taskEffects.state })
+          .from(taskEffects)
+          .where(eq(taskEffects.id, row.ownerEffectId)),
+      ).toEqual([{ state: "succeeded" }]);
+      expect(pushes()).toHaveLength(1);
+    } finally {
+      client.mockRestore();
+    }
+  });
+
   it("pinned token keeps the winning driver's refund through concurrent observation", async () => {
     const { UnsentDispatchContentionError } =
       await import("@/server/db/unsent-dispatch-contention");
