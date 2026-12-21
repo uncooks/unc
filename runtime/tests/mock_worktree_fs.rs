@@ -63,6 +63,20 @@ async fn wait_for<F: Fn(&Signal) -> bool>(
     None
 }
 
+fn assert_store_checkout(repos: &std::path::Path, path: &std::path::Path, id: &AgentId) {
+    let bucket = path.parent().unwrap().file_name().unwrap();
+    assert!(bucket.to_str().unwrap().starts_with("unc-store-v2-"));
+    assert_eq!(
+        path,
+        repos
+            .canonicalize()
+            .unwrap()
+            .join("worktrees")
+            .join(bucket)
+            .join(&id.0)
+    );
+}
+
 /// Test: WorktreeChanged carries per-file diffs when files are dirty.
 /// Test: CommitDetected carries per-file diffs of the committed changes.
 /// Test: WorktreeChanged clears after commit because committed diffs belong to
@@ -122,7 +136,20 @@ async fn worktree_monitoring_with_diffs() {
     .await
     .expect("spawn");
 
-    let wt_path = unc_runtime::repo::worktree_dir_for(repos_dir.path(), &repo_url, "wt1");
+    let wt_path = match wait_for(
+        &mut sig,
+        Duration::from_secs(10),
+        |signal| matches!(signal, Signal::AgentSpawned { agent_id, .. } if agent_id == &id),
+    )
+    .await
+    {
+        Some(Signal::AgentSpawned {
+            worktree_path: Some(path),
+            ..
+        }) => path,
+        other => panic!("expected checkout, got {other:?}"),
+    };
+    assert_store_checkout(repos_dir.path(), &wt_path, &id);
 
     // Wait for agent to reach Idle.
     let idle = wait_for(&mut sig, Duration::from_secs(10), |s| {
@@ -313,11 +340,7 @@ async fn detached_worktree_still_reports_dirty_changes() {
         }
         other => panic!("expected AgentSpawned, got {other:?}"),
     };
-    assert_eq!(
-        wt_path,
-        unc_runtime::repo::worktree_dir_for(repos_dir.path(), &repo_url, "wt2"),
-        "git-backed worktrees keep their <repos_dir>/worktrees/<repo>/<agent> layout"
-    );
+    assert_store_checkout(repos_dir.path(), &wt_path, &id);
 
     fs::write(wt_path.join("manager-notes.txt"), "notes\n").unwrap();
 
@@ -347,9 +370,8 @@ async fn detached_worktree_still_reports_dirty_changes() {
         .await;
 }
 
-/// A dormant manager keeps its worktree only as a local cache, not as a commit
-/// snapshot. Every detached respawn must fetch the moving origin branch and
-/// recreate the checkout, even when it resumes the same CLI session weeks later.
+/// A session resumes its dirty checkout. Only a fresh detached execution
+/// replaces that retained workspace with the moving origin tip.
 #[tokio::test]
 async fn detached_respawn_refreshes_moving_origin_and_discards_stale_worktree() {
     let origin_dir = tempfile::tempdir().unwrap();
@@ -363,36 +385,13 @@ async fn detached_respawn_refreshes_moving_origin_and_discards_stale_worktree() 
     let id = AgentId::new("detached-moving-origin");
     let session_id = Some("week-old-manager-session".to_string());
 
-    spawn_detached_manager(&eng, &id, &repo_url, session_id.clone()).await;
-    let first_path = spawned_worktree_path(&mut sig, &id).await;
-    assert_eq!(
-        git_head(&first_path),
-        commit_a,
-        "first spawn must start at commit A"
-    );
-
+    let first_path =
+        spawn_detached_manager(&eng, &mut sig, &id, &repo_url, session_id.clone(), 1).await;
+    assert_eq!(git_head(&first_path), commit_a);
     let stale_marker = first_path.join("stale-week-old-marker.txt");
-    fs::write(&stale_marker, "must not survive detached respawn\n").unwrap();
-    eng.handle_command(Command::StopAgent {
-        agent_id: id.clone(),
-        reason: Some("conversation dormant for a week".into()),
-        keep_worktree: true,
-        expected_execution_generation: None,
-        expected_spawn_incarnation_id: None,
-    })
-    .await
-    .expect("stop dormant manager");
-    wait_for(
-        &mut sig,
-        Duration::from_secs(10),
-        |signal| matches!(signal, Signal::AgentExited { agent_id, .. } if agent_id == &id),
-    )
-    .await
-    .expect("expected dormant manager exit");
-    assert!(
-        stale_marker.exists(),
-        "keep_worktree must retain the dormant checkout"
-    );
+    fs::write(&stale_marker, "retained work").unwrap();
+    stop_detached_manager(&eng, &mut sig, &id, 1, true).await;
+    assert!(stale_marker.exists());
 
     fs::write(origin_dir.path().join("seed.txt"), "seed at commit B\n").unwrap();
     assert!(StdCommand::new("git")
@@ -412,8 +411,15 @@ async fn detached_respawn_refreshes_moving_origin_and_discards_stale_worktree() 
     let commit_b = git_head(origin_dir.path());
     assert_ne!(commit_b, commit_a);
 
-    spawn_detached_manager(&eng, &id, &repo_url, session_id).await;
-    let second_path = spawned_worktree_path(&mut sig, &id).await;
+    let resumed = spawn_detached_manager(&eng, &mut sig, &id, &repo_url, session_id, 2).await;
+    assert_eq!(resumed, first_path);
+    assert_eq!(git_head(&resumed), commit_a);
+    assert_eq!(fs::read_to_string(&stale_marker).unwrap(), "retained work");
+    stop_detached_manager(&eng, &mut sig, &id, 2, true).await;
+    assert_eq!(git_head(&resumed), commit_a);
+    assert_eq!(fs::read_to_string(&stale_marker).unwrap(), "retained work");
+
+    let second_path = spawn_detached_manager(&eng, &mut sig, &id, &repo_url, None, 3).await;
     assert_eq!(
         second_path, first_path,
         "the same agent reuses its deterministic path"
@@ -428,15 +434,31 @@ async fn detached_respawn_refreshes_moving_origin_and_discards_stale_worktree() 
         "detached respawn must recreate, not reuse, the stale worktree"
     );
 
+    stop_detached_manager(&eng, &mut sig, &id, 3, false).await;
+}
+
+async fn stop_detached_manager(
+    eng: &RuntimeEngine,
+    signals: &mut tokio::sync::broadcast::Receiver<Signal>,
+    id: &AgentId,
+    generation: u64,
+    keep_worktree: bool,
+) {
+    let incarnation = uuid::Uuid::from_u128(generation.into());
     eng.handle_command(Command::StopAgent {
-        agent_id: id,
+        agent_id: id.clone(),
         reason: None,
-        keep_worktree: false,
-        expected_execution_generation: None,
-        expected_spawn_incarnation_id: None,
+        keep_worktree,
+        expected_execution_generation: Some(generation),
+        expected_spawn_incarnation_id: Some(incarnation),
     })
     .await
-    .ok();
+    .unwrap();
+    wait_for(signals, Duration::from_secs(10), |signal| matches!(signal,
+        Signal::AgentExited { agent_id, execution_generation: Some(n), spawn_incarnation_id: Some(token),
+            exit_reason: unc_runtime::types::ExitReason::Stopped, .. }
+        if agent_id == id && *n == generation && *token == incarnation
+    )).await.expect("detached manager stopped");
 }
 
 fn git_head(dir: &std::path::Path) -> String {
@@ -452,16 +474,20 @@ fn git_head(dir: &std::path::Path) -> String {
 
 async fn spawn_detached_manager(
     eng: &RuntimeEngine,
+    signals: &mut tokio::sync::broadcast::Receiver<Signal>,
     id: &AgentId,
     repo_url: &str,
     session_id: Option<String>,
-) {
-    eng.handle_command(Command::SpawnAgent {
+    generation: u64,
+) -> std::path::PathBuf {
+    let command = Command::SpawnAgent {
         task_id: "1".into(),
         agent_id: id.clone(),
         adapter: "mock".into(),
         spawn: Box::new(SpawnConfig {
             working_dir: std::path::PathBuf::from("."),
+            execution_generation: Some(generation),
+            spawn_incarnation_id: Some(uuid::Uuid::from_u128(generation.into())),
             inactivity_idle_secs: 3600,
             ..Default::default()
         }),
@@ -484,28 +510,14 @@ async fn spawn_detached_manager(
         fork_from: None,
         project_slug: "unc".to_string(),
         files: Vec::new(),
-    })
-    .await
-    .expect("spawn detached manager");
-}
-
-async fn spawned_worktree_path(
-    signals: &mut tokio::sync::broadcast::Receiver<Signal>,
-    id: &AgentId,
-) -> std::path::PathBuf {
-    match wait_for(
-        signals,
-        Duration::from_secs(10),
-        |signal| matches!(signal, Signal::AgentSpawned { agent_id, .. } if agent_id == id),
-    )
-    .await
-    .expect("expected detached AgentSpawned")
-    {
+    };
+    match spawn_outcome(eng, signals, command).await {
         Signal::AgentSpawned {
             worktree_path: Some(path),
+            worktree_name: None,
             ..
         } => path,
-        other => panic!("expected git-backed AgentSpawned, got {other:?}"),
+        other => panic!("expected detached AgentSpawned, got {other:?}"),
     }
 }
 
@@ -1981,21 +1993,7 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
     let bin = fixture.path().join("bin");
     fs::create_dir(&bin).unwrap();
     let claude = bin.join("claude");
-    fs::write(&claude, r#"#!/usr/bin/env node
-const args = process.argv;
-const settings = require(args[args.indexOf("--settings")+1]);
-const id = args[args.indexOf("--resume")+1];
-const cwd = process.cwd();
-for (const entry of settings.hooks.SessionStart ?? []) {
-    if (entry.matcher !== "resume") continue;
-    const input = JSON.stringify({
-        hook_event_name: "SessionStart", source: "resume", session_id: id, cwd,
-        transcript_path: process.env.CLAUDE_CONFIG_DIR+"/projects/"+cwd.replace(/[\/._]/g, "-")+"/"+id+".jsonl"
-    });
-    require("child_process").execSync(entry.hooks[0].command, {input});
-}
-process.stdin.resume();
-"#).unwrap();
+    fs::write(&claude, include_str!("support/claude_resume_cli.sh")).unwrap();
     fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
     let claude_spawn =
         |id: &AgentId, branch: &str, session: &str, generation, incarnation, fork_source| {
@@ -2139,7 +2137,9 @@ process.stdin.resume();
         .unwrap();
     wait_for(&mut signals, Duration::from_secs(10), |signal| {
         matches!(signal,
-        Signal::AgentExited { agent_id, execution_generation: Some(n), .. } if agent_id == &source && *n == generation)
+        Signal::AgentExited { agent_id, execution_generation: Some(n), spawn_incarnation_id: Some(token),
+            exit_reason: unc_runtime::types::ExitReason::Stopped, .. }
+            if agent_id == &source && *n == generation && *token == resumed_incarnation)
     })
     .await
     .expect("resumed source parked");

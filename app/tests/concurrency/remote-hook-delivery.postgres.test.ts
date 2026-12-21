@@ -1,3 +1,4 @@
+import { hasRuntimeDueWork } from "@/server/runtime/idle";
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { directoryRouter } from "@/server/trpc/routers/directory";
 import { instanceSettings } from "@/server/db/schema";
@@ -238,6 +239,13 @@ describePostgres("remote webhook transport", () => {
   });
 
   afterEach(() => env.destroy());
+
+  // Prune HOT chains before building the probe indexes. Otherwise indcheckxmin
+  // can keep them invisible while another database has an older snapshot.
+  async function installInboxProbes(ddl: string) {
+    await first.query("vacuum integration_inbox");
+    await first.query(ddl);
+  }
 
   async function remote(
     projectId: string,
@@ -983,6 +991,27 @@ describePostgres("remote webhook transport", () => {
       return integrationId;
     }
 
+    // Keep provider reads live while the selected execution host cannot admit Start.
+    function offlineExecution() {
+      return createTestRuntime(first.db, { accountId });
+    }
+
+    async function releaseExecution(
+      host: Awaited<ReturnType<typeof offlineExecution>>,
+      taskId: string,
+    ) {
+      expect(
+        await first.query(
+          "select s.phase,t.runtime_id,t.auto_start_requested_at is not null as requested from tasks t join task_states s on s.task_id=t.id where t.id=$1",
+          [taskId],
+        ),
+      ).toEqual([{ phase: "setup", runtime_id: host.runtimeId, requested: true }]);
+      expect(await first.db.$count(taskEffects, eq(taskEffects.taskId, taskId))).toBe(0);
+      expect(await first.db.$count(agents, eq(agents.taskId, taskId))).toBe(0);
+      await disconnectRuntime();
+      await reconnect(host);
+    }
+
     async function activate(
       row: Remote,
       event: "comment.created" | "pr.updated" = "comment.created",
@@ -1411,7 +1440,7 @@ describePostgres("remote webhook transport", () => {
           );
           for (const indexed of [false, true]) {
             if (indexed)
-              await first.query(`
+              await installInboxProbes(`
             create index probe_request_pipeline on integration_inbox(account_id,(access_target#>>'{frozen,gitlabCiProof,pipelineId}')) where connection_key='forge_machine:request:v1' and provider='gitlab';
             create index probe_request_clock on integration_inbox(account_id,(access_target#>>'{frozen,gitlabCiProof,clockId}')) where connection_key='forge_machine:request:v1' and provider='gitlab';
             create index probe_witness on forge_ci_head_states using gin(pr_witnesses jsonb_path_ops);
@@ -2012,6 +2041,7 @@ describePostgres("remote webhook transport", () => {
       provider: "github" | "gitlab",
       options: {
         beforeArm?: boolean;
+        runtimeId?: string;
         linkBeforeHold?: "arm" | "witness";
         anyComment?: boolean;
       } = {},
@@ -2409,7 +2439,8 @@ describePostgres("remote webhook transport", () => {
     );
 
     it.each(["github", "gitlab"] as const)("identity journey %s", async (provider) => {
-      const h = await identityFixture(provider);
+      const host = await offlineExecution();
+      const h = await identityFixture(provider, { runtimeId: host.runtimeId });
       await h.dispatch();
       await h.elect("c");
       await remote("b", "other", "different", provider, "101");
@@ -2432,11 +2463,15 @@ describePostgres("remote webhook transport", () => {
       await h.poll();
       await processPending(second.db);
       const task = await assertCreated(h.selected);
+      await releaseExecution(host, task.id);
       launches = [];
       const work: DeferredPostCommitWork[] = [];
       expect(
         await deferredPostCommitWork.run(work, () => startRoutedTask(second.db, task.id)),
       ).toBe("started");
+      expect(await first.db.select().from(pendingAgentInputs)).toMatchObject([
+        { taskId: task.id, kind: "task_assignment", dispatchGuard: { kind: "forge_assignment" } },
+      ]);
       for (const job of work) await job.run(first.db);
       const effects = await first.db
         .select()
@@ -3858,7 +3893,21 @@ describePostgres("remote webhook transport", () => {
           if (event !== "comment.created") {
             const authored = { ...definition, projectId: b.target.projectId };
             await prepareLoopCreation(tx, authored);
-            return createLoop(tx, authored, userId);
+            const created = await createLoop(tx, authored, userId);
+            if (event === "pr.updated") {
+              const loops = await tx
+                .select()
+                .from(projectLoops)
+                .where(eq(projectLoops.projectId, b.target.projectId))
+                .orderBy(projectLoops.priority);
+              const order = [
+                created.id,
+                ...loops.map((l) => l.id).filter((id) => id !== created.id),
+              ];
+              for (const [priority, id] of order.entries())
+                await tx.update(projectLoops).set({ priority }).where(eq(projectLoops.id, id));
+            }
+            return created;
           }
           const key = forgeSeedSystemKey(
             frozen.provider,
@@ -4032,7 +4081,7 @@ describePostgres("remote webhook transport", () => {
         );
         for (const indexed of [false, true]) {
           if (indexed)
-            await first.query(`
+            await installInboxProbes(`
           create index probe_stage_interval on integration_inbox((access_target#>>'{frozen,repo}'),((access_target#>>'{frozen,interval}')::int) desc nulls last) where connection_key='forge_staged_fact:v1';
           create index probe_change_interval on integration_inbox(subject_key,((payload->>'interval')::int) desc nulls last) where connection_key='forge-tag-prior:v1';
           create index probe_stage_base on integration_inbox(account_id,(access_target#>>'{frozen,revision,base}')) where connection_key='forge_staged_fact:v1';
@@ -5903,7 +5952,7 @@ describePostgres("remote webhook transport", () => {
           ).toBe(expected);
         }
         const absent = await machinePlans(second, () => expiry(false));
-        await first.query(`create index probe_open_repo on integration_inbox((access_target#>>'{frozen,repo}'))
+        await installInboxProbes(`create index probe_open_repo on integration_inbox((access_target#>>'{frozen,repo}'))
         where connection_key='forge_staged_fact:v1' and access_target#>>'{frozen,completion}' is null;
         create index probe_tag_head on git_push_requests((lower(head_sha)),task_id) where state='succeeded' and head_sha is not null;
         ${branchProbe}
@@ -5973,11 +6022,11 @@ describePostgres("remote webhook transport", () => {
           return must(costs.interval, "signed birth interval");
         };
         const actual = await birth("fresh", fresh);
-        await first.query(
+        await installInboxProbes(
           `create index probe_stage_interval on integration_inbox((access_target#>>'{frozen,repo}'),((access_target#>>'{frozen,interval}')::int) desc nulls last) where connection_key='forge_staged_fact:v1'; analyze integration_inbox`,
         );
         const stageOnly = await birth("stage-only", fresh + 1);
-        await first.query(
+        await installInboxProbes(
           `create index probe_cut on integration_inbox(subject_key,((payload->>'cut')::int) desc nulls last) where connection_key='forge-confirmed-tag:v1'; analyze integration_inbox`,
         );
         const ordered = await birth("ordered", fresh + 2);
@@ -6259,6 +6308,7 @@ describePostgres("remote webhook transport", () => {
       expect(await wake(runtimeId)).toBe(true);
       expect(await wake(other.runtimeId)).toBe(false);
       expect(await wake(runtimeId, "candidate")).toBe(true);
+      expect(await hasRuntimeDueWork(first.db, runtimeId)).toBe(true);
       if (!["expiry", "disabled", "config", "installation"].includes(mode)) {
         if (mode === "wrong origin" || mode === "wrong port")
           await first.query("update secrets set bind_target=$1 where id=$2", [
@@ -6296,7 +6346,8 @@ describePostgres("remote webhook transport", () => {
           } else await expect(dispatch).rejects.toBeInstanceOf(CoverageChangedError);
         }
         expect(await wake(runtimeId)).toBe(active);
-        expect(await wake(runtimeId, "candidate")).toBe(active);
+        expect(await wake(runtimeId, "candidate")).toBe(true);
+        expect(await hasRuntimeDueWork(first.db, runtimeId)).toBe(active);
         const { routingRuntimeNotHeldSql } = await import("@/server/runtime/repository-reach");
         await first.query(
           "update runtimes set capabilities=array_remove(capabilities,'repository-bound-reads-v1') where id=$1",
@@ -6371,7 +6422,8 @@ describePostgres("remote webhook transport", () => {
             "update project_subscriptions set authority_config=jsonb_set(authority_config,'{repository,id}','\"999\"')",
           );
         expect(await wake(runtimeId)).toBe(false);
-        expect(await wake(runtimeId, "candidate")).toBe(false);
+        expect(await wake(runtimeId, "candidate")).toBe(true);
+        expect(await hasRuntimeDueWork(first.db, runtimeId)).toBe(false);
         await first.query(
           "update runtimes set capabilities=array_remove(capabilities,'repository-bound-reads-v1')",
         );
@@ -6813,14 +6865,14 @@ describePostgres("remote webhook transport", () => {
       ]);
     });
 
-    async function browserStart(projectId: string, taskId: string) {
+    async function browserStart(projectId: string, taskId: string, executionId = runtimeId) {
       const caller = taskRouter.createCaller(browserContext());
       const read = () => caller.repositorySetup({ projectId, taskId });
       const { cardChangeSeq } = await read();
       const command = {
         projectId,
         taskId,
-        runtimeId,
+        runtimeId: executionId,
         expectedCardChangeSeq: cardChangeSeq,
         adapterType: "claude",
         model: "sonnet",
@@ -7272,8 +7324,8 @@ describePostgres("remote webhook transport", () => {
       const c = await remote("c", "rc", "shared");
       await installApp(["a", "b", "c"]);
       const a = await activate(ra, "pr.updated");
-      const b = await activate(rb);
-      await publishPinnedPrFollowup(b, "pr.updated");
+      const b = await activate(rb, "comment.created", await offlineExecution());
+      const followup = await publishPinnedPrFollowup(b, "pr.updated");
       await first.db.transaction(async (tx) => {
         await lockRemoteCoverage(tx, accountId);
         await setForgeRepositoryDefaultProject(
@@ -7306,12 +7358,18 @@ describePostgres("remote webhook transport", () => {
         .select()
         .from(integrationInbox)
         .where(eq(integrationInbox.id, pr.inboxId));
-      expect(
-        forgeRoutingEvidenceSchema.parse(must(inbox, "staged PR").accessTarget.frozen),
-      ).toMatchObject({
+      const frozen = forgeRoutingEvidenceSchema.parse(must(inbox, "staged PR").accessTarget.frozen);
+      expect(frozen).toMatchObject({
         authority: { anchor: { remoteId: c.target.remoteId } },
         routing: { owner: null, createProjectId: a.target.projectId },
       });
+      expect(frozen.routing.candidates).toContainEqual(
+        expect.objectContaining({
+          projectId: b.target.projectId,
+          action: "follow_up",
+          revisionId: followup.revisionId,
+        }),
+      );
 
       expect(
         (await signedDirect(b, "seed-b-owner", prComment(701, "@unc b implement owner"))).status,
@@ -7342,6 +7400,7 @@ describePostgres("remote webhook transport", () => {
         decision: "followup",
         taskId: task.id,
         destinationProjectId: b.target.projectId,
+        // The late continuation takes precedence over the frozen PR candidate.
         selectedRevisionId: b.revisionId,
       });
       expect(operations.slice(before)).toContainEqual({
@@ -7365,10 +7424,10 @@ describePostgres("remote webhook transport", () => {
           ? await (async () => {
               const row = await remote("a", "ra", "shared");
               await installApp(["a"]);
-              const a = await activate(row);
+              const a = await activate(row, "comment.created", await offlineExecution());
               return { a, b: a };
             })()
-          : await splitCredentials();
+          : await splitCredentials("comment.created", await offlineExecution());
 
         const laterPayload = comment(49, 502, "@unc implement the later comment");
         expect((await signedNative("planned-first", laterPayload)).status).toBe(200);
@@ -7455,7 +7514,7 @@ describePostgres("remote webhook transport", () => {
     it.each(["during the pause", "after the refusal"] as const)(
       "lets an eligible signed copy win %s",
       async (when) => {
-        const { a, b } = await splitCredentials();
+        const { a, b } = await splitCredentials("comment.created", await offlineExecution());
         const payload = comment(75, 601, "@unc implement through either eligible transport");
         expect((await signedNative("app-refused-copy", payload)).status).toBe(200);
         const refusing = must((await deliveries())[0], "App attempt");
@@ -7818,8 +7877,9 @@ describePostgres("remote webhook transport", () => {
       async (mode) => {
         const ra = await remote("a", "ra", "shared");
         await installApp(["a"]);
-        const binding = await activate(ra);
-        vi.spyOn(routed, "startRoutedTask").mockResolvedValueOnce("waiting");
+        const host = await offlineExecution();
+        const binding = await activate(ra, "comment.created", host);
+
         expect(
           (await signedNative("scratch-browser", comment(71, 457, "@unc discuss a scratch task")))
             .status,
@@ -7828,7 +7888,8 @@ describePostgres("remote webhook transport", () => {
         const task = must((await first.db.select().from(tasks))[0], "scratch task");
         expect(task.remoteId).toBeNull();
         expect(task.autoStartRequestedAt).not.toBeNull();
-        const { start, read, cardChangeSeq } = await browserStart("a", task.id);
+        await releaseExecution(host, task.id);
+        const { start, read, cardChangeSeq } = await browserStart("a", task.id, host.runtimeId);
         if (mode === "current") {
           const admitted = await start();
           expect(admitted.commandOutcome).toMatchObject({
@@ -9576,7 +9637,7 @@ describePostgres("remote webhook transport", () => {
       async (action) => {
         const row = await remote("a", "ra", "shared");
         await installApp(["a"]);
-        const a = await activate(row);
+        const a = await activate(row, "comment.created", await offlineExecution());
         const originalBody = "@unc implement obsolete text";
         const editedBody = "@unc implement amended text";
         const original = comment(76, 602, originalBody);
@@ -9961,7 +10022,11 @@ describePostgres("remote webhook transport", () => {
           );
       }
       const a = await activate(row, "comment.created", { reopen: true });
-      const binding = dest ? await activate(dest, "comment.created", { reopen: true }) : a;
+      const waiting = mode === "editDeleteStart" || mode === "editAuto" || mode === "editBrowser";
+      const execution = waiting ? await offlineExecution() : null;
+      const binding = dest
+        ? await activate(dest, "comment.created", { reopen: true, runtimeId: execution?.runtimeId })
+        : a;
       const editorBinding =
         edited && sibling ? await activate(sibling, "comment.created", { reopen: true }) : null;
       const prefix = dest ? "@unc b implement " : "@unc implement ";
@@ -10034,8 +10099,7 @@ describePostgres("remote webhook transport", () => {
           ).toBe(active);
         }
       };
-      const waiting = mode === "editDeleteStart" || mode === "editAuto" || mode === "editBrowser";
-      if (waiting) vi.spyOn(routed, "startRoutedTask").mockResolvedValueOnce("waiting");
+
       if (edited && mode !== "editRace") await early(356);
       else await post(356, "owner");
       const task = await assertCreated(binding);
@@ -10087,7 +10151,10 @@ describePostgres("remote webhook transport", () => {
           return;
         }
         if (waiting) {
-          const browser = mode === "editBrowser" ? await browserStart("b", task.id) : null;
+          const host = must(execution, "held execution");
+          await releaseExecution(host, task.id);
+          const browser =
+            mode === "editBrowser" ? await browserStart("b", task.id, host.runtimeId) : null;
           await disconnect(must(editorBinding, "C").ref);
           if (browser) {
             await expectForgeRefusalAndRetry(browser.start);
@@ -10590,7 +10657,7 @@ describePostgres("remote webhook transport", () => {
               }),
             ]);
             try {
-              expect(changed).toHaveBeenCalledWith(second.db, accountId);
+              expect(changed).toHaveBeenCalledWith(second.db, accountId, "a");
             } finally {
               ack();
             }
@@ -12277,7 +12344,10 @@ describePostgres("remote webhook transport", () => {
     it("does not reopen, wake, or replace a staged owner without canonical closure evidence", async () => {
       const row = await remote("a", "ra", "shared");
       await installApp(["a"]);
-      const a = await activate(row, "comment.created", { reopen: true });
+      const a = await activate(row, "comment.created", {
+        reopen: true,
+        runtimeId: (await offlineExecution()).runtimeId,
+      });
       expect(
         (await signedNative("reopen-owner", comment(65, 356, "@unc implement owner"))).status,
       ).toBe(200);
@@ -13632,13 +13702,16 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
-    async function splitCredentials(event: "comment.created" | "pr.updated" = "comment.created") {
+    async function splitCredentials(
+      event: "comment.created" | "pr.updated" = "comment.created",
+      execution?: { runtimeId: string },
+    ) {
       const ra = await remote("a", "ra", "shared");
       const rb = await remote("b", "rb", "shared");
       await installApp(["a"]);
       await installPat(rb);
-      const a = await activate(ra, event);
-      const b = await activate(rb, event);
+      const a = await activate(ra, event, execution);
+      const b = await activate(rb, event, execution);
       expect(a.connection.connectionKey).not.toBe(b.connection.connectionKey);
       return { a, b };
     }
@@ -13826,7 +13899,7 @@ describePostgres("remote webhook transport", () => {
     it("tracks direct and native attempts independently on the same App key across an activation change", async () => {
       const row = await remote("a", "ra", "shared");
       await installApp(["a"]);
-      const a = await activate(row);
+      const a = await activate(row, "comment.created", await offlineExecution());
       const id = "shared-provider-delivery";
       const payload = comment(62, 353, "@unc implement after reactivation");
       expect((await signedDirect(a, id, payload)).status).toBe(200);
@@ -13893,8 +13966,8 @@ describePostgres("remote webhook transport", () => {
           ],
         })
         .where(eq(accountIntegrations.id, "installation"));
-      const a = await activate(ra, "pr.updated");
-      const b = await activate(rb, "pr.updated");
+      const a = await activate(ra, "pr.updated", await offlineExecution());
+      const b = await activate(rb, "pr.updated", await offlineExecution());
       const sibling = { id: 101, html_url: b.target.repoUrl, full_name: "org/sibling" };
       const siblingHead = "c".repeat(40);
       const id = "same-both-remotes";
@@ -15089,7 +15162,7 @@ describePostgres("remote webhook transport", () => {
     it.each(["a", "b"] as const)(
       "applies only the latest signed edit for the destination that wins the original (%s)",
       async (winner) => {
-        const { a, b } = await splitCredentials();
+        const { a, b } = await splitCredentials("comment.created", await offlineExecution());
         const send = destinationCopies(b);
         const other = winner === "a" ? "b" : "a";
         const originalBody = "@unc implement the original checklist";
@@ -15167,7 +15240,7 @@ describePostgres("remote webhook transport", () => {
     it("locks the mutable subject before the occurrence while a signed edit races the original", async () => {
       const row = await remote("a", "ra", "shared");
       await installApp(["a"]);
-      const a = await activate(row);
+      const a = await activate(row, "comment.created", await offlineExecution());
       const raw = comment(67, 359, "@unc implement original text");
       expect((await signedNative("original-inbound", raw)).status).toBe(200);
       const original = must((await deliveries())[0], "original attempt");
@@ -15258,7 +15331,7 @@ describePostgres("remote webhook transport", () => {
     it.each(["comment.created", "pr.updated"] as const)(
       "serializes two eligible keys into one repository occurrence (%s)",
       async (event) => {
-        const { a, b } = await splitCredentials(event);
+        const { a, b } = await splitCredentials(event, await offlineExecution());
         const payload =
           event === "pr.updated"
             ? pullRequest(itemRepo, headSha, "@unc implement exactly once")

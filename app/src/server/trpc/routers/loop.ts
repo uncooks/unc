@@ -57,6 +57,7 @@ import {
   listIntegrationProviders,
   deriveDeclaredTriggerChannel,
   type AuthorityCheck,
+  type InboxDelivery,
 } from "@/server/integrations/routing/registry";
 import { planRouting, type RoutingPlan } from "@/server/integrations/routing/processor";
 import {
@@ -228,6 +229,42 @@ function encodeEventCursor(row: { sortAt: string; delivery: { id: string } } | u
     : null;
 }
 
+function forgeRefusalScope(accountId: string, projectId: string) {
+  // Admission freezes the refusal before settlement writes a delivery reason.
+  // A sibling subscription cannot confer visibility into another attachment.
+  const frozen = sql`${integrationInbox.accessTarget}->'frozen'`;
+  const anchor = sql`${frozen}->'authority'->'anchor'`;
+  const sourceRefusal = sql<boolean | null>`(${integrationInbox.provider} IN ('github', 'gitlab')
+    AND ${integrationInboxDeliveries.destinationProjectId} IS NULL
+    AND ${integrationInboxDeliveries.createProjectId} IS NULL
+    AND ${frozen}->>'mode' = 'remote_ingress'
+    AND ${frozen}->'routing'->>'createProjectId' IS NULL
+    AND ${frozen}->'routing'->'owner'->>'projectId' IS NULL
+    AND ${integrationInboxDeliveries.taskId} IS NULL
+    AND ${integrationInboxDeliveries.selectedLoopId} IS NULL
+    AND (${frozen}->'routing'->>'projectRefusal' = 'forge_automation_not_configured'
+      OR (${integrationInboxDeliveries.candidates} = '[]'::jsonb
+        AND ${integrationInboxDeliveries.reason} = 'forge_automation_not_configured')))`;
+  const localCopy = sql`${integrationInboxDeliveries.accountId} = ${accountId}
+    AND ${integrationInbox.accountId} = ${accountId}
+    AND ${frozen}->'authority'->>'accountId' = ${accountId}
+    AND ${anchor}->>'accountId' = ${accountId}
+    AND ${anchor}->>'projectId' = ${projectId}
+    AND ${anchor}->>'remoteId' <> ''`;
+  function visibleDelivery({
+    delivery,
+    sourceRefusal,
+  }: {
+    delivery: InboxDelivery;
+    sourceRefusal: boolean | null;
+  }) {
+    return sourceRefusal
+      ? { ...delivery, candidates: delivery.candidates.filter((c) => c.projectId === projectId) }
+      : delivery;
+  }
+  return { sourceRefusal, localCopy, visibleDelivery };
+}
+
 export const loopRouter = router({
   listProjectForgeEvents: protectedProcedure
     .input(
@@ -242,26 +279,18 @@ export const loopRouter = router({
       const project = await authorize(ctx.db, ctx.session.user.id, input.projectId, false);
       // Selected mutations belong to their origin, not every project sharing its repo.
       const mutationProject = sql`coalesce(${integrationInboxDeliveries.destinationProjectId}, ${integrationInboxDeliveries.createProjectId})`;
-      // An unconfigured attachment can refuse before any destination or loop is selected.
-      const frozen = sql`${integrationInbox.accessTarget}->'frozen'`;
-      const anchor = sql`${frozen}->'authority'->'anchor'`;
-      const sourceRefusal = sql`(${integrationInboxDeliveries.destinationProjectId} is null
-        AND ${integrationInboxDeliveries.createProjectId} is null
-        AND ${integrationInboxDeliveries.candidates} = '[]'::jsonb
-        AND ${integrationInboxDeliveries.reason} = 'forge_automation_not_configured'
-        AND ${frozen}->>'mode' = 'remote_ingress'
-        AND ${frozen}->'authority'->>'accountId' = ${project.accountId}
-        AND ${anchor}->>'accountId' = ${project.accountId}
-        AND ${anchor}->>'projectId' = ${project.id}
-        AND ${anchor}->>'remoteId' <> ''
-        AND ${frozen}->'routing'->>'createProjectId' IS NULL
-        AND ${frozen}->'routing'->'owner'->>'projectId' IS NULL)`;
+      const { sourceRefusal, localCopy, visibleDelivery } = forgeRefusalScope(
+        project.accountId,
+        project.id,
+      );
       const scope = sql`CASE WHEN ${integrationInbox.eventClass} = 'input_mutation' AND ${mutationProject} IS NOT NULL
         THEN ${mutationProject} = ${project.id}
-        ELSE (${sourceRefusal} OR ${integrationInboxDeliveries.createProjectId} = ${project.id} OR ${integrationInboxDeliveries.destinationProjectId} = ${project.id} OR ${integrationInboxDeliveries.candidates} @> ${JSON.stringify([{ projectId: project.id }])}::jsonb) END`;
+        WHEN ${sourceRefusal} THEN ${localCopy}
+        ELSE (${integrationInboxDeliveries.createProjectId} = ${project.id} OR ${integrationInboxDeliveries.destinationProjectId} = ${project.id} OR ${integrationInboxDeliveries.candidates} @> ${JSON.stringify([{ projectId: project.id }])}::jsonb) END`;
       const cursor = input.cursor;
       const rows = await ctx.db
         .select({
+          sourceRefusal,
           delivery: integrationInboxDeliveries,
           inbox: integrationInbox,
           sortAt: eventSortAt,
@@ -285,7 +314,7 @@ export const loopRouter = router({
       return {
         events: await projectLoopEvents(
           ctx.db,
-          rows.slice(0, 50).map((row) => row.delivery),
+          rows.slice(0, 50).map(visibleDelivery),
           new Map(rows.slice(0, 50).map((row) => [row.delivery.inboxId, row.inbox])),
         ),
         cursor: rows.length > 50 ? encodeEventCursor(rows[49]) : null,
@@ -852,10 +881,15 @@ export const loopRouter = router({
         states.find((state) => state.state === "unknown") ??
         states[0] ??
         null;
+      const { sourceRefusal, localCopy, visibleDelivery } = forgeRefusalScope(
+        head.accountId,
+        head.projectId,
+      );
       const belongsToLoop = sql`(${integrationInboxDeliveries.eventsLoopId} = ${input.loopId}::uuid or ${integrationInboxDeliveries.selectedLoopId} = ${input.loopId}::uuid or ${integrationInboxDeliveries.candidates} @> ${JSON.stringify([{ loopId: input.loopId }])}::jsonb or ${integrationInboxDeliveries.candidates} @> ${JSON.stringify([{ templateId: input.loopId }])}::jsonb)`;
       const cursor = input.cursor;
       const rows = await ctx.db
         .select({
+          sourceRefusal,
           delivery: integrationInboxDeliveries,
           inbox: integrationInbox,
           sortAt: eventSortAt,
@@ -865,6 +899,7 @@ export const loopRouter = router({
         .where(
           and(
             belongsToLoop,
+            sql`CASE WHEN ${sourceRefusal} THEN ${localCopy} ELSE true END`,
             gte(integrationInboxDeliveries.admittedAt, sql`now() - interval '30 days'`),
             input.decision ? eq(integrationInboxDeliveries.decision, input.decision) : undefined,
             cursor
@@ -880,7 +915,7 @@ export const loopRouter = router({
         events: (
           await projectLoopEvents(
             ctx.db,
-            rows.slice(0, 50).map((row) => row.delivery),
+            rows.slice(0, 50).map(visibleDelivery),
             new Map(rows.slice(0, 50).map((row) => [row.delivery.inboxId, row.inbox])),
           )
         ).map((event, index) => {
