@@ -542,6 +542,21 @@ function e2eBaseURL(): string {
   return value;
 }
 
+export async function bootCanvasMerge(fixture: BehavioralRuntime) {
+  const { client, projectId } = fixture.seeded;
+  const { provider } = fixture;
+  if (!provider) throw new Error("Canvas merge requires Fake GitLab");
+  const hooks = createGitLabWebhooks({ provider, baseURL: e2eBaseURL() });
+  await fixture.boot({
+    deferNavigation: true,
+    // afterConnect waits for hook dispatch readiness, including startup maintenance.
+    afterConnect: async () => {
+      await hooks.ensureRegistered(client, projectId);
+    },
+  });
+  return { provider, hooks };
+}
+
 export const SLACK_WORKFLOW = "Slack-threads";
 
 const SLACK_ROLE = {
