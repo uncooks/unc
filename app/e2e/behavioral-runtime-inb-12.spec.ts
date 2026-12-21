@@ -265,22 +265,28 @@ for (const kind of ["github", "gitlab"] as const) {
           await test.step("INB-F12-Continuation — held physical dispatch and existing claims before disabled loops", async () => {
             // Each routed first start has passed its dispatch authority check
             // and waits at the test transport before the loops are disabled.
-            const heldCoordinator = async (taskId: string) => {
-              const coordinator = (
-                await client.e2e.agentRows.query({ projectId, taskId })
-              ).agents.find((row) => row.wireName === "coordinator");
-              const agentId = coordinator ? String(coordinator.id) : null;
-              return agentId !== null && fixture.transportSpawns().includes(agentId)
-                ? agentId
-                : null;
-            };
-            const heldCoordinators: string[] = [];
-            for (const task of [tasks.code, tasks.conversation]) {
-              await expect.poll(() => heldCoordinator(task.id), { timeout: 40000 }).not.toBeNull();
-              const agentId = await heldCoordinator(task.id);
-              if (agentId === null) throw new Error("Held first-start coordinator missing");
-              heldCoordinators.push(agentId);
-            }
+            let heldCoordinators: string[] = [];
+            await expect
+              .poll(
+                async () => {
+                  const ids = await Promise.all(
+                    [tasks.code, tasks.conversation].map(async (task) => {
+                      const coordinator = (
+                        await client.e2e.agentRows.query({ projectId, taskId: task.id })
+                      ).agents.find((row) => row.wireName === "coordinator");
+                      return coordinator ? String(coordinator.id) : null;
+                    }),
+                  );
+                  const spawns = fixture.transportSpawns();
+                  const held = ids.filter(
+                    (agentId): agentId is string => agentId !== null && spawns.includes(agentId),
+                  );
+                  if (held.length === ids.length) heldCoordinators = held;
+                  return heldCoordinators.length;
+                },
+                { timeout: 40000 },
+              )
+              .toBe(2);
             await client.loop.setEnabled.mutate({
               loopId: codeLoop.id,
               enabled: false,
