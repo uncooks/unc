@@ -391,7 +391,7 @@ describe("first-start durable admission", () => {
                           }
                         : mode === "signingOnly"
                           ? null
-                          : { ok: true, value: { exists: true } },
+                          : { ok: true, value: { exists: mode !== "split" } },
                   },
                 },
         };
@@ -399,7 +399,7 @@ describe("first-start durable admission", () => {
       const check = () =>
         must(baseBranch.actualCheck, "Start branch check")(db, selected, input.runtimeId);
       if (refusal) await expect(check()).rejects.toThrow(refusal);
-      else await expect(check()).resolves.toEqual({ exists: true });
+      else await expect(check()).resolves.toEqual({ exists: mode !== "split" });
       if (mode === "neither") expect(send).not.toHaveBeenCalled();
       else {
         expect(send).toHaveBeenCalledOnce();

@@ -6509,72 +6509,78 @@ describe("forge activated webhook to task", () => {
     },
   );
 
-  it("does not rebuild browser Retry business claims for human input without sign-in", async () => {
-    await setup();
-    const loop = await loopApi().create({
-      projectId: s.projectId,
-      name: "Dedupe fixture",
-      action: "create",
-      workflowId: s.workflowId,
-      runtimeId,
-      runAsUserId: s.userId,
-      trigger: {
-        provider: "github",
-        eventTypes: ["github.comment.created"],
-        authorityConfig: {
-          ...(await currentForgeAuthority()).config,
-          repository: { host: "github.com", id: "7" },
+  it.each([
+    ["human-only", ["github.comment.created"], []],
+    ["also CI", ["github.comment.created", "github.ci"], ["open", "open"]],
+  ] as const)(
+    "rebuilds browser Retry business claims without sign-in only for a loop machine events can run (%s)",
+    async (_loop, eventTypes, statuses) => {
+      await setup();
+      const loop = await loopApi().create({
+        projectId: s.projectId,
+        name: "Dedupe fixture",
+        action: "create",
+        workflowId: s.workflowId,
+        runtimeId,
+        runAsUserId: s.userId,
+        trigger: {
+          provider: "github",
+          eventTypes: [...eventTypes],
+          authorityConfig: {
+            ...(await currentForgeAuthority()).config,
+            repository: { host: "github.com", id: "7" },
+          },
         },
-      },
-      config: {
-        title: "Dedupe fixture",
-        brief: "Request",
-        content: "Request",
-        dedupeKeyTemplate: "dedupe-fixture",
-        afterClose: { mode: "reopen", ttlDays: 7 },
-        followups: {
-          repeats: { enabled: true, message: "Another request", max: 3 },
-          replies: { enabled: false, message: "" },
+        config: {
+          title: "Dedupe fixture",
+          brief: "Request",
+          content: "Request",
+          dedupeKeyTemplate: "dedupe-fixture",
+          afterClose: { mode: "reopen", ttlDays: 7 },
+          followups: {
+            repeats: { enabled: true, message: "Another request", max: 3 },
+            replies: { enabled: false, message: "" },
+          },
         },
-      },
-    });
-    await db.update(projectLoops).set({ priority: -100 }).where(eq(projectLoops.id, loop.id));
-    await ingest(issueComment("@unc implement this"));
-    const [task] = await created();
-    expect(task).toMatchObject({ integrationDedupeKey: "dedupe-fixture" });
-    await installLegacyTaskStatusPreset(db, task!.id, "running");
-    const { runGuardedTerminalCommand, runGuardedReopenCommand } =
-      await import("@/server/task-state/terminal-writers");
-    const owner = { ownerKind: "task", ownerId: null } as const;
-    const closed = await runGuardedTerminalCommand(db, {
-      taskId: task!.id,
-      commandId: randomUUID(),
-      ingress: "browser",
-      actionOwner: owner,
-      proposal: {
-        type: "close",
-        fromPhase: "execute",
-        closure: { outcome: "error", cause: "runtime" },
-      },
-    });
-    const claimFilter = and(
-      eq(taskSubscriptions.taskId, task!.id),
-      inArray(taskSubscriptions.keyScope, [`loop:${loop.id}`, `dedupe:loop:${loop.id}`]),
-    );
-    // Exercise reconstruction even if retention removed both durable claims.
-    expect(await db.delete(taskSubscriptions).where(claimFilter).returning()).toHaveLength(2);
-    disableForgeSignIn();
-    await runGuardedReopenCommand(db, {
-      taskId: task!.id,
-      terminalEventId: closed.eventId,
-      commandId: randomUUID(),
-      ingress: "browser",
-      actionOwner: owner,
-      proposal: { type: "retry_error", toPhase: "execute" },
-    });
-    const claims = await db.select().from(taskSubscriptions).where(claimFilter);
-    expect(claims).toEqual([]);
-  });
+      });
+      await db.update(projectLoops).set({ priority: -100 }).where(eq(projectLoops.id, loop.id));
+      await ingest(issueComment("@unc implement this"));
+      const [task] = await created();
+      expect(task).toMatchObject({ integrationDedupeKey: "dedupe-fixture" });
+      await installLegacyTaskStatusPreset(db, task!.id, "running");
+      const { runGuardedTerminalCommand, runGuardedReopenCommand } =
+        await import("@/server/task-state/terminal-writers");
+      const owner = { ownerKind: "task", ownerId: null } as const;
+      const closed = await runGuardedTerminalCommand(db, {
+        taskId: task!.id,
+        commandId: randomUUID(),
+        ingress: "browser",
+        actionOwner: owner,
+        proposal: {
+          type: "close",
+          fromPhase: "execute",
+          closure: { outcome: "error", cause: "runtime" },
+        },
+      });
+      const claimFilter = and(
+        eq(taskSubscriptions.taskId, task!.id),
+        inArray(taskSubscriptions.keyScope, [`loop:${loop.id}`, `dedupe:loop:${loop.id}`]),
+      );
+      // Exercise reconstruction even if retention removed both durable claims.
+      expect(await db.delete(taskSubscriptions).where(claimFilter).returning()).toHaveLength(2);
+      disableForgeSignIn();
+      await runGuardedReopenCommand(db, {
+        taskId: task!.id,
+        terminalEventId: closed.eventId,
+        commandId: randomUUID(),
+        ingress: "browser",
+        actionOwner: owner,
+        proposal: { type: "retry_error", toPhase: "execute" },
+      });
+      const claims = await db.select().from(taskSubscriptions).where(claimFilter);
+      expect(claims.map((claim) => claim.status)).toEqual(statuses);
+    },
+  );
 
   async function configurePrFollowup(provider: "github" | "gitlab" = "github") {
     const host = provider === "github" ? "github.com" : "gitlab.com";
