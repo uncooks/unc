@@ -9933,6 +9933,10 @@ describePostgres("remote webhook transport", () => {
       "rebuilds the missing assignment ahead of drained mail: %s",
       (provider) => exerciseDrain(provider, "rebuild"),
     );
+    it.each(["github", "gitlab"] as const)(
+      "delivers staged mail after retiring a superseded assignment: %s",
+      (provider) => exerciseDrain(provider, "superseded"),
+    );
     it("delivers a maintainer deletion after the writer's original", () =>
       exerciseDrain("github", "maintainer"));
 
@@ -10031,6 +10035,7 @@ describePostgres("remote webhook transport", () => {
         | "editRetry"
         | "editRace"
         | "rebuild"
+        | "superseded"
         | "maintainer"
         | "closeFirst"
         | "clearFirst"
@@ -11150,6 +11155,50 @@ describePostgres("remote webhook transport", () => {
           settleTransportReceipt(tx, { ...attempt, verdict: outcome }),
         );
       };
+      if (mode === "superseded") {
+        const { reopenCompletedTaskForAgent } = await import("@/server/engine/review");
+        const { retireUnsent } = await import("@/server/engine/input-transport");
+        await close();
+        await finishClose(task.id);
+        const [closed] = await first.db.select().from(agents).where(eq(agents.id, agentId));
+        await deferredPendingInputTargets.run(new Set(), () =>
+          deferredPostCommitWork.run([], () =>
+            reopenCompletedTaskForAgent(first.db, task.id, must(closed, "closed agent"), {
+              source: "user",
+              userId,
+            }),
+          ),
+        );
+        await first.db.transaction((tx) => retireUnsent(tx, assignment));
+        expect((await first.db.select().from(tasks))[0]).toMatchObject({
+          initialAssignmentHandedOffAt: null,
+          integrationProvenance: { forgeAssignment: { refused: true } },
+        });
+        expect((await first.db.select().from(taskStates))[0]).toMatchObject({
+          cycle: 2,
+          phase: "execute",
+        });
+        await post(357, "fresh review");
+        await drainStagedHead();
+        const [next] = await first.db.select().from(pendingAgentInputs);
+        expect(next).toMatchObject({
+          taskId: task.id,
+          dispatchGuard: { kind: "integration_input", staged: true },
+        });
+        await first.db
+          .update(agents)
+          .set({ state: "idle", pid: 42, turnIncarnationId: incarnation })
+          .where(eq(agents.id, agentId));
+        await first.db
+          .update(taskEffects)
+          .set({ state: "succeeded" })
+          .where(eq(taskEffects.taskId, task.id));
+        await dispatch();
+        expect(inputFrames).toEqual([expect.stringContaining("fresh review")]);
+        await verdict(must(next, "fresh review").id, "started");
+        expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+        return;
+      }
       if (start) {
         const opts = must(start.mock.calls[0], "routed first start")[1];
         start.mockRestore();

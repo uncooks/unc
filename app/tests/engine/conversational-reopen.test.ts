@@ -1909,15 +1909,32 @@ describe("trigger-head recovery Archive and human follow-up", () => {
         newBranch: "b1",
       });
       if (stale) {
-        const { retireUnsent } = await import("@/server/engine/input-transport");
+        const { blockedByEarlierInput, retireUnsent } =
+          await import("@/server/engine/input-transport");
+        const deliveryId = crypto.randomUUID();
+        const successor = {
+          ...stale,
+          id: crypto.randomUUID(),
+          kind: "integration_delivery",
+          integrationDeliveryId: deliveryId,
+          notificationId: "integration:" + deliveryId,
+          dispatchGuard: {
+            kind: "integration_input",
+            staged: true,
+            deliveryId,
+            slotId: crypto.randomUUID(),
+          },
+        } satisfies typeof stale;
+        const blocked = () => db.transaction((tx) => blockedByEarlierInput(tx, successor));
         expect(
           await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.id, stale.id)),
         ).toHaveLength(1);
+        expect(await blocked()).toBe(true);
         await deferredPostCommitWork.run([], () => db.transaction((tx) => retireUnsent(tx, stale)));
-        expect(
-          (await db.select().from(tasks).where(eq(tasks.id, s.taskId)))[0]?.integrationProvenance
-            ?.forgeAssignment,
-        ).toMatchObject({
+        expect(await blocked()).toBe(false);
+        const [recovered] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+        expect(recovered?.initialAssignmentHandedOffAt).toBeNull();
+        expect(recovered?.integrationProvenance?.forgeAssignment).toMatchObject({
           pendingId: stale.id,
           refused: true,
         });
