@@ -53,7 +53,8 @@ export function remoteHookCandidateSql(now?: Date | SQL, quiet = false): SQL<boo
   // One lookahead beyond the largest sparse batch. Keep the due and claim
   // ranges separate so their index heads skip leading retry history.
   const due = (table: "project_hook_reconciles" | "project_hook_cleanups", sample: boolean) => {
-    const source = sql`SELECT remote_id FROM ${sql.raw(table)} WHERE`;
+    const project = table === "project_hook_reconciles" ? sql`,project_id` : sql`,NULL`;
+    const source = sql`SELECT remote_id${sample ? project : sql.empty()} FROM ${sql.raw(table)} WHERE`;
     const retry =
       table === "project_hook_reconciles" ? sql`AND retry_gave_up_at IS NULL` : sql.empty();
     const deadline = effectiveDueAtSql(sql`due_at`, sql`retry_not_before`);
@@ -62,26 +63,38 @@ export function remoteHookCandidateSql(now?: Date | SQL, quiet = false): SQL<boo
     return sql`(${source} ${ready} ORDER BY ${deadline} LIMIT 257)
       UNION ALL (${source} claim_until IS NOT NULL ORDER BY claim_until LIMIT 257)`;
   };
-  const leases = quiet
-    ? sql` UNION ALL SELECT remote_id FROM project_hook_cleanups WHERE provider_dispatch_lease_until>${clock}
-    UNION ALL SELECT remote_id FROM project_webhook_registrations WHERE provider_dispatch_lease_until>${clock}`
-    : sql.empty();
+  const leases = (sample: boolean) =>
+    quiet
+      ? sql` UNION ALL SELECT remote_id${sample ? sql`,NULL` : sql.empty()} FROM project_hook_cleanups WHERE provider_dispatch_lease_until>${clock}
+    UNION ALL SELECT remote_id${sample ? sql`,project_id` : sql.empty()} FROM project_webhook_registrations WHERE provider_dispatch_lease_until>${clock}`
+      : sql.empty();
   const work = (sample: boolean) =>
-    sql`${due("project_hook_reconciles", sample)} UNION ALL ${due("project_hook_cleanups", sample)}${leases}`;
+    sql`${due("project_hook_reconciles", sample)} UNION ALL ${due("project_hook_cleanups", sample)}${leases(sample)}`;
+  // s samples (remote, project); l is the local catalog. Limit its lookahead
+  // c to two rows so determining cardinality cannot build a catalog bitmap.
   // One attachment switches to point probes past 64 rows. Larger catalogs
   // can batch up to 256 IDs. Reuse both lazy reads; the exact remote probe
   // must still see eligible work beyond the sample.
+  // Reconciles and registrations have a (project_id, remote_id) FK. Cleanup
+  // can outlive its project, so a NULL project bypasses project screening.
+  // Seek small sets by account + project before filtering remote IDs. For
+  // wider sets use one range check, not a separate seek per project.
   return sql<boolean>`(${capability} = ANY(${runtimes.capabilities}) AND (
-    WITH sample AS (${work(true)}),
-      local AS NOT MATERIALIZED (
-        SELECT id FROM project_git_remotes WHERE account_id = ${runtimes.accountId}
-      ), catalog AS (TABLE local)
-    SELECT CASE WHEN EXISTS(TABLE sample OFFSET 64)
-      AND (NOT EXISTS(TABLE catalog OFFSET 1) OR EXISTS(TABLE sample OFFSET 256))
-      THEN EXISTS(SELECT FROM catalog, LATERAL (
-        SELECT FROM (${work(false)}) d WHERE remote_id = catalog.id LIMIT 1
-      ) hit)
-      ELSE EXISTS(SELECT FROM local WHERE id = ANY(ARRAY(TABLE sample))) END)
+    WITH s(r,p) AS (${work(true)}),
+      l AS NOT MATERIALIZED(
+        SELECT id,project_id FROM project_git_remotes WHERE account_id=${runtimes.accountId}
+      ), c AS (TABLE l LIMIT 2)
+    SELECT CASE WHEN EXISTS(TABLE s OFFSET 64)
+      AND (NOT EXISTS(TABLE c OFFSET 1) OR EXISTS(TABLE s OFFSET 256))
+      THEN EXISTS(SELECT FROM (TABLE c UNION ALL SELECT * FROM l
+        WHERE EXISTS(TABLE c OFFSET 1) AND id NOT IN(SELECT id FROM c)) a,LATERAL (
+        SELECT FROM (${work(false)}) d(r) WHERE r=a.id LIMIT 1
+      ) h)
+      WHEN NOT(EXISTS(TABLE s OFFSET 9) OR EXISTS(SELECT FROM s WHERE p IS NULL))
+      THEN EXISTS(SELECT FROM (SELECT id FROM l WHERE project_id=ANY(ARRAY(SELECT p FROM s)) OFFSET 0) a,s WHERE id=r)
+      ELSE (EXISTS(SELECT FROM s WHERE p IS NULL) OR EXISTS(SELECT FROM l
+        WHERE project_id BETWEEN (SELECT min(p) FROM s) AND (SELECT max(p) FROM s)))
+        AND EXISTS(SELECT FROM l WHERE id=ANY(ARRAY(SELECT r FROM s))) END)
     OR EXISTS(SELECT FROM hard_deletion_requests WHERE blocked_reason IS NULL AND account_id = ${runtimes.accountId}))`;
 }
 

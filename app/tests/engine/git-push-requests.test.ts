@@ -1651,6 +1651,8 @@ describe("git push requests", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await setup(db);
+      // A trigger head keeps its verified checkout even for an itemless Result.
+      await installTestCodeTarget(db, s.taskId, { initialHeadSha: "b".repeat(40) });
       await updateTaskPolicy(db, s.taskId, {
         deliveryCode: "not_required",
         resultRequirement: "required",
@@ -1661,7 +1663,7 @@ describe("git push requests", () => {
       // An itemless Result submitted while the hook runs; the new branch head
       // invalidates it inside the artifact transaction.
       const { commitResultSubmission } = await import("@/server/engine/results/submission");
-      await commitResultSubmission(db, {
+      const result = await commitResultSubmission(db, {
         taskId: s.taskId,
         projectId: s.projectId,
         coordinatorAgentId: s.coordinator.id,
@@ -1676,6 +1678,15 @@ describe("git push requests", () => {
         branch: "b1",
         headSha: HEAD,
       });
+      expect(await onlyRow(db)).toMatchObject({ state: "succeeded", headSha: HEAD });
+      expect(await db.select().from(runtimeSignalReceipts)).toMatchObject([
+        { runtimeId: s.runtimeId, signalType: "GitPushFinished", result: "completed" },
+      ]);
+      const [attempt] = await db
+        .select()
+        .from(resultAttempts)
+        .where(eq(resultAttempts.id, result.attemptId));
+      expect(attempt?.state).toBe("invalidated");
       expect(await branchPushed(db, s.taskId)).toHaveLength(1);
       const [effect] = await db
         .select()

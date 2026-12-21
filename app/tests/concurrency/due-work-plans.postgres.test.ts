@@ -965,6 +965,104 @@ describePostgres("hook polls on the migrated schema", () => {
   }, 120_000);
 });
 
+describePostgres("scattered hook owners on the migrated schema", () => {
+  let db: PlanDatabase;
+  let pool: Pool;
+  let observer: Client;
+  useMigratedPlanDatabase((clients) => {
+    ({ db, pool, observer } = clients);
+  });
+
+  it("screens 256 scattered foreign hooks without probing each remote", async () => {
+    const sizes = [16, 17, 2001];
+    for (const size of sizes) {
+      const id = "scatter-" + size;
+      await seedSchedulerRuntime(db, id, AT);
+      await db
+        .update(runtimes)
+        .set({ status: "idle", capabilities: [REPOSITORY_BOUND_HOOKS_CAPABILITY] })
+        .where(eq(runtimes.id, id));
+    }
+    // Scatter both keys independently, including the local projects.
+    await observer.query(`
+      INSERT INTO accounts (id,slug,created_at)
+        SELECT 'foreign-'||n,'foreign-'||n,current_timestamp FROM generate_series(1,300)n;
+      INSERT INTO projects (id,slug,account_id)
+        SELECT md5((-n)::text)::uuid::text,'scatter-'||n,
+          CASE WHEN n<=2001 THEN 'scatter-2001-owner-account'
+               WHEN n<=2017 THEN 'scatter-16-owner-account'
+               WHEN n<=2034 THEN 'scatter-17-owner-account'
+               ELSE 'foreign-'||(1+(n-2035)/100) END
+        FROM generate_series(1,32034)n;
+      INSERT INTO project_git_remotes
+        (id,account_id,project_id,name,repo_url,repo_url_key,git_provider,origin,forge_repo_id,
+          default_branch,state,is_default)
+        SELECT md5(substring(slug from 9))::uuid::text,account_id,id,'origin',
+          'https://github.com/o/'||slug,'https://github.com/o/'||slug,'github',
+          'https://github.com',substring(slug from 9),'main','attached',true
+        FROM projects WHERE slug LIKE 'scatter-%'`);
+    const ready = await observer.query(`
+      INSERT INTO project_hook_reconciles (project_id,remote_id,due_at)
+        SELECT project_id,id,'2020-01-01' FROM project_git_remotes
+        WHERE forge_repo_id::int BETWEEN 2035 AND 2290`);
+    expect(ready.rowCount).toBe(256);
+    await observer.query("VACUUM (ANALYZE) project_git_remotes, project_hook_reconciles");
+    const recorder = instrumentPostgresPool(pool, { captureParameters: () => true });
+    try {
+      for (const size of sizes) {
+        const id = "scatter-" + size;
+        for (const variant of ["hosted", "bound", "quiet"]) {
+          recorder.start();
+          const answer =
+            variant === "quiet"
+              ? await isRuntimeQuiet(db, id, AT)
+              : await hasRuntimeDueWork(db, id, variant === "hosted" ? undefined : AT);
+          recorder.stop();
+          expect(answer).toBe(variant === "quiet");
+          const reads = recorder.queries.filter((q) => /^\s*(SELECT|WITH)\b/i.test(q.sql));
+          expect(reads).toHaveLength(1);
+          const [read] = reads;
+          if (!read) throw new Error("Missing runtime poll");
+          const root = await explain(observer, read.sql, {
+            analyzed: true,
+            defaultPlanner: true,
+            values: read.parameters ?? [],
+          });
+          if (process.env.UNC_POLL_PROFILE)
+            console.info(
+              "SCATTERED_HOOKS",
+              size,
+              variant,
+              planBlocks(root),
+              nodes(root)
+                .filter((n) => n["Relation Name"] === "project_git_remotes" && n["Actual Loops"])
+                .map((n) => [n["Index Cond"], planBlocks(n)]),
+            );
+          expectWorkBound(root, ["project_git_remotes"]);
+        }
+      }
+    } finally {
+      recorder.restore();
+    }
+
+    // A live lease after the ready sample still prevents sleep. Try three
+    // distinct owners individually so the two-row catalog probe cannot suffice.
+    const local = await observer.query<{ id: string; project_id: string }>(
+      "SELECT id,project_id FROM project_git_remotes WHERE account_id='scatter-16-owner-account' ORDER BY id LIMIT 3",
+    );
+    expect(local.rows).toHaveLength(3);
+    for (const remote of local.rows) {
+      await observer.query(
+        `INSERT INTO project_hook_reconciles (project_id,remote_id,claim_token,claim_until)
+         VALUES ($1,$2,'busy','2100-01-01')`,
+        [remote.project_id, remote.id],
+      );
+      expect(await isRuntimeQuiet(db, "scatter-16", AT)).toBe(false);
+      await observer.query("DELETE FROM project_hook_reconciles WHERE remote_id=$1", [remote.id]);
+    }
+  }, 120_000);
+});
+
 describePostgres("occupancy polls on the migrated schema", () => {
   let db: PlanDatabase;
   let pool: Pool;
@@ -2155,7 +2253,7 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
         // Keep heap layout independent of the preceding owner's backlog.
         await client.query("VACUUM (FULL, ANALYZE) project_hook_cleanups");
 
-        const assertDelayed = async (quiet: boolean, dbClock = false) => {
+        const assertDelayed = async (quiet: boolean, dbClock = false, foreign = 0) => {
           const reads = await measure(id, quiet, quiet, dbClock);
           expect(attachmentReads(reads)).toEqual([]);
           expect(credentialReads(reads)).toEqual([]);
@@ -2164,6 +2262,9 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
           for (const query of cleanupReads) {
             const root = await analyzeRead(query);
             expectWorkBound(root, ["project_hook_cleanups"]);
+            if (foreign === BATCH) {
+              expectLookupByExactKey([root], "project_git_remotes", /project_id = ANY/);
+            }
             blocks += planBlocks(root);
           }
           expect(cleanupReads.length).toBeGreaterThan(0);
@@ -2188,9 +2289,9 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
             for (const count of [BATCH, 9, 63, 64, 65, 128, 256]) {
               await addForeignHooks(client, previous, count);
               previous = count;
-              await assertDelayed(false);
-              await assertDelayed(true);
-              await assertDelayed(false, true);
+              await assertDelayed(false, false, count);
+              await assertDelayed(true, false, count);
+              await assertDelayed(false, true, count);
             }
           } finally {
             await client.query("DELETE FROM projects WHERE account_id='foreign-1'");
