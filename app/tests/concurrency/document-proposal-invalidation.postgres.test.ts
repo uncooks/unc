@@ -1,3 +1,5 @@
+import { createTestRuntime, connectTestRuntime } from "../helpers/runtime-fixtures";
+import { fixtureCodePin } from "../helpers/fixtures";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 /* eslint-disable @typescript-eslint/no-restricted-types -- captured MCP callbacks are narrowed at the registrar boundary */
@@ -323,7 +325,12 @@ describePostgres("document proposal invalidation lock order", () => {
       taskSlug: `proposal-goal-${String(taskNumber)}`,
     });
     await updateTaskPolicy(seed.db, goal.taskId, { kind: "goal" });
-    const topology = await createValidatorTopology(seed.db, goal, { count: 1 });
+    const validatorRuntime = await createTestRuntime(seed.db, { accountId: goal.accountId });
+    await connectTestRuntime(seed.db, validatorRuntime.runtimeId);
+    const topology = await createValidatorTopology(seed.db, goal, {
+      count: 1,
+      runtimeIds: [validatorRuntime.runtimeId],
+    });
     const validator = topology.validators[0];
     if (!validator) throw new Error("parent validator missing");
 
@@ -333,6 +340,7 @@ describePostgres("document proposal invalidation lock order", () => {
       task: withTaskExecutionPolicy({
         id: childId,
         projectId: goal.projectId,
+        ...(await fixtureCodePin(seed.db, goal.projectId)),
         number: taskNumber,
         slug: `proposal-child-${String(taskNumber)}`,
         title: "Proposal child",
@@ -342,7 +350,7 @@ describePostgres("document proposal invalidation lock order", () => {
         goalTaskId: goal.taskId,
         parentTaskId: goal.taskId,
         relatedTaskId: goal.taskId,
-        deliveryCode: "not_required",
+        deliveryCode: "required",
         resultRequirement: "required",
       }),
       commandId: ulid(),

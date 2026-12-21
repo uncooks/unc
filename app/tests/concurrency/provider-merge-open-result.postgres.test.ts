@@ -1,3 +1,5 @@
+import { seedTerminalPollEvidence } from "../helpers/terminal-poll-evidence";
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { updateTaskPolicy } from "../helpers/fixtures";
 /* eslint-disable @typescript-eslint/no-restricted-types -- settled race results stay untyped at the test boundary */
 import { and, eq, inArray } from "drizzle-orm";
@@ -17,10 +19,7 @@ import {
   taskResults,
   tasks,
 } from "@/server/db/schema";
-import {
-  ingestProviderTerminalEvent,
-  type ProviderTerminalIngressInput,
-} from "@/server/engine/results/provider-terminal";
+import { type ProviderTerminalIngressInput } from "@/server/engine/results/provider-terminal";
 import { requestResultChangesAs } from "@/server/engine/results/review";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import { reopenCompletedTaskForAgent } from "@/server/engine/review";
@@ -116,9 +115,8 @@ describePostgres("provider merge settles the open Result against a change reques
       .set({ runtimeId: runtime.runtimeId, branchName: branch })
       .where(eq(agents.id, seeded.coordinator.id));
     await seed.db.insert(artifacts).values({
-      seq: 1,
+      ...(await allocateProjectArtifactSerial(seed.db, seeded.taskId)),
       id: ulid(),
-      projectId: seeded.projectId,
       taskId: seeded.taskId,
       agentId: seeded.coordinator.id,
       type: "commit",
@@ -162,8 +160,9 @@ describePostgres("provider merge settles the open Result against a change reques
     if (!item) throw new Error("primary item missing");
     const prNumber = n;
     const providerPullRequestId = `merge-open-result-pr-${String(n)}`;
+    const publicationId = ulid();
     await seed.db.insert(resultAttemptPublications).values({
-      id: ulid(),
+      id: publicationId,
       projectId: seeded.projectId,
       taskId: seeded.taskId,
       resultId: attempt.resultId,
@@ -208,7 +207,13 @@ describePostgres("provider merge settles the open Result against a change reques
         feedback: "CI failed on the reviewed head.",
         commandId: `ci-failure-${String(n)}`,
       });
-    return { seeded, attempt, runtimeId: runtime.runtimeId, merge, changeRequest };
+    const ingress = await seedTerminalPollEvidence(
+      seed.db,
+      seeded,
+      merge.eventPayload,
+      publicationId,
+    );
+    return { seeded, attempt, runtimeId: runtime.runtimeId, merge, changeRequest, ingress };
   }
 
   type Fixture = Awaited<ReturnType<typeof publishedResult>>;
@@ -279,9 +284,8 @@ describePostgres("provider merge settles the open Result against a change reques
     if (!coordinator) throw new Error("coordinator missing");
     const headSha = "ab".repeat(20);
     await seed.db.insert(artifacts).values({
-      seq: 2,
+      ...(await allocateProjectArtifactSerial(seed.db, fixture.seeded.taskId)),
       id: ulid(),
-      projectId: fixture.seeded.projectId,
       taskId: fixture.seeded.taskId,
       agentId: coordinator.id,
       type: "commit",
@@ -320,7 +324,7 @@ describePostgres("provider merge settles the open Result against a change reques
   it("cancels the Result when the change request commits before the merge", async () => {
     const fixture = await publishedResult();
     await fixture.changeRequest(first.db);
-    await ingestProviderTerminalEvent(second.db, fixture.merge);
+    await fixture.ingress.ingest(second.db, fixture.merge);
 
     expect(await outcome(fixture)).toEqual({
       result: { state: "cancelled", acceptanceCause: null },
@@ -332,7 +336,7 @@ describePostgres("provider merge settles the open Result against a change reques
 
   it("accepts the Result and refuses the change request when the merge commits first", async () => {
     const fixture = await publishedResult();
-    await ingestProviderTerminalEvent(second.db, fixture.merge);
+    await fixture.ingress.ingest(second.db, fixture.merge);
     await expect(fixture.changeRequest(first.db)).rejects.toThrow();
 
     expect(await outcome(fixture)).toEqual({
@@ -347,7 +351,7 @@ describePostgres("provider merge settles the open Result against a change reques
     const fixture = await publishedResult();
     const [changed, merged] = await Promise.allSettled([
       fixture.changeRequest(first.db),
-      ingestProviderTerminalEvent(second.db, fixture.merge),
+      fixture.ingress.ingest(second.db, fixture.merge),
     ]);
     if (merged.status === "rejected") throw merged.reason;
     if (changed.status === "rejected") {

@@ -129,6 +129,7 @@ describePostgres("the provider-error retry loop under real contention", () => {
   async function fixture(): Promise<Fixture> {
     const suffix = crypto.randomUUID().slice(0, 8);
     const s = await scaffoldTask(signaller.db, {
+      freezeGitExecution: true,
       withWorker: false,
       taskStatus: "running",
       taskSlug: `retry-${suffix}`,

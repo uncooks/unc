@@ -1,3 +1,5 @@
+import { mockFixtureGitStart } from "../helpers/verified-git-execution";
+import { fixtureExecution } from "../helpers/fixtures";
 import * as rowLocks from "@/server/db/row-lock-busy";
 import { waitFor } from "../helpers/assert";
 import { setTestDb, type AppDb } from "@/server/db/client";
@@ -123,12 +125,14 @@ describePostgres("production live writers honor process occupancy", () => {
     contenderStatus?: "created" | "running" | "completed";
   }): Promise<CapacityFixture> {
     const reserved = await scaffoldTask(session.db, {
+      freezeGitExecution: true,
       withWorker: false,
       taskStatus: "running",
       coordinatorState: "working",
       taskSlug: `reserved-${crypto.randomUUID().slice(0, 8)}`,
     });
     const contender = await scaffoldTask(session.db, {
+      freezeGitExecution: true,
       accountId: reserved.accountId,
       userId: reserved.userId,
       withWorker: false,
@@ -256,10 +260,12 @@ describePostgres("production live writers honor process occupancy", () => {
     await holder.query("BEGIN");
     await holder.query("SELECT id FROM runtimes WHERE id = $1 FOR UPDATE", [runtimeId]);
     const result = run();
+    const done = Promise.allSettled([result]);
     try {
-      expect(await env.waitUntilBlocked(session)).toContain(holder.pid);
+      expect(await env.waitUntilBlocked(session, { operation: result })).toContain(holder.pid);
     } finally {
       await holder.query("COMMIT");
+      await done;
     }
     return result;
   }
@@ -459,6 +465,10 @@ describePostgres("production live writers honor process occupancy", () => {
       ts: "1.0",
     });
     await installLegacyTaskStatusPreset(session.db, conversation.contender.taskId, "review");
+    await session.db
+      .update(agents)
+      .set(await fixtureExecution(session.db, conversation.contender.taskId))
+      .where(eq(agents.id, conversation.contender.coordinator.id));
     const conversationAgent = await contenderAgent(conversation);
     await expect(
       behindRuntimeLock(conversation.runtimeId, () =>
@@ -498,6 +508,7 @@ describePostgres("production live writers honor process occupancy", () => {
   });
 
   it("defers canonical starts behind reservations and admits a reported snapshot process", async () => {
+    await mockFixtureGitStart();
     const direct = await fixture({ contenderStatus: "created" });
     const [directTask] = await session.db
       .select()

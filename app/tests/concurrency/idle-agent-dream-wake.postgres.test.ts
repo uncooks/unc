@@ -472,6 +472,7 @@ describePostgres("deferred forks acquire runtime capacity before task locks", ()
     const a = await seedIdleDreamTask(seeder.db);
     if (!a.worker) throw new Error("missing first source");
     const b = await scaffoldTask(seeder.db, {
+      freezeGitExecution: true,
       accountId: a.accountId,
       userId: a.userId,
       coordinatorState: "unknown",

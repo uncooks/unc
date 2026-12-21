@@ -1,3 +1,5 @@
+import { fixtureExecution } from "../helpers/fixtures";
+import { attachTestRemote } from "../helpers/postgres-task-state";
 import {
   buildMcpSession,
   createValidatorTopology,
@@ -176,13 +178,18 @@ describePostgres("runtime MCP mutation generation fence", () => {
     actor = await env.session("stale mcp actor");
     takeover = await env.session("replacement generation");
     fixture = await seedProjectFixture(seed);
+    await attachTestRemote(seed, fixture);
     await seed.db.insert(memoryKinds).values({
       id: ulid(),
       projectId: fixture.projectId,
       name: "convention",
       description: "Test knowledge",
     });
-    taskId = await insertTaskWithBaselineState(seed, fixture, { number: 1, slug: "goal" });
+    taskId = await insertTaskWithBaselineState(seed, fixture, {
+      number: 1,
+      slug: "goal",
+      deliveryCode: "required",
+    });
     runtimeId = `runtime-${ulid()}`;
     await seed.db.insert(runtimes).values({
       id: runtimeId,
@@ -211,6 +218,7 @@ describePostgres("runtime MCP mutation generation fence", () => {
         agentConfig: { type: "claude", model: "sonnet" },
         worktreePath: "/tmp/goal",
         branchName: "goal-branch",
+        ...(await fixtureExecution(seed.db, taskId)),
         wireName: "coordinator",
         executionGeneration: generation,
       })

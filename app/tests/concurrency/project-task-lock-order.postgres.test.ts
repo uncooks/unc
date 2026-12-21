@@ -1,3 +1,5 @@
+import { seedPinnedGithubCredential } from "../helpers/verified-git-execution";
+import { setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { attachTestRemote } from "../helpers/postgres-task-state";
 import {
   activeDocumentTaskAttachmentSql,
@@ -3028,10 +3030,16 @@ describePostgres("goal child lock order", () => {
     const goal = await createGoal();
     const child = await createQueuedChild(goal);
     const remote = await attachTestRemote(seeder, goal.fixture);
-    await seeder.query(
-      "UPDATE tasks SET remote_id=$2, base_branch=CASE WHEN id=$3 THEN 'trunk' ELSE $4 END WHERE project_id=$1",
-      [goal.fixture.projectId, remote.id, goal.goalTaskId, "goal-" + goal.goalTaskId],
-    );
+    await updateTaskPolicy(seeder.db, goal.goalTaskId, {
+      deliveryCode: "required",
+      remoteId: remote.id,
+      baseBranch: "trunk",
+    });
+    await updateTaskPolicy(seeder.db, child.id, {
+      deliveryCode: "required",
+      remoteId: remote.id,
+      baseBranch: "goal-" + goal.goalTaskId,
+    });
     const actor = await caseSession("registered promotion");
     const writer = await caseSession("quota before promotion");
     const gate = await caseSession("quota gate");
@@ -3085,8 +3093,9 @@ describePostgres("goal child lock order", () => {
       childParent: "collab",
       scopeTaskId: source.taskId,
     });
-    await attachTestRemote(seeder, source);
-    const remote = await attachTestRemote(seeder, target);
+    const remote = await attachTestRemote(seeder, target, "linked");
+    await seeder.db.transaction((tx) => setDefaultProjectRemote(tx, remote));
+    await seedPinnedGithubCredential(seeder.db, target.accountId, [remote]);
     await seeder.query("DELETE FROM secrets WHERE scope_id=$1", [target.projectId]);
     for (const branch of [undefined, "main"]) {
       const title = branch ?? "Implicit";
@@ -3130,6 +3139,7 @@ describePostgres("goal child lock order", () => {
   it("goalie promotion of a collab draft takes the draft before its goal, as quota publication does", async () => {
     const goal = await createGoal();
     const creator = await createQueuedChild(goal);
+    await attachTestRemote(seeder, goal.fixture);
     const number = nextTaskNumber++;
     const draft = await insertCreatedDraft(seeder.db, {
       projectId: goal.fixture.projectId,

@@ -486,10 +486,45 @@ describePostgres("agent spawn claim uniqueness", () => {
     }
   });
 
+  async function sendFixture(scope: "account" | "project") {
+    const task = await fixture();
+    if (scope === "account")
+      await first.query("UPDATE members SET role='owner' WHERE id=$1", [task.membershipId]);
+    return task;
+  }
+  async function workerGit(task: ScaffoldResult, agentId: number) {
+    const { resolveStoredAgentExecutionTarget, buildExecutionSpawnGitConfig } =
+      await import("@/server/engine/agent-execution-repo");
+    const [agent] = await first.db.select().from(agents).where(eq(agents.id, agentId));
+    if (!agent) throw new Error("missing spawn worker");
+    const spawnIncarnationId = crypto.randomUUID();
+    await first.db
+      .update(agents)
+      .set({
+        turnIncarnationId: spawnIncarnationId,
+        runtimeId: `spawn-repair-runtime-${taskNumber}`,
+      })
+      .where(eq(agents.id, agentId));
+    const gitConfig = await buildExecutionSpawnGitConfig(
+      first.db,
+      await resolveStoredAgentExecutionTarget(first.db, agent),
+      {
+        worktree: (repo) => ({
+          type: "Branch",
+          parentBranch: repo.defaultBranch,
+          branch: agent.branchName,
+        }),
+        user: undefined,
+        actor: { userId: task.userId },
+        wireName: agent.wireName,
+      },
+    );
+    return { spawnIncarnationId, gitConfig };
+  }
   for (const scope of ["account", "project"] as const) {
     for (const mode of ["generic", "durable"] as const) {
       it(`${scope} deletion admitted before ${mode} send refuses prompt publication and completes`, async () => {
-        const task = await fixture();
+        const task = await sendFixture(scope);
         // Both scaffold worktrees require an exact cleanup owner even when launch loses the fence.
         await first.db
           .update(agents)
@@ -541,6 +576,7 @@ describePostgres("agent spawn claim uniqueness", () => {
         const dispatch = childId
           ? dispatchRuntimeSpawnEffectById(first.db, childId)
           : executeSpawnWorker({
+              ...(await workerGit(task, agentId)),
               db: first.db,
               coordinatorRuntimeId: `spawn-repair-runtime-${taskNumber}`,
               workerAgentId: agentId,
@@ -598,7 +634,7 @@ describePostgres("agent spawn claim uniqueness", () => {
       });
 
       it(`${mode} send retains ${scope} deletion authority until its transaction commits`, async () => {
-        const task = await fixture();
+        const task = await sendFixture(scope);
         const agentId = task.worker?.id ?? 0;
         let childId: string | undefined;
         if (mode === "durable") {
@@ -648,6 +684,7 @@ describePostgres("agent spawn claim uniqueness", () => {
         const dispatch = childId
           ? dispatchRuntimeSpawnEffectById(heldDb, childId)
           : executeSpawnWorker({
+              ...(await workerGit(task, agentId)),
               db: heldDb,
               coordinatorRuntimeId: `spawn-repair-runtime-${taskNumber}`,
               workerAgentId: agentId,

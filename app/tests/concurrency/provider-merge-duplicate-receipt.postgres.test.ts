@@ -1,3 +1,4 @@
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { seedTerminalPollEvidence } from "../helpers/terminal-poll-evidence";
 import { seedCompletedResultPublication } from "../helpers/completed-result-publication";
 import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
@@ -54,6 +55,7 @@ import {
   pendingAgentInputs,
   runtimes,
   secrets,
+  accountIntegrationProjects,
   resultItems,
   taskEffects,
   taskResults,
@@ -149,9 +151,8 @@ describePostgres("duplicate provider merge receipts keep the winning Result", ()
       .set({ runtimeId: runtime.runtimeId, branchName: branch })
       .where(eq(agents.id, seeded.coordinator.id));
     await seed.db.insert(artifacts).values({
-      seq: 1,
+      ...(await allocateProjectArtifactSerial(seed.db, seeded.taskId)),
       id: ulid(),
-      projectId: seeded.projectId,
       taskId: seeded.taskId,
       agentId: seeded.coordinator.id,
       type: "commit",
@@ -1046,8 +1047,19 @@ describePostgres("duplicate provider merge receipts keep the winning Result", ()
                 : [{ id: "claude", name: "Claude", models: [{ efforts: [], id: fixedModel }] }],
           })
           .where(eq(runtimes.id, runtimeId));
-      if (mode === "credentials")
-        await seed.db.delete(secrets).where(eq(secrets.scopeId, s.projectId));
+      if (mode === "credentials") {
+        const [grant] = await seed.db
+          .select()
+          .from(accountIntegrationProjects)
+          .where(eq(accountIntegrationProjects.projectId, s.projectId));
+        if (!grant) throw new Error("Missing rollover PAT grant");
+        expect(
+          await seed.db
+            .delete(secrets)
+            .where(eq(secrets.scopeId, grant.accountIntegrationId))
+            .returning({ id: secrets.id }),
+        ).toHaveLength(1);
+      }
       if (mode === "disconnect_before") {
         await seed.db
           .update(runtimes)
@@ -1144,6 +1156,26 @@ describePostgres("duplicate provider merge receipts keep the winning Result", ()
       ).toBe(fresh.turnIncarnationId);
     }
     expect((await handleConversationBranchRollover(poll.db, leasedParent)).outcome).toBe("settled");
+    if (mode === "credentials") {
+      expect(await activeConversationBranchRollover(seed.db, s.taskId)).toMatchObject({
+        state: "dead",
+        id: parent.id,
+      });
+      const { pauseTaskExecution, resumeTaskExecution } =
+        await import("@/server/engine/task-pause");
+      await pauseTaskExecution(seed.db, { taskId: s.taskId, userId: s.userId, commandId: ulid() });
+      await seedProjectGitToken(seed.db, s);
+      await deferredPostCommitWork.run([], () =>
+        resumeTaskExecution(seed.db, { taskId: s.taskId, userId: s.userId, commandId: ulid() }),
+      );
+      expect(await activeConversationBranchRollover(seed.db, s.taskId)).toMatchObject({
+        state: "pending",
+        id: parent.id,
+      });
+      expect(
+        (await handleConversationBranchRollover(poll.db, await lease(parent.id))).outcome,
+      ).toBe("settled");
+    }
     expect(await activeConversationBranchRollover(seed.db, s.taskId)).toBeNull();
     const dead = must(
       (
@@ -1180,8 +1212,7 @@ describePostgres("duplicate provider merge receipts keep the winning Result", ()
         .set({ agentConfig: { type: "claude", model: fixedModel } })
         .where(eq(agents.id, failedId));
     }
-    if (mode === "credentials")
-      await seedProjectGitToken(seed.db, { accountId: s.accountId, projectId: s.projectId });
+
     if (mode === "disconnect_before" || mode === "disconnect_after")
       await connectTestRuntime(seed.db, runtimeId);
 
