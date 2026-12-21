@@ -33,6 +33,12 @@ export interface BehavioralRuntime {
   /** Test-transport gate: ProviderOps stay live while new spawns wait for scripts. */
   holdRoutedSpawns: () => void;
   releaseRoutedSpawns: () => void;
+  /**
+   * Agent ids, in arrival order, whose SpawnAgent reached the test transport
+   * under `bindAgentPrograms`. The control plane sends one only after its
+   * dispatch authority check, so an id here is a start past that check.
+   */
+  transportSpawns: () => readonly string[];
   crashRuntime: () => Promise<void>;
   shutdownRuntime: () => Promise<void>;
   restartRuntime: () => Promise<void>;
@@ -146,6 +152,7 @@ export async function withBehavioralRuntime(
     };
     const taskPrograms = new Map<string, string>();
     let routedSpawnsHeld = false;
+    const transportSpawns: string[] = [];
     const programmedBranch = (handle: string, owner?: BehavioralTask) => {
       const target = requireTask(owner);
       if (handle.toLowerCase() === "coordinator") {
@@ -213,6 +220,7 @@ export async function withBehavioralRuntime(
       releaseRoutedSpawns: () => {
         routedSpawnsHeld = false;
       },
+      transportSpawns: () => [...transportSpawns],
       crashRuntime: async () => {
         await requireRuntime().crash();
         await waitForConnection(false);
@@ -301,6 +309,7 @@ export async function withBehavioralRuntime(
             beforeGitPush: options.beforeGitPush,
             beforeForward: async ({ command }) => {
               if (!options.bindAgentPrograms || command.type !== "SpawnAgent") return;
+              transportSpawns.push(command.agentId);
               // Admission may precede script registration. Hold only the test
               // transport's spawn; runtime presence and ProviderOps remain real.
               let binding: string | undefined;

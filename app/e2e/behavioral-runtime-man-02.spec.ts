@@ -73,8 +73,7 @@ test("MAN-02 A Code Manager submits on request without a Result reminder", async
         task,
       );
       try {
-        await fixture.boot();
-        await fixture.navigate(task);
+        await fixture.boot({ deferNavigation: true });
         await test.step("MAN-02-Optional-Result-No-Reminder", async () => {
           await client.task.startTask.mutate({
             ...state.owner,
@@ -83,6 +82,9 @@ test("MAN-02 A Code Manager submits on request without a Result reminder", async
             adapterType: "opencode",
             model: "fake/scripted",
           });
+          // A Setup page open across this API Start would check the branch at
+          // the pre-Start card revision, which the server refuses as stale.
+          await fixture.navigate(task);
           await fixture.waitForGate(commit);
           await observeAgentCommit(fixture, "coordinator", task);
           await fixture.release(commit);
