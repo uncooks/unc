@@ -937,6 +937,7 @@ describePostgres("remote webhook transport", () => {
 
     async function settleReceived(attempt: InputTransportAttempt, verdict: "started" | "dropped") {
       const { runtimeId, command } = must(inputFrames.at(-1), "received SendInput");
+      expect(command.agentId).toBe(String(attempt.agentId));
       const receipt = {
         runtimeId,
         agentId: Number(command.agentId),
