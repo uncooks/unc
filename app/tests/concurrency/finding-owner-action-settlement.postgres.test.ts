@@ -115,7 +115,10 @@ describePostgres("finding reject after round settlement", () => {
       // An answer Result: no repository head to probe or publish.
       await updateTaskPolicy(seeder.db, scaffold.taskId, { deliveryCode: "not_required" });
     }
-    const topology = await createValidatorTopology(seeder.db, scaffold, { count: 1 });
+    const topology = await createValidatorTopology(seeder.db, scaffold, {
+      freezeExecution: true,
+      count: 1,
+    });
     const validator = topology.validators[0];
     if (!validator) throw new Error("validator fixture missing");
     let targetId: string;

@@ -68,6 +68,7 @@ describePostgres("Result invalidation and validator retry races", () => {
       taskSlug: `result-invalidation-race-${String(taskNumber)}`,
     });
     const topology = await createValidatorTopology(seeder.db, task, {
+      freezeExecution: true,
       count: 1,
       executionGenerations: [5],
     });

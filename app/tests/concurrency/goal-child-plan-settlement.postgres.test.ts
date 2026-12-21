@@ -11,7 +11,7 @@ import { updateTaskPolicy } from "../helpers/fixtures";
  */
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { taskStates, tasks, validations } from "@/server/db/schema";
+import { agents, taskStates, tasks, validations } from "@/server/db/schema";
 import { mcpSubmitPlan } from "@/server/engine/plan";
 import { completeValidationPass } from "@/server/engine/validation";
 import { lockGoalChildParentRows } from "@/server/engine/goal-child-locks";
@@ -22,6 +22,7 @@ import { withRuntimeMcpMutationFence } from "@/server/mcp/mutation-authority";
 import {
   buildMcpSession,
   createValidatorTopology,
+  fixtureExecution,
   makeWorkerValidator,
   scaffoldTask,
 } from "../helpers/fixtures";
@@ -57,7 +58,7 @@ describePostgres("goal child Plan settlement lock order", () => {
       .set({ phase: "execute" })
       .where(eq(taskStates.taskId, goal.taskId));
     await updateTaskPolicy(seed.db, goal.taskId, { kind: "goal" });
-    await createValidatorTopology(seed.db, goal, { count: 1 });
+    await createValidatorTopology(seed.db, goal, { freezeExecution: true, count: 1 });
     const child = await scaffoldTask(seed.db, {
       accountId: goal.accountId,
       userId: goal.userId,
@@ -75,6 +76,10 @@ describePostgres("goal child Plan settlement lock order", () => {
       validationEffort: "light",
     });
     child.projectId = goal.projectId;
+    await seed.db
+      .update(agents)
+      .set(await fixtureExecution(seed.db, child.taskId))
+      .where(eq(agents.taskId, child.taskId));
     await makeWorkerValidator(seed.db, child.workerRoleId);
     const submitted = await mcpSubmitPlan(
       seed.db,

@@ -73,6 +73,7 @@ describePostgres("a mention joining a running validation round under real concur
       requirePlanApproval: true,
     });
     const topology = await createValidatorTopology(seeder.db, scaffold, {
+      freezeExecution: true,
       count: 2,
       state: "working",
     });
