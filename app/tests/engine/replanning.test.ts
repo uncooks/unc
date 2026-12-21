@@ -27,6 +27,7 @@ import {
   formatReplanningRequest,
 } from "@/server/engine/messages/replanning";
 import { replanningInstructionsSchema } from "@/lib/lifecycle-events";
+import { formatTaskRef } from "@/lib/unc-ref";
 import {
   agents,
   events,
@@ -146,17 +147,18 @@ describe("user replanning", () => {
   });
 
   it("names the parent's question as the replanning reason", () => {
-    const message = formatParentReplanningRequest("unc://acme/task/7", 3, 2, 1);
+    const parentRef = formatTaskRef("acme", 7);
+    const message = formatParentReplanningRequest(parentRef, 3, 2, 1);
     expect(message.startsWith("The current plan was rejected. A new plan is needed.")).toBe(true);
     expect(message).toContain(
       "2 open todos from the rejected plan were cancelled; create todos for the replacement plan.",
     );
     expect(message).toContain("1 open user questions cancelled; ask new questions if needed.");
     expect(message).toContain(
-      "Parent task (unc://acme/task/7) instructions:\nAnswer its question #3; it explains what the replacement Plan must change.",
+      `Parent task (${parentRef}) instructions:\nAnswer its question #3; it explains what the replacement Plan must change.`,
     );
     expect(message).not.toContain("User instructions");
-    expect(formatParentReplanningRequest("unc://acme/task/7", 3, 0, 0, true)).toContain(
+    expect(formatParentReplanningRequest(parentRef, 3, 0, 0, true)).toContain(
       "Return this follow-up to planning. Submit its first Plan in the current cycle.",
     );
   });
