@@ -46,7 +46,7 @@ const exactRemoteOwnerSql = sql`LATERAL (
 
 /** On the outer runtimes row, a negative skips credential and deletion-proof reads on ordinary hosted polls. */
 export function remoteHookCandidateSql(now?: Date | SQL, quiet = false): SQL<boolean> {
-  const clock = now === undefined ? sql`date_trunc('ms',now())` : timestamptzArg(now);
+  const clock = now === undefined ? sql`now()` : timestamptzArg(now);
   const due = (table: "project_hook_reconciles" | "project_hook_cleanups") => {
     const retry =
       table === "project_hook_reconciles" ? sql`AND retry_gave_up_at ISNULL ` : sql.empty();
@@ -58,13 +58,15 @@ export function remoteHookCandidateSql(now?: Date | SQL, quiet = false): SQL<boo
     : sql.empty();
   const work = sql`${due("project_hook_reconciles")} UNION ALL ${due("project_hook_cleanups")}${leases}`;
   const local = sql`SELECT id FROM project_git_remotes WHERE account_id=runtimes.account_id`;
-  // Up to eight candidates, let the indexed work ranges skip large local catalogs.
-  // Beyond that, LATERAL LIMIT pins the lookup to each local attachment. Inline
-  // both CTEs so neither the prefix check nor the probe materializes a backlog.
-  const backlog = sql`EXISTS(SELECT FROM r,LATERAL(SELECT FROM w WHERE remote_id=r.id LIMIT 1) h)`;
-  const sparse = sql`EXISTS(SELECT FROM r,w WHERE remote_id=id)`;
-  const candidate = sql`WITH w AS NOT MATERIALIZED(${work}),r AS NOT MATERIALIZED(${local}) SELECT CASE WHEN EXISTS(TABLE w OFFSET 8) THEN ${backlog} ELSE ${sparse} END`;
-  return sql<boolean>`(${capability}=ANY(capabilities) AND (${candidate}) OR EXISTS(SELECT FROM hard_deletion_requests WHERE blocked_reason ISNULL AND account_id=runtimes.account_id))`;
+  // Batch sparse work by ID. Past one batch check the local catalog before
+  // switching: a single attachment merits a point lookup, a larger catalog
+  // can still skip per-attachment probes for up to four batches.
+  // Share the lazy catalog (a) between the size check and the local probe.
+  // Inline r and w so the sparse lookup and queue samples can use indexes.
+  const backlog = sql`EXISTS(SELECT FROM a,LATERAL(SELECT FROM w WHERE remote_id=id LIMIT 1))`;
+  const sparse = sql`EXISTS(SELECT FROM r WHERE id=ANY(ARRAY(TABLE w)))`;
+  const candidate = sql`WITH w AS NOT MATERIALIZED(${work}),r AS NOT MATERIALIZED(${local}),a AS(TABLE r)SELECT CASE WHEN EXISTS(TABLE w OFFSET 64)AND(NOT EXISTS(TABLE a OFFSET 1)OR EXISTS(TABLE w OFFSET 256))THEN ${backlog}ELSE ${sparse}END`;
+  return sql<boolean>`(${capability}=ANY(capabilities)AND(${candidate})OR EXISTS(SELECT FROM hard_deletion_requests WHERE blocked_reason ISNULL AND account_id=runtimes.account_id))`;
 }
 
 export async function remoteHookDemand(tx: Tx, runtimeId: string, now: Date, quiet: boolean) {

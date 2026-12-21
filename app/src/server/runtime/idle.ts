@@ -153,19 +153,11 @@ const pollScreen = compiledSql(
     const quiet = variant === "quiet";
     const id = args.runtimeId;
     const now = variant === "wake" ? undefined : compiledClockArg(args.now);
-    return sql`SELECT CASE
-      ${quiet ? sql`WHEN ${liveRuntimeAgentSql(id)} OR ${activePushSql(id)} THEN true` : sql``}
-      WHEN ${runtimeDueWorkArmsSql(id, now, !quiet)} THEN true
-      WHEN ${runtimeRepositoryDemandSql(id, now, "candidate")} THEN NULL
-      ${
-        quiet
-          ? sql`WHEN ${runtimeReservationCandidateSql(id)}
-        OR EXISTS (SELECT 1 FROM task_effects WHERE state = 'leased') THEN NULL
-        WHEN ${runtimeRepositoryInFlightSql(id, now, "none-leased")} THEN true`
-          : sql``
-      }
-      ELSE false END AS busy, ${remoteHookCandidateSql(now, quiet)} AS "hookCandidate"
-      FROM ${runtimes} WHERE ${runtimes.id} = ${id}`;
+    return sql`SELECT CASE ${quiet ? sql`WHEN ${liveRuntimeAgentSql(id)} OR ${activePushSql(id)} THEN true ` : sql``}WHEN ${runtimeDueWorkArmsSql(id, now, !quiet)} THEN true WHEN ${runtimeRepositoryDemandSql(id, now, "candidate")} THEN NULL ${
+      quiet
+        ? sql`WHEN ${runtimeReservationCandidateSql(id)} OR EXISTS(SELECT 1 FROM task_effects WHERE state='leased') THEN NULL WHEN ${runtimeRepositoryInFlightSql(id, now, "none-leased")} THEN true `
+        : sql``
+    }ELSE false END AS busy,${remoteHookCandidateSql(now, quiet)} AS "hookCandidate" FROM ${runtimes} WHERE ${runtimes.id}=${id}`;
   },
   (variant) => variant,
 );

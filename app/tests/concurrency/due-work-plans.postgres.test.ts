@@ -792,7 +792,7 @@ function useMigratedPlanDatabase(
   });
 }
 
-async function seedForeignHooks(client: Client, accounts: number, perAccount: number) {
+async function seedForeignAttachments(client: Client, accounts: number, perAccount: number) {
   await client.query(
     `INSERT INTO accounts (id,slug,created_at)
       SELECT 'foreign-'||n,'foreign-'||n,current_timestamp FROM generate_series(1,$1)n`,
@@ -800,7 +800,7 @@ async function seedForeignHooks(client: Client, accounts: number, perAccount: nu
   );
   await client.query(
     `INSERT INTO projects (id,slug,account_id)
-      SELECT 'repo-'||n,'repo-'||n,'foreign-'||(1+(n-1)/$1::int) FROM generate_series(1,$2::int)n`,
+      SELECT 'repo-'||lpad(n::text,5,'0'),'repo-'||n,'foreign-'||(1+(n-1)/$1::int) FROM generate_series(1,$2::int)n`,
     [perAccount, accounts * perAccount],
   );
   await client.query(`
@@ -810,12 +810,18 @@ async function seedForeignHooks(client: Client, accounts: number, perAccount: nu
       SELECT id,account_id,id,'origin','https://github.com/o/'||slug,'https://github.com/o/'||slug,
         'github','https://github.com',substring(slug from 6),'main','attached',true
       FROM projects WHERE id LIKE 'repo-%'`);
+  await client.query("ANALYZE project_git_remotes");
+}
+
+async function addForeignHooks(client: Client, previous: number, count: number) {
   const inserted = await client.query(
     `INSERT INTO project_hook_reconciles (project_id,remote_id,due_at)
-       SELECT project_id,id,'2020-01-01' FROM project_git_remotes WHERE id LIKE 'repo-%'`,
+       SELECT project_id,id,'2020-01-01' FROM project_git_remotes
+       JOIN generate_series($1::int,$2::int)n ON id='repo-'||lpad(n::text,5,'0')`,
+    [previous + 1, count],
   );
-  expect(inserted.rowCount).toBe(accounts * perAccount);
-  await client.query("ANALYZE project_git_remotes; ANALYZE project_hook_reconciles");
+  expect(inserted.rowCount).toBe(count - previous);
+  await client.query("ANALYZE project_hook_reconciles");
 }
 
 describePostgres("hook polls on the migrated schema", () => {
@@ -867,7 +873,8 @@ describePostgres("hook polls on the migrated schema", () => {
     expect(await isRuntimeQuiet(db, id, new Date(AT.getTime() + 60_000))).toBe(true);
     await observer.query("DELETE FROM project_webhook_registrations WHERE id='send'");
 
-    await seedForeignHooks(observer, 100, 100);
+    await seedForeignAttachments(observer, 100, 100);
+    await addForeignHooks(observer, 0, 10_000);
     const recorder = instrumentPostgresPool(pool, { captureParameters: () => true });
     try {
       for (const variant of ["wake", "wake-bound", "quiet"]) {
@@ -910,7 +917,13 @@ describePostgres("hook polls on the migrated schema", () => {
         expect(owners).toHaveLength(1);
         expect(owners[0]?.["Actual Loops"]).toBe(1);
         expect(owners[0]?.["Actual Rows"]).toBe(1);
-        expect(owners[0]?.["Index Cond"]).toContain("account_id");
+        // Bitmap heap scans carry the condition on their index child.
+        const ownerKeys = owners
+          .flatMap(nodes)
+          .filter((n) => n["Index Cond"]?.includes("account_id"));
+        expect(ownerKeys).toHaveLength(1);
+        expect(ownerKeys[0]?.["Actual Loops"]).toBe(1);
+        expect(ownerKeys[0]?.["Actual Rows"]).toBe(1);
         const work = scans.filter((n) => n["Relation Name"] === "project_hook_reconciles");
         const probe = work.find((n) => n["Index Cond"]?.includes("remote_id"));
         expect(probe?.["Actual Loops"]).toBe(1);
@@ -920,7 +933,7 @@ describePostgres("hook polls on the migrated schema", () => {
             sum + n["Actual Loops"] * (n["Actual Rows"] + (n["Rows Removed by Filter"] ?? 0)),
           0,
         );
-        expect(visited).toBeLessThanOrEqual(10);
+        expect(visited).toBeLessThanOrEqual(65);
       }
     } finally {
       recorder.restore();
@@ -2075,12 +2088,17 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
         );
       }
       const recorder = instrumentPostgresPool(pool, { captureParameters: () => true });
-      const measure = async (runtimeId: string, quiet: boolean, expected: boolean) => {
+      const measure = async (
+        runtimeId: string,
+        quiet: boolean,
+        expected: boolean,
+        dbClock = false,
+      ) => {
         recorder.start();
         try {
           const outcome = quiet
             ? await isRuntimeQuiet(db, runtimeId, AT)
-            : await hasRuntimeDueWork(db, runtimeId, AT);
+            : await hasRuntimeDueWork(db, runtimeId, dbClock ? undefined : AT);
           expect(outcome).toBe(expected);
         } finally {
           recorder.stop();
@@ -2126,8 +2144,8 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
         // Keep heap layout independent of the preceding owner's backlog.
         await client.query("VACUUM (FULL, ANALYZE) project_hook_cleanups");
 
-        const assertDelayed = async (quiet: boolean) => {
-          const reads = await measure(id, quiet, quiet);
+        const assertDelayed = async (quiet: boolean, dbClock = false) => {
+          const reads = await measure(id, quiet, quiet, dbClock);
           expect(attachmentReads(reads)).toEqual([]);
           expect(credentialReads(reads)).toEqual([]);
           const cleanupReads = reads.filter((q) => /project_hook_cleanups/i.test(q.sql));
@@ -2138,17 +2156,31 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
             blocks += planBlocks(root);
           }
           expect(cleanupReads.length).toBeGreaterThan(0);
-          if (process.env.UNC_POLL_PROFILE) console.info("DELAYED_CLEANUP", owner, quiet, blocks);
+          if (process.env.UNC_POLL_PROFILE)
+            console.info(
+              "DELAYED_CLEANUP",
+              owner,
+              dbClock ? "hosted" : quiet,
+              blocks,
+              cleanupReads.map((q) => Buffer.byteLength(q.sql)),
+            );
           expect(blocks).toBeLessThanOrEqual(WORK_BLOCK_LIMIT);
         };
         await assertDelayed(false);
         await assertDelayed(true);
 
         if (owner === "ordinary") {
-          await seedForeignHooks(client, 1, BATCH);
+          // Grow only the ready queue; keep both attachment catalogs fixed.
+          await seedForeignAttachments(client, 1, 256);
           try {
-            await assertDelayed(false);
-            await assertDelayed(true);
+            let previous = 0;
+            for (const count of [BATCH, 9, 63, 64, 65, 128, 256]) {
+              await addForeignHooks(client, previous, count);
+              previous = count;
+              await assertDelayed(false);
+              await assertDelayed(true);
+              await assertDelayed(false, true);
+            }
           } finally {
             await client.query("DELETE FROM projects WHERE account_id='foreign-1'");
             await client.query("DELETE FROM accounts WHERE id='foreign-1'");
