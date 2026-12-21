@@ -566,7 +566,17 @@ test("ordinary Start publishes and settles CI on the saved non-default repositor
       );
 
       try {
-        await fixture.boot({ deferNavigation: true });
+        // Sibling installation advances the project settings version checked
+        // on every manual hook dispatch. Finish the original before granting access.
+        await fixture.boot({
+          deferNavigation: true,
+          afterConnect: async () => {
+            await createGitLabWebhooks({ provider: original, baseURL }).ensureRegistered(
+              client,
+              projectId,
+            );
+          },
+        });
         sibling.setMemberAccessLevel("1", 40);
         await client.accountGitPat.create.mutate({
           accountId: owner.accountId,
@@ -580,10 +590,38 @@ test("ordinary Start publishes and settles CI on the saved non-default repositor
             sibling.repoUrl,
           ),
         });
-        // Finish attachment hook setup outside the exact Start frame audit.
-        for (const provider of [original, sibling]) {
-          await createGitLabWebhooks({ provider, baseURL }).ensureRegistered(client, projectId);
-        }
+        // The PAT change owns sibling registration. Observe its install commit
+        // without taking hookStatus's project locks during provider dispatch.
+        await expect
+          .poll(
+            async () => {
+              const { projects } = await client.e2e.inspectAppSecrets.query(owner);
+              return projects.some(
+                (row) =>
+                  row.id === projectId && row.remoteId === alternative.id && !!row.webhookSecret,
+              );
+            },
+            { timeout: 60_000, message: "Sibling hook installation" },
+          )
+          .toBe(true);
+        const status = await client.projectRemotes.hookStatus.query({
+          ...owner,
+          remoteId: alternative.id,
+        });
+        expect(status.isSet).toBe(true);
+        createGitLabWebhooks({ provider: sibling, baseURL }).captureRegistration(
+          projectId,
+          alternative.id,
+        );
+        const checkRegistrations = () => {
+          for (const provider of [original, sibling]) {
+            const count = provider.requests.filter(
+              ({ method, path }) => method === "POST" && path.endsWith("/hooks"),
+            ).length;
+            expect(count).toBe(1);
+          }
+        };
+        checkRegistrations();
         const setup = () => client.task.repositorySetup.query(state.owner);
         const initial = await setup();
         await client.task.update.mutate({
@@ -786,6 +824,7 @@ test("ordinary Start publishes and settles CI on the saved non-default repositor
         expect((await state.results()).currentResult?.attempts).toHaveLength(1);
         expect(creates(original)).toHaveLength(1);
         expect(creates(sibling)).toEqual([]);
+        checkRegistrations();
         // Opening the Result acknowledges the notice. Across the scheduler
         // delivery and browser acknowledgment, no second notice is published.
         await expect.poll(reviewNotices).toEqual([]);
