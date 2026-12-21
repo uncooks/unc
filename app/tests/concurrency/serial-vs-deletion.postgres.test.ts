@@ -350,6 +350,8 @@ describePostgres("entity serial writers against project deletion", () => {
         provider: "github",
         repoUrl: "https://github.com/acme/legacy",
         hookId: "17",
+        claimToken: ulid(),
+        claimUntil: sql`clock_timestamp()+interval '1 hour'`,
       });
       expect(await service.remove(input)).toMatchObject({ status: "deleting" });
       expect(
@@ -357,7 +359,7 @@ describePostgres("entity serial writers against project deletion", () => {
       ).toMatchObject({ completedAt: null, remoteId: null });
       await db
         .update(projectHookCleanups)
-        .set({ completedAt: new Date(), outcome: "deleted" })
+        .set({ completedAt: new Date(), outcome: "deleted", claimToken: null, claimUntil: null })
         .where(eq(projectHookCleanups.id, id));
       expect(await service.remove(input)).toMatchObject({ status: "deleted" });
       expect(await read()).toBeUndefined();
@@ -370,6 +372,10 @@ describePostgres("entity serial writers against project deletion", () => {
       sql`update agents set worktree_path='', runtime_id=null, session_id=null, pid=null, turn_incarnation_id=null where task_id=${fixture.taskId}`,
     );
     const { runtimeId } = await createTestRuntime(seeder.db, { accountId: fixture.accountId });
+    await seeder.db
+      .update(members)
+      .set({ role: "owner" })
+      .where(eq(members.id, fixture.membershipId));
     const holder = await env.session("account deletion gate holder");
     const deleter = await env.session("account deletion worker");
     const gate = vi.spyOn(authorityGates, "lockRuntimeAuthorityGates");

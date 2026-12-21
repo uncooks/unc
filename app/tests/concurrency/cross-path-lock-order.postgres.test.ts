@@ -149,6 +149,7 @@ describePostgres("cross-path canonical lock order", () => {
 
   async function seedGoalFixture(): Promise<GoalFixture> {
     const s = await scaffoldTask(seeder.db, {
+      freezeGitExecution: true,
       withWorker: false,
       taskStatus: "running",
       coordinatorState: "working",

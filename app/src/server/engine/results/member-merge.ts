@@ -1,3 +1,4 @@
+import { lockRemoteCoverage } from "@/server/git/remote-connection";
 import {
   providerMergeReceiptSelection,
   providerReviewHasExactBinding,
@@ -1817,7 +1818,7 @@ async function settleMemberMergeFromProviderStatus(
   ) {
     throw new McpToolError(RESULT_MERGE_RETRY_MESSAGE);
   }
-  await commitTaskCardMutation(
+  await commitOptionalTaskCardMutation(
     db,
     {
       taskId: command.taskId,
@@ -1825,6 +1826,11 @@ async function settleMemberMergeFromProviderStatus(
       writerKind: "result",
       signals: [],
       entitySources: [],
+      // Child acceptance takes account coverage before the goal task. The
+      // settlement fence reuses this transaction's coverage after the task lock.
+      beforeTaskLock: async (tx) => {
+        await lockRemoteCoverage(tx, pin.fence.anchor.accountId);
+      },
     },
     async (tx) => {
       // A concurrent receipt can release this exact claim during the PUT.
@@ -1853,6 +1859,7 @@ async function settleMemberMergeFromProviderStatus(
             eq(resultMemberMergeCommands.state, "pending"),
           ),
         );
+      return { changed: true, value: undefined };
     },
   );
   // A retry replays the command's first status receipt: the delivery id is

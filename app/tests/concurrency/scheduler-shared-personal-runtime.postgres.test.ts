@@ -70,10 +70,12 @@ describePostgres("runtime passes sharing a personal runtime", () => {
     async (order) => {
       const firstTask = await scaffoldTask(seed.db, {
         withWorker: false,
+        repository: false,
         coordinatorState: "unknown",
       });
       const secondTask = await scaffoldTask(seed.db, {
         withWorker: false,
+        repository: false,
         coordinatorState: "unknown",
         accountId: firstTask.accountId,
         userId: firstTask.userId,

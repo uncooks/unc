@@ -137,6 +137,7 @@ describePostgres("commit artifact dedupe under a concurrent sibling report", () 
 
   async function fixture() {
     const scaffold = await scaffoldTask(session.db, {
+      freezeGitExecution: true,
       withWorker: true,
       taskStatus: "running",
       taskSlug: `commit-dedupe-${crypto.randomUUID().slice(0, 8)}`,

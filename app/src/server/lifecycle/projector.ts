@@ -897,11 +897,7 @@ export async function appendAndProjectTaskLifecycle<TApplied = never>(
   const taskViewsChanged = projectionChanged || domainTaskViewsChanged;
   if (reduction.applied && projection.phase === "closed" && stored.phase !== "closed") {
     const { retirePinnedRequests } = await import("@/server/integrations/forge/ci-demand");
-    await retirePinnedRequests(
-      tx,
-      input.taskId,
-      input.useTerminalTaskPrefixForHooks ? input.lockedTaskPrefix : undefined,
-    );
+    await retirePinnedRequests(tx, input.taskId, input.lockedTaskPrefix);
   }
   if (reduction.applied && input.payload.type === "TaskReopened") {
     const { reopenPinnedCi } = await import("@/server/integrations/forge/ci-demand");

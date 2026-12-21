@@ -242,6 +242,7 @@ describePostgres("Result review exit under concurrent owners", () => {
   }): Promise<Fixture> {
     taskNumber += 1;
     const s = await scaffoldTask(seed.db, {
+      freezeGitExecution: true,
       withWorker: true,
       workerState: opts.worker === "idle" ? "idle" : "unknown",
       coordinatorState: "working",

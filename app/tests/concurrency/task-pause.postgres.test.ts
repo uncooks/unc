@@ -1,3 +1,5 @@
+import { mockFixtureGitStart } from "../helpers/verified-git-execution";
+import { fixtureCodePin } from "../helpers/fixtures";
 import { formatSettledOperation } from "../helpers/assert";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
@@ -113,6 +115,7 @@ describePostgres("transactional task pause and resume", () => {
 
   async function fixture(options: { goal?: boolean; worker?: boolean; planning?: boolean } = {}) {
     const f = await scaffoldTask(seed.db, {
+      freezeGitExecution: true,
       taskStatus: options.planning ? "planning" : "running",
       withWorker: options.worker ?? false,
       coordinatorState: "unknown",
@@ -571,6 +574,7 @@ describePostgres("transactional task pause and resume", () => {
       task: withTaskExecutionPolicy({
         id,
         projectId: f.projectId,
+        ...(await fixtureCodePin(seed.db, f.projectId)),
         number,
         slug: `c-${id}`,
         title: "Child",
@@ -762,6 +766,7 @@ describePostgres("transactional task pause and resume", () => {
       .where(eq(tasks.id, c.id));
     const [row] = await seed.db.select().from(tasks).where(eq(tasks.id, c.id));
     const config = (await readScheduledDispatchConfigurations(seed.db, [c.id])).get(c.id);
+    await mockFixtureGitStart();
     if (!row || !config) throw new Error("routed collab child fixture missing");
     const spawnConfig = await resolveCoordinatorStartConfig(
       seed.db,

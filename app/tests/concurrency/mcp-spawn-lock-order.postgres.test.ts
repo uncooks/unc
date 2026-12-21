@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -262,6 +263,7 @@ describePostgres("MCP mutation fence and spawn lock order", () => {
   ): Promise<Fixture> {
     taskNumber += 1;
     const s = await scaffoldTask(seed.db, {
+      freezeGitExecution: true,
       withWorker: true,
       workerState: opts.workerState ?? "unknown",
       coordinatorState: "working",
@@ -872,6 +874,7 @@ describePostgres("MCP mutation fence and spawn lock order", () => {
       task: withTaskExecutionPolicy({
         id: childId,
         projectId: s.projectId,
+        ...(await fixtureCodePin(seed.db, s.projectId)),
         number: taskNumber + 5000,
         slug: `spawn-lock-goal-child-${String(taskNumber)}`,
         title: "Child",
@@ -880,7 +883,7 @@ describePostgres("MCP mutation fence and spawn lock order", () => {
         createdBy: s.userId,
         goalTaskId: s.taskId,
         parentTaskId: s.taskId,
-        deliveryCode: "not_required",
+        deliveryCode: "required",
         resultRequirement: "required",
       }),
       commandId: ulid(),

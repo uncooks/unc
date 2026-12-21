@@ -471,6 +471,7 @@ describePostgres("runtime lifecycle lock order", () => {
   });
   async function pauseSignalFixture(ambiguousStart = false) {
     const f = await scaffoldTask(seeder.db, {
+      freezeGitExecution: true,
       withWorker: false,
       taskStatus: "running",
       coordinatorState: "unknown",

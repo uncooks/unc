@@ -1,10 +1,12 @@
+import { armForTest, RETENTION_NOW } from "../helpers/retention-due-work";
+import { seedArchivedRetentionTask } from "../helpers/task-retention-due-work";
 import { seedTaskOwners } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { taskDataRetentionColumns } from "@/server/scheduler/due-work-jobs";
 import { ulid } from "ulid";
 import { createWireframe as createNeutralElements, wireframeCopy } from "@/lib/wireframe/model";
-import { tasks, taskStates } from "@/server/db/schema";
+import { tasks } from "@/server/db/schema";
 import { drainRetentionJobs } from "../helpers/drain-due-job";
 import {
   associateWireframeReferencesInTransaction,
@@ -57,15 +59,9 @@ describePostgres("wireframe revisions under real concurrency", () => {
   }
 
   async function retentionFixture(label: string) {
-    const source = await scaffoldTask(seeder.db, {
-      taskStatus: "completed",
-      withWorker: false,
+    const source = await seedArchivedRetentionTask(seeder.db, "completed", {
       taskSlug: `wireframe-retention-${label}`,
     });
-    await seeder.db
-      .update(taskStates)
-      .set({ finishedAt: new Date(Date.now() - 40 * 24 * 60 * 60 * 1000) })
-      .where(eq(taskStates.taskId, source.taskId));
     const targetTaskId = ulid();
     await seeder.db.insert(tasks).values(
       withTaskExecutionPolicy({
@@ -89,6 +85,13 @@ describePostgres("wireframe revisions under real concurrency", () => {
       rationale: "Retention race",
       sourceTaskId: source.taskId,
     });
+    await armForTest(seeder.db, taskDataRetentionColumns, source.taskId);
+    expect(
+      await env.readCommitted(
+        "SELECT id FROM tasks WHERE id=$1 AND task_data_retention_due_at <= $2 AND task_data_retention_claim_token IS NULL",
+        [source.taskId, RETENTION_NOW],
+      ),
+    ).toEqual([{ id: source.taskId }]);
     return { source, targetTaskId, wireframe };
   }
 
@@ -301,12 +304,23 @@ describePostgres("wireframe revisions under real concurrency", () => {
       await release.wait;
       return result;
     });
-    await associated.wait;
-
-    const deletionRun = drainRetentionJobs(deleter.db);
-    expect(await settleState(deletionRun)).toBe("pending");
-    expect(await env.waitUntilBlocked(deleter)).toContain(writer.pid);
-    release.release();
+    const settled: Promise<object>[] = [Promise.allSettled([associationRun])];
+    let deletionRun;
+    try {
+      await Promise.race([
+        associated.wait,
+        associationRun.then(() => {
+          throw new Error("Missing association gate");
+        }),
+      ]);
+      deletionRun = drainRetentionJobs(deleter.db, RETENTION_NOW);
+      settled.push(Promise.allSettled([deletionRun]));
+      expect(await settleState(deletionRun)).toBe("pending");
+      expect(await env.waitUntilBlocked(deleter, { operation: deletionRun })).toContain(writer.pid);
+    } finally {
+      release.release();
+      await Promise.all(settled);
+    }
 
     await expect(associationRun).resolves.toMatchObject([
       { wireframeId: race.wireframe.wireframeId },
@@ -350,22 +364,29 @@ describePostgres("wireframe revisions under real concurrency", () => {
     await holder.query("BEGIN");
     await holder.query("SELECT pg_advisory_xact_lock($1)", [2736001]);
 
-    const deletionRun = drainRetentionJobs(deleter.db);
-    expect(await settleState(deletionRun)).toBe("pending");
-    expect(await env.waitUntilBlocked(deleter)).toContain(holder.pid);
-
-    const associationRun = writer.db.transaction((tx) =>
-      associateWireframeReferencesInTransaction(tx, {
-        kind: "author_controlled_wireframe_text",
-        taskId: race.targetTaskId,
-        actor: { kind: "human", userId: race.source.userId },
-        markdown: race.wireframe.ref,
-      }),
-    );
-    expect(await settleState(associationRun)).toBe("pending");
-    expect(await env.waitUntilBlocked(writer)).toContain(deleter.pid);
-
-    await holder.query("COMMIT");
+    const deletionRun = drainRetentionJobs(deleter.db, RETENTION_NOW);
+    const settled: Promise<object>[] = [Promise.allSettled([deletionRun])];
+    let associationRun;
+    try {
+      expect(await settleState(deletionRun)).toBe("pending");
+      expect(await env.waitUntilBlocked(deleter, { operation: deletionRun })).toContain(holder.pid);
+      associationRun = writer.db.transaction((tx) =>
+        associateWireframeReferencesInTransaction(tx, {
+          kind: "author_controlled_wireframe_text",
+          taskId: race.targetTaskId,
+          actor: { kind: "human", userId: race.source.userId },
+          markdown: race.wireframe.ref,
+        }),
+      );
+      settled.push(Promise.allSettled([associationRun]));
+      expect(await settleState(associationRun)).toBe("pending");
+      expect(await env.waitUntilBlocked(writer, { operation: associationRun })).toContain(
+        deleter.pid,
+      );
+    } finally {
+      await holder.query("COMMIT");
+      await Promise.all(settled);
+    }
     await expect(deletionRun).resolves.toMatchObject({ tasksDeleted: 1 });
     await expect(associationRun).rejects.toThrow("wireframe is unavailable");
     expect(

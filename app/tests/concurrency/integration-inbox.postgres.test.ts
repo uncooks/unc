@@ -1,7 +1,7 @@
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { attachTestRemote } from "../helpers/postgres-task-state";
-import { setDefaultProjectRemote } from "@/server/git/project-remotes";
+import { defaultProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { fixtureCredentials, insertFixtureCredential } from "../helpers/fixture-authority";
 import { seedAccount } from "../helpers/secrets";
 import { flushBackgroundWork } from "@/server/engine/background";
@@ -201,6 +201,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
   let second: PostgresSession;
   let keeper: PostgresSession;
   const firstQueries: string[] = [];
+  let onFirstQuery: ((query: string) => void) | undefined;
   const secondQueries: string[] = [];
 
   beforeAll(async () => {
@@ -283,7 +284,12 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     env = await createPostgresTestEnv({ label: "integration_inbox", schema: { kind: "app" } });
     [seed, first, second, keeper] = await Promise.all([
       env.session("inbox fixtures"),
-      env.session("inbox first actor", { onQuery: (query) => firstQueries.push(query) }),
+      env.session("inbox first actor", {
+        onQuery: (query) => {
+          firstQueries.push(query);
+          onFirstQuery?.(query);
+        },
+      }),
       env.session("inbox second actor", { onQuery: (query) => secondQueries.push(query) }),
       env.session("inbox trigger keeper"),
     ]);
@@ -739,8 +745,10 @@ describePostgres("INB-05 integration inbox concurrency", () => {
   it("offline preflight counts pending schedules and the scheduled task retains its creation pair", async () => {
     const { tickSchedule } = await import("@/server/integrations/schedule/due-work");
     const f = await scheduleFixture("follow_up", "code");
-    const origin = await attachTestRemote(seed, f);
-    const other = await attachTestRemote(seed, f, "other", "different");
+    const other = await defaultProjectRemote(seed.db, f);
+    const origin = await attachTestRemote(seed, f, "scheduled");
+    await seed.db.transaction((tx) => setDefaultProjectRemote(tx, origin));
+    if (!other) throw new Error("Missing alternative remote");
     const tick = await tickSchedule(seed.db, f.schedule.id, {
       now: new Date("2030-01-07T09:00:00Z"),
     });
@@ -4146,6 +4154,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
 
   it("INB-05-LoopDelete: project deletion fences later publication before loop owners and counters", async () => {
     const f = await fixture();
+    await seed.query("UPDATE agents SET worktree_path='' WHERE task_id=$1", [f.taskId]);
     const document = await createDocumentAsHuman(
       seed.db,
       { projectId: f.projectId, userId: f.userId },
@@ -4168,6 +4177,12 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     let held = true;
     firstQueries.length = 0;
     secondQueries.length = 0;
+    const rolledBack = barrier();
+    let triedDocument = false;
+    onFirstQuery = (q) => {
+      if (/from "documents".*for update nowait/i.test(q)) triedDocument = true;
+      if (triedDocument && /^rollback/i.test(q)) rolledBack.release();
+    };
     const deleting = createRepositoryDeletion(first.db).remove({
       target: { kind: "project", accountId: f.accountId, projectId: f.projectId },
       actorUserId: f.userId,
@@ -4177,7 +4192,12 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     const deletionObserved = Promise.allSettled([deleting]);
     let publication: ReturnType<typeof caller.publish> | undefined;
     try {
-      expect(await env.waitUntilBlocked(first, { operation: deleting })).toContain(keeper.pid);
+      await Promise.race([
+        rolledBack.wait,
+        deleting.then(() => {
+          throw new Error("Deletion settled before document contention");
+        }),
+      ]);
       publication = caller.publish({
         loopId: f.loopId,
         name: "Published before deletion",
@@ -4210,6 +4230,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
         await env.readCommitted("select id from projects where id = $1", [f.projectId]),
       ).toEqual([]);
     } finally {
+      onFirstQuery = undefined;
       if (held) await keeper.query("ROLLBACK");
       await deletionObserved;
       if (publication) await Promise.allSettled([publication]);
@@ -10232,7 +10253,7 @@ describePostgres("loop seed settlement and demand fences", () => {
       release = barrier();
     const lateCommit = writer.db.transaction(async (tx) => {
       await tx.execute(
-        sql`SELECT unc_dirty_loop_seeds(jsonb_build_object('projectId', ${f.s.projectId}::text))`,
+        sql`SELECT unc_dirty_slack_loop_seeds(jsonb_build_object('projectId', ${f.s.projectId}::text))`,
       );
       entered.release();
       await release.wait;
@@ -10242,7 +10263,7 @@ describePostgres("loop seed settlement and demand fences", () => {
     try {
       await entered.wait;
       await other.db.execute(
-        sql`SELECT unc_dirty_loop_seeds(jsonb_build_object('projectId', ${f.s.projectId}::text))`,
+        sql`SELECT unc_dirty_slack_loop_seeds(jsonb_build_object('projectId', ${f.s.projectId}::text))`,
       );
       expect(await f.reconcileIntegrationLoopSeeds(worker.db, { maxMs: 60_000 })).toEqual({
         attempted: 1,

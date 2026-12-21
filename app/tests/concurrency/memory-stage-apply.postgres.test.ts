@@ -489,6 +489,9 @@ describePostgres("memory stage publication under independent PostgreSQL backends
     "removes deleted-memory history with only task provenance during %s deletion",
     async (scope) => {
       const f = await seedMemoryStageFixture(seed);
+      await seed.query("UPDATE agents SET worktree_path='' WHERE task_id=$1", [f.scaffold.taskId]);
+      if (scope === "account")
+        await seed.query("UPDATE members SET role='owner' WHERE id=$1", [f.scaffold.membershipId]);
       const id = ulid();
       await seed.db.insert(memoryChangelog).values({
         id,
@@ -2997,7 +3000,7 @@ describePostgres("memory stage publication under independent PostgreSQL backends
       if (coordinatorState === "missing")
         await seed.db
           .update(agents)
-          .set({ wireName: "retired-coordinator", state: "unknown", pid: null })
+          .set({ wireName: "retired-coordinator", state: "unknown", pid: null, worktreePath: "" })
           .where(eq(agents.id, f.scaffold.coordinator.id));
       else
         await seed.db

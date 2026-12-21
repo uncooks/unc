@@ -1,3 +1,4 @@
+import { fixtureExecution } from "../helpers/fixtures";
 import type { AppDb } from "@/server/db/client";
 import { ensureTaskPlanCycleClaimTx } from "@/server/engine/plan-serial";
 import { flushBackgroundWork } from "@/server/engine/background";
@@ -341,6 +342,10 @@ describePostgres("quiescence nudge receipts under contention", () => {
   it("the final auto-push owner refuses pause without spending dirty work; resume reevaluates it", async () => {
     const f = await seedDreamReview(seed.db);
     await updateTaskPolicy(seed.db, f.taskId, { kind: "goal", requirePlanApproval: false });
+    await seed.db
+      .update(agents)
+      .set(await fixtureExecution(seed.db, f.taskId))
+      .where(eq(agents.id, f.coordinator.id));
     await seed.db.update(tasks).set({ dirty: true }).where(eq(tasks.id, f.taskId));
     const gate = gateBeforeCommit(second);
     const pause = pauseTaskExecution(gate.db, {

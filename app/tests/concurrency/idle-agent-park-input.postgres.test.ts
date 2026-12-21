@@ -149,7 +149,11 @@ describePostgres("idle process park and input commit-order fences", () => {
     return db.transaction((tx) => appendTx(tx, id, payload));
   }
   async function seed() {
-    const s = await scaffoldTask(actor.db, { coordinatorState: "working", workerState: "unknown" });
+    const s = await scaffoldTask(actor.db, {
+      freezeGitExecution: true,
+      coordinatorState: "working",
+      workerState: "unknown",
+    });
     if (!s.worker) throw new Error("missing worker");
     const { runtimeId } = await createTestRuntime(actor.db, {
       accountId: s.accountId,
@@ -1698,6 +1702,7 @@ describePostgres("idle process park and input commit-order fences", () => {
 
   async function waitingCoordinator(s: Seed) {
     const task = await scaffoldTask(actor.db, {
+      freezeGitExecution: true,
       withWorker: false,
       coordinatorState: "unknown",
       accountId: s.accountId,

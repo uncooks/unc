@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import { jsonValueSchema } from "@/lib/json-value";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -500,6 +501,7 @@ describePostgres("paused accepted fork ownership", () => {
           .update(tasks)
           .set({
             projectId: goal.projectId,
+            ...(await fixtureCodePin(seed.db, goal.projectId)),
             number: index + 2,
             slug: `notice-child-${index}`,
             goalTaskId: goal.taskId,

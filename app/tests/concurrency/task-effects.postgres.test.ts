@@ -151,6 +151,7 @@ describePostgres("task effect outbox under real concurrency", () => {
     "relays %s contention with post-send=%s without inventing an unsent witness",
     async (kind, postSend) => {
       const s = await scaffoldTask(seeder.db, {
+        freezeGitExecution: true,
         withWorker: true,
         workerState: kind === "runtime_input" ? "working" : "unknown",
       });
