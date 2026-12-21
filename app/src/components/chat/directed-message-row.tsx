@@ -118,8 +118,8 @@ export function DirectedMessageRow({
     );
   }
 
-  // The header is a past-tense sentence with exactly ONE named end — the end
-  // the surrounding view cannot already tell you.
+  // The header is a past-tense sentence naming the end the surrounding view
+  // cannot already tell you.
   //
   // Outbound (`asked · TS`): the run header above already carries the sender's
   // avatar and name, so the phrase names the recipient and reads as what that

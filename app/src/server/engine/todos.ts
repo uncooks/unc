@@ -1239,26 +1239,6 @@ function authoredQuestionAnswers(
   });
 }
 
-/** The child on the other end of a goal-side mirror's answer, as its transcript names it. */
-async function childAnswerRecipient(
-  tx: Tx,
-  childTaskId: string | null,
-  parentProjectId: string,
-): Promise<{ label: string; peerProjectId?: string }> {
-  const [child] = childTaskId
-    ? await tx
-        .select({ number: tasks.number, projectId: tasks.projectId })
-        .from(tasks)
-        .where(eq(tasks.id, childTaskId))
-        .limit(1)
-    : [];
-  if (!child) throw new Error("goal answer recipient task not found");
-  return {
-    label: formatChildPeerLabel(child.number),
-    ...linkedPeerProject(child.projectId, parentProjectId),
-  };
-}
-
 export interface CrossTaskAnswerTranscript {
   kind: "question_answered" | "cross_task_answer";
   senderLabel: string;
@@ -1914,8 +1894,11 @@ async function commitLocalQuestionAnswerInTransaction(
             taskId: todos.taskId,
             targetType: todos.targetType,
             createdByAgentId: todos.createdByAgentId,
+            taskNumber: tasks.number,
+            projectId: tasks.projectId,
           })
           .from(todos)
+          .innerJoin(tasks, eq(tasks.id, todos.taskId))
           .where(eq(todos.id, t.linkedTodoId))
           .limit(1)
       : [];
@@ -2093,9 +2076,12 @@ async function commitLocalQuestionAnswerInTransaction(
       // A mirror has no local asker: its answer travels to the other task, so
       // the answerer's own transcript records it here, with the act.
       const recipient =
-        parentAnswerEffect !== null
-          ? { label: PARENT_PEER_LABEL }
-          : await childAnswerRecipient(tx, linked?.taskId ?? null, task.projectId);
+        goalAnswerEffect !== null && linked !== undefined
+          ? {
+              label: formatChildPeerLabel(linked.taskNumber),
+              ...linkedPeerProject(linked.projectId, task.projectId),
+            }
+          : { label: PARENT_PEER_LABEL };
       const identity = `cross-task-answer:${opts.todoId}`;
       const marker = admissionId ? childAdmissionMarker(admissionId, identity) : null;
       const recorded = await insertTaskEventRowIfAbsent(tx, {

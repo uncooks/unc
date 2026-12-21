@@ -2379,7 +2379,11 @@ async function markCreatorSeen(
   return task.textSeq;
 }
 
-/** Previous sessions are fetched by the current client only and never cached. */
+/**
+ * Previous-session history is not schema-parsed or merged into the event
+ * journal, and client code that predates a kind skips it when mapping, so
+ * cross-task rows are safe for every tab.
+ */
 const PREVIOUS_SESSION_WIRE_CAPABILITIES = { boundFeedback: false, crossTaskKinds: true };
 
 export const taskRouter = router({
