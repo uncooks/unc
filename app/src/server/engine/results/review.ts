@@ -975,7 +975,8 @@ export async function lockResultForReplanning(
     resultId: string;
     attemptId: string;
     cycle: number;
-    userId: string;
+    /** The browser user, or the parent coordinator returning its direct child to planning. */
+    actor: { kind: "user"; id: string } | { kind: "agent"; id: number };
     commandId: string;
     feedback: string;
   },
@@ -1005,7 +1006,7 @@ export async function lockResultForReplanning(
     .limit(1);
   if (reservation || merge)
     throw new McpToolError("A reserved Result review must finish before replanning");
-  const actor = { kind: "user" as const, id: input.userId };
+  const actor = input.actor;
   const identity = reviewCommandIdentity({
     ...input,
     projectId: row.attempt.projectId,

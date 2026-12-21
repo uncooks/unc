@@ -1,9 +1,8 @@
-export function formatReplanningRequest(
-  instructions: string,
+function replanningBody(
   cancelledTodoCount: number,
-  cancelledQuestionCount = 0,
-  followup = false,
-): string {
+  cancelledQuestionCount: number,
+  followup: boolean,
+): string[] {
   const one = cancelledTodoCount === 1;
   return [
     followup
@@ -21,8 +20,35 @@ export function formatReplanningRequest(
           `${String(cancelledQuestionCount)} open user questions cancelled; ask new questions if needed.`,
         ]
       : []),
+  ];
+}
+
+export function formatReplanningRequest(
+  instructions: string,
+  cancelledTodoCount: number,
+  cancelledQuestionCount = 0,
+  followup = false,
+): string {
+  return [
+    ...replanningBody(cancelledTodoCount, cancelledQuestionCount, followup),
     "",
     "User instructions:",
     instructions,
+  ].join("\n");
+}
+
+/** `ask_child(return_to_planning)`: the parent's question carries the reason. */
+export function formatParentReplanningRequest(
+  parentRef: string,
+  questionSeq: number,
+  cancelledTodoCount: number,
+  cancelledQuestionCount = 0,
+  followup = false,
+): string {
+  return [
+    ...replanningBody(cancelledTodoCount, cancelledQuestionCount, followup),
+    "",
+    `Parent task (${parentRef}) instructions:`,
+    `Answer its question #${String(questionSeq)}; it explains what the replacement Plan must change.`,
   ].join("\n");
 }

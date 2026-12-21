@@ -153,16 +153,33 @@ export const TODOS_GROUP: Group = {
       recipient: "the child task's coordinator",
       trigger:
         "`ask_child` opens the question todo on the child; a finally stopped coordinator is revived to receive it",
-      branches: [],
+      branches: [
+        {
+          id: "B1",
+          when: "`returnedToPlanning` appends the line telling the child its parent also returned it to planning",
+          source: "#formatParentQuestionLine",
+        },
+      ],
       variants: [
         {
           label: "Parent question",
-          when: "always",
+          when: "a plain question",
           covers: [],
           text: formatParentQuestionLine({
             parentRef: GOAL_TASK_REF,
             content: "Which schema version did you target?",
             seq: 4,
+          }),
+        },
+        {
+          label: "Parent question with return to planning",
+          when: "`ask_child` was called with `return_to_planning: true`",
+          covers: ["B1"],
+          text: formatParentQuestionLine({
+            parentRef: GOAL_TASK_REF,
+            content: "Split the migration into two steps before the backfill.",
+            seq: 4,
+            returnedToPlanning: true,
           }),
         },
       ],
