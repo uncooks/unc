@@ -4530,14 +4530,12 @@ describePostgres("account Git PAT authority races", () => {
       .where(eq(artifacts.id, f.artifactId));
   }
 
-  async function signedPipeline(f: Fixture) {
+  async function installCiHook(f: Fixture, secret: string) {
     const { encryptAppSecret } = await import("@/server/app-secrets");
     const { WEBHOOK_EVENTS_VERSION } = await import("@/server/git/hook-policy");
-    const { createHmac } = await import("node:crypto");
     const { db, projectId, remoteId } = f;
     const { anchor } = await requireRemoteSelection(db, { projectId, accountId, remoteId });
     if (!anchor.slot) throw Error("missing reader slot");
-    const key = Buffer.alloc(32, 9);
     const url = "https://unc.example/api/webhooks/" + projectId + "/" + remoteId;
     await db
       .update(projectGitRemotes)
@@ -4547,7 +4545,7 @@ describePostgres("account Git PAT authority races", () => {
         webhookCallbackUrl: url,
         webhookSecret: encryptAppSecret(
           { table: "project_git_remotes", column: "webhook_secret_ciphertext", rowId: remoteId },
-          "whsec_" + key.toString("base64"),
+          secret,
         ),
         webhookEventsVersion: WEBHOOK_EVENTS_VERSION,
         webhookRegistrarKind: "git_pat",
@@ -4561,6 +4559,13 @@ describePostgres("account Git PAT authority races", () => {
         },
       })
       .where(eq(projectGitRemotes.id, remoteId));
+    return url;
+  }
+  async function signedPipeline(f: Fixture) {
+    const { createHmac } = await import("node:crypto");
+    const { db, projectId, remoteId } = f;
+    const key = Buffer.alloc(32, 9);
+    const url = await installCiHook(f, "whsec_" + key.toString("base64"));
     return (id: number, head = sha, branchOnly = false) => {
       const delivery = "pipeline-" + id;
       const body = JSON.stringify({
@@ -9337,6 +9342,154 @@ describePostgres("account Git PAT authority races", () => {
       expect(
         await measureDeliveryClaim(reader, lane + " continuation", claim, 1, b.remoteId, first),
       ).toMatchObject([{ id: second, source: "front" }]);
+    },
+  );
+
+  it.each(["live", "replaced", "expired"] as const)(
+    "bounded Forge releases an interrupted CI read after reconnect snapshot contention (%s lease)",
+    async (lease) => {
+      const f = await pinnedFixture();
+      const { reconcileActiveAgents } =
+        await import("@/server/task-state/seams/runtime-reconciliation");
+      const { activeAgentsSignal } = await import("../helpers/runtime-signal");
+      const { recoverMachineFacts } =
+        await import("@/server/integrations/forge/staged-repository-facts");
+      const { createHmac } = await import("node:crypto");
+      const key = "test-check-secret";
+      const url = await installCiHook(f, key);
+      const { runtimeId } = await createTestRuntime(f.db, { accountId });
+      const authority = registerStubRuntimeSocket(runtimeId);
+      await connectTestRuntime(f.db, runtimeId, { session: authority });
+      await setRuntimeStateStream(f.db, runtimeId, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
+      await f.db.update(tasks).set({ runtimeId }).where(eq(tasks.id, f.taskId));
+      const incarnation = randomUUID();
+      const [agent] = await f.db
+        .update(agents)
+        .set({ runtimeId, turnIncarnationId: incarnation, pid: 42 })
+        .where(eq(agents.id, f.coordinatorId))
+        .returning();
+      if (!agent) throw Error("Missing reconnect owner");
+      await writer.query("update forge_ci_head_states set due_at=to_timestamp(1) where id=$1", [
+        f.id,
+      ]);
+      const m = machine();
+      const job = createForgeMachineJobs(reader.db, m).jobs.find(
+        (j) => j.name === "forge-pinned-ci",
+      );
+      if (!job) throw Error("Missing scheduled CI job");
+      const [item] = await job.claim(reader.db, { limit: 1 });
+      if (!item) throw Error("Missing initial observation");
+      const snapshot = gateBeforeCommit(holder);
+      let reconnect: ReturnType<typeof reconcileActiveAgents> | undefined;
+      const run = m.ci.run;
+      vi.spyOn(m.ci, "run").mockImplementationOnce(async (claim, scheduled) => {
+        expect((await f.read()).claimToken).toBe(claim.fence.claimToken);
+        reconnect = reconcileActiveAgents(snapshot.db, {
+          runtimeId,
+          authority,
+          signal: activeAgentsSignal(
+            [
+              {
+                agentId: String(agent.id),
+                state: "working",
+                pid: 42,
+                executionGeneration: agent.executionGeneration,
+                spawnIncarnationId: incarnation,
+                turnEpoch: 0,
+              },
+            ],
+            authority.connectionId,
+          ),
+          refireExecutionInvalidationFence: () => Promise.resolve(),
+        });
+        await Promise.race([
+          snapshot.entered,
+          reconnect.then(() => {
+            throw Error("Snapshot missed gate");
+          }),
+        ]);
+        return run(claim, scheduled);
+      });
+      const body = JSON.stringify({
+        repository: { id: 41, html_url: REPO },
+        action: "completed",
+        check_run: { id: 9, status: "completed", conclusion: "success", head_sha: sha },
+      });
+      const send = () =>
+        m.receive(
+          new Request(url, {
+            method: "POST",
+            body,
+            headers: {
+              "x-github-event": "check_run",
+              "x-github-delivery": "reconnected-check",
+              "x-hub-signature-256":
+                "sha256=" + createHmac("sha256", key).update(body).digest("hex"),
+            },
+          }),
+          { kind: "remote", projectId: f.projectId, remoteId: f.remoteId },
+        );
+      const retry = makeGate();
+      using pause = vi.spyOn(contentionRetryClock, "sleep").mockImplementationOnce(() => {
+        retry.arrive();
+        return retry.released;
+      });
+      const pending = executeMachine(job, item);
+      let before: Awaited<ReturnType<typeof f.read>>;
+      try {
+        await awaitGateBeforeSettle(retry, pending, "unfinished CI release");
+        expect(pause).toHaveBeenCalledOnce();
+        snapshot.release();
+        expect(await reconnect).toMatchObject({ accepted: true });
+        const held = await f.read();
+        expect(held.claimToken).toBeTruthy();
+        expect(held).toMatchObject({
+          coveredDemandRevision: null,
+          inventoryStatus: null,
+          generation: 0,
+        });
+        const response = await send();
+        expect(await response.json()).toMatchObject({ status: "admitted" });
+        await recoverMachineFacts(f.db);
+        if (lease !== "live")
+          await writer.query(
+            lease === "expired"
+              ? "update forge_ci_head_states set claim_until=to_timestamp(1) where id=$1"
+              : "update forge_ci_head_states set claim_token='successor' where id=$1",
+            [f.id],
+          );
+        before = await f.read();
+        expect(before.demandRevision).toBeGreaterThan(held.demandRevision);
+        expect(before.dueAt).toBeInstanceOf(Date);
+      } finally {
+        snapshot.release();
+        retry.release();
+        await Promise.all([pending, reconnect]);
+      }
+      expect(f.sends).toEqual([]);
+      const released = await f.read();
+      if (lease !== "live") {
+        expect(released).toEqual(before);
+        return;
+      }
+      expect(released).toEqual({ ...before, claimToken: null, claimUntil: null });
+      expect(await f.pr()).not.toHaveProperty("ci_build");
+      const [next] = await job.claim(reader.db, { limit: 1 });
+      if (!next) throw Error("Fresh signed check is buried");
+      expect(await executeMachine(job, next)).toEqual({ next: null });
+      expect(await f.read()).toMatchObject({
+        claimToken: null,
+        inventoryStatus: "passed",
+        coveredDemandRevision: before.demandRevision,
+        generation: 1,
+      });
+      expect(await f.pr()).toMatchObject({ ci_build: "success" });
+      const settled = await f.read();
+      expect(await (await send()).json()).toMatchObject({ status: "duplicate" });
+      await recoverMachineFacts(f.db);
+      expect(await f.read()).toEqual(settled);
+      expect(await job.claim(reader.db, { limit: 1 })).toEqual([]);
+      expect(f.sends).toEqual(["readCommitChecks"]);
     },
   );
 

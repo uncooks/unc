@@ -619,6 +619,7 @@ async function restoreDemand(
   db: AppDb,
   { row, fence, due, reader }: Claim,
   outcome: DueWorkOutcome,
+  scheduled: boolean,
 ) {
   const prior = outcome.externalSuccesses?.filter((a) => a.observedFailure) ?? [];
   if (prior.length)
@@ -632,12 +633,12 @@ async function restoreDemand(
       }
       for (const admission of prior) await clearExternalFailureCause(tx, admission);
     });
-  await machineTransaction(db, async (tx) => {
+  const restore = async (tx: Tx) => {
+    if (!scheduled) await checkClaim(tx);
     // A certified unsent restart only returns the leased deadline. Taking
     // the contested credential lock here would strand the claim. The next
     // claim selects and verifies the reader before any provider operation.
-    const unsent = restarting() && !outcome.externalSuccesses?.length;
-    await checkClaim(tx);
+    const unsent = !scheduled && restarting() && !outcome.externalSuccesses?.length;
     if (!unsent) await lockProjectCoverage(tx, row.accountId, []);
     const participants = unsent ? null : await lockCiReadParticipants(tx, reader, fence);
     if (!unsent && !participants) return;
@@ -670,14 +671,18 @@ async function restoreDemand(
             : null),
       });
     await publish();
-  });
+  };
+  // A reconnect snapshot can hold the PR task through both the read and release.
+  // The scheduler retries just this transaction under the original CI claim.
+  if (scheduled) await settleResponse(db, restore);
+  else await machineTransaction(db, restore);
 }
 
 /** @public Disposable, exclusively owned lane. Not registered with the live scheduler. */
 export function pinnedCiJob(db: AppDb, write: PinnedCiReceiptWriter) {
-  async function finishClaim(claim: Claim, outcome: DueWorkOutcome) {
+  async function finishClaim(claim: Claim, outcome: DueWorkOutcome, scheduled: boolean) {
     if (deferredRead.has(outcome)) {
-      await restoreDemand(db, claim, outcome);
+      await restoreDemand(db, claim, outcome, scheduled);
       return false;
     }
     return settleResponse(db, (tx) => complete(tx, claim, outcome));
@@ -691,7 +696,7 @@ export function pinnedCiJob(db: AppDb, write: PinnedCiReceiptWriter) {
     claim: (id: string, now?: Date) =>
       machineTransaction(db, (tx) => preflight(tx, id, "claim", now)),
     run: (claim: Claim, scheduled = false) => run(db, claim, write, scheduled),
-    scheduledComplete: finishClaim,
+    scheduledComplete: (claim: Claim, outcome: DueWorkOutcome) => finishClaim(claim, outcome, true),
     async complete(claim: Claim, outcome: DueWorkOutcome, group?: RecoveryGroup) {
       if (
         deferredRead.has(outcome) ||
@@ -699,7 +704,7 @@ export function pinnedCiJob(db: AppDb, write: PinnedCiReceiptWriter) {
         restarting() ||
         coveredReads.get(outcome) !== claim
       ) {
-        await finishClaim(claim, outcome);
+        await finishClaim(claim, outcome, false);
         return;
       }
 
