@@ -1152,7 +1152,8 @@ describePostgres("occupancy polls on the migrated schema", () => {
       await client.query(
         "ANALYZE forge_ci_head_states; ANALYZE external_failure_causes; ANALYZE task_effects",
       );
-      const measure = async (load: string, wake: boolean, readCount: 1 | 2) => {
+      // `busy`: the runtime is not quiet. In-flight work keeps it busy without waking it.
+      const measure = async (load: string, wake: boolean, readCount: 1 | 2, busy = wake) => {
         for (const quiet of [false, true]) {
           // Exercise the hosted database clock on the settled-delivery regression.
           const now = load === "settled" ? undefined : AT;
@@ -1169,7 +1170,7 @@ describePostgres("occupancy polls on the migrated schema", () => {
           const reads = recorder.queries
             .filter((q) => /^SELECT/i.test(q.sql))
             .map((q) => ({ sql: q.sql, params: q.parameters ?? [] }));
-          const expected = quiet ? !wake : wake;
+          const expected = quiet ? !busy : wake;
           expect(answer, load).toBe(expected);
           const exactResult = await client.query<{ quiet: boolean }>(before.sql, before.params);
           expect(quiet ? exactResult.rows[0]?.quiet : exactResult.rowCount === 1, load).toBe(
@@ -1179,7 +1180,14 @@ describePostgres("occupancy polls on the migrated schema", () => {
           expect(reads.length, load).toBe(readCount);
           if (!screened) expect(reads[1]).toEqual({ sql: before.sql, params: before.params });
           const profile = async (queries: Pick<Query, "sql" | "params">[]) => {
-            const total = { bytes: 0, subplans: 0, blocks: 0, planningMs: 0, executionMs: 0 };
+            const total = {
+              bytes: 0,
+              subplans: 0,
+              blocks: 0,
+              planningMs: 0,
+              executionMs: 0,
+              leaseChecks: 0,
+            };
             for (const q of queries) {
               const rows = await queryExplain(client, q.sql, {
                 analyzed: true,
@@ -1194,6 +1202,35 @@ describePostgres("occupancy polls on the migrated schema", () => {
               total.blocks += root["Shared Hit Blocks"] + root["Shared Read Blocks"];
               total.planningMs += plan["Planning Time"];
               total.executionMs += plan["Execution Time"];
+              // A live lease is checked per claim, reading its origins, deliveries and
+              // inboxes by key rather than walking the retained history. Expired leases
+              // share the index, so only the live range identifies this check.
+              const leaseCheck = nodes(root).find(
+                (n) =>
+                  n["Index Name"] === "task_input_mailbox_lease_idx" &&
+                  (n["Index Cond"] ?? "").includes("claim_until >=") &&
+                  n["Actual Loops"] > 0,
+              );
+              if (load.endsWith("lease") && leaseCheck) {
+                total.leaseChecks++;
+                expectBoundedScans(
+                  leaseCheck,
+                  ["task_input_mailbox", "integration_inbox_deliveries", "integration_inbox"],
+                  4,
+                );
+                const keyed = nodes(leaseCheck)
+                  .filter((n) => n["Actual Loops"] > 0 && n["Index Cond"])
+                  .map((n) => `${n["Index Name"]} ${n["Index Cond"]}`);
+                for (const key of [
+                  /\((?:origin\w*\.)?task_id = m\w*\.task_id\)/,
+                  /_pkey \((?:d\w*\.)?id = origin\w*\.delivery_id\)/,
+                  /_pkey \((?:i\w*\.)?id = d\w*\.inbox_id\)/,
+                ])
+                  expect(
+                    keyed.some((cond) => key.test(cond)),
+                    `${load}: ${key} in ${keyed.join("; ")}`,
+                  ).toBe(true);
+              }
               if (process.env.UNC_POLL_PROFILE && load === "backlog")
                 for (const n of nodes(root)) {
                   const table = n["Relation Name"];
@@ -1244,6 +1281,7 @@ describePostgres("occupancy polls on the migrated schema", () => {
           const poll = await profile(reads);
           if (process.env.UNC_POLL_PROFILE)
             console.info(JSON.stringify({ load, quiet, baseline, poll }));
+          if (quiet && load.endsWith("lease")) expect(poll.leaseChecks, load).toBeGreaterThan(0);
           if (screened) {
             expect(poll.bytes).toBeLessThan(baseline.bytes * 0.4);
             expect(poll.subplans).toBeLessThan(baseline.subplans);
@@ -1331,6 +1369,52 @@ describePostgres("occupancy polls on the migrated schema", () => {
         claim_token='expired',claim_until='2020-01-01' WHERE delivery_id=${local}`);
       await measure("expired-head", true, 2);
       await client.query(`DELETE FROM task_input_mailbox WHERE delivery_id=${local}`);
+
+      // Deleted foreign deliveries outlive ANALYZE until vacuum: statistics count one
+      // live row over every retained page. A live mailbox lease must still be checked
+      // by key, never by walking that history. Autovacuum must not reclaim it first.
+      const retainedTables =
+        "integration_inbox, integration_inbox_deliveries, integration_receipts";
+      for (const table of retainedTables.split(", "))
+        await client.query(`ALTER TABLE ${table} SET (autovacuum_enabled = false)`);
+      try {
+        await seedInboxBacklog(client, foreign.accountId, "poll-retained", 20_000);
+        await client.query(
+          `DELETE FROM integration_inbox WHERE connection_key='poll-retained' AND occurrence_id<>'occ-1';
+          DELETE FROM integration_receipts WHERE connection_key='poll-retained' AND occurrence_id<>'occ-1'`,
+        );
+        await client.query("ANALYZE integration_inbox; ANALYZE integration_inbox_deliveries");
+        const retained = "md5('poll-retained-delivery-1')::uuid";
+        await client.query(`UPDATE integration_inbox SET provider='github' WHERE id IN
+          (SELECT inbox_id FROM integration_inbox_deliveries WHERE id IN (${retained},${local}))`);
+        const lease = (taskId: string, delivery: string) =>
+          client.query(
+            `INSERT INTO task_input_mailbox(task_id,delivery_id,payload,sender,claim_token,claim_until)
+            VALUES ($1,${delivery},'input','{}','lease','2100-01-01')`,
+            [taskId],
+          );
+        await lease(foreign.taskId, retained);
+        await measure("foreign-lease", false, 1);
+        await lease(f.taskId, local);
+        await measure("lease", false, 1, true);
+        // A foreign due head makes the screen ambiguous, so the exact read decides.
+        await client.query(
+          "UPDATE forge_ci_head_states SET due_at='2020-01-01' WHERE account_id=$1 AND head_sha=lpad('1',40,'0')",
+          [foreign.accountId],
+        );
+        await measure("fallback-lease", false, 2, true);
+        await client.query(
+          "UPDATE forge_ci_head_states SET due_at=NULL WHERE account_id=$1 AND head_sha=lpad('1',40,'0')",
+          [foreign.accountId],
+        );
+      } finally {
+        await client.query("DELETE FROM task_input_mailbox WHERE claim_token='lease'");
+        await client.query(`DELETE FROM integration_inbox WHERE connection_key='poll-retained';
+          DELETE FROM integration_receipts WHERE connection_key='poll-retained'`);
+        await client.query(`VACUUM (ANALYZE) ${retainedTables}`);
+        for (const table of retainedTables.split(", "))
+          await client.query(`ALTER TABLE ${table} RESET (autovacuum_enabled)`);
+      }
 
       await seedInboxBacklog(client, f.accountId, "poll-backlog", 500);
       await client.query(
@@ -2308,6 +2392,24 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
           expect(attachmentReads(reads)).toEqual([]);
           expect(credentialReads(reads)).toEqual([]);
           const cleanupReads = reads.filter((q) => /project_hook_cleanups/i.test(q.sql));
+          if (process.env.UNC_POLL_PROFILE) {
+            // The whole reached poll as [bytes, blocks, cleanup read], logged before the
+            // assertions so a poll over budget is still captured in full.
+            const poll = [];
+            for (const query of reads.filter((q) => /^\s*(?:select|with)\b/i.test(q.sql)))
+              poll.push([
+                Buffer.byteLength(query.sql),
+                planBlocks(await analyzeRead(query)),
+                cleanupReads.includes(query),
+              ]);
+            console.info(
+              "DELAYED_CLEANUP",
+              owner,
+              dbClock ? "hosted" : quiet ? "quiet" : "bound",
+              foreign,
+              JSON.stringify(poll),
+            );
+          }
           let blocks = 0;
           for (const query of cleanupReads) {
             const root = await analyzeRead(query);
@@ -2318,14 +2420,6 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
             blocks += planBlocks(root);
           }
           expect(cleanupReads.length).toBeGreaterThan(0);
-          if (process.env.UNC_POLL_PROFILE)
-            console.info(
-              "DELAYED_CLEANUP",
-              owner,
-              dbClock ? "hosted" : quiet,
-              blocks,
-              cleanupReads.map((q) => Buffer.byteLength(q.sql)),
-            );
           expect(blocks).toBeLessThanOrEqual(WORK_BLOCK_LIMIT);
         };
         await assertDelayed(false);
