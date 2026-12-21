@@ -1050,6 +1050,27 @@ describePostgres("scattered hook owners on the migrated schema", () => {
       expect(touched.rowCount).toBe(1);
       await check(2001);
 
+      // Move the two highest candidates inside the local project range.
+      // The descending lookahead now misses despite substantial overlap.
+      const replaced = await observer.query(`
+        DELETE FROM project_hook_reconciles WHERE project_id >= (
+          SELECT project_id FROM project_git_remotes WHERE account_id='scatter-2001-owner-account'
+          ORDER BY project_id DESC OFFSET 1 LIMIT 1)`);
+      expect(replaced.rowCount).toBe(2);
+      const interior = await observer.query(`
+        INSERT INTO project_hook_reconciles (project_id,remote_id,due_at)
+        SELECT project_id,id,'2020-01-01' FROM project_git_remotes
+        WHERE forge_repo_id::int IN (2291,2292)`);
+      expect(interior.rowCount).toBe(2);
+      await observer.query("VACUUM (ANALYZE) project_git_remotes, project_hook_reconciles");
+      await check(2001);
+      const leading = await observer.query(`
+        UPDATE project_git_remotes SET updated_at=now() WHERE id=(
+          SELECT id FROM project_git_remotes WHERE account_id='scatter-2001-owner-account'
+          ORDER BY project_id DESC,id DESC LIMIT 1)`);
+      expect(leading.rowCount).toBe(1);
+      await check(2001);
+
       // Keep remote IDs scattered but concentrate the local catalog in eight
       // projects and put all ready work on one project below their range.
       await observer.query("DELETE FROM project_hook_reconciles");

@@ -86,9 +86,10 @@ export function remoteHookCandidateSql(now?: Date | SQL, quiet = false): SQL<boo
   // Reconciles and registrations have a (project_id, remote_id) FK. Cleanup
   // can outlive its project, so a NULL project bypasses project screening.
   // Seek small sets by account + project before filtering remote IDs.
-  // For a wide sample test its project range against the lookahead first.
-  // Only a miss needs an indexed range probe. Range overlap never replaces
-  // the exact ID check. Keep UNION ALL lazy so a hit skips the second arm.
+  // For wide samples the descending lookahead rules out later projects.
+  // Bound the exact ID scan by the sample maximum to reject earlier ones.
+  // A separate overlap seek costs blocks; putting both bounds on the ID
+  // scan can make PostgreSQL build a bitmap of every scattered remote.
   return sql<boolean>`(${capability} = ANY(${runtimes.capabilities}) AND (
     WITH x AS ${queue("project_hook_reconciles")},y AS ${queue("project_hook_cleanups")},
       s AS (${work(true)}),
@@ -101,11 +102,13 @@ export function remoteHookCandidateSql(now?: Date | SQL, quiet = false): SQL<boo
         WHERE EXISTS(TABLE c OFFSET 1) AND id NOT IN(SELECT id FROM c)) a,LATERAL (
         SELECT FROM (${work(false)}) d(r) WHERE r=a.id LIMIT 1
       ) h)
-      WHEN NOT(EXISTS(TABLE s OFFSET 9) OR EXISTS(SELECT FROM s WHERE p ISNULL))
+      WHEN EXISTS(SELECT FROM s WHERE p ISNULL)
+      THEN EXISTS(SELECT FROM l WHERE id=ANY(ARRAY(SELECT r FROM s)))
+      WHEN NOT EXISTS(TABLE s OFFSET 9)
       THEN EXISTS(SELECT FROM (SELECT id FROM l WHERE j=ANY(ARRAY(SELECT p FROM s)) OFFSET 0) a,s WHERE id=r)
-      ELSE (EXISTS(SELECT FROM s WHERE p ISNULL) OR EXISTS(SELECT FROM (TABLE c UNION ALL TABLE l) a
-        WHERE j BETWEEN (SELECT min(p) FROM s) AND (SELECT max(p) FROM s)))
-        AND EXISTS(SELECT FROM l WHERE id=ANY(ARRAY(SELECT r FROM s))) END)
+      ELSE (SELECT min(p) FROM s)<=(SELECT max(j) FROM c)
+        AND EXISTS(SELECT FROM l WHERE j<=(SELECT max(p) FROM s)
+          AND id=ANY(ARRAY(SELECT r FROM s))) END)
     OR EXISTS(SELECT FROM hard_deletion_requests WHERE blocked_reason ISNULL AND account_id = ${runtimes.accountId}))`;
 }
 
