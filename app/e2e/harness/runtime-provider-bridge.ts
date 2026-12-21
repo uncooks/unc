@@ -19,6 +19,8 @@ export async function startRuntimeProviderBridge(
     scriptGithub?: boolean;
     beforePushReport?: (pushId: string) => Promise<void>;
     beforeForward?: (message: ControlPlaneToRuntimeMessage) => Promise<void>;
+    /** Awaited before a GitPush frame reaches the runtime. */
+    beforeGitPush?: (commandId: string) => Promise<void>;
   },
 ) {
   const upstream = new URL(upstreamURL);
@@ -63,6 +65,7 @@ export async function startRuntimeProviderBridge(
   const sockets = new Set<WebSocket>();
   const errors: Error[] = [];
   const operations: string[] = [];
+  const gitPushes: string[] = [];
   const repositories = new Map<string, string>();
   let results: FakeProviderOpResults | undefined;
   const bytes = (data: RawData) =>
@@ -135,6 +138,10 @@ export async function startRuntimeProviderBridge(
           }
         } else {
           if (parsed.success) await options?.beforeForward?.(parsed.data);
+          if (parsed.success && parsed.data.command.type === "GitPush") {
+            await options?.beforeGitPush?.(parsed.data.commandId);
+            gitPushes.push(parsed.data.commandId);
+          }
           // All execution and credentialed Git commands retain their original bytes.
           // A local CONNECT fixture serves the canonical GitHub URL without URL rewriting.
           runtime.send(bytes(data), { binary: false });
@@ -168,6 +175,7 @@ export async function startRuntimeProviderBridge(
   return {
     url: `ws://127.0.0.1:${String(address.port)}/ws/runtime`,
     operations,
+    gitPushes,
     setResults(value: FakeProviderOpResults) {
       results = value;
     },

@@ -466,6 +466,7 @@ describe("behavioral runtime boot", () => {
     vi.mocked(startRuntimeProviderBridge).mockResolvedValue({
       url: "ws://127.0.0.1:24445/ws/runtime",
       operations: [],
+      gitPushes: [],
       setResults: vi.fn(),
       bindRepository: vi.fn(),
       failureMessages: () => [],

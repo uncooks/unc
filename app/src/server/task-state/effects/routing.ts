@@ -62,6 +62,10 @@ import {
   recoverDormantConversationWake,
 } from "@/server/engine/dormancy-wake";
 import {
+  parseQuestionMirrorSettlementRepairKey,
+  reportQuestionMirrorSettlement,
+} from "@/server/engine/question-mirror-settlement";
+import {
   isGoalPlanReviewRepairKey,
   parseGoalPlanReviewRepairKey,
   reportGoalPlanReview,
@@ -796,6 +800,23 @@ async function handleDbRepair(
     } catch (error) {
       if (error instanceof UnsentDispatchContentionError)
         return { outcome: "contention_waiting", site: error.site };
+      return {
+        outcome: "retryable",
+        error: effectHandlerErrorMessage(error instanceof Error ? error : String(error)),
+      };
+    }
+  }
+
+  const mirroredQuestionId = parseQuestionMirrorSettlementRepairKey(repairKey);
+  if (mirroredQuestionId !== null) {
+    try {
+      await reportQuestionMirrorSettlement(context.db, {
+        childTaskId: effect.taskId,
+        parentTaskId: effect.target,
+        questionId: mirroredQuestionId,
+      });
+      return { outcome: "succeeded" };
+    } catch (error) {
       return {
         outcome: "retryable",
         error: effectHandlerErrorMessage(error instanceof Error ? error : String(error)),

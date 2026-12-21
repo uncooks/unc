@@ -60,23 +60,49 @@ export const replanningInstructionsSchema = z
     (text) => text.trim().length > 0 && new TextEncoder().encode(text).length <= 6 * 1024,
     "Provide instructions of at most 6 KiB",
   );
+/** The parent coordinator that returned a direct child to planning through `ask_child`. */
+const replanningParentRequestSchema = z
+  .object({
+    parentTaskId: entityIdSchema,
+    agentId: z.number().int().positive(),
+    /** The child's mirror question that carries the parent's reason. */
+    questionTodoId: entityIdSchema,
+  })
+  .strict();
+/** A user names `userId` and `instructions`; a parent names `parentRequest` and neither. */
+const replanningRequesterFields = {
+  userId: entityIdSchema.optional(),
+  instructions: replanningInstructionsSchema.optional(),
+  parentRequest: replanningParentRequestSchema.optional(),
+} as const;
+function hasOneReplanningRequester(payload: {
+  userId?: string;
+  instructions?: string;
+  parentRequest?: z.infer<typeof replanningParentRequestSchema>;
+}): boolean {
+  return payload.parentRequest === undefined
+    ? payload.userId !== undefined && payload.instructions !== undefined
+    : payload.userId === undefined && payload.instructions === undefined;
+}
+const REPLANNING_REQUESTER_MESSAGE =
+  "Replanning names either a user with instructions or a parent request";
 const taskReplanningRequestedSchema = z
   .object({
     type: z.literal("TaskReplanningRequested"),
     ...planFields,
-    userId: entityIdSchema,
-    instructions: replanningInstructionsSchema,
+    ...replanningRequesterFields,
   })
-  .strict();
+  .strict()
+  .refine(hasOneReplanningRequester, REPLANNING_REQUESTER_MESSAGE);
 const taskFollowupPlanningRequestedSchema = z
   .object({
     type: z.literal("TaskFollowupPlanningRequested"),
     ...taskCycleFields,
     reopenedEventId: entityIdSchema,
-    userId: entityIdSchema,
-    instructions: replanningInstructionsSchema,
+    ...replanningRequesterFields,
   })
-  .strict();
+  .strict()
+  .refine(hasOneReplanningRequester, REPLANNING_REQUESTER_MESSAGE);
 const taskExecutionStartedSchema = z
   .object({
     type: z.literal("TaskExecutionStarted"),

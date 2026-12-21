@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { ulid } from "ulid";
-import type { AgentLifecycleEventPayload, TaskLifecycleEventPayload } from "@/lib/lifecycle-events";
+import {
+  taskLifecycleEventPayloadSchema,
+  type AgentLifecycleEventPayload,
+  type TaskLifecycleEventPayload,
+} from "@/lib/lifecycle-events";
 import type { EventPayloadJson } from "@/server/db/json-types";
 import {
   reduceAgentLifecycleEvent,
@@ -1549,6 +1553,42 @@ describe("TaskReplanningRequested", () => {
       ).toBe(false);
     },
   );
+
+  it("applies a parent coordinator's request only as an agent fact", () => {
+    const state = { ...taskState(), phase: "execute" as const, currentPlanId: "plan-1" };
+    const payload = {
+      type: "TaskReplanningRequested" as const,
+      cycle: 1,
+      planId: "plan-1",
+      parentRequest: { parentTaskId: "goal", agentId: 7, questionTodoId: "mirror" },
+    };
+    const reduced = reduceTaskLifecycleEvent(state, payload, at(5), { source: "agent" });
+    expect(reduced.applied).toBe(true);
+    expect(reduced.state).toMatchObject({ phase: "plan", planGate: "authoring" });
+    expect(reduceTaskLifecycleEvent(state, payload, at(5), { source: "user" }).applied).toBe(false);
+  });
+});
+
+describe("replanning requester schema", () => {
+  const parentRequest = { parentTaskId: "goal", agentId: 7, questionTodoId: "mirror" };
+  it.each([
+    { type: "TaskReplanningRequested", cycle: 1, planId: "plan-1" },
+    { type: "TaskFollowupPlanningRequested", cycle: 2, reopenedEventId: "reopen" },
+  ])("accepts exactly one requester shape for $type", (base) => {
+    const parse = (fields: object) =>
+      taskLifecycleEventPayloadSchema.safeParse({ ...base, ...fields }).success;
+    expect(parse({ userId: "user", instructions: "Replan" })).toBe(true);
+    expect(parse({ parentRequest })).toBe(true);
+    for (const mixture of [
+      {},
+      { userId: "user" },
+      { instructions: "Replan" },
+      { parentRequest, userId: "user" },
+      { parentRequest, instructions: "Replan" },
+      { parentRequest, userId: "user", instructions: "Replan" },
+    ])
+      expect(parse(mixture), JSON.stringify(mixture)).toBe(false);
+  });
 });
 
 describe("TaskAssessmentWoken", () => {
@@ -1783,6 +1823,18 @@ describe("TaskFollowupPlanningRequested", () => {
         source: "user",
       }).applied,
     ).toBe(false);
+    const parentPayload = {
+      type: "TaskFollowupPlanningRequested" as const,
+      cycle: 2,
+      reopenedEventId: "reopen",
+      parentRequest: { parentTaskId: "goal", agentId: 7, questionTodoId: "mirror" },
+    };
+    expect(
+      reduceTaskLifecycleEvent(before, parentPayload, at(4), { source: "agent" }).state,
+    ).toMatchObject({ phase: "plan", planGate: "authoring" });
+    expect(reduceTaskLifecycleEvent(before, parentPayload, at(4), { source: "user" }).applied).toBe(
+      false,
+    );
     const replay = replayTaskLifecycleChain(
       [...rows, taskRow("replan", "reopen", payload, 4, "user")],
       taskId,
