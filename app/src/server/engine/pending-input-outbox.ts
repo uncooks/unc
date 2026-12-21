@@ -459,8 +459,9 @@ async function removePendingInput(
   if (removed && (transportGuard(removed) || removed.integrationDeliveryId))
     await afterDisposition(tx, removed, input.reason === "task_terminal");
   if (removed?.dispatchGuard?.kind === "forge_assignment" && input.reason !== "consumed") {
+    const generation = removed.dispatchGuard.executionGeneration;
     // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Terminal disposition of the exact pending assignment.
-    await tx
+    const [refused] = await tx
       .update(tasks)
       .set({
         integrationProvenance: sql`jsonb_set(${tasks.integrationProvenance},'{forgeAssignment,refused}','true')`,
@@ -468,12 +469,29 @@ async function removePendingInput(
       .where(
         and(
           eq(tasks.id, removed.taskId),
+          isNull(tasks.initialAssignmentHandedOffAt),
           sql`${tasks.integrationProvenance}#>>'{forgeAssignment,pendingId}'=${removed.id}`,
+          sql`${tasks.integrationProvenance}#>>'{forgeAssignment,agentId}'=${String(removed.targetAgentId)}`,
+          sql`${tasks.integrationProvenance}#>>'{forgeAssignment,executionGeneration}'=${String(generation)}`,
         ),
-      );
-  }
-  if (removed?.dispatchGuard?.kind === "forge_assignment" && input.reason === "dropped") {
-    await failForgeAssignment(tx, removed.taskId, removed.id);
+      )
+      .returning({ id: tasks.id });
+    if (refused && input.reason === "dropped") {
+      // Archive may reopen on a new execution before the old assignment leaves the FIFO.
+      // Retire that assignment, but only its own execution can fail the task.
+      const [owner] = await tx
+        .select({ id: agents.id })
+        .from(agents)
+        .where(
+          and(
+            eq(agents.taskId, removed.taskId),
+            eq(agents.id, removed.targetAgentId),
+            eq(agents.executionGeneration, generation),
+          ),
+        )
+        .for("update");
+      if (owner) await failForgeAssignment(tx, removed.taskId, removed.id);
+    }
   }
   if (removed && input.restoreCoveredNotices && input.reason !== "consumed") {
     const restored =

@@ -1470,6 +1470,71 @@ import {
 } from "@/server/engine/followup-repair";
 
 describe("trigger-head recovery Archive and human follow-up", () => {
+  async function queueForgeAssignment(
+    taskId: string,
+    agentId: number,
+    executionGeneration: number,
+  ) {
+    const pendingId = crypto.randomUUID();
+    const notificationId = `first-start-assignment:${taskId}:routing-start:${taskId}`;
+    const payload = "Initial Forge assignment";
+    await db
+      .update(tasks)
+      .set({
+        initialAssignmentHandedOffAt: null,
+        integrationProvenance: {
+          forgeAssignment: {
+            pendingId,
+            agentId,
+            executionGeneration,
+            notificationId,
+            payload,
+            documentManifest: [],
+          },
+        },
+      })
+      .where(eq(tasks.id, taskId));
+    const [row] = await db
+      .insert(pendingAgentInputs)
+      .values({
+        id: pendingId,
+        taskId,
+        targetAgentId: agentId,
+        notificationId,
+        payload,
+        kind: "task_assignment",
+        refId: "initial-task-assignment",
+        documentManifest: [],
+        dispatchGuard: {
+          kind: "forge_assignment",
+          deliveryId: crypto.randomUUID(),
+          executionGeneration,
+        },
+      })
+      .returning();
+    return must(row);
+  }
+
+  it("fails a refused initial Forge assignment for the current execution", async () => {
+    const { retireUnsent } = await import("@/server/engine/input-transport");
+    const s = await setupRestedConversation(db, { taskStatus: "running", withGit: true });
+    const coordinator = await loadCoordinator(db, s.coordinator.id);
+    const row = await queueForgeAssignment(
+      s.taskId,
+      coordinator.id,
+      coordinator.executionGeneration,
+    );
+    await deferredPostCommitWork.run([], () => db.transaction((tx) => retireUnsent(tx, row)));
+    expect(await resolveTaskState(db, s.taskId)).toMatchObject({
+      phase: "closed",
+      outcome: "error",
+      cycle: 1,
+    });
+    expect(
+      await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.id, row.id)),
+    ).toEqual([]);
+  });
+
   it.each([
     ["pinned alias", "pinned", "alias", true],
     ["pinned same-path replacement", "pinned", "different ID", false],
@@ -1585,6 +1650,7 @@ describe("trigger-head recovery Archive and human follow-up", () => {
   it.each([
     "recovery cancellation",
     "initial refusal recovery cancellation",
+    "initial refusal recovery cancellation with a stale Forge assignment",
     "initial refusal recovery cancellation pending cleanup sweep",
     "recovery cancellation pending cleanup",
     "recovery cancellation pending cleanup sweep",
@@ -1637,7 +1703,28 @@ describe("trigger-head recovery Archive and human follow-up", () => {
           .set({ errorType: "code_target_spawn_refused" })
           .where(eq(agents.id, coordinator.id));
       }
-      if (recovery) {
+      const stale =
+        closure === "initial refusal recovery cancellation with a stale Forge assignment"
+          ? await queueForgeAssignment(s.taskId, coordinator.id, coordinator.executionGeneration)
+          : null;
+      if (stale) {
+        // Browser Archive commits before the scheduler disposes of the initial assignment.
+        const { runGuardedTerminalCommand } = await import("@/server/task-state/terminal-writers");
+        await deferredPostCommitWork.run([], () =>
+          runGuardedTerminalCommand(db, {
+            taskId: s.taskId,
+            participantUserId: s.userId,
+            commandId: `archive:${s.taskId}`,
+            ingress: "browser",
+            actionOwner: { ownerKind: "task", ownerId: null },
+            proposal: {
+              type: "close",
+              fromPhase: "execute",
+              closure: { outcome: "abandoned", cause: "user" },
+            },
+          }),
+        );
+      } else if (recovery) {
         const state = await resolveTaskState(db, s.taskId);
         if (!state) throw new Error("Missing recovery state");
         await deferredPostCommitWork.run([], () =>
@@ -1650,16 +1737,16 @@ describe("trigger-head recovery Archive and human follow-up", () => {
             eagerDevNotification: false,
           }),
         );
-        if (!pendingCleanup) {
-          await db
-            .update(taskEffects)
-            .set({ state: "succeeded" })
-            .where(eq(taskEffects.taskId, s.taskId));
-          if (initialRefusal) {
-            // Cleanup parks a refused checkout without a process-exit receipt.
-            await db.update(agents).set({ state: "unknown" }).where(eq(agents.id, coordinator.id));
-          } else await insertExactExitFact(db, s.taskId, coordinator);
-        }
+      }
+      if (recovery && !pendingCleanup) {
+        await db
+          .update(taskEffects)
+          .set({ state: "succeeded" })
+          .where(eq(taskEffects.taskId, s.taskId));
+        if (initialRefusal) {
+          // Cleanup parks a refused checkout without a process-exit receipt.
+          await db.update(agents).set({ state: "unknown" }).where(eq(agents.id, coordinator.id));
+        } else await insertExactExitFact(db, s.taskId, coordinator);
       }
       const closed = await resolveTaskState(db, s.taskId);
       expect(closed?.availableActions.some((action) => action.kind === "follow_up")).toBe(true);
@@ -1821,6 +1908,54 @@ describe("trigger-head recovery Archive and human follow-up", () => {
         outcome: pendingCleanup ? "already_open" : "reopened",
         newBranch: "b1",
       });
+      if (stale) {
+        const { blockedByEarlierInput, retireUnsent } =
+          await import("@/server/engine/input-transport");
+        const deliveryId = crypto.randomUUID();
+        const successor = {
+          ...stale,
+          id: crypto.randomUUID(),
+          kind: "integration_delivery",
+          integrationDeliveryId: deliveryId,
+          notificationId: "integration:" + deliveryId,
+          dispatchGuard: {
+            kind: "integration_input",
+            staged: true,
+            deliveryId,
+            slotId: crypto.randomUUID(),
+          },
+        } satisfies typeof stale;
+        const blocked = () => db.transaction((tx) => blockedByEarlierInput(tx, successor));
+        expect(
+          await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.id, stale.id)),
+        ).toHaveLength(1);
+        expect(await blocked()).toBe(true);
+        await deferredPostCommitWork.run([], () => db.transaction((tx) => retireUnsent(tx, stale)));
+        expect(await blocked()).toBe(false);
+        const [recovered] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+        expect(recovered?.initialAssignmentHandedOffAt).toBeNull();
+        expect(recovered?.integrationProvenance?.forgeAssignment).toMatchObject({
+          pendingId: stale.id,
+          refused: true,
+        });
+        expect(await resolveTaskState(db, s.taskId)).toMatchObject({
+          phase: "execute",
+          cycle: 2,
+          outcome: null,
+        });
+        expect(
+          await db
+            .select()
+            .from(taskEffects)
+            .where(
+              and(
+                eq(taskEffects.taskId, s.taskId),
+                eq(taskEffects.originCycle, 2),
+                eq(taskEffects.effectKind, "worktree_cleanup"),
+              ),
+            ),
+        ).toEqual([]);
+      }
       expect(await readTaskStatus(db, s.taskId)).toBe("running");
       const wakes = await runtimeWakeEffects(s.taskId);
       expect(wakes).toHaveLength(1);

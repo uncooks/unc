@@ -15,6 +15,7 @@ import { idleReplies, PLAN_APPROVED } from "./helpers/behavioral-programs";
 import { behavioralScenario, withBehavioralRuntime } from "./helpers/behavioral-runtime";
 import { behavioralState, worktreeHead } from "./helpers/behavioral-state";
 import { required } from "./helpers/behavioral-result-cases";
+import { assertScriptedTurns } from "./helpers/behavioral-result-evidence";
 
 const exec = promisify(execFile);
 const BRANCH = "feature/trigger-head";
@@ -385,10 +386,12 @@ test("trigger-head initial refusal recovers through Archive and human follow-up"
       expect(task.codeTarget).toMatchObject({ branch: BRANCH, initialHeadSha: initial });
       const state = behavioralState({ seeded: fixture.seeded, task });
       const adopted = fixture.gate("initial-refusal-adopted");
+      const followup = "Adopt the current PR head and continue.";
       await fixture.program(
         "coordinator",
         idleReplies(
-          script().turn(
+          script().on(
+            followup,
             awaitsRelease(adopted, { timeoutMs: 120_000 }),
             editsFiles({ [PATH]: "export const recovered = true;\n" }),
             commits("feat: continue after initial refusal", [PATH]),
@@ -420,7 +423,7 @@ test("trigger-head initial refusal recovers through Archive and human follow-up"
       await client.e2e.dispatchTaskEffects.mutate({ ...state.owner, kinds: ["worktree_cleanup"] });
       await client.task.sendCoordinatorInput.mutate({
         ...state.owner,
-        text: "Adopt the current PR head and continue.",
+        text: followup,
         commandId: crypto.randomUUID(),
       });
       await fixture.waitForGate(adopted);
@@ -441,6 +444,7 @@ test("trigger-head initial refusal recovers through Archive and human follow-up"
       await client.task.gitPush.mutate(state.owner);
       await expect.poll(() => provider.branchHead(BRANCH), { timeout: 60_000 }).toBe(committed);
       expect((await state.task())?.task.codeTargetPushRefused).toBe(false);
+      await assertScriptedTurns(fixture, ["coordinator"], task);
       await page.goto("about:blank");
     },
   );

@@ -221,7 +221,8 @@ export async function blockedByEarlierInput(tx: Tx, row: Row) {
     .limit(1);
   if (prior) return true;
   const [task] = await tx.select().from(tasks).where(eq(tasks.id, row.taskId));
-  return !!task?.integrationProvenance?.forgeAssignment && !task.initialAssignmentHandedOffAt;
+  const assignment = task?.integrationProvenance?.forgeAssignment;
+  return !!assignment && !assignment.refused && !task.initialAssignmentHandedOffAt;
 }
 
 export async function claimGuard(

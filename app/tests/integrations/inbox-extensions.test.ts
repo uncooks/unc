@@ -9477,15 +9477,53 @@ describe("forge activated webhook to task", () => {
       expect(await db.select().from(integrationOutbox)).toEqual(beforeReplay);
       expect(await db.select().from(taskInputMailbox)).toHaveLength(beforeMail.length + 1);
       const { armChannelTerminalResult } = await import("@/server/integrations/outbound/lifecycle");
-      await db.transaction(async (tx) => {
-        await armChannelTerminalResult(tx, task, "confidential-source-result", {
-          status: "completed",
-          summary: "Project-visible Result",
+      const summary = "Project-visible Result";
+      const targetKind = parent === "Issue" ? "issue" : "pr";
+      const path = parent === "Issue" ? "issues" : "merge_requests";
+      let note = 19;
+      client.postComment.mockImplementation(({ target }) => {
+        const commentId = String(note++);
+        return Promise.resolve({
+          commentId,
+          authorId: "42",
+          url: `https://gitlab.com/acme/api/-/${path}/${String(target.number)}#note_${commentId}`,
         });
       });
-      // Exact Forge channels do not receive automatic status or Result posts.
-      expect(await db.select().from(integrationOutbox)).toEqual(beforeReplay);
+      const arm = () =>
+        db.transaction((tx) =>
+          armChannelTerminalResult(tx, task, "confidential-source-result", {
+            status: "completed",
+            summary,
+          }),
+        );
+      // The private origin may receive the Result; selection alone cannot disclose it publicly.
+      expect(other).toMatchObject({ privacy: "public", result: true });
+      expect(beforeReplay).toEqual([]);
+      await arm();
+      await arm();
+      expect(await db.select().from(integrationOutbox)).toMatchObject([
+        {
+          channelId: channel.id,
+          op: "result_card",
+          actor: { kind: "system" },
+          status: "pending",
+          destination: { coordinates: channel.coordinates },
+          payload: { text: summary },
+        },
+      ]);
       expect(client.postComment).not.toHaveBeenCalled();
+      client.getCommentTarget.mockClear();
+      await runActivatedJob(createStagedForgeOutboxDispatchJob(db));
+      expect(client.getCommentTarget).toHaveBeenCalledWith(
+        expect.objectContaining({ target: { kind: targetKind, number: 13 } }),
+      );
+      expect(client.postComment).toHaveBeenCalledOnce();
+      const resultPost = client.postComment.mock.calls[0]?.[0];
+      expect(resultPost?.target).toEqual({ kind: targetKind, number: 13 });
+      expect(resultPost?.body).toContain(summary);
+      expect(await db.select().from(integrationOutbox)).toMatchObject([
+        { channelId: channel.id, op: "result_card", status: "sent" },
+      ]);
 
       const { prelockChannelReply } = await import("@/server/integrations/forge/reply-authority");
       const messages = [
@@ -9506,18 +9544,20 @@ describe("forge activated webhook to task", () => {
       }
       await runActivatedJob(createStagedForgeOutboxDispatchJob(db));
       const replies = await db.select().from(integrationOutbox);
-      expect(replies).toHaveLength(beforeReplay.length + messages.length);
-      expect(client.postComment).toHaveBeenCalledTimes(messages.length);
+      expect(replies).toHaveLength(1 + messages.length);
+      expect(client.postComment).toHaveBeenCalledTimes(1 + messages.length);
+      const explicit = client.postComment.mock.calls.slice(1);
       for (const { destination, number, text } of messages) {
-        expect(replies.find((op) => op.channelId === destination.id)).toMatchObject({
+        expect(
+          replies.find((op) => op.channelId === destination.id && op.op === "post"),
+        ).toMatchObject({
           op: "post",
           status: "sent",
         });
-        const post = client.postComment.mock.calls.find(
-          ([post]) => post.target.number === number,
-        )?.[0];
-        expect(post?.target).toEqual({ kind: parent === "Issue" ? "issue" : "pr", number });
+        const post = explicit.find(([post]) => post.target.number === number)?.[0];
+        expect(post?.target).toEqual({ kind: targetKind, number });
         expect(post?.body).toContain(text);
+        expect(post?.body).not.toContain(summary);
       }
     },
   );

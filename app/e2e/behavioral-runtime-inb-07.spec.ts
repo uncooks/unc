@@ -120,6 +120,7 @@ test("INB-F07 Ordinary publication leaves its PR unattached until addressed, ret
                 responds("Consumed the actual PR discovery."),
               )
               .on(OFFLINE, responds("Consumed the complete offline review using the frozen claim."))
+              .on(/^continue$/, responds("Resumed the interrupted audit turn."))
               .on(
                 /CI check .* failed\./,
                 responds("Observed authoritative current-head CI failure before any Result."),
