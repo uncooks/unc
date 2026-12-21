@@ -3287,79 +3287,132 @@ describePostgres("account Git PAT authority races", () => {
     });
   }
 
-  it("native CI App-only recipient suspended before enqueue and at dispatch", async () => {
-    const f = await pinnedFixture("github", { appReader: true });
-    await f.activate();
-    mockAppMint();
-    const { ci } = machine();
-    const poll = async (outcome: "failure" | "success") => {
-      await f.demand();
-      const c = await f.claim();
-      f.replies.push(inventory(outcome));
-      await ci.complete(c, await ci.run(c));
-    };
-    await poll("failure");
-    const { db } = f;
-    const inputs = async () =>
-      (await db.select().from(pendingAgentInputs)).filter((i) => i.integrationDeliveryId);
-    const deliveries = () => db.select().from(integrationInboxDeliveries);
-    const [app] = await db
-      .select()
-      .from(accountIntegrations)
-      .where(eq(accountIntegrations.id, "99"));
-    if (!app) throw Error("missing original App");
-    await writer.query("delete from account_integration_projects where account_integration_id=$1", [
-      f.baseline.integrationId,
-    ]);
-    const disable = async () => {
-      await writer.query(
-        "update account_integrations set config=jsonb_set(config,'{suspendedAt}',to_jsonb(now())) where id='99'",
-      );
-
-      expect(
-        await prepareForgeRemoteAuthority(db, {
-          accountId,
-          remoteId: f.remoteId,
-          projectId: f.projectId,
-        }),
-      ).toBeNull();
-    };
-    const restore = async () => {
-      await db
-        .update(accountIntegrations)
-        .set({
-          disabledAt: null,
-          disabledReason: null,
-          healthError: null,
-          coverage: app.coverage,
-          config: app.config,
-        })
+  it.each(["uninstalled", "suspended"] as const)(
+    "native CI App-only recipient %s before enqueue and at dispatch",
+    async (state) => {
+      const f = await pinnedFixture("github", { appReader: true });
+      await f.activate();
+      mockAppMint();
+      const { ci } = machine();
+      const poll = async (outcome: "failure" | "success") => {
+        await f.demand();
+        const c = await f.claim();
+        f.replies.push(inventory(outcome));
+        await ci.complete(c, await ci.run(c));
+      };
+      await poll("failure");
+      const { db } = f;
+      const inputs = async () =>
+        (await db.select().from(pendingAgentInputs)).filter((i) => i.integrationDeliveryId);
+      const deliveries = () => db.select().from(integrationInboxDeliveries);
+      const [app] = await db
+        .select()
+        .from(accountIntegrations)
         .where(eq(accountIntegrations.id, "99"));
-    };
-    const view = await watchCi(f);
-    expect(view.initial?.ciOutcomeHandoff?.stage).toBe("sending");
-    await disable();
-    await machine().drain();
-    expect(await inputs()).toHaveLength(0);
-
-    expect(await deliveries()).toMatchObject([{ status: "pending" }]);
-    await restore();
-
-    await machine().drain();
-    const [item] = await inputs();
-    if (!item) throw Error("missing live input");
-    await disable();
-
-    await expect(dispatchMachineInput(f, item)).rejects.toThrow(
-      "installation_temporarily_unavailable",
-    );
-    expect(await inputs()).toMatchObject([{ id: item.id, dispatchClaimedAt: null }]);
-    await restore();
-
-    await consumeMachineInput(f);
-    expect(await inputs()).toHaveLength(0);
-    expect((await deliveries()).filter((d) => d.decision === "followup")).toHaveLength(1);
-  });
+      if (!app) throw Error("missing original App");
+      await writer.query(
+        "delete from account_integration_projects where account_integration_id=$1",
+        [f.baseline.integrationId],
+      );
+      const disable = async () => {
+        if (state === "uninstalled") {
+          const { createFakeGithubApp, stubFakeGithubAppEnv } =
+            await import("../helpers/fake-github-app");
+          const { syncInstallation } = await import("@/server/git/github-app/installation-sync");
+          const { currentBinding } = await import("@/server/git/github-app/installation-binding");
+          const binding = () => db.transaction((tx) => currentBinding(tx, "99"));
+          const original = await binding();
+          expect(original).toMatchObject({ accountId, integrationId: app.id });
+          stubFakeGithubAppEnv(vi.stubEnv);
+          const github = createFakeGithubApp();
+          expect(
+            await syncInstallation(db, {
+              installationId: 99,
+              trigger: "lifecycle",
+              github: github.deps,
+            }),
+          ).toMatchObject({ kind: "uninstalled", integrationId: app.id });
+          expect(await binding()).toEqual(original);
+        } else {
+          await writer.query(
+            "update account_integrations set config=jsonb_set(config,'{suspendedAt}',to_jsonb(now())) where id='99'",
+          );
+        }
+        expect(
+          await prepareForgeRemoteAuthority(db, {
+            accountId,
+            remoteId: f.remoteId,
+            projectId: f.projectId,
+          }),
+        ).toBeNull();
+      };
+      const restore = async () => {
+        if (state === "uninstalled") {
+          const { bumpCredentialEpoch } = await import("@/server/external-failure");
+          await db.transaction((tx) => bumpCredentialEpoch(tx, accountId, "app:99"));
+        }
+        await db
+          .update(accountIntegrations)
+          .set({
+            disabledAt: null,
+            disabledReason: null,
+            healthError: null,
+            coverage: app.coverage,
+            config: app.config,
+          })
+          .where(eq(accountIntegrations.id, "99"));
+      };
+      const view = await watchCi(f);
+      expect(view.initial?.ciOutcomeHandoff?.stage).toBe("sending");
+      await disable();
+      await machine().drain();
+      expect(await inputs()).toHaveLength(0);
+      if (state === "uninstalled") {
+        expect(await deliveries()).toMatchObject([{ status: "settled", decision: "ignored" }]);
+        expect(view.frames.at(-1)?.entity).toMatchObject({ ciOutcomeHandoff: null });
+        expect((await db.select().from(integrationInbox))[0]?.accessTarget.frozen).toMatchObject({
+          recipients: [{ disposition: "stale" }],
+        });
+        await restore();
+        await poll("success");
+        await poll("failure");
+      } else {
+        expect(await deliveries()).toMatchObject([{ status: "pending" }]);
+        await restore();
+      }
+      await machine().drain();
+      const [item] = await inputs();
+      if (!item) throw Error("missing live input");
+      await disable();
+      if (state === "uninstalled") {
+        const frames: string[] = [];
+        expect(await dispatchMachineInput(f, item, undefined, false, frames)).toBeUndefined();
+        expect(frames).toEqual([]);
+        expect(await inputs()).toHaveLength(0);
+        expect(await deliveries()).toContainEqual(
+          expect.objectContaining({
+            id: item.integrationDeliveryId,
+            status: "settled",
+            decision: "ignored",
+          }),
+        );
+        await restore();
+        await poll("success");
+        await poll("failure");
+        await machine().drain();
+        expect((await inputs())[0]?.id).not.toBe(item.id);
+      } else {
+        await expect(dispatchMachineInput(f, item)).rejects.toThrow(
+          "installation_temporarily_unavailable",
+        );
+        expect(await inputs()).toMatchObject([{ id: item.id, dispatchClaimedAt: null }]);
+        await restore();
+      }
+      await consumeMachineInput(f);
+      expect(await inputs()).toHaveLength(0);
+      expect((await deliveries()).filter((d) => d.decision === "followup")).toHaveLength(1);
+    },
+  );
 
   it.each(["before enqueue", "queued"] as const)(
     "native CI disconnect during App suspension retires the recipient (%s)",
@@ -3436,46 +3489,39 @@ describePostgres("account Git PAT authority races", () => {
       expect(view.frames.at(-1)?.entity).toMatchObject({ ciOutcomeHandoff: null });
     },
   );
-  it.each(["refresh", "reconnect", "remove"] as const)(
-    "native CI App grant after %s",
-    async (change) => {
-      const f = await pinnedFixture("github", { appReader: true });
-      await f.activate();
-      await f.attempt();
-      mockAppMint();
-      const { ci } = machine();
-      const c = await f.claim();
-      f.replies.push(inventory("failure"));
-      await ci.complete(c, await ci.run(c));
-      await machine().drain();
-      const [item] = (await f.db.select().from(pendingAgentInputs)).filter(
-        (r) => r.integrationDeliveryId,
-      );
-      if (!item) throw Error("missing queued App recipient");
-      const [source] = await f.db.select().from(integrationInbox);
-      expect(source?.accessTarget.frozen).toMatchObject({
-        recipients: [
-          { grant: { authority: { anchor: { kind: "github_app", integrationId: "99" } } } },
-        ],
-      });
-      await writer.query(
-        `update account_integrations set lifecycle_revision=lifecycle_revision+1, coverage=coverage||'[{"repoId":"199","key":"team/else","fullName":"team/else"}]'::jsonb where id='99'`,
-      );
-      if (change === "refresh") await consumeMachineInput(f);
-      else {
-        if (change === "remove")
-          await writer.query("delete from account_integrations where id='99'");
-        else {
-          const { bumpCredentialEpoch } = await import("@/server/external-failure");
-          await f.db.transaction((tx) => bumpCredentialEpoch(tx, accountId, "app:99"));
-        }
-        expect(await dispatchMachineInput(f, item)).toBeUndefined();
-      }
-      expect(await f.db.select().from(integrationInboxDeliveries)).toMatchObject([
-        { status: "settled", decision: change === "refresh" ? "followup" : "ignored" },
-      ]);
-    },
-  );
+  it.each(["refresh", "reconnect"] as const)("native CI App grant after %s", async (change) => {
+    const f = await pinnedFixture("github", { appReader: true });
+    await f.activate();
+    await f.attempt();
+    mockAppMint();
+    const { ci } = machine();
+    const c = await f.claim();
+    f.replies.push(inventory("failure"));
+    await ci.complete(c, await ci.run(c));
+    await machine().drain();
+    const [item] = (await f.db.select().from(pendingAgentInputs)).filter(
+      (r) => r.integrationDeliveryId,
+    );
+    if (!item) throw Error("missing queued App recipient");
+    const [source] = await f.db.select().from(integrationInbox);
+    expect(source?.accessTarget.frozen).toMatchObject({
+      recipients: [
+        { grant: { authority: { anchor: { kind: "github_app", integrationId: "99" } } } },
+      ],
+    });
+    await writer.query(
+      `update account_integrations set lifecycle_revision=lifecycle_revision+1, coverage=coverage||'[{"repoId":"199","key":"team/else","fullName":"team/else"}]'::jsonb where id='99'`,
+    );
+    if (change === "refresh") await consumeMachineInput(f);
+    else {
+      const { bumpCredentialEpoch } = await import("@/server/external-failure");
+      await f.db.transaction((tx) => bumpCredentialEpoch(tx, accountId, "app:99"));
+      expect(await dispatchMachineInput(f, item)).toBeUndefined();
+    }
+    expect(await f.db.select().from(integrationInboxDeliveries)).toMatchObject([
+      { status: "settled", decision: change === "refresh" ? "followup" : "ignored" },
+    ]);
+  });
   it("native CI replacement before socket cannot adopt a queued grant", async () => {
     const f = await pinnedFixture();
     await f.activate();
