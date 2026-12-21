@@ -3421,56 +3421,77 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
-    it("held tag GitLab release verifies ambiguous commit without a waiting period", async () => {
-      const { b } = await gitlabReleaseOwner();
-      const project = { id: 100, web_url: b.target.repoUrl },
-        tag = "build/v1";
-      const other = await remote("project", "other", "scalar", "gitlab", "101");
-      await first.db.transaction((tx) =>
-        setDefaultProjectRemote(tx, {
-          accountId,
-          projectId: "project",
-          id: other.target.remoteId,
-        }),
-      );
-      for (const sha of [headSha, "e".repeat(40)]) {
-        expect(
-          (
-            await signedDirect(
-              b,
-              sha,
-              {
-                project,
-                ref: "refs/tags/" + tag,
-                after: sha,
-                checkout_sha: sha,
-                event_created_at: revisionTime,
-              },
-              "Tag Push Hook",
-            )
-          ).status,
-        ).toBe(200);
-      }
-      await tagJob(second.db).drain();
-      await processPending();
-      const before = operations.length;
+    it.each(["inferred", "ambiguous"] as const)(
+      "held tag GitLab release verifies %s commit without a waiting period",
+      async (mode) => {
+        const { b, taskId } = await gitlabReleaseOwner();
+        const project = { id: 100, web_url: b.target.repoUrl },
+          tag = "build/v1";
+        const other = await remote("project", "other", "scalar", "gitlab", "101");
+        await first.db.transaction((tx) =>
+          setDefaultProjectRemote(tx, {
+            accountId,
+            projectId: "project",
+            id: other.target.remoteId,
+          }),
+        );
+        for (const sha of mode === "ambiguous" ? [headSha, "e".repeat(40)] : [headSha]) {
+          expect(
+            (
+              await signedDirect(
+                b,
+                sha,
+                {
+                  project,
+                  ref: "refs/tags/" + tag,
+                  after: sha,
+                  checkout_sha: sha,
+                  event_created_at: revisionTime,
+                },
+                "Tag Push Hook",
+              )
+            ).status,
+          ).toBe(200);
+        }
+        await tagJob(second.db).drain();
+        await processPending();
+        const before = operations.length;
 
-      const raw = {
-        project,
-        tag,
-        name: "v1",
-        action: "create",
-        released_at: revisionTime,
-      };
-      expect((await signedDirect(b, "release", raw, "Release Hook")).status).toBe(200);
-      await tagJob(second.db).drain();
-      await processPending();
-      expect(operations.slice(before)).toEqual([]);
-      const accepted = await first.query(
-        "select d.task_id from integration_inbox i join integration_inbox_deliveries d on i.id=d.inbox_id where i.payload->>'kind'='release' and d.decision='followup'",
-      );
-      expect(accepted, await reportDeliveries()).toEqual([]);
-    });
+        const raw = {
+          project,
+          tag,
+          name: "v1",
+          action: "create",
+          released_at: mode === "inferred" ? "2026-10-20T10:01:00Z" : revisionTime,
+        };
+        expect((await signedDirect(b, "release", raw, "Release Hook")).status).toBe(200);
+        await tagJob(second.db).drain();
+        await processPending();
+        const accepted = await first.query(
+          "select d.task_id from integration_inbox i join integration_inbox_deliveries d on i.id=d.inbox_id where i.payload->>'kind'='release' and d.decision='followup'",
+        );
+        if (mode === "ambiguous") {
+          expect(operations.slice(before)).toEqual([]);
+          expect(accepted, await reportDeliveries()).toEqual([]);
+          return;
+        }
+        expect(accepted, await reportDeliveries()).toEqual([{ task_id: taskId }]);
+        const proof = { repoUrl: b.target.repoUrl, op: { tag, expectedRepositoryId: "100" } };
+        expect(
+          operations.slice(before).filter(({ op }) => op.type === "resolveTagCommit"),
+        ).toMatchObject([proof, proof]);
+        const inputs = () =>
+          first.query(
+            "select m.task_id, m.id from task_input_mailbox m join integration_inbox_deliveries d on d.id=m.delivery_id join integration_inbox i on i.id=d.inbox_id where i.payload->>'kind'='release'",
+          );
+        const delivered = await inputs();
+        expect(delivered).toMatchObject([{ task_id: taskId }]);
+        expect((await signedDirect(b, "release", raw, "Release Hook")).status).toBe(200);
+        await tagJob(second.db).drain();
+        await processPending();
+        expect(await inputs()).toEqual(delivered);
+      },
+    );
 
     it("held tag rolls back input and winner when the claim expires after the proof check", async () => {
       const { b } = await preparePinnedPrOwner("comment.created", headSha);
