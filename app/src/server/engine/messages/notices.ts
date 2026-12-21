@@ -324,6 +324,19 @@ export const ASK_CHILD_CLOSED_REFUSAL =
 export const ASK_CHILD_NO_COORDINATOR_REFUSAL =
   "the child has no coordinator to receive the question yet; ask again once it has started";
 
+/** `ask_child(return_to_planning)` refusal for a child whose workflow has no planning phase. */
+export const ASK_CHILD_REPLAN_PLANLESS_REFUSAL =
+  "return_to_planning refused: the child's workflow starts without a planning phase. No question was sent.";
+
+/** `ask_child(return_to_planning)` refusal for an executing child with no Plan to replace. */
+export const ASK_CHILD_REPLAN_NO_PLAN_REFUSAL =
+  "return_to_planning refused: the child has no executing Plan and is not a reopened follow-up. No question was sent.";
+
+/** `ask_child(return_to_planning)` refusal for a child that is not executing or in review. */
+export function formatAskChildReplanPhaseRefusal(phase: string): string {
+  return `return_to_planning refused: the child is in ${phase}; only an executing child or one in Result review returns to planning. No question was sent.`;
+}
+
 export function formatReplacementStartFailureNotice(input: {
   replacementRef: string;
   sourceTaskRef: string;

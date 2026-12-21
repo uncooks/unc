@@ -3188,15 +3188,20 @@ export async function reconcileMissingReport(
 }
 
 /**
- * Put a leased owner effect back until its push settles, without charging an
- * attempt. Locks the push row first, the order settlement uses, so a
- * settlement that commits first is seen here (`settled`) and one that commits
- * after finds the effect pending and wakes it.
+ * Put a leased owner effect back until its push settles, as a no-progress
+ * failure that charges the retry budget. Locks the push row first, the order
+ * settlement uses, so a settlement that commits first is seen here (`settled`)
+ * and one that commits after finds the effect pending and wakes it. An
+ * `ownerWait` runs before the charge, under the task row taken without waiting
+ * (renewal locks push, then task). A busy task row or an `ownerWait` throw
+ * leaves the effect uncharged; an owner change that committed first is seen.
  */
 export async function deferUntilGitPushSettles(
   db: AppDb,
   effect: TaskEffectRow,
   pushId: string,
+  /** A lockless owner read before the charge; a throw leaves the effect uncharged. */
+  ownerWait?: (tx: Tx, effect: TaskEffectRow) => Promise<void>,
 ): Promise<"retry_scheduled" | "lost_lease" | "settled"> {
   return db.transaction(async (tx) => {
     await tx
@@ -3218,6 +3223,16 @@ export async function deferUntilGitPushSettles(
       leaseToken: effect.leaseToken ?? "",
     });
     if (lease.outcome === "lost_lease") return "lost_lease" as const;
+    if (ownerWait) {
+      await withUnsentDispatchContention("push wait owner", () =>
+        tx
+          .select({ id: tasks.id })
+          .from(tasks)
+          .where(eq(tasks.id, effect.taskId))
+          .for(TASK_ROW_LOCK, { noWait: true }),
+      );
+      await ownerWait(tx, lease.effect);
+    }
     const deferred = await deferEffectWithoutAttempt(tx, {
       effect: lease.effect,
       leaseToken: effect.leaseToken ?? "",

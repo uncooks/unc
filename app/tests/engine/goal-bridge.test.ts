@@ -3,7 +3,14 @@ import { fixtureExecution } from "../helpers/fixtures";
 import { createWireframe as createNeutralElements, wireframeCopy } from "@/lib/wireframe/model";
 import { associateWireframeWithTask, createWireframe } from "@/server/engine/wireframes";
 import { assertRefReadableInTransaction } from "@/server/engine/ref-read-scope";
-import { mcpSubmitPlan } from "@/server/engine/plan";
+import {
+  mcpSubmitPlan,
+  recordGoaliePlanApproval,
+  recordGoaliePlanRejection,
+  releaseApprovedPlan,
+} from "@/server/engine/plan";
+import { requestTaskReplanning } from "@/server/engine/replanning";
+import { questionMirrorSettlementRepairKey } from "@/server/engine/question-mirror-settlement";
 import { createDocumentAsHuman } from "@/server/engine/documents";
 import { GENERAL_DOCUMENT_KIND_NAME } from "@/lib/document-markdown";
 import { decideFinding, reportFinding } from "@/server/engine/findings";
@@ -47,6 +54,9 @@ import {
   agents,
   events,
   ownerNotificationIntents,
+  plans,
+  resultReviews,
+  taskFollowupCycleOwners,
   projectLinks,
   resultAttemptMemberApprovals,
   pendingAgentInputs,
@@ -62,9 +72,12 @@ import {
   userNotifications,
   todos,
   taskAttachments,
+  validationFindings,
   validations,
   validationRounds,
 } from "@/server/db/schema";
+import { dispatchValidationCancellationNotices } from "@/server/engine/validation-cancellation-notice";
+import { goalPlanReviewRepairKey } from "@/server/engine/goal-plan-review";
 import { maybeNotifyGoalieOfResultAttempt } from "@/server/engine/results/review";
 import { resultAssessmentSafetyBlocker } from "@/server/engine/results/assessment-safety";
 import { ensureResultAttemptValidation } from "@/server/engine/results/validation";
@@ -77,7 +90,7 @@ import {
   propagateGoalieAnswerToChild,
 } from "@/server/engine/goal-bridge";
 import { mcpAskUser } from "@/server/engine/todo-create";
-import { dismissQuestionAsUser, mcpAnswerQuestion } from "@/server/engine/todos";
+import { dismissQuestionAsUser, mcpAnswerQuestion, mcpCreateTodo } from "@/server/engine/todos";
 import { handleRuntimeSignal } from "@/server/runtime/signals";
 import type { RuntimeSignalContext } from "@/server/runtime/connection";
 import { RETIRED_STOP_REASON } from "@/server/db/lifecycle";
@@ -120,13 +133,27 @@ import {
 import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 import {
   appendAndProjectAgentLifecycle,
+  appendAndProjectTaskLifecycle,
   loadTaskLifecycleReplay,
 } from "@/server/lifecycle/projector";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
-import { ensureAgentRunningForPendingInput } from "@/server/engine/dormancy-wake";
+import {
+  DORMANCY_PARK_STOP_REASON,
+  ensureAgentRunningForPendingInput,
+} from "@/server/engine/dormancy-wake";
 import { mcpAskChild } from "@/server/engine/ask-child";
 import { agentIsAwaitingResponse } from "@/server/engine/awaiting-response";
-import { ASK_CHILD_CLOSED_REFUSAL } from "@/server/engine/messages";
+import {
+  ASK_CHILD_CLOSED_REFUSAL,
+  ASK_CHILD_REPLAN_NO_PLAN_REFUSAL,
+  ASK_CHILD_REPLAN_PLANLESS_REFUSAL,
+  formatAskChildReplanPhaseRefusal,
+  formatParentQuestionLine,
+} from "@/server/engine/messages";
+import { formatParentReplanningRequest } from "@/server/engine/messages/replanning";
+import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { readLifecycleOwnerIds } from "@/server/engine/task-owner-state";
+import { seedPendingDecisionFinding, seedValidationRound } from "../helpers/validation-v2-schema";
 import { dispatchParentAnswerPropagation } from "@/server/engine/parent-answer-propagation";
 import { verbosityWhere } from "@/server/ui/verbosity-sql";
 import { projectHandoffEvents } from "@/server/engine/handoff-authority";
@@ -167,6 +194,9 @@ async function setupGoalWithChild(
     childCoordState?: AgentState;
     childRuntimeId?: string;
     childReview?: boolean;
+    childPlanning?: boolean;
+    childSetup?: boolean;
+    childWithWorker?: boolean;
   },
 ): Promise<{ goal: ScaffoldResult; child: ScaffoldResult }> {
   const goal = await scaffoldTask(db, {
@@ -180,10 +210,16 @@ async function setupGoalWithChild(
   const child = await scaffoldTask(db, {
     accountId: goal.accountId,
     userId: goal.userId,
-    withWorker: false,
+    withWorker: opts?.childWithWorker ?? false,
     taskNumber: 2,
     taskSlug: "child-1",
-    taskStatus: opts?.childReview ? "review" : "running",
+    taskStatus: opts?.childSetup
+      ? "created"
+      : opts?.childPlanning
+        ? "planning"
+        : opts?.childReview
+          ? "review"
+          : "running",
     coordinatorState: opts?.childCoordState ?? "working",
     withRuntime: opts?.childRuntimeId ? { coordinatorRuntimeId: opts.childRuntimeId } : undefined,
   });
@@ -4540,6 +4576,804 @@ describe("ask_child parent-to-child questions", () => {
     } finally {
       await destroyTestDatabase(pglite);
     }
+  });
+
+  describe("return_to_planning", () => {
+    /** Approve and release an exact Plan on a child authoring its first one. */
+    async function executeApprovedPlan(db: TestDb, taskId: string): Promise<string> {
+      const planId = ulid();
+      await installExactCurrentPlanSnapshot(db, {
+        taskId,
+        planId,
+        content: "Original plan",
+        approvalStatus: "approved",
+      });
+      await releaseApprovedPlan(db, { taskId });
+      expect(await resolveTaskState(db, taskId)).toMatchObject({
+        phase: "execute",
+        currentPlanId: planId,
+      });
+      return planId;
+    }
+
+    /** A goalie's direct child, or a collab's admitted linked child, with a worker. */
+    async function parentWithChild(db: TestDb, parentKind: "goalie" | "collab") {
+      if (parentKind === "goalie") {
+        const { goal, child } = await goalWithDirectChild(db, {
+          childPlanning: true,
+          childCoordState: "idle",
+          childWithWorker: true,
+        });
+        return {
+          parent: goal,
+          child,
+          admission: null,
+          parentSession: goalieSession(goal),
+          childSession: childCoordSession(goal, child),
+          childRef: formatTaskRef(goal.projectSlug, child.taskNumber),
+        };
+      }
+      const { parent, child, admission } = await linkedFixture(db, false, true, true);
+      return {
+        parent,
+        child,
+        admission,
+        parentSession: collabSession(parent),
+        childSession: buildMcpSession(child, "coordinator", {
+          contentParentTaskId: parent.taskId,
+        }),
+        childRef: formatTaskRef(child.projectSlug, child.taskNumber),
+      };
+    }
+
+    /**
+     * A child executing its Plan with open work, in Result review under a live round
+     * with a decided finding, or parked dormant in review. Its replacement Plan needs
+     * approval.
+     */
+    async function childWithPlan(
+      db: TestDb,
+      parentKind: "goalie" | "collab",
+      fixture: "executing" | "review" | "dormant",
+    ) {
+      const pair = await parentWithChild(db, parentKind);
+      const { child } = pair;
+      const worker = child.worker;
+      if (!worker) throw new Error("child worker missing");
+      const planId = await executeApprovedPlan(db, child.taskId);
+      await updateTaskPolicy(db, child.taskId, { requirePlanApproval: true });
+      const open =
+        fixture === "executing"
+          ? await seedExecutingWork(db, pair.childSession, child, worker.id, planId)
+          : null;
+      const submitted =
+        fixture === "executing" ? null : await seedSubmittedGoalChildResult(db, child.taskId);
+      const round =
+        fixture === "review" && submitted
+          ? await seedValidationRound(db, child, {
+              target: {
+                targetKind: "result",
+                resultId: submitted.result_id,
+                attemptId: submitted.attempt_id,
+              },
+              passes: [
+                {
+                  kind: "result",
+                  status: "running",
+                  requestedRoleId: child.workerRoleId,
+                  requestedRoleSlug: "worker",
+                  purpose: "fresh",
+                  isReverification: false,
+                  requesterKind: "user",
+                  requesterUserId: child.userId,
+                },
+              ],
+            })
+          : null;
+      if (fixture === "dormant") {
+        const [state] = await db
+          .select()
+          .from(taskStates)
+          .where(eq(taskStates.taskId, child.taskId));
+        const park = await db.transaction((tx) =>
+          appendAndProjectTaskLifecycle(tx, {
+            taskId: child.taskId,
+            dedupeKey: ulid(),
+            previousLifecycleEventId: state?.lastLifecycleEventId ?? null,
+            source: "system",
+            payload: { type: "TaskBecameDormant", cycle: 1, phase: "assess" },
+            lockOwners: (tx) => readLifecycleOwnerIds(tx, child.taskId, 1),
+          }),
+        );
+        expect(park.applied).toBe(true);
+        await db
+          .update(tasks)
+          .set({ dormantReleasedAt: new Date(), dormancyStartedAt: new Date() })
+          .where(eq(tasks.id, child.taskId));
+        await db
+          .update(agents)
+          .set({ intentionalStopAt: new Date(), stopReason: DORMANCY_PARK_STOP_REASON })
+          .where(eq(agents.id, child.coordinator.id));
+      }
+      const finding =
+        round?.passes[0] && fixture === "review"
+          ? await seedPendingDecisionFinding(db, child, {
+              validationId: round.passes[0].id,
+              validatorAgentId: worker.id,
+              proposal: "Keep the owner choice open",
+            })
+          : null;
+      return { ...pair, planId, submitted, round, finding, open };
+    }
+
+    /** An open user question, coordinator todo and worker assignment on an executing child. */
+    async function seedExecutingWork(
+      db: TestDb,
+      session: ResolvedMcpSession,
+      child: ScaffoldResult,
+      workerId: number,
+      planId: string,
+    ) {
+      const question = await mcpAskUser(db, session, {
+        user: "testuser",
+        questions: [{ content: "Which index?" }],
+      });
+      await flushBackgroundWork();
+      // The parent holds an open mirror and its notice of the child's question.
+      expect(
+        await db
+          .select({ kind: pendingAgentInputs.kind })
+          .from(pendingAgentInputs)
+          .where(eq(pendingAgentInputs.refId, `goal-child-question:${question.todoId}`)),
+      ).toEqual([{ kind: "goal_child_notice" }]);
+      const step = await mcpCreateTodo(db, session, { content: "Old plan step" });
+      const assignmentId = ulid();
+      await db.insert(todos).values({
+        id: assignmentId,
+        taskId: child.taskId,
+        seq: 101,
+        kind: "assignment",
+        content: "Build the index",
+        targetType: "agent",
+        targetAgentId: workerId,
+        createdByAgentId: child.coordinator.id,
+      });
+      expect(
+        await db
+          .select({ id: pendingAgentInputs.id })
+          .from(pendingAgentInputs)
+          .where(eq(pendingAgentInputs.notificationId, `plan-approval:${planId}`)),
+      ).toHaveLength(1);
+      const [worker] = await db.select().from(agents).where(eq(agents.id, workerId));
+      return { questionId: question.todoId, stepId: step.todoId, assignmentId, worker };
+    }
+
+    /** The child's question and replanning notice, in drain order. */
+    async function childInputs(db: TestDb, coordinatorId: number) {
+      return db
+        .select()
+        .from(pendingAgentInputs)
+        .where(
+          and(
+            eq(pendingAgentInputs.targetAgentId, coordinatorId),
+            inArray(pendingAgentInputs.kind, ["question", "replanning_notice"]),
+          ),
+        )
+        .orderBy(pendingAgentInputs.createdAt, pendingAgentInputs.id);
+    }
+
+    /** The replacement Plan waits for the parent coordinator, never a member notification. */
+    async function expectHeldForParentApproval(
+      db: TestDb,
+      childTaskId: string,
+      replacement: { approval_status: string; planId: string },
+      parentTaskId: string,
+    ) {
+      expect(replacement.approval_status).toBe("pending");
+      expect(await resolveTaskState(db, childTaskId)).toMatchObject({
+        phase: "plan",
+        currentPlanId: replacement.planId,
+      });
+      expect(
+        (await db.select().from(plans).where(eq(plans.id, replacement.planId)))[0]?.approvalStatus,
+      ).toBe("pending");
+      expect(
+        (await db.select().from(taskEffects).where(eq(taskEffects.taskId, childTaskId))).filter(
+          (effect) => effect.originKey.startsWith("goal_plan_submit"),
+        ),
+      ).toEqual([
+        expect.objectContaining({
+          effectKind: "db_repair",
+          target: parentTaskId,
+          payload: { repairKey: goalPlanReviewRepairKey(childTaskId, replacement.planId) },
+        }),
+      ]);
+      expect(
+        await db
+          .select()
+          .from(userNotifications)
+          .where(
+            and(
+              eq(userNotifications.taskId, childTaskId),
+              eq(userNotifications.category, "planApproval"),
+            ),
+          ),
+      ).toEqual([]);
+    }
+
+    async function replanningNoticeRows(db: TestDb, taskId: string) {
+      const rows = await db
+        .select()
+        .from(events)
+        .where(and(eq(events.taskId, taskId), eq(events.eventType, "SystemInput")));
+      return rows.flatMap((row) =>
+        row.payload.type === "SystemInput" && row.payload.kind === "replanning_notice"
+          ? [row.payload.text]
+          : [],
+      );
+    }
+
+    it.each(
+      (["goalie", "collab"] as const).flatMap((parentKind) =>
+        (["executing", "review", "dormant"] as const).map(
+          (fixture) => [parentKind, fixture] as const,
+        ),
+      ),
+    )(
+      "returns a %s parent's %s child to planning and delivers the question in one call",
+      async (parentKind, fixture) => {
+        const { db, pglite } = await createTestDatabase();
+        try {
+          const {
+            parent,
+            child,
+            admission,
+            parentSession,
+            childSession,
+            childRef,
+            planId,
+            submitted,
+            round,
+            finding,
+            open,
+          } = await childWithPlan(db, parentKind, fixture);
+          const parentRef = formatTaskRef(parent.projectSlug, parent.taskNumber);
+          const content = "Split the migration into two steps before the backfill.";
+          const asked = await mcpAskChild(db, parentSession, {
+            ref: childRef,
+            content,
+            return_to_planning: true,
+          });
+          await flushBackgroundWork();
+          const { source, mirror } = await askChildPair(db, parent.taskId, asked.id);
+          expect(source.childAdmissionId).toBe(admission?.id ?? null);
+          expect(mirror.childAdmissionId).toBe(admission?.id ?? null);
+          expect(await resolveTaskState(db, child.taskId)).toMatchObject({
+            phase: "plan",
+            currentPlanId: planId,
+          });
+          expect((await db.select().from(plans).where(eq(plans.id, planId)))[0]).toMatchObject({
+            approvalStatus: "rejected",
+          });
+          const [requested] = await db
+            .select()
+            .from(events)
+            .where(
+              and(
+                eq(events.taskId, child.taskId),
+                eq(events.dedupeKey, `ask-child-replanning:${mirror.id}`),
+              ),
+            );
+          expect(requested).toMatchObject({
+            source: "agent",
+            payload: {
+              type: "TaskReplanningRequested",
+              planId,
+              parentRequest: {
+                parentTaskId: parent.taskId,
+                agentId: parent.coordinator.id,
+                questionTodoId: mirror.id,
+              },
+            },
+          });
+          expect(requested?.payload).not.toHaveProperty("userId");
+          const notice = formatParentReplanningRequest(
+            parentRef,
+            mirror.seq,
+            open ? 1 : 0,
+            open ? 1 : 0,
+            false,
+          );
+          await dispatchValidationCancellationNotices(db, child.taskId);
+          // The coordinator's whole queue: no superseded Plan approval, no standalone
+          // validation cancellation notice.
+          const queued = await db
+            .select()
+            .from(pendingAgentInputs)
+            .where(eq(pendingAgentInputs.targetAgentId, child.coordinator.id))
+            .orderBy(pendingAgentInputs.createdAt, pendingAgentInputs.id);
+          expect(queued[0]?.notificationId).toBe(
+            admission
+              ? `child-admission:${admission.id}:ask-child:${mirror.id}`
+              : `ask-child:${mirror.id}`,
+          );
+          expect(queued.map((row) => [row.kind, row.payload])).toEqual([
+            [
+              "question",
+              formatParentQuestionLine({
+                parentRef,
+                content,
+                seq: mirror.seq,
+                returnedToPlanning: true,
+              }),
+            ],
+            ["replanning_notice", notice],
+          ]);
+          expect(await replanningNoticeRows(db, child.taskId)).toEqual([notice]);
+          if (open) {
+            const cancelled = "cancelled: The parent task requested a replacement Plan.";
+            for (const id of [open.questionId, open.stepId]) {
+              expect((await db.select().from(todos).where(eq(todos.id, id)))[0]).toMatchObject({
+                completed: true,
+                resolution: cancelled,
+              });
+            }
+            expect(
+              (await db.select().from(todos).where(eq(todos.id, open.assignmentId)))[0],
+            ).toMatchObject({ completed: false, resolution: null });
+            // The parent's mirror of the cancelled user question closes with it.
+            expect(
+              await db
+                .select({ completed: todos.completed, resolution: todos.resolution })
+                .from(todos)
+                .where(
+                  and(eq(todos.taskId, parent.taskId), eq(todos.linkedTodoId, open.questionId)),
+                ),
+            ).toEqual([{ completed: true, resolution: "cancelled: source question completed" }]);
+            expect(
+              await db
+                .select({ id: pendingAgentInputs.id })
+                .from(pendingAgentInputs)
+                .where(eq(pendingAgentInputs.refId, `goal-child-question:${open.questionId}`)),
+            ).toEqual([]);
+            // Settled in the same transaction: nothing is left for a post-commit settlement.
+            expect(
+              await db
+                .select({ id: taskEffects.id })
+                .from(taskEffects)
+                .where(
+                  sql`${taskEffects.payload}->>'repairKey' = ${questionMirrorSettlementRepairKey(open.questionId)}`,
+                ),
+            ).toEqual([]);
+            expect(
+              (
+                await db
+                  .select()
+                  .from(agents)
+                  .where(eq(agents.id, open.worker?.id ?? -1))
+              )[0],
+            ).toEqual(open.worker);
+          }
+          if (submitted) {
+            expect(
+              (
+                await db
+                  .select()
+                  .from(resultAttempts)
+                  .where(eq(resultAttempts.id, submitted.attempt_id))
+              )[0]?.state,
+            ).toBe("changes_requested");
+            expect(
+              await db
+                .select()
+                .from(resultReviews)
+                .where(eq(resultReviews.attemptId, submitted.attempt_id)),
+            ).toEqual([
+              expect.objectContaining({
+                decision: "changes_requested",
+                actorUserId: null,
+                goalieAgentId: parent.coordinator.id,
+                feedback: content,
+                actionEventId: requested?.id,
+              }),
+            ]);
+          }
+          if (round) {
+            expect(
+              (
+                await db
+                  .select()
+                  .from(validationRounds)
+                  .where(eq(validationRounds.id, round.roundId))
+              )[0]?.status,
+            ).toBe("cancelled");
+          }
+          if (finding) {
+            expect(
+              (
+                await db
+                  .select()
+                  .from(validationFindings)
+                  .where(eq(validationFindings.id, finding.findingId))
+              )[0],
+            ).toMatchObject({ status: "open", decisionStatus: "pending" });
+          }
+          if (fixture === "dormant") {
+            expect(
+              (await db.select().from(tasks).where(eq(tasks.id, child.taskId)))[0],
+            ).toMatchObject({ dormancyStartedAt: null, dormantReleasedAt: null });
+            expect(
+              (await db.select().from(agents).where(eq(agents.id, child.coordinator.id)))[0],
+            ).toMatchObject({ intentionalStopAt: null, stopReason: null });
+          }
+
+          const session = childSession;
+          await answerChildAndPropagate(db, session, child.taskId, mirror, "Will do.");
+          expect((await askChildPair(db, parent.taskId, asked.id)).source).toMatchObject({
+            completed: true,
+            resolution: "Will do.",
+          });
+          const replacement = await mcpSubmitPlan(db, session, "Two-step migration", {
+            commandId: ulid(),
+            currentPlanId: planId,
+          });
+          await expectHeldForParentApproval(db, child.taskId, replacement, parent.taskId);
+        } finally {
+          await destroyTestDatabase(pglite);
+        }
+      },
+    );
+
+    it("returns a reopened follow-up child to planning its first Plan in the same cycle", async () => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const { goal, child } = await goalWithDirectChild(db, {
+          childPlanning: true,
+          childCoordState: "idle",
+        });
+        const historicalPlan = await executeApprovedPlan(db, child.taskId);
+        const [executing] = await db
+          .select()
+          .from(taskStates)
+          .where(eq(taskStates.taskId, child.taskId));
+        await db.transaction((tx) =>
+          appendAndProjectTaskLifecycle(tx, {
+            taskId: child.taskId,
+            dedupeKey: ulid(),
+            previousLifecycleEventId: executing?.lastLifecycleEventId ?? null,
+            source: "user",
+            payload: { type: "TaskCompleted", cycle: 1, cause: "user" },
+            lockOwners: (tx) => readLifecycleOwnerIds(tx, child.taskId, 1),
+          }),
+        );
+        await db.update(plans).set({ isCurrent: false }).where(eq(plans.id, historicalPlan));
+        const [closed] = await db
+          .select()
+          .from(taskStates)
+          .where(eq(taskStates.taskId, child.taskId));
+        const reopened = await db.transaction((tx) =>
+          appendAndProjectTaskLifecycle(tx, {
+            taskId: child.taskId,
+            dedupeKey: ulid(),
+            previousLifecycleEventId: closed?.lastLifecycleEventId ?? null,
+            source: "user",
+            payload: { type: "TaskReopened", cycle: 2, previousCycle: 1 },
+          }),
+        );
+        expect(reopened.applied).toBe(true);
+        await db.insert(taskFollowupCycleOwners).values({
+          taskId: child.taskId,
+          cycle: 2,
+          reopenedEventId: reopened.event.id,
+          agentId: child.coordinator.id,
+          executionGeneration: 0,
+          branchName: "followup",
+          closedEventId: closed?.lastLifecycleEventId ?? "",
+        });
+        const asked = await mcpAskChild(db, goalieSession(goal), {
+          ref: formatTaskRef(goal.projectSlug, child.taskNumber),
+          content: "Plan the follow-up around the new index.",
+          return_to_planning: true,
+        });
+        const { mirror } = await askChildPair(db, goal.taskId, asked.id);
+        expect(await resolveTaskState(db, child.taskId)).toMatchObject({
+          phase: "plan",
+          cycle: 2,
+          currentPlanId: null,
+        });
+        const [requested] = await db
+          .select()
+          .from(events)
+          .where(
+            and(
+              eq(events.taskId, child.taskId),
+              eq(events.dedupeKey, `ask-child-replanning:${mirror.id}`),
+            ),
+          );
+        expect(requested).toMatchObject({
+          source: "agent",
+          payload: {
+            type: "TaskFollowupPlanningRequested",
+            cycle: 2,
+            reopenedEventId: reopened.event.id,
+            parentRequest: { parentTaskId: goal.taskId, questionTodoId: mirror.id },
+          },
+        });
+        expect((await childInputs(db, child.coordinator.id)).map((row) => row.payload)).toContain(
+          formatParentReplanningRequest(
+            formatTaskRef(goal.projectSlug, goal.taskNumber),
+            mirror.seq,
+            0,
+            0,
+            true,
+          ),
+        );
+        expect(
+          (await db.select().from(plans).where(eq(plans.id, historicalPlan)))[0],
+        ).toMatchObject({ approvalStatus: "approved", isCurrent: false });
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    });
+
+    it.each([
+      "browser Return to planning",
+      "submit_plan",
+      "goalie Plan rejection",
+      "goalie Plan approval",
+    ] as const)(
+      "settles the parent's mirror and notice when %s cancels a child's user question",
+      async (writer) => {
+        const { db, pglite } = await createTestDatabase();
+        try {
+          const { goal, child } = await goalWithDirectChild(db, {
+            childPlanning: true,
+            childCoordState: "idle",
+          });
+          await updateTaskPolicy(db, child.taskId, { requirePlanApproval: true });
+          const session = childCoordSession(goal, child);
+          const planId =
+            writer === "browser Return to planning"
+              ? await executeApprovedPlan(db, child.taskId)
+              : writer === "submit_plan"
+                ? null
+                : (await mcpSubmitPlan(db, session, "Plan A", { commandId: ulid() })).planId;
+          const question = await mcpAskUser(db, session, {
+            user: "testuser",
+            questions: [{ content: "Which index?" }],
+          });
+          await flushBackgroundWork();
+          const mirrorState = () =>
+            db
+              .select({ completed: todos.completed, resolution: todos.resolution })
+              .from(todos)
+              .where(and(eq(todos.taskId, goal.taskId), eq(todos.linkedTodoId, question.todoId)));
+          const notices = () =>
+            db
+              .select({ id: pendingAgentInputs.id })
+              .from(pendingAgentInputs)
+              .where(eq(pendingAgentInputs.refId, `goal-child-question:${question.todoId}`));
+          expect(await mirrorState()).toEqual([{ completed: false, resolution: null }]);
+          expect(await notices()).toHaveLength(1);
+
+          const [goalie] = await db.select().from(agents).where(eq(agents.id, goal.coordinator.id));
+          if (!goalie) throw new Error("goalie missing");
+          const actor = {
+            goalTaskId: goal.taskId,
+            goalieAgentId: goalie.id,
+            goalieExecutionGeneration: goalie.executionGeneration,
+          };
+          if (writer === "browser Return to planning" && planId)
+            await requestTaskReplanning(db, {
+              taskId: child.taskId,
+              projectId: child.projectId,
+              planId,
+              userId: child.userId,
+              commandId: ulid(),
+              instructions: "Plan around the new index.",
+            });
+          else if (writer === "submit_plan")
+            await mcpSubmitPlan(db, session, "Plan A", { commandId: ulid() });
+          else if (writer === "goalie Plan rejection" && planId)
+            await recordGoaliePlanRejection(db, {
+              taskId: child.taskId,
+              planId,
+              commandId: ulid(),
+              actor,
+              feedback: "Plan around the new index.",
+            });
+          else if (planId)
+            await recordGoaliePlanApproval(db, {
+              taskId: child.taskId,
+              planId,
+              commandId: ulid(),
+              actor,
+            });
+          await flushBackgroundWork();
+          expect(
+            (await db.select().from(todos).where(eq(todos.id, question.todoId)))[0]?.completed,
+          ).toBe(true);
+          const settlements = await db
+            .select()
+            .from(taskEffects)
+            .where(
+              and(
+                eq(taskEffects.taskId, child.taskId),
+                eq(taskEffects.effectKind, "db_repair"),
+                eq(taskEffects.target, goal.taskId),
+                sql`${taskEffects.payload}->>'repairKey' = ${questionMirrorSettlementRepairKey(question.todoId)}`,
+              ),
+            );
+          expect(settlements).toHaveLength(1);
+          await runEffectSweep(db, { effectIds: settlements.map((effect) => effect.id) });
+          expect(await mirrorState()).toEqual([
+            { completed: true, resolution: "cancelled: source question completed" },
+          ]);
+          expect(await notices()).toEqual([]);
+          expect(
+            (
+              await db
+                .select()
+                .from(taskEffects)
+                .where(eq(taskEffects.id, settlements[0]?.id ?? ""))
+            )[0]?.state,
+          ).toBe("succeeded");
+        } finally {
+          await destroyTestDatabase(pglite);
+        }
+      },
+    );
+
+    it("withdraws the parent's notice when a Plan submission overtakes the parent's answer", async () => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const { goal, child } = await goalWithDirectChild(db, {
+          childPlanning: true,
+          childCoordState: "idle",
+        });
+        const session = childCoordSession(goal, child);
+        const question = await mcpAskUser(db, session, {
+          user: "testuser",
+          questions: [{ content: "Which index?" }],
+        });
+        await flushBackgroundWork();
+        const [mirror] = await db
+          .select()
+          .from(todos)
+          .where(and(eq(todos.taskId, goal.taskId), eq(todos.linkedTodoId, question.todoId)));
+        if (!mirror) throw new Error("missing mirror");
+        const notices = () =>
+          db
+            .select({ id: pendingAgentInputs.id })
+            .from(pendingAgentInputs)
+            .where(eq(pendingAgentInputs.refId, `goal-child-question:${question.todoId}`));
+        // The answer commits on the parent; its propagation to the child has not run yet.
+        vi.mocked(propagateGoalieAnswerToChild).mockRejectedValueOnce(
+          new Error("child write unavailable"),
+        );
+        await mcpAnswerQuestion(db, goalieSession(goal), { id: mirror.seq, answer: "Use btree" });
+        await flushBackgroundWork();
+        expect(await notices()).toHaveLength(1);
+
+        await mcpSubmitPlan(db, session, "Plan A", { commandId: ulid() });
+        await flushBackgroundWork();
+        const settlements = await db
+          .select({ id: taskEffects.id })
+          .from(taskEffects)
+          .where(
+            sql`${taskEffects.payload}->>'repairKey' = ${questionMirrorSettlementRepairKey(question.todoId)}`,
+          );
+        expect(settlements).toHaveLength(1);
+        await runEffectSweep(db, { effectIds: settlements.map((effect) => effect.id) });
+        expect(await notices()).toEqual([]);
+        expect((await db.select().from(todos).where(eq(todos.id, mirror.id)))[0]).toMatchObject({
+          completed: true,
+          resolution: "Use btree",
+        });
+        expect(
+          (await db.select().from(todos).where(eq(todos.id, question.todoId)))[0]?.resolution,
+        ).not.toBe("Use btree");
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    });
+
+    /** Every row a refused return_to_planning could have written, on both tasks. */
+    async function replanSnapshot(db: TestDb, parentTaskId: string, childTaskId: string) {
+      const taskIds = [parentTaskId, childTaskId];
+      return {
+        state: await resolveTaskState(db, childTaskId),
+        plans: await db.select().from(plans).where(eq(plans.taskId, childTaskId)),
+        attempts: await db
+          .select()
+          .from(resultAttempts)
+          .where(eq(resultAttempts.taskId, childTaskId)),
+        rounds: await db
+          .select()
+          .from(validationRounds)
+          .where(eq(validationRounds.taskId, childTaskId)),
+        todos: await db
+          .select()
+          .from(todos)
+          .where(inArray(todos.taskId, taskIds))
+          .orderBy(todos.id),
+        inputs: await db
+          .select()
+          .from(pendingAgentInputs)
+          .where(inArray(pendingAgentInputs.taskId, taskIds))
+          .orderBy(pendingAgentInputs.id),
+        events: (
+          await db.select().from(events).where(inArray(events.taskId, taskIds)).orderBy(events.id)
+        ).map((row) => row.id),
+        effects: (
+          await db
+            .select()
+            .from(taskEffects)
+            .where(inArray(taskEffects.taskId, taskIds))
+            .orderBy(taskEffects.id)
+        ).map((row) => row.id),
+      };
+    }
+
+    it.each([
+      ["a planless child", "planless", ASK_CHILD_REPLAN_PLANLESS_REFUSAL],
+      ["a child in setup", "setup", formatAskChildReplanPhaseRefusal("setup")],
+      ["an executing child without a Plan", "no-plan", ASK_CHILD_REPLAN_NO_PLAN_REFUSAL],
+      ["a child authoring its Plan", "planning", formatAskChildReplanPhaseRefusal("plan")],
+      [
+        "a child whose Result review is reserved",
+        "reserved",
+        "A reserved Result review must finish before replanning",
+      ],
+    ] as const)("refuses %s and sends no question", async (_label, fixture, refusal) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const { goal, child } =
+          fixture === "reserved"
+            ? await childWithPlan(db, "goalie", "review").then(async (seeded) => {
+                if (!seeded.submitted) throw new Error("submitted attempt missing");
+                await db.insert(resultReviews).values({
+                  id: ulid(),
+                  resultId: seeded.submitted.result_id,
+                  attemptId: seeded.submitted.attempt_id,
+                  taskId: seeded.child.taskId,
+                  projectId: seeded.child.projectId,
+                  decision: "accept",
+                  goalieAgentId: seeded.parent.coordinator.id,
+                  ingress: "mcp_agent",
+                  commandId: "reserved-review",
+                  requestHash: "a".repeat(64),
+                  actionRevision: 1,
+                  state: "pending",
+                });
+                return { goal: seeded.parent, child: seeded.child };
+              })
+            : await goalWithDirectChild(db, {
+                childPlanning: fixture === "planning",
+                childSetup: fixture === "setup",
+              });
+        if (fixture === "planless") {
+          const [row] = await db.select().from(tasks).where(eq(tasks.id, child.taskId));
+          if (!row) throw new Error("child task missing");
+          await db
+            .update(tasks)
+            .set({ executionPolicy: { ...row.executionPolicy, startMode: "direct" } })
+            .where(eq(tasks.id, child.taskId));
+        }
+        const before = await replanSnapshot(db, goal.taskId, child.taskId);
+        await expect(
+          mcpAskChild(db, goalieSession(goal), {
+            ref: formatTaskRef(goal.projectSlug, child.taskNumber),
+            content: "Rethink the approach.",
+            return_to_planning: true,
+          }),
+        ).rejects.toThrow(refusal);
+        await flushBackgroundWork();
+        expect(await replanSnapshot(db, goal.taskId, child.taskId)).toEqual(before);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    });
   });
 });
 

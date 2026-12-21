@@ -1299,7 +1299,11 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
       }
     }
     if (row && isActiveGitPushState(row.state)) {
-      const deferred = await deferUntilGitPushSettles(db, effect, pushId);
+      // A round that commits after the fence above owns this wait, uncharged.
+      const deferred = await deferUntilGitPushSettles(db, effect, pushId, async (tx, locked) => {
+        if (await hasCurrentResultPublicationOwner(tx, locked, "validationHold"))
+          throw new PublicationValidationPending();
+      });
       if (deferred !== "settled") return { outcome: deferred } as const;
       row = await loadGitPushRequest(db, pushId);
     }

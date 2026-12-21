@@ -91,6 +91,7 @@ export async function withBehavioralRuntime(
     runtimeWsProxy?: boolean;
     providerBridge?: boolean;
     beforePushReport?: (pushId: string) => Promise<void>;
+    beforeGitPush?: (commandId: string) => Promise<void>;
     bindAgentPrograms?: boolean;
     allowPrivateUpstreams?: boolean;
     upstreamCaBundle?: string;
@@ -297,6 +298,7 @@ export async function withBehavioralRuntime(
           providerBridge = await startRuntimeProviderBridge(upstream.href, githubGitProxy, {
             scriptGithub: options.providerBridge === true,
             beforePushReport: options.beforePushReport,
+            beforeGitPush: options.beforeGitPush,
             beforeForward: async ({ command }) => {
               if (!options.bindAgentPrograms || command.type !== "SpawnAgent") return;
               // Admission may precede script registration. Hold only the test

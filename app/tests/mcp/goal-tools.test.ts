@@ -16,6 +16,8 @@ import {
   revokeDocumentAttachmentAsHuman,
 } from "@/server/engine/document-attachments";
 import { mcpAskChild } from "@/server/engine/ask-child";
+import { mcpAskUser } from "@/server/engine/todo-create";
+import { mcpCreateTodo } from "@/server/engine/todos";
 import * as findingPacket from "@/server/engine/goal-child-finding-packet";
 import { assertRefReadableInTransaction } from "@/server/engine/ref-read-scope";
 import {
@@ -205,6 +207,7 @@ import { startRoutedTask } from "@/server/engine/routed-task-start";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 import { resolveTaskState } from "@/server/task-state/resolve";
+import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
 import type { ResolvedMcpSession } from "@/server/mcp/session";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { runGuardedReopenCommand } from "@/server/task-state/terminal-writers";
@@ -9426,6 +9429,123 @@ describe("collab child document references", () => {
       const fresh = await callTool(token, "ask_child", args, "ask-docs-fresh");
       expect(fresh.result?.isError).toBe(true);
       expect(fresh.result?.content[0]?.text).toMatch(/is not readable by this task/);
+    } finally {
+      await flushBackgroundWork();
+      vi.restoreAllMocks();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("rolls back a registered ask_child(return_to_planning) refused at question delivery", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const f = await scaffoldCollabChildAdmission(db, false, true);
+      const planId = ulid();
+      await installExactCurrentPlanSnapshot(db, {
+        taskId: f.child.taskId,
+        planId,
+        content: "Original plan",
+        approvalStatus: "approved",
+      });
+      await releaseApprovedPlan(db, { taskId: f.child.taskId });
+      // Everything a committed replan would retire: open todos, the submitted
+      // attempt and its live validation round.
+      const childSession = buildMcpSession(f.child, "coordinator", {
+        contentParentTaskId: f.parent.taskId,
+      });
+      await mcpAskUser(db, childSession, {
+        user: "testuser",
+        questions: [{ content: "Which API version?" }],
+      });
+      await mcpCreateTodo(db, childSession, { content: "Old plan step" });
+      const submitted = await seedSubmittedGoalChildResultFixture(db, f.child.taskId);
+      const round = await seedValidationRound(db, f.child, {
+        target: {
+          targetKind: "result",
+          resultId: submitted.result_id,
+          attemptId: submitted.attempt_id,
+        },
+        passes: [
+          {
+            kind: "result",
+            status: "running",
+            requestedRoleId: f.child.workerRoleId,
+            requestedRoleSlug: "worker",
+            purpose: "fresh",
+            isReverification: false,
+            requesterKind: "user",
+            requesterUserId: f.child.userId,
+          },
+        ],
+      });
+      // A coordinator still shutting down refuses the question after the replan applied.
+      await db
+        .update(agents)
+        .set({ shutdownRequestedAt: new Date(), pid: 4242, state: "working" })
+        .where(eq(agents.id, f.child.coordinator.id));
+      await flushBackgroundWork();
+      const taskIds = [f.parent.taskId, f.child.taskId];
+      const snapshot = async () => ({
+        state: await resolveTaskState(db, f.child.taskId),
+        plans: await db.select().from(plans).where(eq(plans.taskId, f.child.taskId)),
+        attempts: await db
+          .select()
+          .from(resultAttempts)
+          .where(eq(resultAttempts.taskId, f.child.taskId)),
+        rounds: await db
+          .select()
+          .from(validationRounds)
+          .where(eq(validationRounds.taskId, f.child.taskId)),
+        todos: await db
+          .select()
+          .from(todos)
+          .where(inArray(todos.taskId, taskIds))
+          .orderBy(todos.id),
+        inputs: await db
+          .select()
+          .from(pendingAgentInputs)
+          .where(inArray(pendingAgentInputs.taskId, taskIds))
+          .orderBy(pendingAgentInputs.id),
+        events: (
+          await db.select().from(events).where(inArray(events.taskId, taskIds)).orderBy(events.id)
+        ).map((row) => row.id),
+        effects: (
+          await db
+            .select()
+            .from(taskEffects)
+            .where(inArray(taskEffects.taskId, taskIds))
+            .orderBy(taskEffects.id)
+        ).map((row) => row.id),
+      });
+      const before = await snapshot();
+      expect(before.state).toMatchObject({ phase: "assess", currentPlanId: planId });
+      expect(before.attempts.map((row) => row.state)).toEqual(["submitted"]);
+      expect(before.rounds).toEqual([
+        expect.objectContaining({ id: round.roundId, status: "running" }),
+      ]);
+      expect(
+        before.todos
+          .filter((row) => row.taskId === f.child.taskId && !row.completed)
+          .map((row) => row.kind)
+          .sort(),
+      ).toEqual(["question", "todo"]);
+      expect(before.inputs.map((row) => row.notificationId)).toContain(`plan-approval:${planId}`);
+      const token = await coordinatorToken(f.parent.projectId, f.parent.taskNumber);
+      const refused = await callTool(
+        token,
+        "ask_child",
+        {
+          ref: formatTaskRef(f.child.projectSlug, f.child.taskNumber),
+          content: "Rework the plan around the new API.",
+          return_to_planning: true,
+        },
+        "ask-replan-refused",
+      );
+      expect(refused.result?.isError, JSON.stringify(refused)).toBe(true);
+      expect(refused.result?.content[0]?.text).toMatch(/is shutting down/);
+      await flushBackgroundWork();
+      // No replan, question pair, input, notice, outbox intent or invocation receipt survives.
+      expect(await snapshot()).toEqual(before);
     } finally {
       await flushBackgroundWork();
       vi.restoreAllMocks();

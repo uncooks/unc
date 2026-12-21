@@ -18,6 +18,7 @@ import {
   credentialAccounts,
 } from "@/server/db/schema";
 import {
+  deferUntilGitPushSettles,
   driveGitPush,
   insertGitPushRequest,
   pinnedFence,
@@ -31,6 +32,8 @@ import * as remoteCredentials from "@/server/git/remote-credentials";
 import { resolvedCredentialIdentity } from "@/server/git/credential-identity";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { requestGitFetch } from "@/server/trpc/routers/task-orchestration";
+import type { TaskEffectRow } from "@/server/task-state/effects/claim";
+import type { Tx } from "@/server/task-state/tx";
 import { must } from "../helpers/assert";
 import { useFakeContentionClock } from "../helpers/contention-clock";
 import { lockAccountKeyGenerations } from "@/server/kbs/account-custody";
@@ -436,6 +439,67 @@ describePostgres("Git push credential row locking", () => {
     expect(await seed.db.select().from(gitPushRequests)).toMatchObject([
       { state: "succeeded", headSha: "a".repeat(40) },
     ]);
+  });
+
+  it("rechecks an owner after a renewal-ordered push holder and never waits for the task row", async () => {
+    const f = await fixture(true, true);
+    const [push] = await seed.db
+      .select({ ownerEffectId: gitPushRequests.ownerEffectId })
+      .from(gitPushRequests)
+      .where(eq(gitPushRequests.id, f.pushId));
+    const effectId = must(push?.ownerEffectId, "missing push owner");
+    const [leased] = await seed.db
+      .update(taskEffects)
+      .set({ state: "leased", leaseToken: ulid(), leaseExpiresAt: new Date(Date.now() + 300_000) })
+      .where(eq(taskEffects.id, effectId))
+      .returning();
+    const effect = must(leased, "missing leased owner");
+    class OwnerTookWait extends Error {}
+    // Stands in for a validation round that marks its owner under the task row.
+    const ownerWait = async (tx: Tx, locked: TaskEffectRow) => {
+      const [task] = await tx
+        .select({ baseBranch: tasks.baseBranch })
+        .from(tasks)
+        .where(eq(tasks.id, locked.taskId));
+      if (task?.baseBranch === "validation-owner") throw new OwnerTookWait();
+    };
+    const charged = async () =>
+      (
+        await seed.db
+          .select({ state: taskEffects.state, retryAttempts: taskEffects.retryAttempts })
+          .from(taskEffects)
+          .where(eq(taskEffects.id, effectId))
+      )[0];
+
+    await holder.query("BEGIN");
+    await holder.query("UPDATE tasks SET base_branch = 'validation-owner' WHERE id = $1", [
+      f.taskId,
+    ]);
+    await expect(
+      deferUntilGitPushSettles(first.db, effect, f.pushId, ownerWait),
+    ).rejects.toMatchObject({ name: "UnsentDispatchContentionError", contentionKind: "55P03" });
+    await holder.query("ROLLBACK");
+    expect(await charged()).toMatchObject({ state: "leased", retryAttempts: 0 });
+
+    await holder.query("BEGIN");
+    await holder.query("SELECT id FROM git_push_requests WHERE id = $1 FOR UPDATE", [f.pushId]);
+    const crossing = deferUntilGitPushSettles(first.db, effect, f.pushId, ownerWait);
+    const crossed = Promise.allSettled([crossing]);
+    expect(await env.waitUntilBlocked(first, { operation: crossing })).toContain(holder.pid);
+    // Renewal order: the push holder takes the task row while the waiter queues on the push.
+    await holder.query("UPDATE tasks SET base_branch = 'validation-owner' WHERE id = $1", [
+      f.taskId,
+    ]);
+    await holder.query("COMMIT");
+    await crossed;
+    await expect(crossing).rejects.toBeInstanceOf(OwnerTookWait);
+    expect(await charged()).toMatchObject({ state: "leased", retryAttempts: 0 });
+
+    await seed.db.update(tasks).set({ baseBranch: "main" }).where(eq(tasks.id, f.taskId));
+    expect(await deferUntilGitPushSettles(first.db, effect, f.pushId, ownerWait)).toBe(
+      "retry_scheduled",
+    );
+    expect(await charged()).toMatchObject({ state: "pending", retryAttempts: 1 });
   });
 
   it("settles one pinned user-auth refusal under concurrent terminal reports without handing the push to another writer", async () => {
