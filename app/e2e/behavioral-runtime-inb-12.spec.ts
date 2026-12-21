@@ -308,30 +308,35 @@ for (const kind of ["github", "gitlab"] as const) {
                 const source = view.inbox.filter((row) => obj(row.payload).commentId === commentId);
                 const deliveries = view.deliveries.filter((row) => row.inboxId === source[0]?.id);
                 const delivery = deliveries[0];
-                const flow = await inbox.flow(loop.id);
                 return {
                   view,
                   source,
                   deliveries,
                   delivery,
-                  mailbox: flow.mailbox.filter(
-                    (row) => row.deliveryId === delivery?.id && !row.drained,
-                  ),
+                  mailbox: view.inputs.filter((row) => row.deliveryId === delivery?.id),
                   pending: view.pendingInputs.filter(
                     (row) => row.integrationDeliveryId === delivery?.id,
                   ),
                 };
               };
+              // The drain marks the mailbox row and inserts its pending input in
+              // one commit, but a sample reads them in separate statements. Wait
+              // for the finished handoff, which lasts while the transport is
+              // held, and assert against the sample that saw it.
+              let current = await continuation();
               await expect
                 .poll(
                   async () => {
-                    const current = await continuation();
-                    return current.mailbox.length + current.pending.length;
+                    current = await continuation();
+                    return {
+                      status: current.delivery?.status,
+                      drained: current.mailbox.map((row) => row.drainedAt !== null),
+                      pending: current.pending.length,
+                    };
                   },
                   { timeout: 40000 },
                 )
-                .toBe(1);
-              const current = await continuation();
+                .toEqual({ status: "settled", drained: [true], pending: 1 });
               expect(current.source).toHaveLength(1);
               expect(obj(current.source[0]?.payload).body).toBe(text);
               expect(current.deliveries).toHaveLength(1);
@@ -349,10 +354,9 @@ for (const kind of ["github", "gitlab"] as const) {
               expect(current.view.tasks.map((row) => row.id).sort()).toEqual(
                 [tasks.code.id, tasks.conversation.id].sort(),
               );
-              // Exactly one undelivered representation; transport holds do not hold DB first-start.
-              expect(current.mailbox.length + current.pending.length).toBe(1);
-              for (const row of current.mailbox)
-                expect(row).toMatchObject({ taskId: task.id, drained: false });
+              // Exactly one undelivered input; transport holds do not hold DB first-start.
+              expect(current.mailbox.map((row) => row.taskId)).toEqual([task.id]);
+              expect(current.pending).toHaveLength(1);
               const sourceChannel = current.view.channels.find(
                 (row) =>
                   row.taskId === task.id &&
