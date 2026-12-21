@@ -263,6 +263,24 @@ for (const kind of ["github", "gitlab"] as const) {
           for (const task of [tasks.code, tasks.conversation])
             expect(originalClaims.filter((claim) => claim.taskId === task.id)).toHaveLength(1);
           await test.step("INB-F12-Continuation — held physical dispatch and existing claims before disabled loops", async () => {
+            // Each routed first start has passed its dispatch authority check
+            // and waits at the test transport before the loops are disabled.
+            const heldCoordinator = async (taskId: string) => {
+              const coordinator = (
+                await client.e2e.agentRows.query({ projectId, taskId })
+              ).agents.find((row) => row.wireName === "coordinator");
+              const agentId = coordinator ? String(coordinator.id) : null;
+              return agentId !== null && fixture.transportSpawns().includes(agentId)
+                ? agentId
+                : null;
+            };
+            const heldCoordinators: string[] = [];
+            for (const task of [tasks.code, tasks.conversation]) {
+              await expect.poll(() => heldCoordinator(task.id), { timeout: 40000 }).not.toBeNull();
+              const agentId = await heldCoordinator(task.id);
+              if (agentId === null) throw new Error("Held first-start coordinator missing");
+              heldCoordinators.push(agentId);
+            }
             await client.loop.setEnabled.mutate({
               loopId: codeLoop.id,
               enabled: false,
@@ -363,6 +381,10 @@ for (const kind of ["github", "gitlab"] as const) {
                 expect(await readAgentTurns(fixture.fakeAgentDir, branch)).toEqual([]);
               }
             }
+            // Still held: each coordinator's first start reached the transport exactly once.
+            const spawns = fixture.transportSpawns();
+            for (const held of heldCoordinators)
+              expect(spawns.filter((agentId) => agentId === held)).toHaveLength(1);
           });
           const commit = fixture.gate("inb-f12-code-commit");
           const publish = fixture.gate("inb-f12-code-publish");
