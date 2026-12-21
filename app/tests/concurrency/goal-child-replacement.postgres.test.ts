@@ -1,7 +1,6 @@
-import { fixtureExecution } from "../helpers/fixtures";
-import { fixtureCodePin } from "../helpers/fixtures";
+import { defaultProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { attachTestRemote } from "../helpers/postgres-task-state";
-import { updateTaskPolicy } from "../helpers/fixtures";
+import { seedTestGitPat } from "../helpers/secrets";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -11,6 +10,7 @@ import { formatResultAttemptRef, formatTaskRef, formatValidationFindingRef } fro
 import type { LegacyTaskStatus } from "@/lib/task-state/events";
 import { setTestDb, type AppDb } from "@/server/db/client";
 import {
+  accountIntegrations,
   agents,
   pendingAgentInputs,
   runtimes,
@@ -94,7 +94,15 @@ import { sessionAuthority } from "@/server/runtime/session-authority";
 import type { ResolvedMcpSession } from "@/server/mcp/session";
 import { withRuntimeMcpMutationFence } from "@/server/mcp/mutation-authority";
 import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
-import { buildMcpSession, scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
+import {
+  buildMcpSession,
+  fixtureCodePin,
+  fixtureExecution,
+  scaffoldTask,
+  updateTaskPolicy,
+  type ScaffoldResult,
+  type TestRepository,
+} from "../helpers/fixtures";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
 import {
   barrier,
@@ -200,8 +208,9 @@ describePostgres("goal-child replacement concurrency", () => {
     await env.retireBackends([seeder]);
   });
 
-  async function makeGoal(): Promise<GoalFixture> {
+  async function makeGoal(repository?: TestRepository): Promise<GoalFixture> {
     const scaffold = await scaffoldTask(seeder.db, {
+      repository,
       freezeGitExecution: true,
       withWorker: false,
       taskNumber: 1,
@@ -313,8 +322,8 @@ describePostgres("goal-child replacement concurrency", () => {
     return id;
   }
 
-  async function makeSource(): Promise<SourceFixture> {
-    const goal = await makeGoal();
+  async function makeSource(repository?: TestRepository): Promise<SourceFixture> {
+    const goal = await makeGoal(repository);
     const childId = await insertChild(goal, "review");
     const result = await seedGoalChildResultAtAttemptFive(seeder.db, childId);
     for (const attemptId of result.attempt_ids.slice(0, -1)) {
@@ -395,11 +404,36 @@ describePostgres("goal-child replacement concurrency", () => {
   }
 
   it("uses the attached goal repository for children and capped replacements without a project PAT", async () => {
-    const source = await makeSource();
+    const source = await makeSource({
+      repoUrl: "https://github.com/test/goal",
+      forgeRepoId: "42",
+      defaultBranch: "trunk",
+    });
     const f = source.scaffold;
-    const pin = await fixtureCodePin(seeder.db, f.projectId);
-    await attachTestRemote(seeder, f, "another", "release");
-    await seeder.query("DELETE FROM secrets WHERE scope_id=$1", [f.projectId]);
+    const goalRemote = await defaultProjectRemote(seeder.db, f);
+    if (!goalRemote) throw new Error("Missing goal repository");
+    const patId = await seedTestGitPat(seeder.db, {
+      accountId: f.accountId,
+      gitProvider: goalRemote.gitProvider,
+      origin: goalRemote.origin,
+      repositories: [goalRemote],
+    });
+    const pats = await seeder.db
+      .select({ id: accountIntegrations.id, accessMode: accountIntegrations.accessMode })
+      .from(accountIntegrations)
+      .where(
+        and(
+          eq(accountIntegrations.accountId, f.accountId),
+          eq(accountIntegrations.provider, "git_pat"),
+        ),
+      );
+    expect(pats).toEqual([{ id: patId, accessMode: "all_projects" }]);
+    const another = await attachTestRemote(seeder, f, "another", "release");
+    await seeder.db.transaction((tx) => setDefaultProjectRemote(tx, another));
+    expect(await fixtureCodePin(seeder.db, f.projectId)).toEqual({
+      remoteId: another.id,
+      baseBranch: "release",
+    });
 
     const child = await mcpCreateGoalChild(
       seeder.db,
@@ -416,7 +450,7 @@ describePostgres("goal-child replacement concurrency", () => {
     const replacement = await createReplacement(seeder, source, "Replacement");
     for (const id of [child.taskDbId, replacement.taskDbId]) {
       const [row] = await seeder.db.select().from(tasks).where(eq(tasks.id, id));
-      expect(row).toMatchObject({ remoteId: pin.remoteId, baseBranch: "goal-branch" });
+      expect(row).toMatchObject({ remoteId: goalRemote.id, baseBranch: "goal-branch" });
     }
   });
 
