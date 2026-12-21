@@ -54,7 +54,11 @@ import {
   useTaskUiEvents,
   type TaskVisitReplay,
 } from "@/hooks/use-task-ui-events";
-import { UI_REPLAY_COMPLETE, uiWsMessageSchema } from "@/lib/ui-event-wire";
+import {
+  UI_REPLAY_COMPLETE,
+  UI_WIRE_CAPABILITY_PARAMS,
+  uiWsMessageSchema,
+} from "@/lib/ui-event-wire";
 
 interface JournalRow {
   eventId: string;
@@ -2175,6 +2179,7 @@ describe("task socket replay catch-up", () => {
     // Feedback binding is negotiated for the whole replay and live stream.
     expect([...new URL(f.socket.url()).searchParams.keys()].sort()).toEqual([
       "boundFeedback",
+      "crossTaskKinds",
       "taskId",
       "verbose",
     ]);
@@ -2239,8 +2244,19 @@ describe("task socket replay catch-up", () => {
       payload: { type: "ConversationReset" },
     });
     const batchFrame = (...events: object[]) => JSON.stringify({ type: "EventBatch", events });
-    const markerFrame = (horizon: string | null, head: string | null, resync = false) =>
-      JSON.stringify({ ...UI_REPLAY_COMPLETE, horizon, head, ...(resync ? { resync } : {}) });
+    const markerFrame = (
+      horizon: string | null,
+      head: string | null,
+      resync = false,
+      capabilities: readonly string[] = Object.keys(UI_WIRE_CAPABILITY_PARAMS),
+    ) =>
+      JSON.stringify({
+        ...UI_REPLAY_COMPLETE,
+        horizon,
+        head,
+        capabilities,
+        ...(resync ? { resync } : {}),
+      });
     const flush = () => vi.advanceTimersByTimeAsync(16);
     /** Mounts a fresh visit of task `t` and waits for its journal snapshot. */
     function VisitRender() {
@@ -2307,6 +2323,41 @@ describe("task socket replay catch-up", () => {
       // A reload resumes from the stored cursor, not the newest stored row.
       resetTaskEventCache();
       await visit();
+      expect(connect()).toBe(ID(3));
+    });
+
+    it("certifies R only from a replay that applied every requested capability", async () => {
+      mocks.journal.resumeAfter = ID(1);
+      await visit();
+      expect(connect()).toBe(ID(1));
+      // A rolled-back server omits the cross-task row and echoes no capability.
+      send(batchFrame(chat(3)));
+      send(markerFrame(ID(3), ID(3), false, []));
+      await flush();
+      expect(mocks.journal.resumeAfter).toBe(ID(1));
+      expect(connect()).toBe(ID(1));
+      // The upgraded server replays the omitted row and certifies its horizon.
+      const crossTaskAnswer = {
+        id: ID(2),
+        taskId: "t",
+        agentId: 7,
+        source: "system",
+        createdAt: "2026-11-19T12:00:00.000Z",
+        eventType: "SystemInput",
+        payload: {
+          type: "SystemInput",
+          kind: "cross_task_answer",
+          text: "Use REST.",
+          senderWire: "child #2",
+          todoSeq: 1,
+          body: "Use REST.",
+        },
+      };
+      send(batchFrame(crossTaskAnswer, chat(3)));
+      send(markerFrame(ID(3), ID(3)));
+      await flush();
+      expect(mocks.journal.resumeAfter).toBe(ID(3));
+      expect(mocks.journal.rows.map((row) => row.eventId)).toContain(ID(2));
       expect(connect()).toBe(ID(3));
     });
 

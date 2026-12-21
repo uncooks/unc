@@ -247,6 +247,123 @@ describe("directed SystemInput body", () => {
   });
 });
 
+describe("cross-task directed rows", () => {
+  const map = (row: {
+    eventType: string;
+    source: string;
+    agentId: number | null;
+    payload: object;
+  }) =>
+    mapUiEventWireToTranscriptEvent(
+      uiEventWireSchema.parse({
+        id: "evt-cross",
+        createdAt: "2026-12-21T00:00:00.000Z",
+        taskId: "task-1",
+        ...row,
+      }),
+    );
+
+  it("maps an inbound cross-task row to the external sender", () => {
+    expect(
+      map({
+        eventType: "SystemInput",
+        source: "system",
+        agentId: 3,
+        payload: {
+          type: "SystemInput",
+          kind: "cross_task_answer",
+          text: "[question #4 answered] by child task coordinator: Yes.",
+          senderWire: "child #2",
+          todoSeq: 4,
+          body: "Yes.",
+          peerProjectId: "p2",
+        },
+      }),
+    ).toEqual({
+      id: "evt-cross",
+      kind: "directed",
+      inputKind: "cross_task_answer",
+      senderWire: "child #2",
+      recipientAgentId: 3,
+      agentId: null,
+      peerProjectId: "p2",
+      todoSeq: 4,
+      body: "Yes.",
+      createdAt: "2026-12-21T00:00:00.000Z",
+    });
+  });
+
+  it("maps an outbound record under its author with the remote recipient", () => {
+    expect(
+      map({
+        eventType: "SystemInput",
+        source: "system",
+        agentId: null,
+        payload: {
+          type: "SystemInput",
+          kind: "cross_task_question",
+          text: "Which API?",
+          senderAgentId: 5,
+          senderWire: "coordinator",
+          todoSeq: 2,
+          body: "Which API?",
+          recipientWire: "parent",
+        },
+      }),
+    ).toMatchObject({
+      kind: "directed",
+      inputKind: "cross_task_question",
+      agentId: 5,
+      recipientAgentId: null,
+      recipientLabel: "parent",
+      body: "Which API?",
+    });
+  });
+
+  const askChild = (args: object, extra: object = {}) =>
+    map({
+      eventType: "McpToolCall",
+      source: "agent",
+      agentId: 3,
+      payload: {
+        type: "McpToolCall",
+        tool: "ask_child",
+        args: JSON.stringify(args),
+        entityRef: { kind: "todo", todoSeq: 9 },
+        ...extra,
+      },
+    });
+
+  it("maps an ask_child call to the question its author asked the child", () => {
+    expect(
+      askChild({ ref: "unc://linked/task/4", content: "Is it stable?" }, { targetProjectId: "p2" }),
+    ).toEqual({
+      id: "evt-cross",
+      kind: "directed",
+      inputKind: "question",
+      senderWire: "",
+      recipientAgentId: null,
+      recipientLabel: "child #4",
+      peerProjectId: "p2",
+      todoSeq: 9,
+      body: "Is it stable?",
+      createdAt: "2026-12-21T00:00:00.000Z",
+      agentId: 3,
+    });
+    expect(askChild({ ref: "unc://old-host/task/4", content: "Is it stable?" })).not.toHaveProperty(
+      "peerProjectId",
+    );
+  });
+
+  it.each([
+    ["an unparseable ref", { ref: "task 4", content: "Is it stable?" }],
+    ["a non-task ref", { ref: "unc://linked/todo/4", content: "Is it stable?" }],
+    ["no content", { ref: "unc://linked/task/4" }],
+  ])("keeps an ask_child call with %s a tool row", (_case, args) => {
+    expect(askChild(args)).toMatchObject({ kind: "tool", tool: "ask_child" });
+  });
+});
+
 describe("chat-transcript-events DocumentUpdated mapping", () => {
   it("maps DocumentUpdated to a document row carrying the version it produced", () => {
     const result = mapUiEventWireToTranscriptEvent({

@@ -34,6 +34,8 @@ export function buildSystemInputPayload(args: {
   sender?: SystemInputSender;
   todoSeq?: number | null;
   body?: string | null;
+  recipientWire?: string;
+  peerProjectId?: string;
   integration?: IntegrationInputPresentationJson;
 }): SystemInputPayload {
   const { sender } = args;
@@ -49,6 +51,8 @@ export function buildSystemInputPayload(args: {
     ...(sender?.userId != null ? { senderUserId: sender.userId } : {}),
     ...(args.todoSeq != null ? { todoSeq: args.todoSeq } : {}),
     ...(args.body != null ? { body: args.body } : {}),
+    ...(args.recipientWire === undefined ? {} : { recipientWire: args.recipientWire }),
+    ...(args.peerProjectId === undefined ? {} : { peerProjectId: args.peerProjectId }),
     ...(args.integration === undefined ? {} : { integration: args.integration }),
   };
 }

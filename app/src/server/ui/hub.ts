@@ -11,6 +11,9 @@ import {
   isUiHiddenJournalEvent,
   uiEventWireFromRow,
   legacyFeedbackWire,
+  NO_UI_WIRE_CAPABILITIES,
+  uiWireAdmitsRow,
+  type UiWireCapabilities,
 } from "@/server/ui/event-wire";
 import {
   type VerbosityInput,
@@ -82,7 +85,7 @@ export function createUiHub(replication: () => BrowserPublicationPort = browserP
   interface UiTaskSubscriber {
     ws: WebSocket;
     verbosity: ChatVerbosity;
-    boundFeedback: boolean;
+    capabilities: UiWireCapabilities;
     identity: UiTaskSocketIdentity;
     /** Non-null while the connect replay runs (see `HeldUiTaskSubscription`). */
     held: HeldState | null;
@@ -103,7 +106,7 @@ export function createUiHub(replication: () => BrowserPublicationPort = browserP
     verbosity: ChatVerbosity,
     identity: UiTaskSocketIdentity,
     held: boolean,
-    boundFeedback: boolean,
+    capabilities: UiWireCapabilities,
   ): UiTaskSubscriber {
     let set = socketsByTaskId.get(taskId);
     if (!set) {
@@ -114,7 +117,7 @@ export function createUiHub(replication: () => BrowserPublicationPort = browserP
       ws,
       verbosity,
       identity,
-      boundFeedback,
+      capabilities,
       held: held ? { ids: new Set(), droppedFrames: false } : null,
       sentResets: new Set(),
     };
@@ -164,23 +167,26 @@ export function createUiHub(replication: () => BrowserPublicationPort = browserP
     ws: WebSocket,
     verbosity: ChatVerbosity,
     identity: UiTaskSocketIdentity,
-    options?: { held?: false },
+    options?: { held?: false; capabilities?: UiWireCapabilities },
   ): () => void;
   function registerUiTaskSubscriber(
     taskId: string,
     ws: WebSocket,
     verbosity: ChatVerbosity,
     identity: UiTaskSocketIdentity,
-    options: { held: true; boundFeedback?: boolean },
+    options: { held: true; capabilities?: UiWireCapabilities },
   ): HeldUiTaskSubscription;
   function registerUiTaskSubscriber(
     taskId: string,
     ws: WebSocket,
     verbosity: ChatVerbosity,
     identity: UiTaskSocketIdentity,
-    { held = false, boundFeedback = false }: { held?: boolean; boundFeedback?: boolean } = {},
+    {
+      held = false,
+      capabilities = NO_UI_WIRE_CAPABILITIES,
+    }: { held?: boolean; capabilities?: UiWireCapabilities } = {},
   ): (() => void) | HeldUiTaskSubscription {
-    const subscriber = subscribe(taskId, ws, verbosity, identity, held, boundFeedback);
+    const subscriber = subscribe(taskId, ws, verbosity, identity, held, capabilities);
     const off = () => {
       if (socketsByTaskId.get(taskId)?.get(ws) === subscriber) unsubscribe(taskId, ws);
     };
@@ -230,6 +236,7 @@ export function createUiHub(replication: () => BrowserPublicationPort = browserP
       const { ws, verbosity, identity } = subscriber;
       if (ws.readyState !== WebSocket.OPEN || subscriber.held) continue;
       if (!isVisibleAtVerbosity(visibility, verbosity)) continue;
+      if (!uiWireAdmitsRow(row, subscriber.capabilities)) continue;
       if (resetId !== null && subscriber.sentResets.has(resetId)) continue;
       candidates.push({
         identity,
@@ -239,7 +246,7 @@ export function createUiHub(replication: () => BrowserPublicationPort = browserP
             subscriber.sentResets.add(resetId);
           }
           try {
-            ws.send(subscriber.boundFeedback ? text : legacyText);
+            ws.send(subscriber.capabilities.boundFeedback ? text : legacyText);
           } catch (err) {
             console.error(`[ws-ui] Error sending event to subscriber:`, err);
           }

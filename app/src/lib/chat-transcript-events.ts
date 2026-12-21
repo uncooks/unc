@@ -11,13 +11,39 @@ import type {
 import { withoutUntrustedNotice } from "@/server/engine/messages/untrusted-input";
 import type { CommandOverlayEntry } from "@/lib/command-contract";
 import type { UiEventWire } from "@/lib/ui-event-wire";
-import type { JsonValue } from "@/lib/json-value";
+import { isJsonObject, type JsonValue } from "@/lib/json-value";
 import type { ChatDeliveryFailureCause, RouteFailure } from "@/server/db/json-types";
 import { humanizeErrorDetail } from "@/lib/agent-error-copy";
 import type { DocumentDiffTarget } from "@/lib/document-diff-client";
 import { normalizeErrorLabel } from "@/lib/agent-error-kind";
-import { parseDocumentTaskRefSource } from "@/lib/unc-ref";
+import { parseDocumentTaskRefSource, parseUncRef } from "@/lib/unc-ref";
+import { formatChildPeerLabel } from "@/lib/cross-task-peer";
 import { isCommsSystemInputKind, type CommsSystemInputKind } from "@/lib/system-input-kinds";
+
+/** An `ask_child` call's question as a directed row's recipient and body. */
+function askChildQuestion(
+  payload: Extract<UiEventWire["payload"], { type: "McpToolCall" }>,
+): Pick<
+  Extract<ChatTranscriptEvent, { kind: "directed" }>,
+  "recipientLabel" | "peerProjectId" | "todoSeq" | "body"
+> | null {
+  if (payload.tool !== "ask_child") return null;
+  let args: JsonValue;
+  try {
+    args = JSON.parse(payload.args) as JsonValue;
+  } catch {
+    return null;
+  }
+  if (!isJsonObject(args) || typeof args.content !== "string" || !args.content) return null;
+  const ref = typeof args.ref === "string" ? parseUncRef(args.ref) : null;
+  if (ref?.kind !== "task") return null;
+  return {
+    recipientLabel: formatChildPeerLabel(ref.taskNumber),
+    ...(payload.targetProjectId ? { peerProjectId: payload.targetProjectId } : {}),
+    ...(payload.entityRef?.kind === "todo" ? { todoSeq: payload.entityRef.todoSeq } : {}),
+    body: args.content,
+  };
+}
 
 /** Recover the canonical source from stored document calls whose entity ref
  *  predates `sourceRef`. Calls with no exact source stay inert rather than
@@ -224,6 +250,12 @@ export type ChatTranscriptEvent =
        *  this is what the header renders. */
       senderWire: string;
       recipientAgentId: number | null;
+      /** The recipient in another task ("parent", "child #N"); set on the
+       *  sender's own record of a cross-task question or answer. */
+      recipientLabel?: string;
+      /** The other task's project when it is not this task's own; the row
+       *  renders its current slug next to the external party's label. */
+      peerProjectId?: string;
       /** Set when a human sent this. */
       senderUserId?: string;
       todoSeq?: number;
@@ -542,6 +574,19 @@ export function mapUiEventWireToTranscriptEvent(ev: UiEventWire): ChatTranscript
     };
   }
   if (ev.payload.type === "McpToolCall" && ev.source === "agent") {
+    const asked = askChildQuestion(ev.payload);
+    if (asked)
+      return {
+        id: ev.id,
+        kind: "directed",
+        inputKind: "question",
+        // Never rendered: the sender is the local agent `agentId` names.
+        senderWire: "",
+        recipientAgentId: null,
+        ...asked,
+        createdAt: ev.createdAt,
+        agentId: aid,
+      };
     return {
       id: ev.id,
       kind: "tool",
@@ -1084,7 +1129,8 @@ export function mapUiEventWireToTranscriptEvent(ev: UiEventWire): ChatTranscript
         agentId: null,
       };
     }
-    const { senderWire, senderAgentId, senderUserId, todoSeq, body } = ev.payload;
+    const { senderWire, senderAgentId, senderUserId, todoSeq, body, recipientWire, peerProjectId } =
+      ev.payload;
     // A directed message requires both the sender and a comms kind.
     if (senderWire && isCommsSystemInputKind(ev.payload.kind)) {
       return {
@@ -1098,6 +1144,8 @@ export function mapUiEventWireToTranscriptEvent(ev: UiEventWire): ChatTranscript
         recipientAgentId: aid,
         agentId: senderAgentId ?? null,
         ...(senderUserId !== undefined ? { senderUserId } : {}),
+        ...(recipientWire !== undefined ? { recipientLabel: recipientWire } : {}),
+        ...(peerProjectId !== undefined ? { peerProjectId } : {}),
         ...(todoSeq !== undefined ? { todoSeq } : {}),
         body: body ?? ev.payload.text,
         createdAt: ev.createdAt,

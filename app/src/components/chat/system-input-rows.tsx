@@ -55,6 +55,8 @@ export const SYSTEM_INPUT_LABELS = {
   validation_assignment: "Validation assignment",
   validation_settlement: "Validation report",
   integration_delivery: "Integration delivery",
+  cross_task_question: "Cross-task question",
+  cross_task_answer: "Cross-task answer",
   result_invalidated_notice: "Result invalidated",
   chat_mention_notice: "Chat mention",
   colleague_joined_notice: "Colleague joined",

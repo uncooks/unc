@@ -1,12 +1,15 @@
 import { redactUncoverArgs } from "@/server/uncover/journal";
 import { loopHistoryReason } from "@/server/db/loop-history";
 import { isSystemInputKind } from "@/lib/is-system-input-kind";
+import { CROSS_TASK_SYSTEM_INPUT_KINDS } from "@/lib/system-input-kinds";
 import {
   isLifecycleEventPayload,
   LIFECYCLE_EVENT_TYPES,
   type LifecycleEventPayload,
 } from "@/lib/lifecycle-events";
 import {
+  UI_BOUND_FEEDBACK_PARAM,
+  UI_CROSS_TASK_KINDS_PARAM,
   uiEventWireSchema,
   wireSignalShortSchema,
   type ControlEventShort,
@@ -666,6 +669,49 @@ export function uiEventWireFromRow(row: typeof events.$inferSelect): UiEventWire
   return uiEventWireSchema.parse(raw);
 }
 
+/** Wire shapes a journal client negotiated through its request params. */
+export interface UiWireCapabilities {
+  boundFeedback: boolean;
+  crossTaskKinds: boolean;
+}
+
+export const NO_UI_WIRE_CAPABILITIES: UiWireCapabilities = {
+  boundFeedback: false,
+  crossTaskKinds: false,
+};
+
+export const ALL_UI_WIRE_CAPABILITIES: UiWireCapabilities = {
+  boundFeedback: true,
+  crossTaskKinds: true,
+};
+
+export function uiWireCapabilities(params: URLSearchParams): UiWireCapabilities {
+  return {
+    boundFeedback: params.get(UI_BOUND_FEEDBACK_PARAM) === "1",
+    crossTaskKinds: params.get(UI_CROSS_TASK_KINDS_PARAM) === "1",
+  };
+}
+
+/** The applied capabilities as param names, echoed so a client can certify a horizon. */
+export function uiWireCapabilityNames(capabilities: UiWireCapabilities): string[] {
+  return [
+    ...(capabilities.boundFeedback ? [UI_BOUND_FEEDBACK_PARAM] : []),
+    ...(capabilities.crossTaskKinds ? [UI_CROSS_TASK_KINDS_PARAM] : []),
+  ];
+}
+
+/** Whether a client with `capabilities` may receive the row at all. */
+export function uiWireAdmitsRow(
+  row: Pick<typeof events.$inferSelect, "payload">,
+  capabilities: UiWireCapabilities,
+): boolean {
+  return (
+    capabilities.crossTaskKinds ||
+    row.payload.type !== "SystemInput" ||
+    !CROSS_TASK_SYSTEM_INPUT_KINDS.has(row.payload.kind)
+  );
+}
+
 /** Unnegotiated clients must receive the original strict survey payload. */
 export function legacyFeedbackWire(wire: UiEventWire): UiEventWire {
   if (wire.payload.type !== "FeedbackRequested") return wire;
@@ -682,13 +728,14 @@ export function legacyFeedbackWire(wire: UiEventWire): UiEventWire {
  */
 export function uiEventWireFromRowOrNull(
   row: typeof events.$inferSelect,
-  boundFeedback = false,
+  capabilities: UiWireCapabilities = NO_UI_WIRE_CAPABILITIES,
 ): UiEventWire | null {
   if (isUiHiddenJournalEvent(row.payload)) return null;
   if (row.payload.type === "SystemInput" && !isSystemInputKind(row.payload.kind)) return null;
+  if (!uiWireAdmitsRow(row, capabilities)) return null;
   try {
     const wire = uiEventWireFromRow(row);
-    return boundFeedback ? wire : legacyFeedbackWire(wire);
+    return capabilities.boundFeedback ? wire : legacyFeedbackWire(wire);
   } catch (err) {
     console.error(
       `[ui-event-wire] Unrenderable event ${row.id} (${row.eventType}) on task ${row.taskId}:`,

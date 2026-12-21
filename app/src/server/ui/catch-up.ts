@@ -10,7 +10,10 @@ import {
   excludeInternalTaskEventsWhere,
   excludeLifecycleOnlyEventsWhere,
   isUiHiddenJournalEvent,
+  ALL_UI_WIRE_CAPABILITIES,
+  NO_UI_WIRE_CAPABILITIES,
   uiEventWireFromRowOrNull,
+  type UiWireCapabilities,
 } from "@/server/ui/event-wire";
 import { loadCollapsedReplayFilter } from "@/server/ui/event-collapse";
 import { verbosityWhere } from "@/server/ui/verbosity-sql";
@@ -314,7 +317,8 @@ const UNDELIVERED_PAGE_SIZE = 16;
  * verbosity shows and whose type can render at all means nothing to deliver.
  * Otherwise the prepared catch-up window is walked newest first, with the same
  * superseded-delta filter and wire mapper the catch-up uses, until one row maps
- * to a wire event. `WorktreeChanged` and `CommitDetected` carry both lifecycle
+ * to a wire event, under every capability a current client negotiates.
+ * `WorktreeChanged` and `CommitDetected` carry both lifecycle
  * and renderable shapes, so only the mapper can tell them apart, and a
  * presentation row the collapse filter replaced with a newer lifecycle row of
  * the same agent is never a candidate.
@@ -346,7 +350,7 @@ export async function hasUndeliveredUiEvents(db: AppDb, window: UiCatchUpWindow)
       .orderBy(desc(events.id))
       .limit(UNDELIVERED_PAGE_SIZE);
     for (const row of filterDeltaRowsSupersededByAgentMessage(page, prepared.finalized)) {
-      if (uiEventWireFromRowOrNull(row) !== null) return true;
+      if (uiEventWireFromRowOrNull(row, ALL_UI_WIRE_CAPABILITIES) !== null) return true;
     }
     const last = page.at(-1);
     if (page.length < UNDELIVERED_PAGE_SIZE || last === undefined) return false;
@@ -361,11 +365,11 @@ export async function hasUndeliveredUiEvents(db: AppDb, window: UiCatchUpWindow)
  */
 export function serializeUiEventBatch(
   rows: (typeof events.$inferSelect)[],
-  boundFeedback = false,
+  capabilities: UiWireCapabilities = NO_UI_WIRE_CAPABILITIES,
 ): string {
   const members: string[] = [];
   for (const row of rows) {
-    const wire = uiEventWireFromRowOrNull(row, boundFeedback);
+    const wire = uiEventWireFromRowOrNull(row, capabilities);
     if (wire) members.push(JSON.stringify(wire));
   }
   return `{"type":"EventBatch","events":[${members.join(",")}]}`;
