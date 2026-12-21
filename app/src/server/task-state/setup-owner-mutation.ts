@@ -241,18 +241,6 @@ export async function commitSetupTaskEditReport(
             `Task ${String(task.number)} follows PR branch ${task.codeTarget.branch}, so its base branch stays ${task.codeTarget.baseBranch}`,
           );
         }
-        const pair = editsRepository
-          ? await setupRepositoryPatch(
-              ownerTx,
-              task,
-              input,
-              input.deliverable === undefined
-                ? task.deliveryCode
-                : input.deliverable === "code"
-                  ? "required"
-                  : "not_required",
-            )
-          : null;
         if (task.goalTaskId !== null && input.baseBranch !== undefined) {
           throw new SetupTaskMutationRejectedError(
             "invalid_edit",
@@ -291,8 +279,28 @@ export async function commitSetupTaskEditReport(
             patch.baseBranch = null;
           }
         }
+        const demand = childStartDemandPatch(task, patch.userManaged);
+        // Switching a parent-managed scratch child to Code withdraws its routed
+        // start in this mutation. Check the first pin against that same demand.
+        const pair = editsRepository
+          ? await setupRepositoryPatch(
+              ownerTx,
+              demand.autoStartRequestedAt === null &&
+                task.remoteId === null &&
+                task.baseBranch === null &&
+                task.deliveryCode === "not_required"
+                ? { ...task, autoStartRequestedAt: null }
+                : task,
+              input,
+              input.deliverable === undefined
+                ? task.deliveryCode
+                : input.deliverable === "code"
+                  ? "required"
+                  : "not_required",
+            )
+          : null;
         if (pair) Object.assign(patch, pair);
-        Object.assign(patch, childStartDemandPatch(task, patch.userManaged));
+        Object.assign(patch, demand);
         if (task.codeTarget) {
           if (
             (patch.baseBranch === undefined ? task.baseBranch : patch.baseBranch) !==

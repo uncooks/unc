@@ -512,8 +512,38 @@ describe("fake GitHub ProviderOp backend", () => {
     };
   }
 
+  const pinnedStart = {
+    type: "checkStartBranch",
+    expectedRepositoryId: "7",
+    branch: "main",
+  } as const;
+  it("requires a dedicated fixture for pinned Start instead of using a legacy App operation", async () => {
+    const f = fixture();
+    expect(GITHUB_APP_OPERATION_PERMISSIONS[pinnedStart.type]).toBeNull();
+    f.backend.registerPat("ghp_fake", [7]);
+    const { envelope } = await sealTestSecret(db, "fake-github-account", "ghp_fake");
+    await expect(
+      f.backend.execute({
+        type: "ProviderOp",
+        provider: "github",
+        authScheme: "github_token",
+        repoUrl: "https://github.com/acme/api",
+        token: envelope,
+        deadlineMs: 20000,
+        op: pinnedStart,
+      }),
+    ).resolves.toMatchObject({
+      ok: false,
+      error: { message: "Pinned Start requires an explicit runtime result fixture" },
+    });
+  });
+
   it("enumerates implemented legacy GitHub operations; receipt-bearing ops use the injected forge client", () => {
-    const covered = [...OPERATION_CASES.map((entry) => entry.op.type), PAT_PROOF_OP.type];
+    const covered = [
+      ...OPERATION_CASES.map((entry) => entry.op.type),
+      PAT_PROOF_OP.type,
+      pinnedStart.type,
+    ];
     expect(covered.sort()).toEqual(
       providerOperationSchema.options
         .filter(

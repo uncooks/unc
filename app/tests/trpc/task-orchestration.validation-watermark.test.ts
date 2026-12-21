@@ -203,6 +203,7 @@ describe("validation effort watermark", () => {
     const database = await createTestDatabase();
     try {
       const scaffold = await scaffoldTask(database.db, {
+        freezeGitExecution: true,
         taskStatus: "planning",
         requirePlanApproval: false,
         coordinatorState: "idle",
@@ -266,7 +267,10 @@ describe("validation effort watermark", () => {
   it("clears the Result round and marks standing unavailable when effort off cancels automatic validation", async () => {
     const database = await createTestDatabase();
     try {
-      const scaffold = await scaffoldTask(database.db, { taskStatus: "running" });
+      const scaffold = await scaffoldTask(database.db, {
+        freezeGitExecution: true,
+        taskStatus: "running",
+      });
       await makeWorkerValidator(database.db, scaffold.workerRoleId);
       await database.db
         .update(tasks)
@@ -333,7 +337,10 @@ describe("validation effort watermark", () => {
   it("captures a project-wide cutoff for effort off and admits a later manual carried finding", async () => {
     const database = await createTestDatabase();
     try {
-      const scaffold = await scaffoldTask(database.db, { taskStatus: "running" });
+      const scaffold = await scaffoldTask(database.db, {
+        freezeGitExecution: true,
+        taskStatus: "running",
+      });
       if (!scaffold.worker) throw new Error("watermark validator missing");
       await makeWorkerValidator(database.db, scaffold.workerRoleId);
       await database.db
@@ -416,7 +423,10 @@ describe("validation effort watermark", () => {
   it("captures the same project-wide cutoff for standalone cancellation", async () => {
     const database = await createTestDatabase();
     try {
-      const scaffold = await scaffoldTask(database.db, { taskStatus: "running" });
+      const scaffold = await scaffoldTask(database.db, {
+        freezeGitExecution: true,
+        taskStatus: "running",
+      });
       if (!scaffold.worker) throw new Error("watermark validator missing");
       await makeWorkerValidator(database.db, scaffold.workerRoleId);
       await database.db
@@ -489,7 +499,10 @@ describe("validation effort watermark", () => {
   it("non-off to off captures the highest number and cancels only the automatic live round", async () => {
     const database = await createTestDatabase();
     try {
-      const scaffold = await scaffoldTask(database.db, { taskStatus: "planning" });
+      const scaffold = await scaffoldTask(database.db, {
+        freezeGitExecution: true,
+        taskStatus: "planning",
+      });
       await database.db
         .update(roles)
         .set({ isValidator: true })
@@ -594,7 +607,10 @@ describe("validation effort watermark", () => {
   it("off to off retains the cutoff after later allocation, while off to non-off clears it", async () => {
     const database = await createTestDatabase();
     try {
-      const scaffold = await scaffoldTask(database.db, { taskStatus: "running" });
+      const scaffold = await scaffoldTask(database.db, {
+        freezeGitExecution: true,
+        taskStatus: "running",
+      });
       await database.db
         .update(roles)
         .set({ isValidator: true })
@@ -648,8 +664,14 @@ describe("validation effort watermark", () => {
   it("changing a goal child effort leaves the goal's per-workflow policy owned by the goal", async () => {
     const database = await createTestDatabase();
     try {
-      const goal = await scaffoldTask(database.db, { taskStatus: "running" });
-      const child = await scaffoldTask(database.db, { taskStatus: "running" });
+      const goal = await scaffoldTask(database.db, {
+        freezeGitExecution: true,
+        taskStatus: "running",
+      });
+      const child = await scaffoldTask(database.db, {
+        freezeGitExecution: true,
+        taskStatus: "running",
+      });
       await updateTaskPolicy(database.db, goal.taskId, {
         kind: "goal",
         goalChildValidationEffort: { [child.workflowId]: "full" },

@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { approvePlanAndRelease } from "@/server/engine/plan";
 import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
@@ -648,6 +649,7 @@ describe("execution pause command ownership", () => {
       const id = ulid();
       await createTaskWithLifecycle(f.db, {
         task: withTaskExecutionPolicy({
+          ...(options.parent ? await fixtureCodePin(f.db, f.projectId) : {}),
           id,
           projectId: f.projectId,
           number: number++,

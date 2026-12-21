@@ -82,7 +82,10 @@ describe("validator completion over JSON-RPC", () => {
           taskNumber: 82_101 + index,
           taskSlug: slug,
         });
-        const topology = await createValidatorTopology(db, task, { count: 1 });
+        const topology = await createValidatorTopology(db, task, {
+          freezeExecution: true,
+          count: 1,
+        });
         const validator = topology.validators[0];
         if (!validator) throw new Error("missing scoped validator");
         const target = await seedSubmittedResultV2(db, task.taskId);
@@ -124,7 +127,7 @@ describe("validator completion over JSON-RPC", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const task = await scaffoldTask(db);
-      const topology = await createValidatorTopology(db, task, { count: 1 });
+      const topology = await createValidatorTopology(db, task, { freezeExecution: true, count: 1 });
       const reviewer = topology.validators[0];
       if (!reviewer) throw new Error("missing reviewer");
       const target = await seedSubmittedResultV2(db, task.taskId);
@@ -221,7 +224,7 @@ describe("validator completion over JSON-RPC", () => {
         projectId: goal.projectId,
         goalTaskId: goal.taskId,
       });
-      const topology = await createValidatorTopology(db, goal, { count: 1 });
+      const topology = await createValidatorTopology(db, goal, { freezeExecution: true, count: 1 });
       const reviewer = topology.validators[0];
       if (!reviewer) throw new Error("missing reviewer");
       const runtime = await createTestRuntime(db, {
@@ -443,7 +446,7 @@ describe("validator completion over JSON-RPC", () => {
         "Assigned Plan body",
         { commandId: "plan", currentPlanId: null },
       );
-      const topology = await createValidatorTopology(db, task, { count: 1 });
+      const topology = await createValidatorTopology(db, task, { freezeExecution: true, count: 1 });
       const reviewer = topology.validators[0];
       if (!reviewer) throw new Error("missing reviewer");
       const runtime = await createTestRuntime(db, {

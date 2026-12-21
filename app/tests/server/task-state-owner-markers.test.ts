@@ -1,7 +1,7 @@
 import { spendCoordinatorReviewDream, updateTaskPolicy } from "../helpers/fixtures";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   agents,
   artifacts,
@@ -81,6 +81,7 @@ describe("task-state owner markers", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const fixture = await scaffoldTask(db, {
+        freezeGitExecution: true,
         taskStatus: "planning",
         requirePlanApproval: true,
       });
@@ -119,6 +120,7 @@ describe("task-state owner markers", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const fixture = await scaffoldTask(db, {
+          freezeGitExecution: true,
           taskStatus: kind === "plan" ? "planning" : "running",
           requirePlanApproval: kind === "plan",
         });
@@ -165,14 +167,21 @@ describe("task-state owner markers", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const fixture = await scaffoldTask(db, {
+        freezeGitExecution: true,
         coordinatorState: "working",
         workerState: "working",
       });
       await makeValidator(db, fixture);
       await updateTaskPolicy(db, fixture.taskId, {
         validationEffort: "light",
-        deliveryCode: "not_required",
+        deliveryCode: "required",
       });
+      const { createTestRuntime, connectTestRuntime } = await import("../helpers/runtime-fixtures");
+      const { runtimeId } = await createTestRuntime(db, { accountId: fixture.accountId });
+      await connectTestRuntime(db, runtimeId);
+      await db.update(agents).set({ runtimeId }).where(eq(agents.taskId, fixture.taskId));
+      const { connectResultProbeRuntime } = await import("../helpers/result-probe-runtime");
+      await connectResultProbeRuntime(db, fixture.coordinator.id);
       await seedCommit(db, fixture, "b".repeat(40));
       await spendCoordinatorReviewDream(db, fixture);
 
@@ -206,6 +215,7 @@ describe("task-state owner markers", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const fixture = await scaffoldTask(db, {
+        freezeGitExecution: true,
         coordinatorState: "working",
         workerState: "working",
       });
@@ -225,6 +235,7 @@ describe("task-state owner markers", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const fixture = await scaffoldTask(db, {
+          freezeGitExecution: true,
           taskStatus: "running",
           coordinatorState: "unknown",
           withWorker: false,
@@ -266,6 +277,7 @@ describe("task-state owner markers", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const fixture = await scaffoldTask(db, {
+        freezeGitExecution: true,
         taskStatus: "running",
         coordinatorState: "unknown",
         withWorker: false,
@@ -332,10 +344,12 @@ describe("task-state owner markers", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const success = await scaffoldTask(db, {
+        freezeGitExecution: true,
         coordinatorState: "unknown",
         workerState: "unknown",
       });
       const failed = await scaffoldTask(db, {
+        freezeGitExecution: true,
         coordinatorState: "unknown",
         workerState: "unknown",
       });
@@ -435,4 +449,13 @@ describe("task-state owner markers", () => {
       await destroyTestDatabase(pglite);
     }
   });
+});
+vi.mock("@/server/runtime/commands", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
+  const { answerResultProbe } = await import("../helpers/result-probe-runtime");
+  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
+  return {
+    ...actual,
+    sendRuntimeCommand: checkedRuntimeCommandMock(answerResultProbe(actual.sendRuntimeCommand)),
+  };
 });

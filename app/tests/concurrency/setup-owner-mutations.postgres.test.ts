@@ -1,3 +1,4 @@
+import { mockFixtureGitStart } from "../helpers/verified-git-execution";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { fullGitShaSchema } from "@/server/db/json-types";
@@ -6,6 +7,7 @@ import { readProjectDefaultExecutionRepository } from "@/server/git/task-reposit
 import {
   attachTestRemote,
   insertPendingEffect,
+  seedWorkingAgentsWithLifecycle,
   loadBaselineLifecycleEvent,
 } from "../helpers/postgres-task-state";
 import { taskRouter } from "@/server/trpc/routers/task";
@@ -128,11 +130,13 @@ describePostgres("setup task owner mutation authority", () => {
     const runtime = await createTestRuntime(seeder.db, {
       accountId: scaffold.accountId,
     });
-    if (workspace === "answer")
+    if (workspace === "answer") {
+      await updateTaskPolicy(seeder.db, scaffold.taskId, { deliveryCode: "not_required" });
       await seeder.db
         .update(agents)
         .set({ executionRepo: { kind: "scratch", projectId: scaffold.projectId, readOnly: false } })
         .where(eq(agents.id, scaffold.coordinator.id));
+    }
     // Keep queue ownership in the first-start fixture.
 
     const [task] = await seeder.db.select().from(tasks).where(eq(tasks.id, scaffold.taskId));
@@ -201,11 +205,11 @@ describePostgres("setup task owner mutation authority", () => {
   }
 
   it("pins concurrent creates at their project lock and replays the original draft after retirement", async () => {
-    const fixture = await scaffoldTask(seeder.db, { taskStatus: "created" });
+    const fixture = await scaffoldTask(seeder.db, { taskStatus: "created", repository: false });
     const { projectId, userId, workflowId } = fixture;
     const origin = await attachTestRemote(seeder, fixture);
     const second = await attachTestRemote(seeder, fixture, "other", "release/stable");
-    await seeder.query("DELETE FROM secrets WHERE scope_id=$1", [projectId]);
+    await seedPinnedGithubCredential(seeder.db, fixture.accountId, [origin, second]);
     const browser = (session: PostgresSession) =>
       taskRouter.createCaller({
         db: session.db,
@@ -275,14 +279,14 @@ describePostgres("setup task owner mutation authority", () => {
     await expect(caller.createQuick({ ...input, remoteId: origin.id })).rejects.toThrow(
       "unavailable",
     );
-    const foreign = await scaffoldTask(seeder.db, { taskStatus: "created" });
+    const foreign = await scaffoldTask(seeder.db, { taskStatus: "created", repository: false });
     await expect(
       caller.createQuick({ ...input, remoteId: (await attachTestRemote(seeder, foreign)).id }),
     ).rejects.toThrow("unavailable");
   });
 
   it("drops PR Other and local goal checkout authority on standalone clones", async () => {
-    const fixture = await scaffoldTask(seeder.db, { taskStatus: "created" });
+    const fixture = await scaffoldTask(seeder.db, { taskStatus: "created", repository: false });
     const { projectId, userId, workflowId } = fixture;
     const caller = taskRouter.createCaller({
       db: seeder.db,
@@ -316,13 +320,12 @@ describePostgres("setup task owner mutation authority", () => {
     await seeder.query("UPDATE tasks SET kind='goal',base_branch='main' WHERE id=$1", [
       fixture.taskId,
     ]);
-    const legacy = await duplicateChild(199, null);
-    expect(await saved(legacy.id)).toMatchObject({
-      remoteId: null,
-      baseBranch: "local/only",
-      goalTaskId: null,
-      parentTaskId: null,
-    });
+    await expect(duplicateChild(199, null)).rejects.toThrow(
+      "Task repository or base branch is unavailable",
+    );
+    expect(
+      await seeder.query("SELECT id FROM tasks WHERE project_id=$1 AND number=199", [projectId]),
+    ).toEqual([]);
 
     await attachTestRemote(seeder, fixture);
     const remote = await attachTestRemote(seeder, fixture, "other", "ordinary/base");
@@ -370,11 +373,11 @@ describePostgres("setup task owner mutation authority", () => {
   });
 
   it("saves Type and repository together with a locked card revision", async () => {
-    const fixture = await scaffoldTask(seeder.db, { taskStatus: "created" });
+    const fixture = await scaffoldTask(seeder.db, { taskStatus: "created", repository: false });
     const { projectId, userId, workflowId } = fixture;
     const origin = await attachTestRemote(seeder, fixture);
     const second = await attachTestRemote(seeder, fixture, "other", "v2/main");
-    await seeder.query("DELETE FROM secrets WHERE scope_id=$1", [projectId]);
+    await seedPinnedGithubCredential(seeder.db, fixture.accountId, [origin, second]);
     const caller = taskRouter.createCaller({
       db: seeder.db,
       session: { user: { id: userId }, session: {} },
@@ -444,17 +447,52 @@ describePostgres("setup task owner mutation authority", () => {
     });
     expect((await saved(row.id)).autoStartRequestedAt).toBeInstanceOf(Date);
     const lifecycleEventId = await loadBaselineLifecycleEvent(seeder, row.id);
+    const owners = await seedWorkingAgentsWithLifecycle(seeder, {
+      taskId: row.id,
+      runtimeId,
+      roleId: fixture.coordinatorRoleId,
+      count: 2,
+      pidBase: 200,
+      namePrefix: "waiting",
+    });
     const ids = [];
-    for (const kind of ["runtime_spawn", "runtime_wake", "base_branch_provision"] as const)
-      ids.push(
-        await insertPendingEffect(seeder, {
-          kind,
-          target: kind,
-          taskId: row.id,
-          lifecycleEventId,
-          agentId: kind === "runtime_wake" ? "8" : "7",
-        }),
-      );
+    for (const [index, kind] of (
+      ["runtime_spawn", "runtime_wake", "base_branch_provision"] as const
+    ).entries()) {
+      const owner = owners[index];
+      const id = await insertPendingEffect(seeder, {
+        kind,
+        target: kind,
+        taskId: row.id,
+        lifecycleEventId,
+        runtimeId,
+        agentId: owner && String(owner.id),
+        executionGeneration: owner?.executionGeneration,
+      });
+      if (kind === "base_branch_provision") {
+        await seeder.db
+          .update(taskEffects)
+          .set({
+            payload: {
+              projectId,
+              branch: "trunk",
+              defaultBranch: origin.defaultBranch,
+              repoUrl: origin.repoUrl,
+              bound: {
+                remoteId: origin.id,
+                repositoryOwner: {
+                  provider: "github",
+                  forgeOrigin: origin.origin,
+                  repositoryId: origin.forgeRepoId,
+                },
+                intentEventId: lifecycleEventId,
+              },
+            },
+          })
+          .where(eq(taskEffects.id, id));
+      }
+      ids.push(id);
+    }
     expect(await claimEffects(seeder.db, { effectIds: ids, limit: 3 })).toEqual([]);
     expect(
       await seeder.query(
@@ -467,25 +505,28 @@ describePostgres("setup task owner mutation authority", () => {
   it.each(["code", "answer", "branch"] as const)(
     "rejects a stale start after a %s edit",
     async (change) => {
-      const f = await seedRaceFixture("stale", change === "code" ? "answer" : "code");
+      await mockFixtureGitStart();
+      const f = await seedConvertedStart("main", undefined, false, true);
       if (change === "code")
         await updateTaskPolicy(seeder.db, f.task.id, { deliveryCode: "not_required" });
       const starter = await env.session("stale " + change);
       const task = await saved(f.task.id);
       await expect(
-        startTask(
+        startConverted(
           starter,
           { ...f, task },
           {
-            afterPromptPreparation: async () => {
-              await commitSetupTaskEdit(seeder.db, {
-                projectId: f.projectId,
-                taskId: task.id,
-
-                ...(change === "branch"
-                  ? { baseBranch: "different/base" }
-                  : { deliverable: change }),
-              });
+            hooks: {
+              afterPromptPreparation: async () => {
+                await commitSetupTaskEdit(seeder.db, {
+                  projectId: task.projectId,
+                  taskId: task.id,
+                  expectedCardChangeSeq: task.cardChangeSeq ?? undefined,
+                  ...(change === "branch"
+                    ? { baseBranch: "different/base" }
+                    : { deliverable: change }),
+                });
+              },
             },
           },
         ),
@@ -699,7 +740,7 @@ describePostgres("setup task owner mutation authority", () => {
       });
       expect(await runEffectSweep(seeder.db, sweep)).toMatchObject({ claimed: 1 });
       expect(sent.mock.calls).toMatchObject(
-        ["branch_rules", "checkBranch"].map((type) => [
+        ["checkBranch"].map((type) => [
           capableId,
           {
             type: "ProviderOp",
@@ -767,10 +808,17 @@ describePostgres("setup task owner mutation authority", () => {
         async (...args) => {
           const ack = await acceptRuntimeCommand(...args);
           const command = args[1];
-          if (command.type === "ProviderOp" && command.op.type === "checkBranch")
-            return { ...ack, result: { ok: true, value: { exists: true } } };
-          if (command.type === "ProviderOp" && command.op.type === "branch_rules")
-            return { ...ack, result: { ok: true, value: { requiresSignedCommits: false } } };
+          if (command.type === "ProviderOp" && command.op.type === "checkStartBranch")
+            return {
+              ...ack,
+              result: {
+                ok: true,
+                value: {
+                  signing: { ok: true, value: { requiresSignedCommits: false } },
+                  existence: { ok: true, value: { exists: true } },
+                },
+              },
+            };
           return ack;
         },
       );
@@ -779,7 +827,7 @@ describePostgres("setup task owner mutation authority", () => {
       let drained: Promise<void> | undefined;
       let edited: Promise<void> | undefined;
       try {
-        const fixture = await seedConvertedStart();
+        const fixture = await seedConvertedStart("other/main", undefined, false, true);
         const { f, a, b, task } = fixture;
         const starter = await env.session("converted setup starter");
         const editor = await env.session("converted setup editor");
@@ -1144,17 +1192,7 @@ describePostgres("setup task owner mutation authority", () => {
 
   it("blocks pinned start before prompt preparation", async () => {
     const f = await seedRaceFixture("pinned");
-    const remote = await attachTestRemote(seeder, {
-      accountId:
-        (
-          await seeder.query<{ account_id: string }>(
-            "SELECT account_id FROM projects WHERE id=$1",
-            [f.projectId],
-          )
-        )[0]?.account_id ?? "",
-      projectId: f.projectId,
-    });
-    await seeder.query("UPDATE tasks SET remote_id=$2 WHERE id=$1", [f.task.id, remote.id]);
+    await seeder.query("UPDATE tasks SET base_branch=NULL WHERE id=$1", [f.task.id]);
     await expect(
       startTask(
         seeder,
@@ -1165,11 +1203,11 @@ describePostgres("setup task owner mutation authority", () => {
           },
         },
       ),
-    ).rejects.toThrow("upgraded Git");
+    ).rejects.toThrow("Task repository or base branch is unavailable");
   });
 
   it("keeps historical-only projects scratch, including advisory linked checkouts", async () => {
-    const fixture = await scaffoldTask(seeder.db, { taskStatus: "created" });
+    const fixture = await scaffoldTask(seeder.db, { taskStatus: "created", repository: false });
     const { projectId, userId, workflowId } = fixture;
     const browser = taskRouter.createCaller({
       db: seeder.db,
@@ -1177,8 +1215,13 @@ describePostgres("setup task owner mutation authority", () => {
     } as never);
     const scalar = { projectId, workflowId, brief: "Scalar draft", draftId: crypto.randomUUID() };
     const original = await browser.createQuick(scalar);
-    expect(await saved(original.id)).toMatchObject({ remoteId: null, deliveryCode: "required" });
+    expect(await saved(original.id)).toMatchObject({
+      remoteId: null,
+      baseBranch: null,
+      deliveryCode: "not_required",
+    });
     const remote = await attachTestRemote(seeder, fixture);
+    await seedPinnedGithubCredential(seeder.db, fixture.accountId, [remote]);
     const input = { projectId, workflowId, brief: "Converted draft", draftId: crypto.randomUUID() };
     const draft = await browser.createQuick(input);
     await seeder.query("UPDATE tasks SET base_branch=NULL WHERE id=$1", [draft.id]);
@@ -1234,6 +1277,7 @@ describePostgres("setup task owner mutation authority", () => {
     kind: "edit",
     mcpRole: "manager" | "coordinator" = "manager",
   ): Promise<void> {
+    await mockFixtureGitStart();
     const fixture = await seedRaceFixture(`${kind}-first`);
     const editor = await env.session(`${kind}-first-editor`);
     const starter = await env.session(`${kind}-first-starter`);
@@ -1285,6 +1329,7 @@ describePostgres("setup task owner mutation authority", () => {
     kind: "edit",
     mcpRole: "manager" | "coordinator" = "coordinator",
   ): Promise<void> {
+    await mockFixtureGitStart();
     const fixture = await seedRaceFixture(`start-first-${kind}`);
     const starter = await env.session(`start-first-${kind}-starter`);
     const editor = await env.session(`start-first-${kind}-editor`);

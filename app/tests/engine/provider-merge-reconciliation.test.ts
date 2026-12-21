@@ -1,3 +1,4 @@
+import type { Tx } from "@/server/task-state/tx";
 import { handleRepositoryLineageProbe } from "@/server/engine/results/repository-lineage-probe";
 import { insertChildAdmission } from "@/server/engine/child-admissions";
 import { mcpAcceptCollabChild } from "@/server/engine/collab-child-tools";
@@ -137,6 +138,7 @@ import {
 import {
   handleProviderMergeReconcileEffect,
   loadCurrentPublicationIntent,
+  settleMemberMergeFromProviderReview,
 } from "@/server/engine/results/provider-merge-reconciliation";
 import { ingestProviderTerminalEvent } from "@/server/engine/results/provider-terminal";
 import { readTaskExecutionRepository } from "@/server/git/task-repository";
@@ -200,10 +202,7 @@ import {
 } from "../helpers/validation-v2-schema";
 import { settleReservedMemberMerge as acceptAndMergeResult } from "../helpers/member-merge";
 import { claimDueRows, completeDueRow } from "@/server/scheduler/due-work";
-import {
-  createProviderMergeBindingRepairJob,
-  providerMergeRepairColumns,
-} from "@/server/scheduler/due-work-jobs";
+import { providerMergeRepairColumns } from "@/server/scheduler/due-work-jobs";
 import { armProviderMergeRepair } from "@/server/scheduler/due-work-producers";
 import { failEffect, killEffect } from "@/server/task-state/effects/lease";
 import { rollbackBeforeCommit } from "../helpers/rollback-before-commit";
@@ -680,7 +679,11 @@ function terminal(
   } as const;
 }
 
-type TerminalFixtureProject = Awaited<ReturnType<typeof seedPublishedResult>>["project"];
+type TerminalFixtureProject = Awaited<ReturnType<typeof seedPublishedResult>>["project"] & {
+  /** Historical Archive receipts can predate the optional request witness. */
+  historicalArchive?: boolean;
+  artifactId?: string;
+};
 
 async function terminalIngressWitness(
   db: AppDb,
@@ -717,27 +720,53 @@ async function terminalIngressWitness(
         sql`${forgeSelfOperations.prEvidence} #>> '{request,id}' = ${designation.providerPullRequestId}`,
       ),
     );
-  const deliveryId = "provider-status:poll:" + input.deliveryId;
+  // A poll only settles its designated head. Advanced heads require an
+  // explicit participant Archive and a journal-bound lineage check.
+  const advance =
+    input.eventKind === "pull_request_merged" &&
+    (input.eventPayload.terminalHeadSha !== designation.submittedHeadSha ||
+      designation.createdAt > new Date(input.eventPayload.occurredAt));
+  const deliveryId = advance
+    ? `provider-status:archive:${task.id}:${input.deliveryId}`
+    : "provider-status:poll:" + input.deliveryId;
+  const pin = {
+    repository,
+    request: {
+      url: designation.providerPullRequestUrl,
+      baseBranch: designation.baseBranch,
+      journalId: must(journal, "missing publication journal").id,
+    },
+    assertRequestEvidence: async (tx: Tx) => {
+      const [current] = await tx
+        .select()
+        .from(resultAttemptPublications)
+        .where(eq(resultAttemptPublications.id, designation.id));
+      expect(current).toEqual(designation);
+    },
+  };
   return {
-    input: { ...input, deliveryId, exactTaskId: task.id },
-    options: {
-      pollTaskPin: {
-        repository,
-        request: {
-          url: designation.providerPullRequestUrl,
-          baseBranch: designation.baseBranch,
-          journalId: must(journal, "missing publication journal").id,
+    input: {
+      ...input,
+      deliveryId,
+      exactTaskId: task.id,
+      ...(advance ? { participantUserId: must(task.createdBy, "missing archive actor") } : {}),
+    },
+    options: advance
+      ? {
+          archiveTaskPin: project.historicalArchive
+            ? { repository, assertRequestEvidence: pin.assertRequestEvidence }
+            : pin,
+        }
+      : {
+          pollTaskPin: {
+            ...pin,
+            poll: {
+              deliveryId,
+              artifactId: project.artifactId ?? null,
+              designationId: designation.id,
+            },
+          },
         },
-        poll: { deliveryId, artifactId: null, designationId: designation.id },
-        assertRequestEvidence: async (tx) => {
-          const [current] = await tx
-            .select()
-            .from(resultAttemptPublications)
-            .where(eq(resultAttemptPublications.id, designation.id));
-          expect(current).toEqual(designation);
-        },
-      },
-    } satisfies NonNullable<Parameters<typeof ingestProviderTerminalEvent>[2]>,
   };
 }
 
@@ -777,6 +806,7 @@ async function handleInboxPrEvent(
   db: AppDb,
   f: Awaited<ReturnType<typeof seedPublishedResult>>,
   event: Omit<ReturnType<typeof terminal>, "occurredAt"> & { occurredAt: string },
+  holdForPoll = false,
 ) {
   const existing = await db
     .select()
@@ -865,6 +895,7 @@ async function handleInboxPrEvent(
     ).jobs.find((lane) => lane.name === "forge-pinned-delivery"),
     "missing request lane",
   );
+  if (holdForPoll) return job;
   const status = vi.spyOn(RuntimeGitProvider.prototype, "getPullRequestStatus").mockResolvedValue({
     id: event.providerPullRequestId,
     number: event.prNumber,
@@ -906,6 +937,7 @@ async function handleInboxPrEvent(
   } finally {
     status.mockRestore();
   }
+  return job;
 }
 
 /** A same-project goal child whose PR artifact still carries an older head than the live PR. */
@@ -924,14 +956,15 @@ async function seedGoalChildPublishedResult(db: AppDb, n: number) {
     goalTaskId: goal.taskId,
     relatedTaskId: goal.taskId,
   });
-  await insertStalePrArtifact(db, f, 5100 + n);
+  await insertPrArtifact(db, f, 5100 + n, "0".repeat(40));
   return { ...f, goal };
 }
 
-async function insertStalePrArtifact(
+async function insertPrArtifact(
   db: AppDb,
   f: Awaited<ReturnType<typeof seedPublishedResult>>,
   prNumber: number,
+  headSha: string,
 ) {
   await db.insert(artifacts).values({
     ...(await allocateProjectArtifactSerial(db, f.seeded.taskId)),
@@ -946,7 +979,7 @@ async function insertStalePrArtifact(
       repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
       providerId: f.providerPullRequestId,
       headBranch: f.branch,
-      headSha: "0".repeat(40),
+      headSha,
       providerTargetBranch: "main",
     },
   });
@@ -1102,6 +1135,8 @@ async function seedRecordedPostmergeRepair(db: AppDb) {
     state: "merged" as const,
     webUrl: "https://github.com/o/r/pull/5123",
     targetBranch: "main",
+    sourceRepositoryId: "7",
+    targetRepositoryId: "7",
     mergeable: true,
     headBranch: f.branch,
     headSha: f.submittedHeadSha,
@@ -1721,6 +1756,8 @@ describe("provider receipt Result reconciliation", () => {
           state: "open" as const,
           webUrl: "https://github.com/o/r/pull/5223",
           targetBranch: "main",
+          sourceRepositoryId: "7",
+          targetRepositoryId: "7",
           mergeable: true,
           headBranch: f.branch,
           headSha: f.submittedHeadSha,
@@ -2137,82 +2174,95 @@ describe("provider receipt Result reconciliation", () => {
     }
   });
 
-  it("binding repair reports retryable provider failure and consumes ineligible demand", async () => {
+  it("reports retryable provider failure at the pinned poll and consumes ineligible repair demand", async () => {
     const { db, pglite } = await createTestDatabase();
+    const status = vi
+      .spyOn(RuntimeGitProvider.prototype, "getPullRequestStatus")
+      .mockRejectedValue(new Error("provider unavailable"));
     try {
       const first = await seedPublishedResult(db, 90);
-      const current = await addUnpublishedCurrentAttempt(db, first, {
-        submittedHeadSha: "7".repeat(40),
+      const job = must(
+        await handleInboxPrEvent(db, first, terminal(first, "merged"), true),
+        "missing poll",
+      );
+      await db
+        .update(integrationInboxDeliveries)
+        .set({ dueAt: new Date(0) })
+        .where(eq(integrationInboxDeliveries.machineKind, "request"));
+      const [claim] = await job.claim(db, { limit: 1 });
+      const log = vi.fn();
+      const outcome = await executeDueWorkItem(job, must(claim, "missing claim"), log);
+
+      expect(outcome).toMatchObject({
+        retryable: "Internal server error",
+        error: { errors: [{ message: "provider unavailable" }] },
+      });
+      expect(log).toHaveBeenCalledWith(
+        expect.objectContaining({
+          errors: [expect.objectContaining({ message: "provider unavailable" })],
+        }),
+      );
+      expect(status).toHaveBeenCalledOnce();
+      expect(await db.select().from(providerEventReceipts)).toHaveLength(0);
+      const [retry] = await db
+        .select()
+        .from(integrationInboxDeliveries)
+        .where(eq(integrationInboxDeliveries.machineKind, "request"));
+      expect(retry).toMatchObject({ status: "pending", claimToken: null });
+      expect(retry?.dueAt).toBeInstanceOf(Date);
+      expect(await runProviderMergeBindingRepair(db, "missing-receipt", { log })).toEqual({
+        next: null,
+      });
+      const stale = await seedPublishedResult(db, 93);
+      const current = await addUnpublishedCurrentAttempt(db, stale, {
+        submittedHeadSha: stale.submittedHeadSha,
         stage: "intent",
       });
-      await handleInboxPrEvent(db, first, terminal(first, "merged", current.submittedHeadSha));
-      await restoreStaleBindingOpenResult(db, current);
+      await stalePoll(db, stale);
+      const [receipt] = await db
+        .select()
+        .from(providerEventReceipts)
+        .where(eq(providerEventReceipts.taskId, stale.seeded.taskId));
+      if (!receipt?.repairDueAt) throw new Error("Missing repair demand");
       await db
         .update(taskEffects)
         .set({ resultPublishStage: "pr_lookup" })
         .where(eq(taskEffects.id, current.publicationEffectId));
-      const [receipt] = await db
-        .select()
-        .from(providerEventReceipts)
-        .where(eq(providerEventReceipts.taskId, first.seeded.taskId));
-      if (!receipt) throw new Error("receipt missing");
-      expect(receipt.repairDueAt).not.toBeNull();
-      const now = new Date("2030-01-01T10:00:00Z");
-      const log = vi.fn();
-      const getPullRequestStatus = vi.fn().mockRejectedValue(new Error("provider unavailable"));
-      vi.mocked(pinnedProvider).mockReturnValue({ getPullRequestStatus } as never);
-      expect(await runProviderMergeBindingRepair(db, receipt.id, { now, log })).toMatchObject({
-        retryable: "Internal server error",
-        external: {
-          admission: { key: { workKind: "forge_binding_repair:getPullRequest" } },
-          failure: { disposition: "unknown" },
-        },
-      });
-      expect(log).toHaveBeenCalledWith(expect.stringContaining("provider unavailable"));
-      expect(getPullRequestStatus).toHaveBeenCalledOnce();
       await db
         .update(taskResults)
         .set({ state: "cancelled" })
         .where(eq(taskResults.id, current.attempt.resultId));
-      expect(await runProviderMergeBindingRepair(db, receipt.id, { now, log })).toMatchObject({
-        next: null,
-      });
-      expect(
-        await runProviderMergeBindingRepair(db, "missing-receipt", { now, log }),
-      ).toMatchObject({ next: null });
-      expect(getPullRequestStatus).toHaveBeenCalledOnce();
+      expect(await runProviderMergeBindingRepair(db, receipt.id, { log })).toEqual({ next: null });
+      expect(await db.select().from(providerEventReceipts)).toHaveLength(1);
+      expect(status).toHaveBeenCalledOnce();
     } finally {
+      status.mockRestore();
       await destroyTestDatabase(pglite);
     }
   });
 
-  it("binding repair waits for a sleeping serving runtime and charges no attempt for an absent one", async () => {
+  it("holds the pinned poll for a sleeping serving runtime and charges no attempt for an absent one", async () => {
     const { db, pglite } = await createTestDatabase();
+    const status = vi
+      .spyOn(RuntimeGitProvider.prototype, "getPullRequestStatus")
+      .mockRejectedValue(new RuntimeRequiredError());
     try {
       const first = await seedPublishedResult(db, 92);
-      const current = await addUnpublishedCurrentAttempt(db, first, {
-        submittedHeadSha: "8".repeat(40),
-        stage: "intent",
-      });
-      await handleInboxPrEvent(db, first, terminal(first, "merged", current.submittedHeadSha));
-      await restoreStaleBindingOpenResult(db, current);
-      await db
-        .update(taskEffects)
-        .set({ resultPublishStage: "pr_lookup" })
-        .where(eq(taskEffects.id, current.publicationEffectId));
-      const [receipt] = await db
+      const job = must(
+        await handleInboxPrEvent(db, first, terminal(first, "merged"), true),
+        "missing poll",
+      );
+      const [agent] = await db
         .select()
-        .from(providerEventReceipts)
-        .where(eq(providerEventReceipts.taskId, first.seeded.taskId));
-      if (!receipt?.repairDueAt) throw new Error("repair demand missing");
-      const [coordinator] = await db
-        .select({ runtimeId: agents.runtimeId })
         .from(agents)
         .where(eq(agents.id, first.seeded.coordinator.id));
-      const runtimeId = coordinator?.runtimeId ?? "";
+      const runtimeId = must(agent?.runtimeId, "missing runtime");
       await db.update(runtimes).set({ status: "idle" }).where(eq(runtimes.id, runtimeId));
-      const now = new Date(receipt.repairDueAt.getTime() + 1000);
-      const job = createProviderMergeBindingRepairJob(db);
+      await db
+        .update(integrationInboxDeliveries)
+        .set({ dueAt: new Date(0) })
+        .where(eq(integrationInboxDeliveries.machineKind, "request"));
+      const now = new Date();
       expect(await job.claim(db, { limit: 1, now })).toEqual([]);
       expect(
         (
@@ -2222,17 +2272,27 @@ describe("provider receipt Result reconciliation", () => {
         ).rows[0]?.due,
       ).toBe(true);
       await connectTestRuntime(db, runtimeId, { now });
-      expect(await job.claim(db, { limit: 1, now })).toHaveLength(1);
+      const claims = await job.claim(db, { limit: 1, now });
+      expect(claims).toHaveLength(1);
       const log = vi.fn();
-      vi.mocked(pinnedProvider).mockReturnValue({
-        getPullRequestStatus: vi.fn().mockRejectedValue(new RuntimeRequiredError()),
-      } as never);
-      expect(await runProviderMergeBindingRepair(db, receipt.id, { now, log })).toEqual({
-        next: new Date(now.getTime() + 5000),
-        preserveRetry: true,
+      expect(await executeDueWorkItem(job, must(claims[0], "missing claim"), log)).toEqual({
+        next: null,
       });
       expect(log).not.toHaveBeenCalled();
+      expect(status).toHaveBeenCalledOnce();
+      const [retry] = await db
+        .select()
+        .from(integrationInboxDeliveries)
+        .where(eq(integrationInboxDeliveries.machineKind, "request"));
+      expect(retry).toMatchObject({
+        status: "pending",
+        claimToken: null,
+        retryAttempts: 0,
+      });
+      expect(retry?.dueAt).toBeInstanceOf(Date);
+      expect(await job.claim(db, { limit: 1 })).toHaveLength(1);
     } finally {
+      status.mockRestore();
       await destroyTestDatabase(pglite);
     }
   });
@@ -2433,10 +2493,12 @@ describe("provider receipt Result reconciliation", () => {
           submittedHeadSha: "8".repeat(40),
           stage: "intent",
         });
+        mockAncestryFor(first.submittedHeadSha, current.submittedHeadSha);
         await applyProviderPrTerminal(
           first.project,
           terminal(first, "merged", current.submittedHeadSha),
         );
+        await finishLineage(db, first.seeded.taskId);
         const [receipt] = await db
           .select()
           .from(providerEventReceipts)
@@ -2591,10 +2653,30 @@ describe("provider receipt Result reconciliation", () => {
         expect(await runProviderMergeBindingRepair(db, receipt.id)).toMatchObject({ next: null });
 
         await runEffectSweep(db, { effectIds: [effect.id], limit: 1 });
-        expect(await readReceipt()).toMatchObject({
-          resolution: "matched",
-          resultPublicationId: f.publicationId,
-        });
+        // A poll closes the task without reviewing an unmerged Result.
+        expect(await readReceipt()).toMatchObject(
+          action === "merged"
+            ? {
+                resolution: "matched",
+                resultPublicationId: f.publicationId,
+              }
+            : { resolution: "unmatched", resultPublicationId: null },
+        );
+        expect(
+          (await db.select().from(taskEffects).where(eq(taskEffects.id, effect.id)))[0]?.state,
+        ).toBe("succeeded");
+        const reviews = await db
+          .select()
+          .from(resultReviews)
+          .where(eq(resultReviews.providerEventReceiptId, receipt.id));
+        if (action === "closed") {
+          expect(reviews).toEqual([]);
+          expect(
+            (await db.select().from(taskStates).where(eq(taskStates.taskId, f.seeded.taskId)))[0]
+              ?.closureCause,
+          ).toBe("pr_closed");
+        } else
+          expect(reviews.map((review) => review.resultPublicationId)).toEqual([f.publicationId]);
         expect(await runProviderMergeBindingRepair(db, receipt.id)).toMatchObject({ next: null });
       } finally {
         await destroyTestDatabase(pglite);
@@ -2639,17 +2721,42 @@ describe("provider receipt Result reconciliation", () => {
     }
   });
 
+  // The merged observation belongs to an earlier designation of the same
+  // head. Repair can only replay its original artifact and exact repository.
+  async function stalePoll(db: AppDb, first: Awaited<ReturnType<typeof seedPublishedResult>>) {
+    const event = terminal(first, "merged");
+    const artifactId = ulid();
+    await db.insert(artifacts).values({
+      ...(await allocateProjectArtifactSerial(db, first.seeded.taskId)),
+      id: artifactId,
+      taskId: first.seeded.taskId,
+      agentId: first.seeded.coordinator.id,
+      type: "pr",
+      title: "Published PR",
+      prNumber: event.prNumber,
+      prUrl: `https://github.com/o/r/pull/${event.prNumber}`,
+      refData: {
+        repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
+        providerId: event.providerPullRequestId,
+        headBranch: event.headBranch,
+        headSha: event.terminalHeadSha,
+        providerTargetBranch: "main",
+      },
+    });
+    await applyProviderPrTerminal({ ...first.project, artifactId }, event);
+  }
+
   it("repairs an already-matched stale binding with a fresh provider-status receipt", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const first = await seedPublishedResult(db, 42);
       const source = await createNativeDocumentProposalSource(db, first.seeded);
       const current = await addUnpublishedCurrentAttempt(db, first, {
-        submittedHeadSha: "6".repeat(40),
+        submittedHeadSha: first.submittedHeadSha,
         stage: "intent",
         include: [source.resultRef],
       });
-      await handleInboxPrEvent(db, first, terminal(first, "merged", current.submittedHeadSha));
+      await stalePoll(db, first);
       await restoreStaleBindingOpenResult(db, current);
       const [originalReceipt] = await db
         .select()
@@ -2665,18 +2772,9 @@ describe("provider receipt Result reconciliation", () => {
         .update(taskEffects)
         .set({ resultPublishStage: "pr_lookup" })
         .where(eq(taskEffects.id, current.publicationEffectId));
-      const getPullRequestStatus = vi.fn().mockResolvedValue({
-        id: first.providerPullRequestId,
-        number: 5142,
-        state: "merged",
-        webUrl: "https://github.com/o/r/pull/5142",
-        targetBranch: "main",
-        mergeable: true,
-        headBranch: first.branch,
-        headSha: current.submittedHeadSha,
-        mergeCommitSha: "c".repeat(40),
-        mergedAt: occurredAt,
-      });
+      const getPullRequestStatus = vi
+        .fn()
+        .mockRejectedValue(new Error("Repair must replay the frozen observation"));
       vi.mocked(pinnedProvider).mockReturnValue({
         getPullRequestStatus,
       } as never);
@@ -2686,7 +2784,13 @@ describe("provider receipt Result reconciliation", () => {
       await expect(
         runProviderMergeBindingRepair(db, originalReceipt?.id ?? ""),
       ).resolves.toMatchObject({ next: null });
-      expect(getPullRequestStatus).toHaveBeenCalledTimes(1);
+      expect(getPullRequestStatus).not.toHaveBeenCalled();
+      expect(
+        await db
+          .select()
+          .from(providerEventReceipts)
+          .where(eq(providerEventReceipts.taskId, first.seeded.taskId)),
+      ).toHaveLength(2);
       const [repairEffect] = await claimEffects(db, {
         kinds: ["provider_merge_reconcile"],
         limit: 1,
@@ -2747,13 +2851,10 @@ describe("provider receipt Result reconciliation", () => {
       for (const n of [49, 50]) {
         const first = await seedPublishedResult(db, n);
         const current = await addUnpublishedCurrentAttempt(db, first, {
-          submittedHeadSha: String(n % 10).repeat(40),
+          submittedHeadSha: first.submittedHeadSha,
           stage: "intent",
         });
-        await applyProviderPrTerminal(
-          first.project,
-          terminal(first, "merged", current.submittedHeadSha),
-        );
+        await stalePoll(db, first);
         await restoreStaleBindingOpenResult(db, current);
         fixtures.push({ first, current });
       }
@@ -2778,25 +2879,30 @@ describe("provider receipt Result reconciliation", () => {
         .set({ resultPublishStage: "pr_lookup" })
         .where(eq(taskEffects.id, secondCandidate.current.publicationEffectId));
 
-      const getPullRequestStatus = vi.fn().mockResolvedValue({
-        id: secondCandidate.first.providerPullRequestId,
-        number: 5100 + (secondCandidate.first.seeded.taskNumber - 4100),
-        state: "merged",
-        webUrl: "https://github.com/o/r/pull/repair",
-        targetBranch: "main",
-        mergeable: true,
-        headBranch: secondCandidate.first.branch,
-        headSha: secondCandidate.current.submittedHeadSha,
-        mergeCommitSha: "c".repeat(40),
-        mergedAt: occurredAt,
-      });
+      const getPullRequestStatus = vi
+        .fn()
+        .mockRejectedValue(new Error("Repair must replay the frozen observation"));
       vi.mocked(pinnedProvider).mockReturnValue({ getPullRequestStatus } as never);
 
       for (const receipt of staleReceipts)
         await expect(runProviderMergeBindingRepair(db, receipt.id)).resolves.toMatchObject({
           next: null,
         });
-      expect(getPullRequestStatus).toHaveBeenCalledOnce();
+      expect(getPullRequestStatus).not.toHaveBeenCalled();
+      const [repair] = await claimEffects(db, { kinds: ["provider_merge_reconcile"], limit: 2 });
+      expect(repair?.taskId).toBe(secondCandidate.first.seeded.taskId);
+      expect(
+        await db
+          .select()
+          .from(providerEventReceipts)
+          .where(eq(providerEventReceipts.taskId, firstCandidate.first.seeded.taskId)),
+      ).toHaveLength(1);
+      expect(
+        await db
+          .select()
+          .from(providerEventReceipts)
+          .where(eq(providerEventReceipts.taskId, secondCandidate.first.seeded.taskId)),
+      ).toHaveLength(2);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -3093,6 +3199,8 @@ describe("provider receipt Result reconciliation", () => {
         state: "merged" as const,
         webUrl: "https://github.com/o/r/pull/5145",
         targetBranch: "main",
+        sourceRepositoryId: "7",
+        targetRepositoryId: "7",
         mergeable: true,
         headBranch: first.branch,
         headSha: current.submittedHeadSha,
@@ -3707,6 +3815,8 @@ describe("provider receipt Result reconciliation", () => {
         state: "merged" as const,
         webUrl: "https://github.com/o/r/pull/5122",
         targetBranch: "main",
+        sourceRepositoryId: "7",
+        targetRepositoryId: "7",
         mergeable: true,
         headBranch: f.branch,
         headSha: f.submittedHeadSha,
@@ -4140,14 +4250,16 @@ describe("provider receipt Result reconciliation", () => {
             severity: "MAJOR",
           });
       await seedMemberMergeHold(db, f);
+      mockAncestryFor(f.submittedHeadSha, "d".repeat(40));
       await applyProviderPrTerminal(f.project, terminal(f, "merged", "d".repeat(40)));
+      await finishLineage(db, f.seeded.taskId);
       const [receipt] = await db
         .select()
         .from(providerEventReceipts)
         .where(
           eq(
             providerEventReceipts.deliveryId,
-            `provider-status:poll:delivery-merged-${f.publicationId}`,
+            `provider-status:archive:${f.seeded.taskId}:delivery-merged-${f.publicationId}`,
           ),
         );
       if (!receipt) throw new Error("merge receipt missing");
@@ -4305,14 +4417,16 @@ describe("provider receipt Result reconciliation", () => {
         severity: "BLOCKER",
       });
       await seedMemberMergeHold(db, f);
+      mockAncestryFor(f.submittedHeadSha, "d".repeat(40));
       await applyProviderPrTerminal(f.project, terminal(f, "merged", "d".repeat(40)));
+      await finishLineage(db, f.seeded.taskId);
       const [receipt] = await db
         .select()
         .from(providerEventReceipts)
         .where(
           eq(
             providerEventReceipts.deliveryId,
-            `provider-status:poll:delivery-merged-${f.publicationId}`,
+            `provider-status:archive:${f.seeded.taskId}:delivery-merged-${f.publicationId}`,
           ),
         );
       if (!receipt) throw new Error("merge receipt missing");
@@ -4588,7 +4702,7 @@ describe("provider receipt Result reconciliation", () => {
       await addNewerPublication(db, f, "e".repeat(40));
       mockAncestryFor(f.submittedHeadSha, terminalHeadSha);
 
-      await handleInboxPrEvent(db, f, terminal(f, "merged", terminalHeadSha));
+      await applyProviderPrTerminal(f.project, terminal(f, "merged", terminalHeadSha));
       expect(sendRuntimeCommand).not.toHaveBeenCalled();
       await finishLineage(db, f.seeded.taskId);
       expect(
@@ -4850,7 +4964,10 @@ describe("provider receipt Result reconciliation", () => {
     try {
       const f = await seedPublishedResult(db, 10);
       const terminalHeadSha = "d".repeat(40);
-      await applyProviderPrTerminal(f.project, terminal(f, "merged", terminalHeadSha));
+      await applyProviderPrTerminal(
+        { ...f.project, historicalArchive: true },
+        terminal(f, "merged", terminalHeadSha),
+      );
       // The verdict cannot change the selection when nothing else competes.
       expect(vi.mocked(sendRuntimeCommand)).not.toHaveBeenCalled();
       expect(
@@ -4926,7 +5043,7 @@ describe("provider receipt Result reconciliation", () => {
       // A live coordinator that simply did not answer this time. Settling here
       // would bind the receipt to the newest candidate on no evidence at all.
       vi.mocked(sendRuntimeCommand).mockRejectedValue(new Error("command timed out"));
-      await handleInboxPrEvent(db, f, terminal(f, "merged", terminalHeadSha));
+      await applyProviderPrTerminal(f.project, terminal(f, "merged", terminalHeadSha));
       await runProbeLane(db, f.seeded.taskId);
       const [receipt] = await db
         .select()
@@ -4963,7 +5080,7 @@ describe("provider receipt Result reconciliation", () => {
         .update(resultAttemptPublications)
         .set({ createdAt: new Date("2026-09-06T07:00:00.000Z") })
         .where(eq(resultAttemptPublications.id, f.publicationId));
-      await handleInboxPrEvent(db, f, terminal(f, "merged"));
+      await applyProviderPrTerminal(f.project, terminal(f, "merged"));
       const [receipt] = await db
         .select()
         .from(providerEventReceipts)
@@ -4987,6 +5104,14 @@ describe("provider receipt Result reconciliation", () => {
       const earlierHead = "e".repeat(40);
       // A second candidate keeps ancestry in play, so the transient refusal below
       // actually leaves the merged receipt pending for the delayed sweep to find.
+      await requestResultChangesAs(db, {
+        taskId: f.seeded.taskId,
+        resultId: f.attempt.resultId,
+        attemptId: f.attempt.attemptId,
+        actor: { kind: "system", ingress: "git_webhook" },
+        feedback: "CI failed on the reviewed head.",
+        commandId: "request-replacement",
+      });
       await addNewerPublication(db, f, "f".repeat(40));
       vi.mocked(sendRuntimeCommand).mockRejectedValueOnce(new Error("runtime unavailable"));
       await applyProviderPrTerminal(f.project, terminal(f, "merged", earlierHead));
@@ -5031,6 +5156,19 @@ describe("provider receipt Result reconciliation", () => {
           .from(resultReviews)
           .where(eq(resultReviews.attemptId, f.attempt.attemptId)),
       ).toHaveLength(2);
+      const receipts = await db
+        .select()
+        .from(providerEventReceipts)
+        .where(eq(providerEventReceipts.taskId, f.seeded.taskId));
+      expect(receipts).toHaveLength(2);
+      expect(receipts.find((r) => r.eventKind === "pull_request_closed")).toMatchObject({
+        resolution: "unmatched",
+        resultPublicationId: null,
+      });
+      expect(receipts.find((r) => r.eventKind === "pull_request_merged")).toMatchObject({
+        resolution: "matched",
+        resultPublicationId: f.publicationId,
+      });
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -5183,6 +5321,8 @@ describe("provider receipt Result reconciliation", () => {
           state: "merged" as const,
           webUrl: "https://github.com/o/r/pull/5106",
           targetBranch: "main",
+          sourceRepositoryId: "7",
+          targetRepositoryId: "7",
           mergeable: true,
           headBranch: f.branch,
           headSha: f.submittedHeadSha,
@@ -5282,6 +5422,8 @@ describe("provider receipt Result reconciliation", () => {
             state: "open",
             webUrl: "https://github.com/o/r/pull/5706",
             targetBranch: "main",
+            sourceRepositoryId: "7",
+            targetRepositoryId: "7",
             mergeable: true,
             headBranch: f.branch,
             headSha: f.submittedHeadSha,
@@ -5328,6 +5470,8 @@ describe("provider receipt Result reconciliation", () => {
           state: "open",
           webUrl: "https://github.com/o/r/pull/5107",
           targetBranch: "main",
+          sourceRepositoryId: "7",
+          targetRepositoryId: "7",
           mergeable: true,
           headBranch: f.branch,
           headSha: "e".repeat(40),
@@ -5398,6 +5542,8 @@ describe("provider receipt Result reconciliation", () => {
           state: "closed",
           webUrl: "https://github.com/o/r/pull/5131",
           targetBranch: "main",
+          sourceRepositoryId: "7",
+          targetRepositoryId: "7",
           mergeable: false,
           headBranch: f.branch,
           headSha: f.submittedHeadSha,
@@ -5448,6 +5594,8 @@ describe("provider receipt Result reconciliation", () => {
         state: "merged" as const,
         webUrl: `https://github.com/o/r/pull/${String(5100 + f.seeded.taskNumber - 4100)}`,
         targetBranch: "main",
+        sourceRepositoryId: "7",
+        targetRepositoryId: "7",
         mergeable: true,
         headBranch: f.branch,
         headSha: f.submittedHeadSha,
@@ -5494,6 +5642,8 @@ describe("provider receipt Result reconciliation", () => {
           state: "merged",
           webUrl: "https://github.com/o/r/pull/5110",
           targetBranch: "main",
+          sourceRepositoryId: "7",
+          targetRepositoryId: "7",
           mergeable: true,
           headBranch: f.branch,
           headSha: f.submittedHeadSha,
@@ -6210,7 +6360,7 @@ describe("accept-and-merge with publish to Canvas", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const f = await seedMixedResult(db, 275, { slack: false, proposals: true });
-        const { mergePullRequest } = mockProvider(f, "github");
+        const { getPullRequestStatus, mergePullRequest } = mockProvider(f, "github");
         await expect(
           acceptAndMergeResult(db, memberMergeInput(f, "merge-application-compensated")),
         ).resolves.toBeNull();
@@ -6272,7 +6422,10 @@ describe("accept-and-merge with publish to Canvas", () => {
           { state: "pending", execution: "started", lastError: "application_reconcile_required" },
         ]);
         await makeDue(db, merge.id);
-        expect(await runMergeEffect(db, merge.id)).toEqual([{ outcome: "succeeded" }]);
+
+        const outcomes = await runMergeEffect(db, merge.id);
+
+        expect(outcomes).toEqual([{ outcome: "succeeded" }]);
         expect(await memberCommand(db, f.attempt.attemptId)).toMatchObject({
           state: "committed",
         });
@@ -6281,6 +6434,7 @@ describe("accept-and-merge with publish to Canvas", () => {
         });
         expect(mergePullRequest).toHaveBeenCalledTimes(1);
         expect(await publishRequests(db)).toEqual([]);
+        expect(getPullRequestStatus).toHaveBeenCalledOnce();
         // The cancelled attempt's proposals stay unapplied: no new revision tips.
         expect(await documentHeads(db, f.documentIds)).toEqual(unapplied);
       } finally {
@@ -7473,7 +7627,10 @@ describe("member merge effect admission and recovery", () => {
       targetRepositoryId: "7",
       number: 5100 + f.seeded.taskNumber - 4100,
       state,
-      webUrl: `https://github.com/o/r/pull/${5100 + f.seeded.taskNumber - 4100}`,
+      webUrl:
+        f.project.gitProvider === "gitlab"
+          ? `https://gitlab.example/o/r/-/merge_requests/${5100 + f.seeded.taskNumber - 4100}`
+          : `https://github.com/o/r/pull/${5100 + f.seeded.taskNumber - 4100}`,
       targetBranch: "main",
       mergedAt: null,
       mergeable: true,
@@ -7963,13 +8120,12 @@ describe("member merge effect admission and recovery", () => {
             .where(eq(resultAttemptPublications.id, f.publicationId));
           if (!publication) throw new Error("publication missing");
           const publicationId = ulid();
-          await db.insert(resultAttemptPublications).values({
+          await seedCompletedResultPublication(db, {
             ...publication,
             id: publicationId,
             attemptId: replacement.attempt.attemptId,
             primaryItemId: replacement.item.id,
             submittedHeadSha: replacement.submittedHeadSha,
-            publicationCommandId: "publish-replacement-unsent",
           });
           current = { ...replacement, publicationId };
         } else {
@@ -8248,9 +8404,100 @@ describe("member merge effect admission and recovery", () => {
     },
   );
 
-  it.each(["dispatched", "ambiguous"] as const)(
-    "a %s merge revived while open reads once after close and ends on an unmerged PR",
-    async (mutation) => {
+  it.each([
+    ["ambiguous", "reconciling"],
+    ["dispatched", "reconciling"],
+    ["ambiguous", "committed"],
+    ["dispatched", "committed"],
+  ] as const)(
+    "keeps a winning merge receipt over a delayed open status response (%s, %s)",
+    async (mutation, handoff) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const f = await seedPublishedResult(db, 1118);
+        const first = await db.transaction((tx) =>
+          acceptAndMergeResultInTransaction(tx, memberMergeInput(f, "delayed-open-read")),
+        );
+        assertReservedMemberMerge(first);
+        const [effect] = await claimEffects(db, { effectIds: [first.effectId ?? ""], limit: 1 });
+        if (!effect?.leaseToken) throw new Error("missing effect");
+        const dispatched = new Date();
+        await db
+          .update(resultMemberMergeCommands)
+          .set({
+            providerMutationState: mutation,
+            providerMutationDispatchedAt: dispatched,
+            providerMutationAmbiguousAt: mutation === "ambiguous" ? dispatched : null,
+          })
+          .where(eq(resultMemberMergeCommands.id, first.command.id));
+        const open = statusFor(f, "open");
+        await insertPrArtifact(db, f, open.number, f.submittedHeadSha);
+        const mergePullRequest = vi.fn();
+        const getPullRequestStatus = vi.fn(async () => {
+          await applyProviderPrTerminal(f.project, terminal(f, "merged"));
+          expect(await memberCommand(db, f.attempt.attemptId)).toMatchObject({
+            state: "reconciling",
+          });
+          if (handoff === "committed") {
+            const [review] = await db
+              .select()
+              .from(resultReviews)
+              .where(eq(resultReviews.attemptId, f.attempt.attemptId));
+            if (!review?.acceptedHeadSha || !review.goalMergeSha)
+              throw new Error("Missing merge review");
+            expect(
+              await settleMemberMergeFromProviderReview(db, {
+                command: first.command,
+                reviewId: review.id,
+                fallback: {
+                  acceptedHeadSha: review.acceptedHeadSha,
+                  mergeSha: review.goalMergeSha,
+                },
+              }),
+            ).toBe("committed");
+            expect(await memberCommand(db, f.attempt.attemptId)).toMatchObject({
+              state: "committed",
+              reviewId: review.id,
+            });
+          }
+          return open;
+        });
+        vi.mocked(pinnedProvider).mockReturnValue({
+          getPullRequestStatus,
+          mergePullRequest,
+        } as never);
+        const outcome = await handleResultMemberMergeEffect(db, effect);
+        expect(getPullRequestStatus).toHaveBeenCalledOnce();
+        expect(mergePullRequest).not.toHaveBeenCalled();
+        expect(
+          (
+            await db.select().from(resultAttempts).where(eq(resultAttempts.id, f.attempt.attemptId))
+          )[0]?.state,
+        ).toBe("accepted");
+        expect({ outcome, command: await memberCommand(db, f.attempt.attemptId) }).toMatchObject({
+          outcome: { outcome: "succeeded" },
+          command: {
+            state: "committed",
+            acceptedHeadSha: f.submittedHeadSha,
+            mergeSha: "c".repeat(40),
+          },
+        });
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it.each([
+    ["dispatched", "untracked"],
+    ["ambiguous", "untracked"],
+    ["dispatched", "open"],
+    ["ambiguous", "open"],
+    ["dispatched", "closed"],
+    ["ambiguous", "closed"],
+  ] as const)(
+    "a %s merge revived while open reads once after close and ends on an unmerged PR (%s)",
+    async (mutation, tracked) => {
       const { db, pglite } = await createTestDatabase();
       try {
         const f = await seedPublishedResult(db, mutation === "dispatched" ? 1117 : 1118);
@@ -8285,10 +8532,17 @@ describe("member merge effect admission and recovery", () => {
           .update(taskEffects)
           .set({ availableAt: new Date(0) })
           .where(eq(taskEffects.id, effect.id));
-        const getPullRequestStatus = vi.fn().mockResolvedValue(statusFor(f, "open"));
+        const open = statusFor(f, "open");
+        if (tracked !== "untracked") await insertPrArtifact(db, f, open.number, f.submittedHeadSha);
+        const getPullRequestStatus = vi
+          .fn()
+          .mockResolvedValue(
+            tracked === "closed" ? { ...open, state: "closed", mergeable: false } : open,
+          );
+        const mergePullRequest = vi.fn();
         vi.mocked(pinnedProvider).mockReturnValue({
           getPullRequestStatus,
-          mergePullRequest: vi.fn(),
+          mergePullRequest,
         } as never);
         const sweep = async () => {
           await db
@@ -8299,6 +8553,7 @@ describe("member merge effect admission and recovery", () => {
         };
         await sweep();
         expect(getPullRequestStatus).toHaveBeenCalledTimes(1);
+        expect(mergePullRequest).not.toHaveBeenCalled();
         expect(await memberCommand(db, f.attempt.attemptId)).toMatchObject({
           state: "abandoned",
           lastErrorCode: MEMBER_MERGE_CLOSED_UNMERGED,
@@ -8773,11 +9028,7 @@ describe("member merge effect admission and recovery", () => {
       async ({ provider, error, message, chatReason }) => {
         const { db, pglite } = await createTestDatabase();
         try {
-          const f = await seedPublishedResult(db, 112);
-          await db
-            .update(resultAttemptPublications)
-            .set({ provider })
-            .where(eq(resultAttemptPublications.id, f.publicationId));
+          const f = await seedPublishedResult(db, 112, undefined, provider);
           vi.mocked(pinnedProvider).mockReturnValue({
             getPullRequestStatus: vi
               .fn()
@@ -9354,11 +9605,7 @@ describe("member merge effect admission and recovery", () => {
       async ({ provider, error, mergeable, reason }) => {
         const { db, pglite } = await createTestDatabase();
         try {
-          const f = await seedPublishedResult(db, 142);
-          await db
-            .update(resultAttemptPublications)
-            .set({ provider })
-            .where(eq(resultAttemptPublications.id, f.publicationId));
+          const f = await seedPublishedResult(db, 142, undefined, provider);
           const mergePullRequest = vi.fn().mockRejectedValue(error);
           vi.mocked(pinnedProvider).mockReturnValue({
             getPullRequestStatus: vi.fn().mockResolvedValue({ ...statusFor(f, "open"), mergeable }),
@@ -9765,7 +10012,9 @@ describe("a provider merge settles the open Result of the cycle it closes", () =
       await seedMemberMergeHold(db, f);
       // The lone publication binds a merge of another head: the command's own
       // merge is not proven, so the finding guard holds acceptance.
+      mockAncestryFor(f.submittedHeadSha, "d".repeat(40));
       await applyProviderPrTerminal(f.project, terminal(f, "merged", "d".repeat(40)));
+      await finishLineage(db, f.seeded.taskId);
 
       expect(await resultAndAttempt(db, f)).toEqual({
         result: { state: "open", acceptanceCause: null },
@@ -10463,6 +10712,8 @@ describe("goal document publication after matched merge", () => {
         state: "merged" as const,
         webUrl: "https://github.com/o/r/pull/5921",
         targetBranch: "main",
+        sourceRepositoryId: "7",
+        targetRepositoryId: "7",
         mergeable: true,
         headBranch: f.branch,
         headSha: f.submittedHeadSha,
@@ -11145,7 +11396,7 @@ describe("two conversational Code deliveries", () => {
           expect(item.snapshotHeadSha).toBe(head);
           expect(item.snapshotBranch).not.toBe(f.branch);
           const publicationId = ulid(),
-            providerPullRequestId = `${f.providerPullRequestId}-second`;
+            providerPullRequestId = String(Number(f.providerPullRequestId) + 1000);
           const publication = must(
             (
               await db
@@ -11155,7 +11406,7 @@ describe("two conversational Code deliveries", () => {
             )[0],
             "first publication missing",
           );
-          await db.insert(resultAttemptPublications).values({
+          await seedCompletedResultPublication(db, {
             ...publication,
             id: publicationId,
             resultId: attempt.resultId,
@@ -11165,7 +11416,7 @@ describe("two conversational Code deliveries", () => {
             submittedHeadSha: head,
             providerPullRequestId,
             providerPullRequestNumber: publication.providerPullRequestNumber + 1000,
-            publicationCommandId: `second-publication:${mode}`,
+            providerPullRequestUrl: `https://github.com/o/r/pull/${publication.providerPullRequestNumber + 1000}`,
           });
           f = {
             ...f,

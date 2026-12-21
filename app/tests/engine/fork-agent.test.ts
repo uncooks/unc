@@ -79,7 +79,8 @@ import {
   respawnAgent,
   settleForkAgentSpawn,
 } from "@/server/engine/lifecycle";
-import { NO_CREDENTIAL_MESSAGE } from "@/lib/connection-label";
+const REMOTE_NO_CREDENTIAL_MESSAGE =
+  "No eligible credential. Check repository coverage in Integrations.";
 import { REPO_NOT_READY } from "@/server/engine/agent-execution-repo";
 import { SessionSupersededError } from "@/server/runtime/session-authority";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
@@ -2080,7 +2081,15 @@ describe("fork_agent spawn settlement", () => {
     try {
       const { mockRt, src, session, scaffold } = await setupFork(db, port);
       ws = mockRt.ws;
-      await db.delete(secrets).where(eq(secrets.scopeId, scaffold.projectId));
+      const { SECRET_NAMES } = await import("@/server/kbs/secrets-store");
+      await db
+        .delete(secrets)
+        .where(
+          and(
+            eq(secrets.accountId, scaffold.accountId),
+            eq(secrets.name, SECRET_NAMES.gitPatToken),
+          ),
+        );
 
       const result = await mcpForkAgent(db, session, {
         source_agent_id: src.wireName,
@@ -2089,12 +2098,12 @@ describe("fork_agent spawn settlement", () => {
       });
 
       const forkResult = must(result.forks[0], "fork result");
-      expect(forkResult).toMatchObject({ status: "failed", error: NO_CREDENTIAL_MESSAGE });
+      expect(forkResult).toMatchObject({ status: "failed", error: REMOTE_NO_CREDENTIAL_MESSAGE });
       const fork = await forkRow(db, forkResult.agent_id);
       expect(fork).toMatchObject({
         state: "errored",
         errorType: REPO_NOT_READY,
-        lastErrorMessage: NO_CREDENTIAL_MESSAGE,
+        lastErrorMessage: REMOTE_NO_CREDENTIAL_MESSAGE,
         stopReason: FORK_SETUP_FAILED_STOP_REASON,
       });
       const rows = await db
@@ -2106,7 +2115,7 @@ describe("fork_agent spawn settlement", () => {
           state: {
             newState: "errored",
             errorType: REPO_NOT_READY,
-            errorMessage: NO_CREDENTIAL_MESSAGE,
+            errorMessage: REMOTE_NO_CREDENTIAL_MESSAGE,
           },
         }),
       );

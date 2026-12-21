@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import { insertClientMcpManagerAgent } from "@/server/engine/manager-provisioning";
 import { handleTerminalMemoryRepair } from "@/server/engine/memory/terminal-repair";
 import { lockNormalTaskCreation } from "@/server/db/normal-work-authority";
@@ -172,6 +173,7 @@ async function siblingTask(
   const { status = "running", ...taskOptions } = options;
   await createTaskWithLifecycle(db, {
     task: withTaskExecutionPolicy({
+      ...(options.goalTaskId ? await fixtureCodePin(db, s.projectId) : {}),
       id,
       projectId: s.projectId,
       number,

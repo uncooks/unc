@@ -49,8 +49,6 @@ vi.mock("@/server/runtime/connection", async (importOriginal) => {
   };
 });
 
-vi.mock("@/server/runtime/commands", { spy: true });
-
 vi.mock("@/server/mcp/auth", () => ({
   signMcpJwt: vi.fn(() => Promise.resolve("runtime-wake-test-jwt")),
   getMcpJwtSecret: vi.fn(() => "runtime-wake-test-secret"),
@@ -456,7 +454,7 @@ describe("runtime_wake SpawnAgent dispatch", () => {
     const fixture = await insertWakeEffect();
     await updateTaskPolicy(db, fixture.taskId, {
       kind: variant.kind,
-      baseBranch: variant.baseBranch,
+      baseBranch: variant.baseBranch ?? "main",
     });
     const branchName = `unc/follow-up-${fixture.taskId}/coordinator-followup-1`;
     await db.update(agents).set({ branchName }).where(eq(agents.id, fixture.agentId));

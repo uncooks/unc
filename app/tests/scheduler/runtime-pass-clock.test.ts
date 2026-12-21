@@ -275,6 +275,7 @@ it.each(["retry", "interrupt"] as const)(
       const session = await seedSchedulerRuntime(db, "crossing-runtime", NOW);
       const retry = kind === "retry";
       const fixture = await scaffoldTask(db, {
+        freezeGitExecution: true,
         taskStatus: "running",
         withWorker: false,
         coordinatorState: retry ? "unknown" : "working",

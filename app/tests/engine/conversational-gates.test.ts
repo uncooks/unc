@@ -191,7 +191,11 @@ describe("suppression 1 — the quiescence running→review flip", () => {
 describe("suppression 3 — maybeNotifyTaskReview", () => {
   /** Unqueued task in `review` with no CI data and its dwell long elapsed. */
   async function setupReviewTask(db: TestDb): Promise<ScaffoldResult> {
-    const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "idle" });
+    const s = await scaffoldTask(db, {
+      repository: false,
+      withWorker: false,
+      coordinatorState: "idle",
+    });
     await db
       .update(taskStates)
       .set({
@@ -275,12 +279,17 @@ describe("suppression 3 — maybeNotifyTaskReview", () => {
 
       // finite control on the same runtime — nudged
       const fin = await scaffoldTask(db, {
+        repository: false,
         withWorker: false,
         coordinatorState: "idle",
         accountId: conv.accountId,
         userId: conv.userId,
       });
-      await db.update(tasks).set({ runDevServer: true }).where(eq(tasks.id, fin.taskId));
+      await updateTaskPolicy(db, fin.taskId, {
+        runDevServer: true,
+        deliveryCode: "required",
+        remoteId: null,
+      });
       await db
         .update(taskStates)
         .set({ phase: "execute", planGate: "none" })

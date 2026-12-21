@@ -65,6 +65,7 @@ describe("runtime catalog snapshots", () => {
             expect(runtimeConnection.localReadySessions()).toEqual([]);
             expect(unready).toHaveBeenCalledTimes(failure === "before-commit" ? 1 : 0);
           }
+          // Reconnect jobs run only after the readiness transaction commits.
           return transaction(async (tx) => {
             if (attempt === 1 && failure === "before-write")
               throw Object.assign(new Error("readiness lock timeout"), { code: "55P03" });
@@ -74,14 +75,17 @@ describe("runtime catalog snapshots", () => {
               throw Object.assign(new Error("readiness commit lock timeout"), { code: "55P03" });
             }
             return value;
-          }, config);
+          }, config).then((value) => {
+            readinessPhase = false;
+            return value;
+          });
         });
         try {
           const id = rig.send(activeAgentsSignal([], rig.connectionId));
+          await rig.ws.waitForReady();
           await waitFor(() => rig.completed.includes(id), {
             message: "readiness retried on the live socket",
           });
-          await rig.ws.waitForReady();
           expect(boundary).toHaveBeenCalledOnce();
           expect(transactions).toBe(2);
           expect(ready).toHaveBeenCalledTimes(failure === "before-commit" ? 2 : 1);

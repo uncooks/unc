@@ -1,7 +1,7 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
 import { attachFixtureRepository } from "../helpers/fixtures";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
-import { attachTestRemote } from "../helpers/postgres-task-state";
 import { readCoordinationText, readTaskText } from "../helpers/mcp-text";
 import { readPresentationFields } from "../helpers/runtime-materialization";
 import { observeCreation } from "../helpers/creation-publication";
@@ -258,6 +258,7 @@ async function insertRegularTask(
   const status = opts.status ?? "created";
   await createTaskWithLifecycle(db, {
     task: withTaskExecutionPolicy({
+      ...(opts.goalTaskId ? await fixtureCodePin(db, opts.projectId) : {}),
       id,
       projectId: opts.projectId,
       number: opts.number,
@@ -779,7 +780,8 @@ describe("manager task MCP tools — create_task", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const m = await scaffoldManagerWithPat(db);
-      const remote = await attachTestRemote({ db }, m);
+      const remote = await defaultProjectRemote(db, m);
+      if (!remote) throw new Error("Missing Git fixture repository");
       const input = { slug: "pin-replay", title: "Pinned", content: "Work", workflow: "W" };
       const create = (title = input.title) =>
         callTool(m.rawToken, "create_task", { ...input, title }, 712);
@@ -1049,7 +1051,9 @@ describe("manager task MCP tools — create_task", () => {
         workflow: "GW",
       });
       expect(isErrorResponse(goal)).toBe(true);
-      expect(parseToolPayloadText(goal)).toMatch(/goal tasks require.*repository/i);
+      expect(parseToolPayloadText(goal)).toBe(
+        "error: Task repository or base branch is unavailable",
+      );
       expect(await db.select().from(tasks).where(eq(tasks.slug, "repo-less-goal"))).toHaveLength(0);
     } finally {
       await destroyTestDatabase(pglite);

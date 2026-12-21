@@ -1,4 +1,3 @@
-import { attachTestRemote } from "../helpers/postgres-task-state";
 import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
 import { readCoordinationText, readWorkflowText } from "../helpers/mcp-text";
 import { observeCreation } from "../helpers/creation-publication";
@@ -250,7 +249,8 @@ describe("coordinator create_task / list_workflows — goal pairing", () => {
         content: "Create this once",
       };
       const callId = "coordinator-create-replay";
-      const remote = await attachTestRemote({ db }, s);
+      const remote = await defaultProjectRemote(db, s);
+      if (!remote) throw new Error("Missing Git fixture repository");
       const first = await callTool(token, "create_task", input, callId);
       await db.transaction(async (tx) => {
         await retireProjectRemote(tx, remote, "retiring");

@@ -1,3 +1,4 @@
+import { mockFixtureGitProbe } from "../helpers/verified-git-execution";
 import { flushBackgroundWork } from "@/server/engine/background";
 /**
  * A validator recycle arming whose `runtime_stop` died without confirming.
@@ -60,7 +61,8 @@ import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
 import { seedValidationFinding } from "../helpers/validation-v2-schema";
 
-beforeEach(() => {
+beforeEach(async () => {
+  await mockFixtureGitProbe();
   vi.mocked(connection.authorityForRuntime).mockImplementation(() => runtimeMocks.authority);
   vi.mocked(connection.isRuntimeConnected).mockReturnValue(true);
   vi.mocked(connection.runtimeHasCapability).mockReturnValue(true);
@@ -77,6 +79,7 @@ beforeEach(() => {
 /** A validator with an armed recycle: token installed, one pending stop. */
 async function armRecycle(db: TestDb, options: { openFinding?: boolean; goal?: boolean } = {}) {
   const scaffold = await scaffoldTask(db, {
+    freezeGitExecution: true,
     taskStatus: "running",
     workerState: "idle",
     taskNumber: Math.floor(Math.random() * 1_000_000) + 1,

@@ -167,6 +167,7 @@ async function scaffold(db: TestDb): Promise<Scaffold> {
     task: withTaskExecutionPolicy({
       id: taskId,
       projectId,
+      deliveryCode: "not_required",
       number: 2,
       workflowId,
       slug: "t-2",

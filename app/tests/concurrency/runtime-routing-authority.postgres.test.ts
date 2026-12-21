@@ -227,7 +227,10 @@ describePostgres("first-start preparation under real PostgreSQL contention", () 
     }));
   it("concurrent canonical first-start replay creates one spawn and one opening assignment without task claims", () =>
     withContention(async (race) => {
+      const { mockFixtureGitStart } = await import("../helpers/verified-git-execution");
+      await mockFixtureGitStart();
       const s = await scaffoldTask(first.db, {
+        freezeGitExecution: true,
         taskStatus: "created",
         withWorker: false,
         coordinatorState: "unknown",

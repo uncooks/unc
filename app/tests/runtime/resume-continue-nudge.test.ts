@@ -208,6 +208,7 @@ async function setupConnectedRuntime(db: TestDb) {
   const authority = registerStubRuntimeSocket(runtimeId);
   authorities.set(runtimeId, authority);
   const fixture = await seedWorkflowWithTwoAgents(db, {
+    freezeGitExecution: true,
     workerRuntimeId: runtimeId,
     coordinatorRuntimeId: runtimeId,
     executionIdentity: TEST_EXECUTION_IDENTITY,
@@ -1664,6 +1665,12 @@ describe("execution repository invalidation — socket-drop/reconnect fence", ()
             kind: "git",
             projectId: task.projectId,
             repoUrl: "https://github.com/o/r",
+            effectiveRepoUrl: "https://github.com/o/r",
+            verifiedOwner: {
+              provider: "github",
+              forgeOrigin: "https://github.com",
+              repositoryId: "123",
+            },
             defaultBranch: "main",
             gitProvider: "github",
             readOnly: false,

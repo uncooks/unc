@@ -1062,6 +1062,7 @@ describe("Result document proposal items", () => {
       userId: target.userId,
       taskNumber: 2402,
       taskSlug: "carry-source",
+      withoutCheckout: true,
       withWorker: false,
     });
     await updateTaskPolicy(db, target.taskId, {

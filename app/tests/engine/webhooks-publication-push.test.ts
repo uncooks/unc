@@ -1,3 +1,4 @@
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 /**
  * Webhook handlers that key off a coordinator-owned `branch-pushed` artifact.
  *
@@ -54,7 +55,7 @@ async function recordPublicationPush(
 async function seedPr(db: TestDb, s: Awaited<ReturnType<typeof scaffoldTask>>, prNumber: number) {
   const id = ulid();
   await db.insert(artifacts).values({
-    seq: 1,
+    seq: (await allocateProjectArtifactSerial(db, s.taskId)).seq,
     id,
     taskId: s.taskId,
     projectId: s.projectId,

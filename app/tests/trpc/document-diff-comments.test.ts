@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import {
   createParticipationPeer,
   expectTaskParticipation,
@@ -1086,6 +1087,7 @@ describe("document diff comments", () => {
     const childId = ulid();
     await createTaskWithLifecycle(db, {
       task: withTaskExecutionPolicy({
+        ...(await fixtureCodePin(db, goal.projectId)),
         id: childId,
         projectId: goal.projectId,
         number: 2508,

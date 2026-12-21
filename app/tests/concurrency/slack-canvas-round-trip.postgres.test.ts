@@ -190,6 +190,7 @@ describePostgres("editable Slack Canvas round-trip races", () => {
   ) {
     const suffix = options.suffix ? `_${options.suffix}` : "";
     const scaffold = await scaffoldTask(first.db, {
+      withoutCheckout: true,
       taskNumber: options.taskNumber ?? 9651,
       taskSlug: `canvas-race${suffix.replaceAll("_", "-")}`,
       ...(options.attached ? { withWorker: false } : {}),
@@ -981,6 +982,7 @@ describePostgres("editable Slack Canvas round-trip races", () => {
 
   async function seedMirrorDocument() {
     const scaffold = await scaffoldTask(first.db, {
+      withoutCheckout: true,
       taskNumber: 9660,
       taskSlug: "editable-canvas-mirror-race",
     });
@@ -3819,6 +3821,7 @@ describePostgres("editable Slack Canvas round-trip races", () => {
 
     async function seedBarrierCanvas() {
       const scaffold = await scaffoldTask(first.db, {
+        withoutCheckout: true,
         taskNumber: 9780,
         taskSlug: "canvas-content-barrier",
         withWorker: false,

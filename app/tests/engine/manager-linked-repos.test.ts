@@ -139,7 +139,10 @@ beforeEach(async () => {
   vi.spyOn(RuntimeGitProvider.prototype, "branchRules").mockResolvedValue({
     requiresSignedCommits: false,
   });
-  vi.spyOn(RuntimeGitProvider.prototype, "checkBranch").mockResolvedValue({ exists: true });
+  vi.spyOn(RuntimeGitProvider.prototype, "checkStartBranch").mockResolvedValue({
+    signing: { ok: true, value: { requiresSignedCommits: false } },
+    existence: { ok: true, value: { exists: true } },
+  });
   vi.mocked(authorityForRuntime).mockReturnValue(null);
   vi.mocked(runtimeHasCapability).mockReturnValue(true);
   const actual = await vi.importActual<typeof import("@/server/engine/lifecycle")>(

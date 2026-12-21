@@ -217,6 +217,7 @@ async function fencePinnedOwner(
   o: PinnedOwner,
   options: {
     usePostLockClock?: true;
+    memberStatusRead?: "request" | "response";
     terminalTask?: { task: typeof tasks.$inferSelect; lock: ProviderTerminalTaskLock };
   } = {},
 ) {
@@ -362,10 +363,22 @@ async function fencePinnedOwner(
       const { exactLockedMemberDesignation } = await import("./publication");
       if (state.phase !== "closed") {
         if (!(await exactLockedMemberDesignation(tx, task, pub))) return refuse();
+      } else if (
+        options.memberStatusRead &&
+        producer.claim === null &&
+        c.state === "pending" &&
+        c.providerMutationDispatchedAt &&
+        (c.providerMutationState === "dispatched" || c.providerMutationState === "ambiguous")
+      ) {
+        // A live reconciliation lease may finish checking its already sent
+        // request. This proof grants neither a PUT nor terminal acceptance.
+        if (!(await exactLockedMemberDesignation(tx, task, pub, "settled"))) return refuse();
       } else {
         // Only a read-only reconciliation of this committed merge can outlive
         // the live Result. This path can never establish a fresh PUT owner.
-        if (producer.claim !== null || c.state !== "reconciling") return refuse();
+        // A completed handoff may consume a late response under the effect lease.
+        const completed = options.memberStatusRead === "response" && c.state === "committed";
+        if (producer.claim !== null || (c.state !== "reconciling" && !completed)) return refuse();
         const [proof] = await tx
           .select({ receipt: providerMergeReceiptSelection(), review: resultReviews })
           .from(resultReviews)
@@ -388,6 +401,12 @@ async function fencePinnedOwner(
           .limit(1);
         if (
           !proof ||
+          (completed &&
+            (c.reviewId !== proof.review.id ||
+              c.acceptedHeadSha !== c.submittedHeadSha ||
+              c.acceptedHeadSha !== proof.review.acceptedHeadSha ||
+              !c.mergeSha ||
+              c.mergeSha !== proof.review.goalMergeSha)) ||
           !(await providerReviewHasExactBinding(tx, proof.receipt, proof.review)) ||
           !(await exactLockedMemberDesignation(tx, task, pub, "settled"))
         )
@@ -700,7 +719,9 @@ export async function validatePinnedCall(
   promote: boolean,
 ) {
   const o = call.owner;
-  const live = await fencePinnedOwner(tx, anchor, o);
+  const live = await fencePinnedOwner(tx, anchor, o, {
+    memberStatusRead: op.type === "getPullRequest" ? "request" : undefined,
+  });
   if (live.mode === "defer_goal_owner" || live.mode === "skip_goal_owner")
     throw new PinnedGoalOwnerRefusal(live.mode);
   if (live.mode === "inspect" && op.type === "createPullRequest")

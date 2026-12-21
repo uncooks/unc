@@ -234,6 +234,7 @@ describe("CommitDetected → commit artifact dedupe", () => {
       .where(eq(runtimes.id, runtimeId));
     const { taskId, projectId, coordinatorAgentId, workerAgentId } =
       await seedWorkflowWithTwoAgents(db, {
+        freezeGitExecution: true,
         workerRuntimeId: runtimeId,
         coordinatorRuntimeId: runtimeId,
       });

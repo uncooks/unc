@@ -3460,6 +3460,61 @@ describe("project wake bot settings", () => {
       await destroyTestDatabase(pglite);
     }
   });
+  function wakeEvidence(
+    f: { accountId: string; projectId: string },
+    integrationId: string,
+    via: "installation" | "pat" = "installation",
+  ) {
+    const repository = {
+      host: "gitlab.example",
+      id: "1",
+      fullPath: "team/app",
+      url: "https://gitlab.example/team/app",
+    };
+    const config: JsonValue =
+      via === "installation" ? { via, integrationId } : { via, projectId: f.projectId };
+    const authority = {
+      mode: "remote",
+      provider: "gitlab",
+      accountId: f.accountId,
+      repository,
+      activationEpoch: ulid(),
+      config,
+      anchor: {
+        accountId: f.accountId,
+        projectId: f.projectId,
+        remoteId: ulid(),
+        repoUrl: repository.url,
+        provider: "gitlab",
+        forgeRepoId: repository.id,
+        defaultBranch: "main",
+        purpose: "automation",
+        kind: via === "installation" ? "gitlab_bot" : "pat",
+        integrationId,
+        lifecycleRevision: 1,
+        accessRevision: 1,
+        installationId: null,
+        slot: null,
+        patMembershipExpiresAt: null,
+        grant: null,
+        expiresAt: null,
+      },
+    };
+    return {
+      mode: "remote_ingress",
+      authority,
+      routing: {
+        semanticId: ulid(),
+        designation: null,
+        destinations: [authority],
+        createProjectId: f.projectId,
+        projectRefusal: null,
+        ownerRefusal: null,
+        owner: null,
+        candidates: [],
+      },
+    };
+  }
   async function occurrence(
     db: TestDb,
     accountId: string,
@@ -3492,7 +3547,7 @@ describe("project wake bot settings", () => {
           receivedAt: new Date().toISOString(),
         },
         payload: {},
-        accessTarget: { kind: "test", frozen },
+        accessTarget: { kind: provider === "gitlab" ? "gitlab_repository" : "test", frozen },
         receivedAt: new Date(),
       })
       .returning();
@@ -3545,21 +3600,7 @@ describe("project wake bot settings", () => {
         keep: [],
         add: ["build"],
       });
-      const frozen = {
-        provider: "gitlab",
-        accountId: f.accountId,
-        config: { via: "installation", integrationId },
-        repository: {
-          host: "gitlab.example",
-          id: "1",
-          fullPath: "team/app",
-          url: "https://gitlab.example/team/app",
-        },
-        lifecycleRevision: 1,
-        accessRevision: 1,
-        secretId: null,
-        secretUpdatedAt: null,
-      };
+      const frozen = wakeEvidence(f, integrationId);
       const forge = await occurrence(
         db,
         f.accountId,
@@ -3573,8 +3614,8 @@ describe("project wake bot settings", () => {
           ...forge,
           connectionKey: `pat:${f.projectId}`,
           accessTarget: {
-            kind: "test",
-            frozen: { ...frozen, config: { via: "pat", projectId: f.projectId } },
+            kind: "gitlab_repository",
+            frozen: wakeEvidence(f, integrationId, "pat"),
           },
         }),
       ).toBeNull();
@@ -3613,23 +3654,7 @@ describe("project wake bot settings", () => {
           f.accountId,
           provider === "gitlab" ? `gitlab_bot:${integrationId}` : integrationId,
           provider,
-          provider === "gitlab"
-            ? {
-                provider,
-                accountId: f.accountId,
-                config: { via: "installation", integrationId },
-                repository: {
-                  host: "gitlab.example",
-                  id: "1",
-                  fullPath: "team/app",
-                  url: "https://gitlab.example/team/app",
-                },
-                lifecycleRevision: 0,
-                accessRevision: 0,
-                secretId: null,
-                secretUpdatedAt: null,
-              }
-            : {},
+          provider === "gitlab" ? wakeEvidence(f, integrationId) : {},
         );
         expect(await readWakeBot(db, f.projectId, inbox)).toEqual({ entityId: approved.entityId });
         const receipt = required(

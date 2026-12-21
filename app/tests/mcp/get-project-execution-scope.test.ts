@@ -1,3 +1,4 @@
+import { scopedExecutionTarget } from "../helpers/fixtures";
 import { attachFixtureRepository } from "../helpers/fixtures";
 import { observeTestDatabase } from "../helpers/db";
 import { pinConvertedTask } from "../helpers/converted-task";
@@ -116,14 +117,7 @@ async function scopeCoordinatorTo(
   await db
     .update(agents)
     .set({
-      executionRepo: {
-        kind: "git",
-        projectId,
-        repoUrl: "https://gitlab.example.test/example/backend",
-        defaultBranch: "trunk",
-        gitProvider: "gitlab",
-        readOnly: true,
-      },
+      executionRepo: (await scopedExecutionTarget(db, projectId)).snapshot,
       executionProjectId: projectId,
     })
     .where(eq(agents.id, s.coordinator.id));
@@ -156,7 +150,7 @@ describe("get_project", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const f = await scaffoldTask(db, { withWorker: false, coordinatorState: "idle" });
-      const { a } = await pinConvertedTask(db, f);
+      const { a } = await pinConvertedTask(db, f, "123");
       const { queries } = observeTestDatabase(pglite);
       expect(await getProject(await coordinatorToken(f))).toMatchObject({
         repo_url: a.repoUrl,

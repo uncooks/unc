@@ -85,6 +85,7 @@ export async function scaffoldDevTaskHandoff(
     origin: "channel",
   });
   const target = await scaffoldTask(db, {
+    withoutCheckout: true,
     accountId: source.accountId,
     userId: source.userId,
     withWorker: false,
@@ -221,6 +222,7 @@ export async function scaffoldLinkedCollabChild(db: AppDb) {
     resultRequirement: "optional",
   });
   const child = await scaffoldTask(db, {
+    withoutCheckout: true,
     accountId: parent.accountId,
     userId: parent.userId,
     withWorker: false,

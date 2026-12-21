@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import { pinConvertedTask } from "../helpers/converted-task";
 import { must } from "../helpers/assert";
 import * as retentionComponents from "@/server/db/task-retention-components";
@@ -912,7 +913,7 @@ describe("drainRetentionJobs", () => {
 
   it("keeps an archived task with an unproven workspace and sends no cleanup", async () => {
     const s = await scaffoldTask(db, { taskStatus: "completed", withWorker: false });
-    await pinConvertedTask(db, s);
+    await pinConvertedTask(db, s, FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId);
     await db
       .update(agents)
       .set({ executionRepo: null, executionProjectId: null })
@@ -1508,7 +1509,16 @@ describe("drainRetentionJobs", () => {
     });
 
     async function orphanReceipt() {
-      const s = await scaffoldTask(db, { taskStatus: "running", withWorker: false });
+      const s = await scaffoldTask(db, {
+        taskStatus: "running",
+        withWorker: false,
+        repository: { repoUrl: "https://gitlab.example/o/r", forgeRepoId: "7" },
+      });
+      const { readTaskExecutionRepository } = await import("@/server/git/task-repository");
+      const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+      if (!task) throw new Error("Missing receipt task");
+      const repository = await readTaskExecutionRepository(db, task);
+      if (repository.kind !== "pinned") throw new Error("Missing receipt repository");
       const ingress = await db.transaction((tx) =>
         appendAndProjectTaskLifecycle(tx, {
           taskId: s.taskId,
@@ -1525,7 +1535,7 @@ describe("drainRetentionJobs", () => {
         id: receiptId,
         projectId: s.projectId,
         provider: "gitlab",
-        deliveryId: `orphan-${receiptId}`,
+        deliveryId: `provider-status:archive:${s.taskId}:${receiptId}`,
         payloadHash: "e".repeat(64),
         eventKind: "pull_request_merged",
         subjectKind: "pull_request",
@@ -1554,7 +1564,15 @@ describe("drainRetentionJobs", () => {
         lastError: "repository_evidence_unavailable",
         originCycle: 1,
         originKey: lifecycleEffectOriginKey(ingress.event.id),
-        payload: { mode: "receipt", receiptId },
+        payload: {
+          mode: "receipt",
+          receiptId,
+          pinnedArchive: {
+            remoteId: repository.ref.remoteId,
+            accountId: s.accountId,
+            repository: { repoUrl: repository.repoUrl, verifiedOwner: repository.verifiedOwner },
+          },
+        },
       });
       const readReceipt = async () =>
         (
@@ -3323,7 +3341,10 @@ describe("drainRetentionJobs — resting conversations", () => {
       taskNumber: 2,
       taskSlug: "task-2",
     });
-    await db.update(tasks).set({ projectId: s.projectId }).where(eq(tasks.id, archived.taskId));
+    await db
+      .update(tasks)
+      .set({ projectId: s.projectId, ...(await fixtureCodePin(db, s.projectId)) })
+      .where(eq(tasks.id, archived.taskId));
     await ageTask(db, archived.taskId, 400);
 
     const summary = await drainRetentionJobs(db);
@@ -3498,11 +3519,12 @@ describe("retention job registration gates", () => {
     "fork-spawn-reissue",
     "fork-slot-admission",
     "routed-task-auto-start",
-    "github-app-cutover-consumer",
-    "pr-reconcile",
-    "project-hook-cleanup",
+    "remote-hook-change-consumer",
+    "forge-pinned-delivery",
+    "forge-pinned-retention",
+    "remote-hook-cleanup",
     "hard-deletion-completion",
-    "project-hook-reconcile",
+    "remote-hook-reconcile",
     "mcp-config-delivery",
     "mcp-oauth-refresh-replay",
     "followup-recovery",
@@ -3525,12 +3547,12 @@ describe("retention job registration gates", () => {
     "web-push",
     "webhook-delivery-recovery",
     "github-app-installation-reconcile",
-    "gitlab-bot-change-consumer",
-    "project-webhook-reconcile",
+    "remote-hook-cleanup-expiry",
+    "forge-pinned-direct",
     "result-input-invalidation",
     "git-push-deadline",
-    "forge-ci-head-settle",
-    "forge-tag-confirmation",
+    "forge-pinned-ci",
+    "forge-pinned-tags",
     "integration-channel-rebind",
     "integration-channel-status-refresh",
     "integration-decision-group",
@@ -3630,8 +3652,20 @@ describe("retention job registration gates", () => {
     }
     expect([...names].sort()).toEqual(
       [
-        "ci-demand-transfer",
-        "pr-mergeability-recheck",
+        "forge-pinned-ciLease",
+        "forge-pinned-ciLeaseWake",
+        "forge-pinned-ciWake",
+        "forge-pinned-deliveryLease",
+        "forge-pinned-facts",
+        "forge-pinned-parked",
+        "forge-pinned-reservations",
+        "integration-remote-forge-loop-seeds",
+        "remote-app-permission-refresh",
+        "remote-hook-journal",
+        "staged-forge-inbox-delivery",
+        "staged-forge-mailbox",
+        "staged-forge-outbox-dispatch",
+        "staged-forge-outbox-reconcile",
         "file-storage-maintenance",
         ...existingNames,
         ...(enabled ? retentionNames : []),

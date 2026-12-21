@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import { reportFinding } from "@/server/engine/findings";
 import {
   loadActiveValidatorAuthority,
@@ -92,7 +93,7 @@ function handlersFor(db: TestDb, session: ReturnType<typeof buildMcpSession>) {
 
 async function setupRunningPass(db: TestDb) {
   const scaffold = await scaffoldTask(db, { taskStatus: "running", coordinatorState: "working" });
-  const topology = await createValidatorTopology(db, scaffold, { count: 1 });
+  const topology = await createValidatorTopology(db, scaffold, { freezeExecution: true, count: 1 });
   const result = await seedSubmittedResultV2(db, scaffold.taskId);
   const opened = await openRound(db, {
     target: {
@@ -139,7 +140,10 @@ async function seedNewerRowsNamingValidator(
   });
   await db
     .update(tasks)
-    .set({ projectId: fixture.scaffold.projectId })
+    .set({
+      ...(await fixtureCodePin(db, fixture.scaffold.projectId)),
+      projectId: fixture.scaffold.projectId,
+    })
     .where(eq(tasks.id, other.taskId));
   const scaffold = { ...other, projectId: fixture.scaffold.projectId };
   const role = fixture.topology.validators[0];
@@ -582,7 +586,10 @@ describe("validator finding tools", () => {
           taskStatus: "running",
           coordinatorState: "working",
         });
-        const topology = await createValidatorTopology(db, scaffold, { count: 1 });
+        const topology = await createValidatorTopology(db, scaffold, {
+          freezeExecution: true,
+          count: 1,
+        });
         const result = await seedSubmittedResultV2(db, scaffold.taskId, { attemptNumber: 2 });
         const old = await seedValidationRound(db, scaffold, {
           target: {
@@ -677,7 +684,10 @@ describe("validator finding tools", () => {
         taskStatus: "running",
         coordinatorState: "working",
       });
-      const topology = await createValidatorTopology(db, scaffold, { count: 2 });
+      const topology = await createValidatorTopology(db, scaffold, {
+        freezeExecution: true,
+        count: 2,
+      });
       const reporter = topology.validators[0];
       const other = topology.validators[1];
       if (!reporter || !other) throw new Error("validator fixture missing");

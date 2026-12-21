@@ -5,7 +5,7 @@ import {
   externalFailureReport,
   recordExternalFailure,
 } from "@/server/external-failure";
-import { externalFailureCauses } from "@/server/db/schema";
+import { users, members, externalFailureCauses } from "@/server/db/schema";
 import { LocalKbsBroker } from "@/server/kbs/key-broker";
 import { ulid } from "ulid";
 import { createMcpOAuthRefreshRetryJob } from "@/server/engine/mcp-oauth-refresh-retry";
@@ -27,7 +27,6 @@ import {
   accountIntegrations,
   agents,
   integrationOauthTokens,
-  projects,
   runtimes,
 } from "@/server/db/schema";
 import { refreshMcpOAuth } from "@/server/engine/mcp-oauth-refresh";
@@ -737,11 +736,16 @@ describePostgres("runtime MCP OAuth refresh concurrency", () => {
   }
 
   it("ignores a superseded token signal and handles the current token after an unrelated config revision", async () => {
-    const scaffold = await scaffoldTask(actor.db);
-    await actor.db
-      .update(projects)
-      .set({ accountId: "mcp-race-account" })
-      .where(eq(projects.id, scaffold.projectId));
+    const userId = ulid();
+    await actor.db.insert(users).values({ id: userId, name: "Member", email: "mcp@example.test" });
+    await actor.db.insert(members).values({
+      id: ulid(),
+      organizationId: "mcp-race-account",
+      userId,
+      role: "admin",
+      createdAt: new Date(),
+    });
+    const scaffold = await scaffoldTask(actor.db, { userId, accountId: "mcp-race-account" });
     await actor.db.insert(accountIntegrationProjects).values({
       accountId: "mcp-race-account",
       accountIntegrationId: target.integrationId,

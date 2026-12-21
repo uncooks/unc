@@ -114,6 +114,7 @@ const COMMIT_SHA = "a".repeat(40);
 /** An idle coordinator on a connected runtime, with the runtime saying so. */
 async function scaffoldIdleCoordinator(db: TestDb, repository = true) {
   const s = await scaffoldTask(db, {
+    freezeGitExecution: true,
     withWorker: false,
     coordinatorState: "idle",
     repository: repository ? DEFAULT_FIXTURE_REPOSITORY : false,
@@ -503,6 +504,7 @@ describe("maybeFireUnsubmittedResultNudge — ordinary task", () => {
       try {
         const { s, coord } = await scaffoldIdleCoordinator(db, false);
         const { a, b } = await pinConvertedTask(db, s);
+        await updateTaskPolicy(db, s.taskId, { resultRequirement: "required" });
         await seedCommit(db, s.taskId, coord.id, coord.branchName);
         const attemptId = await seedAttempt(db, s, "changes_requested");
         const repo = evidence === "sibling" ? "8" : "7";
@@ -1104,7 +1106,7 @@ describe("maybeFireUnsubmittedResultNudge — wording per delivery shape", () =>
 
         if (conflict) {
           const { installTestCodeTarget } = await import("../helpers/code-target");
-          const { task } = await installTestCodeTarget(db, s.taskId);
+          const { task } = await installTestCodeTarget(db, s.taskId, { selectDefault: true });
           if (!task.remoteId) throw new Error("Missing target fixture remote");
           await db
             .update(projectGitRemotes)
@@ -1134,6 +1136,8 @@ describe("maybeFireUnsubmittedResultNudge — wording per delivery shape", () =>
         const { s, coord } = await scaffoldIdleCoordinator(db, false);
         await updateTaskPolicy(db, s.taskId, {
           deliveryCode: "required",
+          remoteId: null,
+          baseBranch: null,
           resultRequirement: "required",
         });
         if (withCommit) await seedCommit(db, s.taskId, coord.id, coord.branchName);
@@ -1288,6 +1292,7 @@ describe("maybeFireUnsubmittedResultNudge — goal arms", () => {
           parentTaskId: s.taskId,
           relatedTaskId: s.taskId,
           deliveryCode: "required",
+
           resultRequirement: "required",
         }),
         commandId: `test:unsubmitted-result:child:${childId}`,

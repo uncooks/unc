@@ -299,7 +299,7 @@ async function installVerifiedCodeTarget(
   taskId: string,
   options?: Parameters<typeof installTestCodeTarget>[2],
 ) {
-  const { target } = await installTestCodeTarget(db, taskId, options);
+  const { target } = await installTestCodeTarget(db, taskId, { selectDefault: true, ...options });
   const codeTarget = {
     ...target,
     repository: {
@@ -1053,7 +1053,9 @@ describe("reopenConversationalTaskForAgent", () => {
       .where(eq(tasks.id, s.taskId));
     await expect(
       reopenConversationalTaskForAgent(db, s.taskId, coord, { userId: s.userId, source: "user" }),
-    ).rejects.toThrow("does not match");
+    ).rejects.toThrow(
+      "The code target checkout is unavailable: Task repository or base branch is unavailable",
+    );
     expect(executeSpawnWorker).not.toHaveBeenCalled();
     expect(await loadCoordinator(db, coord.id)).toMatchObject({
       state: "errored",
@@ -1687,8 +1689,14 @@ describe("trigger-head recovery Archive and human follow-up", () => {
           type: "pr",
           title: "Existing PR",
           prNumber: 42,
-          prUrl: "https://example.com/pull/42",
-          refData: {},
+          prUrl: "https://github.com/o/r/pull/42",
+          refData: {
+            repository: {
+              provider: "github",
+              host: "github.com",
+              forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+            },
+          },
         });
       const task = must((await db.select().from(tasks).where(eq(tasks.id, s.taskId)))[0]);
       expect(task).toMatchObject({
@@ -1855,7 +1863,7 @@ describe("trigger-head recovery Archive and human follow-up", () => {
       expect(inputs[0]?.payload).toContain("retained PR branch `b1` at its current remote head");
       expect(inputs[0]?.payload).not.toContain("was merged");
       expect(inputs[0]?.payload).not.toContain("cut from");
-      if (!initialRefusal) expect(inputs[0]?.payload).toContain("https://example.com/pull/42");
+      if (!initialRefusal) expect(inputs[0]?.payload).toContain("https://github.com/o/r/pull/42");
       expect(executeSpawnWorker).not.toHaveBeenCalled();
       const replay = await maybeReopenCoordinatorForFollowup(
         db,

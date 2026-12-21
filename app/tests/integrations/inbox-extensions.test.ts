@@ -10708,9 +10708,10 @@ describe("forge activated webhook to task", () => {
     const rules = vi
       .spyOn(RuntimeGitProvider.prototype, "branchRules")
       .mockResolvedValue({ requiresSignedCommits: false });
-    const branch = vi
-      .spyOn(RuntimeGitProvider.prototype, "checkBranch")
-      .mockResolvedValue({ exists: true });
+    const branch = vi.spyOn(RuntimeGitProvider.prototype, "checkStartBranch").mockResolvedValue({
+      signing: { ok: true, value: { requiresSignedCommits: false } },
+      existence: { ok: true, value: { exists: true } },
+    });
     try {
       await executeCanonicalFirstStart(db, {
         task: owner,
@@ -10721,7 +10722,10 @@ describe("forge activated webhook to task", () => {
         action: { commandId: randomUUID() },
         ingress: "browser",
       });
-      expect(branch).toHaveBeenCalledWith("main");
+      expect(branch).toHaveBeenCalledWith(
+        expect.objectContaining({ branch: "main", runtimeId, taskId: owner.id }),
+        expect.any(Function),
+      );
       expect(branch.mock.contexts[0]).toMatchObject({ repository: { forgeRepoId: "7" } });
     } finally {
       rules.mockRestore();
