@@ -281,9 +281,9 @@ test("INB-F07 Ordinary publication leaves its PR unattached until addressed, ret
           forge.rest.setPermission(String(forge.writerId), 10);
           await fixture.restartRuntime();
           await gate("release");
-          await expect
-            .poll(revoked, { timeout: 60000 })
-            .toMatchObject({ delivery: { status: "settled", decision: "refused" } });
+          await expect.poll(revoked, { timeout: 60000 }).toMatchObject({
+            delivery: { status: "settled", decision: "refused", reason: "context_only" },
+          });
           expect(
             (await turns()).some((turn) =>
               /Review with stale claim|Review after writer removal/.test(turn.input),

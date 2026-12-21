@@ -1,3 +1,4 @@
+import { behavioralReview } from "./helpers/behavioral-review";
 import { writeFile } from "node:fs/promises";
 import { expect, test } from "@playwright/test";
 import { withBehavioralRuntime } from "./helpers/behavioral-runtime";
@@ -439,11 +440,9 @@ test.describe("Forge real-runtime producer fences", () => {
                   ).toHaveLength(before + 1);
                   expect(bridge.operations).toContain("getCommentTarget");
                   expect(bridge.operations).toContain("getPostingIdentity");
-                  await inbox.client.task.sendCoordinatorInput.mutate({
-                    ...state.owner,
-                    text: "Replace the producer Result",
-                    commandId: crypto.randomUUID(),
-                  });
+                  await behavioralReview({ seeded: runtime.seeded, task }).requestResultChanges(
+                    "Replace the producer Result",
+                  );
                   const replacement = await state.waitForAttempts(2, 90000);
                   expect(replacement?.currentAttemptId).not.toBe(attemptId);
                   await expect(share()).rejects.toMatchObject({ message: "Stale Result attempt" });

@@ -1,3 +1,4 @@
+import { isLockContention } from "@/server/task-state/effects/lock-contention";
 import { enqueueOutboxOp } from "@/server/integrations/outbound/enqueue";
 import { OutboxError } from "@/server/integrations/outbound/errors";
 import { REQUEST_KEY } from "@/server/integrations/forge/machine-inbox";
@@ -437,6 +438,40 @@ export const forgeE2eProcedures = {
               suspendedAt: null,
               boundByUserId: ctx.session.user.id,
               coverageSyncedAt: new Date().toISOString(),
+              capabilities: {
+                checkedAt: new Date().toISOString(),
+                events: [
+                  "issues",
+                  "issue_comment",
+                  "pull_request",
+                  "pull_request_review",
+                  "pull_request_review_comment",
+                  "push",
+                  "check_run",
+                  "check_suite",
+                  "workflow_run",
+                  "workflow_job",
+                  "release",
+                  "create",
+                  "deployment",
+                  "deployment_status",
+                  "status",
+                ],
+                appPermissions: null,
+                permissions: {
+                  contents: "write",
+                  metadata: "read",
+                  issues: "write",
+                  pull_requests: "write",
+                  administration: "read",
+                  actions: "read",
+                  checks: "read",
+                  workflows: "write",
+                  statuses: "read",
+                  deployments: "read",
+                  emails: "read",
+                },
+              },
             },
             coverage: [
               { repoId: "7", fullName: input.repoPath, key: input.repoPath.toLowerCase() },
@@ -989,28 +1024,34 @@ export const forgeE2eProcedures = {
       // cannot be consumed until we release the independent scheduling floor.
       const gate = sql`timestamptz '2099-01-01 00:00:00+00'`;
       if (!input.release) {
-        return ctx.db.transaction(async (tx) => {
-          // Changes requested retires the designation. Establish a normal
-          // periodic poll on the current artifact proof before the push.
-          const [task] = await tx
-            .select({ base: tasks.baseBranch })
-            .from(tasks)
-            .where(and(eq(tasks.id, input.taskId), eq(tasks.projectId, project.id)));
-          if (!task) throw new TRPCError({ code: "NOT_FOUND" });
-          const owner = await lockedCiTask(tx, input.taskId, input.sha);
-          if (!owner) return null;
-          const proof = requestsFor(owner, input.sha, task.base).find(
-            (r) => r.requestId === input.requestId,
-          );
-          if (!proof) return null;
-          const id = await armOwnedRequest(tx, proof, owner.pin);
-          if (!id) return null;
-          const { rows } = await tx.execute<{ id: string }>(sql`
+        return ctx.db
+          .transaction(async (tx) => {
+            // Changes requested retires the designation. Establish a normal
+            // periodic poll on the current artifact proof before the push.
+            const [task] = await tx
+              .select({ base: tasks.baseBranch })
+              .from(tasks)
+              .where(and(eq(tasks.id, input.taskId), eq(tasks.projectId, project.id)));
+            if (!task) throw new TRPCError({ code: "NOT_FOUND" });
+            const owner = await lockedCiTask(tx, input.taskId, input.sha);
+            if (!owner) return null;
+            const proof = requestsFor(owner, input.sha, task.base).find(
+              (r) => r.requestId === input.requestId,
+            );
+            if (!proof) return null;
+            const id = await armOwnedRequest(tx, proof, owner.pin);
+            if (!id) return null;
+            const { rows } = await tx.execute<{ id: string }>(sql`
             update integration_inbox_deliveries d set due_at=${gate}, retry_not_before=${gate}
             from integration_inbox i where ${scope}
             and d.id=${id} and d.retry_not_before is null and d.due_at is not null returning d.id`);
-          return rows[0]?.id ?? null;
-        });
+            return rows[0]?.id ?? null;
+          })
+          .catch((error: Error) => {
+            // The poll only has a gate once this transaction commits.
+            if (isLockContention(error)) return null;
+            throw error;
+          });
       }
       // The exact proof must have become due in the fact's own handoff
       // transaction, not via a periodic refresh or a separate observation.

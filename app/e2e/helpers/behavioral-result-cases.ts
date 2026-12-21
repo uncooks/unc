@@ -61,6 +61,9 @@ export function validationDuringPublication(
         commandId: crypto.randomUUID(),
       });
       expect(retry.status).toBe("started");
+      // Finish reviewer startup before releasing the socket fence: a busy
+      // task during spawn proves contention, not validation refusal.
+      if (order) await fixture.waitForGate(reviewer);
       const window = order
         ? await client.e2e.setValidationPushWindow.mutate({
             ...state.owner,
@@ -90,7 +93,6 @@ export function validationDuringPublication(
             { timeout: 40000 },
           )
           .toBe(pushId);
-        await fixture.waitForGate(reviewer);
         await fixture.release(reviewer);
         await state.waitForValidation({
           kind: "result",
@@ -109,7 +111,7 @@ export function validationDuringPublication(
         },
       ]);
       if (order !== "refundLast") {
-        await fixture.waitForGate(reviewer);
+        if (!order) await fixture.waitForGate(reviewer);
         await state.waitForValidation({ kind: "result", status: "running", attemptId });
         expect((await state.results()).currentResult?.attempts.at(-1)?.publication).toMatchObject({
           state: "pending",

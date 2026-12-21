@@ -1893,6 +1893,16 @@ test.describe("Forge signed running-app journeys", () => {
           .toBe(1);
         const task = (await forge.inspect()).tasks[0];
         if (!task) throw new Error("Task missing");
+        // Routed Start revalidates the original channel before the private sharing setup.
+        await expect
+          .poll(
+            async () =>
+              (await forge.inspect()).agents.some(
+                (row) => row.taskId === task.id && row.wireName === "coordinator",
+              ),
+            { timeout: 40000 },
+          )
+          .toBe(true);
         const channels = await client.e2e.prepareForgeResultDisclosure.mutate({
           projectId,
           taskId: task.id,
