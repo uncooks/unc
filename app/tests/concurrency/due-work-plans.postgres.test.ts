@@ -1372,42 +1372,49 @@ describePostgres("occupancy polls on the migrated schema", () => {
 
       // Deleted foreign deliveries outlive ANALYZE until vacuum: statistics count one
       // live row over every retained page. A live mailbox lease must still be checked
-      // by key, never by walking that history.
-      await seedInboxBacklog(client, foreign.accountId, "poll-retained", 20_000);
-      await client.query(
-        `DELETE FROM integration_inbox WHERE connection_key='poll-retained' AND occurrence_id<>'occ-1';
-        DELETE FROM integration_receipts WHERE connection_key='poll-retained' AND occurrence_id<>'occ-1'`,
-      );
-      await client.query("ANALYZE integration_inbox; ANALYZE integration_inbox_deliveries");
-      const retained = "md5('poll-retained-delivery-1')::uuid";
-      await client.query(`UPDATE integration_inbox SET provider='github' WHERE id IN
-        (SELECT inbox_id FROM integration_inbox_deliveries WHERE id IN (${retained},${local}))`);
-      const lease = (taskId: string, delivery: string) =>
-        client.query(
-          `INSERT INTO task_input_mailbox(task_id,delivery_id,payload,sender,claim_token,claim_until)
-          VALUES ($1,${delivery},'input','{}','lease','2100-01-01')`,
-          [taskId],
+      // by key, never by walking that history. Autovacuum must not reclaim it first.
+      const retainedTables =
+        "integration_inbox, integration_inbox_deliveries, integration_receipts";
+      for (const table of retainedTables.split(", "))
+        await client.query(`ALTER TABLE ${table} SET (autovacuum_enabled = false)`);
+      try {
+        await seedInboxBacklog(client, foreign.accountId, "poll-retained", 20_000);
+        await client.query(
+          `DELETE FROM integration_inbox WHERE connection_key='poll-retained' AND occurrence_id<>'occ-1';
+          DELETE FROM integration_receipts WHERE connection_key='poll-retained' AND occurrence_id<>'occ-1'`,
         );
-      await lease(foreign.taskId, retained);
-      await measure("foreign-lease", false, 1);
-      await lease(f.taskId, local);
-      await measure("lease", false, 1, true);
-      // A foreign due head makes the screen ambiguous, so the exact read decides.
-      await client.query(
-        "UPDATE forge_ci_head_states SET due_at='2020-01-01' WHERE account_id=$1 AND head_sha=lpad('1',40,'0')",
-        [foreign.accountId],
-      );
-      await measure("fallback-lease", false, 2, true);
-      await client.query(
-        "UPDATE forge_ci_head_states SET due_at=NULL WHERE account_id=$1 AND head_sha=lpad('1',40,'0')",
-        [foreign.accountId],
-      );
-      await client.query("DELETE FROM task_input_mailbox WHERE claim_token='lease'");
-      await client.query(`DELETE FROM integration_inbox WHERE connection_key='poll-retained';
-        DELETE FROM integration_receipts WHERE connection_key='poll-retained'`);
-      await client.query(
-        "VACUUM (ANALYZE) integration_inbox, integration_inbox_deliveries, integration_receipts",
-      );
+        await client.query("ANALYZE integration_inbox; ANALYZE integration_inbox_deliveries");
+        const retained = "md5('poll-retained-delivery-1')::uuid";
+        await client.query(`UPDATE integration_inbox SET provider='github' WHERE id IN
+          (SELECT inbox_id FROM integration_inbox_deliveries WHERE id IN (${retained},${local}))`);
+        const lease = (taskId: string, delivery: string) =>
+          client.query(
+            `INSERT INTO task_input_mailbox(task_id,delivery_id,payload,sender,claim_token,claim_until)
+            VALUES ($1,${delivery},'input','{}','lease','2100-01-01')`,
+            [taskId],
+          );
+        await lease(foreign.taskId, retained);
+        await measure("foreign-lease", false, 1);
+        await lease(f.taskId, local);
+        await measure("lease", false, 1, true);
+        // A foreign due head makes the screen ambiguous, so the exact read decides.
+        await client.query(
+          "UPDATE forge_ci_head_states SET due_at='2020-01-01' WHERE account_id=$1 AND head_sha=lpad('1',40,'0')",
+          [foreign.accountId],
+        );
+        await measure("fallback-lease", false, 2, true);
+        await client.query(
+          "UPDATE forge_ci_head_states SET due_at=NULL WHERE account_id=$1 AND head_sha=lpad('1',40,'0')",
+          [foreign.accountId],
+        );
+      } finally {
+        await client.query("DELETE FROM task_input_mailbox WHERE claim_token='lease'");
+        await client.query(`DELETE FROM integration_inbox WHERE connection_key='poll-retained';
+          DELETE FROM integration_receipts WHERE connection_key='poll-retained'`);
+        await client.query(`VACUUM (ANALYZE) ${retainedTables}`);
+        for (const table of retainedTables.split(", "))
+          await client.query(`ALTER TABLE ${table} RESET (autovacuum_enabled)`);
+      }
 
       await seedInboxBacklog(client, f.accountId, "poll-backlog", 500);
       await client.query(
