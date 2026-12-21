@@ -11,6 +11,7 @@ import type { GitActor, ResolvedGitCredential } from "./credentials";
 import { CoverageChangedError } from "./coverage-changed-error";
 import type { RuntimeGitProvider } from "./provider";
 import { brokerFor } from "@/server/kbs/key-broker";
+import { isLockContention } from "@/server/task-state/effects/lock-contention";
 
 interface Repository {
   id: string;
@@ -103,7 +104,12 @@ async function resolveLinkedUserPushFromRoot(
       userFence: token.userFence,
     };
   } catch (error) {
-    if (error instanceof RuntimeIoInTransactionError) throw error;
+    // Lock contention proves nothing about the grant; the push owner defers it unsent.
+    if (
+      error instanceof RuntimeIoInTransactionError ||
+      (error instanceof Error && isLockContention(error))
+    )
+      throw error;
     // Provider and OAuth errors can contain credential material.
     throw new CoverageChangedError();
   }
