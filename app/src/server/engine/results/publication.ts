@@ -375,13 +375,14 @@ function loadExactPublishOwners(
 export async function hasCurrentResultPublicationOwner(
   tx: AppDbOrTx,
   effect: TaskEffectRow,
-  validation?: "wait" | "receipt",
+  validation?: "wait" | "receipt" | "validationHold",
 ): Promise<boolean> {
   const parsed = EFFECT_INTENT_SPECS.result_publish.payloadSchema.safeParse(effect.payload);
   if (!parsed.success) return false;
   // Settling an authenticated push is evidence, not permission to dispatch or designate.
-  if (validation === "receipt") {
+  if (validation === "receipt" || validation === "validationHold") {
     const owner = await loadCurrentPublishCheckout(tx, effect, parsed.data, "designation");
+    if (validation === "validationHold") return owner?.attempt.validationStanding === "running";
     return owner !== null && owner.attempt.validationStanding !== "failed";
   }
   const load = validation === "wait" ? dispatchOwnerOrWait : loadExactPublishOwners;

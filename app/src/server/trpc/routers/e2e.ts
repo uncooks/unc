@@ -2199,6 +2199,45 @@ export const e2eRouter = router({
       };
     }),
 
+  runPublicationPushDeadline: protectedProcedure
+    .input(
+      z.strictObject({
+        projectId: z.string().min(1),
+        taskId: z.string().min(1),
+        pushId: z.string().min(1),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      assertBehavioralE2eGate();
+      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      await assertAdminOfAccount(ctx.db, ctx.session.user.id, project.accountId);
+      const push = gitPushRequests;
+      const scope = and(
+        eq(push.id, input.pushId),
+        eq(push.taskId, input.taskId),
+        eq(push.projectId, project.id),
+        eq(push.origin, "publication"),
+      );
+      const [row] = await ctx.db.select({ deadline: push.deadlineAt }).from(push).where(scope);
+      if (!row) throw new TRPCError({ code: "NOT_FOUND" });
+      // Advance the clock only for this reservation, never for other tests' live pushes.
+      const { claimGitPushDeadlines, runClaimedGitPushDeadline } =
+        await import("@/server/engine/git-push-requests");
+      const now = new Date(row.deadline.getTime() + 1);
+      const [claim] = await claimGitPushDeadlines(ctx.db, { limit: 1, now, pushId: input.pushId });
+      if (!claim)
+        throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Deadline not claimed" });
+      await runClaimedGitPushDeadline(ctx.db, claim);
+      const [after] = await ctx.db
+        .select({ deadline: push.deadlineAt, claimed: push.deadlineClaimToken })
+        .from(push)
+        .where(scope);
+      return {
+        id: claim.row.id,
+        rearmed: !!after && after.deadline > now && after.claimed === null,
+      };
+    }),
+
   inspectCodeTargetPushState: protectedProcedure
     .input(z.strictObject({ projectId: z.string().min(1), taskId: z.string().min(1) }))
     .query(async ({ ctx, input }) => {

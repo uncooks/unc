@@ -1172,7 +1172,7 @@ async function replacementOwnerMatches(
   tx: Tx,
   row: GitPushRequestRow,
   checkGoalCycle = false,
-  purpose: "dispatch" | "start" | "settlement" | "receipt" = "dispatch",
+  purpose: "dispatch" | "start" | "settlement" | "receipt" | "validationHold" = "dispatch",
 ): Promise<boolean> {
   const settlement = purpose === "settlement" || purpose === "receipt";
   if (!row.ownerEffectId) return false;
@@ -1189,6 +1189,7 @@ async function replacementOwnerMatches(
     (effect.state !== "pending" && effect.state !== "leased")
   )
     return false;
+  if (purpose === "validationHold" && effect.effectKind !== "result_publish") return false;
   if (effect.effectKind === "git_push") {
     const payload = effect.payload as { pushId?: string };
     if (!payload.pushId || (await loadGitPushRequest(tx, payload.pushId))?.id !== row.id)
@@ -1200,7 +1201,11 @@ async function replacementOwnerMatches(
     if ((await loadCurrentPushId(tx, effect.id, effect.effectKind)) !== row.id) return false;
     if (effect.effectKind === "result_publish") {
       const validation =
-        purpose === "start" ? "wait" : purpose === "receipt" ? "receipt" : undefined;
+        purpose === "dispatch" || purpose === "settlement"
+          ? undefined
+          : purpose === "start"
+            ? "wait"
+            : purpose;
       if (!(await hasCurrentResultPublicationOwner(tx, effect, validation))) return false;
       if (
         pinnedFence(row) &&
@@ -2513,6 +2518,40 @@ export async function settleGitPush(
           (await replacementOwnerMatches(ownerTx, candidate));
         // The goal sequence counts failures. Check the owning sequence before changing state.
         const candidatePin = candidate && pinnedFence(candidate);
+        // Only a frozen, never-sent launch may wait past its reservation deadline.
+        // Recheck the live submission under the same locks as terminal settlement.
+        if (
+          input.deadlineClaimToken &&
+          candidate?.deadlineClaimToken === input.deadlineClaimToken &&
+          candidate.origin === "publication" &&
+          candidate.state === "dispatching" &&
+          candidate.sendAttempts === 0 &&
+          candidatePin &&
+          candidate.command?.pinned &&
+          !candidate.linkChangePending &&
+          currentLease &&
+          (await latestRequest(ownerTx, candidate)) &&
+          (await replacementOwnerMatches(ownerTx, candidate, true, "validationHold"))
+        ) {
+          const budget = candidate.timeoutSeconds + DEADLINE_SLACK_SECONDS;
+          await ownerTx
+            .update(gitPushRequests)
+            .set({
+              deadlineAt: input.now
+                ? new Date(input.now.getTime() + budget * 1000)
+                : dbNowPlus(sql`(${budget} * interval '1 second')`),
+              deadlineClaimToken: null,
+              deadlineClaimUntil: null,
+            })
+            .where(
+              and(
+                eq(gitPushRequests.id, candidate.id),
+                eq(gitPushRequests.deadlineClaimToken, input.deadlineClaimToken),
+                lte(gitPushRequests.deadlineAt, input.now ?? dbNow()),
+              ),
+            );
+          return { value: { settled: false, ownerEffectId: null }, sources: [] };
+        }
         const pinnedOwner =
           !evidenceOnly &&
           candidate &&
@@ -2523,7 +2562,9 @@ export async function settleGitPush(
             ownerTx,
             candidate,
             true,
-            report && outcome.state === "succeeded" && candidate.expectedRemoteHeadSha !== null
+            report &&
+              candidate.expectedRemoteHeadSha !== null &&
+              (outcome.state === "succeeded" || outcome.errorClass === "remote_head_moved")
               ? "receipt"
               : "settlement",
           ));
@@ -2939,7 +2980,7 @@ export interface ClaimedGitPushDeadline {
 
 export function gitPushDeadlineCandidatesQuery(
   db: AppDbOrTx,
-  options: { limit: number; now?: Date },
+  options: { limit: number; now?: Date; pushId?: string },
   lock = true,
 ) {
   const query = db
@@ -2948,6 +2989,7 @@ export function gitPushDeadlineCandidatesQuery(
     .where(
       and(
         sql`${gitPushRequests.state} IN ('dispatching', 'awaiting_result', 'running')`,
+        options.pushId ? eq(gitPushRequests.id, options.pushId) : undefined,
         lte(gitPushRequests.deadlineAt, options.now ?? dbNow()),
         sql`(${gitPushRequests.deadlineClaimToken} IS NULL OR ${gitPushRequests.deadlineClaimUntil} < ${options.now ? sql`${options.now}::timestamptz` : dbNow()})`,
       ),
@@ -2959,7 +3001,7 @@ export function gitPushDeadlineCandidatesQuery(
 
 export async function claimGitPushDeadlines(
   db: AppDb,
-  options: { limit: number; now?: Date },
+  options: { limit: number; now?: Date; pushId?: string },
 ): Promise<ClaimedGitPushDeadline[]> {
   if (idleClaimProbe(db)) {
     const candidate = gitPushDeadlineCandidatesQuery(db, { ...options, limit: 1 }, false);

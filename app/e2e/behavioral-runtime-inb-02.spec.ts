@@ -47,9 +47,11 @@ const obj = (value: JsonValue | undefined): JsonObject => {
   return value;
 };
 
-for (const variant of ["release", "external", "beforeSend", "receipt"] as const) {
+for (const variant of ["release", "external", "beforeSend", "receipt", "refusal"] as const) {
   const externalMove = variant === "external";
-  const pushRace = variant === "beforeSend" || variant === "receipt";
+  const refusal = variant === "refusal";
+  const holdReport = variant === "receipt" || refusal;
+  const pushRace = variant === "beforeSend" || holdReport;
   test(
     pushRace
       ? `INB-F02 Linked Result validation during GitPush: ${variant}`
@@ -67,13 +69,12 @@ for (const variant of ["release", "external", "beforeSend", "receipt"] as const)
         {
           fakeGitLab: true,
           bindAgentPrograms: true,
-          beforePushReport:
-            variant === "receipt"
-              ? (id) => {
-                  reportId = id;
-                  return resume.promise;
-                }
-              : undefined,
+          beforePushReport: holdReport
+            ? (id) => {
+                reportId = id;
+                return resume.promise;
+              }
+            : undefined,
           coordinatorBranch: BRANCH,
           scenario: (id, provider) => {
             unique = id;
@@ -290,7 +291,7 @@ for (const variant of ["release", "external", "beforeSend", "receipt"] as const)
             if (!agent?.worktreePath) throw new Error("Release worktree missing");
             expect(agent.branchName).toBe(BRANCH);
             expect(await worktreeHead(agent.worktreePath)).toBe(initial);
-            const moved = externalMove ? await provider.advanceBranch(BRANCH) : initial;
+            const moved = externalMove || refusal ? await provider.advanceBranch(BRANCH) : initial;
             await fixture.release(checkout);
             await fixture.waitForGate(commit);
             const observed = await observeAgentCommit(fixture, "coordinator", task);
@@ -429,7 +430,7 @@ for (const variant of ["release", "external", "beforeSend", "receipt"] as const)
               const publication = validationDuringPublication(
                 fixture,
                 state,
-                variant === "receipt"
+                holdReport
                   ? {
                       report: () => reportId,
                       release: () => {
@@ -451,9 +452,16 @@ for (const variant of ["release", "external", "beforeSend", "receipt"] as const)
                 };
               };
               const checkPush = async (id: string, phase: "held" | "deferred" | "published") => {
-                const sent = variant === "receipt" || phase === "published";
+                if (phase === "deferred" && variant === "beforeSend") {
+                  const deadline = await client.e2e.runPublicationPushDeadline.mutate({
+                    ...state.owner,
+                    pushId: id,
+                  });
+                  expect(deadline).toEqual({ id, rearmed: true });
+                }
+                const sent = holdReport || phase === "published";
                 const settled = sent && phase !== "held";
-                const head = settled ? observed.sha : initial;
+                const head = settled && !refusal ? observed.sha : initial;
                 await expect.poll(readPush, { timeout: 40_000 }).toMatchObject({
                   lease: head,
                   pushes: [
@@ -461,17 +469,30 @@ for (const variant of ["release", "external", "beforeSend", "receipt"] as const)
                       id,
                       expectedRemoteHeadSha: initial,
                       state: settled
-                        ? "succeeded"
+                        ? refusal
+                          ? "failed"
+                          : "succeeded"
                         : sent
                           ? expect.stringMatching(/^(running|awaiting_result|dispatching)$/)
                           : "dispatching",
                       sendAttempts: !sent && phase === "deferred" ? 0 : 1,
-                      headSha: settled ? observed.sha : null,
+                      headSha: settled && !refusal ? observed.sha : null,
                     },
                   ],
                 });
-                expect(provider.branchHead(BRANCH)).toBe(sent ? observed.sha : initial);
-                expect(provider.receivePackAttempts).toHaveLength(sent ? 1 : 0);
+                expect(provider.branchHead(BRANCH)).toBe(
+                  refusal ? moved : sent ? observed.sha : initial,
+                );
+                expect(provider.receivePackAttempts).toHaveLength(sent && !refusal ? 1 : 0);
+                if (refusal) {
+                  const target = await client.e2e.inspectCodeTargetPushState.query(state.owner);
+                  if (phase === "held") expect(target.task.pushRefusedAt).toBeNull();
+                  else {
+                    expect(target.pushes).toMatchObject([{ errorClass: "remote_head_moved" }]);
+                    expect(target.task.pushRefusedAt).not.toBeNull();
+                    expect((await state.task())?.task.codeTargetPushRefused).toBe(true);
+                  }
+                }
               };
               await fixture.program(
                 "reviewer",
@@ -512,6 +533,44 @@ for (const variant of ["release", "external", "beforeSend", "receipt"] as const)
                 kinds: ["result_publish"],
                 timeoutMs: 180000,
               });
+              if (refusal) {
+                expect(published).toMatchObject([{ id: effectId, state: "dead" }]);
+                expect(
+                  (await state.results()).currentResult?.attempts.at(-1)?.publication,
+                ).toMatchObject({
+                  state: "failed",
+                  retryable: false,
+                  designation: null,
+                  failure: expect.stringContaining("PR branch moved externally"),
+                });
+                await expect
+                  .poll(
+                    async () =>
+                      (await turns()).filter((turn) =>
+                        turn.input.includes(
+                          "PR branch moved externally; push refused. Archive this task, then send a follow-up to reopen it on the current PR head. Do not retry this push.",
+                        ),
+                      ).length,
+                    { timeout: 40_000 },
+                  )
+                  .toBe(1);
+                await expect(client.task.gitPush.mutate(state.owner)).rejects.toMatchObject({
+                  data: { code: "INTERNAL_SERVER_ERROR" },
+                });
+                await checkPush(pushId, "published");
+                provider.assertNoErrors();
+                return;
+              }
+              if (variant === "beforeSend") {
+                expect(published).toMatchObject([{ id: effectId, retryAttempts: 0 }]);
+                const { events } = await client.e2e.inspectForge.query({ projectId });
+                expect(
+                  events.filter(
+                    (event) =>
+                      event.taskId === task.id && event.eventType === "ResultPublicationFailed",
+                  ),
+                ).toEqual([]);
+              }
               expect(published).toContainEqual(
                 expect.objectContaining({
                   id: effectId,
