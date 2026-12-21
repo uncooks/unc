@@ -792,6 +792,155 @@ function useMigratedPlanDatabase(
   });
 }
 
+async function seedForeignHooks(client: Client, accounts: number, perAccount: number) {
+  await client.query(
+    `INSERT INTO accounts (id,slug,created_at)
+      SELECT 'foreign-'||n,'foreign-'||n,current_timestamp FROM generate_series(1,$1)n`,
+    [accounts],
+  );
+  await client.query(
+    `INSERT INTO projects (id,slug,account_id)
+      SELECT 'repo-'||n,'repo-'||n,'foreign-'||(1+(n-1)/$1::int) FROM generate_series(1,$2::int)n`,
+    [perAccount, accounts * perAccount],
+  );
+  await client.query(`
+      INSERT INTO project_git_remotes
+        (id,account_id,project_id,name,repo_url,repo_url_key,git_provider,origin,forge_repo_id,
+          default_branch,state,is_default)
+      SELECT id,account_id,id,'origin','https://github.com/o/'||slug,'https://github.com/o/'||slug,
+        'github','https://github.com',substring(slug from 6),'main','attached',true
+      FROM projects WHERE id LIKE 'repo-%'`);
+  const inserted = await client.query(
+    `INSERT INTO project_hook_reconciles (project_id,remote_id,due_at)
+       SELECT project_id,id,'2020-01-01' FROM project_git_remotes WHERE id LIKE 'repo-%'`,
+  );
+  expect(inserted.rowCount).toBe(accounts * perAccount);
+  await client.query("ANALYZE project_git_remotes; ANALYZE project_hook_reconciles");
+}
+
+describePostgres("hook polls on the migrated schema", () => {
+  let db: PlanDatabase;
+  let pool: Pool;
+  let observer: Client;
+  useMigratedPlanDatabase((clients) => {
+    ({ db, pool, observer } = clients);
+  });
+  it("screens a foreign due hook backlog in one read for an idle hook-capable runtime", async () => {
+    const id = "foreign-hook-poll";
+    const other = "other-hook-poll";
+    for (const runtime of [id, other]) {
+      await seedSchedulerRuntime(db, runtime, AT);
+      await db
+        .update(runtimes)
+        .set({
+          status: "idle",
+          capabilities: [REPOSITORY_BOUND_HOOKS_CAPABILITY],
+        })
+        .where(eq(runtimes.id, runtime));
+    }
+    const local = await scaffoldVerifiedGitTask(db, {
+      accountId: id + "-owner-account",
+      userId: id + "-owner",
+      withWorker: false,
+    });
+    const [remote] = await db
+      .select()
+      .from(projectGitRemotes)
+      .where(eq(projectGitRemotes.projectId, local.projectId));
+    if (!remote) throw new Error("Missing local hook attachment");
+    const { credentialWitness } = await prepareRemoteHookAdmin(db, {
+      accountId: local.accountId,
+      projectId: local.projectId,
+      remoteId: remote.id,
+    });
+    // The registration alone holds the owning runtime until dispatch expires.
+    await observer.query(
+      `INSERT INTO project_webhook_registrations
+       (id,project_id,remote_id,forge_repo_id,callback_url,credential_witness,repo_url,provider,
+        state,provider_dispatch_started_at,provider_dispatch_lease_until)
+       SELECT 'send',project_id,id,forge_repo_id,'https://unc.test/hook',$2,repo_url,git_provider,
+         'creating',$3,$3::timestamptz + interval '1 minute' FROM project_git_remotes WHERE id=$1`,
+      [remote.id, JSON.stringify(credentialWitness), AT],
+    );
+    expect(await isRuntimeQuiet(db, id, AT)).toBe(false);
+    expect(await isRuntimeQuiet(db, other, AT)).toBe(true);
+    expect(await isRuntimeQuiet(db, id, new Date(AT.getTime() + 60_000))).toBe(true);
+    await observer.query("DELETE FROM project_webhook_registrations WHERE id='send'");
+
+    await seedForeignHooks(observer, 100, 100);
+    const recorder = instrumentPostgresPool(pool, { captureParameters: () => true });
+    try {
+      for (const variant of ["wake", "wake-bound", "quiet"]) {
+        recorder.start();
+        const result =
+          variant === "quiet"
+            ? await isRuntimeQuiet(db, id, AT)
+            : await hasRuntimeDueWork(db, id, variant === "wake" ? undefined : AT);
+        recorder.stop();
+        expect(result).toBe(variant === "quiet");
+        const reads = recorder.queries.filter((q) => /^\s*(SELECT|WITH)\b/i.test(q.sql));
+        expect(reads).toHaveLength(1);
+        const [read] = reads;
+        if (!read) throw new Error("Missing runtime poll");
+        expect(read.sql).toContain('AS "hookCandidate"');
+        const root = await explain(observer, read.sql, {
+          analyzed: true,
+          defaultPlanner: true,
+          values: read.parameters ?? [],
+        });
+        const tables = ["project_git_remotes", "project_hook_reconciles"];
+        const scans = nodes(root).filter(
+          (n) => n["Actual Loops"] && tables.includes(n["Relation Name"] ?? ""),
+        );
+        if (process.env.UNC_POLL_PROFILE)
+          console.info(
+            "HOOK_PLAN",
+            variant,
+            planBlocks(root),
+            scans.map((n) => [
+              n["Index Name"],
+              n["Index Cond"],
+              n["Actual Rows"],
+              n["Actual Loops"],
+              planBlocks(n),
+            ]),
+          );
+        expect(planBlocks(root)).toBeLessThanOrEqual(WORK_BLOCK_LIMIT);
+        const owners = scans.filter((n) => n["Relation Name"] === "project_git_remotes");
+        expect(owners).toHaveLength(1);
+        expect(owners[0]?.["Actual Loops"]).toBe(1);
+        expect(owners[0]?.["Actual Rows"]).toBe(1);
+        expect(owners[0]?.["Index Cond"]).toContain("account_id");
+        const work = scans.filter((n) => n["Relation Name"] === "project_hook_reconciles");
+        const probe = work.find((n) => n["Index Cond"]?.includes("remote_id"));
+        expect(probe?.["Actual Loops"]).toBe(1);
+        expect(probe?.["Actual Rows"]).toBe(0);
+        const visited = work.reduce(
+          (sum, n) =>
+            sum + n["Actual Loops"] * (n["Actual Rows"] + (n["Rows Removed by Filter"] ?? 0)),
+          0,
+        );
+        expect(visited).toBeLessThanOrEqual(10);
+      }
+    } finally {
+      recorder.restore();
+    }
+    await observer.query(
+      `INSERT INTO project_hook_reconciles (project_id,remote_id,due_at,retry_not_before)
+       VALUES ($1,$2,$3,'2100-01-01')`,
+      [local.projectId, remote.id, AT],
+    );
+    expect(await hasRuntimeDueWork(db, id, AT)).toBe(false);
+    expect(await isRuntimeQuiet(db, id, AT)).toBe(true);
+    await observer.query(
+      "UPDATE project_hook_reconciles SET retry_not_before=NULL WHERE remote_id=$1",
+      [remote.id],
+    );
+    expect(await hasRuntimeDueWork(db, id, AT)).toBe(true);
+    expect(await isRuntimeQuiet(db, id, AT)).toBe(false);
+  }, 120_000);
+});
+
 describePostgres("occupancy polls on the migrated schema", () => {
   let db: PlanDatabase;
   let pool: Pool;
@@ -799,45 +948,6 @@ describePostgres("occupancy polls on the migrated schema", () => {
   useMigratedPlanDatabase((clients) => {
     ({ db, pool, observer } = clients);
   });
-  it("screens a foreign due hook in one read for an idle hook-capable runtime", async () => {
-    const id = "foreign-hook-poll";
-    await seedSchedulerRuntime(db, id, AT);
-    await db
-      .update(runtimes)
-      .set({
-        status: "idle",
-        capabilities: [REPOSITORY_BOUND_HOOKS_CAPABILITY],
-      })
-      .where(eq(runtimes.id, id));
-    const foreign = await scaffoldVerifiedGitTask(db, { withWorker: false });
-    expect(foreign.accountId).not.toBe(id + "-owner-account");
-    const inserted = await observer.query(
-      `INSERT INTO project_hook_reconciles (project_id,remote_id,due_at)
-       SELECT project_id,id,$2 FROM project_git_remotes WHERE project_id=$1`,
-      [foreign.projectId, AT],
-    );
-    expect(inserted.rowCount).toBe(1);
-    const recorder = instrumentPostgresPool(pool, { captureParameters: () => true });
-    try {
-      for (const quiet of [false, true]) {
-        recorder.start();
-        const result = quiet
-          ? await isRuntimeQuiet(db, id, AT)
-          : await hasRuntimeDueWork(db, id, AT);
-        recorder.stop();
-        expect(result).toBe(quiet);
-        const reads = recorder.queries.filter((q) => /^\s*(SELECT|WITH)\b/i.test(q.sql));
-        expect(reads).toHaveLength(1);
-        expect(reads[0]?.sql).toContain('AS "hookCandidate"');
-      }
-    } finally {
-      recorder.restore();
-      await observer.query("DELETE FROM project_hook_reconciles WHERE project_id=$1", [
-        foreign.projectId,
-      ]);
-    }
-  });
-
   it("measures complete active, idle and ambiguous occupancy polls against their exact reads", async () => {
     const client = observer;
     // The oracle connection uses the same JIT policy as the production poll.
@@ -2028,12 +2138,21 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
             blocks += planBlocks(root);
           }
           expect(cleanupReads.length).toBeGreaterThan(0);
+          if (process.env.UNC_POLL_PROFILE) console.info("DELAYED_CLEANUP", owner, quiet, blocks);
           expect(blocks).toBeLessThanOrEqual(WORK_BLOCK_LIMIT);
         };
         await assertDelayed(false);
         await assertDelayed(true);
 
         if (owner === "ordinary") {
+          await seedForeignHooks(client, 1, BATCH);
+          try {
+            await assertDelayed(false);
+            await assertDelayed(true);
+          } finally {
+            await client.query("DELETE FROM projects WHERE account_id='foreign-1'");
+            await client.query("DELETE FROM accounts WHERE id='foreign-1'");
+          }
           for (const key of ["remote-hook-cleanup:candidate", "remote-hook-cleanup:claim"]) {
             const scheduled = cases.find((item) => item.key === key);
             if (!scheduled) throw new Error(`Missing registered cleanup query: ${key}`);
