@@ -5,7 +5,7 @@ import {
 } from "@/server/task-state/effects/arm";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { RawData } from "ws";
@@ -67,6 +67,7 @@ import {
   barrier,
   gateBeforeCommit,
   createPostgresTestEnv,
+  runPostgresCleanup,
   describePostgres,
   type PostgresSession,
   type PostgresTestEnv,
@@ -166,6 +167,23 @@ async function connectRuntime(
 
 describePostgres("pending input conditional claims", () => {
   let env: PostgresTestEnv;
+  // Only the database is shared. Each race owns all of its actors through teardown.
+  const actors: PostgresSession[] = [];
+  async function caseSession(name: string) {
+    const actor = await env.session(name);
+    actors.push(actor);
+    return actor;
+  }
+
+  afterEach(async () => {
+    await runPostgresCleanup([
+      flushBackgroundWork,
+      () => {
+        setTestDb(null);
+      },
+      ...actors.splice(0).map((actor) => () => actor.end()),
+    ]);
+  });
 
   beforeAll(async () => {
     env = await createPostgresTestEnv({ label: "pending_input_claim", schema: { kind: "app" } });
@@ -183,9 +201,9 @@ describePostgres("pending input conditional claims", () => {
   });
 
   it("serializes enqueue against terminal success and cancellation but admits failed tasks", async () => {
-    const seeder = await env.session("enqueue terminal seeder");
-    const closer = await env.session("enqueue terminal closer");
-    const producer = await env.session("enqueue terminal producer");
+    const seeder = await caseSession("enqueue terminal seeder");
+    const closer = await caseSession("enqueue terminal closer");
+    const producer = await caseSession("enqueue terminal producer");
 
     for (const [index, outcome] of (["success", "abandoned"] as const).entries()) {
       const scaffold = await scaffoldTask(seeder.db, {
@@ -254,7 +272,7 @@ describePostgres("pending input conditional claims", () => {
   it.each(["interrupt", "ordinary"] as const)(
     "does not let a claimed %s row block the later row",
     async (claimedKind) => {
-      const seeder = await env.session(`claimed ${claimedKind} seeder`);
+      const seeder = await caseSession(`claimed ${claimedKind} seeder`);
       setTestDb(seeder.db);
       const { port, close } = await startRuntimeWsTestServer();
       const sockets: WebSocket[] = [];
@@ -354,10 +372,10 @@ describePostgres("pending input conditional claims", () => {
   );
 
   it("lets exactly one of two independent dispatch owners claim and send the row", async () => {
-    const seeder = await env.session("pending claim seeder");
-    const holder = await env.session("pending claim holder");
-    const first = await env.session("pending claim first owner");
-    const second = await env.session("pending claim second owner");
+    const seeder = await caseSession("pending claim seeder");
+    const holder = await caseSession("pending claim holder");
+    const first = await caseSession("pending claim first owner");
+    const second = await caseSession("pending claim second owner");
     const scaffold = await scaffoldTask(seeder.db, { taskStatus: "running" });
     const rowId = ulid();
     const incarnationId = crypto.randomUUID();
@@ -407,7 +425,7 @@ describePostgres("pending input conditional claims", () => {
   });
 
   it("moves a claimed row to the replacement incarnation without a stale wire send", async () => {
-    const seeder = await env.session("takeover claim seeder");
+    const seeder = await caseSession("takeover claim seeder");
     setTestDb(seeder.db);
     const { port, close } = await startRuntimeWsTestServer();
     const sockets: WebSocket[] = [];
@@ -518,7 +536,7 @@ describePostgres("pending input conditional claims", () => {
     setup: "running" | "review" | "dormant" = "running",
   ): Promise<void> {
     const dormant = setup === "dormant";
-    const seeder = await env.session(`${label} seeder`);
+    const seeder = await caseSession(`${label} seeder`);
     setTestDb(seeder.db);
     const { port, close } = await startRuntimeWsTestServer();
     const sockets: WebSocket[] = [];
@@ -612,8 +630,8 @@ describePostgres("pending input conditional claims", () => {
     await withLiveAgents("lane producers", undefined, async ({ runtime, agentIds, taskId }) => {
       const passes = trackPasses();
       const [agentId] = agentIds;
-      const producerA = await env.session("lane producer a");
-      const producerB = await env.session("lane producer b");
+      const producerA = await caseSession("lane producer a");
+      const producerB = await caseSession("lane producer b");
       const produce = (producer: typeof producerA, payload: string) =>
         producer.db.transaction(async (tx) => {
           await tx.insert(pendingAgentInputs).values({
@@ -889,7 +907,7 @@ describePostgres("pending input conditional claims", () => {
       async ({ db, runtime, agentIds, insertRow }) => {
         const [agentId] = agentIds;
         const rowId = await insertRow(agentId, "admitted against a moved owner");
-        const writer = await env.session("fence stale snapshot writer");
+        const writer = await caseSession("fence stale snapshot writer");
         const attempts: string[] = [];
         const outcome = await dispatchPendingInputsForAgent(db, agentId, {
           onClaimCommitted: async (claim) => {
@@ -946,8 +964,8 @@ describePostgres("pending input conditional claims", () => {
           payload: "preview instruction",
           dispatchGuard: { kind: "nudge", nudgeKind: "run_dev_server_nudge" },
         });
-        const sender = await env.session("preview off sender");
-        const writer = await env.session("preview off writer");
+        const sender = await caseSession("preview off sender");
+        const writer = await caseSession("preview off writer");
         const claims: string[] = [];
         await dispatchPendingInputsForAgent(sender.db, coordinatorId, {
           onClaimCommitted: async (claim) => {
@@ -988,8 +1006,8 @@ describePostgres("pending input conditional claims", () => {
               .update(pendingAgentInputs)
               .set({ taskId: source.taskId })
               .where(eq(pendingAgentInputs.id, rowId));
-          const sender = await env.session(`paused ${scope} sender`);
-          const writer = await env.session(`paused ${scope} writer`);
+          const sender = await caseSession(`paused ${scope} sender`);
+          const writer = await caseSession(`paused ${scope} writer`);
           const claimed = barrier();
           const finalFence = barrier();
           const dispatch = dispatchPendingInputsForAgent(sender.db, agentId, {
@@ -1081,8 +1099,8 @@ describePostgres("pending input conditional claims", () => {
         );
         if (!effect) throw new Error("durable input absent");
         const id = effect.id;
-        const sender = await env.session("marked input sender");
-        const writer = await env.session("marked input pause");
+        const sender = await caseSession("marked input sender");
+        const writer = await caseSession("marked input pause");
         const marked = barrier();
         const finalFence = barrier();
         const send = runEffectSweep(sender.db, {
@@ -1205,7 +1223,7 @@ describePostgres("pending input conditional claims", () => {
         expect(before.state).toBe("ambiguous");
         expect(before.dispatchedAt).toBeInstanceOf(Date);
         expect(runtime.sendInputAttempts).toHaveLength(1);
-        const pauser = await env.session("sent input pause");
+        const pauser = await caseSession("sent input pause");
         await pauseTaskExecution(pauser.db, { taskId, userId: task.createdBy, commandId: ulid() });
         await runEffectSweep(pauser.db, {
           effectIds: [effect.id],
@@ -1233,7 +1251,7 @@ describePostgres("pending input conditional claims", () => {
         const rowId = await insertRow(agentId, "ownerless original");
         const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId));
         if (!task) throw new Error("task absent");
-        const writer = await env.session("ownerless repair pause");
+        const writer = await caseSession("ownerless repair pause");
         await pauseTaskExecution(writer.db, { taskId, userId: task.createdBy, commandId: ulid() });
         const [a] = await db.select().from(agents).where(eq(agents.id, agentId));
         if (!a) throw new Error("agent absent");
@@ -1284,7 +1302,7 @@ describePostgres("pending input conditional claims", () => {
         expect(
           (await db.select().from(taskStates).where(eq(taskStates.taskId, taskId)))[0],
         ).toMatchObject({ phase: "assess", assessMode: "dormant" });
-        const writer = await env.session("dormant paused wake");
+        const writer = await caseSession("dormant paused wake");
         await pauseTaskExecution(writer.db, { taskId, userId: task.createdBy, commandId: ulid() });
         const before = (await db.select().from(agents).where(eq(agents.id, agentId)))[0];
         if (!before) throw new Error("agent absent");
@@ -1744,7 +1762,7 @@ describePostgres("pending input conditional claims", () => {
           const childTaskId = await cancelledGoalChild(db, taskId);
           const userCancel = await currentCloseNotice(db, childTaskId);
           const stale = await admitWithoutWake(db, userCancel);
-          const writer = await env.session("superseding provider close");
+          const writer = await caseSession("superseding provider close");
           const attempts: string[] = [];
           await dispatchPendingInputsForAgent(db, goalieId, {
             onClaimCommitted: async (claim) => {
