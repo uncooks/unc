@@ -416,6 +416,11 @@ const ordinaryForgeOutbox = sql`${forgeOutboxRowSql()} AND ${replyAllowed}`;
  * claim does not record the runtime `selectRuntimeForProviderOp` sends through
  * (ready sockets determine the choice at send time), so every serving
  * runtime stays busy until the claim ends. Expired claims are due work instead.
+ *
+ * A mailbox lease is checked per leased row: OFFSET 0 keeps its origin check a
+ * correlated subplan, and the origin, delivery and inbox reads are each a lookup
+ * by key. Unfenced, PostgreSQL may unique-ify the origin join from a full scan of
+ * the delivery history when statistics undercount it.
  */
 export function runtimeRepositoryInFlightSql(
   runtimeId: string | SQL,
@@ -458,9 +463,9 @@ export function runtimeRepositoryInFlightSql(
         AND (i.access_target#>'{frozen,routing,tagProof}' is null or exists(select from runtimes rt where rt.id=${runtimeId} ${capabilityFilterSql("rt", TAG_READ)}))
         AND ${serves(sql`d.account_id`)})
     OR EXISTS (SELECT 1 FROM task_input_mailbox m WHERE m.claim_until >= ${clock} AND m.claim_token IS NOT NULL
-      AND EXISTS (SELECT 1 FROM task_input_mailbox origin JOIN integration_inbox_deliveries d ON d.id = origin.delivery_id
-        JOIN integration_inbox i ON i.id = d.inbox_id WHERE origin.task_id = m.task_id AND origin.drained_at IS NULL
-          AND i.provider IN ('github','gitlab') AND ${serves(sql`d.account_id`)}))
+      AND EXISTS (SELECT 1 FROM task_input_mailbox origin WHERE origin.task_id = m.task_id AND origin.drained_at IS NULL
+        AND (SELECT (SELECT i.provider FROM integration_inbox i WHERE i.id = d.inbox_id) IN ('github','gitlab')
+          AND ${serves(sql`d.account_id`)} FROM integration_inbox_deliveries d WHERE d.id = origin.delivery_id) OFFSET 0))
     OR EXISTS (SELECT 1 FROM integration_outbox WHERE ${ordinaryForgeOutbox}
       AND ((integration_outbox.claim_expires_at > ${clock}
           AND integration_outbox.claim_token IS NOT NULL)
