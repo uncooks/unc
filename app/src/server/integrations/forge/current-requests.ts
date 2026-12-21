@@ -56,7 +56,7 @@ export function currentRequests(scope: Scope) {
       select pub.id designation, source.artifact, pub.provider_pull_request_number mr,
         pub.provider_pull_request_id request, pub.provider_pull_request_url url,
         pub.head_branch branch, pub.submitted_head_sha sha
-      from task_results cr join result_attempt_publications pub
+      from ${head ? sql`task_results` : sql`ci_open`} cr join result_attempt_publications pub
         on pub.attempt_id=cr.current_attempt_id and pub.task_id=cr.task_id
       cross join lateral (
         select null::text artifact where lower(rt.code_target_remote_head_sha)=pub.submitted_head_sha

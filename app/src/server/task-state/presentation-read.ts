@@ -13,7 +13,6 @@ import {
   type TaskMode,
 } from "@/lib/task-state/sets";
 import type { TaskStateDeliverableReviewOwner } from "@/lib/task-state/state";
-import type { CiOutcomeHandoff } from "@/lib/task-state/entity";
 import { taskActivityFromFacts } from "@/lib/task-state/presentation";
 import { taskStates, tasks, todos } from "@/server/db/schema";
 import type { ResultItemType } from "@/server/db/schema";
@@ -23,8 +22,8 @@ import {
 } from "@/server/engine/results/member-completion-scope";
 import {
   completeTaskEntityRecomputeSelect,
-  decodeReviewChecks,
-  type EntityReviewChecks,
+  decodeEntityCi,
+  type EntityCi,
   deliverableReviewAttemptIdSql as deliverableAttemptId,
 } from "@/server/task-state/entity-recompute";
 import { InvalidTaskStateProjectionError } from "@/server/task-state/query";
@@ -158,12 +157,10 @@ export const storedTaskPresentationSelect = {
   codeTargetPushRefused: presentationOwners.entityCodeTargetPushRefused,
   openUserQuestion: presentationOwners.entityOpenUserQuestion,
   findingDecisionNeeded: presentationOwners.entityFindingDecisionNeeded,
-  ciRunning: presentationOwners.entityCiRunning,
+  ci: presentationOwners.entityCi,
   hasAmbiguousRuntimeInputEffect: presentationOwners.entityHasAmbiguousRuntimeInputEffect,
   planValidationRunning: presentationOwners.entityPlanValidationRunning,
   codeValidationRunning: presentationOwners.entityCodeValidationRunning,
-  reviewChecks: presentationOwners.entityReviewChecks,
-  ciOutcomeHandoff: presentationOwners.entityCiOutcomeHandoff,
   quotaPausedUntil: presentationOwners.entityQuotaPausedUntil,
   followup: presentationOwners.entityFollowup,
   followupOwner: sql<boolean>`EXISTS (
@@ -226,12 +223,10 @@ export interface StoredTaskPresentationRow {
   codeTargetPushRefused: boolean;
   openUserQuestion: boolean;
   findingDecisionNeeded: boolean;
-  ciRunning: boolean;
   hasAmbiguousRuntimeInputEffect: boolean;
   planValidationRunning: boolean;
   codeValidationRunning: boolean;
-  reviewChecks: EntityReviewChecks;
-  ciOutcomeHandoff: CiOutcomeHandoff | null;
+  ci: EntityCi;
   quotaPausedUntil: Date | null;
   followup: boolean;
   followupOwner?: boolean;
@@ -245,7 +240,7 @@ function presentationAxes(row: StoredTaskPresentationRow) {
   if (row.degraded || row.hasAmbiguousRuntimeInputEffect || row.codeTargetPushRefused)
     attention.push("recovery");
 
-  const activity = taskActivityFromFacts({ ...row, ...decodeReviewChecks(row.reviewChecks) });
+  const activity = taskActivityFromFacts({ ...row, ...decodeEntityCi(row.ci) });
 
   const mode: TaskMode[] = [];
   if (row.quotaPausedUntil !== null) mode.push("quota_paused");

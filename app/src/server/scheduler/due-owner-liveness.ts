@@ -60,7 +60,9 @@ function forgeCiHeadOwnersClosedSql(): SQL<boolean> {
 
 /** Frozen request owners, independent of the current credential or runtime.
  * Task projections supply rt (task), rm (attached remote) and the phase check
- * inside the request lookup. Linked handoffs cannot use an artifact owner.
+ * inside the request lookup. The matching publication proves the attempt's
+ * head; ci_open checks the submitted attempt independently of the candidate.
+ * Linked handoffs cannot use an artifact owner.
  */
 export function liveRequestOwnerSql(i: SQL, projection?: "linked" | "review"): SQL<boolean> {
   const r = sql`${i}.payload`;
@@ -91,7 +93,11 @@ export function liveRequestOwnerSql(i: SQL, projection?: "linked" | "review"): S
         AND rp.provider_pull_request_number::text=${r}->>'number'
         AND rp.provider_pull_request_id=${r}->>'requestId'
         AND rp.provider_pull_request_url=${r}->>'url'
-        AND ${liveCiAttemptForOpenTaskSql(sql`rp.attempt_id`, sql`rt.id`, sha)}
+        AND ${
+          projection
+            ? sql`rp.attempt_id=(SELECT current_attempt_id FROM ci_open WHERE submitted)`
+            : liveCiAttemptForOpenTaskSql(sql`rp.attempt_id`, sql`rt.id`, sha)
+        }
       OFFSET 0
     ) publication ON true
     WHERE rt.id=${i}.task_id AND rt.id=${r}->>'taskId' AND rt.project_id=${r}->>'projectId'

@@ -112,6 +112,7 @@ export function artifactCiHostSql(
   a: SQL,
   mode: "structural" | "live" | "ordinary" = "structural",
   owner?: SQL,
+  reader?: SQL,
 ) {
   const host = sql`${a}.ref_data#>>'{repository,host}'`;
   const provider = sql`${a}.ref_data#>>'{repository,provider}'`;
@@ -123,7 +124,7 @@ export function artifactCiHostSql(
         mode === "ordinary"
           ? sql.empty()
           : sql`WHEN ${adoptedGitlabMrHostSql(a, owner)} IS NOT NULL
-        ${mode === "live" ? sql`AND ${adoptedReaderSql(a, sql`ct`)}` : sql.empty()} THEN split_part(cr.origin,'://',2)`
+        ${mode === "live" ? sql`AND ${adoptedReaderSql(a, sql`ct`, reader)}` : sql.empty()} THEN split_part(cr.origin,'://',2)`
       }
     END END FROM ${ciTaskSource(owner)} ct JOIN projects cp ON cp.id=ct.project_id
     JOIN project_git_remotes cr ON cr.id=ct.remote_id AND cr.project_id=cp.id AND cr.account_id=cp.account_id
@@ -131,12 +132,12 @@ export function artifactCiHostSql(
     WHERE ct.id=${a}.task_id AND cp.id=${a}.project_id)`;
 }
 
-export function adoptedReaderSql(a: SQL, task: SQL) {
+export function adoptedReaderSql(a: SQL, task: SQL, reader?: SQL) {
   return sql`(coalesce(${a}.ref_data->>'providerTargetBranch',${task}.base_branch)=${task}.base_branch
-    AND ${gitlabReaderSql(sql`${task}.remote_id`)})`;
+    AND ${reader ?? gitlabReaderSql(sql`${task}.remote_id`)})`;
 }
 
-export function adoptedProgressSql(a: SQL, owner?: SQL) {
+export function adoptedProgressSql(a: SQL, owner?: SQL, reader?: SQL) {
   const proof = sql`${a}.ref_data->'gitlabCiProof'`;
   return sql<boolean>`EXISTS (SELECT FROM ${ciTaskSource(owner)} mt
     JOIN project_git_remotes mr ON mr.id=mt.remote_id AND mr.project_id=mt.project_id
@@ -148,7 +149,7 @@ export function adoptedProgressSql(a: SQL, owner?: SQL) {
       AND ${proof}->>'revision'=mh.demand_revision::text
       AND (${proof}->>'status' IN ('passed','failed','cancelled','empty')
         OR (${proof}->>'status'='pending' AND ${proof}->>'clockId'=${a}.ref_data#>>'{ciRun,pipelineId}'))
-      AND ${adoptedReaderSql(a, sql`mt`)})`;
+      AND ${adoptedReaderSql(a, sql`mt`, reader)})`;
 }
 
 /** The retry row is not the lifetime of a possible remote write. Alias the journal as op. */

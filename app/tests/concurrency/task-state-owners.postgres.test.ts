@@ -128,7 +128,10 @@ describePostgres("task-state owner agent query plans", () => {
     const statements = await seeder.db.transaction((tx) =>
       Promise.resolve({
         mutation: taskEntityRowsQuery(tx, [id], selection).toSQL().sql,
-        adoption: taskEntityReaderQuery(tx, [id]).toSQL().sql,
+        adoption: taskEntityReaderQuery(tx, [id], selection.entityFields).toSQL().sql,
+        running: taskEntityReaderQuery(tx, [id], ["ciRunning"]).toSQL().sql,
+        review: taskEntityReaderQuery(tx, [id], ["ciReportDueBy"]).toSQL().sql,
+        handoff: taskEntityReaderQuery(tx, [id], ["ciOutcomeHandoff"]).toSQL().sql,
         full: tx
           .select(taskEntityRecomputeSelect(selection))
           .from(tasks)
@@ -141,10 +144,16 @@ describePostgres("task-state owner agent query plans", () => {
     // unnamed reads pay for planning every branch before any row is returned.
     for (const [shape, limit] of [
       ["mutation", 16000],
-      ["adoption", 25000],
-      ["full", 29000],
+      ["adoption", 17500],
+      ["full", 21500],
+      ["running", 5000],
+      ["review", 11000],
+      ["handoff", 9000],
     ] as const) {
       const statement = statements[shape];
+      expect(statement.match(/\baccount_keys\b/g) ?? [], shape).toHaveLength(
+        shape === "mutation" ? 0 : 1,
+      );
       await planningMemoryKB(seeder, statement);
       expect(await planningMemoryKB(seeder, statement), shape).toBeLessThanOrEqual(limit);
     }
