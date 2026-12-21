@@ -81,6 +81,8 @@ for (const variant of [
       let unique = "";
       let reportId: string | null = null;
       const resume = Promise.withResolvers<undefined>();
+      // The publication push is the only GitPush here: every push report is held.
+      let holdClaims: (() => Promise<void>) | undefined;
       await withBehavioralRuntime(
         page,
         info,
@@ -91,6 +93,14 @@ for (const variant of [
             ? (id) => {
                 reportId = id;
                 return resume.promise;
+              }
+            : undefined,
+          // Hold claims while the sending claim is in flight, so no later lease
+          // can charge between the baseline and the validation restart.
+          beforeGitPush: holdReport
+            ? async () => {
+                if (!holdClaims) throw new Error("Publication GitPush before its claim hold");
+                await holdClaims();
               }
             : undefined,
           coordinatorBranch: BRANCH,
@@ -235,6 +245,9 @@ for (const variant of [
               return task;
             });
             const state = behavioralState({ seeded: fixture.seeded, task });
+            holdClaims = async () => {
+              await client.e2e.setResultPublishHold.mutate({ ...state.owner, hold: true });
+            };
             const turns = () =>
               readAgentTurns(fixture.fakeAgentDir, fixture.branch("coordinator", task));
             const checkout = fixture.gate("inb-f02-checkout");
@@ -502,6 +515,8 @@ for (const variant of [
                   refusal ? moved : sent ? observed.sha : initial,
                 );
                 expect(provider.receivePackAttempts).toHaveLength(sent && !refusal ? 1 : 0);
+                if (holdReport && phase === "published")
+                  expect(fixture.providerBridge?.gitPushes).toEqual([id]);
                 if (refusal) {
                   const target = await client.e2e.inspectCodeTargetPushState.query(state.owner);
                   if (phase === "held") expect(target.task.pushRefusedAt).toBeNull();
@@ -554,8 +569,9 @@ for (const variant of [
                     landing: "beforeRefund",
                     hold: false,
                   });
-                  await client.e2e.setResultPublishHold.mutate({ ...state.owner, hold: false });
                 }
+                if (order || holdReport)
+                  await client.e2e.setResultPublishHold.mutate({ ...state.owner, hold: false });
               }
               if (order === "expired") {
                 expect((await readPush()).pushes).toMatchObject([

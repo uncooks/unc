@@ -28,6 +28,7 @@ const effectObservation = {
   attemptState: taskEffects.attemptState,
   resultPublishStage: taskEffects.resultPublishStage,
   retryAttempts: taskEffects.retryAttempts,
+  attempts: taskEffects.attempts,
   availableAt: taskEffects.availableAt,
   retryNotBefore: taskEffects.retryNotBefore,
   lastError: taskEffects.lastError,

@@ -49,17 +49,27 @@ export function validationDuringPublication(
       await expect.poll(() => hold(true), { timeout: 40_000 }).not.toBeNull();
       const heldId = required(await hold(true), "Held publication push");
       await check?.(heldId, "held");
+      // A held report means claims are held from the GitPush send: let the
+      // sending claim finish so the baseline is the last pre-round claim.
+      const receipt = typeof landing !== "string";
+      if (receipt)
+        await expect.poll(publications, { timeout: 40_000 }).toMatchObject([{ state: "pending" }]);
       const original = required((await publications())[0], "Publication effect");
       expect(original.target).toBe(attemptId);
-      // A start ACK can already have parked the effect before the push report arrives.
-      if (typeof landing === "string") expect(original.state).toBe("leased");
-      else expect(["leased", "pending"]).toContain(original.state);
-      const retry = await client.task.retryResultValidation.mutate({
-        ...state.owner,
-        resultId: required(result, "Result").id,
-        attemptId,
-        commandId: crypto.randomUUID(),
-      });
+      expect(original.state).toBe(receipt ? "pending" : "leased");
+      const retry = await (async () => {
+        try {
+          return await client.task.retryResultValidation.mutate({
+            ...state.owner,
+            resultId: required(result, "Result").id,
+            attemptId,
+            commandId: crypto.randomUUID(),
+          });
+        } finally {
+          if (receipt)
+            await client.e2e.setResultPublishHold.mutate({ ...state.owner, hold: false });
+        }
+      })();
       expect(retry.status).toBe("started");
       // Finish reviewer startup before releasing the socket fence: a busy
       // task during spawn proves contention, not validation refusal.
@@ -123,14 +133,29 @@ export function validationDuringPublication(
           await refund(false);
         }
       }
-      await expect.poll(publications, { timeout: 40_000 }).toMatchObject([
-        {
-          id: original.id,
-          state: "pending",
-          lastError: null,
-          retryAttempts: original.retryAttempts,
-        },
-      ]);
+      // A claim under running validation completed: contention refunds
+      // `attempts`, and a push settlement wakes the effect without claiming it.
+      await expect
+        .poll(
+          async () =>
+            (await publications()).map((row) => ({
+              id: row.id,
+              state: row.state,
+              lastError: row.lastError,
+              retryAttempts: row.retryAttempts,
+              claimed: !receipt || row.attempts > original.attempts,
+            })),
+          { timeout: 40_000 },
+        )
+        .toEqual([
+          {
+            id: original.id,
+            state: "pending",
+            lastError: null,
+            retryAttempts: original.retryAttempts,
+            claimed: true,
+          },
+        ]);
       if (order !== "refundLast") {
         await fixture.waitForGate(reviewer);
         await state.waitForValidation({ kind: "result", status: "running", attemptId });
