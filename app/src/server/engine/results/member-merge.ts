@@ -798,21 +798,31 @@ async function claimCommand(
       let changed = false;
       const value: Claim = await (async (): Promise<Claim> => {
         // The boundary owns the command's immutable task before this row lock.
-        const [command] = await tx
-          .select()
+        // now() is transaction-stable, so the claim clock can share the lock read.
+        const [locked] = await tx
+          .select({
+            command: resultMemberMergeCommands,
+            now: sql`now()`.mapWith(taskStates.phaseChangedAt),
+          })
           .from(resultMemberMergeCommands)
           .where(eq(resultMemberMergeCommands.id, commandId))
           .for("update")
           .limit(1);
-        if (!command || command.taskId !== taskId || command.projectId !== target.projectId)
+        if (
+          !locked ||
+          locked.command.taskId !== taskId ||
+          locked.command.projectId !== target.projectId
+        )
           throw new McpToolError("Result merge command is missing");
+        const { command, now } = locked;
         if (command.state === "committed") return { outcome: "committed" };
         if (command.state === "abandoned") return { outcome: "authority_lost" };
         if (command.state === "rejected") return { outcome: "rejected" };
         if (command.state === "reconciling" || command.providerMutationState !== "not_started") {
           return { outcome: "reconcile_only", reconciling: command.state === "reconciling" };
         }
-        const now = await taskStateDbNow(tx);
+        if (!(now instanceof Date))
+          throw new Error("database timestamp decoder did not return a Date");
         if (command.claimExpiresAt && command.claimExpiresAt > now)
           return { outcome: "in_progress" };
         const [owner] = await tx

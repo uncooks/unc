@@ -35,7 +35,10 @@ describePostgres("same-role goal reviewers with null reservations", () => {
         withWorker: false,
       });
       await updateTaskPolicy(seeder.db, goal.taskId, { kind: "goal" });
-      const topology = await createValidatorTopology(seeder.db, goal, { count: 1 });
+      const topology = await createValidatorTopology(seeder.db, goal, {
+        freezeExecution: true,
+        count: 1,
+      });
       const reviewer = topology.validators[0];
       if (!reviewer) throw new Error("missing reviewer");
       const [row] = await seeder.db.select().from(agents).where(eq(agents.id, reviewer.agent.id));
