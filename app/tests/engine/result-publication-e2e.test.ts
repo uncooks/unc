@@ -18,6 +18,8 @@ import * as prOperationLedger from "@/server/engine/results/pr-operation-ledger"
 import { useFakeContentionClock, LOCK_TIMEOUT_POLICY_ATTEMPTS } from "../helpers/contention-clock";
 import * as publicationFence from "@/server/engine/results/pinned-publication-fence";
 import * as goalPublicationOwner from "@/server/task-state/effects/goal-publication-owner";
+import * as currentPush from "@/server/task-state/effects/current-push";
+import { ensureResultAttemptValidation } from "@/server/engine/results/validation";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import { ProviderDispatchLeaseExpired } from "@/server/db/provider-dispatch-contract";
 import {
@@ -5046,6 +5048,86 @@ describe("exact Result publication outbox", () => {
       }
     },
   );
+
+  it("charges a push wait only while validation has not taken the publication", async () => {
+    const { db, pglite, seeded } = await fixture(2903);
+    try {
+      await attachRuntime(db, seeded);
+      await installTestCodeTarget(db, seeded.taskId);
+      await createValidatorTopology(db, seeded, { count: 1 });
+      const result = await submit(db, seeded, "push-wait-validation-restart");
+      // The runtime starts the push; its report stays outstanding.
+      mockRuntime(async (...args) => {
+        if (args[1].type !== "GitPush")
+          throw new CommandNotDispatchedError("only the publication push reaches this runtime");
+        await args[6]?.(() => undefined);
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: args[4] ?? "push",
+          accepted: true,
+          result: { pushId: args[4], started: true },
+        };
+      });
+      const pushes = () =>
+        vi
+          .mocked(sendRuntimeCommand)
+          .mock.calls.filter(([, command]) => command.type === "GitPush");
+      expect(await runPublication(db, seeded.taskId)).toEqual({ outcome: "retry_scheduled" });
+      const push = must((await db.select().from(gitPushRequests))[0], "publication push");
+      const waiting = `waiting for push ${push.id}`;
+      expect(await effect(db, seeded.taskId)).toMatchObject({
+        state: "pending",
+        lastError: waiting,
+        retryAttempts: 1,
+      });
+      // Retry validation commits after this claim passed its validation fence
+      // and before it records the push wait.
+      const currentPushLookup = currentPush.loadCurrentPushId;
+      const pushLookup = vi.spyOn(currentPush, "loadCurrentPushId");
+      pushLookup.mockImplementationOnce(async (...args) => {
+        expect(
+          await ensureResultAttemptValidation(db, {
+            taskId: seeded.taskId,
+            attemptId: result.attemptId,
+            nextPass: { commandId: "push-wait-validation-retry", userId: seeded.userId },
+          }),
+        ).not.toBeNull();
+        return currentPushLookup(...args);
+      });
+      expect(await runPublication(db, seeded.taskId)).toEqual({ outcome: "wait_deferred" });
+      pushLookup.mockRestore();
+      expect(
+        await db
+          .select({ standing: resultAttempts.validationStanding })
+          .from(resultAttempts)
+          .where(eq(resultAttempts.id, result.attemptId)),
+      ).toEqual([{ standing: "running" }]);
+      const paused = { state: "pending", lastError: null, retryAttempts: 1 };
+      expect(await effect(db, seeded.taskId)).toMatchObject(paused);
+      // The refusal report lands while validation still holds the publication.
+      expect(
+        await reportPushOutcome(db, push.id, {
+          state: "failed",
+          error: "ExpectedRemoteRefMoved: external move",
+          errorClass: "remote_head_moved",
+        }),
+      ).toMatchObject({ settled: true });
+      expect(await runPublication(db, seeded.taskId)).toEqual({ outcome: "wait_deferred" });
+      expect(await effect(db, seeded.taskId)).toMatchObject(paused);
+      expect(pushes().map((call) => call[4])).toEqual([push.id]);
+      expect(
+        await db
+          .select()
+          .from(events)
+          .where(
+            and(eq(events.taskId, seeded.taskId), eq(events.eventType, "ResultPublicationFailed")),
+          ),
+      ).toEqual([]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
 
   it.each(["active push", "failed push", "dead effect", "missing push"] as const)(
     "projects a publication deferral with an %s",
