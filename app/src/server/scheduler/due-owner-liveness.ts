@@ -58,16 +58,34 @@ function forgeCiHeadOwnersClosedSql(): SQL<boolean> {
       WHERE ts.task_id = owner_links.task_id LIMIT 1) owner_ts) IS TRUE)`;
 }
 
-/** Frozen request owners, independent of the current credential or runtime. */
-export function liveRequestOwnerSql(i: SQL): SQL<boolean> {
+/** Frozen request owners, independent of the current credential or runtime.
+ * Task projections supply rt (task), rm (attached remote) and the phase check
+ * inside the request lookup. The matching publication proves the attempt's
+ * head; ci_open checks the submitted attempt independently of the candidate.
+ * Linked handoffs cannot use an artifact owner.
+ */
+export function liveRequestOwnerSql(i: SQL, projection?: "linked" | "review"): SQL<boolean> {
   const r = sql`${i}.payload`;
   const sha = sql`${r}->>'sha'`;
+  const linked = sql`publication.id IS NOT NULL AND lower(rt.code_target_remote_head_sha)=${sha}
+        AND rt.code_target->>'branch'=${r}->>'branch' AND rt.code_target->>'baseBranch'=rt.base_branch
+        AND rt.code_target#>>'{repository,forgeRepoId}'=rm.forge_repo_id
+        AND EXISTS (SELECT 1 FROM (
+          SELECT * FROM integration_inbox_deliveries WHERE id=rt.inbox_delivery_id LIMIT 1
+        ) link
+        WHERE link.task_id=rt.id AND link.status='settled' AND link.decision='created'
+          AND (SELECT src.payload#>>'{target,number}' FROM integration_inbox src
+            WHERE src.id=link.inbox_id LIMIT 1)=${r}->>'number')`;
   // A publication replaces just its matching artifact poll. Do not copy
   // a changed task base into an adopted request without provider evidence.
   return sql<boolean>`EXISTS (
-    SELECT 1 FROM tasks rt
+    SELECT 1 FROM ${
+      projection
+        ? sql`(SELECT 1) request_seed`
+        : sql`tasks rt
     JOIN task_states rs ON rs.task_id=rt.id AND rs.phase<>'closed'
-    JOIN project_git_remotes rm ON rm.id=rt.remote_id AND rm.project_id=rt.project_id
+    JOIN project_git_remotes rm ON rm.id=rt.remote_id AND rm.project_id=rt.project_id`
+    }
     LEFT JOIN LATERAL (
       SELECT rp.id,rp.base_branch FROM result_attempt_publications rp
       WHERE rp.task_id=rt.id AND rp.project_id=rt.project_id AND rp.provider=rm.git_provider
@@ -75,7 +93,11 @@ export function liveRequestOwnerSql(i: SQL): SQL<boolean> {
         AND rp.provider_pull_request_number::text=${r}->>'number'
         AND rp.provider_pull_request_id=${r}->>'requestId'
         AND rp.provider_pull_request_url=${r}->>'url'
-        AND ${liveCiAttemptForOpenTaskSql(sql`rp.attempt_id`, sql`rt.id`, sha)}
+        AND ${
+          projection
+            ? sql`rp.attempt_id=(SELECT current_attempt_id FROM ci_open WHERE submitted)`
+            : liveCiAttemptForOpenTaskSql(sql`rp.attempt_id`, sql`rt.id`, sha)
+        }
       OFFSET 0
     ) publication ON true
     WHERE rt.id=${i}.task_id AND rt.id=${r}->>'taskId' AND rt.project_id=${r}->>'projectId'
@@ -84,16 +106,10 @@ export function liveRequestOwnerSql(i: SQL): SQL<boolean> {
       AND rm.account_id=${i}.account_id AND rm.git_provider=${i}.provider
       AND publication.id IS NOT DISTINCT FROM (${r}->>'designationId')
       AND (publication.id IS NULL OR publication.base_branch=rt.base_branch)
-      AND CASE WHEN ${r}->>'artifactId' IS NULL THEN
-        publication.id IS NOT NULL AND lower(rt.code_target_remote_head_sha)=${sha}
-        AND rt.code_target->>'branch'=${r}->>'branch' AND rt.code_target->>'baseBranch'=rt.base_branch
-        AND rt.code_target#>>'{repository,forgeRepoId}'=rm.forge_repo_id
-        AND EXISTS (SELECT 1 FROM (
-          SELECT * FROM integration_inbox_deliveries WHERE id=rt.inbox_delivery_id LIMIT 1
-        ) link
-        WHERE link.task_id=rt.id AND link.status='settled' AND link.decision='created'
-          AND (SELECT src.payload#>>'{target,number}' FROM integration_inbox src
-            WHERE src.id=link.inbox_id LIMIT 1)=${r}->>'number')
+      AND ${
+        projection === "linked"
+          ? sql`(${r}->>'artifactId' IS NULL AND ${linked})`
+          : sql`CASE WHEN ${r}->>'artifactId' IS NULL THEN ${linked}
       ELSE EXISTS (
         SELECT 1 FROM (
           SELECT * FROM artifacts WHERE id=${r}->>'artifactId' AND task_id=rt.id LIMIT 1
@@ -103,7 +119,7 @@ export function liveRequestOwnerSql(i: SQL): SQL<boolean> {
           AND pr.ref_data->>'providerId'=${r}->>'requestId' AND pr.ref_data->>'headBranch'=${r}->>'branch'
           AND pr.ref_data#>>'{repository,forgeRepoId}'=rm.forge_repo_id
           AND pr.ref_data#>>'{repository,provider}'=rm.git_provider
-          AND (pr.ref_data#>>'{repository,host}'=split_part(rm.origin,'://',2) OR ${adoptedGitlabMrHostSql(sql`pr`)}=split_part(rm.origin,'://',2))
+          AND (pr.ref_data#>>'{repository,host}'=split_part(rm.origin,'://',2) OR ${adoptedGitlabMrHostSql(sql`pr`, projection ? sql`rt` : undefined)}=split_part(rm.origin,'://',2))
           AND coalesce(pr.ref_data->>'providerTargetBranch',rt.base_branch)=rt.base_branch
           AND (publication.id IS NOT NULL OR rt.base_branch=coalesce(pr.ref_data->>'providerTargetBranch',(
             SELECT CASE WHEN count(DISTINCT op.pr_evidence->>'baseBranch')=1 THEN min(op.pr_evidence->>'baseBranch') END
@@ -120,7 +136,8 @@ export function liveRequestOwnerSql(i: SQL): SQL<boolean> {
               AND op.pr_evidence#>>'{request,sourceRepositoryId}'=rm.forge_repo_id
               AND op.pr_evidence#>>'{request,targetRepositoryId}'=rm.forge_repo_id
           )))
-      ) END
+      ) END`
+      }
   )`;
 }
 

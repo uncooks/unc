@@ -930,7 +930,7 @@ function makePool(config: PoolConfig, category?: string, owner = fileOwner()): P
   return pool;
 }
 
-function closePool(pool: Pool): Promise<void> {
+export function closePool(pool: Pool): Promise<void> {
   const close = poolClosures.get(pool);
   if (!close) throw new Error("PostgreSQL pool closure must be tracked before use");
   return close();

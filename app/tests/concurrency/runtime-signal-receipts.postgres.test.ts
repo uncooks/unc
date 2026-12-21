@@ -42,7 +42,7 @@ import { appRouter } from "@/server/trpc/router";
 import { advanceRuntimeSignalPrefix } from "@/server/runtime/state-stream-order";
 import { seedRuntimeAuthorityGates } from "../helpers/runtime-fixtures";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it, onTestFinished, vi } from "vitest";
 import { drizzle } from "drizzle-orm/node-postgres";
 import * as eventPublisher from "@/server/engine/events";
 import * as publicationBatches from "@/server/replica/publication-batch";
@@ -145,7 +145,9 @@ import { makeGate, pauseBeforeFirstTransaction } from "../helpers/db-gate";
 import type { TestDb } from "../helpers/db";
 import { testSignalContext } from "../helpers/runtime-signal";
 import {
+  closePool,
   createPostgresTestEnv,
+  runPostgresCleanup,
   gateBeforeCommit,
   describePostgres,
   instrumentPostgresPool,
@@ -4972,6 +4974,33 @@ it("reproduces frozen concurrent pins from every calibration sample", () => {
   }
 });
 
+// Each socket scenario owns a fresh pool even though the database spans cases.
+// Register the drain before seeding, and join the server before closing its DB.
+function socketCase(env: PostgresTestEnv) {
+  const pool = env.pool(20);
+  let stop: (() => Promise<void>) | undefined;
+  async function close() {
+    const shutdown = stop;
+    stop = undefined;
+    await runPostgresCleanup([
+      () => shutdown?.(),
+      flushBackgroundWork,
+      resetRuntimeConnectionsForTests,
+      () => {
+        setTestDb(null);
+      },
+      () => closePool(pool),
+    ]);
+  }
+  onTestFinished(close);
+  return {
+    pool,
+    onClose: (shutdown: () => Promise<void>) => {
+      stop = shutdown;
+    },
+  };
+}
+
 describePostgres("runtime socket SQL round-trip baseline", () => {
   let env: PostgresTestEnv;
   const socketBaselineRows: SocketBaselineRow[] = [];
@@ -5464,7 +5493,7 @@ describePostgres("runtime socket SQL round-trip baseline", () => {
     "counts cold, warm and repeated %s through the real socket",
     async (type) => {
       resetRuntimeConnectionsForTests();
-      const pool = env.pool(20);
+      const { pool, onClose } = socketCase(env);
       // Publication work is attributed by async context, not by the wall-clock
       // window of the publisher call: lane work that overlaps it stays lane work.
       const publicationScope = new AsyncLocalStorage<true>();
@@ -5550,6 +5579,18 @@ describePostgres("runtime socket SQL round-trip baseline", () => {
         },
       });
       const ws = new WebSocket(`ws://127.0.0.1:${String(server.port)}/ws/runtime`);
+      // Setup may throw before awaiting open. Own termination errors from
+      // acquisition without leaving a rejected promise during cleanup.
+      const connection = new Promise<Error | null>((resolve) => {
+        ws.once("open", () => {
+          resolve(null);
+        });
+        ws.once("error", resolve);
+      });
+      onClose(async () => {
+        ws.terminate();
+        await server.close();
+      });
       const acks = new Map<string, ReturnType<typeof driverCounts>>();
       const publicationQueries = new Set<DriverTrace["queries"][number]>();
       // A transport sink uses the real hub and database membership admission.
@@ -5609,10 +5650,8 @@ describePostgres("runtime socket SQL round-trip baseline", () => {
               }),
             );
         });
-        await new Promise<void>((resolve, reject) => {
-          ws.once("open", resolve);
-          ws.once("error", reject);
-        });
+        const connectionError = await connection;
+        if (connectionError) throw connectionError;
         ws.send(
           JSON.stringify(
             signalEnvelope({
@@ -6213,10 +6252,6 @@ describePostgres("runtime socket SQL round-trip baseline", () => {
         for (const remove of unsubscribe) remove();
         viewerSend.mockRestore();
         viewerClose.mockRestore();
-        ws.terminate();
-        await server.close();
-        resetRuntimeConnectionsForTests();
-        setTestDb(null);
       }
     },
     60_000,
@@ -8582,7 +8617,7 @@ async function socketLaneRig(
   env: PostgresTestEnv,
   options: { holdSnapshot?: ReturnType<typeof makeGate>; nonLiveThird?: boolean } = {},
 ) {
-  const pool = env.pool(20);
+  const { pool, onClose } = socketCase(env);
   const db = withDispatchCollection(drizzle({ client: pool, relations: appRelations }));
   const gates = new Map<
     string,
@@ -8709,6 +8744,16 @@ async function socketLaneRig(
     },
   });
   const ws = new WebSocket(`ws://127.0.0.1:${String(server.port)}/ws/runtime`);
+  let closing: Promise<void> | undefined;
+  function close() {
+    if (closing) return closing;
+    for (const { gate } of gates.values()) gate.release();
+    options.holdSnapshot?.release();
+    ws.terminate();
+    closing = server.close();
+    return closing;
+  }
+  onClose(close);
   const closed = vi.fn();
   ws.on("close", closed);
   ws.on("message", (raw) => {
@@ -8832,14 +8877,7 @@ async function socketLaneRig(
     seen,
     finished,
     pingCount: () => pings,
-    async close() {
-      for (const { gate } of gates.values()) gate.release();
-      options.holdSnapshot?.release();
-      ws.terminate();
-      await server.close();
-      resetRuntimeConnectionsForTests();
-      setTestDb(null);
-    },
+    close,
   };
 }
 

@@ -18755,10 +18755,11 @@ describePostgres("account Git PAT authority races", () => {
                 );
                 expect(await linkedRows()).toEqual([]);
                 await armSibling();
+                // Match the claim clock, including when both transactions start in one millisecond.
                 for (const pending of [false, true]) {
                   siblingPending = pending;
                   await writer.query(
-                    "update forge_ci_head_states set last_outcome=$2,last_fingerprint=$2,generation=2,inventory_status=$2,due_at=now(),pending_attempts='[]',project_ids=array[$1::text]",
+                    "update forge_ci_head_states set last_outcome=$2,last_fingerprint=$2,generation=2,inventory_status=$2,due_at=date_trunc('milliseconds',now()),pending_attempts='[]',project_ids=array[$1::text]",
                     [survivingPush.projectId, pending ? "failed" : "passed"],
                   );
                   await machine().drain();
@@ -18768,7 +18769,7 @@ describePostgres("account Git PAT authority races", () => {
                 }
                 siblingPending = false;
                 await writer.query(
-                  "update forge_ci_head_states set generation=3,last_outcome='failed',last_fingerprint='failed:dev',inventory_status='failed',due_at=now(),pending_attempts='[]',project_ids=array[$1::text]",
+                  "update forge_ci_head_states set generation=3,last_outcome='failed',last_fingerprint='failed:dev',inventory_status='failed',due_at=date_trunc('milliseconds',now()),pending_attempts='[]',project_ids=array[$1::text]",
                   [survivingPush.projectId],
                 );
                 if (scenario === "linked-result-shared") {
@@ -18806,7 +18807,9 @@ describePostgres("account Git PAT authority races", () => {
                     [accountId, grant.id, projectId],
                   );
                   await machine().reconnect();
-                  await writer.query("update forge_ci_head_states set due_at=now()");
+                  await writer.query(
+                    "update forge_ci_head_states set due_at=date_trunc('milliseconds',now())",
+                  );
                   await machine().restart();
                   expect(await receipts()).toHaveLength(1);
                   expect(await linkedRows()).toMatchObject([{ proof: "failed" }]);
@@ -18856,7 +18859,9 @@ describePostgres("account Git PAT authority races", () => {
                 );
                 await machine().committed(taskId);
               }
-              await writer.query("update forge_ci_head_states set due_at=now()");
+              await writer.query(
+                "update forge_ci_head_states set due_at=date_trunc('milliseconds',now())",
+              );
               await machine().restart();
               if (survivingPush)
                 expect(await linkedRows()).toMatchObject([
@@ -19065,7 +19070,9 @@ describePostgres("account Git PAT authority races", () => {
               if (survivingPush) {
                 // Only the sibling's push survives the linked MR moving during CI.
                 await armSibling();
-                await writer.query("update forge_ci_head_states set due_at=now()");
+                await writer.query(
+                  "update forge_ci_head_states set due_at=date_trunc('milliseconds',now())",
+                );
                 const head = (await db.select().from(forgeCiHeadStates))[0];
                 if (!head) throw Error("missing shared head");
                 const { ci } = machine();

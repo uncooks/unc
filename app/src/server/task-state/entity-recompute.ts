@@ -1,5 +1,5 @@
+import { gitlabReaderSql } from "@/server/git/remote-automation-winner";
 import { currentRequests } from "@/server/integrations/forge/current-requests";
-import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
 import {
   adoptedGitlabMrHostSql,
   adoptedProgressSql,
@@ -183,10 +183,7 @@ function reviewedResultSql<T>(select: SQL<T>, withReader: boolean): SQL<T | null
       SELECT ${select}
       FROM (SELECT 1) review_anchor
       LEFT JOIN LATERAL (
-        SELECT task_results.current_attempt_id AS attempt_id
-        FROM task_results
-        WHERE task_results.task_id = tasks.id AND task_results.state = 'open'
-        LIMIT 1
+        SELECT current_attempt_id AS attempt_id FROM ci_open
       ) open_result ON true
       LEFT JOIN LATERAL (
         SELECT
@@ -211,7 +208,7 @@ function reviewedResultSql<T>(select: SQL<T>, withReader: boolean): SQL<T | null
         LIMIT 1
       ) publish ON true
       LEFT JOIN LATERAL (
-        SELECT (${retainedGitlabMrSql(sql`artifacts`)} AND tasks.remote_id IS NOT NULL) AS retained, artifacts.id, artifacts.pr_url, artifacts.ref_data, artifacts.pr_number, ${artifactCiHostSql(sql`artifacts`, withReader ? "live" : "ordinary")} AS ci_host
+        SELECT (${retainedGitlabMrSql(sql`artifacts`, sql`tasks`)} AND tasks.remote_id IS NOT NULL) AS retained, artifacts.id, artifacts.pr_url, artifacts.ref_data, artifacts.pr_number, ${artifactCiHostSql(sql`artifacts`, withReader ? "live" : "ordinary", sql`tasks`, ciReader)} AS ci_host
         FROM artifacts
         WHERE artifacts.task_id = tasks.id
           AND artifacts.type = 'pr'
@@ -220,16 +217,11 @@ function reviewedResultSql<T>(select: SQL<T>, withReader: boolean): SQL<T | null
         LIMIT 1
       ) pr ON true
       LEFT JOIN LATERAL (
-        SELECT i.access_target#>>'{frozen,status}' AS status,i.access_target#>'{frozen,gitlabCiProof}' AS proof,i.payload->>'artifactId' artifact_id,r.forge_repo_id,r.git_provider,r.origin
-        FROM ${currentRequests({ task: sql`tasks.id`, review: true })} i JOIN project_git_remotes r ON r.id=tasks.remote_id
-          AND r.project_id=tasks.project_id AND r.account_id=i.account_id
-          AND r.forge_repo_id=i.payload->>'repoId' AND r.state='attached'
-        WHERE i.task_id=tasks.id AND i.connection_key='forge_machine:request:v1'
-          AND i.payload->>'remoteId'=tasks.remote_id AND i.payload->>'base'=tasks.base_branch
-          AND ${liveRequestOwnerSql(sql`i`)} AND (
-            (designation.designation_id IS NULL AND pr.retained AND i.payload->>'artifactId'=pr.id AND i.payload->>'designationId' IS NULL)
+        SELECT i.access_target#>>'{frozen,status}' AS status,i.access_target#>'{frozen,gitlabCiProof}' AS proof,i.payload->>'artifactId' artifact_id,i.forge_repo_id,i.git_provider,i.origin
+        FROM ${currentRequests({ projection: "review" })} i
+        WHERE (designation.designation_id IS NULL AND pr.retained AND i.payload->>'artifactId'=pr.id AND i.payload->>'designationId' IS NULL)
             OR (i.payload->>'designationId'=designation.designation_id
-          AND i.payload->>'requestId'=designation.request_id AND i.payload->>'sha'=designation.head_sha))
+          AND i.payload->>'requestId'=designation.request_id AND i.payload->>'sha'=designation.head_sha)
         LIMIT 1
       ) machine ON true
       LEFT JOIN LATERAL (
@@ -311,7 +303,7 @@ const ciReportDueByCase = sql<Date | null>`CASE
 END`;
 
 /** `[reviewChecksPending, ciReportDueBy]` from one reviewed-Result evaluation; NULL when the gate does not apply. */
-export type EntityReviewChecks = [boolean | null, string | null] | null;
+type EntityReviewChecks = [boolean | null, string | null] | null;
 
 const reviewChecksSql = (withReader: boolean) =>
   reviewedResultSql<EntityReviewChecks>(
@@ -356,8 +348,8 @@ const runningSql = (withReader: boolean) => sql<boolean>`task_states.phase <> 'c
   WHERE artifacts.task_id = tasks.id
     AND artifacts.type = 'pr'
     AND ${runningCiPredicate}
-    AND CASE WHEN ${retainedGitlabMrSql(sql`artifacts`)}
-      THEN ${withReader ? sql`${adoptedGitlabMrHostSql(sql`artifacts`)} IS NOT NULL AND ${adoptedProgressSql(sql`artifacts`)}` : sql`false`}
+    AND CASE WHEN ${retainedGitlabMrSql(sql`artifacts`, sql`tasks`)}
+      THEN ${withReader ? sql`${adoptedGitlabMrHostSql(sql`artifacts`, sql`tasks`)} IS NOT NULL AND ${adoptedProgressSql(sql`artifacts`, sql`tasks`, ciReader)}` : sql`false`}
       ELSE true END
 )`;
 
@@ -388,16 +380,14 @@ const handoffSql = (
   ORDER BY i.created_at DESC, i.id DESC LIMIT 1
 ), (
   SELECT jsonb_build_object('headSha', h.head_sha, 'stage', 'sending')
-  FROM ${currentRequests({ task: sql`tasks.id` })} req
-  JOIN project_git_remotes r ON r.id=req.payload->>'remoteId'
+  FROM ${currentRequests({ projection: "linked" })} req
   JOIN forge_ci_head_states h ON h.account_id=req.account_id AND h.provider='gitlab'
-    AND h.host=split_part(r.origin,'://',2) AND h.forge_repo_id=r.forge_repo_id
+    AND h.host=split_part(req.origin,'://',2) AND h.forge_repo_id=req.forge_repo_id
     AND h.head_sha=req.payload->>'sha'
   WHERE req.task_id=tasks.id AND req.connection_key='forge_machine:request:v1'
     AND req.provider='gitlab' AND req.payload->>'artifactId' IS NULL
     AND req.payload->>'designationId' IS NOT NULL
     AND req.access_target#>>'{frozen,gitlabCiProof,status}' IS DISTINCT FROM 'displaced'
-    AND ${liveRequestOwnerSql(sql`req`)}
     AND ${sendingGitlabFailure(sql`req.payload->>'number'`, sql`req.payload->>'requestId'`)}
   LIMIT 1
 ), (
@@ -421,7 +411,7 @@ const handoffSql = (
           AND handoff_delivery.retry_gave_up_at IS NULL
       ) THEN 'sending'
       WHEN h.retry_gave_up_at IS NULL
-        AND (h.host=handoff_pr.ref_data#>>'{repository,host}' OR ${withReader ? adoptedReaderSql(sql`handoff_pr`, sql`tasks`) : sql`false`})
+        AND (h.host=handoff_pr.ref_data#>>'{repository,host}' OR ${withReader ? adoptedReaderSql(sql`handoff_pr`, sql`tasks`, ciReader) : sql`false`})
         AND ((h.due_at IS NOT NULL AND (tasks.remote_id IS NULL OR h.runtime_unplaceable_since IS NULL)) OR h.claim_token IS NOT NULL)
         AND (
           (h.provider='gitlab' AND tasks.remote_id IS NOT NULL AND exact_scope.state IS NULL) OR h.terminal_demand
@@ -445,7 +435,7 @@ const handoffSql = (
     ) exact_scope ON true
     WHERE h.account_id = handoff_project.account_id
       AND h.provider = handoff_pr.ref_data->'repository'->>'provider'
-      AND h.host = ${artifactCiHostSql(sql`handoff_pr`)}
+      AND h.host = ${artifactCiHostSql(sql`handoff_pr`, "structural", sql`tasks`)}
       AND h.forge_repo_id = handoff_pr.ref_data->'repository'->>'forgeRepoId'
       AND h.head_sha = lower(handoff_pr.ref_data->>'headSha')
     LIMIT 1
@@ -456,6 +446,46 @@ const handoffSql = (
   ORDER BY handoff_pr.created_at DESC, handoff_pr.id DESC
   LIMIT 1
 )) ELSE NULL END`;
+
+// These CTEs belong to one task in this statement. The reader is demanded
+// only by adopted artifacts. A task has at most one open Result; keep it
+// visible for publication lookup even when its attempt is not submitted.
+const ciReader = sql`(SELECT allowed FROM ci_reader)`;
+const ciOpen = sql`ci_open AS MATERIALIZED (
+  SELECT cr.task_id, cr.state, cr.current_attempt_id, EXISTS (
+    SELECT 1 FROM result_attempts ca
+    WHERE ca.id=cr.current_attempt_id AND ca.task_id=cr.task_id
+      AND ca.result_id=cr.id AND ca.state='submitted'
+  ) submitted
+  FROM task_results cr WHERE cr.task_id=tasks.id AND cr.state='open'
+)`;
+
+export type EntityCi = [boolean, EntityReviewChecks, CiOutcomeHandoff | null];
+
+export function decodeEntityCi([ciRunning, review, ciOutcomeHandoff]: EntityCi) {
+  return { ciRunning, ...decodeReviewChecks(review), ciOutcomeHandoff };
+}
+
+function ciProjection(fields: ReadonlySet<TaskEntityField>, withReader: boolean) {
+  const running = fields.has("ciRunning");
+  const review = fields.has("reviewChecksPending") || fields.has("ciReportDueBy");
+  const handoff = fields.has("ciOutcomeHandoff");
+  if (!running && !review && !handoff) return undefined;
+  const sources: SQL[] = [];
+  if (review || handoff) sources.push(ciOpen);
+  if (withReader)
+    sources.push(
+      sql`ci_reader AS MATERIALIZED (SELECT ${gitlabReaderSql(sql`tasks.remote_id`)} allowed)`,
+    );
+  return sql<EntityCi>`(
+    ${sources.length ? sql`WITH ${sql.join(sources, sql`, `)}` : sql.empty()}
+    SELECT json_build_array(
+      ${running ? runningSql(withReader) : sql`false`},
+      ${review ? reviewChecksSql(withReader) : sql`null`},
+      ${handoff ? handoffSql(withReader) : sql`null`}
+    )
+  )`;
+}
 
 const pendingUserQuestionIds = sql<readonly string[]>`CASE
   WHEN task_states.phase = 'closed' THEN '[]'::jsonb
@@ -560,6 +590,7 @@ export function taskEntityRecomputeSelect(
 ) {
   const entityFields = new Set(selection.entityFields);
   const internalFields = new Set(selection.internalFields);
+  const entityCi = ciProjection(entityFields, withReader);
 
   return {
     ...(entityFields.has("id") ? { entityId: tasks.id } : {}),
@@ -677,11 +708,7 @@ export function taskEntityRecomputeSelect(
     ...(entityFields.has("findingDecisionNeeded")
       ? { entityFindingDecisionNeeded: findingDecisionNeeded }
       : {}),
-    ...(entityFields.has("ciRunning")
-      ? {
-          entityCiRunning: runningSql(withReader),
-        }
-      : {}),
+    ...(entityCi ? { entityCi } : {}),
     ...(entityFields.has("hasAmbiguousRuntimeInputEffect")
       ? {
           entityHasAmbiguousRuntimeInputEffect: sql<boolean>`task_states.phase <> 'closed' AND EXISTS (
@@ -734,12 +761,6 @@ export function taskEntityRecomputeSelect(
     ...(entityFields.has("resultValidationOwed")
       ? { entityResultValidationOwed: resultValidationOwed }
       : {}),
-    ...(entityFields.has("reviewChecksPending") || entityFields.has("ciReportDueBy")
-      ? { entityReviewChecks: reviewChecksSql(withReader) }
-      : {}),
-    ...(entityFields.has("ciOutcomeHandoff")
-      ? { entityCiOutcomeHandoff: handoffSql(withReader) }
-      : {}),
     ...(entityFields.has("version") ? { entityVersion: tasks.cardChangeSeq } : {}),
     ...(entityFields.has("updatedAt") ? { entityUpdatedAt: tasks.updatedAt } : {}),
     ...(internalFields.has("currentPlanId") ? { internalCurrentPlanId: currentPlanId } : {}),
@@ -762,13 +783,16 @@ export function taskEntityRecomputeSelect(
 }
 
 type TaskEntityRecomputeSelectMap = ReturnType<typeof taskEntityRecomputeSelect>;
-/** `reviewChecksPending` and `ciReportDueBy` share the one `entityReviewChecks` fragment. */
+/** CI fields share one task-scoped projection. */
 type EntitySelectionKey =
   | Exclude<
       `entity${Capitalize<TaskEntityField>}`,
-      "entityReviewChecksPending" | "entityCiReportDueBy"
+      | "entityReviewChecksPending"
+      | "entityCiReportDueBy"
+      | "entityCiRunning"
+      | "entityCiOutcomeHandoff"
     >
-  | "entityReviewChecks";
+  | "entityCi";
 type InternalSelectionKey = `internal${Capitalize<TaskEntityInternalField>}`;
 
 /** Every entity and internal fragment, with optional builder keys made concrete. */
@@ -783,14 +807,13 @@ function selectedValue<T>(value: T | undefined, field: string): T {
 }
 
 /** One selection is shared by all tasks in this statement; owner subqueries correlate to tasks.id. */
-function taskEntityRowsQuery(
+export function taskEntityRowsQuery(
   tx: Tx,
   taskIds: readonly string[],
   selection: TaskEntityRecomputeSelection,
 ) {
   const selected = taskEntityRecomputeSelect(selection, false);
-  const checkReader =
-    selected.entityReviewChecks ?? selected.entityCiOutcomeHandoff ?? selected.entityCiRunning;
+
   const touched = new Set(selection.entityFields).has("updatedAt")
     ? taskIds.filter((taskId) => taskCardTouchesUpdatedAt(tx, taskId))
     : [];
@@ -799,10 +822,10 @@ function taskEntityRowsQuery(
     .select({
       ...selected,
       taskId: tasks.id,
-      ...(checkReader
+      ...(selected.entityCi
         ? {
             checkReader: sql<boolean>`tasks.remote_id IS NOT NULL AND EXISTS (
-        SELECT FROM artifacts a WHERE a.task_id=tasks.id AND ${retainedGitlabMrSql(sql`a`)})`,
+        SELECT FROM artifacts a WHERE a.task_id=tasks.id AND ${retainedGitlabMrSql(sql`a`, sql`tasks`)})`,
           }
         : {}),
       ...(touched.length
@@ -829,6 +852,21 @@ function taskEntityRowsQuery(
     .from(tasks)
     .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
     .where(inArray(tasks.id, taskIds));
+}
+
+export function taskEntityReaderQuery(
+  tx: Tx,
+  candidates: readonly string[],
+  fields: Iterable<TaskEntityField>,
+) {
+  return tx
+    .select({
+      taskId: tasks.id,
+      entityCi: selectedValue(ciProjection(new Set(fields), true), "ci"),
+    })
+    .from(tasks)
+    .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
+    .where(inArray(tasks.id, candidates));
 }
 
 function decodeTaskEntityRow(
@@ -910,8 +948,7 @@ function decodeTaskEntityRow(
       row.entityFindingDecisionNeeded,
       "findingDecisionNeeded",
     );
-  if (entityFields.has("ciRunning"))
-    entity.ciRunning = selectedValue(row.entityCiRunning, "ciRunning");
+
   if (entityFields.has("hasAmbiguousRuntimeInputEffect"))
     entity.hasAmbiguousRuntimeInputEffect = selectedValue(
       row.entityHasAmbiguousRuntimeInputEffect,
@@ -939,14 +976,19 @@ function decodeTaskEntityRow(
       row.entityResultValidationOwed,
       "resultValidationOwed",
     );
-  if (entityFields.has("reviewChecksPending") || entityFields.has("ciReportDueBy")) {
-    const reviewChecks = decodeReviewChecks(selectedValue(row.entityReviewChecks, "reviewChecks"));
+  if (
+    entityFields.has("ciRunning") ||
+    entityFields.has("reviewChecksPending") ||
+    entityFields.has("ciReportDueBy") ||
+    entityFields.has("ciOutcomeHandoff")
+  ) {
+    const ci = decodeEntityCi(selectedValue(row.entityCi, "ci"));
+    if (entityFields.has("ciRunning")) entity.ciRunning = ci.ciRunning;
     if (entityFields.has("reviewChecksPending"))
-      entity.reviewChecksPending = reviewChecks.reviewChecksPending;
-    if (entityFields.has("ciReportDueBy")) entity.ciReportDueBy = reviewChecks.ciReportDueBy;
+      entity.reviewChecksPending = ci.reviewChecksPending;
+    if (entityFields.has("ciReportDueBy")) entity.ciReportDueBy = ci.ciReportDueBy;
+    if (entityFields.has("ciOutcomeHandoff")) entity.ciOutcomeHandoff = ci.ciOutcomeHandoff;
   }
-  if (entityFields.has("ciOutcomeHandoff"))
-    entity.ciOutcomeHandoff = selectedValue(row.entityCiOutcomeHandoff, "ciOutcomeHandoff");
   if (entityFields.has("version")) entity.version = selectedValue(row.entityVersion, "version");
   if (entityFields.has("updatedAt"))
     entity.updatedAt = selectedValue(row.entityUpdatedAt, "updatedAt");
@@ -1026,16 +1068,7 @@ export async function recomputeTaskEntityFieldsBatch(
     // Re-evaluate only adoption candidates, in one batch with current access.
     const candidates = rows.filter((row) => row.checkReader).map((row) => row.taskId);
     if (candidates.length) {
-      const live = await tx
-        .select({
-          taskId: tasks.id,
-          entityCiRunning: runningSql(true),
-          entityReviewChecks: reviewChecksSql(true),
-          entityCiOutcomeHandoff: handoffSql(true),
-        })
-        .from(tasks)
-        .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
-        .where(inArray(tasks.id, candidates));
+      const live = await taskEntityReaderQuery(tx, candidates, selection.entityFields);
       const byId = new Map(live.map((row) => [row.taskId, row]));
       for (const row of rows) if (row.checkReader) Object.assign(row, byId.get(row.taskId));
     }

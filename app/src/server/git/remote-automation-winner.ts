@@ -48,10 +48,14 @@ export function startPatDisjointSql(winner: SQL) {
   )`;
 }
 
-export function remoteCandidateJoins(integrationId?: string) {
+export function remoteCandidateJoins(integrationId?: string, gitlabOnly = false) {
   return sql`LEFT JOIN LATERAL (
- SELECT 'github_app' kind,h.* FROM (${githubAppCandidatesSql(target)}) h
- UNION ALL SELECT 'gitlab_bot',b.* FROM (${gitlabBotCandidatesSql(target, true)}) b
+ ${
+   gitlabOnly
+     ? sql.empty()
+     : sql`SELECT 'github_app' kind,h.* FROM (${githubAppCandidatesSql(target)}) h
+ UNION ALL`
+ } SELECT 'gitlab_bot' kind,b.* FROM (${gitlabBotCandidatesSql(target, true)}) b
  UNION ALL SELECT 'pat',p.id,0,NULL,NULL,p.lifecycle_revision,p.access_revision FROM account_integrations p
  WHERE ${patCandidateWhere(target)}
  ) c ON (${integrationId ?? null}::text IS NULL OR c.integration_id=${integrationId ?? null})
@@ -88,7 +92,7 @@ export function gitlabReaderSql(remote: SQL) {
     join projects p on p.id=r.project_id and p.account_id=r.account_id and p.canvas_deletion_started_at is null
     join accounts acc on acc.id=r.account_id and acc.deletion_started_at is null
     where r.id=${remote} and r.git_provider='gitlab' and r.state='attached' and r.repository_conflict_revision is null
-  ) t cross join lateral (${rankedAutomationSql()}) winner)`;
+  ) t cross join lateral (${rankedAutomationSql(true)}) winner)`;
 }
 
 // Use the canonical JSON array bytes of legacyOriginId and legacyPatId.
@@ -102,7 +106,7 @@ export const originalPatPrioritySql = sql`(c.kind='pat' and i.access_mode='selec
 export const patAttachmentEntrySql = sql`(entry->>'verifiedAt' is not null or (${originalPatPrioritySql} and jsonb_array_length(i.coverage)=1 and entry->>'repoUrl'=${endpointSql(sql`t.repo_url`, sql`t.origin`)}))
           and entry->>'forgeRepoId'=t.forge_repo_id and entry->>'repoUrlKey'=t.url_key`;
 
-function rankedAutomationSql() {
+function rankedAutomationSql(gitlabOnly = false) {
   return sql`select jsonb_build_object(
         'accountId',t.account_id, 'projectId',t.project_id, 'remoteId',t.remote_id,
         'repoUrl',${endpointSql(sql`t.repo_url`, sql`t.origin`)}, 'provider',t.provider, 'forgeRepoId',t.forge_repo_id,
@@ -118,7 +122,7 @@ function rankedAutomationSql() {
         'expiresAt',case when token_expiry is null or membership::timestamptz < token_expiry::timestamptz
           then membership else token_expiry end
       ) anchor
-      from (select 1) seed ${remoteCandidateJoins()}
+      from (select 1) seed ${remoteCandidateJoins(undefined, gitlabOnly)}
       cross join lateral jsonb_array_elements(i.coverage) entry
       cross join lateral (select
         to_char(s.updated_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') stamp,

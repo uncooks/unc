@@ -43,7 +43,7 @@ export function legacyGitlabHost(provider: string, repoUrl: string, effectiveHos
  * :80 selection and both completed journal records can bridge a scalar stamp.
  * Caller still owns task visibility, live grants, lifecycle and head fences.
  */
-export function adoptedGitlabMrHostSql(a: SQL) {
+export function adoptedGitlabMrHostSql(a: SQL, owner?: SQL) {
   const logical = sql`${a}.ref_data#>>'{repository,host}'`;
   const completed = (op: SQL) => sql`
     ${op}.task_id=atask.id AND ${op}.account_id=ar.account_id
@@ -61,7 +61,13 @@ export function adoptedGitlabMrHostSql(a: SQL) {
     AND ${a}.ref_data->>'providerId'<>''
     THEN (
       SELECT split_part(ar.origin,'://',2)
-      FROM (SELECT * FROM tasks WHERE id=${a}.task_id LIMIT 1) atask
+      FROM (${
+        owner
+          ? sql`SELECT ${owner}.id, ${owner}.project_id, ${owner}.remote_id,
+          ${owner}.code_target, ${owner}.delivery_code, ${owner}.base_branch
+          WHERE ${owner}.id=${a}.task_id`
+          : sql`SELECT * FROM tasks WHERE id=${a}.task_id LIMIT 1`
+      }) atask
       JOIN projects ap ON ap.id=atask.project_id
       JOIN project_git_remotes ar ON ar.id=atask.remote_id AND ar.project_id=ap.id AND ar.account_id=ap.account_id
       WHERE atask.project_id=${a}.project_id AND atask.code_target IS NULL
@@ -85,16 +91,29 @@ export function adoptedGitlabMrHostSql(a: SQL) {
 
 /** Routing guard only. Missing evidence must not downgrade an adoption
  * to badge-based review, even when the task has no repository pin. */
-export function retainedGitlabMrSql(a: SQL) {
+export function retainedGitlabMrSql(a: SQL, owner?: SQL) {
   return sql`${a}.type='pr' AND ${a}.pr_url ~ '^https://[^/]+:80/'
     AND ${a}.ref_data#>>'{repository,provider}'='gitlab'
     AND ${a}.ref_data#>>'{repository,host}' NOT LIKE '%:80'
-    AND EXISTS (SELECT FROM tasks rt WHERE rt.id=${a}.task_id)`;
+    AND ${owner ? sql`${owner}.id=${a}.task_id` : sql`EXISTS (SELECT FROM tasks rt WHERE rt.id=${a}.task_id)`}`;
+}
+
+// Correlated projections already have this task. Reuse it instead of
+// planning another scan of tasks and its indexes for each CI fact.
+function ciTaskSource(owner?: SQL) {
+  return owner
+    ? sql`(SELECT ${owner}.id, ${owner}.project_id, ${owner}.remote_id, ${owner}.base_branch)`
+    : sql`tasks`;
 }
 
 /** Task CI projections and invalidations share structural ownership. Only
  * current badges and Preparing additionally require a live reader. */
-export function artifactCiHostSql(a: SQL, mode: "structural" | "live" | "ordinary" = "structural") {
+export function artifactCiHostSql(
+  a: SQL,
+  mode: "structural" | "live" | "ordinary" = "structural",
+  owner?: SQL,
+  reader?: SQL,
+) {
   const host = sql`${a}.ref_data#>>'{repository,host}'`;
   const provider = sql`${a}.ref_data#>>'{repository,provider}'`;
   const repo = sql`${a}.ref_data#>>'{repository,forgeRepoId}'`;
@@ -104,23 +123,23 @@ export function artifactCiHostSql(a: SQL, mode: "structural" | "live" | "ordinar
       ${
         mode === "ordinary"
           ? sql.empty()
-          : sql`WHEN ${adoptedGitlabMrHostSql(a)} IS NOT NULL
-        ${mode === "live" ? sql`AND ${adoptedReaderSql(a, sql`ct`)}` : sql.empty()} THEN split_part(cr.origin,'://',2)`
+          : sql`WHEN ${adoptedGitlabMrHostSql(a, owner)} IS NOT NULL
+        ${mode === "live" ? sql`AND ${adoptedReaderSql(a, sql`ct`, reader)}` : sql.empty()} THEN split_part(cr.origin,'://',2)`
       }
-    END END FROM tasks ct JOIN projects cp ON cp.id=ct.project_id
+    END END FROM ${ciTaskSource(owner)} ct JOIN projects cp ON cp.id=ct.project_id
     JOIN project_git_remotes cr ON cr.id=ct.remote_id AND cr.project_id=cp.id AND cr.account_id=cp.account_id
       AND cr.state='attached' AND cr.repository_conflict_revision IS NULL
     WHERE ct.id=${a}.task_id AND cp.id=${a}.project_id)`;
 }
 
-export function adoptedReaderSql(a: SQL, task: SQL) {
+export function adoptedReaderSql(a: SQL, task: SQL, reader?: SQL) {
   return sql`(coalesce(${a}.ref_data->>'providerTargetBranch',${task}.base_branch)=${task}.base_branch
-    AND ${gitlabReaderSql(sql`${task}.remote_id`)})`;
+    AND ${reader ?? gitlabReaderSql(sql`${task}.remote_id`)})`;
 }
 
-export function adoptedProgressSql(a: SQL) {
+export function adoptedProgressSql(a: SQL, owner?: SQL, reader?: SQL) {
   const proof = sql`${a}.ref_data->'gitlabCiProof'`;
-  return sql<boolean>`EXISTS (SELECT FROM tasks mt
+  return sql<boolean>`EXISTS (SELECT FROM ${ciTaskSource(owner)} mt
     JOIN project_git_remotes mr ON mr.id=mt.remote_id AND mr.project_id=mt.project_id
     JOIN forge_ci_head_states mh ON mh.account_id=mr.account_id AND mh.provider='gitlab'
       AND mh.host=split_part(mr.origin,'://',2) AND mh.forge_repo_id=mr.forge_repo_id
@@ -130,7 +149,7 @@ export function adoptedProgressSql(a: SQL) {
       AND ${proof}->>'revision'=mh.demand_revision::text
       AND (${proof}->>'status' IN ('passed','failed','cancelled','empty')
         OR (${proof}->>'status'='pending' AND ${proof}->>'clockId'=${a}.ref_data#>>'{ciRun,pipelineId}'))
-      AND ${adoptedReaderSql(a, sql`mt`)})`;
+      AND ${adoptedReaderSql(a, sql`mt`, reader)})`;
 }
 
 /** The retry row is not the lifetime of a possible remote write. Alias the journal as op. */

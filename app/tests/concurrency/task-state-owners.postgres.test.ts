@@ -3,7 +3,15 @@ import { randomBytes } from "node:crypto";
 import { Client } from "pg";
 import { runMigrations } from "../../scripts/db-migrate";
 import { AGENT_EXECUTION_STATUS_SQL } from "@/server/db/agent-execution-status";
-import { taskEntityRecomputeSelect } from "@/server/task-state/entity-recompute";
+import {
+  TASK_ENTITY_FIELDS,
+  TASK_ENTITY_INTERNAL_FIELDS,
+} from "@/server/task-state/entity-dependencies";
+import {
+  taskEntityReaderQuery,
+  taskEntityRowsQuery,
+  taskEntityRecomputeSelect,
+} from "@/server/task-state/entity-recompute";
 import { taskStates, tasks } from "@/server/db/schema";
 import { eq, sql, type SQLWrapper } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it } from "vitest";
@@ -109,6 +117,46 @@ describePostgres("task-state owner agent query plans", () => {
 
   afterAll(async () => {
     await env.destroy();
+  });
+
+  it("bounds CI request planning in full task projections and the adopted reader pass", async () => {
+    const selection = {
+      entityFields: TASK_ENTITY_FIELDS,
+      internalFields: TASK_ENTITY_INTERNAL_FIELDS,
+    };
+    const id = "planning-control";
+    const statements = await seeder.db.transaction((tx) =>
+      Promise.resolve({
+        mutation: taskEntityRowsQuery(tx, [id], selection).toSQL().sql,
+        adoption: taskEntityReaderQuery(tx, [id], selection.entityFields).toSQL().sql,
+        running: taskEntityReaderQuery(tx, [id], ["ciRunning"]).toSQL().sql,
+        review: taskEntityReaderQuery(tx, [id], ["ciReportDueBy"]).toSQL().sql,
+        handoff: taskEntityReaderQuery(tx, [id], ["ciOutcomeHandoff"]).toSQL().sql,
+        full: tx
+          .select(taskEntityRecomputeSelect(selection))
+          .from(tasks)
+          .innerJoin(taskStates, eq(tasks.id, taskStates.taskId))
+          .where(eq(tasks.id, id))
+          .toSQL().sql,
+      }),
+    );
+    // PG18 KiB. Include the correlated CI owners even for a missing task:
+    // unnamed reads pay for planning every branch before any row is returned.
+    for (const [shape, limit] of [
+      ["mutation", 16000],
+      ["adoption", 17500],
+      ["full", 21500],
+      ["running", 5000],
+      ["review", 11000],
+      ["handoff", 9000],
+    ] as const) {
+      const statement = statements[shape];
+      expect(statement.match(/\baccount_keys\b/g) ?? [], shape).toHaveLength(
+        shape === "mutation" ? 0 : 1,
+      );
+      await planningMemoryKB(seeder, statement);
+      expect(await planningMemoryKB(seeder, statement), shape).toBeLessThanOrEqual(limit);
+    }
   });
 
   it("bounds activity and pause/slot projection planning against independent main SQL", async () => {
