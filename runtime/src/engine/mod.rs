@@ -33525,7 +33525,12 @@ mod cleanup_root_tests {
             let start = tokio::time::Instant::now();
             let error = engine.start_git_push("GitPush", job).await.unwrap_err();
             assert!(error.to_string().contains("GitPush: Git store is busy"));
-            assert!(start.elapsed() >= Duration::from_secs(5));
+            let elapsed = start.elapsed();
+            // Allow one timer tick for Tokio to wake the expired lock wait.
+            assert!(
+                (Duration::from_secs(5)..=Duration::from_millis(5001)).contains(&elapsed),
+                "unexpected lock wait: {elapsed:?}"
+            );
             assert!(!engine
                 .workspace_claims
                 .has_claim(&agent, WorkspaceClaimKind::AgentOperation));
