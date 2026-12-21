@@ -40,7 +40,7 @@ import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
-import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import type { JsonValue } from "@/lib/json-value";
 import { setTestDb, type AppDb } from "@/server/db/client";
 import {
@@ -76,9 +76,11 @@ import {
   barrier,
   createPostgresTestEnv,
   describePostgres,
+  runPostgresCleanup,
   type PostgresSession,
   type PostgresTestEnv,
 } from "../helpers/postgres";
+import { flushBackgroundWork } from "@/server/engine/background";
 import { expireLease } from "../helpers/postgres-task-state";
 import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
@@ -786,6 +788,20 @@ describePostgres("goal child document acceptance freeze", () => {
   afterAll(async () => {
     await env.destroy();
   });
+  // Only the database is shared. Each case owns its sessions and closes them when it ends,
+  // so finished cases' idle backends do not accumulate until the file's teardown.
+  const actors: PostgresSession[] = [];
+  async function caseSession(name: string, options?: Parameters<PostgresTestEnv["session"]>[1]) {
+    const actor = await env.session(name, options);
+    actors.push(actor);
+    return actor;
+  }
+  afterEach(async () => {
+    await runPostgresCleanup([
+      flushBackgroundWork,
+      ...actors.splice(0).map((actor) => () => actor.end()),
+    ]);
+  });
 
   const settled = <T>(operation: Promise<T>) =>
     operation.then(
@@ -950,9 +966,9 @@ describePostgres("goal child document acceptance freeze", () => {
       const secondProposal = await propose(seeder.db, secondChild, base, "second edit");
       const firstResult = await submit(seeder.db, f, firstChild, firstProposal.result_ref);
       const secondResult = await submit(seeder.db, f, secondChild, secondProposal.result_ref);
-      const holder = await env.session("accept holder");
-      const first = await env.session("first accept");
-      const second = await env.session("second accept");
+      const holder = await caseSession("accept holder");
+      const first = await caseSession("first accept");
+      const second = await caseSession("second accept");
       await holder.query("BEGIN");
       await holder.query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE", [f.goal.taskId]);
       const a = settled(accept(first.db, f, firstChild, firstResult));
@@ -1018,9 +1034,9 @@ describePostgres("goal child document acceptance freeze", () => {
     const child = await f.child();
     const proposed = await propose(seeder.db, child, f.document.resultRef, "cancelled goal edit");
     const submitted = await submit(seeder.db, f, child, proposed.result_ref);
-    const holder = await env.session("cancel goal holder");
-    const canceller = await env.session("cancel goal");
-    const accepter = await env.session("accept after cancel");
+    const holder = await caseSession("cancel goal holder");
+    const canceller = await caseSession("cancel goal");
+    const accepter = await caseSession("accept after cancel");
     await holder.query("BEGIN");
     await holder.query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE", [f.goal.taskId]);
     const cancellation = settled(
@@ -1078,15 +1094,15 @@ describePostgres("goal child document acceptance freeze", () => {
       const child = await f.child();
       const proposed = await propose(seeder.db, child, f.document.resultRef, "grant race edit");
       const submitted = await submit(seeder.db, f, child, proposed.result_ref);
-      const holder = await env.session("grant order holder");
+      const holder = await caseSession("grant order holder");
       const acceptQueries: string[] = [];
       const revokeQueries: string[] = [];
-      const accepter = await env.session("grant accept", {
+      const accepter = await caseSession("grant accept", {
         onQuery: (query) => {
           acceptQueries.push(query);
         },
       });
-      const revoker = await env.session("grant revoke", {
+      const revoker = await caseSession("grant revoke", {
         onQuery: (query) => {
           revokeQueries.push(query);
         },
@@ -1147,9 +1163,9 @@ describePostgres("goal child document acceptance freeze", () => {
       .update(agents)
       .set({ runtimeId: runtime.runtimeId, turnIncarnationId: incarnation })
       .where(eq(agents.id, child.agent.id));
-    const holder = await env.session("read grant holder");
-    const reader = await env.session("inherited reader");
-    const revoker = await env.session("inherited revoker");
+    const holder = await caseSession("read grant holder");
+    const reader = await caseSession("inherited reader");
+    const revoker = await caseSession("inherited revoker");
     const read = async () => {
       if (kind === "bare")
         return (
@@ -1229,9 +1245,9 @@ describePostgres("goal child document acceptance freeze", () => {
         operationKind === "submit"
           ? await propose(seeder.db, editor, initialProposal.result_ref, "editor edit")
           : null;
-      const holder = await env.session("lineage document holder");
-      const writer = await env.session("lineage editor");
-      const accepter = await env.session("lineage sibling accept");
+      const holder = await caseSession("lineage document holder");
+      const writer = await caseSession("lineage editor");
+      const accepter = await caseSession("lineage sibling accept");
       await holder.query("BEGIN");
       await holder.query("SELECT id FROM documents WHERE id=$1 FOR UPDATE", [f.document.id]);
       const edit =
@@ -1300,9 +1316,9 @@ describePostgres("goal child document acceptance freeze", () => {
       "accepted before cancel",
     );
     const submitted = await submit(seeder.db, f, child, proposed.result_ref);
-    const holder = await env.session("accept-before-cancel holder");
-    const accepter = await env.session("accept-before-cancel accepter");
-    const canceller = await env.session("accept-before-cancel canceller");
+    const holder = await caseSession("accept-before-cancel holder");
+    const accepter = await caseSession("accept-before-cancel accepter");
+    const canceller = await caseSession("accept-before-cancel canceller");
     await holder.query("BEGIN");
     await holder.query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE", [f.goal.taskId]);
     const acceptance = settled(accept(accepter.db, f, child, submitted));

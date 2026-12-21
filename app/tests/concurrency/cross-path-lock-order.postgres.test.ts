@@ -10,7 +10,7 @@ import { nowaitProbe } from "../helpers/postgres-lock-probes";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
-import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 
 import { agents, runtimes, tasks, taskEffects } from "@/server/db/schema";
 import type { AppDb } from "@/server/db/client";
@@ -40,9 +40,11 @@ import {
   createPostgresTestEnv,
   describePostgres,
   pgErrorInfo,
+  runPostgresCleanup,
   type PostgresSession,
   type PostgresTestEnv,
 } from "../helpers/postgres";
+import { flushBackgroundWork } from "@/server/engine/background";
 
 const runtimeAuthority = vi.hoisted(() => ({
   enabled: false,
@@ -138,6 +140,20 @@ describePostgres("cross-path canonical lock order", () => {
   afterAll(async () => {
     await env.destroy();
   });
+  // Only the database is shared. Each case owns its sessions and closes them when it ends,
+  // so finished cases' idle backends do not accumulate until the file's teardown.
+  const actors: PostgresSession[] = [];
+  async function caseSession(name: string, options?: Parameters<PostgresTestEnv["session"]>[1]) {
+    const actor = await env.session(name, options);
+    actors.push(actor);
+    return actor;
+  }
+  afterEach(async () => {
+    await runPostgresCleanup([
+      flushBackgroundWork,
+      ...actors.splice(0).map((actor) => () => actor.end()),
+    ]);
+  });
 
   async function holdProjectCardCounter(holder: PostgresSession, projectId: string): Promise<void> {
     await holder.query("BEGIN");
@@ -210,8 +226,8 @@ describePostgres("cross-path canonical lock order", () => {
     it(`serializes goal-child creation with ${first}-first terminal cascade`, async () => {
       for (let attempt = 0; attempt < 5; attempt += 1) {
         const fixture = await seedGoalFixture();
-        const creator = await env.session(`terminal-child-${first}-${String(attempt)}`);
-        const terminal = await env.session(`goal-terminal-${first}-${String(attempt)}`);
+        const creator = await caseSession(`terminal-child-${first}-${String(attempt)}`);
+        const terminal = await caseSession(`goal-terminal-${first}-${String(attempt)}`);
         const state = await resolveTaskState(terminal.db, fixture.s.taskId);
         if (state === null) throw new Error("goal state missing");
         const close = () =>
@@ -239,7 +255,7 @@ describePostgres("cross-path canonical lock order", () => {
           expect(await env.waitUntilBlocked(terminal)).toContain(creator.pid);
           release.resolve();
         } else {
-          const holder = await env.session(`terminal-card-holder-${String(attempt)}`);
+          const holder = await caseSession(`terminal-card-holder-${String(attempt)}`);
           await holdProjectCardCounter(holder, fixture.s.projectId);
           closure = close();
           expect(await env.waitUntilBlocked(terminal)).toContain(holder.pid);
@@ -289,6 +305,11 @@ describePostgres("cross-path canonical lock order", () => {
             ),
           );
         expect(runnable).toEqual([]);
+        // Both operations settled: close this attempt's sessions before the next one opens more.
+        await runPostgresCleanup([
+          flushBackgroundWork,
+          ...actors.splice(0).map((actor) => () => actor.end()),
+        ]);
       }
     });
   }
@@ -304,8 +325,8 @@ describePostgres("cross-path canonical lock order", () => {
     const closed = await resolveTaskState(seeder.db, fixture.s.taskId);
     if (closed === null) throw new Error("closed state missing");
 
-    const holder = await env.session("teardown-card-holder");
-    const writer = await env.session("teardown-backfill");
+    const holder = await caseSession("teardown-card-holder");
+    const writer = await caseSession("teardown-backfill");
     await holdProjectCardCounter(holder, fixture.s.projectId);
 
     try {
@@ -321,8 +342,8 @@ describePostgres("cross-path canonical lock order", () => {
   });
   it("leaves the goal card unchanged when a cascade has no descendants", async () => {
     const fixture = await seedGoalFixture();
-    const holder = await env.session("empty-cascade-card-holder");
-    const cascader = await env.session("empty-goal-cascade");
+    const holder = await caseSession("empty-cascade-card-holder");
+    const cascader = await caseSession("empty-goal-cascade");
     const [before] = await seeder.db
       .select({ seq: tasks.cardChangeSeq })
       .from(tasks)
@@ -351,8 +372,8 @@ describePostgres("cross-path canonical lock order", () => {
       withWorker: false,
       taskSlug: `rel-p-${ulid().slice(-12)}`,
     });
-    const writer = await env.session("related-parent-writer");
-    const creator = await env.session("related-creator");
+    const writer = await caseSession("related-parent-writer");
+    const creator = await caseSession("related-creator");
     const held = deferred();
     const release = deferred();
 
@@ -419,8 +440,8 @@ describePostgres("cross-path canonical lock order", () => {
       withWorker: false,
       taskSlug: `del-fence-${ulid().slice(-12)}`,
     });
-    const creator = await env.session("deletion-fence-creator");
-    const deleter = await env.session("deletion-fence-deleter");
+    const creator = await caseSession("deletion-fence-creator");
+    const deleter = await caseSession("deletion-fence-deleter");
     const inserted = deferred();
     const release = deferred();
 
@@ -500,8 +521,8 @@ describePostgres("cross-path canonical lock order", () => {
       createdBy: target.userId,
     });
 
-    const peer = await env.session("deletion-graph-peer");
-    const deleter = await env.session("deletion-graph-deleter");
+    const peer = await caseSession("deletion-graph-peer");
+    const deleter = await caseSession("deletion-graph-deleter");
     // The report fence's order: installation row, then binding, then project.
     await peer.query("BEGIN");
     await peer.query("SELECT id FROM account_integrations WHERE id = $1 FOR UPDATE", [
@@ -515,7 +536,7 @@ describePostgres("cross-path canonical lock order", () => {
     expect(await env.waitUntilBlocked(deleter)).toContain(peer.pid);
     // Waiting on the installation row before it took anything of its own: the
     // project counter is still free, so a probe does not queue behind it.
-    const probe = await env.session("deletion-graph-probe");
+    const probe = await caseSession("deletion-graph-probe");
     await probe.query("BEGIN");
     // Fails loudly instead of hanging when the counter is already taken.
     await probe.query("SET LOCAL statement_timeout = '5s'");
@@ -577,8 +598,8 @@ describePostgres("cross-path canonical lock order", () => {
       planId,
       content: "Validate runtime-first admission",
     });
-    const deleter = await env.session("runtime-terminalize");
-    const admitter = await env.session("round-admission");
+    const deleter = await caseSession("runtime-terminalize");
+    const admitter = await caseSession("round-admission");
 
     await deleter.query("BEGIN");
     await deleter.query("SET LOCAL statement_timeout = '3s'");
@@ -615,8 +636,8 @@ describePostgres("cross-path canonical lock order", () => {
       .update(tasks)
       .set({ goalTaskId: f.scaffold.taskId, parentTaskId: f.scaffold.taskId })
       .where(eq(tasks.id, child.scaffold.taskId));
-    const holder = await env.session("goal memory owner holder"),
-      writer = await env.session("child stage writer");
+    const holder = await caseSession("goal memory owner holder"),
+      writer = await caseSession("child stage writer");
     await holder.query("BEGIN");
     await holder.query("SELECT id FROM tasks WHERE id=$1 FOR NO KEY UPDATE", [f.scaffold.taskId]);
     const writing = stagedWrite(writer, child, "save_memory", {
