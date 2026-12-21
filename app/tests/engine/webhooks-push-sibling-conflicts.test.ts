@@ -122,9 +122,10 @@ async function seedPr(
       ).toMatchObject({ outcome: "done" });
       expect(read).not.toHaveBeenCalled();
     },
-    async push(ref: string) {
-      await this.send("push", { ref: `refs/heads/${ref}`, before: "b".repeat(40), after: headSha });
+    async push(ref: string, after = headSha) {
+      await this.send("push", { ref: `refs/heads/${ref}`, before: "b".repeat(40), after });
     },
+    claim: () => job.claim(db, { limit: 1 }),
     async run() {
       const row = must((await requests())[0], "exact request");
       expect(row).toMatchObject({ taskId: s.taskId, status: "pending" });
@@ -132,7 +133,10 @@ async function seedPr(
         .update(integrationInboxDeliveries)
         .set({ dueAt: sql`clock_timestamp() - interval '1 second'` })
         .where(eq(integrationInboxDeliveries.id, row.id));
-      const [claim] = await job.claim(db, { limit: 1 });
+      await this.runDue();
+    },
+    async runDue() {
+      const [claim] = await this.claim();
       await executeDueWorkItem(job, must(claim, "request claim"));
     },
     projection: async () =>
@@ -237,8 +241,30 @@ describe("signed push ingress and pinned PR rechecks", () => {
   it("does not treat a base-branch push as evidence of a matching source branch", () =>
     inDb(async (db) => {
       const f = await seedPr(db, { base: "custom-base" });
-      await f.push("custom-base");
-      expect(await f.requests()).toEqual([]);
+      await f.push("custom-base", "c".repeat(40));
+      await f.runDue();
+      expect(f.read).toHaveBeenCalledExactlyOnceWith({ number: 173 });
+      const delayed = must((await f.requests())[0], "recurring review poll");
+      expect(delayed.dueAt?.getTime()).toBeGreaterThan(Date.now());
+      expect(await f.claim()).toEqual([]);
+
+      f.read.mockClear();
+      f.read.mockResolvedValue(status(true, "custom-base"));
+      await f.push("unrelated");
+      expect(await f.requests()).toEqual([delayed]);
+      await f.push("custom-base", "d".repeat(40));
+      expect(await f.requests()).toMatchObject([{ id: delayed.id, status: "pending" }]);
+      expect(await f.projection()).toMatchObject({ headBranch: branch, headSha });
+      await f.runDue();
+      expect(f.read).toHaveBeenCalledExactlyOnceWith({ number: 173 });
+      expect(await f.projection()).toMatchObject({
+        headBranch: branch,
+        headSha,
+        providerTargetBranch: "custom-base",
+        merge_conflict: "false",
+      });
+      expect(await f.conflicts()).toEqual([]);
+      expect(await db.select().from(pendingAgentInputs)).toEqual([]);
     }));
 });
 

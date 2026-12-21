@@ -5,6 +5,7 @@ import { withBehavioralRuntime } from "./helpers/behavioral-runtime";
 import {
   startForgeProducer,
   PRODUCER_CI_LOG,
+  PRODUCER_PUBLISH,
   PRODUCER_SUMMARY,
 } from "./helpers/behavioral-forge-producer";
 import { configureForgeChecks } from "./helpers/behavioral-forge-inbox";
@@ -130,6 +131,29 @@ test.describe("Forge real-runtime producer fences", () => {
               }
             } else {
               await producer.push();
+              if (mode === "PR repository versus Result head") {
+                // A provider PR alone cannot route the unaddressed publication comment.
+                await expect
+                  .poll(
+                    async () => ({
+                      numbers: forge.rest.getPullRequests(),
+                      local: (await prArtifact())?.refData,
+                    }),
+                    { timeout: 90000 },
+                  )
+                  .toMatchObject({
+                    numbers: [1],
+                    local: {
+                      headBranch: branch,
+                      headSha: observed.sha,
+                      repository: { provider: "github", forgeRepoId: "7" },
+                    },
+                  });
+              } else {
+                await expect
+                  .poll(() => forge.rest.getPullRequests().length, { timeout: 90000 })
+                  .toBe(1);
+              }
               expect((await forge.inspect()).pushes).toContainEqual(
                 expect.objectContaining({
                   taskId: task.id,
@@ -330,6 +354,10 @@ test.describe("Forge real-runtime producer fences", () => {
                     id: attemptId,
                     state: "submitted",
                   });
+                  const turns = await readAgentTurns(runtime.fakeAgentDir, branch);
+                  expect(
+                    turns.filter((turn) => turn.input.includes(PRODUCER_PUBLISH)),
+                  ).toMatchObject([{ toolCalls: [{ name: "submit_result" }], error: null }]);
                 } else {
                   const slack = inbox.slack;
                   await expect

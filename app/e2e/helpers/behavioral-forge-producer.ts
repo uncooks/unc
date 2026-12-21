@@ -140,7 +140,6 @@ export async function startForgeProducer(
           timeout: 90000,
         })
         .toBe(observed.sha);
-      await expect.poll(() => forge.rest.getPullRequests().length, { timeout: 90000 }).toBe(1);
     },
   };
 }
