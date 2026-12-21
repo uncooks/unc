@@ -68,7 +68,7 @@ import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-comman
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { ulid } from "ulid";
-import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import {
   agents,
   documents,
@@ -114,9 +114,11 @@ import {
   describePostgres,
   instrumentPostgresPool,
   rolledBackSkip,
+  runPostgresCleanup,
   type PostgresSession,
   type PostgresTestEnv,
 } from "../helpers/postgres";
+import { flushBackgroundWork } from "@/server/engine/background";
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 
 vi.mock("@/server/runtime/connection", async (importOriginal) => ({
@@ -851,6 +853,20 @@ describePostgres("frozen goal document publication races", () => {
   afterAll(async () => {
     await env.destroy();
   });
+  // Only the database is shared. Each case owns its sessions and closes them when it ends,
+  // so finished cases' idle backends do not accumulate until the file's teardown.
+  const actors: PostgresSession[] = [];
+  async function caseSession(name: string, options?: Parameters<PostgresTestEnv["session"]>[1]) {
+    const actor = await env.session(name, options);
+    actors.push(actor);
+    return actor;
+  }
+  afterEach(async () => {
+    await runPostgresCleanup([
+      flushBackgroundWork,
+      ...actors.splice(0).map((actor) => () => actor.end()),
+    ]);
+  });
 
   const observe = <T>(promise: Promise<T>) =>
     promise.then(
@@ -1244,9 +1260,9 @@ describePostgres("frozen goal document publication races", () => {
       const submitted = await f.submit(late, next.result_ref);
       const childAcceptance = f.acceptance(late.taskId, submitted);
       const goalAcceptance = await f.goalAcceptance();
-      const holder = await env.session("publication ordering holder");
-      const accepter = await env.session("late child accept");
-      const publisher = await env.session("freeze goal publication");
+      const holder = await caseSession("publication ordering holder");
+      const accepter = await caseSession("late child accept");
+      const publisher = await caseSession("freeze goal publication");
       const merged = barrier();
       const releaseMerge = barrier();
       const publishing = observe(
@@ -1392,9 +1408,9 @@ describePostgres("frozen goal document publication races", () => {
     );
     const submitted = await f.submit(late, proposed.result_ref);
     const merge = await f.goalAcceptance();
-    const holder = await env.session("real freeze advisory holder");
-    const publisher = await env.session("real freeze publisher");
-    const accepter = await env.session("real freeze late accepter");
+    const holder = await caseSession("real freeze advisory holder");
+    const publisher = await caseSession("real freeze publisher");
+    const accepter = await caseSession("real freeze late accepter");
     await holder.query(`CREATE FUNCTION hold_exact_goal_freeze() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN IF NEW.effect_kind = 'result_document_apply' AND NEW.task_id = '${f.goal.taskId}' THEN
         PERFORM pg_advisory_xact_lock(1581, 5080);
@@ -1492,8 +1508,8 @@ describePostgres("frozen goal document publication races", () => {
     const acceptance = await freezeDirect(f);
     const { effect, frozen } = await publicationEffect(f);
     expect(frozen.goalDocumentManifest).toHaveLength(2);
-    const worker1 = await env.session("goal provider publisher 1");
-    const worker2 = await env.session("goal provider publisher 2");
+    const worker1 = await caseSession("goal provider publisher 1");
+    const worker2 = await caseSession("goal provider publisher 2");
     const [lease1] = await claimEffects(worker1.db, { effectIds: [effect.id], limit: 1 });
     if (!lease1?.leaseToken) throw new Error("first publication lease missing");
     const blocks = splitMarkdownBlocks(provider.document.body).map((markdown, index) => ({
@@ -1648,12 +1664,12 @@ describePostgres("frozen goal document publication races", () => {
     const result = await freezeDirect(f);
     const { effect } = await publicationEffect(f);
     const queries: string[] = [];
-    const publisher = await env.session("two head publisher", {
+    const publisher = await caseSession("two head publisher", {
       onQuery: (query) => {
         queries.push(query);
       },
     });
-    const editor = await env.session("second head fault injector");
+    const editor = await caseSession("second head fault injector");
     const [lease] = await claimEffects(publisher.db, { effectIds: [effect.id], limit: 1 });
     if (!lease?.leaseToken) throw new Error("two head publication lease missing");
     await editor.query("BEGIN");
@@ -1743,7 +1759,7 @@ describePostgres("frozen goal document publication races", () => {
   async function nativePublication(f: GoalFixture) {
     const result = await freezeDirect(f);
     const { effect } = await publicationEffect(f);
-    const worker = await env.session("native manifest worker");
+    const worker = await caseSession("native manifest worker");
     const [lease] = await claimEffects(worker.db, { effectIds: [effect.id], limit: 1 });
     if (!lease?.leaseToken) throw new Error("native manifest lease missing");
     return { result, lease, worker };
@@ -1781,8 +1797,8 @@ describePostgres("frozen goal document publication races", () => {
     };
     if (!(error instanceof GoalDocumentPublicationConflictError)) throw error;
     const [recorder1, recorder2] = await Promise.all([
-      env.session("repair recorder 1"),
-      env.session("repair recorder 2"),
+      caseSession("repair recorder 1"),
+      caseSession("repair recorder 2"),
     ]);
     await Promise.all([
       recordGoalDocumentReviewConflictAfterRollback(recorder1.db, error, options),
@@ -1799,8 +1815,8 @@ describePostgres("frozen goal document publication races", () => {
       const initial = await f.nativeDocument();
       const untouched = await f.nativeDocument(2);
       const application = await nativePublication(f);
-      const holder = await env.session("global publication document holder");
-      const editor = await env.session("concurrent global editor");
+      const holder = await caseSession("global publication document holder");
+      const editor = await caseSession("concurrent global editor");
       await holder.query("BEGIN");
       await holder.query("SELECT id FROM documents WHERE id=$1 FOR UPDATE", [initial.document.id]);
       const publish = () => observe(settleFrozen(application.worker, application.lease, []));
@@ -1978,9 +1994,9 @@ describePostgres("frozen goal document publication races", () => {
     "fences concurrent %s repair drafts and retires their exact capability",
     async (kind) => {
       const r = await repairFixture();
-      const holder = await env.session("repair update holder");
-      const first = await env.session("repair update 1");
-      const second = await env.session("repair update 2");
+      const holder = await caseSession("repair update holder");
+      const first = await caseSession("repair update 1");
+      const second = await caseSession("repair update 2");
       const command = documentProposalMutationCommand(r.session, "update_document", 8001);
       const secondCommand =
         kind === "same-command"
@@ -2024,7 +2040,7 @@ describePostgres("frozen goal document publication races", () => {
         const replacement = await submitRepair(r, [refs[0]]);
         await freezeDirect(r.f, undefined, replacement);
         const { effect } = await publicationEffect(r.f, "", replacement.attemptId);
-        const publisher = await env.session("selected repair publisher");
+        const publisher = await caseSession("selected repair publisher");
         const [lease] = await claimEffects(publisher.db, { effectIds: [effect.id], limit: 1 });
         if (!lease) throw new Error("selected repair lease missing");
         expect((await settleFrozen(publisher, lease, [])).outcome).toBe("applied");
@@ -2106,9 +2122,9 @@ describePostgres("frozen goal document publication races", () => {
         proposalId: r.initial.proposal.row.id,
         publicationProposalId: repair.id,
       });
-      const publisher = await env.session("repair publisher");
-      const accepter = await env.session("late child accepter");
-      const holder = await env.session("repair child document holder");
+      const publisher = await caseSession("repair publisher");
+      const accepter = await caseSession("late child accepter");
+      const holder = await caseSession("repair child document holder");
       const [lease] = await claimEffects(publisher.db, {
         effectIds: [publication.effect.id],
         limit: 1,
