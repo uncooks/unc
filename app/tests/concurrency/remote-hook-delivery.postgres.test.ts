@@ -157,6 +157,7 @@ import {
   artifacts,
   credentialAccounts,
   gitPushRequests,
+  type InputTransportAttempt,
   pendingAgentInputs,
   integrationInbox,
   integrationInboxDeliveries,
@@ -593,7 +594,11 @@ describePostgres("remote webhook transport", () => {
     let holdChecks:
       | { entered: ReturnType<typeof barrier>; resume: ReturnType<typeof barrier> }
       | undefined;
-    let inputFrames: string[];
+    let inputFrames: {
+      runtimeId: string;
+      command: Extract<ControlPlaneToRuntimeMessage["command"], { type: "SendInput" }>;
+    }[];
+    const inputTexts = () => inputFrames.map(({ command }) => command.text);
     let pauseIdentity: ((ack: () => void) => void) | undefined;
     let refusePost = false;
     let pauseMarker: ((ack: () => void) => void) | undefined;
@@ -699,7 +704,8 @@ describePostgres("remote webhook transport", () => {
           ) {
             if (command.type === "SpawnAgent")
               launches?.push({ command, commandId, runtimeId: host.runtimeId });
-            if (command.type === "SendInput") inputFrames.push(command.text);
+            if (command.type === "SendInput")
+              inputFrames.push({ runtimeId: host.runtimeId, command });
             ws.send(
               JSON.stringify({
                 v: RUNTIME_PROTOCOL_VERSION,
@@ -927,6 +933,19 @@ describePostgres("remote webhook transport", () => {
       // "sent" means framed. The peer records SendInput before ACK, which settles in background.
       await flushBackgroundWork();
       return outcome;
+    }
+
+    async function settleReceived(attempt: InputTransportAttempt, verdict: "started" | "dropped") {
+      const { runtimeId, command } = must(inputFrames.at(-1), "received SendInput");
+      const receipt = {
+        runtimeId,
+        agentId: Number(command.agentId),
+        attemptId: must(command.deliveryAttemptId, "received delivery attempt"),
+        executionGeneration: command.expectedExecutionGeneration,
+        incarnation: command.expectedSpawnIncarnationId,
+      };
+      expect(attempt).toMatchObject({ ...receipt, phase: "possible_send" });
+      await first.db.transaction((tx) => settleTransportReceipt(tx, { ...receipt, verdict }));
     }
 
     async function interruptHook(c: Remote) {
@@ -7203,7 +7222,7 @@ describePostgres("remote webhook transport", () => {
           expect(await first.db.$count(pendingAgentInputs)).toBe(0);
         } else {
           expect(inputFrames).toHaveLength(1);
-          expect(inputFrames[0]).toContain(mode === "open" || postStart ? text : "edited text");
+          expect(inputTexts()[0]).toContain(mode === "open" || postStart ? text : "edited text");
         }
         if (started) {
           let receipt = started;
@@ -7274,7 +7293,7 @@ describePostgres("remote webhook transport", () => {
           await drainStagedHead();
           await dispatchToPeer(assignment.targetAgentId);
           expect(inputFrames).toHaveLength(2);
-          expect(inputFrames[1]).toContain("source message edited: edited text");
+          expect(inputTexts()[1]).toContain("source message edited: edited text");
           await consume(4);
           await edit();
           const unrelated = await signedDirect(
@@ -10270,10 +10289,7 @@ describePostgres("remote webhook transport", () => {
         const guard = (await first.db.select().from(pendingAgentInputs))[0]?.dispatchGuard;
         if (guard?.kind !== "forge_assignment" || !guard.attempt)
           throw new Error("Missing assignment before reply");
-        const attempt = guard.attempt;
-        await first.db.transaction((tx) =>
-          settleTransportReceipt(tx, { ...attempt, verdict: "started" }),
-        );
+        await settleReceived(guard.attempt, "started");
         const agent = must(
           (await first.db.select().from(agents).where(eq(agents.id, agentId)))[0],
           "agent",
@@ -11127,11 +11143,7 @@ describePostgres("remote webhook transport", () => {
         const guard = live.dispatchGuard;
         if (guard?.kind !== "integration_input" && guard?.kind !== "forge_assignment")
           throw new Error("transport guard missing");
-        const attempt = must(guard.attempt, "attempt");
-        expect(attempt.phase).toBe("possible_send");
-        await first.db.transaction((tx) =>
-          settleTransportReceipt(tx, { ...attempt, verdict: outcome }),
-        );
+        await settleReceived(must(guard.attempt, "attempt"), outcome);
       };
       if (mode === "superseded") {
         const { reopenCompletedTaskForAgent } = await import("@/server/engine/review");
@@ -11172,7 +11184,7 @@ describePostgres("remote webhook transport", () => {
           .set({ state: "succeeded" })
           .where(eq(taskEffects.taskId, task.id));
         await dispatch();
-        expect(inputFrames).toEqual([expect.stringContaining("fresh review")]);
+        expect(inputTexts()).toEqual([expect.stringContaining("fresh review")]);
         await verdict(must(next, "fresh review").id, "started");
         expect(await first.db.$count(pendingAgentInputs)).toBe(0);
         return;
@@ -11226,7 +11238,7 @@ describePostgres("remote webhook transport", () => {
           await first.db.insert(accountIntegrationProjects).values(grants);
           await expect(replay()).rejects.toThrow();
           expect(await first.db.$count(pendingAgentInputs)).toBe(0);
-          expect(inputFrames).toEqual([]);
+          expect(inputTexts()).toEqual([]);
           return;
         }
         await deferredPostCommitWork.run([], () =>
@@ -11246,10 +11258,10 @@ describePostgres("remote webhook transport", () => {
           .set({ state: "succeeded" })
           .where(eq(taskEffects.taskId, task.id));
         await dispatch();
-        expect(inputFrames).toEqual([expect.stringContaining("get your assignment")]);
+        expect(inputTexts()).toEqual([expect.stringContaining("get your assignment")]);
         await verdict(assignment.id, "started");
         await dispatch();
-        expect(inputFrames).toEqual([
+        expect(inputTexts()).toEqual([
           expect.stringContaining("get your assignment"),
           expect.stringContaining("first"),
         ]);
@@ -11643,7 +11655,7 @@ describePostgres("remote webhook transport", () => {
             }
             await ready();
             await dispatch();
-            expect(inputFrames[1]).toContain(
+            expect(inputTexts()[1]).toContain(
               memberReopen ? "Slack predecessor" : "Edited Slack predecessor",
             );
             await verdict(editedReply.id, "started");
@@ -11670,14 +11682,14 @@ describePostgres("remote webhook transport", () => {
             expect(await dispatch()).toBe("sent");
             await verdict(must(appended, "Forge successor").id, "started");
             if (mode === "scalarEditBeforeClose") {
-              expect(inputFrames).toEqual([
+              expect(inputTexts()).toEqual([
                 expect.stringContaining("get your assignment"),
                 expect.stringContaining("Edited Slack predecessor"),
                 expect.stringContaining("first"),
               ]);
             } else {
               expect(inputFrames).toHaveLength(mode === "scalarCorrection" ? 3 : 2);
-              expect(inputFrames.at(-1)).toContain("owner correction");
+              expect(inputTexts().at(-1)).toContain("owner correction");
             }
             expect(await first.db.$count(pendingAgentInputs)).toBe(0);
           }
@@ -11834,8 +11846,9 @@ describePostgres("remote webhook transport", () => {
         await dispatchPendingInputsForAgent(second.db, agentId, {
           onClaimCommitted: mode === "during" ? receipt : undefined,
         });
+        if (mode === "after") await receipt();
+        await flushBackgroundWork();
         if (mode === "after") {
-          await receipt();
           expect(await first.db.$count(pendingAgentInputs)).toBe(1);
           if (result === "legacy") {
             const pending = must((await first.db.select().from(pendingAgentInputs))[0], "scalar");
@@ -11850,8 +11863,7 @@ describePostgres("remote webhook transport", () => {
             ).toBe(true);
           } else await verdict(id, "started");
         }
-        await flushBackgroundWork();
-        expect(inputFrames.filter((x) => x === "Slack predecessor")).toHaveLength(
+        expect(inputTexts().filter((x) => x === "Slack predecessor")).toHaveLength(
           mode === "after" ? 2 : 1,
         );
         expect(await first.db.$count(pendingAgentInputs)).toBe(0);
@@ -11957,7 +11969,7 @@ describePostgres("remote webhook transport", () => {
       if (mode === "maintainer") {
         await drainStagedHead();
         await dispatch();
-        expect(inputFrames[1]).toContain("first");
+        expect(inputTexts()[1]).toContain("first");
         await verdict(
           must((await first.db.select().from(pendingAgentInputs))[0], "original").id,
           "started",
@@ -12012,7 +12024,7 @@ describePostgres("remote webhook transport", () => {
           must((await first.db.select().from(pendingAgentInputs))[0], "correction").id,
           "started",
         );
-        expect(inputFrames).toEqual([
+        expect(inputTexts()).toEqual([
           expect.stringContaining("get your assignment"),
           expect.stringContaining("first"),
           expect.stringMatching(/delet/i),
@@ -12294,7 +12306,7 @@ describePostgres("remote webhook transport", () => {
         expect(pending.map((p) => p.integrationDeliveryId)).toEqual([next.deliveryId]);
         expect(await dispatch()).toBe("sent");
         await verdict(must(pending[0], "successor").id, "started");
-        expect(inputFrames).toEqual([
+        expect(inputTexts()).toEqual([
           expect.stringContaining("get your assignment"),
           expect.stringContaining("second"),
         ]);
@@ -12400,11 +12412,11 @@ describePostgres("remote webhook transport", () => {
         await verdict(successor.id, "started");
         expect(await first.db.$count(pendingAgentInputs)).toBe(0);
         await dispatch();
-        expect(inputFrames).toEqual([
+        expect(inputTexts()).toEqual([
           expect.stringContaining("get your assignment"),
           expect.stringContaining("second"),
         ]);
-        expect(inputFrames.join(" ")).not.toContain("implement first");
+        expect(inputTexts().join(" ")).not.toContain("implement first");
         return;
       }
       if (mode === "exhaustion") {
@@ -12509,7 +12521,7 @@ describePostgres("remote webhook transport", () => {
             await dispatchToPeer(must(current, "reopened").id);
             await verdict(input.id, "started");
           }
-          expect(inputFrames.slice(1)).toEqual([
+          expect(inputTexts().slice(1)).toEqual([
             expect.stringContaining("first"),
             expect.stringContaining("second"),
           ]);
@@ -12598,10 +12610,10 @@ describePostgres("remote webhook transport", () => {
           await dispatch();
           await expire();
           expect(inputFrames).toHaveLength(2);
-          expect(inputFrames[1]).toContain("first");
+          expect(inputTexts()[1]).toContain("first");
           await verdict(must(pending[0], "first").id, "started");
           await dispatch();
-          expect(inputFrames[2]).toContain("second");
+          expect(inputTexts()[2]).toContain("second");
           await verdict(must(pending[1], "second").id, "dropped");
           expect(await first.db.$count(pendingAgentInputs)).toBe(0);
         }
