@@ -20,9 +20,6 @@ import { parseDocumentTaskRefSource, parseUncRef } from "@/lib/unc-ref";
 import { formatChildPeerLabel } from "@/lib/cross-task-peer";
 import { isCommsSystemInputKind, type CommsSystemInputKind } from "@/lib/system-input-kinds";
 
-/** Recover the canonical source from stored document calls whose entity ref
- *  predates `sourceRef`. Calls with no exact source stay inert rather than
- *  guessing that a per-project sequence belongs to the transcript project. */
 /** An `ask_child` call's question as a directed row's recipient and body. */
 function askChildQuestion(
   payload: Extract<UiEventWire["payload"], { type: "McpToolCall" }>,
@@ -48,6 +45,9 @@ function askChildQuestion(
   };
 }
 
+/** Recover the canonical source from stored document calls whose entity ref
+ *  predates `sourceRef`. Calls with no exact source stay inert rather than
+ *  guessing that a per-project sequence belongs to the transcript project. */
 function transcriptToolEntityRef(
   payload: Extract<UiEventWire["payload"], { type: "McpToolCall" }>,
 ): Extract<ChatTranscriptEvent, { kind: "tool" }>["entityRef"] {
