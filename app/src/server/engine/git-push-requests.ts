@@ -149,6 +149,7 @@ import { executionRepoIsReadOnly } from "@/server/engine/agent-execution-repo";
 import { assertCoverageFence, CoverageChangedError } from "@/server/git/connection";
 import {
   RepoRuntimeTargetError,
+  UnsentPushReservationRenewed,
   resolveRepoRuntimeTarget,
   sendRepoRuntimeCommand,
 } from "@/server/engine/repo-runtime";
@@ -4796,7 +4797,32 @@ async function lockGitPushStartOwner(
     }))
   )
     throw new GitPushFenceError(GIT_PUSH_OBSOLETE_REASON);
-  await assertPinnedSendOwner(tx, locked, "start");
+  try {
+    await assertPinnedSendOwner(tx, locked, "start");
+  } catch (error) {
+    // PASS and the old deadline claim can both win the task lock before the
+    // caller refunds this count. Fence that claim while non-send is certain.
+    if (
+      error instanceof PublicationValidationPending &&
+      error.roundId &&
+      !("$client" in tx) &&
+      locked.origin === "publication" &&
+      sendAttempts === 1 &&
+      locked.sendAttempts === 1 &&
+      locked.command?.pinned &&
+      !locked.linkChangePending &&
+      (await latestRequest(tx, locked)) &&
+      (await replacementOwnerMatches(tx, locked, true, "validationHold"))
+    ) {
+      const [renewed] = await tx
+        .update(gitPushRequests)
+        .set(renewedWindow(locked))
+        .where(and(eq(gitPushRequests.id, locked.id), liveAtValidationAdmission(error.roundId)))
+        .returning({ id: gitPushRequests.id });
+      if (renewed) throw new UnsentPushReservationRenewed(error);
+    }
+    throw error;
+  }
   if (
     !("$client" in tx) &&
     pinnedFence(locked) &&

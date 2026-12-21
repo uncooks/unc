@@ -2229,6 +2229,7 @@ export const e2eRouter = router({
         taskId: z.string().min(1),
         pushId: z.string().min(1),
         probeAt: z.number().optional(),
+        heldRefund: z.object({ roundId: z.string(), oldDeadline: z.number() }).optional(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
@@ -2247,6 +2248,26 @@ export const e2eRouter = router({
       // Advance the clock only for this reservation, never for other tests' live pushes.
       const { claimGitPushDeadlines, runClaimedGitPushDeadline } =
         await import("@/server/engine/git-push-requests");
+      if (input.heldRefund) {
+        // Replay the claim reserved by setValidationPushWindow, even if the
+        // socket fence has already invalidated it. The refund is still blocked.
+        const { roundId, oldDeadline } = input.heldRefund;
+        const now = new Date(oldDeadline + 1);
+        await runClaimedGitPushDeadline(ctx.db, {
+          row: { ...row, deadlineClaimToken: "e2e:" + roundId, deadlineAt: new Date(oldDeadline) },
+          now,
+        });
+        const [after] = await ctx.db.select().from(push).where(scope);
+        return {
+          id: input.pushId,
+          rearmed:
+            after?.state === "dispatching" &&
+            after.sendAttempts === 1 &&
+            after.failureCause === null &&
+            after.deadlineAt > now &&
+            after.deadlineClaimToken === null,
+        };
+      }
       const now = new Date(input.probeAt ?? row.deadlineAt.getTime() + 1);
       // Reserve the simulated sweep against background workers until release.
       const [claim] = row.deadlineClaimToken?.startsWith("e2e:")

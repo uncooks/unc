@@ -110,7 +110,18 @@ export function validationDuringPublication(
           roundStatus: "settled",
           attemptId,
         });
-        await refund(false);
+        try {
+          expect(
+            await client.e2e.runPublicationPushDeadline.mutate({
+              ...state.owner,
+              pushId,
+              heldRefund: required(window, "Captured deadline claim"),
+            }),
+          ).toEqual({ id: pushId, rearmed: true });
+          await check?.(pushId, "held");
+        } finally {
+          await refund(false);
+        }
       }
       await expect.poll(publications, { timeout: 40_000 }).toMatchObject([
         {

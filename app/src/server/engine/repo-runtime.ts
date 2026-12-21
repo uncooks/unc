@@ -111,6 +111,13 @@ export class RepoRuntimeTargetError extends Error {
   }
 }
 
+/** A push owner refused before socket entry and must commit its deadline fence. */
+export class UnsentPushReservationRenewed extends Error {
+  constructor(readonly refusal: Error) {
+    super(refusal.message);
+  }
+}
+
 /** Repo refs stay on the pinned host even while its agent process is stopped. */
 export async function resolveRepoRuntimeTarget(
   db: AppDbOrTx,
@@ -690,7 +697,15 @@ async function runRepoRuntimeDispatchFence(
             heldAgent,
           )
         : undefined;
-      if (!goalLineage) await lockOwners?.(tx);
+      if (!goalLineage) {
+        try {
+          await lockOwners?.(tx);
+          // oxlint-disable-next-line unc/no-swallowed-tx-catch -- Only the certified pre-send refusal commits its renewed deadline. SQL errors propagate.
+        } catch (error) {
+          if (pushAnchor && error instanceof UnsentPushReservationRenewed) return error.refusal;
+          throw error;
+        }
+      }
       if (pushAnchor) {
         if ("$client" in tx) throw new CoverageChangedError();
         await finishRemoteFence(tx, pushAnchor, undefined, "read", { branchIndependent: true });
@@ -703,15 +718,16 @@ async function runRepoRuntimeDispatchFence(
       return true;
     };
     if (pushAnchor) {
-      await db.transaction(async (tx) => {
+      const sent = await db.transaction(async (tx) => {
         await lockRemoteCoverage(tx, pushAnchor.accountId, {
           nonWaiting: true,
           sessionGate: async () => {
             await authority.assertHeld(tx, { nonWaiting: true });
           },
         });
-        await lockOwnersAndSend(tx);
+        return lockOwnersAndSend(tx);
       });
+      if (sent !== true) throw sent;
       return;
     }
     const witness = pinnedAccess?.credential?.witness;
