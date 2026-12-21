@@ -1,3 +1,4 @@
+import { mockFixtureGitStart } from "../helpers/verified-git-execution";
 import * as dueWorkPoke from "@/server/scheduler/due-work-poke";
 import { fixtureCredentials, insertFixtureCredential } from "../helpers/fixture-authority";
 import { readTaskText } from "../helpers/mcp-text";
@@ -7580,6 +7581,7 @@ describe("acceptance criteria", () => {
     return row;
   }
   async function start(taskId: string) {
+    await mockFixtureGitStart();
     await connectTestRuntime(db, routingRuntimeId);
     await executeCanonicalFirstStart(db, {
       task: await task(taskId),
@@ -8278,8 +8280,8 @@ describe("acceptance criteria", () => {
       const prepared = {
         repository: {
           provider: "github" as const,
-          repoUrl: "https://example.com/team/repo.git",
-          forgeRepoId: null,
+          repoUrl: "https://github.com/o/r",
+          forgeRepoId: "123",
         },
         branch: "feature/head",
         headSha: fullGitShaSchema.parse("a".repeat(40)),
@@ -8521,7 +8523,11 @@ describe("acceptance criteria", () => {
         kind: conversation ? "collab" : "regular",
         deliveryCode: "not_required",
       });
-      await installTestCodeTarget(db, owner.id, { remoteHeadSha: "b".repeat(40), epoch: 3 });
+      await installTestCodeTarget(db, owner.id, {
+        selectDefault: true,
+        remoteHeadSha: "b".repeat(40),
+        epoch: 3,
+      });
 
       const session = registerStubRuntimeSocket(routingRuntimeId, HOST_RUNTIME_CAPABILITIES);
       await connectTestRuntime(db, routingRuntimeId, { session });
@@ -10398,7 +10404,11 @@ describe("edited input terminal obligations", () => {
         kind: conversation ? "collab" : "regular",
         deliveryCode: "not_required",
       });
-      await installTestCodeTarget(db, taskId, { remoteHeadSha: "b".repeat(40), epoch: 3 });
+      await installTestCodeTarget(db, taskId, {
+        selectDefault: true,
+        remoteHeadSha: "b".repeat(40),
+        epoch: 3,
+      });
 
       registerStubRuntimeSocket(routingRuntimeId, HOST_RUNTIME_CAPABILITIES);
       await closeOwner(taskId, outcome);

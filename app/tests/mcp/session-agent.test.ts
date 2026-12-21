@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import { attachFixtureRepository } from "../helpers/fixtures";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -98,6 +99,7 @@ describe("session-goal", () => {
   ) {
     const taskId = ulid();
     const task = withTaskExecutionPolicy({
+      ...(opts.goalTaskId ? await fixtureCodePin(db, opts.projectId) : {}),
       id: taskId,
       projectId: opts.projectId,
       number: opts.number,

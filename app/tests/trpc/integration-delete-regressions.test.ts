@@ -830,6 +830,7 @@ describe("integration deletion regressions", () => {
     const s = await withoutCheckout({
       taskNumber: 709,
       taskSlug: "delete-unknown-canvas",
+      repository: false,
     });
     const { integrationId, accountIntegrationId } = await bindIntegration(db, s);
     const [secret] = await db
@@ -879,7 +880,15 @@ describe("integration deletion regressions", () => {
         .deleteForAccount({ accountId: s.accountId, id: s.projectId }),
     ).resolves.toEqual({ status: "deleting" });
     expect(await db.select().from(projects).where(eq(projects.id, s.projectId))).toHaveLength(1);
-    await drainDueJob(db, "hard-deletion-completion", new Date(Date.now() + 3_600_000));
+    // One retry while the provider outcome is unknown. A later pass may
+    // finish only after reconciliation settles the operation.
+    const pending = await drainDueJob(
+      db,
+      "hard-deletion-completion",
+      new Date(Date.now() + 3_600_000),
+      { maxBatches: 1 },
+    );
+    expect(pending).toMatchObject({ claimed: 1, failed: 0, errors: [] });
     expect(await db.select().from(projects).where(eq(projects.id, s.projectId))).toHaveLength(1);
 
     // Reconciliation settles the create without a canvas.

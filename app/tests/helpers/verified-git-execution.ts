@@ -47,6 +47,20 @@ export async function mockFixtureGitProbe() {
   });
 }
 
+/** Start resolves both signing policy and existence through one provider call. */
+export async function mockFixtureGitStart() {
+  await mockFixtureGitProbe();
+  const { onTestFinished, vi } = await import("vitest");
+  const { RuntimeGitProvider } = await import("@/server/git/provider");
+  const check = vi.spyOn(RuntimeGitProvider.prototype, "checkStartBranch").mockResolvedValue({
+    signing: { ok: true, value: { requiresSignedCommits: false } },
+    existence: { ok: true, value: { exists: true } },
+  });
+  onTestFinished(() => {
+    check.mockRestore();
+  });
+}
+
 interface GitBinding {
   repoUrl: string;
   verifiedOwner: VerifiedRepositoryOwner;
@@ -113,6 +127,7 @@ export async function seedVerifiedGitAgents(
     existing ??
     (await attachFixtureRepository(db, owner, {
       repoUrl,
+      name: "execution",
       forgeRepoId: verifiedOwner.repositoryId,
       defaultBranch: "main",
     }));
@@ -132,16 +147,21 @@ export async function seedVerifiedGitAgents(
       repositories: [remote],
     });
   }
+  const [task] = await db
+    .select({ baseBranch: tasks.baseBranch })
+    .from(tasks)
+    .where(eq(tasks.id, scaffold.taskId));
+  const baseBranch = task?.baseBranch ?? remote.defaultBranch;
   await db
     .update(tasks)
-    .set({ deliveryCode: "required", remoteId: remote.id, baseBranch: remote.defaultBranch })
+    .set({ deliveryCode: "required", remoteId: remote.id, baseBranch })
     .where(and(eq(tasks.id, scaffold.taskId), eq(tasks.projectId, scaffold.projectId)));
   const execution = verifiedGitExecution(scaffold.projectId, binding);
   await db
     .update(agents)
     .set({
       ...execution,
-      executionRepo: { ...execution.executionRepo, defaultBranch: remote.defaultBranch },
+      executionRepo: { ...execution.executionRepo, defaultBranch: baseBranch },
     })
     .where(and(eq(agents.taskId, scaffold.taskId), inArray(agents.id, agentIds)));
 }

@@ -1647,20 +1647,41 @@ describePostgres("external cause real-owner hooks", () => {
     const effectId = await insertPendingEffect(seed, {
       taskId,
       lifecycleEventId,
-      kind: "provider_merge_reconcile",
+      kind: "commit_artifact_reconcile",
       target: randomUUID(),
       availableInSeconds: -1,
     });
+    // A local branch walk records its exact operation and credential at arm.
+    await seed.db
+      .update(tasks)
+      .set({ remoteId: remote.id, baseBranch: remote.defaultBranch })
+      .where(eq(tasks.id, taskId));
+    await seed.db
+      .update(taskEffects)
+      .set({
+        payload: {
+          agentId: 1,
+          branch: "work",
+          baseBranch: remote.defaultBranch,
+          observedHead: "a".repeat(40),
+          repository: {
+            repoUrl,
+            verifiedOwner: { provider: "github", forgeOrigin: remote.origin, repositoryId: "7" },
+          },
+          pinned: { executionGeneration: 0, credentialKey: `pat:${secret.id}` },
+        },
+      })
+      .where(eq(taskEffects.id, effectId));
     const now = must(
       (await seed.query<{ now: Date }>("SELECT clock_timestamp() AS now"))[0],
       "DB clock",
     ).now;
     const key: ExternalCauseKey = {
       accountId: f.accountId,
-      system: "github",
+      system: "git",
       scopeKey: repositoryScopeKey({ provider: "github", repoUrl, repoId: "7" }),
       credentialKey: `pat:${secret.id}`,
-      workKind: "provider_merge_reconcile:getPullRequest",
+      workKind: "commit_artifact_reconcile:ListBranchCommits",
     };
     const admission = await externalCauseGate(seed.db, key, { now, projectId: f.projectId });
     const sealed = await sealTestSecret(
@@ -1891,7 +1912,14 @@ describePostgres("external cause real-owner hooks", () => {
           {
             accountId: f.accountId,
             causeId: must(
-              (await seed.db.select().from(causes).where(eq(causes.scopeKey, f.key.scopeKey)))[0],
+              (
+                await seed.db
+                  .select()
+                  .from(causes)
+                  .where(
+                    and(eq(causes.accountId, f.accountId), eq(causes.scopeKey, f.key.scopeKey)),
+                  )
+              )[0],
               "persisted cause",
             ).id,
           },
@@ -1914,7 +1942,7 @@ describePostgres("external cause real-owner hooks", () => {
       await seed.db
         .update(causes)
         .set({ episode: f.admission.episode + 2 })
-        .where(eq(causes.scopeKey, f.key.scopeKey));
+        .where(and(eq(causes.accountId, f.accountId), eq(causes.scopeKey, f.key.scopeKey)));
       const sweep = createExternalFailureUnblockSweepJob(seed.db);
       await sweep.run(must(snapshot, "snapshot"));
       expect((await effect(f.effectId)).state).toBe("dead");
@@ -2103,7 +2131,7 @@ describePostgres("external cause real-owner hooks", () => {
     let providerCalls = 0;
     await expect(
       withExternalEffect(claimant.db, claimed, () =>
-        runEffectExternalOperation("getPullRequest", null, () => {
+        runEffectExternalOperation("ListBranchCommits", null, () => {
           providerCalls++;
           return Promise.resolve("sent");
         }),

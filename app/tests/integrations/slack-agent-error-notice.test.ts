@@ -118,7 +118,7 @@ beforeEach(() => {
  */
 async function fixture() {
   const { db, pglite } = await createTestDatabase();
-  const s = await scaffoldTask(db, { taskStatus: "running" });
+  const s = await scaffoldTask(db, { freezeGitExecution: true, taskStatus: "running" });
   const integration = await seedSlackIntegration(db, s);
 
   await db.insert(taskChannels).values({

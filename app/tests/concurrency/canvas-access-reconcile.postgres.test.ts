@@ -273,6 +273,8 @@ describePostgres("Canvas access reconcile races", () => {
     const withHost = opts.withHost ?? true;
     taskNumber += 1;
     const owner = await scaffoldTask(seeder.db, {
+      withoutCheckout: true,
+      repository: false,
       taskNumber,
       taskSlug: `canvas-access-owner-${String(taskNumber)}`,
       withWorker: false,
@@ -308,6 +310,7 @@ describePostgres("Canvas access reconcile races", () => {
     if (withHost) {
       taskNumber += 1;
       host = await scaffoldTask(seeder.db, {
+        withoutCheckout: true,
         accountId: owner.accountId,
         userId: owner.userId,
         taskNumber,
@@ -532,12 +535,19 @@ describePostgres("Canvas access reconcile races", () => {
     db: AppDb,
     { accountId, projectId, userId }: AccessFixture["owner"],
   ) {
-    return createRepositoryDeletion(db).remove({
-      target: { kind: "project", accountId, projectId },
-      actorUserId: userId,
-      forceAbandonSlackCanvases: false,
-      forceAbandonSlackTokens: false,
-    });
+    const transport = vi
+      .spyOn(slackTransport, "defaultSlackClientFactory")
+      .mockImplementation(() => createFakeSlackClient());
+    return createRepositoryDeletion(db)
+      .remove({
+        target: { kind: "project", accountId, projectId },
+        actorUserId: userId,
+        forceAbandonSlackCanvases: false,
+        forceAbandonSlackTokens: false,
+      })
+      .finally(() => {
+        transport.mockRestore();
+      });
   }
 
   async function projectRowsLeft(fixture: AccessFixture) {
@@ -649,7 +659,7 @@ describePostgres("Canvas access reconcile races", () => {
       await import("@/server/integrations/outbound/processor");
     registerFixtureOutboundProvider();
     fixtureOutboundControls.reset();
-    const s = await scaffoldTask(seeder.db, { withWorker: false });
+    const s = await scaffoldTask(seeder.db, { withoutCheckout: true, withWorker: false });
     const key = randomUUID(),
       provider = `repair-lease-${randomUUID()}`;
     await insertFixtureCredential(seeder.db, {
@@ -2931,9 +2941,21 @@ describePostgres("Canvas access reconcile races", () => {
         .where(eq(projects.id, fixture.owner.projectId));
       return !project;
     });
-    const deletion = finalProjectDeletion(deleterGate.db, fixture.owner);
-    await deleterGate.bodyDone;
-
+    const deletion = finalProjectDeletion(deleterGate.db, fixture.owner).then(async (outcome) => {
+      if (outcome.status !== "deleting") throw new Error(JSON.stringify(outcome));
+      await elapseCompletedCanvasCalls(fixture.bindingId);
+      return drainDueJob(
+        deleterGate.db,
+        "hard-deletion-completion",
+        new Date(Date.now() + 10 * 60_000),
+      );
+    });
+    await Promise.race([
+      deleterGate.bodyDone,
+      deletion.then((outcome) => {
+        throw new Error("Deletion returned before cascade: " + JSON.stringify(outcome));
+      }),
+    ]);
     const allocation = allocateGrant(mirror.db, fixture, claim);
     expect(await env.waitUntilBlocked(mirror)).toContain(writer.pid);
     deleterGate.commit();

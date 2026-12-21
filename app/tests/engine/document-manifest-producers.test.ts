@@ -136,6 +136,7 @@ async function attachDocument(
   options: { host?: ScaffoldResult; withWorker?: boolean } = {},
 ): Promise<DocumentFixture> {
   const source = await scaffoldTask(db, {
+    freezeGitExecution: true,
     ...(options.host ? { accountId: options.host.accountId, userId: options.host.userId } : {}),
     taskNumber: 1401,
     taskSlug: `manifest-source-${ulid().slice(-6).toLowerCase()}`,
@@ -144,6 +145,7 @@ async function attachDocument(
   const host =
     options.host ??
     (await scaffoldTask(db, {
+      freezeGitExecution: true,
       accountId: source.accountId,
       userId: source.userId,
       taskNumber: 1402,
@@ -214,8 +216,8 @@ describe("late document assignment producers", () => {
   it("freezes an empty manifest in one statement while preserving exact agent ownership", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const host = await scaffoldTask(db, { withWorker: false });
-      const foreign = await scaffoldTask(db, { withWorker: false });
+      const host = await scaffoldTask(db, { freezeGitExecution: true, withWorker: false });
+      const foreign = await scaffoldTask(db, { freezeGitExecution: true, withWorker: false });
       const observed = observeTestDatabase(pglite);
       const input = {
         taskId: host.taskId,
@@ -454,6 +456,7 @@ describe("late document assignment producers", () => {
         ],
       });
       const host = await scaffoldTask(db, {
+        freezeGitExecution: true,
         withWorker: true,
         workerState: "idle",
         withRuntime: {
@@ -613,7 +616,10 @@ describe("late document assignment producers", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const f = await attachDocument(db, { withWorker: false });
-        const topology = await createValidatorTopology(db, f.host, { count: 1 });
+        const topology = await createValidatorTopology(db, f.host, {
+          freezeExecution: true,
+          count: 1,
+        });
         const validator = topology.validators[0];
         if (!validator) throw new Error("validator fixture missing");
         if (kind === "result") {
@@ -657,6 +663,7 @@ describe("late document assignment producers", () => {
           return;
         } else {
           const planning = await scaffoldTask(db, {
+            freezeGitExecution: true,
             accountId: f.host.accountId,
             userId: f.host.userId,
             taskStatus: "planning",
@@ -675,7 +682,10 @@ describe("late document assignment producers", () => {
               agentAccess: "read",
             },
           );
-          const planningTopology = await createValidatorTopology(db, planning, { count: 1 });
+          const planningTopology = await createValidatorTopology(db, planning, {
+            freezeExecution: true,
+            count: 1,
+          });
           const { mcpSubmitPlan } = await import("@/server/engine/plan");
           await db
             .update(tasks)
@@ -710,11 +720,13 @@ describe("late document assignment producers", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const goal = await scaffoldTask(db, {
+        freezeGitExecution: true,
         withWorker: false,
         taskNumber: 1420,
         taskSlug: "manifest-goal",
       });
       const child = await scaffoldTask(db, {
+        freezeGitExecution: true,
         accountId: goal.accountId,
         userId: goal.userId,
         withWorker: false,
@@ -728,7 +740,7 @@ describe("late document assignment producers", () => {
         relatedTaskId: goal.taskId,
       });
       child.projectId = goal.projectId;
-      const topology = await createValidatorTopology(db, goal, { count: 1 });
+      const topology = await createValidatorTopology(db, goal, { freezeExecution: true, count: 1 });
       const validator = topology.validators[0];
       if (!validator) throw new Error("goal validator fixture missing");
       const document = await createDocumentAsHuman(

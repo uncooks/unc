@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import { assertRuntimeEligible } from "@/server/trpc/access";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -1143,6 +1144,7 @@ describe("respawnAgent — goal child", () => {
         commandId: `test:runtime-pinning:goal-child:${childId}`,
         ingress: "browser",
         task: withTaskExecutionPolicy({
+          ...(await fixtureCodePin(db, goal.projectId)),
           id: childId,
           projectId: goal.projectId,
           number: 39,

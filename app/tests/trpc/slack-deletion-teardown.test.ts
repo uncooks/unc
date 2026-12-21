@@ -31,7 +31,7 @@ import {
 
 // These fixtures exercise Slack teardown without an independent runtime cleanup debt.
 async function scaffoldTask(...args: Parameters<typeof scaffold>) {
-  const task = await scaffold(...args);
+  const task = await scaffold(args[0], { repository: false, ...args[1] });
   await args[0].update(agents).set({ worktreePath: "" }).where(eq(agents.taskId, task.taskId));
   return task;
 }

@@ -1829,8 +1829,9 @@ describe("agent prompt catalogue", () => {
       });
       expect(coordinator).toBe(
         joinPromptParts(
-          coordinatorPromptParts(
-            fixtures.coordinatorInput(
+          coordinatorPromptParts({
+            projectRemoteName: "origin",
+            ...fixtures.coordinatorInput(
               {
                 fixture: fixture("coordinator", "c"),
                 settings: {
@@ -1843,7 +1844,7 @@ describe("agent prompt catalogue", () => {
                   coordinatorRole,
                   workerRoles: [workerRole],
                   channels: [],
-                  forgeBrowsable: false,
+                  forgeBrowsable: true,
                   userHandle: "user_testuser",
                   coordinatorBranch: coordinatorAgent?.branchName ?? "",
                   baseBranch: "main",
@@ -1852,7 +1853,7 @@ describe("agent prompt catalogue", () => {
               },
               "",
             ),
-          ),
+          }),
         ),
       );
 
@@ -1863,8 +1864,9 @@ describe("agent prompt catalogue", () => {
       });
       expect(workerPrompt).toBe(
         joinPromptParts(
-          agentPromptParts(
-            fixtures.agentInput({
+          agentPromptParts({
+            projectRemoteName: "origin",
+            ...fixtures.agentInput({
               fixture: fixture("worker", "d"),
               settings: {
                 ...settings,
@@ -1873,7 +1875,7 @@ describe("agent prompt catalogue", () => {
                 role: workerRole,
               },
             }),
-          ),
+          }),
         ),
       );
     } finally {

@@ -440,7 +440,14 @@ describe("slack-housekeeping-due-work", () => {
     await runHousekeepingJob(db, job, clock);
     expect(fake.calls).toEqual([]);
     const expected = new Date(startedAt.getTime() + STALE_RUNNING_MS);
-    expect((await db.select().from(accountIntegrations))[0]?.rosterScanDueAt).toEqual(expected);
+    expect(
+      (
+        await db
+          .select()
+          .from(accountIntegrations)
+          .where(eq(accountIntegrations.id, f.integration.id))
+      )[0]?.rosterScanDueAt,
+    ).toEqual(expected);
     expect((await db.select().from(slackProjectBindingSettings))[0]?.rosterScanStartedAt).toEqual(
       startedAt,
     );
@@ -463,7 +470,14 @@ describe("slack-housekeeping-due-work", () => {
     await runHousekeepingJob(db, job, at(300_001));
     await runHousekeepingJob(db, job, at(301_001));
     expect((await db.select().from(slackProjectBindingSettings))[0]?.rosterScanState).toBe("done");
-    expect((await db.select().from(accountIntegrations))[0]?.rosterClaimToken).toBeNull();
+    expect(
+      (
+        await db
+          .select()
+          .from(accountIntegrations)
+          .where(eq(accountIntegrations.id, f.integration.id))
+      )[0]?.rosterClaimToken,
+    ).toBeNull();
   });
 
   it("preserves roster demand armed during the workspace HTTP walk", async () => {
@@ -482,7 +496,14 @@ describe("slack-housekeeping-due-work", () => {
       }),
     });
     await runHousekeepingJob(db, job, NOW);
-    expect((await db.select().from(accountIntegrations))[0]?.rosterScanDueAt).toEqual(at(500));
+    expect(
+      (
+        await db
+          .select()
+          .from(accountIntegrations)
+          .where(eq(accountIntegrations.id, f.integration.id))
+      )[0]?.rosterScanDueAt,
+    ).toEqual(at(500));
   });
 
   it("retries a roster walk that failed with a transient provider error", async () => {
@@ -509,7 +530,12 @@ describe("slack-housekeeping-due-work", () => {
       rosterScanState: "error",
       rosterScanError: "http_503",
     });
-    const retryAt = (await db.select().from(accountIntegrations))[0]?.rosterScanDueAt;
+    const retryAt = (
+      await db
+        .select()
+        .from(accountIntegrations)
+        .where(eq(accountIntegrations.id, f.integration.id))
+    )[0]?.rosterScanDueAt;
     if (!retryAt) throw new Error("roster retry demand missing");
     await runHousekeepingJob(db, job, retryAt);
     expect(base.callsTo("users.list")).toHaveLength(1);
@@ -619,7 +645,14 @@ describe("slack-housekeeping-due-work", () => {
     await armInstallationTeardown(db, [f.integration.id], at(500));
     const nextDueAt = await job.run(item);
     await job.complete(item, dueWorkOutcome(nextDueAt));
-    expect((await db.select().from(accountIntegrations))[0]).toMatchObject({
+    expect(
+      (
+        await db
+          .select()
+          .from(accountIntegrations)
+          .where(eq(accountIntegrations.id, f.integration.id))
+      )[0],
+    ).toMatchObject({
       teardownPendingAt: null,
       teardownNextAttemptAt: at(500),
     });
@@ -638,7 +671,14 @@ describe("slack-housekeeping-due-work", () => {
       })
       .where(eq(projectIntegrations.id, f.binding.id));
     await runHousekeepingJob(db, slackBindingTeardownJob(db, { now: () => NOW }), NOW);
-    expect((await db.select().from(accountIntegrations))[0]?.teardownNextAttemptAt).toEqual(NOW);
+    expect(
+      (
+        await db
+          .select()
+          .from(accountIntegrations)
+          .where(eq(accountIntegrations.id, f.integration.id))
+      )[0]?.teardownNextAttemptAt,
+    ).toEqual(NOW);
   });
 
   it("rechecks the installation lease after revoke HTTP before clearing teardown state", async () => {
@@ -667,7 +707,14 @@ describe("slack-housekeeping-due-work", () => {
     const [item] = await job.claim(db, { limit: 1, now: NOW });
     if (!item) throw new Error("missing claim");
     await expect(job.run(item)).rejects.toBeInstanceOf(SlackHousekeepingLeaseLostError);
-    expect((await db.select().from(accountIntegrations))[0]?.teardownPendingAt).toEqual(NOW);
+    expect(
+      (
+        await db
+          .select()
+          .from(accountIntegrations)
+          .where(eq(accountIntegrations.id, f.integration.id))
+      )[0]?.teardownPendingAt,
+    ).toEqual(NOW);
   });
 
   it("identity expiry uses consumedAt before expiresAt and bounds its batch", async () => {

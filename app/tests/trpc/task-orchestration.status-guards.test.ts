@@ -1,3 +1,4 @@
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
 import { GitProviderError } from "@/server/git/errors";
 import { pinnedKey, pinnedPrCauseCoordinates } from "@/server/engine/results/pinned-pr-key";
@@ -663,7 +664,7 @@ async function seedPublishedReview(
   await db.update(agents).set({ branchName: branch }).where(eq(agents.id, s.coordinator.id));
   const sourceArtifactId = ulid();
   await db.insert(artifacts).values({
-    seq: 1000,
+    seq: (await allocateProjectArtifactSerial(db, s.taskId)).seq,
     id: sourceArtifactId,
     projectId: s.projectId,
     taskId: s.taskId,
@@ -718,7 +719,7 @@ async function seedPublishedReview(
     publicationCommandId: `archive-merged-publication${commandSuffix}`,
   });
   await db.insert(artifacts).values({
-    seq: 1001,
+    seq: (await allocateProjectArtifactSerial(db, s.taskId)).seq,
     id: ulid(),
     taskId: s.taskId,
     agentId: s.coordinator.id,

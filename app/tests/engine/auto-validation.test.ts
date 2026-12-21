@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -3981,6 +3982,7 @@ describe("cancelling a round reviewed by a goal-owned validator", () => {
       const childId = ulid();
       await createTaskWithLifecycle(db, {
         task: withTaskExecutionPolicy({
+          ...(await fixtureCodePin(db, s.projectId)),
           id: childId,
           projectId: s.projectId,
           number: 1001,

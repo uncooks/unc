@@ -1,3 +1,4 @@
+import { mockFixtureGitStart } from "../helpers/verified-git-execution";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
 /**
@@ -62,7 +63,8 @@ import { executeSpawnWorker } from "@/server/engine/lifecycle";
 import { actionCredentials } from "../helpers/action-envelope";
 import { readTaskStatus } from "../helpers/task-lifecycle";
 
-beforeEach(() => {
+beforeEach(async () => {
+  await mockFixtureGitStart();
   process.env.VITEST = "true";
 });
 
@@ -102,8 +104,13 @@ function ctxFor(
 }
 
 /** A `created` task with a dead coordinator row on a connected runtime, ready to spawn. */
-async function setupCreatedTask(db: Awaited<ReturnType<typeof createTestDatabase>>["db"]) {
+async function setupCreatedTask(
+  db: Awaited<ReturnType<typeof createTestDatabase>>["db"],
+  code = true,
+) {
   const s = await scaffoldTask(db, {
+    freezeGitExecution: code,
+    ...(code ? {} : { repository: false as const }),
     taskStatus: "created",
     withWorker: false,
     coordinatorState: "unknown",
@@ -126,7 +133,7 @@ describe("spawnCoordinator — post-spawn status", () => {
   it("a CONVERSATIONAL task lands in 'running'", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await setupCreatedTask(db);
+      const s = await setupCreatedTask(db, false);
       await updateTaskPolicy(db, s.taskId, {
         kind: "collab",
         deliveryCode: "not_required",

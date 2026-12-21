@@ -1,6 +1,8 @@
 import { sql, type SQL } from "drizzle-orm";
-import { timestamptzArg } from "@/server/db/clock-arg";
 import { dbNow } from "@/server/db/sql-clock";
+import { effectiveDueAtSql } from "@/server/db/effective-due";
+import { runtimes } from "@/server/db/schema";
+import { timestamptzArg } from "@/server/db/clock-arg";
 import { replyDeletionDemand } from "@/server/integrations/forge/deletion-replies";
 import { REPOSITORY_BOUND_HOOKS_CAPABILITY as capability } from "@/server/runtime/protocol";
 import { repositoryServingRuntimeSql } from "@/server/runtime/repository-reach";
@@ -45,18 +47,42 @@ const exactRemoteOwnerSql = sql`LATERAL (
   LIMIT 1
 ) owner`;
 
-/** A negative skips credential and deletion-proof reads on ordinary hosted polls. */
-export function remoteHookCandidateSql(
-  runtimeId: string | SQL,
-  now?: Date | SQL,
-  quiet = false,
-): SQL<boolean> {
+/** On the outer runtimes row, a negative skips credential and deletion-proof reads on ordinary hosted polls. */
+export function remoteHookCandidateSql(now?: Date | SQL, quiet = false): SQL<boolean> {
   const clock = now === undefined ? dbNow() : timestamptzArg(now);
-  return sql<boolean>`EXISTS (SELECT 1 FROM runtimes sender WHERE sender.id = ${runtimeId}
-    AND ((${capability} = ANY(sender.capabilities) AND EXISTS (SELECT 1 FROM (${hookDemandRows(clock, quiet)}) d
-      CROSS JOIN ${exactRemoteOwnerSql}))
-      OR EXISTS (SELECT 1 FROM hard_deletion_requests d
-        WHERE d.blocked_reason IS NULL AND d.account_id = sender.account_id)))`;
+  // One lookahead beyond the largest sparse batch. Keep the due and claim
+  // ranges separate so their index heads skip leading retry history.
+  const due = (table: "project_hook_reconciles" | "project_hook_cleanups", sample: boolean) => {
+    const source = sql`SELECT remote_id FROM ${sql.raw(table)} WHERE`;
+    const retry =
+      table === "project_hook_reconciles" ? sql`AND retry_gave_up_at IS NULL` : sql.empty();
+    const deadline = effectiveDueAtSql(sql`due_at`, sql`retry_not_before`);
+    const ready = sql`due_at IS NOT NULL AND claim_token IS NULL ${retry} AND ${deadline}<=${clock}`;
+    if (!sample) return sql`${source} claim_until IS NOT NULL OR ${ready}`;
+    return sql`(${source} ${ready} ORDER BY ${deadline} LIMIT 257)
+      UNION ALL (${source} claim_until IS NOT NULL ORDER BY claim_until LIMIT 257)`;
+  };
+  const leases = quiet
+    ? sql` UNION ALL SELECT remote_id FROM project_hook_cleanups WHERE provider_dispatch_lease_until>${clock}
+    UNION ALL SELECT remote_id FROM project_webhook_registrations WHERE provider_dispatch_lease_until>${clock}`
+    : sql.empty();
+  const work = (sample: boolean) =>
+    sql`${due("project_hook_reconciles", sample)} UNION ALL ${due("project_hook_cleanups", sample)}${leases}`;
+  // One attachment switches to point probes past 64 rows. Larger catalogs
+  // can batch up to 256 IDs. Reuse both lazy reads; the exact remote probe
+  // must still see eligible work beyond the sample.
+  return sql<boolean>`(${capability} = ANY(${runtimes.capabilities}) AND (
+    WITH sample AS (${work(true)}),
+      local AS NOT MATERIALIZED (
+        SELECT id FROM project_git_remotes WHERE account_id = ${runtimes.accountId}
+      ), catalog AS (TABLE local)
+    SELECT CASE WHEN EXISTS(TABLE sample OFFSET 64)
+      AND (NOT EXISTS(TABLE catalog OFFSET 1) OR EXISTS(TABLE sample OFFSET 256))
+      THEN EXISTS(SELECT FROM catalog, LATERAL (
+        SELECT FROM (${work(false)}) d WHERE remote_id = catalog.id LIMIT 1
+      ) hit)
+      ELSE EXISTS(SELECT FROM local WHERE id = ANY(ARRAY(TABLE sample))) END)
+    OR EXISTS(SELECT FROM hard_deletion_requests WHERE blocked_reason IS NULL AND account_id = ${runtimes.accountId}))`;
 }
 
 export async function remoteHookDemand(tx: Tx, runtimeId: string, now: Date, quiet: boolean) {

@@ -1,3 +1,4 @@
+import { DEFAULT_FIXTURE_REPOSITORY } from "../helpers/fixtures";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { readUploadText, storeTestBlob, storedBlobExists } from "../helpers/upload-storage";
 import { getFileStorage } from "@/server/storage";
@@ -10,7 +11,6 @@ import { ulid } from "ulid";
 import { and, eq } from "drizzle-orm";
 import {
   events,
-  secrets,
   tasks,
   taskCardChanges,
   taskParticipants,
@@ -19,7 +19,7 @@ import {
   uploads,
   workflows,
 } from "@/server/db/schema";
-import { NO_CREDENTIAL_MESSAGE } from "@/lib/connection-label";
+
 import { fileBlobs, taskAttachments } from "@/server/db/schema";
 import { taskRouter } from "@/server/trpc/routers/task";
 import { must } from "../helpers/assert";
@@ -785,7 +785,10 @@ describe("task.duplicate", () => {
   it("copies baseBranch and workerAgentOverrides to the duplicate", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db);
+      // Duplicating the saved setup doesn't start a checkout or require a PAT.
+      const s = await scaffoldTask(db, { repository: DEFAULT_FIXTURE_REPOSITORY });
+      const [source] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+      if (!source?.remoteId) throw new Error("Missing source repository");
       const overrides = {
         [s.coordinatorRoleId]: { type: "claude", model: "opus", effort: "high" },
       } as const;
@@ -806,6 +809,9 @@ describe("task.duplicate", () => {
         sourceTaskId: s.taskId,
       });
 
+      expect((await db.select().from(tasks).where(eq(tasks.id, newTask.id)))[0]?.remoteId).toBe(
+        source.remoteId,
+      );
       expect(newTask.baseBranch).toBe("release/1.2");
       expect(newTask.workerAgentOverrides).toEqual(overrides);
     } finally {
@@ -813,10 +819,10 @@ describe("task.duplicate", () => {
     }
   });
 
-  it("carries null baseBranch / overrides through duplication", async () => {
+  it("carries non-Code null baseBranch / overrides through duplication", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db);
+      const s = await scaffoldTask(db, { repository: false });
       await db
         .update(tasks)
         .set({
@@ -1009,15 +1015,18 @@ describe("task.duplicate", () => {
     }
   });
 
-  it("refuses to duplicate a Code task when nothing can clone the repository", async () => {
+  it("refuses to duplicate a Code task without its repository pin even when a default exists", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db);
-      await db.delete(secrets).where(eq(secrets.scopeId, s.projectId));
+      const s = await scaffoldTask(db, { repository: DEFAULT_FIXTURE_REPOSITORY });
+      await updateTaskPolicy(db, s.taskId, { remoteId: null, baseBranch: null });
       const caller = makeCaller(db, s.userId, s.accountId);
       await expect(
         caller.duplicate({ projectId: s.projectId, sourceTaskId: s.taskId }),
-      ).rejects.toMatchObject({ code: "PRECONDITION_FAILED", message: NO_CREDENTIAL_MESSAGE });
+      ).rejects.toMatchObject({
+        code: "PRECONDITION_FAILED",
+        message: "Task repository or base branch is unavailable",
+      });
       expect(await db.select().from(tasks).where(eq(tasks.projectId, s.projectId))).toHaveLength(1);
     } finally {
       await destroyTestDatabase(pglite);

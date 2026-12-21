@@ -199,6 +199,20 @@ function botCanvas(
   });
 }
 
+async function enableOwnerCleanup() {
+  const connection = await import("@/server/runtime/connection");
+  const commands = await import("@/server/runtime/commands");
+  const { checkedSpyOn, acceptRuntimeCommand } = await import("../helpers/runtime-command-mocks");
+  const { onTestFinished } = await import("vitest");
+  vi.mocked(connection.isRuntimeConnected).mockReturnValue(true);
+  const send = checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(
+    acceptRuntimeCommand,
+  );
+  onTestFinished(() => {
+    send.mockRestore();
+    vi.mocked(connection.isRuntimeConnected).mockReturnValue(false);
+  });
+}
 async function fixture(): Promise<Fixture> {
   const { db, pglite } = await createTestDatabase();
   const initial: JsonObject = {
@@ -1845,6 +1859,7 @@ describe("the imported Canvas after import", () => {
 
   it("task retention keeps the document and live binding and never touches the Canvas", async () => {
     const f = await fixture();
+    await enableOwnerCleanup();
     try {
       const { doc, binding } = await importedCanvas(f);
       // A second, still pending request for the same host is retention's to delete.
@@ -1884,6 +1899,7 @@ describe("the imported Canvas after import", () => {
 
   it("project deletion removes the requests and never touches the Canvas", async () => {
     const f = await fixture();
+    await enableOwnerCleanup();
     try {
       await importedCanvas(f);
       f.client.setCanvasFile(CANVAS_B, "ratelimited");

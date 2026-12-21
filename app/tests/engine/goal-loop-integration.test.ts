@@ -1,3 +1,4 @@
+import { fixtureExecution } from "../helpers/fixtures";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import { decideFinding, updateFinding } from "@/server/engine/findings";
@@ -67,6 +68,10 @@ async function setupGoalWithChild(db: TestDb): Promise<{
     relatedTaskId: goal.taskId,
   });
   child.projectId = goal.projectId;
+  await db
+    .update(agents)
+    .set(await fixtureExecution(db, child.taskId))
+    .where(eq(agents.id, child.coordinator.id));
   return { goal, child };
 }
 
@@ -75,7 +80,11 @@ describe("goal child unified validation loop", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { goal, child } = await setupGoalWithChild(db);
-      const topology = await createValidatorTopology(db, goal, { count: 2, state: "unknown" });
+      const topology = await createValidatorTopology(db, goal, {
+        freezeExecution: true,
+        count: 2,
+        state: "unknown",
+      });
       const result = await seedSubmittedGoalChildResult(db, child.taskId);
       const goalieSession = buildMcpSession(goal, "coordinator", {
         taskKind: "goal",
@@ -308,7 +317,7 @@ describe("goal child unified validation loop", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { goal, child } = await setupGoalWithChild(db);
-      const topology = await createValidatorTopology(db, goal, { count: 2 });
+      const topology = await createValidatorTopology(db, goal, { freezeExecution: true, count: 2 });
       const result = await seedSubmittedResultV2(db, child.taskId);
       const goalieRequester = {
         kind: "goalie" as const,

@@ -1,3 +1,5 @@
+import { fixtureCodePin } from "../helpers/fixtures";
+import { fixtureExecution } from "../helpers/fixtures";
 import { createWireframe as createNeutralElements, wireframeCopy } from "@/lib/wireframe/model";
 import { associateWireframeWithTask, createWireframe } from "@/server/engine/wireframes";
 import { assertRefReadableInTransaction } from "@/server/engine/ref-read-scope";
@@ -181,6 +183,10 @@ async function setupGoalWithChild(
     relatedTaskId: goal.taskId,
   });
   child.projectId = goal.projectId;
+  await db
+    .update(agents)
+    .set(await fixtureExecution(db, child.taskId))
+    .where(eq(agents.id, child.coordinator.id));
 
   return { goal, child };
 }
@@ -2290,7 +2296,10 @@ describe("goal-bridge", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const { goal, child } = await setupGoalWithChild(db);
-        const topology = await createValidatorTopology(db, goal, { count: 1 });
+        const topology = await createValidatorTopology(db, goal, {
+          freezeExecution: true,
+          count: 1,
+        });
         const result = await seedSubmittedResultV2(db, child.taskId);
         const validator = topology.validators[0];
         if (!validator) throw new Error("goal validator missing");
@@ -3162,6 +3171,7 @@ describe("goal-bridge", () => {
           const childId = ulid();
           await createTaskWithLifecycle(db, {
             task: withTaskExecutionPolicy({
+              ...(await fixtureCodePin(db, goal.projectId)),
               id: childId,
               projectId: goal.projectId,
               number: 2,

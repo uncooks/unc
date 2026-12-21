@@ -1,3 +1,8 @@
+import { claimEffects } from "@/server/task-state/effects/claim";
+import { buildExecutionSpawnGitConfig } from "@/server/engine/agent-execution-repo";
+import { resolveStoredAgentExecutionTarget } from "@/server/engine/agent-execution-repo";
+import { hostExecutionTarget } from "../helpers/fixtures";
+import { deliverOrQueueToAgent } from "@/server/engine/delivery";
 import { AUTO_START_MAX } from "@/server/engine/auto-start-budget";
 import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
 import { sessionAuthority } from "@/server/runtime/session-authority";
@@ -56,7 +61,6 @@ vi.mock("@/server/runtime/commands", async () => {
 import { isRuntimeConnected } from "@/server/runtime/connection";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { respawnAgent, tryAutoRespawn } from "@/server/engine/lifecycle";
-import { deliverOrQueueToAgent } from "@/server/engine/delivery";
 import { mcpRaiseBlocker } from "@/server/engine/todo-create";
 
 async function exhaustionEffects(db: TestDb, taskId: string) {
@@ -96,7 +100,11 @@ describe("tryAutoRespawn", () => {
   it("defers an inline armed spawn while paused without consuming its identity or retries", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const f = await scaffoldTask(db, { coordinatorState: "unknown", withWorker: false });
+      const f = await scaffoldTask(db, {
+        freezeGitExecution: true,
+        coordinatorState: "unknown",
+        withWorker: false,
+      });
       const { runtimeId } = await createTestRuntime(db, {
         accountId: f.accountId,
       });
@@ -145,7 +153,11 @@ describe("tryAutoRespawn", () => {
   it("preserves a paused agent's identity and budget across automatic and manual restart refusal", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const f = await scaffoldTask(db, { coordinatorState: "errored", withWorker: false });
+      const f = await scaffoldTask(db, {
+        freezeGitExecution: true,
+        coordinatorState: "errored",
+        withWorker: false,
+      });
       await db
         .update(taskStates)
         .set({ pausedAt: new Date(), pausedBy: f.userId })
@@ -173,6 +185,7 @@ describe("tryAutoRespawn", () => {
         const { db, pglite } = await createTestDatabase();
         try {
           const s = await scaffoldTask(db, {
+            freezeGitExecution: true,
             coordinatorState: "unknown",
             withWorker: false,
             taskStatus: "planning",
@@ -224,11 +237,29 @@ describe("tryAutoRespawn", () => {
           });
           let durableAttempt: ReturnType<typeof runtimeSpawnAttemptFromEffect> | undefined;
           if (durable) {
+            const [coordinator] = await db
+              .select()
+              .from(agents)
+              .where(eq(agents.id, s.coordinator.id));
+            if (!coordinator) throw new Error("Missing coordinator");
             const effectId = await armDurableSpawnLaunch({
               db,
               coordinatorRuntimeId: runtimeId,
               workerAgentId: s.coordinator.id,
               executionGeneration: 0,
+              gitConfig: await buildExecutionSpawnGitConfig(
+                db,
+                await resolveStoredAgentExecutionTarget(db, coordinator),
+                {
+                  user: undefined,
+                  wireName: "coordinator",
+                  worktree: (repo) => ({
+                    type: "Branch",
+                    branch: "b1",
+                    parentBranch: repo.defaultBranch,
+                  }),
+                },
+              ),
               initialPrompt: "Workflow coordinator",
               mcpSessionToken: "signed-at-dispatch",
               adapterType: "claude",
@@ -236,10 +267,17 @@ describe("tryAutoRespawn", () => {
               autoResumeOnQuota: false,
               authority,
             });
-            const [effect] = await db
-              .select()
-              .from(taskEffects)
-              .where(eq(taskEffects.id, effectId));
+            const [effect] = await claimEffects(db, {
+              effectIds: [effectId],
+              limit: 1,
+              localSessions: [
+                {
+                  runtimeId,
+                  connectionId: connected.connectionId,
+                  activeConnectionSeq: connected.activeConnectionSeq,
+                },
+              ],
+            });
             if (!effect) throw new Error("missing durable launch");
             durableAttempt = runtimeSpawnAttemptFromEffect(effect);
             expect(durableAttempt.launch?.jwtRole).toBe("coordinator");
@@ -316,7 +354,11 @@ describe("tryAutoRespawn", () => {
   it("holds imperative respawn input past its accepted ACK until AgentSpawned commits", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const scaffold = await scaffoldTask(db, { coordinatorState: "unknown", withWorker: false });
+      const scaffold = await scaffoldTask(db, {
+        freezeGitExecution: true,
+        coordinatorState: "unknown",
+        withWorker: false,
+      });
       const { runtimeId } = await createTestRuntime(db, {
         accountId: scaffold.accountId,
       });
@@ -429,6 +471,7 @@ describe("tryAutoRespawn", () => {
       await connectTestRuntime(db, runtimeId);
 
       const s = await scaffoldTask(db, {
+        freezeGitExecution: true,
         coordinatorState: "unknown",
         withRuntime: { coordinatorRuntimeId: runtimeId },
         withWorker: false,
@@ -482,6 +525,7 @@ describe("tryAutoRespawn", () => {
       await connectTestRuntime(db, runtimeId);
 
       const s = await scaffoldTask(db, {
+        freezeGitExecution: true,
         coordinatorState: "unknown",
         withRuntime: { coordinatorRuntimeId: runtimeId },
         withWorker: false,
@@ -523,6 +567,7 @@ describe("tryAutoRespawn", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, {
+        freezeGitExecution: true,
         coordinatorState: "errored",
         withWorker: false,
       });
@@ -626,6 +671,7 @@ describe("tryAutoRespawn", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, {
+        freezeGitExecution: true,
         coordinatorState: "errored",
         workerState: "errored",
         withWorker: scenario.worker,
@@ -686,6 +732,7 @@ describe("tryAutoRespawn — nudge_loop short-circuit", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, {
+        freezeGitExecution: true,
         coordinatorState: "errored",
         withWorker: false,
       });
@@ -722,7 +769,11 @@ describe("tryAutoRespawn — nudge_loop short-circuit", () => {
   it("queues delivery and refuses automatic restart while manual replacement owns the process", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { coordinatorState: "errored", withWorker: false });
+      const s = await scaffoldTask(db, {
+        freezeGitExecution: true,
+        coordinatorState: "errored",
+        withWorker: false,
+      });
       await db
         .update(agents)
         .set({
@@ -760,7 +811,11 @@ describe("tryAutoRespawn — nudge_loop short-circuit", () => {
     // longer exists — and must not clear the intentional-stop marker.
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { coordinatorState: "unknown", withWorker: false });
+      const s = await scaffoldTask(db, {
+        freezeGitExecution: true,
+        coordinatorState: "unknown",
+        withWorker: false,
+      });
       await db
         .update(agents)
         .set({ intentionalStopAt: new Date(), stopReason: "retired" })
@@ -783,7 +838,11 @@ describe("tryAutoRespawn offline demand", () => {
   it("preserves an exhausted budget and emits no cap refusal while offline", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { coordinatorState: "errored", withWorker: false });
+      const s = await scaffoldTask(db, {
+        freezeGitExecution: true,
+        coordinatorState: "errored",
+        withWorker: false,
+      });
       await db
         .update(agents)
         .set({ autoStartCount: AUTO_START_MAX })
@@ -848,6 +907,7 @@ describe("respawnAgent({ manual: true })", () => {
       await connectTestRuntime(db, runtimeId);
 
       const s = await scaffoldTask(db, {
+        freezeGitExecution: true,
         coordinatorState: "errored",
         withRuntime: { coordinatorRuntimeId: runtimeId },
         withWorker: false,
@@ -904,6 +964,7 @@ describe("respawnAgent({ manual: true })", () => {
       await connectTestRuntime(db, runtimeId, { localReady: false });
 
       const s = await scaffoldTask(db, {
+        freezeGitExecution: true,
         coordinatorState: "errored",
         withRuntime: { coordinatorRuntimeId: runtimeId },
         withWorker: false,
@@ -965,6 +1026,7 @@ describe("respawnAgent({ manual: true })", () => {
       await connectTestRuntime(db, runtimeId);
 
       const s = await scaffoldTask(db, {
+        freezeGitExecution: true,
         coordinatorState: "errored",
         withRuntime: { coordinatorRuntimeId: runtimeId },
         withWorker: false,
@@ -1001,6 +1063,7 @@ describe("deliverOrQueueToAgent — errored target", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, {
+        freezeGitExecution: true,
         coordinatorState: "errored",
         withWorker: true,
         workerState: "errored",
@@ -1049,9 +1112,7 @@ describe("mcpRaiseBlocker — errored coordinator", () => {
   it("no longer throws; queues the blocker for the errored coordinator", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, {
-        coordinatorState: "errored",
-      });
+      const s = await scaffoldTask(db, { freezeGitExecution: true, coordinatorState: "errored" });
       if (!s.worker) throw new Error("need worker");
       const worker = buildMcpSession(s, "worker");
 
@@ -1078,7 +1139,12 @@ describe("mcpRaiseBlocker — errored coordinator", () => {
 it("reserves a precreated worker branch on durable activation and reuses it on retry", async () => {
   const { db, pglite } = await createTestDatabase();
   try {
-    const s = await scaffoldTask(db, { workerState: "unknown", taskSlug: "login", taskNumber: 7 });
+    const s = await scaffoldTask(db, {
+      freezeGitExecution: true,
+      workerState: "unknown",
+      taskSlug: "login",
+      taskNumber: 7,
+    });
     const worker = s.worker;
     if (!worker) throw new Error("missing precreated worker");
     const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
@@ -1103,6 +1169,19 @@ it("reserves a precreated worker branch on durable activation and reuses it on r
       coordinatorRuntimeId: runtimeId,
       workerAgentId: worker.id,
       executionGeneration: 0,
+      gitConfig: await buildExecutionSpawnGitConfig(
+        db,
+        await hostExecutionTarget(db, s.projectId),
+        {
+          user: undefined,
+          wireName: "worker",
+          worktree: (repo) => ({
+            type: "Branch",
+            branch: "work/7-login-worker",
+            parentBranch: repo.defaultBranch,
+          }),
+        },
+      ),
       initialPrompt: "Worker initial assignment",
       mcpSessionToken: "signed-at-dispatch",
       adapterType: "claude",
@@ -1110,7 +1189,17 @@ it("reserves a precreated worker branch on durable activation and reuses it on r
       autoResumeOnQuota: false,
       authority,
     });
-    const [effect] = await db.select().from(taskEffects).where(eq(taskEffects.id, effectId));
+    const [effect] = await claimEffects(db, {
+      effectIds: [effectId],
+      limit: 1,
+      localSessions: [
+        {
+          runtimeId,
+          connectionId: connected.connectionId,
+          activeConnectionSeq: connected.activeConnectionSeq,
+        },
+      ],
+    });
     if (!effect) throw new Error("missing armed worker");
     const attempt = runtimeSpawnAttemptFromEffect(effect);
     const expected = "work/7-login-worker";

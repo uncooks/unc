@@ -60,7 +60,11 @@ import {
 import { ValidationCancellationConflictError } from "@/server/engine/validation-cancellation-errors";
 import { SHARED_POLICY_ATTEMPTS, useFakeContentionClock } from "../helpers/contention-clock";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
-import { scaffoldTask, seedCoveringUserChat } from "../helpers/fixtures";
+import {
+  scaffoldTask as scaffold,
+  seedCoveringUserChat,
+  type ScaffoldOpts,
+} from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
@@ -164,6 +168,10 @@ beforeEach(() => {
   vi.mocked(buildInitialPrompt).mockResolvedValue("test-initial-prompt");
   process.env.VITEST = "true";
 });
+
+function scaffoldTask(db: Parameters<typeof scaffold>[0], opts?: ScaffoldOpts) {
+  return scaffold(db, { freezeGitExecution: true, ...opts });
+}
 
 describe("quiescence without Result authority", () => {
   it("keeps ordinary work running when all agents are idle", async () => {
@@ -498,6 +506,7 @@ describe("reopenCompletedTaskForAgent", () => {
           taskStatus: "running",
           coordinatorState: "unknown",
           withWorker: false,
+          repository: mode === "conversation" ? false : undefined,
         });
         if (mode === "conversation")
           await db
@@ -758,6 +767,7 @@ describe("reopenCompletedTaskForAgent", () => {
           taskStatus: "running",
           coordinatorState: "unknown",
           withWorker: false,
+          repository: mode === "conversation" ? false : undefined,
         });
         if (mode === "conversation")
           await db
@@ -1191,6 +1201,7 @@ describe("reopenCompletedTaskForAgent", () => {
           taskStatus: "running",
           coordinatorState: "unknown",
           withWorker: false,
+          repository: mode === "conversation" ? false : undefined,
         });
         if (mode === "conversation")
           await db

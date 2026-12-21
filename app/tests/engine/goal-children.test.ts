@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import { childTransitionCompanion } from "@/server/engine/child-transition";
 import { deliverOrQueueToAgent } from "@/server/engine/delivery";
 import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
@@ -149,6 +150,7 @@ describe("goal-children-push", () => {
         requirePlanApproval: false,
         createdBy: s.userId,
 
+        ...(await fixtureCodePin(db, s.projectId)),
         deliveryCode: "required",
         resultRequirement: "required",
       }),
@@ -481,6 +483,7 @@ describe("goal-children-views", () => {
       brief: "",
       requirePlanApproval: false,
       createdBy: opts.userId,
+      ...(await fixtureCodePin(db, opts.projectId)),
       deliveryCode: "required",
       resultRequirement: "required",
     }) satisfies typeof tasks.$inferInsert;

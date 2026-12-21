@@ -1,3 +1,4 @@
+import { mockFixtureGitStart } from "../helpers/verified-git-execution";
 import { setProjectManagerRole, seedManagerWorkflow } from "@/server/engine/manager-workflow";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { updateTaskPolicy } from "../helpers/fixtures";
@@ -61,7 +62,8 @@ import { executeSpawnWorker } from "@/server/engine/lifecycle";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { actionCredentials } from "../helpers/action-envelope";
 
-beforeEach(() => {
+beforeEach(async () => {
+  await mockFixtureGitStart();
   vi.mocked(connectionModule.isRuntimeConnected).mockReturnValue(true);
   checkedSpyOn(commandsModule, "sendRuntimeCommand").mockImplementation(
     async (
@@ -192,6 +194,7 @@ describe("spawnCoordinator — effort immutable on session resume", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, {
+        freezeGitExecution: true,
         taskStatus: "created",
         coordinatorState: "unknown",
         withWorker: false,
@@ -234,6 +237,7 @@ describe("spawnCoordinator — effort immutable on session resume", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, {
+        freezeGitExecution: true,
         taskStatus: "created",
         coordinatorState: "unknown",
         withWorker: false,
@@ -272,6 +276,7 @@ describe("spawnCoordinator — effort immutable on session resume", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, {
+        freezeGitExecution: true,
         taskStatus: "created",
         coordinatorState: "unknown",
         withWorker: false,
@@ -309,6 +314,7 @@ describe("spawnCoordinator — effort immutable on session resume", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, {
+        freezeGitExecution: true,
         taskStatus: "created",
         coordinatorState: "unknown",
         withWorker: false,
@@ -345,7 +351,11 @@ describe("spawnCoordinator — effort immutable on session resume", () => {
 
 describe("manager coordinator reset and placement", () => {
   async function fixture(db: Awaited<ReturnType<typeof createTestDatabase>>["db"]) {
-    const s = await scaffoldTask(db, { taskStatus: "running", withWorker: false });
+    const s = await scaffoldTask(db, {
+      freezeGitExecution: true,
+      taskStatus: "running",
+      withWorker: false,
+    });
     const workflowId = await db.transaction(async (tx) => {
       await setProjectManagerRole(tx, s.projectId, s.coordinatorRoleId);
       return seedManagerWorkflow(tx, s.projectId);
@@ -424,7 +434,7 @@ describe("manager coordinator reset and placement", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const f = await fixture(db);
-      const foreign = await scaffoldTask(db, { withWorker: false });
+      const foreign = await scaffoldTask(db, { freezeGitExecution: true, withWorker: false });
       const before = await db.select().from(agents).where(eq(agents.id, f.s.coordinator.id));
       await expect(
         taskOrchestrationRouter
@@ -444,7 +454,7 @@ describe("PAT hosts", () => {
   it("blocks shared live admission, auto-resume, fenced dispatch, sweep and wake", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const f = await scaffoldTask(db, { withWorker: false });
+      const f = await scaffoldTask(db, { freezeGitExecution: true, withWorker: false });
       const runtimeId = await setupConnectedRuntime(db, f.accountId, f.coordinator.id, f.taskId);
       await db
         .update(tasks)
@@ -507,7 +517,7 @@ describe("PAT hosts", () => {
   it("creates an agent-free host beside workflow-backed managers and reuses it for tokens", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const f = await scaffoldTask(db, { withWorker: false });
+      const f = await scaffoldTask(db, { freezeGitExecution: true, withWorker: false });
       await db.update(tasks).set({ kind: "manager" }).where(eq(tasks.id, f.taskId));
       await db
         .update(projects)
@@ -536,7 +546,7 @@ describe("PAT hosts", () => {
   it("preserves legacy identities and avoids occupied PAT names", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const f = await scaffoldTask(db, { withWorker: false });
+      const f = await scaffoldTask(db, { freezeGitExecution: true, withWorker: false });
       const host = await ensureManagerTask(db, { userId: f.userId, projectId: f.projectId });
       const legacy = await insertClientMcpManagerAgent(db, {
         taskId: host.id,
@@ -564,7 +574,7 @@ describe("PAT hosts", () => {
   it("refuses respawn for every agent source in a host", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const f = await scaffoldTask(db, { withWorker: false });
+      const f = await scaffoldTask(db, { freezeGitExecution: true, withWorker: false });
       await db
         .update(tasks)
         .set({ kind: "manager", workflowId: null })

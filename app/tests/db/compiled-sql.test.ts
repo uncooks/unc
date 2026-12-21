@@ -103,13 +103,13 @@ describe("compiledSql", () => {
 
     it.each([undefined, at])("hasRuntimeDueWork screens the poll (now %s)", async (now) => {
       const statement = await executed(() => hasRuntimeDueWork(db, "rt-idle", now));
-      expect(statement).toContain("END AS decision");
+      expect(statement).toContain("END AS busy,");
       expect(Buffer.byteLength(statement)).toBeLessThan(30_980);
     });
 
     it("isRuntimeQuiet screens the poll", async () => {
       const statement = await executed(() => isRuntimeQuiet(db, "rt-idle", at));
-      expect(statement).toContain("END AS decision");
+      expect(statement).toContain("END AS busy,");
       expect(Buffer.byteLength(statement)).toBeLessThan(57_480);
     });
 

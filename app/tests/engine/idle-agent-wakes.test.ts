@@ -1,3 +1,5 @@
+import { fixtureCodePin } from "../helpers/fixtures";
+import { drainPendingInputsForRuntime, deliverOrQueueToAgent } from "@/server/engine/delivery";
 import { IDLE_AGENT_PROCESS_TTL_MS } from "@/server/engine/idle-agent-rest";
 import * as forkBatch from "@/server/engine/fork-batch";
 import { seedSlackIntegration, bindTaskToSlackConversation } from "../helpers/slack";
@@ -329,7 +331,6 @@ describe("idle-agent-dream-wake", () => {
     await runEffectSweep(db, { kinds: ["db_repair"] });
     const target = await dreamAgent(db, args[1]);
     if (target.runtimeId) {
-      const { drainPendingInputsForRuntime } = await import("@/server/engine/delivery");
       await drainPendingInputsForRuntime(db, target.runtimeId);
     }
     return result;
@@ -420,7 +421,6 @@ describe("idle-agent-dream-wake", () => {
             ),
           ).toBe(true);
         } else {
-          const { drainPendingInputsForRuntime } = await import("@/server/engine/delivery");
           await drainPendingInputsForRuntime(db, s.runtimeId);
           expect(commands("SendInput")).toHaveLength(1);
         }
@@ -471,6 +471,7 @@ describe("idle-agent-dream-wake", () => {
       const childId = ulid();
       await createTaskWithLifecycle(db, {
         task: withTaskExecutionPolicy({
+          ...(await fixtureCodePin(db, s.projectId)),
           id: childId,
           projectId: s.projectId,
           number: s.taskNumber + 1,
@@ -1184,7 +1185,6 @@ describe("idle-agent-dream-wake", () => {
     await restDreamAgents(db, [s.worker.id]);
     await mcpStopAgent(db, buildMcpSession(s, "coordinator"), s.worker.wireName);
     await flushBackgroundWork();
-    const { deliverOrQueueToAgent } = await import("@/server/engine/delivery");
     expect(
       await deliverOrQueueToAgent(db, {
         taskId: s.taskId,
@@ -1683,7 +1683,6 @@ describe("idle-agent-fork-wake", () => {
         await request(s);
         await reportDreamSpawned(db, s.worker.id);
         supervisors.add(String(s.worker.id));
-        const { deliverOrQueueToAgent } = await import("@/server/engine/delivery");
         expect(
           await deliverOrQueueToAgent(db, {
             taskId: s.taskId,

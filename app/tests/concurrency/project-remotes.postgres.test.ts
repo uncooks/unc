@@ -4168,6 +4168,7 @@ describePostgres("project remote storage", () => {
         );
         const value = (() => {
           switch (op.type) {
+            case "checkStartBranch":
             case "checkBranch":
             case "branch_rules":
               if (
@@ -4177,6 +4178,11 @@ describePostgres("project remote storage", () => {
                   (baseMode === "frozen default" && repository === root ? frozenDefault : prBase)
               )
                 return undefined;
+              if (op.type === "checkStartBranch")
+                return {
+                  signing: { ok: true, value: { requiresSignedCommits: false } },
+                  existence: { ok: true, value: { exists: true } },
+                };
               return op.type === "checkBranch"
                 ? { exists: true }
                 : { requiresSignedCommits: false };
@@ -4253,6 +4259,7 @@ describePostgres("project remote storage", () => {
               { id: "claude", name: "Claude", models: [{ id: "sonnet", efforts: [] }] },
             ],
             capabilities: [
+              "pinned-start-branch-check-v1",
               REPOSITORY_BOUND_HOOKS_CAPABILITY,
               "repository-bound-reads-v1",
               "repository-bound-branches-v1",

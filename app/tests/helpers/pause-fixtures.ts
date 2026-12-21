@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "./fixtures";
 import type { AppDb } from "@/server/db/client";
 import { eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -229,6 +230,7 @@ export async function seedPauseChild(
   });
   await createTaskWithLifecycle(f.db, {
     task: withTaskExecutionPolicy({
+      ...(parentKind === "goal" ? await fixtureCodePin(f.db, f.projectId) : {}),
       id,
       number,
       projectId: f.projectId,

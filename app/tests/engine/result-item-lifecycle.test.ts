@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import { insertChildAdmission } from "@/server/engine/child-admissions";
 import { tasks, projectLinks } from "@/server/db/schema";
 import { formatResultRef, formatTaskRef } from "@/lib/unc-ref";
@@ -378,6 +379,7 @@ describe("result-items-cancel-e2e", () => {
         const childTaskId = ulid();
         await createTaskWithLifecycle(db, {
           task: withTaskExecutionPolicy({
+            ...(await fixtureCodePin(db, seeded.projectId)),
             id: childTaskId,
             projectId: seeded.projectId,
             number: 2181,

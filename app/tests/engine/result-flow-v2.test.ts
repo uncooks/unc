@@ -1,3 +1,5 @@
+import { fixtureExecution } from "../helpers/fixtures";
+import { fixtureCodePin } from "../helpers/fixtures";
 import * as dbTime from "@/server/task-state/time";
 import { formatTaskRef } from "@/lib/unc-ref";
 import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
@@ -300,6 +302,7 @@ describe("Result validation v2 flow", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const fixture = await scaffoldTask(db, {
+        freezeGitExecution: true,
         taskStatus: "running",
         coordinatorState: "idle",
         workerState: "idle",
@@ -446,6 +449,7 @@ describe("Result validation v2 flow", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const fixture = await scaffoldTask(db, {
+        freezeGitExecution: true,
         taskStatus: "running",
         coordinatorState: "idle",
         workerState: "idle",
@@ -960,6 +964,7 @@ it("releases a frozen goal child for lease-owned memory repair despite parked go
     await db
       .update(tasks)
       .set({
+        ...(await fixtureCodePin(db, goal.projectId)),
         projectId: goal.projectId,
         goalTaskId: goal.taskId,
         parentTaskId: goal.taskId,
@@ -967,6 +972,10 @@ it("releases a frozen goal child for lease-owned memory repair despite parked go
         runtimeId,
       })
       .where(eq(tasks.id, child.taskId));
+    await db
+      .update(agents)
+      .set(await fixtureExecution(db, child.taskId))
+      .where(eq(agents.id, child.coordinator.id));
     const result = await seedGoalChildResultAtAttemptFive(db, child.taskId);
     const stoppedAt = new Date();
     await db
@@ -1196,6 +1205,7 @@ async function pendingGoalAcceptance(
   await db
     .update(tasks)
     .set({
+      ...(await fixtureCodePin(db, goal.projectId)),
       projectId: goal.projectId,
       goalTaskId: goal.taskId,
       parentTaskId: goal.taskId,
@@ -1204,6 +1214,10 @@ async function pendingGoalAcceptance(
       runtimeId: repairRuntime?.runtimeId ?? null,
     })
     .where(eq(tasks.id, child.taskId));
+  await db
+    .update(agents)
+    .set(await fixtureExecution(db, child.taskId))
+    .where(eq(agents.id, child.coordinator.id));
   const result = await seedSubmittedGoalChildResultV2(db, child.taskId);
   const advanceDocument = options.withDocument
     ? await frozenAcceptanceDocument(db, goal.projectId, child, result.attempt_id, 1)
@@ -2259,6 +2273,7 @@ async function seedTaskScopeSnapshot(
 
 async function entityRefFixture(db: TestDb) {
   const fixture = await scaffoldTask(db, {
+    freezeGitExecution: true,
     taskStatus: "running",
     coordinatorState: "idle",
     workerState: "idle",

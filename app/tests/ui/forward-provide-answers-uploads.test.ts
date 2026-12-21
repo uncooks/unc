@@ -1,3 +1,5 @@
+import * as runtimeCommands from "@/server/runtime/commands";
+import { checkedSpyOn, acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
 import { storeTestBlob } from "../helpers/upload-storage";
 import { WebSocket } from "ws";
 import { forwardProvideAnswersForTests } from "@/server/ui/connection";
@@ -17,22 +19,6 @@ vi.mock("@/server/runtime/connection", async (importOriginal) => ({
   isRuntimeConnected: vi.fn(() => false),
 }));
 
-vi.mock("@/server/runtime/commands", async () => {
-  const actual = await vi.importActual<typeof import("@/server/runtime/commands")>(
-    "@/server/runtime/commands",
-  );
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(
-      async (...args: Parameters<typeof actual.sendRuntimeCommand>) => {
-        return acceptRuntimeCommand(...args);
-      },
-    ),
-  };
-});
-
 import { isRuntimeConnected } from "@/server/runtime/connection";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { rewriteFreeTextAnswersWithUploads } from "@/server/ui/connection";
@@ -46,6 +32,7 @@ beforeAll(() => {
 });
 
 beforeEach(() => {
+  checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(acceptRuntimeCommand);
   vi.clearAllMocks();
   advertisedRuntimeCapabilities.clear();
 });

@@ -56,7 +56,7 @@ describe("nested-runtime MCP e2e fixtures", () => {
     vi.stubEnv("E2E_DB", "pglite");
     vi.stubEnv("UNC_E2E_ALLOW_NESTED_RUNTIME", "1");
     ({ db, pglite } = await createTestDatabase());
-    fixture = await scaffoldTask(db, { withWorker: false });
+    fixture = await scaffoldTask(db, { withWorker: false, repository: false });
     caller = e2eRouter.createCaller(context(db, fixture));
     bearerToken = await sealTestSecret(
       db,
@@ -267,7 +267,7 @@ describe("nested-runtime MCP e2e fixtures", () => {
   });
 
   it("rolls back the integration when a token has the wrong purpose, target or account key", async () => {
-    const foreign = await scaffoldTask(db, { withWorker: false });
+    const foreign = await scaffoldTask(db, { withWorker: false, repository: false });
     const invalid = [
       await sealTestSecret(
         db,
@@ -291,7 +291,7 @@ describe("nested-runtime MCP e2e fixtures", () => {
   });
 
   it("fences projects and OAuth inspection to the requested account", async () => {
-    const foreign = await scaffoldTask(db, { withWorker: false });
+    const foreign = await scaffoldTask(db, { withWorker: false, repository: false });
     await db.insert(members).values({
       id: ulid(),
       organizationId: foreign.accountId,

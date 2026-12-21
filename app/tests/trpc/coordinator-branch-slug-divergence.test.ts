@@ -1,3 +1,4 @@
+import { mockFixtureGitStart } from "../helpers/verified-git-execution";
 import { allocateAgentBranchNames, agentBranchName } from "@/server/engine/branch-names";
 import { projects, gitPushRequests, taskLabels } from "@/server/db/schema";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
@@ -48,7 +49,8 @@ vi.mock("@/server/mcp/auth", () => ({
 import { executeSpawnWorker } from "@/server/engine/lifecycle";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 
-beforeEach(() => {
+beforeEach(async () => {
+  await mockFixtureGitStart();
   vi.mocked(connection.isRuntimeConnected).mockReturnValue(true);
   vi.mocked(connection.runtimeHasCapability).mockReturnValue(true);
   vi.mocked(connection.authorityForRuntime).mockImplementation((runtimeId) =>
@@ -133,6 +135,7 @@ describe("spawnCoordinator — branch authority across slug rename / role drift"
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, {
+        freezeGitExecution: true,
         taskStatus: "created",
         coordinatorState: "unknown",
         withWorker: false,
@@ -184,6 +187,7 @@ describe("spawnCoordinator — branch authority across slug rename / role drift"
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, {
+        freezeGitExecution: true,
         taskStatus: "created",
         coordinatorState: "unknown",
         withWorker: false,
@@ -241,7 +245,12 @@ describe("fresh branch allocation conflicts", () => {
   it("checks all project refs, including own and earlier cycles, while allowing siblings", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { taskNumber: 1, taskSlug: "existing", withWorker: false });
+      const s = await scaffoldTask(db, {
+        freezeGitExecution: true,
+        taskNumber: 1,
+        taskSlug: "existing",
+        withWorker: false,
+      });
       const taskId = crypto.randomUUID();
       await createTaskWithLifecycle(db, {
         ingress: "browser",

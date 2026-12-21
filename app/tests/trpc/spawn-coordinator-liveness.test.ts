@@ -1,3 +1,4 @@
+import { mockFixtureGitStart } from "../helpers/verified-git-execution";
 import * as connectionModule from "@/server/runtime/connection";
 import * as commandsModule from "@/server/runtime/commands";
 import * as lifecycleModule from "@/server/engine/lifecycle";
@@ -51,7 +52,8 @@ import { executeSpawnWorker } from "@/server/engine/lifecycle";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { actionCredentials } from "../helpers/action-envelope";
 
-beforeEach(() => {
+beforeEach(async () => {
+  await mockFixtureGitStart();
   vi.mocked(connectionModule.isRuntimeConnected).mockReturnValue(true);
   checkedSpyOn(connectionModule, "sendCommandWithAck").mockImplementation(acceptCommandWithAck);
   checkedSpyOn(commandsModule, "sendRuntimeCommand").mockImplementation(acceptRuntimeCommand);
@@ -152,6 +154,7 @@ describe("spawnCoordinator — liveness gate (task_123)", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, {
+        freezeGitExecution: true,
         taskStatus: "created",
         coordinatorState: "unknown",
         withWorker: false,
@@ -265,7 +268,11 @@ describe("spawnCoordinator — liveness gate (task_123)", () => {
       // scaffoldTask defaults to coordinatorState:"working" and inserts the
       // coordinator with no pid/sessionId (both null) — exactly the mid-spawn
       // row spawnCoordinator writes before the runtime's pid ack lands.
-      const s = await scaffoldTask(db, { taskStatus: "created", withWorker: false });
+      const s = await scaffoldTask(db, {
+        freezeGitExecution: true,
+        taskStatus: "created",
+        withWorker: false,
+      });
       await setupConnectedRuntime(db, s.accountId, s.coordinator.id, s.taskId);
 
       const preRow = (
@@ -295,6 +302,7 @@ describe("spawnCoordinator — liveness gate (task_123)", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, {
+        freezeGitExecution: true,
         taskStatus: "created",
         coordinatorState: "unknown",
         withWorker: false,

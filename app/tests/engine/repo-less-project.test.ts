@@ -193,6 +193,10 @@ beforeEach(() => {
   vi.spyOn(RuntimeGitProvider.prototype, "branchRules").mockResolvedValue({
     requiresSignedCommits: false,
   });
+  vi.spyOn(RuntimeGitProvider.prototype, "checkStartBranch").mockResolvedValue({
+    signing: { ok: true, value: { requiresSignedCommits: false } },
+    existence: { ok: true, value: { exists: true } },
+  });
   vi.spyOn(RuntimeGitProvider.prototype, "checkBranch").mockResolvedValue({ exists: true });
 });
 
@@ -1025,6 +1029,7 @@ describe("worktree teardown on a repo-less project", () => {
         db,
         { accountId, projectId },
         {
+          name: "replacement",
           repoUrl: "https://github.com/other/default",
           forgeRepoId: "456",
         },
@@ -1136,16 +1141,19 @@ describe("goal + delete paths on a repo-less project", () => {
           slug: "t-2",
           title: "c",
           content: "c",
-          deliveryCode: "required",
+          deliveryCode: "not_required",
           resultRequirement: "required",
           createdBy: userId,
-          goalTaskId: taskId,
-          parentTaskId: taskId,
         }),
 
         receipt: { scope: "project", scopeId: projectId },
       });
 
+      // Install a legacy repo-less child after creation: new goal children require a pin.
+      await db
+        .update(tasks)
+        .set({ goalTaskId: taskId, parentTaskId: taskId })
+        .where(eq(tasks.id, childId));
       const { cascadeGoalTerminalForTask } = await import("@/server/engine/goal-terminal-cascade");
       await cascadeGoalTerminalForTask(db, { id: taskId, projectId }, "cancelled");
 
@@ -1693,6 +1701,7 @@ describe("delivery-aware execution target", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldVerifiedGitTask(db);
+      const [codeTask] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
       await updateTaskPolicy(db, s.taskId, { deliveryCode: "not_required" });
       const target = await resolveNewAgentExecutionTarget(
         db,
@@ -1710,8 +1719,15 @@ describe("delivery-aware execution target", () => {
         (await resolveStoredAgentExecutionTarget(db, must(agent, "fixture missing"))).snapshot.kind,
       ).toBe("scratch");
       expect(
-        (await resolveNewAgentExecutionTarget(db, s.projectId, s.coordinatorRoleId, "required"))
-          .snapshot.kind,
+        (
+          await resolveNewAgentExecutionTarget(
+            db,
+            s.projectId,
+            s.coordinatorRoleId,
+            "required",
+            must(codeTask, "code task"),
+          )
+        ).snapshot.kind,
       ).toBe("git");
     } finally {
       await destroyTestDatabase(pglite);

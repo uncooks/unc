@@ -17,6 +17,7 @@ import {
   artifacts,
   events,
   pendingAgentInputs,
+  projectGitRemotes,
   projects,
   taskStates,
   resultAttempts,
@@ -43,7 +44,12 @@ import { isReversibleIdleRest, publicAgentState } from "@/server/engine/idle-age
 import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
 import { planningNudgeDispatchFence } from "@/server/engine/planning-nudges";
 import { latestRuntimeIdleSince, runtimeIdleEvidenceSql } from "@/server/engine/quiescence-nudges";
-import { readTaskBinding, matchesTaskPr } from "@/server/git/task-repository-metadata";
+import {
+  remoteIdentityColumns,
+  taskBindingFromRow,
+  type readTaskBinding,
+  matchesTaskPr,
+} from "@/server/git/task-repository-metadata";
 import { hasCoordinatorCommitEvidence } from "@/server/engine/results/coordinator-commit-evidence";
 import {
   restOwnsIgnoredReminders,
@@ -163,12 +169,21 @@ export async function maybeFireUnsubmittedResultNudge(
     const [lockedRows] = await tx
       .select({
         state: taskStates,
+        remote: remoteIdentityColumns,
         projectHasRepository: projectPresenceSql(),
         ignoredReminder: preRestReminderIgnoredSql(taskId, preRestReminderMode(locked)),
         memoryRepairOnly: terminalMemoryRepairOnlySql(tx, taskId),
       })
       .from(taskStates)
       .innerJoin(projects, eq(projects.id, locked.projectId))
+      .leftJoin(
+        projectGitRemotes,
+        and(
+          eq(projectGitRemotes.id, locked.remoteId ?? sql`null`),
+          eq(projectGitRemotes.projectId, projects.id),
+          eq(projectGitRemotes.accountId, projects.accountId),
+        ),
+      )
       .where(eq(taskStates.taskId, taskId))
       .limit(1);
     if (!lockedRows || lockedRows.memoryRepairOnly) return null;
@@ -176,7 +191,7 @@ export async function maybeFireUnsubmittedResultNudge(
     if (!armMatchesTask(arm, locked, state.phase)) return null;
     if (await restOwnsIgnoredReminders(tx, locked, lockedRows.ignoredReminder)) return null;
 
-    const binding = await readTaskBinding(tx, locked);
+    const binding = taskBindingFromRow(locked, lockedRows.remote);
     const policy = resolveResultPolicySubject(locked);
     if (binding.kind === "unbound" && (policy.primaryKind !== "itemless" || policy.goalParent))
       return null;

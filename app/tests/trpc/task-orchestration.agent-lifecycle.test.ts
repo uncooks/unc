@@ -190,20 +190,10 @@ describe("resetConversation", () => {
         const { seedReplacementGoalChildFixture } =
           await import("../helpers/replacement-goal-child");
         const { scaffold, replacementTaskId: taskId } = await seedReplacementGoalChildFixture(db);
-        const { insertProjectRemote } = await import("@/server/git/project-remotes");
+        const { defaultProjectRemote } = await import("@/server/git/project-remotes");
         const { projectId, accountId } = scaffold;
-        const remote = await db.transaction((tx) =>
-          insertProjectRemote(tx, {
-            accountId,
-            projectId,
-            repoUrl: "https://github.com/o/r",
-            origin: "https://github.com",
-            gitProvider: "github",
-            forgeRepoId: "17",
-            defaultBranch: "main",
-            state: "attached",
-          }),
-        );
+        const remote = await defaultProjectRemote(db, scaffold);
+        if (!remote) throw new Error("Missing replacement repository");
         const local = parentKind === "goal";
         const [child] = await db
           .update(tasks)

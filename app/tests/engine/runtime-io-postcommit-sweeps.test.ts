@@ -42,7 +42,8 @@ vi.mock("@/server/runtime/commands", async (original) => {
 });
 vi.mock("@/server/task-state/effects/dispatcher", async (original) => {
   const actual = await original<typeof import("@/server/task-state/effects/dispatcher")>();
-  return { ...actual, runEffectSweep: vi.fn(actual.runEffectSweep) };
+  vi.spyOn(actual, "runEffectSweep");
+  return actual;
 });
 
 let database: Awaited<ReturnType<typeof createTestDatabase>>;

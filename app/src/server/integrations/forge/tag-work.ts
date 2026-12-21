@@ -32,32 +32,29 @@ function liveAuthority(authority: SQL, condition: SQL) {
     and (${condition}))`;
 }
 
-const liveSource = liveAuthority(
-  sql`${stage}->'authority'`,
-  sql`
+const sourceCondition = sql`
   case when ${stage}#>>'{source,kind}'='installation' then
     pin->>'installationId'=${stage}#>>'{source,installationId}' and pin->>'integrationId'=${stage}#>>'{source,integrationId}'
     and pin->>'accessRevision'=${stage}#>>'{source,accessRevision}'
     and pin->>'lifecycleRevision'=${stage}#>>'{source,lifecycleRevision}'
   else r.webhook_installed_generation::text=${stage}#>>'{source,installedGeneration}'
     and r.webhook_id=${stage}#>>'{source,hookId}' and r.webhook_callback_url=${stage}#>>'{source,callback,url}'
-  end`,
-);
+  end`;
+const liveSource = liveAuthority(sql`${stage}->'authority'`, sourceCondition);
 
-function liveFollowup(routing: SQL) {
-  const destination = liveAuthority(
-    sql`dest`,
-    sql`
-    r.forge_automation->>'connectionKey'=sub.connection_key
-    and r.forge_automation->>'provider'=sub.provider
+function destinationCondition(connectionKey: SQL) {
+  return sql`
+    r.forge_automation->>'connectionKey'=${connectionKey}
+    and r.forge_automation->>'provider'=integration_inbox.provider
     and r.forge_automation->>'host'=auth#>>'{repository,host}'
     and r.forge_automation->>'repositoryId'=r.forge_repo_id
     and (${stage}->>'owner' is null or exists(select from tasks t
       where t.id=${stage}#>>'{owner,taskId}' and t.project_id=r.project_id
-      and t.remote_id=r.id and t.code_target_epoch::text=${stage}#>>'{owner,epoch}'))`,
-  );
-  return sql`exists(
-    select from jsonb_array_elements(${routing}->'candidates') candidate
+      and t.remote_id=r.id and t.code_target_epoch::text=${stage}#>>'{owner,epoch}'))`;
+}
+
+function followupDestinations(routing: SQL) {
+  return sql`select dest, sub.connection_key from jsonb_array_elements(${routing}->'candidates') candidate
     join project_subscriptions sub on sub.id::text=candidate->>'subscriptionId'
     join project_loops l on l.id=sub.loop_id and l.project_id=sub.project_id
     cross join lateral jsonb_array_elements(${routing}->'destinations') dest
@@ -75,8 +72,12 @@ function liveFollowup(routing: SQL) {
     and sub.connection_key=case dest#>>'{config,via}'
       when 'pat' then 'pat:'||sub.project_id
       when 'account_pat' then 'git_pat:'||(dest#>>'{config,integrationId}')
-      else (case when sub.provider='github' then 'github_app:' else 'gitlab_bot:' end)||(dest#>>'{config,integrationId}') end
-    and ${destination})`;
+      else (case when sub.provider='github' then 'github_app:' else 'gitlab_bot:' end)||(dest#>>'{config,integrationId}') end`;
+}
+
+function liveFollowup(routing: SQL) {
+  return sql`exists(select from (${followupDestinations(routing)}) d
+    where ${liveAuthority(sql`d.dest`, destinationCondition(sql`d.connection_key`))})`;
 }
 
 export const tagProofLiveSql = sql`${liveSource} and (integration_inbox.payload->>'kind'='tag'
@@ -103,9 +104,20 @@ function liveBinding(routing: SQL) {
 export function liveTagRuntimeDemandSql(candidates: SQL) {
   return sql`EXISTS (SELECT 1 FROM (${candidates}) proof
     CROSS JOIN LATERAL (${signedTagBindingSql(sql`proof.binding`)}) integration_inbox
-    WHERE integration_inbox.id::text=proof.binding AND ${liveSource}
-      AND (proof.direct AND integration_inbox.payload->>'kind'='tag'
-        OR ${liveFollowup(sql`proof.routing`)}))`;
+    CROSS JOIN LATERAL (
+      SELECT bool_or(binding_role.source) AS source, bool_or(NOT binding_role.source) AS destination
+      FROM (
+        SELECT true AS source, ${stage}->'authority' AS dest, NULL::text AS connection_key
+        UNION ALL
+        SELECT false, d.* FROM (${followupDestinations(sql`proof.routing`)}) d
+      ) binding_role
+      WHERE ${liveAuthority(
+        sql`binding_role.dest`,
+        sql`CASE WHEN binding_role.source THEN ${sourceCondition} ELSE ${destinationCondition(sql`binding_role.connection_key`)} END`,
+      )}
+    ) viable
+    WHERE integration_inbox.id::text=proof.binding AND viable.source
+      AND (proof.direct AND integration_inbox.payload->>'kind'='tag' OR viable.destination))`;
 }
 
 export const joinedTagDeliveryLiveSql = liveBinding(

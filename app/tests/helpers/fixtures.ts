@@ -3,7 +3,7 @@ import { sqlProfileFixture } from "./sql-profile/context";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { defaultProjectRemote, insertProjectRemote } from "@/server/git/project-remotes";
 import { repositoryCoordinates } from "@/server/git/repo-url";
-import { pinnedRepository } from "@/server/git/task-repository";
+import { pinnedRepository, readTaskExecutionRepository } from "@/server/git/task-repository";
 import { resolvePublicOrigin } from "@/server/lib/public-origin";
 import type { LegacyTaskStatus } from "@/lib/task-state/events";
 import { RESERVED_DOCUMENT_KINDS } from "@/lib/document-markdown";
@@ -182,6 +182,10 @@ export interface ScaffoldOpts {
   withWorker?: boolean;
   /** Seed a repository and pin the new task, or false for a project without Git. */
   repository?: TestRepository | false;
+  /** Model an existing Git session on the task's original selection. */
+  freezeGitExecution?: boolean;
+  /** A placeholder agent without a checkout creates no cleanup debt. */
+  withoutCheckout?: boolean;
   taskStatus?: LegacyTaskStatus;
   taskNumber?: number;
   taskSlug?: string;
@@ -322,6 +326,7 @@ async function scaffoldTaskViewImpl(
 }
 
 export interface ValidatorTopologyOptions {
+  freezeExecution?: boolean;
   count: number;
   /** Index into the returned validators. Null means no nominated default. */
   defaultIndex?: number | null;
@@ -570,6 +575,15 @@ async function scaffoldTaskImpl(db: AppDb, opts?: ScaffoldOpts): Promise<Scaffol
           roleId: input.roleId,
           state: input.state,
           agentConfig: testAgentConfig,
+          ...(remote &&
+            opts?.freezeGitExecution && {
+              executionProjectId: projectId,
+              executionRepo: gitSnapshot(
+                pinnedRepository(remote, remote.defaultBranch),
+                projectId,
+                false,
+              ),
+            }),
           worktreePath: input.worktreePath,
           branchName: input.branchName,
           wireName: input.wireName,
@@ -626,7 +640,7 @@ async function scaffoldTaskImpl(db: AppDb, opts?: ScaffoldOpts): Promise<Scaffol
     runtimeId: coordRuntimeId,
     roleId: coordRoleId,
     state: coordinatorState,
-    worktreePath: "/w1",
+    worktreePath: opts?.withoutCheckout ? "" : "/w1",
     branchName: "b1",
     wireName: "coordinator",
   });
@@ -638,7 +652,7 @@ async function scaffoldTaskImpl(db: AppDb, opts?: ScaffoldOpts): Promise<Scaffol
       runtimeId: workerRuntimeId,
       roleId: workerRoleId,
       state: workerState,
-      worktreePath: "/w2",
+      worktreePath: opts?.withoutCheckout ? "" : "/w2",
       branchName: "b2",
       wireName: "worker",
     });
@@ -707,6 +721,7 @@ async function createValidatorTopologyImpl(
     .set({ defaultValidatorRoleId: nominatedDefault?.id ?? null })
     .where(eq(workflows.id, s.workflowId));
 
+  const execution = options.freezeExecution ? await fixtureExecution(db, s.taskId) : {};
   const validators: ValidatorTopologyMember[] = [];
   for (const [index, roleRow] of validatorRows.entries()) {
     const runtimeId = options.runtimeIds?.[index] ?? null;
@@ -718,6 +733,7 @@ async function createValidatorTopologyImpl(
       .insert(agents)
       .values({
         taskId: s.taskId,
+        ...execution,
         runtimeId,
         roleId: roleRow.id,
         executionGeneration,
@@ -971,17 +987,51 @@ async function executionTargetFor(
   return {
     project,
     pinnedRepository: exact,
-    snapshot: {
-      kind: "git",
-      projectId,
-      repoUrl: exact.savedUrl,
-      effectiveRepoUrl: exact.repoUrl,
-      verifiedOwner: exact.verifiedOwner,
-      defaultBranch: exact.baseBranch,
-      gitProvider: exact.verifiedOwner.provider,
-      readOnly,
-    },
+    snapshot: gitSnapshot(exact, projectId, readOnly),
   };
+}
+
+function gitSnapshot(
+  exact: ReturnType<typeof pinnedRepository>,
+  projectId: string,
+  readOnly: boolean,
+) {
+  return {
+    kind: "git" as const,
+    projectId,
+    repoUrl: exact.savedUrl,
+    effectiveRepoUrl: exact.repoUrl,
+    verifiedOwner: exact.verifiedOwner,
+    defaultBranch: exact.baseBranch,
+    gitProvider: exact.verifiedOwner.provider,
+    readOnly,
+  };
+}
+
+/** Record a synthetic session on the saved task pair, independently of the current default. */
+export async function fixtureExecution(db: AppDbOrTx, taskId: string) {
+  const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId));
+  if (!task) throw new Error("Missing execution fixture task");
+  const target = await readTaskExecutionRepository(db, task);
+  return {
+    executionProjectId: task.projectId,
+    executionRepo:
+      target.kind === "pinned"
+        ? gitSnapshot(target, task.projectId, false)
+        : { kind: "scratch" as const, projectId: task.projectId, readOnly: false },
+  };
+}
+
+/** Select the destination project's default for a fresh Code fixture. */
+export async function fixtureCodePin(db: AppDbOrTx, projectId: string) {
+  const [project] = await db
+    .select({ accountId: projects.accountId })
+    .from(projects)
+    .where(eq(projects.id, projectId));
+  if (!project) throw new Error("Missing fixture project");
+  const remote = await defaultProjectRemote(db, { ...project, projectId });
+  if (!remote) throw new Error("Missing fixture repository");
+  return { remoteId: remote.id, baseBranch: remote.defaultBranch };
 }
 
 /**
@@ -1071,6 +1121,22 @@ async function updateTaskPolicyImpl(
     resultRequirement:
       patch.executionPolicy?.resultRequirement ?? patch.resultRequirement ?? task.resultRequirement,
   };
+  const moving = patch.projectId !== undefined && patch.projectId !== task.projectId;
+  if (patch.remoteId === undefined && !(patch.codeTarget ?? task.codeTarget)) {
+    if (
+      policy.deliveryCode === "not_required" &&
+      (moving || task.deliveryCode !== policy.deliveryCode)
+    ) {
+      Object.assign(patch, { remoteId: null, baseBranch: null });
+    } else if (
+      policy.deliveryCode === "required" &&
+      (moving || (!task.remoteId && task.deliveryCode !== policy.deliveryCode))
+    ) {
+      const pin = await fixtureCodePin(db, patch.projectId ?? task.projectId);
+      patch.remoteId = pin.remoteId;
+      if (patch.baseBranch === undefined) patch.baseBranch = pin.baseBranch;
+    }
+  }
   return await db
     .update(tasks)
     .set({
@@ -1122,7 +1188,8 @@ export async function scaffoldCollabChildAdmission(
   planning = false,
   existingParent?: ScaffoldResult,
 ) {
-  const parent = existingParent ?? (await scaffoldTask(db, { withWorker: false }));
+  const parent =
+    existingParent ?? (await scaffoldTask(db, { withWorker: false, withoutCheckout: true }));
   await updateTaskPolicy(db, parent.taskId, { kind: "collab", deliveryCode: "not_required" });
   const child = await scaffoldTask(db, {
     accountId: parent.accountId,

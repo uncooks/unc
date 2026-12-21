@@ -99,7 +99,7 @@ interface Peer {
   streamEpoch: string;
   commands: { commandId: string; command: RuntimeCommandBody }[];
   autoAck: boolean;
-  autoAckProbe: boolean;
+  autoAckBranch: boolean;
   ackedCommands: string[];
   ack: (commandId: string, result?: JsonValue) => void;
   signal: (signal: object) => void;
@@ -143,7 +143,7 @@ async function connectPeer(
     streamEpoch: crypto.randomUUID(),
     commands: [],
     autoAck: opts.autoAck,
-    autoAckProbe: true,
+    autoAckBranch: true,
     ackedCommands: [],
     ack: (commandId, result) => {
       send({
@@ -190,20 +190,21 @@ async function connectPeer(
         repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
         op: { branch: "main", expectedRepositoryId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId },
       });
-      peer.ack(commandId, {
-        ok: true,
-        value: {
-          signing: { ok: true, value: { requiresSignedCommits: false } },
-          existence: { ok: true, value: { exists: true } },
-        },
-      });
+      if (peer.autoAckBranch)
+        peer.ack(commandId, {
+          ok: true,
+          value: {
+            signing: { ok: true, value: { requiresSignedCommits: false } },
+            existence: { ok: true, value: { exists: true } },
+          },
+        });
     } else if (
       command.type === "ProviderOp" &&
       command.op.type === "probe" &&
       command.provider === FIXTURE_GIT_ROUTE.verifiedOwner.provider &&
       command.repoUrl === FIXTURE_GIT_ROUTE.repoUrl
     ) {
-      if (peer.autoAckProbe) peer.ack(commandId, FIXTURE_REPO_PROBE_RESULT);
+      peer.ack(commandId, FIXTURE_REPO_PROBE_RESULT);
     } else if (peer.autoAck) peer.ack(commandId);
   });
   peers.push(peer);
@@ -289,8 +290,8 @@ async function startProcess(
   const peer = await connectPeer(port, runtime, opts);
   await waitForAuthority(db, runtime.runtimeId, peer);
   peer.snapshot(opts.report ?? []);
-  await waitForSnapshot(db, runtime.runtimeId, peer);
   await peer.ws.waitForReady();
+  await waitForSnapshot(db, runtime.runtimeId, peer);
   return peer;
 }
 
@@ -539,6 +540,7 @@ describePostgres("lost runtime commands", () => {
       await withHarness(`first start contention ${phase}`, async (db, port, idle) => {
         const s = await seedFirstStart(db);
         const peer = await startProcess(port, db, s, {
+          pinnedFirstStart: true,
           instanceId: crypto.randomUUID(),
           autoAck: true,
         });
@@ -592,21 +594,28 @@ describePostgres("lost runtime commands", () => {
         });
         let sweep: ReturnType<typeof runEffectSweep> | undefined;
         try {
-          if (phase === "before markDispatched") peer.autoAckProbe = false;
+          if (phase === "before markDispatched") peer.autoAckBranch = false;
           sweep = runEffectSweep(dispatchedDb, { effectIds: [spawn.id] });
           const drained = Promise.allSettled([sweep]);
           if (phase === "before markDispatched") {
-            // Hold the runtime row after the probe left the socket but before
+            // Hold the runtime row after the branch check left the socket but before
             // the start can mark dispatch. This targets the start's lock,
             // rather than the independent provider dispatch fence.
             const probe = await waitFor(() =>
               peer.commands.find(
-                ({ command }) => command.type === "ProviderOp" && command.op.type === "probe",
+                ({ command }) =>
+                  command.type === "ProviderOp" && command.op.type === "checkStartBranch",
               ),
             );
             await hold();
-            peer.autoAckProbe = true;
-            peer.ack(probe.commandId, FIXTURE_REPO_PROBE_RESULT);
+            peer.autoAckBranch = true;
+            peer.ack(probe.commandId, {
+              ok: true,
+              value: {
+                signing: { ok: true, value: { requiresSignedCommits: false } },
+                existence: { ok: true, value: { exists: true } },
+              },
+            });
           }
           await env.waitUntilBlocked(worker, { operation: sweep });
           expect(await sweep).toMatchObject({ claimed: 1, failed: 0, ambiguous: 0 });
@@ -993,7 +1002,11 @@ describePostgres("lost runtime commands", () => {
   it("a lease that expires after the lost-start read leaves the start to the next session", async () => {
     await withHarness("lost start stale after read", async (db, port) => {
       const s = await seedFirstStart(db);
-      const a = await startProcess(port, db, s, { instanceId: crypto.randomUUID(), autoAck: true });
+      const a = await startProcess(port, db, s, {
+        pinnedFirstStart: true,
+        instanceId: crypto.randomUUID(),
+        autoAck: true,
+      });
       const spawn = await dispatchFirstStart(db, s);
       await closePeer(a, db, s.runtimeId);
       // Process B holds the next connection through another replica; its
@@ -1137,7 +1150,11 @@ describePostgres("lost runtime commands", () => {
   it("atomicity: a failed coordinator-loss close commits nothing, the due job then settles it", async () => {
     await withHarness("atomicity", async (db, port, idle) => {
       const s = await seedFirstStart(db);
-      const a = await startProcess(port, db, s, { instanceId: crypto.randomUUID(), autoAck: true });
+      const a = await startProcess(port, db, s, {
+        pinnedFirstStart: true,
+        instanceId: crypto.randomUUID(),
+        autoAck: true,
+      });
       const spawn = await dispatchFirstStart(db, s);
       await db
         .update(taskEffects)
