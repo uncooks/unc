@@ -3188,13 +3188,13 @@ export async function reconcileMissingReport(
 }
 
 /**
- * Put a leased owner effect back until its push settles, without charging an
- * attempt. Locks the push row first, the order settlement uses, so a
- * settlement that commits first is seen here (`settled`) and one that commits
- * after finds the effect pending and wakes it. An `ownerWait` runs last, under
- * the task row taken without waiting (renewal locks push, then task): an owner
- * change that holds the task row is busy here, uncharged, and one that commits
- * first is seen.
+ * Put a leased owner effect back until its push settles, as a no-progress
+ * failure that charges the retry budget. Locks the push row first, the order
+ * settlement uses, so a settlement that commits first is seen here (`settled`)
+ * and one that commits after finds the effect pending and wakes it. An
+ * `ownerWait` runs before the charge, under the task row taken without waiting
+ * (renewal locks push, then task). A busy task row or an `ownerWait` throw rolls
+ * the charge back; an owner change that committed first is seen.
  */
 export async function deferUntilGitPushSettles(
   db: AppDb,
