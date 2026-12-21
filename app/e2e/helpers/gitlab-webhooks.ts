@@ -262,13 +262,17 @@ export function createGitLabWebhooks(options: { provider: FakeGitLabProvider; ba
         message: "Exact GitLab attachment's registered hook",
       })
       .toBe(true);
-    const pathname = `/api/webhooks/${encodeURIComponent(projectId)}/${encodeURIComponent(remote.id)}`;
+    return captureRegistration(projectId, remote.id);
+  }
+
+  function captureRegistration(projectId: string, remoteId: string) {
+    const pathname = `/api/webhooks/${encodeURIComponent(projectId)}/${encodeURIComponent(remoteId)}`;
     const hook = provider.registeredWebhook(pathname);
     const secret = hook?.signingToken ?? hook?.token;
     if (!hook || !secret || !Object.values(hook.events).some(Boolean)) {
       throw new Error(`No enabled authenticated fake GitLab webhook for project ${projectId}`);
     }
-    registered = { projectId, remoteId: remote.id, pathname, token: secret };
+    registered = { projectId, remoteId, pathname, token: secret };
     return { ...registered };
   }
 
@@ -307,6 +311,7 @@ export function createGitLabWebhooks(options: { provider: FakeGitLabProvider; ba
 
   return {
     ensureRegistered,
+    captureRegistration,
     pipelineHook: (iid = 1) => pipelineHook(provider, iid),
     mergeRequestHook: (
       iid = 1,

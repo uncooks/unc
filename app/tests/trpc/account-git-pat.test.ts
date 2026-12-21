@@ -1,6 +1,8 @@
 import { recoverHookJournals, createRemoteHookCleanup } from "@/server/git/remote-hook-cleanup";
 import { remoteHookDelivery } from "@/server/git/remote-hook-delivery";
 import { remoteHookDispatch } from "@/server/git/remote-hook-dispatch";
+import { checkHookActor } from "@/server/git/remote-settings-lock";
+import { lockRemoteActor } from "@/server/git/setup-actor";
 import * as userSignals from "@/server/engine/user-signals";
 import { GET, POST } from "@/app/api/trpc/[trpc]/route";
 import { onboardingDraftSchema } from "@/lib/onboarding";
@@ -526,6 +528,41 @@ describe("account Git PAT administration", () => {
     ]);
     expect(await rows()).toHaveLength(1);
     expect(await db.select().from(accountIntegrationProjects)).toHaveLength(1);
+  });
+
+  it("fences manual hook dispatch when a sibling advances the project settings version", async () => {
+    await seedProject(p1);
+    const project = { accountId, projectId: p1 };
+    const attachGitLab = (name: string, repoUrl: string, forgeRepoId: string) =>
+      db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          ...project,
+          ...repositoryCoordinates(repoUrl),
+          name,
+          forgeRepoId,
+          defaultBranch: "main",
+          state: "attached",
+        }),
+      );
+    const original = await attachGitLab("origin", nested, "45");
+    const sibling = await attachGitLab("sibling", `${gitlabOrigin}/Team/Subgroup/Beta`, "46");
+    const ref = { ...project, remoteId: original.id };
+    const actor = await db.transaction((tx) => lockRemoteActor(tx, accountId, actorUserId));
+    const status = () => caller.projectRemotes.hookStatus(ref);
+    const admit = (version: string) =>
+      db.transaction((tx) =>
+        checkHookActor(tx, ref, { userId: actorUserId, memberId: actor.id, version }, true),
+      );
+    const { version } = await status();
+    await admit(version);
+
+    // Hook installation advances this settings input even on a different attachment.
+    await db
+      .update(projectGitRemotes)
+      .set({ updatedAt: sql`${projectGitRemotes.updatedAt} + interval '1 millisecond'` })
+      .where(eq(projectGitRemotes.id, sibling.id));
+    await expect(admit(version)).rejects.toMatchObject({ code: "CONFLICT" });
+    await admit((await status()).version);
   });
 
   it("isolates pending compensation, known cleanup and GitHub registration placeholders", async () => {
