@@ -2199,12 +2199,36 @@ export const e2eRouter = router({
       };
     }),
 
+  setValidationPushWindow: protectedProcedure
+    .input(
+      z.strictObject({
+        projectId: z.string(),
+        taskId: z.string(),
+        pushId: z.string(),
+        expired: z.boolean(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      assertBehavioralE2eGate();
+      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      await assertAdminOfAccount(ctx.db, ctx.session.user.id, project.accountId);
+      const { rows } = await ctx.db.execute<{ deadline: string; round: string }>(sql`
+        update git_push_requests g set deadline_claim_token='e2e:'||v.id,deadline_claim_until=clock_timestamp()+interval '1 day',
+        deadline_at=v.opened_at + ${input.expired ? -1 : 1000} * interval '1 millisecond'
+        from validation_rounds v,task_effects e where v.task_id=${input.taskId} and v.status='running'
+        and e.id=g.owner_effect_id and v.attempt_id=e.target and e.effect_kind='result_publish'
+        and g.task_id=v.task_id and g.project_id=${project.id} and g.id=${input.pushId} and g.state='dispatching'
+        returning g.deadline_at::text deadline,v.id as round`);
+      if (!rows[0]) throw Error("Held reservation missing");
+      return { roundId: rows[0].round, oldDeadline: new Date(rows[0].deadline).getTime() };
+    }),
   runPublicationPushDeadline: protectedProcedure
     .input(
       z.strictObject({
         projectId: z.string().min(1),
         taskId: z.string().min(1),
         pushId: z.string().min(1),
+        probeAt: z.number().optional(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
@@ -2218,13 +2242,21 @@ export const e2eRouter = router({
         eq(push.projectId, project.id),
         eq(push.origin, "publication"),
       );
-      const [row] = await ctx.db.select({ deadline: push.deadlineAt }).from(push).where(scope);
+      const [row] = await ctx.db.select().from(push).where(scope);
       if (!row) throw new TRPCError({ code: "NOT_FOUND" });
       // Advance the clock only for this reservation, never for other tests' live pushes.
       const { claimGitPushDeadlines, runClaimedGitPushDeadline } =
         await import("@/server/engine/git-push-requests");
-      const now = new Date(row.deadline.getTime() + 1);
-      const [claim] = await claimGitPushDeadlines(ctx.db, { limit: 1, now, pushId: input.pushId });
+      const now = new Date(input.probeAt ?? row.deadlineAt.getTime() + 1);
+      // Reserve the simulated sweep against background workers until release.
+      const [claim] = row.deadlineClaimToken?.startsWith("e2e:")
+        ? [{ row, now }]
+        : await claimGitPushDeadlines(ctx.db, { limit: 1, now, pushId: input.pushId });
+      if (input.probeAt !== undefined) {
+        if (claim || row.sendAttempts !== 0 || row.state !== "dispatching" || row.deadlineAt <= now)
+          throw Error("Reservation did not survive release");
+        return { id: input.pushId, rearmed: true };
+      }
       if (!claim)
         throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Deadline not claimed" });
       await runClaimedGitPushDeadline(ctx.db, claim);
@@ -4094,7 +4126,8 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
           projectId: z.string().min(1),
           taskId: z.string().min(1),
           hold: z.boolean(),
-          landing: z.enum(["beforeSend", "push", "linkedRead"]).optional(),
+          chainRefund: z.boolean().optional(),
+          landing: z.enum(["beforeRefund", "beforeSend", "push", "linkedRead"]).optional(),
         })
         .strict(),
     )
@@ -4107,11 +4140,11 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         .where(and(eq(tasks.id, input.taskId), eq(tasks.projectId, input.projectId)))
         .limit(1);
       if (!task) throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
-      if (input.landing)
-        return {
-          held: input.hold,
-          pushId: setLandingHoldForE2e(task.id, input.hold, input.landing),
-        };
+      if (input.landing) {
+        const pushId = setLandingHoldForE2e(task.id, input.hold, input.landing);
+        if (input.chainRefund) setLandingHoldForE2e(task.id, true, "beforeRefund");
+        return { held: input.hold, pushId };
+      }
       setResultPublishHoldForE2e(task.id, input.hold);
       return { held: input.hold };
     }),

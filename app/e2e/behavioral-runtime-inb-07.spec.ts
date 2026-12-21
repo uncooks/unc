@@ -242,6 +242,54 @@ test("INB-F07 Ordinary publication leaves its PR unattached until addressed, ret
           const loops = await client.loop.list.query({ projectId });
           for (const row of loops.filter((row) => row.subscription?.provider === "github"))
             await client.loop.setEnabled.mutate({ loopId: row.id, enabled: false });
+          const submit = async (text: string, id: number, number = 1) => {
+            const payload = forge.prComment(text, number);
+            obj(payload.comment).id = id;
+            expect((await forge.deliver("issue_comment", payload)).status).toBe(200);
+            return async () => {
+              const view = await forge.inspect();
+              const source = view.inbox.find((row) => obj(row.payload).body === text);
+              const delivery = view.deliveries.find((row) => row.inboxId === source?.id);
+              return { delivery, mail: view.inputs.find((row) => row.deliveryId === delivery?.id) };
+            };
+          };
+          const unmatched = await submit("@unc implement another review", 9010, 2);
+          await expect
+            .poll(unmatched, { timeout: 40000 })
+            .toMatchObject({ delivery: { status: "settled", decision: "ignored", taskId: null } });
+          const gate = (action: "hold" | "rotate" | "release", claimId?: string) =>
+            client.e2e.gateForgeMail.mutate({ ...state.owner, action, claimId });
+          await gate("hold");
+          const stale = await submit("Review with stale claim", 9011);
+          const queued = {
+            mail: { taskId: task.id, drainedAt: null, claimId: expect.any(String) },
+          };
+          await expect.poll(stale, { timeout: 40000 }).toMatchObject(queued);
+          const claimId = (await stale()).mail?.claimId;
+          if (!claimId) throw Error("Queued continuation claim missing");
+          await gate("rotate", claimId);
+          await fixture.shutdownRuntime();
+          await fixture.restartRuntime();
+          await gate("release");
+          await expect.poll(stale, { timeout: 60000 }).toMatchObject({
+            delivery: { status: "settled", decision: "refused", reason: "owner_changed" },
+          });
+          await gate("hold");
+          const revoked = await submit("Review after writer removal", 9012);
+          await expect.poll(revoked, { timeout: 40000 }).toMatchObject(queued);
+          await fixture.shutdownRuntime();
+          forge.rest.setPermission(String(forge.writerId), 10);
+          await fixture.restartRuntime();
+          await gate("release");
+          await expect
+            .poll(revoked, { timeout: 60000 })
+            .toMatchObject({ delivery: { status: "settled", decision: "refused" } });
+          expect(
+            (await turns()).some((turn) =>
+              /Review with stale claim|Review after writer removal/.test(turn.input),
+            ),
+          ).toBe(false);
+          forge.rest.setPermission(String(forge.writerId), 40);
           await fixture.shutdownRuntime();
           const comment = forge.prComment(OFFLINE);
           const delivered = await forge.deliver("issue_comment", comment);

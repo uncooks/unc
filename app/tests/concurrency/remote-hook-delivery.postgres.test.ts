@@ -7645,58 +7645,131 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
+    async function signedReviewOwners() {
+      const row = await remote("a", "ra", "shared");
+      await installApp(["a"]);
+      await first.query(
+        `update account_integrations set config=jsonb_set(config,'{capabilities,permissions}',(config#>'{capabilities,permissions}') || '{"pull_requests":"write","statuses":"read","checks":"read","actions":"read"}'::jsonb) where id='installation'`,
+      );
+      const binding = await activate(row);
+      const add = async (number: number, base = baseBranch, distinct = false) => {
+        const id = ulid();
+        const artifact = randomUUID();
+        await first.db.transaction((tx) =>
+          createTaskWithLifecycle(tx, {
+            task: withTaskExecutionPolicy({
+              id,
+              projectId: "a",
+              number,
+              slug: "owner-" + number,
+              title: "PR owner",
+              content: "CI recovery",
+              kind: "regular",
+              workflowId: binding.workflowId,
+              runtimeId,
+              remoteId: "ra",
+              baseBranch: base,
+              createdBy: userId,
+              ...taskCreationPolicy({ product: "code" }),
+            }),
+            commandId: "create:" + id,
+            ingress: "browser",
+            receipt: { scope: "project", scopeId: "a" },
+            beforeLifecycleEvent: async (ownerTx) => {
+              await insertPrProof(ownerTx, id, "a", artifact, headSha);
+              await ownerTx
+                .update(artifacts)
+                .set({
+                  projectId: "a",
+                  ...(distinct
+                    ? { prNumber: number, prUrl: row.target.repoUrl + "/pull/" + number }
+                    : {}),
+                  refData: {
+                    headSha,
+                    headBranch,
+                    providerTargetBranch: base,
+                    providerId: distinct ? String(1000 + number) : "987",
+                    repository: { provider: "github", host: "github.com", forgeRepoId: repoId },
+                  },
+                })
+                .where(eq(artifacts.id, artifact));
+            },
+          }),
+        );
+        return id;
+      };
+
+      return { row, add };
+    }
+    it("machine signed base push commits 128 urgent requests then resumes the original suffix", async () => {
+      const { add } = await signedReviewOwners();
+      const owners: string[] = [];
+      for (let n = 1; n <= 129; n++) owners.push(await add(n, baseBranch, true));
+      await add(130, "other-base", true);
+      consumer = createForgeRemoteIngress({ stageVerified: (_, d) => Promise.resolve(d.binding) });
+      const send = () =>
+        signedNative(
+          "busy-base",
+          {
+            repository: itemRepo,
+            sender: actor,
+            ref: "refs/heads/" + baseBranch,
+            after: "c".repeat(40),
+            before: "1".repeat(40),
+          },
+          42,
+          "push",
+        );
+      const measured = instrumentPostgresPool(first.db.$client);
+      try {
+        measured.start();
+        const started = performance.now();
+        expect((await send()).status).toBe(200);
+        measured.stop();
+        console.info("base push admission", {
+          statements: measured.queries.length,
+          elapsed: performance.now() - started,
+        });
+        expect(measured.checkouts).toHaveLength(1);
+        expect(measured.queries.filter((q) => /^begin/i.test(q.sql))).toHaveLength(1);
+        expect(measured.queries.at(-1)?.sql.toLowerCase()).toContain("commit");
+      } finally {
+        measured.restore();
+      }
+      const fact = async () =>
+        must(
+          (
+            await first.query<{ recipients: { taskId: string }[]; done: string | null }>(
+              "select access_target#>'{frozen,machine,recipients}' recipients,access_target#>>'{frozen,completion,kind}' done from integration_inbox where connection_key='forge_staged_fact:v1'",
+            )
+          )[0],
+          "frozen push",
+        );
+      const work = () =>
+        first.query<{ task_id: string; version: string }>(
+          "select i.task_id,d.xmin::text as version from integration_inbox i join integration_inbox_deliveries d on d.inbox_id=i.id where i.connection_key='forge_machine:request:v1' and d.status='pending' and d.due_at is not null order by i.task_id",
+        );
+      owners.sort();
+      expect((await fact()).recipients.map((r) => r.taskId)).toEqual(owners);
+      await recoverMachineFacts(first.db);
+      const batch = await work();
+      expect(batch.map((r) => r.task_id)).toEqual(owners.slice(0, 128));
+      expect(await fact()).toMatchObject({ done: null, recipients: [{ taskId: owners[128] }] });
+      await add(131, baseBranch, true);
+      expect((await send()).status).toBe(200);
+      await recoverMachineFacts(second.db);
+      expect((await fact()).done).toBe("handed_off");
+      const all = await work();
+      expect(all.map((r) => r.task_id)).toEqual(owners);
+      expect(all.slice(0, 128)).toEqual(batch);
+      expect((await send()).status).toBe(200);
+      await recoverMachineFacts(first.db);
+      expect(await work()).toEqual(all);
+    }, 120000);
     it.each(["direct", "installation", "pr"] as const)(
       "machine signed %s freezes two B owners and rolls back interrupted fanout",
       async (firstCopy) => {
-        const row = await remote("a", "ra", "shared");
-        await installApp(["a"]);
-        await first.query(
-          `update account_integrations set config=jsonb_set(config,'{capabilities,permissions}',(config#>'{capabilities,permissions}') || '{"pull_requests":"write","statuses":"read","checks":"read","actions":"read"}'::jsonb) where id='installation'`,
-        );
-        const binding = await activate(row);
-        const add = async (number: number) => {
-          const id = ulid();
-          const artifact = randomUUID();
-          await first.db.transaction((tx) =>
-            createTaskWithLifecycle(tx, {
-              task: withTaskExecutionPolicy({
-                id,
-                projectId: "a",
-                number,
-                slug: "owner-" + number,
-                title: "PR owner",
-                content: "CI recovery",
-                kind: "regular",
-                workflowId: binding.workflowId,
-                runtimeId,
-                remoteId: "ra",
-                baseBranch,
-                createdBy: userId,
-                ...taskCreationPolicy({ product: "code" }),
-              }),
-              commandId: "create:" + id,
-              ingress: "browser",
-              receipt: { scope: "project", scopeId: "a" },
-              beforeLifecycleEvent: async (ownerTx) => {
-                await insertPrProof(ownerTx, id, "a", artifact, headSha);
-                await ownerTx
-                  .update(artifacts)
-                  .set({
-                    projectId: "a",
-                    refData: {
-                      headSha,
-                      headBranch,
-                      providerTargetBranch: baseBranch,
-                      providerId: "987",
-                      repository: { provider: "github", host: "github.com", forgeRepoId: repoId },
-                    },
-                  })
-                  .where(eq(artifacts.id, artifact));
-              },
-            }),
-          );
-          return id;
-        };
+        const { row, add } = await signedReviewOwners();
         const owners = [await add(1), await add(2)];
         const original = createForgeRemoteIngress({
           stageVerified: (_, d) => Promise.resolve(d.binding),

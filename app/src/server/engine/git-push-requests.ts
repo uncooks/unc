@@ -1225,6 +1225,54 @@ async function replacementOwnerMatches(
   return gitPushOwnerMatches(tx, row, true, settlement ? { sshCheckoutOnly: true } : undefined);
 }
 
+// Only a reservation live when validation acquired the task may receive a
+// new window. Compare database timestamps without rounding through JS.
+function liveAtValidationAdmission(roundId?: string) {
+  return sql`exists(select 1 from validation_rounds v join task_effects e
+    on e.task_id=v.task_id and e.target=v.attempt_id
+    where e.id=${gitPushRequests.ownerEffectId} and e.effect_kind='result_publish'
+    and v.task_id=${gitPushRequests.taskId} and v.opened_at < ${gitPushRequests.deadlineAt}
+    and ${roundId ? sql`v.id=${roundId}` : sql`v.status='running'`})`;
+}
+
+function renewedWindow(row: GitPushRequestRow, now?: Date) {
+  const budget = row.timeoutSeconds + DEADLINE_SLACK_SECONDS;
+  return {
+    deadlineAt: now
+      ? new Date(now.getTime() + budget * 1000)
+      : sql`clock_timestamp()+${budget}*interval '1 second'`,
+    deadlineClaimToken: null,
+    deadlineClaimUntil: null,
+  };
+}
+
+/** Under the task fence after PASS/unavailability or a proven first-send refund. */
+export async function renewReleasedPush(tx: Tx, taskId: string, roundId: string, pushId?: string) {
+  const [row] = await tx
+    .select()
+    .from(gitPushRequests)
+    .where(
+      and(
+        eq(gitPushRequests.taskId, taskId),
+        eq(gitPushRequests.origin, "publication"),
+        eq(gitPushRequests.state, "dispatching"),
+        eq(gitPushRequests.sendAttempts, 0),
+        pushId ? eq(gitPushRequests.id, pushId) : undefined,
+        liveAtValidationAdmission(roundId),
+      ),
+    )
+    .for("update");
+  if (
+    !row?.command?.pinned ||
+    !pinnedFence(row) ||
+    row.linkChangePending ||
+    !(await latestRequest(tx, row)) ||
+    !(await replacementOwnerMatches(tx, row, true))
+  )
+    return;
+  await tx.update(gitPushRequests).set(renewedWindow(row)).where(eq(gitPushRequests.id, row.id));
+}
+
 async function setRowState(
   db: AppDbOrTx,
   row: GitPushRequestRow,
@@ -2151,10 +2199,21 @@ async function driveGitPushInner(
     }
   } catch (error) {
     // Refund only the invocation whose frozen row still matches this observation.
+    const refusedRound =
+      error instanceof PublicationValidationPending && counted.sendAttempts === 1
+        ? error.roundId
+        : undefined;
+    if (refusedRound) await landingHoldForE2e(row.taskId, row.id, "beforeRefund");
     const refundSend = () =>
       withDbRetry(
         () =>
           db.transaction(async (tx) => {
+            if (refusedRound)
+              await tx
+                .select({ id: tasks.id })
+                .from(tasks)
+                .where(eq(tasks.id, row.taskId))
+                .for(TASK_ROW_LOCK);
             const [current] = await tx
               .select()
               .from(gitPushRequests)
@@ -2185,6 +2244,7 @@ async function driveGitPushInner(
                   eq(gitPushRequests.sendAttempts, counted.sendAttempts),
                 ),
               );
+            if (refusedRound) await renewReleasedPush(tx, row.taskId, refusedRound, current.id);
           }),
         { extraRetryableCodes: new Set(["55P03"]), ...LOCK_TIMEOUT_CONTENTION_RETRY },
       ).catch((refundError: Error) => {
@@ -2533,24 +2593,19 @@ export async function settleGitPush(
           (await latestRequest(ownerTx, candidate)) &&
           (await replacementOwnerMatches(ownerTx, candidate, true, "validationHold"))
         ) {
-          const budget = candidate.timeoutSeconds + DEADLINE_SLACK_SECONDS;
-          await ownerTx
+          const [renewed] = await ownerTx
             .update(gitPushRequests)
-            .set({
-              deadlineAt: input.now
-                ? new Date(input.now.getTime() + budget * 1000)
-                : dbNowPlus(sql`(${budget} * interval '1 second')`),
-              deadlineClaimToken: null,
-              deadlineClaimUntil: null,
-            })
+            .set(renewedWindow(candidate, input.now))
             .where(
               and(
                 eq(gitPushRequests.id, candidate.id),
                 eq(gitPushRequests.deadlineClaimToken, input.deadlineClaimToken),
                 lte(gitPushRequests.deadlineAt, input.now ?? dbNow()),
+                liveAtValidationAdmission(),
               ),
-            );
-          return { value: { settled: false, ownerEffectId: null }, sources: [] };
+            )
+            .returning({ id: gitPushRequests.id });
+          if (renewed) return { value: { settled: false, ownerEffectId: null }, sources: [] };
         }
         const pinnedOwner =
           !evidenceOnly &&

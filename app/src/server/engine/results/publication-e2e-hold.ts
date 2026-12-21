@@ -1,6 +1,6 @@
 import { e2eFixturesEnabled } from "@/lib/e2e-mode";
 
-type Checkpoint = "beforeSend" | "push" | "linkedRead";
+type Checkpoint = "beforeRefund" | "beforeSend" | "push" | "linkedRead";
 interface LandingGate {
   checkpoint: Checkpoint;
   release: PromiseWithResolvers<undefined>;

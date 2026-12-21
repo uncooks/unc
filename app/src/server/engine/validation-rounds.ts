@@ -34,6 +34,7 @@ import { readLifecycleOwnerIds } from "@/server/engine/task-owner-state";
 import { strandedRepairEpisodeValues } from "@/server/scheduler/stranded-retry";
 import { assertChatRoutingActive } from "@/server/engine/chat-routing-context";
 import { requestTaskDispatch } from "@/server/engine/scheduler-dispatch";
+import { renewReleasedPush } from "./git-push-requests";
 import { dbNow } from "@/server/db/sql-clock";
 import type { RuntimeStageResult } from "@/server/scheduler/types";
 import {
@@ -2504,6 +2505,7 @@ export async function openRound(
         if (createdOwnerTaskIds.has(task.id)) sources.add("agents");
         await tx.insert(validationRounds).values({
           repairDueAt: dbNow(),
+          ...(input.target.kind === "result" && { openedAt: sql`clock_timestamp()` }),
           id: roundId,
           projectId: task.projectId,
           taskId: task.id,
@@ -4015,7 +4017,8 @@ async function projectRoundTerminal(
     await bumpResultCards(tx, round.attemptId);
     // The round released the Result without a verdict. It still owes its pull
     // request, which plain Accept waits for — unless the round failed the task.
-    if (round.resultId !== null && options.releaseForPublication)
+    if (round.resultId !== null && options.releaseForPublication) {
+      await renewReleasedPush(tx, round.taskId, round.id);
       await armResultPublicationRequested(tx, {
         taskId: round.taskId,
         resultId: round.resultId,
@@ -4035,6 +4038,7 @@ async function projectRoundTerminal(
           activeResultValidationRoundId: null,
         },
       });
+    }
   }
   return { task, transitionId: lifecycle.event.id };
 }
@@ -4326,6 +4330,7 @@ async function projectSettledTarget(
   if (!lifecycle.applied) throw new McpToolError("validation round Result target is stale");
 
   if (!failed && round.resultId !== null && round.attemptId !== null) {
+    await renewReleasedPush(tx, round.taskId, round.id);
     await armResultPublicationRequested(tx, {
       taskId: round.taskId,
       resultId: round.resultId,

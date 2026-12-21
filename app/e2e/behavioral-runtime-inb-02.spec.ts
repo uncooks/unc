@@ -47,11 +47,29 @@ const obj = (value: JsonValue | undefined): JsonObject => {
   return value;
 };
 
-for (const variant of ["release", "external", "beforeSend", "receipt", "refusal"] as const) {
+for (const variant of [
+  "release",
+  "external",
+  "beforeSend",
+  "releaseFirst",
+  "refundLast",
+  "cancel",
+  "expired",
+  "receipt",
+  "refusal",
+] as const) {
   const externalMove = variant === "external";
   const refusal = variant === "refusal";
   const holdReport = variant === "receipt" || refusal;
-  const pushRace = variant === "beforeSend" || holdReport;
+  const order =
+    variant === "releaseFirst" ||
+    variant === "refundLast" ||
+    variant === "cancel" ||
+    variant === "expired"
+      ? variant
+      : undefined;
+  const beforeSend = variant === "beforeSend" || !!order;
+  const pushRace = beforeSend || holdReport;
   test(
     pushRace
       ? `INB-F02 Linked Result validation during GitPush: ${variant}`
@@ -437,7 +455,7 @@ for (const variant of ["release", "external", "beforeSend", "receipt", "refusal"
                         resume.resolve(undefined);
                       },
                     }
-                  : variant === "beforeSend"
+                  : beforeSend
                     ? "beforeSend"
                     : "linkedRead",
               );
@@ -524,9 +542,27 @@ for (const variant of ["release", "external", "beforeSend", "receipt", "refusal"
                     { timeout: 180000 },
                   )
                   .toBe(true);
-                ({ effectId, pushId } = await publication.retry(pushRace ? checkPush : undefined));
+                ({ effectId, pushId } = await publication.retry(
+                  pushRace ? checkPush : undefined,
+                  order,
+                ));
               } finally {
                 await publication.hold(false);
+                if (order) {
+                  await client.e2e.setResultPublishHold.mutate({
+                    ...state.owner,
+                    landing: "beforeRefund",
+                    hold: false,
+                  });
+                  await client.e2e.setResultPublishHold.mutate({ ...state.owner, hold: false });
+                }
+              }
+              if (order === "expired") {
+                expect((await readPush()).pushes).toMatchObject([
+                  { id: pushId, state: "failed", sendAttempts: 0 },
+                ]);
+                expect(provider.receivePackAttempts).toHaveLength(0);
+                return;
               }
               const published = await client.e2e.dispatchTaskEffects.mutate({
                 ...state.owner,
@@ -561,7 +597,7 @@ for (const variant of ["release", "external", "beforeSend", "receipt", "refusal"
                 provider.assertNoErrors();
                 return;
               }
-              if (variant === "beforeSend") {
+              if (beforeSend) {
                 expect(published).toMatchObject([{ id: effectId, retryAttempts: 0 }]);
                 const { events } = await client.e2e.inspectForge.query({ projectId });
                 expect(

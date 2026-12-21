@@ -85,6 +85,7 @@ import {
   taskEffects,
   taskResults,
   taskStates,
+  validationRounds,
   tasks,
 } from "@/server/db/schema";
 import { lockProjectArtifactSerial } from "@/server/artifacts/project-serial";
@@ -404,8 +405,19 @@ async function dispatchOwnerOrWait(
   if (
     (await loadCurrentPublishCheckout(tx, effect, payload, "designation"))?.attempt
       .validationStanding === "running"
-  )
-    throw new PublicationValidationPending();
+  ) {
+    const [round] = await tx
+      .select({ id: validationRounds.id })
+      .from(validationRounds)
+      .where(
+        and(
+          eq(validationRounds.taskId, effect.taskId),
+          eq(validationRounds.attemptId, effect.target),
+          eq(validationRounds.status, "running"),
+        ),
+      );
+    throw new PublicationValidationPending(round?.id);
+  }
   return null;
 }
 
@@ -419,7 +431,11 @@ async function requireDispatchOwner(
   throw new PublicationOwnerStaleError("Result publication owner is stale");
 }
 
-export class PublicationValidationPending extends Error {}
+export class PublicationValidationPending extends Error {
+  constructor(readonly roundId?: string) {
+    super();
+  }
+}
 
 /** Provider create evidence survives stage checkpoints and effect re-arming. */
 function hasCreateEvidence(effect: TaskEffectRow): boolean {

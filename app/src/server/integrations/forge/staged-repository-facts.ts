@@ -366,6 +366,8 @@ async function stagedForgeFactMatchesTaskPin(
   return liveTarget(tx, target);
 }
 
+const machineBatchSize = 128;
+
 /** @public Unmounted DB-only handoff. Applying downstream state and settling the fact share a commit. */
 export async function handoffStagedForgeRepositoryFact(
   tx: Tx,
@@ -377,7 +379,7 @@ export async function handoffStagedForgeRepositoryFact(
     frozen: FrozenFact;
     payload: z.infer<typeof forgePayloadSchema>;
   }) => Promise<void>,
-  options: { taskId?: string } = {},
+  options: { taskId?: string; machineBatch?: boolean } = {},
 ): Promise<boolean> {
   await lockProjectCoverage(tx, ref.accountId, [ref.projectId]);
   await lockForgeRemoteTargets(tx, [ref]);
@@ -410,6 +412,20 @@ export async function handoffStagedForgeRepositoryFact(
   )
     return false;
   await apply({ tx, id: row.id, frozen, payload: forgePayloadSchema.parse(row.payload) });
+  // Commit progress with the corresponding urgent requests. Keep the final
+  // batch intact as the completed fact's transactional evidence.
+  if (
+    options.machineBatch &&
+    frozen.machine &&
+    frozen.machine.recipients.length > machineBatchSize
+  ) {
+    frozen.machine.recipients.splice(0, machineBatchSize);
+    await tx
+      .update(inbox)
+      .set({ accessTarget: { ...row.accessTarget, frozen } })
+      .where(eq(inbox.id, row.id));
+    return true;
+  }
   await tx
     .update(inbox)
     .set({
@@ -749,7 +765,8 @@ async function freezeRecipients(
             pipelineBinding: { id: pipelineId, mr: bound.number, requestId: bound.requestId },
           }),
       });
-    if (recipients.length > 128) throw Error("Machine fact fanout limit");
+    if (recipients.length > machineBatchSize && !branches.size)
+      throw Error("Machine fact fanout limit");
   }
   return recipients;
 }
@@ -801,10 +818,10 @@ export async function recoverMachineFacts(db: AppDb, id?: string) {
         return;
       }
       if (m?.state !== "admitted") return;
-      // Resolve the entire frozen set before any enqueue. Reader loss does
+      // Resolve the entire frozen batch before any enqueue. Reader loss does
       // not revoke ownership; keep the admitted fact for a later scan.
       const ready: { r: (typeof m.recipients)[number]; owner: PinnedOwner }[] = [];
-      for (const r of m.recipients) {
+      for (const r of m.recipients.slice(0, machineBatchSize)) {
         const {
           owners: [owner],
           liveWitness,
@@ -911,6 +928,7 @@ export async function recoverMachineFacts(db: AppDb, id?: string) {
               });
           }
         },
+        { machineBatch: true },
       );
       await publish();
     });

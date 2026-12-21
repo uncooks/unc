@@ -630,6 +630,53 @@ export const forgeE2eProcedures = {
       });
       return { userId };
     }),
+  gateForgeMail: protectedProcedure
+    .input(
+      projectInput.extend({
+        taskId: z.string(),
+        action: z.enum(["hold", "rotate", "release"]),
+        claimId: z.uuid().optional(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      assertForgeE2eGate();
+      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const [task] = await ctx.db
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(and(eq(tasks.id, input.taskId), eq(tasks.projectId, input.projectId)));
+      if (!task) throw new TRPCError({ code: "NOT_FOUND" });
+      if (input.action === "rotate" && input.claimId) {
+        const changed = await ctx.db
+          .update(taskSubscriptions)
+          .set({ generation: sql`${taskSubscriptions.generation}+1` })
+          .where(
+            and(
+              eq(taskSubscriptions.taskId, task.id),
+              eq(taskSubscriptions.id, input.claimId),
+              eq(taskSubscriptions.status, "open"),
+            ),
+          )
+          .returning({ id: taskSubscriptions.id });
+        if (!changed.length) throw Error("Missing open claim");
+        return;
+      }
+      const { holdForgeMailForE2e } = await import("@/server/integrations/routing/owed-input");
+      holdForgeMailForE2e(task.id, input.action === "hold");
+      if (input.action === "release") {
+        await ctx.db
+          .update(taskInputMailbox)
+          .set({ dueAt: sql`clock_timestamp()` })
+          .where(
+            and(
+              eq(taskInputMailbox.taskId, task.id),
+              isNull(taskInputMailbox.drainedAt),
+              sql`${taskInputMailbox.presentation}->'obligation' is not null`,
+            ),
+          );
+        wakeDueWorkJobs(["staged-forge-mailbox"]);
+      }
+    }),
   inspectForge: protectedProcedure.input(projectInput).query(async ({ ctx, input }) => {
     assertForgeE2eGate();
     const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
@@ -766,7 +813,15 @@ export const forgeE2eProcedures = {
         : [],
       inputs: ids.length
         ? await ctx.db
-            .select({ taskId: taskInputMailbox.taskId, message: taskInputMailbox.payload })
+            .select({
+              taskId: taskInputMailbox.taskId,
+              message: taskInputMailbox.payload,
+              deliveryId: taskInputMailbox.deliveryId,
+              drainedAt: taskInputMailbox.drainedAt,
+              claimId: sql<
+                string | null
+              >`${taskInputMailbox.presentation}#>>'{obligation,claim,id}'`,
+            })
             .from(taskInputMailbox)
             .where(inArray(taskInputMailbox.taskId, ids))
         : [],
