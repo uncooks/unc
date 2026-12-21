@@ -2429,7 +2429,7 @@ async function executeReservedMemberMerge(
     await db.transaction((tx) =>
       lockPinnedPublication(tx, pin.fence, {
         usePostLockClock: true,
-        memberStatusRead: status.state !== "merged",
+        memberStatusRead: status.state !== "merged" ? "response" : undefined,
       }),
     );
   } catch (error) {

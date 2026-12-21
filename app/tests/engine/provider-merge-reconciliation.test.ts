@@ -138,6 +138,7 @@ import {
 import {
   handleProviderMergeReconcileEffect,
   loadCurrentPublicationIntent,
+  settleMemberMergeFromProviderReview,
 } from "@/server/engine/results/provider-merge-reconciliation";
 import { ingestProviderTerminalEvent } from "@/server/engine/results/provider-terminal";
 import { readTaskExecutionRepository } from "@/server/git/task-repository";
@@ -8403,9 +8404,14 @@ describe("member merge effect admission and recovery", () => {
     },
   );
 
-  it.each(["ambiguous", "dispatched"] as const)(
-    "keeps a winning merge receipt over a delayed open status response (%s)",
-    async (mutation) => {
+  it.each([
+    ["ambiguous", "reconciling"],
+    ["dispatched", "reconciling"],
+    ["ambiguous", "committed"],
+    ["dispatched", "committed"],
+  ] as const)(
+    "keeps a winning merge receipt over a delayed open status response (%s, %s)",
+    async (mutation, handoff) => {
       const { db, pglite } = await createTestDatabase();
       try {
         const f = await seedPublishedResult(db, 1118);
@@ -8432,6 +8438,28 @@ describe("member merge effect admission and recovery", () => {
           expect(await memberCommand(db, f.attempt.attemptId)).toMatchObject({
             state: "reconciling",
           });
+          if (handoff === "committed") {
+            const [review] = await db
+              .select()
+              .from(resultReviews)
+              .where(eq(resultReviews.attemptId, f.attempt.attemptId));
+            if (!review?.acceptedHeadSha || !review.goalMergeSha)
+              throw new Error("Missing merge review");
+            expect(
+              await settleMemberMergeFromProviderReview(db, {
+                command: first.command,
+                reviewId: review.id,
+                fallback: {
+                  acceptedHeadSha: review.acceptedHeadSha,
+                  mergeSha: review.goalMergeSha,
+                },
+              }),
+            ).toBe("committed");
+            expect(await memberCommand(db, f.attempt.attemptId)).toMatchObject({
+              state: "committed",
+              reviewId: review.id,
+            });
+          }
           return open;
         });
         vi.mocked(pinnedProvider).mockReturnValue({
