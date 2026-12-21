@@ -4579,24 +4579,55 @@ describe("ask_child parent-to-child questions", () => {
       return planId;
     }
 
+    /** A goalie's direct child, or a collab's admitted linked child, with a worker. */
+    async function parentWithChild(db: TestDb, parentKind: "goalie" | "collab") {
+      if (parentKind === "goalie") {
+        const { goal, child } = await goalWithDirectChild(db, {
+          childPlanning: true,
+          childCoordState: "idle",
+          childWithWorker: true,
+        });
+        return {
+          parent: goal,
+          child,
+          admission: null,
+          parentSession: goalieSession(goal),
+          childSession: childCoordSession(goal, child),
+          childRef: formatTaskRef(goal.projectSlug, child.taskNumber),
+        };
+      }
+      const { parent, child, admission } = await linkedFixture(db, false, true, true);
+      return {
+        parent,
+        child,
+        admission,
+        parentSession: collabSession(parent),
+        childSession: buildMcpSession(child, "coordinator", {
+          contentParentTaskId: parent.taskId,
+        }),
+        childRef: formatTaskRef(child.projectSlug, child.taskNumber),
+      };
+    }
+
     /**
-     * A goal child executing its Plan with open work, in Result review under a live
-     * round with a decided finding, or parked dormant in review. Its replacement Plan
-     * needs approval.
+     * A child executing its Plan with open work, in Result review under a live round
+     * with a decided finding, or parked dormant in review. Its replacement Plan needs
+     * approval.
      */
-    async function goalChildWithPlan(db: TestDb, fixture: "executing" | "review" | "dormant") {
-      const { goal, child } = await goalWithDirectChild(db, {
-        childPlanning: true,
-        childCoordState: "idle",
-        childWithWorker: true,
-      });
+    async function childWithPlan(
+      db: TestDb,
+      parentKind: "goalie" | "collab",
+      fixture: "executing" | "review" | "dormant",
+    ) {
+      const pair = await parentWithChild(db, parentKind);
+      const { child } = pair;
       const worker = child.worker;
       if (!worker) throw new Error("child worker missing");
       const planId = await executeApprovedPlan(db, child.taskId);
       await updateTaskPolicy(db, child.taskId, { requirePlanApproval: true });
       const open =
         fixture === "executing"
-          ? await seedExecutingWork(db, goal, child, worker.id, planId)
+          ? await seedExecutingWork(db, pair.childSession, child, worker.id, planId)
           : null;
       const submitted =
         fixture === "executing" ? null : await seedSubmittedGoalChildResult(db, child.taskId);
@@ -4655,22 +4686,29 @@ describe("ask_child parent-to-child questions", () => {
               proposal: "Keep the owner choice open",
             })
           : null;
-      return { goal, child, planId, submitted, round, finding, open };
+      return { ...pair, planId, submitted, round, finding, open };
     }
 
     /** An open user question, coordinator todo and worker assignment on an executing child. */
     async function seedExecutingWork(
       db: TestDb,
-      goal: ScaffoldResult,
+      session: ResolvedMcpSession,
       child: ScaffoldResult,
       workerId: number,
       planId: string,
     ) {
-      const session = childCoordSession(goal, child);
       const question = await mcpAskUser(db, session, {
         user: "testuser",
         questions: [{ content: "Which index?" }],
       });
+      await flushBackgroundWork();
+      // The parent holds an open mirror and its notice of the child's question.
+      expect(
+        await db
+          .select({ kind: pendingAgentInputs.kind })
+          .from(pendingAgentInputs)
+          .where(eq(pendingAgentInputs.refId, `goal-child-question:${question.todoId}`)),
+      ).toEqual([{ kind: "goal_child_notice" }]);
       const step = await mcpCreateTodo(db, session, { content: "Old plan step" });
       const assignmentId = ulid();
       await db.insert(todos).values({
@@ -4758,24 +4796,41 @@ describe("ask_child parent-to-child questions", () => {
       );
     }
 
-    it.each(["executing", "review", "dormant"] as const)(
-      "returns a goalie's %s child to planning and delivers the question in one call",
-      async (fixture) => {
+    it.each(
+      (["goalie", "collab"] as const).flatMap((parentKind) =>
+        (["executing", "review", "dormant"] as const).map(
+          (fixture) => [parentKind, fixture] as const,
+        ),
+      ),
+    )(
+      "returns a %s parent's %s child to planning and delivers the question in one call",
+      async (parentKind, fixture) => {
         const { db, pglite } = await createTestDatabase();
         try {
-          const { goal, child, planId, submitted, round, finding, open } = await goalChildWithPlan(
-            db,
-            fixture,
-          );
-          const parentRef = formatTaskRef(goal.projectSlug, goal.taskNumber);
+          const {
+            parent,
+            child,
+            admission,
+            parentSession,
+            childSession,
+            childRef,
+            planId,
+            submitted,
+            round,
+            finding,
+            open,
+          } = await childWithPlan(db, parentKind, fixture);
+          const parentRef = formatTaskRef(parent.projectSlug, parent.taskNumber);
           const content = "Split the migration into two steps before the backfill.";
-          const asked = await mcpAskChild(db, goalieSession(goal), {
-            ref: formatTaskRef(goal.projectSlug, child.taskNumber),
+          const asked = await mcpAskChild(db, parentSession, {
+            ref: childRef,
             content,
             return_to_planning: true,
           });
           await flushBackgroundWork();
-          const { mirror } = await askChildPair(db, goal.taskId, asked.id);
+          const { source, mirror } = await askChildPair(db, parent.taskId, asked.id);
+          expect(source.childAdmissionId).toBe(admission?.id ?? null);
+          expect(mirror.childAdmissionId).toBe(admission?.id ?? null);
           expect(await resolveTaskState(db, child.taskId)).toMatchObject({
             phase: "plan",
             currentPlanId: planId,
@@ -4798,8 +4853,8 @@ describe("ask_child parent-to-child questions", () => {
               type: "TaskReplanningRequested",
               planId,
               parentRequest: {
-                parentTaskId: goal.taskId,
-                agentId: goal.coordinator.id,
+                parentTaskId: parent.taskId,
+                agentId: parent.coordinator.id,
                 questionTodoId: mirror.id,
               },
             },
@@ -4820,6 +4875,11 @@ describe("ask_child parent-to-child questions", () => {
             .from(pendingAgentInputs)
             .where(eq(pendingAgentInputs.targetAgentId, child.coordinator.id))
             .orderBy(pendingAgentInputs.createdAt, pendingAgentInputs.id);
+          expect(queued[0]?.notificationId).toBe(
+            admission
+              ? `child-admission:${admission.id}:ask-child:${mirror.id}`
+              : `ask-child:${mirror.id}`,
+          );
           expect(queued.map((row) => [row.kind, row.payload])).toEqual([
             [
               "question",
@@ -4844,6 +4904,21 @@ describe("ask_child parent-to-child questions", () => {
             expect(
               (await db.select().from(todos).where(eq(todos.id, open.assignmentId)))[0],
             ).toMatchObject({ completed: false, resolution: null });
+            // The parent's mirror of the cancelled user question closes with it.
+            expect(
+              await db
+                .select({ completed: todos.completed, resolution: todos.resolution })
+                .from(todos)
+                .where(
+                  and(eq(todos.taskId, parent.taskId), eq(todos.linkedTodoId, open.questionId)),
+                ),
+            ).toEqual([{ completed: true, resolution: "cancelled: source question completed" }]);
+            expect(
+              await db
+                .select({ id: pendingAgentInputs.id })
+                .from(pendingAgentInputs)
+                .where(eq(pendingAgentInputs.refId, `goal-child-question:${open.questionId}`)),
+            ).toEqual([]);
             expect(
               (
                 await db
@@ -4871,7 +4946,7 @@ describe("ask_child parent-to-child questions", () => {
               expect.objectContaining({
                 decision: "changes_requested",
                 actorUserId: null,
-                goalieAgentId: goal.coordinator.id,
+                goalieAgentId: parent.coordinator.id,
                 feedback: content,
                 actionEventId: requested?.id,
               }),
@@ -4906,9 +4981,9 @@ describe("ask_child parent-to-child questions", () => {
             ).toMatchObject({ intentionalStopAt: null, stopReason: null });
           }
 
-          const session = childCoordSession(goal, child);
+          const session = childSession;
           await answerChildAndPropagate(db, session, child.taskId, mirror, "Will do.");
-          expect((await askChildPair(db, goal.taskId, asked.id)).source).toMatchObject({
+          expect((await askChildPair(db, parent.taskId, asked.id)).source).toMatchObject({
             completed: true,
             resolution: "Will do.",
           });
@@ -4916,60 +4991,12 @@ describe("ask_child parent-to-child questions", () => {
             commandId: ulid(),
             currentPlanId: planId,
           });
-          await expectHeldForParentApproval(db, child.taskId, replacement, goal.taskId);
+          await expectHeldForParentApproval(db, child.taskId, replacement, parent.taskId);
         } finally {
           await destroyTestDatabase(pglite);
         }
       },
     );
-
-    it("returns a collab's linked child to planning; the child answers and submits a replacement Plan", async () => {
-      const { db, pglite } = await createTestDatabase();
-      try {
-        const { parent, child, admission } = await linkedFixture(db, false, true);
-        const planId = await executeApprovedPlan(db, child.taskId);
-        await updateTaskPolicy(db, child.taskId, { requirePlanApproval: true });
-        const parentRef = formatTaskRef(parent.projectSlug, parent.taskNumber);
-        const asked = await mcpAskChild(db, collabSession(parent), {
-          ref: formatTaskRef(child.projectSlug, child.taskNumber),
-          content: "Target the v3 API instead.",
-          return_to_planning: true,
-        });
-        await flushBackgroundWork();
-        const { source, mirror } = await askChildPair(db, parent.taskId, asked.id);
-        expect(source.childAdmissionId).toBe(admission.id);
-        expect(mirror.childAdmissionId).toBe(admission.id);
-        expect(await resolveTaskState(db, child.taskId)).toMatchObject({ phase: "plan" });
-        expect((await db.select().from(plans).where(eq(plans.id, planId)))[0]?.approvalStatus).toBe(
-          "rejected",
-        );
-        const inputs = await childInputs(db, child.coordinator.id);
-        expect(inputs.map((row) => row.kind)).toEqual(["question", "replanning_notice"]);
-        expect(inputs[0]?.notificationId).toBe(
-          `child-admission:${admission.id}:ask-child:${mirror.id}`,
-        );
-        expect(inputs[1]?.payload).toBe(
-          formatParentReplanningRequest(parentRef, mirror.seq, 0, 0, false),
-        );
-
-        const session = buildMcpSession(child, "coordinator", {
-          contentParentTaskId: parent.taskId,
-        });
-        await answerChildAndPropagate(db, session, child.taskId, mirror, "Switching to v3.");
-        expect((await askChildPair(db, parent.taskId, asked.id)).source).toMatchObject({
-          completed: true,
-          resolution: "Switching to v3.",
-        });
-        const replacement = await mcpSubmitPlan(db, session, "Use the v3 API", {
-          commandId: ulid(),
-          currentPlanId: planId,
-        });
-        expect(replacement.planId).not.toBe(planId);
-        await expectHeldForParentApproval(db, child.taskId, replacement, parent.taskId);
-      } finally {
-        await destroyTestDatabase(pglite);
-      }
-    });
 
     it("returns a reopened follow-up child to planning its first Plan in the same cycle", async () => {
       const { db, pglite } = await createTestDatabase();
@@ -5115,7 +5142,7 @@ describe("ask_child parent-to-child questions", () => {
       try {
         const { goal, child } =
           fixture === "reserved"
-            ? await goalChildWithPlan(db, "review").then(async (seeded) => {
+            ? await childWithPlan(db, "goalie", "review").then(async (seeded) => {
                 if (!seeded.submitted) throw new Error("submitted attempt missing");
                 await db.insert(resultReviews).values({
                   id: ulid(),
@@ -5124,14 +5151,14 @@ describe("ask_child parent-to-child questions", () => {
                   taskId: seeded.child.taskId,
                   projectId: seeded.child.projectId,
                   decision: "accept",
-                  goalieAgentId: seeded.goal.coordinator.id,
+                  goalieAgentId: seeded.parent.coordinator.id,
                   ingress: "mcp_agent",
                   commandId: "reserved-review",
                   requestHash: "a".repeat(64),
                   actionRevision: 1,
                   state: "pending",
                 });
-                return seeded;
+                return { goal: seeded.parent, child: seeded.child };
               })
             : await goalWithDirectChild(db, {
                 childPlanning: fixture === "planning",

@@ -2,6 +2,7 @@ import { recordHumanTaskAction } from "@/server/engine/task-participants";
 import { readTaskLifecycleState } from "@/server/engine/task-lifecycle-state";
 import { withReviewExitPrelockRetry } from "@/server/engine/review";
 import { buildPendingUserQuestionClosure } from "@/server/engine/plan-owner-closures";
+import { settleGoalQuestionInput } from "@/server/engine/goal-child-input-settlement";
 import { buildSystemInputPayload } from "@/server/engine/system-input-payload";
 import { DORMANCY_PARK_STOP_REASON } from "@/server/engine/dormancy-wake";
 import {
@@ -14,7 +15,7 @@ import { withNotificationPublicationTransaction } from "@/server/notifications/n
 import { enclosedValidationEntityPublication } from "@/server/engine/validation-entity-publication";
 import type { TaskEntityDependencySource } from "@/server/task-state/entity-dependencies";
 import { insertTaskEventRowIfAbsent, publishInsertedTaskEvent } from "@/server/engine/events";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import {
   replanningInstructionsSchema,
@@ -392,6 +393,26 @@ async function applyReplanningInTransaction(
         `cancelled: ${reason}`,
         new Date(),
       );
+      if (requester.kind === "parent" && questions.todoClosures.length > 0) {
+        // The parent's own mirror of a cancelled question closes with it, as an
+        // answer would; the parent already holds this child's entry.
+        const closed = await ownerTx
+          .select({ id: todos.id, linkedTodoId: todos.linkedTodoId })
+          .from(todos)
+          .where(
+            inArray(
+              todos.id,
+              questions.todoClosures.map((closure) => closure.todoId),
+            ),
+          );
+        for (const question of closed)
+          await settleGoalQuestionInput(ownerTx, {
+            childTaskId: task.id,
+            parentTaskId: requester.parentTaskId,
+            questionId: question.id,
+            mirrorId: question.linkedTodoId,
+          });
+      }
       if (context.locked.resultReview) {
         await retireLockedResultForReplanning(ownerTx, context.locked.resultReview, event.id);
         sources.add("result_attempts");
