@@ -2458,7 +2458,7 @@ async function executeReservedMemberMerge(
       await abandonMemberMergeClaim(db, freshCommand.id, claim.token);
     throw new McpToolError(RESULT_MERGE_RETRY_MESSAGE);
   }
-  // A closed task permits this exact status read, not a mergeability write.
+  // The exact status check for a closed task is read-only.
   // End the command before touching a tracked PR; a later merge arrives by receipt.
   if (claim.outcome === "reconcile_only" && status.state !== "merged") {
     const closed = await resolveClosedMemberMerge(db, freshCommand.id, ref);

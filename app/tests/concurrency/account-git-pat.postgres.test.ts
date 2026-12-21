@@ -2466,7 +2466,7 @@ describePostgres("SSH final permission against repository replacement and signed
     async (branch) => {
       const f = await pinnedFixture();
       await savePinnedDefault(f);
-      // Signing follows the saved checkout base, not a floating default.
+      // Signing follows the saved checkout base across default changes.
       await seed.db.update(tasks).set({ baseBranch: branch }).where(eq(tasks.id, f.taskId));
       const start = await startCoordinatorPush(seed.db, { taskId: f.taskId, origin: "auto" });
       if (!start.started) throw new Error(start.reason);
@@ -17764,7 +17764,7 @@ describePostgres("account Git PAT authority races", () => {
                     });
                   }
                 };
-                // Conversion may recover a task selection, not rewrite a frozen owner.
+                // Conversion may recover task selection while preserving the frozen owner.
                 const [saved] = await db
                   .select()
                   .from(taskEffects)
