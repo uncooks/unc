@@ -2730,6 +2730,8 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
       userId: `${PLAN_RUNTIME}-owner`,
       withRuntime: { coordinatorRuntimeId: PLAN_RUNTIME },
     });
+    // Measure the single PR independently of rolled-back publication history.
+    await observer.query("VACUUM (FULL, ANALYZE) artifacts");
     await observer.query("BEGIN");
     try {
       await seedCiPollHistory(observer, fixture.head.id, 20005, 20000);
@@ -2741,22 +2743,69 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
       );
       await observer.query("ANALYZE forge_ci_head_states; ANALYZE external_failure_causes");
       const { sql: statement, params } = dialectOf(db).sqlToQuery(probe.build(db));
+      const client = observer;
       const budget = statementBudget(probe.key);
       expect(sqlSizeViolation(statement, budget.sqlBytes)).toBeUndefined();
-      expect(await checkPlanningMemory(observer, statement, budget, new Map())).toBeUndefined();
-      expect(
-        duePlanViolations(
-          await explain(observer, statement, { withinTransaction: true }),
-          guardRulesFor(relations, probe),
-        ),
-      ).toEqual([]);
-      const root = await analyzeCase(probe, true);
-      expectWorkBound(root, ["forge_ci_head_states"]);
-      expectLookupByExactKey([root], "external_failure_causes", /\bscope_key =/);
-      const result = await observer.query<Record<string, boolean>>(statement, params);
-      expect(Object.values(result.rows[0] ?? {})).toContain(true);
+      const checkDemand = async () => {
+        expect(await checkPlanningMemory(client, statement, budget, new Map())).toBeUndefined();
+        const root = await analyzeCase(probe, true);
+        expectWorkBound(root, ["forge_ci_head_states"]);
+        expectLookupByExactKey([root], "external_failure_causes", /\bscope_key =/);
+        const result = await client.query<Record<string, boolean>>(statement, params);
+        expect(Object.values(result.rows[0] ?? {})).toContain(true);
+        return planBlocks(root);
+      };
+      const sparse = await checkDemand();
+
+      // One PR makes an unqualified task index walk competitive with a head
+      // lookup. Exercise the structural guard with real, unrelated PRs too.
+      const history = await observer.query(
+        `WITH reserved AS (
+           UPDATE project_artifact_serials SET value=value+2000 WHERE project_id=$1 RETURNING value
+         )
+         INSERT INTO artifacts(id,task_id,project_id,seq,type,pr_number,ref_data)
+         SELECT 'ci-pr-'||n,a.task_id,a.project_id,value-n+1,'pr',1000+n,
+           jsonb_build_object('repository',a.ref_data->'repository','number',1000+n,
+             'headSha',lpad(to_hex(n),40,'f'))
+         FROM artifacts a, reserved, generate_series(1,2000)n WHERE a.id=$2`,
+        [fixture.projectId, fixture.artifact.id],
+      );
+      expect(history.rowCount).toBe(2000);
+      await observer.query("ANALYZE artifacts");
+      const rules = guardRulesFor(relations, probe);
+      const generic = await explain(observer, statement, { withinTransaction: true });
+      expect(duePlanViolations(generic, rules)).toEqual([]);
+      const populated = await checkDemand();
+
+      // A raw JSON comparison cannot use the normalized owner-head key.
+      const walk = await explain(
+        observer,
+        "SELECT task_id FROM artifacts WHERE ref_data->>'headSha'=$1",
+        {
+          analyzed: true,
+          defaultPlanner: true,
+          withinTransaction: true,
+          values: [fixture.head.headSha],
+        },
+      );
+      expect(walk["Actual Rows"]).toBe(1);
+      expect(walk["Rows Removed by Filter"]).toBeGreaterThanOrEqual(2000);
+      expect(duePlanViolations(walk, rules)).toContainEqual(
+        expect.stringMatching(/artifacts.*(Seq Scan|without Index Cond)/),
+      );
+      if (process.env.UNC_POLL_PROFILE)
+        console.info(
+          "CI_OWNER",
+          sparse,
+          populated,
+          nodes(generic)
+            .filter((n) => n["Index Name"] === "artifacts_forge_head_sha_idx")
+            .map((n) => n["Index Cond"]),
+          walk["Rows Removed by Filter"],
+        );
     } finally {
       await observer.query("ROLLBACK");
+      await observer.query("VACUUM (FULL, ANALYZE) artifacts");
     }
   }, 120_000);
 
