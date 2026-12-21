@@ -5579,6 +5579,14 @@ describePostgres("runtime socket SQL round-trip baseline", () => {
         },
       });
       const ws = new WebSocket(`ws://127.0.0.1:${String(server.port)}/ws/runtime`);
+      // Setup may throw before awaiting open. Own termination errors from
+      // acquisition without leaving a rejected promise during cleanup.
+      const connection = new Promise<Error | null>((resolve) => {
+        ws.once("open", () => {
+          resolve(null);
+        });
+        ws.once("error", resolve);
+      });
       onClose(async () => {
         ws.terminate();
         await server.close();
@@ -5642,10 +5650,8 @@ describePostgres("runtime socket SQL round-trip baseline", () => {
               }),
             );
         });
-        await new Promise<void>((resolve, reject) => {
-          ws.once("open", resolve);
-          ws.once("error", reject);
-        });
+        const connectionError = await connection;
+        if (connectionError) throw connectionError;
         ws.send(
           JSON.stringify(
             signalEnvelope({

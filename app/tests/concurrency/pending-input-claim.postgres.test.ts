@@ -990,6 +990,53 @@ describePostgres("pending input conditional claims", () => {
     );
   });
 
+  // The sender can already be parked when the marker read or pause setup fails.
+  async function pauseAtFence<T>(
+    sender: PostgresSession,
+    writer: PostgresSession,
+    start: (park: () => Promise<void>) => Promise<T>,
+    checkMarker: () => Promise<void>,
+    input: { taskId: string; userId: string },
+  ) {
+    const marker = barrier();
+    const fence = barrier();
+    const operation = start(async () => {
+      marker.release();
+      await fence.wait;
+    });
+    const settled = Promise.allSettled([operation]);
+    try {
+      await Promise.race([
+        marker.wait,
+        operation.then(() => {
+          throw new Error("input handler finished without dispatch marker");
+        }),
+      ]);
+      await checkMarker();
+      const gate = gateBeforeCommit(writer);
+      const pause = pauseTaskExecution(gate.db, { ...input, commandId: ulid() });
+      const pauseSettled = Promise.allSettled([pause]);
+      try {
+        await Promise.race([
+          gate.entered,
+          pause.then(() => {
+            throw new Error("pause finished without reaching the commit gate");
+          }),
+        ]);
+        fence.release();
+        await env.waitUntilBlocked(sender, { operation });
+      } finally {
+        gate.release();
+        await pauseSettled;
+      }
+      expect((await pauseSettled)[0].status).toBe("fulfilled");
+    } finally {
+      fence.release();
+      await settled;
+    }
+    return (await settled)[0];
+  }
+
   for (const scope of ["recipient", "independent source"] as const)
     it(`pause of ${scope} after pending claim wins the final socket fence`, async () => {
       await withLiveAgents(
@@ -1011,37 +1058,20 @@ describePostgres("pending input conditional claims", () => {
               .where(eq(pendingAgentInputs.id, rowId));
           const sender = await caseSession(`paused ${scope} sender`);
           const writer = await caseSession(`paused ${scope} writer`);
-          const claimed = barrier();
-          const finalFence = barrier();
-          const dispatch = dispatchPendingInputsForAgent(sender.db, agentId, {
-            onClaimCommitted: async () => {
-              claimed.release();
-              await finalFence.wait;
+          const result = await pauseAtFence(
+            sender,
+            writer,
+            (park) => dispatchPendingInputsForAgent(sender.db, agentId, { onClaimCommitted: park }),
+            async () => {
+              expect(
+                (
+                  await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.id, rowId))
+                )[0]?.deliveryAttemptId,
+              ).not.toBeNull();
             },
-          });
-          const dispatchSettled = Promise.allSettled([dispatch]);
-          await claimed.wait;
-          expect(
-            (await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.id, rowId)))[0]
-              ?.deliveryAttemptId,
-          ).not.toBeNull();
-          const gate = gateBeforeCommit(writer);
-          const pause = pauseTaskExecution(gate.db, {
-            taskId: source.taskId,
-            userId: source.userId,
-            commandId: ulid(),
-          });
-          const pauseSettled = Promise.allSettled([pause]);
-          await gate.entered;
-          finalFence.release();
-          try {
-            await env.waitUntilBlocked(sender, { operation: dispatch });
-          } finally {
-            gate.release();
-            await Promise.all([pauseSettled, dispatchSettled]);
-          }
-          expect((await pauseSettled)[0].status).toBe("fulfilled");
-          expect((await dispatchSettled)[0]).toMatchObject({ status: "fulfilled", value: "queue" });
+            { taskId: source.taskId, userId: source.userId },
+          );
+          expect(result).toMatchObject({ status: "fulfilled", value: "queue" });
           await flushBackgroundWork();
           await socketCheckpoint(runtime.ws);
           expect(sentTexts(runtime)).not.toContain("original retained input");
@@ -1104,43 +1134,23 @@ describePostgres("pending input conditional claims", () => {
         const id = effect.id;
         const sender = await caseSession("marked input sender");
         const writer = await caseSession("marked input pause");
-        const marked = barrier();
-        const finalFence = barrier();
-        const send = runEffectSweep(sender.db, {
-          effectIds: [id],
-          localSessions: localReadySessions(),
-          afterRuntimeDispatchMarked: async () => {
-            marked.release();
-            await finalFence.wait;
+        const result = await pauseAtFence(
+          sender,
+          writer,
+          (park) =>
+            runEffectSweep(sender.db, {
+              effectIds: [id],
+              localSessions: localReadySessions(),
+              afterRuntimeDispatchMarked: park,
+            }),
+          async () => {
+            expect(
+              (await db.select().from(taskEffects).where(eq(taskEffects.id, id)))[0]?.dispatchedAt,
+            ).not.toBeNull();
           },
-        });
-        const sendSettled = Promise.allSettled([send]);
-        await Promise.race([
-          marked.wait,
-          send.then(() => {
-            throw new Error("input handler finished without dispatch marker");
-          }),
-        ]);
-        expect(
-          (await db.select().from(taskEffects).where(eq(taskEffects.id, id)))[0]?.dispatchedAt,
-        ).not.toBeNull();
-        const gate = gateBeforeCommit(writer);
-        const pause = pauseTaskExecution(gate.db, {
-          taskId,
-          userId: task.createdBy,
-          commandId: ulid(),
-        });
-        const pauseSettled = Promise.allSettled([pause]);
-        await gate.entered;
-        finalFence.release();
-        try {
-          await env.waitUntilBlocked(sender, { operation: send });
-        } finally {
-          gate.release();
-          await Promise.all([pauseSettled, sendSettled]);
-        }
-        expect((await pauseSettled)[0].status).toBe("fulfilled");
-        expect((await sendSettled)[0]).toMatchObject({
+          { taskId, userId: task.createdBy },
+        );
+        expect(result).toMatchObject({
           status: "fulfilled",
           value: { claimed: 1, failed: 0, completed: 0 },
         });
