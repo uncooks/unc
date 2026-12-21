@@ -799,6 +799,45 @@ describePostgres("occupancy polls on the migrated schema", () => {
   useMigratedPlanDatabase((clients) => {
     ({ db, pool, observer } = clients);
   });
+  it("screens a foreign due hook in one read for an idle hook-capable runtime", async () => {
+    const id = "foreign-hook-poll";
+    await seedSchedulerRuntime(db, id, AT);
+    await db
+      .update(runtimes)
+      .set({
+        status: "idle",
+        capabilities: [REPOSITORY_BOUND_HOOKS_CAPABILITY],
+      })
+      .where(eq(runtimes.id, id));
+    const foreign = await scaffoldVerifiedGitTask(db, { withWorker: false });
+    expect(foreign.accountId).not.toBe(id + "-owner-account");
+    const inserted = await observer.query(
+      `INSERT INTO project_hook_reconciles (project_id,remote_id,due_at)
+       SELECT project_id,id,$2 FROM project_git_remotes WHERE project_id=$1`,
+      [foreign.projectId, AT],
+    );
+    expect(inserted.rowCount).toBe(1);
+    const recorder = instrumentPostgresPool(pool, { captureParameters: () => true });
+    try {
+      for (const quiet of [false, true]) {
+        recorder.start();
+        const result = quiet
+          ? await isRuntimeQuiet(db, id, AT)
+          : await hasRuntimeDueWork(db, id, AT);
+        recorder.stop();
+        expect(result).toBe(quiet);
+        const reads = recorder.queries.filter((q) => /^\s*(SELECT|WITH)\b/i.test(q.sql));
+        expect(reads).toHaveLength(1);
+        expect(reads[0]?.sql).toContain('AS "hookCandidate"');
+      }
+    } finally {
+      recorder.restore();
+      await observer.query("DELETE FROM project_hook_reconciles WHERE project_id=$1", [
+        foreign.projectId,
+      ]);
+    }
+  });
+
   it("measures complete active, idle and ambiguous occupancy polls against their exact reads", async () => {
     const client = observer;
     // The oracle connection uses the same JIT policy as the production poll.
