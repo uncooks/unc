@@ -29,12 +29,16 @@ import {
   UI_HELD_DRAIN_MAX_ROUNDS,
   type PtyStreamerEntry,
 } from "@/server/ui/hub";
-import { uiEventWireFromRowOrNull } from "@/server/ui/event-wire";
+import {
+  uiEventWireFromRowOrNull,
+  uiWireCapabilities,
+  uiWireCapabilityNames,
+  type UiWireCapabilities,
+} from "@/server/ui/event-wire";
 import { readUiCatchUpEvents, readUiCatchUpEventsByIds } from "@/server/ui/catch-up";
 import type { Tx } from "@/server/task-state/tx";
 import {
   UI_REPLAY_COMPLETE,
-  UI_BOUND_FEEDBACK_PARAM,
   uiWsMessageSchema,
   type FeedbackOutcome,
   type UiWsMessage,
@@ -150,7 +154,7 @@ function mergeCatchUpStats(a: CatchUpStats, b: CatchUpStats): CatchUpStats {
 function sendCatchUpRows(
   ws: WebSocket,
   rows: (typeof events.$inferSelect)[],
-  boundFeedback: boolean,
+  capabilities: UiWireCapabilities,
 ): CatchUpStats {
   const bytesByType = new Map<string, number>();
   let eventCount = 0;
@@ -223,7 +227,7 @@ function sendCatchUpRows(
 
   for (const row of rows) {
     if (!isOpenUiSocket(ws)) break;
-    const wire = uiEventWireFromRowOrNull(row, boundFeedback);
+    const wire = uiEventWireFromRowOrNull(row, capabilities);
     if (!wire) continue;
     const json = JSON.stringify(wire);
     eventCount++;
@@ -560,10 +564,10 @@ async function wireUiSocket(ws: WebSocket, req: IncomingMessage, url: URL): Prom
     // read began is published after this point, so its id is recorded here and
     // drained below. Cleanup is attached in the same tick, so a socket closing
     // mid-replay never leaves a subscriber behind.
-    const boundFeedback = url.searchParams.get(UI_BOUND_FEEDBACK_PARAM) === "1";
+    const capabilities = uiWireCapabilities(url.searchParams);
     const subscription = registerUiTaskSubscriber(taskId, ws, verbosity, socketIdentity, {
       held: true,
-      boundFeedback,
+      capabilities,
     });
     const cleanup = () => {
       subscription.off();
@@ -599,7 +603,7 @@ async function wireUiSocket(ws: WebSocket, req: IncomingMessage, url: URL): Prom
           {
             identity: socketIdentity,
             send: () => {
-              const next = sendCatchUpRows(ws, rows, boundFeedback);
+              const next = sendCatchUpRows(ws, rows, capabilities);
               stats = stats ? mergeCatchUpStats(stats, next) : next;
               for (const row of rows) sent.add(row.id);
               subscription.noteSentResets(
@@ -630,6 +634,7 @@ async function wireUiSocket(ws: WebSocket, req: IncomingMessage, url: URL): Prom
             ...UI_REPLAY_COMPLETE,
             horizon,
             head,
+            capabilities: uiWireCapabilityNames(capabilities),
             ...(resync ? { resync: true } : {}),
           }),
         );

@@ -39,7 +39,7 @@ import {
  * keeps quiescence/push from pulling in the runtime WS server.
  */
 import { describe, expect, it, beforeEach, vi } from "vitest";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import {
   agents,
@@ -126,12 +126,22 @@ import { mcpAskChild } from "@/server/engine/ask-child";
 import { agentIsAwaitingResponse } from "@/server/engine/awaiting-response";
 import { ASK_CHILD_CLOSED_REFUSAL } from "@/server/engine/messages";
 import { dispatchParentAnswerPropagation } from "@/server/engine/parent-answer-propagation";
+import { verbosityWhere } from "@/server/ui/verbosity-sql";
+import { projectHandoffEvents } from "@/server/engine/handoff-authority";
+import { LINKED_CHILD_UNAVAILABLE } from "@/server/engine/linked-child-content";
+import { mutateTaskPresentationInTransaction } from "@/server/task-state/presentation-mutation";
+import { registerUiTaskSubscriber } from "@/server/ui/hub";
+import type { WebSocket } from "ws";
+import { taskRouter } from "@/server/trpc/routers/task";
+import { taskActionsContext } from "../helpers/action-envelope";
+import { appendTaskEvent } from "@/server/engine/events";
 
 vi.mock("@/server/engine/delivery", { spy: true });
 vi.mock("@/server/engine/dormancy-wake", { spy: true });
 vi.mock("@/server/engine/results/assessment-safety", { spy: true });
 vi.mock("@/server/engine/goal-bridge", { spy: true });
 vi.mock("@/server/engine/user-signals", { spy: true });
+vi.mock("@/server/task-state/presentation-mutation", { spy: true });
 
 beforeEach(() => {
   process.env.VITEST = "true";
@@ -4517,6 +4527,569 @@ describe("ask_child parent-to-child questions", () => {
       expect(open.map((row) => row.id)).toEqual([mirror.id]);
       expect(await agentIsAwaitingResponse(db, child.coordinator.id)).toBe(false);
       expect(await agentIsAwaitingResponse(db, goal.coordinator.id)).toBe(true);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
+
+describe("cross-task chat rows", () => {
+  type ChatInput = Extract<(typeof events.$inferSelect)["payload"], { type: "SystemInput" }> & {
+    id: string;
+    agentId: number | null;
+    dedupeKey: string | null;
+  };
+  /** Keys every reader understood before the cross-task kinds existed. */
+  const PRE_CROSS_TASK_KEYS = new Set([
+    "type",
+    "data",
+    "pendingInputId",
+    "commandId",
+    "kind",
+    "text",
+    "senderAgentId",
+    "senderWire",
+    "senderUserId",
+    "todoSeq",
+    "body",
+    "integration",
+  ]);
+
+  async function chatInputs(db: TestDb, taskId: string, concise = false): Promise<ChatInput[]> {
+    const rows = await db
+      .select()
+      .from(events)
+      .where(
+        and(
+          eq(events.taskId, taskId),
+          eq(events.eventType, "SystemInput"),
+          concise ? verbosityWhere("concise") : undefined,
+        ),
+      )
+      .orderBy(events.id);
+    return rows.flatMap((row) =>
+      row.payload.type === "SystemInput"
+        ? [{ ...row.payload, id: row.id, agentId: row.agentId, dedupeKey: row.dedupeKey }]
+        : [],
+    );
+  }
+
+  const ofKind = (rows: ChatInput[], kind: string) => rows.filter((row) => row.kind === kind);
+
+  /** Concise live viewers of `task`, with and without the cross-task capability. */
+  function conciseViewers(task: ScaffoldResult) {
+    const viewer = (crossTaskKinds: boolean) => {
+      const socket = {
+        readyState: 1,
+        messages: [] as string[],
+        send(data: string) {
+          this.messages.push(data);
+        },
+      };
+      const off = registerUiTaskSubscriber(
+        task.taskId,
+        // eslint-disable-next-line @typescript-eslint/no-restricted-types
+        socket as unknown as WebSocket,
+        "concise",
+        {
+          accountId: task.accountId,
+          membershipId: task.membershipId,
+          projectId: task.projectId,
+          userId: task.userId,
+        },
+        { capabilities: { boundFeedback: true, crossTaskKinds } },
+      );
+      return { socket, off };
+    };
+    const current = viewer(true);
+    const legacy = viewer(false);
+    const kinds = (socket: { messages: string[] }) =>
+      socket.messages.flatMap((data) => {
+        const kind = /"kind":"(cross_task_[a-z]+)"/.exec(data)?.[1];
+        return kind ? [kind] : [];
+      });
+    return {
+      current: () => kinds(current.socket),
+      legacy: () => kinds(legacy.socket),
+      off: () => {
+        current.off();
+        legacy.off();
+      },
+    };
+  }
+
+  async function directChild(db: TestDb, goal: ScaffoldResult, taskNumber: number) {
+    const child = await scaffoldTask(db, {
+      accountId: goal.accountId,
+      userId: goal.userId,
+      withWorker: false,
+      taskNumber,
+      taskSlug: `child-${String(taskNumber)}`,
+      taskStatus: "running",
+      coordinatorState: "working",
+    });
+    await updateTaskPolicy(db, child.taskId, {
+      projectId: goal.projectId,
+      goalTaskId: goal.taskId,
+      relatedTaskId: goal.taskId,
+      parentTaskId: goal.taskId,
+    });
+    child.projectId = goal.projectId;
+    return child;
+  }
+
+  async function goalAnswersChild(
+    db: TestDb,
+    goal: ScaffoldResult,
+    session: ResolvedMcpSession,
+    mirror: { id: string; seq: number },
+    answer: string,
+  ) {
+    await mcpAnswerQuestion(db, session, { id: mirror.seq, answer });
+    await flushBackgroundWork();
+    await dispatchGoalAnswerPropagation(db, goal.taskId, mirror.id);
+    await flushBackgroundWork();
+  }
+
+  async function goalMirrorOf(db: TestDb, goalTaskId: string, childQuestionId: string) {
+    const [mirror] = await db
+      .select()
+      .from(todos)
+      .where(and(eq(todos.taskId, goalTaskId), eq(todos.linkedTodoId, childQuestionId)));
+    if (!mirror) throw new Error("goal-side mirror missing");
+    return mirror;
+  }
+
+  it("records an ask_child exchange as directed rows in both chats", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { goal, child } = await setupGoalWithChild(db);
+      await updateTaskPolicy(db, child.taskId, { parentTaskId: goal.taskId });
+      const goalViewers = conciseViewers(goal);
+      const childViewers = conciseViewers(child);
+      const childRef = `unc://${goal.projectSlug}/task/${String(child.taskNumber)}`;
+      const asked = await mcpAskChild(db, goalieSession(goal), {
+        ref: childRef,
+        content: "Which schema version?",
+      });
+      await flushBackgroundWork();
+      const [source] = await db
+        .select()
+        .from(todos)
+        .where(and(eq(todos.taskId, goal.taskId), eq(todos.seq, asked.id)));
+      const [mirror] = await db
+        .select()
+        .from(todos)
+        .where(eq(todos.id, source?.linkedTodoId ?? ""));
+      if (!source || !mirror) throw new Error("ask_child pair missing");
+
+      const [question] = ofKind(await chatInputs(db, child.taskId), "question");
+      expect(question).toMatchObject({
+        agentId: child.coordinator.id,
+        senderWire: "parent",
+        todoSeq: mirror.seq,
+        body: "Which schema version?",
+      });
+      expect(question?.senderAgentId).toBeUndefined();
+      expect(question?.text).toContain(`[question #${String(mirror.seq)}] from parent task (`);
+      expect(Object.keys(question ?? {}).filter((key) => !PRE_CROSS_TASK_KEYS.has(key))).toEqual([
+        "id",
+        "agentId",
+        "dedupeKey",
+      ]);
+
+      const childSession = childCoordSession(goal, child);
+      await mcpAnswerQuestion(db, childSession, { id: mirror.seq, answer: "Version 7." });
+      await expect(
+        mcpAnswerQuestion(db, childSession, { id: mirror.seq, answer: "Version 8." }),
+      ).rejects.toThrow("todo already completed");
+      await flushBackgroundWork();
+      await dispatchParentAnswerPropagation(db, child.taskId, mirror.id);
+      await flushBackgroundWork();
+
+      const childRows = await chatInputs(db, child.taskId);
+      expect(ofKind(childRows, "cross_task_answer")).toEqual([
+        expect.objectContaining({
+          agentId: null,
+          senderAgentId: child.coordinator.id,
+          senderWire: child.coordinator.wireName,
+          recipientWire: "parent",
+          todoSeq: mirror.seq,
+          body: "Version 7.",
+          dedupeKey: `cross-task-answer:${mirror.id}`,
+        }),
+      ]);
+      const goalRows = await chatInputs(db, goal.taskId);
+      expect(ofKind(goalRows, "question_answered")).toEqual([]);
+      const [reply] = ofKind(goalRows, "cross_task_answer");
+      expect(reply).toMatchObject({
+        agentId: goal.coordinator.id,
+        senderWire: `child #${String(child.taskNumber)}`,
+        todoSeq: source.seq,
+        body: "Version 7.",
+      });
+      expect(reply?.senderAgentId).toBeUndefined();
+      expect(reply?.peerProjectId).toBeUndefined();
+      const [delivered] = await db
+        .select()
+        .from(pendingAgentInputs)
+        .where(
+          and(
+            eq(pendingAgentInputs.taskId, goal.taskId),
+            eq(pendingAgentInputs.kind, "question_answered"),
+          ),
+        );
+      expect(delivered?.payload).toContain(`by child task (${childRef}) coordinator`);
+
+      expect((await chatInputs(db, child.taskId, true)).map((row) => row.kind)).toEqual([
+        "question",
+        "cross_task_answer",
+      ]);
+      expect((await chatInputs(db, goal.taskId, true)).map((row) => row.kind)).toEqual([
+        "cross_task_answer",
+      ]);
+      expect([goalViewers.current(), childViewers.current()]).toEqual([
+        ["cross_task_answer"],
+        ["cross_task_answer"],
+      ]);
+      expect([goalViewers.legacy(), childViewers.legacy()]).toEqual([[], []]);
+      goalViewers.off();
+      childViewers.off();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("records a routed child question with its mirror and the parent's answer in both chats", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { goal, child } = await setupGoalWithChild(db);
+      const { todoId } = await mcpAskUser(db, childCoordSession(goal, child), {
+        user: "testuser",
+        questions: [{ content: "Which API?" }, { content: "Which region?" }],
+      });
+      const [childQuestion] = await db.select().from(todos).where(eq(todos.id, todoId));
+      const mirror = await goalMirrorOf(db, goal.taskId, todoId);
+      if (!childQuestion) throw new Error("child question missing");
+
+      expect(ofKind(await chatInputs(db, child.taskId), "cross_task_question")).toEqual([
+        expect.objectContaining({
+          agentId: null,
+          senderAgentId: child.coordinator.id,
+          senderWire: child.coordinator.wireName,
+          recipientWire: "parent",
+          todoSeq: childQuestion.seq,
+          body: "1. Which API?\n2. Which region?",
+        }),
+      ]);
+      const [asked] = ofKind(await chatInputs(db, goal.taskId), "cross_task_question");
+      expect(asked).toMatchObject({
+        agentId: goal.coordinator.id,
+        senderWire: `child #${String(child.taskNumber)}`,
+        todoSeq: mirror.seq,
+        body: "1. Which API?\n2. Which region?",
+      });
+      expect(asked?.senderAgentId).toBeUndefined();
+      expect(
+        (await db.select().from(events).where(eq(events.eventType, "ChildTaskTransition"))).filter(
+          (row) =>
+            row.payload.type === "ChildTaskTransition" &&
+            row.payload.transition === "asked_question",
+        ),
+      ).toEqual([]);
+
+      await goalAnswersChild(db, goal, goalieSession(goal), mirror, "REST in eu-west.");
+      const goalRows = await chatInputs(db, goal.taskId);
+      expect(ofKind(goalRows, "cross_task_answer")).toEqual([
+        expect.objectContaining({
+          agentId: null,
+          senderAgentId: goal.coordinator.id,
+          senderWire: goal.coordinator.wireName,
+          recipientWire: `child #${String(child.taskNumber)}`,
+          todoSeq: mirror.seq,
+          body: "REST in eu-west.",
+        }),
+      ]);
+      const [settled] = await db.select().from(todos).where(eq(todos.id, todoId));
+      const [answered] = ofKind(await chatInputs(db, child.taskId), "question_answered");
+      expect(answered).toMatchObject({
+        agentId: child.coordinator.id,
+        senderWire: "parent",
+        todoSeq: childQuestion.seq,
+        body: "REST in eu-west.",
+      });
+      expect(settled?.resolution).not.toBe("REST in eu-west.");
+      expect(settled?.resolution).toContain("REST in eu-west.");
+      expect(
+        Object.keys(answered ?? {}).every(
+          (key) => PRE_CROSS_TASK_KEYS.has(key) || ["id", "agentId", "dedupeKey"].includes(key),
+        ),
+      ).toBe(true);
+
+      expect((await chatInputs(db, child.taskId, true)).map((row) => row.kind)).toEqual([
+        "cross_task_question",
+        "question_answered",
+      ]);
+      expect((await chatInputs(db, goal.taskId, true)).map((row) => row.kind)).toEqual([
+        "cross_task_question",
+        "cross_task_answer",
+      ]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("keeps the parent's row when the goalie answers before the notice is delivered", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { goal, child } = await setupGoalWithChild(db);
+      vi.mocked(deliverOrQueueToAgent).mockRejectedValueOnce(new Error("delivery unavailable"));
+      const { todoId } = await mcpAskUser(db, childCoordSession(goal, child), {
+        user: "testuser",
+        questions: [{ content: "Which API?" }],
+      });
+      const mirror = await goalMirrorOf(db, goal.taskId, todoId);
+      expect(ofKind(await chatInputs(db, goal.taskId), "goal_child_notice")).toEqual([]);
+      await goalAnswersChild(db, goal, goalieSession(goal), mirror, "REST.");
+      expect(
+        (await chatInputs(db, goal.taskId)).flatMap((row) =>
+          row.kind === "goal_child_notice" ? [] : [[row.kind, row.todoSeq]],
+        ),
+      ).toEqual([
+        ["cross_task_question", mirror.seq],
+        ["cross_task_answer", mirror.seq],
+      ]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("writes no cross-task rows for an ordinary question or a human fallback", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const solo = await scaffoldTask(db, { withWorker: false });
+      await mcpAskUser(db, buildMcpSession(solo, "coordinator"), {
+        user: "testuser",
+        questions: [{ content: "Proceed?" }],
+      });
+      expect(ofKind(await chatInputs(db, solo.taskId), "cross_task_question")).toEqual([]);
+
+      const { goal, child } = await setupGoalWithChild(db);
+      await makeGoalCoordinatorUnavailable(db, goal);
+      await mcpAskUser(db, childCoordSession(goal, child), {
+        user: "testuser",
+        questions: [{ content: "Which API?" }],
+      });
+      expect(ofKind(await chatInputs(db, child.taskId), "cross_task_question")).toEqual([]);
+      expect(ofKind(await chatInputs(db, goal.taskId), "cross_task_question")).toEqual([]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("names each child the goalie answers", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { goal, child } = await setupGoalWithChild(db);
+      const second = await directChild(db, goal, 3);
+      const replies: [ScaffoldResult, string][] = [
+        [child, "Use REST."],
+        [second, "Use gRPC."],
+      ];
+      for (const [asker, reply] of replies) {
+        const { todoId } = await mcpAskUser(db, childCoordSession(goal, asker), {
+          user: "testuser",
+          questions: [{ content: "Which transport?" }],
+        });
+        await goalAnswersChild(
+          db,
+          goal,
+          goalieSession(goal),
+          await goalMirrorOf(db, goal.taskId, todoId),
+          reply,
+        );
+      }
+      expect(
+        ofKind(await chatInputs(db, goal.taskId), "cross_task_answer").map((row) => [
+          row.recipientWire,
+          row.body,
+        ]),
+      ).toEqual([
+        [`child #${String(child.taskNumber)}`, "Use REST."],
+        [`child #${String(second.taskNumber)}`, "Use gRPC."],
+      ]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("rolls the outbound record back with an aborted answer", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { goal, child } = await setupGoalWithChild(db);
+      const { todoId } = await mcpAskUser(db, childCoordSession(goal, child), {
+        user: "testuser",
+        questions: [{ content: "Which API?" }],
+      });
+      const mirror = await goalMirrorOf(db, goal.taskId, todoId);
+      vi.mocked(mutateTaskPresentationInTransaction).mockRejectedValueOnce(
+        new Error("presentation unavailable"),
+      );
+      await expect(
+        mcpAnswerQuestion(db, goalieSession(goal), { id: mirror.seq, answer: "REST." }),
+      ).rejects.toThrow();
+      expect(vi.mocked(mutateTaskPresentationInTransaction)).toHaveBeenLastCalledWith(
+        expect.anything(),
+        expect.objectContaining({ commandId: `answer-question:${mirror.id}` }),
+        expect.anything(),
+      );
+      expect((await db.select().from(todos).where(eq(todos.id, mirror.id)))[0]?.completed).toBe(
+        false,
+      );
+      expect(ofKind(await chatInputs(db, goal.taskId), "cross_task_answer")).toEqual([]);
+
+      await mcpAnswerQuestion(db, goalieSession(goal), { id: mirror.seq, answer: "REST." });
+      expect(ofKind(await chatInputs(db, goal.taskId), "cross_task_answer")).toHaveLength(1);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("marks a linked child's rows with its project and admission and redacts them after deletion", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { parent, child, admission } = await linkedFixture(db);
+      const viewers = conciseViewers(parent);
+      const { todoId } = await mcpAskUser(
+        db,
+        buildMcpSession(child, "coordinator", { contentParentTaskId: parent.taskId }),
+        { user: "testuser", questions: [{ content: "Which linked API?" }] },
+      );
+      const mirror = await goalMirrorOf(db, parent.taskId, todoId);
+      await mcpAnswerQuestion(
+        db,
+        buildMcpSession(parent, "coordinator", { taskKind: "collab", childParent: "collab" }),
+        { id: mirror.seq, answer: "The documented one." },
+      );
+      await flushBackgroundWork();
+      await dispatchGoalAnswerPropagation(db, parent.taskId, mirror.id);
+      await flushBackgroundWork();
+
+      const rows = await chatInputs(db, parent.taskId);
+      const [asked] = ofKind(rows, "cross_task_question");
+      const [reply] = ofKind(rows, "cross_task_answer");
+      expect(asked).toMatchObject({
+        senderWire: `child #${String(child.taskNumber)}`,
+        peerProjectId: child.projectId,
+        data: { childAdmissionId: admission.id },
+      });
+      expect(reply).toMatchObject({
+        recipientWire: `child #${String(child.taskNumber)}`,
+        peerProjectId: child.projectId,
+        data: { childAdmissionId: admission.id },
+        dedupeKey: `child-admission:${admission.id}:cross-task-answer:${mirror.id}`,
+      });
+      expect(ofKind(await chatInputs(db, child.taskId), "question_answered")).toEqual([
+        expect.objectContaining({ senderWire: "parent", body: "The documented one." }),
+      ]);
+      expect(viewers.current()).toEqual(["cross_task_question", "cross_task_answer"]);
+      expect(viewers.legacy()).toEqual([]);
+      viewers.off();
+
+      const history = await db
+        .select()
+        .from(events)
+        .where(inArray(events.id, [asked?.id ?? "", reply?.id ?? ""]))
+        .orderBy(events.id);
+      expect(
+        (await projectHandoffEvents(db, history, parent.userId)).map((row) => row.payload.type),
+      ).toEqual(["SystemInput", "SystemInput"]);
+      await db
+        .update(taskChildAdmissions)
+        .set({ childTaskId: null })
+        .where(eq(taskChildAdmissions.childTaskIdentity, child.taskId));
+      expect(
+        (await projectHandoffEvents(db, history, parent.userId)).map((row) => row.payload),
+      ).toEqual([
+        { type: "SystemInput", kind: "task_notice", text: LINKED_CHILD_UNAVAILABLE },
+        { type: "SystemInput", kind: "task_notice", text: LINKED_CHILD_UNAVAILABLE },
+      ]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("labels a linked child's ask_child answer with its project", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { parent, child } = await linkedFixture(db);
+      const viewers = conciseViewers(parent);
+      const asked = await mcpAskChild(
+        db,
+        buildMcpSession(parent, "coordinator", { taskKind: "collab", childParent: "collab" }),
+        {
+          ref: `unc://${child.projectSlug}/task/${String(child.taskNumber)}`,
+          content: "Is it stable?",
+        },
+      );
+      await flushBackgroundWork();
+      const [source] = await db
+        .select()
+        .from(todos)
+        .where(and(eq(todos.taskId, parent.taskId), eq(todos.seq, asked.id)));
+      const [mirror] = await db
+        .select()
+        .from(todos)
+        .where(eq(todos.id, source?.linkedTodoId ?? ""));
+      if (!mirror) throw new Error("ask_child mirror missing");
+      await mcpAnswerQuestion(
+        db,
+        buildMcpSession(child, "coordinator", { contentParentTaskId: parent.taskId }),
+        { id: mirror.seq, answer: "Yes." },
+      );
+      await flushBackgroundWork();
+      await dispatchParentAnswerPropagation(db, child.taskId, mirror.id);
+      await flushBackgroundWork();
+      expect(ofKind(await chatInputs(db, parent.taskId), "cross_task_answer")).toEqual([
+        expect.objectContaining({
+          agentId: parent.coordinator.id,
+          senderWire: `child #${String(child.taskNumber)}`,
+          peerProjectId: child.projectId,
+          body: "Yes.",
+        }),
+      ]);
+      expect(viewers.current()).toEqual(["cross_task_answer"]);
+      expect(viewers.legacy()).toEqual([]);
+      viewers.off();
+
+      const reset = await appendTaskEvent(db, {
+        taskId: parent.taskId,
+        agentId: null,
+        eventType: "ConversationReset",
+        source: "system",
+        payload: { type: "ConversationReset" },
+      });
+      const previous = await taskRouter
+        .createCaller(taskActionsContext(db, parent.userId, parent.accountId))
+        .loadPreviousSession({
+          projectId: parent.projectId,
+          taskId: parent.taskId,
+          beforeEventId: reset?.id ?? "",
+          verbose: false,
+        });
+      expect(
+        previous.flatMap((row) =>
+          row.payload.type === "SystemInput" && row.payload.kind === "cross_task_answer"
+            ? [row.payload]
+            : [],
+        ),
+      ).toEqual([
+        expect.objectContaining({
+          senderWire: `child #${String(child.taskNumber)}`,
+          peerProjectId: child.projectId,
+          body: "Yes.",
+        }),
+      ]);
     } finally {
       await destroyTestDatabase(pglite);
     }

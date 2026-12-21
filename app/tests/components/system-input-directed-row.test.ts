@@ -30,6 +30,14 @@ vi.mock("@/components/providers", async (importOriginal) => {
   };
 });
 
+const { projectSlugs } = vi.hoisted(() => ({
+  projectSlugs: new Map<string, { accountSlug: string; projectSlug: string }>(),
+}));
+vi.mock("@/contexts/project-slugs", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/contexts/project-slugs")>()),
+  useProjectSlugs: () => projectSlugs,
+}));
+
 // The prose body renders through `MarkdownView`, whose link interceptor needs
 // providers this test has no reason to mount. This test is about the directed
 // header — who did what to whom — so the body is stubbed to a marker element.
@@ -152,6 +160,97 @@ describe("DirectedMessageRow", () => {
     expect(html).not.toContain("<button");
     expect(html).toContain("asked");
     expect(html).toContain("ts");
+  });
+
+  describe("another task's coordinator", () => {
+    const render = (ev: Extract<ChatTranscriptEvent, { kind: "directed" }>, filter?: number) =>
+      renderToStaticMarkup(
+        createElement(DirectedMessageRow, {
+          ev,
+          projectId: "p1",
+          agentRoleMap,
+          ...(filter !== undefined ? { filterAgentId: filter } : {}),
+        }),
+      );
+    const fromParent = { ...base, senderWire: "parent", agentId: null, recipientAgentId: 3 };
+    const record = (
+      inputKind: "cross_task_question" | "cross_task_answer",
+      recipientLabel: string,
+      body: string,
+    ) => ({
+      ...base,
+      inputKind,
+      senderWire: "coordinator",
+      agentId: 3,
+      recipientAgentId: null,
+      recipientLabel,
+      body,
+    });
+    beforeEach(() => {
+      projectSlugs.clear();
+    });
+
+    it("leads with an external sender and names the local recipient unfiltered", () => {
+      const html = render(fromParent);
+      expect(html).toMatch(/parent<\/span>.*asked<\/span>.*coordinator<\/span>/);
+      expect(html).toContain('data-direction="inbound"');
+      expect(html).toContain('aria-label="parent agent"');
+      expect(html).not.toContain("--peer-hue");
+
+      const filtered = render(fromParent, 3);
+      expect(filtered).toMatch(/parent<\/span>.*asked a question<\/span>/);
+      expect(filtered).not.toContain("coordinator");
+      expect(filtered).toContain('data-direction="inbound"');
+    });
+
+    it("names an external recipient on the author's outbound records", () => {
+      const replied = render(record("cross_task_answer", "parent", "Version 7."));
+      expect(replied).toMatch(/replied to<\/span>.*parent<\/span>/);
+      expect(replied).toContain('data-direction="outbound"');
+      expect(replied).toContain('aria-label="parent agent"');
+      expect(render(record("cross_task_question", "parent", "Which API?"))).toMatch(
+        /asked<\/span>.*parent<\/span>/,
+      );
+      const first = render(record("cross_task_answer", "child #1", "Use REST."));
+      const second = render(record("cross_task_answer", "child #2", "Use gRPC."));
+      expect(first).toMatch(/replied to<\/span>.*child #1<\/span>/);
+      expect(first).toContain("Use REST.");
+      expect(second).toMatch(/replied to<\/span>.*child #2<\/span>/);
+      expect(second).toContain("Use gRPC.");
+    });
+
+    it("labels both ends of a linked child's exchange with its current slug", () => {
+      const asked = {
+        ...base,
+        recipientAgentId: null,
+        recipientLabel: "child #4",
+        peerProjectId: "p2",
+      };
+      const replied = {
+        ...base,
+        inputKind: "cross_task_answer" as const,
+        senderWire: "child #4",
+        agentId: null,
+        recipientAgentId: 3,
+        peerProjectId: "p2",
+      };
+      projectSlugs.set("p2", { accountSlug: "acme", projectSlug: "linked" });
+      expect(
+        [render(asked), render(replied)].map((html) => html.includes("child #4 · linked<")),
+      ).toEqual([true, true]);
+      projectSlugs.set("p2", { accountSlug: "acme", projectSlug: "renamed" });
+      expect(
+        [render(asked), render(replied)].map((html) => html.includes("child #4 · renamed<")),
+      ).toEqual([true, true]);
+      expect(render({ ...asked, peerProjectId: "p1" })).toContain("child #4<");
+    });
+
+    it("shows no slug for a child without a recorded project", () => {
+      projectSlugs.set("p1", { accountSlug: "acme", projectSlug: "host" });
+      const html = render({ ...base, recipientAgentId: null, recipientLabel: "child #4" });
+      expect(html).toContain("child #4<");
+      expect(html).not.toContain(" · ");
+    });
   });
 
   describe("body only", () => {

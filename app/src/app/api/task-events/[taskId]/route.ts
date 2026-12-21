@@ -7,9 +7,10 @@ import { getDb } from "@/server/db/client";
 import { ensureE2ePgliteBeforeDb } from "@/server/db/e2e-pglite";
 import { getTaskForUser } from "@/server/trpc/access";
 import { readUiCatchUpEvents, serializeUiEventBatch } from "@/server/ui/catch-up";
+import { uiWireCapabilities, uiWireCapabilityNames } from "@/server/ui/event-wire";
 import type { ChatVerbosity } from "@/lib/transcript-verbosity";
 import {
-  UI_BOUND_FEEDBACK_PARAM,
+  UI_WIRE_CAPABILITIES_HEADER,
   UI_RESUME_HORIZON_HEADER,
   UI_WIRE_EVENT_TAIL_PARAM,
 } from "@/lib/ui-event-wire";
@@ -60,12 +61,13 @@ export async function GET(req: Request, { params }: { params: Promise<{ taskId: 
       verbosity,
       viewerUserId: session.user.id,
     });
-    const boundFeedback = url.searchParams.get(UI_BOUND_FEEDBACK_PARAM) === "1";
-    return new Response(serializeUiEventBatch(rows, boundFeedback), {
+    const capabilities = uiWireCapabilities(url.searchParams);
+    return new Response(serializeUiEventBatch(rows, capabilities), {
       status: 200,
       headers: {
         "Content-Type": "application/json; charset=utf-8",
         "Cache-Control": "private, no-store",
+        [UI_WIRE_CAPABILITIES_HEADER]: uiWireCapabilityNames(capabilities).join(","),
         ...(horizon !== null && !tail ? { [UI_RESUME_HORIZON_HEADER]: horizon } : {}),
       },
     });

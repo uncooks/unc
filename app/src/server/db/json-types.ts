@@ -24,7 +24,11 @@ export type SystemInputKind =
   | PendingAgentInputKind
   | "task_notice"
   | "finish_task_nudge"
-  | "validation_assignment";
+  | "validation_assignment"
+  // Transcript-only records of a question or answer exchanged with the
+  // coordinator of a parent or child task. Never pending inputs.
+  | "cross_task_question"
+  | "cross_task_answer";
 
 /** Admission-time display facts, independent of the agent's framed input. */
 // eslint-disable-next-line @typescript-eslint/consistent-type-definitions -- JSON payload aliases support implicit index signatures.
@@ -845,6 +849,12 @@ export type ControlEvent =
       /** The sender's own content, without the delivery scaffolding wrapped
        *  around it in `text`. */
       body?: string;
+      /** Cross-task kinds only: label of a recipient in another task, on a
+       *  record of a message sent from this task (no local recipient). */
+      recipientWire?: string;
+      /** Cross-task kinds only: project of the child task on the other end,
+       *  when it is a linked project rather than this task's own. */
+      peerProjectId?: string;
       integration?: IntegrationInputPresentationJson;
     }>
   | Readonly<{

@@ -76,6 +76,8 @@ const NON_MESSAGE_EXPORTS: Record<string, string> = {
     "error-reason fragment of `formatForkFailureNotice`, sampled there",
   formatForkTargetErrors: "error-reason fragment of `formatForkFailureNotice`, sampled there",
   hasUntrustedSpan: "boolean predicate over composed text, not rendered prose",
+  formatChildQuestionBody:
+    "question-body fragment of `formatGoalChildQuestionNotice`, sampled there; also a transcript row body",
 };
 
 // ---------------------------------------------------------------------------

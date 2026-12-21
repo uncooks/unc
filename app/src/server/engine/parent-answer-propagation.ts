@@ -16,6 +16,7 @@ import type {
 import { LinkedChildInputRefusedError } from "./linked-child-input-authority";
 import { formatChildCoordinatorSender } from "./messages";
 import { answerQuestionCore } from "./todos";
+import { formatChildPeerLabel, linkedPeerProject } from "@/lib/cross-task-peer";
 
 type ParentAnswer = z.infer<typeof parentAnswerPropagationPayloadSchema>;
 
@@ -50,7 +51,12 @@ export async function reportParentAnswerPropagation(
     return;
   const [source] = await db.select().from(todos).where(eq(todos.id, answer.sourceTodoId)).limit(1);
   const [child] = await db
-    .select({ parentTaskId: tasks.parentTaskId, number: tasks.number, slug: projects.slug })
+    .select({
+      parentTaskId: tasks.parentTaskId,
+      number: tasks.number,
+      projectId: tasks.projectId,
+      slug: projects.slug,
+    })
     .from(tasks)
     .innerJoin(projects, eq(projects.id, tasks.projectId))
     .where(eq(tasks.id, childTaskId))
@@ -63,6 +69,12 @@ export async function reportParentAnswerPropagation(
     child?.parentTaskId !== source.taskId
   )
     return;
+  const [parent] = await db
+    .select({ projectId: tasks.projectId })
+    .from(tasks)
+    .where(eq(tasks.id, source.taskId))
+    .limit(1);
+  if (!parent) return;
 
   const items = source.questions;
   const expected = items && items.length > 1 ? items.length : 1;
@@ -78,6 +90,12 @@ export async function reportParentAnswerPropagation(
       answers: sourceAnswers,
       senderWire: formatChildCoordinatorSender(formatTaskRef(child.slug, child.number)),
       senderAgentId: null,
+      crossTaskTranscript: {
+        kind: "cross_task_answer",
+        senderLabel: formatChildPeerLabel(child.number),
+        body: consolidated,
+        ...linkedPeerProject(child.projectId, parent.projectId),
+      },
       taskId: source.taskId,
       // Not a human request: every argument is derived from the bridge rows read above.
       caller: "system",
