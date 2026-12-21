@@ -1,4 +1,4 @@
-import { eq, sql, type SQL } from "drizzle-orm";
+import { eq, is, sql, SQL, StringChunk } from "drizzle-orm";
 import { runtimes } from "@/server/db/schema";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { withoutJit } from "@/server/db/jit";
@@ -147,17 +147,41 @@ export async function clearRuntimeQueued(
 type PollSlots = SqlArgs<{ runtimeId: string; now: Date }>;
 type PollVariant = "wake" | "wake-bound" | "quiet";
 
+// Only drop indentation from unquoted static poll fragments at compile time.
+// Keep newlines as token separators and leave shared builders and binds intact.
+function compactPoll(query: SQL): SQL {
+  return new SQL(
+    query.queryChunks.map((part) => {
+      if (is(part, SQL)) return compactPoll(part);
+      if (!is(part, StringChunk)) return part;
+      return new StringChunk(
+        part.value.map((text) =>
+          /['"$]|--|\/\*|\*\//.test(text) ? text : text.replace(/\n[ \t]+/g, "\n"),
+        ),
+      );
+    }),
+  );
+}
+
 const pollScreen = compiledSql(
   "runtimePollScreen",
   (variant: PollVariant, args: PollSlots) => {
     const quiet = variant === "quiet";
     const id = args.runtimeId;
     const now = variant === "wake" ? undefined : compiledClockArg(args.now);
-    return sql`SELECT CASE ${quiet ? sql`WHEN ${liveRuntimeAgentSql(id)} OR ${activePushSql(id)} THEN true ` : sql``}WHEN ${runtimeDueWorkArmsSql(id, now, !quiet)} THEN true WHEN ${runtimeRepositoryDemandSql(id, now, "candidate")} THEN NULL ${
-      quiet
-        ? sql`WHEN ${runtimeReservationCandidateSql(id)} OR EXISTS(SELECT 1 FROM task_effects WHERE state='leased') THEN NULL WHEN ${runtimeRepositoryInFlightSql(id, now, "none-leased")} THEN true `
-        : sql``
-    }ELSE false END AS busy,${remoteHookCandidateSql(now, quiet)} AS "hookCandidate" FROM ${runtimes} WHERE ${runtimes.id}=${id}`;
+    return compactPoll(sql`SELECT CASE
+      ${quiet ? sql`WHEN ${liveRuntimeAgentSql(id)} OR ${activePushSql(id)} THEN true` : sql``}
+      WHEN ${runtimeDueWorkArmsSql(id, now, !quiet)} THEN true
+      WHEN ${runtimeRepositoryDemandSql(id, now, "candidate")} THEN NULL
+      ${
+        quiet
+          ? sql`WHEN ${runtimeReservationCandidateSql(id)}
+        OR EXISTS (SELECT 1 FROM task_effects WHERE state = 'leased') THEN NULL
+        WHEN ${runtimeRepositoryInFlightSql(id, now, "none-leased")} THEN true`
+          : sql``
+      }
+      ELSE false END AS busy, ${remoteHookCandidateSql(now, quiet)} AS "hookCandidate"
+      FROM ${runtimes} WHERE ${runtimes.id} = ${id}`);
   },
   (variant) => variant,
 );

@@ -873,8 +873,15 @@ describePostgres("hook polls on the migrated schema", () => {
     expect(await isRuntimeQuiet(db, id, new Date(AT.getTime() + 60_000))).toBe(true);
     await observer.query("DELETE FROM project_webhook_registrations WHERE id='send'");
 
-    await seedForeignAttachments(observer, 100, 100);
-    await addForeignHooks(observer, 0, 10_000);
+    await seedForeignAttachments(observer, 100, 300);
+    // A LIMIT on ready rows cannot protect a sequential scan from leading retries.
+    const delayed = await observer.query(
+      `INSERT INTO project_hook_reconciles (project_id,remote_id,due_at,retry_not_before)
+       SELECT project_id,id,'2020-01-01','2100-01-01' FROM project_git_remotes
+       WHERE id LIKE 'repo-%' AND id<='repo-20000' ORDER BY id`,
+    );
+    expect(delayed.rowCount).toBe(20_000);
+    await addForeignHooks(observer, 20_000, 30_000);
     const recorder = instrumentPostgresPool(pool, { captureParameters: () => true });
     try {
       for (const variant of ["wake", "wake-bound", "quiet"]) {
@@ -925,6 +932,10 @@ describePostgres("hook polls on the migrated schema", () => {
         expect(ownerKeys[0]?.["Actual Loops"]).toBe(1);
         expect(ownerKeys[0]?.["Actual Rows"]).toBe(1);
         const work = scans.filter((n) => n["Relation Name"] === "project_hook_reconciles");
+        const sample = work.find((n) => n["Index Name"] === "project_hook_reconciles_due_idx");
+        expect(sample?.["Index Cond"]).toMatch(/greatest/i);
+        expect(sample?.["Actual Loops"]).toBe(1);
+        expect(sample?.["Actual Rows"]).toBe(65);
         const probe = work.find((n) => n["Index Cond"]?.includes("remote_id"));
         expect(probe?.["Actual Loops"]).toBe(1);
         expect(probe?.["Actual Rows"]).toBe(0);
