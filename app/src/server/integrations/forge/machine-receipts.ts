@@ -505,9 +505,11 @@ async function serve(db: AppDb, id: string, taskId: string, scheduled: boolean) 
   const result = await enqueue.catch((error: Error) => {
     // This recipient rolled back. Leave its disposition pending for retry
     // or deletion cleanup, without skipping the rest of the frozen receipt.
-    if (busy(error) || retired(error)) return null;
+    if (busy(error)) return "busy" as const;
+    if (retired(error)) return null;
     throw error;
   });
+  if (result === "busy") return result;
   if (result?.post) await publishProviderSignalReviewPostCommit(db, result.post);
   if (result?.event) await publishInsertedTaskEvent(db, result.event);
   if (result?.enqueued) await ensurePendingInputsDrainableForTask(db, taskId);
@@ -518,22 +520,27 @@ export async function deliverMachineCi(db: AppDb, id: string, scheduled = false)
   const [row] = await machineTransaction(db, (tx) => readWork(tx, id, scheduled));
   if (!row) return 0;
   let count = 0;
-  for (const recipient of machineReceiptSchema.parse(row.inbox.accessTarget.frozen).recipients)
-    if (
-      recipient.disposition === "pending" &&
-      !recipient.inputId &&
-      (await serve(db, id, recipient.taskId, scheduled))
-    )
-      count++;
+  const contended = new Set<string>();
+  for (const recipient of machineReceiptSchema.parse(row.inbox.accessTarget.frozen).recipients) {
+    if (recipient.disposition !== "pending" || recipient.inputId) continue;
+    const outcome = await serve(db, id, recipient.taskId, scheduled);
+    if (outcome === "busy") contended.add(recipient.taskId);
+    else if (outcome) count++;
+  }
   if (scheduled)
     await machineTransaction(db, async (tx) => {
       const [current] = await readWork(tx, id, scheduled).for("update", { noWait: true });
       if (!current) return;
       const m = machineReceiptSchema.parse(current.inbox.accessTarget.frozen);
       if (needsMachineDelivery(m)) {
+        // Retry local lock collisions before the next MR poll. The receipt
+        // shares one clock, so any ordinary hold keeps the full backoff.
+        const onlyContention = m.recipients.every(
+          (r) => r.disposition !== "pending" || !!r.inputId || contended.has(r.taskId),
+        );
         await tx
           .update(work)
-          .set({ dueAt: sql`clock_timestamp()+interval '30 seconds'` })
+          .set({ dueAt: sql`clock_timestamp() + ${onlyContention ? 1 : 30} * interval '1 second'` })
           .where(and(eq(work.id, id), sql`${work.dueAt}<=clock_timestamp()`));
       } else await saveMachineReceipt(tx, current.inbox, current.delivery, m);
     });

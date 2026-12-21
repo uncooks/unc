@@ -74,6 +74,7 @@ describePostgres("finding reject versus validation cancellation", () => {
 
   it("takes task and agent locks before validation and finding locks and commits one valid terminal outcome", async () => {
     const scaffold = await scaffoldTask(seeder.db, {
+      freezeGitExecution: true,
       taskNumber: 97_500,
       taskSlug: "finding-reject-cancel-race",
       taskStatus: "planning",

@@ -27,7 +27,7 @@ describePostgres("partial settlement versus sibling completion", () => {
       withWorker: false,
       requirePlanApproval: true,
     });
-    const topology = await createValidatorTopology(seed.db, s, { count: 2 });
+    const topology = await createValidatorTopology(seed.db, s, { freezeExecution: true, count: 2 });
     const planId = crypto.randomUUID();
     await installExactCurrentPlanSnapshot(seed.db, {
       taskId: s.taskId,

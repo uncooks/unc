@@ -50,6 +50,7 @@ import {
 import {
   buildMcpSession,
   createValidatorTopology,
+  fixtureExecution,
   makeWorkerValidator,
   scaffoldTask,
 } from "../helpers/fixtures";
@@ -451,7 +452,7 @@ describePostgres("task row lock mode", () => {
       .set({ phase: "execute" })
       .where(eq(taskStates.taskId, goal.taskId));
     await updateTaskPolicy(seeder.db, goal.taskId, { kind: "goal" });
-    await createValidatorTopology(seeder.db, goal, { count: 1 });
+    await createValidatorTopology(seeder.db, goal, { freezeExecution: true, count: 1 });
     const planChild = await scaffoldTask(seeder.db, {
       accountId: goal.accountId,
       userId: goal.userId,
@@ -468,6 +469,10 @@ describePostgres("task row lock mode", () => {
       relatedTaskId: goal.taskId,
       validationEffort: "light",
     });
+    await seeder.db
+      .update(agents)
+      .set(await fixtureExecution(seeder.db, planChild.taskId))
+      .where(eq(agents.taskId, planChild.taskId));
     await makeWorkerValidator(seeder.db, planChild.workerRoleId);
     const submitted = await mcpSubmitPlan(
       seeder.db,

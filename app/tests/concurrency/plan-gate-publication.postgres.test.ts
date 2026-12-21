@@ -38,7 +38,12 @@ import {
 } from "@/server/task-state/card-projection";
 import { getTaskEntityStore } from "@/server/process-task-entity-store";
 import { registerUiTaskSubscriber, resetUiHubForTests } from "@/server/ui/hub";
-import { buildMcpSession, createValidatorTopology, scaffoldTask } from "../helpers/fixtures";
+import {
+  buildMcpSession,
+  createValidatorTopology,
+  scaffoldTask,
+  updateTaskPolicy,
+} from "../helpers/fixtures";
 import {
   barrier,
   createPostgresTestEnv,
@@ -88,7 +93,7 @@ describePostgres("Plan gate entity publication", () => {
       withWorker: false,
     });
     await seed.db.update(tasks).set({ validationEffort: "light" }).where(eq(tasks.id, s.taskId));
-    const topology = await createValidatorTopology(seed.db, s, { count: 1 });
+    const topology = await createValidatorTopology(seed.db, s, { freezeExecution: true, count: 1 });
     const validator = topology.validators[0];
     if (!validator) throw new Error("validator missing");
     const session = buildMcpSession(s, "coordinator", {
@@ -354,7 +359,10 @@ describePostgres("Plan gate entity publication", () => {
     const f = await fixture();
     await f.complete();
     f.fold();
-    const topology = await createValidatorTopology(seed.db, f.s, { count: 2 });
+    const topology = await createValidatorTopology(seed.db, f.s, {
+      freezeExecution: true,
+      count: 2,
+    });
     const round = await openRound(seed.db, {
       target: { kind: "plan", taskId: f.s.taskId, planId: f.plan.id },
       requester: { kind: "user", validatorOwnerTaskId: f.s.taskId, requesterUserId: f.s.userId },
@@ -427,10 +435,7 @@ describePostgres("Plan gate entity publication", () => {
       taskSlug: `pinned-${String(number)}`,
       withWorker: false,
     });
-    await seed.db
-      .update(tasks)
-      .set({ runtimeId, projectId: f.s.projectId })
-      .where(eq(tasks.id, pinned.taskId));
+    await updateTaskPolicy(seed.db, pinned.taskId, { runtimeId, projectId: f.s.projectId });
     const holder = await env.session("pinned task writer");
     const deleter = await env.session("runtime deletion");
     const locked = barrier();
