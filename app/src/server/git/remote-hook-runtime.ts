@@ -52,16 +52,24 @@ export function remoteHookCandidateSql(now?: Date | SQL, quiet = false): SQL<boo
   const clock = now === undefined ? dbNow() : timestamptzArg(now);
   // One lookahead beyond the largest sparse batch. Keep the due and claim
   // ranges separate so their index heads skip leading retry history.
-  const due = (table: "project_hook_reconciles" | "project_hook_cleanups", sample: boolean) => {
-    const project = table === "project_hook_reconciles" ? sql`,project_id` : sql`,NULL`;
-    const source = sql`SELECT remote_id${sample ? project : sql.empty()} FROM ${sql.raw(table)} WHERE`;
+  // Inline the same queue projection into the bounded index scans and the
+  // exact remote probe. Materializing it would read the entire backlog.
+  // Share the deadline (d) and ready flag (b) to keep both clocks within
+  // the rendered poll byte budget. The claim deadline (c) is independent.
+  const queue = (table: "project_hook_reconciles" | "project_hook_cleanups") => {
+    const project = table === "project_hook_reconciles" ? sql`project_id` : sql`NULL`;
     const retry =
-      table === "project_hook_reconciles" ? sql`AND retry_gave_up_at IS NULL` : sql.empty();
+      table === "project_hook_reconciles" ? sql`AND retry_gave_up_at ISNULL` : sql.empty();
     const deadline = effectiveDueAtSql(sql`due_at`, sql`retry_not_before`);
-    const ready = sql`due_at IS NOT NULL AND claim_token IS NULL ${retry} AND ${deadline}<=${clock}`;
-    if (!sample) return sql`${source} claim_until IS NOT NULL OR ${ready}`;
-    return sql`(${source} ${ready} ORDER BY ${deadline} LIMIT 257)
-      UNION ALL (${source} claim_until IS NOT NULL ORDER BY claim_until LIMIT 257)`;
+    return sql`NOT MATERIALIZED(SELECT remote_id r,${project} p,claim_until c,d,
+      due_at NOTNULL AND claim_token ISNULL ${retry} AND d<=${clock} b
+      FROM (SELECT *,${deadline} d FROM ${sql.raw(table)}) q)`;
+  };
+  const due = (name: "x" | "y", sample: boolean) => {
+    const source = sql.raw(name);
+    if (!sample) return sql`SELECT r FROM ${source} WHERE c NOTNULL OR b`;
+    return sql`(SELECT r,p FROM ${source} WHERE b ORDER BY d LIMIT 257)
+      UNION ALL (SELECT r,p FROM ${source} WHERE c NOTNULL ORDER BY c LIMIT 257)`;
   };
   const leases = (sample: boolean) =>
     quiet
@@ -69,7 +77,7 @@ export function remoteHookCandidateSql(now?: Date | SQL, quiet = false): SQL<boo
     UNION ALL SELECT remote_id${sample ? sql`,project_id` : sql.empty()} FROM project_webhook_registrations WHERE provider_dispatch_lease_until>${clock}`
       : sql.empty();
   const work = (sample: boolean) =>
-    sql`${due("project_hook_reconciles", sample)} UNION ALL ${due("project_hook_cleanups", sample)}${leases(sample)}`;
+    sql`${due("x", sample)} UNION ALL ${due("y", sample)}${leases(sample)}`;
   // s samples (remote, project); l is the local catalog. Limit its lookahead
   // c to two rows so determining cardinality cannot build a catalog bitmap.
   // One attachment switches to point probes past 64 rows. Larger catalogs
@@ -78,25 +86,27 @@ export function remoteHookCandidateSql(now?: Date | SQL, quiet = false): SQL<boo
   // Reconciles and registrations have a (project_id, remote_id) FK. Cleanup
   // can outlive its project, so a NULL project bypasses project screening.
   // Seek small sets by account + project before filtering remote IDs.
-  // Read the catalog from its upper end so the same lookahead can rule
-  // out a later project range without another index probe. Overlap is
-  // not ownership: wide samples still require an exact remote ID match.
+  // For a wide sample test its project range against the lookahead first.
+  // Only a miss needs an indexed range probe. Range overlap never replaces
+  // the exact ID check. Keep UNION ALL lazy so a hit skips the second arm.
   return sql<boolean>`(${capability} = ANY(${runtimes.capabilities}) AND (
-    WITH s(r,p) AS (${work(true)}),
+    WITH x AS ${queue("project_hook_reconciles")},y AS ${queue("project_hook_cleanups")},
+      s AS (${work(true)}),
       l AS NOT MATERIALIZED(
-        SELECT id,project_id FROM project_git_remotes WHERE account_id=${runtimes.accountId}
-      ), c AS (TABLE l ORDER BY project_id DESC LIMIT 2)
+        SELECT id,project_id j FROM project_git_remotes WHERE account_id=${runtimes.accountId}
+      ), c AS (TABLE l ORDER BY j DESC LIMIT 2)
     SELECT CASE WHEN EXISTS(TABLE s OFFSET 64)
       AND (NOT EXISTS(TABLE c OFFSET 1) OR EXISTS(TABLE s OFFSET 256))
       THEN EXISTS(SELECT FROM (TABLE c UNION ALL SELECT * FROM l
         WHERE EXISTS(TABLE c OFFSET 1) AND id NOT IN(SELECT id FROM c)) a,LATERAL (
         SELECT FROM (${work(false)}) d(r) WHERE r=a.id LIMIT 1
       ) h)
-      WHEN NOT(EXISTS(TABLE s OFFSET 9) OR EXISTS(SELECT FROM s WHERE p IS NULL))
-      THEN EXISTS(SELECT FROM (SELECT id FROM l WHERE project_id=ANY(ARRAY(SELECT p FROM s)) OFFSET 0) a,s WHERE id=r)
-      ELSE (EXISTS(SELECT FROM s WHERE p IS NULL) OR (SELECT min(p) FROM s)<=(SELECT max(project_id) FROM c))
+      WHEN NOT(EXISTS(TABLE s OFFSET 9) OR EXISTS(SELECT FROM s WHERE p ISNULL))
+      THEN EXISTS(SELECT FROM (SELECT id FROM l WHERE j=ANY(ARRAY(SELECT p FROM s)) OFFSET 0) a,s WHERE id=r)
+      ELSE (EXISTS(SELECT FROM s WHERE p ISNULL) OR EXISTS(SELECT FROM (TABLE c UNION ALL TABLE l) a
+        WHERE j BETWEEN (SELECT min(p) FROM s) AND (SELECT max(p) FROM s)))
         AND EXISTS(SELECT FROM l WHERE id=ANY(ARRAY(SELECT r FROM s))) END)
-    OR EXISTS(SELECT FROM hard_deletion_requests WHERE blocked_reason IS NULL AND account_id = ${runtimes.accountId}))`;
+    OR EXISTS(SELECT FROM hard_deletion_requests WHERE blocked_reason ISNULL AND account_id = ${runtimes.accountId}))`;
 }
 
 export async function remoteHookDemand(tx: Tx, runtimeId: string, now: Date, quiet: boolean) {

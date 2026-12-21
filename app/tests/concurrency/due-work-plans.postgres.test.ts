@@ -1049,6 +1049,27 @@ describePostgres("scattered hook owners on the migrated schema", () => {
           ORDER BY project_id,id LIMIT 1)`);
       expect(touched.rowCount).toBe(1);
       await check(2001);
+
+      // Keep remote IDs scattered but concentrate the local catalog in eight
+      // projects and put all ready work on one project below their range.
+      await observer.query("DELETE FROM project_hook_reconciles");
+      const grouped = await observer.query(`
+        UPDATE project_git_remotes
+        SET name='remote-'||forge_repo_id, is_default=false,
+          project_id=md5((-1-(forge_repo_id::int % 8))::text)::uuid::text
+        WHERE account_id='scatter-2001-owner-account'`);
+      expect(grouped.rowCount).toBe(2001);
+      const lower = await observer.query(`
+        WITH moved AS (
+          UPDATE project_git_remotes SET name='remote-'||forge_repo_id, is_default=false,
+            (account_id,project_id)=(SELECT account_id,id FROM projects WHERE account_id LIKE 'foreign-%' ORDER BY id LIMIT 1)
+          WHERE forge_repo_id::int BETWEEN 2035 AND 2290 RETURNING project_id,id
+        )
+        INSERT INTO project_hook_reconciles (project_id,remote_id,due_at)
+        SELECT project_id,id,'2020-01-01' FROM moved`);
+      expect(lower.rowCount).toBe(256);
+      await observer.query("VACUUM (ANALYZE) project_git_remotes, project_hook_reconciles");
+      await check(2001);
     } finally {
       recorder.restore();
     }
