@@ -136,6 +136,8 @@ export interface PendingInputEmission {
   sender?: SystemInputSender;
   todoSeq?: number | null;
   body?: string | null;
+  /** Cross-task kinds only: the linked project of the child on the other end. */
+  peerProjectId?: string;
   integration?: IntegrationInputPresentationJson;
 }
 
@@ -468,6 +470,7 @@ export async function recordPendingInputSystemInput(
       ...(emission.sender ? { sender: emission.sender } : {}),
       ...(emission.todoSeq === undefined ? {} : { todoSeq: emission.todoSeq }),
       ...(emission.body === undefined ? {} : { body: emission.body }),
+      ...(emission.peerProjectId === undefined ? {} : { peerProjectId: emission.peerProjectId }),
       ...(emission.integration === undefined ? {} : { integration: emission.integration }),
     }),
   };

@@ -17,7 +17,12 @@ import {
 import { taskPageDetailPaths } from "@/lib/task-page-slices";
 import type { TaskFreshnessScope } from "@/lib/task-slice-freshness";
 import type { TaskEntity } from "@/lib/task-state/entity";
-import { UI_RESUME_HORIZON_HEADER, type UiEventWire } from "@/lib/ui-event-wire";
+import {
+  UI_RESUME_HORIZON_HEADER,
+  UI_WIRE_CAPABILITIES_HEADER,
+  UI_WIRE_CAPABILITY_PARAMS,
+  type UiEventWire,
+} from "@/lib/ui-event-wire";
 import { hasTaskEventCache, rememberTaskEvents } from "@/hooks/use-task-ui-events";
 import {
   taskEntityFixture as entity,
@@ -66,13 +71,20 @@ function cursorOf(id: string): string {
 }
 
 /** A warm-up response; like the server, it certifies its newest event as the
- *  resume horizon unless told otherwise. */
-function batch(events: UiEventWire[], header?: string | null): Response {
+ *  resume horizon and echoes every requested capability unless told otherwise. */
+function batch(
+  events: UiEventWire[],
+  header?: string | null,
+  capabilities = Object.keys(UI_WIRE_CAPABILITY_PARAMS).join(","),
+): Response {
   const horizon =
     header !== undefined ? header : events.length > 0 ? cursorOf(events.at(-1)?.id ?? "") : null;
   return new Response(JSON.stringify({ type: "EventBatch", events }), {
     status: 200,
-    headers: horizon !== null ? { [UI_RESUME_HORIZON_HEADER]: horizon } : {},
+    headers: {
+      [UI_WIRE_CAPABILITIES_HEADER]: capabilities,
+      ...(horizon !== null ? { [UI_RESUME_HORIZON_HEADER]: horizon } : {}),
+    },
   });
 }
 
@@ -198,7 +210,9 @@ describe("TaskWarmupController", () => {
     expect(await slicePaths("mgr")).toEqual([]);
     expect(await slicePaths("done")).toEqual([]);
     expect(fetchEvents).toHaveBeenCalledTimes(1);
-    expect(fetchEvents.mock.calls[0]?.[0]).toBe("/api/task-events/b?verbose=0&boundFeedback=1");
+    expect(fetchEvents.mock.calls[0]?.[0]).toBe(
+      "/api/task-events/b?verbose=0&boundFeedback=1&crossTaskKinds=1",
+    );
     // Background work is not a visit.
     expect(await taskMeta("b")).toMatchObject({ lastOpenedAt: 0, verbosity: "concise" });
   });
@@ -459,7 +473,9 @@ describe("TaskWarmupController", () => {
     await waitFor(async () => {
       expect(await readTaskEvents("b")).toHaveLength(1);
     });
-    expect(fetchEvents.mock.calls[0]?.[0]).toBe("/api/task-events/b?verbose=0&boundFeedback=1");
+    expect(fetchEvents.mock.calls[0]?.[0]).toBe(
+      "/api/task-events/b?verbose=0&boundFeedback=1&crossTaskKinds=1",
+    );
   });
 
   it("admits a newer never-visited task over the oldest-updated warmed one at the cap", async () => {
@@ -565,7 +581,7 @@ describe("TaskWarmupController", () => {
       });
       await new Promise((resolve) => setTimeout(resolve, 20));
       expect(fetchEvents.mock.calls.map(([url]) => url)).toEqual([
-        `/api/task-events/b?verbose=0&boundFeedback=1&after=${cursorOf("b-e1")}`,
+        `/api/task-events/b?verbose=0&boundFeedback=1&crossTaskKinds=1&after=${cursorOf("b-e1")}`,
       ]);
       expect(await readTaskEvents("c")).toHaveLength(1);
     });
@@ -581,8 +597,39 @@ describe("TaskWarmupController", () => {
       });
       expect(checkJournalHeads).toHaveBeenCalledTimes(1);
       expect(fetchEvents.mock.calls[0]?.[0]).toBe(
-        `/api/task-events/b?verbose=0&boundFeedback=1&after=${cursorOf("b-e1")}`,
+        `/api/task-events/b?verbose=0&boundFeedback=1&crossTaskKinds=1&after=${cursorOf("b-e1")}`,
       );
+    });
+
+    it("certifies a horizon only from a response that applied every requested capability", async () => {
+      client.setQueryData(listKey, [entity("rb")]);
+      await warmOnce(["rb"], (taskId) => [wire(taskId, `${taskId}-e1`)]);
+      const stale = () => Promise.resolve(new Set(["rb"]));
+      // A rolled-back server omits the cross-task row and echoes no capability.
+      const rolledBack = warmup({
+        checkJournalHeads: stale,
+        fetchEvents: () => Promise.resolve(batch([wire("rb", "rb-e3")], undefined, "")),
+      });
+      rolledBack.controller.start();
+      await waitFor(async () => {
+        expect(await readTaskEvents("rb")).toHaveLength(2);
+      });
+      rolledBack.controller.stop();
+      expect((await taskMeta("rb"))?.resumeAfter).toBe(cursorOf("rb-e1"));
+
+      const upgraded = warmup({
+        checkJournalHeads: stale,
+        fetchEvents: () =>
+          Promise.resolve(batch([wire("rb", "rb-e2"), wire("rb", "rb-e3")], cursorOf("rb-e3"))),
+      });
+      upgraded.controller.start();
+      await waitFor(async () => {
+        expect((await taskMeta("rb"))?.resumeAfter).toBe(cursorOf("rb-e3"));
+      });
+      expect(upgraded.fetchEvents.mock.calls[0]?.[0]).toBe(
+        `/api/task-events/rb?verbose=0&boundFeedback=1&crossTaskKinds=1&after=${cursorOf("rb-e1")}`,
+      );
+      expect(await readTaskEvents("rb")).toHaveLength(3);
     });
 
     it("keeps the resume cursor when a warm-up response carries no horizon", async () => {

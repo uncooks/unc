@@ -249,11 +249,17 @@ interface ChildQuestionNoticeData extends GoalChildNoticeData {
   questions: readonly { content: string }[] | null;
 }
 
+/** A child's question as asked: its numbered items when it has several, else its content. */
+export function formatChildQuestionBody(
+  data: Pick<ChildQuestionNoticeData, "content" | "questions">,
+): string {
+  return data.questions && data.questions.length > 1
+    ? data.questions.map((item, i) => `${String(i + 1)}. ${item.content}`).join("\n")
+    : data.content;
+}
+
 function formatChildQuestionLines(data: ChildQuestionNoticeData): string[] {
-  return [
-    formatChildLine(data),
-    `question: ${data.questions && data.questions.length > 1 ? data.questions.map((item, i) => `${String(i + 1)}. ${item.content}`).join("\n") : data.content}`,
-  ];
+  return [formatChildLine(data), `question: ${formatChildQuestionBody(data)}`];
 }
 
 export function formatGoalChildQuestionNotice(data: ChildQuestionNoticeData): string {
