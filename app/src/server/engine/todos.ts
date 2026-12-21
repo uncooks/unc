@@ -69,6 +69,8 @@ import {
   insertTaskEventRowIfAbsent,
   publishInsertedTaskEvent,
 } from "@/server/engine/events";
+import { buildSystemInputPayload } from "@/server/engine/system-input-payload";
+import { PARENT_PEER_LABEL, formatChildPeerLabel, linkedPeerProject } from "@/lib/cross-task-peer";
 import {
   dispatchGoalAnswerPropagation,
   goalAnswerPropagationIntent,
@@ -1237,6 +1239,34 @@ function authoredQuestionAnswers(
   });
 }
 
+/** The child on the other end of a goal-side mirror's answer, as its transcript names it. */
+async function childAnswerRecipient(
+  tx: Tx,
+  childTaskId: string | null,
+  parentProjectId: string,
+): Promise<{ label: string; peerProjectId?: string }> {
+  const [child] = childTaskId
+    ? await tx
+        .select({ number: tasks.number, projectId: tasks.projectId })
+        .from(tasks)
+        .where(eq(tasks.id, childTaskId))
+        .limit(1)
+    : [];
+  if (!child) throw new Error("goal answer recipient task not found");
+  return {
+    label: formatChildPeerLabel(child.number),
+    ...linkedPeerProject(child.projectId, parentProjectId),
+  };
+}
+
+export interface CrossTaskAnswerTranscript {
+  kind: "question_answered" | "cross_task_answer";
+  senderLabel: string;
+  body: string;
+  /** `cross_task_answer` only: the answering child's linked project. */
+  peerProjectId?: string;
+}
+
 export async function answerQuestionCore(
   db: AppDb,
   opts: {
@@ -1287,6 +1317,13 @@ export async function answerQuestionCore(
      * finally stopped asker instead of being dropped.
      */
     bridgeAsker?: boolean;
+    /**
+     * The answer crosses between a parent and a child task: the asker's
+     * transcript row names the answering coordinator by its cross-task label
+     * and shows the reply as authored. The delivered line and the stored
+     * resolution keep `senderWire`.
+     */
+    crossTaskTranscript?: CrossTaskAnswerTranscript;
     collabAnswerSession?: ResolvedMcpSession;
     committedCollabAnswer?: CommittedCollabAnswer;
   },
@@ -1796,6 +1833,7 @@ type LocalAnswerOptions = Pick<
   | "publishUserQuestionChanged"
   | "childAdmissionId"
   | "bridgeAsker"
+  | "crossTaskTranscript"
   | "committedCollabAnswer"
   | "collabAnswerSession"
 >;
@@ -1995,21 +2033,26 @@ async function commitLocalQuestionAnswerInTransaction(
     let systemInputEvent: Awaited<ReturnType<typeof insertTaskEventRow>> | undefined;
     let pendingInputId: string | undefined;
     let bridgeReservation: BridgeInputReservation | undefined;
+    let outboundEvent: Awaited<ReturnType<typeof insertTaskEventRow>> | undefined;
     if (askerAgentId !== null) {
       const notificationId = linkedMarker?.dedupeKey ?? `answer-question:${opts.todoId}`;
+      const crossTask = opts.crossTaskTranscript;
       const transcript = {
         emit: {
           // Published below, after the todo publication adopts the claim's version.
           publication: "caller" as const,
           ...(linkedMarker ?? {}),
-          kind: "question_answered" as const,
+          kind: crossTask?.kind ?? "question_answered",
           sender: {
             agentId: opts.senderAgentId,
-            wire: opts.senderWire,
+            wire: crossTask?.senderLabel ?? opts.senderWire,
             userId: opts.senderUserId,
           },
           todoSeq: t.seq,
-          body: resolution,
+          body: crossTask?.body ?? resolution,
+          ...(crossTask?.peerProjectId === undefined
+            ? {}
+            : { peerProjectId: crossTask.peerProjectId }),
         },
       };
       if (opts.bridgeAsker === true) {
@@ -2046,6 +2089,40 @@ async function commitLocalQuestionAnswerInTransaction(
         systemInputEvent = queued.event;
         pendingInputId = queued.row?.id;
       }
+    } else if (parentAnswerEffect !== null || goalAnswerEffect !== null) {
+      // A mirror has no local asker: its answer travels to the other task, so
+      // the answerer's own transcript records it here, with the act.
+      const recipient =
+        parentAnswerEffect !== null
+          ? { label: PARENT_PEER_LABEL }
+          : await childAnswerRecipient(tx, linked?.taskId ?? null, task.projectId);
+      const identity = `cross-task-answer:${opts.todoId}`;
+      const marker = admissionId ? childAdmissionMarker(admissionId, identity) : null;
+      const recorded = await insertTaskEventRowIfAbsent(tx, {
+        taskId: opts.taskId,
+        agentId: null,
+        eventType: "SystemInput",
+        source: "system",
+        publication: "caller",
+        dedupeKey: marker?.dedupeKey ?? identity,
+        payload: buildSystemInputPayload({
+          kind: "cross_task_answer",
+          ...(marker ? { data: marker.data } : {}),
+          text: deliveryLine,
+          sender: {
+            agentId: opts.senderAgentId,
+            wire: opts.senderWire,
+            userId: opts.senderUserId,
+          },
+          todoSeq: t.seq,
+          body: opts.answers.join("\n\n"),
+          recipientWire: recipient.label,
+          ...(recipient.peerProjectId === undefined
+            ? {}
+            : { peerProjectId: recipient.peerProjectId }),
+        }),
+      });
+      if (recorded.inserted) outboundEvent = recorded.row;
     }
     const result = await mutateTaskPresentationInTransaction(
       tx,
@@ -2083,6 +2160,7 @@ async function commitLocalQuestionAnswerInTransaction(
       documentGrants,
       transition: result,
       systemInputEvent,
+      outboundEvent,
       pendingInputId,
       bridgeReservation,
       sourceUnavailable: source.sourceUnavailable,
@@ -2111,6 +2189,7 @@ async function commitLocalQuestionAnswerInTransaction(
       );
       if (!queued) await publishInsertedTaskEvent(db, event);
     }
+    if (claim.outboundEvent !== undefined) await publishInsertedTaskEvent(db, claim.outboundEvent);
     if (opts.publishUserQuestionChanged) {
       await publishCommittedTaskMutationWithoutPreImage(db, {
         taskId: opts.taskId,

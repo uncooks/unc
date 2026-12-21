@@ -14,7 +14,8 @@ import type { UiEventWire } from "@/lib/ui-event-wire";
 import {
   parseUiProvideAnswersAck,
   feedbackAckSchema,
-  UI_BOUND_FEEDBACK_PARAM,
+  UI_WIRE_CAPABILITY_PARAMS,
+  certifiedHorizon,
   serializeUiWsMessage,
   type FeedbackOutcome,
   type UiWsMessage,
@@ -322,7 +323,7 @@ export function useTaskUiEvents(
       const params = new URLSearchParams({
         taskId,
         verbose: verbosity === "verbose" ? "1" : "0",
-        [UI_BOUND_FEEDBACK_PARAM]: "1",
+        ...UI_WIRE_CAPABILITY_PARAMS,
       });
       if (resumeRef.current) {
         params.set("after", resumeRef.current);
@@ -382,7 +383,7 @@ export function useTaskUiEvents(
             });
         return;
       }
-      const horizon = marked.fields.horizon;
+      const horizon = certifiedHorizon(marked.fields.horizon, marked.fields.capabilities);
       target.chain = target.chain.then(async () => {
         if (target.failed) return;
         if (scoped === null) {

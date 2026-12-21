@@ -59,6 +59,9 @@ import { formatTaskRef, formatTodoRef } from "@/lib/unc-ref";
 import { isGoalOwnedDescendant } from "./goal-ownership";
 import { draftNoticeNotificationId, draftNoticeRefId } from "./draft-notice";
 import { childAdmissionMarker } from "./handoff-event";
+import { PARENT_PEER_LABEL, formatChildPeerLabel, linkedPeerProject } from "@/lib/cross-task-peer";
+import { insertTaskEventRowIfAbsent } from "@/server/engine/events";
+import { buildSystemInputPayload } from "@/server/engine/system-input-payload";
 import { ulid } from "ulid";
 import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
@@ -83,6 +86,7 @@ import {
   formatCollabChildQuestionNotice,
   formatCollabChildReviewNotice,
   formatCollabPlanReviewNotice,
+  formatChildQuestionBody,
   formatGoalChildQuestionNotice,
   formatGoalChildStatusNotice,
   formatDescendantTaskNotice,
@@ -711,24 +715,17 @@ export async function sendGoalieChildNotice(
       kind: "goal_child_notice",
       sourceChildTaskId: opts.childTaskId,
       assessmentIntent: questionId !== undefined ? "resume" : "preserve",
-      ...(questionId !== undefined
+      // A question's chat rows are written with its mirror (`recordRoutedChildQuestion`).
+      ...(questionId === undefined && reviewedAttemptId !== undefined
         ? {
+            // One row per attempt, even when a validation change re-sends the notice.
             companionTranscriptEvent: childTransitionCompanion(
               opts.childTaskId,
-              `goal-child-question:${questionId}`,
-              { transition: "asked_question" },
+              `goal-result-review:${reviewedAttemptId}`,
+              { transition: "result_submitted", attemptId: reviewedAttemptId },
             ),
           }
-        : reviewedAttemptId !== undefined
-          ? {
-              // One row per attempt, even when a validation change re-sends the notice.
-              companionTranscriptEvent: childTransitionCompanion(
-                opts.childTaskId,
-                `goal-result-review:${reviewedAttemptId}`,
-                { transition: "result_submitted", attemptId: reviewedAttemptId },
-              ),
-            }
-          : {}),
+        : {}),
       // Exact questions have independent durable reservation and notification identities.
       refId:
         questionId !== undefined
@@ -898,6 +895,14 @@ export async function mirrorChildQuestionToGoalie(
 
   const parent = await resolveDirectGoalBridgePair(db, goalTaskId, child.id);
   if (!parent) return false;
+  const [asker] =
+    childQuestionTodo.createdByAgentId === null
+      ? []
+      : await db
+          .select({ id: agents.id, wireName: agents.wireName })
+          .from(agents)
+          .where(eq(agents.id, childQuestionTodo.createdByAgentId))
+          .limit(1);
   const content = (
     parent.goal.kind === "collab" ? formatCollabChildQuestionNotice : formatGoalChildQuestionNotice
   )({
@@ -952,11 +957,12 @@ export async function mirrorChildQuestionToGoalie(
           .select({ m: max(todos.seq) })
           .from(todos)
           .where(eq(todos.taskId, goalTaskId));
+        const goalSideSeq = (sequence?.m ?? 0) + 1;
         await takeOverTerminalMemoryRepairCycle(ownerTx, goalTaskId);
         await ownerTx.insert(todos).values({
           id: goalSideTodoId,
           taskId: goalTaskId,
-          seq: (sequence?.m ?? 0) + 1,
+          seq: goalSideSeq,
           content,
           createdByAgentId: null,
           kind: "question",
@@ -969,6 +975,18 @@ export async function mirrorChildQuestionToGoalie(
           .update(todos)
           .set({ linkedTodoId: goalSideTodoId })
           .where(eq(todos.id, childQuestionTodo.id));
+        await recordRoutedChildQuestion(ownerTx, {
+          child,
+          goal: parent.goal,
+          goalieId: goalie.id,
+          question: childQuestionTodo,
+          asker: asker ?? null,
+          mirror: {
+            id: goalSideTodoId,
+            seq: goalSideSeq,
+            admissionId: permission?.admissionId ?? null,
+          },
+        });
         return {
           value: { goalSideTodoId, created: true },
           targets: [
@@ -1014,6 +1032,70 @@ export async function mirrorChildQuestionToGoalie(
     return false;
   }
   return true;
+}
+
+/**
+ * The routed question's chat rows, written with its goal-side mirror so both
+ * transcripts hold it whether or not the goalie's notice is ever delivered:
+ * the child coordinator asked its parent, and the goalie was asked by the
+ * child. Neither is a pending input.
+ */
+async function recordRoutedChildQuestion(
+  tx: Tx,
+  input: {
+    child: Pick<typeof tasks.$inferSelect, "id" | "number" | "projectId">;
+    goal: Pick<typeof tasks.$inferSelect, "id" | "projectId">;
+    goalieId: number;
+    question: TodoRow;
+    asker: { id: number; wireName: string } | null;
+    mirror: { id: string; seq: number; admissionId: string | null };
+  },
+): Promise<void> {
+  const body = formatChildQuestionBody(input.question);
+  const record = async (
+    taskId: string,
+    identity: string,
+    admissionId: string | null,
+    fields: Pick<
+      Parameters<typeof buildSystemInputPayload>[0],
+      "sender" | "todoSeq" | "recipientWire" | "peerProjectId"
+    > & { agentId: number | null },
+  ) => {
+    const marker = admissionId ? childAdmissionMarker(admissionId, identity) : null;
+    const { agentId, ...payload } = fields;
+    await insertTaskEventRowIfAbsent(tx, {
+      taskId,
+      agentId,
+      eventType: "SystemInput",
+      source: "system",
+      dedupeKey: marker?.dedupeKey ?? identity,
+      payload: buildSystemInputPayload({
+        kind: "cross_task_question",
+        ...(marker ? { data: marker.data } : {}),
+        text: body,
+        body,
+        ...payload,
+      }),
+    });
+  };
+  if (input.asker !== null)
+    await record(
+      input.child.id,
+      `cross-task-question:${input.question.id}`,
+      input.question.childAdmissionId,
+      {
+        agentId: null,
+        sender: { agentId: input.asker.id, wire: input.asker.wireName },
+        todoSeq: input.question.seq,
+        recipientWire: PARENT_PEER_LABEL,
+      },
+    );
+  await record(input.goal.id, `cross-task-question:${input.mirror.id}`, input.mirror.admissionId, {
+    agentId: input.goalieId,
+    sender: { wire: formatChildPeerLabel(input.child.number) },
+    todoSeq: input.mirror.seq,
+    ...linkedPeerProject(input.child.projectId, input.goal.projectId),
+  });
 }
 
 /** Relation-loss fallback keeps mirror, backlink and canonical notice cancellation atomic. */
@@ -1175,6 +1257,11 @@ export async function propagateGoalieAnswerToChild(
       answers: childAnswers,
       senderWire: goalieWire,
       senderAgentId: null,
+      crossTaskTranscript: {
+        kind: "question_answered",
+        senderLabel: PARENT_PEER_LABEL,
+        body: consolidated,
+      },
       taskId: childTodo.taskId,
       // Not a human request: every argument above is derived from rows this
       // function just read, so the human allowlist is not the applicable check.

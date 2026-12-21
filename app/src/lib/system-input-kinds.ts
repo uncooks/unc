@@ -27,6 +27,10 @@ export const SYSTEM_INPUT_CLASS = {
   blocker_cascade_ready: "comms",
   // A message or event from an external integration, rendered in its own transcript rows.
   integration_delivery: "comms",
+  // A question or answer exchanged with the coordinator of a parent or child
+  // task, recorded on this task's transcript only.
+  cross_task_question: "comms",
+  cross_task_answer: "comms",
 
   // Lifecycle
   worker_errored: "lifecycle",
@@ -111,6 +115,15 @@ export function isCommsSystemInputKind(kind: SystemInputKind): kind is CommsSyst
 }
 
 /**
+ * Records of a question or answer exchanged with another task. Journal
+ * transports send them only to clients that negotiated `crossTaskKinds`.
+ */
+export const CROSS_TASK_SYSTEM_INPUT_KINDS: ReadonlySet<string> = new Set<SystemInputKind>([
+  "cross_task_question",
+  "cross_task_answer",
+]);
+
+/**
  * The directed header as a sentence rather than a noun and an arrow.
  *
  * Both forms are past tense and read from the SENDER's side, because the row
@@ -130,6 +143,8 @@ export const COMMS_KIND_PHRASES = {
   blocker_cascade_ready: { withPeer: "cleared the way for", bare: "cleared the way" },
   assignment_finished: { withPeer: "finished work for", bare: "finished the assignment" },
   integration_delivery: { withPeer: "messaged", bare: "sent a message" },
+  cross_task_question: { withPeer: "asked", bare: "asked a question" },
+  cross_task_answer: { withPeer: "replied to", bare: "replied" },
 } as const satisfies Record<CommsSystemInputKind, { withPeer: string; bare: string }>;
 
 /**
@@ -154,8 +169,10 @@ export const COMMS_KIND_INTENT = {
   question: "request",
   blocker: "request",
   blocker_cascade_ready: "request",
+  cross_task_question: "request",
 
   task_notice: "result",
+  cross_task_answer: "result",
   question_answered: "result",
   assignment_finished: "result",
   blocker_resolved: "result",

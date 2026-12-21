@@ -2360,7 +2360,7 @@ const taskCrudRouter = router({
         .limit(2000);
 
       return (await projectHandoffEvents(ctx.db, rows, ctx.session.user.id)).flatMap(
-        (r) => uiEventWireFromRowOrNull(r) ?? [],
+        (r) => uiEventWireFromRowOrNull(r, PREVIOUS_SESSION_WIRE_CAPABILITIES) ?? [],
       );
     }),
 });
@@ -2378,6 +2378,9 @@ async function markCreatorSeen(
   await markTaskSeen(db, { userId, taskId: task.id, seq: task.textSeq, textSeq: task.textSeq });
   return task.textSeq;
 }
+
+/** Previous sessions are fetched by the current client only and never cached. */
+const PREVIOUS_SESSION_WIRE_CAPABILITIES = { boundFeedback: false, crossTaskKinds: true };
 
 export const taskRouter = router({
   channels: router({

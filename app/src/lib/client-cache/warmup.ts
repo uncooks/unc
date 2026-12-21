@@ -25,7 +25,10 @@ import {
   parseResumeHorizon,
   parseUiEventBatchMessage,
   UI_RESUME_HORIZON_HEADER,
-  UI_BOUND_FEEDBACK_PARAM,
+  UI_WIRE_CAPABILITIES_HEADER,
+  UI_WIRE_CAPABILITY_PARAMS,
+  certifiedHorizon,
+  parseWireCapabilities,
 } from "@/lib/ui-event-wire";
 import type { JsonValue } from "@/lib/json-value";
 import { runWhenIdle } from "@/lib/idle";
@@ -422,7 +425,7 @@ export class TaskWarmupController {
     if (read === undefined || !stillCurrent()) return false;
     const params = new URLSearchParams({
       verbose: verbosity === "verbose" ? "1" : "0",
-      [UI_BOUND_FEEDBACK_PARAM]: "1",
+      ...UI_WIRE_CAPABILITY_PARAMS,
     });
     if (read.cursor !== null) params.set("after", read.cursor);
     const abort = new AbortController();
@@ -433,7 +436,10 @@ export class TaskWarmupController {
         abort.signal,
       );
       if (!response.ok || !stillCurrent()) return false;
-      const horizon = parseResumeHorizon(response.headers.get(UI_RESUME_HORIZON_HEADER));
+      const horizon = certifiedHorizon(
+        parseResumeHorizon(response.headers.get(UI_RESUME_HORIZON_HEADER)),
+        parseWireCapabilities(response.headers.get(UI_WIRE_CAPABILITIES_HEADER)),
+      );
       const events = parseUiEventBatchMessage((await response.json()) as JsonValue);
       if (events === null || !stillCurrent()) return false;
       return await appendWarmedTaskEvents(taskId, {

@@ -1,6 +1,7 @@
 "use client";
 
 import { useUncLink } from "@/contexts/unc-link";
+import { useProjectSlugs } from "@/contexts/project-slugs";
 import { COMMS_KIND_INTENT, COMMS_KIND_PHRASES } from "@/lib/system-input-kinds";
 import { parseUserWire } from "@/lib/wire-names";
 import { senderDisplayName } from "@/components/agent-tag";
@@ -42,6 +43,7 @@ export function DirectedMessageRow({
   onDiscardCommand?: (commandId: string) => void;
 }) {
   const uncLink = useUncLink();
+  const projectSlugs = useProjectSlugs();
   const { todoSeq } = ev;
   const recipient =
     ev.recipientAgentId != null
@@ -123,38 +125,56 @@ export function DirectedMessageRow({
   // avatar and name, so the phrase names the recipient and reads as what that
   // sender did.
   //
-  // Inbound (`TS Test · replied`): this only happens under an agent filter,
-  // where `showSender` is off and there is no run header at all. Naming the
-  // recipient there would repeat the filtered agent on every row,
-  // while leaving the phrase bare would leave the row with no identity
-  // whatsoever. So the SENDER leads the sentence instead.
-  const inbound = filterAgentId != null && ev.agentId !== filterAgentId;
-  const peerAgentId = inbound ? ev.agentId : ev.recipientAgentId;
-  const peerName = inbound
-    ? senderDisplayName(ev.senderWire)
-    : recipient
-      ? senderDisplayName(recipient)
-      : null;
+  // Inbound (`TS Test · replied`): under an agent filter, where `showSender` is
+  // off and there is no run header at all. Naming the recipient there would
+  // repeat the filtered agent on every row, while leaving the phrase bare would
+  // leave the row with no identity whatsoever. So the SENDER leads the sentence
+  // instead.
+  //
+  // A sender in another task (`agentId` null: "parent", "child #N") has no run
+  // header either, so its row is inbound in every view; unfiltered it also
+  // names the local recipient (`parent · asked · TS`). A recipient in another
+  // task (`recipientLabel`) is named like a local one. Either external party
+  // gets the neutral disc, and its linked project's current slug.
+  const externalSender = ev.agentId == null;
+  const inbound = externalSender || (filterAgentId != null && ev.agentId !== filterAgentId);
+  const peerSlug =
+    ev.peerProjectId !== undefined && ev.peerProjectId !== projectId
+      ? projectSlugs.get(ev.peerProjectId)?.projectSlug
+      : undefined;
+  const external = (label: string) => (peerSlug ? `${label} · ${peerSlug}` : label);
 
-  const peerIdentity = peerAgentId != null ? agentAvatarMap?.get(peerAgentId) : undefined;
-
-  const peer = peerName != null ? <TranscriptPeer name={peerName} identity={peerIdentity} /> : null;
+  const senderIdentity = ev.agentId != null ? agentAvatarMap?.get(ev.agentId) : undefined;
+  const senderPeer = inbound ? (
+    <TranscriptPeer
+      name={externalSender ? external(ev.senderWire) : senderDisplayName(ev.senderWire)}
+      identity={senderIdentity}
+    />
+  ) : null;
+  const recipientName =
+    ev.recipientLabel !== undefined
+      ? external(ev.recipientLabel)
+      : recipient
+        ? senderDisplayName(recipient)
+        : null;
+  const recipientIdentity =
+    ev.recipientLabel === undefined && ev.recipientAgentId != null
+      ? agentAvatarMap?.get(ev.recipientAgentId)
+      : undefined;
+  const recipientPeer =
+    recipientName != null && (!inbound || filterAgentId == null) ? (
+      <TranscriptPeer name={recipientName} identity={recipientIdentity} />
+    ) : null;
 
   const prose = (
     <TranscriptProseRow
       actor={actorName}
       header={
-        inbound ? (
-          <>
-            {peer}
-            <span className="shrink-0">{phrase.bare}</span>
-          </>
-        ) : (
-          <>
-            <span className="shrink-0">{peer ? phrase.withPeer : phrase.bare}</span>
-            {peer}
-          </>
-        )
+        <>
+          {senderPeer}
+          <span className="shrink-0">{recipientPeer ? phrase.withPeer : phrase.bare}</span>
+          {recipientPeer}
+        </>
       }
       headerAction={openTodo}
       headerAriaLabel={openTodoLabel}
@@ -163,9 +183,8 @@ export function DirectedMessageRow({
       // whoever asked. See `COMMS_KIND_INTENT`.
       audience={COMMS_KIND_INTENT[ev.inputKind] === "request" ? "agent" : "reader"}
       marker={inbound ? "inbound" : "none"}
-      // Inbound, the peer IS the sender, so this is the colour of whoever wrote
-      // the body below.
-      markerIdentity={inbound ? peerIdentity : undefined}
+      // The colour of whoever wrote the body below; none for an external sender.
+      markerIdentity={inbound ? senderIdentity : undefined}
       projectId={projectId}
       taskId={taskId}
       repoUrl={repoUrl}

@@ -85,8 +85,10 @@ function newIncarnation(): string {
  * 1: routed integration inputs are visible in concise chat.
  * 2: feedback carries the requesting execution. An unbound survey below the
  * cursor cannot be recovered from a repaint or safely bound to a new session.
+ * 3: cross-task question and answer rows, and horizons certified only when the
+ * server applied every requested wire capability.
  */
-export const TRANSCRIPT_FILTER_VERSION = 2;
+export const TRANSCRIPT_FILTER_VERSION = 3;
 
 type StampedMeta = TaskMetaRow & {
   incarnation: string;

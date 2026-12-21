@@ -43,6 +43,7 @@ import { deliverBridgeInput, reserveBridgeInputInTransaction } from "./bridge-in
 import { loadChildAdmission } from "./child-admissions";
 import { getCoordinatorAgentForTask } from "./coordinator";
 import { childAdmissionMarker } from "./handoff-event";
+import { PARENT_PEER_LABEL } from "@/lib/cross-task-peer";
 import { takeOverTerminalMemoryRepairCycle } from "./memory/terminal-repair-owner";
 import { McpToolError } from "./mcp-tool-error";
 import {
@@ -175,6 +176,7 @@ export async function mcpAskChild(
           notificationId: admission
             ? childAdmissionMarker(admission.id, notificationIdentity).dedupeKey
             : notificationIdentity,
+          sender: { wire: PARENT_PEER_LABEL },
           todoSeq: mirrorSeq,
           body: input.content,
         },
@@ -182,6 +184,7 @@ export async function mcpAskChild(
           emit: {
             ...(admission ? childAdmissionMarker(admission.id, notificationIdentity) : {}),
             kind: "question",
+            sender: { wire: PARENT_PEER_LABEL },
             todoSeq: mirrorSeq,
             body: input.content,
           },

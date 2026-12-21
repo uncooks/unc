@@ -106,6 +106,8 @@ describe("command evidence event read", () => {
     expect(url.searchParams.get("after")).toBe(eventId.slice(0, -1));
     expect(url.searchParams.get("resume")).toBeNull();
     expect(url.searchParams.get("verbose")).toBe("1");
+    expect(url.searchParams.get("boundFeedback")).toBe("1");
+    expect(url.searchParams.get("crossTaskKinds")).toBe("1");
   });
 
   it("reads the whole visible transcript when the command has no event yet", () => {
