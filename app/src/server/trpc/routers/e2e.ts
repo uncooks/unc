@@ -4055,7 +4055,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
           projectId: z.string().min(1),
           taskId: z.string().min(1),
           hold: z.boolean(),
-          landing: z.enum(["push", "linkedRead"]).optional(),
+          landing: z.enum(["beforeSend", "push", "linkedRead"]).optional(),
         })
         .strict(),
     )

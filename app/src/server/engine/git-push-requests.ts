@@ -178,7 +178,11 @@ import {
   lockActiveEffectLeaseForCommit,
 } from "@/server/task-state/effects/lease";
 import type { EffectHandlerResult } from "@/server/task-state/effects/routing";
-import { hasCurrentResultPublicationOwner } from "@/server/engine/results/publication";
+import { landingHoldForE2e } from "./results/publication-e2e-hold";
+import {
+  hasCurrentResultPublicationOwner,
+  PublicationValidationPending,
+} from "@/server/engine/results/publication";
 import { requestPendingInputDrain } from "@/server/engine/delivery";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import {
@@ -1168,8 +1172,9 @@ async function replacementOwnerMatches(
   tx: Tx,
   row: GitPushRequestRow,
   checkGoalCycle = false,
-  settlement = false,
+  purpose: "dispatch" | "start" | "settlement" | "receipt" = "dispatch",
 ): Promise<boolean> {
+  const settlement = purpose === "settlement" || purpose === "receipt";
   if (!row.ownerEffectId) return false;
   const [effect] = await tx
     .select()
@@ -1194,7 +1199,9 @@ async function replacementOwnerMatches(
   ) {
     if ((await loadCurrentPushId(tx, effect.id, effect.effectKind)) !== row.id) return false;
     if (effect.effectKind === "result_publish") {
-      if (!(await hasCurrentResultPublicationOwner(tx, effect))) return false;
+      const validation =
+        purpose === "start" ? "wait" : purpose === "receipt" ? "receipt" : undefined;
+      if (!(await hasCurrentResultPublicationOwner(tx, effect, validation))) return false;
       if (
         pinnedFence(row) &&
         !settlement &&
@@ -2089,6 +2096,10 @@ async function driveGitPushInner(
   };
 
   try {
+    if (row.origin === "publication") {
+      const hold = landingHoldForE2e(row.taskId, row.id, "beforeSend");
+      if (hold) await hold;
+    }
     const send = () => {
       // A bridge invocation may dispatch remotely; its owner supplies any unsent proof.
       witness.sendStarted = true;
@@ -2110,7 +2121,8 @@ async function driveGitPushInner(
                   options.leaseToken,
                 );
                 await options.lockOwners?.(tx).catch((error: Error) => {
-                  if (isLockContention(error)) throw error;
+                  if (error instanceof PublicationValidationPending || isLockContention(error))
+                    throw error;
                   console.error("[git-push] owner check failed:", error);
                   throw new GitPushFenceError("Push owner check failed");
                 });
@@ -2200,6 +2212,7 @@ async function driveGitPushInner(
         (error.cause instanceof CommandNotDispatchedError && error.cause.sessionUnavailable));
     if (
       error instanceof UnsentDispatchContentionError ||
+      error instanceof PublicationValidationPending ||
       pausedBeforeDispatch ||
       sessionLostBeforeDispatch
     ) {
@@ -2506,7 +2519,14 @@ export async function settleGitPush(
           candidatePin &&
           currentLease &&
           (await isCurrentOwner(ownerTx, candidate, { sshCheckoutOnly: true })) &&
-          (await replacementOwnerMatches(ownerTx, candidate, true, true));
+          (await replacementOwnerMatches(
+            ownerTx,
+            candidate,
+            true,
+            report && outcome.state === "succeeded" && candidate.expectedRemoteHeadSha !== null
+              ? "receipt"
+              : "settlement",
+          ));
         if (outcome.state === "succeeded" && candidate)
           await beforeTagOwnerChange(ownerTx, [candidate.taskId]);
         const settled = await ownerTx
@@ -3014,7 +3034,7 @@ export async function pinnedLandingOwned(tx: AppDbOrTx, row: GitPushRequestRow) 
   if (
     "$client" in tx ||
     !(await isCurrentOwner(tx, row, { sshCheckoutOnly: true })) ||
-    !(await replacementOwnerMatches(tx, row, true, true))
+    !(await replacementOwnerMatches(tx, row, true, "settlement"))
   )
     return false;
   const [task] = await tx.select().from(tasks).where(eq(tasks.id, row.taskId));
@@ -3152,7 +3172,7 @@ async function ownsAmendedDirtyClaim(tx: Tx, row: GitPushRequestRow, task?: Task
   const retained = { ...row, defaultBranch: task.baseBranch };
   return (
     (await isCurrentOwner(tx, retained, { sshCheckoutOnly: true })) &&
-    replacementOwnerMatches(tx, retained, true, true)
+    replacementOwnerMatches(tx, retained, true, "settlement")
   );
 }
 
@@ -4618,9 +4638,16 @@ const pushStartOwnerSchema = z.object({
   codeTargetEpoch: z.number().int().nullable(),
 });
 
-async function assertPinnedSendOwner(tx: AppDbOrTx, row: GitPushRequestRow) {
+async function assertPinnedSendOwner(
+  tx: AppDbOrTx,
+  row: GitPushRequestRow,
+  purpose: "start" | "renewal",
+) {
   if (!pinnedFence(row)) return;
-  if ("$client" in tx || !(await replacementOwnerMatches(tx, row, true)))
+  if (
+    "$client" in tx ||
+    !(await replacementOwnerMatches(tx, row, true, purpose === "start" ? "start" : "dispatch"))
+  )
     throw new GitPushFenceError(GIT_PUSH_OBSOLETE_REASON);
   const [task] = await tx.select().from(tasks).where(eq(tasks.id, row.taskId));
   const anchor = task && pushAnchor(row, task);
@@ -4672,7 +4699,7 @@ async function lockGitPushStartOwner(
     }))
   )
     throw new GitPushFenceError(GIT_PUSH_OBSOLETE_REASON);
-  await assertPinnedSendOwner(tx, locked);
+  await assertPinnedSendOwner(tx, locked, "start");
   if (
     !("$client" in tx) &&
     pinnedFence(locked) &&
@@ -4723,7 +4750,7 @@ const gitPushOwnerPolicy = defineDispatchOwnerPolicy(
     await lockGitPushStartOwner(tx, row, sendAttempts, sshExecution, leaseToken);
     if (caller)
       await executeDispatchOwnerPolicy(tx, caller).catch((error: Error) => {
-        if (isLockContention(error)) throw error;
+        if (error instanceof PublicationValidationPending || isLockContention(error)) throw error;
         console.error("[git-push] owner check failed:", error);
         throw new GitPushFenceError("Push owner check failed");
       });
@@ -4754,7 +4781,7 @@ const gitPushRenewalOwnerPolicy = defineDispatchOwnerPolicy(
     )
       throw new GitPushFenceError("push is no longer awaiting this credential");
     if (!input.refusal) {
-      await assertPinnedSendOwner(tx, locked);
+      await assertPinnedSendOwner(tx, locked, "renewal");
       if (
         !locked.renewalCommand ||
         (pinnedFence(locked) && locked.renewalCommand.body.repoUrl !== locked.command?.repoUrl)

@@ -1,6 +1,6 @@
 import { e2eFixturesEnabled } from "@/lib/e2e-mode";
 
-type Checkpoint = "push" | "linkedRead";
+type Checkpoint = "beforeSend" | "push" | "linkedRead";
 interface LandingGate {
   checkpoint: Checkpoint;
   release: PromiseWithResolvers<undefined>;
@@ -41,7 +41,7 @@ export function setLandingHoldForE2e(taskId: string, hold: boolean, checkpoint: 
   return gate?.pushId ?? null;
 }
 
-/** Outside transactions, after provider I/O and before the next ownership check. */
+/** Outside transactions, before the next ownership check. */
 export function landingHoldForE2e(taskId: string, pushId: string, checkpoint: Checkpoint) {
   const gate = e2eFixturesEnabled() && landingGates.get(taskId);
   if (!gate || gate.checkpoint !== checkpoint) return;

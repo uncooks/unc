@@ -4,15 +4,25 @@ import { approvePlan } from "./behavioral-review";
 import { behavioralState, worktreeHead } from "./behavioral-state";
 import type { BehavioralRuntime } from "./behavioral-runtime";
 
-/** Retry after real provider I/O but before the next locked Result write. */
+/** Retry across a real publication boundary and hold the new validator until the effect defers. */
 export function validationDuringPublication(
   fixture: BehavioralRuntime,
   state: ReturnType<typeof behavioralState>,
-  landing: "push" | "linkedRead",
+  landing:
+    | "push"
+    | "linkedRead"
+    | "beforeSend"
+    | { report: () => string | null; release: () => void },
 ) {
   const { client } = fixture.seeded;
-  const reviewer = fixture.gate(`validation-during-${landing}`);
+  const reviewer = fixture.gate(
+    `validation-during-${typeof landing === "string" ? landing : "receipt"}`,
+  );
   const hold = async (value: boolean) => {
+    if (typeof landing !== "string") {
+      if (!value) landing.release();
+      return landing.report();
+    }
     const result = await client.e2e.setResultPublishHold.mutate({
       ...state.owner,
       landing,
@@ -29,12 +39,17 @@ export function validationDuringPublication(
   return {
     reviewer,
     hold,
-    async retry() {
+    async retry(check?: (id: string, phase: "held" | "deferred") => Promise<void>) {
       const result = await state.waitForAttempts(1);
       const attemptId = required(result?.currentAttemptId, "Submitted attempt");
       await expect.poll(() => hold(true), { timeout: 40_000 }).not.toBeNull();
+      const heldId = required(await hold(true), "Held publication push");
+      await check?.(heldId, "held");
       const original = required((await publications())[0], "Publication effect");
-      expect(original).toMatchObject({ state: "leased", target: attemptId });
+      expect(original.target).toBe(attemptId);
+      // A start ACK can already have parked the effect before the push report arrives.
+      if (typeof landing === "string") expect(original.state).toBe("leased");
+      else expect(["leased", "pending"]).toContain(original.state);
       const retry = await client.task.retryResultValidation.mutate({
         ...state.owner,
         resultId: required(result, "Result").id,
@@ -43,6 +58,7 @@ export function validationDuringPublication(
       });
       expect(retry.status).toBe("started");
       const pushId = required(await hold(false), "Held publication landing");
+      expect(pushId).toBe(heldId);
       await expect.poll(publications, { timeout: 40_000 }).toMatchObject([
         {
           id: original.id,
@@ -65,6 +81,7 @@ export function validationDuringPublication(
             event.taskId === state.owner.taskId && event.eventType === "ResultPublicationFailed",
         ),
       ).toEqual([]);
+      await check?.(pushId, "deferred");
       await fixture.release(reviewer);
       await state.waitForValidation({
         kind: "result",

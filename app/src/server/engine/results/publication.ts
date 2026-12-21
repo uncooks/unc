@@ -375,10 +375,15 @@ function loadExactPublishOwners(
 export async function hasCurrentResultPublicationOwner(
   tx: AppDbOrTx,
   effect: TaskEffectRow,
-  validation?: "wait",
+  validation?: "wait" | "receipt",
 ): Promise<boolean> {
   const parsed = EFFECT_INTENT_SPECS.result_publish.payloadSchema.safeParse(effect.payload);
   if (!parsed.success) return false;
+  // Settling an authenticated push is evidence, not permission to dispatch or designate.
+  if (validation === "receipt") {
+    const owner = await loadCurrentPublishCheckout(tx, effect, parsed.data, "designation");
+    return owner !== null && owner.attempt.validationStanding !== "failed";
+  }
   const load = validation === "wait" ? dispatchOwnerOrWait : loadExactPublishOwners;
   return (await load(tx, effect, parsed.data)) !== null;
 }
@@ -413,7 +418,7 @@ async function requireDispatchOwner(
   throw new PublicationOwnerStaleError("Result publication owner is stale");
 }
 
-class PublicationValidationPending extends Error {}
+export class PublicationValidationPending extends Error {}
 
 /** Provider create evidence survives stage checkpoints and effect re-arming. */
 function hasCreateEvidence(effect: TaskEffectRow): boolean {
