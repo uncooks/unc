@@ -16,6 +16,12 @@
  * recipient instead of letting the drain drop the input. Neither side leaves
  * Result review, and the child is never shown anything of the parent beyond
  * the question.
+ *
+ * `return_to_planning` returns the child to planning in the same transaction,
+ * with the browser Replan's transition (`replanning.ts`) and the parent as
+ * requester. Its validation owners are discovered with the child and locked
+ * after the parent prefix; any refusal rolls the whole call back, so no
+ * question is sent without the replan.
  */
 import {
   applyParentAgentTaskRefsInTransaction,
@@ -55,16 +61,29 @@ import {
 import { lockParentCommandAuthority, resolveDirectChild } from "./parent-authority";
 import { readTaskLifecycleState } from "./task-lifecycle-state";
 import { productionTaskEntityMutationBoundary, publishCommittedTaskMutation } from "./user-signals";
+import {
+  REPLANNING_SOURCES,
+  discoverChildReplanningOwners,
+  lockChildReplanningOwners,
+  replanChildForParentInTransaction,
+  type LockedChildReplanningOwners,
+} from "./replanning";
+import { publishInsertedTaskEvent } from "./events";
+import { publishValidationCancellationOwnerTasks } from "./validation-cancellation-publication";
+import { withNotificationPublicationTransaction } from "@/server/notifications/notifications";
+import type { TaskEntityDependencySource } from "@/server/task-state/entity-dependencies";
 
 interface AskChildInput {
   ref: string;
   content: string;
+  return_to_planning?: boolean;
 }
 
 interface AskChildPrefix {
   input: AskChildInput;
   child: typeof tasks.$inferSelect;
   refs: PreparedParentAgentTaskRefs | undefined;
+  replanning: LockedChildReplanningOwners | null;
 }
 
 const askChildPrefixes = new WeakMap<object, AskChildPrefix>();
@@ -75,11 +94,18 @@ async function prepareAskChild(
   input: AskChildInput,
 ): Promise<AskChildPrefix> {
   const child = await resolveDirectChild(tx, session, input.ref, { discoveryOnly: true });
+  const replanningOwners = input.return_to_planning
+    ? await discoverChildReplanningOwners(tx, child.id)
+    : null;
   const refs = await discoverParentAgentTaskRefsInTransaction(tx, {
     session,
     destinationProjectId: child.projectId,
     taskId: child.id,
     markdown: [input.content],
+    // A collab's validation owner tasks join its ordered citation owner batch.
+    ...(replanningOwners?.ownerTaskIds.length
+      ? { extraTaskIds: replanningOwners.ownerTaskIds }
+      : {}),
   });
   if (session.childParent === "collab")
     await lockNormalWorkAccounts(tx, { accountIds: [session.accountId] });
@@ -93,7 +119,11 @@ async function prepareAskChild(
     );
   if (refs) await lockTaskRefAttachmentOwnersInTransaction(tx, refs.attachmentRefs);
   await lockParentCommandAuthority(tx, session, session.taskId, child.id);
-  return { input, child, refs };
+  // Parent prefix, then validation owner tasks and agents, then the child.
+  const replanning = replanningOwners
+    ? await lockChildReplanningOwners(tx, replanningOwners)
+    : null;
+  return { input, child, refs, replanning };
 }
 
 /** MCP `beforeTaskLock`: linked-child and citation authority before the owner batch. */
@@ -111,6 +141,7 @@ export async function mcpAskChild(
   input: AskChildInput,
 ): Promise<{ id: number; todoId: string }> {
   const prefix = askChildPrefixes.get(db);
+  const returnToPlanning = input.return_to_planning === true;
   if (!("$client" in db) && prefix?.input !== input)
     throw new McpToolError("cited refs changed; retry");
   const target =
@@ -163,13 +194,40 @@ export async function mcpAskChild(
         .where(eq(todos.taskId, child.id));
       const sourceSeq = (parentSeq?.m ?? 0) + 1;
       const mirrorSeq = (childSeq?.m ?? 0) + 1;
+      const childSources = new Set<TaskEntityDependencySource>(["todos"]);
+      const replanned = returnToPlanning
+        ? await replanChildForParentInTransaction(ownerTx, {
+            child,
+            requester: {
+              kind: "parent",
+              parentTaskId: session.taskId,
+              parentRef,
+              agentId: session.agentId,
+              questionTodoId: mirrorId,
+              questionSeq: mirrorSeq,
+              question: input.content,
+            },
+            locked:
+              prepared.replanning ??
+              (() => {
+                throw new Error("ask_child replanning owners were not prelocked");
+              })(),
+            sources: childSources,
+          })
+        : null;
+      if (replanned) for (const source of REPLANNING_SOURCES) childSources.add(source);
       const notificationIdentity = `ask-child:${mirrorId}`;
       const reservation = await reserveBridgeInputInTransaction(
         ownerTx,
         {
           taskId: child.id,
           targetAgentId: coordinator.id,
-          payload: formatParentQuestionLine({ parentRef, content: input.content, seq: mirrorSeq }),
+          payload: formatParentQuestionLine({
+            parentRef,
+            content: input.content,
+            seq: mirrorSeq,
+            returnedToPlanning: returnToPlanning,
+          }),
           interruptAfterInput: false,
           kind: "question",
           refId: mirrorId,
@@ -218,24 +276,29 @@ export async function mcpAskChild(
           childAdmissionId: admission?.id ?? null,
         },
       ]);
-      const agentSources = reservation.agentChanged
-        ? (["agents", "agents.live", "agents.detail"] as const)
-        : [];
+      if (reservation.agentChanged)
+        for (const source of ["agents", "agents.live", "agents.detail"] as const)
+          childSources.add(source);
       return {
-        value: { sourceId, sourceSeq, reservation },
+        value: { sourceId, sourceSeq, reservation, replanned },
         targets: [
           { taskId: session.taskId, sources: ["todos"] },
-          { taskId: child.id, sources: ["todos", ...agentSources] },
+          { taskId: child.id, sources: [...childSources] },
         ],
       };
     });
   };
   const settlement = await boundary.settleForPublication(
-    // A fenced caller owns the commit; failures abort that owner.
-    "$client" in db ? db.transaction(run) : run(db),
+    // A fenced caller owns the commit; failures abort that owner. Replanning
+    // closes user questions, whose notification snapshots publish on commit.
+    returnToPlanning
+      ? withNotificationPublicationTransaction(db, run)
+      : "$client" in db
+        ? db.transaction(run)
+        : run(db),
     [session.taskId, target.id],
   );
-  const { sourceId, sourceSeq, reservation } = settlement.value;
+  const { sourceId, sourceSeq, reservation, replanned } = settlement.value;
   await publishCommittedTaskMutation(db, {
     taskId: session.taskId,
     signals: [{ tag: "todoChanged" }],
@@ -246,9 +309,16 @@ export async function mcpAskChild(
     signals: [
       { tag: "todoChanged" },
       ...(reservation.agentChanged ? [{ tag: "agentChanged" as const }] : []),
+      ...(replanned ? [{ tag: "taskChanged" as const }, { tag: "planChanged" as const }] : []),
     ],
     settlement,
   });
+  if (replanned) {
+    await publishValidationCancellationOwnerTasks(db, replanned.validationOwnerTaskIds, [
+      target.id,
+    ]);
+    if (replanned.noticeEvent) await publishInsertedTaskEvent(db, replanned.noticeEvent);
+  }
   await publishParentAgentDocumentGrants(db, documentGrants);
   runAfterCommit(db, "ask_child delivery", (root) =>
     deliverBridgeInput(root, reservation, { publishInputEvent: true }),

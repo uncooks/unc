@@ -3,6 +3,9 @@ import {
   GOAL_CHILD_PLAN_APPROVAL_REFUSAL,
   ASK_CHILD_CLOSED_REFUSAL,
   ASK_CHILD_NO_COORDINATOR_REFUSAL,
+  ASK_CHILD_REPLAN_NO_PLAN_REFUSAL,
+  ASK_CHILD_REPLAN_PLANLESS_REFUSAL,
+  formatAskChildReplanPhaseRefusal,
 } from "@/server/engine/messages";
 import type { Group } from "../types";
 
@@ -86,6 +89,62 @@ export const GOAL_REFUSALS_GROUP: Group = {
           when: "always",
           covers: [],
           text: ASK_CHILD_NO_COORDINATOR_REFUSAL,
+        },
+      ],
+    },
+    {
+      symbol: "ASK_CHILD_REPLAN_PLANLESS_REFUSAL",
+      module: "notices.ts",
+      onBarrel: true,
+      what: "`ask_child` with `return_to_planning` needs a child whose workflow has a planning phase; nothing is written.",
+      senders: ["server/engine/replanning.ts"],
+      recipient: "the goalie or collab coordinator invoking `ask_child`, as a tool error",
+      trigger: "`replanChildForParentInTransaction` finds the child's workflow starts directly",
+      branches: [],
+      variants: [
+        {
+          label: "Planless child",
+          when: "always",
+          covers: [],
+          text: ASK_CHILD_REPLAN_PLANLESS_REFUSAL,
+        },
+      ],
+    },
+    {
+      symbol: "ASK_CHILD_REPLAN_NO_PLAN_REFUSAL",
+      module: "notices.ts",
+      onBarrel: true,
+      what: "`ask_child` with `return_to_planning` needs an executing Plan or a reopened follow-up to replace; nothing is written.",
+      senders: ["server/engine/replanning.ts"],
+      recipient: "the goalie or collab coordinator invoking `ask_child`, as a tool error",
+      trigger:
+        "`replanChildForParentInTransaction` finds no current Plan and no follow-up owner for the child's cycle",
+      branches: [],
+      variants: [
+        {
+          label: "No Plan to replace",
+          when: "always",
+          covers: [],
+          text: ASK_CHILD_REPLAN_NO_PLAN_REFUSAL,
+        },
+      ],
+    },
+    {
+      symbol: "formatAskChildReplanPhaseRefusal",
+      module: "notices.ts",
+      onBarrel: true,
+      what: "`ask_child` with `return_to_planning` reaches only a child that is executing or in Result review; nothing is written.",
+      senders: ["server/engine/replanning.ts"],
+      recipient: "the goalie or collab coordinator invoking `ask_child`, as a tool error",
+      trigger:
+        "`replanChildForParentInTransaction` finds the child in a phase other than execute or assess, under the child's locks",
+      branches: [],
+      variants: [
+        {
+          label: "Child already planning",
+          when: "the child is authoring a Plan",
+          covers: [],
+          text: formatAskChildReplanPhaseRefusal("plan"),
         },
       ],
     },

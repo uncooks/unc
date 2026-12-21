@@ -196,6 +196,7 @@ import { startRoutedTask } from "@/server/engine/routed-task-start";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 import { resolveTaskState } from "@/server/task-state/resolve";
+import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
 import type { ResolvedMcpSession } from "@/server/mcp/session";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { runGuardedReopenCommand } from "@/server/task-state/terminal-writers";
@@ -9338,6 +9339,74 @@ describe("collab child document references", () => {
       const fresh = await callTool(token, "ask_child", args, "ask-docs-fresh");
       expect(fresh.result?.isError).toBe(true);
       expect(fresh.result?.content[0]?.text).toMatch(/is not readable by this task/);
+    } finally {
+      await flushBackgroundWork();
+      vi.restoreAllMocks();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("rolls back a registered ask_child(return_to_planning) refused at question delivery", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const f = await scaffoldCollabChildAdmission(db, false, true);
+      const planId = ulid();
+      await installExactCurrentPlanSnapshot(db, {
+        taskId: f.child.taskId,
+        planId,
+        content: "Original plan",
+        approvalStatus: "approved",
+      });
+      await releaseApprovedPlan(db, { taskId: f.child.taskId });
+      // A coordinator still shutting down refuses the question after the replan applied.
+      await db
+        .update(agents)
+        .set({ shutdownRequestedAt: new Date(), pid: 4242, state: "working" })
+        .where(eq(agents.id, f.child.coordinator.id));
+      const before = await resolveTaskState(db, f.child.taskId);
+      const token = await coordinatorToken(f.parent.projectId, f.parent.taskNumber);
+      const refused = await callTool(
+        token,
+        "ask_child",
+        {
+          ref: formatTaskRef(f.child.projectSlug, f.child.taskNumber),
+          content: "Rework the plan around the new API.",
+          return_to_planning: true,
+        },
+        "ask-replan-refused",
+      );
+      expect(refused.result?.isError, JSON.stringify(refused)).toBe(true);
+      expect(refused.result?.content[0]?.text).toMatch(/is shutting down/);
+      expect(await resolveTaskState(db, f.child.taskId)).toMatchObject({
+        phase: "execute",
+        currentPlanId: planId,
+        revision: before?.revision,
+      });
+      expect((await db.select().from(plans).where(eq(plans.id, planId)))[0]?.approvalStatus).toBe(
+        "approved",
+      );
+      expect(
+        (await db.select().from(events).where(eq(events.taskId, f.child.taskId))).filter(
+          (row) =>
+            (row.dedupeKey?.startsWith("ask-child-replanning:") ?? false) ||
+            (row.payload.type === "SystemInput" && row.payload.kind === "replanning_notice"),
+        ),
+      ).toEqual([]);
+      expect(
+        await db
+          .select()
+          .from(todos)
+          .where(inArray(todos.taskId, [f.parent.taskId, f.child.taskId])),
+      ).toEqual([]);
+      // A committed replan drops the superseded approval input; a rolled-back one keeps it.
+      expect(
+        (
+          await db
+            .select()
+            .from(pendingAgentInputs)
+            .where(eq(pendingAgentInputs.targetAgentId, f.child.coordinator.id))
+        ).map((row) => row.notificationId),
+      ).toEqual([`plan-approval:${planId}`]);
     } finally {
       await flushBackgroundWork();
       vi.restoreAllMocks();

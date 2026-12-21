@@ -242,6 +242,16 @@ function exactResultOwner(
   );
 }
 
+/** A user replans from the browser; a parent coordinator replans its direct child through `ask_child`. */
+function replanningRequestSource(
+  payload: Extract<
+    TaskLifecycleEventPayload,
+    { type: "TaskReplanningRequested" | "TaskFollowupPlanningRequested" }
+  >,
+): EventSource {
+  return payload.parentRequest === undefined ? "user" : "agent";
+}
+
 type ResultValidationOwner = Extract<
   TaskLifecycleEventPayload,
   { type: "ResultValidationStarted" }
@@ -343,7 +353,7 @@ export function reduceTaskLifecycleEvent(
       return { applied: true, state: taskPhase(state, "plan", at) };
     case "TaskFollowupPlanningRequested":
       if (
-        context.source !== "user" ||
+        context.source !== replanningRequestSource(payload) ||
         (state.phase !== "execute" && state.phase !== "assess") ||
         state.currentPlanId !== null ||
         state.followupReopenedEventId !== payload.reopenedEventId
@@ -361,7 +371,7 @@ export function reduceTaskLifecycleEvent(
       };
     case "TaskReplanningRequested":
       if (
-        context.source !== "user" ||
+        context.source !== replanningRequestSource(payload) ||
         (state.phase !== "execute" && state.phase !== "assess") ||
         state.currentPlanId !== payload.planId
       ) {

@@ -247,8 +247,13 @@ export function formatParentQuestionLine(input: {
   parentRef: string;
   content: string;
   seq: number;
+  /** `ask_child(return_to_planning)`: the same call returned this task to planning. */
+  returnedToPlanning?: boolean;
 }): string {
-  return `[question #${String(input.seq)}] from parent task (${input.parentRef}) coordinator: ${input.content} (use answer_question)`;
+  const line = `[question #${String(input.seq)}] from parent task (${input.parentRef}) coordinator: ${input.content} (use answer_question)`;
+  return input.returnedToPlanning
+    ? `${line}\nYour parent task also returned this task to planning: answer this question, then submit a replacement Plan that reflects it.`
+    : line;
 }
 
 /** Content of the asker's own question todo recorded on the parent task. */

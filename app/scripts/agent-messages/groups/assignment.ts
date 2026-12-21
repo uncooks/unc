@@ -12,8 +12,11 @@ import {
   formatMemoryConflictMessage,
   renderResultContract,
 } from "@/server/engine/messages";
-import { formatReplanningRequest } from "@/server/engine/messages/replanning";
-import { BRANCH, COORDINATOR_WIRE, TARGET_BRANCH, TASK_REF } from "../fixtures";
+import {
+  formatParentReplanningRequest,
+  formatReplanningRequest,
+} from "@/server/engine/messages/replanning";
+import { BRANCH, COORDINATOR_WIRE, GOAL_TASK_REF, TARGET_BRANCH, TASK_REF } from "../fixtures";
 import type { Group } from "../types";
 
 interface TaskShape {
@@ -574,6 +577,56 @@ export const ASSIGNMENT_GROUP: Group = {
       ],
       notes: [
         `Not re-exported by \`index.ts\`; \`server/engine/replanning.ts\` imports it directly. Delivered to ${COORDINATOR_WIRE} as a plain input, not as a todo.`,
+      ],
+    },
+    {
+      symbol: "formatParentReplanningRequest",
+      module: "replanning.ts",
+      onBarrel: false,
+      what: "Sent when a parent coordinator returns its direct child to planning through `ask_child` with `return_to_planning`.",
+      senders: ["server/engine/replanning.ts"],
+      recipient: "the child task's coordinator",
+      trigger:
+        "`ask_child` with `return_to_planning: true` reaches a child executing its Plan, in Result review or dormancy, or in a no-Plan follow-up; the parent's question arrives in the same commit",
+      branches: [
+        {
+          id: "B1",
+          when: "a positive `cancelledTodoCount` adds the cancellation line",
+          source: "#formatParentReplanningRequest",
+        },
+        {
+          id: "B2",
+          when: "`followup` asks for the first Plan in the current cycle instead of rejecting a Plan",
+          source: "#formatParentReplanningRequest",
+        },
+        {
+          id: "B3",
+          when: "a positive `cancelledQuestionCount` adds the user-question cancellation line",
+          source: "#formatParentReplanningRequest",
+        },
+      ],
+      variants: [
+        {
+          label: "Parent replanning request",
+          when: "no coordinator todos or user questions need cancellation",
+          covers: [],
+          text: formatParentReplanningRequest(GOAL_TASK_REF, 4, 0),
+        },
+        {
+          label: "Parent replanning request, todos and questions cancelled",
+          when: "the child had open coordinator todos and user questions",
+          covers: ["B1", "B3"],
+          text: formatParentReplanningRequest(GOAL_TASK_REF, 4, 2, 1),
+        },
+        {
+          label: "Parent follow-up first Plan",
+          when: "the child is a successful-task follow-up with no current Plan",
+          covers: ["B2"],
+          text: formatParentReplanningRequest(GOAL_TASK_REF, 4, 0, 0, true),
+        },
+      ],
+      notes: [
+        "Not re-exported by `index.ts`; `server/engine/replanning.ts` imports it directly. It shares the opening lines of `formatReplanningRequest` and replaces the user's instructions with a pointer to the parent's question, which the same commit delivers first.",
       ],
     },
   ],

@@ -588,13 +588,19 @@ function registerAskChildTool(
     "ask_child",
     {
       description:
-        "Ask a live direct child's coordinator a question. Opens a question todo on you and one on the child's coordinator; the answer is delivered to you when the child answers. End your turn to receive it.",
+        "Ask a live direct child's coordinator a question. Opens a question todo on you and one on the child's coordinator; the answer is delivered to you when the child answers. End your turn to receive it. With return_to_planning: true the same call also returns the child to planning, as a member's Return to planning does: its executing Plan is rejected, a submitted Result retired and live validation cancelled, and the child answers your question and submits a replacement Plan. It is refused, with no question sent, unless the child is executing or in Result review with a planning phase in its workflow.",
       inputSchema: {
         ref: taskRefInputSchema,
         content: z.string().min(1).max(32768),
+        return_to_planning: z
+          .boolean()
+          .optional()
+          .describe(
+            "Also return the child to planning; the question should say what the replacement Plan must change.",
+          ),
       },
     },
-    async (input: { ref: string; content: string }, extra) =>
+    async (input: { ref: string; content: string; return_to_planning?: boolean }, extra) =>
       runMutationTool(
         "ask_child",
         input,
