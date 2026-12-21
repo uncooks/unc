@@ -965,6 +965,154 @@ describePostgres("hook polls on the migrated schema", () => {
   }, 120_000);
 });
 
+describePostgres("scattered hook owners on the migrated schema", () => {
+  let db: PlanDatabase;
+  let pool: Pool;
+  let observer: Client;
+  useMigratedPlanDatabase((clients) => {
+    ({ db, pool, observer } = clients);
+  });
+
+  it("screens 256 scattered foreign hooks without probing each remote", async () => {
+    const sizes = [16, 17, 2001];
+    for (const size of sizes) {
+      const id = "scatter-" + size;
+      await seedSchedulerRuntime(db, id, AT);
+      await db
+        .update(runtimes)
+        .set({ status: "idle", capabilities: [REPOSITORY_BOUND_HOOKS_CAPABILITY] })
+        .where(eq(runtimes.id, id));
+    }
+    // Scatter both keys independently, including the local projects.
+    await observer.query(`
+      INSERT INTO accounts (id,slug,created_at)
+        SELECT 'foreign-'||n,'foreign-'||n,current_timestamp FROM generate_series(1,300)n;
+      INSERT INTO projects (id,slug,account_id)
+        SELECT md5((-n)::text)::uuid::text,'scatter-'||n,
+          CASE WHEN n<=2001 THEN 'scatter-2001-owner-account'
+               WHEN n<=2017 THEN 'scatter-16-owner-account'
+               WHEN n<=2034 THEN 'scatter-17-owner-account'
+               ELSE 'foreign-'||(1+(n-2035)/100) END
+        FROM generate_series(1,32034)n;
+      INSERT INTO project_git_remotes
+        (id,account_id,project_id,name,repo_url,repo_url_key,git_provider,origin,forge_repo_id,
+          default_branch,state,is_default)
+        SELECT md5(substring(slug from 9))::uuid::text,account_id,id,'origin',
+          'https://github.com/o/'||slug,'https://github.com/o/'||slug,'github',
+          'https://github.com',substring(slug from 9),'main','attached',true
+        FROM projects WHERE slug LIKE 'scatter-%'`);
+    const ready = await observer.query(`
+      INSERT INTO project_hook_reconciles (project_id,remote_id,due_at)
+        SELECT project_id,id,'2020-01-01' FROM project_git_remotes
+        WHERE forge_repo_id::int BETWEEN 2035 AND 2290`);
+    expect(ready.rowCount).toBe(256);
+    await observer.query("VACUUM (ANALYZE) project_git_remotes, project_hook_reconciles");
+    const recorder = instrumentPostgresPool(pool, { captureParameters: () => true });
+    try {
+      const check = async (size: number) => {
+        const id = "scatter-" + size;
+        for (const variant of ["hosted", "bound", "quiet"]) {
+          recorder.start();
+          const answer =
+            variant === "quiet"
+              ? await isRuntimeQuiet(db, id, AT)
+              : await hasRuntimeDueWork(db, id, variant === "hosted" ? undefined : AT);
+          recorder.stop();
+          expect(answer).toBe(variant === "quiet");
+          const reads = recorder.queries.filter((q) => /^\s*(SELECT|WITH)\b/i.test(q.sql));
+          expect(reads).toHaveLength(1);
+          const [read] = reads;
+          if (!read) throw new Error("Missing runtime poll");
+          const root = await explain(observer, read.sql, {
+            analyzed: true,
+            defaultPlanner: true,
+            values: read.parameters ?? [],
+          });
+          if (process.env.UNC_POLL_PROFILE)
+            console.info(
+              "SCATTERED_HOOKS",
+              size,
+              variant,
+              planBlocks(root),
+              nodes(root)
+                .filter((n) => n["Relation Name"] === "project_git_remotes" && n["Actual Loops"])
+                .map((n) => [n["Index Cond"], planBlocks(n)]),
+            );
+          expectWorkBound(root, ["project_git_remotes"]);
+        }
+      };
+      for (const size of sizes) await check(size);
+      // A routine attachment write clears the visibility bit on the first catalog page.
+      const touched = await observer.query(`
+        UPDATE project_git_remotes SET updated_at=now() WHERE id=(
+          SELECT id FROM project_git_remotes WHERE account_id='scatter-2001-owner-account'
+          ORDER BY project_id,id LIMIT 1)`);
+      expect(touched.rowCount).toBe(1);
+      await check(2001);
+
+      // Move the two highest candidates inside the local project range.
+      // The descending lookahead now misses despite substantial overlap.
+      const replaced = await observer.query(`
+        DELETE FROM project_hook_reconciles WHERE project_id >= (
+          SELECT project_id FROM project_git_remotes WHERE account_id='scatter-2001-owner-account'
+          ORDER BY project_id DESC OFFSET 1 LIMIT 1)`);
+      expect(replaced.rowCount).toBe(2);
+      const interior = await observer.query(`
+        INSERT INTO project_hook_reconciles (project_id,remote_id,due_at)
+        SELECT project_id,id,'2020-01-01' FROM project_git_remotes
+        WHERE forge_repo_id::int IN (2291,2292)`);
+      expect(interior.rowCount).toBe(2);
+      await observer.query("VACUUM (ANALYZE) project_git_remotes, project_hook_reconciles");
+      await check(2001);
+      const leading = await observer.query(`
+        UPDATE project_git_remotes SET updated_at=now() WHERE id=(
+          SELECT id FROM project_git_remotes WHERE account_id='scatter-2001-owner-account'
+          ORDER BY project_id DESC,id DESC LIMIT 1)`);
+      expect(leading.rowCount).toBe(1);
+      await check(2001);
+
+      // Keep remote IDs scattered but concentrate the local catalog in eight
+      // projects and put all ready work on one project below their range.
+      await observer.query("DELETE FROM project_hook_reconciles");
+      const grouped = await observer.query(`
+        UPDATE project_git_remotes
+        SET name='remote-'||forge_repo_id, is_default=false,
+          project_id=md5((-1-(forge_repo_id::int % 8))::text)::uuid::text
+        WHERE account_id='scatter-2001-owner-account'`);
+      expect(grouped.rowCount).toBe(2001);
+      const lower = await observer.query(`
+        WITH moved AS (
+          UPDATE project_git_remotes SET name='remote-'||forge_repo_id, is_default=false,
+            (account_id,project_id)=(SELECT account_id,id FROM projects WHERE account_id LIKE 'foreign-%' ORDER BY id LIMIT 1)
+          WHERE forge_repo_id::int BETWEEN 2035 AND 2290 RETURNING project_id,id
+        )
+        INSERT INTO project_hook_reconciles (project_id,remote_id,due_at)
+        SELECT project_id,id,'2020-01-01' FROM moved`);
+      expect(lower.rowCount).toBe(256);
+      await observer.query("VACUUM (ANALYZE) project_git_remotes, project_hook_reconciles");
+      await check(2001);
+    } finally {
+      recorder.restore();
+    }
+
+    // A live lease after the ready sample still prevents sleep. Try three
+    // distinct owners individually so the two-row catalog probe cannot suffice.
+    const local = await observer.query<{ id: string; project_id: string }>(
+      "SELECT id,project_id FROM project_git_remotes WHERE account_id='scatter-16-owner-account' ORDER BY id LIMIT 3",
+    );
+    expect(local.rows).toHaveLength(3);
+    for (const remote of local.rows) {
+      await observer.query(
+        `INSERT INTO project_hook_reconciles (project_id,remote_id,claim_token,claim_until)
+         VALUES ($1,$2,'busy','2100-01-01')`,
+        [remote.project_id, remote.id],
+      );
+      expect(await isRuntimeQuiet(db, "scatter-16", AT)).toBe(false);
+      await observer.query("DELETE FROM project_hook_reconciles WHERE remote_id=$1", [remote.id]);
+    }
+  }, 120_000);
+});
+
 describePostgres("occupancy polls on the migrated schema", () => {
   let db: PlanDatabase;
   let pool: Pool;
@@ -2155,7 +2303,7 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
         // Keep heap layout independent of the preceding owner's backlog.
         await client.query("VACUUM (FULL, ANALYZE) project_hook_cleanups");
 
-        const assertDelayed = async (quiet: boolean, dbClock = false) => {
+        const assertDelayed = async (quiet: boolean, dbClock = false, foreign = 0) => {
           const reads = await measure(id, quiet, quiet, dbClock);
           expect(attachmentReads(reads)).toEqual([]);
           expect(credentialReads(reads)).toEqual([]);
@@ -2164,6 +2312,9 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
           for (const query of cleanupReads) {
             const root = await analyzeRead(query);
             expectWorkBound(root, ["project_hook_cleanups"]);
+            if (foreign === BATCH) {
+              expectLookupByExactKey([root], "project_git_remotes", /project_id = ANY/);
+            }
             blocks += planBlocks(root);
           }
           expect(cleanupReads.length).toBeGreaterThan(0);
@@ -2188,9 +2339,9 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
             for (const count of [BATCH, 9, 63, 64, 65, 128, 256]) {
               await addForeignHooks(client, previous, count);
               previous = count;
-              await assertDelayed(false);
-              await assertDelayed(true);
-              await assertDelayed(false, true);
+              await assertDelayed(false, false, count);
+              await assertDelayed(true, false, count);
+              await assertDelayed(false, true, count);
             }
           } finally {
             await client.query("DELETE FROM projects WHERE account_id='foreign-1'");
@@ -2579,6 +2730,8 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
       userId: `${PLAN_RUNTIME}-owner`,
       withRuntime: { coordinatorRuntimeId: PLAN_RUNTIME },
     });
+    // Measure the single PR independently of rolled-back publication history.
+    await observer.query("VACUUM (FULL, ANALYZE) artifacts");
     await observer.query("BEGIN");
     try {
       await seedCiPollHistory(observer, fixture.head.id, 20005, 20000);
@@ -2590,22 +2743,69 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
       );
       await observer.query("ANALYZE forge_ci_head_states; ANALYZE external_failure_causes");
       const { sql: statement, params } = dialectOf(db).sqlToQuery(probe.build(db));
+      const client = observer;
       const budget = statementBudget(probe.key);
       expect(sqlSizeViolation(statement, budget.sqlBytes)).toBeUndefined();
-      expect(await checkPlanningMemory(observer, statement, budget, new Map())).toBeUndefined();
-      expect(
-        duePlanViolations(
-          await explain(observer, statement, { withinTransaction: true }),
-          guardRulesFor(relations, probe),
-        ),
-      ).toEqual([]);
-      const root = await analyzeCase(probe, true);
-      expectWorkBound(root, ["forge_ci_head_states"]);
-      expectLookupByExactKey([root], "external_failure_causes", /\bscope_key =/);
-      const result = await observer.query<Record<string, boolean>>(statement, params);
-      expect(Object.values(result.rows[0] ?? {})).toContain(true);
+      const checkDemand = async () => {
+        expect(await checkPlanningMemory(client, statement, budget, new Map())).toBeUndefined();
+        const root = await analyzeCase(probe, true);
+        expectWorkBound(root, ["forge_ci_head_states"]);
+        expectLookupByExactKey([root], "external_failure_causes", /\bscope_key =/);
+        const result = await client.query<Record<string, boolean>>(statement, params);
+        expect(Object.values(result.rows[0] ?? {})).toContain(true);
+        return planBlocks(root);
+      };
+      const sparse = await checkDemand();
+
+      // One PR makes an unqualified task index walk competitive with a head
+      // lookup. Exercise the structural guard with real, unrelated PRs too.
+      const history = await observer.query(
+        `WITH reserved AS (
+           UPDATE project_artifact_serials SET value=value+2000 WHERE project_id=$1 RETURNING value
+         )
+         INSERT INTO artifacts(id,task_id,project_id,seq,type,pr_number,ref_data)
+         SELECT 'ci-pr-'||n,a.task_id,a.project_id,value-n+1,'pr',1000+n,
+           jsonb_build_object('repository',a.ref_data->'repository','number',1000+n,
+             'headSha',lpad(to_hex(n),40,'f'))
+         FROM artifacts a, reserved, generate_series(1,2000)n WHERE a.id=$2`,
+        [fixture.projectId, fixture.artifact.id],
+      );
+      expect(history.rowCount).toBe(2000);
+      await observer.query("ANALYZE artifacts");
+      const rules = guardRulesFor(relations, probe);
+      const generic = await explain(observer, statement, { withinTransaction: true });
+      expect(duePlanViolations(generic, rules)).toEqual([]);
+      const populated = await checkDemand();
+
+      // A raw JSON comparison cannot use the normalized owner-head key.
+      const walk = await explain(
+        observer,
+        "SELECT task_id FROM artifacts WHERE ref_data->>'headSha'=$1",
+        {
+          analyzed: true,
+          defaultPlanner: true,
+          withinTransaction: true,
+          values: [fixture.head.headSha],
+        },
+      );
+      expect(walk["Actual Rows"]).toBe(1);
+      expect(walk["Rows Removed by Filter"]).toBeGreaterThanOrEqual(2000);
+      expect(duePlanViolations(walk, rules)).toContainEqual(
+        expect.stringMatching(/artifacts.*(Seq Scan|without Index Cond)/),
+      );
+      if (process.env.UNC_POLL_PROFILE)
+        console.info(
+          "CI_OWNER",
+          sparse,
+          populated,
+          nodes(generic)
+            .filter((n) => n["Index Name"] === "artifacts_forge_head_sha_idx")
+            .map((n) => n["Index Cond"]),
+          walk["Rows Removed by Filter"],
+        );
     } finally {
       await observer.query("ROLLBACK");
+      await observer.query("VACUUM (FULL, ANALYZE) artifacts");
     }
   }, 120_000);
 
