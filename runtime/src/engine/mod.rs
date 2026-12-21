@@ -12019,15 +12019,18 @@ impl RuntimeEngine {
             .git_push_execution_evidence(&job, &worktree_path)
             .await?;
         let bucket = job.selected.bucket();
-        // Admission performs only local checks and does not wait behind Git.
-        let guard = self
-            .repo_locks
-            .try_acquire_bucket(bucket)
-            .await
-            .ok_or_else(|| crate::types::WorktreeCliError::Transport {
-                message: format!("{cmd}: Git store is busy"),
-                transient: true,
-            })?;
+        // A sibling worktree's cleanup can briefly own the same bare store.
+        // Bound only this lock wait so a long Git operation cannot monopolize
+        // the agent lane for the control plane's full 30s start ACK window.
+        let guard = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.repo_locks.acquire_normalized(bucket),
+        )
+        .await
+        .map_err(|_| crate::types::WorktreeCliError::Transport {
+            message: format!("{cmd}: Git store is busy"),
+            transient: true,
+        })?;
         let selected = job.selected.clone();
         let path = worktree_path.clone();
         let admission_lease = lease.clone();
@@ -33464,6 +33467,75 @@ mod cleanup_root_tests {
             String,
         ) {
             renewal_fixture_with_options(ForgeOptions::default()).await
+        }
+
+        #[tokio::test]
+        async fn git_push_waits_for_sibling_cleanup_before_starting() {
+            use crate::git_transport::test_forge::git;
+            let _executors = crate::blocking::isolate_test_executors(4, 4);
+            let (engine, _repos, forge, mut job, _, _, head) = renewal_fixture().await;
+            job.credential_expires_at = None;
+            let agent = job.agent_id.clone();
+            let id = job.push_id.clone();
+            let cleanup = engine
+                .repo_locks
+                .acquire_normalized(job.selected.bucket())
+                .await;
+            let requests = forge.authenticated_requests();
+            let mut signals = engine.subscribe_signals();
+            let start = engine.start_git_push("GitPush", job);
+            tokio::pin!(start);
+            // Drive the start to its first suspension with the workspace claimed.
+            while !engine
+                .workspace_claims
+                .has_claim(&agent, WorkspaceClaimKind::AgentOperation)
+            {
+                tokio::select! {
+                    result = &mut start => panic!("early push ACK: {result:?}"),
+                    _ = tokio::task::yield_now() => {}
+                }
+            }
+            assert!(engine.pushes_in_flight.lock().unwrap().is_empty());
+            assert_eq!(forge.authenticated_requests(), requests);
+            drop(cleanup);
+            assert_eq!(start.await.unwrap()["pushId"], id);
+            let (_, landed, error) = await_push_finished(&mut signals, &id).await;
+            assert_eq!(error, None);
+            assert_eq!(landed.as_ref(), Some(&head));
+            assert_eq!(
+                git(
+                    &forge.repo_path(PUSH_TEST_REPO),
+                    &["rev-parse", "refs/heads/feature"]
+                ),
+                head
+            );
+        }
+
+        #[tokio::test]
+        async fn git_push_refuses_sustained_contention_before_starting() {
+            let _executors = crate::blocking::isolate_test_executors(4, 4);
+            let (engine, _repos, forge, job, _, _, _) = renewal_fixture().await;
+            let agent = job.agent_id.clone();
+            let _guard = engine
+                .repo_locks
+                .acquire_normalized(job.selected.bucket())
+                .await;
+            let requests = forge.authenticated_requests();
+            tokio::time::pause();
+            let start = tokio::time::Instant::now();
+            let error = engine.start_git_push("GitPush", job).await.unwrap_err();
+            assert!(error.to_string().contains("GitPush: Git store is busy"));
+            let elapsed = start.elapsed();
+            // Allow one timer tick for Tokio to wake the expired lock wait.
+            assert!(
+                (Duration::from_secs(5)..=Duration::from_millis(5001)).contains(&elapsed),
+                "unexpected lock wait: {elapsed:?}"
+            );
+            assert!(!engine
+                .workspace_claims
+                .has_claim(&agent, WorkspaceClaimKind::AgentOperation));
+            assert!(engine.pushes_in_flight.lock().unwrap().is_empty());
+            assert_eq!(forge.authenticated_requests(), requests);
         }
 
         #[tokio::test]
