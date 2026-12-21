@@ -9108,41 +9108,64 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
     await expectCiReview(f);
   });
 
-  async function runRegisteredCiReceipt(db: AppDb, id: string) {
+  async function registeredCiJob(db: AppDb) {
     const { getScheduledForgeJobs } = await import("@/server/scheduler/repository-jobs");
     const job = getScheduledForgeJobs(db).jobs.find((j) => j.name === "forge-pinned-delivery");
     if (!job) throw new Error("Missing registered pinned CI receipt worker");
+    return job;
+  }
+
+  async function runRegisteredCiReceipt(db: AppDb, id: string) {
+    const job = await registeredCiJob(db);
     const item = (await job.claim(db, { limit: 4 })).find((row) => row.id === id);
     if (!item) throw new Error("Missing due pinned CI receipt");
     await job.complete(item, await job.run(item));
   }
 
-  it.each(["binding", "project", "installation"] as const)(
+  async function expectCiDeferral(id: string, seconds: number) {
+    const [before] = await seed.query<{ stamp: string }>("SELECT clock_timestamp()::text AS stamp");
+    if (!before) throw new Error("Missing database time");
+    await runRegisteredCiReceipt(first.db, id);
+    expect(
+      await seed.query(
+        `SELECT status, claim_token, due_at - $2 * interval '1 second'
+          BETWEEN $3::timestamptz AND clock_timestamp() AS scheduled
+        FROM integration_inbox_deliveries WHERE id=$1`,
+        [id, seconds, before.stamp],
+      ),
+    ).toEqual([{ status: "pending", claim_token: null, scheduled: true }]);
+  }
+
+  it.each(["binding", "project", "installation", "task"] as const)(
     "registered pinned CI defers without a partial review while the %s fence is busy",
     async (gate) => {
       const f = await reviewFixture(gate === "installation" ? "installation" : "bound");
       if (!f.bindingInstallationId) throw new Error("binding fixture missing");
       await keeper.query("BEGIN");
       await keeper.query(
-        gate === "project"
-          ? "SELECT id FROM projects WHERE id = $1 FOR UPDATE"
-          : "SELECT id FROM account_integrations WHERE id = $1 FOR UPDATE",
+        gate === "task"
+          ? "SELECT id FROM tasks WHERE id = $1 FOR NO KEY UPDATE"
+          : gate === "project"
+            ? "SELECT id FROM projects WHERE id = $1 FOR UPDATE"
+            : "SELECT id FROM account_integrations WHERE id = $1 FOR UPDATE",
         [
-          gate === "project"
-            ? f.projectId
-            : gate === "installation"
-              ? f.forgeInstallationId
-              : f.bindingInstallationId,
+          gate === "task"
+            ? f.taskId
+            : gate === "project"
+              ? f.projectId
+              : gate === "installation"
+                ? f.forgeInstallationId
+                : f.bindingInstallationId,
         ],
       );
       try {
-        await runRegisteredCiReceipt(first.db, f.deliveryId);
-        const [receipted] = await seed.db
-          .select()
-          .from(integrationInboxDeliveries)
-          .where(eq(integrationInboxDeliveries.id, f.deliveryId));
-        expect(receipted).toMatchObject({ status: "pending", claimToken: null });
-        expect(receipted?.dueAt?.getTime()).toBeGreaterThan(Date.now());
+        await expectCiDeferral(f.deliveryId, 1);
+        expect(
+          await seed.db
+            .select()
+            .from(pendingAgentInputs)
+            .where(eq(pendingAgentInputs.integrationDeliveryId, f.deliveryId)),
+        ).toEqual([]);
         const { resultAttempts } = await import("@/server/db/schema");
         expect(
           await seed.db
@@ -9154,12 +9177,86 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
       } finally {
         await keeper.query("ROLLBACK");
       }
+      const match = eq(integrationInboxDeliveries.id, f.deliveryId);
       await seed.db
         .update(integrationInboxDeliveries)
-        .set({ dueAt: new Date(0) })
-        .where(eq(integrationInboxDeliveries.id, f.deliveryId));
+        .set({ dueAt: new Date(0), retryNotBefore: sql`clock_timestamp() + interval '1 hour'` })
+        .where(match);
+      const job = await registeredCiJob(first.db);
+      const [floor] = await seed.db.select().from(integrationInboxDeliveries).where(match);
+      expect(floor?.retryNotBefore).toBeInstanceOf(Date);
+      expect((await job.claim(first.db, { limit: 4 })).some((row) => row.id === f.deliveryId)).toBe(
+        false,
+      );
+      expect(await seed.db.select().from(integrationInboxDeliveries).where(match)).toEqual([floor]);
+      await seed.db.update(integrationInboxDeliveries).set({ retryNotBefore: null }).where(match);
       await runRegisteredCiReceipt(first.db, f.deliveryId);
+      expect(await deliverRecordedCi(first.db, f.deliveryId)).toBe(0);
       await expectCiReview(f);
+    },
+  );
+
+  it.each([false, true])(
+    "registered pinned CI preserves FIFO backoff with busy sibling=%s",
+    async (mixed) => {
+      const f = await reviewFixture("bound");
+      const sibling = mixed
+        ? await scaffoldTask(seed.db, {
+            accountId: f.accountId,
+            userId: f.userId,
+            withWorker: false,
+          })
+        : null;
+      if (sibling) {
+        // A frozen sibling without a current PR still needs its own project
+        // fence for retirement, but is not a reader of the shared projection.
+        await seed.query(
+          `UPDATE integration_inbox i SET access_target=jsonb_insert(
+        i.access_target,'{frozen,recipients,0}',i.access_target#>'{frozen,recipients,0}' ||
+          jsonb_build_object('taskId',$2::text,'projectId',$3::text,'attemptId',null),true)
+        FROM integration_inbox_deliveries d WHERE d.id=$1 AND d.inbox_id=i.id`,
+          [f.deliveryId, sibling.taskId, sibling.projectId],
+        );
+      }
+      const deliveryId = randomUUID();
+      await seed.db.insert(taskInputMailbox).values({
+        taskId: f.taskId,
+        deliveryId,
+        payload: "Earlier input",
+        sender: { userId: f.userId },
+      });
+      await keeper.query("BEGIN");
+      try {
+        if (sibling)
+          await keeper.query("SELECT id FROM projects WHERE id=$1 FOR UPDATE", [sibling.projectId]);
+        await expectCiDeferral(f.deliveryId, 30);
+        expect(
+          await seed.db
+            .select()
+            .from(pendingAgentInputs)
+            .where(eq(pendingAgentInputs.integrationDeliveryId, f.deliveryId)),
+        ).toEqual([]);
+        await seed.db
+          .update(taskInputMailbox)
+          .set({ drainedAt: dbNow() })
+          .where(eq(taskInputMailbox.deliveryId, deliveryId));
+        await seed.db
+          .update(integrationInboxDeliveries)
+          .set({ dueAt: new Date(0) })
+          .where(eq(integrationInboxDeliveries.id, f.deliveryId));
+        if (sibling) await expectCiDeferral(f.deliveryId, 1);
+        else await runRegisteredCiReceipt(first.db, f.deliveryId);
+        expect(
+          await seed.db
+            .select()
+            .from(pendingAgentInputs)
+            .where(eq(pendingAgentInputs.integrationDeliveryId, f.deliveryId)),
+        ).toMatchObject([{ taskId: f.taskId }]);
+      } finally {
+        await keeper.query("ROLLBACK");
+      }
+      if (sibling) await deliverRecordedCi(first.db, f.deliveryId);
+      expect(await deliverRecordedCi(first.db, f.deliveryId)).toBe(0);
     },
   );
 
