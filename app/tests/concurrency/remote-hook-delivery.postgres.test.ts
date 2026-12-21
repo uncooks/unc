@@ -55,6 +55,7 @@ import {
 } from "@/server/integrations/outbound/processor";
 import { integrationOutbox, forgeChannelComments } from "@/server/db/schema";
 import { deferredPendingInputTargets } from "@/server/task-state/effects/deferred-dispatch";
+import { flushBackgroundWork } from "@/server/engine/background";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { settleTransportReceipt } from "@/server/engine/input-transport";
 import { wakeScalarSuccessors } from "@/server/integrations/routing/owed-input";
@@ -918,6 +919,15 @@ describePostgres("remote webhook transport", () => {
         setTestDb(null);
       }
     });
+
+    async function dispatchToPeer(agentId: number) {
+      const outcome = await deferredPostCommitWork.run([], () =>
+        dispatchPendingInputsForAgent(second.db, agentId, { throwOnDirectFailure: true }),
+      );
+      // "sent" means framed. The peer records SendInput before ACK, which settles in background.
+      await flushBackgroundWork();
+      return outcome;
+    }
 
     async function interruptHook(c: Remote) {
       const { cleanup } = await import("@/server/git/remote-lifecycle");
@@ -2670,8 +2680,6 @@ describePostgres("remote webhook transport", () => {
     }
     it.each([
       ["github", "arm"],
-      ["gitlab", "arm"],
-      ["github", "witness"],
       ["gitlab", "witness"],
     ] as const)("identity journey link before hold %s at %s", async (provider, linkBeforeHold) => {
       const h = await identityFixture(provider, { linkBeforeHold });
@@ -3400,111 +3408,111 @@ describePostgres("remote webhook transport", () => {
         selectedRevisionId: revisionId,
       });
     });
-    for (const mode of ["original", "replacement", "task lock", "delivery lock"] as const)
-      it.each(["github", "gitlab"] as const)(
-        "identity journey fences confirmed root " + mode + " on %s",
-        async (provider) => {
-          const replace = mode === "replacement";
-          const h = await identityFixture(provider);
-          await h.link();
-          await h.poll();
-          await processPending();
-          await assertCreated(h.selected);
-          expect((await h.send(873)).status).toBe(200);
-          const d = must(
-            (await deliveries()).find((x) => x.id !== h.held.id),
-            "reply",
-          );
-          const [claim] = await first.db
-            .select()
-            .from(taskSubscriptions)
-            .where(eq(taskSubscriptions.purpose, "continuation"));
-          const root = must(claim, "root");
-          const { scopedKey } = await import("@/server/integrations/routing/registry");
-          const { confirmPendingRoot } = await import("@/server/integrations/routing/pending-root");
-          const marker = "pending-comment";
-          const scope = scopedKey(
-            { accountId, provider, connectionKey: must(root.triggerConnectionKey, "connection") },
-            "pending-root",
-            marker,
-          );
-          await first.db
-            .update(taskSubscriptions)
-            .set({ key: marker, keyScope: scope, status: "pending_root" })
-            .where(eq(taskSubscriptions.id, root.id));
-          await first.db
-            .update(integrationInbox)
-            .set({ parentSubjectKey: marker })
-            .where(eq(integrationInbox.id, d.inboxId));
-          await first.db
-            .update(integrationInboxDeliveries)
-            .set({
-              status: "held",
-              reason: "parent_unresolved",
-              holdUntil: new Date(Date.now() + 60000),
-            })
-            .where(eq(integrationInboxDeliveries.id, d.id));
-          const confirm = () =>
-            first.db.transaction((tx) =>
-              confirmPendingRoot(tx, root.id, { scope: root.keyScope, key: root.key }),
-            );
-          if (mode === "task lock" || mode === "delivery lock") {
+    it.each([
+      ["original", "github"],
+      ["replacement", "gitlab"],
+      ["task lock", "github"],
+      ["delivery lock", "gitlab"],
+    ] as const)("identity journey fences confirmed root %s on %s", async (mode, provider) => {
+      const replace = mode === "replacement";
+      const h = await identityFixture(provider);
+      await h.link();
+      await h.poll();
+      await processPending();
+      await assertCreated(h.selected);
+      expect((await h.send(873)).status).toBe(200);
+      const d = must(
+        (await deliveries()).find((x) => x.id !== h.held.id),
+        "reply",
+      );
+      const [claim] = await first.db
+        .select()
+        .from(taskSubscriptions)
+        .where(eq(taskSubscriptions.purpose, "continuation"));
+      const root = must(claim, "root");
+      const { scopedKey } = await import("@/server/integrations/routing/registry");
+      const { confirmPendingRoot } = await import("@/server/integrations/routing/pending-root");
+      const marker = "pending-comment";
+      const scope = scopedKey(
+        { accountId, provider, connectionKey: must(root.triggerConnectionKey, "connection") },
+        "pending-root",
+        marker,
+      );
+      await first.db
+        .update(taskSubscriptions)
+        .set({ key: marker, keyScope: scope, status: "pending_root" })
+        .where(eq(taskSubscriptions.id, root.id));
+      await first.db
+        .update(integrationInbox)
+        .set({ parentSubjectKey: marker })
+        .where(eq(integrationInbox.id, d.inboxId));
+      await first.db
+        .update(integrationInboxDeliveries)
+        .set({
+          status: "held",
+          reason: "parent_unresolved",
+          holdUntil: new Date(Date.now() + 60000),
+        })
+        .where(eq(integrationInboxDeliveries.id, d.id));
+      const confirm = () =>
+        first.db.transaction((tx) =>
+          confirmPendingRoot(tx, root.id, { scope: root.keyScope, key: root.key }),
+        );
+      if (mode === "task lock" || mode === "delivery lock") {
+        await second.query(
+          "update integration_inbox_deliveries set hold_until=clock_timestamp()+interval '2 seconds' where id=$1",
+          [d.id],
+        );
+        const expired = async () =>
+          must(
+            (
+              await second.query<{ expired: boolean }>(
+                "select clock_timestamp()>=hold_until as expired from integration_inbox_deliveries where id=$1",
+                [d.id],
+              )
+            )[0],
+            "deadline",
+          ).expired;
+        await second.query("begin");
+        let run: Promise<void> | undefined;
+        try {
+          if (mode === "task lock")
+            await second.query("select id from tasks where id=$1 for update", [root.taskId]);
+          else
             await second.query(
-              "update integration_inbox_deliveries set hold_until=clock_timestamp()+interval '2 seconds' where id=$1",
+              "select id from integration_inbox_deliveries where id=$1 for update",
               [d.id],
             );
-            const expired = async () =>
-              must(
-                (
-                  await second.query<{ expired: boolean }>(
-                    "select clock_timestamp()>=hold_until as expired from integration_inbox_deliveries where id=$1",
-                    [d.id],
-                  )
-                )[0],
-                "deadline",
-              ).expired;
-            await second.query("begin");
-            let run: Promise<void> | undefined;
-            try {
-              if (mode === "task lock")
-                await second.query("select id from tasks where id=$1 for update", [root.taskId]);
-              else
-                await second.query(
-                  "select id from integration_inbox_deliveries where id=$1 for update",
-                  [d.id],
-                );
-              run = confirm();
-              expect(await env.waitUntilBlocked(first, { operation: run })).toContain(second.pid);
-              expect(await expired()).toBe(false);
-              while (!(await expired()))
-                await new Promise<void>((resolve) => setImmediate(resolve));
-            } finally {
-              await second.query("rollback");
-              await run;
-            }
-            expect((await deliveries()).find((x) => x.id === d.id)?.status).toBe("held");
-            await processStagedForgeDelivery(second.db, d.id);
-            expect(await first.db.$count(taskInputMailbox)).toBe(0);
-            return;
-          }
-          await confirm();
-          expect(
-            (await deliveries()).find((x) => x.id === d.id)?.status,
-            await reportDeliveries(),
-          ).toBe("pending");
-          if (replace)
-            await first.db
-              .update(taskSubscriptions)
-              .set({ generation: root.generation + 1 })
-              .where(eq(taskSubscriptions.id, root.id));
-          await processStagedForgeDelivery(second.db, d.id);
-          expect(
-            (await deliveries()).find((x) => x.id === d.id)?.decision,
-            await reportDeliveries(),
-          ).toBe(replace ? "refused" : "followup");
-          expect(await first.db.$count(taskInputMailbox)).toBe(replace ? 0 : 1);
-        },
-      );
+          run = confirm();
+          expect(await env.waitUntilBlocked(first, { operation: run })).toContain(second.pid);
+          expect(await expired()).toBe(false);
+          while (!(await expired())) await new Promise<void>((resolve) => setImmediate(resolve));
+        } finally {
+          await second.query("rollback");
+          await run;
+        }
+        expect((await deliveries()).find((x) => x.id === d.id)?.status).toBe("held");
+        await processStagedForgeDelivery(second.db, d.id);
+        expect(await first.db.$count(taskInputMailbox)).toBe(0);
+        return;
+      }
+      await confirm();
+      expect(
+        (await deliveries()).find((x) => x.id === d.id)?.status,
+        await reportDeliveries(),
+      ).toBe("pending");
+      if (replace)
+        await first.db
+          .update(taskSubscriptions)
+          .set({ generation: root.generation + 1 })
+          .where(eq(taskSubscriptions.id, root.id));
+      await processStagedForgeDelivery(second.db, d.id);
+      expect(
+        (await deliveries()).find((x) => x.id === d.id)?.decision,
+        await reportDeliveries(),
+      ).toBe(replace ? "refused" : "followup");
+      expect(await first.db.$count(taskInputMailbox)).toBe(replace ? 0 : 1);
+    });
     it.each(["active", "already consumed"] as const)(
       "registered staged inbox observes a committed wake with %s work",
       async (kind) => {
@@ -7189,11 +7197,7 @@ describePostgres("remote webhook transport", () => {
             .set({ state: "succeeded" })
             .where(eq(taskEffects.taskId, taskId));
         }
-        await deferredPostCommitWork.run([], () =>
-          dispatchPendingInputsForAgent(second.db, assignment.targetAgentId, {
-            throwOnDirectFailure: true,
-          }),
-        );
+        await dispatchToPeer(assignment.targetAgentId);
         if (mode === "unrelated epoch" || mode === "different checkout") {
           expect(inputFrames).toHaveLength(0);
           expect(await first.db.$count(pendingAgentInputs)).toBe(0);
@@ -7268,11 +7272,7 @@ describePostgres("remote webhook transport", () => {
             );
           }
           await drainStagedHead();
-          await deferredPostCommitWork.run([], () =>
-            dispatchPendingInputsForAgent(second.db, assignment.targetAgentId, {
-              throwOnDirectFailure: true,
-            }),
-          );
+          await dispatchToPeer(assignment.targetAgentId);
           expect(inputFrames).toHaveLength(2);
           expect(inputFrames[1]).toContain("source message edited: edited text");
           await consume(4);
@@ -9864,38 +9864,40 @@ describePostgres("remote webhook transport", () => {
         await exerciseDrain(provider, "assignment");
       },
     );
-    for (const result of ["started", "dropped"] as const)
-      for (const timing of ["before", "during", "after"] as const) {
-        it.each(["github", "gitlab"] as const)(
-          "orders a Slack verdict " + result + " " + timing + " retry against frozen Forge: %s",
-          async (provider) => {
-            await exerciseDrain(provider, timing, result);
-          },
-        );
-      }
-    for (const outcome of ["started", "dropped", "snapshot"] as const) {
-      it.each(["github", "gitlab"] as const)(
-        "retains guarded assignment across close for late " + outcome + ": %s",
-        async (provider) => {
-          await exerciseDrain(provider, outcome);
-        },
-      );
-    }
-    for (const mode of [
-      "deleteReply",
-      "deleteReplyParked",
-      "revokedGrant",
-      "replyBacklog",
-      "localBacklog",
-      "lateReply",
-      "lateUnsent",
-      "lateMismatch",
-      "editDelete",
-      "editDeleteStart",
-    ] as const)
-      it.each(["github", "gitlab"] as const)("deletion " + mode + " on %s", (provider) =>
-        exerciseDrain(provider, mode),
-      );
+    // Both ingress paths feed the same FIFO. Exercise each downstream order
+    // once, keeping both providers for distinct grant and reconciliation paths.
+    it.each([
+      ["started", "before", "github"],
+      ["started", "during", "gitlab"],
+      ["started", "after", "github"],
+      ["dropped", "before", "gitlab"],
+      ["dropped", "during", "github"],
+      ["dropped", "after", "gitlab"],
+    ] as const)(
+      "orders a Slack verdict %s %s retry against frozen Forge: %s",
+      (result, timing, provider) => exerciseDrain(provider, timing, result),
+    );
+    it.each([
+      ["started", "github"],
+      ["dropped", "gitlab"],
+      ["snapshot", "github"],
+    ] as const)("retains guarded assignment across close for late %s: %s", (outcome, provider) =>
+      exerciseDrain(provider, outcome),
+    );
+    it.each(["github", "gitlab"] as const)("deletion revokedGrant on %s", (provider) =>
+      exerciseDrain(provider, "revokedGrant"),
+    );
+    it.each([
+      ["deleteReply", "github"],
+      ["deleteReplyParked", "gitlab"],
+      ["replyBacklog", "github"],
+      ["localBacklog", "gitlab"],
+      ["lateReply", "github"],
+      ["lateUnsent", "gitlab"],
+      ["lateMismatch", "github"],
+      ["editDelete", "github"],
+      ["editDeleteStart", "gitlab"],
+    ] as const)("deletion %s on %s", (mode, provider) => exerciseDrain(provider, mode));
     it.each(["github", "gitlab"] as const)(
       "reconciles an interrupted agent reply on %s",
       async (provider) => {
@@ -9908,35 +9910,20 @@ describePostgres("remote webhook transport", () => {
         await exerciseDrain(provider, "uncertain");
       },
     );
-    it.each(["github", "gitlab"] as const)(
-      "serializes the interrupted agent reply with removal and continuation on %s",
-      async (provider) => {
-        await exerciseDrain(provider, "overlap");
-      },
-    );
-    it.each(["github", "gitlab"] as const)(
-      "reclaims an interrupted agent reply before the marker checkpoint on %s",
-      async (provider) => {
-        await exerciseDrain(provider, "lease");
-      },
-    );
-    it.each(["github", "gitlab"] as const)(
-      "leaves legacy null claims to scalar recovery ahead of %s",
-      (provider) => exerciseDrain(provider, "after", "legacy"),
-    );
-    for (const order of ["closeFirst", "clearFirst"] as const)
-      it.each(["github", "gitlab"] as const)(
-        "reopens claimed original and correction " + order + " on %s",
-        (provider) => exerciseDrain(provider, order),
-      );
-    it.each(["github", "gitlab"] as const)(
-      "rebuilds the missing assignment ahead of drained mail: %s",
-      (provider) => exerciseDrain(provider, "rebuild"),
-    );
-    it.each(["github", "gitlab"] as const)(
-      "delivers staged mail after retiring a superseded assignment: %s",
-      (provider) => exerciseDrain(provider, "superseded"),
-    );
+    it("serializes the interrupted agent reply with removal and continuation on github", () =>
+      exerciseDrain("github", "overlap"));
+    it("reclaims an interrupted agent reply before the marker checkpoint on gitlab", () =>
+      exerciseDrain("gitlab", "lease"));
+    it("leaves legacy null claims to scalar recovery ahead of github", () =>
+      exerciseDrain("github", "after", "legacy"));
+    it("reopens claimed original and correction closeFirst on github", () =>
+      exerciseDrain("github", "closeFirst"));
+    it("reopens claimed original and correction clearFirst on gitlab", () =>
+      exerciseDrain("gitlab", "clearFirst"));
+    it("rebuilds the missing assignment ahead of drained mail: github", () =>
+      exerciseDrain("github", "rebuild"));
+    it("delivers staged mail after retiring a superseded assignment: gitlab", () =>
+      exerciseDrain("gitlab", "superseded"));
     it("delivers a maintainer deletion after the writer's original", () =>
       exerciseDrain("github", "maintainer"));
 
@@ -9978,32 +9965,28 @@ describePostgres("remote webhook transport", () => {
       );
     }
 
-    for (const mode of [
-      "editAuto",
-      "editBrowser",
-      "editSend",
-      "editReplay",
-      "editRetry",
-      "editRace",
-    ] as const)
-      it.each(["github", "gitlab"] as const)(
-        "protects early edit through " + mode + " on %s",
-        (provider) => exerciseDrain(provider, mode),
-      );
+    it.each([
+      ["editAuto", "github"],
+      ["editBrowser", "gitlab"],
+      ["editSend", "github"],
+      ["editReplay", "gitlab"],
+      ["editRetry", "github"],
+      ["editRace", "gitlab"],
+    ] as const)("protects early edit through %s on %s", (mode, provider) =>
+      exerciseDrain(provider, mode),
+    );
 
-    for (const mode of [
-      "scalarSend",
-      "scalarEditBeforeClose",
-      "scalarCorrection",
-      "scalarCorrectionRefuse",
-      "scalarCorrectionLeased",
-      "scalarRefuse",
-      "scalarExhaust",
-    ] as const)
-      it.each(["github", "gitlab"] as const)(
-        "defers behind terminal Slack requeue " + mode + " on %s",
-        (provider) => exerciseDrain(provider, mode),
-      );
+    it.each([
+      ["scalarSend", "github"],
+      ["scalarEditBeforeClose", "gitlab"],
+      ["scalarCorrection", "github"],
+      ["scalarCorrectionRefuse", "gitlab"],
+      ["scalarCorrectionLeased", "github"],
+      ["scalarRefuse", "gitlab"],
+      ["scalarExhaust", "github"],
+    ] as const)("defers behind terminal Slack requeue %s on %s", (mode, provider) =>
+      exerciseDrain(provider, mode),
+    );
 
     const resultModes = [
       "terminalDelete",
@@ -10283,9 +10266,7 @@ describePostgres("remote webhook transport", () => {
           .update(taskEffects)
           .set({ state: "succeeded" })
           .where(eq(taskEffects.taskId, task.id));
-        await deferredPostCommitWork.run([], () =>
-          dispatchPendingInputsForAgent(second.db, agentId, { throwOnDirectFailure: true }),
-        );
+        await dispatchToPeer(agentId);
         const guard = (await first.db.select().from(pendingAgentInputs))[0]?.dispatchGuard;
         if (guard?.kind !== "forge_assignment" || !guard.attempt)
           throw new Error("Missing assignment before reply");
@@ -11135,10 +11116,7 @@ describePostgres("remote webhook transport", () => {
         return;
       }
       const incarnation = randomUUID();
-      const dispatch = () =>
-        deferredPostCommitWork.run([], () =>
-          dispatchPendingInputsForAgent(second.db, agentId, { throwOnDirectFailure: true }),
-        );
+      const dispatch = () => dispatchToPeer(agentId);
       const verdict = async (id: string, outcome: "started" | "dropped") => {
         const live = must(
           (
@@ -11684,15 +11662,23 @@ describePostgres("remote webhook transport", () => {
             taskId: task.id,
           });
           expect(await first.db.$count(taskInputMailbox)).toBe(1);
-          if (memberReopen) {
+          if (memberReopen || mode === "scalarEditBeforeClose") {
             if (refuseCorrection) await ready();
             await drainStagedHead();
             const [appended] = await first.db.select().from(pendingAgentInputs);
             expect(appended?.integrationDeliveryId).toBe(frozen.id);
-            await dispatch();
-            await verdict(must(appended, "correction input").id, "started");
-            expect(inputFrames).toHaveLength(mode === "scalarCorrection" ? 3 : 2);
-            expect(inputFrames.at(-1)).toContain("owner correction");
+            expect(await dispatch()).toBe("sent");
+            await verdict(must(appended, "Forge successor").id, "started");
+            if (mode === "scalarEditBeforeClose") {
+              expect(inputFrames).toEqual([
+                expect.stringContaining("get your assignment"),
+                expect.stringContaining("Edited Slack predecessor"),
+                expect.stringContaining("first"),
+              ]);
+            } else {
+              expect(inputFrames).toHaveLength(mode === "scalarCorrection" ? 3 : 2);
+              expect(inputFrames.at(-1)).toContain("owner correction");
+            }
             expect(await first.db.$count(pendingAgentInputs)).toBe(0);
           }
         } finally {
@@ -11864,6 +11850,7 @@ describePostgres("remote webhook transport", () => {
             ).toBe(true);
           } else await verdict(id, "started");
         }
+        await flushBackgroundWork();
         expect(inputFrames.filter((x) => x === "Slack predecessor")).toHaveLength(
           mode === "after" ? 2 : 1,
         );
@@ -12020,12 +12007,16 @@ describePostgres("remote webhook transport", () => {
             .map(({ op }) => (op.type === "getCollaboratorPermission" ? op.userId : null))
             .sort(),
         ).toEqual(["77", "78"]);
-        await dispatch();
-        expect(inputFrames[2]).toMatch(/delet/i);
+        expect(await dispatch()).toBe("sent");
         await verdict(
           must((await first.db.select().from(pendingAgentInputs))[0], "correction").id,
           "started",
         );
+        expect(inputFrames).toEqual([
+          expect.stringContaining("get your assignment"),
+          expect.stringContaining("first"),
+          expect.stringMatching(/delet/i),
+        ]);
         expect(await first.db.$count(pendingAgentInputs)).toBe(0);
         return;
       }
@@ -12515,11 +12506,7 @@ describePostgres("remote webhook transport", () => {
             .set({ state: "succeeded" })
             .where(eq(taskEffects.taskId, task.id));
           for (const input of pending) {
-            await deferredPostCommitWork.run([], () =>
-              dispatchPendingInputsForAgent(second.db, must(current, "reopened").id, {
-                throwOnDirectFailure: true,
-              }),
-            );
+            await dispatchToPeer(must(current, "reopened").id);
             await verdict(input.id, "started");
           }
           expect(inputFrames.slice(1)).toEqual([

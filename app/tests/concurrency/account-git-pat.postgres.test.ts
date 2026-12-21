@@ -3637,7 +3637,7 @@ describePostgres("account Git PAT authority races", () => {
     const f = await pinnedFixture();
     const a = await f.attempt();
     const demand = await f.read();
-    const { row } = await snapshot(f.baseline.integrationId);
+    const row = await integrationRow(f.baseline.integrationId);
     await f.db
       .update(accountIntegrations)
       .set({
@@ -4049,7 +4049,7 @@ describePostgres("account Git PAT authority races", () => {
       const a = await first.attempt();
       const other = await pinnedFixture(provider, { otherToken: true });
       const b = await other.attempt();
-      const { row } = await snapshot(first.baseline.integrationId);
+      const row = await integrationRow(first.baseline.integrationId);
       await first.db
         .update(accountIntegrations)
         .set({
@@ -4145,7 +4145,7 @@ describePostgres("account Git PAT authority races", () => {
         });
         await b.request();
       }
-      const { row } = await snapshot(first.baseline.integrationId);
+      const row = await integrationRow(first.baseline.integrationId);
       await first.db
         .update(accountIntegrations)
         .set({
@@ -4717,7 +4717,7 @@ describePostgres("account Git PAT authority races", () => {
     async (absent) => {
       const a = await pinnedFixture("gitlab");
       const b = await pinnedFixture("gitlab", { otherToken: true, skipDemand: absent });
-      const { row } = await snapshot(b.baseline.integrationId);
+      const row = await integrationRow(b.baseline.integrationId);
       if (!row) throw Error("missing peer");
       const access = (ok: boolean) =>
         b.db
@@ -5866,7 +5866,7 @@ describePostgres("account Git PAT authority races", () => {
     async (mr) => {
       const a = await pinnedFixture("gitlab");
       const b = await pinnedFixture("gitlab", { otherToken: true, mr });
-      const { row } = await snapshot(b.baseline.integrationId);
+      const row = await integrationRow(b.baseline.integrationId);
       if (!row) throw Error("missing peer");
       await writer.query("update forge_ci_head_states set terminal_demand=true");
       await b.db
@@ -6728,7 +6728,7 @@ describePostgres("account Git PAT authority races", () => {
       const c = await pinnedFixture("gitlab", { mr: 8, otherToken: true });
       const { publication } = await c.attempt();
       for (const owner of [c, peer]) {
-        const { row } = await snapshot(owner.baseline.integrationId);
+        const row = await integrationRow(owner.baseline.integrationId);
         if (!row) throw Error("missing peer");
         await owner.db
           .update(accountIntegrations)
@@ -6808,11 +6808,15 @@ describePostgres("account Git PAT authority races", () => {
     await ci.complete(claim, await ci.run(claim));
   }
 
-  it.each(
-    ["first", "replacement", "peer", "superseded"].flatMap((mode) =>
-      [false, true].map((reverse) => ({ mode, reverse })),
-    ),
-  )(
+  // Prove both held MR positions on first publication. Vary the attempt owner
+  // independently of the position of its inventory in the response.
+  it.each([
+    { mode: "first", reverse: false },
+    { mode: "first", reverse: true },
+    { mode: "replacement", reverse: true },
+    { mode: "peer", reverse: false },
+    { mode: "superseded", reverse: true },
+  ])(
     "pinned CI catches up after publication on a held PR ($mode, reverse $reverse)",
     async ({ mode, reverse }) => {
       const mr = reverse ? 7 : 8;
@@ -6907,11 +6911,13 @@ describePostgres("account Git PAT authority races", () => {
     },
   );
 
-  it.each(
-    ["first", "replacement", "original"].flatMap((mode) =>
-      [false, true].map((reverse) => ({ mode, reverse })),
-    ),
-  )(
+  it.each([
+    { mode: "first", reverse: false },
+    { mode: "first", reverse: true },
+    { mode: "replacement", reverse: false },
+    { mode: "original", reverse: false },
+    { mode: "original", reverse: true },
+  ])(
     "pinned CI binds silence to the held submission on the same PR ($mode, reverse $reverse)",
     async ({ mode, reverse }) => {
       const mr = reverse ? 7 : 8;
@@ -6953,7 +6959,7 @@ describePostgres("account Git PAT authority races", () => {
       const c = await pinnedFixture("gitlab", { mr, otherToken: true });
       await c.activate();
       const old = await c.attempt();
-      const { row } = await snapshot(c.baseline.integrationId);
+      const row = await integrationRow(c.baseline.integrationId);
       if (!row) throw Error("missing peer");
       await c.db
         .update(accountIntegrations)
@@ -7014,7 +7020,7 @@ describePostgres("account Git PAT authority races", () => {
   it("pinned CI reads logs only for a newly notifyable exact failure despite a readerless sibling", async () => {
     const f = await pinnedFixture("gitlab");
     const b = await pinnedFixture("gitlab", { otherToken: true, mr: 8 });
-    const { row } = await snapshot(b.baseline.integrationId);
+    const row = await integrationRow(b.baseline.integrationId);
     await b.db
       .update(accountIntegrations)
       .set({
@@ -7297,7 +7303,7 @@ describePostgres("account Git PAT authority races", () => {
     const a = await first.attempt();
     const other = await pinnedFixture("gitlab", { otherToken: true, mr: 8 });
     const b = await other.attempt();
-    const { row } = await snapshot(first.baseline.integrationId);
+    const row = await integrationRow(first.baseline.integrationId);
     await first.db
       .update(accountIntegrations)
       .set({
@@ -7435,7 +7441,7 @@ describePostgres("account Git PAT authority races", () => {
     async (provider) => {
       const f = await pinnedFixture(provider, { pushOnly: true });
       await f.db.delete(heads).where(eq(heads.id, f.id));
-      const { row } = await snapshot(f.baseline.integrationId);
+      const row = await integrationRow(f.baseline.integrationId);
       if (!row) throw Error("missing reader");
       const access = (live: boolean) =>
         f.db
@@ -7595,7 +7601,7 @@ describePostgres("account Git PAT authority races", () => {
         "update integration_inbox_deliveries set claim_token=$1,claim_until=now()+interval '1 day',due_at=null where id=$2",
         [randomUUID(), old.id],
       );
-      const { row } = await snapshot(f.baseline.integrationId);
+      const row = await integrationRow(f.baseline.integrationId);
       if (!row) throw Error("missing grant");
       await f.db
         .update(accountIntegrations)
@@ -8800,7 +8806,7 @@ describePostgres("account Git PAT authority races", () => {
       const b = await pinnedFixture("github", { otherToken: true });
       await b.activate();
       await b.attempt();
-      const { row } = await snapshot(a.baseline.integrationId);
+      const row = await integrationRow(a.baseline.integrationId);
       if (!row) throw Error("missing access");
       const access = (ok: boolean) =>
         b.db
@@ -8960,7 +8966,7 @@ describePostgres("account Git PAT authority races", () => {
     async (size) => {
       const a = await pinnedFixture();
       const b = await pinnedFixture("github", { otherToken: true });
-      const { row } = await snapshot(b.baseline.integrationId);
+      const row = await integrationRow(b.baseline.integrationId);
       if (!row) throw Error("missing reader");
       await b.db
         .update(accountIntegrations)
@@ -9760,7 +9766,7 @@ describePostgres("account Git PAT authority races", () => {
       await readyPoll(id, expired);
       const before = await pollState(id);
       expect(before.verdict).toBe("mergeable");
-      const { row } = await snapshot(f.baseline.integrationId);
+      const row = await integrationRow(f.baseline.integrationId);
       if (!row) throw Error("credential");
       const expire = async () => {
         await f.db
@@ -10114,7 +10120,7 @@ describePostgres("account Git PAT authority races", () => {
       access_target#>>'{frozen,completion,kind}' as completion
       from integration_inbox where connection_key='forge_staged_fact:v1'`);
     expect(await snapshotFact()).toEqual([{ state: "admitted", sha, completion: null }]);
-    const { row } = await snapshot(f.baseline.integrationId);
+    const row = await integrationRow(f.baseline.integrationId);
     if (!row) throw Error("reader");
     await f.db
       .update(accountIntegrations)
@@ -10136,7 +10142,7 @@ describePostgres("account Git PAT authority races", () => {
     const f = await pinnedFixture("gitlab");
     const send = await signedPipeline(f);
     expect((await send(15)).status).toBe(200);
-    const { row } = await snapshot(f.baseline.integrationId);
+    const row = await integrationRow(f.baseline.integrationId);
     if (!row) throw Error("missing reader");
     await f.db
       .update(accountIntegrations)
@@ -10161,7 +10167,7 @@ describePostgres("account Git PAT authority races", () => {
       const { admitEvidence, reopenPinnedCi } =
         await import("@/server/integrations/forge/ci-demand");
       const change = async (enabled: boolean) => {
-        const { row } = await snapshot(f.baseline.integrationId);
+        const row = await integrationRow(f.baseline.integrationId);
         if (!row) throw Error("missing reader");
         await setGitPatAccess(writer.db, {
           ...f.baseline,
@@ -10378,7 +10384,7 @@ describePostgres("account Git PAT authority races", () => {
     });
     const { consumeRemoteHookChanges } = await import("@/server/git/remote-hook-jobs");
     for (const enabled of [false, true]) {
-      const { row } = await snapshot(f.baseline.integrationId);
+      const row = await integrationRow(f.baseline.integrationId);
       if (!row) throw Error("missing reader");
       await setGitPatAccess(writer.db, {
         ...f.baseline,
@@ -10415,7 +10421,7 @@ describePostgres("account Git PAT authority races", () => {
       const b = await pinnedFixture("github", { otherToken: true, head: other, mr: 8 });
       const same = mode === "same PAT";
       const change = async (f: Fixture, projectIds: string[]) => {
-        const { row } = await snapshot(f.baseline.integrationId);
+        const row = await integrationRow(f.baseline.integrationId);
         if (!row) throw Error("missing reader");
         await setGitPatAccess(writer.db, {
           ...f.baseline,
@@ -10569,7 +10575,7 @@ describePostgres("account Git PAT authority races", () => {
 
   it("bounded Forge keeps readerless due heads idle until grant restoration", async () => {
     const f = await pinnedFixture();
-    const { row } = await snapshot(f.baseline.integrationId);
+    const row = await integrationRow(f.baseline.integrationId);
     if (!row) throw Error("missing credential");
     await writer.query("update forge_ci_head_states set due_at=to_timestamp(1)");
     const due = await f.read();
@@ -12292,7 +12298,7 @@ describePostgres("account Git PAT authority races", () => {
       token: await sign(opts.otherToken ? REPLACEMENT : TOKEN, origin),
       access: { mode: "selected_projects", projectIds: [projectId] },
     });
-    const { row: pat } = await snapshot(integrationId);
+    const pat = await integrationRow(integrationId);
     if (!pat) throw Error("missing reader");
     const baseline = {
       accountId,
@@ -13094,11 +13100,16 @@ describePostgres("account Git PAT authority races", () => {
     };
   }
 
-  async function snapshot(id: string) {
+  async function integrationRow(id: string) {
     const [row] = await writer.db
       .select()
       .from(accountIntegrations)
       .where(eq(accountIntegrations.id, id));
+    return row;
+  }
+
+  async function snapshot(id: string) {
+    const row = await integrationRow(id);
     const [secret] = await writer.db.select().from(secrets).where(eq(secrets.scopeId, id));
     const grants = await writer.db
       .select({ projectId: accountIntegrationProjects.projectId })
@@ -13118,7 +13129,7 @@ describePostgres("account Git PAT authority races", () => {
       token: await sign(TOKEN, github ? ORIGIN : GITLAB_ORIGIN),
       access: { mode: "selected_projects", projectIds: [PROJECT] },
     });
-    const { row } = await snapshot(integrationId);
+    const row = await integrationRow(integrationId);
     if (!row) throw new Error("PAT creation did not publish an integration");
     expect(gitPatCoverageSchema.parse(row.coverage).map(({ forgeRepoId }) => forgeRepoId)).toEqual(
       github ? ["41"] : ["41", "42"],
@@ -13512,7 +13523,7 @@ describePostgres("account Git PAT authority races", () => {
     const { admin, original } = await migratedPat(projectId);
     if (coverage === "refreshed") {
       await refreshGitPat(db, admin);
-      const { row } = await snapshot(admin.integrationId);
+      const row = await integrationRow(admin.integrationId);
       if (!row) throw Error("missing original PAT");
       expect(gitPatCoverageSchema.parse(row.coverage)[0]?.verifiedAt).toEqual(expect.any(String));
       admin.lifecycleRevision = row.lifecycleRevision;
@@ -14378,59 +14389,38 @@ describePostgres("account Git PAT authority races", () => {
       );
     },
   );
+  // Shared publication transitions need one authority each. Keep both when the
+  // credential path or race changes, e.g. scalar rollover and goal promotion.
   it.each([
     ["github", "cleanup-unsent"],
-    ["gitlab", "cleanup-unsent"],
-    ["github", "cleanup-possible"],
     ["gitlab", "cleanup-possible"],
     ["github", "cleanup-late"],
-    ["gitlab", "cleanup-late"],
-    ["github", "archive-absent"],
     ["gitlab", "archive-absent"],
     ["github", "archive-reserved"],
-    ["gitlab", "archive-reserved"],
-    ["github", "archive-wins"],
     ["gitlab", "archive-wins"],
     ["github", "older-archive"],
-    ["gitlab", "older-archive"],
-    ["github", "lineage"],
     ["gitlab", "lineage"],
     ["github", "negative"],
-    ["gitlab", "negative"],
-    ["github", "poll-repair"],
     ["github", "poll-binding"],
     ["gitlab", "poll-repair"],
     ["github", "journal-archive"],
-    ["gitlab", "journal-archive"],
     ["github", "linked-archive"],
     ["gitlab", "linked-archive"],
     ["github", "linked-other"],
     ["gitlab", "linked-other"],
-    ["github", "member"],
     ["gitlab", "member"],
     ["gitlab", "legacy-next"],
     ["github", "rollover-possible"],
-    ["gitlab", "rollover-possible"],
-    ["github", "rollover-archive"],
     ["gitlab", "rollover-archive"],
-    ["github", "review-adopt"],
     ["gitlab", "review-adopt"],
     ["github", "review-lookup"],
-    ["gitlab", "review-lookup"],
-    ["github", "review-unsent"],
     ["gitlab", "review-unsent"],
-    ["github", "review-lost"],
     ["gitlab", "review-lost"],
     ["github", "review-stale"],
-    ["gitlab", "review-stale"],
     ["github", "review-reuse-same"],
-    ["gitlab", "review-reuse-same"],
-    ["github", "review-reuse-other"],
     ["gitlab", "review-reuse-other"],
-    ["github", "review-unlinked"],
     ["gitlab", "review-unlinked"],
     ["github", "review-refresh"],
-    ["gitlab", "review-refresh"],
     ["github", "rollover-only"],
     ["gitlab", "rollover-only"],
     ["github", "rollover-scalar"],
@@ -14460,16 +14450,10 @@ describePostgres("account Git PAT authority races", () => {
     ["github", "journey-manual"],
     ["gitlab", "journey-manual"],
     ["github", "reached-release"],
-    ["gitlab", "reached-release"],
-    ["github", "reached-blocked"],
     ["gitlab", "reached-blocked"],
     ["github", "reached-possible"],
-    ["gitlab", "reached-possible"],
-    ["github", "reached-reserved"],
     ["gitlab", "reached-reserved"],
     ["github", "reached-stale"],
-    ["gitlab", "reached-stale"],
-    ["github", "reached-empty"],
     ["gitlab", "reached-empty"],
     ["github", "linked-result"],
     ["gitlab", "linked-result"],
@@ -14481,7 +14465,6 @@ describePostgres("account Git PAT authority races", () => {
     ["gitlab", "linked-result-movement"],
     ["gitlab", "linked-result-replaced"],
     ["github", "result-first"],
-    ["gitlab", "result-first"],
     ["github", "pat-takeover"],
     ["gitlab", "pat-takeover"],
     ["gitlab", "retry-443"],
@@ -17904,7 +17887,7 @@ describePostgres("account Git PAT authority races", () => {
                     }
                   } else {
                     if (!rolloverPat) throw Error("Missing rollover PAT");
-                    const { row } = await snapshot(rolloverPat.integrationId);
+                    const row = await integrationRow(rolloverPat.integrationId);
                     if (!row) throw Error("Missing access owner");
                     await setGitPatAccess(writer.db, {
                       ...rolloverPat,

@@ -2850,7 +2850,8 @@ describePostgres("product SQL budgets", () => {
         // Exact prior-exit, retirement-witness and pass-capture reads: +3 in teardown.
         // The close retires the task's ambiguous runtime inputs: +1 statement.
         // Direct Accept binds under the exact task lock and projects the round per discovery.
-        statements: 1163,
+        // Pinned request retirement reuses the close lock and stamps settlement in the UPDATE.
+        statements: 1161,
         transactions: 97,
         savepoints: 19,
         releases: 19,
@@ -2900,7 +2901,7 @@ describePostgres("product SQL budgets", () => {
         // Exact prior-exit, retirement-witness and pass-capture reads: +3 in teardown.
         // The close retires the task's ambiguous runtime inputs: +1 statement.
         // Direct Accept binds under its exact task lock in either stop order.
-        statements: order === "ack-first" ? 1163 : 1167,
+        statements: order === "ack-first" ? 1161 : 1165,
         transactions: 97,
         savepoints: 19,
         releases: 19,
@@ -3129,7 +3130,7 @@ describePostgres("product SQL budgets", () => {
           // The close retires the task's ambiguous runtime inputs: +1 statement.
           // The merge's memory graph refresh scans the project for short chunks
           // in its own statement: +1 statement and checkout.
-          statements: merging ? (cold ? 1341 : 1334) : cold ? 876 : 869,
+          statements: merging ? (cold ? 1341 : 1334) : cold ? 874 : 867,
           transactions: merging ? (cold ? 110 : 109) : cold ? 74 : 73,
           checkouts: merging ? (cold ? 336 : 334) : cold ? 244 : 242,
           savepoints: merging ? 12 : 11,
