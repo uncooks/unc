@@ -86,7 +86,8 @@ describePostgres("goal validator provisioning under the goal cap", () => {
         completedAt: new Date(),
       });
     const { runtimeId } = await createTestRuntime(seeder.db, { accountId: goal.accountId });
-    await connectTestRuntime(seeder.db, runtimeId);
+    // Admission needs durable presence, not a socket on this worker.
+    await connectTestRuntime(seeder.db, runtimeId, { localReady: false });
     const prepared = await preparedValidatorFor(seeder.db, row);
     const requester = {
       kind: "goalie" as const,
