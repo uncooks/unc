@@ -14573,6 +14573,21 @@ async fn perform_spawn_inner(
                             )?;
                         }
                     }
+                    if legacy.is_none() {
+                        let transport = repo::RepoTransport::from_binding(
+                            &selection.binding,
+                            &token,
+                            auth,
+                            None,
+                            ca.as_deref(),
+                        )?;
+                        stores.adopt_unmarked(
+                            &selection.layout,
+                            &selection.binding,
+                            &transport,
+                            &preparation,
+                        )?;
+                    }
                     let resolved = stores.lookup(&selection.binding)?;
                     let prior = if stores.root().directory_identity(&relative)?.is_some() {
                         let found = resolved.as_ref().ok_or_else(|| {
