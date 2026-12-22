@@ -1,3 +1,4 @@
+import { DEFAULT_COMMAND_TIMEOUT_MS } from "./command-timeouts";
 import { z } from "zod";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { PINNED_PUBLICATION_CAPABILITY } from "./protocol";
@@ -2177,7 +2178,7 @@ async function handleSignalMessage(
   );
 }
 
-export const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
+export { DEFAULT_COMMAND_TIMEOUT_MS } from "./command-timeouts";
 
 export function runtimeHasCapability(runtimeId: string, capability: string): boolean {
   const remote = preferredRemoteRuntime(runtimeId);

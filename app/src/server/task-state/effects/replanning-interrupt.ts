@@ -21,7 +21,7 @@ import { authorityForRuntime } from "@/server/runtime/connection";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { armOriginKeyEffects, preallocateEffectIntents, stableTaskEffectOriginKey } from "./arm";
 import type { TaskEffectRow } from "./claim";
-import { lockActiveEffectLeaseForCommit, stampRuntimeDispatch } from "./lease";
+import { lockEffectLeaseForSend, stampRuntimeDispatch } from "./lease";
 import { recheckEffectExecution } from "./pre-execution";
 import type { EffectHandlerResult } from "./routing";
 
@@ -161,7 +161,7 @@ async function runInputInterruptFence(
         .where(eq(agents.id, Number(effect.agentId)))
         .for("update")
         .limit(1);
-      const lease = await lockActiveEffectLeaseForCommit(tx, { id: effect.id, leaseToken });
+      const lease = await lockEffectLeaseForSend(tx, { id: effect.id, leaseToken });
       if (lease.outcome !== "applied") throw new Error("Input interrupt lease lost");
       if ((await recheckEffectExecution(tx, effect)).outcome !== "approved") {
         throw new InputInterruptStaleError("Input interrupt turn superseded");

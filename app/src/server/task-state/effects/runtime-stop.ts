@@ -32,7 +32,7 @@ import {
 } from "@/server/engine/workspace-deletion";
 import { runEffectSweep } from "./dispatcher";
 import { confirmValidatorRecycleStop } from "./validator-recycle-confirmation";
-import { lockActiveEffectLeaseForCommit } from "./lease";
+import { lockActiveEffectLeaseForCommit, lockEffectLeaseForSend } from "./lease";
 import { z } from "zod";
 import { defineDispatchPolicy } from "@/server/runtime/dispatch-policy";
 import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";
@@ -540,10 +540,7 @@ async function runStopBoundary(
     ) {
       throw new RuntimeStopOwnerStaleError();
     }
-    if (
-      (await lockActiveEffectLeaseForCommit(tx, { id: effect.id, leaseToken })).outcome !==
-      "applied"
-    )
+    if ((await lockEffectLeaseForSend(tx, { id: effect.id, leaseToken })).outcome !== "applied")
       throw new RuntimeStopLeaseLostError();
     if (recordDispatch) {
       const result = await markDispatched(
