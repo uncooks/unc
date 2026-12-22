@@ -2564,7 +2564,7 @@ describePostgres("product SQL budgets", () => {
         expect(row.retryNotBefore).toEqual(stored.retryNotBefore);
       }
       const { onPartialError, ...claimOptions } = must(
-        claimSpy.mock.lastCall?.[1],
+        vi.mocked(effectClaims.claimEffects).mock.lastCall?.[1],
         "socket-free claim options",
       );
       expect(onPartialError).toBeTypeOf("function");
