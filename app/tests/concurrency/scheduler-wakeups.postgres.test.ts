@@ -1,3 +1,9 @@
+import * as wakeupModule from "@/server/scheduler/wakeups";
+import {
+  SCHEDULER_POLL_WATCHDOG_MS,
+  startSchedulerWorker,
+  type SchedulerWorkerOptions,
+} from "@/server/scheduler/worker";
 import { armMemoryConflictMaterialize } from "@/server/engine/memory/conflict-materialization";
 import { armLifecycleEffects, preallocateEffectIntents } from "@/server/task-state/effects/arm";
 import { EFFECT_HANDLERS } from "@/server/task-state/effects/routing";
@@ -539,6 +545,95 @@ describePostgres("durable runtime wakeups under PostgreSQL overlap", () => {
     expect((await read(session.runtimeId))[0]?.lease_token).toBe(winner?.leaseToken);
     await env.assertNotBlocked(first);
     await env.assertNotBlocked(second);
+  });
+
+  it("releases a committed late service wakeup without running its pass", async () => {
+    const session = await seedSchedulerRuntime(seed.db, "late-service-wakeup");
+    await requestDispatch(seed.db, session.runtimeId, { lane: "service", now: NOW });
+    const connection = await env.session("late-wakeup worker");
+    const replacement = await env.session("late-wakeup replacement");
+    const committed = barrier();
+    const mayReturn = barrier();
+    const original = wakeupModule.claimDueWakeups;
+    const claim = vi
+      .spyOn(wakeupModule, "claimDueWakeups")
+      .mockImplementation(async (db, options) => {
+        const wakeups = await original(db, options);
+        if (options.lane === "service" && db === connection.db) {
+          committed.release();
+          await mayReturn.wait;
+        }
+        return wakeups;
+      });
+    const readService = async () =>
+      must(
+        (
+          await env.readCommitted<{
+            due_at: Date | null;
+            lease_token: string | null;
+            lease_until: Date | null;
+            attempts: number;
+            retry_not_before: Date | null;
+          }>(
+            `SELECT due_at, lease_token, lease_until, attempts, retry_not_before
+           FROM scheduler_service_wakeups WHERE runtime_id = $1`,
+            [session.runtimeId],
+          )
+        )[0],
+        "service wakeup",
+      );
+    const runPass = vi
+      .fn<NonNullable<SchedulerWorkerOptions["runPass"]>>()
+      .mockResolvedValue({ nextDueAt: null });
+    const onError = vi.fn();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const worker = startSchedulerWorker(connection.db, {
+      now: () => NOW,
+      pollMs: 120_000,
+      localSessions: () => [session],
+      runPass,
+      onError,
+    });
+    try {
+      await committed.wait;
+      const leased = await readService();
+      expect(leased).toMatchObject({ due_at: null, attempts: 0 });
+      expect(leased.lease_token).toBeTypeOf("string");
+      await vi.advanceTimersByTimeAsync(SCHEDULER_POLL_WATCHDOG_MS);
+      expect(onError).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ name: "TickWatchdogExpiredError" }),
+        "poll",
+      );
+      await worker.stop();
+      mayReturn.release();
+      await vi.waitFor(
+        async () => {
+          expect(await readService()).toEqual({
+            due_at: NOW,
+            lease_token: null,
+            lease_until: null,
+            attempts: 0,
+            retry_not_before: null,
+          });
+        },
+        { timeout: 5000 },
+      );
+      expect(runPass).not.toHaveBeenCalled();
+      expect(await read(session.runtimeId)).toEqual([]);
+      const [reclaimed] = await claimDueWakeups(replacement.db, {
+        lane: "service",
+        localSessions: [session],
+        limit: 1,
+        now: NOW,
+      });
+      expect(reclaimed).toMatchObject({ lane: "service", runtimeId: session.runtimeId });
+      expect(reclaimed?.leaseToken).not.toBe(leased.lease_token);
+    } finally {
+      mayReturn.release();
+      await worker.stop();
+      claim.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it("reclaims a crashed NULL-due lease and refuses the old token", async () => {
