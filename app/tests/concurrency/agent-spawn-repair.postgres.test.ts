@@ -1498,6 +1498,71 @@ describePostgres("agent spawn claim uniqueness", () => {
     expect(["agent_spawn_request", "runtime_spawn"]).toContain(finalOwners[0]?.effect_kind);
   });
 
+  it.each(["retained", "replaced"] as const)(
+    "fences moved-owner spawn settlement (%s child lease)",
+    async (ownership) => {
+      const task = await fixture();
+      const { agentId, effect } = await leasedRequest(task);
+      const converted = await recoverAgentSpawn(first.db, {
+        taskId: task.taskId,
+        identity: { agentId, executionGeneration: 0 },
+        effect,
+      });
+      if (converted.outcome !== "already_settled" || !converted.childEffectId) {
+        throw new Error("request did not mint a child");
+      }
+      const childId = converted.childEffectId;
+      const [child] = await claimEffects(first.db, { effectIds: [childId], limit: 1 });
+      if (!child) throw new Error("child was not claimed");
+      const replacementToken = ulid();
+      const nextIncarnation = crypto.randomUUID();
+
+      await first.query("BEGIN");
+      let failure: ReturnType<typeof settleRequestSpawnChildFailure> | undefined;
+      try {
+        await first.query(
+          "UPDATE agents SET execution_generation = 1, turn_incarnation_id = $1 WHERE id = $2",
+          [nextIncarnation, agentId],
+        );
+        failure = settleRequestSpawnChildFailure(second.db, {
+          effect: child,
+          leaseToken: child.leaseToken,
+          error: "superseded unsent child",
+        });
+        expect(await env.waitUntilBlocked(second, { operation: failure })).toContain(first.pid);
+        if (ownership === "replaced") {
+          await first.query(
+            `UPDATE task_effects SET lease_token = $1, lease_expires_at = now() + interval '30 seconds'
+             WHERE id = $2 AND lease_token = $3`,
+            [replacementToken, childId, child.leaseToken],
+          );
+        }
+      } finally {
+        await first.query("COMMIT");
+        await Promise.allSettled([failure]);
+      }
+      await expect(failure).resolves.toBe(ownership === "retained" ? "applied" : "lost_lease");
+      const [settled] = await env.readCommitted(
+        "SELECT state, attempt_state, dispatched_at, lease_token, attempts FROM task_effects WHERE id = $1",
+        [childId],
+      );
+      expect(settled).toEqual({
+        state: ownership === "retained" ? "dead" : "leased",
+        lease_token: ownership === "retained" ? null : replacementToken,
+        attempt_state: "claimed",
+        dispatched_at: null,
+        attempts: child.attempts,
+      });
+      expect(
+        await env.readCommitted(
+          "SELECT execution_generation, turn_incarnation_id FROM agents WHERE id = $1",
+          [agentId],
+        ),
+      ).toEqual([{ execution_generation: 1, turn_incarnation_id: nextIncarnation }]);
+      expect(await childCount(task.taskId)).toBe(1);
+    },
+  );
+
   it("reprepares the same provisional child as required when promotion locks first", async () => {
     const task = await fixture();
     const { agentId, effect } = await leasedRequest(task);
