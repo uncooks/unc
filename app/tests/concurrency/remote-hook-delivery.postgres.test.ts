@@ -2689,22 +2689,18 @@ describePostgres("remote webhook transport", () => {
         const { lockRemoteRouting } = await import("@/server/integrations/forge/remote-routing");
         const { createStagedForgeDeliveryJob } =
           await import("@/server/integrations/routing/processor");
-        const { registerDueWorkJob, runDueWorkJobBatch, startDueWorkRunner } =
-          await import("@/server/scheduler/due-work");
-        const watchdog = await import("@/server/lib/tick-watchdog");
-        const controller = new AbortController();
+        const {
+          DUE_WORK_CLAIM_WATCHDOG_MS,
+          registerDueWorkJob,
+          runDueWorkJobBatch,
+          startDueWorkRunner,
+        } = await import("@/server/scheduler/due-work");
         const job = createStagedForgeDeliveryJob(second.db);
         const run = vi.spyOn(job, "run");
         const claim = vi.spyOn(job, "claim");
         const unregister = registerDueWorkJob({ ...job, pollMs: 60000 });
-        const tick = vi
-          .spyOn(watchdog, "runWithTickWatchdog")
-          .mockImplementation(async (options, fn) => {
-            if (options.name !== "due-work claim " + job.name) throw new Error("unrelated poll");
-            return fn(controller.signal);
-          });
-        const stopped = new Error("claim expired");
         let pending: Promise<void> | undefined;
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
         try {
           await first.db.transaction(async (tx) => {
             await lockRemoteRouting(tx, must(await loadEffectiveInbox(tx, h.held), "inbox"));
@@ -2713,19 +2709,38 @@ describePostgres("remote webhook transport", () => {
                 ? runDueWorkJobBatch(second.db, job.name).then(() => undefined)
                 : startDueWorkRunner(second.db, { onError: () => undefined }).stop();
             void Promise.allSettled([pending]);
-            expect(await env.waitUntilBlocked(second, { operation: pending })).toContain(first.pid);
-            controller.abort(stopped);
+            await vi.waitFor(
+              async () => {
+                const [row] = await env.readCommitted<{ blocked: boolean }>(
+                  "select $1 = any(pg_blocking_pids($2)) as blocked",
+                  [first.pid, second.pid],
+                );
+                expect(row?.blocked).toBe(true);
+              },
+              { interval: 5, timeout: 2000 },
+            );
+            await vi.advanceTimersByTimeAsync(DUE_WORK_CLAIM_WATCHDOG_MS);
+            expect(claim.mock.calls[0]?.[2]?.reason).toHaveProperty(
+              "name",
+              "TickWatchdogExpiredError",
+            );
           });
           await expect(claim.mock.results[0]?.value).rejects.toThrow("integration_routing_failed");
           expect(run).not.toHaveBeenCalled();
-          expect((await deliveries()).find((row) => row.id === ready.id)).toMatchObject({
+          const rows = await deliveries();
+          expect(rows.find((row) => row.id === ready.id)).toMatchObject({
             claimToken: null,
             claimUntil: null,
           });
+          // The aborted expiry transaction must not publish a terminal decision.
+          expect(rows.find((row) => row.id === h.held.id)).toMatchObject({
+            status: "awaiting_identity",
+            decision: "awaiting_identity",
+          });
         } finally {
           if (pending) await Promise.allSettled([pending]);
-          tick.mockRestore();
           unregister();
+          vi.useRealTimers();
         }
         expect(await job.claim(second.db, { limit: 4 })).toEqual(
           expect.arrayContaining([expect.objectContaining({ id: ready.id })]),
