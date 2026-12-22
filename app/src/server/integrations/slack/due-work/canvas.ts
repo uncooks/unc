@@ -1,3 +1,5 @@
+import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
+import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { e2eFixturesEnabled } from "@/lib/e2e-mode";
 import type { AppDb } from "@/server/db/client";
 import { documentSyncDrains } from "@/server/db/schema";
@@ -15,6 +17,7 @@ import {
   claimCanvasImportRequestsSql,
   canvasImportCandidatesSql,
   runClaimedCanvasImport,
+  releaseUnstartedCanvasImport,
   type CanvasImportRequestRow,
   type CanvasImportDeps,
 } from "../canvas-import";
@@ -31,10 +34,14 @@ import {
   editableCanvasPullCandidatesQuery,
   leaseEditableCanvasPullCandidatesQuery,
   executeClaimedCanvasPull,
+  releaseUnstartedCanvasPull,
   type ClaimedCanvasPull,
   type CanvasPullDeps,
 } from "../canvas-round-trip-service";
-import type { BindingWorkRow } from "@/server/integrations/provider-sync-storage";
+import {
+  releaseBindingWork,
+  type BindingWorkRow,
+} from "@/server/integrations/provider-sync-storage";
 import { canvasLeaseAttempt, CANVAS_JOB_LEASE_MS } from "./canvas-lease";
 
 export const canvasSyncDrainColumns = {
@@ -76,6 +83,7 @@ export function canvasImportJob(
     pollMs: 1000,
     concurrency: 20,
     claim: claimCanvasImportRequests,
+    release: (row) => [(tx) => releaseUnstartedCanvasImport(tx, row)],
     run: async (row) => {
       await runClaimedCanvasImport(db, row, deps);
       return { next: null };
@@ -138,6 +146,20 @@ export function canvasBindingWorkJob(
     pollMs: 1000,
     concurrency: 5,
     claim: claimCanvasBindingWork,
+    release: (row) => [
+      async (tx) => {
+        if (!row.leaseToken) return;
+        await releaseBindingWork(
+          tx,
+          { workId: row.id, token: row.leaseToken },
+          {
+            preserveFailure: true,
+            nextAttemptAt: await dueWorkTime(tx),
+          },
+        );
+        wakeDueWorkJobs(["slack-canvas-binding-work"]);
+      },
+    ],
     run: async (row) => {
       await runClaimedCanvasBindingWork(db, row, deps);
       return { next: null };
@@ -201,6 +223,7 @@ export function canvasPullJob(db: AppDb, deps: CanvasPullDeps = {}): DueWorkJob<
     pollMs: 1000,
     concurrency: 20,
     claim: claimEditableCanvasPulls,
+    release: (row) => [(tx) => releaseUnstartedCanvasPull(tx, row)],
     run: async (row) => {
       await executeClaimedCanvasPull(
         db,

@@ -62,6 +62,19 @@ export interface ClaimEffectsOptions {
   limit: number;
 }
 
+/** Return a socket-free lease whose handler never started, even after expiry. */
+export async function releaseUnsentEffectClaim(tx: Tx, effect: ClaimedTaskEffect): Promise<void> {
+  // rearmEffect retains retry gates and wakes both the socket-free job and any runtime recipients.
+  await rearmEffect(tx, effect.id, {
+    predicate: and(
+      eq(taskEffects.state, "leased"),
+      eq(taskEffects.leaseToken, effect.leaseToken),
+      eq(taskEffects.attemptState, "claimed"),
+    ),
+    changes: { attempts: sql`greatest(0, ${taskEffects.attempts} - 1)` },
+  });
+}
+
 function isClaimedEffect(row: TaskEffectRow): row is ClaimedTaskEffect {
   return (
     row.state === "leased" &&

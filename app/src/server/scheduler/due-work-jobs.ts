@@ -1183,6 +1183,7 @@ export function registerSchedulerDueWorkJobs(
         (await modules.effectClaims.claimEffects(connection, { ...options, lane: "db" })).map(
           (effect) => ({ effect, now: options.now }),
         ),
+      release: ({ effect }) => [(tx) => modules.effectClaims.releaseUnsentEffectClaim(tx, effect)],
       run: async ({ effect, now }) => {
         await modules.effects.runSocketFreeEffects(db, { claimedEffects: [effect], now });
         return { next: null };
@@ -1444,6 +1445,7 @@ export function registerSchedulerDueWorkJobs(
       concurrency: 10,
       claim: async (connection, options) =>
         modules.push.claimDueNotificationPushes(connection, options),
+      release: (claim) => [(tx) => modules.push.releaseUnstartedNotificationPush(tx, claim)],
       run: async (claim) => {
         await modules.push.sendClaimedNotificationPush(db, claim, { now: claim.now });
         return { next: null };
@@ -1498,6 +1500,9 @@ export function registerSchedulerDueWorkJobs(
       concurrency: 4,
       claim: async (connection, options) =>
         modules.invalidation.claimResultInputInvalidationIntents(connection, options),
+      release: (row) => [
+        (tx) => modules.invalidation.releaseUnstartedResultInputInvalidation(tx, row),
+      ],
       run: async (row) => {
         await modules.invalidation.runClaimedResultInputInvalidationIntent(db, row);
         return { next: null };
@@ -1531,6 +1536,7 @@ export function registerSchedulerDueWorkJobs(
       concurrency: 4,
       claim: async (connection, options) =>
         modules.gitPush.claimGitPushDeadlines(connection, options),
+      release: (row) => [(tx) => modules.gitPush.releaseUnstartedGitPushDeadline(tx, row)],
       run: async (row) => {
         await modules.gitPush.runClaimedGitPushDeadline(db, row);
         return { next: null };

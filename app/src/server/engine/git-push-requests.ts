@@ -1,3 +1,4 @@
+import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { AUTO_PUSH_RETRY_LIMIT, retryPushId } from "./persisted-push";
 import { agentLifecycleEventPayloadSchema } from "@/lib/lifecycle-events";
 import { DORMANCY_PARK_STOP_REASON, IDLE_TTL_STOP_REASON } from "./idle-agent-rest";
@@ -3081,6 +3082,23 @@ export async function claimGitPushDeadlines(
     }
     return claims;
   });
+}
+
+export async function releaseUnstartedGitPushDeadline(
+  tx: Tx,
+  { row }: ClaimedGitPushDeadline,
+): Promise<void> {
+  if (!row.deadlineClaimToken) return;
+  await tx
+    .update(gitPushRequests)
+    .set({ deadlineClaimToken: null, deadlineClaimUntil: null })
+    .where(
+      and(
+        eq(gitPushRequests.id, row.id),
+        eq(gitPushRequests.deadlineClaimToken, row.deadlineClaimToken),
+      ),
+    );
+  wakeDueWorkJobs(["git-push-deadline"]);
 }
 
 export async function runClaimedGitPushDeadline(
