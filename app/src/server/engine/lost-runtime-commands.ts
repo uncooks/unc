@@ -1,3 +1,12 @@
+import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
+import {
+  invalidationStopShouldResume,
+  stoppedRuntimeEvidenceSql,
+} from "@/server/task-state/effects/stop-journal";
+import {
+  rearmInvalidationStop,
+  settleLockedStopFromExit,
+} from "@/server/task-state/effects/settle-runtime-stop-exit";
 import { isTaskPauseStopPayload } from "@/server/runtime/task-pause";
 import {
   findTaskPauseStop,
@@ -393,7 +402,12 @@ export function lostRuntimeCommandCandidatesQuery(
           eq(taskEffects.id, options.effectId),
           afterId === null ? undefined : gt(taskEffects.id, afterId),
           runtimeScope,
-          or(loss, runtimeInputRefusalPredicate(), confirmedRecycleContinuation()),
+          or(
+            loss,
+            runtimeInputRefusalPredicate(),
+            confirmedRecycleContinuation(),
+            and(ambiguousRecycle, stoppedRuntimeEvidenceSql("either")),
+          ),
           processableLostCommand(),
         ),
       )
@@ -434,6 +448,19 @@ export function lostRuntimeCommandCandidatesQuery(
             runtimeScope,
             confirmedRecycleContinuation(expiredRecycle),
             sql`(${loss}) IS NOT TRUE`,
+          ),
+        ),
+    )
+    .unionAll(
+      db
+        .select()
+        .from(taskEffects)
+        .where(
+          and(
+            runtimeScope,
+            ambiguousRecycle,
+            sql`(${loss}) IS NOT TRUE`,
+            stoppedRuntimeEvidenceSql("either"),
           ),
         ),
     )
@@ -854,14 +881,41 @@ async function settleLostStop(
     if (resumed === "session_expired") return "skipped";
     return resumed ? "settled" : settleLostDead(db, effect, spawnIncarnationId);
   }
-  if (z.object({ reason: z.literal(IDLE_TTL_STOP_REASON) }).safeParse(effect.payload).success) {
-    return settleLostIdleRestStop(db, effect, runtimeId, spawnIncarnationId);
-  }
+  const idleRest = z
+    .object({ reason: z.literal(IDLE_TTL_STOP_REASON) })
+    .safeParse(effect.payload).success;
   const freezeToken = z
     .object({ goalAcceptanceFreezeToken: z.string().min(1) })
     .safeParse(effect.payload);
   if (!freezeToken.success || effect.executionGeneration === null) {
-    return settleLostDead(db, effect, spawnIncarnationId);
+    const outcome = await db.transaction(async (tx) => {
+      if (!(await lockRuntimeAuthorityGates(tx, [runtimeId])).includes(runtimeId))
+        return "runtime_missing";
+      await lockAgent(tx, effect);
+      const [locked] = await tx
+        .select()
+        .from(taskEffects)
+        .where(
+          and(
+            eq(taskEffects.id, effect.id),
+            eq(taskEffects.spawnIncarnationId, spawnIncarnationId),
+            or(lostRuntimeCommandPredicate(), ambiguousRecycle),
+          ),
+        )
+        .for("update");
+      if (!locked) return "skipped";
+      if (await settleLockedStopFromExit(tx, locked)) return "settled";
+      if (await invalidationStopShouldResume(tx, locked.id))
+        return (await rearmInvalidationStop(tx, locked)) ? "settled" : "skipped";
+      if (idleRest) return "skipped";
+      const lost = await lockLostEffect(tx, locked.id, spawnIncarnationId);
+      if (!lost) return "skipped";
+      const result = await killLockedLostEffect(tx, lost, LOST_TARGET_ERROR);
+      return result.outcome === "applied" ? "settled" : "skipped";
+    });
+    if (idleRest && outcome !== "settled")
+      return settleLostIdleRestStop(db, effect, runtimeId, spawnIncarnationId);
+    return outcome === "runtime_missing" ? settleLostDead(db, effect, spawnIncarnationId) : outcome;
   }
   const executionGeneration = effect.executionGeneration;
 

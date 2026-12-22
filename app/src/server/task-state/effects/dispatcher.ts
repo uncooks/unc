@@ -1,3 +1,4 @@
+import { invalidationStopShouldResume } from "./stop-journal";
 import type { ChatFailureNotice, StoredFailureNotice } from "@/server/engine/chat-failure-events";
 import { describeLockContention } from "@/server/db/error";
 import { deferEffectForContention } from "./lease";
@@ -515,11 +516,28 @@ export async function runEffectSweep(
                 lastError: sanitizeEffectDiagnostic(routed.detail.summary),
                 detail: routed.detail,
               })
-            : await settleDispatchFailure(db, routedEffect, claimed.leaseToken, (tx) =>
-                markAmbiguous(tx, ref, routed.detail),
-              );
+            : await settleDispatchFailure(db, routedEffect, claimed.leaseToken, async (tx) => {
+                if (
+                  claimed.effectKind === "runtime_stop" &&
+                  typeof claimed.payload === "object" &&
+                  claimed.payload !== null &&
+                  "executionInvalidationCleanup" in claimed.payload &&
+                  (await invalidationStopShouldResume(tx, claimed.id))
+                ) {
+                  return deferEffectForRuntime(tx, {
+                    effect: routedEffect,
+                    leaseToken: claimed.leaseToken,
+                    now,
+                  });
+                }
+                return markAmbiguous(tx, ref, routed.detail);
+              });
         if (settlementApplied(ambiguous)) {
-          counts.ambiguous += 1;
+          if (
+            typeof ambiguous === "string" ||
+            ("effect" in ambiguous && ambiguous.effect.state === "ambiguous")
+          )
+            counts.ambiguous += 1;
           // A same-process snapshot can stamp absence during this start
           // lease; the ACK completes the loss proof.
           if (

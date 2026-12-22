@@ -1,3 +1,4 @@
+import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import {
   agents,
@@ -204,6 +205,72 @@ async function commandFixture() {
 
   return { ...s, runtimeId, spawnIncarnationId, insertCommand };
 }
+
+describe("recorded runtime stop exit backstop", () => {
+  it("settles only the exact stop without another continuation", async () => {
+    const s = await commandFixture();
+    const [plain, ...untouched] = await Promise.all([
+      s.insertCommand("runtime_stop"),
+      s.insertCommand("runtime_stop", { spawnIncarnationId: crypto.randomUUID() }),
+      s.insertCommand("runtime_stop", { executionGeneration: 2 }),
+      s.insertCommand("runtime_stop", { attemptState: "claimed" }),
+      ...[
+        "taskPause",
+        "validatorRecycleToken",
+        "goalAcceptanceFreezeToken",
+        "manualReplacement",
+        "conversationRolloverId",
+      ].map((key) =>
+        s.insertCommand("runtime_stop", {
+          payload: { reason: "test stop", [key]: "other continuation" },
+        }),
+      ),
+      s.insertCommand("runtime_stop", { payload: { reason: "idle_ttl" } }),
+    ]);
+    const before = await agentRow(s.coordinator.id);
+    await db.transaction((tx) =>
+      appendAndProjectAgentLifecycle(tx, {
+        taskId: s.taskId,
+        agentId: s.coordinator.id,
+        previousLifecycleEventId: before.lastLifecycleEventId,
+        dedupeKey: ulid(),
+        source: "runtime",
+        preclassifiedObsoleteReason: "stale_turn_epoch",
+        payload: {
+          type: "AgentLifecycleExited",
+          agentId: s.coordinator.id,
+          runtimeId: s.runtimeId,
+          executionGeneration: 3,
+          spawnIncarnationId: s.spawnIncarnationId,
+          exitCode: 0,
+          signal: null,
+          reason: "stopped",
+        },
+      }),
+    );
+    expect(await settleLostRuntimeCommands(db, { limit: 20 })).toBe(1);
+    expect(await effectRow(plain.id)).toMatchObject({
+      state: "succeeded",
+      attemptState: "acked",
+      ambiguousAt: null,
+      ambiguityDetail: null,
+    });
+    for (const effect of untouched)
+      expect(await effectRow(effect.id)).toMatchObject({
+        state: effect.state,
+        attemptState: effect.attemptState,
+      });
+    expect(await agentRow(s.coordinator.id)).toMatchObject({
+      executionGeneration: before.executionGeneration,
+      turnIncarnationId: before.turnIncarnationId,
+      state: before.state,
+      pid: before.pid,
+      stopReason: before.stopReason,
+    });
+    expect(sendRuntimeCommand).not.toHaveBeenCalled();
+    expect(await settleLostRuntimeCommands(db, { effectId: plain.id, limit: 1 })).toBe(0);
+  });
+});
 
 async function firstStartFixture() {
   const s = await scaffoldTask(db, {
