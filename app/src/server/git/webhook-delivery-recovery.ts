@@ -1,3 +1,5 @@
+import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
+import type { Tx } from "@/server/task-state/tx";
 import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import type { DueWorkJob } from "@/server/scheduler/due-work";
 import { liveDeadline } from "./github-app/reconcile-pending";
@@ -455,6 +457,19 @@ export async function runWebhookRecoveryBatch(
   return counts;
 }
 
+async function releaseUnstartedWebhookRecovery(tx: Tx, row: WebhookRecoveryRow): Promise<void> {
+  await tx
+    .update(webhookDeliveries)
+    .set({ recoveryClaimToken: null, recoveryClaimUntil: null })
+    .where(
+      and(
+        eq(webhookDeliveries.id, row.id),
+        eq(webhookDeliveries.recoveryClaimToken, row.recoveryClaimToken),
+      ),
+    );
+  wakeDueWorkJobs(["webhook-delivery-recovery"]);
+}
+
 /** Due-work job: poll 30 s, one batch at a time. */
 export function createWebhookDeliveryRecoveryJob(db: AppDb): DueWorkJob<WebhookRecoveryBatch> {
   if (!redeliverers.has("installation")) {
@@ -497,6 +512,7 @@ export function createWebhookDeliveryRecoveryJob(db: AppDb): DueWorkJob<WebhookR
         limit: Math.max(options.limit, WEBHOOK_RECOVERY_BATCH),
         now: options.now,
       }),
+    release: (batch) => batch.rows.map((row) => (tx) => releaseUnstartedWebhookRecovery(tx, row)),
     run: async (batch: WebhookRecoveryBatch) => {
       await runWebhookRecoveryBatch(db, batch);
       return { next: null };

@@ -1165,6 +1165,46 @@ describe("webhook delivery recovery", () => {
     github.setIntercept(null);
   }
 
+  it("returns each expired webhook recovery row independently, leaving the replaced token intact", async () => {
+    const signed = sign(lifecyclePayload("removed"));
+    await failOnce("release-one", signed);
+    await failOnce("release-two", signed);
+    const job = createWebhookDeliveryRecoveryJob(db);
+    const [claimed] = await job.claim(db, { limit: 2, now: later(5000) });
+    if (!claimed) throw new Error("missing recovery batch");
+    const [first, sibling] = claimed.rows;
+    const entries = job.release?.(claimed) ?? [];
+    const [release, releaseSibling] = entries;
+    if (!first || !sibling || !release || !releaseSibling)
+      throw new Error("missing recovery rows or releases");
+    expect(entries).toHaveLength(2);
+    await db.update(webhookDeliveries).set({ recoveryClaimUntil: new Date(0) });
+    await db
+      .update(webhookDeliveries)
+      .set({
+        recoveryClaimToken: "replacement",
+        recoveryClaimUntil: later(120_000),
+      })
+      .where(eq(webhookDeliveries.id, sibling.id));
+    const read = async () => (await receipts()).sort((a, b) => a.id.localeCompare(b.id));
+    const expired = await read();
+    await db.transaction(release);
+    await db.transaction(releaseSibling);
+    expect(await read()).toEqual(
+      expired.map((receipt) =>
+        receipt.id === first.id
+          ? { ...receipt, recoveryClaimToken: null, recoveryClaimUntil: null }
+          : receipt,
+      ),
+    );
+    const [reclaimed] = await job.claim(db, { limit: 2, now: later(5000) });
+    expect(reclaimed?.rows).toMatchObject([{ id: first.id, retryAttempts: first.retryAttempts }]);
+    expect(reclaimed?.rows[0]?.recoveryClaimToken).not.toBe(first.recoveryClaimToken);
+    const replaced = await read();
+    await db.transaction(release);
+    expect(await read()).toEqual(replaced);
+  });
+
   it("blocks redelivery siblings on access failure without another App request", async () => {
     for (const stop of unregister) stop();
     unregister = [

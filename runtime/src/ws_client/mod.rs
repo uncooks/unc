@@ -410,6 +410,26 @@ impl std::fmt::Debug for SessionWork {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AckCacheDisposition {
+    Store,
+    DoNotStore,
+}
+
+struct CommandOutcome {
+    ack: CommandAckMessage,
+    cache: AckCacheDisposition,
+}
+
+impl From<CommandAckMessage> for CommandOutcome {
+    fn from(ack: CommandAckMessage) -> Self {
+        Self {
+            ack,
+            cache: AckCacheDisposition::Store,
+        }
+    }
+}
+
 struct CompletedCommand {
     fingerprint: [u8; 32],
     ack: CommandAckMessage,
@@ -1978,10 +1998,10 @@ impl WsClient {
                         return;
                     }
                 }
-                let ack = self
+                let outcome = self
                     .handle_command_message(&text, opened, &tunnels, lane_wait)
                     .await;
-                if let Some(ack) = ack {
+                if let Some(CommandOutcome { ack, cache }) = outcome {
                     let mut recipients = vec![ack_tx.clone()];
                     if let Some((command_id, fingerprint)) = replay_identity {
                         let waiters = {
@@ -1996,7 +2016,9 @@ impl WsClient {
                                 .unwrap_or_default();
                             // Busy proves admission had no side effects. A stable command id
                             // must be eligible for admission after cleanup completes.
-                            if ack.error_code.as_deref() != Some("workspace_cleanup_in_progress")
+                            if cache == AckCacheDisposition::Store
+                                && ack.error_code.as_deref()
+                                    != Some("workspace_cleanup_in_progress")
                                 && !(purge && !ack.accepted)
                             {
                                 completed.insert(command_id, fingerprint, ack.clone());
@@ -2035,7 +2057,7 @@ impl WsClient {
         opened: Option<Box<ControlPlaneMessage>>,
         tunnels: &Arc<std::sync::Mutex<TunnelMap>>,
         lane_wait: Duration,
-    ) -> Option<CommandAckMessage> {
+    ) -> Option<CommandOutcome> {
         let msg = match opened {
             Some(msg) => *msg,
             None => serde_json::from_str(text).ok()?,
@@ -2048,10 +2070,11 @@ impl WsClient {
             // A cancelled handler may have dispatched work before its next
             // await. Leave its result ambiguous rather than sending a rejection.
             _ = stopping.wait_for(|stop| *stop) => None,
-            result = self.handle_admitted_command_message(msg, tunnels, lane_wait) => result.map(|mut ack| {
-                ack.content_policy = policy;
-                ack
-            }),
+            result = self.handle_admitted_command_message(msg, tunnels, lane_wait) => {
+                let mut outcome = result;
+                outcome.ack.content_policy = policy;
+                Some(outcome)
+            },
         }
     }
 
@@ -2060,17 +2083,17 @@ impl WsClient {
         msg: ControlPlaneMessage,
         tunnels: &Arc<std::sync::Mutex<TunnelMap>>,
         lane_wait: Duration,
-    ) -> Option<CommandAckMessage> {
+    ) -> CommandOutcome {
         let command_id = msg.command_id.clone();
         if let Err(error) = wire::validate_protocol_compatibility(&msg) {
-            return Some(CommandAckMessage::rejected(command_id, error));
+            return CommandAckMessage::rejected(command_id, error).into();
         }
 
         // Before dispatching SpawnAgent, start MCP proxy if configured and
         // register it in the engine (so it survives WS reconnects).
         let command = match self.maybe_start_mcp_proxy(msg.command).await {
             Ok(command) => command,
-            Err(error) => return Some(CommandAckMessage::rejected(command_id, error)),
+            Err(error) => return CommandAckMessage::rejected(command_id, error).into(),
         };
 
         match wire::wire_command_to_command(command) {
@@ -2126,7 +2149,7 @@ impl WsClient {
                                 CommandAckMessage::rejected(command_id, msg)
                             }
                         };
-                        return Some(ack);
+                        return ack.into();
                     }
                     Command::StopPreviewTunnel {
                         ref agent_id,
@@ -2143,7 +2166,7 @@ impl WsClient {
                                 command_id,
                                 format!("execution generation mismatch for agent {agent_id}"),
                             );
-                            return Some(ack);
+                            return ack.into();
                         }
                         tunnels
                             .lock()
@@ -2156,7 +2179,7 @@ impl WsClient {
                                 .await;
                         }
                         tracing::info!(%tunnel_id, ?service, "preview tunnel stopped");
-                        return Some(CommandAckMessage::accepted(command_id));
+                        return CommandAckMessage::accepted(command_id).into();
                     }
                     _ => {}
                 }
@@ -2183,6 +2206,18 @@ impl WsClient {
                 )
                 .catch_unwind()
                 .await;
+                // The stop may still publish its exit after this wait expires.
+                // Deliver the rejection to current waiters, but admit a later replay.
+                let cache = if matches!(
+                    &result,
+                    Ok(Err(
+                        crate::types::RuntimeError::StopTerminalPublicationTimedOut(_)
+                    ))
+                ) {
+                    AckCacheDisposition::DoNotStore
+                } else {
+                    AckCacheDisposition::Store
+                };
                 let ack = match result {
                     Ok(Ok(None)) => {
                         tracing::info!(command_id = %command_id, "command accepted");
@@ -2213,9 +2248,9 @@ impl WsClient {
                         )
                     }
                 };
-                Some(ack)
+                CommandOutcome { ack, cache }
             }
-            Err(e) => Some(CommandAckMessage::rejected(command_id, e)),
+            Err(e) => CommandAckMessage::rejected(command_id, e).into(),
         }
     }
 
@@ -3970,6 +4005,33 @@ mod tests {
         assert!(ack.accepted, "export command was rejected: {:?}", ack.error);
     }
 
+    fn stop_test_client(workdir: &std::path::Path, engine: Arc<RuntimeEngine>) -> WsClient {
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        WsClient::new(
+            WsClientConfig {
+                url: url::Url::parse("ws://127.0.0.1:1/ws/runtime").unwrap(),
+                runtime_id: "01TEST00000000000000000000".into(),
+                api_key: "test-api-key".into(),
+                attestation_mode: Default::default(),
+                kbs_url: None,
+                version: "test".into(),
+                adapter_catalog: Arc::new(AdapterCatalog::empty()),
+                supports_opencode_auth: false,
+                mcp_url: None,
+                allow_stdio_mcp: false,
+                stdio_mcp_launchers: Default::default(),
+                upstream_transport: Default::default(),
+                workdir: workdir.to_path_buf(),
+                repos_dir: None,
+                codex_home: workdir.join("codex-home"),
+                ping_interval: Duration::from_secs(60),
+                connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            },
+            engine,
+            shutdown_rx,
+        )
+    }
+
     /// A graceful stop that waits for a busy provider delays only its own
     /// agent's lane. Another agent's WorktreeStatus ACKs meanwhile; the
     /// stopping agent's later status stays behind the stop.
@@ -3985,30 +4047,7 @@ mod tests {
         let _flush_rx = engine
             .install_repository_flush_for_test(AgentId::new("status-a"))
             .await;
-        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-        let client = WsClient::new(
-            WsClientConfig {
-                url: url::Url::parse("ws://127.0.0.1:1/ws/runtime").unwrap(),
-                runtime_id: "01TEST00000000000000000000".into(),
-                api_key: "test-api-key".into(),
-                attestation_mode: Default::default(),
-                kbs_url: None,
-                version: "test".into(),
-                adapter_catalog: Arc::new(AdapterCatalog::empty()),
-                supports_opencode_auth: false,
-                mcp_url: None,
-                allow_stdio_mcp: false,
-                stdio_mcp_launchers: Default::default(),
-                upstream_transport: Default::default(),
-                workdir: workdir.path().to_path_buf(),
-                repos_dir: None,
-                codex_home: workdir.path().join("codex-home"),
-                ping_interval: Duration::from_secs(60),
-                connect_timeout: DEFAULT_CONNECT_TIMEOUT,
-            },
-            engine,
-            shutdown_rx,
-        );
+        let client = stop_test_client(workdir.path(), engine);
         let (work_tx, work_rx) = mpsc::channel(SESSION_WORK_CAPACITY);
         let worker_client = client.clone();
         let _worker = SessionWorkerTask(tokio::spawn(async move {
@@ -4092,6 +4131,233 @@ mod tests {
                     .is_some_and(|error| error.contains("unknown agent")),
             "status-b ran before the stop retired its agent: {status_b:?}"
         );
+    }
+
+    struct StopReplay {
+        client: WsClient,
+        work_tx: mpsc::Sender<SessionWork>,
+        text: String,
+        _worker: SessionWorkerTask,
+    }
+
+    impl StopReplay {
+        const AGENT: &str = "stop-replay";
+
+        fn new(workdir: &std::path::Path, engine: Arc<RuntimeEngine>, incarnation: Uuid) -> Self {
+            let client = stop_test_client(workdir, engine);
+            let (work_tx, work_rx) = mpsc::channel(SESSION_WORK_CAPACITY);
+            let worker =
+                SessionWorkerTask(tokio::spawn(client.clone().run_session_worker(work_rx)));
+            let text = serde_json::json!({
+                "v": crate::wire::PROTOCOL_VERSION,
+                "kind": "command",
+                "commandId": "stop-replay",
+                "command": {
+                    "type": "StopAgent",
+                    "agentId": Self::AGENT,
+                    "keepWorktree": true,
+                    "expectedExecutionGeneration": 3,
+                    "expectedSpawnIncarnationId": incarnation,
+                },
+            })
+            .to_string();
+            Self {
+                client,
+                work_tx,
+                text,
+                _worker: worker,
+            }
+        }
+
+        // Each admission has its own ACK channel, as on separate connections.
+        fn admit(&self) -> mpsc::Receiver<CommandAckMessage> {
+            let (tx, rx) = mpsc::channel(2);
+            self.client
+                .admit_command(
+                    "account",
+                    &self.text,
+                    &AccountKeyStore::default(),
+                    &tx,
+                    &Arc::new(std::sync::Mutex::new(TunnelMap::new())),
+                    &self.work_tx,
+                )
+                .unwrap();
+            rx
+        }
+
+        fn assert_joined(&self) {
+            let cache = self.client.completed_commands.lock().unwrap();
+            assert!(cache.entries.is_empty());
+            assert_eq!(cache.inflight["stop-replay"].1.len(), 2);
+            assert_eq!(self.work_tx.capacity(), SESSION_WORK_CAPACITY);
+        }
+    }
+
+    async fn stop_replay_ack(rx: &mut mpsc::Receiver<CommandAckMessage>) -> CommandAckMessage {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("StopAgent ACK did not arrive")
+            .expect("StopAgent ACK channel closed")
+    }
+
+    #[tokio::test]
+    async fn stop_replay_joins_a_gated_final_snapshot() {
+        let _executors = crate::blocking::isolate_test_executors(2, 1);
+        let workdir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(RuntimeEngine::new());
+        let incarnation = Uuid::new_v4();
+        let replay = StopReplay::new(workdir.path(), engine.clone(), incarnation);
+        let wt = workdir.path().join("checkout");
+        let repo = git2::Repository::init_opts(
+            &wt,
+            git2::RepositoryInitOptions::new().initial_head("main"),
+        )
+        .unwrap();
+        let tree = repo
+            .find_tree(repo.index().unwrap().write_tree().unwrap())
+            .unwrap();
+        let sig = git2::Signature::now("Snapshot", "snapshot@example.test").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Initial", &tree, &[])
+            .unwrap();
+        std::fs::write(wt.join("dirty"), b"final change").unwrap();
+
+        let snapshots = engine.signal_sender().snapshots;
+        snapshots
+            .register(
+                StopReplay::AGENT,
+                Some(3),
+                Some(incarnation),
+                Some(&wt),
+                Some("main"),
+                None,
+            )
+            .unwrap();
+        let capture_gate = snapshots.hold_next_build_for_test();
+        let (stop_seen, release_stop) = engine
+            .install_held_stop_agent_for_test(AgentId::new(StopReplay::AGENT), 3, incarnation)
+            .await;
+        let mut exits = engine.subscribe_signals();
+        let mut first = replay.admit();
+        tokio::time::timeout(Duration::from_secs(5), stop_seen)
+            .await
+            .unwrap()
+            .unwrap();
+        release_stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), capture_gate.0.wait_for_entries(1))
+            .await
+            .expect("final snapshot did not reach its build gate");
+        let mut second = replay.admit();
+        replay.assert_joined();
+        assert_eq!(snapshots.final_capture_probe(), (1, false));
+        assert!(matches!(
+            exits.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            first.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            second.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        drop(capture_gate);
+
+        let first = stop_replay_ack(&mut first).await;
+        let second = stop_replay_ack(&mut second).await;
+        assert!(first.accepted, "{first:?}");
+        assert_eq!(
+            serde_json::to_value(&first).unwrap(),
+            serde_json::to_value(&second).unwrap()
+        );
+        assert_eq!(snapshots.final_capture_probe(), (1, false));
+        assert_eq!(
+            std::fs::read_dir(workdir.path().join(".unc/snapshots/queue"))
+                .unwrap()
+                .filter(|entry| entry
+                    .as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "zip"))
+                .count(),
+            1,
+        );
+        assert!(matches!(exits.try_recv().unwrap(), Signal::AgentExited {
+            spawn_incarnation_id: Some(found), ..
+        } if found == incarnation));
+        assert!(engine.active_agents().await.is_empty());
+
+        // A subsequent admission returns the completed result synchronously.
+        assert_eq!(
+            serde_json::to_value(replay.admit().try_recv().unwrap()).unwrap(),
+            serde_json::to_value(first).unwrap(),
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_replay_after_terminal_deadline_is_admitted_again() {
+        let _executors = crate::blocking::isolate_test_executors(2, 1);
+        let workdir = tempfile::tempdir().unwrap();
+        let engine =
+            Arc::new(RuntimeEngine::new().with_repos_dir(Some(workdir.path().join("repos"))));
+        let durable = Arc::new(
+            DurableSignalStore::open(workdir.path(), "01TEST00000000000000000000")
+                .await
+                .unwrap(),
+        );
+        engine.install_durable_signal_store(durable).await.unwrap();
+        let incarnation = Uuid::new_v4();
+        let (stop_seen, release_stop) = engine
+            .install_held_stop_agent_for_test(AgentId::new(StopReplay::AGENT), 3, incarnation)
+            .await;
+        let replay = StopReplay::new(workdir.path(), engine.clone(), incarnation);
+        let mut exits = engine.subscribe_signals();
+        tokio::time::pause();
+        let mut first = replay.admit();
+        // On this single-threaded executor the Stop handler subscribes, sends,
+        // and arms its timeout before yielding to the supervisor.
+        tokio::time::timeout(Duration::from_secs(5), stop_seen)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut second = replay.admit();
+        replay.assert_joined();
+        tokio::time::advance(crate::engine::STOP_AGENT_COMPLETION_TIMEOUT).await;
+
+        let expired = stop_replay_ack(&mut first).await;
+        assert!(!expired.accepted);
+        assert_eq!(
+            expired.error.as_deref(),
+            Some("StopAgent stop-replay: terminal publication timed out")
+        );
+        assert_eq!(expired.error_code, None);
+        assert_eq!(expired.error_class, None);
+        assert_eq!(
+            serde_json::to_value(expired).unwrap(),
+            serde_json::to_value(stop_replay_ack(&mut second).await).unwrap(),
+        );
+        {
+            let cache = replay.client.completed_commands.lock().unwrap();
+            assert!(cache.inflight.is_empty());
+            assert!(cache.entries.is_empty());
+        }
+
+        tokio::time::resume();
+        release_stop.send(()).unwrap();
+        let signal = tokio::time::timeout(Duration::from_secs(5), exits.recv())
+            .await
+            .expect("released supervisor did not publish its exit")
+            .unwrap();
+        assert!(matches!(signal, Signal::AgentExited {
+            spawn_incarnation_id: Some(found), ..
+        } if found == incarnation));
+        assert!(engine.active_agents().await.is_empty());
+
+        let mut retry = replay.admit();
+        let ack = stop_replay_ack(&mut retry).await;
+        assert!(ack.accepted, "{ack:?}");
+        assert_eq!(ack.command_id, "stop-replay");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -5006,7 +5272,8 @@ mod tests {
             let ack = client
                 .handle_command_message("", Some(Box::new(message)), tunnels, Duration::ZERO)
                 .await
-                .unwrap();
+                .unwrap()
+                .ack;
             assert!(!ack.accepted);
             assert_eq!(ack.error_class, Some(crate::types::ErrorClass::Permanent));
             assert!(ack.error.as_deref().unwrap().contains(error), "{ack:?}");
@@ -5782,7 +6049,8 @@ mod tests {
             let ack = client
                 .handle_command_message("", Some(Box::new(message)), &tunnels, Duration::ZERO)
                 .await
-                .unwrap();
+                .unwrap()
+                .ack;
             repo.assert_transport(before, status);
             assert_eq!(ack.error_class, class, "{ack:?}");
             assert_eq!(ack.accepted, status == 200);
@@ -5818,7 +6086,8 @@ mod tests {
             let ack = client
                 .handle_command_message("", Some(Box::new(message)), &tunnels, Duration::ZERO)
                 .await
-                .unwrap();
+                .unwrap()
+                .ack;
             assert_eq!(ack.accepted, accepted, "{ack:?}");
             assert!(start.elapsed() < Duration::from_secs(10));
             if accepted {
@@ -5852,7 +6121,8 @@ mod tests {
         let ack = client
             .handle_command_message("", Some(Box::new(message)), &tunnels, Duration::ZERO)
             .await
-            .unwrap();
+            .unwrap()
+            .ack;
         assert!(ack.accepted, "{ack:?}");
         assert_eq!(
             ack.result.unwrap()["warnings"],
@@ -5863,7 +6133,8 @@ mod tests {
         let ack = client
             .handle_command_message("", Some(Box::new(message)), &tunnels, Duration::ZERO)
             .await
-            .unwrap();
+            .unwrap()
+            .ack;
         assert!(!ack.accepted);
         assert!(ack.error_class.is_none());
     }
@@ -5945,7 +6216,8 @@ mod tests {
             let ack = client
                 .handle_command_message("", Some(Box::new(message)), &tunnels, Duration::ZERO)
                 .await
-                .unwrap();
+                .unwrap()
+                .ack;
             repo.assert_transport(before, status);
             assert_eq!(ack.error_class, class, "{ack:?}");
             assert_eq!(ack.accepted, status == 200);
@@ -5967,7 +6239,8 @@ mod tests {
         let ack = client
             .handle_command_message("", Some(Box::new(message)), &tunnels, Duration::ZERO)
             .await
-            .unwrap();
+            .unwrap()
+            .ack;
         assert!(!ack.accepted);
         assert_eq!(ack.error_class, Some(crate::types::ErrorClass::Permanent));
         assert!(ack.error.as_deref().unwrap().contains("unknown agent"));
@@ -5992,7 +6265,8 @@ mod tests {
             let ack = client
                 .handle_command_message("", Some(Box::new(message)), &tunnels, Duration::ZERO)
                 .await
-                .unwrap();
+                .unwrap()
+                .ack;
             assert!(!ack.accepted, "{ack:?}");
             assert_eq!(
                 serde_json::to_value(&ack).unwrap()["errorClass"].as_str(),
@@ -6111,7 +6385,8 @@ mod tests {
             let ack = client
                 .handle_command_message("", Some(Box::new(message)), &tunnels, Duration::ZERO)
                 .await
-                .unwrap();
+                .unwrap()
+                .ack;
             assert!(ack.accepted);
             let result = ack.result.unwrap();
             if allow_private_upstreams {

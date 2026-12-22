@@ -1,3 +1,4 @@
+import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { AUTO_PUSH_RETRY_LIMIT, retryPushId } from "./persisted-push";
 import { agentLifecycleEventPayloadSchema } from "@/lib/lifecycle-events";
 import { DORMANCY_PARK_STOP_REASON, IDLE_TTL_STOP_REASON } from "./idle-agent-rest";
@@ -177,6 +178,7 @@ import {
   completeEffect,
   deferEffectWithoutAttempt,
   lockActiveEffectLeaseForCommit,
+  lockEffectLeaseForSend,
 } from "@/server/task-state/effects/lease";
 import type { EffectHandlerResult } from "@/server/task-state/effects/routing";
 import { landingHoldForE2e } from "./results/publication-e2e-hold";
@@ -3083,6 +3085,23 @@ export async function claimGitPushDeadlines(
   });
 }
 
+export async function releaseUnstartedGitPushDeadline(
+  tx: Tx,
+  { row }: ClaimedGitPushDeadline,
+): Promise<void> {
+  if (!row.deadlineClaimToken) return;
+  await tx
+    .update(gitPushRequests)
+    .set({ deadlineClaimToken: null, deadlineClaimUntil: null })
+    .where(
+      and(
+        eq(gitPushRequests.id, row.id),
+        eq(gitPushRequests.deadlineClaimToken, row.deadlineClaimToken),
+      ),
+    );
+  wakeDueWorkJobs(["git-push-deadline"]);
+}
+
 export async function runClaimedGitPushDeadline(
   db: AppDb,
   claim: ClaimedGitPushDeadline,
@@ -4842,8 +4861,15 @@ async function lockGitPushStartOwner(
     pinnedFence(locked) &&
     leaseToken &&
     locked.ownerEffectId &&
-    (await lockActiveEffectLeaseForCommit(tx, { id: locked.ownerEffectId, leaseToken })).outcome ===
-      "lost_lease"
+    (
+      await lockEffectLeaseForSend(
+        tx,
+        { id: locked.ownerEffectId, leaseToken },
+        {
+          ackTimeoutMs: GIT_PUSH_START_ACK_TIMEOUT_MS,
+        },
+      )
+    ).outcome === "lost_lease"
   )
     throw new GitPushFenceError("Push lease lost");
   if (locked.origin === "ssh") {

@@ -1,3 +1,5 @@
+import { must } from "../helpers/assert";
+import type { Tx } from "@/server/task-state/tx";
 import { createSlackCanvasImportSource } from "../helpers/slack-core";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { runCanvasSyncDrainLane } from "../helpers/canvas-due-work";
@@ -11,7 +13,12 @@ import {
   canvasBindingWorkLeaseColumns,
   claimCanvasBindingWork,
 } from "@/server/integrations/slack/canvas-mirror";
-import { canvasSyncDrainJob, canvasPullJob } from "@/server/integrations/slack/due-work/canvas";
+import {
+  canvasSyncDrainJob,
+  canvasPullJob,
+  canvasImportJob,
+  canvasBindingWorkJob,
+} from "@/server/integrations/slack/due-work/canvas";
 import {
   canvasLeaseAttempt,
   withCanvasLeaseClient,
@@ -39,7 +46,7 @@ import {
 } from "@/server/db/schema";
 import { type AppDb } from "@/server/db/client";
 import { eq } from "drizzle-orm";
-import { afterEach, beforeEach, expect, it, describe } from "vitest";
+import { afterEach, beforeEach, expect, it, describe, vi } from "vitest";
 import { dueWorkOutcome } from "@/server/scheduler/due-work";
 import { runHousekeepingJob } from "../helpers/slack-housekeeping";
 import { STALE_RUNNING_MS } from "@/server/integrations/slack/roster";
@@ -198,6 +205,132 @@ describe("slack-canvas-due-work", () => {
     });
   });
 
+  it.each(["claim failure", "abort"] as const)(
+    "returns the committed canvas prefix after %s",
+    async (mode) => {
+      const f = await fixture();
+      await mcpCreateDocument(
+        db,
+        buildMcpSession(f.s, "coordinator", { taskDeliveryCode: "not_required" }),
+        {
+          title: "Second Canvas",
+          kind: "canvas",
+          body: "Second",
+          rationale: "Seed second lane item.",
+        },
+      );
+      await runCanvasSyncDrainLane(db);
+      const controller = new AbortController();
+      const failure = new Error(mode);
+      const onPartialError = vi.fn();
+      const tx = db.transaction.bind(db);
+      let transactions = 0;
+      const connection: AppDb = new Proxy(db, {
+        get(target, property, receiver) {
+          if (property !== "transaction")
+            return Reflect.get(target, property, receiver) as AppDb[keyof AppDb];
+          return async <T>(callback: (transaction: Tx) => Promise<T>): Promise<T> => {
+            transactions++;
+            if (transactions === 2 && mode === "claim failure") throw failure;
+            const result = await tx(callback);
+            if (transactions === 1 && mode === "abort") controller.abort(failure);
+            return result;
+          };
+        },
+      });
+      const claims = await canvasBindingWorkJob(db).claim(
+        connection,
+        { limit: 2, now: new Date(Date.now() + 120_000), onPartialError },
+        controller.signal,
+      );
+      expect(claims).toHaveLength(1);
+      expect(onPartialError).toHaveBeenCalledExactlyOnceWith(failure);
+      expect(transactions).toBe(mode === "abort" ? 1 : 2);
+      const rows = await db.select().from(documentBindingWork);
+      expect(rows).toHaveLength(2);
+      expect(rows.filter((row) => row.leaseToken !== null)).toEqual(claims);
+    },
+  );
+
+  it("rolls back the first canvas lease when its owner lookup fails", async () => {
+    await fixture();
+    await runCanvasSyncDrainLane(db);
+    const failure = new Error("owner lookup failed");
+    const onPartialError = vi.fn();
+    const connection: AppDb = new Proxy(db, {
+      get(target, property, receiver) {
+        if (property !== "transaction")
+          return Reflect.get(target, property, receiver) as AppDb[keyof AppDb];
+        return <T>(callback: (transaction: Tx) => Promise<T>) =>
+          target.transaction((tx) =>
+            callback(
+              new Proxy(tx, {
+                get(underlying, method, txReceiver) {
+                  if (method === "select")
+                    return (fields: Parameters<Tx["select"]>[0]) => {
+                      if ("documentId" in fields) throw failure;
+                      return underlying.select(fields);
+                    };
+                  return Reflect.get(underlying, method, txReceiver) as Tx[keyof Tx];
+                },
+              }),
+            ),
+          );
+      },
+    });
+    await expect(
+      canvasBindingWorkJob(db).claim(connection, {
+        limit: 1,
+        now: new Date(Date.now() + 120_000),
+        onPartialError,
+      }),
+    ).rejects.toBe(failure);
+    expect(onPartialError).not.toHaveBeenCalled();
+    expect(await db.select().from(documentBindingWork)).toMatchObject([
+      { leaseToken: null, leaseExpiresAt: null },
+    ]);
+  });
+
+  it("returns an expired canvas binding lease without resetting failures or touching a new token", async () => {
+    await fixture();
+    await runCanvasSyncDrainLane(db);
+    const job = canvasBindingWorkJob(db);
+    const now = new Date(Date.now() + 120_000);
+    const first = must((await job.claim(db, { limit: 1, now }))[0], "first claim");
+    const read = async () =>
+      must(
+        (
+          await db.select().from(documentBindingWork).where(eq(documentBindingWork.id, first.id))
+        )[0],
+        "work",
+      );
+    const release = must(job.release?.(first)[0], "release");
+    await db
+      .update(documentBindingWork)
+      .set({
+        leaseExpiresAt: new Date(0),
+        failureCount: 2,
+        firstFailedAt: new Date(1),
+        lastErrorCode: "test_failure",
+      })
+      .where(eq(documentBindingWork.id, first.id));
+    await db.transaction(release);
+    const released = await read();
+    expect(released.nextAttemptAt).toBeInstanceOf(Date);
+    expect(released).toMatchObject({
+      leaseToken: null,
+      leaseExpiresAt: null,
+      failureCount: 2,
+      firstFailedAt: new Date(1),
+      lastErrorCode: "test_failure",
+    });
+    const second = must((await job.claim(db, { limit: 1, now }))[0], "second claim");
+    expect(second.leaseToken).not.toBe(first.leaseToken);
+    const replaced = await read();
+    await db.transaction(release);
+    expect(await read()).toEqual(replaced);
+  });
+
   it("a producer rearming a failed import survives the stale worker and receives no stale Slack call", async () => {
     const f = await fixture(true);
     const context = await loadSlackBindingContext(db, {
@@ -207,11 +340,11 @@ describe("slack-canvas-due-work", () => {
     if (!context) throw new Error("missing binding context");
     if (!f.core) throw new Error("canonical import source fixture missing");
     const core = f.core;
-    const armImport = async (messageTs: string) => {
+    const armImport = async (messageTs: string, canvasId = "FIMPORT") => {
       const sourceAuthority = await core.messageSource(
         core.task.id,
         messageTs,
-        `import <${fakeCanvasPermalink("FIMPORT", core.installation.externalWorkspaceId)}|the canvas>`,
+        `import <${fakeCanvasPermalink(canvasId, core.installation.externalWorkspaceId)}|the canvas>`,
       );
       await db.transaction((tx) =>
         armCanvasImportsInTransaction(tx, {
@@ -224,7 +357,7 @@ describe("slack-canvas-due-work", () => {
           channelId: "CCANVAS",
           messageTs,
           threadTs: "1.2",
-          refs: [{ canvasId: "FIMPORT", teamProven: true }],
+          refs: [{ canvasId, teamProven: true }],
         }),
       );
     };
@@ -244,6 +377,38 @@ describe("slack-canvas-due-work", () => {
       leaseToken: null,
       attempts: 0,
     });
+
+    await armImport("2.5", "FSECOND");
+    await db.update(canvasImportRequests).set({ attempts: 2 });
+    const job = canvasImportJob(db);
+    const claims = await job.claim(db, { limit: 2 });
+    expect(claims).toHaveLength(2);
+    const first = must(claims[0], "first import");
+    const sibling = must(claims[1], "sibling import");
+    expect(first.leaseToken).toBe(sibling.leaseToken);
+    const read = async (id: string) =>
+      must(
+        (await db.select().from(canvasImportRequests).where(eq(canvasImportRequests.id, id)))[0],
+        "import",
+      );
+    const release = must(job.release?.(first)[0], "release");
+    await db
+      .update(canvasImportRequests)
+      .set({ leaseExpiresAt: new Date(0) })
+      .where(eq(canvasImportRequests.id, first.id));
+    await db.transaction(release);
+    expect(await read(first.id)).toMatchObject({
+      leaseToken: null,
+      leaseExpiresAt: null,
+      nextAttemptAt: first.nextAttemptAt,
+      attempts: first.attempts,
+    });
+    expect(await read(sibling.id)).toEqual(sibling);
+    const second = must((await job.claim(db, { limit: 2 }))[0], "reclaimed import");
+    expect(second.id).toBe(first.id);
+    expect(second.leaseToken).not.toBe(first.leaseToken);
+    await db.transaction(release);
+    expect(await read(first.id)).toEqual(second);
   });
 
   it("pull completion preserves an earlier producer deadline and expired pull claims recover with a NULL deadline", async () => {
@@ -286,6 +451,37 @@ describe("slack-canvas-due-work", () => {
       )[0],
     ).toMatchObject({ pullLeaseToken: null, nextPullAt: due });
     expect((await db.select().from(documents))[0]?.body).toBe("Hello");
+  });
+
+  it("returns an expired pull by restoring its due date, without touching a new token", async () => {
+    const { owned } = await pullFixture();
+    const scope = eq(documentBindings.id, owned.id);
+    await db
+      .update(documentBindings)
+      .set({ nextPullAt: new Date(0) })
+      .where(scope);
+    const read = async () =>
+      must((await db.select().from(documentBindings).where(scope))[0], "binding");
+    const job = canvasPullJob(db);
+    const first = must((await job.claim(db, { limit: 1 }))[0], "first pull");
+    const release = must(job.release?.(first)[0], "release");
+    await db
+      .update(documentBindings)
+      .set({ pullLeaseExpiresAt: new Date(0) })
+      .where(scope);
+    await db.transaction(release);
+    const released = await read();
+    expect(released.nextPullAt).toBeInstanceOf(Date);
+    expect(released).toMatchObject({
+      pullLeaseToken: null,
+      pullLeaseExpiresAt: null,
+      pullFailureCount: first.binding.pullFailureCount,
+    });
+    const second = must((await job.claim(db, { limit: 1 }))[0], "second pull");
+    expect(second.binding.pullLeaseToken).not.toBe(first.binding.pullLeaseToken);
+    const replaced = await read();
+    await db.transaction(release);
+    expect(await read()).toEqual(replaced);
   });
 
   async function pullFixture() {

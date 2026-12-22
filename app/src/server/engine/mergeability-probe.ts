@@ -27,6 +27,7 @@ import {
 import {
   completeEffect,
   lockActiveEffectLeaseForCommit,
+  lockEffectLeaseForSend,
   renewLease,
 } from "@/server/task-state/effects/lease";
 import { rearmEffect } from "@/server/task-state/effects/rearm";
@@ -130,12 +131,23 @@ export async function armMergeabilityProbe(
   return effect.id;
 }
 
+const MERGEABILITY_INSPECT_TIMEOUT_MS = 10_000;
+
 const ownerPolicy = defineDispatchOwnerPolicy(
   "mergeability-probe",
-  z.object({ id: z.string(), leaseToken: z.string(), pinned: z.boolean().optional() }),
+  z.object({
+    id: z.string(),
+    leaseToken: z.string(),
+    pinned: z.boolean().optional(),
+    inspect: z.literal(true).optional(),
+  }),
   async (tx, ref) => {
-    if ((await lockActiveEffectLeaseForCommit(tx as Tx, ref)).outcome !== "applied")
-      throw new Error("Mergeability probe lost lease");
+    const lease = ref.inspect
+      ? await lockEffectLeaseForSend(tx as Tx, ref, {
+          ackTimeoutMs: MERGEABILITY_INSPECT_TIMEOUT_MS,
+        })
+      : await lockActiveEffectLeaseForCommit(tx as Tx, ref);
+    if (lease.outcome !== "applied") throw new Error("Mergeability probe lost lease");
     if (ref.pinned) {
       const [effect] = await tx.select().from(taskEffects).where(eq(taskEffects.id, ref.id));
       const payload = EFFECT_INTENT_SPECS.repository_mergeability_probe.payloadSchema.parse(
@@ -294,10 +306,10 @@ async function handleMergeabilityProbeInner(
       {
         pinnedRepository: selected,
         executionFetchCredential: credential,
-        timeoutMs: 10_000,
+        timeoutMs: MERGEABILITY_INSPECT_TIMEOUT_MS,
         nonWaiting: true,
 
-        lockOwners: ownerPolicy.bind(ref),
+        lockOwners: ownerPolicy.bind({ ...ref, inspect: true }),
       },
     );
     const verdict = gitMergeabilityResultSchema.parse(ack.result);

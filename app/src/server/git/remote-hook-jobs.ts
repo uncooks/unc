@@ -1041,6 +1041,19 @@ async function completeReconcile(
   });
 }
 
+async function releaseUnstartedHookReconcile(tx: Tx, { row }: ClaimItem<Reconcile>): Promise<void> {
+  if (!row.claimToken) return;
+  await tx
+    .update(reconciles)
+    .set({
+      claimToken: null,
+      claimUntil: null,
+      dueAt: sql`coalesce(least(${reconciles.dueAt}, ${dbNow()}), ${dbNow()})`,
+    })
+    .where(and(eq(reconciles.remoteId, row.remoteId), eq(reconciles.claimToken, row.claimToken)));
+  wakeDueWorkJobs([jobs[1]]);
+}
+
 /** @public Installed only by the post-cutover scheduler. */
 export function createRemoteHookReconcileJob(
   db: AppDb,
@@ -1063,6 +1076,7 @@ export function createRemoteHookReconcileJob(
       },
     ],
     claim: (connection, { limit, now }) => claimReconciles(connection, limit, now),
+    release: (item) => [(tx) => releaseUnstartedHookReconcile(tx, item)],
     run: (item) => runReconcile(db, item, dependencies.registration, dependencies.cleanup),
     complete: (item, outcome) => completeReconcile(db, item, outcome),
   };
@@ -1114,6 +1128,23 @@ async function retainBeforeCleanup(db: AppDb, row: Cleanup) {
   });
 }
 
+async function releaseUnstartedHookCleanup(tx: Tx, { row }: ClaimItem<Cleanup>): Promise<void> {
+  if (!row.claimToken) return;
+  await tx
+    .update(cleanups)
+    .set({ claimToken: null, claimUntil: null, dueAt: dbNow() })
+    .where(
+      and(
+        eq(cleanups.id, row.id),
+        eq(cleanups.claimToken, row.claimToken),
+        isNull(cleanups.providerDispatchStartedAt),
+        isNull(cleanups.completedAt),
+        sql`${cleanups.retryLastError} IS DISTINCT FROM 'deletion_dispatch_unknown'`,
+      ),
+    );
+  wakeDueWorkJobs([jobs[2]]);
+}
+
 /** @public Installed only by the post-cutover scheduler. */
 export function createRemoteHookCleanupJob(
   db: AppDb,
@@ -1136,6 +1167,7 @@ export function createRemoteHookCleanupJob(
       },
     ],
     claim: claimRemoteHookCleanups,
+    release: (item) => [(tx) => releaseUnstartedHookCleanup(tx, item)],
     async run({ row, now, expired }) {
       try {
         if (await retainBeforeCleanup(db, row)) return { next: null };

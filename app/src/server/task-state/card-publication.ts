@@ -311,7 +311,7 @@ export async function commitOptionalTaskCardMutation<T>(
   mutate: (
     tx: Tx,
     taskLocks?: TaskEntityMutationTaskLocks,
-  ) => Promise<{ changed: boolean; value: T }>,
+  ) => Promise<{ changed: boolean; value: T; armDueWork?: boolean }>,
 ): Promise<{ changed: boolean; value: T }> {
   const resolvedProjectId =
     args.projectId ??
@@ -341,6 +341,7 @@ export async function commitOptionalTaskCardMutation<T>(
           sources: mutation.changed
             ? (args.entitySources ?? sourcesForWriter(args.writerKind))
             : [],
+          armDueWork: mutation.changed && mutation.armDueWork,
         };
       },
     );

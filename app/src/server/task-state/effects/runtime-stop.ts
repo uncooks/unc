@@ -37,7 +37,7 @@ import {
 } from "@/server/engine/workspace-deletion";
 import { runEffectSweep } from "./dispatcher";
 import { confirmValidatorRecycleStop } from "./validator-recycle-confirmation";
-import { lockActiveEffectLeaseForCommit } from "./lease";
+import { lockActiveEffectLeaseForCommit, lockEffectLeaseForSend } from "./lease";
 import { z } from "zod";
 import { defineDispatchPolicy } from "@/server/runtime/dispatch-policy";
 import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";
@@ -547,7 +547,7 @@ async function runStopBoundary(
     ) {
       throw new RuntimeStopOwnerStaleError();
     }
-    const locked = await lockActiveEffectLeaseForCommit(tx, { id: effect.id, leaseToken });
+    const locked = await lockEffectLeaseForSend(tx, { id: effect.id, leaseToken });
     if (locked.outcome !== "applied") throw new RuntimeStopLeaseLostError();
     if (
       invalidationCleanup &&

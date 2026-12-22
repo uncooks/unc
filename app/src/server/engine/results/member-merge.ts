@@ -1,3 +1,4 @@
+import { PROVIDER_COMMAND_ACK_SLACK_MS } from "@/server/runtime/command-timeouts";
 import { lockRemoteCoverage } from "@/server/git/remote-connection";
 import {
   providerMergeReceiptSelection,
@@ -130,6 +131,7 @@ import {
   completeEffect,
   effectSuccessColumns,
   lockActiveEffectLeaseForCommit,
+  lockEffectLeaseForSend,
   lockActiveEffectLeaseAtGrant,
   renewLease,
   type EffectLeaseRef,
@@ -1024,7 +1026,13 @@ async function markDispatchedInTransaction(
     throw new McpToolError(RESULT_MERGE_AUTHORITY_LOST_MESSAGE);
   }
   await assertGoalMemberCompletionAllowed(tx, owner.task, subject.attemptId);
-  if ((await lockActiveEffectLeaseAtGrant(tx, effect)).outcome !== "applied") {
+  if (
+    (
+      await lockEffectLeaseForSend(tx, effect, {
+        ackTimeoutMs: MEMBER_MERGE_PROVIDER_TIMEOUT_MS + PROVIDER_COMMAND_ACK_SLACK_MS,
+      })
+    ).outcome !== "applied"
+  ) {
     throw new McpToolError(RESULT_MERGE_RETRY_MESSAGE);
   }
   const lease = await beginProviderDispatchLease(
@@ -2075,6 +2083,7 @@ async function leaseMemberMergeProviderAttempt(
   commandId: string,
   claimToken?: string,
   dispatchEffect?: EffectLeaseRef,
+  statusEffect?: EffectLeaseRef,
 ) {
   return db.transaction(async (tx) => {
     const [scope] = await tx
@@ -2120,11 +2129,22 @@ async function leaseMemberMergeProviderAttempt(
       .from(tasks)
       .where(eq(tasks.id, scope.taskId))
       .for(TASK_ROW_LOCK);
-    return beginProviderDispatchLease(
+    const lease = await beginProviderDispatchLease(
       tx,
       { kind: "member_merge", id: commandId, ...(claimToken === undefined ? {} : { claimToken }) },
       MEMBER_MERGE_PROVIDER_TIMEOUT_MS,
     );
+    if (
+      statusEffect &&
+      (
+        await lockEffectLeaseForSend(tx, statusEffect, {
+          ackTimeoutMs: MEMBER_MERGE_PROVIDER_TIMEOUT_MS + PROVIDER_COMMAND_ACK_SLACK_MS,
+        })
+      ).outcome !== "applied"
+    ) {
+      throw new McpToolError(RESULT_MERGE_RETRY_MESSAGE);
+    }
+    return lease;
   });
 }
 
@@ -2393,6 +2413,7 @@ async function executeReservedMemberMerge(
   if (!fresh) throw new McpToolError(RESULT_MERGE_RETRY_MESSAGE);
   const freshCommand = fresh.command;
   let pin: Awaited<ReturnType<typeof prepareMemberMergePin>>;
+  let statusLease: Awaited<ReturnType<typeof leaseMemberMergeProviderAttempt>>;
   try {
     pin = await prepareMemberMergePin(
       db,
@@ -2403,16 +2424,16 @@ async function executeReservedMemberMerge(
       claim.outcome === "acquired" ? claim.token : null,
       { taskId: freshCommand.taskId, projectId: freshCommand.projectId, remote: fresh.remote },
     );
+    statusLease =
+      claim.outcome === "reconcile_only"
+        ? await leaseEffectProviderAttempt(db, ref, MEMBER_MERGE_PROVIDER_TIMEOUT_MS)
+        : await leaseMemberMergeProviderAttempt(db, freshCommand.id, claim.token, undefined, ref);
   } catch (error) {
     if (claim.outcome === "acquired")
       await releaseClaimAfterStatusFailure(db, freshCommand.id, claim.token);
     throw error;
   }
   const repository = pin.fence.repository;
-  const statusLease =
-    claim.outcome === "reconcile_only"
-      ? await leaseEffectProviderAttempt(db, ref, MEMBER_MERGE_PROVIDER_TIMEOUT_MS)
-      : await leaseMemberMergeProviderAttempt(db, freshCommand.id, claim.token);
   const conflictCandidates = await db
     .select()
     .from(artifacts)

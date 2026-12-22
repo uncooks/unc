@@ -69,7 +69,20 @@ import { reportPublicFailure } from "@/server/public-error";
  * holds. When a branch's rows give up a sha nobody else holds live, every
  * other branch walks again and the one still carrying it records it.
  */
-import { and, isNotNull, asc, desc, eq, inArray, isNull, ne, notInArray, sql } from "drizzle-orm";
+import {
+  and,
+  isNotNull,
+  asc,
+  desc,
+  eq,
+  inArray,
+  isNull,
+  ne,
+  notInArray,
+  or,
+  sql,
+} from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { ulid } from "ulid";
 import { parseCommitRefData } from "@/lib/commit-artifact";
 import type { AppDb } from "@/server/db/client";
@@ -118,6 +131,8 @@ import {
   deferEffectWithoutAttempt,
   failEffect,
   lockActiveEffectLeaseForCommit,
+  lockEffectLeaseForSend,
+  type EffectLeaseRef,
 } from "./lease";
 import type { EffectHandlerResult } from "./routing";
 
@@ -316,11 +331,11 @@ export function alignKeySequences(
  * predating the counter sorts first outright, since PostgreSQL puts NULL first
  * under DESC. Rows reach this table in applied order, so that is what to read.
  */
-export async function latestJournaledBranchObservation(
+function latestJournaledBranchObservationQuery(
   tx: AppDbOrTx,
   input: { taskId: string; agentId: number; branch: string },
-): Promise<{ headSha: string | null } | null> {
-  const [row] = await tx
+) {
+  return tx
     .select({ headSha: sql<string | null>`${events.payload}->>'assignedBranchHead'` })
     .from(events)
     .where(
@@ -329,10 +344,18 @@ export async function latestJournaledBranchObservation(
         eq(events.agentId, input.agentId),
         eq(events.eventType, "WorktreeChanged"),
         sql`${events.payload}->>'assignedBranch' = ${input.branch}`,
+        sql`${events.payload}->>'streamObsoleteReason' IS NULL`,
       ),
     )
     .orderBy(desc(events.createdAt), desc(events.id))
     .limit(1);
+}
+
+export async function latestJournaledBranchObservation(
+  tx: AppDbOrTx,
+  input: { taskId: string; agentId: number; branch: string },
+): Promise<{ headSha: string | null } | null> {
+  const [row] = await latestJournaledBranchObservationQuery(tx, input);
   return row ? { headSha: row.headSha?.toLowerCase() ?? null } : null;
 }
 
@@ -397,6 +420,13 @@ async function insertCommitArtifactReconcile(
       credentialKey: credentialKeyForAnchor(anchor),
     },
   };
+  const intents = preallocateEffectIntents([
+    {
+      kind: "commit_artifact_reconcile",
+      target: commitArtifactReconcileTarget(input.branch, input.head),
+      payload,
+    },
+  ]);
   const armed = await armOriginKeyEffects(
     tx,
     {
@@ -404,14 +434,18 @@ async function insertCommitArtifactReconcile(
       originKey: stableTaskEffectOriginKey("commit_artifact_reconcile", input.ownerKey),
       originCycle: origin.cycle,
     },
-    preallocateEffectIntents([
-      {
-        kind: "commit_artifact_reconcile",
-        target: commitArtifactReconcileTarget(input.branch, input.head),
-        payload,
-      },
-    ]),
+    intents,
   );
+  // Transaction start precedes any wait for the task lock. Rank fresh walks
+  // by when they were armed under that lock, not when they began waiting.
+  const [walk] = armed;
+  if (walk && walk.id === intents[0]?.id) {
+    // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Stamp the fresh walk under the task lock; no entity fields change.
+    await tx
+      .update(taskEffects)
+      .set({ createdAt: sql`clock_timestamp()` })
+      .where(and(eq(taskEffects.id, walk.id), sql`${taskEffects.createdAt} = now()`));
+  }
   return armed.length > 0;
 }
 
@@ -442,10 +476,8 @@ async function newestReconcileRow(
  *
  * 1. The head moved since the previous observation (or there was none). This
  *    is the ordinary case — a rebase moves the ref.
- * 2. No row for this target is `pending`, `leased`, `ambiguous` or
- *    `succeeded`. This backfills a branch that went stale before any of this
- *    shipped and whose head has sat still since, and it re-arms past a `dead`
- *    row, which is deliberately not in that list.
+ * 2. The newest row for this target is absent or terminal without success.
+ *    A retired walk older than that row does not block a fresh demand.
  *
  * The target is keyed on the observation rather than on the head alone,
  * because a branch can return to a sha it left. A base change at a standing
@@ -469,21 +501,9 @@ export async function armCommitArtifactReconcile(
     input.previousHead !== null &&
     input.previousHead.toLowerCase() === input.observedHead.toLowerCase()
   ) {
-    // No agent predicate: a branch belongs to one agent, so the target names
-    // it already.
-    const [existing] = await tx
-      .select({ id: taskEffects.id })
-      .from(taskEffects)
-      .where(
-        and(
-          eq(taskEffects.taskId, input.taskId),
-          eq(taskEffects.effectKind, "commit_artifact_reconcile"),
-          eq(taskEffects.target, target),
-          inArray(taskEffects.state, ["pending", "leased", "ambiguous", "succeeded"]),
-        ),
-      )
-      .limit(1);
-    if (existing) return false;
+    const newest = await newestReconcileRow(tx, { taskId: input.taskId, target });
+    if (newest && ["pending", "leased", "ambiguous", "succeeded"].includes(newest.state))
+      return false;
   }
   return insertCommitArtifactReconcile(tx, {
     taskId: input.taskId,
@@ -520,19 +540,11 @@ export async function armCommitArtifactReconcileForBaseChange(
     branch,
   });
   if (head === null) return false;
-  const [active] = await tx
-    .select({ id: taskEffects.id })
-    .from(taskEffects)
-    .where(
-      and(
-        eq(taskEffects.taskId, input.taskId),
-        eq(taskEffects.effectKind, "commit_artifact_reconcile"),
-        eq(taskEffects.target, commitArtifactReconcileTarget(branch, head)),
-        inArray(taskEffects.state, ["pending", "leased", "ambiguous"]),
-      ),
-    )
-    .limit(1);
-  if (active) return false;
+  const newest = await newestReconcileRow(tx, {
+    taskId: input.taskId,
+    target: commitArtifactReconcileTarget(branch, head),
+  });
+  if (newest && ["pending", "leased", "ambiguous"].includes(newest.state)) return false;
   return insertCommitArtifactReconcile(tx, {
     taskId: input.taskId,
     agentId: coordinator.id,
@@ -840,6 +852,69 @@ export async function newerCompleteReconcile(
 }
 
 /**
+ * A branch's current head takes priority over timestamps. Only a complete
+ * walk for that head can supersede an older target after it stops being active.
+ */
+async function readBranchWalkOrder(
+  tx: AppDbOrTx,
+  effectId: string,
+  input: { taskId: string; agentId: number; branch: string },
+): Promise<{ journalHead: string | null; superseded: boolean }> {
+  const current = alias(taskEffects, "current_walk");
+  // Take the journal head and candidate walks from one snapshot even when
+  // the early check holds only the effect lease.
+  const head = tx.$with("branch_head").as(
+    tx
+      .select({
+        sha: sql<string | null>`lower((${latestJournaledBranchObservationQuery(tx, input)}))`.as(
+          "sha",
+        ),
+      })
+      .from(sql`(SELECT 1) AS branch_head_seed`),
+  );
+  const target = sql`${input.branch + "@"}::text || ${head.sha}`;
+  const newer = sql`(${taskEffects.createdAt}, ${taskEffects.id}) > (${current.createdAt}, ${current.id})`;
+  const ranksHigher = sql`(coalesce(${taskEffects.target} = (${target}), false), ${taskEffects.createdAt}, ${taskEffects.id})
+        > (coalesce(${current.target} = (${target}), false), ${current.createdAt}, ${current.id})`;
+  const candidate = tx
+    .select({ id: taskEffects.id })
+    .from(taskEffects)
+    .innerJoin(current, and(eq(current.id, effectId), eq(current.taskId, taskEffects.taskId)))
+    .where(
+      and(
+        eq(taskEffects.effectKind, "commit_artifact_reconcile"),
+        sql`${taskEffects.payload}->>'agentId' = ${String(input.agentId)}`,
+        sql`${taskEffects.payload}->>'branch' = ${input.branch}`,
+        or(
+          and(inArray(taskEffects.state, ["pending", "leased"]), ranksHigher),
+          and(
+            isNotNull(head.sha),
+            eq(taskEffects.state, "succeeded"),
+            isNull(taskEffects.lastError),
+            or(
+              and(eq(taskEffects.target, target), ne(current.target, target)),
+              and(eq(taskEffects.target, current.target), newer),
+            ),
+          ),
+        ),
+      ),
+    );
+  const [row] = await tx
+    .with(head)
+    .select({ journalHead: head.sha, superseded: sql<boolean>`EXISTS (${candidate})` })
+    .from(head);
+  return row ?? { journalHead: null, superseded: false };
+}
+
+async function completeSupersededBranchWalk(
+  tx: Tx,
+  ref: EffectLeaseRef,
+): Promise<EffectHandlerResult> {
+  const result = await completeEffect(tx, ref, "superseded by a newer branch walk");
+  return { outcome: result.outcome === "applied" ? "completed_in_handler" : "lost_lease" };
+}
+
+/**
  * A stale pinned owner cannot lend its origin/credential to the next walk.
  * Replace it only with a fresh observation of the same verified store.
  */
@@ -861,16 +936,15 @@ async function refreshPinnedCommitReconcile(
     return boundary.mutateInTransaction<EffectHandlerResult>(tx, effect.taskId, async (ownerTx) => {
       const current = await readReconcileAgent(ownerTx, effect.taskId, payload.agentId, "share");
       const physical = executionGitRepository(current?.executionRepo ?? null);
-      const head = await latestJournaledBranchHead(ownerTx, {
-        taskId: effect.taskId,
-        agentId: payload.agentId,
-        branch: payload.branch,
-      });
-      const lease = await lockActiveEffectLeaseForCommit(ownerTx, {
-        id: effect.id,
-        leaseToken: effect.leaseToken ?? "",
-      });
+      const ref = { id: effect.id, leaseToken: effect.leaseToken ?? "" };
+      const lease = await lockActiveEffectLeaseForCommit(ownerTx, ref);
       if (lease.outcome === "lost_lease") return { value: { outcome: "lost_lease" }, sources: [] };
+      const { journalHead: head, superseded } = await readBranchWalkOrder(ownerTx, effect.id, {
+        taskId: effect.taskId,
+        ...payload,
+      });
+      if (superseded)
+        return { value: await completeSupersededBranchWalk(ownerTx, ref), sources: [] };
       const armed =
         head &&
         physical &&
@@ -907,6 +981,7 @@ async function refreshPinnedCommitReconcile(
 
 class CommitReconcileLeaseLostError extends Error {}
 class CommitReconcileChangedError extends Error {}
+class CommitReconcileSupersededError extends Error {}
 
 async function handleCommitArtifactReconcileEffectInner(
   db: AppDb,
@@ -923,6 +998,19 @@ async function handleCommitArtifactReconcileEffectInner(
     };
   }
   const payload = parsedPayload.data;
+  const ref = { id: effect.id, leaseToken: effect.leaseToken ?? "" };
+  const settleIfSuperseded = () =>
+    db.transaction(async (tx): Promise<EffectHandlerResult | null> => {
+      const lease = await lockActiveEffectLeaseForCommit(tx, ref);
+      if (lease.outcome === "lost_lease") return { outcome: "lost_lease" };
+      const { superseded } = await readBranchWalkOrder(tx, effect.id, {
+        taskId: effect.taskId,
+        ...payload,
+      });
+      return superseded ? completeSupersededBranchWalk(tx, ref) : null;
+    });
+  const superseded = await settleIfSuperseded();
+  if (superseded) return superseded;
   const agentId = payload.agentId;
   const agent = await readReconcileAgent(db, effect.taskId, agentId);
   const [owner] = await db
@@ -1050,6 +1138,13 @@ async function handleCommitArtifactReconcileEffectInner(
       return { outcome: "contention_waiting", site: error.site };
     }
     if (!witness.sendStarted && error instanceof Error && isLockContention(error)) throw error;
+    if (error instanceof CommitReconcileSupersededError)
+      return db.transaction(async (tx) => {
+        const lease = await lockActiveEffectLeaseForCommit(tx, ref);
+        return lease.outcome === "lost_lease"
+          ? { outcome: "lost_lease" }
+          : completeSupersededBranchWalk(tx, ref);
+      });
     if (error instanceof CommitReconcileLeaseLostError) return { outcome: "lost_lease" };
     if (
       error instanceof CommitReconcileChangedError ||
@@ -1438,6 +1533,10 @@ registerRuntimePolicyError(
   CommitReconcileLeaseLostError.prototype,
 );
 registerRuntimePolicyError("CommitReconcileChangedError", CommitReconcileChangedError.prototype);
+registerRuntimePolicyError(
+  "CommitReconcileSupersededError",
+  CommitReconcileSupersededError.prototype,
+);
 const commitReconcileOwnerPolicy = defineDispatchOwnerPolicy(
   "commit-reconcile-owner",
   z.object({
@@ -1460,11 +1559,12 @@ const commitReconcileOwnerPolicy = defineDispatchOwnerPolicy(
   async (tx, ref) => {
     const { pinned } = ref;
     if (pinned) {
+      const { journalHead, superseded } = await readBranchWalkOrder(tx, ref.id, pinned);
+      if (superseded) throw new CommitReconcileSupersededError("superseded by a newer branch walk");
       const agent = await readReconcileAgent(tx, pinned.taskId, pinned.agentId, "nonwaiting");
       const repository = executionGitRepository(agent?.executionRepo ?? null);
       const [task] = await tx.select().from(tasks).where(eq(tasks.id, pinned.taskId)).limit(1);
       const selected = task && (await readReconcileSelection(tx, task));
-      const journalHead = await latestJournaledBranchHead(tx, pinned);
       if (
         !agent ||
         !repository ||
@@ -1479,7 +1579,9 @@ const commitReconcileOwnerPolicy = defineDispatchOwnerPolicy(
       )
         throw new CommitReconcileChangedError("commit reconcile owner changed before dispatch");
     }
-    const lease = await lockActiveEffectLeaseForCommit(tx as Tx, ref);
+    const lease = await lockEffectLeaseForSend(tx as Tx, ref, {
+      ackTimeoutMs: LIST_BRANCH_COMMITS_TIMEOUT_MS,
+    });
     if (lease.outcome === "lost_lease")
       throw new CommitReconcileLeaseLostError("commit reconcile lease lost");
   },

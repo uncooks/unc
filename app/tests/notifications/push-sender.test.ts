@@ -1,3 +1,5 @@
+import * as dueWorkModule from "@/server/scheduler/due-work";
+import { registerSchedulerDueWorkJobs } from "@/server/scheduler/due-work-jobs";
 import { createParticipationPeer } from "../helpers/task-participation";
 import { ulid } from "ulid";
 import { createSqlStatementCounter } from "../helpers/sql-budget";
@@ -8,7 +10,7 @@ import {
   recordExternalFailure,
   clearExternalFailureCauses,
 } from "@/server/external-failure";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import {
   externalFailureCauses,
@@ -311,6 +313,42 @@ describe("notification sender delivery boundaries", () => {
       pushRetryGaveUpAt: null,
       pushRetryLastError: null,
     });
+  });
+
+  it("returns an expired unstarted push without charging an attempt or touching a new token", async () => {
+    const n = await raiseTestNotification(db, f);
+    await makeNotificationDue(db, n.id);
+    await addNotificationSubscription(db, f.userId);
+    const before = await notificationRow(db, n.id);
+    const first = must((await claimDueNotificationPushes(db, { limit: 1 }))[0], "first claim");
+    const register = vi.spyOn(dueWorkModule, "registerDueWorkJob");
+    const stop = registerSchedulerDueWorkJobs(db);
+    onTestFinished(stop);
+    const capture = must(
+      register.mock.calls.find(([job]) => job.name === "web-push"),
+      "web push job",
+    );
+    register.mockRestore();
+    const entry = must(capture[0].release?.(first)[0], "push release");
+    const release = () => db.transaction(entry);
+    await db
+      .update(userNotifications)
+      .set({ pushClaimedUntil: new Date(0) })
+      .where(eq(userNotifications.id, n.id));
+    await release();
+    expect(await notificationRow(db, n.id)).toMatchObject({
+      pushDueAt: before.pushDueAt,
+      pushClaimToken: null,
+      pushClaimedUntil: null,
+      pushAttempts: before.pushAttempts,
+      pushRetryAttempts: before.pushRetryAttempts,
+      pushRetryNotBefore: before.pushRetryNotBefore,
+    });
+    const second = must((await claimDueNotificationPushes(db, { limit: 1 }))[0], "second claim");
+    expect(second.token).not.toBe(first.token);
+    const replaced = await notificationRow(db, n.id);
+    await release();
+    expect(await notificationRow(db, n.id)).toEqual(replaced);
   });
 
   it("a stale in-flight token cannot settle or replace the reclaimed lease", async () => {

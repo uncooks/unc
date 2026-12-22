@@ -5,6 +5,7 @@ const SNAPSHOT_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 const CONTEXT_RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 /// Scopes built from the live worktree; each keeps a content-hash mark.
 const LIVE_SCOPES: [&str; 2] = ["uncommitted", "task"];
+pub(crate) const FINAL_SNAPSHOT_CAPTURE_BUDGET: Duration = Duration::from_secs(60);
 
 use crate::kbs::SecretString;
 use crate::types::{
@@ -854,6 +855,14 @@ impl SnapshotRuntime {
         }
         Ok(())
     }
+    #[cfg(test)]
+    pub(crate) fn hold_next_build_for_test(&self) -> crate::blocking::ReleaseGateOnDrop {
+        let gate = Arc::new(crate::blocking::DelayGate::default());
+        *self.next_build_probe.lock().unwrap() =
+            Some((gate.clone(), tracing::dispatcher::get_default(Clone::clone)));
+        crate::blocking::ReleaseGateOnDrop(gate)
+    }
+
     async fn build_entry(self: &Arc<Self>, path: PathBuf, entry: Entry) -> io::Result<()> {
         let permit = self.builds.acquire(&entry.context.agent_id).await;
         self.build_claimed(path, entry, permit).await
@@ -1223,7 +1232,7 @@ impl SnapshotRuntime {
                 self.notify.notify_one();
             }
         };
-        if tokio::time::timeout(Duration::from_secs(60), future)
+        if tokio::time::timeout(FINAL_SNAPSHOT_CAPTURE_BUDGET, future)
             .await
             .is_err()
         {
@@ -2311,12 +2320,6 @@ mod tests {
         write_marks(&runtime.config().unwrap().root, &ctx);
         ctx
     }
-    fn hold_next_build(runtime: &SnapshotRuntime) -> crate::blocking::ReleaseGateOnDrop {
-        let gate = Arc::new(crate::blocking::DelayGate::default());
-        *runtime.next_build_probe.lock().unwrap() =
-            Some((gate.clone(), tracing::dispatcher::get_default(Clone::clone)));
-        crate::blocking::ReleaseGateOnDrop(gate)
-    }
 
     #[tokio::test]
     async fn final_waiter_behind_a_busy_agent_leaves_room_for_another_agent() {
@@ -2332,7 +2335,7 @@ mod tests {
             .unwrap();
         let config = runtime.config().unwrap();
         runtime.enqueue_job(&first, "task", None).unwrap();
-        let held = hold_next_build(&runtime);
+        let held = runtime.hold_next_build_for_test();
         runtime.start();
         let limit = Duration::from_secs(30);
         tokio::time::timeout(limit, held.0.wait_for_entries(1))
@@ -2345,7 +2348,7 @@ mod tests {
         assert!(futures_util::poll!(capture.as_mut()).is_pending());
         assert_eq!(entries(&config).unwrap().len(), 2, "enqueue before waiting");
         fs::write(other.worktree.join("a"), "other agent change\n").unwrap();
-        let second = hold_next_build(&runtime);
+        let second = runtime.hold_next_build_for_test();
         runtime.enqueue_job(&other, "uncommitted", None).unwrap();
         runtime.notify.notify_waiters();
         tokio::time::timeout(limit, second.0.wait_for_entries(1))
@@ -2396,7 +2399,7 @@ mod tests {
         let config = runtime.config().unwrap();
         git(&ctx.worktree, &["checkout", "-qb", "wrong-branch"]);
         let (logs, _logs_guard) = crate::test_logs::CapturedLogs::start();
-        let release = hold_next_build(&runtime);
+        let release = runtime.hold_next_build_for_test();
         let capture =
             runtime.capture_final_snapshot("1", Some(7), Some(ctx.spawn_incarnation_id), None);
         tokio::pin!(capture);
