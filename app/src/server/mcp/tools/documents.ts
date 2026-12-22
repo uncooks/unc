@@ -1,3 +1,4 @@
+import { DOCUMENT_RATIONALE_MAX } from "@/server/engine/document-rationale-limit";
 import { renderDocumentDiff } from "../render/reads";
 import * as z from "zod";
 import { CANVAS_DOCUMENT_KIND_NAME, DOCUMENT_LIMITS } from "@/lib/document-markdown";
@@ -8,7 +9,6 @@ import { documentKinds } from "@/server/db/schema";
 import { McpToolError } from "@/server/engine/delivery";
 import {
   assertAgentDocumentBodyCitesNoEntities,
-  DOCUMENT_RATIONALE_MAX,
   documentCanvasOwnerTaskIds,
   mcpCreateNativeDocument,
   mcpListDocuments,

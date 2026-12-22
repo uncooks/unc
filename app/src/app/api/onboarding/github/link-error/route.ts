@@ -1,7 +1,7 @@
 import { publicHttpResponse } from "@/server/public-error";
 import { NextResponse } from "next/server";
 import { getAuth } from "@/server/auth/auth";
-import { gateSessionHttp } from "@/server/auth/access-gate";
+import { gateSessionHttp } from "@/server/auth/access-gate-http";
 import { getRequestTenant } from "@/server/routing/request-tenant";
 import { tenantOrigin } from "@/lib/tenant-host";
 

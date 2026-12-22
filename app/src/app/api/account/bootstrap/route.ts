@@ -10,7 +10,7 @@ import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { accountSlugFieldSchema } from "@/lib/slug-regex";
 import { getAuth } from "@/server/auth/auth";
-import { gateSessionHttp } from "@/server/auth/access-gate";
+import { gateSessionHttp } from "@/server/auth/access-gate-http";
 import { getDb } from "@/server/db/client";
 import { ensureE2ePgliteBeforeDb } from "@/server/db/e2e-pglite";
 import { accounts, members, sessions } from "@/server/db/schema";

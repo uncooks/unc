@@ -12,7 +12,7 @@ import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui
 import { Input } from "@/components/ui/input";
 import { useQueryClient } from "@tanstack/react-query";
 import { clearAllClientCache } from "@/lib/client-db/db";
-import { resetTaskEventCache } from "@/hooks/use-task-ui-events";
+import { resetTaskEventCache } from "@/lib/task-event-cache";
 import { ensureDefaultActiveOrganization } from "@/lib/ensure-active-organization";
 import { slugifyHandle } from "@/lib/slugify-handle";
 import { inviteeLabel } from "@/lib/invitee-label";

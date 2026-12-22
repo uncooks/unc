@@ -13,6 +13,7 @@ import { assertAppSecretsKeyring, AppSecretError } from "../src/server/app-secre
 import { assertMasterKeyAvailable, KbsUnavailableError } from "../src/server/kbs/master-key";
 import { dbErrorSummary } from "../src/server/db/error";
 import { getUrlPolicy } from "../src/server/routing/url-policy";
+import { convertRepositories } from "./convert-repositories";
 import { finalizeTaskAttachmentOrigins } from "./db-migrate-attachment-origins";
 
 const SCRIPT_CONNECT_TIMEOUT_MS = 10_000;
@@ -118,7 +119,6 @@ export async function runMigrations(options: MigrationRunnerOptions = {}): Promi
         [files[start]?.name],
       );
       if (!applied.rowCount) {
-        const { convertRepositories } = await import("./convert-repositories");
         await db.transaction(async (tx) => {
           const pending =
             await tx.execute(sql`select 1 from webhook_deliveries where status='claimed'

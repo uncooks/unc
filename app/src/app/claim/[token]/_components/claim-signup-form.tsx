@@ -12,7 +12,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { clearAllClientCache } from "@/lib/client-db/db";
-import { resetTaskEventCache } from "@/hooks/use-task-ui-events";
+import { resetTaskEventCache } from "@/lib/task-event-cache";
 import { ensureDefaultActiveOrganization } from "@/lib/ensure-active-organization";
 import { slugifyHandle } from "@/lib/slugify-handle";
 

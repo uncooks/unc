@@ -1,3 +1,4 @@
+import { requestFenceSchema, type RequestFence } from "@/server/integrations/forge/request-schema";
 import { rejectInstallationEnvelope } from "./github-app/installation-token-cache";
 import { isDeepStrictEqual } from "node:util";
 import { restarting, boundWait } from "@/server/git/forge-recovery";
@@ -35,11 +36,7 @@ import { withLockSite } from "@/server/db/error";
 import { acquireRowLocks } from "@/server/db/row-lock-busy";
 import { currentProviderSendBinder, runProviderSend } from "./provider-send-binder";
 import { ProviderCredentialBindingError } from "./errors";
-import {
-  assertRequest,
-  requestFenceSchema,
-  type RequestFence,
-} from "@/server/integrations/forge/request-fence";
+import { assertRequest } from "@/server/integrations/forge/request-fence";
 import { createHash } from "node:crypto";
 import {
   leaseCurrentEffectProviderAttempt,
@@ -124,7 +121,7 @@ import {
 import {
   confidentialForgeChannelSchema,
   type ConfidentialForgeChannel,
-} from "@/server/integrations/forge/channel-read-authority";
+} from "@/server/integrations/forge/channel-read-schema";
 import type * as Types from "@/server/git/provider-types";
 import {
   validateGitCredentialEnvelope,

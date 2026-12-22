@@ -1,0 +1,1 @@
+export const WIREFRAME_RATIONALE_MAX = 2000;

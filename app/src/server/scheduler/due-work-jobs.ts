@@ -1,3 +1,4 @@
+import { registerRuntimePlanCase } from "./runtime-plan-cases";
 import { withDbRetry as retryInstallationCompletion } from "@/server/db/retry";
 import { lockLiveInstallationClaim, liveDeadline } from "@/server/git/github-app/reconcile-pending";
 import {
@@ -149,7 +150,6 @@ import {
   dueWorkOutcome,
   registerDueWorkJob,
   registerDueWorkPassJob,
-  registerRuntimePlanCase,
   type DueClaimDefinition,
 } from "./due-work";
 import {

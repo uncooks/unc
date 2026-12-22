@@ -7,10 +7,8 @@ import type { ChannelReadInput, ChannelReadOperation } from "../routing/registry
 import { forgeRemoteRef, revalidateForgeRemoteAuthority } from "./remote-authority";
 import { createRemoteProvider } from "@/server/git/remote-credentials";
 import { forgeRemoteAuthoritySchema } from "./contracts";
-import {
-  forgeChannelReadCoordinates as coordinates,
-  type ConfidentialForgeChannel,
-} from "./channel-read-authority";
+import { forgeChannelReadCoordinates as coordinates } from "./channel-read-authority";
+import type { ConfidentialForgeChannel } from "./channel-read-schema";
 import { forgeItemLinks } from "./items";
 import { projectForgeChannelConversation } from "./item-read-projection";
 import type { ForgeClientFactory } from "./runtime-client";

@@ -6,7 +6,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { authClient } from "@/lib/auth-client";
 import { disarmAuthRedirect } from "@/lib/auth-redirect";
 import { shutdownRealtime } from "@/contexts/realtime-shutdown";
-import { resetTaskEventCache } from "@/hooks/use-task-ui-events";
+import { resetTaskEventCache } from "@/lib/task-event-cache";
 import { clearAllClientCache } from "@/lib/client-db/db";
 import { closeHistoricalBranchOpens } from "@/lib/historical-branch-open";
 

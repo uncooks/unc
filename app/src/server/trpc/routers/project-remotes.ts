@@ -1,3 +1,8 @@
+import {
+  connectRemoteForgeAutomationInput,
+  disconnectRemoteForgeAutomationInput,
+  remoteForgeAutomationRefInput,
+} from "@/server/integrations/forge/automation-input";
 import { hasStagedMutation } from "@/server/engine/deletion-work";
 import { canRecover, lockRemoteActor, type SetupActor } from "@/server/git/setup-actor";
 import { saveRemoteDefaultBranch } from "@/server/git/remote-default-branch";
@@ -48,7 +53,7 @@ import {
 } from "@/server/git/remote-settings";
 import { repositoryCoordinates } from "@/server/git/repo-url";
 import { type RemoteHookRetirementStatus } from "@/server/git/remote-hook-cleanup";
-import { cleanup as remoteRemovalCleanup } from "@/server/git/remote-lifecycle";
+import { remoteLifecycle } from "@/server/git/remote-lifecycle";
 import { armRemoteHookReconcile } from "@/server/git/remote-hook-jobs";
 import { hookProcedures } from "./remote-hooks";
 import type { RemoteRef } from "@/server/git/remote-connection";
@@ -67,11 +72,8 @@ import { setForgeRepositoryDefaultProject } from "@/server/integrations/routing/
 import { isRuntimeAbsentError } from "@/server/git/runtime-required";
 import {
   connectRemoteForgeAutomation,
-  connectRemoteForgeAutomationInput,
   disconnectRemoteForgeAutomation,
-  disconnectRemoteForgeAutomationInput,
   getRemoteForgeAutomationStatus,
-  remoteForgeAutomationRefInput,
   remoteForgeAuthorityVersion,
 } from "@/server/integrations/forge/automation";
 import { lockOnboarding, writeOnboarding } from "@/server/onboarding/progress";
@@ -461,7 +463,7 @@ async function change(
       if (action.kind === "preflight") {
         const status =
           row.state === "retiring"
-            ? await remoteRemovalCleanup.retirementStatus(tx, input, { resume: false })
+            ? await remoteLifecycle().cleanup.retirementStatus(tx, input, { resume: false })
             : null;
         return {
           blockers: reasons,
@@ -472,8 +474,8 @@ async function change(
         throw new TRPCError({ code: "PRECONDITION_FAILED", message: reasons.join(" ") });
       retirement =
         row.state === "retiring"
-          ? await remoteRemovalCleanup.retirementStatus(tx, input)
-          : await remoteRemovalCleanup.beginRetirement(tx, input);
+          ? await remoteLifecycle().cleanup.retirementStatus(tx, input)
+          : await remoteLifecycle().cleanup.beginRetirement(tx, input);
       if (retirement.kind === "settled") await retireProjectRemote(tx, ref, "retired");
     }
     return {

@@ -6,7 +6,8 @@ import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
 import { credentialAccountTokenRef } from "@/server/app-secrets/credential-accounts";
 import { lockedCiTask } from "@/server/integrations/forge/ci-pinned-owners";
 import { armOwnedRequest } from "@/server/integrations/forge/request-work";
-import { requestsFor, type RequestProof } from "@/server/integrations/forge/request-fence";
+import { requestsFor } from "@/server/integrations/forge/request-fence";
+import type { RequestProof } from "@/server/integrations/forge/request-schema";
 import { FORGE_STAGED_FACT_CONNECTION_KEY } from "@/server/integrations/forge/staged-fact-namespace";
 import { prepareFixtureRepository } from "./repository-fixture";
 import {

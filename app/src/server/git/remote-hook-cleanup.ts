@@ -1,3 +1,4 @@
+import { freeOfInstalledPointer } from "./remote-hook-cleanup-sql";
 import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, isNotNull, isNull, lte, ne, or, sql, type SQL } from "drizzle-orm";
@@ -1769,14 +1770,6 @@ export async function remoteHooksSettledForDeletion(
     .limit(1);
   return cleanup === undefined;
 }
-
-// A positive receipt may precede adoption. Retain it until teardown consumes
-// that exact installed generation.
-export const freeOfInstalledPointer = sql`not exists (select from project_git_remotes r
-  where r.id=${cleanups.remoteId} and r.project_id=${cleanups.remoteProjectId}
-    and r.account_id=${cleanups.accountId} and r.webhook_id=${cleanups.hookId}
-    and r.webhook_installed_generation=${cleanups.installedGeneration}
-    and ${cleanups.outcome}='deleted')`;
 
 /** Only settled history expires. Unresolved evidence remains an owner. */
 export async function expireRemoteHookCleanup(

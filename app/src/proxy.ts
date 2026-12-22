@@ -9,7 +9,7 @@ import { isUnknownPagePath } from "@/lib/entity-urls";
 import { SIGN_IN_RETURN_HEADER, signInReturnPath } from "@/lib/safe-next-path";
 import { parseTenantHost, toCanonicalPath } from "@/lib/tenant-host";
 import { getUrlPolicy } from "@/server/routing/url-policy";
-import { gateRequestSession } from "@/server/auth/access-gate";
+import { gateRequestSession } from "@/server/auth/access-gate-http";
 
 const staticPaths = new Set([
   "/favicon.ico",

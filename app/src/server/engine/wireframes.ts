@@ -1,3 +1,4 @@
+import { WIREFRAME_RATIONALE_MAX } from "@/server/engine/wireframe-rationale-limit";
 import {
   upsertWireframeParticipation,
   wireframeAttachmentPinSql,
@@ -36,7 +37,6 @@ type WireframeRow = typeof wireframes.$inferSelect;
 type WireframeRevisionRow = typeof wireframeRevisions.$inferSelect;
 
 const MAX_COMMAND_ID = 200;
-export const WIREFRAME_RATIONALE_MAX = 2000;
 const COMMAND_CONSTRAINT = "wireframe_revisions_command_uidx";
 
 export class WireframeNotFoundError extends Error {

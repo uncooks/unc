@@ -49,7 +49,7 @@ import {
 } from "./tick";
 import type { RuntimeStageContext } from "./types";
 import type { Tx } from "@/server/task-state/tx";
-import { registerRuntimePlanCase } from "./due-work";
+import { registerRuntimePlanCase } from "./runtime-plan-cases";
 import { runtimeRepositoryDemandSql } from "@/server/runtime/repository-reach";
 import { SERVICE_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
 
