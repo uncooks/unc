@@ -17,7 +17,9 @@ const loadListeners = new Set<() => void>();
 
 function loadRenderer(): void {
   loading ??= Promise.all([
+    // oxlint-disable-next-line unc/no-runtime-dynamic-import -- Keep DiceBear out of the initial shell bundle.
     import("@dicebear/core"),
+    // oxlint-disable-next-line unc/no-runtime-dynamic-import -- Keep the DiceBear style definition out of the initial shell bundle.
     import("@dicebear/styles/bottts-neutral.json", { with: { type: "json" } }),
   ])
     .then(([dicebear, definition]) => {

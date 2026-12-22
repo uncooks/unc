@@ -21,8 +21,10 @@ export async function register(): Promise<void> {
   if (process.env.NEXT_RUNTIME !== "edge") {
     // Before `instrumentation-node`: its imports load `pg`, which tracing must
     // patch on first require.
+    // oxlint-disable-next-line unc/no-runtime-dynamic-import -- Keep Node tracing out of Edge; start it before pg loads.
     const { startTracingSdk } = await import("@/server/tracing/sdk");
     startTracingSdk();
+    // oxlint-disable-next-line unc/no-runtime-dynamic-import -- Keep Node bootstrap out of Edge; pg must load only after tracing starts.
     const mod = await import("./instrumentation-node");
     await mod.registerNode();
   }

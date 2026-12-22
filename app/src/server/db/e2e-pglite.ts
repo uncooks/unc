@@ -81,8 +81,11 @@ export async function bootstrapE2ePgliteIfEnabled(): Promise<void> {
     // every production route imports this module. Only these dynamic imports,
     // reached under E2E_DB=pglite, load it.
     const [{ PGlite }, { vector }, { drizzle }] = await Promise.all([
+      // oxlint-disable-next-line unc/no-runtime-dynamic-import -- PGlite is available only in the E2E install.
       import("@electric-sql/pglite"),
+      // oxlint-disable-next-line unc/no-runtime-dynamic-import -- The PGlite vector extension is available only in the E2E install.
       import("@electric-sql/pglite-pgvector"),
+      // oxlint-disable-next-line unc/no-runtime-dynamic-import -- Use the PGlite driver only in E2E; it depends on an E2E-only package.
       import("drizzle-orm/pglite"),
     ]);
     // Register `vector` at construction so the baseline migration's pgvector

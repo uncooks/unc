@@ -51,6 +51,7 @@ registerHooks({
   },
 });
 
+// oxlint-disable-next-line unc/no-runtime-dynamic-import -- Install the worker's DOMPurify hook before evaluating Mermaid.
 const { default: mermaid } = await import("mermaid");
 mermaid.initialize({ startOnLoad: false, securityLevel: "strict", suppressErrorRendering: true });
 

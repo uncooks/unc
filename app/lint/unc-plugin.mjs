@@ -3241,6 +3241,103 @@ const noSwallowedTxCatch = {
   },
 };
 
+const LAZY_COMPONENT_MODULE = fileURLToPath(
+  new URL("../src/components/lazy-component", import.meta.url),
+);
+
+function isLazyComponentBinding(binding, filename) {
+  if (binding?.defs.length !== 1) return false;
+  const { node } = binding.defs[0];
+  if (node.type !== "ImportSpecifier" || importName(node) !== "lazyComponent") return false;
+  if (node.importKind === "type" || node.parent.importKind === "type") return false;
+  const source = node.parent.source.value;
+  return (
+    source === "@/components/lazy-component" ||
+    (source.startsWith(".") &&
+      resolve(dirname(filename), source).replace(/\.tsx$/, "") === LAZY_COMPONENT_MODULE)
+  );
+}
+
+function isThenExportSelection(member) {
+  if (member?.type !== "MemberExpression" || member.computed || member.optional) return false;
+  const call = member.parent;
+  if (
+    member.property.name !== "then" ||
+    call?.type !== "CallExpression" ||
+    call.callee !== member ||
+    call.optional ||
+    call.arguments.length !== 1
+  ) {
+    return false;
+  }
+  const [select] = call.arguments;
+  if (select.type !== "ArrowFunctionExpression" || select.async || select.params.length !== 1) {
+    return false;
+  }
+  const [module] = select.params;
+  const { body } = select;
+  return (
+    module.type === "Identifier" &&
+    body.type === "MemberExpression" &&
+    !body.computed &&
+    !body.optional &&
+    body.object.type === "Identifier" &&
+    body.object.name === module.name &&
+    body.property.type === "Identifier"
+  );
+}
+
+const noRuntimeDynamicImport = {
+  meta: {
+    docs: { description: "Use static imports outside client lazyComponent loaders" },
+  },
+  create(context) {
+    let isClientModule = false;
+    let bindingOf;
+    function isClientLoader(node) {
+      if (
+        !isClientModule ||
+        node.source.type !== "Literal" ||
+        typeof node.source.value !== "string"
+      ) {
+        return false;
+      }
+      let result = node;
+      if (node.parent?.object === node && isThenExportSelection(node.parent)) {
+        result = node.parent.parent;
+      }
+      const loader = result.parent;
+      if (loader?.type !== "ArrowFunctionExpression" || loader.body !== result) return false;
+      const call = loader.parent;
+      if (
+        call?.type !== "CallExpression" ||
+        call.optional ||
+        call.arguments[0] !== loader ||
+        call.callee.type !== "Identifier"
+      ) {
+        return false;
+      }
+      bindingOf ??= identifierBindings(context.sourceCode.scopeManager);
+      return isLazyComponentBinding(bindingOf(call.callee), context.filename);
+    }
+
+    return {
+      Program(program) {
+        isClientModule = program.body[0]?.directive === "use client";
+      },
+      ImportExpression(node) {
+        if (isClientLoader(node)) return;
+        context.report({
+          node,
+          message:
+            "Use a static import. Break module evaluation cycles by moving shared values into a leaf module. " +
+            "If the import must stay lazy, put `// oxlint-disable-next-line unc/no-runtime-dynamic-import -- <reason>` above it.",
+        });
+      },
+    };
+  },
+};
+
 /** Binds the visitor keys `children()` walks before the rule's own `create`. */
 const withVisitorKeys = (rule) => ({
   ...rule,
@@ -3252,6 +3349,7 @@ const withVisitorKeys = (rule) => ({
 
 const rules = {
   "no-internal-refs-in-comments": noInternalRefsInComments,
+  "no-runtime-dynamic-import": noRuntimeDynamicImport,
   "no-unrestored-test-ddl": noUnrestoredTestDdl,
   "no-single-connection-query-concurrency": noSingleConnectionQueryConcurrency,
   "no-swallowed-tx-catch": noSwallowedTxCatch,

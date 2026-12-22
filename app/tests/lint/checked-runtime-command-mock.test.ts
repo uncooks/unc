@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 
 /**
  * Exercises `unc/checked-runtime-command-mock` end to end by running oxlint
@@ -95,11 +95,6 @@ export const spy = vi.spyOn(commands, "isRuntimeConnected");
 `,
 };
 
-const dir = fs.mkdtempSync(path.join(os.tmpdir(), "unc-lint-runtime-mock-"));
-afterAll(() => {
-  fs.rmSync(dir, { recursive: true, force: true });
-});
-
 interface OxlintDiagnostic {
   code: string;
   filename: string;
@@ -111,52 +106,65 @@ interface OxlintJsonReport {
 }
 
 /** `--format json`: the human renderer changes shape with the terminal. */
-function runOxlint(): OxlintJsonReport {
-  for (const [name, source] of Object.entries(FIXTURES)) {
-    fs.writeFileSync(path.join(dir, name), source);
-  }
-  fs.writeFileSync(
-    path.join(dir, ".oxlintrc.json"),
-    JSON.stringify({
-      plugins: [],
-      categories: {},
-      jsPlugins: [{ name: "unc", specifier: path.join(APP_ROOT, "lint/unc-plugin.mjs") }],
-      rules: { "unc/checked-runtime-command-mock": "error" },
-    }),
-  );
-  const args = ["--config", path.join(dir, ".oxlintrc.json"), "--format", "json", dir];
-  let output = "";
+function runOxlint(rule: string, fixtures: Record<string, string>): OxlintJsonReport {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "unc-lint-fixtures-"));
   try {
-    output = execFileSync(OXLINT, args, { cwd: dir, encoding: "utf8" });
-  } catch (err) {
-    // oxlint exits non-zero when it reports. Only stdout carries the JSON.
-    const failure = err as { stdout?: string };
-    output = failure.stdout ?? "";
-  }
-  try {
-    return JSON.parse(output) as OxlintJsonReport;
-  } catch {
-    throw new Error(`oxlint did not return JSON:\n${output}`);
+    for (const [name, source] of Object.entries(fixtures)) {
+      fs.writeFileSync(path.join(dir, name), source);
+    }
+    fs.writeFileSync(
+      path.join(dir, ".oxlintrc.json"),
+      JSON.stringify({
+        plugins: [],
+        categories: { correctness: "off" },
+        jsPlugins: [{ name: "unc", specifier: path.join(APP_ROOT, "lint/unc-plugin.mjs") }],
+        rules: { [`unc/${rule}`]: "error" },
+      }),
+    );
+    const args = ["--config", path.join(dir, ".oxlintrc.json"), "--format", "json", dir];
+    let output: string;
+    try {
+      output = execFileSync(OXLINT, args, { cwd: dir, encoding: "utf8" });
+    } catch (err) {
+      // oxlint exits non-zero when it reports. Only stdout carries the JSON.
+      const failure = err as { stdout?: string };
+      output = failure.stdout ?? "";
+    }
+    try {
+      return JSON.parse(output) as OxlintJsonReport;
+    } catch {
+      throw new Error(`oxlint did not return JSON:\n${output}`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 
-const report = runOxlint();
-const reported = report.diagnostics
-  .filter((diagnostic) => diagnostic.code.includes("checked-runtime-command-mock"))
-  .map((diagnostic) => {
-    const line = diagnostic.labels?.[0]?.span.line;
-    return `${path.basename(diagnostic.filename)}:${String(line ?? "?")}`;
-  })
-  .sort((a, b) => a.localeCompare(b));
+function reportedSites(report: OxlintJsonReport, rule: string): string[] {
+  return report.diagnostics
+    .filter((diagnostic) => diagnostic.code.includes(rule))
+    .map((diagnostic) => {
+      const line = diagnostic.labels?.[0]?.span.line;
+      return `${path.basename(diagnostic.filename)}:${String(line ?? "?")}`;
+    })
+    .sort((a, b) => a.localeCompare(b));
+}
 
-describe("unc/checked-runtime-command-mock", () => {
-  const expected = Object.entries(FIXTURES)
+function markedSites(fixtures: Record<string, string>): string[] {
+  return Object.entries(fixtures)
     .flatMap(([name, source]) =>
       source
         .split("\n")
         .flatMap((line, index) => (line.includes(MARKER) ? [`${name}:${String(index + 1)}`] : [])),
     )
     .sort((a, b) => a.localeCompare(b));
+}
+
+describe("unc/checked-runtime-command-mock", () => {
+  const rule = "checked-runtime-command-mock";
+  const report = runOxlint(rule, FIXTURES);
+  const reported = reportedSites(report, rule);
+  const expected = markedSites(FIXTURES);
 
   it("lints every fixture", () => {
     expect(report.number_of_files).toBe(Object.keys(FIXTURES).length);
@@ -169,5 +177,78 @@ describe("unc/checked-runtime-command-mock", () => {
 
   it("leaves the checked mocks, holders, destructuring and other spies alone", () => {
     expect(reported.filter((hit) => hit.startsWith("negative-"))).toEqual([]);
+  });
+});
+
+describe("unc/no-runtime-dynamic-import", () => {
+  const rule = "no-runtime-dynamic-import";
+  const helper = 'import { lazyComponent } from "@/components/lazy-component";';
+  const fixtures = {
+    "static-import.ts": 'import { component } from "./component";',
+    "type-import.ts": 'type Component = import("./component").Component;',
+    "runtime-import.ts": `export const component = import("./component"); ${MARKER}`,
+    "runtime-import.mts": `export const component = await import("./component"); ${MARKER}`,
+    "computed.ts": `
+"use client";
+${helper}
+declare const path: string;
+export const Component = lazyComponent(() => import(path)); ${MARKER}
+`,
+    "client.tsx": `
+"use client";
+${helper}
+export const Default = lazyComponent(() => import("./default"));
+export const Named = lazyComponent(() => import("./named").then((m) => m.Named));
+`,
+    "aliased.tsx": `
+"use client";
+import { lazyComponent as load } from "@/components/lazy-component";
+export const Component = load(() => import("./component"));
+`,
+    "server.tsx": `
+${helper}
+export const Component = lazyComponent(() => import("./component")); ${MARKER}
+`,
+    "late-client-string.tsx": `
+${helper}
+"use client";
+export const Component = lazyComponent(() => import("./component")); ${MARKER}
+`,
+    "shadowed.tsx": `
+"use client";
+${helper}
+export const Component = lazyComponent(() => import("./component"));
+export function withLoader(lazyComponent: (load: () => Promise<object>) => object) {
+  return lazyComponent(() => import("./component")); ${MARKER}
+}
+`,
+    "wrong-module.tsx": `
+"use client";
+import { lazyComponent } from "./other-loader";
+export const Component = lazyComponent(() => import("./component")); ${MARKER}
+`,
+    "later-argument.tsx": `
+"use client";
+${helper}
+export const Component = lazyComponent(
+  () => import("./first"),
+  () => import("./later"), ${MARKER}
+);
+`,
+    "arbitrary-then.tsx": `
+"use client";
+${helper}
+export const Component = lazyComponent(() => import("./component").then((m) => wrap(m))); ${MARKER}
+`,
+    "exempt.ts": `
+// oxlint-disable-next-line unc/no-runtime-dynamic-import -- Open the renderer only when it is needed.
+export const load = () => import("./renderer");
+`,
+  };
+
+  it("reports all and only the unexempted runtime imports", () => {
+    const report = runOxlint(rule, fixtures);
+    expect(report.number_of_files).toBe(Object.keys(fixtures).length);
+    expect(reportedSites(report, rule)).toEqual(markedSites(fixtures));
   });
 });
