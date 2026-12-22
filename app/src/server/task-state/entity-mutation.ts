@@ -107,6 +107,7 @@ export interface TaskEntityBatchMutation<T> {
 export interface TaskEntitySingleMutation<T> {
   value: T;
   sources: Iterable<TaskEntityDependencySource>;
+  armDueWork?: boolean;
 }
 
 export interface TaskEntityMutationCommit<T> {
@@ -161,9 +162,10 @@ function resolveVersion(version: PreparedVersion): number | null {
 function registerEntityVersion(
   tx: Tx,
   target: { taskId: string; projectId: string },
+  options?: { armDueWork: boolean },
 ): Promise<CursorRef> {
   return Promise.resolve(
-    registerTaskCardUpsert(tx, target, { touchUpdatedAt: false, boundaryFrame: true }),
+    registerTaskCardUpsert(tx, target, { touchUpdatedAt: false, boundaryFrame: true, ...options }),
   );
 }
 
@@ -230,6 +232,7 @@ export interface TaskEntityMutationBoundaryDependencies {
   allocateVersion?: (
     tx: Tx,
     target: { taskId: string; projectId: string },
+    options?: { armDueWork: boolean },
   ) => Promise<number | CursorRef>;
   /** `root` is the committed handle when the frame went through a deferred drain. */
   publish: (frame: TaskEntityMutationFrame, root?: AppDb) => void | Promise<void>;
@@ -553,7 +556,7 @@ export class TaskEntityMutationBoundary {
         const mutation = await mutate(ownerTx, taskLocks);
         return {
           value: mutation.value,
-          targets: [{ taskId, sources: mutation.sources }],
+          targets: [{ taskId, sources: mutation.sources, armDueWork: mutation.armDueWork }],
         };
       },
       lockedOwner ? [lockedOwner] : undefined,
@@ -1018,12 +1021,13 @@ export class TaskEntityMutationBoundary {
               recomputed.agentParts ?? undefined,
             );
         const lazySlices = frameLazySlices(impact, sources, entityChanges);
-        const changed =
+        const nonLazyChange =
           (target.deferred && initialImpact.agentParts.length > 0) ||
           Object.keys(entityChanges).length > 0 ||
-          lazySlices.length > 0 ||
           impact.actionsChanged ||
           agentPatch !== null;
+        const changed = nonLazyChange || lazySlices.length > 0;
+        const shouldArmDueWork = nonLazyChange || armDueWork.has(target.taskId);
         if (
           notificationConditionsChanged(target.deferred ? null : before, entity) ||
           notificationRepairNeeded(entity, recomputed) ||
@@ -1050,14 +1054,16 @@ export class TaskEntityMutationBoundary {
           continue;
         }
 
-        await armTaskDueWork(tx, target.taskId, {
-          taskRowArmed: this.#allocateVersion === registerEntityVersion,
-          skipIfArmed: true,
-        });
-        const version = await this.#allocateVersion(tx, {
-          taskId: target.taskId,
-          projectId: target.projectId,
-        });
+        if (shouldArmDueWork)
+          await armTaskDueWork(tx, target.taskId, {
+            taskRowArmed: this.#allocateVersion === registerEntityVersion,
+            skipIfArmed: true,
+          });
+        const version = await this.#allocateVersion(
+          tx,
+          { taskId: target.taskId, projectId: target.projectId },
+          { armDueWork: shouldArmDueWork },
+        );
         installs.push(
           this.#prepareInstall(
             tx,

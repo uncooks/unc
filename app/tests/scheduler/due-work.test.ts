@@ -56,6 +56,7 @@ import {
   armFollowupRepair,
   armTaskDueWork,
   armTaskQuiescence,
+  collectTaskQuiescence,
   flushTaskDueWork,
 } from "@/server/scheduler/due-work-producers";
 import { ulid } from "ulid";
@@ -1783,6 +1784,64 @@ describe("due-work-producers", () => {
       expect(row?.reviewNotifyDueAt).toEqual(earlier);
     });
 
+    it("binds task IDs as arrays with the same SQL for 2 or 500 tasks", async () => {
+      const observed = observeTestDatabase(pglite);
+      const ids = [task.taskId, ...Array.from({ length: 499 }, (_, index) => `task-${index}`)];
+      async function flush(count: number) {
+        const firstQuery = observed.queries.length;
+        const batchIds = ids.slice(0, count);
+        await observed.db.transaction(async (tx) => {
+          for (const id of batchIds) await armTaskDueWork(tx, id, { now });
+          await flushTaskDueWork(tx);
+        });
+        const batches = observed.queries
+          .slice(firstQuery)
+          .filter(({ sql }) => /^WITH\s+"?due_work_/.test(sql.trim()));
+        expect(batches).toHaveLength(2);
+        for (const batch of batches) {
+          expect(batch.sql).toMatch(/= ANY\(\$\d+::text\[\]\)/);
+          expect(batch.params).toContainEqual([...batchIds].sort((a, b) => a.localeCompare(b)));
+        }
+        return batches.map(({ sql }) => sql);
+      }
+      expect(await flush(500)).toEqual(await flush(2));
+    });
+
+    it("keeps unrelated columns and merges the database and explicit clocks", async () => {
+      const quiet = await scaffoldTask(db, { withWorker: false });
+      const taskDeadline = new Date("2040-01-01T10:00:00Z");
+      const earlier = new Date("2000-01-01T10:00:00Z");
+      await db
+        .update(tasks)
+        .set({ reviewNotifyDueAt: taskDeadline, quiescenceDueAt: null })
+        .where(eq(tasks.id, quiet.taskId));
+      await db
+        .update(tasks)
+        .set({ quiescenceDueAt: taskDeadline })
+        .where(eq(tasks.id, task.taskId));
+      const dbClock = await db.transaction(async (tx) => {
+        const [stamp] = (
+          await tx.execute<{ at: string }>(sql`SELECT date_trunc('milliseconds', now()) AS at`)
+        ).rows;
+        await armTaskDueWork(tx, task.taskId);
+        await armTaskDueWork(tx, task.taskId, { now: taskDeadline });
+        expect(collectTaskQuiescence(tx, quiet.taskId)).toBe(true);
+        expect(collectTaskQuiescence(tx, quiet.taskId, { now: earlier })).toBe(true);
+        return new Date(must(stamp, "database clock").at);
+      });
+      const [ordinary] = await db.select().from(tasks).where(eq(tasks.id, task.taskId));
+      expect(ordinary).toMatchObject({
+        reviewNotifyDueAt: dbClock,
+        conditionCheckDueAt: dbClock,
+        quiescenceDueAt: taskDeadline,
+      });
+      const [quiescing] = await db.select().from(tasks).where(eq(tasks.id, quiet.taskId));
+      expect(quiescing).toMatchObject({
+        reviewNotifyDueAt: taskDeadline,
+        quiescenceDueAt: earlier,
+      });
+    });
+
     it("does not re-arm an owner batch for same-transaction entity publication", async () => {
       const observed = observeTestDatabase(pglite);
       await observed.db.transaction(async (tx) => {
@@ -1859,7 +1918,10 @@ describe("due-work-producers", () => {
       expect(committed?.reviewNotifyDueAt).toEqual(now);
       const batches = observed.queries.filter(({ sql }) => /^WITH\s+"?due_work_/.test(sql.trim()));
       expect(batches).toHaveLength(2);
-      for (const batch of batches) expect(batch.params).not.toContain(task.taskId);
+      for (const batch of batches) {
+        expect(batch.params).toContainEqual([restarted.taskId]);
+        expect(batch.params.flat()).not.toContain(task.taskId);
+      }
     });
 
     it("issues no arming statements when a producer rolls back before the flush", async () => {

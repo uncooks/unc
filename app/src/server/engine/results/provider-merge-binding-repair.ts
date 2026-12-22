@@ -396,7 +396,7 @@ export async function settleFencedClosedTaskReceipt(
         .update(providerEventReceipts)
         .set({ resolution: "ignored", resolvedAt: new Date() })
         .where(eq(providerEventReceipts.id, receiptId));
-      return { changed: true, value: true };
+      return { changed: true, value: true, armDueWork: true };
     },
   );
   return value;
