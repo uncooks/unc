@@ -9077,7 +9077,12 @@ describePostgres("runtime socket task-lane commit order", () => {
         "receipt commit",
       );
       const locks = trace.queries.filter(
-        (query) => taskLock.test(query.sql) && query.parameters?.includes(goal.taskId),
+        (query) =>
+          taskLock.test(query.sql) &&
+          query.parameters?.some(
+            (param) =>
+              param === goal.taskId || (Array.isArray(param) && param.includes(goal.taskId)),
+          ),
       );
       expect(locks.length).toBeGreaterThan(0);
       for (const lock of locks) {
