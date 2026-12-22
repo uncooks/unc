@@ -2560,11 +2560,15 @@ describePostgres("product SQL budgets", () => {
         expect(row.availableAt).toEqual(stored.availableAt);
         expect(row.retryNotBefore).toEqual(stored.retryNotBefore);
       }
-      expect(vi.mocked(effectClaims.claimEffects).mock.lastCall?.[1]).toEqual({
+      const { onPartialError, ...claimOptions } = must(
+        claimSpy.mock.lastCall?.[1],
+        "socket-free claim options",
+      );
+      expect(onPartialError).toBeTypeOf("function");
+      expect(claimOptions).toEqual({
         lane: "db",
         limit: 4,
         now: new Date(100),
-        onPartialError: expect.any(Function),
       });
       await h.observer
         .update(taskEffects)
