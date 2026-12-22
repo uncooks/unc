@@ -155,7 +155,9 @@ export async function lockEffectLeaseForSend(
     heldEffect?: TaskEffectRow;
   } = {},
 ): Promise<LeaseMutationResult> {
-  const locked = await lockActiveEffectLeaseForCommit(tx, ref, options.heldEffect);
+  const locked = options.heldEffect
+    ? await lockActiveEffectLeaseForCommit(tx, ref, options.heldEffect)
+    : await lockActiveEffectLeaseAtGrant(tx, ref);
   if (locked.outcome === "lost_lease") return locked;
 
   const ttlMs = (options.ackTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS) + EFFECT_ACK_LEASE_MARGIN_MS;

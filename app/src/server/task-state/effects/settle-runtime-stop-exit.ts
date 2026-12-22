@@ -1,7 +1,6 @@
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
-import { agents, type events, taskEffects } from "@/server/db/schema";
+import { type events, taskEffects } from "@/server/db/schema";
 import { invalidationProgress } from "@/server/engine/agent-execution-repo";
-import { lockLifecycleTaskPrefix } from "@/server/lifecycle/owner-locks";
 import { armTaskDueWork } from "@/server/scheduler/due-work-producers";
 import { requestDispatch } from "@/server/scheduler/wakeups";
 import type { Tx } from "@/server/task-state/tx";
@@ -9,7 +8,7 @@ import type { TaskEffectRow } from "./claim";
 import { effectSuccessColumns } from "./lease";
 import { rearmEffect } from "./rearm";
 import { effectRetryReset } from "./retry-state";
-import { readStopListing, stoppedRuntimeEvidenceSql } from "./stop-journal";
+import { isUnexcludedStopSql, readStopListing, stoppedRuntimeEvidenceSql } from "./stop-journal";
 
 const clearAmbiguity = { ambiguousAt: null, ambiguityDetail: null } as const;
 
@@ -79,7 +78,10 @@ export async function settleLockedStopFromExit(
   return "settled";
 }
 
-/** Consume the recorded journal fact inside its runtime receipt transaction. */
+/**
+ * Call in the transaction that appended this exit. The append holds the task,
+ * task state and agent locks before this function locks the stop effects.
+ */
 export async function settleRuntimeStopsFromExit(
   tx: Tx,
   event: Pick<typeof events.$inferSelect, "id" | "taskId" | "source" | "eventType" | "payload">,
@@ -96,13 +98,6 @@ export async function settleRuntimeStopsFromExit(
     typeof event.payload.spawnIncarnationId !== "string"
   )
     return;
-  if (!(await lockLifecycleTaskPrefix(tx, event.taskId))) return;
-  const [agent] = await tx
-    .select({ id: agents.id })
-    .from(agents)
-    .where(and(eq(agents.taskId, event.taskId), eq(agents.id, event.payload.agentId)))
-    .for("update");
-  if (!agent) return;
   const effects = await tx
     .select()
     .from(taskEffects)
@@ -111,7 +106,8 @@ export async function settleRuntimeStopsFromExit(
         eq(taskEffects.taskId, event.taskId),
         sql`${taskEffects.effectKind} = 'runtime_stop' AND ${taskEffects.attemptState} = 'dispatched'`,
         inArray(taskEffects.state, ["ambiguous", "leased"]),
-        eq(taskEffects.agentId, String(agent.id)),
+        isUnexcludedStopSql(),
+        eq(taskEffects.agentId, String(event.payload.agentId)),
         eq(taskEffects.runtimeId, event.payload.runtimeId),
         eq(taskEffects.spawnIncarnationId, event.payload.spawnIncarnationId),
       ),
