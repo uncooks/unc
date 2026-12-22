@@ -1,5 +1,5 @@
 import { formatTaskSessionClaimForTest } from "../helpers/session-claims";
-import { describe, expect, it, beforeEach, vi } from "vitest";
+import { describe, expect, it, beforeAll, beforeEach, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { getMcpJwtSecret, signMcpJwt } from "@/server/mcp/auth";
 import { handleMcpRequest } from "@/server/mcp/handler";
@@ -12,14 +12,20 @@ import { must } from "../helpers/assert";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldDevTaskHandoff } from "../helpers/dev-task";
 import { scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
-import { connectResultProbeRuntime } from "../helpers/result-probe-runtime";
+import { connectResultProbeRuntime, resultProbeConnected } from "../helpers/result-probe-runtime";
+import { isRuntimeConnected } from "@/server/runtime/connection";
 
 // `submit_result` refuses a runtime agent whose runtime is not connected
 // before it reaches the planning refusal under test.
-vi.mock("@/server/runtime/connection", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/runtime/connection")>();
-  const { resultProbeConnected } = await import("../helpers/result-probe-runtime");
-  return { ...actual, isRuntimeConnected: resultProbeConnected(actual.isRuntimeConnected) };
+vi.mock("@/server/runtime/connection", { spy: true });
+
+beforeAll(async () => {
+  const connection = await vi.importActual<typeof import("@/server/runtime/connection")>(
+    "@/server/runtime/connection",
+  );
+  vi.mocked(isRuntimeConnected).mockImplementation(
+    resultProbeConnected(connection.isRuntimeConnected),
+  );
 });
 
 beforeEach(() => {

@@ -42,11 +42,11 @@ import {
   type PostgresTestEnv,
 } from "../helpers/postgres";
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/runtime/connection")>();
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(actual);
-});
+import * as runtimeConnection from "@/server/runtime/connection";
+import * as runtimeCommands from "@/server/runtime/commands";
+import { currentRuntimeConnectionMock } from "../helpers/runtime-connection-mocks";
+
+vi.mock("@/server/runtime/connection", { spy: true });
 vi.mock("@/server/engine/results/publication-intent", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("@/server/engine/results/publication-intent")>();
@@ -55,14 +55,11 @@ vi.mock("@/server/engine/results/publication-intent", async (importOriginal) => 
 import { freezeResultRepositoryEvidence } from "@/server/engine/results/publication-intent";
 import { submitResult } from "@/server/engine/results/service";
 
-vi.mock("@/server/runtime/commands", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  return { ...actual, sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand) };
-});
+vi.mock("@/server/runtime/commands", { spy: true });
 import { sendRuntimeCommand } from "@/server/runtime/commands";
-import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
+const runtimeFixture = currentRuntimeConnectionMock(runtimeConnection);
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { releaseApprovedPlan } from "@/server/engine/plan";
 import { PLAN_APPROVED } from "@/server/engine/messages";
@@ -97,7 +94,12 @@ describePostgres("replanning transaction ordering", () => {
     await env.destroy();
   });
   beforeEach(() => {
-    vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
+    vi.mocked(runtimeConnection.authorityForRuntime).mockImplementation(
+      runtimeFixture.authorityForRuntime,
+    );
+    vi.mocked(runtimeConnection.isRuntimeConnected).mockReturnValue(true);
+    vi.mocked(runtimeConnection.runtimeHasCapability).mockReturnValue(false);
+    runtimeCommand.mockReset().mockImplementation(acceptRuntimeCommand);
   });
 
   it("retries its prelock and cancels Result validation admitted while waiting for the task lock", async () => {

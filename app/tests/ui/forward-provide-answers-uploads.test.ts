@@ -1,3 +1,4 @@
+import * as runtimeConnection from "@/server/runtime/connection";
 import * as runtimeCommands from "@/server/runtime/commands";
 import { checkedSpyOn, acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
 import { storeTestBlob } from "../helpers/upload-storage";
@@ -14,14 +15,12 @@ import { createTestRuntime } from "../helpers/runtime-fixtures";
 
 const advertisedRuntimeCapabilities = vi.hoisted(() => new Map<string, Set<string>>());
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
-  isRuntimeConnected: vi.fn(() => false),
-}));
-
 import { isRuntimeConnected } from "@/server/runtime/connection";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { rewriteFreeTextAnswersWithUploads } from "@/server/ui/connection";
+
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
 
 // ——— Setup ———
 
@@ -32,6 +31,7 @@ beforeAll(() => {
 });
 
 beforeEach(() => {
+  vi.mocked(runtimeConnection.isRuntimeConnected).mockReturnValue(false);
   checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(acceptRuntimeCommand);
   vi.clearAllMocks();
   advertisedRuntimeCapabilities.clear();

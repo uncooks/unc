@@ -35,34 +35,28 @@ import { scaffoldTask, buildMcpSession } from "../helpers/fixtures";
 import { createTestRuntime, connectTestRuntime } from "../helpers/runtime-fixtures";
 import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
-import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
+import * as runtimeCommands from "@/server/runtime/commands";
+import { authorityForRuntime, isRuntimeConnected } from "@/server/runtime/connection";
 import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
 
-const runtime = vi.hoisted(() => ({ connected: true }));
-vi.mock("@/server/runtime/connection", async (original) => ({
-  ...(await original<typeof import("@/server/runtime/connection")>()),
-  isRuntimeConnected: vi.fn(() => runtime.connected),
-}));
-vi.mock("@/server/runtime/commands", async (original) => {
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  return {
-    ...(await original<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(),
-  };
-});
+const runtime = { connected: true };
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 
 let database: Awaited<ReturnType<typeof createTestDatabase>>;
 beforeEach(async () => {
   database = await createTestDatabase();
   runtime.connected = true;
+  vi.mocked(isRuntimeConnected).mockImplementation(() => runtime.connected);
+  vi.mocked(authorityForRuntime).mockReset();
   vi.stubEnv("WORKTREE_SWEEP_DISABLED", "true");
-  vi.mocked(sendRuntimeCommand)
-    .mockReset()
-    .mockImplementation(async (...args) => {
-      assertRuntimeIoOutsideTransaction(args[1].type);
-      return acceptRuntimeCommand(...args);
-    });
+  runtimeCommand.mockReset().mockImplementation(async (...args) => {
+    assertRuntimeIoOutsideTransaction(args[1].type);
+    return acceptRuntimeCommand(...args);
+  });
 });
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -83,8 +77,7 @@ async function fixture(options: { path?: string; live?: boolean; owners?: number
   const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
   registerStubRuntimeSocket(runtimeId);
   // Cleanup runs the real exact-owner callbacks through a short local fence.
-  const connection = await import("@/server/runtime/connection");
-  vi.spyOn(connection, "authorityForRuntime").mockImplementation((id) => ({
+  vi.mocked(authorityForRuntime).mockImplementation((id) => ({
     runtimeId: id,
     connectionId: "archive-test",
     activeConnectionSeq: 1,

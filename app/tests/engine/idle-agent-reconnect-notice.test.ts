@@ -1,7 +1,8 @@
+import { defaultDormancyDeps } from "@/server/engine/dormancy";
 import { IDLE_AGENT_PROCESS_TTL_MS } from "@/server/engine/idle-agent-rest";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import {
@@ -20,7 +21,13 @@ import {
   taskStates,
   validations,
 } from "@/server/db/schema";
-import { authorityForRuntime, CommandAckLostError } from "@/server/runtime/connection";
+import {
+  authorityForRuntime,
+  isRuntimeConnected,
+  runtimeHasCapability,
+} from "@/server/runtime/connection";
+import { CommandAckLostError } from "@/server/runtime/command-errors";
+import * as runtimeCommands from "@/server/runtime/commands";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { publishUiTaskEvent } from "@/server/ui/hub";
@@ -56,7 +63,11 @@ import {
   reportDreamSpawned,
   reportDreamIdle,
 } from "../helpers/idle-dream-wake";
-import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
+import {
+  acceptRuntimeCommand,
+  checkedSpyOn,
+  runSendBoundary,
+} from "../helpers/runtime-command-mocks";
 import {
   activeAgentsSignal,
   identifiedRuntimeSignal,
@@ -66,21 +77,8 @@ import {
 import { seedSubmittedGoalChildResult, seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { scaffoldTask } from "../helpers/fixtures";
 
-vi.mock("@/server/runtime/connection", async (original) => {
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(
-    await original<typeof import("@/server/runtime/connection")>(),
-    { runtimeHasCapability: vi.fn(() => true) },
-  );
-});
-vi.mock("@/server/runtime/commands", async (original) => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  return {
-    ...(await original<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
-  };
-});
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
 vi.mock("@/server/ui/hub", async (original) => {
   const actual = await original<typeof import("@/server/ui/hub")>();
   return { ...actual, publishUiTaskEvent: vi.fn(actual.publishUiTaskEvent) };
@@ -94,10 +92,19 @@ const acceptAndRecord: typeof acceptRuntimeCommand = async (...args) => {
 };
 let db: TestDb;
 let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 beforeEach(async () => {
   ({ db, pglite } = await createTestDatabase());
   accepted = [];
-  vi.mocked(sendRuntimeCommand).mockImplementation(acceptAndRecord);
+  runtimeCommand.mockReset().mockImplementation(acceptAndRecord);
+  vi.mocked(isRuntimeConnected).mockReturnValue(true);
+  vi.mocked(runtimeHasCapability).mockReturnValue(true);
+  // Route the default dependency through the runtime spy that this test configures.
+  const realLiveness = defaultDormancyDeps.isRuntimeConnected;
+  defaultDormancyDeps.isRuntimeConnected = isRuntimeConnected;
+  onTestFinished(() => {
+    defaultDormancyDeps.isRuntimeConnected = realLiveness;
+  });
   vi.mocked(authorityForRuntime).mockImplementation((id) => sessionAuthority(id, `test:${id}`, 1));
   vi.mocked(publishUiTaskEvent).mockImplementation(() => Promise.resolve());
 });

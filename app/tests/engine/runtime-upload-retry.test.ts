@@ -1,3 +1,4 @@
+import { abandonBlob, reserveBlob } from "@/server/storage/blobs";
 import { LOCK_TIMEOUT_POLICY_ATTEMPTS, useFakeContentionClock } from "../helpers/contention-clock";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppDb } from "@/server/db/client";
@@ -26,10 +27,7 @@ vi.mock("@/server/engine/results/invalidation", () => ({
 vi.mock("@/server/storage", () => ({
   getFileStorage: () => ({ backend: "local", put: mocks.put }),
 }));
-vi.mock("@/server/storage/blobs", () => ({
-  reserveBlob: vi.fn().mockResolvedValue({ id: "blob", objectKey: "key" }),
-  abandonBlob: mocks.abandon,
-}));
+vi.mock("@/server/storage/blobs", { spy: true });
 vi.mock("@/server/mcp/auth", () => ({
   getMcpJwtSecret: () => "test-secret-test-secret-test-secret",
 }));
@@ -63,6 +61,10 @@ function fakeDb(db: AppDb, rows: object[][]) {
 }
 
 beforeEach(() => {
+  vi.mocked(reserveBlob).mockResolvedValue({ id: "blob", objectKey: "key" } as Awaited<
+    ReturnType<typeof reserveBlob>
+  >);
+  vi.mocked(abandonBlob).mockImplementation(mocks.abandon);
   vi.clearAllMocks();
   mocks.put.mockImplementation(async (_key: string, stream: Readable) => {
     for await (const chunk of stream) void chunk;

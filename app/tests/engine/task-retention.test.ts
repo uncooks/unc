@@ -156,13 +156,7 @@ vi.mock("@/server/runtime/commands", async (importOriginal) => {
   };
 });
 
-vi.mock("@/server/db/wave1-deletion", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/db/wave1-deletion")>();
-  return {
-    ...actual,
-    prepareTaskDocumentsForRetention: vi.fn(actual.prepareTaskDocumentsForRetention),
-  };
-});
+vi.mock("@/server/db/wave1-deletion", { spy: true });
 
 // Runs `beforeNext` once, ahead of the next scheduler transaction: a sweep's
 // per-document transaction follows its candidate read, so a write here lands

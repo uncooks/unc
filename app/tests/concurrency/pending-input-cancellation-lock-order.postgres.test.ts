@@ -1,6 +1,10 @@
+import * as runtimeConnection from "@/server/runtime/connection";
+import * as runtimeCommands from "@/server/runtime/commands";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
+import { currentRuntimeConnectionMock } from "../helpers/runtime-connection-mocks";
 import { scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
 import { insertCreatedDraft } from "../helpers/dev-task";
-import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import {
@@ -28,20 +32,9 @@ import {
   type PostgresSession,
 } from "../helpers/postgres";
 
-vi.mock("@/server/runtime/connection", async (original) => {
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(
-    await original<typeof import("@/server/runtime/connection")>(),
-  );
-});
-vi.mock("@/server/runtime/commands", async (original) => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  return {
-    ...(await original<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
-  };
-});
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 
 describePostgres("pending input cancellation lock order", () => {
   let env: PostgresTestEnv;
@@ -57,6 +50,15 @@ describePostgres("pending input cancellation lock order", () => {
     sender = await env.session("input sender");
     remover = await env.session("input removal");
   }, 180_000);
+  beforeEach(() => {
+    const runtimeFixture = currentRuntimeConnectionMock(runtimeConnection);
+    vi.mocked(runtimeConnection.isRuntimeConnected).mockReturnValue(true);
+    vi.mocked(runtimeConnection.runtimeHasCapability).mockReturnValue(false);
+    vi.mocked(runtimeConnection.authorityForRuntime).mockImplementation(
+      runtimeFixture.authorityForRuntime,
+    );
+    runtimeCommand.mockReset().mockImplementation(acceptRuntimeCommand);
+  });
   afterAll(async () => {
     await env.destroy();
   });

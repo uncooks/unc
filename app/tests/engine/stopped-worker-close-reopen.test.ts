@@ -21,9 +21,14 @@ import {
   runtimeSignalReceipts,
   tasks,
 } from "@/server/db/schema";
-import { authorityForRuntime } from "@/server/runtime/connection";
+import {
+  authorityForRuntime,
+  isRuntimeConnected,
+  runtimeHasCapability,
+} from "@/server/runtime/connection";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
+import * as runtimeCommands from "@/server/runtime/commands";
 import { handleRuntimeSignal } from "@/server/runtime/signals";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { mcpStopAgent } from "@/server/engine/plan";
@@ -50,7 +55,11 @@ import {
   seedIdleDreamTask,
   restDreamAgents,
 } from "../helpers/idle-dream-wake";
-import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
+import {
+  acceptRuntimeCommand,
+  checkedSpyOn,
+  runSendBoundary,
+} from "../helpers/runtime-command-mocks";
 import { identifiedRuntimeSignal, testSignalContext } from "../helpers/runtime-signal";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { ulid } from "ulid";
@@ -60,21 +69,15 @@ import { runDormancySweepForTask, type DormancySweepDeps } from "@/server/engine
 import { readTaskLifecycleState } from "@/server/engine/task-lifecycle-state";
 import { dreamDormancyDeps } from "../helpers/dream-review";
 
-vi.mock("@/server/runtime/connection", async (original) => {
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(
-    await original<typeof import("@/server/runtime/connection")>(),
-    { runtimeHasCapability: vi.fn(() => true) },
-  );
-});
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 
-vi.mock("@/server/runtime/commands", async (original) => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  return {
-    ...(await original<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
-  };
+beforeEach(() => {
+  vi.mocked(isRuntimeConnected).mockReturnValue(true);
+  vi.mocked(runtimeHasCapability).mockReturnValue(true);
+  vi.mocked(authorityForRuntime).mockImplementation((id) => sessionAuthority(id, `test:${id}`, 1));
+  runtimeCommand.mockReset().mockImplementation(acceptRuntimeCommand);
 });
 
 function verifyFixtureCheckout() {
@@ -97,10 +100,6 @@ describe("stopped-worker-close-reopen", () => {
   let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
   beforeEach(async () => {
     ({ db, pglite } = await createTestDatabase());
-    vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
-    vi.mocked(authorityForRuntime).mockImplementation((id) =>
-      sessionAuthority(id, `test:${id}`, 1),
-    );
   });
   afterEach(async () => {
     await flushBackgroundWork();
@@ -698,10 +697,6 @@ describe("dormancy-nudge-first", () => {
   beforeEach(async () => {
     ({ db, pglite } = await createTestDatabase());
     vi.mocked(sendRuntimeCommand).mockClear();
-    vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
-    vi.mocked(authorityForRuntime).mockImplementation((id) =>
-      sessionAuthority(id, `test:${id}`, 1),
-    );
   });
   afterEach(async () => {
     await flushBackgroundWork();

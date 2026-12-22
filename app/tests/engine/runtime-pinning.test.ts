@@ -27,63 +27,19 @@ import { RuntimeGitProvider } from "@/server/git/provider";
 import { FIXTURE_GIT_ROUTE, seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
 import { scaffoldTask, type ScaffoldOpts } from "../helpers/fixtures";
 import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
-import { runSendBoundary } from "../helpers/runtime-command-mocks";
+import { checkedSpyOn, runSendBoundary } from "../helpers/runtime-command-mocks";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 
-vi.mock("@/server/runtime/connection", async () => {
-  const actual = await vi.importActual<typeof import("@/server/runtime/connection")>(
-    "@/server/runtime/connection",
-  );
-  return {
-    ...actual,
-    isRuntimeConnected: vi.fn(() => true),
-    authorityForRuntime: vi.fn((runtimeId: string) => ({
-      runtimeId,
-      connectionId: "00000000-0000-4000-8000-000000000002",
-      activeConnectionSeq: 1,
-      assertHeld: () => Promise.resolve(),
-      runFenced: <T>(db: TestDb, fn: (tx: import("@/server/task-state/tx").Tx) => Promise<T>) =>
-        db.transaction(fn),
-    })),
-  };
-});
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
 
-vi.mock("@/server/runtime/commands", async () => {
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  const actual = await vi.importActual<typeof import("@/server/runtime/commands")>(
-    "@/server/runtime/commands",
-  );
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(
-      async (_runtimeId, _command, _timeoutMs, _authority, commandId, beforeDispatch) => {
-        await beforeDispatch?.();
-        return {
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck",
-          commandId: commandId ?? "test",
-          accepted: true,
-        };
-      },
-    ),
-  };
-});
+// Stub prompt assembly so these tests exercise runtime selection.
+vi.mock("@/server/engine/manager", { spy: true });
 
-// The manager respawn branch builds the manager's initial prompt via a dynamic
-// `import("@/server/engine/manager")`. Stub only that (heavy DB+file) call so
-// these tests exercise runtime SELECTION, not prompt assembly; every other
-// export stays real.
-vi.mock("@/server/engine/manager", async () => {
-  const actual =
-    await vi.importActual<typeof import("@/server/engine/manager")>("@/server/engine/manager");
-  return {
-    ...actual,
-    buildManagerContext: vi.fn(() => Promise.resolve("test-manager-context")),
-  };
-});
-
-import { isRuntimeConnected } from "@/server/runtime/connection";
+import { authorityForRuntime, isRuntimeConnected } from "@/server/runtime/connection";
+import { buildManagerContext } from "@/server/engine/manager";
+import * as runtimeCommands from "@/server/runtime/commands";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import {
   resolveTaskRuntime,
@@ -100,13 +56,22 @@ import { respawnAgent } from "@/server/engine/lifecycle";
 import { McpToolError } from "@/server/engine/delivery";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
+
 beforeEach(() => {
   process.env.VITEST = "true";
   process.env.MCP_SESSION_JWT_SECRET = "test-mcp-jwt-secret-min-16-chars!!";
   process.env.UNC_PUBLIC_URL = "http://127.0.0.1:3000";
   vi.mocked(isRuntimeConnected).mockReturnValue(true);
-  vi.mocked(sendRuntimeCommand).mockReset();
-  vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+  vi.mocked(authorityForRuntime).mockImplementation((runtimeId) => ({
+    runtimeId,
+    connectionId: "00000000-0000-4000-8000-000000000002",
+    activeConnectionSeq: 1,
+    assertHeld: () => Promise.resolve(),
+    runFenced: (db, fn) => db.transaction(fn),
+  }));
+  vi.mocked(buildManagerContext).mockResolvedValue("test-manager-context");
+  runtimeCommand.mockReset().mockImplementation(async (...args) => {
     await runSendBoundary(args);
     return {
       v: RUNTIME_PROTOCOL_VERSION,

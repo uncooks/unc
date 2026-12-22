@@ -66,40 +66,20 @@ import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 import type { TestDb } from "../helpers/db";
 
-const runtimeAuthority = vi.hoisted(() => ({
+const runtimeAuthority = {
   current: null as import("@/server/runtime/session-authority").SessionAuthority | null,
-}));
+};
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => {
-  const { acceptCommandWithAck, checkedCommandWithAckMock } =
-    await import("../helpers/runtime-command-mocks");
-  return {
-    ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
-    authorityForRuntime: vi.fn((id: string) =>
-      runtimeAuthority.current?.runtimeId === id ? runtimeAuthority.current : null,
-    ),
-    isRuntimeConnected: vi.fn(() => true),
-    runtimeHasCapability: vi.fn(() => true),
-    sendCommandWithAck: checkedCommandWithAckMock(acceptCommandWithAck),
-    DEFAULT_COMMAND_TIMEOUT_MS: 5000,
-  };
-});
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
 
-vi.mock("@/server/runtime/commands", async () => {
-  const actual = await vi.importActual<typeof import("@/server/runtime/commands")>(
-    "@/server/runtime/commands",
-  );
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
-  };
-});
-
+import * as runtimeConnection from "@/server/runtime/connection";
+import * as runtimeCommands from "@/server/runtime/commands";
 import {
+  authorityForRuntime,
   isRuntimeConnected,
   markRuntimeUnready,
+  runtimeHasCapability,
   type LocalReadySession,
 } from "@/server/runtime/connection";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
@@ -107,7 +87,12 @@ import { respawnAgent } from "@/server/engine/lifecycle";
 import { resultAttemptReviewHeadSha } from "@/server/engine/validation-review-checkout";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/commands";
-import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
+import {
+  acceptCommandWithAck,
+  acceptRuntimeCommand,
+  checkedSpyOn,
+  runSendBoundary,
+} from "../helpers/runtime-command-mocks";
 import {
   answerResultProbe,
   connectResultProbeRuntime,
@@ -157,6 +142,9 @@ import {
 import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 import { recomputeTaskEntityFields } from "@/server/task-state/entity-recompute";
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
+
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
+const commandWithAck = checkedSpyOn(runtimeConnection, "sendCommandWithAck");
 
 /** The live `finding_decision` attention input the status dot reads. */
 async function findingDecisionNeeded(db: TestDb, taskId: string): Promise<boolean | undefined> {
@@ -251,8 +239,13 @@ beforeEach(async () => {
   await mockFixtureGitProbe();
   process.env.VITEST = "true";
   runtimeAuthority.current = null;
+  vi.mocked(authorityForRuntime).mockImplementation((id) =>
+    runtimeAuthority.current?.runtimeId === id ? runtimeAuthority.current : null,
+  );
   vi.mocked(isRuntimeConnected).mockReturnValue(true);
-  vi.mocked(sendRuntimeCommand).mockImplementation(answerResultProbe(acceptRuntimeCommand));
+  vi.mocked(runtimeHasCapability).mockReturnValue(true);
+  commandWithAck.mockReset().mockImplementation(acceptCommandWithAck);
+  runtimeCommand.mockReset().mockImplementation(answerResultProbe(acceptRuntimeCommand));
 });
 
 afterEach(() => {

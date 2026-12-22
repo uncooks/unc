@@ -1,3 +1,6 @@
+import * as runtimeConnection from "@/server/runtime/connection";
+import * as runtimeCommands from "@/server/runtime/commands";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { storeTestBlob } from "../helpers/upload-storage";
 import { seedTaskOwners } from "../helpers/fixtures";
@@ -14,49 +17,40 @@ import { createTestRuntime } from "../helpers/runtime-fixtures";
 
 const ackMode = vi.hoisted(() => ({ value: "valid" as "valid" | "missing" | "duplicate" }));
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
-  isRuntimeConnected: vi.fn(() => true),
-  runtimeHasCapability: vi.fn(() => true),
-  authorityForRuntime: vi.fn(() => null),
-}));
-
-vi.mock("@/server/runtime/commands", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(async (...args) => {
-      const ack = await acceptRuntimeCommand(...args);
-      const command = args[1];
-      if (command.type !== "AttachUploads") return ack;
-      const valid = command.files.map((file) => ({
-        uploadId: file.uploadId,
-        path: `/repos/agents/${command.agentId}/${command.projectSlug}/upload/${String(command.taskNumber)}/${file.uploadId}/${file.filename}`,
-      }));
-      return {
-        ...ack,
-        result: {
-          files:
-            ackMode.value === "missing"
-              ? valid.slice(0, -1)
-              : ackMode.value === "duplicate"
-                ? [valid[0], valid[0]]
-                : valid,
-        },
-      };
-    }),
-  };
-});
-
 import { sendRuntimeCommand } from "@/server/runtime/commands";
+
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 
 const UPLOAD_A = "550e8400-e29b-41d4-a716-4466554400a1";
 const UPLOAD_B = "550e8400-e29b-41d4-a716-4466554400b2";
 const INCARNATION = "00000000-0000-4000-8000-000000000044";
 
 beforeEach(() => {
+  vi.mocked(runtimeConnection.isRuntimeConnected).mockReturnValue(true);
+  vi.mocked(runtimeConnection.runtimeHasCapability).mockReturnValue(true);
+  vi.mocked(runtimeConnection.authorityForRuntime).mockReturnValue(null);
+  runtimeCommand.mockReset().mockImplementation(async (...args) => {
+    const ack = await acceptRuntimeCommand(...args);
+    const command = args[1];
+    if (command.type !== "AttachUploads") return ack;
+    const valid = command.files.map((file) => ({
+      uploadId: file.uploadId,
+      path: `/repos/agents/${command.agentId}/${command.projectSlug}/upload/${String(command.taskNumber)}/${file.uploadId}/${file.filename}`,
+    }));
+    return {
+      ...ack,
+      result: {
+        files:
+          ackMode.value === "missing"
+            ? valid.slice(0, -1)
+            : ackMode.value === "duplicate"
+              ? [valid[0], valid[0]]
+              : valid,
+      },
+    };
+  });
   vi.clearAllMocks();
   ackMode.value = "valid";
 });

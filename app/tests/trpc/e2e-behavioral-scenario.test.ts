@@ -20,7 +20,9 @@ import {
 } from "@/server/engine/results/publication-e2e-hold";
 import { runConversationRetention } from "@/server/engine/retention/conversation-retention";
 import { resumeRetryParkedAgent } from "@/server/engine/scheduled-dispatch";
+import * as runtimeCommands from "@/server/runtime/commands";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
+import * as runtimeConnection from "@/server/runtime/connection";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { readSchedulerRetryResumeCandidates, runRuntimeRetryPass } from "@/server/scheduler/tick";
 import { startSchedulerWorker } from "@/server/scheduler/worker";
@@ -41,25 +43,19 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { signUpAndCreateOrganization } from "../helpers/fixtures";
 import { seedIdleDreamTask } from "../helpers/idle-dream-wake";
-import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
+import {
+  acceptRuntimeCommand,
+  checkedSpyOn,
+  runSendBoundary,
+} from "../helpers/runtime-command-mocks";
 import { seedSchedulerRuntime } from "../helpers/scheduler-foundation";
 import { projectGitEnvelope as envelopeForProject } from "../helpers/secrets";
+import { currentRuntimeConnectionMock } from "../helpers/runtime-connection-mocks";
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => {
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(
-    await importOriginal<typeof import("@/server/runtime/connection")>(),
-  );
-});
-
-vi.mock("@/server/runtime/commands", async (importOriginal) => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  return {
-    ...(await importOriginal<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
-  };
-});
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
+const runtimeFixture = currentRuntimeConnectionMock(runtimeConnection);
 
 type Caller = ReturnType<typeof appRouter.createCaller>;
 type SeedInput = inferRouterInputs<AppRouter>["e2e"]["seedBehavioralScenario"];
@@ -113,6 +109,12 @@ describe("e2e behavioral scenario fixtures", () => {
   let foreignAccountId: string;
 
   beforeAll(async () => {
+    vi.mocked(runtimeConnection.authorityForRuntime).mockImplementation(
+      runtimeFixture.authorityForRuntime,
+    );
+    vi.mocked(runtimeConnection.isRuntimeConnected).mockReturnValue(true);
+    vi.mocked(runtimeConnection.runtimeHasCapability).mockReturnValue(false);
+    runtimeCommand.mockImplementation(acceptRuntimeCommand);
     ({ db, pglite } = await createTestDatabase());
     const auth = await getAuth();
     const mine = await signUpAndCreateOrganization({

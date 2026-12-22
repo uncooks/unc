@@ -35,7 +35,12 @@ import { handleRuntimeSignal } from "@/server/runtime/signals";
 import { maybeQueueIncompleteTodosNudge } from "@/server/engine/incomplete-todos-nudge";
 import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
-import { authorityForRuntime } from "@/server/runtime/connection";
+import {
+  authorityForRuntime,
+  isRuntimeConnected,
+  runtimeHasCapability,
+} from "@/server/runtime/connection";
+import * as runtimeCommands from "@/server/runtime/commands";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { RuntimeCloseAbortedError } from "@/server/runtime/close-aborted-error";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
@@ -87,23 +92,22 @@ import {
   reportDreamSpawned,
   reportDreamIdle,
 } from "../helpers/idle-dream-wake";
-import { runSendBoundary, acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
+import {
+  runSendBoundary,
+  acceptRuntimeCommand,
+  checkedSpyOn,
+} from "../helpers/runtime-command-mocks";
 import { answerResultProbe, connectResultProbeRuntime } from "../helpers/result-probe-runtime";
 
-vi.mock("@/server/runtime/connection", async (original) => {
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(
-    await original<typeof import("@/server/runtime/connection")>(),
-    { runtimeHasCapability: vi.fn(() => true) },
-  );
-});
-vi.mock("@/server/runtime/commands", async (original) => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  return {
-    ...(await original<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
-  };
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
+
+beforeEach(() => {
+  vi.mocked(isRuntimeConnected).mockReturnValue(true);
+  vi.mocked(runtimeHasCapability).mockReturnValue(true);
+  vi.mocked(authorityForRuntime).mockImplementation((id) => sessionAuthority(id, `test:${id}`, 1));
+  runtimeCommand.mockReset().mockImplementation(acceptRuntimeCommand);
 });
 
 async function runWakeStages(db: AppDb, agentId?: number) {
@@ -160,14 +164,6 @@ describePostgres("rested stop_agent dream queue serialization", () => {
     setTestDb(null);
     await env.destroy();
   });
-  beforeEach(() => {
-    vi.mocked(sendRuntimeCommand).mockClear();
-    vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
-    vi.mocked(authorityForRuntime).mockImplementation((id) =>
-      sessionAuthority(id, `test:${id}`, 1),
-    );
-  });
-
   it("a dream dispatcher racing stop_agent retains the admitted prompt", async () => {
     const s = await seedIdleDreamTask(seed.db);
     if (!s.worker) throw new Error("missing worker");
@@ -449,10 +445,6 @@ describePostgres("deferred forks acquire runtime capacity before task locks", ()
   });
   beforeEach(() => {
     liveSources.clear();
-    vi.mocked(sendRuntimeCommand).mockClear();
-    vi.mocked(authorityForRuntime).mockImplementation((id) =>
-      sessionAuthority(id, `test:${id}`, 1),
-    );
     vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
       const command = args[1];
       if (command.type !== "SpawnAgent" || !command.forkFrom) return acceptRuntimeCommand(...args);
@@ -987,14 +979,6 @@ describePostgres("settlement notice reaches a resting coordinator before its rev
       writeSqlBudgetSection(out, "rested-review-settlement", restedReviewSettlementMarkdown(rows));
     }
   });
-  beforeEach(() => {
-    vi.mocked(sendRuntimeCommand).mockClear();
-    vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
-    vi.mocked(authorityForRuntime).mockImplementation((id) =>
-      sessionAuthority(id, `test:${id}`, 1),
-    );
-  });
-
   async function coordinatorSignal(agentId: number, state: object) {
     const agent = await dreamAgent(seed.db, agentId);
     if (!agent.runtimeId || !agent.turnIncarnationId) throw new Error("missing incarnation");
@@ -1253,14 +1237,6 @@ describePostgres("goal child writers take no goal row lock", () => {
     setTestDb(null);
     await env.destroy();
   });
-  beforeEach(() => {
-    vi.mocked(sendRuntimeCommand).mockClear();
-    vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
-    vi.mocked(authorityForRuntime).mockImplementation((id) =>
-      sessionAuthority(id, `test:${id}`, 1),
-    );
-  });
-
   async function adoptGoal(db: AppDb, child: ScaffoldResult): Promise<string> {
     const goal = await scaffoldTask(db, {
       accountId: child.accountId,
@@ -1419,14 +1395,6 @@ describePostgres("a late idle signal on a closed task queues no incomplete-todos
     setTestDb(null);
     await env.destroy();
   });
-  beforeEach(() => {
-    vi.mocked(sendRuntimeCommand).mockClear();
-    vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
-    vi.mocked(authorityForRuntime).mockImplementation((id) =>
-      sessionAuthority(id, `test:${id}`, 1),
-    );
-  });
-
   /** An idle coordinator with an open todo whose itemless optional Result auto-accepts. */
   async function seedAutoAcceptingCoordinator() {
     const s = await seedIdleDreamTask(seed.db, { withWorker: false });

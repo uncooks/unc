@@ -1,3 +1,5 @@
+import { currentRuntimeConnectionMock } from "../helpers/runtime-connection-mocks";
+import * as runtimeConnection from "@/server/runtime/connection";
 import * as runtimeCommands from "@/server/runtime/commands";
 import { checkedSpyOn, acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
 import { storeTestBlob } from "../helpers/upload-storage";
@@ -16,14 +18,11 @@ import { answerQuestionAsUser } from "@/server/engine/todos";
 // running a real WebSocket server, and mock `sendRuntimeCommand` so we can
 // assert AttachUploads is sent without needing a runtime to receive it.
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/runtime/connection")>();
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(actual, { isRuntimeConnected: vi.fn(() => false) });
-});
-
 import { isRuntimeConnected } from "@/server/runtime/connection";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
+
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
 
 // ——— Setup ———
 
@@ -34,6 +33,12 @@ beforeAll(() => {
 });
 
 beforeEach(() => {
+  const runtimeFixture = currentRuntimeConnectionMock(runtimeConnection);
+  vi.mocked(runtimeConnection.isRuntimeConnected).mockReturnValue(false);
+  vi.mocked(runtimeConnection.runtimeHasCapability).mockReturnValue(false);
+  vi.mocked(runtimeConnection.authorityForRuntime).mockImplementation(
+    runtimeFixture.authorityForRuntime,
+  );
   checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(acceptRuntimeCommand);
   vi.clearAllMocks();
 });

@@ -24,19 +24,21 @@ import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 import { consumeDeliveredInput } from "@/server/engine/pending-input-outbox";
 import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
+import { currentRuntimeConnectionMock } from "../helpers/runtime-connection-mocks";
 
 const DRAIN_INCARNATION_ID = "00000000-0000-4000-8000-000000000121";
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => {
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(
-    await importOriginal<typeof import("@/server/runtime/connection")>(),
-  );
-});
+vi.mock("@/server/runtime/connection", { spy: true });
+const runtimeFixture = currentRuntimeConnectionMock(connectionModule);
 
 beforeEach(() => {
   process.env.VITEST = "true";
   vi.clearAllMocks();
+  vi.mocked(connectionModule.isRuntimeConnected).mockReturnValue(true);
+  vi.mocked(connectionModule.runtimeHasCapability).mockReturnValue(false);
+  vi.mocked(connectionModule.authorityForRuntime).mockImplementation(
+    runtimeFixture.authorityForRuntime,
+  );
 });
 
 describe("pending input triggering event id", () => {

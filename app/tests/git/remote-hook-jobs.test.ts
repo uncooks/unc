@@ -29,6 +29,7 @@ import {
 } from "@/server/git/remote-hook-dispatch";
 import { patSecretTimestamp } from "@/server/git/pat-storage";
 import { repositoryCoordinates } from "@/server/git/repo-url";
+import { requireRemoteSelection } from "@/server/git/remote-connection";
 import { putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { clearExternalFailureCause, withExternalCause } from "@/server/external-failure";
 import "@/server/git/forge-retry";
@@ -68,10 +69,7 @@ import { must } from "../helpers/assert";
 import { provisionTestAccountKeys, sealTestSecret, unverifiedPat } from "../helpers/secrets";
 
 const mocks = vi.hoisted(() => ({ select: vi.fn() }));
-vi.mock("@/server/git/remote-connection", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/git/remote-connection")>()),
-  requireRemoteSelection: mocks.select,
-}));
+vi.mock("@/server/git/remote-connection", { spy: true });
 
 const past = new Date(Date.now() - 3_600_000);
 const owner = { accountId: "account", projectId: "project" };
@@ -127,6 +125,7 @@ beforeEach(async () => {
   mocks.select.mockResolvedValue({
     anchor: { ...witness, kind: "pat" },
   });
+  vi.mocked(requireRemoteSelection).mockImplementation(mocks.select);
 });
 afterEach(async () => {
   vi.unstubAllEnvs();

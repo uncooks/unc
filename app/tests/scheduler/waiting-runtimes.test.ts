@@ -1,3 +1,7 @@
+import * as runtimeConnection from "@/server/runtime/connection";
+import * as runtimeCommands from "@/server/runtime/commands";
+import { checkedSpyOn } from "../helpers/runtime-command-mocks";
+import { acceptRuntimeCommandWithProcessEvidence } from "../helpers/runtime-command-lifecycle";
 import { agents, runtimes, schedulerWakeups } from "@/server/db/schema";
 import { IDLE_AGENT_PROCESS_TTL_MS, isReversibleIdleRest } from "@/server/engine/idle-agent-park";
 import { sessionAuthority } from "@/server/runtime/session-authority";
@@ -12,31 +16,21 @@ import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers
 import { scaffoldTask } from "../helpers/fixtures";
 import { NOW, at, seedSchedulerRuntime } from "../helpers/scheduler-foundation";
 
-vi.mock("@/server/runtime/connection", async (original) => {
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(
-    await original<typeof import("@/server/runtime/connection")>(),
-    {
-      authorityForRuntime: vi.fn((id: string) => sessionAuthority(id, `${id}-connection`, 1)),
-    },
-  );
-});
-vi.mock("@/server/runtime/commands", async (original) => {
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  const { acceptRuntimeCommandWithProcessEvidence } =
-    await import("../helpers/runtime-command-lifecycle");
-  return {
-    ...(await original<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(
-      (...args: Parameters<typeof import("@/server/runtime/commands").sendRuntimeCommand>) =>
-        acceptRuntimeCommandWithProcessEvidence(db, ...args),
-    ),
-  };
-});
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 
 let db: TestDb;
 let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
 beforeEach(async () => {
+  vi.mocked(runtimeConnection.isRuntimeConnected).mockReturnValue(true);
+  vi.mocked(runtimeConnection.runtimeHasCapability).mockReturnValue(false);
+  vi.mocked(runtimeConnection.authorityForRuntime).mockImplementation((id) =>
+    sessionAuthority(id, `${id}-connection`, 1),
+  );
+  runtimeCommand
+    .mockReset()
+    .mockImplementation((...args) => acceptRuntimeCommandWithProcessEvidence(db, ...args));
   ({ db, pglite } = await createTestDatabase());
   vi.stubEnv("WORKTREE_SWEEP_DISABLED", "true");
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });

@@ -1,3 +1,4 @@
+import * as runtimeConnection from "@/server/runtime/connection";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 /**
  * Telling a runtime that nobody is watching an agent's PTY.
@@ -30,7 +31,9 @@ import {
   TEST_SPAWN_INCARNATION_ID,
   testSignalContext,
 } from "../helpers/runtime-signal";
-import { runSendBoundary } from "../helpers/runtime-command-mocks";
+import { checkedCommandWithAckMock, runSendBoundary } from "../helpers/runtime-command-mocks";
+
+vi.mock("@/server/runtime/connection", { spy: true });
 
 const dispatched: { type: string; agentId?: string; rows?: number; cols?: number }[] = [];
 /** What the runtime under test advertises, per case. */
@@ -42,42 +45,6 @@ const beforeSend = {
     /* no hook installed */
   },
 };
-
-vi.mock("@/server/runtime/connection", async () => {
-  const { checkedCommandWithAckMock } = await import("../helpers/runtime-command-mocks");
-  const actual = await vi.importActual<typeof import("@/server/runtime/connection")>(
-    "@/server/runtime/connection",
-  );
-  return {
-    ...actual,
-    isRuntimeConnected: vi.fn(() => runtimeConnected.value),
-    sendCommandWithAck: checkedCommandWithAckMock(
-      async (...args: Parameters<typeof actual.sendCommandWithAck>) => {
-        beforeSend.fn();
-        await runSendBoundary(args, () => {
-          const command = args[1].command as {
-            type: string;
-            agentId?: string;
-            rows?: number;
-            cols?: number;
-          };
-          dispatched.push({
-            type: command.type,
-            agentId: command.agentId,
-            rows: command.rows,
-            cols: command.cols,
-          });
-        });
-        return {
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck",
-          commandId: "pty-geometry-test",
-          accepted: true,
-        };
-      },
-    ),
-  };
-});
 
 const { handleRuntimeSignal } = await import("@/server/runtime/signals");
 const { dropOrphanPtyViewers } = await import("@/server/runtime/commands");
@@ -115,6 +82,36 @@ function healTargetFor(agentId: number, runtimeId: string) {
 }
 
 beforeEach(async () => {
+  vi.mocked(runtimeConnection.isRuntimeConnected).mockImplementation(() => runtimeConnected.value);
+  vi.mocked(runtimeConnection.sendCommandWithAck)
+    .mockReset()
+    .mockImplementation(
+      checkedCommandWithAckMock(
+        async (...args: Parameters<typeof runtimeConnection.sendCommandWithAck>) => {
+          beforeSend.fn();
+          await runSendBoundary(args, () => {
+            const command = args[1].command as {
+              type: string;
+              agentId?: string;
+              rows?: number;
+              cols?: number;
+            };
+            dispatched.push({
+              type: command.type,
+              agentId: command.agentId,
+              rows: command.rows,
+              cols: command.cols,
+            });
+          });
+          return {
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId: "pty-geometry-test",
+            accepted: true,
+          };
+        },
+      ),
+    );
   dispatched.length = 0;
   runtimeConnected.value = true;
   beforeSend.fn = () => {

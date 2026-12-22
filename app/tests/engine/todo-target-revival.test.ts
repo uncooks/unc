@@ -7,7 +7,11 @@ import {
 import { flushBackgroundWork } from "@/server/engine/background";
 import { connectTestRuntime, setRuntimeStateStream } from "../helpers/runtime-fixtures";
 import { sessionAuthority } from "@/server/runtime/session-authority";
-import { authorityForRuntime } from "@/server/runtime/connection";
+import {
+  authorityForRuntime,
+  isRuntimeConnected,
+  runtimeHasCapability,
+} from "@/server/runtime/connection";
 import { handleRuntimeSignal } from "@/server/runtime/signals";
 import {
   identifiedRuntimeSignal,
@@ -53,12 +57,7 @@ import { buildMcpSession, scaffoldTask, type ScaffoldResult } from "../helpers/f
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
-  isRuntimeConnected: vi.fn(() => true),
-  authorityForRuntime: vi.fn(() => null),
-  runtimeHasCapability: vi.fn(() => true),
-}));
+vi.mock("@/server/runtime/connection", { spy: true });
 
 vi.mock("@/server/runtime/commands", async () => {
   const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
@@ -89,6 +88,9 @@ beforeEach(() => {
   process.env.VITEST = "true";
   process.env.MCP_SESSION_JWT_SECRET = "test-mcp-jwt-secret-min-16-chars!!";
   process.env.UNC_PUBLIC_URL = "http://127.0.0.1:3000";
+  vi.mocked(isRuntimeConnected).mockReturnValue(true);
+  vi.mocked(authorityForRuntime).mockReturnValue(null);
+  vi.mocked(runtimeHasCapability).mockReturnValue(true);
   vi.mocked(sendRuntimeCommand).mockReset();
   vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
   vi.mocked(deliverOrQueueToAgent).mockReset();

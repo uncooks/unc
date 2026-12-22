@@ -1,3 +1,7 @@
+import { checkedSpyOn } from "../helpers/runtime-command-mocks";
+import { currentRuntimeConnectionMock } from "../helpers/runtime-connection-mocks";
+import * as runtimeConnection from "@/server/runtime/connection";
+import * as runtimeCommands from "@/server/runtime/commands";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
 import {
@@ -48,42 +52,9 @@ const hooks = vi.hoisted(() => ({
   runtimeAuthority: false,
 }));
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/runtime/connection")>();
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  const mock = currentRuntimeConnectionMock(actual);
-  return {
-    ...mock,
-    authorityForRuntime: vi.fn((runtimeId: string) =>
-      hooks.runtimeAuthority ? mock.authorityForRuntime(runtimeId) : null,
-    ),
-    runtimeHasCapability: vi.fn(
-      (_runtimeId: string, capability: string) =>
-        hooks.runtimeAuthority && capability === "mcp-stdio-v1",
-    ),
-  };
-});
-
-vi.mock("@/server/runtime/commands", async () => {
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  const actual = await vi.importActual<typeof import("@/server/runtime/commands")>(
-    "@/server/runtime/commands",
-  );
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(
-      async (...args: Parameters<typeof actual.sendRuntimeCommand>) => {
-        await args[5]?.();
-        return {
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck",
-          commandId: crypto.randomUUID(),
-          accepted: true,
-        };
-      },
-    ),
-  };
-});
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 
 // Spy on the actual export so cached cyclic imports observe the same fault-injection seam.
 vi.mock("@/server/engine/document-manifest", async (original) => {
@@ -199,6 +170,23 @@ async function makeAgentLive(db: TestDb, agentId: number, runtimeId: string): Pr
 }
 
 beforeEach(() => {
+  const runtimeFixture = currentRuntimeConnectionMock(runtimeConnection);
+  vi.mocked(runtimeConnection.isRuntimeConnected).mockReturnValue(true);
+  vi.mocked(runtimeConnection.authorityForRuntime).mockImplementation((id) =>
+    hooks.runtimeAuthority ? runtimeFixture.authorityForRuntime(id) : null,
+  );
+  vi.mocked(runtimeConnection.runtimeHasCapability).mockImplementation(
+    (_id, capability) => hooks.runtimeAuthority && capability === "mcp-stdio-v1",
+  );
+  runtimeCommand.mockReset().mockImplementation(async (...args) => {
+    await args[5]?.();
+    return {
+      v: RUNTIME_PROTOCOL_VERSION,
+      kind: "commandAck",
+      commandId: crypto.randomUUID(),
+      accepted: true,
+    };
+  });
   vi.mocked(settleForkAgentSpawn).mockResolvedValue("spawned");
   process.env.VITEST = "true";
   vi.clearAllMocks();

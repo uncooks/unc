@@ -17,43 +17,31 @@ import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask, buildMcpSession, createValidatorTopology } from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { seedIdleDreamTask, dreamAgent } from "../helpers/idle-dream-wake";
-import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
+import { currentRuntimeConnectionMock } from "../helpers/runtime-connection-mocks";
 import { TEST_EXECUTION_IDENTITY } from "../helpers/runtime-signal";
 
-vi.mock("@/server/runtime/connection", async () => {
-  const actual = await vi.importActual<typeof import("@/server/runtime/connection")>(
-    "@/server/runtime/connection",
-  );
-  return {
-    ...(await import("../helpers/runtime-connection-mocks")).currentRuntimeConnectionMock(actual),
-    runtimeHasCapability: vi.fn(() => true),
-  };
-});
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
 
-vi.mock("@/server/runtime/commands", async () => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  const actual = await vi.importActual<typeof import("@/server/runtime/commands")>(
-    "@/server/runtime/commands",
-  );
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
-  };
-});
-
-import { isRuntimeConnected } from "@/server/runtime/connection";
+import * as runtimeConnection from "@/server/runtime/connection";
+import * as runtimeCommands from "@/server/runtime/commands";
 import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/commands";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { mcpStopAgent } from "@/server/engine/plan";
 
-const connectedMock = vi.mocked(isRuntimeConnected);
+const connectedMock = vi.mocked(runtimeConnection.isRuntimeConnected);
+const runtimeFixture = currentRuntimeConnectionMock(runtimeConnection);
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 
 beforeEach(() => {
   process.env.VITEST = "true";
   connectedMock.mockReturnValue(true);
-  vi.mocked(sendRuntimeCommand).mockReset();
-  vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
+  vi.mocked(runtimeConnection.authorityForRuntime).mockImplementation(
+    runtimeFixture.authorityForRuntime,
+  );
+  vi.mocked(runtimeConnection.runtimeHasCapability).mockReturnValue(true);
+  runtimeCommand.mockReset().mockImplementation(acceptRuntimeCommand);
 });
 
 describe("stop_agent on a dead worker", () => {

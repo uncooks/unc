@@ -85,6 +85,9 @@ import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import { repairReleasedResultPublications } from "@/server/engine/results/publication-request";
 import { withNotificationPublicationTransaction } from "@/server/notifications/notifications";
+import * as runtimeConnection from "@/server/runtime/connection";
+import { checkedSpyOn, runSendBoundary } from "../helpers/runtime-command-mocks";
+import { currentRuntimeConnectionMock } from "../helpers/runtime-connection-mocks";
 import {
   reopenFindingWithOwnerComment,
   seedSettledRoundFinding,
@@ -113,33 +116,7 @@ vi.mock("@/server/engine/results/publication-request", async (importOriginal) =>
   };
 });
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => {
-  const { checkedCommandWithAckMock } = await import("../helpers/runtime-command-mocks");
-  const actual = await importOriginal<typeof import("@/server/runtime/connection")>();
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  const mock = currentRuntimeConnectionMock(actual);
-  return {
-    ...mock,
-    authorityForRuntime: vi.fn((runtimeId: string) =>
-      manifestHooks.runtimeAuthority ? mock.authorityForRuntime(runtimeId) : null,
-    ),
-    sendCommandWithAck: checkedCommandWithAckMock(
-      async (...args: Parameters<typeof actual.sendCommandWithAck>) => {
-        if (!manifestHooks.acceptCommands) return actual.sendCommandWithAck(...args);
-        const beforeDispatch = args[5];
-        const dispatchFence = args[6];
-        await beforeDispatch?.();
-        if (dispatchFence) await dispatchFence(() => undefined);
-        return {
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck" as const,
-          commandId: args[1].commandId,
-          accepted: true,
-        };
-      },
-    ),
-  };
-});
+vi.mock("@/server/runtime/connection", { spy: true });
 
 // Spy on the actual export so cached cyclic imports observe the same fault-injection seam.
 vi.mock("@/server/engine/document-manifest", async (importOriginal) => {
@@ -173,11 +150,31 @@ import { isVisibleAtVerbosity } from "@/lib/transcript-verbosity";
 import { mapUiEventWiresToTranscriptEvents } from "@/lib/chat-transcript-projection";
 
 const MANIFEST_INCARNATION = "50000000-0000-4000-8000-000000000002";
+const runtimeConnectionFixture = currentRuntimeConnectionMock(runtimeConnection);
+const realConnection = await vi.importActual<typeof runtimeConnection>(
+  "@/server/runtime/connection",
+);
+const commandWithAck = checkedSpyOn(runtimeConnection, "sendCommandWithAck");
 
 beforeEach(() => {
   manifestHooks.beforeMaterialize = null;
   manifestHooks.runtimeAuthority = false;
   manifestHooks.acceptCommands = false;
+  vi.mocked(runtimeConnection.isRuntimeConnected).mockReturnValue(true);
+  vi.mocked(runtimeConnection.runtimeHasCapability).mockReturnValue(false);
+  vi.mocked(runtimeConnection.authorityForRuntime).mockImplementation((runtimeId) =>
+    manifestHooks.runtimeAuthority ? runtimeConnectionFixture.authorityForRuntime(runtimeId) : null,
+  );
+  commandWithAck.mockReset().mockImplementation(async (...args) => {
+    if (!manifestHooks.acceptCommands) return realConnection.sendCommandWithAck(...args);
+    await runSendBoundary(args);
+    return {
+      v: RUNTIME_PROTOCOL_VERSION,
+      kind: "commandAck",
+      commandId: args[1].commandId,
+      accepted: true,
+    };
+  });
 });
 
 function slug(name: string): string {

@@ -5,6 +5,12 @@ import {
   projects,
 } from "@/server/db/schema";
 import * as commands from "@/server/runtime/commands";
+import {
+  authorityForRuntime,
+  isRuntimeConnected,
+  runtimeHasCapability,
+  sendCommandWithAck,
+} from "@/server/runtime/connection";
 import { checkedSpyOn, runSendBoundary, wireEnvelopeOf } from "../helpers/runtime-command-mocks";
 import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
 import { GITHUB_APP_OPERATION_PERMISSIONS } from "@/server/git/github-app/operation-permissions";
@@ -34,20 +40,7 @@ const runtimeMocks = await vi.hoisted(async () => {
   };
 });
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/runtime/connection")>();
-  return {
-    ...actual,
-    authorityForRuntime: vi.fn((runtimeId: string) =>
-      runtimeMocks.authority?.runtimeId === runtimeId ? runtimeMocks.authority : null,
-    ),
-    isRuntimeConnected: vi.fn(
-      (runtimeId: string) => runtimeMocks.authority?.runtimeId === runtimeId,
-    ),
-    sendCommandWithAck: runtimeMocks.sendCommandWithAck,
-    runtimeHasCapability: vi.fn(() => true),
-  };
-});
+vi.mock("@/server/runtime/connection", { spy: true });
 
 vi.mock("@/server/mcp/auth", () => ({
   signMcpJwt: vi.fn(() => Promise.resolve("runtime-wake-test-jwt")),
@@ -93,6 +86,14 @@ afterAll(async () => {
 beforeEach(() => {
   runtimeMocks.authority = null;
   runtimeMocks.sendCommandWithAck.mockReset();
+  vi.mocked(authorityForRuntime).mockImplementation((runtimeId) =>
+    runtimeMocks.authority?.runtimeId === runtimeId ? runtimeMocks.authority : null,
+  );
+  vi.mocked(isRuntimeConnected).mockImplementation(
+    (runtimeId) => runtimeMocks.authority?.runtimeId === runtimeId,
+  );
+  vi.mocked(sendCommandWithAck).mockImplementation(runtimeMocks.sendCommandWithAck);
+  vi.mocked(runtimeHasCapability).mockReturnValue(true);
   // Keep the forge result independent of the SpawnAgent socket send under test.
   const forgeProbe = vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(function (
     this: RuntimeGitProvider,

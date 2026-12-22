@@ -20,7 +20,7 @@ import { must } from "../helpers/assert";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
   taskStates,
@@ -72,7 +72,9 @@ import { GOALIE_LIVE_AGENT_CAP, liveGoalAgentIds } from "@/server/engine/goal-va
 import { registerValidatorTools } from "@/server/mcp/tools/validator";
 import { errText, okJson, type RunTool } from "@/server/mcp/register-tools";
 import { recordGoalChildBranchHead } from "@/server/engine/results/goal-branch-head";
-import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
+import { isRuntimeConnected, resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
+import type * as runtimeConnection from "@/server/runtime/connection";
+import * as runtimeCommands from "@/server/runtime/commands";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import {
@@ -107,23 +109,26 @@ import {
 } from "@/server/engine/results/memory-application";
 import * as memoryMaterialization from "@/server/engine/memory/conflict-materialization";
 import { decideOpenFindingsAsCoordinator } from "../helpers/validation-v2-schema";
-import { connectResultProbeRuntime } from "../helpers/result-probe-runtime";
+import {
+  answerResultProbe,
+  connectResultProbeRuntime,
+  resultProbeConnected,
+} from "../helpers/result-probe-runtime";
+import { checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/runtime/connection")>();
-  const { resultProbeConnected } = await import("../helpers/result-probe-runtime");
-  return { ...actual, isRuntimeConnected: resultProbeConnected(actual.isRuntimeConnected) };
-});
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
 
-vi.mock("@/server/runtime/commands", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
-  const { answerResultProbe } = await import("../helpers/result-probe-runtime");
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(answerResultProbe(actual.sendRuntimeCommand)),
-  };
+beforeAll(async () => {
+  const connection = await vi.importActual<typeof runtimeConnection>("@/server/runtime/connection");
+  const commands = await vi.importActual<typeof runtimeCommands>("@/server/runtime/commands");
+  vi.mocked(isRuntimeConnected).mockImplementation(
+    resultProbeConnected(connection.isRuntimeConnected),
+  );
+  checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(
+    answerResultProbe(commands.sendRuntimeCommand),
+  );
 });
 
 /** Record a coordinator commit; the coordinator's runtime is connected to submit it. */

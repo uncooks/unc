@@ -22,41 +22,32 @@ import { sessionAuthority, SessionSupersededError } from "@/server/runtime/sessi
 import { runSendBoundary } from "../helpers/runtime-command-mocks";
 import { agentWorkspaceIsRetired, WORKSPACE_CLEAN_CLAIM_TTL_MS } from "@/server/db/lifecycle";
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/runtime/connection")>();
-  return {
-    ...actual,
-    isRuntimeConnected: vi.fn(() => true),
-    runtimeHasCapability: vi.fn(() => true),
-  };
-});
-
-vi.mock("@/server/runtime/commands", async (importOriginal) => {
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  const { RUNTIME_PROTOCOL_VERSION } = await import("@/server/runtime/protocol");
-  const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(
-      (_runtimeId, _command, _timeoutMs, _authority, commandId) =>
-        Promise.resolve({
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck",
-          commandId: commandId ?? "generated",
-          accepted: true,
-        }),
-    ),
-  };
-});
-
+import { isRuntimeConnected, runtimeHasCapability } from "@/server/runtime/connection";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
-import { runtimeHasCapability } from "@/server/runtime/connection";
+import * as runtimeCommands from "@/server/runtime/commands";
+import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { cleanAgentWorkspace, cleanWorkspaceIfRetired } from "@/server/engine/workspace-clean";
+import { checkedSpyOn } from "../helpers/runtime-command-mocks";
+
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 
 beforeEach(() => {
   process.env.VITEST = "true";
   vi.clearAllMocks();
+  vi.mocked(isRuntimeConnected).mockReturnValue(true);
   vi.mocked(runtimeHasCapability).mockReturnValue(true);
+  runtimeCommand
+    .mockReset()
+    .mockImplementation((_runtimeId, _command, _timeoutMs, _authority, commandId) =>
+      Promise.resolve({
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck",
+        commandId: commandId ?? "generated",
+        accepted: true,
+      }),
+    );
 });
 
 const INCARNATION = "01JZZZZZZZZZZZZZZZZZZZZZZZ";

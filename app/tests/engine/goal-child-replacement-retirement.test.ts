@@ -20,7 +20,7 @@ import { terminalTeardownBackfillKey } from "@/server/engine/terminal-teardown-b
 import { cleanupTaskWorktreeEffect } from "@/server/engine/worktree-cleanup";
 import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
 import { CommandAckRejectedError } from "@/server/runtime/commands";
-import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
+import { isRuntimeConnected, resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { runEffectSweep as runEffectStage } from "@/server/task-state/effects/dispatcher";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -35,12 +35,9 @@ import {
 } from "../helpers/replacement-goal-child";
 import { runSendBoundary } from "../helpers/runtime-command-mocks";
 
-const runtimeState = vi.hoisted(() => ({ connected: true }));
+const runtimeState = { connected: true };
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
-  isRuntimeConnected: vi.fn(() => runtimeState.connected),
-}));
+vi.mock("@/server/runtime/connection", { spy: true });
 
 vi.mock("@/server/runtime/commands", async (importOriginal) => {
   const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
@@ -76,6 +73,7 @@ interface RetirementFixture {
 
 beforeEach(() => {
   runtimeState.connected = true;
+  vi.mocked(isRuntimeConnected).mockImplementation(() => runtimeState.connected);
   vi.mocked(sendRuntimeCommand)
     .mockReset()
     .mockImplementation(async (...args) => {

@@ -1,4 +1,7 @@
-import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
+import * as runtimeConnection from "@/server/runtime/connection";
+import * as runtimeCommands from "@/server/runtime/commands";
+import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import {
@@ -25,17 +28,9 @@ import {
   type PostgresTestEnv,
 } from "../helpers/postgres";
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
-  isRuntimeConnected: vi.fn(() => true),
-}));
-
-vi.mock("@/server/runtime/commands", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  return { ...actual, sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand) };
-});
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 
 function rejectedError<T>(outcome: PromiseSettledResult<T> | undefined): Error {
   if (outcome?.status !== "rejected" || !(outcome.reason instanceof Error)) {
@@ -56,6 +51,11 @@ describePostgres("Result invalidation and validator retry races", () => {
     });
     seeder = await env.session("result invalidation seeder");
   }, 180_000);
+
+  beforeEach(() => {
+    vi.mocked(runtimeConnection.isRuntimeConnected).mockReturnValue(true);
+    runtimeCommand.mockReset().mockImplementation(acceptRuntimeCommand);
+  });
 
   afterAll(async () => {
     await env.destroy();

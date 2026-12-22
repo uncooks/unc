@@ -31,38 +31,39 @@ import {
 } from "@/server/engine/spawn-repair";
 import { requestBrowserAgentRespawn } from "@/server/engine/browser-agent-actions";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
+import * as runtimeCommands from "@/server/runtime/commands";
 import { handleRuntimeSignal } from "@/server/runtime/signals";
 import { testSignalContext } from "../helpers/runtime-signal";
 import { rearmEffect } from "@/server/task-state/effects/rearm";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { prepareNewTodoTargetInTransaction } from "@/server/engine/todo-target-revival";
-import { authorityForRuntime } from "@/server/runtime/connection";
+import {
+  authorityForRuntime,
+  isRuntimeConnected,
+  runtimeHasCapability,
+} from "@/server/runtime/connection";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
-import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
+import {
+  acceptRuntimeCommand,
+  checkedSpyOn,
+  runSendBoundary,
+} from "../helpers/runtime-command-mocks";
 
-vi.mock("@/server/runtime/connection", async (orig) => ({
-  ...(await orig<typeof import("@/server/runtime/connection")>()),
-  isRuntimeConnected: vi.fn(() => true),
-  authorityForRuntime: vi.fn(() => null),
-  runtimeHasCapability: vi.fn(() => true),
-}));
-vi.mock("@/server/runtime/commands", async (orig) => {
-  const { checkedRuntimeCommandMock, acceptRuntimeCommand } =
-    await import("../helpers/runtime-command-mocks");
-  return {
-    ...(await orig<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
-  };
-});
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 
 let database: Awaited<ReturnType<typeof createTestDatabase>>;
 beforeEach(async () => {
   vi.clearAllMocks();
-  vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
+  vi.mocked(isRuntimeConnected).mockReturnValue(true);
+  vi.mocked(authorityForRuntime).mockReturnValue(null);
+  vi.mocked(runtimeHasCapability).mockReturnValue(true);
+  runtimeCommand.mockReset().mockImplementation(acceptRuntimeCommand);
   database = await createTestDatabase();
 });
 afterEach(async () => {

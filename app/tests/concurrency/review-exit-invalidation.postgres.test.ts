@@ -1,3 +1,5 @@
+import * as runtimeConnection from "@/server/runtime/connection";
+import * as runtimeCommands from "@/server/runtime/commands";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
 /* eslint-disable @typescript-eslint/no-restricted-types -- the fake MCP server narrows SDK callback internals at the registration boundary */
@@ -67,8 +69,12 @@ import {
 } from "../helpers/postgres";
 import { deadlockCount, nowaitProbe } from "../helpers/postgres-lock-probes";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
-import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
+
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 
 const CONNECTION_ID = "review-exit-connection";
 
@@ -80,27 +86,6 @@ vi.mock("@/server/engine/memory/embedding/embed", async (importOriginal) => ({
     ),
   embedOne: () => Promise.resolve(Array.from({ length: 384 }, (_, index) => (index === 0 ? 1 : 0))),
 }));
-
-vi.mock("@/server/runtime/connection", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/runtime/connection")>();
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(actual, {
-    isRuntimeConnected: vi.fn(() => true),
-    runtimeHasCapability: vi.fn(() => true),
-    authorityForRuntime: vi.fn((runtimeId: string) =>
-      sessionAuthority(runtimeId, CONNECTION_ID, 1),
-    ),
-  });
-});
-
-vi.mock("@/server/runtime/commands", async (importOriginal) => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  return {
-    ...(await importOriginal<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
-  };
-});
 
 vi.mock("@/server/mcp/auth", () => ({
   signMcpJwt: vi.fn(() => Promise.resolve("test-jwt")),
@@ -198,8 +183,12 @@ describePostgres("Result review exit under concurrent owners", () => {
   });
 
   beforeEach(() => {
-    vi.mocked(sendRuntimeCommand).mockClear();
-    vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
+    vi.mocked(runtimeConnection.isRuntimeConnected).mockReturnValue(true);
+    vi.mocked(runtimeConnection.runtimeHasCapability).mockReturnValue(true);
+    vi.mocked(runtimeConnection.authorityForRuntime).mockImplementation((id) =>
+      sessionAuthority(id, CONNECTION_ID, 1),
+    );
+    runtimeCommand.mockReset().mockImplementation(acceptRuntimeCommand);
   });
 
   async function insertRuntime(accountId: string): Promise<string> {

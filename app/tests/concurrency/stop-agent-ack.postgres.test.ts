@@ -10,7 +10,7 @@ import { taskEffects } from "@/server/db/schema";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { eq } from "drizzle-orm";
 import { ulid } from "ulid";
-import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import type { JsonValue } from "@/lib/json-value";
 import { setTestDb } from "@/server/db/client";
 import { agents, projects, todos } from "@/server/db/schema";
@@ -26,23 +26,15 @@ import {
 import { scaffoldTask, buildMcpSession } from "../helpers/fixtures";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 
-vi.mock("@/server/runtime/connection", async () => {
-  const actual = await vi.importActual<typeof import("@/server/runtime/connection")>(
-    "@/server/runtime/connection",
-  );
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(actual);
-});
-vi.mock("@/server/runtime/commands", async () => {
-  const actual = await vi.importActual<typeof import("@/server/runtime/commands")>(
-    "@/server/runtime/commands",
-  );
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  return { ...actual, sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand) };
-});
+import * as runtimeConnection from "@/server/runtime/connection";
+import * as runtimeCommands from "@/server/runtime/commands";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
-import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
+import { checkedSpyOn, acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
+import { currentRuntimeConnectionMock } from "../helpers/runtime-connection-mocks";
+
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 
 type Handler = (
   input: Record<string, JsonValue>,
@@ -60,6 +52,15 @@ describePostgres("stop_agent commits before runtime ACK", () => {
     observer = await env.session("stop observer");
     setTestDb(actor.db);
   }, 180_000);
+  beforeEach(() => {
+    const runtimeFixture = currentRuntimeConnectionMock(runtimeConnection);
+    vi.mocked(runtimeConnection.isRuntimeConnected).mockReturnValue(true);
+    vi.mocked(runtimeConnection.runtimeHasCapability).mockReturnValue(false);
+    vi.mocked(runtimeConnection.authorityForRuntime).mockImplementation(
+      runtimeFixture.authorityForRuntime,
+    );
+    runtimeCommand.mockReset().mockImplementation(acceptRuntimeCommand);
+  });
   afterAll(async () => {
     setTestDb(null);
     await env.destroy();
