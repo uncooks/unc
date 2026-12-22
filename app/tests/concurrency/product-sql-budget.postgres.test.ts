@@ -647,6 +647,13 @@ describePostgres("product SQL budgets", () => {
 
   const FIRST_START_DELIVERY = "delivery:first start spawn and assignment";
 
+  function isSendLeaseExtension(q: SqlQuery): boolean {
+    return (
+      q.sql.startsWith('update "task_effects" set "lease_expires_at" = greatest(') &&
+      q.sql.includes("clock_timestamp()")
+    );
+  }
+
   /**
    * Two legal first-start orders. After AgentSpawned commits, either the first-start
    * delivery or the AgentSpawned handler claims the queued assignment; the claimant
@@ -875,11 +882,7 @@ describePostgres("product SQL budgets", () => {
     const extra = guardrailCounts(all.queries, overhead).statements;
     const spawnOwner = all.queries.filter((q) => q.label === "effect:runtime_spawn");
     expect(
-      spawnOwner.filter(
-        (q) =>
-          q.sql.startsWith('update "task_effects" set "lease_expires_at" = greatest(') &&
-          q.sql.includes("clock_timestamp()"),
-      ),
+      spawnOwner.filter(isSendLeaseExtension),
       "SpawnAgent extends the effect lease once at the send fence",
     ).toHaveLength(1);
     const firstDelivery = all.queries.filter((q) => q.label === FIRST_START_DELIVERY);
@@ -2064,7 +2067,7 @@ describePostgres("product SQL budgets", () => {
     for (const frame of stops) {
       const leases = tail.filter(
         (q) =>
-          q.sql.includes("AS effect_commit_clock") &&
+          isSendLeaseExtension(q) &&
           q.label === "effect:worktree_cleanup" &&
           (q.completedAt ?? Infinity) <= frame.sentAt &&
           tail.some(
