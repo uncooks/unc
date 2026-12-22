@@ -1724,7 +1724,10 @@ impl RepoStore {
         for entry in fs::read_dir(regs.descriptor_path())? {
             let name = PathBuf::from(entry?.file_name());
             let registration = regs.child(&name, false)?;
-            if self.registration_workspace(&store.layout, &registration)? != rel {
+            let target = self.registration_target(&store.layout, &registration)?;
+            if self.is_foreign(&store.layout, &target)?
+                || self.workspace_relative(&store.layout, &target)? != rel
+            {
                 continue;
             }
             if matched.is_some() {
@@ -1940,7 +1943,14 @@ impl RepoStore {
                     return Err(invalid("invalid Git registration name"));
                 }
                 let registration = regs.child(Path::new(&name), false)?;
-                let relative = self.registration_workspace(layout, &registration)?;
+                let target = self.registration_target(layout, &registration)?;
+                // An agent can register checkouts of its own, such as a
+                // subagent's. An inventory still refuses them: its callers
+                // act on every checkout of the store.
+                if scope == RegistrationScope::Individual && self.is_foreign(layout, &target)? {
+                    continue;
+                }
+                let relative = self.workspace_relative(layout, &target)?;
                 if !witnessed.insert(relative.clone()) {
                     return Err(invalid("duplicate Git registration for workspace"));
                 }
@@ -2099,6 +2109,37 @@ impl RepoStore {
         layout: &RepoLayout,
         registration: &PinnedRoot,
     ) -> io::Result<PathBuf> {
+        self.workspace_relative(layout, &self.registration_target(layout, registration)?)
+    }
+
+    /// Whether a registered checkout is outside every path the runtime
+    /// allocates, or at another layout's path with nothing there. It then
+    /// proves nothing about this store's workspaces and is never one of them.
+    fn is_foreign(&self, layout: &RepoLayout, target: &Path) -> io::Result<bool> {
+        if self.workspace_relative(layout, target).is_ok() {
+            return Ok(false);
+        }
+        let Ok(relative) = target.strip_prefix(self.root.path()) else {
+            return Ok(true);
+        };
+        if !["worktrees", "agents"]
+            .iter()
+            .any(|dir| relative.starts_with(dir))
+        {
+            return Ok(true);
+        }
+        match fs::symlink_metadata(target) {
+            Ok(_) => Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn registration_target(
+        &self,
+        layout: &RepoLayout,
+        registration: &PinnedRoot,
+    ) -> io::Result<PathBuf> {
         let gitdir = read_path_file(registration, "gitdir", "")?
             .ok_or_else(|| invalid("Git registration has no target"))?;
         let common = read_path_file(registration, "commondir", "")?
@@ -2110,12 +2151,10 @@ impl RepoStore {
                 "Git registration has a mismatched common directory or target",
             ));
         }
-        self.workspace_relative(
-            layout,
-            gitdir
-                .parent()
-                .ok_or_else(|| invalid("invalid Git registration target"))?,
-        )
+        gitdir
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| invalid("invalid Git registration target"))
     }
 
     fn workspace_relative(&self, layout: &RepoLayout, workspace: &Path) -> io::Result<PathBuf> {
@@ -2347,7 +2386,10 @@ impl RepoStore {
             for entry in fs::read_dir(regs.descriptor_path())? {
                 let name = PathBuf::from(entry?.file_name());
                 let registration = regs.child(&name, false)?;
-                if self.registration_workspace(&store.layout, &registration)? == relative {
+                let target = self.registration_target(&store.layout, &registration)?;
+                if !self.is_foreign(&store.layout, &target)?
+                    && self.workspace_relative(&store.layout, &target)? == relative
+                {
                     if matched.is_some() {
                         return Err(invalid("duplicate linked checkout registration"));
                     }
@@ -3121,6 +3163,52 @@ mod tests {
         assert_eq!(fs::read(cwd.join("notes")).unwrap(), b"keep");
         // A claimed store needs no second claim.
         claim(&reopened, &binding, &transport).unwrap();
+    }
+
+    #[test]
+    fn checkouts_an_agent_registers_elsewhere_do_not_block_a_store() {
+        let volume = tempfile::tempdir().unwrap();
+        let upstream = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (bare, cwd, binding, transport) = unmarked_store(&volume, &upstream);
+        let nested = bare.join(".claude/worktrees/agent-1");
+        let outside = elsewhere.path().join("checkout");
+        let retired = volume.path().join("worktrees/__scratch__/1264/repo");
+        for (branch, path) in [
+            ("nested", &nested),
+            ("outside", &outside),
+            ("retired", &retired),
+        ] {
+            git(
+                &bare,
+                &["worktree", "add", "-b", branch, path.to_str().unwrap()],
+            );
+        }
+        fs::write(nested.join("notes"), "keep").unwrap();
+        fs::remove_dir_all(volume.path().join("worktrees/__scratch__")).unwrap();
+
+        let store = open(&volume);
+        claim(&store, &binding, &transport).unwrap();
+        let reopened = open(&volume);
+        let resolved = reopened.lookup(&binding).unwrap().unwrap();
+        reopened.verify_workspace(&resolved, &cwd).unwrap();
+        assert!(reopened.verify_workspace(&resolved, &nested).is_err());
+        assert!(reopened.verify_workspace(&resolved, &outside).is_err());
+        assert_eq!(fs::read(nested.join("notes")).unwrap(), b"keep");
+        assert!(reopened.lookup_inventory(&binding).is_err());
+        // Nor do they block cleanup of a checkout the runtime does own.
+        fs::remove_dir_all(&cwd).unwrap();
+        reopened.prune_absent_workspace(&resolved, &cwd).unwrap();
+        assert!(!bare.join("worktrees/17").exists());
+        assert!(nested.join("notes").is_file());
+
+        // A live checkout at another bucket's path still conflicts.
+        let other = volume.path().join("worktrees/another-bucket/18");
+        git(
+            &bare,
+            &["worktree", "add", "-b", "other", other.to_str().unwrap()],
+        );
+        assert!(reopened.lookup(&binding).is_err());
     }
 
     #[test]
