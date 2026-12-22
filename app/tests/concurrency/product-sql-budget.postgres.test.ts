@@ -2555,6 +2555,7 @@ describePostgres("product SQL budgets", () => {
         lane: "db",
         limit: 4,
         now: new Date(100),
+        onPartialError: expect.any(Function),
       });
       await h.observer
         .update(taskEffects)
