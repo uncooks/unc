@@ -8,7 +8,7 @@ import type { TaskEffectRow } from "./claim";
 import { effectSuccessColumns } from "./lease";
 import { rearmEffect } from "./rearm";
 import { effectRetryReset } from "./retry-state";
-import { readStopListing, stoppedRuntimeEvidenceSql } from "./stop-journal";
+import { isUnexcludedStopSql, readStopListing, stoppedRuntimeEvidenceSql } from "./stop-journal";
 
 const clearAmbiguity = { ambiguousAt: null, ambiguityDetail: null } as const;
 
@@ -106,6 +106,7 @@ export async function settleRuntimeStopsFromExit(
         eq(taskEffects.taskId, event.taskId),
         sql`${taskEffects.effectKind} = 'runtime_stop' AND ${taskEffects.attemptState} = 'dispatched'`,
         inArray(taskEffects.state, ["ambiguous", "leased"]),
+        isUnexcludedStopSql(),
         eq(taskEffects.agentId, String(event.payload.agentId)),
         eq(taskEffects.runtimeId, event.payload.runtimeId),
         eq(taskEffects.spawnIncarnationId, event.payload.spawnIncarnationId),

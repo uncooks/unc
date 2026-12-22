@@ -60,7 +60,7 @@ import {
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { eq, and, sql } from "drizzle-orm";
 import { ulid } from "ulid";
-import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
+import { createTestDatabase, destroyTestDatabase, observeTestDatabase } from "../helpers/db";
 import { waitFor } from "../helpers/assert";
 import { makeGate, awaitGateBeforeSettle } from "../helpers/db-gate";
 import { mockFixtureGitProbe, seedVerifiedGitAgents } from "../helpers/verified-git-execution";
@@ -202,6 +202,76 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
         ambiguityDetail: null,
       });
       expect(sendRuntimeCommand).not.toHaveBeenCalled();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("leaves an in-flight goal-freeze stop to its continuation without probing for exit proof", async () => {
+    const { pglite } = await createTestDatabase();
+    const { db, queries } = observeTestDatabase(pglite);
+    try {
+      const { runtimeId } = await createTestRuntime(db, { accountId: crypto.randomUUID() });
+      const { taskId, coordinatorAgentId } = await seedIdentifiedWorkflowWithTwoAgents(db, {
+        workerRuntimeId: runtimeId,
+        coordinatorRuntimeId: runtimeId,
+      });
+      const goalAcceptanceFreezeToken = ulid();
+      await db
+        .update(agents)
+        .set({ goalAcceptanceFreezeToken })
+        .where(eq(agents.id, coordinatorAgentId));
+      const id = ulid();
+      const agentId = String(coordinatorAgentId);
+      const [inFlight] = await db
+        .insert(taskEffects)
+        .values({
+          id,
+          taskId,
+          effectKind: "runtime_stop",
+          target: agentId,
+          agentId,
+          runtimeId,
+          executionGeneration: TEST_EXECUTION_IDENTITY.executionGeneration,
+          spawnIncarnationId: TEST_EXECUTION_IDENTITY.spawnIncarnationId,
+          originCycle: 0,
+          payload: { reason: "goal acceptance freeze", goalAcceptanceFreezeToken },
+          state: "leased",
+          leaseToken: ulid(),
+          leaseExpiresAt: new Date(Date.now() + 120_000),
+          attemptState: "dispatched",
+          dispatchedAt: new Date(),
+        })
+        .returning();
+      if (!inFlight) throw new Error("Missing goal-freeze stop");
+      const ctx = await fakeCtx(db, runtimeId, 73);
+      const { handleRuntimeSignal } = await import("@/server/runtime/signals");
+      queries.length = 0;
+      await handleRuntimeSignal(
+        identifiedRuntimeSignal({
+          type: "AgentExited",
+          agentId,
+          ...TEST_EXECUTION_IDENTITY,
+          exitCode: 0,
+          signal: null,
+          exitReason: "stopped",
+        }),
+        ctx,
+      );
+      const stopScans = queries.filter(
+        ({ sql }) =>
+          sql.includes('from "task_effects"') && sql.includes("'goalAcceptanceFreezeToken'"),
+      );
+      expect(stopScans).toHaveLength(1);
+      expect(stopScans[0]?.sql).toContain("for update");
+      const [after] = await db.select().from(taskEffects).where(eq(taskEffects.id, id));
+      expect(after).toEqual(inFlight);
+      const [coordinator] = await db.select().from(agents).where(eq(agents.id, coordinatorAgentId));
+      expect(coordinator).toMatchObject({
+        state: "unknown",
+        pid: null,
+        goalAcceptanceFreezeStopConfirmedAt: null,
+      });
     } finally {
       await destroyTestDatabase(pglite);
     }

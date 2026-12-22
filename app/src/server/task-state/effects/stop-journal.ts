@@ -74,7 +74,7 @@ const progress = () => sql`${taskEffects.result}->'invalidation'`;
 const supersedingGeneration = () => sql`${cleanup()}->>'supersedingExecutionGeneration'`;
 const witnessId = () => sql`${progress()} #>> '{witness,eventId}'`;
 
-function isUnexcludedStopSql() {
+export function isUnexcludedStopSql() {
   return sql`(${taskEffects.payload} ?| ARRAY[
     'taskPause','validatorRecycleToken','goalAcceptanceFreezeToken','manualReplacement','conversationRolloverId'
   ]) IS NOT TRUE`;
