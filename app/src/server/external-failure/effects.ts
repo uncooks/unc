@@ -8,6 +8,7 @@ import { rearmEffect } from "@/server/task-state/effects/rearm";
 import { effectRetryReset } from "@/server/task-state/effects/retry-state";
 import { linkBlockedWork, requireExternalCauseId } from "./cause";
 import type { ExternalAdmission } from "./types";
+import { ensureExternalEffectsRegistered } from "@/server/task-state/effects/external";
 
 type Effect = typeof taskEffects.$inferSelect;
 type EffectGate = (tx: AppDbOrTx, effect: Effect, now: Date) => Promise<ExternalAdmission | null>;
@@ -29,7 +30,6 @@ export async function prepareExternalEffectAdmission(
   effect: Effect,
   now: Date,
 ): Promise<ExternalAdmission | null> {
-  const { ensureExternalEffectsRegistered } = await import("@/server/task-state/effects/external");
   ensureExternalEffectsRegistered();
   const admission = (await gates.get(effect.effectKind)?.(tx, effect, now)) ?? null;
   if (admission && !admission.blocked) {

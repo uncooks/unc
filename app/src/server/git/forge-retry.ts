@@ -73,6 +73,9 @@ import {
 import type { DueWorkOutcome } from "@/server/scheduler/due-work";
 import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
+import { pinnedHead, resumePinned } from "@/server/integrations/forge/ci-pinned-links";
+import { possibleMrReadSql, ciReaderAuthority } from "@/server/integrations/forge/ci-pinned-owners";
+import { ciOperations } from "@/server/integrations/forge/ci-pinned-job";
 
 export function forgeAuthorityFailureKey(
   authority: ForgeFrozenAuthority,
@@ -641,7 +644,6 @@ async function lockLinks(tx: AppDbOrTx, links: readonly BlockedExternalWork[]) {
     skipped: BlockedExternalWork[] = [];
   for (const link of links) {
     if (pinned(link.workKind)) {
-      const { pinnedHead } = await import("@/server/integrations/forge/ci-pinned-links");
       if ((await pinnedHead(tx, link.workId)) === "busy") skipped.push(link);
       else locked.push(link);
       continue;
@@ -745,7 +747,7 @@ for (const kind of new Set([
           : sql.empty();
         const operationScope =
           pinned(getTableName(d.table)) && cause.workKind.endsWith(":getPullRequestTarget")
-            ? sql`AND ${(await import("@/server/integrations/forge/ci-pinned-owners")).possibleMrReadSql()}`
+            ? sql`AND ${possibleMrReadSql()}`
             : sql.empty();
         const ids = await tx.execute<{ id: string }>(
           sql`SELECT ${idColumn(d)}::text AS id FROM ${d.table} WHERE ${accountScope} ${identity} AND (${physical(d, d.due ?? "due_at")} IS NOT NULL OR ${retryColumns(d).until} IS NOT NULL) ${operationScope} ORDER BY ${idColumn(d)}`,
@@ -762,12 +764,8 @@ for (const kind of new Set([
           const shared = pinned(getTableName(d.table));
           let publish: (() => Promise<void>) | undefined;
           if (shared) {
-            const { pinnedHead } = await import("@/server/integrations/forge/ci-pinned-links");
             const current = await pinnedHead(tx, id, true);
             if (!current || current === "busy") continue;
-            const { ciOperations } = await import("@/server/integrations/forge/ci-pinned-job");
-            const { ciReaderAuthority } =
-              await import("@/server/integrations/forge/ci-pinned-owners");
             const op = cause.workKind.slice(cause.workKind.indexOf(":") + 1);
             if (
               !ciOperations(current.owners).includes(op) ||
@@ -819,7 +817,6 @@ for (const kind of new Set([
       await markUnblockPending(tx, skipped);
       for (const link of locked) {
         if (pinned(link.workKind)) {
-          const { resumePinned } = await import("@/server/integrations/forge/ci-pinned-links");
           await resumePinned(tx, link);
           continue;
         }

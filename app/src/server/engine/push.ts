@@ -58,6 +58,7 @@ import {
   startCoordinatorPush,
   type StartCoordinatorPushResult,
 } from "@/server/engine/git-push-requests";
+import { admitEvidence, retirePinnedRequests } from "@/server/integrations/forge/ci-demand";
 
 export const ADVISORY_WRITE_REFUSAL =
   "Advisory read-only agents cannot modify or publish code; code changes need a separate development task created by a project member.";
@@ -506,8 +507,6 @@ export async function upsertRequestArtifact(
   const { pr } = input;
   async function adopted(artifactId: string) {
     if (designation) return;
-    const { admitEvidence, retirePinnedRequests } =
-      await import("@/server/integrations/forge/ci-demand");
     await admitEvidence(tx, { taskId: input.taskId, sha: pr.headSha, artifactId });
     await retirePinnedRequests(tx, input.taskId);
   }

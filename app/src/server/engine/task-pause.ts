@@ -66,6 +66,7 @@ import { insertTaskEventRowIfAbsent } from "./events";
 import { productionTaskEntityMutationBoundary } from "./user-signals";
 import { legacyParkedResume } from "./legacy-park";
 import { TaskRepositoryUnavailable } from "@/server/git/task-repository";
+import { repairRollover } from "./results/conversation-branch-rollover";
 
 export interface TaskExecutionCommandInput {
   taskId: string;
@@ -836,7 +837,6 @@ async function resumeLocked(tx: Tx, owners: LockedPauseOwners, input: TaskExecut
     commandId: input.commandId,
     invalidState: (message) => new TaskExecutionCommandError("invalid_state", message),
   });
-  const { repairRollover } = await import("./results/conversation-branch-rollover");
   for (const id of owners.selectedIds) {
     const task = owners.taskRows.find((row) => row.id === id);
     if (task?.executionPolicy.retention === "conversation") await repairRollover(tx, id);

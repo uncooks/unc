@@ -48,7 +48,11 @@ import {
   inspectRepositoryMergeLineage,
   RepositoryEvidenceStageAbortedError,
 } from "./repository-evidence";
-import type { Publication, Receipt } from "./provider-merge-reconciliation";
+import {
+  type Publication,
+  type Receipt,
+  assertProbeCandidate,
+} from "./provider-merge-reconciliation";
 
 export function repositoryLineageProbeOrigin(
   receiptId: string,
@@ -276,7 +280,6 @@ async function verifyPinnedProbe(tx: Tx, probe: typeof taskEffects.$inferSelect)
   const [task] = await tx.select().from(tasks).where(eq(tasks.id, probe.taskId));
   if (!parent || !task || !receipt || task.id !== parent.taskId)
     throw new RepositoryEvidenceStageAbortedError();
-  const { assertProbeCandidate } = await import("./provider-merge-reconciliation");
   const pin = await assertProbeCandidate(
     tx,
     parent,

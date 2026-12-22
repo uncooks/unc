@@ -28,11 +28,19 @@ import {
   runtimePlaceableSql,
 } from "@/server/runtime/presence";
 import { GitProviderError } from "@/server/git/errors";
-import type { SelectedBranchProvider } from "@/server/git/remote-credentials";
+import {
+  type SelectedBranchProvider,
+  createSelectedBranchProvider,
+} from "@/server/git/remote-credentials";
 import type { AppDbOrTx, SessionAuthority } from "@/server/runtime/session-authority";
 import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signals";
 import type { TaskEntityMutationCommit } from "@/server/task-state/entity-mutation";
 import type { Tx } from "@/server/task-state/tx";
+import {
+  assertSelectedRemoteBranchRules,
+  settleFirstStartBranch,
+  settleSelectedMissingBranchPolicy,
+} from "@/server/git/remote-branch-rules";
 
 /** Runtime presence can return while durable spawn demand remains pending. */
 export class RuntimeOfflineError extends McpToolError {
@@ -78,7 +86,6 @@ async function checkSelectedBranch(db: AppDb, target: SelectedBranchProvider, br
   const normalized = normalizeBranchName(branch);
   if (!normalized.ok || normalized.value !== branch)
     throw new GitProviderError("Invalid base branch.");
-  const { assertSelectedRemoteBranchRules } = await import("@/server/git/remote-branch-rules");
   await assertSelectedRemoteBranchRules(db, target, branch);
   return target.provider.checkBranch(branch);
 }
@@ -88,7 +95,6 @@ export async function checkSelectedBaseBranch(
   selected: PinnedExecutionRepository,
   opts?: { branch?: string },
 ): Promise<{ exists: boolean }> {
-  const { createSelectedBranchProvider } = await import("@/server/git/remote-credentials");
   return checkSelectedBranch(
     db,
     await createSelectedBranchProvider(db, selected),
@@ -105,8 +111,6 @@ export async function checkPinnedFirstStartBranch(
   const normalized = normalizeBranchName(branch);
   if (!normalized.ok || normalized.value !== branch || !taskWitness)
     throw new GitProviderError("Invalid base branch.");
-  const { settleFirstStartBranch } = await import("@/server/git/remote-branch-rules");
-  const { createSelectedBranchProvider } = await import("@/server/git/remote-credentials");
   return settleFirstStartBranch(
     db,
     selected.prepareProvider?.() ?? (await createSelectedBranchProvider(db, selected)),
@@ -129,9 +133,6 @@ export async function ensureSelectedBaseBranchAvailable(
   const normalized = normalizeBranchName(recipe.branch);
   if (!normalized.ok || normalized.value !== recipe.branch)
     throw new GitProviderError("Invalid base branch.");
-  const { createSelectedBranchProvider } = await import("@/server/git/remote-credentials");
-  const { assertSelectedRemoteBranchRules, settleSelectedMissingBranchPolicy } =
-    await import("@/server/git/remote-branch-rules");
   const target = await createSelectedBranchProvider(db, selected, recipe);
   // One existence read. An existing branch only needs its signing check; a
   // missing one needs this caller's own fresh, committed clear before creation.

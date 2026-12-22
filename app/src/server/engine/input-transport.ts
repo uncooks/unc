@@ -37,6 +37,8 @@ import {
   terminallyRemovePendingInput,
   consumeDeliveredInput,
 } from "./pending-input-outbox";
+import { rearmIntegrationInputsOnTerminal } from "@/server/integrations/routing/claim-lifecycle";
+import { clearPendingInputDispatchClaim } from "./delivery";
 
 type Row = typeof inputs.$inferSelect;
 type Attempt = InputTransportAttempt;
@@ -410,8 +412,6 @@ export async function afterClaimClear(tx: Tx, row: Row) {
   if (machineGuard(row) || row.dispatchGuard?.kind === "forge_assignment")
     return retireUnsent(tx, row);
   if (!(await ownership(tx, row))?.joined) return;
-  const { rearmIntegrationInputsOnTerminal } =
-    await import("@/server/integrations/routing/claim-lifecycle");
   await rearmIntegrationInputsOnTerminal(tx, row.taskId, true);
 }
 
@@ -448,7 +448,6 @@ export async function reclaimExpiredFrames(db: AppDb, runtimeId?: string, clock?
         !isDeepStrictEqual(transportGuard(row)?.attempt, a)
       )
         return;
-      const { clearPendingInputDispatchClaim } = await import("./delivery");
       await clearPendingInputDispatchClaim(tx, {
         id: row.id,
         deliveryAttemptId: a.attemptId,

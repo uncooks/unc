@@ -77,6 +77,7 @@ import {
   type TaskLifecycleProjection,
   type TaskLifecycleReducerState,
 } from "./reducer";
+import { retirePinnedRequests, reopenPinnedCi } from "@/server/integrations/forge/ci-demand";
 export { LifecycleDuplicateError } from "./duplicate-error";
 
 /**
@@ -896,11 +897,9 @@ export async function appendAndProjectTaskLifecycle<TApplied = never>(
     await requestChannelStatusRefresh(tx, input.taskId);
   const taskViewsChanged = projectionChanged || domainTaskViewsChanged;
   if (reduction.applied && projection.phase === "closed" && stored.phase !== "closed") {
-    const { retirePinnedRequests } = await import("@/server/integrations/forge/ci-demand");
     await retirePinnedRequests(tx, input.taskId, input.lockedTaskPrefix);
   }
   if (reduction.applied && input.payload.type === "TaskReopened") {
-    const { reopenPinnedCi } = await import("@/server/integrations/forge/ci-demand");
     await reopenPinnedCi(tx, input.taskId);
   }
   return {
