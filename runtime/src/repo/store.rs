@@ -18,6 +18,9 @@ use crate::types::WorktreeCliError;
 const PRIVATE: &str = ".unc-repo-stores";
 const KEY_PREFIX: &str = "unc-store-v2-";
 const MAX_METADATA: u64 = 256 * 1024;
+/// Git keeps a tracking section per branch in the shared config, so it grows
+/// with every task the store serves. Sized for well over 100,000 branches.
+const MAX_GIT_CONFIG: u64 = 32 * 1024 * 1024;
 type Inode = (u64, u64);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1142,7 +1145,7 @@ impl RepoStore {
     ) -> io::Result<LegacyPreflightResult> {
         let _lock = self.lock("volume.lock")?;
         let (candidate, worktree_paths) =
-            self.legacy_candidate(bucket, binding, frozen_repo_url)?;
+            self.legacy_candidate(bucket, binding, Some(frozen_repo_url))?;
         let marker = candidate.marker;
         write_json(&self.private, &owner_path(bucket), &marker)?;
         self.refresh()?;
@@ -1152,11 +1155,13 @@ impl RepoStore {
         })
     }
 
+    /// Without a frozen URL the stored origin must itself be a canonical v35
+    /// spelling of the verified endpoint.
     fn legacy_candidate(
         &self,
         bucket: &str,
         binding: &RepoBinding,
-        frozen_repo_url: &str,
+        frozen_repo_url: Option<&str>,
     ) -> io::Result<(ResolvedRepo, Vec<PathBuf>)> {
         validate_bucket(bucket)?;
         if bucket.starts_with(KEY_PREFIX) {
@@ -1171,9 +1176,13 @@ impl RepoStore {
         let layout = self.layout(bucket);
         let bare = self.root.child(&layout.bare_relative(), false)?;
         let origin_url = sole_origin(&bare)?;
+        let frozen_differs = match frozen_repo_url {
+            Some(url) => effective_git_endpoint(url)? != binding.endpoint(),
+            None => false,
+        };
         if stored_endpoint_key(&origin_url)? != binding.endpoint_key()
-            || origin_url != legacy_origin_spelling(frozen_repo_url)?
-            || effective_git_endpoint(frozen_repo_url)? != binding.endpoint()
+            || origin_url != legacy_origin_spelling(frozen_repo_url.unwrap_or(&origin_url))?
+            || frozen_differs
         {
             return Err(invalid(
                 "legacy origin differs from the exact frozen spelling or verified endpoint",
@@ -1194,7 +1203,15 @@ impl RepoStore {
                 "cannot change the recorded owner of a legacy Git store",
             ));
         }
-        let worktree_paths = self.validate_registrations(&layout, &bare, &marker)?;
+        // Work without a parked checkout attests no sibling, so it needs only
+        // the registration proof an ordinary lookup of a marked store needs.
+        let scope = if frozen_repo_url.is_some() {
+            RegistrationScope::Inventory
+        } else {
+            RegistrationScope::Individual
+        };
+        let worktree_paths =
+            self.validate_registrations_with(&layout, &bare, &marker, scope, || Ok(()))?;
         Ok((
             ResolvedRepo {
                 layout,
@@ -1203,6 +1220,67 @@ impl RepoStore {
             },
             worktree_paths,
         ))
+    }
+
+    /// Whether an existing store has no owner marker, so work without a parked
+    /// checkout has to claim it. An absent or marked store needs no claim.
+    pub(crate) fn needs_claim(&self, layout: &RepoLayout) -> io::Result<bool> {
+        let bucket = layout.bucket();
+        Ok(!bucket.starts_with(KEY_PREFIX)
+            && self.owner_marker(bucket)?.is_none()
+            && self
+                .root
+                .directory_identity(&layout.bare_relative())?
+                .is_some())
+    }
+
+    /// Claim an existing unmarked store for work that has no parked checkout to
+    /// attest it, keeping its paths, checkouts and branches. The caller holds
+    /// the physical bucket guard; the clone runs outside the volume lock.
+    pub(crate) fn adopt_unmarked(
+        &self,
+        layout: &RepoLayout,
+        binding: &RepoBinding,
+        transport: &super::RepoTransport,
+        preparation: &super::Preparation,
+    ) -> Result<(), WorktreeCliError> {
+        let refused = |error: io::Error| {
+            WorktreeCliError::CommandFailed(format!("Git store admission: {error}"))
+        };
+        let bucket = layout.bucket();
+        if !self.needs_claim(layout).map_err(refused)? {
+            return Ok(());
+        }
+        let resolve = || -> io::Result<_> {
+            let lock = self.lock("volume.lock")?;
+            let (repo, _) = self.legacy_candidate(bucket, binding, None)?;
+            if super::normalize_repo_name(&repo.marker.origin_url) != bucket {
+                return Err(invalid("unexpected legacy checkout bucket"));
+            }
+            Ok((repo, lock))
+        };
+        let candidate = resolve().map_err(refused)?.0;
+        let fresh = tempfile::tempdir().map_err(refused)?;
+        let destination = PinnedRoot::admit(fresh.path(), false).map_err(refused)?;
+        transport.clone_into(
+            &destination,
+            crate::git_transport::SPAWN_NETWORK_RETRY,
+            Some(preparation),
+        )?;
+        let (checked, _lock) = resolve().map_err(refused)?;
+        if candidate.marker != checked.marker {
+            return Err(refused(invalid(
+                "legacy Git store changed during verification",
+            )));
+        }
+        verify_published_ancestry(&checked.bare, &destination, preparation)
+            .map_err(|error| refused(io::Error::other(error)))?;
+        if !preparation.control.active() {
+            return Err(refused(invalid("legacy verification cancelled")));
+        }
+        write_json(&self.private, &owner_path(bucket), checked.marker()).map_err(refused)?;
+        self.refresh().map_err(refused)?;
+        Ok(())
     }
 
     /// The caller holds the physical bucket guard. Network verification
@@ -1250,7 +1328,7 @@ impl RepoStore {
                 Ok((found, Vec::new(), None))
             } else {
                 let lock = self.lock("volume.lock")?;
-                let (repo, paths) = self.legacy_candidate(bucket, binding, frozen)?;
+                let (repo, paths) = self.legacy_candidate(bucket, binding, Some(frozen))?;
                 Ok((repo, paths, Some(lock)))
             }
         };
@@ -1486,8 +1564,15 @@ fn sole_origin_with_bound(
     root.child(Path::new("objects"), false)?;
     root.child(Path::new("refs"), false)?;
     let config = Path::new("config");
-    if read_regular(root, config)?.is_none() {
-        return Err(invalid("Git store has no local config"));
+    match root.open_regular(config) {
+        Ok(file) if file.metadata()?.len() > MAX_GIT_CONFIG => {
+            return Err(invalid("Git store config exceeds its size bound"));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(invalid("Git store has no local config"));
+        }
+        Err(e) => return Err(e),
     }
     let out = crate::sandbox::git_worktree_command(&root.descriptor_path())
         .args(["config", "--no-includes", "--null", "--file"])
@@ -2651,6 +2736,73 @@ fn verify_legacy_history(
     Ok(())
 }
 
+/// Every commit in the store must be published or descend only from published
+/// history. An unpublished root commit belongs to another repository, except
+/// the parentless untracked-files commit that `git stash -u` records.
+fn verify_published_ancestry(
+    bare: &PinnedRoot,
+    fresh: &PinnedRoot,
+    preparation: &super::Preparation,
+) -> Result<(), git2::Error> {
+    use git2::{ObjectType, Oid, Repository};
+    let unrelated = || git2::Error::from_str("legacy Git store holds unrelated history");
+    let cancelled = || git2::Error::from_str("legacy verification cancelled");
+    let repo = Repository::open_bare(bare.descriptor_path())?;
+    let upstream = Repository::open_bare(fresh.descriptor_path())?;
+    let published = upstream.odb()?;
+    let local = repo.odb()?;
+    let mut unpublished = Vec::new();
+    let mut active = true;
+    let walked = local.foreach(|id| {
+        active = preparation.control.active();
+        // An unreadable object stays in the list and fails the read below.
+        if active
+            && !published.exists(*id)
+            && local
+                .read_header(*id)
+                .map_or(true, |(_, kind)| kind == ObjectType::Commit)
+        {
+            unpublished.push(*id);
+        }
+        active
+    });
+    if !active {
+        return Err(cancelled());
+    }
+    walked?;
+    let mut roots = Vec::new();
+    let mut stashed = BTreeSet::new();
+    for id in unpublished {
+        if !preparation.control.active() {
+            return Err(cancelled());
+        }
+        let object = local.read(id)?;
+        if object.kind() != ObjectType::Commit
+            || Oid::hash_object(ObjectType::Commit, object.data())? != id
+        {
+            return Err(unrelated());
+        }
+        let parents: Vec<Oid> = repo.find_commit(id)?.parent_ids().collect();
+        if parents.is_empty() {
+            roots.push(id);
+            continue;
+        }
+        if !parents.iter().all(|parent| local.exists(*parent)) {
+            return Err(unrelated());
+        }
+        if let [base, index, untracked] = parents[..] {
+            if repo.find_commit(index)?.parent_ids().eq([base]) {
+                stashed.insert(untracked);
+            }
+        }
+    }
+    if roots.iter().all(|root| stashed.contains(root)) {
+        Ok(())
+    } else {
+        Err(unrelated())
+    }
+}
+
 fn legacy_origin_spelling(url: &str) -> io::Result<String> {
     if url.starts_with('/') {
         return Ok(url.into());
@@ -2867,6 +3019,137 @@ mod tests {
             .provisional(&gitlab("https://forge.example.test/other/repo", "12"))
             .is_err());
         assert_eq!(fs::read(broken.join("notes")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn branch_tracking_config_beyond_the_metadata_bound_keeps_a_store_usable() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://forge.example.test/org/repo";
+        let binding = gitlab(url, "11");
+        let bucket = "forge.example.test-org-repo";
+        let bare = bare_legacy(&root, bucket, url);
+        // Git appends a tracking section per branch, so a shared store grows
+        // with every task it has served.
+        let mut config = fs::read_to_string(bare.join("config")).unwrap();
+        for task in 0..8000 {
+            config.push_str(&format!(
+                "[branch \"unc/{task}-task-branch\"]\n\tremote = origin\n\tmerge = refs/heads/unc/{task}-task-branch\n"
+            ));
+        }
+        assert!(config.len() as u64 > MAX_METADATA);
+        fs::write(bare.join("config"), config).unwrap();
+
+        let store = open(&root);
+        assert_eq!(store.provisional(&binding).unwrap().bucket(), bucket);
+        assert!(store
+            .provisional(&gitlab("https://forge.example.test/other/repo", "12"))
+            .is_ok());
+
+        store.record_legacy_offline(bucket, &binding, url).unwrap();
+        let reopened = open(&root);
+        assert!(reopened.lookup(&binding).unwrap().is_some());
+        assert!(reopened.quarantine_marker(bucket).unwrap().is_none());
+    }
+
+    /// An unmarked store at the path v35 derives from `source`, with one
+    /// checkout, plus the binding and transport that reach `source`.
+    fn unmarked_store(
+        volume: &TempDir,
+        upstream: &TempDir,
+    ) -> (PathBuf, PathBuf, RepoBinding, crate::repo::RepoTransport) {
+        let source = bare_legacy(upstream, "source", "/unused");
+        let url = source.to_str().unwrap();
+        let bucket = crate::repo::normalize_repo_name(url);
+        let bare = volume.path().join(format!("{bucket}.git"));
+        git(
+            volume.path(),
+            &["clone", "--bare", url, bare.to_str().unwrap()],
+        );
+        let cwd = add_checkout(volume, &bare, &bucket, "17", "unc/17-task");
+        let binding = RepoBinding::local(&source).unwrap();
+        let transport =
+            crate::repo::RepoTransport::from_binding(&binding, "", None, None, None).unwrap();
+        (bare, cwd, binding, transport)
+    }
+
+    fn claim(
+        store: &RepoStore,
+        binding: &RepoBinding,
+        transport: &crate::repo::RepoTransport,
+    ) -> Result<(), WorktreeCliError> {
+        let preparation = crate::repo::Preparation {
+            control: crate::git_transport::OperationControl {
+                deadline: std::time::Instant::now() + LOCAL_GIT_TIMEOUT,
+                cancelled: vec![],
+                progress: None,
+            },
+            progress: tokio::sync::watch::channel(Default::default()).0,
+        };
+        let layout = store.provisional(binding).unwrap();
+        store.adopt_unmarked(&layout, binding, transport, &preparation)
+    }
+
+    #[test]
+    fn new_work_claims_an_unmarked_store_and_keeps_its_unpublished_work() {
+        let volume = tempfile::tempdir().unwrap();
+        let upstream = tempfile::tempdir().unwrap();
+        let (bare, cwd, binding, transport) = unmarked_store(&volume, &upstream);
+        fs::write(cwd.join("tracked"), "first").unwrap();
+        git(&cwd, &["commit", "-am", "first"]);
+        let amended = git(&cwd, &["rev-parse", "HEAD"]);
+        git(&cwd, &["commit", "--amend", "-m", "second"]);
+        let tip = git(&cwd, &["rev-parse", "HEAD"]);
+        assert_ne!(amended, tip);
+        fs::write(cwd.join("tracked"), "stashed").unwrap();
+        fs::write(cwd.join("untracked"), "stashed").unwrap();
+        git(&cwd, &["stash", "--include-untracked"]);
+        fs::write(cwd.join("notes"), "keep").unwrap();
+
+        let store = open(&volume);
+        assert!(store.lookup(&binding).is_err());
+        claim(&store, &binding, &transport).unwrap();
+
+        let reopened = open(&volume);
+        let resolved = reopened.lookup(&binding).unwrap().unwrap();
+        assert!(resolved.marker().legacy);
+        assert_eq!(
+            resolved.bare().path(),
+            PinnedRoot::admit(&bare, false).unwrap().path()
+        );
+        reopened.verify_workspace(&resolved, &cwd).unwrap();
+        assert_eq!(git(&cwd, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(fs::read(cwd.join("notes")).unwrap(), b"keep");
+        // A claimed store needs no second claim.
+        claim(&reopened, &binding, &transport).unwrap();
+    }
+
+    #[test]
+    fn new_work_refuses_an_unmarked_store_that_holds_another_repository() {
+        let volume = tempfile::tempdir().unwrap();
+        let upstream = tempfile::tempdir().unwrap();
+        let (bare, cwd, binding, transport) = unmarked_store(&volume, &upstream);
+        // v35 could point one flattened bucket at two repositories in turn.
+        let other = tempfile::tempdir().unwrap();
+        git(other.path(), &["init", "-b", "main"]);
+        fs::write(other.path().join("private"), "other").unwrap();
+        git(other.path(), &["add", "private"]);
+        git(other.path(), &["commit", "-m", "another repository"]);
+        git(
+            &bare,
+            &["fetch", other.path().to_str().unwrap(), "main:foreign"],
+        );
+
+        let store = open(&volume);
+        let error = claim(&store, &binding, &transport).unwrap_err().to_string();
+        assert!(error.contains("unrelated history"), "{error}");
+        assert!(store.lookup(&binding).is_err());
+        assert!(cwd.join("tracked").is_file());
+        // Without the foreign commits the same store can be claimed.
+        git(&bare, &["update-ref", "-d", "refs/heads/foreign"]);
+        git(&bare, &["reflog", "expire", "--expire=now", "--all"]);
+        git(&bare, &["gc", "--prune=now"]);
+        claim(&store, &binding, &transport).unwrap();
+        assert!(store.lookup(&binding).unwrap().is_some());
     }
 
     #[test]
