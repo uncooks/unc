@@ -1,3 +1,4 @@
+use super::AgentId;
 use std::path::PathBuf;
 
 /// Retry classification carried with a failed runtime operation.
@@ -67,6 +68,8 @@ pub enum RuntimeError {
         repo_url: String,
         source: WorktreeCliError,
     },
+    #[error("StopAgent {0}: terminal publication timed out")]
+    StopTerminalPublicationTimedOut(AgentId),
     #[error("workspace cleanup is in progress")]
     WorkspaceCleanupInProgress,
     #[error("agent already exists: {0}")]
