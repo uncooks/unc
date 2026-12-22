@@ -93,6 +93,26 @@ fn create_client_with_mcp(
 // Tests
 // --------------------------------------------------------------------------
 
+const BASE_CAPABILITIES: &[&str] = &[
+    "guarded_feedback_v1",
+    "spawn-continue-input-v1",
+    "repository-bound-reads-v1",
+    "pinned-publication-v1",
+    "pinned-merge-v1",
+    "pinned-lineage-v1",
+    "repository-bound-hooks-v1",
+    "repository-editor-reads-v1",
+    "pinned_push_v1",
+    "gitlab-ci-proof-v2",
+    "gitlab-ci-proof-v5",
+    "gitlab-ci-proof-v6",
+    "settings-branch-proof-v1",
+    "repository-bound-branches-v1",
+    "pinned-start-branch-check-v1",
+    "github-branch-policy-evidence-v1",
+    "branch-rule-credentials-v1",
+];
+
 #[tokio::test]
 async fn handshake_and_active_agents() {
     let mut mock = MockControlPlane::start().await;
@@ -122,10 +142,7 @@ async fn handshake_and_active_agents() {
             assert_eq!(runtime_id, "01TEST00000000000000000000");
             assert!(admission_token.split('.').count() == 3);
             assert_eq!(version, "0.1.0-test");
-            assert_eq!(
-                capabilities,
-                ["guarded_feedback_v1", "spawn-continue-input-v1"]
-            );
+            assert_eq!(capabilities, BASE_CAPABILITIES);
             assert_eq!(available_adapters.len(), 1);
             assert_eq!(available_adapters[0].id, "claude");
             assert_eq!(
@@ -1313,11 +1330,11 @@ async fn ordered_worker_delivers_accepted_result_ack() {
 
 #[tokio::test]
 async fn the_opencode_auth_capability_follows_what_the_host_can_actually_do() {
-    async fn capabilities_of(supports_opencode_auth: bool) -> Vec<String> {
+    async fn capabilities_of(supports_opencode_auth: bool, with_repos_dir: bool) -> Vec<String> {
         let mut mock = MockControlPlane::start().await;
-        let engine = Arc::new(
-            RuntimeEngine::new().with_repos_dir(Some(tempfile::tempdir().unwrap().keep())),
-        );
+        let repos = tempfile::tempdir().unwrap();
+        let repos_dir = with_repos_dir.then(|| repos.path().to_path_buf());
+        let engine = Arc::new(RuntimeEngine::new().with_repos_dir(repos_dir.clone()));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let guard = fixture_workdir();
         let workdir = guard.path().to_path_buf();
@@ -1341,7 +1358,7 @@ async fn the_opencode_auth_capability_follows_what_the_host_can_actually_do() {
                     upstream_transport: Default::default(),
                     codex_home: workdir.join("codex-home"),
                     workdir,
-                    repos_dir: None,
+                    repos_dir,
                     ping_interval: DEFAULT_PING_INTERVAL,
                     connect_timeout: DEFAULT_CONNECT_TIMEOUT,
                 },
@@ -1361,18 +1378,19 @@ async fn the_opencode_auth_capability_follows_what_the_host_can_actually_do() {
         capabilities
     }
 
-    let advertised = capabilities_of(true).await;
+    let mut expected = BASE_CAPABILITIES.to_vec();
+    expected.push("opencode-auth-v1");
+    assert_eq!(capabilities_of(true, false).await, expected);
+    assert_eq!(capabilities_of(false, false).await, BASE_CAPABILITIES);
+
+    let with_repo_capabilities = ["retained_metadata_v1", "prune_branches_v1"];
     assert_eq!(
-        advertised,
-        vec![
-            "guarded_feedback_v1",
-            "spawn-continue-input-v1",
-            "opencode-auth-v1"
-        ]
+        capabilities_of(false, true).await,
+        [with_repo_capabilities.as_slice(), BASE_CAPABILITIES].concat(),
     );
     assert_eq!(
-        capabilities_of(false).await,
-        ["guarded_feedback_v1", "spawn-continue-input-v1"]
+        capabilities_of(true, true).await,
+        [with_repo_capabilities.as_slice(), expected.as_slice()].concat(),
     );
 }
 

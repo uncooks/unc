@@ -1,3 +1,5 @@
+import { seedCompletedResultPublication } from "../helpers/completed-result-publication";
+import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { assertReservedMemberMerge } from "../helpers/member-merge";
 import { updateTaskPolicy, scaffoldTask } from "../helpers/fixtures";
 import { withMergeabilityHead } from "@/server/engine/mergeability-state";
@@ -10,11 +12,9 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { setTestDb } from "@/server/db/client";
 import {
   agents,
-  projects,
   events,
   resultMemberMergeCommands,
   artifacts,
-  resultAttemptPublications,
   resultItems,
   taskEffects,
   tasks,
@@ -35,7 +35,7 @@ import { lockNormalWorkProjects } from "@/server/db/normal-work-authority";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import type { Tx } from "@/server/task-state/tx";
 import { commitResultSubmission } from "@/server/engine/results/submission";
-import { createGitProviderForProject } from "@/server/git/provider";
+import { pinnedProvider } from "@/server/git/remote-credentials";
 import type { PullRequestStatus } from "@/server/git/schemas";
 import { claimEffects } from "@/server/task-state/effects/claim";
 import { runEffectSweep, type RunEffectSweepResult } from "@/server/task-state/effects/dispatcher";
@@ -62,11 +62,11 @@ vi.mock("@/server/runtime/connection", async (original) => {
   );
 });
 // Spy on the actual export so cached cyclic imports observe the same provider stub.
-vi.mock("@/server/git/provider", async (original) => {
-  const actual = await original<typeof import("@/server/git/provider")>();
+vi.mock("@/server/git/remote-credentials", async (original) => {
+  const actual = await original<typeof import("@/server/git/remote-credentials")>();
   return {
     ...actual,
-    createGitProviderForProject: vi.spyOn(actual, "createGitProviderForProject"),
+    pinnedProvider: vi.spyOn(actual, "pinnedProvider"),
   };
 });
 // Sweeps are started explicitly on independent sessions; publication kicks stay outside this race.
@@ -106,10 +106,7 @@ describePostgres("member merge effect sweeper races", () => {
       taskSlug: `merge-sweepers-${String(taskNumber)}`,
       coordinatorState: "working",
     });
-    await seed.db
-      .update(projects)
-      .set({ forgeRepoId: "7" })
-      .where(eq(projects.id, seeded.projectId));
+    await seedVerifiedGitCoordinator(seed.db, seeded);
     await updateTaskPolicy(seed.db, seeded.taskId, {
       deliveryCode: "required",
       resultRequirement: "required",
@@ -170,7 +167,7 @@ describePostgres("member merge effect sweeper races", () => {
     const prId = `provider-pr-${String(taskNumber)}`;
     const prNumber = 5100 + taskNumber;
     const url = `https://github.com/o/r/pull/${String(prNumber)}`;
-    await seed.db.insert(resultAttemptPublications).values({
+    await seedCompletedResultPublication(seed.db, {
       id: publicationId,
       projectId: seeded.projectId,
       taskId: seeded.taskId,
@@ -184,7 +181,6 @@ describePostgres("member merge effect sweeper races", () => {
       baseBranch: "main",
       headBranch: branch,
       submittedHeadSha: headSha,
-      publicationCommandId: `publish-${String(taskNumber)}`,
       createdAt: new Date("2026-09-06T05:00:00.000Z"),
     });
     const admitted = await seed.db.transaction((tx) =>
@@ -210,6 +206,8 @@ describePostgres("member merge effect sweeper races", () => {
       headSha,
       mergeCommitSha: state === "merged" ? "d".repeat(40) : null,
       targetBranch: "main",
+      sourceRepositoryId: "123",
+      targetRepositoryId: "123",
       mergedAt: state === "merged" ? "2026-09-06T06:00:00.000Z" : null,
     });
     return {
@@ -357,7 +355,7 @@ describePostgres("member merge effect sweeper races", () => {
       return f.status("open");
     });
     const mergePullRequest = vi.fn().mockResolvedValue(f.status("merged"));
-    vi.mocked(createGitProviderForProject).mockReturnValue({
+    vi.mocked(pinnedProvider).mockReturnValue({
       getPullRequestStatus,
       mergePullRequest,
     } as never);
@@ -411,7 +409,7 @@ describePostgres("member merge effect sweeper races", () => {
         if (mutation === "ambiguous") throw new Error("provider response lost");
         return f.status("merged");
       });
-      vi.mocked(createGitProviderForProject).mockReturnValue({
+      vi.mocked(pinnedProvider).mockReturnValue({
         getPullRequestStatus,
         mergePullRequest,
       } as never);
@@ -478,7 +476,7 @@ describePostgres("member merge effect sweeper races", () => {
       const stop = new Error("precision fixture stops before provider merge");
       const getPullRequestStatus = vi.fn().mockResolvedValue(f.status("open"));
       const mergePullRequest = vi.fn(() => Promise.reject(new Error("unexpected precision PUT")));
-      vi.mocked(createGitProviderForProject).mockReturnValue({
+      vi.mocked(pinnedProvider).mockReturnValue({
         getPullRequestStatus,
         mergePullRequest,
       } as never);
@@ -735,7 +733,7 @@ describePostgres("member merge effect sweeper races", () => {
         refData: withMergeabilityHead(
           {},
           {
-            repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
+            repository: { provider: "github", host: "github.com", forgeRepoId: "123" },
             headSha: status.headSha,
             headBranch: status.headBranch,
             providerId: status.id,
@@ -745,7 +743,7 @@ describePostgres("member merge effect sweeper races", () => {
       })
       .returning();
     const pr = must(artifact, "PR");
-    vi.mocked(createGitProviderForProject).mockReturnValue({
+    vi.mocked(pinnedProvider).mockReturnValue({
       getPullRequestStatus: vi.fn().mockResolvedValue(status),
       mergePullRequest: vi
         .fn()

@@ -38,6 +38,17 @@ const resource = (reason: string): QueryChannel => ({ category: "non-task-resour
  * timer, or local owner responsible for changing an already-open view.
  */
 const QUERY_CHANNELS = {
+  "accountGitPat.get": live(
+    "repositoryCoverageChanged for this PAT and projectDeletionChanged for affected grants and remotes.",
+    "Token detail refetches on open, confirms after local writes and retries, and refetches on /ws/user reconnect.",
+  ),
+  "accountGitPat.list": live(
+    "repositoryCoverageChanged for PAT writes in this account.",
+    "Integrations updates or invalidates the account list after local token changes; /ws/user reconnect refetches it.",
+  ),
+  "accountGitPat.previewImpact": resource(
+    "Access and repository editors fetch fresh impact for each proposed selection before confirmation.",
+  ),
   "accountGithubApp.installStatus": resource(
     "Onboarding and installation settings refetch on remount after create, link and install redirects.",
   ),
@@ -63,9 +74,33 @@ const QUERY_CHANNELS = {
   "linkedAccounts.list": resource(
     "Linked account settings invalidate after unlink and password changes; cloud Re-register and billing reauth also invalidate the list, and OAuth returns remount the settings.",
   ),
-  "project.repositoryCoverage": resource(
-    "Repository forms change the query key after the typed URL settles for 400ms.",
+  "projectRemotes.coverage": live(
+    "Repository forms re-key by URL and refetch on mount, focus, Retry and verification denial.",
+    "Without a user socket, onboarding refreshes on GitLab bot setup, GitHub App return, successful Connect in the existing-installation chooser and browser connectivity recovery.",
+    "projectListChanged and /ws/user reconnect cover both scopes; repositoryCoverageChanged refreshes New Project for the account.",
+    "Remote write settlement and ordinary projectChanged refresh only project-scoped URLs, not New Project.",
   ),
+  "projectRemotes.get": live(
+    "Remote settings settle writes by invalidation or a confirmed readback for the project.",
+    "projectChanged, projectListChanged and /ws/user reconnect",
+  ),
+  "projectRemotes.list": live(
+    "Project creation and remote write settlement invalidate the account list.",
+    "projectChanged, projectListChanged and /ws/user reconnect",
+  ),
+  "projectRemotes.hookStatus": live(
+    "Webhook actions and Check again publish the confirmed remote status.",
+    "Ordinary projectChanged, projectListChanged, runtimeChanged, workflowChanged, roleChanged and /ws/user reconnect",
+  ),
+  "projectRemotes.forgeAutomation": live(
+    "Forge actions invalidate account peers and confirm the selected remote's status.",
+    "Ordinary projectChanged, projectListChanged, runtimeChanged, workflowChanged, roleChanged and /ws/user reconnect",
+  ),
+  "projectRemotes.removalPreflight": live(
+    "The dialog checks on open, recovery and Check again; only retiring rows watch ordinary projectChanged and projectListChanged.",
+    "/ws/user reconnect rechecks open retiring rows through the dialog session.",
+  ),
+  // Remove with the last procedure-selection caller at activation.
   "account.listDeletionOutcomes": resource("Account settings fetch deletion outcomes on mount."),
   "project.listDeletionOutcomes": resource(
     "Organization project settings fetch deletion outcomes on mount.",
@@ -84,9 +119,6 @@ const QUERY_CHANNELS = {
   ),
   "loop.listConnections": resource("Loop editor fetches connections for the selected provider."),
   "loop.previewSchedule": resource("Schedule inputs change the preview query key."),
-  "project.forgeAutomation": resource(
-    "Forge Connect and Change invalidate saved choices, activation status and loop readiness.",
-  ),
   "loop.listProjectForgeEvents": live(
     "Project Forge Events polls every 10 seconds; Retry refetches.",
   ),
@@ -190,7 +222,6 @@ const QUERY_CHANNELS = {
   "project.checkBranchExists": resource("The branch picker owns this availability check."),
   "project.get": live("projectChanged"),
   "project.getResultView": live("TaskEntityChanged:results", "projectChanged slug refs"),
-  "project.getWebhookStatus": resource("Repository settings own webhook status changes."),
   "project.list": live("projectChanged"),
   "project.managerHome": live(
     "taskListChanged",
@@ -274,6 +305,10 @@ const QUERY_CHANNELS = {
   "task.loadPreviousSession": resource("The chat view fetches an explicit prior session."),
   "task.planSlice": lazySlice("plans"),
   "task.projectSetupSlice": lazySlice("projectSetup"),
+  "task.repositorySetup": live(
+    "A newer card revision invalidates the task's setup; the editor rechecks on conflict, Retry and before guarded actions.",
+    "projectChanged resets the project's reads (identity conflict only invalidates); projectListChanged and /ws/user reconnect reset all.",
+  ),
   "task.relatedChain": resource(
     "Related-chain views fetch this when the loaded task rows miss an ancestor.",
   ),
@@ -283,7 +318,7 @@ const QUERY_CHANNELS = {
     "Slack-name hydration owns this query; an unnamed id re-asks on a bounded 15s timer.",
   ),
   "task.snapshot": entity,
-  "task.taskMetaSlice": lazySlice("taskMeta"),
+  "task.taskMetaSlice": lazySlice("taskMeta or rollover"),
   "task.channels.list": lazySlice("taskMeta"),
   "task.todoSlice": lazySlice("todos"),
   "task.uncoverSlice": lazySlice("uncover"),
@@ -318,9 +353,7 @@ const QUERY_CHANNELS = {
   ),
   "upNext.list": live("taskListChanged"),
   "upload.list": resource("The mention popover owns upload changes."),
-  "upload.viewer": resource(
-    "The file dialog enables metadata reads on open, keyed by the exact upload id.",
-  ),
+  "upload.viewer": live("projectChanged", "projectListChanged", "repository reconnect reset"),
   "user.getSelf": resource("Account settings own this query."),
   "user.listProjectGitEmails": live(
     "projectListChanged, including organization renames",

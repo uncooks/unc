@@ -17,7 +17,9 @@ import {
   createForkSlotAdmissionJob,
 } from "@/server/engine/fork-spawn-reissue";
 import { executeDueWorkItem } from "@/server/scheduler/due-work";
-import { resolveGitCredential, setGitCredentialResolverForTests } from "@/server/git/credentials";
+import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
+import { GITHUB_APP_OPERATION_PERMISSIONS } from "@/server/git/github-app/operation-permissions";
+import { RuntimeGitProvider } from "@/server/git/provider";
 import type { RawData } from "ws";
 import { projectGitEnvelope as envelopeForProject } from "../helpers/secrets";
 import { seedProjectGitToken } from "../helpers/secrets";
@@ -50,6 +52,8 @@ import { ulid } from "ulid";
 import { z } from "zod";
 import WebSocket from "../helpers/runtime-test-websocket";
 import {
+  accountIntegrations,
+  accountIntegrationProjects,
   forkSpawnAttempts,
   pendingAgentInputs,
   projectLinks,
@@ -75,12 +79,22 @@ import {
   respawnAgent,
   settleForkAgentSpawn,
 } from "@/server/engine/lifecycle";
-import { NO_CREDENTIAL_MESSAGE } from "@/lib/connection-label";
+const REMOTE_NO_CREDENTIAL_MESSAGE =
+  "No eligible credential. Check repository coverage in Integrations.";
 import { REPO_NOT_READY } from "@/server/engine/agent-execution-repo";
 import { SessionSupersededError } from "@/server/runtime/session-authority";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
-import { scaffoldTask } from "../helpers/fixtures";
-import { buildMcpSession } from "../helpers/fixtures";
+import {
+  attachFixtureRepository,
+  buildMcpSession,
+  scaffoldTask,
+  type ScaffoldOpts,
+} from "../helpers/fixtures";
+import {
+  FIXTURE_GIT_ROUTE,
+  seedVerifiedGitTaskAgents,
+  verifiedGitExecution,
+} from "../helpers/verified-git-execution";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
 import { must, waitFor } from "../helpers/assert";
@@ -99,17 +113,42 @@ vi.mock("@/server/engine/user-signals", { spy: true });
 const publishMock = vi.mocked(publishCommittedTaskMutationWithoutPreImage);
 
 afterEach(() => {
-  setGitCredentialResolverForTests(null);
+  vi.restoreAllMocks();
 });
 
 type RuntimeCommand = z.infer<typeof controlPlaneToRuntimeMessageSchema>["command"];
 type SpawnAgentCommand = Extract<RuntimeCommand, { type: "SpawnAgent" }>;
+
+async function scaffoldForkTask(db: AppDb, opts: ScaffoldOpts) {
+  const fixture = await scaffoldTask(db, opts);
+  await seedVerifiedGitTaskAgents(db, fixture);
+  return fixture;
+}
 
 beforeEach(() => {
   process.env.VITEST = "true";
   resetRuntimeConnectionsForTests();
   publishMock.mockClear();
   publishMock.mockResolvedValue(undefined);
+  // The fake supervisor handles the real spawn/capture protocol, not forge reads.
+  vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(function (
+    this: RuntimeGitProvider,
+  ) {
+    const { repoUrl } = this.repository;
+    if (repoUrl === FIXTURE_GIT_ROUTE.repoUrl)
+      return Promise.resolve({
+        gitProvider: "github",
+        defaultBranch: "main",
+        repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+      });
+    if (repoUrl === "https://github.com/target/fork-advisory")
+      return Promise.resolve({
+        gitProvider: "github",
+        defaultBranch: "target-main",
+        repoId: "124",
+      });
+    throw new Error("Unexpected repository in fork fixture");
+  });
 });
 
 function wsRawToUtf8(raw: RawData): string {
@@ -373,6 +412,44 @@ describe("fork_agent coordinator tool", () => {
     }
   });
 
+  it("does not copy a pending parked checkout into a fork", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const scaffold = await scaffoldTask(db, { withWorker: true, workerState: "idle" });
+      const worker = must(scaffold.worker, "worker");
+      const git = verifiedGitExecution(scaffold.projectId);
+      await db
+        .update(agents)
+        .set({
+          sessionId: crypto.randomUUID(),
+          sessionProvisional: false,
+          executionRepo: {
+            ...git.executionRepo,
+            legacyPark: {
+              runtimeId: "runtime",
+              frozenRepoUrl: git.executionRepo.repoUrl,
+              executionGeneration: 0,
+              spawnIncarnationId: crypto.randomUUID(),
+              worktreePath: "/repos/worktrees/repo/" + worker.id,
+              localBranch: { branch: "feature" },
+              publishedHeads: [],
+            },
+          },
+        })
+        .where(eq(agents.id, worker.id));
+      const session = buildMcpSession(scaffold, "coordinator", { requirePlanApproval: false });
+      await expect(
+        mcpForkAgent(db, session, {
+          source_agent_id: worker.wireName,
+          n: 1,
+          assignments: ["new fork"],
+        }),
+      ).rejects.toThrow("source checkout must finish resuming");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("rejects if source is coordinator agent", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
@@ -465,7 +542,7 @@ describe("fork_agent coordinator tool", () => {
         accountId,
       });
 
-      const scaffold = await scaffoldTask(db, {
+      const scaffold = await scaffoldForkTask(db, {
         withWorker: true,
         workerState: "idle",
         withRuntime: { coordinatorRuntimeId: runtimeId, workerRuntimeId: runtimeId },
@@ -503,10 +580,16 @@ describe("fork_agent coordinator tool", () => {
         id: targetProjectId,
         accountId: scaffold.accountId,
         slug: "fork-advisory-target",
-        repoUrl: "https://github.com/target/fork-advisory",
-        defaultBranch: "target-main",
-        gitProvider: "github",
       });
+      await attachFixtureRepository(
+        db,
+        { accountId: scaffold.accountId, projectId: targetProjectId },
+        {
+          repoUrl: "https://github.com/target/fork-advisory",
+          defaultBranch: "target-main",
+          forgeRepoId: "124",
+        },
+      );
       await seedProjectGitToken(db, {
         accountId: scaffold.accountId,
         projectId: targetProjectId,
@@ -756,7 +839,7 @@ describe("fork_agent coordinator tool", () => {
           accountId,
         });
 
-        const scaffold = await scaffoldTask(db, {
+        const scaffold = await scaffoldForkTask(db, {
           withWorker: true,
           workerState: "idle",
           withRuntime: { coordinatorRuntimeId: runtimeId, workerRuntimeId: runtimeId },
@@ -914,7 +997,7 @@ describe("fork_agent coordinator tool", () => {
         accountId,
       });
 
-      const scaffold = await scaffoldTask(db, {
+      const scaffold = await scaffoldForkTask(db, {
         withWorker: true,
         workerState: "idle",
         withRuntime: { coordinatorRuntimeId: runtimeId, workerRuntimeId: runtimeId },
@@ -1029,7 +1112,7 @@ describe("fork_agent coordinator tool", () => {
         accountId,
       });
 
-      const scaffold = await scaffoldTask(db, {
+      const scaffold = await scaffoldForkTask(db, {
         withWorker: true,
         workerState: "idle",
         withRuntime: { coordinatorRuntimeId: runtimeId, workerRuntimeId: runtimeId },
@@ -1137,7 +1220,7 @@ describe("fork_agent spawn settlement", () => {
     const { runtimeId, apiKey } = await createTestRuntime(db, {
       accountId: ulid(),
     });
-    const scaffold = await scaffoldTask(db, {
+    const scaffold = await scaffoldForkTask(db, {
       withWorker: true,
       workerState: "idle",
       withRuntime: { coordinatorRuntimeId: runtimeId, workerRuntimeId: runtimeId },
@@ -1573,7 +1656,12 @@ describe("fork_agent spawn settlement", () => {
         n: 3,
         assignments: ["assign1", "assign2", "assign3"],
       });
-      const third = await thirdSpawn.promise;
+      const third = await Promise.race([
+        thirdSpawn.promise,
+        forking.then(() => {
+          throw new Error("Forking settled before sending the third SpawnAgent");
+        }),
+      ]);
       const fork3Id = Number(third.agentId);
       const attemptOf = async () => {
         const [attempt] = await db
@@ -1993,7 +2081,15 @@ describe("fork_agent spawn settlement", () => {
     try {
       const { mockRt, src, session, scaffold } = await setupFork(db, port);
       ws = mockRt.ws;
-      await db.delete(secrets).where(eq(secrets.scopeId, scaffold.projectId));
+      const { SECRET_NAMES } = await import("@/server/kbs/secrets-store");
+      await db
+        .delete(secrets)
+        .where(
+          and(
+            eq(secrets.accountId, scaffold.accountId),
+            eq(secrets.name, SECRET_NAMES.gitPatToken),
+          ),
+        );
 
       const result = await mcpForkAgent(db, session, {
         source_agent_id: src.wireName,
@@ -2002,12 +2098,12 @@ describe("fork_agent spawn settlement", () => {
       });
 
       const forkResult = must(result.forks[0], "fork result");
-      expect(forkResult).toMatchObject({ status: "failed", error: NO_CREDENTIAL_MESSAGE });
+      expect(forkResult).toMatchObject({ status: "failed", error: REMOTE_NO_CREDENTIAL_MESSAGE });
       const fork = await forkRow(db, forkResult.agent_id);
       expect(fork).toMatchObject({
         state: "errored",
         errorType: REPO_NOT_READY,
-        lastErrorMessage: NO_CREDENTIAL_MESSAGE,
+        lastErrorMessage: REMOTE_NO_CREDENTIAL_MESSAGE,
         stopReason: FORK_SETUP_FAILED_STOP_REASON,
       });
       const rows = await db
@@ -2019,7 +2115,7 @@ describe("fork_agent spawn settlement", () => {
           state: {
             newState: "errored",
             errorType: REPO_NOT_READY,
-            errorMessage: NO_CREDENTIAL_MESSAGE,
+            errorMessage: REMOTE_NO_CREDENTIAL_MESSAGE,
           },
         }),
       );
@@ -2047,6 +2143,8 @@ describe("fork_agent spawn settlement", () => {
           roleId: scaffold.workerRoleId,
           state: "unknown",
           agentConfig: src.agentConfig,
+          executionProjectId: src.executionProjectId,
+          executionRepo: src.executionRepo,
           worktreePath: "",
           branchName: "",
           wireName: "dev_9",
@@ -2368,19 +2466,42 @@ describe("fork_agent spawn settlement", () => {
           },
           { message: "initial stream not admitted", timeout: 5000 },
         );
-        const base = await resolveGitCredential(db, {
-          projectId: scaffold.projectId,
-          op: "fetch",
-          actor: null,
+        await db
+          .delete(accountIntegrationProjects)
+          .where(eq(accountIntegrationProjects.projectId, scaffold.projectId));
+        await db.insert(accountIntegrations).values({
+          id: ulid(),
+          accountId: scaffold.accountId,
+          provider: "github_app",
+          externalId: "1777",
+          displayName: "Fork installation",
+          config: {
+            targetLogin: "o",
+            targetType: "Organization",
+            repositorySelection: "selected",
+            suspendedAt: null,
+            boundByUserId: null,
+            coverageSyncedAt: null,
+            capabilities: {
+              events: null,
+              appPermissions: null,
+              permissions: GITHUB_APP_OPERATION_PERMISSIONS.push,
+              checkedAt: new Date().toISOString(),
+            },
+          },
+          coverage: [{ repoId: "123", key: "o/r", fullName: "o/r" }],
         });
-        const requests: boolean[] = [];
-        setGitCredentialResolverForTests((_db, request) => {
-          requests.push(request.fresh === true);
-          return Promise.resolve({
-            ...base,
-            expiresAt: new Date(request.fresh ? Date.now() + 3600_000 : Date.now() - 1),
-          });
-        });
+        const mint = vi
+          .spyOn(getForgeTokenMinter(), "mintInstallationToken")
+          .mockImplementation((_id, options) =>
+            Promise.resolve({
+              token: options?.fresh ? "replacement" : "initial",
+              expiresAt: new Date(Date.now() + (options?.fresh ? 3600_000 : 30_000)),
+              permissions: { contents: "read", metadata: "read" },
+              repositoryIds: [123],
+              repositorySelection: "selected",
+            }),
+          );
         await mcpForkAgent(db, session, {
           source_agent_id: src.wireName,
           n: 1,
@@ -2574,7 +2695,10 @@ describe("fork_agent spawn settlement", () => {
           reuseCapture: true,
         });
         expect(sends[1]?.spawnIncarnationId).toBe(replacement.incarnation);
-        expect(requests).toEqual([false, true]);
+        expect(mint.mock.calls.map(([, options]) => options?.fresh === true)).toEqual([
+          false,
+          true,
+        ]);
         expect(await job.claim(db, { limit: 1 })).toEqual([]);
         const fork = await forkRow(
           db,
@@ -2583,7 +2707,6 @@ describe("fork_agent spawn settlement", () => {
         expect(fork.forkCleanupAttemptId).toBeNull();
         expect(fork.intentionalStopAt).toBeNull();
       } finally {
-        setGitCredentialResolverForTests(null);
         if (ws) ws.close();
         await close();
         await destroyTestDatabase(pglite);

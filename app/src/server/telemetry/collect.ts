@@ -1,3 +1,4 @@
+import { projectPresenceSql } from "@/server/git/project-repository-metadata";
 import { sql } from "drizzle-orm";
 import { patHostSql } from "@/lib/manager-task";
 import {
@@ -77,8 +78,8 @@ async function collectAccounts(db: AppDbOrTx, from: string, to: string) {
     WITH eligible_accounts AS MATERIALIZED (
       SELECT id FROM ${accounts} WHERE deletion_started_at IS NULL
     ), eligible_projects AS MATERIALIZED (
-      SELECT p.id, p.account_id, p.memory_enabled, p.repo_url, p.task_data_retention_days
-      FROM ${projects} p JOIN eligible_accounts a ON a.id = p.account_id
+      SELECT projects.id, projects.account_id, projects.memory_enabled, ${projectPresenceSql()} AS has_repo, projects.task_data_retention_days
+      FROM ${projects} JOIN eligible_accounts a ON a.id = projects.account_id
     ), recent_tasks AS MATERIALIZED (
       SELECT p.account_id, t.id, t.kind, t.source::text AS source, false AS archived
       FROM ${tasks} t JOIN eligible_projects p ON p.id = t.project_id
@@ -142,7 +143,7 @@ async function collectAccounts(db: AppDbOrTx, from: string, to: string) {
       FROM (
         SELECT i.account_id, i.provider, count(*) AS n
         FROM ${accountIntegrations} i JOIN selected_accounts a ON a.id = i.account_id
-        WHERE i.disabled_at IS NULL AND i.teardown_pending_at IS NULL
+        WHERE i.disabled_at IS NULL AND i.teardown_pending_at IS NULL AND i.provider <> 'git_pat'
         GROUP BY i.account_id, i.provider
       ) g GROUP BY account_id
     ), recent_selected_tasks AS MATERIALIZED (
@@ -162,8 +163,8 @@ async function collectAccounts(db: AppDbOrTx, from: string, to: string) {
     ), project_counts AS (
       SELECT account_id, count(*) FILTER (WHERE memory_enabled) AS memory_on,
         count(*) FILTER (WHERE NOT memory_enabled) AS memory_off,
-        count(*) FILTER (WHERE repo_url IS NOT NULL) AS with_repo,
-        count(*) FILTER (WHERE repo_url IS NULL) AS without_repo,
+        count(*) FILTER (WHERE has_repo) AS with_repo,
+        count(*) FILTER (WHERE NOT has_repo) AS without_repo,
         count(*) FILTER (WHERE task_data_retention_days IS NOT NULL) AS retention_on,
         count(*) FILTER (WHERE task_data_retention_days IS NULL) AS retention_off
       FROM selected_projects GROUP BY account_id

@@ -24,7 +24,7 @@ import { serializeProjectionMutationInput } from "@/server/task-state/transition
 import { classifyTaskConsumer } from "@/lib/task-policy";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
-import { readReviewReadiness } from "./review-readiness";
+import { machineReviewReady } from "./review-readiness";
 
 export { readReviewReadiness } from "./review-readiness";
 
@@ -50,7 +50,6 @@ export { readReviewReadiness } from "./review-readiness";
  * preview on, so the coordinator gets it exactly when the review notification
  * is issued.
  */
-/** The task columns the review notification reads. */
 const reviewNotifyTaskSelect = {
   id: tasks.id,
   kind: tasks.kind,
@@ -70,7 +69,7 @@ export async function maybeNotifyTaskReview(
   db: AppDb,
   taskId: string,
   now: Date,
-  options: { claimToken?: string } = {},
+  options: { claimToken?: string; machine?: boolean } = {},
 ): Promise<boolean> {
   const [taskRows, state] = await Promise.all([
     db.select(reviewNotifyTaskSelect).from(tasks).where(eq(tasks.id, taskId)).limit(1),
@@ -133,10 +132,7 @@ export async function maybeNotifyTaskReview(
   // same ready state is never re-announced. Only the caller that wins the
   // null→now flip actually sends.
   let sentPush = false;
-  if (
-    task.ciGreenNotifiedAt == null &&
-    (await readReviewReadiness(db, taskId, state.phaseChangedAt, now))
-  ) {
+  if (task.ciGreenNotifiedAt == null) {
     const url = (await buildTaskPath(db, taskId)) ?? "/";
     sentPush = await claimReviewNotification(
       db,
@@ -154,6 +150,7 @@ export async function maybeNotifyTaskReview(
         url,
       },
       options.claimToken,
+      state.phaseChangedAt,
     );
   }
 
@@ -178,6 +175,7 @@ async function claimReviewNotification(
   now: Date,
   notification?: RaiseNotificationInput,
   claimToken?: string,
+  machinePhase?: Date,
 ): Promise<boolean> {
   // Written by `onApplied`; the last applied attempt owns the committed nudge.
   const admitted: { nudge: RunDevServerNudgeHandle | null } = { nudge: null };
@@ -191,17 +189,20 @@ async function claimReviewNotification(
         ingress: "scheduler",
         expectedRevision,
         payloadHash: hashTaskStatePayload({ cycle, notification }),
-        beforeTaskLock: claimToken
-          ? async (tx) => {
-              // This must precede the entity boundary's own task acquisition.
-              const [owner] = await tx
-                .select({ id: tasks.id })
-                .from(tasks)
-                .where(eq(tasks.id, task.id))
-                .for(TASK_ROW_LOCK, { skipLocked: true });
-              if (!owner) throw new ReviewNotificationTaskBusy();
-            }
-          : undefined,
+        beforeTaskLock:
+          claimToken || machinePhase
+            ? async (tx) => {
+                if (machinePhase && !(await machineReviewReady(tx, task.id, machinePhase, now)))
+                  throw new ReviewNotReadyError(task.id);
+                // This must precede the entity boundary's own task acquisition.
+                const [owner] = await tx
+                  .select({ id: tasks.id })
+                  .from(tasks)
+                  .where(eq(tasks.id, task.id))
+                  .for(TASK_ROW_LOCK, { skipLocked: true });
+                if (!owner) throw new ReviewNotificationTaskBusy();
+              }
+            : undefined,
         onApplied: async (tx) => {
           admitted.nudge = null;
           if (claimToken) {
@@ -223,6 +224,7 @@ async function claimReviewNotification(
               phaseChangedAt: taskStates.phaseChangedAt,
             })
             .from(taskStates)
+            .innerJoin(tasks, eq(tasks.id, taskStates.taskId))
             .where(eq(taskStates.taskId, task.id))
             .limit(1);
           if (
@@ -230,7 +232,7 @@ async function claimReviewNotification(
             !(await assessModeAdmitsResultDecision(tx, task.id, locked.assessMode)) ||
             locked.cycle !== cycle ||
             (notification !== undefined &&
-              !(await readReviewReadiness(tx, task.id, locked.phaseChangedAt, now)))
+              locked.phaseChangedAt.getTime() !== machinePhase?.getTime())
           ) {
             throw new ReviewNotReadyError(task.id);
           }
@@ -256,6 +258,7 @@ async function claimReviewNotification(
     if (admitted.nudge) await dispatchRunDevServerNudge(db, admitted.nudge);
     return true;
   } catch (error) {
+    if (machinePhase && error instanceof ReviewNotReadyError) return false;
     if (claimToken) throw error;
     // A competing resume, CI projection, notifier, or a readiness change seen
     // under the lock (`ReviewNotReadyError`) rolled the claim back. The caller's
@@ -270,11 +273,15 @@ export async function runReviewNotificationJob(
   db: AppDb,
   task: Pick<typeof tasks.$inferSelect, "id" | "reviewNotifyClaimToken">,
   injectedNow?: Date,
+  machine = false,
 ): Promise<Date | null | DueWorkOutcome> {
   if (!task.reviewNotifyClaimToken) return null;
   const now = await dueWorkTime(db, injectedNow);
   try {
-    await maybeNotifyTaskReview(db, task.id, now, { claimToken: task.reviewNotifyClaimToken });
+    await maybeNotifyTaskReview(db, task.id, now, {
+      claimToken: task.reviewNotifyClaimToken,
+      machine,
+    });
   } catch (error) {
     if (error instanceof ReviewNotificationTaskBusy) return { retryable: "task_owner_busy" };
     throw error;
@@ -312,7 +319,5 @@ export async function runReviewNotificationJob(
   const anchor = Math.max(current.changedAt.getTime(), publication?.createdAt.getTime() ?? 0);
   const dwell = new Date(anchor + REVIEW_RELEASE_GRACE_MS);
   if (dwell > now) return dwell;
-  return (await readReviewReadiness(db, task.id, current.changedAt, now))
-    ? { retryable: "review_notification_no_progress" }
-    : null;
+  return new Date(now.getTime() + REVIEW_RELEASE_GRACE_MS);
 }

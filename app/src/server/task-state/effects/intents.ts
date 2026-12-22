@@ -1,3 +1,9 @@
+import { sshPushExecutionSchema } from "./git-push-witness";
+import {
+  purgeRepositorySchema,
+  sessionPurgeAddressSchema,
+  sessionPurgeOwnerSchema,
+} from "@/server/engine/session-purge-owner";
 import {
   reportedProcessIdentitiesSchema,
   runtimeProcessingFailurePayloadSchema,
@@ -35,6 +41,8 @@ import {
  * from acquiring two independently maintained runtime-kind lists.
  */
 import { z } from "zod";
+import { verifiedGitRepositorySchema } from "@/server/git/verified-repository-owner";
+import { pinnedArchiveProvenanceSchema } from "@/server/git/pinned-archive-provenance";
 import { NOTIFICATION_CATEGORIES } from "@/lib/notification-categories";
 import { effectiveFirstStartLaunchSpecSchema } from "@/server/task-state/effective-launch";
 import { goalStartWitnessSchema } from "@/server/task-state/goal-start-witness";
@@ -126,6 +134,10 @@ export const resultAcceptOutcomePayloadSchema = z.strictObject({
 export const dbRepairPayloadSchema = z
   .object({
     repairKey: z.string().min(1),
+    invalidationBinding: z
+      .string()
+      .regex(/^[0-9a-f]{64}$/)
+      .optional(),
     exactStops: reportedProcessIdentitiesSchema.optional(),
     taskPauseResume: z
       .object({ resumeOwnerId: z.string().min(1) })
@@ -237,15 +249,13 @@ const ordinaryRuntimeStopPayloadSchema = z
     validatorRecycleToken: z.string().min(1).optional(),
     goalAcceptanceFreezeToken: z.string().min(1).optional(),
     conversationRolloverId: z.string().min(1).optional(),
-    executionInvalidationCleanup: z
-      .object({
+    executionInvalidationCleanup: purgeRepositorySchema
+      .extend({
         supersedingExecutionGeneration: z.number().int().positive(),
         worktreePath: z.string(),
-        repoUrl: z.string().nullable(),
         purgeSession: z.boolean(),
         reconciliationWitnessId: z.string().min(1).optional(),
       })
-      .strict()
       .optional(),
   })
   .strict();
@@ -356,6 +366,7 @@ export const EFFECT_INTENT_SPECS = {
         runtimeId: z.string().min(1).nullable(),
         executionGeneration: z.number().int().nonnegative(),
         spawnIncarnationId: z.string().min(1).nullable(),
+        repository: verifiedGitRepositorySchema.optional(),
         purgeSessions: z.boolean().optional(),
         deleteAllUploads: z.boolean().optional(),
         archiveRetirement: archiveRetirementCleanupSchema.optional(),
@@ -369,16 +380,7 @@ export const EFFECT_INTENT_SPECS = {
         parentEffectId: z.string().min(1),
         cycle: z.number().int().nonnegative(),
         runtimeId: z.string().min(1),
-        sessions: z
-          .array(
-            z
-              .object({
-                agentId: z.number().int().positive(),
-                repoUrl: z.string().nullable(),
-              })
-              .strict(),
-          )
-          .max(256),
+        sessions: z.array(sessionPurgeAddressSchema).max(256),
       })
       .strict(),
   ),
@@ -450,17 +452,7 @@ export const EFFECT_INTENT_SPECS = {
     z
       .object({
         deleteAllUploads: z.boolean().optional(),
-        sessionOwners: z
-          .array(
-            z
-              .object({
-                agentId: z.number().int().positive(),
-                runtimeId: z.string().min(1),
-                repoUrl: z.string().nullable(),
-              })
-              .strict(),
-          )
-          .max(256),
+        sessionOwners: z.array(sessionPurgeOwnerSchema).max(256),
       })
       .strict(),
   ),
@@ -500,11 +492,15 @@ export const EFFECT_INTENT_SPECS = {
         .object({
           mode: z.literal("receipt"),
           receiptId: z.string().min(1),
+          pinnedArchive: pinnedArchiveProvenanceSchema.optional(),
+          /** Retained receipt effects with an exact publication binding remain replayable. */
+          exactArchivePublicationId: z.string().min(1).optional(),
         })
         .strict(),
       z
         .object({
           mode: z.literal("binding_repair"),
+          pinnedArchive: pinnedArchiveProvenanceSchema.optional(),
           receiptId: z.string().min(1),
           sourceReceiptId: z.string().min(1),
           attemptId: z.string().min(1),
@@ -523,6 +519,15 @@ export const EFFECT_INTENT_SPECS = {
         agentId: z.number().int().positive(),
         /** The branch the agent was assigned, which is the ref the runtime walks. */
         branch: z.string().min(1),
+        /** The physical repository authority captured with the branch observation. */
+        repository: verifiedGitRepositorySchema.optional(),
+        /** Pinned local reads carry an observed credential identity, never a token. */
+        pinned: z
+          .strictObject({
+            executionGeneration: z.number().int().nonnegative(),
+            credentialKey: z.string().min(1),
+          })
+          .optional(),
         /** The task's resolved base when this was armed. Diagnostic only: the
          * handler re-resolves the base from the task and project on every
          * attempt and fences the apply on it. Null for a repo-less project and
@@ -535,7 +540,15 @@ export const EFFECT_INTENT_SPECS = {
       })
       .strict(),
   ),
-  git_push: intentSpec("git_push", z.object({ pushId: z.string().min(1).max(128) }).strict()),
+  git_push: intentSpec(
+    "git_push",
+    z
+      .object({
+        pushId: z.string().min(1).max(128),
+        sshExecution: sshPushExecutionSchema.optional(),
+      })
+      .strict(),
+  ),
   result_publish: intentSpec(
     "result_publish",
     z
@@ -705,6 +718,11 @@ export const EFFECT_INTENT_SPECS = {
       .object({
         restartBudget: z.enum(["charge", "manual_reset", "none"]).optional(),
         purpose: z.enum(["pending_input", "runtime_reconnect"]).optional(),
+        coordinatorWakeId: z.string().min(1).optional(),
+        invalidationBinding: z
+          .string()
+          .regex(/^[0-9a-f]{64}$/)
+          .optional(),
         /** The converted spawn resumes the failed turn with a recorded continue. */
         continueTurn: z.literal(true).optional(),
       })

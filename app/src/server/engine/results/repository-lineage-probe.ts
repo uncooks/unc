@@ -1,22 +1,23 @@
+import { lockRemoteCoverage } from "@/server/git/remote-connection";
+import { readTaskExecutionRepository } from "@/server/git/task-repository";
+import {
+  prepareExecutionFetchCredential,
+  assertExecutionCredentialFences,
+} from "@/server/git/remote-credentials";
 import { forgeFailureNotice } from "@/server/engine/chat-failure-stages/forge";
 import { reportPublicFailure } from "@/server/public-error";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import {
-  assertEffectExternalOperation,
-  externalEffectAdmissionSql,
-  captureEffectExternalOperation,
   withExternalEffect,
-  runEffectExternalOperation,
   effectExternalFailure,
   ExternalEffectLeaseLostError,
 } from "@/server/task-state/effects/external";
 import { z } from "zod";
 import { defineDispatchOwnerPolicy } from "@/server/runtime/dispatch-policy";
-import { resolveGitCredential } from "@/server/git/credentials";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
-import { projectRepoSelection } from "@/server/engine/repo";
 import { createHash } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
+import { sameVerifiedGitRepository } from "@/server/git/verified-repository-owner";
 import { parseProviderEventPayload } from "@/lib/provider-event-receipts";
 import type { Tx } from "@/server/task-state/tx";
 import type { AppDb } from "@/server/db/client";
@@ -29,7 +30,6 @@ import {
   taskEffects,
   tasks,
 } from "@/server/db/schema";
-import { requireRepo } from "@/server/engine/repo";
 import {
   armOriginKeyEffects,
   preallocateEffectIntents,
@@ -151,9 +151,8 @@ async function handleRepositoryLineageProbeInner(
   }
   const [owner] = await db
     .select({
-      externalAdmission: externalEffectAdmissionSql(effect, "VerifyRepositoryLineage"),
       task: tasks,
-      project: projectRepoSelection(),
+      projectId: projects.id,
       attempt: resultAttempts,
       agent: agents,
       receipt: providerEventReceipts,
@@ -172,8 +171,6 @@ async function handleRepositoryLineageProbeInner(
     .where(and(eq(resultAttempts.id, payload.attemptId), eq(tasks.id, effect.taskId)))
     .limit(1);
   if (!owner) return { outcome: "compensated", error: "repository lineage probe owner missing" };
-  await captureEffectExternalOperation("VerifyRepositoryLineage", owner.externalAdmission);
-  await assertEffectExternalOperation("VerifyRepositoryLineage");
   const runtimeId = owner.task.runtimeId ?? owner.agent?.runtimeId ?? null;
   const [runtime] =
     runtimeId === null
@@ -197,50 +194,48 @@ async function handleRepositoryLineageProbeInner(
   if (owner.receipt.provider === "slack")
     return { outcome: "compensated", error: "repository lineage probe provider mismatch" };
   const provider = owner.receipt.provider;
-  const repo = requireRepo(owner.project);
   const ref = { id: effect.id, leaseToken: effect.leaseToken ?? "" };
-  const credential = await resolveGitCredential(db, {
-    projectId: owner.project.id,
-    op: "fetch",
-    actor: null,
-  });
-  const lineage = await runEffectExternalOperation(
-    "VerifyRepositoryLineage",
-    credential,
-    async () => {
-      const lineage = await inspectRepositoryMergeLineage({
-        db,
-        task: owner.task,
-        agent: owner.agent,
-        agentId: owner.attempt.coordinatorAgentId,
-        repoUrl: repo.repoUrl,
-        credential,
-        submittedSha: payload.candidateSha,
-        acceptedHeadSha: payload.targetSha,
-        mergeSha: payload.mergeSha,
-        expectedRuntimeId: runtime.id,
-        beforeStage: async () => (await renewLease(db, ref, 40)).outcome === "applied",
-        nonWaiting: true,
-        lockOwners: lineageOwnerPolicy.bind(ref),
-        context: {
-          projectId: owner.project.id,
-          taskId: effect.taskId,
-          attemptId: owner.attempt.id,
-          provider,
-          prNumber: receiptPayload.number,
-        },
-      });
-      if (
-        lineage.submittedSha !== payload.candidateSha ||
-        lineage.acceptedHeadSha !== payload.targetSha ||
-        lineage.mergeCommitSha !== payload.mergeSha
-      ) {
-        throw new Error("Repository lineage probe response does not match its exact SHAs");
-      }
-      return lineage;
-    },
-  );
+  const selected = await readTaskExecutionRepository(db, owner.task);
+  if (selected.kind !== "pinned" || selected.verifiedOwner.provider !== provider)
+    return { outcome: "compensated", error: "repository lineage probe has no exact pin" };
+  const credential = await prepareExecutionFetchCredential(db, selected);
+  const repository = { repoUrl: selected.repoUrl, verifiedOwner: selected.verifiedOwner };
+  const verify = async () => {
+    const lineage = await inspectRepositoryMergeLineage({
+      db,
+      task: owner.task,
+      agent: owner.agent,
+      agentId: owner.attempt.coordinatorAgentId,
+      repository,
+      selected,
+      credential,
+      submittedSha: payload.candidateSha,
+      acceptedHeadSha: payload.targetSha,
+      mergeSha: payload.mergeSha,
+      expectedRuntimeId: runtime.id,
+      beforeStage: async () => (await renewLease(db, ref, 40)).outcome === "applied",
+      nonWaiting: true,
+      lockOwners: lineageOwnerPolicy.bind({ ...ref, pinned: true }),
+      context: {
+        projectId: owner.projectId,
+        taskId: effect.taskId,
+        attemptId: owner.attempt.id,
+        provider,
+        prNumber: receiptPayload.number,
+      },
+    });
+    if (
+      lineage.submittedSha !== payload.candidateSha ||
+      lineage.acceptedHeadSha !== payload.targetSha ||
+      lineage.mergeCommitSha !== payload.mergeSha
+    ) {
+      throw new Error("Repository lineage probe response does not match its exact SHAs");
+    }
+    return lineage;
+  };
+  const lineage = await verify();
   return db.transaction(async (tx) => {
+    await lockRemoteCoverage(tx, credential.anchor.accountId);
     await tx
       .select({ id: tasks.id })
       .from(tasks)
@@ -248,6 +243,8 @@ async function handleRepositoryLineageProbeInner(
       .for(TASK_ROW_LOCK);
     if ((await lockActiveEffectLeaseForCommit(tx, ref)).outcome === "lost_lease")
       return { outcome: "lost_lease" };
+    await verifyPinnedProbe(tx, effect);
+    await assertExecutionCredentialFences(tx, [credential]);
     const completed = await completeEffect(tx, ref, undefined, {
       kind: "repository_lineage_probe",
       value: { verdict: lineage.submittedIsAncestor ? "ancestor" : "not_ancestor" },
@@ -264,12 +261,48 @@ async function handleRepositoryLineageProbeInner(
   });
 }
 
+async function verifyPinnedProbe(tx: Tx, probe: typeof taskEffects.$inferSelect) {
+  const payload = EFFECT_INTENT_SPECS.repository_lineage_probe.payloadSchema.parse(probe.payload);
+  const [parent] = await tx
+    .select()
+    .from(taskEffects)
+    .where(eq(taskEffects.id, payload.parentEffectId))
+    .for("share");
+  const [receipt] = await tx
+    .select()
+    .from(providerEventReceipts)
+    .where(eq(providerEventReceipts.id, payload.receiptId))
+    .for("share");
+  const [task] = await tx.select().from(tasks).where(eq(tasks.id, probe.taskId));
+  if (!parent || !task || !receipt || task.id !== parent.taskId)
+    throw new RepositoryEvidenceStageAbortedError();
+  const { assertProbeCandidate } = await import("./provider-merge-reconciliation");
+  const pin = await assertProbeCandidate(
+    tx,
+    parent,
+    receipt,
+    payload.attemptId,
+    payload.candidateSha,
+  );
+  const selected = await readTaskExecutionRepository(tx, task);
+  const terminal = parseProviderEventPayload(receipt.eventKind, receipt.eventPayload);
+  if (
+    selected.kind !== "pinned" ||
+    pin.remoteId !== selected.ref.remoteId ||
+    !sameVerifiedGitRepository(pin.repository, selected) ||
+    terminal.terminalHeadSha !== payload.targetSha ||
+    (terminal.mergeCommitSha ?? terminal.terminalHeadSha) !== payload.mergeSha
+  )
+    throw new RepositoryEvidenceStageAbortedError();
+}
+
 const lineageOwnerPolicy = defineDispatchOwnerPolicy(
   "lineage-owner",
-  z.object({ id: z.string(), leaseToken: z.string() }),
+  z.object({ id: z.string(), leaseToken: z.string(), pinned: z.boolean().optional() }),
   async (tx, ref) => {
-    if ((await lockActiveEffectLeaseForCommit(tx as Tx, ref)).outcome === "lost_lease")
-      throw new RepositoryEvidenceStageAbortedError();
+    const held = await lockActiveEffectLeaseForCommit(tx as Tx, ref);
+    if (held.outcome === "lost_lease") throw new RepositoryEvidenceStageAbortedError();
+    if (ref.pinned) await verifyPinnedProbe(tx as Tx, held.effect);
   },
 );
 

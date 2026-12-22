@@ -1,3 +1,4 @@
+import { seedVerifiedGitAgents } from "../helpers/verified-git-execution";
 import { requestBrowserAgentRespawn } from "@/server/engine/browser-agent-actions";
 import { LEGACY_PROVISION_WAIT } from "@/lib/task-state/first-start-provision";
 import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
@@ -1522,6 +1523,7 @@ describe("runtime process effect dispatch", () => {
     "recovers an expired dispatched recycle through its continuation: %s",
     async (mode) => {
       const { scaffold, worker, effect } = await armValidatorRecycle();
+      if (mode !== "workspace") await seedVerifiedGitAgents(db, scaffold, [worker.id]);
       const result = mode === "workspace" ? null : await seedSubmittedResultV2(db, scaffold.taskId);
       const opened =
         result &&
@@ -1761,6 +1763,7 @@ describe("runtime process effect dispatch", () => {
 
   it("hands a deferred validation pass to the generation the recycle produced", async () => {
     const { scaffold, worker, effect } = await armValidatorRecycle();
+    await seedVerifiedGitAgents(db, scaffold, [worker.id]);
     const result = await seedSubmittedResultV2(db, scaffold.taskId);
     const opened = await openRound(db, {
       target: {
@@ -1988,11 +1991,11 @@ describe("runtime process effect dispatch", () => {
     const [beforeTask] = await db.select().from(tasks).where(eq(tasks.id, f.scaffold.taskId));
     const streamEpoch = crypto.randomUUID();
     await setRuntimeStateStream(db, f.runtime.runtimeId, { epoch: streamEpoch, sequence: 0 });
-    const context = () =>
+    const context = (authority = f.authority) =>
       testSignalContext({
         runtimeId: f.runtime.runtimeId,
-        connectionId: f.authority.connectionId,
-        sessionAuthority: f.authority,
+        connectionId: authority.connectionId,
+        sessionAuthority: authority,
         signalId: ulid(),
       });
     setTestDb(db);
@@ -2018,20 +2021,45 @@ describe("runtime process effect dispatch", () => {
             .where(eq(taskAgentResumeOwners.id, f.ownerId))
         )[0]?.stopProvenAt,
       ).toBeNull();
-      await handleRuntimeSignal(
-        {
-          type: "AgentExited",
-          agentId: String(f.scaffold.coordinator.id),
-          executionGeneration: 7,
-          spawnIncarnationId: f.effect.spawnIncarnationId ?? "missing",
-          streamEpoch,
-          stateSequence: 2,
-          exitCode: 137,
-          signal: null,
-          exitReason: "error",
-        },
-        context(),
+      const exit = {
+        type: "AgentExited",
+        agentId: String(f.scaffold.coordinator.id),
+        executionGeneration: 7,
+        spawnIncarnationId: f.effect.spawnIncarnationId ?? "missing",
+        streamEpoch,
+        stateSequence: 2,
+        exitCode: 137,
+        signal: null,
+        exitReason: "error",
+      } as const;
+      const stop = async () =>
+        (await db.select().from(taskEffects).where(eq(taskEffects.id, f.effect.id)))[0];
+      const current = sessionAuthority(
+        f.runtime.runtimeId,
+        f.authority.connectionId,
+        f.authority.activeConnectionSeq + 1,
       );
+      await connectTestRuntime(db, f.runtime.runtimeId, { session: current });
+      runtimeMocks.authority = current;
+      // The execution and connection id match; only the session sequence changed.
+      const outstanding = await stop();
+      expect(outstanding).toMatchObject({ state: "pending" });
+      await handleRuntimeSignal(exit, context());
+      expect(await stop()).toEqual(outstanding);
+      expect(
+        (
+          await db
+            .select()
+            .from(taskAgentResumeOwners)
+            .where(eq(taskAgentResumeOwners.id, f.ownerId))
+        )[0]?.stopProvenAt,
+      ).toBeNull();
+      const retained = await db.execute<{ id: number }>(
+        runtimeCommittedAgentIdsSql({ runtimeId: f.runtime.runtimeId }),
+      );
+      expect(retained.rows.map((row) => row.id)).toContain(f.scaffold.coordinator.id);
+      await handleRuntimeSignal(exit, context(current));
+      expect(await stop()).toMatchObject({ state: "succeeded", attemptState: "acked" });
       expect(
         (
           await db
@@ -2640,6 +2668,7 @@ describe("runtime process effect dispatch", () => {
         authority,
         effect.id,
         expect.any(Function),
+        undefined,
       );
       const [settled] = await db.select().from(taskEffects).where(eq(taskEffects.id, effect.id));
       expect(settled).toMatchObject({ state: "succeeded", attemptState: "acked" });
@@ -4298,27 +4327,61 @@ describe("resume-owned first start launches", () => {
     if (!original) throw new Error("original start missing");
     const provisionId = ulid();
     if (options.provision) {
+      const { REPOSITORY_BOUND_PROVISION_CAPABILITIES } = await import("@/server/runtime/protocol");
+      const current = registerStubRuntimeSocket(f.runtime.runtimeId, [
+        ...REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+        "pinned-start-branch-check-v1",
+      ]);
+      f.authority = current;
+      runtimeMocks.authority = current;
+      await connectTestRuntime(db, f.runtime.runtimeId, { session: current });
+      await db
+        .update(runtimes)
+        .set({
+          capabilities: [
+            ...REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+            "pinned-start-branch-check-v1",
+          ],
+        })
+        .where(eq(runtimes.id, f.runtime.runtimeId));
       await db
         .update(tasks)
-        .set({ baseBranch: "custom-base" })
+        .set({ kind: "goal", baseBranch: "custom-base" })
         .where(eq(tasks.id, f.scaffold.taskId));
-      await db
-        .update(projects)
-        .set({ repoUrl: "https://example.test/repo.git", defaultBranch: "main" })
-        .where(eq(projects.id, f.scaffold.projectId));
-      await db
-        .update(agents)
-        .set({
-          executionRepo: {
-            kind: "git",
-            projectId: f.scaffold.projectId,
-            repoUrl: "https://example.test/repo.git",
-            defaultBranch: "main",
-            gitProvider: "gitlab",
-            readOnly: false,
+      await seedVerifiedGitAgents(db, f.scaffold, [f.agentId], {
+        repoUrl: "https://example.test/group/repo.git",
+        verifiedOwner: {
+          provider: "gitlab",
+          forgeOrigin: "https://example.test",
+          repositoryId: "123",
+        },
+      });
+      const { readTaskRepositoryIdentity } = await import("@/server/git/task-repository");
+      const { readSelectedBaseProvisionIntent } =
+        await import("@/server/task-state/goal-base-provision-intent");
+      const [goal] = await db.select().from(tasks).where(eq(tasks.id, f.scaffold.taskId));
+      if (!goal) throw new Error("Missing provision owner");
+      const selected = await readTaskRepositoryIdentity(db, goal);
+      await db.insert(events).values({
+        id: ulid(),
+        taskId: goal.id,
+        eventType: "GoalBaseProvisionIntent",
+        source: "user",
+        payload: {
+          type: "GoalBaseProvisionIntent",
+          actorId: f.scaffold.userId,
+          intent: {
+            kind: "grant",
+            remoteId: selected.ref.remoteId,
+            repoUrl: selected.savedUrl,
+            repositoryOwner: selected.verifiedOwner,
+            branch: selected.baseBranch,
+            sourceRef: selected.remoteDefaultBranch,
           },
-        })
-        .where(eq(agents.id, f.agentId));
+        },
+      });
+      const recipe = await readSelectedBaseProvisionIntent(db, goal, selected);
+      if (!recipe) throw new Error("Missing provision grant");
       await db.insert(taskEffects).values({
         id: provisionId,
         taskId: f.scaffold.taskId,
@@ -4329,12 +4392,7 @@ describe("resume-owned first start launches", () => {
         state: options.provision,
         // A pending provision stays parked: the spawn must wait, not run the provider.
         availableAt: new Date(Date.now() + 60 * 60_000),
-        payload: {
-          projectId: f.scaffold.projectId,
-          branch: "custom-base",
-          defaultBranch: "main",
-          repoUrl: "https://example.test/repo.git",
-        },
+        payload: recipe,
         lastError: options.provision === "dead" ? "provider refused" : null,
       });
     }
@@ -4461,9 +4519,29 @@ describe("resume-owned first start launches", () => {
   function countSends() {
     const sent = { count: 0 };
     runtimeMocks.respawnAgent.mockImplementation(async (_db, _agentId, opts) => {
-      await runSpawnDispatchBoundary(opts, () => {
-        sent.count += 1;
-      });
+      const [agent] = await db.select().from(agents).where(eq(agents.id, _agentId));
+      if (!agent) throw new Error("Missing spawn agent");
+      const expiries = [];
+      if (agent.executionRepo?.kind === "git") {
+        const { resolveStoredAgentExecutionTarget, buildExecutionSpawnGitConfig } =
+          await import("@/server/engine/agent-execution-repo");
+        const { spawnRepoExpiry } = await import("@/server/engine/spawn-repository-credentials");
+        const target = await resolveStoredAgentExecutionTarget(db, agent);
+        const config = await buildExecutionSpawnGitConfig(db, target, {
+          wireName: agent.wireName,
+          user: undefined,
+          worktree: (repo) => ({ type: "Detached", parentBranch: repo.defaultBranch }),
+        });
+        if (!config) throw new Error("Missing spawn credential");
+        expiries.push(spawnRepoExpiry(config));
+      }
+      await runSpawnDispatchBoundary(
+        opts,
+        () => {
+          sent.count += 1;
+        },
+        expiries,
+      );
       return undefined;
     });
     return sent;
@@ -4512,7 +4590,11 @@ describe("resume-owned first start launches", () => {
 
   function restoreReadiness(r: Resumed) {
     runtimeMocks.authority = r.authority;
-    markRuntimeReady(r.runtime.runtimeId, r.authority.connectionId, 1);
+    markRuntimeReady(
+      r.runtime.runtimeId,
+      r.authority.connectionId,
+      r.authority.activeConnectionSeq,
+    );
   }
 
   async function expectStagedUnsent(r: Resumed) {

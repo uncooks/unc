@@ -3,12 +3,10 @@ import {
   resolveTaskMemoryWriteDestination,
   type MemoryWriteTaskSnapshot,
 } from "@/server/engine/memory/stage-context";
-import { projectRepoSelection, type RepoProject } from "@/server/engine/repo";
 import type { AppDb } from "@/server/db/client";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { eq } from "drizzle-orm";
-import { projects, tasks } from "@/server/db/schema";
-import { hasRepo } from "@/server/engine/repo";
+import { tasks } from "@/server/db/schema";
 import { McpToolError } from "@/server/engine/delivery";
 import { getCoordinatorAgentForTask } from "@/server/engine/coordinator";
 import { validatorTopologyFor } from "@/server/engine/validator-selection";
@@ -17,6 +15,7 @@ import { codeValidationTopologyIsEligible } from "@/lib/task-state/validation-fr
 import { isAutonomousTask, hasConversationRetention } from "@/lib/task-policy";
 import { validationEffortBudget } from "@/lib/validation-effort";
 import { validationBudgetState } from "@/server/engine/validation-budget";
+import { readTaskBinding } from "@/server/git/task-repository-metadata";
 import type { ResultPolicy } from "./types";
 
 type ResultPolicyTask = typeof tasks.$inferSelect;
@@ -54,19 +53,14 @@ async function resultValidationIsDispatchable(
 }
 
 /** Result subject axes do not depend on validation dispatch or credentials. */
-export function resolveResultPolicySubject(
-  task: ResultPolicyTask,
-  project: Parameters<typeof hasRepo>[0],
-) {
+export function resolveResultPolicySubject(task: ResultPolicyTask) {
   const { deliveryCode, requirement, autonomous } = resolveResultPolicyAxes(task);
   const conversation = hasConversationRetention(task);
   const primaryKind: ResultPolicy["primaryKind"] =
     deliveryCode === "required"
       ? task.goalTaskId !== null
         ? "goal_child"
-        : hasRepo(project)
-          ? "repository"
-          : "itemless"
+        : "repository"
       : "itemless";
   return {
     deliveryCode,
@@ -84,7 +78,6 @@ export async function resolveResultPolicy(
   /** Advisory preparation only; admission takes fresh write authority. */
   preparation?: {
     task: ResultPolicyTask;
-    project: RepoProject;
     memoryWriteTask?: MemoryWriteTaskSnapshot;
     memoryRepairOnly?: boolean;
   },
@@ -93,18 +86,11 @@ export async function resolveResultPolicy(
     throw new McpToolError("result policy preparation belongs to another task");
   const row =
     preparation ??
-    (
-      await db
-        .select({ task: tasks, project: projectRepoSelection() })
-        .from(tasks)
-        .innerJoin(projects, eq(projects.id, tasks.projectId))
-        .where(eq(tasks.id, taskId))
-        .limit(1)
-    )[0];
+    (await db.select({ task: tasks }).from(tasks).where(eq(tasks.id, taskId)).limit(1))[0];
   if (!row) throw new McpToolError("task not found");
   const task = row.task;
   const { deliveryCode, requirement, autonomous, conversation, primaryKind, goalParent } =
-    resolveResultPolicySubject(task, row.project);
+    resolveResultPolicySubject(task);
   // Goal verification belongs to the goalie path, and a Manager task has no
   // validation. Completed passes consume the effort budget across repair
   // submissions, just as they do at the plan gate.
@@ -123,6 +109,7 @@ export async function resolveResultPolicy(
     ).exhausted;
   const validationDispatchable =
     validationRequired &&
+    (primaryKind === "itemless" || (await readTaskBinding(db, task)).kind !== "unbound") &&
     (await resultValidationIsDispatchable(
       db,
       task,

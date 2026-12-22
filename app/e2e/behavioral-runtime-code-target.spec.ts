@@ -1,3 +1,4 @@
+import { connectNativeForgeAutomation, createGitLabWebhooks } from "./helpers/gitlab-webhooks";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { expect, test } from "@playwright/test";
@@ -14,6 +15,7 @@ import { idleReplies, PLAN_APPROVED } from "./helpers/behavioral-programs";
 import { behavioralScenario, withBehavioralRuntime } from "./helpers/behavioral-runtime";
 import { behavioralState, worktreeHead } from "./helpers/behavioral-state";
 import { required } from "./helpers/behavioral-result-cases";
+import { assertScriptedTurns } from "./helpers/behavioral-result-evidence";
 
 const exec = promisify(execFile);
 const BRANCH = "feature/trigger-head";
@@ -78,7 +80,7 @@ for (const externalMove of [false, true]) {
           runtimeId: fixture.runtimeId,
           target: {
             kind: "trigger_pr_head",
-            repository: { provider: "gitlab", repoUrl: provider.repoUrl, forgeRepoId: null },
+            repository: { provider: "gitlab", repoUrl: provider.repoUrl, forgeRepoId: "1" },
             branch: BRANCH,
             baseBranch: "main",
             initialHeadSha: initial,
@@ -214,7 +216,7 @@ test("trigger-head task diff is served from a snapshot against the remote PR bas
         runtimeId: fixture.runtimeId,
         target: {
           kind: "trigger_pr_head",
-          repository: { provider: "gitlab", repoUrl: provider.repoUrl, forgeRepoId: null },
+          repository: { provider: "gitlab", repoUrl: provider.repoUrl, forgeRepoId: "1" },
           branch: BRANCH,
           baseBranch,
           initialHeadSha: initial,
@@ -299,40 +301,97 @@ test("trigger-head initial refusal recovers through Archive and human follow-up"
     info,
     {
       fakeGitLab: true,
+      bindAgentPrograms: true,
       coordinatorBranch: BRANCH,
       scenario: (unique, provider) => ({ ...behavioralScenario(unique, provider), tasks: [] }),
     },
     async (fixture) => {
       const provider = required(fixture.provider, "GitLab provider");
       const initial = await provider.seedBranch(BRANCH);
-      await fixture.boot();
+      const title = "Recover an initial checkout refusal";
+      const description = "Continue work on the triggering PR branch.";
+      const created = await fetch(
+        new URL("/api/v4/projects/fixture%2Frepository/merge_requests", provider.repoUrl),
+        {
+          method: "POST",
+          headers: {
+            "private-token": "loopback-fixture-token",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            source_branch: BRANCH,
+            target_branch: "main",
+            title,
+            description,
+          }),
+        },
+      );
+      expect(created.status).toBe(201);
+      await fixture.boot({ deferNavigation: true });
+      fixture.holdRoutedSpawns();
       const { client, projectId, workflowId } = fixture.seeded;
-      await fixture.shutdownRuntime();
-      const admitted = await client.e2e.admitTriggerHeadScenario.mutate({
+      const actor = required(await client.user.getSelf.query(), "Member");
+      // Archive verifies the original signed delivery, not a branch-name match.
+      const hooks = createGitLabWebhooks({ provider, baseURL: info.project.use.baseURL ?? "" });
+      const authorityConfig = await connectNativeForgeAutomation(
+        fixture.seeded,
+        fixture.runtimeId,
+        actor.id,
+      );
+      const handle = "author-" + projectId.slice(0, 12);
+      await client.e2e.seedForgeWriter.mutate({
         projectId,
+        provider: "gitlab",
+        providerUserId: "2",
+        login: "pr-author",
+        email: handle + "@unc.invalid",
+        handle,
+        loopbackGitlabInstance: true,
+      });
+      provider.setMemberAccessLevel("2", 40);
+      const loop = await client.loop.create.mutate({
+        projectId,
+        action: "create",
+        name: "Recover PR head",
+        runAsUserId: actor.id,
         workflowId,
         runtimeId: fixture.runtimeId,
-        target: {
-          kind: "trigger_pr_head",
-          repository: { provider: "gitlab", repoUrl: provider.repoUrl, forgeRepoId: null },
-          branch: BRANCH,
-          baseBranch: "main",
-          initialHeadSha: initial,
+        trigger: {
+          provider: "gitlab",
+          eventTypes: ["gitlab.pr.updated"],
+          authorityConfig,
+          conditions: [{ path: "payload.action", op: "eq", value: "open" }],
         },
-        title: "Recover an initial checkout refusal",
-        content: "Continue work on the triggering PR branch.",
+        config: {
+          title: "{payload.title}",
+          brief: "{payload.body}",
+          content: "{payload.body}",
+          product: "code",
+          workOn: "trigger_pr_head",
+          requirePlanApproval: false,
+          validationEffort: "off",
+        },
       });
-      const snapshot = required(
-        await client.task.snapshot.query({ projectId, taskId: admitted.taskId }),
-        "Task",
-      );
-      const task = { id: admitted.taskId, slug: snapshot.task.slug, number: snapshot.task.number };
+      await hooks.ensureRegistered(client, projectId);
+      const opened = hooks.mergeRequestHook(1, "resolved");
+      opened.body.user = { id: 2, username: "pr-author" };
+      const attrs = opened.body.object_attributes;
+      if (!attrs || typeof attrs !== "object" || Array.isArray(attrs))
+        throw new Error("Missing MR");
+      opened.body.object_attributes = { ...attrs, title, description, action: "open" };
+      expect((await hooks.deliver(opened)).status).toBe(200);
+      const flow = () => client.e2e.getInboxFlowState.query({ projectId, loopId: loop.id });
+      await expect.poll(async () => (await flow()).tasks.length, { timeout: 40000 }).toBe(1);
+      const task = required((await flow()).tasks[0], "Admitted task");
+      expect(task.codeTarget).toMatchObject({ branch: BRANCH, initialHeadSha: initial });
       const state = behavioralState({ seeded: fixture.seeded, task });
       const adopted = fixture.gate("initial-refusal-adopted");
+      const followup = "Adopt the current PR head and continue.";
       await fixture.program(
         "coordinator",
         idleReplies(
-          script().turn(
+          script().on(
+            followup,
             awaitsRelease(adopted, { timeoutMs: 120_000 }),
             editsFiles({ [PATH]: "export const recovered = true;\n" }),
             commits("feat: continue after initial refusal", [PATH]),
@@ -343,8 +402,7 @@ test("trigger-head initial refusal recovers through Archive and human follow-up"
       );
       const remote = await provider.advanceBranch(BRANCH);
       expect(remote).not.toBe(initial);
-      await fixture.restartRuntime();
-      await client.e2e.runRoutedTaskAutoStart.mutate({ projectId });
+      fixture.releaseRoutedSpawns();
       await fixture.navigate(task);
       await expect
         .poll(
@@ -365,7 +423,7 @@ test("trigger-head initial refusal recovers through Archive and human follow-up"
       await client.e2e.dispatchTaskEffects.mutate({ ...state.owner, kinds: ["worktree_cleanup"] });
       await client.task.sendCoordinatorInput.mutate({
         ...state.owner,
-        text: "Adopt the current PR head and continue.",
+        text: followup,
         commandId: crypto.randomUUID(),
       });
       await fixture.waitForGate(adopted);
@@ -386,6 +444,7 @@ test("trigger-head initial refusal recovers through Archive and human follow-up"
       await client.task.gitPush.mutate(state.owner);
       await expect.poll(() => provider.branchHead(BRANCH), { timeout: 60_000 }).toBe(committed);
       expect((await state.task())?.task.codeTargetPushRefused).toBe(false);
+      await assertScriptedTurns(fixture, ["coordinator"], task);
       await page.goto("about:blank");
     },
   );
@@ -415,7 +474,7 @@ test("a no-op push cannot adopt an external head and authorize its overwrite", a
         runtimeId: fixture.runtimeId,
         target: {
           kind: "trigger_pr_head",
-          repository: { provider: "gitlab", repoUrl: provider.repoUrl, forgeRepoId: null },
+          repository: { provider: "gitlab", repoUrl: provider.repoUrl, forgeRepoId: "1" },
           branch: BRANCH,
           baseBranch: "main",
           initialHeadSha: initial,

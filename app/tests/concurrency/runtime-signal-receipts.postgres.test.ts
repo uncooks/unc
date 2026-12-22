@@ -1,3 +1,4 @@
+import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { describeDbError } from "@/server/db/error";
 import * as toolchainsSync from "@/server/runtime/toolchains-sync";
 import * as runtimeHandshake from "@/server/runtime/signals/handshake";
@@ -26,7 +27,7 @@ import { openRound } from "@/server/engine/validation-rounds";
 import { createLoadMeasurement, LoadOperations } from "../helpers/load-measurement";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { getColumns } from "drizzle-orm";
-import { runtimeStateStreamCursors } from "@/server/db/schema";
+import { accountKeys, roles, runtimeStateStreamCursors } from "@/server/db/schema";
 import { setRuntimeStateStream } from "../helpers/runtime-fixtures";
 import { checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -41,7 +42,7 @@ import { appRouter } from "@/server/trpc/router";
 import { advanceRuntimeSignalPrefix } from "@/server/runtime/state-stream-order";
 import { seedRuntimeAuthorityGates } from "../helpers/runtime-fixtures";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it, onTestFinished, vi } from "vitest";
 import { drizzle } from "drizzle-orm/node-postgres";
 import * as eventPublisher from "@/server/engine/events";
 import * as publicationBatches from "@/server/replica/publication-batch";
@@ -74,6 +75,7 @@ import {
   TOOLCHAINS_CAPABILITY,
   listWorktreesResultSchema,
   signalAckSchema,
+  signalRejectSchema,
   signalEnvelopeSchema,
   type RuntimeSignal,
   type RuntimeCommandBody,
@@ -112,7 +114,6 @@ import {
   events,
   pendingAgentInputs,
   members,
-  projects,
   artifacts,
   resultAttempts,
   users,
@@ -123,6 +124,7 @@ import {
   taskAgentResumeOwners,
   taskAgentPauseScopes,
   runtimeSignalReceipts,
+  runtimeSignalRejections,
   runtimes,
   tasks,
 } from "@/server/db/schema";
@@ -143,7 +145,9 @@ import { makeGate, pauseBeforeFirstTransaction } from "../helpers/db-gate";
 import type { TestDb } from "../helpers/db";
 import { testSignalContext } from "../helpers/runtime-signal";
 import {
+  closePool,
   createPostgresTestEnv,
+  runPostgresCleanup,
   gateBeforeCommit,
   describePostgres,
   instrumentPostgresPool,
@@ -2217,6 +2221,169 @@ describePostgres("ordered runtime signal receipt interleavings", () => {
       ),
     };
   }
+
+  it("replays queued work at startup", async () => {
+    const f = await fixture("working", false, "running", false, 1234, ulid());
+    const pool = env.pool(8);
+    const db = withDispatchCollection(drizzle({ client: pool, relations: appRelations }));
+    const key = `rt_${ulid()}`;
+    const { runtimeId, streamEpoch, spawnIncarnationId, turnEpoch } = f;
+    const { taskId, coordinator } = f.scaffold;
+    const { accountId, coordinatorRoleId } = f.scaffold;
+    // Simulate deployment-wide first admission in this shared test database.
+    await db.update(runtimes).set({ connectedAt: null });
+    const [retiring] = await db
+      .update(accountKeys)
+      .set({ status: "retiring", resealDueAt: null })
+      .where(eq(accountKeys.accountId, accountId))
+      .returning();
+    const kid = must(retiring, "retiring key").id;
+    await db
+      .update(runtimes)
+      .set({ apiKeyHash: hashApiKey(key) })
+      .where(eq(runtimes.id, runtimeId));
+    await db.insert(pendingAgentInputs).values({
+      id: ulid(),
+      taskId,
+      targetAgentId: coordinator.id,
+      payload: "held input",
+      kind: "review_notice",
+    });
+    const retained = async () => ({
+      agent: await db.select().from(agents).where(eq(agents.id, coordinator.id)),
+      task: await db.select().from(tasks).where(eq(tasks.id, taskId)),
+      input: await db
+        .select()
+        .from(pendingAgentInputs)
+        .where(eq(pendingAgentInputs.taskId, taskId)),
+      events: await db.select().from(events).where(eq(events.taskId, taskId)).orderBy(events.id),
+      cursor: await db
+        .select()
+        .from(runtimeStateStreamCursors)
+        .where(eq(runtimeStateStreamCursors.runtimeId, runtimeId)),
+      receipts: await db
+        .select()
+        .from(runtimeSignalReceipts)
+        .where(eq(runtimeSignalReceipts.runtimeId, runtimeId)),
+      rejections: await db
+        .select()
+        .from(runtimeSignalRejections)
+        .where(eq(runtimeSignalRejections.runtimeId, runtimeId)),
+    });
+    const before = await retained();
+    expect(before.rejections).toEqual([]);
+    const identity = {
+      agentId: String(coordinator.id),
+      executionGeneration: 0,
+      spawnIncarnationId,
+      turnEpoch,
+    };
+    const invalid = { ...signalEnvelope({ type: "SubagentMessage", ...identity }), ordinal: 11 };
+    const queued = signalEnvelope({
+      type: "AgentStateChanged",
+      ...identity,
+      streamEpoch,
+      stateSequence: 9,
+      state: { newState: "idle" },
+    });
+    setTestDb(db);
+    try {
+      const server = await startRuntimeWsTestServer();
+      const ws = new WebSocket(`ws://127.0.0.1:${String(server.port)}/ws/runtime`);
+      const commands: string[] = [];
+      const acks: string[] = [];
+      const rejects: string[] = [];
+      ws.on("message", (raw) => {
+        const frame = JSON.parse(
+          Buffer.isBuffer(raw)
+            ? raw.toString("utf8")
+            : Buffer.from(raw as ArrayBuffer).toString("utf8"),
+        ) as { kind?: string; commandId?: string };
+        const ack = signalAckSchema.safeParse(frame);
+        if (ack.success) acks.push(ack.data.signalId);
+        const rejected = signalRejectSchema.safeParse(frame);
+        if (rejected.success) rejects.push(rejected.data.signalId);
+        const command = controlPlaneToRuntimeMessageSchema.safeParse(frame);
+        if (command.success) commands.push(command.data.command.type);
+        if (frame.kind === "command")
+          ws.send(
+            JSON.stringify({
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "commandAck",
+              commandId: frame.commandId,
+              accepted: true,
+            }),
+          );
+      });
+      try {
+        await new Promise<void>((resolve, reject) => {
+          ws.once("open", resolve);
+          ws.once("error", reject);
+        });
+        const connectionId = crypto.randomUUID();
+        ws.send(
+          JSON.stringify(
+            signalEnvelope({
+              type: "Handshake",
+              store: { encrypted: true, tokenKid: kid },
+              runtimeId,
+              apiKey: key,
+              connectionId,
+              instanceId: TEST_RUNTIME_INSTANCE_ID,
+              version: "test",
+              capabilities: [],
+              availableAdapters: [
+                { id: "claude", name: "Claude", models: [{ efforts: [], id: "opus" }] },
+              ],
+            }),
+          ),
+        );
+        await ws.waitForAdmission();
+        ws.send(
+          JSON.stringify(
+            signalEnvelope(
+              activeAgentsSignal([{ ...identity, state: "working", pid: 1234 }], connectionId, {
+                streamEpoch,
+                stateSequenceHighWater: 8,
+              }),
+            ),
+          ),
+        );
+        await socketCheckpoint(ws);
+        await server.settle();
+        ws.send(JSON.stringify(queued));
+        ws.send(JSON.stringify(invalid));
+        await socketCheckpoint(ws);
+        await server.settle();
+        const [current] = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+        expect(current).toMatchObject({
+          activeConnectionId: connectionId,
+          storeKeyKid: kid,
+          storeEncrypted: true,
+        });
+        expect(current?.connectedAt).toEqual(expect.any(Date));
+        const [keyState] = await db.select().from(accountKeys).where(eq(accountKeys.id, kid));
+        expect(keyState?.resealDueAt).toEqual(expect.any(Date));
+        const [role] = await db.select().from(roles).where(eq(roles.id, coordinatorRoleId));
+        expect(role?.agent.model).toBe("opus");
+        expect(acks).toContain(queued.signalId);
+        expect(rejects).toContain(invalid.signalId);
+        expect(commands.filter((c) => c === "SendInput")).toHaveLength(1);
+        const replayed = await retained();
+        expect(replayed.cursor[0]?.sequence).toBe(9);
+        expect(replayed.rejections).toMatchObject([
+          { runtimeId, signalId: invalid.signalId, rejectionCount: 1 },
+        ]);
+      } finally {
+        ws.terminate();
+        await server.close();
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      setTestDb(session.db);
+      await pool.end();
+    }
+  }, 60_000);
 
   it("withholds the socket ACK when receipt finalization rolls back", async () => {
     const f = await fixture("working", false, "running", false, 1234, ulid());
@@ -4807,6 +4974,33 @@ it("reproduces frozen concurrent pins from every calibration sample", () => {
   }
 });
 
+// Each socket scenario owns a fresh pool even though the database spans cases.
+// Register the drain before seeding, and join the server before closing its DB.
+function socketCase(env: PostgresTestEnv) {
+  const pool = env.pool(20);
+  let stop: (() => Promise<void>) | undefined;
+  async function close() {
+    const shutdown = stop;
+    stop = undefined;
+    await runPostgresCleanup([
+      () => shutdown?.(),
+      flushBackgroundWork,
+      resetRuntimeConnectionsForTests,
+      () => {
+        setTestDb(null);
+      },
+      () => closePool(pool),
+    ]);
+  }
+  onTestFinished(close);
+  return {
+    pool,
+    onClose: (shutdown: () => Promise<void>) => {
+      stop = shutdown;
+    },
+  };
+}
+
 describePostgres("runtime socket SQL round-trip baseline", () => {
   let env: PostgresTestEnv;
   const socketBaselineRows: SocketBaselineRow[] = [];
@@ -5299,7 +5493,7 @@ describePostgres("runtime socket SQL round-trip baseline", () => {
     "counts cold, warm and repeated %s through the real socket",
     async (type) => {
       resetRuntimeConnectionsForTests();
-      const pool = env.pool(20);
+      const { pool, onClose } = socketCase(env);
       // Publication work is attributed by async context, not by the wall-clock
       // window of the publisher call: lane work that overlaps it stays lane work.
       const publicationScope = new AsyncLocalStorage<true>();
@@ -5385,6 +5579,18 @@ describePostgres("runtime socket SQL round-trip baseline", () => {
         },
       });
       const ws = new WebSocket(`ws://127.0.0.1:${String(server.port)}/ws/runtime`);
+      // Setup may throw before awaiting open. Own termination errors from
+      // acquisition without leaving a rejected promise during cleanup.
+      const connection = new Promise<Error | null>((resolve) => {
+        ws.once("open", () => {
+          resolve(null);
+        });
+        ws.once("error", resolve);
+      });
+      onClose(async () => {
+        ws.terminate();
+        await server.close();
+      });
       const acks = new Map<string, ReturnType<typeof driverCounts>>();
       const publicationQueries = new Set<DriverTrace["queries"][number]>();
       // A transport sink uses the real hub and database membership admission.
@@ -5444,10 +5650,8 @@ describePostgres("runtime socket SQL round-trip baseline", () => {
               }),
             );
         });
-        await new Promise<void>((resolve, reject) => {
-          ws.once("open", resolve);
-          ws.once("error", reject);
-        });
+        const connectionError = await connection;
+        if (connectionError) throw connectionError;
         ws.send(
           JSON.stringify(
             signalEnvelope({
@@ -6048,10 +6252,6 @@ describePostgres("runtime socket SQL round-trip baseline", () => {
         for (const remove of unsubscribe) remove();
         viewerSend.mockRestore();
         viewerClose.mockRestore();
-        ws.terminate();
-        await server.close();
-        resetRuntimeConnectionsForTests();
-        setTestDb(null);
       }
     },
     60_000,
@@ -8417,7 +8617,7 @@ async function socketLaneRig(
   env: PostgresTestEnv,
   options: { holdSnapshot?: ReturnType<typeof makeGate>; nonLiveThird?: boolean } = {},
 ) {
-  const pool = env.pool(20);
+  const { pool, onClose } = socketCase(env);
   const db = withDispatchCollection(drizzle({ client: pool, relations: appRelations }));
   const gates = new Map<
     string,
@@ -8544,6 +8744,16 @@ async function socketLaneRig(
     },
   });
   const ws = new WebSocket(`ws://127.0.0.1:${String(server.port)}/ws/runtime`);
+  let closing: Promise<void> | undefined;
+  function close() {
+    if (closing) return closing;
+    for (const { gate } of gates.values()) gate.release();
+    options.holdSnapshot?.release();
+    ws.terminate();
+    closing = server.close();
+    return closing;
+  }
+  onClose(close);
   const closed = vi.fn();
   ws.on("close", closed);
   ws.on("message", (raw) => {
@@ -8667,14 +8877,7 @@ async function socketLaneRig(
     seen,
     finished,
     pingCount: () => pings,
-    async close() {
-      for (const { gate } of gates.values()) gate.release();
-      options.holdSnapshot?.release();
-      ws.terminate();
-      await server.close();
-      resetRuntimeConnectionsForTests();
-      setTestDb(null);
-    },
+    close,
   };
 }
 
@@ -8784,6 +8987,7 @@ describePostgres("runtime socket task-lane commit order", () => {
         withWorker: false,
         taskNumber: child.taskNumber + 1,
       });
+      await seedVerifiedGitCoordinator(rig.db, goal);
       await updateTaskPolicy(rig.db, goal.taskId, { kind: "goal" });
       await updateTaskPolicy(rig.db, child.taskId, {
         projectId: goal.projectId,
@@ -9678,10 +9882,7 @@ describePostgres("runtime socket task-lane commit order", () => {
         owner = must(rig.owners[2], "repository coordinator");
       const branch = "unc/result-frontier/coordinator",
         sha = "a".repeat(40);
-      await rig.db
-        .update(projects)
-        .set({ repoUrl: "https://example.test/org/repo.git", gitProvider: "github" })
-        .where(eq(projects.id, f.projectId));
+      await seedVerifiedGitCoordinator(rig.db, f);
       await updateTaskPolicy(rig.db, f.taskId, {
         deliveryCode: "required",
         resultRequirement: "required",

@@ -2,7 +2,10 @@ import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { setRuntimeStateStream } from "../helpers/runtime-fixtures";
-import { TEST_SEALED_ENVELOPE } from "../fixtures/sealed-envelope";
+import { defaultProjectRemote } from "@/server/git/project-remotes";
+import { readTaskExecutionRepository } from "@/server/git/task-repository";
+import { prepareExecutionFetchCredential } from "@/server/git/remote-credentials";
+import { seedTestGitPat } from "../helpers/secrets";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
 /**
@@ -23,13 +26,18 @@ import {
   offboardRuntimeAssignee,
   seedWorkflowWithTwoAgents,
 } from "../helpers/runtime-fixtures";
-import { runSendBoundary } from "../helpers/runtime-command-mocks";
-import { TEST_CONNECTION_ID, testSignalContext } from "../helpers/runtime-signal";
+import * as commands from "@/server/runtime/commands";
+import { checkedSpyOn, runSendBoundary } from "../helpers/runtime-command-mocks";
+import { testSignalContext } from "../helpers/runtime-signal";
 import { parseCommitRefData } from "@/lib/commit-artifact";
 import {
+  accountIntegrations,
   agents,
   artifacts,
   events,
+  externalFailureCauses,
+  pendingAgentInputs,
+  projectGitRemotes,
   projects,
   runtimes,
   taskEffects,
@@ -43,7 +51,11 @@ import type {
 } from "@/server/runtime/protocol";
 import type { RuntimeSignalContext } from "@/server/runtime/connection";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
-import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
+import {
+  authorityForRuntime,
+  registerStubRuntimeSocket,
+  resetRuntimeConnectionsForTests,
+} from "@/server/runtime/connection";
 import { claimEffects } from "@/server/task-state/effects/claim";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { EFFECT_HANDLERS } from "@/server/task-state/effects/routing";
@@ -51,10 +63,15 @@ import { resetTaskStateStoreForTests } from "@/server/process-task-entity-store"
 import { resetUiHubForTests } from "@/server/ui/hub";
 import { taskStates } from "@/server/db/schema";
 import { taskRouter } from "@/server/trpc/routers/task";
+import type { VerifiedGitRepository } from "@/server/git/verified-repository-owner";
 
 const STREAM_EPOCH = "00000000-0000-4000-8000-000000000862";
 const BRANCH = "unc/rebase-862/coordinator";
 const WORKER_BRANCH = "unc/rebase-862/worker";
+const repository: VerifiedGitRepository = {
+  repoUrl: "https://github.com/o/r",
+  verifiedOwner: { provider: "github", forgeOrigin: "https://github.com", repositoryId: "1" },
+};
 let nextStateSequence = 10;
 
 /**
@@ -65,73 +82,81 @@ let reply: ListBranchCommitsResult | WorktreeStatusResult | null = null;
 /** Per-branch answers, read before `reply`, for cases with two agents walking. */
 const repliesByBranch = new Map<string, ListBranchCommitsResult>();
 let replyError: Error | null = null;
-let connected = true;
+
 const sentCommands: { type: string }[] = [];
 /** Runs once, inside the next `ListBranchCommits`, before it answers. */
 let beforeReply: (() => Promise<void>) | null = null;
 let beforeRepoDispatch: (() => Promise<void>) | null = null;
 
-vi.mock("@/server/runtime/connection", async () => {
-  const actual = await vi.importActual<typeof import("@/server/runtime/connection")>(
-    "@/server/runtime/connection",
-  );
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(actual, {
-    isRuntimeConnected: vi.fn(() => connected),
-  });
-});
-
-// `amendGoalBase` fetches and messages the coordinator first; the arm under
-// test happens in the base write that follows.
-const { requestGitRebase } = vi.hoisted(() => ({
-  requestGitRebase: vi.fn((_db: TestDb, opts: { proposedBaseBranch?: string | null }) =>
-    Promise.resolve({ baseBranch: opts.proposedBaseBranch ?? "main" }),
-  ),
+// Keep the amendment's actual owner transaction and stub external Git I/O.
+let mockAmendExternalIo = false;
+const { checkAmendBranch, fetchAmend } = vi.hoisted(() => ({
+  checkAmendBranch: vi.fn(),
+  fetchAmend: vi.fn(),
 }));
-vi.mock("@/server/trpc/routers/task-orchestration", async () => {
-  const actual = await vi.importActual<typeof import("@/server/trpc/routers/task-orchestration")>(
-    "@/server/trpc/routers/task-orchestration",
-  );
-  return { ...actual, requestGitRebase };
-});
-
-vi.mock("@/server/runtime/commands", async (importOriginal) => {
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
+vi.mock("@/server/engine/runtime-pinning", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/server/engine/runtime-pinning")>();
   return {
     ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(async (...args) => {
-      const command = args[1];
-      const dispatchHook = beforeRepoDispatch;
-      beforeRepoDispatch = null;
-      await dispatchHook?.();
-      await runSendBoundary(args, () => {
-        sentCommands.push(command);
-      });
-      // Lets a test run a sibling handler to completion while this one is
-      // still waiting on its reply, which is the interleaving the task lock
-      // permits but a single-connection PGlite can never produce on its own.
-      const hook = beforeReply;
-      beforeReply = null;
-      if (hook) await hook();
-      if (replyError) return Promise.reject(replyError);
-      const answer =
-        (command.type === "ListBranchCommits" ? repliesByBranch.get(command.branch) : undefined) ??
-        reply;
-      return Promise.resolve({
-        v: RUNTIME_PROTOCOL_VERSION,
-        kind: "commandAck",
-        commandId: "t",
-        accepted: true,
-        ...(answer ? { result: answer } : {}),
-      });
-    }),
+    checkSelectedBaseBranch: (...args: Parameters<typeof actual.checkSelectedBaseBranch>) => {
+      if (!mockAmendExternalIo) return actual.checkSelectedBaseBranch(...args);
+      checkAmendBranch(...args);
+      return Promise.resolve({ exists: true });
+    },
+  };
+});
+vi.mock("@/server/engine/repo-fetch", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/server/engine/repo-fetch")>();
+  const ack = () => Promise.resolve({ accepted: true });
+  return {
+    ...actual,
+    sendPinnedTaskFetchRepo: (...args: Parameters<typeof actual.sendPinnedTaskFetchRepo>) => {
+      if (!mockAmendExternalIo) return actual.sendPinnedTaskFetchRepo(...args);
+      fetchAmend(...args);
+      return ack();
+    },
+  };
+});
+
+beforeEach(() => {
+  const send = checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(async (...args) => {
+    const command = args[1];
+    const dispatchHook = beforeRepoDispatch;
+    beforeRepoDispatch = null;
+    await dispatchHook?.();
+    await runSendBoundary(args, () => {
+      sentCommands.push(command);
+    });
+    // Lets a test run a sibling handler to completion while this one is
+    // still waiting on its reply, which is the interleaving the task lock
+    // permits but a single-connection PGlite can never produce on its own.
+    const hook = beforeReply;
+    beforeReply = null;
+    if (hook) await hook();
+    if (replyError) return Promise.reject(replyError);
+    const answer =
+      (command.type === "ListBranchCommits" ? repliesByBranch.get(command.branch) : undefined) ??
+      reply;
+    return Promise.resolve({
+      v: RUNTIME_PROTOCOL_VERSION,
+      kind: "commandAck",
+      commandId: "t",
+      accepted: true,
+      ...(answer ? { result: answer } : {}),
+    });
+  });
+  return () => {
+    send.mockRestore();
   };
 });
 
 function fakeCtx(runtimeId: string): RuntimeSignalContext {
+  const sessionAuthority = authorityForRuntime(runtimeId);
+  if (!sessionAuthority) throw new Error("Missing runtime session");
   return testSignalContext({
     runtimeId,
+    sessionAuthority,
+    connectionId: sessionAuthority.connectionId,
     signalId: crypto.randomUUID(),
     acceptHandshake: () => {
       throw new Error("acceptHandshake should not be called here");
@@ -174,6 +199,7 @@ async function openDb() {
 }
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await destroyTestDatabase(pglite);
   pglite = undefined;
 });
@@ -183,25 +209,47 @@ async function seed() {
   const { runtimeId } = await createTestRuntime(db, {
     accountId: crypto.randomUUID(),
   });
-  await db
-    .update(runtimes)
-    .set({
-      activeConnectionId: TEST_CONNECTION_ID,
-      activeConnectionSeq: 0,
-    })
-    .where(eq(runtimes.id, runtimeId));
+  await connectTestRuntime(db, runtimeId, { session: registerStubRuntimeSocket(runtimeId) });
   await setRuntimeStateStream(db, runtimeId, { epoch: STREAM_EPOCH, sequence: 10 });
-  await connectTestRuntime(db, runtimeId);
   const seeded = await seedWorkflowWithTwoAgents(db, {
     workerRuntimeId: runtimeId,
     coordinatorRuntimeId: runtimeId,
   });
+  const remote = await defaultProjectRemote(db, seeded);
+  if (!remote) throw new Error("Missing Git fixture repository");
+  const forgeRepoId = repository.verifiedOwner.repositoryId;
+  await db
+    .update(projectGitRemotes)
+    .set({ forgeRepoId })
+    .where(eq(projectGitRemotes.id, remote.id));
+  await seedTestGitPat(db, {
+    accountId: seeded.accountId,
+    gitProvider: remote.gitProvider,
+    origin: remote.origin,
+    projectIds: [seeded.projectId],
+    repositories: [{ ...remote, forgeRepoId }],
+  });
+  await db
+    .update(agents)
+    .set({
+      executionRepo: {
+        kind: "git",
+        projectId: seeded.projectId,
+        repoUrl: repository.repoUrl,
+        effectiveRepoUrl: repository.repoUrl,
+        verifiedOwner: repository.verifiedOwner,
+        gitProvider: "github",
+        defaultBranch: "main",
+        readOnly: false,
+      },
+    })
+    .where(inArray(agents.id, [seeded.coordinatorAgentId, seeded.workerAgentId]));
   await db.update(runtimes).set({ accountId: seeded.accountId }).where(eq(runtimes.id, runtimeId));
   await db
     .update(agents)
     .set({ branchName: BRANCH })
     .where(eq(agents.id, seeded.coordinatorAgentId));
-  await db.update(tasks).set({ baseBranch: "main" }).where(eq(tasks.id, seeded.taskId));
+  await db.update(tasks).set({ baseBranch: "main", runtimeId }).where(eq(tasks.id, seeded.taskId));
   const [row] = await db
     .select({ incarnation: agents.turnIncarnationId })
     .from(agents)
@@ -367,15 +415,22 @@ async function replaceStreamEpoch(db: TestDb, runtimeId: string, epoch: string) 
   nextStateSequence = 0;
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  const { RuntimeGitProvider } =
+    await vi.importActual<typeof import("@/server/git/provider")>("@/server/git/provider");
+  vi.spyOn(RuntimeGitProvider.prototype, "probe").mockResolvedValue({
+    gitProvider: "github",
+    defaultBranch: "main",
+    repoId: repository.verifiedOwner.repositoryId,
+  });
   nextStateSequence = 10;
   reply = null;
   repliesByBranch.clear();
   replyError = null;
-  connected = true;
   sentCommands.length = 0;
   beforeReply = null;
   beforeRepoDispatch = null;
+  mockAmendExternalIo = false;
   resetRuntimeConnectionsForTests();
   resetTaskStateStoreForTests();
   resetUiHubForTests();
@@ -573,7 +628,9 @@ describe("commit artifact reconcile", () => {
                     executionRepo: {
                       kind: "git",
                       projectId: ctx.projectId,
-                      repoUrl: "https://github.com/o/r",
+                      repoUrl: repository.repoUrl,
+                      effectiveRepoUrl: repository.repoUrl,
+                      verifiedOwner: repository.verifiedOwner,
                       defaultBranch: "main",
                       gitProvider: "github",
                       readOnly: true,
@@ -582,8 +639,8 @@ describe("commit artifact reconcile", () => {
           )
           .where(eq(agents.id, ctx.coordinatorAgentId));
       };
-      expect(await runReconciles(ctx.db)).toEqual(["settled"]);
-      expect(await rows(ctx.db, ctx.taskId)).toHaveLength(1);
+      expect(await runReconciles(ctx.db)).toEqual(["retry_scheduled"]);
+      expect(await rows(ctx.db, ctx.taskId)).toHaveLength(0);
       expect((await ctx.db.select().from(tasks).where(eq(tasks.id, ctx.taskId)))[0]?.dirty).toBe(
         false,
       );
@@ -652,8 +709,6 @@ describe("commit artifact reconcile", () => {
       .update(projects)
       .set({
         slug: "ff-reconcile",
-        repoUrl: "https://example.test/org/repo.git",
-        gitProvider: "github",
       })
       .where(eq(projects.id, ctx.projectId));
     await updateTaskPolicy(ctx.db, ctx.taskId, {
@@ -1624,14 +1679,25 @@ describe("commit artifact reconcile arming", () => {
       fakeCtx(ctx.runtimeId),
     );
 
-    connected = false;
-    expect(await runReconciles(ctx.db)).toEqual(["retry_scheduled"]);
+    // Claim on the ready session, then lose it before dispatch.
+    const [claimed] = await claimEffects(ctx.db, {
+      kinds: ["commit_artifact_reconcile"],
+      limit: 1,
+      now: await effectRetryClock(ctx.db, { kinds: ["commit_artifact_reconcile"] }),
+    });
+    if (!claimed) throw new Error("Missing reconcile claim");
+    resetRuntimeConnectionsForTests();
+    expect(await EFFECT_HANDLERS.commit_artifact_reconcile(claimed, { db: ctx.db })).toEqual({
+      outcome: "retry_scheduled",
+    });
     const [deferred] = await effectRows(ctx.db, ctx.taskId);
     expect(deferred).toMatchObject({ state: "pending", attempts: 1 });
     expect(sentCommands).toHaveLength(0);
 
     // A runtime that answers and fails is a different thing, and it counts.
-    connected = true;
+    await connectTestRuntime(ctx.db, ctx.runtimeId, {
+      session: registerStubRuntimeSocket(ctx.runtimeId),
+    });
     replyError = new Error("nope");
     await ctx.db
       .update(taskEffects)
@@ -1972,7 +2038,7 @@ describe("commit artifact reconcile base resolution", () => {
       .map((command) => (command as { baseBranch?: string }).baseBranch ?? null);
   }
 
-  it("arms and walks against the project default when the task has no base of its own", async () => {
+  it("does not infer a base at reconcile time when the persisted pin is incomplete", async () => {
     const ctx = await seedWithCommit();
     await ctx.db.update(tasks).set({ baseBranch: null }).where(eq(tasks.id, ctx.taskId));
     const { handleRuntimeSignal } = await import("@/server/runtime/signals");
@@ -1984,10 +2050,10 @@ describe("commit artifact reconcile base resolution", () => {
       .select({ payload: taskEffects.payload })
       .from(taskEffects)
       .where(eq(taskEffects.taskId, ctx.taskId));
-    expect(armed?.payload).toMatchObject({ baseBranch: "main" });
+    expect(armed).toBeUndefined();
 
-    expect(await runReconciles(ctx.db)).toEqual(["settled"]);
-    expect(sentBases()).toEqual(["main"]);
+    expect(await runReconciles(ctx.db)).toEqual([]);
+    expect(sentBases()).toEqual([]);
   });
 
   it("walks a row armed with a null base against the task's current base", async () => {
@@ -2132,6 +2198,30 @@ describe("commit artifact reconcile for a deliberately stopped agent", () => {
     expect(after?.retryFirstFailedAt).toBeInstanceOf(Date);
   });
 
+  it("refuses an armed walk without the agent's execution evidence", async () => {
+    const ctx = await armed();
+    const before = await rows(ctx.db, ctx.taskId);
+    await ctx.db
+      .update(agents)
+      .set({ executionRepo: null })
+      .where(eq(agents.id, ctx.coordinatorAgentId));
+    expect(await runReconciles(ctx.db)).toEqual(["failed"]);
+    expect(sentCommands).toEqual([]);
+    expect(await rows(ctx.db, ctx.taskId)).toEqual(before);
+  });
+
+  it("does not send an armed branch walk to a replacement repository at the same URL", async () => {
+    const ctx = await armed();
+    beforeRepoDispatch = async () => {
+      await ctx.db
+        .update(projectGitRemotes)
+        .set({ forgeRepoId: "2" })
+        .where(eq(projectGitRemotes.projectId, ctx.projectId));
+    };
+    expect(await runReconciles(ctx.db)).toEqual(["failed"]);
+    expect(sentCommands).toEqual([]);
+  });
+
   it.each(["dormancy_park", "idle_ttl"] as const)(
     "lists commits while the coordinator is parked with %s",
     async (stopReason) => {
@@ -2143,7 +2233,7 @@ describe("commit artifact reconcile for a deliberately stopped agent", () => {
         .where(eq(agents.id, ctx.coordinatorAgentId));
       await runEffectSweep(ctx.db, { kinds: ["commit_artifact_reconcile"] });
       expect(sentCommands).toEqual([
-        expect.objectContaining({ type: "ListBranchCommits", repoUrl: "https://github.com/o/r" }),
+        expect.objectContaining({ type: "ListBranchCommits", ...repository }),
       ]);
       expect(await effectRows(ctx.db, ctx.taskId)).toEqual([
         expect.objectContaining({ state: "succeeded" }),
@@ -2218,6 +2308,180 @@ describe("commit artifact reconcile after a base change at a standing head", () 
     );
   }
 
+  async function amendPinnedBase(ctx: Awaited<ReturnType<typeof seed>>) {
+    const { getForgeTokenMinter } = await import("@/server/git/forge-token-minter");
+    const mint = vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
+      token: "fixture-fetch-token",
+      expiresAt: new Date(Date.now() + 3_600_000),
+      permissions: { contents: "read", metadata: "read" },
+      repositoryIds: [2],
+      repositorySelection: "selected",
+    });
+    try {
+      await gitCaller(ctx).amendGoalBase({
+        projectId: ctx.projectId,
+        taskId: ctx.taskId,
+        baseBranch: "release",
+      });
+    } finally {
+      mint.mockRestore();
+    }
+  }
+  async function pinSecondRepository(ctx: Awaited<ReturnType<typeof seed>>) {
+    const { insertProjectRemote } = await import("@/server/git/project-remotes");
+    const second = await ctx.db.transaction(async (tx) => {
+      const owner = {
+        accountId: ctx.accountId,
+        projectId: ctx.projectId,
+        origin: "https://github.com",
+        gitProvider: "github",
+        state: "attached",
+        defaultBranch: "main",
+      } as const;
+      return insertProjectRemote(tx, {
+        ...owner,
+        name: "second",
+        repoUrl: "https://github.com/o/second",
+        forgeRepoId: "2",
+      });
+    });
+    const checkout = {
+      repoUrl: second.repoUrl,
+      verifiedOwner: { ...repository.verifiedOwner, repositoryId: "2" },
+    };
+    await ctx.db
+      .update(tasks)
+      .set({
+        remoteId: second.id,
+        deliveryCode: "required",
+        runtimeId: ctx.runtimeId,
+      })
+      .where(eq(tasks.id, ctx.taskId));
+    await ctx.db
+      .update(agents)
+      .set({
+        executionRepo: {
+          ...checkout,
+          kind: "git",
+          projectId: ctx.projectId,
+          effectiveRepoUrl: checkout.repoUrl,
+          gitProvider: "github",
+          defaultBranch: "main",
+          readOnly: false,
+        },
+      })
+      .where(inArray(agents.id, [ctx.coordinatorAgentId, ctx.workerAgentId]));
+    const appId = ulid();
+    const checkedAt = new Date().toISOString();
+    await ctx.db.insert(accountIntegrations).values({
+      id: appId,
+      accountId: ctx.accountId,
+      provider: "github_app",
+      externalId: "42",
+      displayName: "Second repository App",
+      accessMode: "all_projects",
+      config: {
+        targetLogin: "o",
+        targetType: "Organization",
+        repositorySelection: "selected",
+        suspendedAt: null,
+        boundByUserId: null,
+        coverageSyncedAt: checkedAt,
+        capabilities: {
+          events: null,
+          appPermissions: null,
+          permissions: { contents: "write", workflows: "write", metadata: "read" },
+          checkedAt,
+        },
+      },
+      coverage: [{ repoId: "2", fullName: "o/second", key: "o/second" }],
+    });
+    return { checkout, credentialKey: `app:${appId}` };
+  }
+
+  async function blockReconcile(
+    ctx: Awaited<ReturnType<typeof seed>>,
+    repoId: "1" | "2",
+    credentialKey: string,
+  ) {
+    await ctx.db.insert(externalFailureCauses).values({
+      id: ulid(),
+      accountId: ctx.accountId,
+      system: "git",
+      scopeKey: `repo:github:github.com:${repoId}`,
+      workKind: "commit_artifact_reconcile:ListBranchCommits",
+      credentialKey,
+      blockedAt: new Date(),
+      disposition: "access",
+    });
+  }
+
+  it("reconciles an amended stable head only on the task's pinned repository", async () => {
+    const ctx = await seedWithTwoCommits();
+    const { checkout, credentialKey } = await pinSecondRepository(ctx);
+    await updateTaskPolicy(ctx.db, ctx.taskId, { kind: "goal" });
+    await blockReconcile(ctx, "1", credentialKey);
+
+    await observeHead(ctx);
+    reply = fullReply;
+    expect(await runReconciles(ctx.db)).toEqual(["settled"]);
+
+    await amendPinnedBase(ctx);
+    expect(checkAmendBranch).toHaveBeenCalledWith(ctx.db, expect.objectContaining(checkout), {
+      branch: "release",
+    });
+    expect(fetchAmend).toHaveBeenCalledWith(
+      ctx.db,
+      expect.objectContaining({ runtimeId: ctx.runtimeId }),
+      expect.objectContaining({ repository: checkout, branch: "release" }),
+      expect.any(Object),
+    );
+    expect(await runReconciles(ctx.db)).toEqual(["settled"]);
+    expect(sentCommands.filter(({ type }) => type === "ListBranchCommits")).toMatchObject([
+      { ...checkout, baseBranch: "main" },
+      { ...checkout, baseBranch: "release" },
+    ]);
+  });
+
+  it("blocks the pinned walk on its own credential's denial", async () => {
+    const ctx = await seedWithTwoCommits();
+    const { credentialKey } = await pinSecondRepository(ctx);
+    await observeHead(ctx);
+    await blockReconcile(ctx, "2", credentialKey);
+    await runEffectSweep(ctx.db, { kinds: ["commit_artifact_reconcile"] });
+    expect(sentCommands).toEqual([]);
+    expect(await effectRows(ctx.db, ctx.taskId)).toEqual([
+      expect.objectContaining({ state: "dead" }),
+    ]);
+  });
+
+  it.each(["execution generation", "saved base"] as const)(
+    "does not apply a pinned reply after the %s changes",
+    async (changed) => {
+      const ctx = await seedWithTwoCommits();
+      await pinSecondRepository(ctx);
+      await observeHead(ctx);
+      reply = fullReply;
+      beforeReply = async () => {
+        if (changed === "execution generation") {
+          await ctx.db
+            .update(agents)
+            .set({ executionGeneration: sql`${agents.executionGeneration} + 1` })
+            .where(eq(agents.id, ctx.coordinatorAgentId));
+        } else {
+          await ctx.db.update(tasks).set({ baseBranch: "release" }).where(eq(tasks.id, ctx.taskId));
+        }
+      };
+      expect(await runReconciles(ctx.db)).toEqual(["retry_scheduled"]);
+      expect(await rows(ctx.db, ctx.taskId)).toEqual([
+        expect.objectContaining({ sha: sha("a"), retired: false }),
+        expect.objectContaining({ sha: sha("b"), retired: false }),
+      ]);
+      expect(await runReconciles(ctx.db)).toEqual(["settled"]);
+      expect(sentBases()).toEqual(["main", changed === "saved base" ? "release" : "main"]);
+    },
+  );
+
   /** Arm at the head and settle on a baseless walk that leaves `old` unpaired. */
   async function settlePartial(ctx: Awaited<ReturnType<typeof seed>>) {
     await observeHead(ctx);
@@ -2239,27 +2503,30 @@ describe("commit artifact reconcile after a base change at a standing head", () 
     if (!task || !agent) throw new Error("seed rows missing");
     const resolution = await resolveRepoRuntimeTarget(ctx.db, task, agent);
     if (resolution.outcome !== "available") throw new Error(resolution.reason);
-    return { task, agent, target: resolution.target };
+    const selected = await readTaskExecutionRepository(ctx.db, task);
+    if (selected.kind !== "pinned") throw new Error("Missing exact fixture repository");
+    const credential = await prepareExecutionFetchCredential(ctx.db, selected);
+    return { task, agent, target: resolution.target, selected, credential };
   }
 
   async function fetch(ctx: Awaited<ReturnType<typeof seed>>) {
-    const { sendTaskFetchRepo } = await import("@/server/engine/repo-fetch");
-    const { target } = await fetchTarget(ctx);
-    await sendTaskFetchRepo(ctx.db, target, {
-      agentId: String(ctx.coordinatorAgentId),
-      repoUrl: "https://github.com/o/r",
-      credential: {
-        envelope: TEST_SEALED_ENVELOPE,
-        authScheme: "github_token",
-        principal: "pat",
-        expiresAt: null,
-        coverageFence: null,
-        authority: null,
+    const { sendPinnedTaskFetchRepo } = await import("@/server/engine/repo-fetch");
+    const { target, selected, credential } = await fetchTarget(ctx);
+    await sendPinnedTaskFetchRepo(
+      ctx.db,
+      target,
+      {
+        agentId: String(ctx.coordinatorAgentId),
+        repository,
+        selected,
+        credential,
       },
-    });
+      {},
+    );
   }
 
-  function amendCaller(ctx: Awaited<ReturnType<typeof seed>>) {
+  function gitCaller(ctx: Awaited<ReturnType<typeof seed>>) {
+    mockAmendExternalIo = true;
     return taskRouter.createCaller({
       db: ctx.db,
       session: {
@@ -2312,7 +2579,7 @@ describe("commit artifact reconcile after a base change at a standing head", () 
     reply = fullReply;
     expect(await runReconciles(ctx.db)).toEqual(["settled"]);
 
-    await amendCaller(ctx).amendGoalBase({
+    await gitCaller(ctx).amendGoalBase({
       projectId: ctx.projectId,
       taskId: ctx.taskId,
       baseBranch: "release",
@@ -2330,12 +2597,141 @@ describe("commit artifact reconcile after a base change at a standing head", () 
     expect(await effectRows(ctx.db, ctx.taskId)).toHaveLength(2);
   });
 
+  it("repairs a worker's partial stable-head walk as part of a pinned goal amendment", async () => {
+    const ctx = await seedWithWorkerBranch();
+    await pinSecondRepository(ctx);
+    await updateTaskPolicy(ctx.db, ctx.taskId, { kind: "goal" });
+    await addCommit(ctx.db, {
+      ...ctx,
+      agentId: ctx.coordinatorAgentId,
+      sha: sha("1"),
+      message: "first",
+      alignKey: "patch-a",
+    });
+    const workerOld = await addCommit(ctx.db, {
+      ...ctx,
+      agentId: ctx.workerAgentId,
+      sha: sha("e"),
+      message: "first worker commit",
+      branch: WORKER_BRANCH,
+      alignKey: "worker-patch",
+    });
+    const workerHead = sha("f");
+    const workerWalk: ListBranchCommitsResult = {
+      resolvedHead: workerHead,
+      commits: [
+        { sha: sha("e"), message: "first worker commit", key: "worker-patch" },
+        { sha: workerHead, message: "second worker commit", key: "worker-second-patch" },
+      ],
+      known: [],
+      baseless: false,
+    };
+    const coordinatorTarget = `${BRANCH}@${sha("2")}`;
+    const workerTarget = `${WORKER_BRANCH}@${workerHead}`;
+    reply = baselessReply;
+    await observeHead(ctx);
+    const { handleRuntimeSignal } = await import("@/server/runtime/signals");
+    await handleRuntimeSignal(
+      worktreeChanged(
+        ctx.workerAgentId,
+        ctx.workerIncarnation,
+        workerHead,
+        STREAM_EPOCH,
+        WORKER_BRANCH,
+      ),
+      fakeCtx(ctx.runtimeId),
+    );
+    repliesByBranch.set(WORKER_BRANCH, {
+      ...workerWalk,
+      commits: workerWalk.commits.slice(1),
+      baseless: true,
+    });
+    expect(await runReconciles(ctx.db)).toEqual(["settled", "settled"]);
+    const initial = await effectRows(ctx.db, ctx.taskId);
+    expect(initial.find(({ target }) => target === coordinatorTarget)?.lastError).toContain(
+      "stayed unpaired",
+    );
+    expect(initial.find(({ target }) => target === workerTarget)?.lastError).toContain(
+      "stayed unpaired",
+    );
+
+    await amendPinnedBase(ctx);
+    const armed = await effectRows(ctx.db, ctx.taskId);
+    expect(
+      armed
+        .filter(({ state }) => state === "pending")
+        .map(({ target }) => target)
+        .sort(),
+    ).toEqual([coordinatorTarget, workerTarget].sort());
+
+    reply = fullReply;
+    repliesByBranch.set(WORKER_BRANCH, workerWalk);
+    expect(await runReconciles(ctx.db)).toEqual(["settled", "settled"]);
+    const settled = await effectRows(ctx.db, ctx.taskId);
+    expect(settled).toHaveLength(4);
+    expect(settled).toContainEqual(
+      expect.objectContaining({ target: workerTarget, state: "succeeded", lastError: null }),
+    );
+    expect(await rows(ctx.db, ctx.taskId, WORKER_BRANCH)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: workerOld, sha: sha("e"), retired: false }),
+        expect.objectContaining({ sha: workerHead, retired: false }),
+      ]),
+    );
+    expect(sentBases()).toEqual(["main", "main", "release", "release"]);
+  });
+
+  it.each(["gitRebase", "gitMerge"] as const)(
+    "repairs a partial stable head in %s even if publication is interrupted after commit",
+    async (operation) => {
+      const ctx = await seedWithTwoCommits();
+      await settlePartial(ctx);
+      const caller = gitCaller(ctx);
+      const requestId = crypto.randomUUID();
+      const request = { projectId: ctx.projectId, taskId: ctx.taskId, requestId };
+      const eventModule = await import("@/server/engine/events");
+      const publish = vi
+        .spyOn(eventModule, "publishInsertedTaskEvent")
+        .mockRejectedValueOnce(new Error("publication interrupted"));
+      try {
+        await expect(caller[operation](request)).rejects.toThrow("publication interrupted");
+        const armed = await effectRows(ctx.db, ctx.taskId);
+        expect(armed).toHaveLength(2);
+        expect(armed[1]).toMatchObject({ state: "pending", target: `${BRANCH}@${sha("2")}` });
+
+        await expect(caller[operation](request)).resolves.toMatchObject({ baseBranch: "main" });
+        expect(publish).toHaveBeenCalledTimes(1);
+        expect(fetchAmend).toHaveBeenCalledTimes(1);
+        const key = `git-sync:${ctx.taskId}:${requestId}`;
+        expect(await ctx.db.select().from(events).where(eq(events.dedupeKey, key))).toHaveLength(1);
+        expect(
+          await ctx.db
+            .select()
+            .from(pendingAgentInputs)
+            .where(eq(pendingAgentInputs.notificationId, key)),
+        ).toHaveLength(1);
+        expect(await effectRows(ctx.db, ctx.taskId)).toHaveLength(2);
+
+        reply = fullReply;
+        expect(await runReconciles(ctx.db)).toEqual(["settled"]);
+        const settled = await effectRows(ctx.db, ctx.taskId);
+        expect(settled[1]).toMatchObject({ state: "succeeded", lastError: null });
+        expect((await rows(ctx.db, ctx.taskId)).find(({ id }) => id === ctx.old)).toMatchObject({
+          sha: sha("1"),
+          retired: false,
+        });
+      } finally {
+        publish.mockRestore();
+      }
+    },
+  );
+
   it("arms nothing on an amend while a reconcile for the head is pending", async () => {
     const ctx = await seedWithTwoCommits();
     await updateTaskPolicy(ctx.db, ctx.taskId, { kind: "goal" });
     await observeHead(ctx);
 
-    await amendCaller(ctx).amendGoalBase({
+    await gitCaller(ctx).amendGoalBase({
       projectId: ctx.projectId,
       taskId: ctx.taskId,
       baseBranch: "release",
@@ -2451,30 +2847,28 @@ describe("commit artifact reconcile after a base change at a standing head", () 
     });
   });
 
-  it("re-runs a partial settle after the lineage probe's fetch", async () => {
+  it("leaves a partial settle unchanged until the lineage owner commits evidence", async () => {
     const ctx = await seedWithTwoCommits();
     await settlePartial(ctx);
     const { inspectRepositoryMergeLineage } =
       await import("@/server/engine/results/repository-evidence");
-    const { task, agent } = await fetchTarget(ctx);
+    const { task, agent, selected, credential } = await fetchTarget(ctx);
+    const connection = await import("@/server/runtime/connection");
+    vi.spyOn(connection, "runtimeHasCapability").mockImplementation(
+      (_id, capability) => capability === "pinned-lineage-v1",
+    );
     vi.spyOn(console, "error").mockImplementation(() => undefined);
-    // The fake runtime has no lineage answer, so the probe fails after its
-    // fetch. The re-arm belongs to the fetch.
+    // The runtime has no lineage verdict. Fetch alone must not release the pinned owner.
     await expect(
       inspectRepositoryMergeLineage({
         db: ctx.db,
         task,
         agent,
         agentId: ctx.coordinatorAgentId,
-        repoUrl: "https://github.com/o/r",
-        credential: {
-          envelope: TEST_SEALED_ENVELOPE,
-          authScheme: "github_token",
-          principal: "pat",
-          expiresAt: null,
-          coverageFence: null,
-          authority: null,
-        },
+        repository,
+        selected,
+        credential,
+        lockOwners: () => Promise.resolve(),
         submittedSha: sha("2"),
         acceptedHeadSha: sha("2"),
         mergeSha: sha("3"),
@@ -2489,8 +2883,8 @@ describe("commit artifact reconcile after a base change at a standing head", () 
     ).rejects.toThrow();
     expect(sentCommands.map((command) => command.type)).toContain("FetchRepo");
     const armed = await effectRows(ctx.db, ctx.taskId);
-    expect(armed).toHaveLength(2);
-    expect(armed[1]).toMatchObject({ state: "pending" });
+    expect(armed).toHaveLength(1);
+    expect(armed[0]).toMatchObject({ state: "succeeded" });
   });
 });
 

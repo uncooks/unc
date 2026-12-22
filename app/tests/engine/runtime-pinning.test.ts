@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import { assertRuntimeEligible } from "@/server/trpc/access";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -22,7 +23,9 @@ import { ulid } from "ulid";
 import { agents, members, projects, runtimes, taskEffects, tasks } from "@/server/db/schema";
 import { must } from "../helpers/assert";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
-import { scaffoldTask } from "../helpers/fixtures";
+import { RuntimeGitProvider } from "@/server/git/provider";
+import { FIXTURE_GIT_ROUTE, seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
+import { scaffoldTask, type ScaffoldOpts } from "../helpers/fixtures";
 import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 import { runSendBoundary } from "../helpers/runtime-command-mocks";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
@@ -140,14 +143,41 @@ async function markRuntimeConnected(
   markRuntimeReady(runtimeId, "00000000-0000-4000-8000-000000000002", 1);
 }
 
+async function scaffoldRespawnTask(db: TestDb, options: ScaffoldOpts) {
+  const task = await scaffoldTask(db, options);
+  await seedVerifiedGitTaskAgents(db, task);
+  vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(function (
+    this: RuntimeGitProvider,
+  ) {
+    if (this.repository.repoUrl !== FIXTURE_GIT_ROUTE.repoUrl)
+      throw new Error("Unexpected respawn repository");
+    return Promise.resolve({
+      gitProvider: "github",
+      defaultBranch: "main",
+      repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+    });
+  });
+  return task;
+}
+
 async function seedErroredRuntimeAgent(
   db: TestDb,
-  input: { taskId: string; runtimeId: string; roleId: string; wireName: string },
+  input: { projectId: string; taskId: string; runtimeId: string; roleId: string; wireName: string },
 ): Promise<number> {
   const [agent] = await db
     .insert(agents)
     .values({
       taskId: input.taskId,
+      executionProjectId: input.projectId,
+      executionRepo: {
+        kind: "git",
+        projectId: input.projectId,
+        ...FIXTURE_GIT_ROUTE,
+        effectiveRepoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+        defaultBranch: "main",
+        gitProvider: "github",
+        readOnly: false,
+      },
       runtimeId: input.runtimeId,
       roleId: input.roleId,
       state: "errored",
@@ -683,7 +713,7 @@ describe("respawnAgent honors task pin", () => {
         await markRuntimeConnected(db, rtA);
         await markRuntimeConnected(db, rtB);
 
-        const s = await scaffoldTask(db, {
+        const s = await scaffoldRespawnTask(db, {
           coordinatorState: "idle",
           workerState: "unknown",
           withRuntime: { coordinatorRuntimeId: rtA },
@@ -751,7 +781,7 @@ describe("respawnAgent honors task pin", () => {
         await markRuntimeConnected(db, rtB);
         vi.mocked(isRuntimeConnected).mockImplementation((id: string) => id === rtB);
 
-        const s = await scaffoldTask(db, {
+        const s = await scaffoldRespawnTask(db, {
           coordinatorState: "idle",
           workerState: "unknown",
           withRuntime: { coordinatorRuntimeId: rtA },
@@ -788,7 +818,7 @@ describe("respawnAgent honors task pin", () => {
         await markRuntimeConnected(db, rtA);
         await markRuntimeConnected(db, rtB);
 
-        const s = await scaffoldTask(db, {
+        const s = await scaffoldRespawnTask(db, {
           coordinatorState: "unknown",
           withWorker: false,
           withRuntime: { coordinatorRuntimeId: rtA },
@@ -818,7 +848,7 @@ describe("respawnAgent honors task pin", () => {
       // global state first for a clean precondition.
       await db.update(runtimes).set({ status: "disconnected" });
       {
-        const s = await scaffoldTask(db, {
+        const s = await scaffoldRespawnTask(db, {
           coordinatorState: "idle",
           workerState: "unknown",
         });
@@ -863,7 +893,7 @@ describe("manager-authority coordinator uses normal task placement", () => {
     try {
       // --- variant: a dead manager respawns onto its own account's connected runtime ---
       {
-        const s = await scaffoldTask(db, { coordinatorState: "unknown", withWorker: false });
+        const s = await scaffoldRespawnTask(db, { coordinatorState: "unknown", withWorker: false });
         // Manager authority does not exempt a workflow coordinator from task pinning.
         await db
           .update(projects)
@@ -922,7 +952,10 @@ describe("manager-authority coordinator uses normal task placement", () => {
         await markRuntimeConnected(db, rtA);
 
         // Account B's offline manager keeps its request until B has a runtime.
-        const sB = await scaffoldTask(db, { coordinatorState: "unknown", withWorker: false });
+        const sB = await scaffoldRespawnTask(db, {
+          coordinatorState: "unknown",
+          withWorker: false,
+        });
         await db
           .update(projects)
           .set({ managerRoleId: sB.coordinatorRoleId })
@@ -979,7 +1012,7 @@ describe("respawnAgent — goal coordinator (goalie)", () => {
           accountId: "acct",
         });
         await markRuntimeConnected(db, runtimeId);
-        const s = await scaffoldTask(db, {
+        const s = await scaffoldRespawnTask(db, {
           coordinatorState: "unknown",
           withWorker: false,
           withRuntime: { coordinatorRuntimeId: runtimeId },
@@ -1010,7 +1043,7 @@ describe("respawnAgent — goal coordinator (goalie)", () => {
           accountId: "acct",
         });
         await markRuntimeConnected(db, runtimeId);
-        const s = await scaffoldTask(db, {
+        const s = await scaffoldRespawnTask(db, {
           coordinatorState: "unknown",
           withWorker: false,
           withRuntime: { coordinatorRuntimeId: runtimeId },
@@ -1035,7 +1068,7 @@ describe("respawnAgent — goal coordinator (goalie)", () => {
       // runtimes left behind by the two variants above first for a clean state.
       await db.update(runtimes).set({ status: "disconnected" });
       {
-        const s = await scaffoldTask(db, {
+        const s = await scaffoldRespawnTask(db, {
           coordinatorState: "unknown",
           withWorker: false,
         });
@@ -1071,7 +1104,7 @@ describe("respawnAgent — goal coordinator (goalie)", () => {
           accountId: "acct",
         });
         await markRuntimeConnected(db, runtimeId);
-        const s = await scaffoldTask(db, {
+        const s = await scaffoldRespawnTask(db, {
           coordinatorState: "unknown",
           withWorker: false,
           withRuntime: { coordinatorRuntimeId: runtimeId },
@@ -1094,7 +1127,7 @@ describe("respawnAgent — goal child", () => {
   it("threads the local goal branch to coordinators and workers, but not ordinary workers", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const goal = await scaffoldTask(db, {
+      const goal = await scaffoldRespawnTask(db, {
         withWorker: false,
         taskNumber: 500,
         taskSlug: "goal-x",
@@ -1111,6 +1144,7 @@ describe("respawnAgent — goal child", () => {
         commandId: `test:runtime-pinning:goal-child:${childId}`,
         ingress: "browser",
         task: withTaskExecutionPolicy({
+          ...(await fixtureCodePin(db, goal.projectId)),
           id: childId,
           projectId: goal.projectId,
           number: 39,
@@ -1134,6 +1168,7 @@ describe("respawnAgent — goal child", () => {
       // A goal child stays kind='regular', but its real goalTaskId points to a
       // distinct goal and its base is that goal's local-only branch.
       const coordinatorId = await seedErroredRuntimeAgent(db, {
+        projectId: goal.projectId,
         taskId: childId,
         runtimeId,
         roleId: goal.coordinatorRoleId,
@@ -1154,6 +1189,7 @@ describe("respawnAgent — goal child", () => {
 
       vi.mocked(sendRuntimeCommand).mockClear();
       const workerId = await seedErroredRuntimeAgent(db, {
+        projectId: goal.projectId,
         taskId: childId,
         runtimeId,
         roleId: goal.workerRoleId,
@@ -1195,6 +1231,7 @@ describe("respawnAgent — goal child", () => {
       });
       await installLegacyTaskStatusPreset(db, ordinaryTaskId, "running");
       const ordinaryWorkerId = await seedErroredRuntimeAgent(db, {
+        projectId: goal.projectId,
         taskId: ordinaryTaskId,
         runtimeId,
         roleId: goal.workerRoleId,

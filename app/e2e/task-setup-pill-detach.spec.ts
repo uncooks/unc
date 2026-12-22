@@ -33,11 +33,10 @@ test("deleting the only content pill, saving, then undoing re-attaches the docum
   const client = createTrpcClient(baseURL(), cookies.map((c) => `${c.name}=${c.value}`).join("; "));
 
   const projectSlug = `pill-${unique}`;
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.projectRemotes.createForAccount.mutate({
     accountId: seed.organizationId,
     slug: projectSlug,
   });
-  if (!project) throw new Error("project missing");
   const role = await client.role.create.mutate({
     projectId: project.id,
     name: "Coordinator",

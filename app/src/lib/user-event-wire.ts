@@ -34,6 +34,7 @@ export const noticeWireSchema = z
           projectId: z.string(),
           tab: z.literal("general"),
           focus: z.literal("webhook"),
+          remoteId: z.string().optional(),
           label: z.string(),
         }),
         z.object({
@@ -66,6 +67,16 @@ export const runtimeUsageSnapshotWireSchema = z
   .strict();
 
 export const userSignalSchema = z.discriminatedUnion("type", [
+  z.strictObject({
+    type: z.literal("repositoryCoverageChanged"),
+    accountId: z.string().min(1),
+    patId: z.string().min(1).optional(),
+  }),
+  z.strictObject({
+    type: z.literal("projectDeletionChanged"),
+    accountId: z.string().min(1),
+    projectId: z.string().min(1),
+  }),
   z.object({ type: z.literal("projectListChanged") }).strict(),
   z.object({ type: z.literal("documentChanged"), projectId: z.string() }).strict(),
   z
@@ -78,7 +89,14 @@ export const userSignalSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("loopChanged"), projectId: z.string() }).strict(),
   z.object({ type: z.literal("promptRuleChanged"), projectId: z.string() }).strict(),
   z.object({ type: z.literal("projectModelChanged"), projectId: z.string() }).strict(),
-  z.object({ type: z.literal("projectChanged"), projectId: z.string(), slug: z.string() }).strict(),
+  z
+    .object({
+      type: z.literal("projectChanged"),
+      projectId: z.string(),
+      slug: z.string(),
+      repositoryConflict: z.literal(true).optional(),
+    })
+    .strict(),
   z.object({ type: z.literal("taskChanged"), projectId: z.string(), taskId: z.string() }).strict(),
   z.object({ type: z.literal("todoChanged"), projectId: z.string(), taskId: z.string() }).strict(),
   z.object({ type: z.literal("agentChanged"), projectId: z.string(), taskId: z.string() }).strict(),

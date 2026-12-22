@@ -1,4 +1,5 @@
-import { eq } from "drizzle-orm";
+import { exactTuple } from "./staged-repair";
+import { and, eq, sql } from "drizzle-orm";
 import { integrationReceipts } from "@/server/db/schema";
 import { collectTaskEventPublication, insertTaskEventRowIfAbsent } from "@/server/engine/events";
 import { lockTaskBatch } from "@/server/task-state/task-batch-locks";
@@ -6,12 +7,21 @@ import type { Tx } from "@/server/task-state/tx";
 
 type TaskProof = string | null | undefined;
 
-export async function readReceiptTaskId(tx: Tx, receiptId: string | null): Promise<string | null> {
+export async function readReceiptTaskId(
+  tx: Tx,
+  receiptId: string | null,
+  stagedExhaustion = false,
+): Promise<string | null> {
   if (!receiptId) return null;
   const [receipt] = await tx
     .select({ taskId: integrationReceipts.taskId })
     .from(integrationReceipts)
-    .where(eq(integrationReceipts.id, receiptId));
+    .where(
+      and(
+        eq(integrationReceipts.id, receiptId),
+        stagedExhaustion ? exactTuple(sql`integration_receipts`, receiptId) : undefined,
+      ),
+    );
   return receipt?.taskId ?? null;
 }
 
@@ -22,8 +32,10 @@ export async function lockFailureRecipientCandidates(
   options?: { noWait?: boolean },
 ) {
   const candidates = new Set(proofs.filter((id): id is string => id != null));
-  const live = new Set((await lockTaskBatch(tx, candidates, options)).map((row) => row.id));
+  const rows = await lockTaskBatch(tx, candidates, options);
+  const live = new Set(rows.map((row) => row.id));
   return {
+    projects: new Map(rows.map((row) => [row.id, row.projectId])),
     /** Null indicates a proof moved; a missing candidate row instead indicates deletion. */
     verify(currentProofs: readonly TaskProof[]): Set<string> | null {
       const confirmed = new Set<string>();

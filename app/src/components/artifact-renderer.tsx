@@ -1,7 +1,18 @@
 "use client";
 
+import { currentTaskRepository } from "@/lib/repo-blob-url";
+import {
+  subscribeUploadLinks,
+  uploadLinkCurrent,
+  uploadRevision,
+  uploadOpeningRevision,
+} from "@/lib/upload-link-authority";
+import type { inferRouterOutputs } from "@trpc/server";
+import type { AppRouter } from "@/server/trpc/router";
+import { retryRepositoryRead } from "@/lib/task-repository-pair";
+import { trpcErrorCode } from "@/lib/write-outcome";
 import { keepPreviousData } from "@tanstack/react-query";
-import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { KeyboardEvent, ReactNode, RefObject, SyntheticEvent } from "react";
 import { Download } from "lucide-react";
 import { ZoomPan } from "@/components/zoom-pan";
@@ -131,14 +142,13 @@ export function ArtifactDialog({
     { artifactId: shown?.id ?? "" },
     { enabled: open && shown !== null && !isUpload },
   );
-  const uploadMetadata = trpc.upload.viewer.useQuery(
-    { id: shown?.id ?? "" },
-    { enabled: open && shown !== null && isUpload },
-  );
+  const uploadMetadata = useUploadViewer(open && isUpload ? shown.id : null);
   const metadata = isUpload ? uploadMetadata : artifactMetadata;
+  const needsTask =
+    !isUpload && metadata.data?.type === "markdown" && metadata.data.taskId !== null;
   const taskMeta = trpc.task.taskMetaSlice.useQuery(
     { projectId: metadata.data?.projectId ?? "", taskId: metadata.data?.taskId ?? "" },
-    { enabled: open && metadata.data?.type === "markdown" && metadata.data.taskId !== null },
+    { enabled: open && needsTask },
   );
   const ownerTaskId = isUpload ? null : (artifactMetadata.data?.taskId ?? null);
   const siblings = trpc.task.artifactSlice.useQuery(
@@ -160,7 +170,6 @@ export function ArtifactDialog({
         .map((row) => ({ id: row.id, type: row.type, title: row.title, seq: row.seq })),
     [siblings.data],
   );
-  const needsTask = metadata.data?.type === "markdown" && metadata.data.taskId !== null;
   const viewerArtifact =
     shown && metadata.data
       ? {
@@ -169,11 +178,13 @@ export function ArtifactDialog({
           title: isUpload ? (metadata.data.filename ?? "File") : shown.title,
         }
       : null;
+  const repository = currentTaskRepository(taskMeta);
   const viewerScope = needsTask
     ? taskMeta.data && metadata.data
       ? {
           ...metadata.data,
-          defaultBranch: taskMeta.data.task.baseBranch ?? metadata.data.defaultBranch,
+          repoUrl: repository?.repoUrl ?? null,
+          defaultBranch: repository?.defaultBranch ?? null,
         }
       : null
     : (metadata.data ?? null);
@@ -260,7 +271,7 @@ export function ArtifactDialog({
       <span className="font-mono">#{shown.seq}</span>
     ) : null;
   // An untitled artifact is named by its kind label alone.
-  const shownTitle = viewerArtifact?.title ?? shown?.title;
+  const shownTitle = viewerArtifact?.title ?? (isUpload ? undefined : shown?.title);
   const title = shownTitle === "" ? undefined : shownTitle;
 
   return (
@@ -353,6 +364,64 @@ export function ArtifactDialog({
   );
 }
 
+let nextOpening = 0;
+const uploadRefusals = new Set(["NOT_FOUND", "UNAUTHORIZED", "FORBIDDEN"]);
+
+function useUploadViewer(id: string | null) {
+  // A new opening must not join an earlier draft preview, even for the
+  // same upload ID. Isolate in-flight replies across signal boundaries too.
+  const opening = useMemo(
+    () => (id === null ? null : { key: ++nextOpening, revision: uploadOpeningRevision() }),
+    [id],
+  );
+  const [last, setLast] = useState<{
+    opening: NonNullable<typeof opening>;
+    revision: number;
+    data: inferRouterOutputs<AppRouter>["upload"]["viewer"] | null;
+  } | null>(null);
+  const previous = last?.opening === opening ? last : null;
+  const revision = useSyncExternalStore(
+    subscribeUploadLinks,
+    () =>
+      id
+        ? Math.max(
+            previous?.revision ?? opening?.revision ?? 0,
+            uploadRevision(previous?.data ?? undefined),
+          )
+        : 0,
+    () => 0,
+  );
+  const query = trpc.upload.viewer.useQuery(
+    { id: id ?? "" },
+    {
+      enabled: id !== null && (!previous?.data || uploadLinkCurrent(previous.data, revision)),
+      retry: retryRepositoryRead,
+      gcTime: 0,
+      queryKeyHashFn: () => JSON.stringify(["upload.viewer", opening?.key, revision]),
+    },
+  );
+  const refused = uploadRefusals.has(trpcErrorCode(query.error) ?? "");
+  if (!opening) {
+    if (last) setLast(null);
+  } else if (refused) {
+    // Drop the document without returning to an earlier draft query key.
+    if (previous?.data !== null || previous.revision !== revision)
+      setLast({ opening, revision, data: null });
+  } else if (query.data && previous?.data !== query.data) {
+    setLast({ opening, revision, data: query.data });
+  }
+  // Retain the displayed document through refresh, never its link authority.
+  const data = refused ? undefined : (query.data ?? previous?.data);
+  const confirmed = !!query.data && !query.isError && !query.isFetching;
+  return {
+    ...query,
+    data: data && {
+      ...data,
+      uploadLinkCurrent: () => confirmed && uploadLinkCurrent(data, revision),
+    },
+  };
+}
+
 function artifactFileSrc(artifact: ResolvedArtifact): string {
   return artifact.source === "upload"
     ? `/api/upload/${encodeURIComponent(artifact.id)}`
@@ -360,6 +429,7 @@ function artifactFileSrc(artifact: ResolvedArtifact): string {
 }
 
 interface ArtifactScope {
+  uploadLinkCurrent?: () => boolean;
   filename: string | null;
   projectId: string;
   taskId: string | null;
@@ -690,6 +760,7 @@ function MarkdownArtifactBody({
 }: {
   fileSrc: string;
   scope: {
+    uploadLinkCurrent?: () => boolean;
     projectId: string;
     taskId: string | null;
     repoUrl: string | null;
@@ -711,6 +782,7 @@ function MarkdownArtifactBody({
         ) : (
           <MarkdownView
             value={text}
+            uploadLinkCurrent={scope.uploadLinkCurrent}
             projectId={scope.projectId}
             taskId={scope.taskId}
             repoUrl={scope.repoUrl}

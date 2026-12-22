@@ -110,6 +110,7 @@ describePostgres("Plan approval delivery commit ordering", () => {
     approve = true,
   ): Promise<{ s: ScaffoldResult; runtimeId: string; planId: string }> {
     const s = await scaffoldTask(db, {
+      freezeGitExecution: true,
       taskStatus: "planning",
       withWorker: false,
       coordinatorState: "working",

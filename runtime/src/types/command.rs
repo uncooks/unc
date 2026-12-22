@@ -90,6 +90,8 @@ impl OpencodeAuthOp {
 pub enum SessionResumePolicy {
     #[default]
     Required,
+    /// Runtime-only required resume of a corroborated parked session.
+    RequiredPark,
     Provisional,
 }
 
@@ -209,7 +211,7 @@ pub struct BranchKeepSet {
 pub enum Command {
     ConfigureToolchains {
         toolchains: Vec<crate::toolchain::ToolchainPin>,
-        repo_retention_days: std::collections::BTreeMap<String, Option<u32>>,
+        repo_retention_days: super::RepoRetentionPolicies,
     },
     RewrapAccountSecrets {
         result: serde_json::Value,
@@ -218,6 +220,7 @@ pub enum Command {
         provider: super::GitProviderKind,
         repo_url: String,
         token: SecretString,
+        existence_token: Option<SecretString>,
         auth_scheme: super::GitAuthScheme,
         deadline_ms: u64,
         op: super::ProviderOperation,
@@ -327,6 +330,11 @@ pub enum Command {
         agent_id: AgentId,
         push_id: String,
     },
+    SetGitPushSshPermission {
+        push_id: String,
+        permission_id: uuid::Uuid,
+        allowed: bool,
+    },
     RefuseGitPushCredentialRenewal {
         push_id: String,
         renewal_id: uuid::Uuid,
@@ -336,6 +344,8 @@ pub enum Command {
         push_id: String,
         renewal_id: uuid::Uuid,
         repo_url: String,
+        verified_owner: super::VerifiedRepoOwner,
+        probe_credential: Option<super::RepoProbeCredential>,
         git_token: SecretString,
         auth_scheme: super::GitAuthScheme,
         credential_expires_at: Option<String>,
@@ -343,17 +353,19 @@ pub enum Command {
     /// Push a branch to origin with fresh credentials, after the coordinator
     /// worktree's `pre-push` hook passes.
     ///
-    /// Does NOT require a live agent: the bare repo is resolved from
-    /// `--repos-dir` + `repo_url` and `branch` is pushed from it, so a push can
-    /// succeed after the owning agent process has stopped (the branch ref still
-    /// lives in the shared bare clone). `agent_id` names the coordinator whose
-    /// worktree supplies the hook; the worktree must exist.
+    /// Requires the agent's proven existing checkout for the verified store,
+    /// but not a live process. The checkout supplies the pre-push hook; only
+    /// the push credential may write Git. The optional read credential is
+    /// limited to checking the repository ID.
     ///
     /// The ACK confirms the start. The hook and push run in the background and
     /// report through `PrePushHookStarted` and `GitPushFinished`.
     GitPush {
+        pinned: Option<crate::wire::PinnedPush>,
         agent_id: AgentId,
         repo_url: String,
+        verified_owner: super::VerifiedRepoOwner,
+        probe_credential: Option<super::RepoProbeCredential>,
         git_token: SecretString,
         auth_scheme: Option<super::GitAuthScheme>,
         credential_expires_at: Option<String>,
@@ -377,17 +389,18 @@ pub enum Command {
     /// - `ssh_private_key` must NEVER appear in logs and must NEVER be
     ///   persisted. libgit2 authenticates with it from runtime memory (no
     ///   on-disk keyfile, no ssh-agent socket, no child process); see
-    ///   `git_transport::push_branch_ssh_url`.
-    /// - The push deliberately accepts any SSH host key (the transport's
-    ///   `certificate_check` returns `CertificateOk` for host keys). There
-    ///   is NO host-key pinning: an on-path attacker between the runtime and
-    ///   the git host could MITM the connection. This is an accepted
-    ///   trade-off for an ephemeral, user-initiated push that needs to work
-    ///   without persistent SSH config. Do not relax this comment without
-    ///   reviewing the threat model.
+    ///   `repo::PushTarget::ssh_verified`.
+    /// - Use the frozen task execution and its existing verified store. Do
+    ///   not allocate a store, perform a REST probe, or fall back to token push.
+    /// - Require a provisioned host-key pin for the exact SSH destination.
     GitPushSsh {
         agent_id: AgentId,
         repo_url: String,
+        verified_owner: super::VerifiedRepoOwner,
+        task_id: String,
+        expected_execution_generation: u64,
+        expected_spawn_incarnation_id: uuid::Uuid,
+        worktree_path: String,
         ssh_private_key: SecretString,
         branch: String,
         push_id: String,
@@ -441,14 +454,9 @@ pub enum Command {
     /// Remove a worktree without requiring a live agent. Used for cleanup
     /// when a task reaches terminal state and the agent is already gone.
     ///
-    /// `repo_url` is optional. It exists only to locate the bare repo so git
-    /// can unregister and prune the worktree; an **orphan** (`has_gitdir:
-    /// false` in `ListWorktrees`) has no bare-repo metadata left to prune, and
-    /// in the deleted-project case the control plane has no URL to send. When
-    /// omitted the directory is unlinked directly. An **empty string** counts
-    /// as omitted (a repo-less project's nullable repo column arrives as `""`);
-    /// treating it as a URL would name `<repos_dir>/.git` as the bare repo and
-    /// prune whatever repository sits there.
+    /// A supplied `repo_url` must be paired with the verified forge owner.
+    /// Without the pair, removal requires independent local ownership proof
+    /// for the exact workspace. Prune only the positively identified store.
     ///
     /// SECURITY: `worktree_path` is an absolute path supplied over the wire,
     /// which makes this an arbitrary-recursive-delete primitive. It is bounded
@@ -457,6 +465,7 @@ pub enum Command {
     /// `repo_url` is present. Do not remove that check.
     RemoveWorktree {
         repo_url: Option<String>,
+        verified_owner: Option<super::VerifiedRepoOwner>,
         worktree_path: String,
         expected_agent_id: Option<AgentId>,
         expected_execution_generation: Option<u64>,
@@ -511,6 +520,7 @@ pub enum Command {
     /// opt in and raise their own timeout.
     ListWorktrees {
         repo_url: Option<String>,
+        verified_owner: Option<super::VerifiedRepoOwner>,
         include_sizes: bool,
         page_size: usize,
         cursor: Option<String>,
@@ -533,6 +543,7 @@ pub enum Command {
     InspectGitMergeability {
         agent_id: AgentId,
         repo_url: String,
+        verified_owner: super::VerifiedRepoOwner,
         branch: String,
         base_branch: String,
         expected_head_sha: String,
@@ -544,6 +555,7 @@ pub enum Command {
     InspectGitMerge {
         agent_id: AgentId,
         repo_url: String,
+        verified_owner: super::VerifiedRepoOwner,
         submitted_sha: String,
         accepted_head_sha: Option<String>,
         merge_sha: String,
@@ -559,6 +571,7 @@ pub enum Command {
     ListBranchCommits {
         agent_id: AgentId,
         repo_url: String,
+        verified_owner: super::VerifiedRepoOwner,
         branch: String,
         base_branch: Option<String>,
         /// Shas the control plane already holds artifacts for. Their keys come
@@ -570,6 +583,7 @@ pub enum Command {
     RefreshWorktree {
         agent_id: AgentId,
         repo_url: String,
+        verified_owner: super::VerifiedRepoOwner,
         git_token: SecretString,
         auth_scheme: Option<super::GitAuthScheme>,
         default_branch: String,
@@ -577,6 +591,7 @@ pub enum Command {
     /// Admit best-effort bare repository preparation without an agent execution.
     PrepareRepo {
         repo_url: String,
+        verified_owner: super::VerifiedRepoOwner,
         git_token: SecretString,
         auth_scheme: Option<super::GitAuthScheme>,
     },
@@ -588,9 +603,11 @@ pub enum Command {
     /// fetch themselves). Used before a rebase so the worktree sees a fresh
     /// `origin/<default_branch>`.
     FetchRepo {
+        request_head: Option<(u64, String)>,
         deadline_ms: Option<u64>,
         agent_id: AgentId,
         repo_url: String,
+        verified_owner: super::VerifiedRepoOwner,
         branch: Option<String>,
         git_token: SecretString,
         auth_scheme: Option<super::GitAuthScheme>,
@@ -761,6 +778,8 @@ pub enum Command {
         session_id: Option<String>,
         /// `None`/empty means the agent ran in a scratch workspace.
         repo_url: Option<String>,
+        verified_owner: Option<super::VerifiedRepoOwner>,
+        worktree_path: Option<String>,
         /// Correlation id, also used to name the staging directory.
         export_id: String,
         /// Absolute URL (token in query) streaming the session's events as
@@ -807,19 +826,9 @@ pub enum Command {
     /// delete) — NOT normal terminal teardown, since a resumed task replays that
     /// transcript at the same cwd hash.
     ///
-    /// The worktree is already gone by purge time, so the handler reconstructs
-    /// the cwd from the still-present `<repos_dir>` (canonicalized first) via
-    /// `repo::worktree_dir_for(repos_dir, repo_url, agent_id)` and hashes that.
-    ///
-    /// `repo_url: None` — or an **empty string**, which a control plane with a
-    /// nullable repo column will send for a repo-less project — means **a
-    /// repo-less agent**, whose cwd was
-    /// `repo::scratch_workspace_dir_for(repos_dir, agent_id)`. NOTE the
-    /// deliberate asymmetry with [`Command::RemoveWorktree`], where an absent
-    /// `repo_url` means "a git worktree whose project row is gone, unlink it
-    /// directly": there, the path arrives on the wire; here, the path is
-    /// *derived*, so the field is the only thing that says which layout to
-    /// derive from.
+    /// The runtime uses execution-bound evidence of the original absolute cwd,
+    /// even if the workspace is gone. Repository and path hints cannot replace
+    /// that evidence.
     ///
     /// SECURITY: like `RemoveWorktree` this is a recursive-delete primitive; the
     /// handler asserts the resolved directory sits under `<claude-config>/projects/`
@@ -827,6 +836,11 @@ pub enum Command {
     /// codex/opencode use shared session stores and are intentionally out of scope.
     PurgeAgentSession {
         repo_url: Option<String>,
+        verified_owner: Option<super::VerifiedRepoOwner>,
+        task_id: String,
+        expected_execution_generation: u64,
+        expected_spawn_incarnation_id: uuid::Uuid,
+        worktree_path: Option<String>,
         agent_id: AgentId,
     },
 }
@@ -892,6 +906,7 @@ impl Command {
                 expected_agent_id, ..
             } => Some(expected_agent_id.0.as_str()),
             Command::PrepareRepo { .. }
+            | Command::SetGitPushSshPermission { .. }
             | Command::RefuseGitPushCredentialRenewal { .. }
             | Command::RenewGitPushCredential { .. }
             | Command::ProviderOp { .. }
@@ -935,6 +950,7 @@ impl Command {
             Command::InterruptAgent { .. } => "InterruptAgent",
             Command::CompactAgent { .. } => "CompactAgent",
             Command::GetGitPushStatus { .. } => "GetGitPushStatus",
+            Command::SetGitPushSshPermission { .. } => "SetGitPushSshPermission",
             Command::RefuseGitPushCredentialRenewal { .. } => "RefuseGitPushCredentialRenewal",
             Command::RenewGitPushCredential { .. } => "RenewGitPushCredential",
             Command::GitPush { .. } => "GitPush",
@@ -1048,6 +1064,7 @@ impl Command {
                 page_size,
                 cursor,
                 check_paths,
+                ..
             } => {
                 format!(
                     "ListWorktrees(repo_url={:?}, include_sizes={}, page_size={}, cursor={}, check_paths={:?})",
@@ -1072,6 +1089,7 @@ impl Command {
                 accepted_head_sha,
                 merge_sha,
                 canonical_branch_ref,
+                ..
             } => format!(
                 "InspectGitMerge(agent_id={}, repo_url={:?}, submitted_sha={}, accepted_head_sha={:?}, merge_sha={}, canonical_branch_ref={:?})",
                 agent_id, repo_url, submitted_sha, accepted_head_sha, merge_sha, canonical_branch_ref
@@ -1082,6 +1100,7 @@ impl Command {
                 branch,
                 base_branch,
                 known_shas,
+                ..
             } => format!(
                 "ListBranchCommits(agent_id={}, repo_url={:?}, branch={:?}, base_branch={:?}, known_shas={})",
                 agent_id,
@@ -1150,6 +1169,9 @@ impl Command {
                 )
             }
             Command::GetGitPushStatus { push_id, .. } => format!("GetGitPushStatus(push_id={push_id})"),
+            Command::SetGitPushSshPermission { push_id, permission_id, allowed } => format!(
+                "SetGitPushSshPermission(push_id={push_id}, permission_id={permission_id}, allowed={allowed})"
+            ),
             Command::RefuseGitPushCredentialRenewal { push_id, renewal_id, .. } => format!(
                 "RefuseGitPushCredentialRenewal(push_id={push_id}, renewal_id={renewal_id})"
             ),
@@ -1320,7 +1342,7 @@ impl Command {
                 "StopPreviewTunnel(agent_id={}, tunnel_id={:?}, service={:?})",
                 agent_id, tunnel_id, service
             ),
-            Command::PurgeAgentSession { repo_url, agent_id } => format!(
+            Command::PurgeAgentSession { repo_url, agent_id, .. } => format!(
                 "PurgeAgentSession(agent_id={}, repo_url={:?})",
                 agent_id, repo_url
             ),
@@ -1366,6 +1388,7 @@ pub struct UploadEntry {
 pub struct LinkedRepo {
     pub dir_name: String,
     pub repo_url: String,
+    pub verified_owner: super::VerifiedRepoOwner,
     /// Used for clone/fetch only. `ensure_bare_clone` keeps the persisted
     /// remote URL credential-free, so the agent's shell cannot push with it.
     pub git_token: SecretString,
@@ -1377,6 +1400,7 @@ pub struct LinkedRepo {
 #[derive(Debug, Clone)]
 pub struct GitConfig {
     pub repo_url: String,
+    pub verified_owner: super::VerifiedRepoOwner,
     pub git_token: SecretString,
     pub auth_scheme: Option<super::GitAuthScheme>,
     pub worktree: WorktreeKind,

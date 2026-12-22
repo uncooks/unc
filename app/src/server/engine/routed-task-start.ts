@@ -1,3 +1,8 @@
+import { registerRootFinalCheck } from "@/server/task-state/card-cursor-intents";
+import { isDeepStrictEqual } from "node:util";
+import { CoverageChangedError } from "@/server/git/coverage-changed-error";
+import { checkRetainedAccess } from "@/server/git/remote-connection";
+import { ForgeStartDenied, lockForgeStart } from "@/server/integrations/forge/start-authority";
 import { and, asc, eq, isNotNull, like, lt, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
@@ -27,6 +32,10 @@ import { getCoordinatorAgentForTask } from "./coordinator";
 import { markTaskOwnerAcquisition } from "@/server/task-state/entry-lock-order";
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
 import { resolveNewAgentExecutionTarget } from "./agent-execution-repo";
+import {
+  assertPinnedRepositoryReady,
+  readTaskExecutionRepository,
+} from "@/server/git/task-repository";
 
 export type RoutedTaskStartOutcome = "skipped" | "started" | "waiting" | "failed";
 type Task = typeof tasks.$inferSelect;
@@ -69,6 +78,8 @@ async function assessPinnedRuntime(
   if (assessment.kind === "blocked") return assessment;
   if (!(await isRuntimePlaceableDb(tx, locked.runtime.id))) return { kind: "waiting" };
   try {
+    const repository = await readTaskExecutionRepository(tx, task);
+    if (repository.kind === "pinned") await assertPinnedRepositoryReady(tx, repository);
     if (task.codeTarget && task.workflowId) {
       const [workflow] = await tx
         .select()
@@ -82,6 +93,7 @@ async function assessPinnedRuntime(
             task.projectId,
             workflow.coordinatorRoleId,
             "required",
+            task,
           ),
         );
         assertCodeTargetRepository(task, target);
@@ -139,6 +151,16 @@ async function lockChildRuntime(
   return runtime ?? null;
 }
 
+async function lockRoutedProject(tx: AppDbOrTx, projectId: string) {
+  const [project] = await tx
+    .select({ id: projects.id })
+    .from(projects)
+    .where(eq(projects.id, projectId))
+    .for("share")
+    .limit(1);
+  return project !== undefined;
+}
+
 /** Permanent diagnoses are repeated under the terminal writer's locked owners. */
 async function failRoutedTask(
   db: AppDb,
@@ -149,6 +171,17 @@ async function failRoutedTask(
   // The recheck reuses a runtime row locked before the terminal owners, the
   // same runtime-first order as pause and the initial assessment.
   let lockedRuntime: typeof runtimes.$inferSelect | null | undefined;
+  let projectLocked = false;
+  const key = task.integrationProvenance?.forgeStart;
+  let check: Awaited<ReturnType<typeof lockForgeStart>> = null;
+  const retained = async (tx: Parameters<typeof checkRetainedAccess>[0]) => {
+    try {
+      await checkRetainedAccess(tx);
+    } catch (error) {
+      if (error instanceof CoverageChangedError) throw new ForgeStartDenied();
+      throw error;
+    }
+  };
   try {
     const closed = await claimTaskCloseTransition(db, task.id, {
       status: "failed",
@@ -157,10 +190,14 @@ async function failRoutedTask(
       commandId: `routing-start-failed:${task.id}:${String(cycle)}`,
       failureReason: failure.detail ?? failure.reason,
       beforeTaskLock: async (tx) => {
+        if (key) check = await lockForgeStart(tx, task.id, key);
         lockedRuntime = await lockChildRuntime(tx, task);
+        projectLocked = await lockRoutedProject(tx, task.projectId);
       },
       precondition: async (tx, locked) => {
         if (
+          !projectLocked ||
+          locked.task.projectId !== task.projectId ||
           locked.state.phase !== "setup" ||
           locked.state.cycle !== cycle ||
           locked.task.runtimeId !== task.runtimeId ||
@@ -179,12 +216,41 @@ async function failRoutedTask(
         }
         const current = await assessPinnedRuntime(tx, locked.task, lockedRuntime);
         if (current.kind !== "blocked" || current.reason !== failure.reason) return false;
+        if (!isDeepStrictEqual(key, locked.task.integrationProvenance?.forgeStart)) return false;
+        if (key) {
+          if (!check?.(locked.task)) throw new ForgeStartDenied();
+          await retained(tx);
+          registerRootFinalCheck(tx, retained);
+        }
         await clearMarker(tx, task);
         return true;
       },
     });
     return closed === null ? "skipped" : "failed";
   } catch (error) {
+    if (error instanceof ForgeStartDenied && key) {
+      // A refused close unwinds its marker update too. Withdraw only that demand.
+      await db.transaction(async (tx) => {
+        const [live] = await tx
+          .select()
+          .from(tasks)
+          .where(eq(tasks.id, task.id))
+          .for("no key update");
+        if (
+          !live ||
+          live.autoStartRequestedAt?.getTime() !== task.autoStartRequestedAt?.getTime() ||
+          !isDeepStrictEqual(live.integrationProvenance?.forgeStart, key)
+        )
+          return;
+        const [state] = await tx
+          .select()
+          .from(taskStates)
+          .where(eq(taskStates.taskId, task.id))
+          .for("update");
+        if (state?.phase === "setup" && state.cycle === cycle) await clearMarker(tx, task);
+      });
+      return "skipped";
+    }
     if (
       error instanceof TerminalPreconditionFailedError ||
       error instanceof StaleTerminalProposalPhaseError
@@ -200,7 +266,9 @@ export async function startRoutedTask(db: AppDb, taskId: string): Promise<Routed
     const snapshot = await withDispatchCollection(db).transaction(async (tx) => {
       const [discovered] = await tx
         .select({
+          provenance: tasks.integrationProvenance,
           goalTaskId: tasks.goalTaskId,
+          projectId: tasks.projectId,
           parentTaskId: tasks.parentTaskId,
           runtimeId: tasks.runtimeId,
           autoStartRequestedAt: tasks.autoStartRequestedAt,
@@ -210,7 +278,11 @@ export async function startRoutedTask(db: AppDb, taskId: string): Promise<Routed
         .limit(1);
       // Runtime-first prefix (`lockChildRuntime`) before any parent/child owner.
       if (!discovered || discovered.autoStartRequestedAt === null) return null;
+      const key = discovered.provenance?.forgeStart;
+      const check = key ? await lockForgeStart(tx, taskId, key) : null;
       const lockedRuntime = await lockChildRuntime(tx, discovered);
+      // Serialize the selected pair with setup edits and remote changes.
+      if (!(await lockRoutedProject(tx, discovered.projectId))) return null;
       const goalie = discovered.parentTaskId
         ? await getCoordinatorAgentForTask(tx, discovered.parentTaskId)
         : null;
@@ -225,6 +297,11 @@ export async function startRoutedTask(db: AppDb, taskId: string): Promise<Routed
         .limit(1)
         .for("no key update");
       if (!task || task.autoStartRequestedAt === null) return null;
+      await checkRetainedAccess(tx);
+      if (task.integrationProvenance?.forgeStart && !check?.(task)) {
+        await clearMarker(tx, task);
+        return null;
+      }
       // A user-managed child cannot carry automatic start demand: it waits for
       // a member's Start, and any marker it carries is withdrawn.
       if (task.parentTaskId !== null && task.userManaged) {
@@ -232,6 +309,7 @@ export async function startRoutedTask(db: AppDb, taskId: string): Promise<Routed
         return null;
       }
       if (
+        task.projectId !== discovered.projectId ||
         task.parentTaskId !== discovered.parentTaskId ||
         task.goalTaskId !== discovered.goalTaskId ||
         task.runtimeId !== discovered.runtimeId
@@ -295,7 +373,8 @@ export async function startRoutedTask(db: AppDb, taskId: string): Promise<Routed
         requireRoutedStartDemand: true,
       });
     } catch (error) {
-      if (error instanceof RoutedStartDemandWithdrawnError) return "skipped";
+      if (error instanceof ForgeStartDenied || error instanceof RoutedStartDemandWithdrawnError)
+        return "skipped";
       if (error instanceof CodeTargetRepositoryMismatchError)
         return await failRoutedTask(db, task, cycle, {
           kind: "blocked",

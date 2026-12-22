@@ -19,13 +19,13 @@ import { assertScriptedTurns } from "./helpers/behavioral-result-evidence";
 import { acceptResult, waitForSyncedResultTranscript } from "./helpers/behavioral-review";
 import { withBehavioralRuntime } from "./helpers/behavioral-runtime";
 import {
+  bootCanvasMerge,
   connectSlack,
   DOCUMENT_UPDATED_NOTICE,
   liveCanvasDocument,
   slackScenario,
 } from "./helpers/behavioral-slack";
 import { behavioralState } from "./helpers/behavioral-state";
-import { createGitLabWebhooks } from "./helpers/gitlab-webhooks";
 
 const POSTMERGE_NOTICE = "The code Result is merged at";
 const ROLLOUT = ["Enable the flag for staff.", "Enable the flag for everyone."];
@@ -55,21 +55,15 @@ test("SLK-05 A post-merge Canvas conflict is repaired without a second merge", a
       },
     },
     async (fixture) => {
-      const provider = required(fixture.provider, "Fake GitLab");
       const { client, projectId } = fixture.seeded;
       const state = behavioralState(fixture);
-      const hooks = createGitLabWebhooks({
-        provider,
-        baseURL: required(testInfo.project.use.baseURL, "Playwright baseURL"),
-      });
       const commitGate = fixture.gate("slk-05-commit");
       const repairGate = fixture.gate("slk-05-repair");
       // Holding the submission turn across the merge moves the coordinator's
       // closure memory review after the close, so teardown waits for it and the
       // post-merge repair retries while the task is still cleaning up.
       const busyGate = fixture.gate("slk-05-busy");
-      await fixture.boot();
-      await hooks.ensureRegistered(client, projectId);
+      const { provider, hooks } = await bootCanvasMerge(fixture);
       const slack = await connectSlack(fixture, { unique });
       try {
         const rollout = await liveCanvasDocument(fixture, slack, {

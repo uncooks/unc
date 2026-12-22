@@ -1,32 +1,78 @@
 import { and, eq, like } from "drizzle-orm";
 import { getDb, type AppDb } from "@/server/db/client";
-import { artifacts, integrationSubjects, tasks } from "@/server/db/schema";
-import type { RepoProject } from "@/server/engine/repo";
+import { artifacts, integrationSubjects, projects, tasks } from "@/server/db/schema";
+import { authorizesPrArtifactRepository } from "@/server/engine/pr-artifact-repository";
 import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signals";
-import {
-  freezeProviderTerminalRepository,
-  ingestProviderTerminalEvent,
-} from "@/server/engine/results/provider-terminal";
 import { publishProjectWebhookResult } from "@/server/git/webhook-ingest";
+import {
+  readTaskRepositoryIdentity,
+  TaskRepositoryUnavailable,
+} from "@/server/git/task-repository";
 import * as core from "@/server/integrations/forge/artifact-state";
 import type { WebhookCoreResult } from "@/server/integrations/forge/state-result";
 import type { Tx } from "@/server/task-state/tx";
 
-/** Exercise live transaction cores with their real postcommit publisher. */
-function stateCore<P>(
-  apply: (tx: Tx, project: RepoProject, payload: P) => Promise<WebhookCoreResult>,
+type Project = Pick<typeof projects.$inferSelect, "id">;
+
+/** Load the one pinned PR artifact that can be the source of the test event. */
+async function exactTarget(
+  tx: Tx,
+  project: Project,
+  payload: { prNumber?: number; headSha?: string | null },
 ) {
-  return async (project: RepoProject, payload: P) => {
+  if (!payload.prNumber) return null;
+  const rows = await tx
+    .select({ exactArtifact: artifacts, task: tasks, project: projects })
+    .from(artifacts)
+    .innerJoin(tasks, eq(tasks.id, artifacts.taskId))
+    .innerJoin(projects, eq(projects.id, tasks.projectId))
+    .where(
+      and(
+        eq(projects.id, project.id),
+        eq(artifacts.type, "pr"),
+        eq(artifacts.prNumber, payload.prNumber),
+      ),
+    );
+  const eligible = [];
+  for (const row of rows) {
+    if (payload.headSha && row.exactArtifact.refData.headSha !== payload.headSha) continue;
+    try {
+      const { repoUrl, verifiedOwner } = await readTaskRepositoryIdentity(
+        tx,
+        row.task,
+        row.project,
+      );
+      const source = {
+        provider: verifiedOwner.provider,
+        host: new URL(verifiedOwner.forgeOrigin).host,
+        forgeRepoId: verifiedOwner.repositoryId,
+        repoUrl,
+      };
+      if (authorizesPrArtifactRepository(row.exactArtifact, source))
+        eligible.push({ ...row, source });
+    } catch (error) {
+      if (!(error instanceof TaskRepositoryUnavailable)) throw error;
+    }
+  }
+  return eligible.length === 1 ? eligible[0] : null;
+}
+
+/** Exercise the exact transaction cores with their real postcommit publisher. */
+function stateCore<P extends { prNumber?: number; headSha?: string | null }>(
+  apply: (tx: Tx, target: core.ExactCheckTarget, payload: P) => Promise<WebhookCoreResult>,
+) {
+  return async (project: Project | core.ExactCheckTarget, payload: P) => {
     const db = getDb();
-    const result = await db.transaction((tx) => apply(tx, project, payload));
-    await publishProjectWebhookResult(db, result);
+    const result = await db.transaction(async (tx) => {
+      const target = "exactArtifact" in project ? project : await exactTarget(tx, project, payload);
+      return target ? apply(tx, target, payload) : null;
+    });
+    if (result) await publishProjectWebhookResult(db, result);
   };
 }
 export const handleCheckStarted = stateCore(core.handleCheckStartedInTransaction);
 export const handleCheckCleared = stateCore(core.handleCheckClearedInTransaction);
 export const handleCheckCompleted = stateCore(core.handleCheckCompletedInTransaction);
-export const handleGitHubJobProgress = stateCore(core.handleGithubProgressInTransaction);
-export const handleGitLabJobProgress = stateCore(core.handleGitlabProgressInTransaction);
 
 type MergeArgs = Parameters<typeof core.applyMergeabilityStatusInTransaction>;
 export async function applyMergeabilityStatus(
@@ -52,73 +98,37 @@ export async function applyMergeabilityStatus(
   return result.outcome;
 }
 async function mergeabilityCore(
-  project: RepoProject,
+  project: Project,
   payload: core.MergeConflictEventPayload,
   status: MergeArgs[3],
 ) {
   const db = getDb();
-  const [row] = await db
-    .select({ artifact: artifacts })
-    .from(artifacts)
-    .innerJoin(tasks, eq(tasks.id, artifacts.taskId))
-    .where(
-      and(
-        eq(tasks.projectId, project.id),
-        eq(artifacts.type, "pr"),
-        eq(artifacts.prNumber, payload.prNumber),
-      ),
+  const result = await db.transaction(async (tx) => {
+    const target = await exactTarget(tx, project, payload);
+    if (!target) return null;
+    return core.applyMergeabilityStatusInTransaction(
+      tx,
+      {
+        ...target.project,
+        gitProvider: target.source.provider,
+        repoUrl: target.source.repoUrl,
+        forgeRepoId: target.source.forgeRepoId,
+      },
+      target.exactArtifact,
+      status,
+      payload,
+      undefined,
+      productionTaskEntityMutationBoundary(db),
     );
-  if (row) await applyMergeabilityStatus(db, project, row.artifact, status, payload);
+  });
+  if (result) await publishProjectWebhookResult(db, result);
 }
 export const handleMergeConflictEvent = (
-  project: RepoProject,
+  project: Project,
   payload: core.MergeConflictEventPayload,
 ) => mergeabilityCore(project, payload, "conflict");
-export const handleMergeConflictResolved = (project: RepoProject, payload: { prNumber: number }) =>
+export const handleMergeConflictResolved = (project: Project, payload: { prNumber: number }) =>
   mergeabilityCore(project, { ...payload, targetBranch: "" }, "mergeable");
-export const handleMergeabilityChecking = (
-  project: RepoProject,
-  payload: { prNumber: number; targetBranch: string },
-) => mergeabilityCore(project, payload, "checking");
-
-/** Terminal-core fixture: provider admission and replay assertions use the production terminal root. */
-export async function applyProviderPrTerminal(
-  project: RepoProject,
-  payload: {
-    prNumber: number;
-    action: string;
-    prUrl?: string;
-    deliveryId: string;
-    payloadHash: string;
-    providerPullRequestId: string;
-    headBranch: string;
-    terminalHeadSha: string;
-    mergeCommitSha?: string | null;
-    occurredAt: string;
-  },
-) {
-  if ((payload.action !== "merged" && payload.action !== "closed") || !project.gitProvider) return;
-  const db = getDb();
-  const repository = await db.transaction((tx) =>
-    freezeProviderTerminalRepository(tx, project.id, project),
-  );
-  await ingestProviderTerminalEvent(db, {
-    repository,
-    projectId: project.id,
-    provider: project.gitProvider,
-    deliveryId: payload.deliveryId,
-    payloadHash: payload.payloadHash,
-    eventKind: payload.action === "merged" ? "pull_request_merged" : "pull_request_closed",
-    eventPayload: {
-      providerPullRequestId: payload.providerPullRequestId,
-      number: payload.prNumber,
-      headBranch: payload.headBranch,
-      terminalHeadSha: payload.terminalHeadSha,
-      mergeCommitSha: payload.mergeCommitSha ?? null,
-      occurredAt: payload.occurredAt,
-    },
-  });
-}
 
 export function readStateFactSubjects(db: AppDb, projectId?: string) {
   return db
@@ -135,3 +145,57 @@ export {
   applyMergeabilityStatusInTransaction,
   updateWebhookArtifactInTransaction,
 } from "@/server/integrations/forge/artifact-state";
+
+/** Fill the resident entity before subscribing, as an open task view does. */
+export async function observeCiView(
+  db: AppDb,
+  taskId: string,
+  projectId: string,
+  accountId: string,
+  userId: string,
+) {
+  const { members } = await import("@/server/db/schema");
+  const { registerUiTaskSubscriber } = await import("@/server/ui/hub");
+  const { recomputeTaskEntityFields } = await import("@/server/task-state/entity-recompute");
+  const { taskEntityChangeFrameSchema } = await import("@/lib/task-entity-frame");
+  const { onTestFinished } = await import("vitest");
+  const [member] = await db
+    .select()
+    .from(members)
+    .where(and(eq(members.organizationId, accountId), eq(members.userId, userId)));
+  if (!member) throw Error("missing member");
+  const boundary = productionTaskEntityMutationBoundary(db);
+  boundary.evict([taskId]);
+  const initial = await boundary.settleFill(
+    db.transaction((tx) => boundary.fillInTransaction(tx, taskId)),
+    taskId,
+  );
+  const frames: import("@/lib/task-entity-frame").TaskEntityChangeFrame[] = [];
+  const socket = {
+    readyState: 1,
+    send(data: string) {
+      const frame = taskEntityChangeFrameSchema.safeParse(JSON.parse(data));
+      if (frame.success) frames.push(frame.data);
+    },
+  };
+  onTestFinished(
+    // eslint-disable-next-line @typescript-eslint/no-restricted-types -- Test socket implements only the outbound task channel.
+    registerUiTaskSubscriber(taskId, socket as unknown as import("ws").WebSocket, "verbose", {
+      membershipId: member.id,
+      userId,
+      projectId,
+      accountId,
+    }),
+  );
+  const fresh = () =>
+    db.transaction(
+      async (tx) =>
+        (
+          await recomputeTaskEntityFields(tx, taskId, {
+            entityFields: ["ciOutcomeHandoff", "reviewChecksPending", "ciReportDueBy", "version"],
+            internalFields: [],
+          })
+        )?.entity,
+    );
+  return { frames, initial: initial?.entity, fresh };
+}

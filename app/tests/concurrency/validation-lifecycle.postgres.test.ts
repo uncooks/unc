@@ -135,6 +135,7 @@ describePostgres("validation rounds under real concurrency", () => {
       requirePlanApproval: true,
     });
     const topology = await createValidatorTopology(seeder.db, scaffold, {
+      freezeExecution: true,
       count: passCount,
       state: "working",
     });

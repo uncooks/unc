@@ -76,6 +76,7 @@ async function seedWorkflowWithTwoAgents(
   workflowId: string;
 }> {
   const s = await scaffoldTask(db, {
+    freezeGitExecution: true,
     withRuntime: {
       coordinatorRuntimeId: opts.coordinatorRuntimeId,
       workerRuntimeId: opts.workerRuntimeId,

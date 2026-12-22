@@ -1,4 +1,7 @@
-import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import { isDeepStrictEqual } from "node:util";
+import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { legacyOriginId, matchesClone, originalPatAuthority } from "@/server/git/legacy-authority";
+import { repositoryCoordinates } from "@/server/git/repo-url";
 import type { AppDb } from "@/server/db/client";
 import type { JsonObject } from "@/lib/json-value";
 import {
@@ -9,6 +12,7 @@ import {
   taskStates,
   taskSubscriptions,
   tasks,
+  integrationOutbox,
 } from "@/server/db/schema";
 import { lockTaskBatch } from "@/server/task-state/task-batch-locks";
 import type { Tx } from "@/server/task-state/tx";
@@ -21,13 +25,18 @@ import { forgeChannelRevisions } from "./authority";
 import { forgePublicCoordinatesSchema } from "./destinations";
 import {
   forgeAuthorityKind,
+  forgeConnectionKey,
   forgeCoordinatesSchema,
+  forgeRemoteCoordinatesSchema,
   forgeSeedSystemKey,
   forgeSubscriptionConfigSchema,
+  forgeRemoteSubscriptionConfigSchema,
   parseForgeConnectionKey,
+  parseForgeRemoteConnectionKey,
   parseForgeSeedSystemKey,
-  type ForgeAuthorityConfig,
-  type ForgeFrozenAuthority,
+  type ForgeRemoteAuthorityConfig,
+  type ForgeRemoteAuthority,
+  type ForgeRoutingAuthority,
   type ForgeProvider,
   type ForgeRepository,
 } from "./contracts";
@@ -39,6 +48,7 @@ interface ForgeConnectionTarget {
   provider: ForgeProvider;
   repository: Pick<ForgeRepository, "host" | "id">;
   connectionKey: string;
+  remote?: ForgeRemoteAuthority;
 }
 
 export interface ForgeLoopAdoption {
@@ -64,7 +74,13 @@ export async function discoverForgeLoopAdoptions(
       runAsUserId: projectLoopRevisions.runAsUserId,
     })
     .from(projectLoops)
-    .innerJoin(projectSubscriptions, eq(projectSubscriptions.loopId, projectLoops.id))
+    .innerJoin(
+      projectSubscriptions,
+      and(
+        eq(projectSubscriptions.loopId, projectLoops.id),
+        eq(projectSubscriptions.projectId, projectLoops.projectId),
+      ),
+    )
     .innerJoin(projectLoopRevisions, eq(projectLoopRevisions.id, projectLoops.currentRevisionId))
     .where(
       and(
@@ -77,9 +93,13 @@ export async function discoverForgeLoopAdoptions(
     .orderBy(asc(projectLoops.id));
   return rows
     .filter((row) => {
-      const config = forgeSubscriptionConfigSchema.safeParse(row.authorityConfig);
+      const config = (
+        target.remote ? forgeRemoteSubscriptionConfigSchema : forgeSubscriptionConfigSchema
+      ).safeParse(row.authorityConfig);
       if (
         !config.success ||
+        (config.data.via === "pat" && config.data.projectId !== target.projectId) ||
+        forgeConnectionKey(target.provider, config.data) !== row.connectionKey ||
         config.data.repository.host !== target.repository.host ||
         config.data.repository.id !== target.repository.id
       )
@@ -87,7 +107,12 @@ export async function discoverForgeLoopAdoptions(
       const seed =
         row.systemKey === null
           ? null
-          : parseForgeSeedSystemKey(target.provider, target.repository, row.systemKey);
+          : parseForgeSeedSystemKey(
+              target.provider,
+              target.repository,
+              row.systemKey,
+              target.remote ? "remote" : "scalar",
+            );
       return (
         row.connectionKey !== target.connectionKey ||
         (seed !== null && seed.connectionKey !== target.connectionKey)
@@ -127,7 +152,7 @@ function movedDestination<T extends FixedChannel>(target: ForgeConnectionTarget,
 export async function adoptForgeLoops(
   tx: Tx,
   target: ForgeConnectionTarget & {
-    config: ForgeAuthorityConfig;
+    config: ForgeRemoteAuthorityConfig;
     createdBy: string;
     adoptions: readonly ForgeLoopAdoption[];
   },
@@ -152,8 +177,14 @@ export async function adoptForgeLoops(
             }
           : definition,
       rekeySeed(systemKey) {
-        const seed = parseForgeSeedSystemKey(target.provider, repository, systemKey);
-        const seeded = seed && parseForgeConnectionKey(target.provider, seed.connectionKey);
+        const seed = parseForgeSeedSystemKey(
+          target.provider,
+          repository,
+          systemKey,
+          target.remote ? "remote" : "scalar",
+        );
+        const parse = target.remote ? parseForgeRemoteConnectionKey : parseForgeConnectionKey;
+        const seeded = seed && parse(target.provider, seed.connectionKey);
         return seed && seeded && seed.connectionKey !== target.connectionKey
           ? {
               systemKey: forgeSeedSystemKey(
@@ -176,18 +207,56 @@ export async function adoptForgeLoops(
  */
 export async function rebindForgeTaskChannels(
   tx: Tx,
-  target: ForgeConnectionTarget & { accountId: string; frozen: ForgeFrozenAuthority },
+  target: ForgeConnectionTarget & { accountId: string; frozen: ForgeRoutingAuthority },
 ): Promise<void> {
   const { frozen } = target;
+  const remote = "mode" in frozen ? frozen : null;
   const stale = (coordinates: JsonObject) => {
-    const parsed = forgeCoordinatesSchema.safeParse(coordinates);
-    return parsed.success &&
-      parsed.data.host === frozen.repository.host &&
-      parsed.data.repoId === frozen.repository.id &&
-      parsed.data.connectionKey !== target.connectionKey
-      ? parsed.data
-      : null;
+    const staged = remote ? forgeRemoteCoordinatesSchema.safeParse(coordinates).data : null;
+    const value = staged ?? forgeCoordinatesSchema.safeParse(coordinates).data;
+    if (!value || value.host !== frozen.repository.host || value.repoId !== frozen.repository.id)
+      return null;
+    if (!remote) return value.connectionKey !== target.connectionKey ? value : null;
+
+    const { authority } = value;
+    if (
+      authority.accountId !== target.accountId ||
+      authority.provider !== target.provider ||
+      authority.repository.id !== value.repoId ||
+      authority.repository.host !== value.host ||
+      authority.repository.fullPath !== value.repoPath ||
+      forgeConnectionKey(authority.provider, authority.config) !== value.connectionKey ||
+      !matchesClone(
+        repositoryCoordinates(remote.repository.url),
+        authority.repository.url,
+        remote.provider,
+      )
+    )
+      return null;
+    if (staged) {
+      return staged.authority.anchor.remoteId === remote.anchor.remoteId &&
+        staged.authority.anchor.projectId === target.projectId &&
+        !isDeepStrictEqual(staged.authority, remote)
+        ? staged
+        : null;
+    }
+    // Scalar history is never adopted from a sibling, and matching logical keys
+    // retain their existing witness instead of renewing it onto a new generation.
+    if (
+      "mode" in authority ||
+      value.connectionKey === target.connectionKey ||
+      remote.anchor.remoteId !== legacyOriginId(target) ||
+      authority.config.via !== "pat" ||
+      authority.config.projectId !== target.projectId ||
+      authority.lifecycleRevision !== null ||
+      authority.accessRevision !== null ||
+      authority.secretId === null ||
+      authority.secretUpdatedAt === null
+    )
+      return null;
+    return value;
   };
+  const liveStatuses = remote ? (["open", "reopenable"] as const) : CONTINUATION_OPEN;
   const candidates = (
     await tx
       .select({ channel: taskChannels })
@@ -246,8 +315,112 @@ export async function rebindForgeTaskChannels(
       .from(taskChannels)
       .where(eq(taskChannels.id, snapshot.id))
       .for("update");
-    if (channel?.status !== "active" || !stale(channel.coordinates)) continue;
+    if (
+      channel?.status !== "active" ||
+      (remote &&
+        (channel.taskId !== snapshot.taskId ||
+          channel.kind !== snapshot.kind ||
+          channel.provider !== snapshot.provider ||
+          channel.manual !== snapshot.manual ||
+          !isDeepStrictEqual(channel.coordinates, snapshot.coordinates)))
+    )
+      continue;
+    const previous = stale(channel.coordinates);
+    if (!previous) continue;
+    if (remote) {
+      const { authority } = previous;
+      const revisions = forgeChannelRevisions(authority);
+      if (
+        channel.accessRevision !== revisions.accessRevision ||
+        channel.bindingRevision !== revisions.bindingRevision ||
+        previous.targetKind !== (channel.kind === "issue_comment" ? "issue" : "pr")
+      )
+        continue;
+      if (!("mode" in authority)) {
+        const mapped =
+          authority.secretId &&
+          authority.secretUpdatedAt &&
+          (await originalPatAuthority(tx, {
+            accountId: target.accountId,
+            projectId: target.projectId,
+            provider: target.provider,
+            repoUrl: authority.repository.url,
+            forgeRepoId: authority.repository.id,
+            secretId: authority.secretId,
+            secretUpdatedAt: authority.secretUpdatedAt,
+          }));
+        if (!mapped || mapped.remoteId !== remote.anchor.remoteId) continue;
+      }
+      const [task] = await tx
+        .select({ remoteId: tasks.remoteId, projectId: tasks.projectId })
+        .from(tasks)
+        .where(eq(tasks.id, channel.taskId));
+      if (
+        !task ||
+        task.projectId !== target.projectId ||
+        (task.remoteId !== null && task.remoteId !== remote.anchor.remoteId)
+      )
+        continue;
+      // Do not change the channel underneath an unsent or unresolved provider obligation.
+      const [outstanding] = await tx
+        .select({ id: integrationOutbox.id })
+        .from(integrationOutbox)
+        .where(
+          and(
+            eq(integrationOutbox.channelId, channel.id),
+            or(
+              sql`${integrationOutbox.providerDispatchLeaseUntil} > now()`,
+              sql`${integrationOutbox.status} NOT IN ('sent','superseded') AND NOT (
+                ${integrationOutbox.status} IN ('failed','unconfirmed') AND
+                ${integrationOutbox.resolution} IS NOT DISTINCT FROM 'dismissed' AND
+                ${integrationOutbox.resolvedAt} IS NOT NULL AND ${integrationOutbox.dueAt} IS NULL)`,
+              sql`${integrationOutbox.claimToken} IS NOT NULL`,
+              sql`${integrationOutbox.reconcileClaimToken} IS NOT NULL`,
+              sql`${integrationOutbox.reconcileDueAt} IS NOT NULL`,
+            ),
+          ),
+        )
+        .limit(1);
+      if (outstanding) continue;
+      if (!channel.manual) {
+        const previousKey = keyOf(channel, channel.coordinates);
+        if (!previousKey) continue;
+        const [claim] = await tx
+          .select({ id: taskSubscriptions.id })
+          .from(taskSubscriptions)
+          .where(
+            and(
+              eq(taskSubscriptions.channelId, channel.id),
+              eq(taskSubscriptions.accountId, target.accountId),
+              eq(taskSubscriptions.projectId, target.projectId),
+              eq(taskSubscriptions.taskId, channel.taskId),
+              eq(taskSubscriptions.purpose, "continuation"),
+              eq(taskSubscriptions.keyScope, previousKey.scope),
+              eq(taskSubscriptions.key, previousKey.key),
+              eq(taskSubscriptions.triggerConnectionKey, previous.connectionKey),
+              inArray(taskSubscriptions.status, [...liveStatuses]),
+            ),
+          )
+          .limit(1);
+        if (!claim) continue;
+      }
+    }
     const coordinates = moved(channel);
+    const priorReply = remote && forgeRemoteCoordinatesSchema.safeParse(channel.coordinates).data;
+    if (
+      remote &&
+      channel.manual &&
+      channel.attachedByUserId &&
+      !channel.result &&
+      channel.privacy === "public" &&
+      priorReply &&
+      !priorReply.confidential &&
+      isDeepStrictEqual(priorReply.sourceAuthority, priorReply.authority)
+    ) {
+      // Manual attachment uses the same repository grant for source and destination.
+      // An authenticated inbound source is a separate witness and must never be renewed here.
+      coordinates.sourceAuthority = remote;
+    }
     // Manual channels share the conversation for read/post without owning its continuation.
     const previousKey = channel.manual ? null : keyOf(channel, channel.coordinates);
     const nextKey = channel.manual ? null : keyOf(channel, coordinates);
@@ -262,6 +435,7 @@ export async function rebindForgeTaskChannels(
             eq(taskSubscriptions.keyScope, nextKey.scope),
             eq(taskSubscriptions.key, nextKey.key),
             inArray(taskSubscriptions.status, [...CONTINUATION_OPEN]),
+            remote ? sql`${taskSubscriptions.channelId} IS DISTINCT FROM ${channel.id}` : undefined,
           ),
         )
         .limit(1);
@@ -286,11 +460,16 @@ export async function rebindForgeTaskChannels(
           and(
             eq(taskSubscriptions.channelId, channel.id),
             eq(taskSubscriptions.purpose, "continuation"),
+            remote ? eq(taskSubscriptions.accountId, target.accountId) : undefined,
+            remote ? eq(taskSubscriptions.projectId, target.projectId) : undefined,
+            remote ? eq(taskSubscriptions.taskId, channel.taskId) : undefined,
+            remote ? eq(taskSubscriptions.triggerConnectionKey, previous.connectionKey) : undefined,
             eq(taskSubscriptions.keyScope, previousKey.scope),
             eq(taskSubscriptions.key, previousKey.key),
-            inArray(taskSubscriptions.status, [...CONTINUATION_OPEN]),
+            inArray(taskSubscriptions.status, [...liveStatuses]),
           ),
         );
+    if (remote) continue;
     await notifyTaskChannelLifecycle(tx, {
       reason: "rebind",
       taskId: channel.taskId,

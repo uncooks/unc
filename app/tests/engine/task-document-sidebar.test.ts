@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { afterEach, describe, expect, it } from "vitest";
@@ -932,6 +933,7 @@ describe("task document sidebar projection", () => {
       const id = ulid();
       await createTaskWithLifecycle(db, {
         task: withTaskExecutionPolicy({
+          ...(await fixtureCodePin(db, goal.projectId)),
           id,
           projectId: goal.projectId,
           number,
@@ -1114,6 +1116,7 @@ describe("task document sidebar projection", () => {
     const childId = ulid();
     await createTaskWithLifecycle(db, {
       task: withTaskExecutionPolicy({
+        ...(await fixtureCodePin(db, goal.projectId)),
         id: childId,
         projectId: goal.projectId,
         number: 2726,

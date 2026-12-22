@@ -3,6 +3,7 @@ import { trace } from "@opentelemetry/api";
 import { getTableName, sql, type SQL } from "drizzle-orm";
 import type { PgColumn, PgTable } from "drizzle-orm/pg-core";
 import { e2eFixturesEnabled } from "@/lib/e2e-mode";
+import { forgeCiHeadStates } from "@/server/db/schema";
 import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
 import type { DueWorkJob, PlanCase } from "./due-work";
@@ -36,6 +37,8 @@ export interface TasklessExpiryEntry {
   table: PgTable;
   keyColumns: readonly [PgColumn, ...PgColumn[]];
   createdColumn: PgColumn;
+  /** Distinguish separately owned worklists that share a table. */
+  planQualifier?: string;
   /** Exactly the column-only predicate of the expiry index. */
   ownerFree: SQL;
   /** Smaller ordered pages keep dense, small expiry worklists on their index. */
@@ -269,7 +272,10 @@ async function expirePage(
   return deleted;
 }
 
-function expiryPlanCases(entry: TasklessExpiryEntry): PlanCase[] {
+export function tasklessExpiryPlanCases(
+  entry: TasklessExpiryEntry,
+  job = "taskless-expiry",
+): PlanCase[] {
   const table = getTableName(entry.table);
   const now = expiryClock();
   const cursor = {
@@ -284,7 +290,8 @@ function expiryPlanCases(entry: TasklessExpiryEntry): PlanCase[] {
   const pageSql = candidate ? candidatesSql : defaultDeleteSql;
   const discovery = [`${table}.${entry.createdColumn.name}`];
   const lookup = entry.keyColumns.map((key) => `${table}.${key.name}`);
-  const key = (name: string) => `taskless-expiry:${table}:${name}`;
+  const key = (name: string) =>
+    `${job}:${table}:${entry.planQualifier ? `${entry.planQualifier}:` : ""}${name}`;
   return [
     {
       key: key("discover"),
@@ -382,15 +389,21 @@ export function tasklessExpiryEnabled({
 export function createTasklessExpiryJob(
   db: AppDb,
   { includePlanCatalog = false } = {},
+  expireHead?: NonNullable<TasklessExpiryEntry["handler"]>,
 ): DueWorkJob<ExpiryItem> {
-  const poll = expiryPoll(TASKLESS_EXPIRY_TABLES);
+  const tables = expireHead
+    ? TASKLESS_EXPIRY_TABLES.map((entry) =>
+        entry.table === forgeCiHeadStates ? { ...entry, handler: expireHead } : entry,
+      )
+    : TASKLESS_EXPIRY_TABLES;
+  const poll = expiryPoll(tables);
   return {
     name: "taskless-expiry",
     pollMs: POLL_MS,
     concurrency: 1,
     drainBacklog: true,
     onScheduledPoll: poll.startPoll,
-    planCases: () => TASKLESS_EXPIRY_TABLES.flatMap(expiryPlanCases),
+    planCases: () => tables.flatMap((entry) => tasklessExpiryPlanCases(entry)),
     claim: (connection, { now }) =>
       includePlanCatalog || process.uptime() * 1000 >= TASKLESS_EXPIRY_START_DELAY_MS
         ? poll.claim(connection, now)
@@ -413,12 +426,12 @@ export async function runTasklessExpiry(
   options: { tables?: readonly (TasklessExpiryEntry | string)[]; now?: Date } = {},
 ): Promise<{ deleted: number; byTable: Record<string, number> }> {
   const tables =
-    options.tables?.map((entry) => {
-      if (typeof entry !== "string") return entry;
-      const found = TASKLESS_EXPIRY_TABLES.find(
+    options.tables?.flatMap((entry) => {
+      if (typeof entry !== "string") return [entry];
+      const found = TASKLESS_EXPIRY_TABLES.filter(
         (candidate) => getTableName(candidate.table) === entry,
       );
-      if (!found) throw new Error(`Unknown taskless expiry table: ${entry}`);
+      if (!found.length) throw new Error(`Unknown taskless expiry table: ${entry}`);
       return found;
     }) ?? TASKLESS_EXPIRY_TABLES;
   const byTable: Record<string, number> = Object.fromEntries(

@@ -1,9 +1,11 @@
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
+import { visibleIntegrationProvider } from "@/server/integrations/visible-provider";
 import {
   externalMutationTransaction,
   lockExternalCauseMutation,
 } from "@/server/external-failure/mutation-fence";
 import { z } from "zod";
-import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, sql, or } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import {
   accountIntegrations,
@@ -25,20 +27,41 @@ export const externalFailureRouter = router({
         ctx.session.user.id,
         project.accountId,
       );
-      const rows = await ctx.db
-        .select()
-        .from(causes)
-        .where(
-          and(
-            eq(causes.accountId, project.accountId),
-            inArray(causes.system, ["github", "gitlab", "git"]),
-            sql`(${causes.projectId} = ${input.projectId} OR EXISTS (SELECT 1 FROM ${links} WHERE ${links.causeId} = ${causes.id} AND ${links.projectId} = ${input.projectId}))`,
-            isNotNull(causes.blockedAt),
-          ),
-        );
+      const summaries = async (db: AppDbOrTx, pinned?: string[]) => {
+        const rows = await db
+          .select()
+          .from(causes)
+          .where(
+            and(
+              eq(causes.accountId, project.accountId),
+              inArray(causes.system, ["github", "gitlab", "git"]),
+              or(
+                pinned?.length ? inArray(causes.id, pinned) : undefined,
+                and(
+                  pinned
+                    ? sql`not exists(select 1 from ${links} where ${links.causeId}=${causes.id} and ${links.workKind}='forge_ci_head_states')`
+                    : undefined,
+                  sql`(${causes.projectId} = ${input.projectId} OR EXISTS (SELECT 1 FROM ${links} WHERE ${links.causeId} = ${causes.id} AND ${links.projectId} = ${input.projectId}))`,
+                ),
+              ),
+              isNotNull(causes.blockedAt),
+            ),
+          );
+        return rows.map(publicExternalFailure);
+      };
+      // Retry can atomically replace a blocked credential between eligibility
+      // and the public read. Both queries must see the same linked cause.
+      const failures = await ctx.db.transaction(
+        async (tx) => {
+          const { pinnedProjectCauses } =
+            await import("@/server/integrations/forge/ci-pinned-links");
+          return summaries(tx, await pinnedProjectCauses(tx, project.accountId, input.projectId));
+        },
+        { isolationLevel: "repeatable read", accessMode: "read only" },
+      );
       return {
         canRetry: ["admin", "owner"].includes(membership.role),
-        failures: rows.map(publicExternalFailure),
+        failures,
       };
     }),
   listForIntegration: protectedProcedure
@@ -52,6 +75,7 @@ export const externalFailureRouter = router({
         .where(
           and(
             eq(accountIntegrations.id, input.integrationId),
+            visibleIntegrationProvider(),
             eq(accountIntegrations.accountId, accountId),
           ),
         );

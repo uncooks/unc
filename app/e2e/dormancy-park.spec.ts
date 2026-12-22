@@ -12,7 +12,6 @@ import { readCheckpointRows } from "./helpers/client-db";
 import { captureTrpcProcedureCalls } from "./helpers/trpc-request-capture";
 import { gitLabWebhookRegistrationRequests } from "./helpers/gitlab-webhooks";
 import { fakeGitLabRuntimeResults } from "./helpers/fake-gitlab-runtime";
-import { sealForAccount } from "./helpers/sealed-secrets";
 import { test, expect, type Page } from "@playwright/test";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { createTrpcClient } from "./helpers/trpc-client";
@@ -290,20 +289,17 @@ test.describe("Dormancy park", () => {
       capabilities: [],
       results: { ProviderOp: fakeGitLabRuntimeResults(fakeGitLab) },
     });
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.e2e.seedRepositoryProject.mutate({
       accountId: seed.organizationId,
       slug: `dormancy-test-${unique}`,
-      repoUrl: fakeGitLab.repoUrl,
-      defaultBranch: "master",
-      gitProvider: "gitlab",
-      gitToken: await sealForAccount(
-        client,
-        seed.organizationId,
-        "loopback-fixture-token",
-        fakeGitLab.repoUrl,
-      ),
+      repo: {
+        repoUrl: fakeGitLab.repoUrl,
+        defaultBranch: "master",
+        gitProvider: "gitlab",
+        forgeRepoId: "1",
+        gitToken: "loopback-fixture-token",
+      },
     });
-    if (!project) throw new Error("Failed to create project");
     projectId = project.id;
     expect(fakeGitLab.requests).toEqual(
       gitLabWebhookRegistrationRequests(

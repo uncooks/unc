@@ -1,6 +1,7 @@
-import { vi, type Mock } from "vitest";
+import { expect, vi, type Mock } from "vitest";
 import {
   RUNTIME_PROTOCOL_VERSION,
+  controlPlaneToRuntimeMessageSchema,
   serializeControlPlaneMessage,
   type ControlPlaneToRuntimeMessage,
 } from "@/server/runtime/protocol";
@@ -202,10 +203,12 @@ export async function runSpawnDispatchBoundary(
   send: () => void = () => {
     /* stands in for ws.send */
   },
+  repoExpiries?: PreparedAgentLaunch["repoExpiries"],
 ): Promise<void> {
   await opts.beforeSpawnDispatch?.();
   if (opts.spawnDispatchFenceForLaunch) {
     await opts.spawnDispatchFenceForLaunch(send, {
+      repoExpiries,
       initialPrompt: "test",
       sessionId: undefined,
       sessionProvisional: false,
@@ -247,7 +250,10 @@ export function setMockGitPushOutcome(
  * A real report arrives later; settling first exercises the caller's path for
  * a row that is already terminal when its ACK is classified.
  */
-async function reportMockGitPush(command: { pushId: string; branch: string }): Promise<void> {
+async function reportMockGitPush(
+  runtimeId: string,
+  command: { pushId: string; branch: string },
+): Promise<void> {
   const outcome = mockGitPushOutcome(command);
   if (outcome === "no-report") return;
   const [{ getDb }, { settleGitPush }] = await Promise.all([
@@ -256,6 +262,8 @@ async function reportMockGitPush(command: { pushId: string; branch: string }): P
   ]);
   await settleGitPush(getDb(), {
     pushId: command.pushId,
+    runtimeId,
+    authenticatedReport: { branch: command.branch },
     outcome:
       "headSha" in outcome
         ? { state: "succeeded", headSha: outcome.headSha }
@@ -274,7 +282,7 @@ export async function acceptRuntimeCommand(
   await runSendBoundary(args);
   const command = args[1];
   if (command.type === "GitPush" || command.type === "GitPushSsh") {
-    await reportMockGitPush(command);
+    await reportMockGitPush(args[0], command);
     return { ...ACCEPTED_ACK, result: { pushId: command.pushId, started: true } };
   }
   if (command.type === "CheckoutReviewHead") {
@@ -311,4 +319,40 @@ export async function acceptCommandWithAck(
 ): Promise<CommandAckMessage> {
   await runSendBoundary(args);
   return ACCEPTED_ACK;
+}
+
+/** Compare the wire envelope to durable request evidence, excluding the server-only probe. */
+export function expectFrozenPush(
+  frame: ControlPlaneToRuntimeMessage | undefined,
+  row: Pick<import("@/server/engine/git-push-requests").GitPushRequestRow, "id" | "command">,
+) {
+  if (!row.command) throw new Error("Missing frozen command");
+  const command = { ...row.command };
+  delete command.probeAuthority;
+  expect(frame).toEqual({
+    v: RUNTIME_PROTOCOL_VERSION,
+    kind: "command",
+    commandId: row.id,
+    command,
+  });
+}
+
+/** Observe ws.send on the installed session and lose the ACK after the write. */
+export async function capturePushWithoutAck(runtimeId: string) {
+  const { stubRuntimeSocketForTests, rejectPendingCommandsForRuntime } =
+    await import("@/server/runtime/connection");
+  const socket = stubRuntimeSocketForTests(runtimeId);
+  if (!socket) throw new Error("Missing runtime socket");
+  const frames: ControlPlaneToRuntimeMessage[] = [];
+  vi.spyOn(socket, "send").mockImplementation((data) => {
+    if (typeof data !== "string") throw new Error("Expected text frame");
+    frames.push(controlPlaneToRuntimeMessageSchema.parse(JSON.parse(data)));
+    queueMicrotask(() => {
+      rejectPendingCommandsForRuntime(runtimeId);
+    });
+  });
+  const actual = await vi.importActual<typeof import("@/server/runtime/commands")>(
+    "@/server/runtime/commands",
+  );
+  return { frames, send: actual.sendRuntimeCommand };
 }

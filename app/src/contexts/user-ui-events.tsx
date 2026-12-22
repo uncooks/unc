@@ -13,7 +13,23 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { useQueryClient, hashKey, type QueryClient, type QueryKey } from "@tanstack/react-query";
+import {
+  useQueryClient,
+  hashKey,
+  partialMatchKey,
+  type Query,
+  type QueryClient,
+  type QueryFilters,
+  type QueryKey,
+} from "@tanstack/react-query";
+import {
+  replaceColdRead,
+  refreshEligibility,
+  refreshDefaultChecks,
+  refreshProjectDefault,
+  refreshRetirements,
+  refreshWorkflowList,
+} from "@/lib/project-remote-writes";
 import { getQueryKey } from "@trpc/react-query";
 import type { inferRouterInputs, inferRouterOutputs } from "@trpc/server";
 import { trpc, type TrpcUtils } from "@/components/providers";
@@ -38,7 +54,6 @@ import {
   markProjectMembershipChanged,
   refreshProjectMembershipThenDoneReads,
 } from "@/lib/client-cache/done-reads-gate";
-export { getAppliedCardCursors, seedAppliedCardCursors } from "@/lib/client-cache/card-cursors";
 import {
   isArchivedCard,
   taskMatchesListInput,
@@ -54,8 +69,15 @@ import { useTaskEntityCache } from "@/contexts/task-entity-cache";
 import { useApplyTaskEntityFrame } from "@/hooks/use-apply-task-entity-frame";
 import { existingTaskSliceFreshness, getTaskSliceFreshness } from "@/lib/task-slice-freshness";
 import { taskEntitySchema } from "@/lib/task-state/entity";
+import {
+  cancelAllHistoricalBranchOpens,
+  cancelHistoricalBranchOpensForProject,
+} from "@/lib/historical-branch-open";
 import type { TaskEntityCache, TaskCacheValue } from "@/lib/task-entity-cache";
 import type { AppRouter } from "@/server/trpc/router";
+import { invalidateTaskUploads, invalidateUploadLinks } from "@/lib/upload-link-authority";
+import { bumpRepositorySignal } from "@/lib/repository-signal-generation";
+export { getAppliedCardCursors, seedAppliedCardCursors } from "@/lib/client-cache/card-cursors";
 
 export interface ProjectChange {
   projectId: string;
@@ -104,6 +126,9 @@ export interface TaskListReconcileUtils {
 }
 
 export interface TaskListSignalUtils {
+  project: {
+    managerHome: Pick<TrpcUtils["project"]["managerHome"], "invalidate">;
+  };
   task: {
     sidebarSources: Pick<TrpcUtils["task"]["sidebarSources"], "invalidate">;
     goalBacklog: Pick<TrpcUtils["task"]["goalBacklog"], "invalidate">;
@@ -140,6 +165,7 @@ export async function reconcileLoopSignal(
 }
 
 const TASK_LIST_QUERY_PATH_HEAD = getQueryKey(trpc.task.list); // [["task","list"]]
+const MANAGER_HOME_QUERY_PATH_HEAD = getQueryKey(trpc.project.managerHome);
 const SEARCH_EVERYTHING_QUERY_PATH_HEAD = getQueryKey(trpc.search.everything);
 
 /** True for any `task.list` query key (any input) — used to EXCLUDE it from
@@ -164,22 +190,131 @@ function searchInputFromQueryKey(queryKey: QueryKey): SearchEverythingInput | un
   return second?.input;
 }
 
-function invalidateProjectDefaultRefFileLists(queryClient: QueryClient, projectId: string) {
-  return queryClient.invalidateQueries({
-    predicate: (query) => {
-      const head = query.queryKey[0];
-      if (
-        !Array.isArray(head) ||
-        (head as readonly string[]).join(".") !== "project.listRepoFiles"
-      ) {
-        return false;
-      }
-      const second = query.queryKey[1] as
-        | { input?: { projectId?: string; ref?: string } }
-        | undefined;
-      const input = second?.input;
-      return input?.projectId === projectId && input.ref === undefined;
+/** Cancel before invalidating: cold readers otherwise join stale work and
+ * unobserved warm reads can clear the invalidation after a dialog closes. */
+function replaceCredentialRead(query: Query) {
+  if (query.state.fetchStatus !== "idle") void query.cancel({ revert: true });
+  return true;
+}
+
+function accountCredentialKey(key: QueryKey, keys: readonly QueryKey[]) {
+  if (!keys.some((head) => partialMatchKey(key, head))) return false;
+  const input = (key[1] as { input?: { projectId?: string } } | undefined)?.input;
+  return !input?.projectId;
+}
+
+function refreshCredentialReads(
+  client: QueryClient,
+  signal: Extract<UserSignal, { type: "repositoryCoverageChanged" | "projectDeletionChanged" }>,
+) {
+  const account = { accountId: signal.accountId };
+  if (signal.type === "projectDeletionChanged") {
+    const id = signal.projectId;
+    // Snapshot matches before cancellation reverts the in-flight query state.
+    const affected = new Set(
+      client.getQueryCache().findAll({
+        queryKey: getQueryKey(trpc.accountGitPat.get, account, "query"),
+        predicate(query) {
+          const detail = query.state.data as
+            | inferRouterOutputs<AppRouter>["accountGitPat"]["get"]
+            | undefined;
+          if (
+            detail &&
+            query.state.fetchStatus === "idle" &&
+            !detail.grantedProjectIds.includes(id) &&
+            !detail.unavailableGrants.some((row) => row.projectId === id) &&
+            !detail.impact.some((row) => row.projectId === id)
+          )
+            return false;
+          return true;
+        },
+      }),
+    );
+    return client.invalidateQueries({
+      predicate: (query) => affected.has(query) && replaceCredentialRead(query),
+    });
+  }
+  const keys = [getQueryKey(trpc.projectRemotes.coverage, account, "query")];
+  if (signal.patId) {
+    keys.push(
+      getQueryKey(trpc.accountGitPat.list, account, "query"),
+      getQueryKey(trpc.accountGitPat.get, { ...account, integrationId: signal.patId }, "query"),
+    );
+  }
+  return client.invalidateQueries({
+    predicate(query) {
+      return accountCredentialKey(query.queryKey, keys) && replaceCredentialRead(query);
     },
+  });
+}
+
+const REPOSITORY_READ_PATHS = new Set([
+  "upload.viewer",
+  "task.repositorySetup",
+  "project.checkBranchExists",
+  "project.listRepoFiles",
+]);
+
+function repositoryReadPath(queryKey: QueryKey): string | null {
+  const head = queryKey[0];
+  if (!Array.isArray(head)) return null;
+  const path = head.join(".");
+  return REPOSITORY_READ_PATHS.has(path) ? path : null;
+}
+
+/**
+ * Reconnect catch-up for repository reads: a missed project or access change
+ * may have retired a remote or revoked access, so every answer read before
+ * the reconnect stops counting as confirmed now, and is read again.
+ */
+export function catchUpRepositoryReads(queryClient: QueryClient): Promise<void> {
+  invalidateUploadLinks();
+  bumpRepositorySignal();
+  return resetRepositoryReads(queryClient);
+}
+
+/**
+ * Drop every repository read of a project (all projects when none is named):
+ * the task repository setup, branch checks and file trees at any ref or scope.
+ * A project change can retire a remote, move its default or revoke its
+ * integration coverage, and a membership change can revoke access, so nothing
+ * these reads cached may be shown again; mounted readers fetch anew.
+ *
+ * `keepDefaultChecks` leaves the unscoped branch checks to the caller that
+ * already refreshed them, so each is read once per change.
+ */
+export async function resetRepositoryReads(
+  queryClient: QueryClient,
+  projectId?: string,
+  { keepDefaultChecks = false } = {},
+) {
+  const filters: QueryFilters = {
+    predicate: (query) => {
+      const path = repositoryReadPath(query.queryKey);
+      if (!path) return false;
+      if (path === "upload.viewer") {
+        // Upload keys carry only the file ID. Cancel unresolved reads too:
+        // their first answer may still contain the retired destination.
+        const owner = (query.state.data as { projectId: string } | undefined)?.projectId;
+        return projectId === undefined || owner === undefined || owner === projectId;
+      }
+      const input = (
+        query.queryKey[1] as { input?: { projectId?: string; scope?: object } } | undefined
+      )?.input;
+      if (keepDefaultChecks && path === "project.checkBranchExists" && !input?.scope) return false;
+      return projectId === undefined || input?.projectId === projectId;
+    },
+  };
+  await queryClient.cancelQueries(filters);
+  await queryClient.resetQueries(filters);
+}
+
+// Invalidation alone leaves inactive requests alive. Cancel before the scoped
+// or broad refresh so a remount keeps cached rows but cannot join a stale read.
+function cancelArtifactReads(queryClient: QueryClient, projectId?: string) {
+  const scope = projectId === undefined ? undefined : { projectId };
+  return queryClient.cancelQueries({
+    queryKey: getQueryKey(trpc.task.artifactSlice, scope, "query"),
   });
 }
 
@@ -712,7 +847,7 @@ export async function reconcileActiveTaskSearches(
   const searches = queryClient.getQueryCache().findAll({
     queryKey: SEARCH_EVERYTHING_QUERY_PATH_HEAD,
   });
-  await Promise.all(
+  await Promise.allSettled(
     searches.map(async (query) => {
       if (!query.isActive()) return;
       const input = searchInputFromQueryKey(query.queryKey);
@@ -762,12 +897,14 @@ export async function reconcileTaskListSignal(
   utils: TaskListSignalUtils,
   projectId: string,
 ): Promise<void> {
-  await Promise.all([
+  await Promise.allSettled([
     utils.task.sidebarSources.invalidate({ projectId }),
     // A parent-side change can move Done rows and counts in other projects.
     invalidateListedProjectDoneReads(queryClient),
     utils.task.goalBacklog.invalidate({ projectId }),
     reconcileActiveTaskSearches(queryClient, utils, projectId),
+    // The "Tasks" setup step counts non-Manager tasks.
+    utils.project.managerHome.invalidate({ projectId }, replaceColdRead),
   ]);
 }
 
@@ -839,20 +976,28 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       reads.push(observeClientWork(read).then(() => undefined));
     };
     const p = pendingRef.current;
-    if (p.projectList) {
+    const resetAllRepositories = p.projectList;
+    if (resetAllRepositories) {
       p.projectList = false;
       add(refreshProjectMembershipThenDoneReads(queryClient));
+      add(resetRepositoryReads(queryClient));
       add(utils.user.listProjectGitEmails.invalidate());
       add(utils.project.listForAccount.invalidate());
       add(utils.account.listMine.invalidate());
       add(utils.project.listDeletionOutcomes.invalidate());
       add(utils.account.listDeletionOutcomes.invalidate());
       // Membership and credential coverage affect every derived validity projection.
-      add(utils.project.forgeAutomation.invalidate());
+      add(utils.projectRemotes.hookStatus.invalidate(undefined, replaceColdRead));
+      add(utils.projectRemotes.forgeAutomation.invalidate(undefined, replaceColdRead));
       add(utils.loop.list.invalidate());
       add(utils.loop.get.invalidate());
       // A deleted link target leaves every source's link list.
       add(utils.project.listLinks.invalidate());
+      // Project creation and membership change which remotes, and which grants, apply.
+      add(utils.projectRemotes.list.invalidate());
+      add(utils.projectRemotes.get.invalidate());
+      add(refreshRetirements(queryClient));
+      add(utils.projectRemotes.coverage.invalidate());
     }
     if (p.runtime) {
       p.runtime = false;
@@ -866,7 +1011,8 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       // Slack routing projections join the runtime name.
       add(utils.directory.listProjectIntegrations.invalidate());
       add(utils.directory.getAccountIntegration.invalidate());
-      add(utils.project.forgeAutomation.invalidate());
+      add(utils.projectRemotes.hookStatus.invalidate(undefined, replaceColdRead));
+      add(utils.projectRemotes.forgeAutomation.invalidate(undefined, replaceColdRead));
       add(utils.loop.list.invalidate());
       add(utils.loop.get.invalidate());
     }
@@ -911,11 +1057,11 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       add(utils.loop.get.invalidate());
       for (const projectId of workflowProjects) {
         add(utils.loop.list.invalidate({ projectId }));
-        add(utils.project.forgeAutomation.invalidate({ projectId }));
-        add(utils.workflow.list.invalidate({ projectId }));
+        add(utils.projectRemotes.hookStatus.invalidate({ projectId }, replaceColdRead));
+        add(utils.projectRemotes.forgeAutomation.invalidate({ projectId }, replaceColdRead));
         add(utils.workflow.matrix.invalidate({ projectId }));
         add(utils.workflow.get.invalidate({ projectId }));
-        add(utils.workflow.childConfigs.invalidate({ projectId }));
+        add(utils.workflow.childConfigs.invalidate({ projectId }, replaceColdRead));
         add(utils.task.projectSetupSlice.invalidate({ projectId }));
         add(utils.task.validationSlice.invalidate({ projectId }));
         add(utils.task.taskMetaSlice.invalidate({ projectId }));
@@ -927,22 +1073,23 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
     if (p.projectProjects.size > 0) {
       const projectIds = [...p.projectProjects];
       p.projectProjects.clear();
-      add(utils.project.list.invalidate());
-      add(utils.project.listForAccount.invalidate());
+      add(utils.project.list.invalidate(undefined, replaceColdRead));
+      add(utils.project.listForAccount.invalidate(undefined, replaceColdRead));
       add(utils.project.artifactViewer.invalidate());
       add(utils.loop.get.invalidate());
       // Every source lists its link targets' slugs, and the changed project
       // may be one of them (rename) or a source (link added or removed).
       add(utils.project.listLinks.invalidate());
+      add(utils.projectRemotes.list.invalidate(undefined, replaceColdRead));
       for (const projectId of projectIds) {
-        add(invalidateProjectDefaultRefFileLists(queryClient, projectId));
-        add(utils.project.get.invalidate({ id: projectId }));
-        add(utils.project.getWebhookStatus.invalidate({ id: projectId }));
-        add(utils.playbook.listForProject.invalidate({ projectId }));
-        add(utils.project.forgeAutomation.invalidate({ projectId }));
+        // The signal's receipt already refreshed the default branch checks.
+        if (!resetAllRepositories)
+          add(resetRepositoryReads(queryClient, projectId, { keepDefaultChecks: true }));
+        add(utils.projectRemotes.get.invalidate({ projectId }, replaceColdRead));
+        add(refreshEligibility(utils, projectId));
+        add(utils.projectRemotes.hookStatus.invalidate({ projectId }, replaceColdRead));
+        add(utils.projectRemotes.forgeAutomation.invalidate({ projectId }, replaceColdRead));
         add(utils.loop.list.invalidate({ projectId }));
-        // The repository gates a collab's goal-workflow options.
-        add(utils.workflow.childConfigs.invalidate({ projectId }));
         add(utils.task.agentSlice.invalidate({ projectId }));
         add(utils.task.joinableRolesSlice.invalidate({ projectId }));
         add(utils.task.getValidationTarget.invalidate({ projectId }));
@@ -997,7 +1144,20 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       // must be dropped now, not one render later.
       if (isRealtimeShutdown()) return;
       switch (signal.type) {
+        case "repositoryCoverageChanged":
+        case "projectDeletionChanged":
+          void trackResourceRead(observeClientWork(refreshCredentialReads(queryClient, signal)));
+          break;
         case "projectListChanged":
+          // Before the batch: a read answered after this point may predate it.
+          invalidateUploadLinks();
+          bumpRepositorySignal();
+          cancelAllHistoricalBranchOpens();
+          void trackResourceRead(
+            observeClientWork(
+              utils.directory.integrationCapabilities.invalidate(undefined, replaceColdRead),
+            ),
+          );
           void markProjectMembershipChanged(queryClient);
           pendingRef.current.projectList = true;
           scheduleFlush();
@@ -1039,17 +1199,15 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
           break;
 
         case "taskListChanged":
-          // The preceding entity frame already updates task.list membership.
+          // Visible tasks have a preceding entity frame for task.list membership.
           // Counts and done rows remain durable envelopes, while search needs
           // a task-group-only refresh for ranking and text membership. Run
           // signals in arrival order instead of merging separate versions in
           // the coarse 200 ms invalidation window.
           taskListReconcileRef.current = taskListReconcileRef.current
-            .catch(() => undefined)
-            .then(() => reconcileTaskListSignal(queryClient, utils, signal.projectId));
-          void observeClientWork(taskListReconcileRef.current).catch(() => undefined);
-          // The "Tasks" setup step counts non-Manager tasks.
-          void utils.project.managerHome.invalidate({ projectId: signal.projectId });
+            .then(() => reconcileTaskListSignal(queryClient, utils, signal.projectId))
+            .catch(() => undefined);
+          void trackResourceRead(observeClientWork(taskListReconcileRef.current));
           break;
 
         case "runtimeUsageChanged":
@@ -1083,6 +1241,12 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
           break;
 
         case "TaskEntityChanged":
+          if (
+            signal.fromVersion === null ||
+            signal.entity === null ||
+            signal.lazySlices.includes("taskMeta")
+          )
+            invalidateTaskUploads(signal.projectId, signal.taskId, signal.fromVersion === null);
           // Finding decision cards ride the frame's `findings` lazy slice,
           // which only a validation write names — so a title, phase, agent or
           // usage change costs nothing here.
@@ -1095,12 +1259,14 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
           break;
 
         case "workflowChanged":
-          pendingRef.current.workflowProjects.add(signal.projectId);
-          scheduleFlush();
-          break;
-
         case "roleChanged":
-          pendingRef.current.roleProjects.add(signal.projectId);
+          // A move may commit before the coalesced refresh, even without
+          // an observer. Retire each superseded decision input on receipt.
+          void trackResourceRead(
+            observeClientWork(refreshWorkflowList(utils, signal.projectId).then(() => undefined)),
+          );
+          if (signal.type === "roleChanged") pendingRef.current.roleProjects.add(signal.projectId);
+          else pendingRef.current.workflowProjects.add(signal.projectId);
           scheduleFlush();
           break;
 
@@ -1125,6 +1291,51 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
           break;
 
         case "projectChanged":
+          void trackResourceRead(
+            observeClientWork(
+              utils.task.taskMetaSlice.invalidate({ projectId: signal.projectId }, replaceColdRead),
+            ),
+          );
+          invalidateUploadLinks(signal.projectId);
+          cancelHistoricalBranchOpensForProject(signal.projectId);
+          if (signal.repositoryConflict) {
+            // An observation changes local eligibility, not branch names.
+            // Rechecking the project default could probe a healthy sibling.
+            void trackResourceRead(
+              observeClientWork(
+                Promise.allSettled([
+                  refreshProjectDefault(utils, signal.projectId),
+                  utils.task.repositorySetup.invalidate(
+                    { projectId: signal.projectId },
+                    replaceColdRead,
+                  ),
+                  utils.projectRemotes.list.invalidate(undefined, replaceColdRead),
+                  utils.projectRemotes.get.invalidate(
+                    { projectId: signal.projectId },
+                    replaceColdRead,
+                  ),
+                  utils.task.artifactSlice.invalidate(
+                    { projectId: signal.projectId },
+                    replaceColdRead,
+                  ),
+                ]).then(() => undefined),
+              ),
+            );
+            break;
+          }
+          bumpRepositorySignal(signal.projectId);
+          // Fence branch verdicts before publishing the replacement default.
+          void trackResourceRead(
+            observeClientWork(
+              Promise.allSettled([
+                refreshDefaultChecks(utils, signal.projectId),
+                refreshProjectDefault(utils, signal.projectId),
+                refreshRetirements(queryClient, signal.projectId),
+                cancelArtifactReads(queryClient, signal.projectId),
+                utils.task.artifactSlice.invalidate({ projectId: signal.projectId }),
+              ]).then(() => undefined),
+            ),
+          );
           void trackResourceRead(observeClientWork(invalidateListedProjectDoneReads(queryClient)));
           setLatestProjectChange({ projectId: signal.projectId, slug: signal.slug });
           pendingRef.current.projectProjects.add(signal.projectId);
@@ -1161,7 +1372,9 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
   }, []);
 
   // On `/ws/user` reconnect, reconcile state missed while disconnected.
-  // `/ws/user` has no `?after=` replay, so catch-up splits three ways:
+  // `/ws/user` has no `?after=` replay, so catch-up splits four ways:
+  // - repository reads reset once: a broad refetch between cancellation and
+  //   reset can spend the open file picker's only recovery on a canceled read;
   // - `task.list` (every task in every open project) takes precise
   //   per-project cursor pages + a membership-aware merge for the projects on
   //   screen (`reconcileTaskLists`);
@@ -1171,22 +1384,56 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
   // - everything else `/ws/user` drives (search.everything,
   //   role/workflow/runtime lists, goal children, …) has no delta mechanism
   //   and is invalidated broadly.
+  // Transport open precedes membership registration. Wait for a hub frame
+  // before reading state whose only notification can fall in that gap.
+  const credentialReads = useMemo(
+    () => [
+      getQueryKey(trpc.projectRemotes.coverage),
+      getQueryKey(trpc.accountGitPat.list),
+      getQueryKey(trpc.accountGitPat.get),
+    ],
+    [],
+  );
+  const onSubscribed = useCallback(async () => {
+    await Promise.allSettled([
+      observeClientWork(refreshRetirements(queryClient)),
+      observeClientWork(
+        queryClient.invalidateQueries({
+          predicate: (query) =>
+            accountCredentialKey(query.queryKey, credentialReads) && replaceCredentialRead(query),
+        }),
+      ),
+    ]);
+  }, [queryClient, credentialReads]);
+
   const onResync = useCallback(async () => {
     const generation = clientCacheGeneration();
     // A failure in one family must not stop waiting for the other.
     await Promise.allSettled([
+      observeClientWork(catchUpRepositoryReads(queryClient)),
       observeClientWork(reconcileTaskLists(queryClient, utils)),
+      // A missed retirement changes commit eligibility without a task update.
+      observeClientWork(cancelArtifactReads(queryClient)),
       observeClientWork(
         utils.invalidate(undefined, {
-          predicate: (query) =>
-            !isTaskListQuery(query.queryKey) && !isProjectMembershipGatedQuery(query.queryKey),
+          predicate: (query) => {
+            if (accountCredentialKey(query.queryKey, credentialReads)) return false;
+            // Reconnect also consumes deferred task-list notices.
+            if (partialMatchKey(query.queryKey, MANAGER_HOME_QUERY_PATH_HEAD))
+              return replaceColdRead.predicate(query);
+            return (
+              !isTaskListQuery(query.queryKey) &&
+              !isProjectMembershipGatedQuery(query.queryKey) &&
+              !repositoryReadPath(query.queryKey)
+            );
+          },
         }),
       ),
       observeClientWork(refreshProjectMembershipThenDoneReads(queryClient)),
     ]);
     if (isClientCacheGeneration(generation))
       await getTaskSliceInvalidationCoalescer(queryClient).whenIdle();
-  }, [queryClient, utils]);
+  }, [queryClient, utils, credentialReads]);
 
   const recoverTaskCard = useCallback(
     async (scope: MalformedTaskCardScope) => {
@@ -1208,6 +1455,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
     onResync,
     recoverTaskCard,
     onVisible,
+    onSubscribed,
   );
   useEffect(() => {
     if (connectionState !== "open" || shutdown) return;

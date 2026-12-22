@@ -739,6 +739,7 @@ describe("result-input-invalidation", () => {
         });
         child.projectId = goal.projectId;
         const topology = await createValidatorTopology(db, goal, {
+          freezeExecution: true,
           count: 1,
           executionGenerations: [3],
         });
@@ -1122,7 +1123,12 @@ describe("result-input-invalidation", () => {
           relatedTaskId: goal.taskId,
         });
         child.projectId = goal.projectId;
-        const topology = await createValidatorTopology(db, goal, { count: 1 });
+        const { runtimeId } = await createTestRuntime(db, { accountId: goal.accountId });
+        await db.update(runtimes).set({ status: "idle" }).where(eq(runtimes.id, runtimeId));
+        const topology = await createValidatorTopology(db, goal, {
+          freezeExecution: true,
+          count: 1,
+        });
         const validator = topology.validators[0];
         if (!validator) throw new Error("goal validator missing");
         const submitted = await seedSubmittedResultV2(db, child.taskId);

@@ -1,3 +1,15 @@
+import { z as proofSchema } from "zod";
+import { checkHeldWriter, claimProof } from "../forge/held-route";
+import { bindRetainedReply } from "../forge/reply-authority";
+import { checkMailPosition, deferUnresolvedScalarPrefix } from "./owed-input";
+import {
+  checkFrozenForgeCandidateRoute,
+  lockRemoteRouting,
+  matchesFrozenForgeCandidate,
+  prepareForgeRoutingWinner,
+  readFrozenForgeOwner,
+  remoteRoutingEvidence,
+} from "../forge/remote-routing";
 import { recordHumanTaskActionInEntityMutation } from "@/server/engine/human-task-action-boundary";
 import { recordHumanTaskAction } from "@/server/engine/task-participants";
 import {
@@ -47,8 +59,10 @@ import {
 } from "./source-channel";
 import {
   lockOriginalSubject,
+  withOwnerReopenAuthority,
   handoffOriginalSubject,
   lockOriginalDestination,
+  readOriginalSubjectProjection,
   readSubject,
 } from "./mutations";
 import { and, eq, inArray, lt, sql } from "drizzle-orm";
@@ -75,7 +89,7 @@ import {
   type PreparedTaskChannelDestinations,
 } from "./channel-destinations";
 import { getIntegrationProvider, type InboxOccurrence, type RoutingTask } from "./registry";
-import { insertIntegrationInput } from "./mailbox";
+import { insertIntegrationInput, integrationInputIdentity } from "./mailbox";
 import { deliverIntegrationFollowUp } from "./followup";
 import {
   lockRoutingDelivery,
@@ -92,7 +106,7 @@ import type { EmittedSystemInputs } from "@/server/engine/pending-input-insert";
 import type { RoutingStageContext } from "./processor";
 import type { RoutingRevision } from "./materialize";
 import { reopenRoutingOwner } from "./reopen";
-import { isUnconfirmedRootClaim } from "./pending-root";
+import { holdForgeInput, isUnconfirmedRootClaim } from "./pending-root";
 import {
   checkAuthorityTaskReuse,
   withRoutingAuthorityPrefix,
@@ -168,6 +182,23 @@ async function prepareRoutingOwner(
   extraFences: readonly RoutingAuthorityFence[] = [],
   prefixOwned = false,
 ) {
+  await lockRemoteRouting(tx, context.inbox);
+  if (profile.candidate && !matchesFrozenForgeCandidate(context.inbox, profile.candidate))
+    throw new RoutingRefusal("destination_access_revoked");
+  if (remoteRoutingEvidence(context.inbox)) {
+    await checkHeldWriter(tx, context, profile);
+  }
+  await prepareForgeRoutingWinner(tx, context.inbox, context.delivery);
+  const canonicalOwner = await readFrozenForgeOwner(tx, context.inbox, {
+    requirePreparedHead: true,
+  });
+  if (canonicalOwner && "refused" in canonicalOwner)
+    throw new RoutingRefusal(canonicalOwner.refused);
+  if (
+    (canonicalOwner && canonicalOwner.taskId !== profile.task.id) ||
+    (context.lateForgeOwnerTaskId && canonicalOwner?.taskId !== context.lateForgeOwnerTaskId)
+  )
+    throw new RoutingRefusal("owner_changed");
   const machineUserId = ownerMachineUserId(context.inbox, profile);
   if (context.inbox.actor.isBot)
     context.inbox.wakeBotDestinationSponsor = {
@@ -218,6 +249,10 @@ async function prepareRoutingOwner(
         return value;
       });
   if ("refused" in access) throw new RoutingRefusal(access.refused);
+  if (profile.candidate) {
+    const route = await checkFrozenForgeCandidateRoute(tx, context.inbox, profile.candidate, true);
+    if ("refused" in route) throw new RoutingRefusal(route.refused);
+  }
   const reuse = await checkAuthorityTaskReuse(tx, context.inbox, profile.task);
   if ("refused" in reuse) throw new RoutingRefusal(reuse.refused);
   const destinations = resolveTaskChannelDestinations(tx, prepared);
@@ -307,6 +342,7 @@ export async function prepareRoutingOwnerInput(
   context: RoutingStageContext,
   profile: OwnerRoutingProfile,
 ) {
+  if (remoteRoutingEvidence(context.inbox)) return null;
   const provider = getIntegrationProvider(context.inbox.provider);
   if (!provider.prepareOwnerInput) return null;
   const prepared = await provider.prepareOwnerInput(tx, {
@@ -335,14 +371,21 @@ export async function commitRoutingOwnerInput(
   taskSnapshot?: JsonObject,
 ) {
   context.latestFailureOwner = profile.task.id;
+  const headOwner = await readFrozenForgeOwner(tx, context.inbox, { requirePreparedHead: true });
+  if (headOwner && ("refused" in headOwner || headOwner.taskId !== profile.task.id))
+    throw new RoutingRefusal("refused" in headOwner ? headOwner.refused : "owner_changed");
   const live = await lockRoutingDelivery(tx, context.delivery);
+  if (context.inbox.actor.machine)
+    await (
+      await import("../forge/tag-delivery")
+    ).settleTagDelivery(tx, context.inbox, context.delivery);
   const sourceAuthorization = await authorizeRoutingOwnerChannel(
     tx,
     context,
     profile,
     profile.claim,
   );
-  if (!(await lockOriginalSubject(tx, context.inbox, live))) {
+  if (!(await lockOriginalSubject(tx, context.inbox, live, profile.task.projectId))) {
     // The reopen already attached this delivery's documents; their notices stay owed.
     if (reopenedOwner)
       await reserveDocumentAttachmentNoticesInTransaction(
@@ -420,6 +463,12 @@ export async function commitRoutingOwnerInput(
       if (attached.reason) trace.push({ step: "channel", reason: attached.reason });
     }
   }
+  await bindRetainedReply(
+    tx,
+    context.inbox,
+    profile.task,
+    profile.claim?.channelId ?? profile.channelId,
+  );
   const channels = await listTaskChannelDescriptions(tx, profile.task.id);
   const sourceChannelIds = routingSourceChannelIds(
     tx,
@@ -473,7 +522,7 @@ export async function commitRoutingOwnerInput(
     ? await insertIntegrationInput(tx, {
         sourceAuthorization,
         taskId: profile.task.id,
-        deliveryId: live.id,
+        ...integrationInputIdentity(context.inbox, live),
         payload,
         displayBody: message.text,
         sender: { userId },
@@ -502,21 +551,27 @@ export async function commitRoutingOwnerInput(
       });
   if (previousContext && contextChannel)
     await consumePreviousChannelContext(tx, profile.task.id, contextChannel.id);
-  const postCommit =
-    (await getIntegrationProvider(context.inbox.provider).onOwnerInput?.(tx, {
-      inbox: context.inbox,
-      task: profile.task,
-      requireHeldPrelock: preparedOwnerInputTransactions.has(tx),
-    })) ?? [];
+  const postCommit = remoteRoutingEvidence(context.inbox)
+    ? []
+    : ((await getIntegrationProvider(context.inbox.provider).onOwnerInput?.(tx, {
+        inbox: context.inbox,
+        task: profile.task,
+        requireHeldPrelock: preparedOwnerInputTransactions.has(tx),
+      })) ?? []);
   await handoffOriginalSubject(tx, context.inbox, {
+    originalUserId: userId,
+    resolverEpoch:
+      !profile.claim && profile.task.codeTarget ? profile.task.codeTargetEpoch : undefined,
     taskId: profile.task.id,
     delivery: live,
     revisionId: profile.revision.id,
+    claimId: profile.claim?.id ?? null,
     sourceChannelId: profile.claim?.channelId ?? profile.channelId,
     ...input,
   });
   if (previousContext) await retainCarrierChannelContext(tx, context.inbox, previousContext);
   await settleRoutingDelivery(tx, live, "followup", null, {
+    requireLiveClaim: !!remoteRoutingEvidence(context.inbox)?.routing.tagProof,
     taskId: profile.task.id,
     appliedRevision: context.inbox.subjectRevision,
     canonicalDeliveryId: context.inbox.subjectKey ? live.id : null,
@@ -601,6 +656,10 @@ export async function applyRoutingOwnerInTransaction(
     throw new RoutingRefusal("owner_unauthorized");
   // The locked row carries the current Repeats count for the cap check.
   profile = { ...profile, task: task.task };
+  if (remoteRoutingEvidence(context.inbox)) {
+    const reuse = await checkAuthorityTaskReuse(tx, context.inbox, profile.task);
+    if ("refused" in reuse) throw new RoutingRefusal(reuse.refused);
+  }
   await revalidateResolverOwner(tx, context, profile);
   const delivery = await lockRoutingDelivery(tx, context.delivery);
   const channel =
@@ -612,12 +671,35 @@ export async function applyRoutingOwnerInTransaction(
   const key = channel ? channelRoutingKey(context.inbox.accountId, channel) : null;
   await lockTaskRoutingKeys(tx, profile.task.id, key ? [key] : []);
   const claim = await lockProfileClaim(tx, profile);
+  if (remoteRoutingEvidence(context.inbox)) {
+    const confirmation = delivery.routingTrace.find((t) => t.step === "pending_root_confirmed");
+    if (confirmation) {
+      const proof =
+        confirmation.reason &&
+        proofSchema
+          .object({ claim: proofSchema.string() })
+          .safeParse(JSON.parse(confirmation.reason)).data;
+      if (!claim || !proof || proof.claim !== claimProof(claim))
+        throw new RoutingRefusal("owner_changed");
+    }
+    if (
+      context.delivery.identityKey &&
+      profile.claim &&
+      (!claim || claimProof(profile.claim) !== claimProof(claim))
+    )
+      throw new RoutingRefusal("owner_changed");
+  }
   const sourceAuthorization = await authorizeRoutingOwnerChannel(tx, context, profile, claim);
   if (claim?.hardExpiresAt && claim.hardExpiresAt <= (await dueWorkTime(tx))) {
     await releaseRoutingClaim(tx, claim.id, "hard_expired");
     return { kind: "skip", reason: "hard_expired" } as const;
   }
   if (claim && isUnconfirmedRootClaim(claim)) {
+    if (remoteRoutingEvidence(context.inbox)) {
+      if (probeOnly) return { kind: "ready" } as const;
+      await holdForgeInput(tx, delivery, "parent_unresolved");
+      return { kind: "settled" } as const;
+    }
     if (profile.rejectAcceptance) {
       if (probeOnly) return { kind: "ready" } as const;
       await settleRoutingDelivery(tx, delivery, "deduped", "holder_profile_rejects", {
@@ -644,7 +726,7 @@ export async function applyRoutingOwnerInTransaction(
   if (!state) throw new RoutingRetry("owner_missing");
   // Refusal and the commit-time tombstone keep their own reasons over an empty message.
   const emptyCheck =
-    "refused" in principal || (await isTombstonedSubject(tx, context.inbox))
+    "refused" in principal || (await isTombstonedSubject(tx, context, profile.task.projectId))
       ? undefined
       : context.inbox;
   const taskSnapshot =
@@ -655,6 +737,11 @@ export async function applyRoutingOwnerInTransaction(
   )
     return { kind: "skip", reason: "task_condition_mismatch" } as const;
   if (state.phase === "closed") {
+    if (remoteRoutingEvidence(context.inbox)) {
+      context.latestFailureOwner = profile.task.id;
+      await deferUnresolvedScalarPrefix(tx, profile.task.id);
+    }
+    await checkMailPosition(tx, profile.task.id, delivery.id);
     const terminalDisposition = evaluateOwnerDisposition(
       profile,
       state,
@@ -821,16 +908,15 @@ async function routeToOwnerInternal(
       });
       return true;
     }
-    context.inbox = {
-      ...context.inbox,
-      reopenAuthority: await db.transaction((tx) =>
-        isAuthorizedAddress(tx, profile.task.projectId, context.inbox),
-      ),
-    };
+    context.inbox = withOwnerReopenAuthority(
+      context.inbox,
+      await db.transaction((tx) => isAuthorizedAddress(tx, profile.task.projectId, context.inbox)),
+    );
   }
   if (await tryRecordOwnedSourceContext(db, context, profile)) return true;
   context.delivery.destinationProjectId = profile.task.projectId;
   const result = await db.transaction(async (tx) => {
+    await lockRemoteRouting(tx, context.inbox);
     const prepared = await prepareRoutingOwnerInput(tx, context, profile);
     const principal = await prepareRoutingOwner(tx, context, profile, prepared?.fences);
     if ("refused" in principal && !context.inbox.actor.machine) {
@@ -856,7 +942,8 @@ async function routeToOwnerInternal(
     if ("postCommit" in result.input)
       for (const publish of result.input.postCommit) await publish(db);
     await publishIntegrationTaskTitles(db, context, profile.task.id);
-    await ensurePendingInputsDrainableForTask(db, profile.task.id);
+    if (!remoteRoutingEvidence(context.inbox))
+      await ensurePendingInputsDrainableForTask(db, profile.task.id);
   }
   return true;
 }
@@ -867,6 +954,22 @@ export async function revalidateResolverOwner(
   context: RoutingStageContext,
   profile: OwnerRoutingProfile,
 ): Promise<void> {
+  const frozen = remoteRoutingEvidence(context.inbox);
+  if (
+    frozen &&
+    frozen.routing.owner?.taskId !== undefined &&
+    frozen.routing.owner.taskId !== profile.task.id
+  )
+    throw new RoutingRefusal("owner_changed");
+  if (frozen?.routing.owner?.headPending) {
+    const type = getIntegrationProvider(context.inbox.provider).eventTypes[context.inbox.eventType];
+    const verified = await type?.resolveFollowUpOwner?.(tx, context.inbox);
+    if (!verified || "refused" in verified || verified.taskId !== profile.task.id)
+      throw new RoutingRefusal(
+        verified && "refused" in verified ? verified.refused : "owner_changed",
+      );
+    return;
+  }
   if (profile.claim || profile.channelId || profile.revision.config.action !== "follow_up") return;
   const type = getIntegrationProvider(context.inbox.provider).eventTypes[context.inbox.eventType];
   if (!type?.resolveFollowUpOwner) throw new RoutingRefusal("owner_unauthorized");
@@ -902,8 +1005,13 @@ export async function routeToOwner(
 }
 
 /** Unlocked hint only; `lockOriginalSubject` at commit stays authoritative. */
-async function isTombstonedSubject(tx: Tx, inbox: InboxOccurrence) {
+async function isTombstonedSubject(tx: Tx, context: RoutingStageContext, projectId: string) {
+  const { inbox, delivery } = context;
   if (!inbox.subjectKey || (inbox.eventClass !== "fresh" && inbox.eventClass !== "state_fact"))
     return false;
-  return (await readSubject(tx, inbox))?.tombstone === true;
+  const slot = await readSubject(tx, inbox);
+  if (!slot) return false;
+  if (!remoteRoutingEvidence(inbox)) return slot.tombstone;
+  return (await readOriginalSubjectProjection(tx, inbox, delivery.id, slot, projectId)).slot
+    .tombstone;
 }

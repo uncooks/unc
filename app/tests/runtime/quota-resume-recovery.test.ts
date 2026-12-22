@@ -1,3 +1,5 @@
+import { fixtureCodePin } from "../helpers/fixtures";
+import { mockFixtureGitProbe, seedVerifiedGitAgents } from "../helpers/verified-git-execution";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { flushBackgroundWork } from "@/server/engine/background";
@@ -181,6 +183,8 @@ describe("SpawnFailed handler", () => {
           .update(runtimes)
           .set({ accountId: taskAccountId })
           .where(eq(runtimes.id, runtimeId));
+        await seedVerifiedGitAgents(db, { projectId, taskId }, [workerAgentId]);
+        await mockFixtureGitProbe();
         await updateTaskPolicy(db, taskId, { kind: "goal" });
         const {} = await createTestRuntime(db, {
           accountId: taskAccountId,
@@ -195,6 +199,7 @@ describe("SpawnFailed handler", () => {
         const childTaskId = crypto.randomUUID();
         await createTaskWithLifecycle(db, {
           task: withTaskExecutionPolicy({
+            ...(await fixtureCodePin(db, projectId)),
             id: childTaskId,
             projectId,
             number: 2,
@@ -1078,10 +1083,13 @@ it("keeps a quota-errored coordinator through repeated live Idle snapshots until
     const { handleRuntimeSignal } = await import("@/server/runtime/signals");
     const { sendRuntimeCommand } = await import("@/server/runtime/commands");
     const { runtimeId } = await createTestRuntime(db, { accountId: crypto.randomUUID() });
-    const { accountId, taskId, coordinatorAgentId } = await seedWorkflowWithTwoAgents(db, {
+    const fixture = await seedWorkflowWithTwoAgents(db, {
       workerRuntimeId: runtimeId,
       coordinatorRuntimeId: runtimeId,
     });
+    const { accountId, taskId, coordinatorAgentId } = fixture;
+    await seedVerifiedGitAgents(db, fixture, [coordinatorAgentId]);
+    await mockFixtureGitProbe();
     await db
       .update(runtimes)
       .set({
@@ -1395,6 +1403,8 @@ describe("quota preference retry admission", () => {
         workerRuntimeId: runtimeId,
         coordinatorRuntimeId: runtimeId,
       });
+      await seedVerifiedGitAgents(db, s, [s.workerAgentId]);
+      await mockFixtureGitProbe();
       await db
         .update(runtimes)
         .set({

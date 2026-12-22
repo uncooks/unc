@@ -1,9 +1,13 @@
+import { createSendWitness, isLockContention } from "@/server/task-state/effects/lock-contention";
+import { CoverageChangedError } from "../coverage-changed-error";
 import { createPrivateKey } from "node:crypto";
 import { SignJWT } from "jose";
 import { z } from "zod";
 import { jsonValueSchema, type JsonValue } from "@/lib/json-value";
-import { forgeOAuthFetchOptions } from "@/server/auth/forge-oauth-endpoints";
-import type { PublicFetchOptions } from "@/server/network/public-fetch";
+import { forgeE2eAppFetch } from "@/server/e2e/forge-network";
+import { readBoundedRequestBody } from "@/server/api/bounded-body";
+import { forgeOAuthFetchOptions, forgeOAuthTestOrigin } from "@/server/auth/forge-oauth-endpoints";
+import { fencedSend, type SendFence, type PublicFetchOptions } from "@/server/network/public-fetch";
 import type { GithubAppCredentials } from "./config";
 import { GITHUB_API_ORIGIN } from "./urls";
 
@@ -34,11 +38,60 @@ export class GithubAppNotConfiguredError extends Error {
   }
 }
 
+// A status alone cannot distinguish a refusal from an interrupted reply.
+async function readReply(response: Response, operation: string) {
+  try {
+    const body = await readBoundedRequestBody(response, {
+      maxBytes: GITHUB_APP_MAX_BODY_BYTES,
+      timeoutMs: REQUEST_TIMEOUT_MS,
+    });
+    const length = response.headers.get("content-length");
+    if (
+      length === null ||
+      response.headers.has("content-encoding") ||
+      Buffer.byteLength(body) === Number(length)
+    )
+      return body;
+  } catch {
+    // Do not retain response or stream details.
+  }
+  throw new GithubAppApiError(operation, response.status, 60_000);
+}
+
+function secondaryLimit(body: string): boolean {
+  if (Buffer.byteLength(body) > 16 * 1024) return false;
+  try {
+    const result = z.object({ message: z.string() }).safeParse(JSON.parse(body));
+    return result.success && /secondary rate limit/i.test(result.data.message);
+  } catch {
+    return false;
+  }
+}
+
+// Only retain the wait duration, never the response headers or body.
+function throttleDelay(response: Response, now: number): number | null {
+  const { status, headers } = response;
+  if (status !== 403 && status !== 429) return null;
+  const exhausted = headers.get("x-ratelimit-remaining") === "0";
+  const retry = headers.get("retry-after");
+  if (status === 403 && !exhausted && !retry) return null;
+  const date = Date.parse(headers.get("date") ?? "");
+  const base = Number.isFinite(date) ? date : now;
+  const reset = exhausted ? Number(headers.get("x-ratelimit-reset")) * 1000 - base : 0;
+  const wait = retry && !/^\d+$/.test(retry) ? Date.parse(retry) - base : Number(retry) * 1000;
+  const delay = Math.max(
+    Number.isSafeInteger(reset) ? reset : 0,
+    Number.isSafeInteger(wait) ? wait : 0,
+  );
+  return delay > 0 ? delay : 60_000;
+}
+
 /** `operation` is a fixed label. Paths can carry single-use codes, so they stay out. */
 export class GithubAppApiError extends Error {
   constructor(
     readonly operation: string,
     readonly status: number,
+    readonly retryAfterMs: number | null = null,
   ) {
     super(`GitHub ${operation} failed with HTTP ${String(status)}`);
     this.name = "GithubAppApiError";
@@ -62,6 +115,7 @@ export async function createGithubAppJwt(input: {
 
 export interface GithubAppClientDeps {
   fetch?: FetchImpl;
+  fencedFetch?: (input: string, init: RequestInit, fence: SendFence) => Promise<Response>;
   /** Milliseconds since the epoch. */
   now?: () => number;
   apiOrigin?: string;
@@ -120,6 +174,7 @@ export interface GithubAppInstallation {
   targetType: "User" | "Organization";
   repositorySelection: "all" | "selected";
   suspendedAt: string | null;
+  suspensionExplicit?: boolean;
   permissions?: Record<string, string>;
 }
 
@@ -128,6 +183,7 @@ export function parseGithubAppInstallation(value: JsonValue): GithubAppInstallat
   const type = parsed.account?.type ?? parsed.target_type;
   if (!parsed.account) throw new Error("GitHub installation has no target account");
   return {
+    ...(parsed.suspended_at === undefined ? { suspensionExplicit: false } : {}),
     id: parsed.id,
     targetLogin: parsed.account.login,
     targetType: type === "Organization" ? "Organization" : "User",
@@ -156,6 +212,12 @@ export interface GithubAppHookDeliveryPage {
 }
 
 export interface InstallationTokenOptions {
+  /** Caller-specific proof: this mint cannot share a request or result. */
+  mintFence?: SendFence;
+  /** Ordinary scope: only the cache miss owner authorizes each physical POST. */
+  mintOnMiss?: (send: () => void, generation?: string) => Promise<void>;
+  /** Local cache partition only, never sent to GitHub. */
+  binding?: import("./installation-binding").InstallationBinding;
   fresh?: boolean;
   repositoryIds?: readonly number[];
   permissions?: Readonly<Record<string, "read" | "write">>;
@@ -175,6 +237,7 @@ export interface InstallationToken {
  */
 export class GithubAppClient {
   private readonly fetchImpl: FetchImpl;
+  private readonly fencedFetch: GithubAppClientDeps["fencedFetch"];
   private readonly now: () => number;
   private readonly apiOrigin: string;
   private clockOffsetSeconds = 0;
@@ -183,9 +246,11 @@ export class GithubAppClient {
     private readonly credentials: Pick<GithubAppCredentials, "appId" | "privateKey">,
     deps: GithubAppClientDeps = {},
   ) {
-    this.fetchImpl = deps.fetch ?? ((input, init) => fetch(input, init));
+    this.fencedFetch = deps.fencedFetch;
+    this.fetchImpl =
+      deps.fetch ?? ((input, init) => forgeE2eAppFetch(input, init) ?? fetch(input, init));
     this.now = deps.now ?? Date.now;
-    this.apiOrigin = deps.apiOrigin ?? GITHUB_API_ORIGIN;
+    this.apiOrigin = deps.apiOrigin ?? forgeOAuthTestOrigin() ?? GITHUB_API_ORIGIN;
   }
 
   appJwt(): Promise<string> {
@@ -201,9 +266,11 @@ export class GithubAppClient {
     path: string,
     body: object | undefined,
     signal: AbortSignal | undefined,
+    fence?: SendFence,
   ) {
     const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-    return this.fetchImpl(`${this.apiOrigin}${path}`, {
+    const url = `${this.apiOrigin}${path}`;
+    const init: RequestInit = {
       method,
       headers: {
         accept: "application/vnd.github+json",
@@ -214,7 +281,10 @@ export class GithubAppClient {
       body: body ? JSON.stringify(body) : undefined,
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       redirect: "error",
-    });
+    };
+    if (!fence) return this.fetchImpl(url, init);
+    if (this.fencedFetch) return this.fencedFetch(url, init, fence);
+    return fencedSend(fence, () => this.fetchImpl(url, init));
   }
 
   /** A 401 under clock skew is retried once with a JWT re-signed on GitHub's clock. */
@@ -228,26 +298,31 @@ export class GithubAppClient {
     path: string,
     body?: object,
     signal?: AbortSignal,
+    fence?: SendFence,
   ) {
-    let response = await this.send(method, path, body, signal);
+    const request = async () => {
+      const response = await this.send(method, path, body, signal, fence);
+      const delay = throttleDelay(response, this.now());
+      if (delay !== null) {
+        void response.body?.cancel().catch(() => undefined);
+        throw new GithubAppApiError(operation, response.status, delay);
+      }
+      return { response, text: await readReply(response, operation) };
+    };
+    let { response, text } = await request();
     if (response.status === 401) {
       const serverMs = Date.parse(response.headers.get("date") ?? "");
       if (Number.isFinite(serverMs)) {
         const offset = Math.round((serverMs - this.now()) / 1000);
         if (Math.abs(offset) > GITHUB_APP_CLOCK_SKEW_RETRY_SECONDS) {
           this.clockOffsetSeconds = offset;
-          await response.body?.cancel();
-          response = await this.send(method, path, body, signal);
+          ({ response, text } = await request());
         }
       }
     }
     if (!response.ok) {
-      await response.body?.cancel();
-      throw new GithubAppApiError(operation, response.status);
-    }
-    const text = await response.text();
-    if (Buffer.byteLength(text) > GITHUB_APP_MAX_BODY_BYTES) {
-      throw new GithubAppApiError(operation, response.status);
+      const retryAfterMs = response.status === 403 && secondaryLimit(text) ? 60_000 : null;
+      throw new GithubAppApiError(operation, response.status, retryAfterMs);
     }
     return {
       json: text.length === 0 ? null : jsonValueSchema.parse(JSON.parse(text)),
@@ -259,6 +334,7 @@ export class GithubAppClient {
   async getInstallation(
     installationId: number,
     signal?: AbortSignal,
+    fence?: SendFence,
   ): Promise<GithubAppInstallation | null> {
     assertInstallationId(installationId);
     try {
@@ -268,10 +344,12 @@ export class GithubAppClient {
         `/app/installations/${String(installationId)}`,
         undefined,
         signal,
+        fence,
       );
       return parseGithubAppInstallation(json);
     } catch (error) {
-      if (error instanceof GithubAppApiError && error.status === 404) return null;
+      if (error instanceof GithubAppApiError && error.status === 404 && error.retryAfterMs === null)
+        return null;
       throw error;
     }
   }
@@ -280,6 +358,7 @@ export class GithubAppClient {
   async listHookDeliveries(
     cursor: string | null,
     signal?: AbortSignal,
+    fence?: SendFence,
   ): Promise<GithubAppHookDeliveryPage> {
     const query = new URLSearchParams({ per_page: "100" });
     if (cursor) query.set("cursor", cursor);
@@ -289,6 +368,7 @@ export class GithubAppClient {
       `/app/hook/deliveries?${query.toString()}`,
       undefined,
       signal,
+      fence,
     );
     const next = parseNextLink(headers.get("link"));
     return {
@@ -298,7 +378,11 @@ export class GithubAppClient {
   }
 
   /** `POST /app/hook/deliveries/{id}/attempts`. GitHub answers 202 and redelivers asynchronously. */
-  async redeliverHookDelivery(deliveryId: number, signal?: AbortSignal): Promise<void> {
+  async redeliverHookDelivery(
+    deliveryId: number,
+    signal?: AbortSignal,
+    fence?: SendFence,
+  ): Promise<void> {
     if (!Number.isSafeInteger(deliveryId) || deliveryId <= 0) {
       throw new RangeError("deliveryId must be a positive integer");
     }
@@ -308,12 +392,14 @@ export class GithubAppClient {
       `/app/hook/deliveries/${String(deliveryId)}/attempts`,
       undefined,
       signal,
+      fence,
     );
   }
 
-  async getApp(signal?: AbortSignal): Promise<GithubAppMetadata> {
+  async getApp(signal?: AbortSignal, fence?: SendFence): Promise<GithubAppMetadata> {
     return appMetadataSchema.parse(
-      (await this.requestAsAppWithHeaders("app lookup", "GET", "/app", undefined, signal)).json,
+      (await this.requestAsAppWithHeaders("app lookup", "GET", "/app", undefined, signal, fence))
+        .json,
     );
   }
 
@@ -326,14 +412,40 @@ export class GithubAppClient {
       ...(options.repositoryIds ? { repository_ids: [...options.repositoryIds] } : {}),
       ...(options.permissions ? { permissions: { ...options.permissions } } : {}),
     };
-    const parsed = installationTokenSchema.parse(
-      await this.requestAsApp(
-        "installation token",
-        "POST",
-        `/app/installations/${String(installationId)}/access_tokens`,
-        body,
-      ),
-    );
+    const fence = options.mintFence ?? options.mintOnMiss;
+    // publicFetch sanitizes transport errors. Recover pre-send local refusals
+    // inside the shared mint so every waiter sees the same retry classification.
+    let refusal: Error | undefined;
+    const guard: SendFence | undefined = fence
+      ? async (send) => {
+          const witness = createSendWitness();
+          try {
+            await fence(() => {
+              witness.sendStarted = true;
+              send();
+            });
+          } catch (error) {
+            if (
+              !witness.sendStarted &&
+              error instanceof Error &&
+              (error instanceof CoverageChangedError || isLockContention(error))
+            )
+              refusal = error;
+            throw error;
+          }
+        }
+      : undefined;
+    const response = await this.requestAsAppWithHeaders(
+      "installation token",
+      "POST",
+      `/app/installations/${String(installationId)}/access_tokens`,
+      body,
+      undefined,
+      guard,
+    ).catch((error: Error) => {
+      throw refusal ?? error;
+    });
+    const parsed = installationTokenSchema.parse(response.json);
     return {
       token: parsed.token,
       expiresAt: new Date(parsed.expires_at),

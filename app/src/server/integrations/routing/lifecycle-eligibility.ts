@@ -13,6 +13,7 @@ export async function routingCloseEligibility(
   afterClose: { mode: "stop" | "reopen"; ttlDays: number },
   claim?: { closedEventId: string | null; expiresAt: Date | null; hardExpiresAt?: Date | null },
   reopenAuthority = true,
+  carried?: { cycle: number; acceptedCycle: number; expiresAt?: string },
 ) {
   const hardExpired = claim?.hardExpiresAt && claim.hardExpiresAt <= (await dueWorkTime(tx));
   const replay = await loadTaskLifecycleReplay(tx, taskId);
@@ -59,7 +60,10 @@ export async function routingCloseEligibility(
       afterClose.ttlDays > 0 &&
       close &&
       start &&
-      delivery.admittedAt >= start &&
+      (delivery.admittedAt >= start ||
+        (carried?.cycle === replay.state.cycle &&
+          carried.acceptedCycle < carried.cycle &&
+          !!carried.expiresAt)) &&
       expiresAt &&
       delivery.admittedAt < expiresAt &&
       (!claim ||
@@ -67,6 +71,7 @@ export async function routingCloseEligibility(
           claim.expiresAt &&
           delivery.admittedAt < claim.expiresAt)),
     ),
+    expiresAt,
     closedEventId: close?.id ?? null,
     cycle: replay.state.cycle,
   };

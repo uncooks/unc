@@ -28,12 +28,11 @@ async function seedProject(page: Page, request: APIRequestContext): Promise<stri
     baseUrl(),
     cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; "),
   );
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.projectRemotes.createForAccount.mutate({
     accountId: user.organizationId,
     slug: `rules-${unique}`,
     description: "Rules UI test project without a connected runtime",
   });
-  if (!project) throw new Error("Could not create rules test project");
   return project.id;
 }
 

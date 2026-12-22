@@ -28,11 +28,11 @@ test("lists project git email overrides by organization and persists an edit", a
   const second = await client.account.create.mutate({ slug: secondarySlug });
   const hostSlug = `host-${suffix}`;
   const foreignSlug = `shared-${suffix}`;
-  const host = await client.project.createForAccount.mutate({
+  const host = await client.projectRemotes.createForAccount.mutate({
     accountId: seed.organizationId,
     slug: hostSlug,
   });
-  const foreign = await client.project.createForAccount.mutate({
+  const foreign = await client.projectRemotes.createForAccount.mutate({
     accountId: second.id,
     slug: foreignSlug,
   });
@@ -55,7 +55,7 @@ test("lists project git email overrides by organization and persists an edit", a
   await expect
     .poll(
       async () =>
-        (await client.user.listProjectGitEmails.query()).find((p) => p.projectId === foreign?.id)
+        (await client.user.listProjectGitEmails.query()).find((p) => p.projectId === foreign.id)
           ?.gitEmail,
     )
     .toBe(override);
@@ -265,11 +265,10 @@ test("Provider delivery warnings are account-scoped, user-dismissed and episode-
     await loginViaApi(otherPage, other);
     const otherClient = await clientFor(otherPage);
     const tasksFor = async (api: typeof client, accountId: string, suffix: string) => {
-      const project = await api.project.createForAccount.mutate({
+      const project = await api.projectRemotes.createForAccount.mutate({
         accountId,
         slug: `provider-${suffix}-${unique}`,
       });
-      if (!project) throw new Error("Provider fixture project missing");
       const role = await api.role.create.mutate({
         projectId: project.id,
         name: "Coordinator",
@@ -376,11 +375,10 @@ test("external failure notices cap at three and admin Retry clears a group", asy
     .map((cookie) => `${cookie.name}=${cookie.value}`)
     .join("; ");
   const client = createTrpcClient(baseURL ?? "http://localhost:3000", cookies);
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.projectRemotes.createForAccount.mutate({
     accountId: seed.organizationId,
     slug: `provider-${unique}`,
   });
-  if (!project) throw new Error("expected project");
   await client.e2e.seedExternalFailures.mutate({ projectId: project.id, count: 4 });
   // Phone width: the action is reachable as a button, not only by a card click.
   await page.setViewportSize({ width: 375, height: 800 });
@@ -422,11 +420,10 @@ test("external failure task notices are participant-only for non-admin members",
     .map((cookie) => `${cookie.name}=${cookie.value}`)
     .join("; ");
   const client = createTrpcClient(baseURL ?? "http://localhost:3000", cookies);
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.projectRemotes.createForAccount.mutate({
     accountId: seed.organizationId,
     slug: `audience-${unique}`,
   });
-  if (!project) throw new Error("expected project");
   const email = `participant-${unique}@example.com`;
   const member = await client.e2e.seedCollidingGitEmailMember.mutate({
     email,

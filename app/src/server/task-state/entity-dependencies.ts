@@ -57,6 +57,7 @@ export const taskEntityDependencySourceEnum = [
   "task_attachments",
   "task_participants",
   "task_effects",
+  "task_effects.rollover",
   "task_effects.runtime_input",
   "task_effects.start_owner",
   "fork_spawn_attempts",
@@ -402,6 +403,8 @@ export const TASK_ENTITY_LAZY_SLICE_DEPENDENCIES = {
     "account_integration_entities.channel_name",
     "project_webhook_destinations.name",
   ],
+  // Only a dead rollover in the current execution/review cycle can show the refusal.
+  rollover: ["task_effects.rollover", "reducer"],
   runtime: ["tasks"],
   goal: [],
   documents: [

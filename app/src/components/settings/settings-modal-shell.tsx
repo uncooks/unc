@@ -53,12 +53,38 @@ interface SettingsSubview {
   action?: React.ReactNode;
   onBack?: () => void;
   content: React.ReactNode;
+  /** While the stack is open the covered tab panels are inert, and leaving an
+   *  entry returns focus to the control that opened it. Read from the bottom
+   *  entry; a pushed entry inherits it. */
+  isolateCovered?: boolean;
 }
 
 type SettingsSubviewHeader = Pick<SettingsSubview, "title" | "subtitle" | "action">;
 
 interface SettingsSubviewEntry extends SettingsSubview {
   id: number;
+  /** The focused control when the entry opened; a menu item maps to its menu's trigger. */
+  opener: HTMLElement | null;
+}
+
+function focusedOpener(): HTMLElement | null {
+  if (typeof document === "undefined") return null;
+  const focused = document.activeElement;
+  if (!(focused instanceof HTMLElement) || focused === document.body) return null;
+  const menu = focused.closest<HTMLElement>('[role="menu"]');
+  if (!menu?.id) return focused;
+  const trigger = [...document.querySelectorAll<HTMLElement>("[aria-controls]")].find(
+    (element) => element.getAttribute("aria-controls") === menu.id,
+  );
+  return trigger ?? focused;
+}
+
+function canTakeFocus(element: HTMLElement) {
+  return (
+    element.isConnected &&
+    !element.matches(":disabled") &&
+    element.closest("[inert], [hidden]") === null
+  );
 }
 
 interface SettingsSubviewApi {
@@ -74,6 +100,23 @@ interface SettingsSubviewApi {
 }
 
 const SettingsSubviewContext = React.createContext<SettingsSubviewApi | null>(null);
+
+/**
+ * Opens a subview whose content can dismiss only its own entry: a late
+ * completion after Back, or after another subview replaced it, closes nothing else.
+ */
+export function openOwnSubview(
+  subview: Pick<SettingsSubviewApi, "open" | "close">,
+  view: (dismiss: () => void) => SettingsSubview,
+): number {
+  let id = Number.NaN;
+  id = subview.open(
+    view(() => {
+      subview.close(id);
+    }),
+  );
+  return id;
+}
 
 /** Push an in-place panel (with a back arrow) into the settings modal instead of
  *  opening a nested dialog. Returns null outside a settings modal. */
@@ -137,6 +180,9 @@ export function SettingsModalShell({
   const nextSubviewId = React.useRef(0);
   const subview = stack.at(-1);
   const subviewBackRef = React.useRef<HTMLButtonElement>(null);
+  const contentPaneRef = React.useRef<HTMLDivElement>(null);
+  /** Set when an isolating entry leaves: where focus goes once the stack commits. */
+  const returnFocus = React.useRef<{ opener: HTMLElement | null } | null>(null);
   const activeTabIsWide = tabs.find((t) => t.value === tab)?.wide === true;
   const ungroupedTabs = tabs.filter((t) => !t.bottom && t.group === undefined);
   const bottomTabs = tabs.filter((t) => t.bottom);
@@ -167,26 +213,40 @@ export function SettingsModalShell({
   const subviewApi = React.useMemo<SettingsSubviewApi>(
     () => ({
       open: (view) => {
-        const entry = { ...view, id: ++nextSubviewId.current };
-        setStack([entry]);
-        return entry.id;
+        const id = ++nextSubviewId.current;
+        const opener = focusedOpener();
+        setStack((current) => [{ ...view, id, opener: current[0]?.opener ?? opener }]);
+        return id;
       },
       push: (view) => {
-        const entry = { ...view, id: ++nextSubviewId.current };
-        setStack((current) => [...current, entry]);
-        return entry.id;
+        const id = ++nextSubviewId.current;
+        const opener = focusedOpener();
+        setStack((current) => [
+          ...current,
+          {
+            ...view,
+            id,
+            opener,
+            isolateCovered: view.isolateCovered ?? current[0]?.isolateCovered,
+          },
+        ]);
+        return id;
       },
       pop: (entryId) => {
-        setStack((current) =>
-          current.length > 0 && (entryId === undefined || current.at(-1)?.id === entryId)
-            ? current.slice(0, -1)
-            : current,
-        );
+        setStack((current) => {
+          const top = current.at(-1);
+          if (!top || (entryId !== undefined && top.id !== entryId)) return current;
+          returnFocus.current = top.isolateCovered ? { opener: top.opener } : null;
+          return current.slice(0, -1);
+        });
       },
       close: (entryId) => {
-        setStack((current) =>
-          entryId === undefined || current.at(-1)?.id === entryId ? [] : current,
-        );
+        setStack((current) => {
+          const top = current.at(-1);
+          if (!top || (entryId !== undefined && top.id !== entryId)) return current;
+          returnFocus.current = current[0]?.isolateCovered ? { opener: current[0].opener } : null;
+          return [];
+        });
       },
       isOpen: isSubviewOpen,
       updateHeader: (header) => {
@@ -209,10 +269,27 @@ export function SettingsModalShell({
   // dialog. Put keyboard focus on its navigation control, not its first field:
   // auto-focusing the field made every create/edit view jump into editing and
   // opened the software keyboard on touch devices.
+  // An isolating entry hands focus back to its opener when it leaves; if the
+  // opener is gone or unusable, to the revealed Back, else the visible panel.
   const activeSubviewId = subview?.id;
   React.useEffect(() => {
-    if (activeSubviewId !== undefined) subviewBackRef.current?.focus({ preventScroll: true });
+    const leaving = returnFocus.current;
+    returnFocus.current = null;
+    const opener = leaving?.opener;
+    if (opener && canTakeFocus(opener)) {
+      opener.focus({ preventScroll: true });
+      return;
+    }
+    if (activeSubviewId !== undefined) {
+      subviewBackRef.current?.focus({ preventScroll: true });
+      return;
+    }
+    if (leaving)
+      contentPaneRef.current
+        ?.querySelector<HTMLElement>('[role="tabpanel"]:not([hidden])')
+        ?.focus({ preventScroll: true });
   }, [activeSubviewId]);
+  const isolateCovered = stack[0]?.isolateCovered === true;
 
   const renderTrigger = (t: SettingsModalTab) => (
     <TabsTrigger
@@ -350,12 +427,18 @@ export function SettingsModalShell({
                 child (e.g. a `SettingsTable` with its own `overflow-x-auto`) can
                 scroll internally instead of forcing the pane past the dialog.
                 `relative` anchors the subview overlay. */}
-            <div className="@container/settings relative flex min-h-0 min-w-0 flex-1 flex-col">
+            <div
+              ref={contentPaneRef}
+              className="@container/settings relative flex min-h-0 min-w-0 flex-1 flex-col"
+            >
               {/* Tab panels stay MOUNTED under the subview overlay — a sub-flow
                   must not discard the panel's transient UI state (expanded rows,
                   archived disclosures, scroll). The overlay covers them
-                  opaquely. */}
-              {children}
+                  opaquely; an isolating stack also takes them out of the tab
+                  order and the accessibility tree. */}
+              <div className="flex min-h-0 min-w-0 flex-1 flex-col" inert={isolateCovered}>
+                {children}
+              </div>
               {subview ? (
                 <div className="absolute inset-0 z-10 flex flex-col bg-popover">
                   <div className="flex items-center gap-2 border-b border-[var(--line)] px-4 py-3">

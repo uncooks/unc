@@ -1,5 +1,7 @@
 "use client";
 
+import { useQueryClient } from "@tanstack/react-query";
+import { readWorkflowList } from "@/lib/project-remote-writes";
 import { getQueryKey } from "@trpc/react-query";
 import { useAsyncControl } from "@/hooks/use-async-control";
 import { useSettingSource } from "@/hooks/use-setting-source";
@@ -15,6 +17,11 @@ import {
   GitlabBotDetailView,
   type GitlabBotDetailActions,
 } from "@/components/settings/gitlab-bot-settings";
+import {
+  GitPatAddSubview,
+  GitPatCreateFenceNotice,
+  GitPatDetailSubview,
+} from "@/components/settings/git-pat-settings";
 import {
   GithubAppDetailView,
   GithubAppInstallSubview,
@@ -34,6 +41,8 @@ import { isSlackRateLimitRecent } from "@/lib/slack-rate-limit";
 import { trpc } from "@/components/providers";
 import {
   AccountIntegrationListView,
+  gitPatName,
+  gitPatShortId,
   McpConnectionDetailView,
   SlackBindingConfigurationError,
   SlackConnectionDetailView,
@@ -42,6 +51,7 @@ import {
   type AccessRemovalPreview,
   type AccountIntegrationView,
   type FailureStatusSlot,
+  type GitPatIntegrationView,
   type GithubAppIntegrationView,
   type GitlabBotIntegrationView,
   type GitlabInstanceIntegrationView,
@@ -53,10 +63,13 @@ import {
 } from "@/components/settings/integration-settings-views";
 import { useSettingsSubview } from "@/components/settings/settings-modal-shell";
 import { useSettingsModalOptional } from "@/contexts/settings-modal";
-import { SettingsEmpty, SettingsLoading } from "@/components/ui/settings";
+import { SettingsAttentionCallout, SettingsEmpty, SettingsLoading } from "@/components/ui/settings";
+import { Spinner } from "@/components/ui/spinner";
 import type { AppRouter } from "@/server/trpc/router";
 
 type DirectoryOutputs = inferRouterOutputs<AppRouter>["directory"];
+/** Rows of the `directory` reads; Git PATs come from their own member-safe list. */
+type DirectoryIntegrationView = Exclude<AccountIntegrationView, GitPatIntegrationView>;
 type AccountIntegrationSummary = DirectoryOutputs["listAccountIntegrations"][number];
 type AccountIntegrationDetail = DirectoryOutputs["getAccountIntegration"];
 
@@ -153,7 +166,7 @@ function summaryView(
   row: AccountIntegrationSummary,
   totalProjectCount: number,
   projectSlugs: ReadonlyMap<string, string>,
-): AccountIntegrationView | null {
+): DirectoryIntegrationView | null {
   if (row.provider === "gitlab_instance") return gitlabView(row, totalProjectCount);
   if (row.provider === "github_app") return githubAppView(row, totalProjectCount, null);
   if (row.provider === "gitlab_bot") return gitlabBotView(row, totalProjectCount, null);
@@ -226,7 +239,7 @@ function detailView(
   totalProjectCount: number,
   projectSlugs: ReadonlyMap<string, string>,
   externalPublicOrigin: string | null,
-): AccountIntegrationView | null {
+): DirectoryIntegrationView | null {
   if (row.provider === "gitlab_instance") return gitlabView(row, totalProjectCount);
   if (row.provider === "github_app")
     return githubAppView(row, totalProjectCount, {
@@ -394,6 +407,7 @@ function IntegrationDetailSubview({
   integrationId: string;
   projects: readonly IntegrationProjectOption[];
 }) {
+  const client = useQueryClient();
   const utils = trpc.useUtils();
   const subview = useSettingsSubview();
   const health = useServerHealth();
@@ -511,7 +525,7 @@ function IntegrationDetailSubview({
   const loadProjectOptions = async (projectId: string) => {
     const [runtimes, workflows] = await Promise.all([
       utils.runtime.listForProject.fetch({ projectId }),
-      utils.workflow.list.fetch({ projectId }),
+      readWorkflowList(utils, client, projectId),
     ]);
     return {
       runtimes: runtimes.map(({ id, name, kind, assignee }) => ({
@@ -923,6 +937,8 @@ export function AccountIntegrationsSettings({
 }) {
   const subview = useSettingsSubview();
   const listQuery = trpc.directory.listAccountIntegrations.useQuery({ accountId });
+  // Member-safe: provider and health only. Detail is an admin read on open.
+  const patQuery = trpc.accountGitPat.list.useQuery({ accountId });
   const projectsQuery = trpc.project.listForAccount.useQuery({ accountId });
   const canManage = myRole === "owner" || myRole === "admin";
   const projects = useMemo<IntegrationProjectOption[]>(
@@ -939,12 +955,19 @@ export function AccountIntegrationsSettings({
     [projects],
   );
   const integrations = useMemo(
-    () =>
-      (listQuery.data ?? []).flatMap((row) => {
+    () => [
+      ...(listQuery.data ?? []).flatMap((row) => {
         const integration = summaryView(row, projects.length, projectSlugs);
         return integration ? [integration] : [];
       }),
-    [listQuery.data, projectSlugs, projects.length],
+      ...(patQuery.data ?? []).map((row): GitPatIntegrationView => ({
+        id: row.id,
+        provider: "git_pat",
+        gitProvider: row.gitProvider,
+        status: row.status,
+      })),
+    ],
+    [listQuery.data, patQuery.data, projectSlugs, projects.length],
   );
 
   // A deep link (`openOrgSettings(slug, "integrations", {integrationId})`)
@@ -957,6 +980,7 @@ export function AccountIntegrationsSettings({
   useEffect(() => {
     if (!connectFocus || !subview || !canManage) return;
     subview.open({
+      isolateCovered: true,
       title: "Connect existing installation",
       content: (
         <GithubAppConnectSubview
@@ -1005,6 +1029,7 @@ export function AccountIntegrationsSettings({
 
   const openDetail = (integrationId: string, title: string): void => {
     subview?.open({
+      isolateCovered: true,
       title,
       content: (
         <IntegrationDetailSubview
@@ -1020,6 +1045,7 @@ export function AccountIntegrationsSettings({
   // per-step title would rename the pane under the admin five times.
   const openWizard = (start: SlackWizardStart): void => {
     subview?.open({
+      isolateCovered: true,
       title: "Connect Slack",
       content: (
         <SlackSetupWizard
@@ -1039,6 +1065,42 @@ export function AccountIntegrationsSettings({
       )}
       integrations={integrations}
       isLoading={listQuery.isLoading || projectsQuery.isLoading}
+      suppressEmpty={patQuery.isLoading || patQuery.isError}
+      patListStatus={
+        <>
+          {canManage ? <GitPatCreateFenceNotice accountId={accountId} /> : null}
+          {patQuery.isLoading ? (
+            <p
+              role="status"
+              className="mt-3 flex items-center gap-2 text-12 text-[var(--t3)]"
+              data-testid="settings-git-pat-list-loading"
+            >
+              <Spinner className="size-3" />
+              Loading personal access tokens…
+            </p>
+          ) : patQuery.isError ? (
+            <SettingsAttentionCallout
+              className="mt-3 text-13 text-tone-attention-text"
+              data-testid="settings-git-pat-list-error"
+            >
+              <span className="flex flex-wrap items-center justify-between gap-2">
+                Personal access tokens could not be loaded.
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  disabled={patQuery.isFetching}
+                  onClick={() => {
+                    void patQuery.refetch();
+                  }}
+                  data-testid="settings-git-pat-list-retry"
+                >
+                  Retry
+                </button>
+              </span>
+            </SettingsAttentionCallout>
+          ) : null}
+        </>
+      }
       canManage={canManage}
       highlightedIntegrationId={highlightedId}
       onConnectSlack={() => {
@@ -1048,6 +1110,7 @@ export function AccountIntegrationsSettings({
       onAddMcp={() => {
         if (!canManage) return;
         subview?.open({
+          isolateCovered: true,
           title: "Add MCP server",
           content: <McpConnectionSubview accountId={accountId} onDone={closeSubview} />,
         });
@@ -1055,6 +1118,7 @@ export function AccountIntegrationsSettings({
       onAddGithubApp={() => {
         if (!canManage) return;
         subview?.open({
+          isolateCovered: true,
           title: "Install GitHub App",
           content: (
             <GithubAppInstallSubview
@@ -1068,6 +1132,7 @@ export function AccountIntegrationsSettings({
       onAddGitlabInstance={() => {
         if (!canManage) return;
         subview?.open({
+          isolateCovered: true,
           title: "Add GitLab instance",
           content: <GitlabInstanceSubview accountId={accountId} onDone={closeSubview} />,
         });
@@ -1075,14 +1140,31 @@ export function AccountIntegrationsSettings({
       onAddGitlabBot={() => {
         if (!canManage) return;
         subview?.open({
+          isolateCovered: true,
           title: "Add GitLab bot",
           content: (
             <GitlabBotAddSubview accountId={accountId} projects={projects} onDone={closeSubview} />
           ),
         });
       }}
+      onAddGitPat={() => {
+        if (!canManage) return;
+        subview?.open({
+          isolateCovered: true,
+          title: "Add Git personal access token",
+          content: <GitPatAddSubview accountId={accountId} onDone={closeSubview} />,
+        });
+      }}
       onManage={(integration) => {
         if (!canManage) return;
+        if (integration.provider === "git_pat") {
+          subview?.open({
+            isolateCovered: true,
+            title: `${gitPatName(integration.gitProvider)} · ${gitPatShortId(integration.id)}`,
+            content: <GitPatDetailSubview accountId={accountId} integrationId={integration.id} />,
+          });
+          return;
+        }
         openDetail(
           integration.id,
           integration.provider === "slack"

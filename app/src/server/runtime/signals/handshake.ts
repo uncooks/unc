@@ -525,7 +525,10 @@ export async function handleAdmissionProof(
       throw new AdmissionFailedError();
     await persistRuntimeStoreReport(tx, signal.runtimeId, accountId, signal.store);
     await armAccountKeyReseal(tx, accountId);
+    const { placeableAccount } = await import("@/server/integrations/forge/machine-access");
+    await placeableAccount(tx, accountId);
     return {
+      accountId,
       activeConnectionSeq,
       isFirstEverHandshake: everConnected.length === 0,
       priorAsleep: isRuntimeAsleep(prior?.status) ? prior.status : null,
@@ -586,6 +589,8 @@ export async function handleAdmissionProof(
     );
     return;
   }
+  const { getScheduledForgeJobs } = await import("@/server/scheduler/repository-jobs");
+  getScheduledForgeJobs(db).reconnect(takeover.accountId);
   await publishForRuntime(db, signal.runtimeId);
 }
 
@@ -659,7 +664,15 @@ export async function markReconciledRuntimeReady(
         );
       throw error;
     }
-    if (readiness.marked) void sendConfigureToolchains(authority.runtimeId, authority, { db });
+    if (readiness.marked) {
+      void sendConfigureToolchains(authority.runtimeId, authority, { db });
+      try {
+        const { getRepositoryRoot } = await import("@/server/trpc/repository-root");
+        await getRepositoryRoot(db).automation.reconnect(authority.runtimeId);
+      } catch (error) {
+        console.warn("[runtime-ws] Repository reconnect wake failed", error);
+      }
+    }
     return readiness.verified;
   });
 }

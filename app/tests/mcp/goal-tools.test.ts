@@ -1,3 +1,14 @@
+import { fixtureCodePin } from "../helpers/fixtures";
+import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
+import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import { RuntimeGitProvider } from "@/server/git/provider";
+import {
+  fixtureGitProbe,
+  seedVerifiedGitAgents,
+  seedVerifiedGitCoordinator,
+  seedVerifiedGitTaskAgents,
+  verifiedGitExecution,
+} from "../helpers/verified-git-execution";
 import { GENERAL_DOCUMENT_KIND_NAME } from "@/lib/document-markdown";
 import {
   grantDocumentAttachmentAsHuman,
@@ -23,7 +34,6 @@ import {
   saveDocumentAsHuman,
 } from "@/server/engine/documents";
 import { RESULT_ACCEPT_PENDING_MESSAGE } from "@/server/engine/messages";
-import { deleteProjectRows } from "@/server/engine/hard-deletion";
 import {
   seedPendingDecisionFinding,
   decideOpenFindingsAsCoordinator,
@@ -116,7 +126,6 @@ import { readTaskLifecycleState } from "@/server/engine/task-lifecycle-state";
 import { observeCreation } from "../helpers/creation-publication";
 import { publicErrorMessage } from "@/server/public-error";
 import { withTaskExecutionPolicy, taskPolicyForIdentity } from "@/lib/task-policy";
-import { deleteSecrets, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import {
   runSendBoundary,
@@ -139,7 +148,7 @@ import {
   parseUncRef,
 } from "@/lib/unc-ref";
 import type { LegacyTaskStatus } from "@/lib/task-state/events";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { markTaskSeen } from "@/server/trpc/routers/task-seen";
 import { isDraftUnseen } from "@/lib/task-unseen";
 import { and, asc, desc, eq, inArray, like, sql } from "drizzle-orm";
@@ -813,6 +822,12 @@ function mockRepoAuthority() {
   }));
 }
 
+async function cardSeq(db: TestDb, id: string) {
+  const [row] = await db.select({ seq: tasks.cardChangeSeq }).from(tasks).where(eq(tasks.id, id));
+  if (row?.seq == null) throw new Error("Missing task revision");
+  return row.seq;
+}
+
 /** Scaffold an executing goal with a pinned runtime and goalie session. */
 async function makeGoal(db: TestDb, options: { planning?: boolean } = {}) {
   const s = await scaffoldTask(db, {
@@ -822,6 +837,11 @@ async function makeGoal(db: TestDb, options: { planning?: boolean } = {}) {
     taskStatus: options.planning ? "planning" : "running",
     requirePlanApproval: options.planning ?? false,
     coordinatorState: "working",
+  });
+  await seedVerifiedGitCoordinator(db, s);
+  const probe = vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(fixtureGitProbe);
+  onTestFinished(() => {
+    probe.mockRestore();
   });
   if (!options.planning) {
     await db.update(taskStates).set({ phase: "execute" }).where(eq(taskStates.taskId, s.taskId));
@@ -873,12 +893,19 @@ async function insertChild(
   opts: { number: number; status: LegacyTaskStatus; goalTaskId: string; withCoordinator?: boolean },
 ): Promise<string> {
   const id = ulid();
+  const [goalie] = await db
+    .select({ branch: agents.branchName })
+    .from(agents)
+    .where(eq(agents.id, s.coordinator.id));
+  if (!goalie) throw new Error("Missing goal coordinator");
   await createTaskWithLifecycle(db, {
     task: withTaskExecutionPolicy({
       id,
       projectId: s.projectId,
       number: opts.number,
       kind: "regular",
+      ...(await fixtureCodePin(db, s.projectId)),
+      baseBranch: goalie.branch,
       deliveryCode: "required",
       resultRequirement: "required",
       workflowId: s.workflowId,
@@ -914,6 +941,7 @@ async function insertChild(
       agentConfig: { type: "claude", model: "sonnet" },
       worktreePath: "/wc",
       branchName: "child-branch",
+      ...verifiedGitExecution(s.projectId),
       runtimeId: goalCoordinator?.runtimeId ?? null,
       wireName: "coordinator",
       instanceIndex: 1,
@@ -1111,7 +1139,7 @@ describe("create_child", () => {
           projectId: s.projectId,
           taskId: current.taskDbId,
           baseBranch: "elsewhere",
-          projectSupportsDeliverable: () => true,
+          expectedCardChangeSeq: await cardSeq(db, current.taskDbId),
         }),
       ).rejects.toThrow("Goal children use the goal branch");
       expect(
@@ -2277,11 +2305,12 @@ describe("create_child", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { s, session } = await makeGoal(db);
-      await db
-        .update(projects)
-        .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
-        .where(eq(projects.id, s.projectId));
-      await deleteSecrets(db, "project", s.projectId, [SECRET_NAMES.gitToken]);
+      await db.transaction(async (tx) => {
+        const remote = await defaultProjectRemote(tx, s);
+        if (!remote) throw new Error("Missing Git fixture repository");
+        await retireProjectRemote(tx, remote, "retiring");
+        await retireProjectRemote(tx, remote, "retired");
+      });
       const before = await db.select().from(tasks).where(eq(tasks.projectId, s.projectId));
 
       await expect(
@@ -2291,7 +2320,7 @@ describe("create_child", () => {
           assignment: "Implement it",
           workflow: "W",
         }),
-      ).rejects.toThrow(/goal children require.*repository/i);
+      ).rejects.toThrow("Task repository or base branch is unavailable");
       expect(await db.select().from(tasks).where(eq(tasks.projectId, s.projectId))).toHaveLength(
         before.length,
       );
@@ -3967,6 +3996,7 @@ describe("accept_result", () => {
       const { runtimeId } = await createTestRuntime(db, {
         accountId: s.accountId,
       });
+      await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, s.taskId));
       await db
         .update(agents)
         .set({ runtimeId, branchName: "goal-branch" })
@@ -4115,6 +4145,7 @@ describe("accept_result", () => {
       const { runtimeId } = await createTestRuntime(db, {
         accountId: s.accountId,
       });
+      await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, s.taskId));
       await db
         .update(agents)
         .set({ runtimeId, branchName: "goal-branch" })
@@ -4550,6 +4581,7 @@ describe("accept_result", () => {
       const { runtimeId } = await createTestRuntime(db, {
         accountId: s.accountId,
       });
+      await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, s.taskId));
       await db
         .update(agents)
         .set({ runtimeId, branchName: "goal-branch" })
@@ -4646,6 +4678,7 @@ describe("accept_result", () => {
       const { runtimeId } = await createTestRuntime(db, {
         accountId: s.accountId,
       });
+      await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, s.taskId));
       await db
         .update(agents)
         .set({ runtimeId, branchName: "goal-branch" })
@@ -4865,7 +4898,7 @@ describe("goal-child Plan review flow", () => {
     vi.spyOn(lifecycle, "assertForkConfigAvailable").mockResolvedValue();
     try {
       const { s: goal, session: goalieSession } = await makeGoal(db);
-      await createValidatorTopology(db, goal, { count: 1 });
+      await createValidatorTopology(db, goal, { freezeExecution: true, count: 1 });
       const child = await scaffoldTask(db, {
         accountId: goal.accountId,
         userId: goal.userId,
@@ -4883,6 +4916,7 @@ describe("goal-child Plan review flow", () => {
         validationEffort: "light",
       });
       child.projectId = goal.projectId;
+      await seedVerifiedGitTaskAgents(db, child);
       await makeWorkerValidator(db, child.workerRoleId);
       const childSession = buildMcpSession(child, "coordinator", {
         taskKind: "regular",
@@ -5080,7 +5114,10 @@ async function goalChildPlan(
     validationEffort,
   });
   child.projectId = goal.projectId;
-  if (input.withValidator) await makeWorkerValidator(db, child.workerRoleId);
+  if (input.withValidator) {
+    await seedVerifiedGitTaskAgents(db, child);
+    await makeWorkerValidator(db, child.workerRoleId);
+  }
   const childSession = buildMcpSession(child, "coordinator", {
     taskKind: "regular",
     requirePlanApproval: true,
@@ -5368,7 +5405,7 @@ describe("goalie Plan decisions override validation", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { s: goal, session } = await makeGoal(db);
-      await createValidatorTopology(db, goal, { count: 1 });
+      await createValidatorTopology(db, goal, { freezeExecution: true, count: 1 });
       const f = await goalChildPlan(db, goal, { taskNumber: 2, withValidator: true });
       const pass = await runningPlanPass(db, f.child.taskId);
       expect((await resolveTaskState(db, f.child.taskId))?.planGate).toBe("validating");
@@ -5407,7 +5444,7 @@ describe("goalie Plan decisions override validation", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { s: goal, session } = await makeGoal(db);
-      await createValidatorTopology(db, goal, { count: 1 });
+      await createValidatorTopology(db, goal, { freezeExecution: true, count: 1 });
       const f = await goalChildPlan(db, goal, { taskNumber: 2, withValidator: true });
       const pass = await runningPlanPass(db, f.child.taskId);
 
@@ -6730,6 +6767,7 @@ describe("goalie request_validation provisions a validator per pass", () => {
       relatedTaskId: goal.taskId,
     });
     child.projectId = goal.projectId;
+    await seedVerifiedGitTaskAgents(db, child);
     const result = await seedSubmittedGoalChildResultFixture(db, child.taskId);
     return { child, result };
   }
@@ -6748,7 +6786,7 @@ describe("goalie request_validation provisions a validator per pass", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { s: goal, session } = await makeGoal(db);
-      await createValidatorTopology(db, goal, { count: 1 });
+      await createValidatorTopology(db, goal, { freezeExecution: true, count: 1 });
       const { child, result } = await goalChildResult(db, goal, 2);
       await db.update(tasks).set({ validationEffort: "off" }).where(eq(tasks.id, child.taskId));
       const opened = await mcpRequestValidation(
@@ -6895,10 +6933,16 @@ describe("goalie request_validation provisions a validator per pass", () => {
     try {
       const { s: goal, session } = await makeGoal(db);
       const topology = await createValidatorTopology(db, goal, {
+        freezeExecution: true,
         count: 1,
         state: "idle",
         roleNamePrefix: "reviewer",
       });
+      await seedVerifiedGitAgents(
+        db,
+        goal,
+        topology.validators.map(({ agent }) => agent.id),
+      );
       const existing = topology.validators[0]?.agent;
       if (!existing) throw new Error("validator fixture missing");
       const role = slugOf("reviewer-1");
@@ -6949,10 +6993,16 @@ describe("goalie request_validation provisions a validator per pass", () => {
     try {
       const { s: goal, session } = await makeGoal(db);
       const topology = await createValidatorTopology(db, goal, {
+        freezeExecution: true,
         count: 2,
         state: "unknown",
         roleNamePrefix: "check",
       });
+      await seedVerifiedGitAgents(
+        db,
+        goal,
+        topology.validators.map(({ agent }) => agent.id),
+      );
       const { result } = await goalChildResult(db, goal, 2);
       const before = (await goalAgents(db, goal.taskId)).length;
       const response = await mcpRequestValidation(
@@ -6982,7 +7032,11 @@ describe("goalie request_validation provisions a validator per pass", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { s: goal, session } = await makeGoal(db);
-      await createValidatorTopology(db, goal, { count: 1, state: "unknown" });
+      await createValidatorTopology(db, goal, {
+        freezeExecution: true,
+        count: 1,
+        state: "unknown",
+      });
       const one = await goalChildResult(db, goal, 2);
       const two = await goalChildResult(db, goal, 3);
       const first = await mcpRequestValidation(
@@ -7018,7 +7072,11 @@ describe("goalie request_validation provisions a validator per pass", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { s: goal, session } = await makeGoal(db);
-      await createValidatorTopology(db, goal, { count: 3, state: "working" });
+      await createValidatorTopology(db, goal, {
+        freezeExecution: true,
+        count: 3,
+        state: "working",
+      });
       const { result } = await goalChildResult(db, goal, 2);
       const counts = async () => ({
         agents: (await db.select().from(agents)).length,
@@ -7046,7 +7104,11 @@ describe("goalie request_validation provisions a validator per pass", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { s: goal, session } = await makeGoal(db);
-      const topology = await createValidatorTopology(db, goal, { count: 1, state: "idle" });
+      const topology = await createValidatorTopology(db, goal, {
+        freezeExecution: true,
+        count: 1,
+        state: "idle",
+      });
       const reviewer = topology.validators[0];
       if (!reviewer) throw new Error("validator fixture missing");
       const child = await scaffoldTask(db, {
@@ -7064,6 +7126,7 @@ describe("goalie request_validation provisions a validator per pass", () => {
         validationEffort: "off",
       });
       child.projectId = goal.projectId;
+      await seedVerifiedGitTaskAgents(db, child);
       const result = await seedSubmittedResultV2(db, child.taskId, { attemptNumber: 2 });
       const old = await seedValidationRound(db, child, {
         target: {
@@ -7132,7 +7195,11 @@ describe("goalie request_validation provisions a validator per pass", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const { s: goal, session } = await makeGoal(db);
-        await createValidatorTopology(db, goal, { count: 1, state: "unknown" });
+        await createValidatorTopology(db, goal, {
+          freezeExecution: true,
+          count: 1,
+          state: "unknown",
+        });
         const { result } = await goalChildResult(db, goal, 2);
         const response = await mcpRequestValidation(
           db,
@@ -7281,6 +7348,7 @@ describe("goalie accept typed runtime errors", () => {
         const { runtimeId } = await createTestRuntime(db, {
           accountId: s.accountId,
         });
+        await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, s.taskId));
         await db
           .update(agents)
           .set({ runtimeId, branchName: "goal-branch" })
@@ -8131,12 +8199,20 @@ describe("collab child creation and setup", () => {
       expect((await marker())?.autoStartRequestedAt).toBeNull();
       const start = vi.mocked(routedTaskStart.startRoutedTask);
       start.mockClear();
-      await mcpUpdateCollabChild(db, f.session, { task_id: created.task_id, product: "other" });
+      await mcpUpdateCollabChild(db, f.session, {
+        task_id: created.task_id,
+        expected_card_change_seq: await cardSeq(db, created.taskDbId),
+        product: "other",
+      });
       expect(await marker()).toMatchObject({ userManaged: false });
       expect((await marker())?.autoStartRequestedAt).not.toBeNull();
       expect(start.mock.calls.map((call) => call[1])).toEqual([created.taskDbId]);
       start.mockClear();
-      await mcpUpdateCollabChild(db, f.session, { task_id: created.task_id, product: "code" });
+      await mcpUpdateCollabChild(db, f.session, {
+        task_id: created.task_id,
+        expected_card_change_seq: await cardSeq(db, created.taskDbId),
+        product: "code",
+      });
       expect(await marker()).toMatchObject({ userManaged: true, autoStartRequestedAt: null });
       expect(start.mock.calls).toHaveLength(0);
       // A marker from before the rule stays inert on a user-managed child.
@@ -8175,7 +8251,11 @@ describe("collab child creation and setup", () => {
       const boundary = vi
         .spyOn(coordinatorStartConfig, "resolveCoordinatorStartConfig")
         .mockImplementation(async (...args) => {
-          await mcpUpdateCollabChild(db, f.session, { task_id: created.task_id, product: "code" });
+          await mcpUpdateCollabChild(db, f.session, {
+            task_id: created.task_id,
+            expected_card_change_seq: await cardSeq(db, created.taskDbId),
+            product: "code",
+          });
           return resolveStartConfig(...args);
         });
       expect(await startRoutedTask(db, created.taskDbId)).toBe("skipped");
@@ -8435,7 +8515,12 @@ describe("collab child creation and setup", () => {
       ).rejects.toThrow("linked child: target project is not authorized");
       expect(await db.select({ id: tasks.id }).from(tasks).orderBy(tasks.id)).toEqual(beforeUnlink);
 
-      await deleteProjectRows(db, { accountId: f.source.accountId, projectId: f.target.projectId });
+      await createRepositoryDeletion(db).remove({
+        target: { kind: "project", accountId: f.source.accountId, projectId: f.target.projectId },
+        actorUserId: f.source.userId,
+        forceAbandonSlackCanvases: false,
+        forceAbandonSlackTokens: false,
+      });
       const [admission] = await db
         .select()
         .from(taskChildAdmissions)
@@ -8543,6 +8628,7 @@ describe("collab child creation and setup", () => {
       await mcpUpdateCollabChild(db, f.session, {
         task_id: created.task_id,
         product: "code",
+        expected_card_change_seq: await cardSeq(db, created.taskDbId),
         branch: "release",
       });
       expect(await read()).toMatchObject({
@@ -8553,8 +8639,8 @@ describe("collab child creation and setup", () => {
       await commitSetupTaskEdit(db, {
         projectId: f.target.projectId,
         taskId: created.taskDbId,
+        expectedCardChangeSeq: await cardSeq(db, created.taskDbId),
         deliverable: "answer",
-        projectSupportsDeliverable: () => true,
       });
       expect(await read()).toMatchObject({
         userManaged: false,
@@ -8621,10 +8707,12 @@ describe("collab child creation and setup", () => {
         .update(workflows)
         .set({ isGoalWorkflow: false })
         .where(eq(workflows.id, f.target.workflowId));
-      await db
-        .update(projects)
-        .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
-        .where(eq(projects.id, f.target.projectId));
+      await db.transaction(async (tx) => {
+        const remote = await defaultProjectRemote(tx, f.target);
+        if (!remote) throw new Error("Missing Git fixture repository");
+        await retireProjectRemote(tx, remote, "retiring");
+        await retireProjectRemote(tx, remote, "retired");
+      });
       await db
         .update(workflows)
         .set({ isGoalWorkflow: true })

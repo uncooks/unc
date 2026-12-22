@@ -1,5 +1,3 @@
-import { sealTestSecret } from "./helpers/secrets";
-import { getDb } from "@/server/db/client";
 import { describe, expect, it, beforeEach } from "vitest";
 import { getAuth } from "@/server/auth/auth";
 import { createTRPCContext } from "@/server/trpc/context";
@@ -35,18 +33,14 @@ describe("tokens router", () => {
       try {
         const { caller, organizationId } = await adminCaller();
         const project = must(
-          await caller.project.createForAccount({
+          await caller.projectRemotes.createForAccount({
             accountId: organizationId,
             slug: "proj-1",
-            repoUrl: "https://github.com/o/r",
-            defaultBranch: "main",
-            gitProvider: "github",
-            gitToken: await sealTestSecret(getDb(), organizationId, "tok"),
           }),
           "project create",
         );
 
-        // project.createForAccount already creates and links the Manager
+        // projectRemotes.createForAccount already creates and links the Manager
         // role; no need to create another (duplicate active names are now
         // rejected by `roles_project_name_active_uidx`).
 
@@ -123,13 +117,9 @@ describe("tokens router", () => {
       try {
         const { caller, organizationId } = await adminCaller();
         const project = must(
-          await caller.project.createForAccount({
+          await caller.projectRemotes.createForAccount({
             accountId: organizationId,
             slug: "proj-1",
-            repoUrl: "https://github.com/o/r",
-            defaultBranch: "main",
-            gitProvider: "github",
-            gitToken: await sealTestSecret(getDb(), organizationId, "tok"),
           }),
           "project create",
         );
@@ -195,13 +185,9 @@ describe("tokens router", () => {
       try {
         const { caller, organizationId } = await adminCaller();
         const project = must(
-          await caller.project.createForAccount({
+          await caller.projectRemotes.createForAccount({
             accountId: organizationId,
             slug: "proj-1",
-            repoUrl: "https://github.com/o/r",
-            defaultBranch: "main",
-            gitProvider: "github",
-            gitToken: await sealTestSecret(getDb(), organizationId, "tok"),
           }),
           "project create",
         );
@@ -237,13 +223,9 @@ describe("tokens router", () => {
       try {
         const { caller, organizationId } = await adminCaller();
         const project = must(
-          await caller.project.createForAccount({
+          await caller.projectRemotes.createForAccount({
             accountId: organizationId,
             slug: "proj-1",
-            repoUrl: "https://github.com/o/r",
-            defaultBranch: "main",
-            gitProvider: "github",
-            gitToken: await sealTestSecret(getDb(), organizationId, "tok"),
           }),
           "project create",
         );
@@ -316,13 +298,9 @@ describe("tokens router", () => {
 
         // User 1 creates a token in their project
         const project1 = must(
-          await caller1.project.createForAccount({
+          await caller1.projectRemotes.createForAccount({
             accountId: org1Id,
             slug: "proj-1",
-            repoUrl: "https://github.com/o/r",
-            defaultBranch: "main",
-            gitProvider: "github",
-            gitToken: await sealTestSecret(getDb(), org1Id, "tok"),
           }),
           "project create",
         );
@@ -351,13 +329,9 @@ describe("tokens router", () => {
       try {
         const { caller, organizationId } = await adminCaller();
         const project = must(
-          await caller.project.createForAccount({
+          await caller.projectRemotes.createForAccount({
             accountId: organizationId,
             slug: "proj-1",
-            repoUrl: "https://github.com/o/r",
-            defaultBranch: "main",
-            gitProvider: "github",
-            gitToken: await sealTestSecret(getDb(), organizationId, "tok"),
           }),
           "project create",
         );
@@ -436,13 +410,9 @@ describe("tokens router", () => {
 
         // User 1 creates a token
         const project1 = must(
-          await caller1.project.createForAccount({
+          await caller1.projectRemotes.createForAccount({
             accountId: org1Id,
             slug: "proj-1",
-            repoUrl: "https://github.com/o/r",
-            defaultBranch: "main",
-            gitProvider: "github",
-            gitToken: await sealTestSecret(getDb(), org1Id, "tok"),
           }),
           "project create",
         );
@@ -484,13 +454,9 @@ describe("tokens router", () => {
 
         // User 1 creates a project
         const project1 = must(
-          await caller1.caller.project.createForAccount({
+          await caller1.caller.projectRemotes.createForAccount({
             accountId: caller1.organizationId,
             slug: "proj-1",
-            repoUrl: "https://github.com/o/r",
-            defaultBranch: "main",
-            gitProvider: "github",
-            gitToken: await sealTestSecret(getDb(), caller1.organizationId, "tok"),
           }),
           "project create",
         );

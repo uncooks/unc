@@ -926,7 +926,12 @@ export function mapUiEventWireToTranscriptEvent(ev: UiEventWire): ChatTranscript
       artifactType: ev.payload.artifactType,
       title: ev.payload.title,
       subtitle: ev.payload.subtitle,
-      url: ev.payload.url,
+      // A stored branch URL names the repository as it was at push time, and
+      // that repository may since have been replaced at the same path. Only
+      // an explicit, server-verified open may produce a branch link.
+      ...(ev.payload.artifactType === "branch-pushed" || ev.payload.artifactType === "commit"
+        ? {}
+        : { url: ev.payload.url }),
       artifactId: ev.payload.artifactId,
       taskDbId: ev.payload.taskDbId,
       ...(ev.payload.targetProjectId !== undefined

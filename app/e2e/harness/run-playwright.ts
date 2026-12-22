@@ -5,13 +5,14 @@ import {
   ensureFakeGitLabCertificateAuthority,
   FAKE_GITLAB_CA_DIRECTORY_ENV,
 } from "../helpers/fake-gitlab";
-import { startFakeForgeOAuth } from "../helpers/fake-forge-oauth";
+import { FAKE_GITHUB_APP_ID, startFakeForgeOAuth } from "../helpers/fake-forge-oauth";
 import { FAKE_UNC_CLOUD_CONTROL_KEY_ENV, startFakeUncCloud } from "../helpers/fake-unc-cloud";
 import {
   ACCOUNT_SUBDOMAINS_ENV,
   accountSubdomainsScenario,
   selectAccountSubdomains,
 } from "./account-subdomains";
+import { selectRemoteScenario } from "./remote-scenarios";
 import {
   acquireLaunchLock,
   claimPort,
@@ -60,7 +61,7 @@ async function runPlaywright(args: string[]): Promise<number> {
       [FAKE_UNC_CLOUD_CONTROL_KEY_ENV]: cloud.controlKey,
       GITLAB_COM_OAUTH_CLIENT_ID: "e2e-gitlab-client",
       GITLAB_COM_OAUTH_CLIENT_SECRET: "e2e-gitlab-client-secret",
-      GITHUB_APP_ID: "123456",
+      GITHUB_APP_ID: FAKE_GITHUB_APP_ID,
       GITHUB_APP_SLUG: "e2e-github-app",
       GITHUB_APP_CLIENT_ID: "e2e-github-client",
       GITHUB_APP_CLIENT_SECRET: "e2e-github-client-secret",
@@ -101,6 +102,9 @@ async function main() {
   const args = process.argv.slice(2);
   const explicitScenario = accountSubdomainsScenario();
   if (!explicitScenario) selectAccountSubdomains(args);
+  // After the tenant selection, so it can refuse the combination, and before the
+  // server key, CA and ports are derived.
+  selectRemoteScenario(args);
   process.exitCode = await runPlaywright(args);
   if (process.exitCode !== 0 || explicitScenario || !accountSubdomainsScenario()) return;
 

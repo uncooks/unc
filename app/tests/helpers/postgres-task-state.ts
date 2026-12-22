@@ -8,6 +8,7 @@ import { withTaskExecutionPolicy } from "@/lib/task-policy";
  */
 import { sql } from "drizzle-orm";
 import { expect } from "vitest";
+import type { AppDb } from "@/server/db/client";
 import type { Pool, PoolClient } from "pg";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { instrumentPostgresPool } from "./postgres";
@@ -69,6 +70,8 @@ export interface TaskRowOptions {
   taskId?: string;
   number: number;
   slug?: string;
+  /** Code fixtures must attach their repository before creating a task. */
+  deliveryCode?: "required" | "not_required";
   /** Keep the creation protocol's journal row and task cursor. */
   preserveCreationCard?: boolean;
 }
@@ -91,7 +94,7 @@ export function buildTaskInsert(
     title: `Task ${String(opts.number)}`,
     content: `Task ${String(opts.number)}`,
     createdBy: fixture.userId,
-    deliveryCode: "required",
+    deliveryCode: opts.deliveryCode ?? "not_required",
     resultRequirement: "required",
   });
 }
@@ -530,4 +533,26 @@ export async function contentionRetryTime(session: PostgresSession, effectId: st
   );
   if (!row) throw new Error("missing contention retry gate");
   return row.due;
+}
+
+export async function attachTestRemote(
+  session: { db: AppDb },
+  { accountId, projectId }: { accountId: string; projectId: string },
+  name = "origin",
+  defaultBranch = "trunk",
+) {
+  const { insertProjectRemote } = await import("@/server/git/project-remotes");
+  return session.db.transaction((tx) =>
+    insertProjectRemote(tx, {
+      accountId,
+      projectId,
+      name,
+      defaultBranch,
+      state: "attached",
+      origin: "https://github.com",
+      gitProvider: "github",
+      repoUrl: "https://github.com/test/" + name,
+      forgeRepoId: name === "origin" ? "42" : "43",
+    }),
+  );
 }

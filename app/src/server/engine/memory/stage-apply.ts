@@ -170,6 +170,8 @@ export interface MemoryHeadAnalysis {
   conflicts: ConflictedHead[];
 }
 export interface AnalyzeTaskMemoryHeadsInput {
+  /** Scope discovery only; publication independently revalidates the memory settings. */
+  memberMergePreflight?: true;
   ownerTaskId: string;
   destination: MemoryApplicationDestination;
   lease: MemoryApplicationLease;
@@ -392,15 +394,29 @@ async function classifyHeads(
   input: AnalyzeTaskMemoryHeadsInput,
 ): Promise<ClassifiedHeads> {
   const destination = await resolveDestination(db, input.ownerTaskId, input.destination);
-  const [owner] = await db
-    .select({ projectId: tasks.projectId })
-    .from(tasks)
-    .where(eq(tasks.id, input.ownerTaskId));
+  const [owner]: {
+    projectId: string;
+    project?: { settings: typeof projects.$inferSelect.memorySettings } | null;
+  }[] = input.memberMergePreflight
+    ? await db
+        .select({
+          projectId: tasks.projectId,
+          project: { id: projects.id, settings: projects.memorySettings },
+        })
+        .from(tasks)
+        .leftJoin(projects, eq(projects.id, tasks.projectId))
+        .where(eq(tasks.id, input.ownerTaskId))
+    : await db
+        .select({ projectId: tasks.projectId })
+        .from(tasks)
+        .where(eq(tasks.id, input.ownerTaskId));
   if (!owner) throw new StageDriftError();
-  const [project] = await db
-    .select({ settings: projects.memorySettings })
-    .from(projects)
-    .where(eq(projects.id, owner.projectId));
+  const [project] = input.memberMergePreflight
+    ? [owner.project]
+    : await db
+        .select({ settings: projects.memorySettings })
+        .from(projects)
+        .where(eq(projects.id, owner.projectId));
   if (!project) throw new StageDriftError();
   const settings = resolveMemorySettings(project.settings);
   const digest = memoryWriteSettingsDigest(settings);

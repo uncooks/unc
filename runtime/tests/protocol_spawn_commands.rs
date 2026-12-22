@@ -121,10 +121,11 @@ fn shared_spawn_command_fixture_matches_rust_decoder() {
             env["plaintext"].as_str().unwrap()
         );
         let public = case.name == "public-repositories";
-        assert_eq!(
-            git.unwrap().git_token.as_str(),
-            if public { "" } else { git_secret }
-        );
+        let git = git.unwrap();
+        assert_eq!(git.verified_owner.repository_id, "17");
+        assert_eq!(linked_repos[0].verified_owner.repository_id, "18");
+        assert_eq!(git.verified_owner.forge_origin, "https://github.com");
+        assert_eq!(git.git_token.as_str(), if public { "" } else { git_secret });
         assert_eq!(
             linked_repos[0].git_token.as_str(),
             if public { "" } else { git_secret }

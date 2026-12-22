@@ -106,6 +106,11 @@ it("bridges only checked GitHub provider I/O and leaves real-runtime handshake/s
         type: "ListBranchCommits",
         agentId: "1",
         repoUrl: "https://github.com/o/r",
+        verifiedOwner: {
+          provider: "github",
+          forgeOrigin: "https://github.com",
+          repositoryId: "123",
+        },
         branch: "feature/exact",
         knownShas: [],
       },

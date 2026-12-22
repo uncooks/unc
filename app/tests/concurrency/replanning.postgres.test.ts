@@ -13,7 +13,7 @@ import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { tryIncrementAndMaybeError } from "@/server/engine/system-input-counter";
 import type { SessionAuthority } from "@/server/runtime/session-authority";
 import { withRuntimeMcpMutationFence } from "@/server/mcp/mutation-authority";
-import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { and, eq, like } from "drizzle-orm";
 import { ulid } from "ulid";
 import { openRound } from "@/server/engine/validation-rounds";
@@ -37,6 +37,8 @@ import {
   barrier,
   createPostgresTestEnv,
   describePostgres,
+  runPostgresCleanup,
+  type PostgresSession,
   type PostgresTestEnv,
 } from "../helpers/postgres";
 
@@ -77,6 +79,20 @@ describePostgres("replanning transaction ordering", () => {
   beforeAll(async () => {
     env = await createPostgresTestEnv({ label: "replanning", schema: { kind: "app" } });
   }, 180_000);
+  // Only the database is shared. Each case owns its sessions and closes them when it ends,
+  // so finished cases' idle backends do not accumulate until the file's teardown.
+  const actors: PostgresSession[] = [];
+  async function caseSession(name: string, options?: Parameters<PostgresTestEnv["session"]>[1]) {
+    const actor = await env.session(name, options);
+    actors.push(actor);
+    return actor;
+  }
+  afterEach(async () => {
+    await runPostgresCleanup([
+      flushBackgroundWork,
+      ...actors.splice(0).map((actor) => () => actor.end()),
+    ]);
+  });
   afterAll(async () => {
     await env.destroy();
   });
@@ -85,7 +101,7 @@ describePostgres("replanning transaction ordering", () => {
   });
 
   it("retries its prelock and cancels Result validation admitted while waiting for the task lock", async () => {
-    const seed = await env.session("validation admission seed");
+    const seed = await caseSession("validation admission seed");
     const s = await scaffoldTask(seed.db, {
       taskStatus: "planning",
       coordinatorState: "idle",
@@ -111,10 +127,10 @@ describePostgres("replanning transaction ordering", () => {
       request: { commandId: ulid(), summary: "Review evidence", include: [] },
       repository: null,
     });
-    const holder = await env.session("validation admission holder");
-    const admitter = await env.session("validation admission");
+    const holder = await caseSession("validation admission holder");
+    const admitter = await caseSession("validation admission");
     const replanQueries: string[] = [];
-    const replanner = await env.session("validation admission replan", {
+    const replanner = await caseSession("validation admission replan", {
       onQuery: (query) => replanQueries.push(query),
     });
     const input = {
@@ -191,9 +207,9 @@ describePostgres("replanning transaction ordering", () => {
   });
 
   it("trips a worker threshold once when replanning wins admission", async () => {
-    const seed = await env.session("counter seed");
-    const nudger = await env.session("counter nudger");
-    const replanner = await env.session("counter replan");
+    const seed = await caseSession("counter seed");
+    const nudger = await caseSession("counter nudger");
+    const replanner = await caseSession("counter replan");
     const s = await scaffoldTask(seed.db, { taskStatus: "planning", withWorker: true });
     if (!s.worker) throw new Error("worker missing");
     const planId = ulid();
@@ -251,7 +267,7 @@ describePostgres("replanning transaction ordering", () => {
   it.each(["working", "idle"] as const)(
     "delivers to a %s coordinator and interrupts only the captured working turn",
     async (state) => {
-      const seed = await env.session("coordinator delivery");
+      const seed = await caseSession("coordinator delivery");
       const s = await scaffoldTask(seed.db, {
         taskStatus: "planning",
         coordinatorState: state,
@@ -329,7 +345,7 @@ describePostgres("replanning transaction ordering", () => {
   );
 
   it("keeps an approval already sent before replanning and preserves unrelated input", async () => {
-    const seed = await env.session("approval before replanning");
+    const seed = await caseSession("approval before replanning");
     const s = await scaffoldTask(seed.db, { taskStatus: "planning", coordinatorState: "idle" });
     const { runtimeId } = await createTestRuntime(seed.db, {
       accountId: s.accountId,
@@ -397,7 +413,7 @@ describePostgres("replanning transaction ordering", () => {
   it.each([true, false])(
     "rechecks a cached execution session under lock with approval=%s",
     async (requirePlanApproval) => {
-      const seed = await env.session("gate seed");
+      const seed = await caseSession("gate seed");
       const s = await scaffoldTask(seed.db, {
         taskStatus: "planning",
         requirePlanApproval,
@@ -410,9 +426,9 @@ describePostgres("replanning transaction ordering", () => {
         .set({ phase: "execute", planGate: "none" })
         .where(eq(taskStates.taskId, s.taskId));
       const stale = buildMcpSession(s, "coordinator", { requirePlanApproval });
-      const holder = await env.session("gate holder");
-      const request = await env.session("gate replan");
-      const mutation = await env.session("gate stale session");
+      const holder = await caseSession("gate holder");
+      const request = await caseSession("gate replan");
+      const mutation = await caseSession("gate stale session");
       await holder.query("BEGIN");
       await holder.query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE", [s.taskId]);
       const replanning = requestTaskReplanning(request.db, {
@@ -447,8 +463,8 @@ describePostgres("replanning transaction ordering", () => {
   );
 
   it("refuses Result commit after successful execution preflight and a user replan", async () => {
-    const seed = await env.session("result preflight");
-    const request = await env.session("result replan");
+    const seed = await caseSession("result preflight");
+    const request = await caseSession("result replan");
     const s = await scaffoldTask(seed.db, {
       taskStatus: "planning",
       coordinatorState: "idle",
@@ -500,7 +516,7 @@ describePostgres("replanning transaction ordering", () => {
   });
 
   it("dispatches queued planning input without retention-category filtering", async () => {
-    const seed = await env.session("queued nudge");
+    const seed = await caseSession("queued nudge");
     const s = await scaffoldTask(seed.db, { taskStatus: "planning", coordinatorState: "idle" });
     const { runtimeId } = await createTestRuntime(seed.db, {
       accountId: s.accountId,
@@ -559,7 +575,7 @@ describePostgres("replanning transaction ordering", () => {
   });
 
   it("admits one exact request and refuses the contender after the phase changes", async () => {
-    const seeder = await env.session("replanning seeder");
+    const seeder = await caseSession("replanning seeder");
     const s = await scaffoldTask(seeder.db, { taskStatus: "planning", coordinatorState: "idle" });
     const planId = ulid();
     await installExactCurrentPlanSnapshot(seeder.db, { taskId: s.taskId, planId, content: "Plan" });
@@ -568,9 +584,9 @@ describePostgres("replanning transaction ordering", () => {
       .update(taskStates)
       .set({ phase: "execute", planGate: "none" })
       .where(eq(taskStates.taskId, s.taskId));
-    const holder = await env.session("replanning holder");
-    const first = await env.session("replanning winner");
-    const second = await env.session("replanning loser");
+    const holder = await caseSession("replanning holder");
+    const first = await caseSession("replanning winner");
+    const second = await caseSession("replanning loser");
     await holder.query("BEGIN");
     await holder.query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE", [s.taskId]);
     const input = {
@@ -601,7 +617,7 @@ describePostgres("replanning transaction ordering", () => {
   it.each(["completion", "replanning"] as const)(
     "a coordinator todo keeps the first committed writer when %s wins the task lock",
     async (first) => {
-      const seeder = await env.session(`todo race seeder ${first}`);
+      const seeder = await caseSession(`todo race seeder ${first}`);
       const s = await scaffoldTask(seeder.db, { taskStatus: "planning", coordinatorState: "idle" });
       const planId = ulid();
       await installExactCurrentPlanSnapshot(seeder.db, {
@@ -625,9 +641,9 @@ describePostgres("replanning transaction ordering", () => {
         targetAgentId: s.coordinator.id,
         createdByAgentId: s.coordinator.id,
       });
-      const holder = await env.session(`todo race holder ${first}`);
-      const completer = await env.session(`todo race completer ${first}`);
-      const replanner = await env.session(`todo race replanner ${first}`);
+      const holder = await caseSession(`todo race holder ${first}`);
+      const completer = await caseSession(`todo race completer ${first}`);
+      const replanner = await caseSession(`todo race replanner ${first}`);
       await holder.query("BEGIN");
       await holder.query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE", [s.taskId]);
       const complete = () =>
@@ -686,7 +702,7 @@ describePostgres("replanning transaction ordering", () => {
   it.each(["accept", "replan"] as const)(
     "serializes review replanning when %s wins",
     async (first) => {
-      const seed = await env.session(`review seed ${first}`);
+      const seed = await caseSession(`review seed ${first}`);
       const s = await scaffoldTask(seed.db, {
         taskStatus: "planning",
         coordinatorState: "idle",
@@ -711,9 +727,9 @@ describePostgres("replanning transaction ordering", () => {
         request: { commandId: ulid(), summary: "Review evidence", include: [] },
         repository: null,
       });
-      const holder = await env.session(`review holder ${first}`);
-      const accepter = await env.session(`review accept ${first}`);
-      const replanner = await env.session(`review replan ${first}`);
+      const holder = await caseSession(`review holder ${first}`);
+      const accepter = await caseSession(`review accept ${first}`);
+      const replanner = await caseSession(`review replan ${first}`);
       await holder.query("BEGIN");
       await holder.query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE", [s.taskId]);
       const accept = () =>
@@ -763,7 +779,7 @@ describePostgres("replanning transaction ordering", () => {
   it.each(["answer", "replan"] as const)(
     "preserves the first user-question writer when %s wins",
     async (first) => {
-      const seed = await env.session(`question seed ${first}`);
+      const seed = await caseSession(`question seed ${first}`);
       const s = await scaffoldTask(seed.db, {
         taskStatus: "planning",
         coordinatorState: "idle",
@@ -790,9 +806,9 @@ describePostgres("replanning transaction ordering", () => {
           expectedRevision: state.revision,
         },
       } satisfies BrowserQuestionCommand;
-      const holder = await env.session(`question holder ${first}`);
-      const answerer = await env.session(`question answer ${first}`);
-      const replanner = await env.session(`question replan ${first}`);
+      const holder = await caseSession(`question holder ${first}`);
+      const answerer = await caseSession(`question answer ${first}`);
+      const replanner = await caseSession(`question replan ${first}`);
       await holder.query("BEGIN");
       await holder.query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE", [s.taskId]);
       const answer = () =>

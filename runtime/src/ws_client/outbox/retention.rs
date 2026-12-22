@@ -13,6 +13,10 @@ pub(crate) struct SessionLocator {
     pub git: bool,
     pub cwd: Option<DurableRelativePath>,
     pub rollout: Option<DurableRelativePath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub execution: Option<SessionExecution>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -60,7 +64,8 @@ pub(crate) fn eligible(r: &ExitedAgentRecord) -> bool {
 
 #[derive(Default, Debug)]
 pub(super) struct Sidecars {
-    sessions: BTreeMap<String, SessionLocator>,
+    pub(super) sessions: BTreeMap<String, SessionLocator>,
+    pub(super) session_journal: session::SessionJournal,
     cleanups: HashMap<Uuid, Reconciliation>,
 }
 impl Sidecars {
@@ -75,6 +80,9 @@ impl Sidecars {
         }
     }
     pub(super) fn load(&mut self, dir: &OwnedFd, name: &str) -> io::Result<bool> {
+        if self.session_journal.load(dir, name)? {
+            return Ok(true);
+        }
         if !name.starts_with(PREFIX) {
             return Ok(false);
         }
@@ -102,9 +110,90 @@ pub(crate) enum RetainedItem {
     Locator(SessionLocator),
 }
 impl DurableSignalOutbox {
+    pub(super) fn preserve_review_facts(&mut self, id: &str) -> io::Result<()> {
+        let journal = &self.exited.sidecars.session_journal;
+        if !journal.has_review(id) {
+            return Ok(());
+        }
+        let Some(execution) = journal.execution(id) else {
+            return Ok(());
+        };
+        let key = (
+            id.to_owned(),
+            Some(execution.key.generation),
+            Some(execution.key.incarnation),
+        );
+        if let Some(record) = self.exited.records.get(&key) {
+            if record.live_session_facts.session_id.is_some() {
+                self.write_exact_locator(Some(record.clone()), execution.clone())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn write_exact_locator(
+        &mut self,
+        record: Option<ExitedAgentRecord>,
+        execution: SessionExecution,
+    ) -> io::Result<()> {
+        let rank = (
+            execution.key.generation,
+            record.as_ref().and_then(|r| r.ordinal).unwrap_or(0),
+        );
+        let revision = record
+            .as_ref()
+            .and_then(|r| r.signal_id)
+            .unwrap_or(execution.key.incarnation);
+        if let Some(old) = self.exited.sidecars.sessions.get(&execution.key.agent_id) {
+            if (old.generation, old.ordinal) > rank {
+                return Err(redacted_error("newer session locator already exists"));
+            }
+            if (old.generation, old.ordinal) == rank && old.execution.is_some() {
+                return if old.execution.as_ref() == Some(&execution) {
+                    Ok(())
+                } else {
+                    Err(redacted_error("conflicting exact session locator"))
+                };
+            }
+        }
+        self.write_sidecar(Sidecar::Session(SessionLocator {
+            agent_id: execution.key.agent_id.clone(),
+            revision,
+            generation: rank.0,
+            ordinal: rank.1,
+            git: execution.repo.is_some(),
+            cwd: record.as_ref().and_then(|r| r.worktree.clone()),
+            session_id: record
+                .as_ref()
+                .and_then(|r| r.live_session_facts.session_id.clone()),
+            rollout: record.and_then(|r| r.live_session_facts.codex_rollout),
+            execution: Some(execution),
+        }))
+    }
+
     pub(super) fn preserve_deleted_session(&mut self, r: &ExitedAgentRecord) -> io::Result<()> {
         if r.phase != ExitedAgentPhase::Deleted {
             return Ok(());
+        }
+        if r.review_reservation && r.live_session_facts.session_id.is_none() {
+            return Ok(());
+        }
+        // A cleanup can belong to a later reservation that never recorded
+        // a cwd. Its exit rank must not displace the actual session locator.
+        if let Some(execution) = self.exited.sidecars.session_journal.execution(&r.agent_id) {
+            if (
+                Some(execution.key.generation),
+                Some(execution.key.incarnation),
+            ) != (r.execution_generation, r.spawn_incarnation_id)
+                && self
+                    .exited
+                    .sidecars
+                    .sessions
+                    .get(&r.agent_id)
+                    .is_some_and(|l| l.execution.as_ref() == Some(execution))
+            {
+                return Ok(());
+            }
         }
         // An older kept exit can be reconciled after this row is gone, even
         // if its ACK/service cleanup and the first locator write are still pending.
@@ -124,6 +213,9 @@ impl DurableSignalOutbox {
         Ok(())
     }
     fn preserve_session(&mut self, r: &ExitedAgentRecord) -> io::Result<()> {
+        if r.review_reservation && r.live_session_facts.session_id.is_none() {
+            return Ok(());
+        }
         let rank = exit_rank(r);
         if !self
             .exited
@@ -148,6 +240,17 @@ impl DurableSignalOutbox {
                 git: r.bare_repo.is_some(),
                 cwd: r.worktree.clone(),
                 rollout: r.live_session_facts.codex_rollout.clone(),
+                session_id: r.live_session_facts.session_id.clone(),
+                execution: self
+                    .exited
+                    .sidecars
+                    .session_journal
+                    .execution(&r.agent_id)
+                    .filter(|e| {
+                        Some(e.key.generation) == r.execution_generation
+                            && Some(e.key.incarnation) == r.spawn_incarnation_id
+                    })
+                    .cloned(),
             }))?;
         }
         Ok(())
@@ -158,6 +261,20 @@ impl DurableSignalOutbox {
         self.exited.sidecars.insert(c);
         Ok(())
     }
+    pub(super) fn retire_session_locator(&mut self, agent: &str, expected: Uuid) -> io::Result<()> {
+        if let Some(l) = self
+            .exited
+            .sidecars
+            .sessions
+            .get(agent)
+            .filter(|l| l.revision == expected)
+            .cloned()
+        {
+            self.unlink_sidecar(Sidecar::Session(l))?;
+        }
+        Ok(())
+    }
+
     fn unlink_sidecar(&mut self, c: Sidecar) -> io::Result<()> {
         match unlink_name(&self.dir, c.name()) {
             Ok(()) => {}
@@ -258,6 +375,17 @@ impl DurableSignalStore {
                     .exited
                     .retained
                     .range((Excluded(after), Unbounded))
+                    .filter(|(_, key)| {
+                        let record = &o.exited.records[*key];
+                        // An admitted retirement owns its replay address
+                        // even after the physical proof has been consumed.
+                        o.exited
+                            .sidecars
+                            .cleanups
+                            .contains_key(&record.signal_id.unwrap())
+                            || !record.review_reservation
+                            || o.exited.sidecars.session_journal.owns_review(record)
+                    })
                     .take(size + 1 - page.len())
                 {
                     let r = &o.exited.records[key];
@@ -294,6 +422,13 @@ impl DurableSignalStore {
             .await
             .map_err(|_| redacted_error("retained lookup failed"))
     }
+    pub(crate) async fn retirement_started(&self, entry: RetainedEntry) -> io::Result<bool> {
+        self.writer
+            .run(move |o| o.exited.sidecars.cleanups.contains_key(&revision(&entry)))
+            .await
+            .map_err(|_| redacted_error("retirement lookup failed"))
+    }
+
     pub(crate) async fn advance_retirement(
         &self,
         entry: RetainedEntry,
@@ -375,6 +510,17 @@ impl DurableSignalStore {
             .await
             .map_err(|_| redacted_error("retained retirement failed"))?
     }
+    pub(crate) async fn persist_exact_session_locator(
+        &self,
+        record: Option<ExitedAgentRecord>,
+        execution: SessionExecution,
+    ) -> io::Result<()> {
+        self.writer
+            .run(move |o| o.write_exact_locator(record, execution))
+            .await
+            .map_err(|_| redacted_error("exact session locator persistence failed"))?
+    }
+
     pub(crate) async fn session_locator(&self, id: String) -> io::Result<Option<SessionLocator>> {
         self.writer
             .run(move |o| o.exited.sidecars.sessions.get(&id).cloned())
@@ -383,19 +529,7 @@ impl DurableSignalStore {
     }
     pub(crate) async fn retire_locator(&self, id: String, expected: Uuid) -> io::Result<()> {
         self.writer
-            .run(move |o| {
-                if let Some(l) = o
-                    .exited
-                    .sidecars
-                    .sessions
-                    .get(&id)
-                    .filter(|l| l.revision == expected)
-                    .cloned()
-                {
-                    o.unlink_sidecar(Sidecar::Session(l))?
-                }
-                Ok(())
-            })
+            .run(move |o| o.retire_session_locator(&id, expected))
             .await
             .map_err(|_| redacted_error("session locator retirement failed"))?
     }

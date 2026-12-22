@@ -1,8 +1,11 @@
 import type { AppDb } from "@/server/db/client";
 import type { CollaboratorPermission, MemberAccessLevel } from "@/server/git/provider-types";
-import type { ForgeFrozenAuthority, ForgeRuntimeOperations } from "./contracts";
+import type { ForgeRoutingAuthority, ForgeRuntimeOperations } from "./contracts";
 
 export interface ForgeRoutingClient {
+  getCommentTarget?(
+    input: ForgeRuntimeOperations["getCommentTarget"]["input"],
+  ): Promise<ForgeRuntimeOperations["getCommentTarget"]["result"]>;
   getPullRequestTarget(
     input: ForgeRuntimeOperations["getPullRequestTarget"]["input"],
   ): Promise<ForgeRuntimeOperations["getPullRequestTarget"]["result"]>;
@@ -24,6 +27,6 @@ export interface ForgeRoutingClient {
 }
 export type ForgeRoutingClientFactory = (
   db: AppDb,
-  frozen: ForgeFrozenAuthority,
+  frozen: ForgeRoutingAuthority,
   options?: { projectId?: string; signal?: AbortSignal },
 ) => Promise<ForgeRoutingClient>;

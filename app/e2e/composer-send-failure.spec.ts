@@ -190,11 +190,10 @@ test.describe("Composer command recovery", () => {
         await fixture.openTask(page, taskId);
       } else {
         taskId = (await fixture.createTask()).task.id;
-        const docs = await fixture.client.project.createForAccount.mutate({
+        const docs = await fixture.client.projectRemotes.createForAccount.mutate({
           accountId: fixture.user.organizationId,
           slug: `outbox-docs-${Date.now()}`,
         });
-        if (!docs) throw new Error("Document project missing");
         await fixture.client.document.createKind.mutate({
           projectId: docs.id,
           name: "retry-guide",

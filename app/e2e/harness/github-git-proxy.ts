@@ -2,7 +2,7 @@ import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { createServer as createHttpServer } from "node:http";
+import { createServer as createHttpServer, get as httpGet } from "node:http";
 import { createServer as createHttpsServer, request as httpsRequest } from "node:https";
 import { connect } from "node:net";
 import type { Duplex } from "node:stream";
@@ -15,12 +15,42 @@ export async function startGithubGitProxy() {
   const directory = mkdtempSync(path.join(tmpdir(), "unc-e2e-github-git-"));
   const tls = createLoopbackTlsCertificate(caDirectory, directory, Date.now(), "github.com");
   const ca = readFileSync(path.join(caDirectory, "ca-cert.pem"));
+  const apiRoutes = new Map<string, URL>();
   const repositories = new Map<string, URL>();
   const sockets = new Set<Duplex>();
   const failures: string[] = [];
   const requests: { path: string; method: string; status: number }[] = [];
   const secure = createHttpsServer(tls, (request, response) => {
     const incoming = new URL(request.url ?? "/", "https://github.com");
+    // Git verifies the canonical repository through REST before transfer.
+    // Forward only the bound identity path, without forwarding credentials.
+    if (request.headers.host === "api.github.com") {
+      // The runtime percent-encodes punctuation within each path segment.
+      const route = apiRoutes.get(
+        incoming.pathname.replace(/%([a-f0-9]{2})/gi, (encoded: string, hex: string) => {
+          const character = String.fromCharCode(parseInt(hex, 16));
+          return /^[a-z0-9._~-]$/i.test(character) ? character : encoded;
+        }),
+      );
+      if (
+        !route ||
+        request.method !== "GET" ||
+        incoming.search ||
+        (request.headers.authorization !== "Bearer e2e-fixture-token-not-a-credential" &&
+          request.headers.authorization !== "Bearer e2e-github-writer-token")
+      ) {
+        response.writeHead(403).end();
+        return;
+      }
+      httpGet(route, (upstream) => {
+        response.writeHead(upstream.statusCode ?? 502, upstream.headers);
+        upstream.pipe(response);
+      }).on("error", () => {
+        failures.push("Repository identity request failed");
+        response.writeHead(502).end();
+      });
+      return;
+    }
     const repository = [...repositories].find(([prefix]) =>
       incoming.pathname.startsWith(`${prefix}/`),
     );
@@ -87,7 +117,7 @@ export async function startGithubGitProxy() {
     response.end();
   });
   proxy.on("connect", (request, client, head) => {
-    if (request.url !== "github.com:443") {
+    if (request.url !== "github.com:443" && request.url !== "api.github.com:443") {
       client.end("HTTP/1.1 403 Forbidden\r\n\r\n");
       return;
     }
@@ -118,7 +148,7 @@ export async function startGithubGitProxy() {
   return {
     url: `http://127.0.0.1:${String(address.port)}`,
     requests,
-    bindRepository(canonical: string, local: string) {
+    bindRepository(canonical: string, local: string, apiOrigin?: string) {
       const source = new URL(canonical);
       const target = new URL(local);
       if (
@@ -140,6 +170,18 @@ export async function startGithubGitProxy() {
       const existing = repositories.get(source.pathname);
       if (existing && existing.href !== target.href)
         throw new Error("Fixture repository binding is immutable");
+      if (apiOrigin) {
+        const route = new URL("/repos" + source.pathname, apiOrigin);
+        if (
+          route.protocol !== "http:" ||
+          route.hostname !== "127.0.0.1" ||
+          route.username ||
+          route.password ||
+          (apiRoutes.has(route.pathname) && apiRoutes.get(route.pathname)?.href !== route.href)
+        )
+          throw new Error("Expected an immutable loopback Forge API binding");
+        apiRoutes.set(route.pathname, route);
+      }
       repositories.set(source.pathname, target);
       repositories.set(`${source.pathname}.git`, new URL(`${local}.git`));
     },

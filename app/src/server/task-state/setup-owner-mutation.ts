@@ -1,3 +1,10 @@
+import {
+  revokeGoalBaseProvisionIntent,
+  saveGoalBaseProvisionIntent,
+  type GoalBaseProvisionRequest,
+} from "./goal-base-provision-intent";
+import { setupRepositoryPatch } from "@/server/git/task-repository";
+import { lockNormalTaskCreation } from "@/server/db/normal-work-authority";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { and, eq, sql } from "drizzle-orm";
 
@@ -24,6 +31,7 @@ type SetupTaskPatch = Partial<
     | "brief"
     | "content"
     | "baseBranch"
+    | "remoteId"
     | "executionPolicy"
     | "requirePlanApproval"
     | "deliveryCode"
@@ -36,6 +44,8 @@ type SetupTaskPatch = Partial<
 >;
 
 export interface SetupTaskMutationHooks {
+  /** Internal explicit confirmation; omitted by public setup requests. */
+  goalBaseProvision?: { actor: { userId: string }; request: GoalBaseProvisionRequest };
   /** Root preparation precedes the entity/card and task owners. */
   rootPrelock?: (tx: Tx) => Promise<void>;
   afterEligibility?: () => void | Promise<void>;
@@ -81,9 +91,10 @@ export interface SetupTaskEditInput {
   content?: string;
   deliverable?: TaskDeliverable;
   baseBranch?: string;
+  remoteId?: string;
+  expectedCardChangeSeq?: number;
   requireSetup?: boolean;
   requireBrief?: boolean;
-  projectSupportsDeliverable: (deliverable: TaskDeliverable) => boolean;
 }
 
 function exactPatchConditions(task: TaskRow, patch: SetupTaskPatch) {
@@ -97,6 +108,8 @@ function exactPatchConditions(task: TaskRow, patch: SetupTaskPatch) {
   if (patch.content !== undefined) {
     conditions.push(sql`${tasks.content} IS NOT DISTINCT FROM ${task.content}`);
   }
+  if (patch.remoteId !== undefined)
+    conditions.push(sql`${tasks.remoteId} IS NOT DISTINCT FROM ${task.remoteId}`);
   if (patch.baseBranch !== undefined) {
     conditions.push(sql`${tasks.baseBranch} IS NOT DISTINCT FROM ${task.baseBranch}`);
   }
@@ -163,25 +176,48 @@ async function writeExactTaskPatch(tx: Tx, task: TaskRow, patch: SetupTaskPatch)
   return projected ?? updated;
 }
 
+export function canEditSetupDeliverable(task: TaskRow, deliverable: TaskDeliverable) {
+  return (
+    task.goalTaskId === null &&
+    ((task.kind === "regular" && !isProviderConversationTask(task)) ||
+      (task.kind === "goal" && task.parentTaskId !== null && deliverable === "code"))
+  );
+}
+
 export async function commitSetupTaskEdit(
   db: AppDb,
   input: SetupTaskEditInput,
   hooks: SetupTaskMutationHooks = {},
 ): Promise<TaskRow> {
-  const editsSetupOnlyFields =
-    input.brief !== undefined ||
-    input.content !== undefined ||
+  return (await commitSetupTaskEditReport(db, input, hooks)).task;
+}
+
+/** `commitSetupTaskEdit`, also reporting whether the edit changed the task's remote or branch. */
+export async function commitSetupTaskEditReport(
+  db: AppDb,
+  input: SetupTaskEditInput,
+  hooks: SetupTaskMutationHooks = {},
+): Promise<{ task: TaskRow; pairChanged: boolean }> {
+  const editsRepository =
     input.baseBranch !== undefined ||
+    input.remoteId !== undefined ||
     input.deliverable !== undefined;
+  const editsSetupOnlyFields =
+    input.brief !== undefined || input.content !== undefined || editsRepository;
   const boundary = productionTaskEntityMutationBoundary(db);
   const settlement = await boundary.settleForPublication(
     db.transaction(async (tx) => {
       await hooks.rootPrelock?.(tx);
+      if (editsRepository || hooks.goalBaseProvision)
+        await lockNormalTaskCreation(tx, input.projectId);
       return boundary.mutateInTransaction(tx, input.taskId, async (ownerTx) => {
         const task = await lockAuthoritativeTask(ownerTx, {
           projectId: input.projectId,
           taskId: input.taskId,
-          requireSetup: input.requireSetup ?? editsSetupOnlyFields,
+          requireSetup:
+            editsRepository ||
+            !!hooks.goalBaseProvision ||
+            (input.requireSetup ?? editsSetupOnlyFields),
         });
         if (input.requireBrief && !task.brief) {
           throw new SetupTaskMutationRejectedError(
@@ -189,30 +225,20 @@ export async function commitSetupTaskEdit(
             "task has no brief — fill_task_details is only for brief-created tasks",
           );
         }
-        if (
-          input.deliverable !== undefined &&
-          (task.kind !== "regular" ||
-            task.goalTaskId !== null ||
-            isProviderConversationTask(task)) &&
-          !(
-            task.kind === "goal" &&
-            task.parentTaskId !== null &&
-            task.goalTaskId === null &&
-            input.deliverable === "code"
-          )
-        ) {
+        if (input.deliverable !== undefined && !canEditSetupDeliverable(task, input.deliverable)) {
           throw new SetupTaskMutationRejectedError(
             "invalid_edit",
             "Can only edit the product of ordinary regular tasks",
           );
         }
         if (
-          input.deliverable !== undefined &&
-          !input.projectSupportsDeliverable(input.deliverable)
+          task.codeTarget &&
+          input.baseBranch !== undefined &&
+          input.baseBranch.trim() !== task.codeTarget.baseBranch
         ) {
           throw new SetupTaskMutationRejectedError(
-            "invalid_edit",
-            "Code tasks require a project with a repository",
+            "immutable_code_target",
+            `Task ${String(task.number)} follows PR branch ${task.codeTarget.branch}, so its base branch stays ${task.codeTarget.baseBranch}`,
           );
         }
         if (task.goalTaskId !== null && input.baseBranch !== undefined) {
@@ -253,31 +279,67 @@ export async function commitSetupTaskEdit(
             patch.baseBranch = null;
           }
         }
-        Object.assign(patch, childStartDemandPatch(task, patch.userManaged));
+        const demand = childStartDemandPatch(task, patch.userManaged);
+        // Switching a parent-managed scratch child to Code withdraws its routed
+        // start in this mutation. Check the first pin against that same demand.
+        const pair = editsRepository
+          ? await setupRepositoryPatch(
+              ownerTx,
+              demand.autoStartRequestedAt === null &&
+                task.remoteId === null &&
+                task.baseBranch === null &&
+                task.deliveryCode === "not_required"
+                ? { ...task, autoStartRequestedAt: null }
+                : task,
+              input,
+              input.deliverable === undefined
+                ? task.deliveryCode
+                : input.deliverable === "code"
+                  ? "required"
+                  : "not_required",
+            )
+          : null;
+        if (pair) Object.assign(patch, pair);
+        Object.assign(patch, demand);
         if (task.codeTarget) {
-          if (
-            input.baseBranch !== undefined &&
-            input.baseBranch.trim() !== task.codeTarget.baseBranch
-          ) {
-            throw new SetupTaskMutationRejectedError(
-              "immutable_code_target",
-              `Task ${String(task.number)} follows PR branch ${task.codeTarget.branch}, so its base branch stays ${task.codeTarget.baseBranch}`,
-            );
-          }
           if (
             (patch.baseBranch === undefined ? task.baseBranch : patch.baseBranch) !==
             task.codeTarget.baseBranch
           )
             patch.baseBranch = task.codeTarget.baseBranch;
         }
+        async function saveProvision(next: TaskRow) {
+          if (hooks.goalBaseProvision) {
+            const { actor, request } = hooks.goalBaseProvision;
+            await saveGoalBaseProvisionIntent(ownerTx, next, actor, request);
+          } else if (
+            task.kind === "goal" &&
+            (task.remoteId !== next.remoteId ||
+              task.baseBranch !== next.baseBranch ||
+              task.deliveryCode !== next.deliveryCode)
+          ) {
+            await revokeGoalBaseProvisionIntent(ownerTx, task.id);
+          }
+        }
         if (Object.keys(patch).length === 0) {
+          await saveProvision(task);
           await hooks.beforeCommit?.(ownerTx, task, task);
-          return { value: { task, changed: false }, sources: [] };
+          const changed = !!hooks.goalBaseProvision;
+          return {
+            value: { task, changed, pairChanged: false },
+            sources: changed ? ["tasks"] : [],
+          };
         }
         const updated = await writeExactTaskPatch(ownerTx, task, patch);
+        await saveProvision(updated);
         await hooks.beforeCommit?.(ownerTx, updated, task);
         return {
-          value: { task: updated, changed: true },
+          value: {
+            task: updated,
+            changed: true,
+            pairChanged:
+              updated.remoteId !== task.remoteId || updated.baseBranch !== task.baseBranch,
+          },
           sources: ["tasks"],
         };
       });
@@ -292,5 +354,5 @@ export async function commitSetupTaskEdit(
       settlement,
     });
   }
-  return settlement.value.task;
+  return { task: settlement.value.task, pairChanged: settlement.value.pairChanged };
 }

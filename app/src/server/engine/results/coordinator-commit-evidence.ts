@@ -68,25 +68,29 @@ export async function hasCoordinatorCommitEvidence(
   input: CoordinatorBranch,
 ): Promise<boolean> {
   const [row] = await db
-    .select({
-      artifact: sql<boolean>`exists (${db
-        .select({ id: artifacts.id })
-        .from(artifacts)
-        .where(
-          and(
-            eq(artifacts.taskId, input.taskId),
-            eq(artifacts.agentId, input.agentId),
-            eq(artifacts.type, "commit"),
-            sql`${artifacts.refData}->>'branch' = ${input.branch}`,
-          ),
-        )})`,
-      observed: sql<boolean>`coalesce((select nullif(${events.payload}->>'sha', '') is not null
+    .select(coordinatorCommitEvidenceSelection(db, input))
+    .from(sql`(select 1) as evidence`);
+  return row?.artifact === true || row?.observed === true;
+}
+
+export function coordinatorCommitEvidenceSelection(db: Db, input: CoordinatorBranch) {
+  return {
+    artifact: sql<boolean>`exists (${db
+      .select({ id: artifacts.id })
+      .from(artifacts)
+      .where(
+        and(
+          eq(artifacts.taskId, input.taskId),
+          eq(artifacts.agentId, input.agentId),
+          eq(artifacts.type, "commit"),
+          sql`${artifacts.refData}->>'branch' = ${input.branch}`,
+        ),
+      )})`,
+    observed: sql<boolean>`coalesce((select nullif(${events.payload}->>'sha', '') is not null
       from ${events} where ${events.taskId} = ${input.taskId}
         and ${events.agentId} = ${input.agentId} and ${events.eventType} = 'CommitDetected'
         and ${events.payload}->>'branch' = ${input.branch}
         and ${events.payload}->>'streamObsoleteReason' is null
       order by ${events.createdAt} desc, ${events.id} desc limit 1), false)`,
-    })
-    .from(sql`(select 1) as evidence`);
-  return row?.artifact === true || row?.observed === true;
+  };
 }

@@ -1,3 +1,12 @@
+import { prepareExecutionFetchCredential } from "@/server/git/remote-credentials";
+import { goalChildLineageDispatchOwner } from "./goal-child-lineage-dispatch";
+import {
+  assertPinnedRepositoryReady,
+  pinnedRepositoryMatchesSnapshot,
+  readTaskExecutionRepository,
+  selectTaskRepository,
+  TaskRepositoryUnavailable,
+} from "@/server/git/task-repository";
 import { armPrCleanup } from "@/server/engine/results/pr-cleanup";
 import { recordWorktreeStatusFailure } from "@/server/engine/chat-failure-events";
 import {
@@ -31,15 +40,13 @@ import {
   worktreeStatusCommand,
 } from "@/server/runtime/commands";
 import { isMcpToolError } from "@/server/engine/mcp-tool-error";
-import {
-  projectRepoSelection,
-  codeDeliverableNotReady,
-  requireRepo,
-  supportsTaskDeliverable,
-} from "@/server/engine/repo";
 import { runAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
 import { armTaskDataRetention } from "@/server/scheduler/due-work-producers";
-import { resolveRepoRuntimeTarget, sendRepoRuntimeCommand } from "@/server/engine/repo-runtime";
+import { resolveGoalChildLineageRoute, sendRepoRuntimeCommand } from "@/server/engine/repo-runtime";
+import {
+  executionGitRepository,
+  sameVerifiedGitRepository,
+} from "@/server/git/verified-repository-owner";
 import {
   collectNotificationPublicationKeys,
   raiseNotification,
@@ -61,7 +68,6 @@ import type { AppDb } from "@/server/db/client";
 import {
   agents,
   plans,
-  projects,
   events,
   resultItems,
   resultAttempts,
@@ -171,7 +177,6 @@ import {
   assertGoalChildResultReviewAuthority,
   findGoalCompletionReviewReplay,
   goalCompletionReviewRequestHash,
-  preflightGoalChildResultAcceptance,
   requestGoalChildResultChanges,
   reserveGoalCompletionReviewCommand,
   GOAL_CHILD_RESULT_ATTEMPT_CAP,
@@ -761,19 +766,6 @@ export async function mcpCreateGoalChild(
   }
 
   const goal = await loadGoalTask(db, goalTaskId);
-  const projectRows = await db
-    .select(projectRepoSelection())
-    .from(projects)
-    .where(eq(projects.id, session.projectId))
-    .limit(1);
-  const project = projectRows[0];
-  if (!project) throw new McpToolError("project not found");
-  const notReady = await codeDeliverableNotReady(db, project, "code");
-  if (notReady) throw new McpToolError(notReady.message);
-  if (!supportsTaskDeliverable(project, "code")) {
-    throw new McpToolError("Goal children require a project with a repository");
-  }
-
   // Plan gate — the goalie must have set the goal target before spinning up
   // children. Target = goal content populated (via fill_task_details) and, when
   // the goal requires plan approval, an approved goal plan.
@@ -910,6 +902,7 @@ export async function mcpCreateGoalChild(
           executionGeneration: agents.executionGeneration,
           branchName: agents.branchName,
           runtimeId: agents.runtimeId,
+          executionRepo: agents.executionRepo,
         })
         .from(agents)
         .where(eq(agents.id, session.agentId))
@@ -936,6 +929,15 @@ export async function mcpCreateGoalChild(
       ) {
         throw new McpToolError("goalie session is no longer authoritative");
       }
+      const selected = await readTaskExecutionRepository(tx, lockedGoal);
+      if (
+        selected.kind !== "pinned" ||
+        !lockedGoalie.executionRepo ||
+        lockedGoalie.executionRepo.readOnly ||
+        !pinnedRepositoryMatchesSnapshot(selected, lockedGoalie.executionRepo)
+      )
+        throw new TaskRepositoryUnavailable();
+      await assertPinnedRepositoryReady(tx, selected);
       if (replacementSource !== null && normalizedFromResult !== undefined) {
         const [lockedSource] = await tx
           .select()
@@ -956,6 +958,8 @@ export async function mcpCreateGoalChild(
         if (
           lockedSource?.projectId !== session.projectId ||
           lockedSource.goalTaskId !== goalTaskId ||
+          lockedSource.remoteId !== lockedGoal.remoteId ||
+          (lockedGoal.remoteId !== null && lockedSource.baseBranch !== lockedGoalie.branchName) ||
           lockedSource.relatedTaskId !== goalTaskId
         ) {
           throw new McpToolError(`create_child_source_not_direct_child:${normalizedFromResult}`);
@@ -1187,6 +1191,7 @@ export async function mcpCreateGoalChild(
         title: input.title,
         content,
         brief,
+        remoteId: lockedGoal.remoteId,
         baseBranch: lockedGoalie.branchName,
         workerAgentOverrides: childWorkerOverrides,
         createdBy: lockedGoal.createdBy,
@@ -1648,6 +1653,7 @@ export async function mcpCancelGoalChild(
       for (const agent of childAgents) {
         const mustStop = agent.state !== "unknown" || agent.pid !== null;
         if (agent.worktreePath === "" && !mustStop) continue;
+        const repository = executionGitRepository(agent.executionRepo);
         const armed = await armOriginKeyEffects(
           tx,
           {
@@ -1667,6 +1673,7 @@ export async function mcpCancelGoalChild(
                 runtimeId: agent.runtimeId,
                 executionGeneration: agent.executionGeneration,
                 spawnIncarnationId: agent.turnIncarnationId,
+                ...(repository === null ? {} : { repository }),
                 archiveRetirement: {
                   goalTaskId,
                   commandId,
@@ -1829,6 +1836,7 @@ export async function mcpPromoteTaskToBacklog(
     );
   }
   await withNotificationPublicationTransaction(db, async (tx) => {
+    await lockNormalTaskCreation(tx, session.projectId);
     const authority = await lockParentCommandAuthority(tx, session, goalTaskId);
     const [locked] = await tx
       .select()
@@ -1855,11 +1863,17 @@ export async function mcpPromoteTaskToBacklog(
     ) {
       throw new McpToolError("task ownership changed before promotion");
     }
+    let detachedBase = {};
+    if (locked.goalTaskId) {
+      if (locked.remoteId !== authority.goal.remoteId) throw new TaskRepositoryUnavailable();
+      detachedBase = await selectTaskRepository(tx, { ...locked, baseBranch: null }, true);
+    }
     await tx
       .update(tasks)
       .set({
         promotedToBacklogAt: new Date(),
         relatedTaskId: goalTaskId,
+        ...detachedBase,
         goalTaskId: null,
         parentTaskId: null,
         autoStartRequestedAt: null,
@@ -2090,6 +2104,7 @@ async function verifyGoalChildLineage(
         executionGeneration: agents.executionGeneration,
         spawnIncarnationId: agents.turnIncarnationId,
         state: agents.state,
+        executionRepo: agents.executionRepo,
       })
       .from(agents)
       .where(eq(agents.id, session.agentId))
@@ -2169,36 +2184,46 @@ async function verifyGoalChildLineage(
     // required to carry exactly that commit.
     const childHead = frozen.headSha;
     await assertGoalChildResultReviewAuthority(db, reviewAuthority);
-    const [project] = await db
-      .select(projectRepoSelection())
-      .from(projects)
-      .where(eq(projects.id, session.projectId))
-      .limit(1);
-    if (!project) throw new McpToolError("goal repository is unavailable");
-    const repo = requireRepo(project);
-    const [goalTask] = await db
-      .select()
-      .from(tasks)
-      .where(eq(tasks.id, session.scopeTaskId))
-      .limit(1);
-    if (!goalTask) throw new McpToolError("goal repository owner is unavailable");
-    const resolution = await resolveRepoRuntimeTarget(db, goalTask, {
-      id: session.agentId,
-      taskId: goalie.taskId,
-      runtimeId: goalie.runtimeId,
-    });
+    const repository = executionGitRepository(goalie.executionRepo);
+    const childRepository = executionGitRepository(childCoordinator.executionRepo);
+    if (!repository || !childRepository || !sameVerifiedGitRepository(repository, childRepository))
+      throw new McpToolError("goal and child repository ownership could not be verified");
+    const resolution = await resolveGoalChildLineageRoute(
+      db,
+      session.scopeTaskId,
+      goalie.runtimeId,
+      goalie.executionRepo,
+    );
+    if (resolution.outcome === "owner-unavailable")
+      throw new McpToolError("goal repository owner is unavailable");
+    if (resolution.outcome === "invalid-pin")
+      throw new McpToolError("goal worktree repository pin could not be verified", {
+        cause: resolution.cause,
+      });
     if (resolution.outcome !== "available") throw new McpToolError(resolution.reason);
+    const selected = resolution.pinned;
     const lineageAck = await sendRepoRuntimeCommand(
       db,
       resolution.target,
       inspectGitMergeCommand({
         agentId: String(session.agentId),
-        repoUrl: repo.repoUrl,
+        repoUrl: selected.repoUrl,
+        verifiedOwner: selected.verifiedOwner,
         submittedSha: frozen.headSha,
         mergeSha: suppliedMergeSha.trim(),
         canonicalBranchRef: `refs/heads/${goalie.branchName}`,
       }),
-      { timeoutMs: 5_000 },
+      {
+        timeoutMs: 5_000,
+        pinnedRepository: selected,
+        executionFetchCredential: await prepareExecutionFetchCredential(db, selected),
+        lockOwners: goalChildLineageDispatchOwner.bind({
+          review: reviewAuthority,
+          freeze: writerFreeze,
+          goalBranch: goalie.branchName,
+          headSha: frozen.headSha,
+        }),
+      },
     );
     const lineage = gitMergeLineageResultSchema.parse(lineageAck.result);
     const refusal = await goalMergeLineageRefusal(db, {
@@ -2338,14 +2363,6 @@ export async function mcpAcceptResult(
     if (safetyBlocker !== null) {
       throw new McpToolError(resultAssessmentSafetyMessage(safetyBlocker));
     }
-    await preflightGoalChildResultAcceptance(db, {
-      taskId: child.id,
-      resultId: attempt.resultId,
-      attemptId: attempt.attemptId,
-      goalTaskId,
-      goalieAgentId: session.agentId,
-      goalieProcess,
-    });
     const reserved = await reserveGoalCompletionReviewCommand(db, {
       taskId: child.id,
       resultId: attempt.resultId,
@@ -2374,7 +2391,9 @@ export async function mcpAcceptResult(
       ? hooks.freezeWriter(freezeInput)
       : freezeGoalChildWriter(db, freezeInput));
     await hooks?.beforeLineageIo?.();
-    await assertGoalChildResultReviewAuthority(db, reviewAuthority);
+    if (hooks?.verifyResultLineage) {
+      await assertGoalChildResultReviewAuthority(db, reviewAuthority);
+    }
     lineage = await (
       hooks?.verifyResultLineage ??
       ((verifyInput) =>

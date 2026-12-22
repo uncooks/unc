@@ -1,3 +1,4 @@
+import { PINNED_PR_PREFIX } from "@/server/engine/results/pinned-pr-key";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { forgeSelfOperations, gitPushRequests, integrationOutbox } from "@/server/db/schema";
@@ -18,7 +19,10 @@ export async function recordForgeSelfOperation(
 export const SELF_ACTIVITY_PUSH_WAIT_MS = 10 * 60 * 1000;
 
 /** Provider identities are not evidence: only exact operations suppress human activity. */
-export async function classifySelfActivity(tx: Tx, inbox: InboxOccurrence): Promise<boolean> {
+export async function classifySelfActivity(
+  tx: Tx,
+  inbox: Pick<InboxOccurrence, "accountId" | "provider" | "receivedAt" | "payload">,
+): Promise<boolean> {
   if (inbox.provider !== "github" && inbox.provider !== "gitlab") return false;
   const parsed = forgePayloadSchema.safeParse(inbox.payload);
   if (!parsed.success) return false;
@@ -109,6 +113,13 @@ export async function classifySelfActivity(tx: Tx, inbox: InboxOccurrence): Prom
                 AND coalesce(${forgeSelfOperations.prEvidence}->>'knownUnsent', 'false') <> 'true'
                 AND ${forgeSelfOperations.sha} = ${payload.headSha}
                 AND ${forgeSelfOperations.prEvidence}->>'baseBranch' = ${payload.baseBranch}
+                AND (coalesce(${forgeSelfOperations.ownerKey},'') NOT LIKE ${PINNED_PR_PREFIX + "%"} OR (
+                  ${forgeSelfOperations.prEvidence}->>'completedAt' IS NOT NULL
+                  AND ${forgeSelfOperations.prEvidence}->'request'->>'number' = ${String(payload.target.number)}
+                  AND ${forgeSelfOperations.prEvidence}->'request'->>'url' = ${payload.url}
+                  AND ${forgeSelfOperations.prEvidence}->'request'->>'sourceRepositoryId' = ${payload.headRepository?.id ?? null}
+                  AND ${forgeSelfOperations.prEvidence}->'request'->>'targetRepositoryId' = ${payload.repository.id}
+                ))
                 AND (${forgeSelfOperations.prEvidence}->'request' IS NULL
                   OR ${forgeSelfOperations.prEvidence}->'request'->>'number' = ${String(payload.target.number)}))`,
             )

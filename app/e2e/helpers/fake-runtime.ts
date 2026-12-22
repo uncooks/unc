@@ -83,6 +83,11 @@ import {
  * procedure. Widen it deliberately, per signal, rather than opening it up.
  */
 export type FakeRuntimeSignal =
+  | { type: "RepoFetchDue"; agentId: string }
+  | Omit<
+      Extract<RuntimeSignal, { type: "BranchStatus" }>,
+      "executionGeneration" | "spawnIncarnationId"
+    >
   | Extract<
       RuntimeSignal,
       {
@@ -139,6 +144,14 @@ export type FakeRuntimeSignal =
       exitReason: "clean" | "stopped" | "error";
     }
   | {
+      type: "CommitDetected";
+      agentId: string;
+      branch: string;
+      sha: string;
+      message: string;
+      changedFiles: [];
+    }
+  | {
       type: "WorktreeChanged";
       agentId: string;
       dirty: boolean;
@@ -188,7 +201,14 @@ export type FakeRuntimeSignal =
  *  an unordered copy is one no invalidation can ever admit. */
 type OrderedFakeRuntimeSignal = Extract<
   FakeRuntimeSignal,
-  { type: "AgentStateChanged" | "AgentSpawned" | "AgentExited" | "WorktreeChanged" }
+  {
+    type:
+      | "AgentStateChanged"
+      | "AgentSpawned"
+      | "AgentExited"
+      | "WorktreeChanged"
+      | "CommitDetected";
+  }
 >;
 
 interface FakeRuntimeAgentIdentity {
@@ -405,6 +425,7 @@ export async function connectFakeRuntime(
     name?: string;
     accountId?: string;
     created?: { id: string; apiKey: string };
+    activeAgents?: Extract<RuntimeSignal, { type: "ActiveAgents" }>["agents"];
     ackCommands?: boolean;
     capabilities?: string[];
     availableAdapters?: readonly RuntimeHandshakeAdapter[];
@@ -698,7 +719,7 @@ export async function connectFakeRuntime(
     clearTimeout(admissionTimer);
     ephemeral.privateKey.fill(0);
   }
-  const activeAgents: ActiveAgentSnapshotDigestInput[] = [];
+  const activeAgents: ActiveAgentSnapshotDigestInput[] = opts?.activeAgents ?? [];
   const snapshotOrder = { streamEpoch, stateSequenceHighWater: stateSequence };
   ws.send(
     JSON.stringify(
@@ -835,7 +856,10 @@ export async function connectFakeRuntime(
                 executionGeneration: identity?.executionGeneration,
                 spawnIncarnationId: identity?.spawnIncarnationId,
               }
-            : signal.type === "WorktreeChanged"
+            : signal.type === "WorktreeChanged" ||
+                signal.type === "CommitDetected" ||
+                signal.type === "BranchStatus" ||
+                signal.type === "RepoFetchDue"
               ? {
                   ...signal,
                   executionGeneration: identity?.executionGeneration,
@@ -853,7 +877,8 @@ export async function connectFakeRuntime(
         identified.type === "AgentStateChanged" ||
         identified.type === "AgentSpawned" ||
         identified.type === "AgentExited" ||
-        identified.type === "WorktreeChanged"
+        identified.type === "WorktreeChanged" ||
+        identified.type === "CommitDetected"
           ? nextOrderedSignal(identified)
           : identified;
       const parsed = runtimeSignalSchema.parse(ordered);

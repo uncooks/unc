@@ -4,7 +4,7 @@ import type { GitlabBotMembership, GitlabBotTokenKind } from "@/server/db/json-t
 import type { ResolvedGitCredential } from "@/server/git/credentials";
 import { GitProviderError } from "@/server/git/errors";
 import { createGitlabHostProvider } from "@/server/git/provider";
-import type { GitlabProjectsCursor } from "@/server/runtime/protocol";
+import type { GitlabProjectsCursor, RepositoryObservation } from "@/server/runtime/protocol";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { gitlabBotTokenKind } from "./config";
 
@@ -25,7 +25,17 @@ export interface GitlabBotProject {
 /** Host-scoped GitLab calls, run by a connected runtime. */
 export interface GitlabHostOps {
   identity(): Promise<GitlabBotIdentity>;
-  coverage(userId: string): Promise<{ memberships: GitlabBotMembership[] }>;
+  coverage(userId: string): Promise<
+    | {
+        memberships: GitlabBotMembership[];
+        writeEvidence?: { canPush: boolean; tokenExpiresAt: string | null };
+        repositoryObservations?: RepositoryObservation[];
+      }
+    | {
+        denied: "transient" | "unverified";
+        repositoryObservations: RepositoryObservation[];
+      }
+  >;
   projects(input: {
     coverage: { kind: "group" | "project"; path: string }[];
     cursor?: GitlabProjectsCursor | null;
@@ -57,7 +67,7 @@ export function gitlabHostOps(db: AppDbOrTx, input: GitlabHostOpsInput): GitlabH
   const provider = createGitlabHostProvider(db, input);
   return {
     identity: () => provider.gitlabBotIdentity(),
-    coverage: (userId) => provider.gitlabBotCoverage(userId),
+    coverage: (userId) => provider.gitlabBotCoverageResult(userId),
     projects: (request) => provider.gitlabBotProjects(request),
     lookup: (path) => provider.gitlabProjectLookup(path),
   };
@@ -89,14 +99,26 @@ export interface GitlabBotProbe {
   tokenKind: GitlabBotTokenKind;
   tokenExpiresAt: string | null;
   /** Every direct membership at any level, sorted by path. */
+  canPush?: boolean;
   namespaces: GitlabBotMembership[];
 }
 
 /** Identity, bot check, then direct memberships. Nothing is stored. */
-export async function probeGitlabBot(ops: GitlabHostOps): Promise<GitlabBotProbe> {
+export async function probeGitlabBot(
+  ops: GitlabHostOps,
+  observe?: (observations: readonly RepositoryObservation[]) => void,
+): Promise<GitlabBotProbe> {
   const identity = await ops.identity();
   if (!identity.bot) throw new GitlabNotABotError();
-  const { memberships } = await ops.coverage(identity.userId);
+  const result = await ops.coverage(identity.userId);
+  if (result.repositoryObservations?.length) observe?.(result.repositoryObservations);
+  if ("denied" in result)
+    throw new GitProviderError(
+      "Incomplete bot coverage evidence",
+      result.denied === "transient" ? 503 : null,
+      result.denied,
+    );
+  const { memberships, writeEvidence } = result;
   const namespaces = memberships
     .map((entry) => ({ ...entry, path: entry.path.toLowerCase() }))
     .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.kind < b.kind ? -1 : 1));
@@ -104,7 +126,8 @@ export async function probeGitlabBot(ops: GitlabHostOps): Promise<GitlabBotProbe
     botUserId: identity.userId,
     botLogin: identity.username,
     tokenKind: gitlabBotTokenKind(identity.username),
-    tokenExpiresAt: identity.tokenExpiresAt,
+    tokenExpiresAt: writeEvidence ? writeEvidence.tokenExpiresAt : identity.tokenExpiresAt,
+    canPush: writeEvidence?.canPush,
     namespaces,
   };
 }

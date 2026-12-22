@@ -1,4 +1,5 @@
 import { and, eq, sql, type SQL } from "drizzle-orm";
+import { taskLifecycleEventPayloadSchema } from "@/lib/lifecycle-events";
 import type { AppDb } from "@/server/db/client";
 import {
   events,
@@ -113,6 +114,21 @@ export async function readLifecycleOwnerIds(db: AppDb | Tx, taskId: string, cycl
     .select(lifecycleOwnerIdsSelect(db, taskId, cycle))
     .from(tasks)
     .where(eq(tasks.id, taskId));
+  return lifecycleOwnersFromRow(row);
+}
+
+function lifecycleOwnersFromRow(
+  row:
+    | {
+        followupReopenedEventId: string | null;
+        currentPlanId: string | null;
+        activePlanValidationRoundId: string | null;
+        currentResultId: string | null;
+        currentResultAttemptId: string | null;
+        activeResultValidationRoundId: string | null;
+      }
+    | undefined,
+) {
   return {
     followupReopenedEventId: row?.followupReopenedEventId ?? null,
     currentPlanId: row?.currentPlanId ?? null,
@@ -122,6 +138,26 @@ export async function readLifecycleOwnerIds(db: AppDb | Tx, taskId: string, cycl
     activeResultValidationRoundId: row?.activeResultValidationRoundId ?? null,
     currentRepositoryHead: null,
   };
+}
+
+/** A terminal command that already owns the task/state can read its optional exact replay together. */
+export async function readLifecycleOwnerIdsAndCommandEvent(
+  tx: Tx,
+  prefix: import("@/server/lifecycle/owner-locks").LockedLifecycleTaskPrefix,
+  dedupeKey: string,
+) {
+  if (prefix.transaction !== tx || prefix.taskCycle === undefined)
+    throw new Error("Terminal command replay requires its exact locked task prefix");
+  const [row] = await tx
+    .select({
+      owners: lifecycleOwnerIdsSelect(tx, prefix.taskId, prefix.taskCycle),
+      recorded: events,
+    })
+    .from(tasks)
+    .leftJoin(events, and(eq(events.taskId, prefix.taskId), eq(events.dedupeKey, dedupeKey)))
+    .where(eq(tasks.id, prefix.taskId))
+    .limit(1);
+  return { owners: lifecycleOwnersFromRow(row?.owners), recorded: row?.recorded ?? null };
 }
 
 /** One statement with the exact scalar owner predicates, after the complete task locks. */
@@ -175,6 +211,43 @@ export async function readDeliverableReviewOwnerId(
     .where(deliverableAttemptWhere(taskId, cycle))
     .limit(1);
   return row?.id ?? null;
+}
+
+/** An obsolete lifecycle event can advance the cursor past the unique successful close. */
+export async function findSuccessfulFollowupClosedOwner(
+  db: AppDb | Tx,
+  taskId: string,
+  state: { cycle: number; closureCause: string; phaseChangedAt: Date },
+) {
+  const candidates = await db
+    .select({ id: events.id, createdAt: events.createdAt, payload: events.payload })
+    .from(events)
+    .where(
+      and(
+        eq(events.taskId, taskId),
+        eq(events.lifecycleSubjectKind, "task"),
+        eq(events.eventType, "TaskCompleted"),
+        sql`${events.payload}->>'cycle' = ${String(state.cycle)}`,
+      ),
+    );
+  const matches = candidates.flatMap((event) => {
+    const payload = taskLifecycleEventPayloadSchema.safeParse(event.payload);
+    return payload.success &&
+      payload.data.type === "TaskCompleted" &&
+      payload.data.cycle === state.cycle &&
+      payload.data.cause === state.closureCause &&
+      event.createdAt.getTime() === state.phaseChangedAt.getTime()
+      ? [
+          {
+            closedEventId: event.id,
+            closedAt: event.createdAt,
+            cycle: payload.data.cycle,
+            cause: payload.data.cause,
+          },
+        ]
+      : [];
+  });
+  return matches.length === 1 ? matches[0] : null;
 }
 
 export async function hasValidFollowupCycleOwner(

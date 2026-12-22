@@ -24,7 +24,10 @@ import {
 vi.mock("@/server/engine/mcp-oauth-refresh", () => ({ refreshMcpOAuth: vi.fn() }));
 
 vi.mock("@/server/engine/mcp-servers", { spy: true });
-vi.mock("@/server/runtime/mcp-config-revision", { spy: true });
+vi.mock("@/server/runtime/mcp-config-revision", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/server/runtime/mcp-config-revision")>();
+  return { ...actual, nextMcpConfigRevisions: vi.fn(actual.nextMcpConfigRevisions) };
+});
 
 describePostgres("MCP configuration revocation ordering", () => {
   let env: PostgresTestEnv;
@@ -82,7 +85,12 @@ describePostgres("MCP configuration revocation ordering", () => {
         });
         const stale = fanOutMcpConfig(first.db, { accountId: task.accountId });
         drain = Promise.allSettled([stale]);
-        await reachedRevision.wait;
+        await Promise.race([
+          reachedRevision.wait,
+          stale.then(() => {
+            throw new Error("Missing revision barrier");
+          }),
+        ]);
         await second.db
           .update(runtimes)
           .set({ capabilities: initiallyCapable ? [] : [MCP_STDIO_CAPABILITY] })
@@ -132,6 +140,7 @@ describePostgres("MCP configuration revocation ordering", () => {
     const actual = await vi.importActual<typeof import("@/server/engine/mcp-servers")>(
       "@/server/engine/mcp-servers",
     );
+    let drain: Promise<PromiseSettledResult<void>[]> | undefined;
     try {
       const task = await scaffoldTask(first.db, { withWorker: false });
       const { runtimeId } = await createTestRuntime(first.db, {
@@ -167,7 +176,13 @@ describePostgres("MCP configuration revocation ordering", () => {
         return servers;
       });
       const stale = queueAgentMcpConfig(first.db, agentId);
-      await read.wait;
+      drain = Promise.allSettled([stale]);
+      await Promise.race([
+        read.wait,
+        stale.then(() => {
+          throw new Error("Missing server read");
+        }),
+      ]);
       await second.db.transaction(async (tx) => {
         await tx
           .delete(accountIntegrationProjects)
@@ -198,6 +213,7 @@ describePostgres("MCP configuration revocation ordering", () => {
       expect(final?.servers).toEqual({});
     } finally {
       release.release();
+      await drain;
       await Promise.all([first.end(), second.end()]);
     }
   });

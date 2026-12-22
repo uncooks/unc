@@ -396,7 +396,7 @@ describePostgres("project card cursor under real concurrency", () => {
         ).value,
       ).toBe(initialRight + 1);
       await other.db.execute(
-        sql`UPDATE projects SET default_branch='main' WHERE id=${left.projectId}`,
+        sql`UPDATE projects SET description='metadata probe' WHERE id=${left.projectId}`,
       );
       expect(await settleState(holding)).toBe("pending");
     } finally {

@@ -5,9 +5,15 @@ import { keepPreviousData } from "@tanstack/react-query";
 
 import { trpc } from "@/components/providers";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
-import { UNCOVERED_REPOSITORY_MESSAGE } from "@/lib/connection-label";
+import {
+  AMBIGUOUS_COVERAGE_PROBLEM,
+  AMBIGUOUS_COVERAGE_MESSAGE,
+  NO_CREDENTIAL_PROBLEM,
+  NO_INTEGRATION_COVERS_MESSAGE,
+  type ConnectionProblem,
+} from "@/lib/connection-label";
 import { errorText } from "@/lib/error-text";
-import { inferGitProvider } from "@/server/git/repo-url";
+import { inferGitProvider, repositoryCoordinates } from "@/server/git/repo-url";
 import { InlineEdit } from "@/components/ui/inline-edit";
 import { SettingsRow } from "@/components/ui/settings";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -228,51 +234,102 @@ export function GitTokenRow({
   );
 }
 
-export function DefaultBranchRow(props: FieldProps) {
-  return (
-    <SettingsRow
-      label="Default branch"
-      htmlFor={props.id}
-      description="New tasks use this remote branch as their base by default. You can pick a different base branch when creating or configuring individual tasks."
-    >
-      <InlineEdit
-        id={props.id}
-        value={props.value}
-        onChange={props.onChange}
-        disabled={props.disabled}
-        placeholder="main"
-        ariaLabel="Default branch"
-        data-testid={props.testId}
-      />
-    </SettingsRow>
-  );
+export const CREDENTIAL_URL_MESSAGE =
+  "Remove the username or token from the URL. Access comes from org integrations.";
+export const HTTPS_REPOSITORY_URL_MESSAGE = "Enter an HTTPS repository URL.";
+
+/**
+ * The repository URL check of the project remotes contract, run before any
+ * request: credential-free and HTTPS, canonicalized as the server stores it.
+ * Ordinary forms run it on the raw field, onboarding on its sanitized value.
+ */
+export function strictRepositoryUrl(
+  value: string,
+): { url: string; key: string; error?: never } | { error: string; url?: never; key?: never } {
+  const raw = value.trim();
+  if (/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(raw)) return { error: CREDENTIAL_URL_MESSAGE };
+  try {
+    const repo = repositoryCoordinates(raw);
+    if (repo.repoUrl.startsWith("https://")) return { url: repo.repoUrl, key: repo.repoUrlKey };
+  } catch {
+    /* Never echo the rejected value. */
+  }
+  return { error: HTTPS_REPOSITORY_URL_MESSAGE };
 }
 
-/** A full http(s) URL, the only shape the coverage lookup and the probe accept. */
-export function isHttpRepositoryUrl(value: string): boolean {
+/** The storage identity of a repository URL, or null when it names none. */
+export function repositoryKey(url: string): string | null {
   try {
-    const parsed = new URL(value);
-    return parsed.protocol === "https:" || parsed.protocol === "http:";
+    return repositoryCoordinates(url).repoUrlKey;
   } catch {
-    return false;
+    return null;
   }
 }
 
+const REMOTE_NAME = /^[a-z0-9][a-z0-9._-]*$/;
+
+/** The name the server gives a project's first remote, which is sent unnamed. */
+export const FIRST_REMOTE_NAME = "origin";
+
+/** A remote name as the server stores it. */
+export function normalizeRemoteName(name: string): string {
+  return name.trim().toLowerCase();
+}
+
+/**
+ * Why `name` cannot name a new remote among the project's non-retired `rows`.
+ * The first remote may go unnamed: the server names it origin.
+ */
+export function remoteNameError(name: string, rows: readonly { name: string }[]): string | null {
+  const normalized = normalizeRemoteName(name);
+  if (!normalized) return rows.length > 0 ? "Name this remote." : null;
+  if (!REMOTE_NAME.test(normalized))
+    return "Use lowercase letters, digits, dots, dashes or underscores, starting with a letter or digit.";
+  if (rows.some((row) => row.name === normalized)) return "Another remote already uses this name.";
+  return null;
+}
+
+/** Why `repoUrlKey` cannot be added beside the project's non-retired `rows`. */
+export function remoteRepositoryError(
+  repoUrlKey: string,
+  rows: readonly { repoUrl: string }[],
+): string | null {
+  return rows.some((row) => repositoryKey(row.repoUrl) === repoUrlKey)
+    ? "This repository is already a remote of this project."
+    : null;
+}
+
 export interface RepositoryCoverageState {
-  /** Label of the App or bot covering the typed URL, or null. */
+  /** Label of the integration covering the typed URL, or null. */
   coveredBy: string | null;
-  kind: "github_app" | "gitlab_bot" | null;
+  kind: "github_app" | "gitlab_bot" | "pat" | null;
   integrationId: string | null;
   error: { message: string } | null;
   /** True while the lookup has not answered for the current URL. */
   pending: boolean;
   /** The lookup answered for the current URL: nothing covers it. */
   uncovered: boolean;
+  /**
+   * Project remotes path: a settled (not placeholder, not errored) answer for
+   * the current URL and scope, fetched after `deniedAt`, says one connection
+   * is ready. The only thing that enables a submit.
+   */
+  ready: boolean;
+  /** Project remotes path: what blocks the settled answer. */
+  problems: readonly ConnectionProblem[];
+  missingAppPermissions?: readonly string[];
+  appRefreshIntegrationId?: string;
+  /** The URL the settled answer is for, or null while none is. */
+  settledFor: string | null;
+  retry: () => void;
 }
 
 /**
- * Whether an App or bot covers the repository URL being typed, looked up 400ms
- * after the last keystroke. `projectId` counts that project's grants.
+ * Whether an integration covers the repository URL being typed, looked up
+ * 400ms after the last keystroke. `projectId` counts that project's grants.
+ *
+ * Callers pass a canonical HTTPS URL. After a denial,
+ * only an answer fetched after it can be ready.
  */
 export function useRepositoryCoverage(input: {
   accountId: string;
@@ -280,45 +337,127 @@ export function useRepositoryCoverage(input: {
   projectId?: string;
   enabled?: boolean;
   refetchOnMount?: "always";
+  deniedAt?: number;
 }): RepositoryCoverageState {
   const trimmed = input.repoUrl.trim();
   const debounced = useDebouncedValue(trimmed, 400);
-  const parseable = (input.enabled ?? true) && isHttpRepositoryUrl(debounced);
-  const query = trpc.project.repositoryCoverage.useQuery(
-    { accountId: input.accountId, repoUrl: debounced, projectId: input.projectId },
+  const current = debounced === trimmed;
+  const remoteUrl = strictRepositoryUrl(debounced).url === debounced ? debounced : "";
+  const parseable = (input.enabled ?? true) && current && remoteUrl !== "";
+  const scoped = trpc.projectRemotes.coverage.useQuery(
+    {
+      accountId: input.accountId,
+      repoUrl: remoteUrl,
+      ...(input.projectId ? { projectId: input.projectId } : {}),
+    },
     {
       enabled: parseable,
       placeholderData: keepPreviousData,
       retry: false,
-      refetchOnMount: input.refetchOnMount,
+      staleTime: 0,
+      refetchOnMount: input.refetchOnMount ?? true,
+      refetchOnWindowFocus: true,
     },
   );
+  const { refetch } = scoped;
+  const retry = () => {
+    void refetch();
+  };
   if (!parseable)
     return {
       coveredBy: null,
       kind: null,
       integrationId: null,
       error: null,
-      pending: debounced !== trimmed,
+      pending: !current,
       uncovered: false,
+      ready: false,
+      problems: [],
+      settledFor: null,
+      retry,
     };
-  const pending = debounced !== trimmed || query.isFetching || query.isPlaceholderData;
+  const settled =
+    scoped.isSuccess && !scoped.isPlaceholderData && scoped.dataUpdatedAt > (input.deniedAt ?? 0);
+  const data = settled ? scoped.data : undefined;
   return {
-    coveredBy: query.data?.label ?? null,
-    kind: pending || query.isError ? null : (query.data?.kind ?? null),
-    integrationId: pending || query.isError ? null : (query.data?.integrationId ?? null),
-    error: debounced === trimmed ? (query.error ?? null) : null,
-    pending: pending || (query.data === undefined && !query.isError),
-    uncovered: !pending && query.isSuccess && query.data === null,
+    coveredBy: data?.ready ? data.label : null,
+    kind: data?.ready ? data.kind : null,
+    integrationId: data?.ready ? data.integrationId : null,
+    error: scoped.isError ? scoped.error : null,
+    pending: !settled && !scoped.isError,
+    uncovered: !!data && !data.ready,
+    ready: !!data?.ready,
+    problems: data?.problems ?? [],
+    missingAppPermissions: data?.missingAppPermissions,
+    appRefreshIntegrationId: data?.appRefreshIntegrationId,
+    settledFor: data ? remoteUrl : null,
+    retry,
   };
 }
 
+/** What blocks a settled coverage answer, in the coverage line's words. */
+export function coverageProblemText(problems: readonly ConnectionProblem[]): string {
+  if (problems.length === 0) return NO_INTEGRATION_COVERS_MESSAGE;
+  return problems
+    .map((problem) =>
+      problem.code === NO_CREDENTIAL_PROBLEM
+        ? NO_INTEGRATION_COVERS_MESSAGE
+        : problem.code === AMBIGUOUS_COVERAGE_PROBLEM
+          ? AMBIGUOUS_COVERAGE_MESSAGE
+          : problem.message,
+    )
+    .join(" ");
+}
+
 /**
- * The token check every repository form shares: the server decides while the
- * lookup is pending, a covered repository needs no token, and an uncovered one
- * without a token gets the copy that names both ways out.
+ * The coverage line under a project remotes URL field: Ready names the
+ * integration; a blocked answer says why and offers the way to fix it.
  */
-export function gitTokenRequiredError(token: string, coverage: RepositoryCoverageState) {
-  if (token || coverage.pending || coverage.coveredBy) return null;
-  return coverage.uncovered ? UNCOVERED_REPOSITORY_MESSAGE : null;
+export function RepositoryCoverageStatus({
+  coverage,
+  onOpenIntegrations,
+  testId,
+}: {
+  coverage: RepositoryCoverageState;
+  onOpenIntegrations?: () => void;
+  testId: string;
+}) {
+  const openIntegrations = onOpenIntegrations ? (
+    <button
+      type="button"
+      className="btn btn-ghost self-start"
+      data-testid={`${testId}-open-integrations`}
+      onClick={onOpenIntegrations}
+    >
+      Open Integrations
+    </button>
+  ) : null;
+  if (coverage.error)
+    return (
+      <div role="alert" className="flex flex-col gap-1 text-13" data-testid={`${testId}-error`}>
+        <p className="text-destructive">Couldn&apos;t check which integration covers it.</p>
+        <button
+          type="button"
+          className="btn btn-ghost self-start"
+          data-testid={`${testId}-retry`}
+          onClick={coverage.retry}
+        >
+          Retry
+        </button>
+      </div>
+    );
+  if (coverage.ready)
+    return (
+      <p role="status" className="text-13 text-[var(--tone-active)]" data-testid={testId}>
+        Covered by {coverage.coveredBy}
+      </p>
+    );
+  if (coverage.uncovered)
+    return (
+      <div role="status" className="flex flex-col gap-1 text-13" data-testid={`${testId}-blocked`}>
+        <p className="text-t2">{coverageProblemText(coverage.problems)}</p>
+        {openIntegrations}
+      </div>
+    );
+  return null;
 }

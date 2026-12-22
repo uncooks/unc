@@ -1,9 +1,8 @@
 import { resolveNewAgentExecutionTarget } from "@/server/engine/agent-execution-repo";
 import { updateTaskPolicy } from "../helpers/fixtures";
-import { deleteSecrets, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import { agents, projects, roles, workflowRoles } from "@/server/db/schema";
+import { agents, roles, workflowRoles } from "@/server/db/schema";
 import { buildCoordinatorInitialPrompt } from "@/server/engine/lifecycle";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask, hostExecutionTarget, scopedExecutionTarget } from "../helpers/fixtures";
@@ -208,6 +207,7 @@ describe("collab coordinator prompt", () => {
     try {
       const s = await scaffoldTask(db, {
         withWorker: false,
+        repository: false,
         taskSlug: "scratch-collab",
         taskNumber: 9,
       });
@@ -216,12 +216,6 @@ describe("collab coordinator prompt", () => {
         deliveryCode: "not_required",
         resultRequirement: "optional",
       });
-      await db
-        .update(projects)
-        .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
-        .where(eq(projects.id, s.projectId));
-      await deleteSecrets(db, "project", s.projectId, [SECRET_NAMES.gitToken]);
-
       const prompt = await buildCoordinatorInitialPrompt(db, {
         taskId: s.taskId,
         projectId: s.projectId,

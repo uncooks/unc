@@ -68,6 +68,7 @@ describePostgres("Plan validation cancellation races", () => {
   async function fixture() {
     taskNumber += 1;
     const scaffold = await scaffoldTask(seeder.db, {
+      freezeGitExecution: true,
       taskNumber,
       taskSlug: `plan-cancel-race-${String(taskNumber)}`,
       taskStatus: "planning",

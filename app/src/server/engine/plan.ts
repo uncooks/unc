@@ -181,7 +181,11 @@ import {
   resolvePreparedNewAgentExecutionTarget,
   resolveStoredAgentExecutionTarget,
 } from "@/server/engine/agent-execution-repo";
-import { projectRepoSelection } from "@/server/engine/repo";
+import {
+  readProjectDefaultExecutionRepository,
+  readTaskExecutionRepository,
+  type TaskExecutionRepository,
+} from "@/server/git/task-repository";
 import { insertValidationCancelledEvents } from "@/server/engine/validation-cancellation-events";
 import {
   buildActiveValidationCancellation,
@@ -728,6 +732,7 @@ export async function mcpSubmitPlan(
   return { ok: true, approval_status: "pending", planId: id };
 }
 interface WorkflowAgentConfiguration {
+  repository?: TaskExecutionRepository;
   task: typeof tasks.$inferSelect;
   workflow: typeof workflows.$inferSelect | null;
 }
@@ -763,7 +768,7 @@ export async function preCreateWorkflowAgents(
     .select({
       roleId: workflowRoles.roleId,
       role: roles,
-      project: projectRepoSelection(),
+      project: { id: projects.id, accountId: projects.accountId, slug: projects.slug },
       linkId: projectLinks.id,
       hasExisting: sql<boolean>`EXISTS (SELECT 1 FROM agents
         WHERE agents.task_id = ${taskId} AND agents.role_id = workflow_roles.role_id)`,
@@ -776,6 +781,7 @@ export async function preCreateWorkflowAgents(
       and(
         eq(projectLinks.sourceProjectId, task.projectId),
         eq(projectLinks.targetProjectId, roles.scopeProjectId),
+        eq(projectLinks.accountId, projects.accountId),
       ),
     )
     .where(eq(workflowRoles.workflowId, wf.id));
@@ -795,13 +801,6 @@ export async function preCreateWorkflowAgents(
     const role = wr.role;
     const instanceIndex = 1;
     const wireName = roleAgentWireName(roleSlug(role.name), instanceIndex);
-    const executionTarget = resolvePreparedNewAgentExecutionTarget({
-      project: wr.project,
-      scopeProjectId: role.scopeProjectId,
-      linkId: wr.linkId,
-      deliveryCode: task.codeTarget ? "required" : task.deliveryCode,
-    });
-
     // The row and its lifecycle baseline commit together: an agent that exists
     // without a baseline cannot start, and its first runtime signal takes the
     // whole runtime socket down. See `appendAgentCreatedBaseline`.
@@ -817,6 +816,30 @@ export async function preCreateWorkflowAgents(
         if (existingAfterLock[0]) return { value: false, sources: [] };
       }
 
+      // First start holds the project and task and supplies the rechecked selection.
+      const retained = transaction && retainedConfiguration ? retainedConfiguration : undefined;
+      const currentTask =
+        retained?.task ?? (await tx.select().from(tasks).where(eq(tasks.id, taskId)).limit(1))[0];
+      if (!currentTask || currentTask.workflowId !== wf.id)
+        throw new McpToolError("Worker task configuration changed");
+      const hostSelection =
+        retained?.repository ??
+        (await readTaskExecutionRepository(
+          tx,
+          currentTask,
+          wr.project?.id === currentTask.projectId ? wr.project : undefined,
+        ));
+      const selection =
+        role.scopeProjectId !== null && wr.project && wr.linkId
+          ? await readProjectDefaultExecutionRepository(tx, wr.project)
+          : hostSelection;
+      const executionTarget = resolvePreparedNewAgentExecutionTarget({
+        project: wr.project,
+        scopeProjectId: role.scopeProjectId,
+        linkId: wr.linkId,
+        deliveryCode: currentTask.codeTarget ? "required" : currentTask.deliveryCode,
+        selection,
+      });
       const inserted = await tx
         .insert(agents)
         .values({
@@ -1291,6 +1314,11 @@ async function prepareForks(
   if (source.sessionProvisional) {
     throw new McpToolError("source agent session is not resumable yet");
   }
+
+  // A fork copies the source repository snapshot. A pending checkout
+  // handoff belongs exclusively to its requesting execution.
+  if (source.executionRepo?.kind === "git" && source.executionRepo.legacyPark)
+    throw new McpToolError("source checkout must finish resuming before it can be forked");
 
   // Reject coordinator/manager roles — only workers can be forked
   const taskRows = await db.select().from(tasks).where(eq(tasks.id, session.taskId)).limit(1);
@@ -2229,11 +2257,14 @@ async function addWorkerForContext(
     workerRole.agent,
   );
   const insertWorkerRow = async (tx: Tx, meta: { wireName: string; instanceIndex: number }) => {
+    const [currentTask] = await tx.select().from(tasks).where(eq(tasks.id, task.id)).limit(1);
+    if (!currentTask) throw new McpToolError("task not found");
     const workerExecution = await resolveNewAgentExecutionTarget(
       tx,
-      task.projectId,
+      currentTask.projectId,
       workerRole.id,
-      task.codeTarget ? "required" : task.deliveryCode,
+      currentTask.codeTarget ? "required" : currentTask.deliveryCode,
+      currentTask,
     );
     await assertForkConfigAvailable(tx, task, workerAgentConfig);
     const rows = await tx

@@ -9,6 +9,7 @@ import {
   accounts,
   documentRevisions,
   members,
+  projectGitRemotes,
   projects,
   tasks,
   uploads,
@@ -17,6 +18,11 @@ import {
 import { seedCoreProviderUpload } from "../helpers/slack";
 import type { AppDb } from "@/server/db/client";
 import { ulid } from "ulid";
+import {
+  insertProjectRemote,
+  retireProjectRemote,
+  setDefaultProjectRemote,
+} from "@/server/git/project-remotes";
 import { uploadRouter } from "@/server/trpc/routers/upload";
 import { taskRouter } from "@/server/trpc/routers/task";
 import { createDocumentAsHuman } from "@/server/engine/documents";
@@ -122,6 +128,100 @@ describe("uploadRouter", () => {
     }
   });
 
+  it("links Markdown only to a proved task pair, reserving current defaults for drafts", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { projectId, accountId, taskId, userId } = await scaffoldTask(db, {
+        repository: false,
+      });
+      const caller = uploadRouter.createCaller(taskActionsContext(db, userId, accountId));
+      const outsider = uploadRouter.createCaller(taskActionsContext(db, "outsider", accountId));
+      const file = {
+        projectId,
+        filename: "notes.md",
+        mimeType: "text/markdown",
+        sizeBytes: 1,
+        blobId: await storeTestBlob(db),
+        uploadedBy: userId,
+      };
+      const id = crypto.randomUUID();
+      const draftId = crypto.randomUUID();
+      await db.insert(uploads).values([
+        { ...file, id, taskId },
+        { ...file, id: draftId, draftId },
+      ]);
+      const viewer = () => caller.viewer({ id });
+      const draft = () => caller.viewer({ id: draftId });
+      const empty = { repoUrl: null, defaultBranch: null };
+      expect(await draft()).toMatchObject(empty);
+      expect(await viewer()).toMatchObject(empty);
+      const add = (name: string, forgeRepoId: string) =>
+        db.transaction((tx) =>
+          insertProjectRemote(tx, {
+            accountId,
+            projectId,
+            name,
+            forgeRepoId,
+            state: "attached",
+            origin: "https://github.com",
+            gitProvider: "github",
+            repoUrl: "https://github.com/o/" + name,
+            defaultBranch: "stable",
+          }),
+        );
+      const a = await add("first", "11");
+      const pin = (
+        remoteId: string | null,
+        baseBranch: string | null,
+        goalTaskId: string | null = null,
+      ) =>
+        db
+          .update(tasks)
+          .set({ remoteId, baseBranch, goalTaskId, deliveryCode: "required" })
+          .where(eq(tasks.id, taskId));
+      await pin(a.id, "stable");
+      const original = { repoUrl: a.repoUrl, defaultBranch: "stable" };
+      expect(await viewer()).toMatchObject(original);
+      expect(await draft()).toMatchObject(original);
+      const b = await add("second", "22");
+      await db.transaction((tx) => setDefaultProjectRemote(tx, b));
+      await db
+        .update(projectGitRemotes)
+        .set({ defaultBranch: "next" })
+        .where(eq(projectGitRemotes.projectId, projectId));
+      const current = { repoUrl: b.repoUrl, defaultBranch: "next" };
+      expect(await draft()).toMatchObject(current);
+      expect(await viewer()).toMatchObject(original);
+      for (const uploadId of [id, draftId])
+        await expect(outsider.viewer({ id: uploadId })).rejects.toMatchObject({
+          code: "NOT_FOUND",
+          message: "Upload not found",
+        });
+      await pin(b.id, "stable");
+      expect(await viewer()).toMatchObject({ ...original, repoUrl: b.repoUrl });
+      await db
+        .update(projectGitRemotes)
+        .set({ repositoryConflictRevision: crypto.randomUUID() })
+        .where(eq(projectGitRemotes.id, b.id));
+      expect(await viewer()).toMatchObject({ repoUrl: null, baseBranch: "stable" });
+      expect(await draft()).toMatchObject(empty);
+      await pin(a.id, null);
+      expect(await viewer()).toMatchObject(empty);
+      const goal = await scaffoldTask(db);
+      await pin(a.id, "local", goal.taskId);
+      expect(await viewer()).toMatchObject({ baseBranch: "local", repoUrl: null });
+      await pin(null, "stable");
+      expect(await viewer()).toMatchObject({ baseBranch: "stable", repoUrl: null });
+      await pin(a.id, "stable");
+      expect(await viewer()).toMatchObject(original);
+      await db.transaction((tx) => retireProjectRemote(tx, a, "retiring"));
+      await db.transaction((tx) => retireProjectRemote(tx, a, "retired"));
+      expect(await viewer()).toMatchObject({ baseBranch: "stable", repoUrl: null });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("hides another user's manager-task uploads from list and delete, and fences deletion", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
@@ -154,13 +254,42 @@ describe("uploadRouter", () => {
         return id;
       };
       const secret = await insert("secret.png");
-      await db.update(tasks).set({ kind: "manager" }).where(eq(tasks.id, s.taskId));
+      const remote = await db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          projectId: s.projectId,
+          accountId: s.accountId,
+          name: "private",
+          forgeRepoId: "11",
+          state: "attached",
+          origin: "https://github.com",
+          gitProvider: "github",
+          repoUrl: "https://github.com/o/private",
+          defaultBranch: "main",
+        }),
+      );
+      await db
+        .update(tasks)
+        .set({ kind: "manager", remoteId: remote.id, baseBranch: "private-base" })
+        .where(eq(tasks.id, s.taskId));
 
       const listInput = { projectId: s.projectId, taskId: s.taskId };
       expect(await teammate.list(listInput)).toEqual([]);
       expect((await creator.list(listInput)).map((row) => row.filename)).toEqual(["secret.png"]);
       // Produced and handed-off files stay project-visible.
-      expect(await teammate.viewer({ id: secret })).toMatchObject({ id: secret });
+      expect(await creator.viewer({ id: secret })).toMatchObject({
+        taskId: s.taskId,
+        repoUrl: remote.repoUrl,
+        defaultBranch: "private-base",
+      });
+      expect(await teammate.viewer({ id: secret })).toMatchObject({
+        id: secret,
+        filename: "secret.png",
+        taskId: null,
+        isDraft: false,
+        baseBranch: null,
+        repoUrl: null,
+        defaultBranch: null,
+      });
       await expect(teammate.delete({ id: secret })).rejects.toThrow("Upload not found");
       expect(await db.select().from(uploads).where(eq(uploads.id, secret))).toHaveLength(1);
       expect(await creator.delete({ id: secret })).toEqual({ ok: true });

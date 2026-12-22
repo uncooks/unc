@@ -1,21 +1,21 @@
 import { flushBackgroundWork } from "@/server/engine/background";
 import { updateTaskPolicy } from "../helpers/fixtures";
-import * as lifecycle from "@/server/engine/lifecycle";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { ulid } from "ulid";
 import { requestGoalPlanValidation } from "@/server/engine/goal-plan-validation";
 import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
 import { eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
 import { agents, plans, todos, validations } from "@/server/db/schema";
-import { resolveNewAgentExecutionTarget } from "@/server/engine/agent-execution-repo";
-import {
-  liveGoalAgentIds,
-  type PreparedValidatorInstance,
-} from "@/server/engine/goal-validator-instances";
+import { liveGoalAgentIds } from "@/server/engine/goal-validator-instances";
 import { formatGoalAgentCapRefusal } from "@/server/engine/messages";
 import { openRound, promoteDeferredValidationPasses } from "@/server/engine/validation-rounds";
-import { normalizeValidatorRoleSlug } from "@/server/engine/validator-selection";
-import { createValidatorTopology, scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
+import {
+  createValidatorTopology,
+  preparedValidatorFor,
+  scaffoldTask,
+  type ScaffoldResult,
+} from "../helpers/fixtures";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { seedValidationRound } from "../helpers/validation-v2-schema";
 import {
@@ -37,13 +37,11 @@ describePostgres("goal validator provisioning under the goal cap", () => {
     seeder = await env.session("seeder", { eager: true });
     // Connect the independent lock inspector before any holder transaction.
     await env.readCommitted("SELECT 1");
-    vi.spyOn(lifecycle, "assertForkConfigAvailable").mockResolvedValue(undefined);
   }, 180_000);
   afterEach(async () => {
     await runPostgresCleanup([() => flushBackgroundWork(), () => env.retireBackends([seeder])]);
   });
   afterAll(async () => {
-    vi.restoreAllMocks();
     await env.destroy();
   });
 
@@ -55,7 +53,10 @@ describePostgres("goal validator provisioning under the goal cap", () => {
       withWorker: false,
     });
     await updateTaskPolicy(seeder.db, goal.taskId, { kind: "goal" });
-    const topology = await createValidatorTopology(seeder.db, goal, { count: 1 });
+    const topology = await createValidatorTopology(seeder.db, goal, {
+      freezeExecution: true,
+      count: 1,
+    });
     const reviewer = topology.validators[0];
     if (!reviewer) throw new Error("missing reviewer");
     const [row] = await seeder.db.select().from(agents).where(eq(agents.id, reviewer.agent.id));
@@ -84,21 +85,10 @@ describePostgres("goal validator provisioning under the goal cap", () => {
         purpose: "fresh",
         completedAt: new Date(),
       });
-    const target = await resolveNewAgentExecutionTarget(
-      seeder.db,
-      goal.projectId,
-      reviewer.roleId,
-      "required",
-    );
-    const prepared: PreparedValidatorInstance = {
-      role: {
-        id: reviewer.roleId,
-        name: reviewer.roleName,
-        slug: normalizeValidatorRoleSlug(reviewer.roleName),
-      },
-      agentConfig: { type: "claude", model: "sonnet" },
-      executionRepo: target.snapshot,
-    };
+    const { runtimeId } = await createTestRuntime(seeder.db, { accountId: goal.accountId });
+    // Goal admission checks durable runtime presence.
+    await connectTestRuntime(seeder.db, runtimeId, { localReady: false });
+    const prepared = await preparedValidatorFor(seeder.db, row);
     const requester = {
       kind: "goalie" as const,
       validatorOwnerTaskId: goal.taskId,
@@ -263,7 +253,11 @@ describePostgres("goal validator provisioning under the goal cap", () => {
       withWorker: false,
     });
     await updateTaskPolicy(seeder.db, goal.taskId, { kind: "goal" });
-    const topology = await createValidatorTopology(seeder.db, goal, { count: 1, defaultIndex: 0 });
+    const topology = await createValidatorTopology(seeder.db, goal, {
+      freezeExecution: true,
+      count: 1,
+      defaultIndex: 0,
+    });
     const reviewer = topology.validators[0];
     if (!reviewer) throw new Error("missing reviewer");
     if (liveValidators === 2) {

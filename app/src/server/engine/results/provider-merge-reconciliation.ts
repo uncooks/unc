@@ -1,6 +1,15 @@
+import { isDeepStrictEqual } from "node:util";
+import { agents, forgeSelfOperations } from "@/server/db/schema";
+import { linkedRequestNumber } from "./linked-request";
+import { pinnedKey } from "./pinned-pr-key";
+import { repositoryLineageProbeOrigin } from "./repository-lineage-probe";
 import { settlePendingAcceptanceOnAttemptExit } from "@/server/engine/result-accept-outcome-notice";
 import { forgeFailureNotice } from "@/server/engine/chat-failure-stages/forge";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
+import { lockProjectRow } from "@/server/engine/project-row-lock";
+import type { PinnedArchiveProvenance } from "@/server/git/pinned-archive-provenance";
+import { matchesRepositoryRoute, readTaskPinnedRepository } from "@/server/git/repository-conflict";
+import { sameRepositoryUrl } from "@/server/git/repo-url";
 import {
   providerMergeReceiptSelection,
   readProviderMergeIngress,
@@ -19,13 +28,14 @@ import type { ResultDocumentPublicationRef } from "@/server/db/json-types";
 import { hasUnsettledHeads } from "@/server/engine/memory/stage-apply";
 import { reportPublicFailure } from "@/server/public-error";
 import { appendUserResultDecision } from "./user-decisions";
-import { armProviderMergeRepair } from "@/server/scheduler/due-work-producers";
+import { lockProviderMergeRepairReceipt } from "@/server/scheduler/due-work-producers";
+import type { TaskEntityMutationTaskLocks } from "@/server/task-state/entity-mutation";
 import {
   resolveStaleMergeNotificationsForTask,
   resolveNotificationSubjects,
 } from "@/server/notifications/notifications";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
-import { and, desc, eq, inArray, lte, sql } from "drizzle-orm";
+import { and, desc, eq, exists, inArray, lte, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { taskLifecycleEventPayloadSchema } from "@/lib/lifecycle-events";
 import { parseProviderEventPayload } from "@/lib/provider-event-receipts";
@@ -33,6 +43,7 @@ import { bumpResultCards } from "@/server/db/result-card-bumps";
 import type { AppDb } from "@/server/db/client";
 import {
   events,
+  projectGitRemotes,
   providerEventReceipts,
   resultAttemptPublications,
   resultAttempts,
@@ -58,6 +69,7 @@ import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
 import {
   completeEffect,
   lockActiveEffectLeaseForCommit,
+  lockActiveEffectLeaseAtGrant,
   renewLease,
 } from "@/server/task-state/effects/lease";
 import { RepositoryEvidenceError } from "./repository-evidence";
@@ -98,6 +110,10 @@ const RECOVERABLE_PUBLICATION_STAGES = new Set([
   "create_dispatched",
   "ambiguous_reconciliation",
 ]);
+
+export function repairDeliveryId(taskId: string, attemptId: string): string {
+  return `provider-status:result-binding-repair:${taskId}:${attemptId}`;
+}
 
 export function resultBindingRepairOriginKey(receiptId: string) {
   return stableTaskEffectOriginKey("result_binding_repair", receiptId);
@@ -194,16 +210,55 @@ export async function candidatePublications(
   return db
     .select()
     .from(resultAttemptPublications)
-    .where(
-      and(
-        eq(resultAttemptPublications.projectId, receipt.projectId),
-        eq(resultAttemptPublications.provider, receipt.provider),
-        eq(resultAttemptPublications.providerPullRequestId, payload.providerPullRequestId),
-        eq(resultAttemptPublications.headBranch, payload.headBranch),
-        lte(resultAttemptPublications.createdAt, new Date(payload.occurredAt)),
-      ),
-    )
+    .where(candidatePublicationScope(receipt, payload, receipt.provider))
     .orderBy(desc(resultAttemptPublications.createdAt), desc(resultAttemptPublications.id));
+}
+
+function candidatePublicationScope(
+  receipt: Receipt,
+  payload: ReturnType<typeof parseProviderEventPayload>,
+  provider: Publication["provider"],
+) {
+  return and(
+    eq(resultAttemptPublications.projectId, receipt.projectId),
+    eq(resultAttemptPublications.provider, provider),
+    eq(resultAttemptPublications.providerPullRequestId, payload.providerPullRequestId),
+    eq(resultAttemptPublications.headBranch, payload.headBranch),
+    lte(resultAttemptPublications.createdAt, new Date(payload.occurredAt)),
+  );
+}
+
+/** Unlocked discovery only; matching reconciles again under the existing owner locks. */
+async function memberArchiveCandidates(
+  db: AppDb,
+  receipt: Receipt,
+  terminal: ReturnType<typeof parseProviderEventPayload>,
+  provider: Publication["provider"],
+  commandId: string,
+) {
+  const command = db
+    .select()
+    .from(resultMemberMergeCommands)
+    .where(eq(resultMemberMergeCommands.id, commandId))
+    .as("archive_member_command");
+  const publication = db
+    .select()
+    .from(resultAttemptPublications)
+    .where(candidatePublicationScope(receipt, terminal, provider))
+    .as("archive_publication_candidate");
+  // Neither absence hides the other side: mismatching candidates take
+  // precedence over a missing command in the caller's evidence checks.
+  const rows = await db
+    .select()
+    .from(command)
+    .fullJoin(publication, sql`true`)
+    .orderBy(desc(publication.createdAt), desc(publication.id));
+  return {
+    command: rows[0]?.archive_member_command ?? undefined,
+    publications: rows.flatMap((row) =>
+      row.archive_publication_candidate ? [row.archive_publication_candidate] : [],
+    ),
+  };
 }
 
 function lifecycleOriginId(effect: typeof taskEffects.$inferSelect): string | null {
@@ -230,15 +285,592 @@ function exactHeadCandidate(
 export async function exactHeadPublicationForReceipt(
   db: AppDb | Tx,
   receipt: Receipt,
+  options: { projectIntentEvidence?: boolean } = {},
 ): Promise<Publication | null> {
   if (receipt.eventKind !== "pull_request_merged" || !receipt.taskId) return null;
   const candidates = await candidatePublications(db, receipt);
   for (const candidate of candidates) {
-    const intent = await loadCurrentPublicationIntent(db, receipt, candidate);
+    const intent = await loadCurrentPublicationIntent(
+      db,
+      receipt,
+      candidate,
+      false,
+      false,
+      options.projectIntentEvidence,
+    );
     if (intent.kind === "live" || intent.kind === "recoverable") return null;
   }
   const payload = parseProviderEventPayload(receipt.eventKind, receipt.eventPayload);
   return exactHeadCandidate(candidates, payload.terminalHeadSha) ?? null;
+}
+
+async function exactArchivePublicationForReceipt(db: AppDb | Tx, receipt: Receipt) {
+  if (
+    !receipt.taskId ||
+    !receipt.deliveryId.startsWith(`provider-status:archive:${receipt.taskId}:`)
+  )
+    return null;
+  const publication = await exactHeadPublicationForReceipt(db, receipt);
+  return publication?.taskId === receipt.taskId &&
+    publication.providerPullRequestNumber === receipt.providerSubjectNumber
+    ? publication
+    : null;
+}
+
+interface PinnedArchiveSettlement {
+  pin: PinnedArchiveProvenance;
+  cycle: number;
+  parent?: TaskEffectRow;
+  repairAttemptId?: string;
+  repair?: Extract<PublicationSelection, { kind: "recover" }>;
+}
+
+class PinnedArchivePendingError extends Error {}
+
+function matchesPinnedArchivePublication(
+  publication: Publication,
+  pinned: PinnedArchiveProvenance,
+) {
+  const { provider } = pinned.repository.verifiedOwner;
+  const url = URL.parse(publication.providerPullRequestUrl);
+  const suffix = provider === "github" ? /\/pull\/(\d+)\/?$/ : /\/-\/merge_requests\/(\d+)\/?$/;
+  const coordinates = url?.pathname.match(suffix);
+  if (
+    url?.protocol !== "https:" ||
+    !coordinates ||
+    coordinates[1] !== String(publication.providerPullRequestNumber) ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  )
+    return false;
+  url.pathname = url.pathname.slice(0, coordinates.index);
+  return sameRepositoryUrl(url.href, pinned.repository.repoUrl, provider);
+}
+
+/** Unfinished publication work is distinct from a receipt with no publication. */
+async function hasUnresolvedArchivePublication(
+  db: AppDb | Tx,
+  receipt: Receipt,
+  archive: PinnedArchiveSettlement,
+  matching: readonly Publication[],
+) {
+  const terminal = parseProviderEventPayload(receipt.eventKind, receipt.eventPayload);
+  const [row] = await db
+    .select({ effect: taskEffects })
+    .from(taskResults)
+    .innerJoin(resultAttempts, eq(resultAttempts.id, taskResults.currentAttemptId))
+    .innerJoin(
+      taskEffects,
+      and(
+        eq(taskEffects.taskId, taskResults.taskId),
+        eq(taskEffects.effectKind, "result_publish"),
+        eq(taskEffects.target, resultAttempts.id),
+      ),
+    )
+    .where(
+      and(
+        eq(taskResults.taskId, receipt.taskId ?? ""),
+        eq(taskResults.cycle, archive.cycle),
+        eq(taskResults.state, "open"),
+        eq(resultAttempts.state, "submitted"),
+        lte(taskEffects.createdAt, new Date(terminal.occurredAt)),
+      ),
+    )
+    .limit(1);
+  if (!row) return false;
+  const { effect } = row;
+  const parsed = EFFECT_INTENT_SPECS.result_publish.payloadSchema.safeParse(effect.payload);
+  if (
+    matching.some((publication) => publication.attemptId === effect.target) ||
+    !parsed.success ||
+    parsed.data.provider !== receipt.provider ||
+    parsed.data.headBranch !== terminal.headBranch ||
+    !sameRepositoryUrl(
+      parsed.data.repoUrl,
+      archive.pin.repository.repoUrl,
+      archive.pin.repository.verifiedOwner.provider,
+    )
+  )
+    return false;
+  return (
+    ["pending", "leased", "ambiguous"].includes(effect.state) ||
+    (effect.state === "dead" &&
+      ((effect.resultPublishCallAttempts ?? 0) > 0 ||
+        (effect.resultPublishStage !== null &&
+          RECOVERABLE_PUBLICATION_STAGES.has(effect.resultPublishStage))))
+  );
+}
+
+/** Request evidence authenticated by the terminal GET, including an admitted non-owned link. */
+async function checkArchiveRequest(db: AppDb | Tx, receipt: Receipt, pin: PinnedArchiveProvenance) {
+  const proof = pin.request;
+  if (!proof || !receipt.taskId) return;
+  const terminal = parseProviderEventPayload(receipt.eventKind, receipt.eventPayload);
+  const owner = pin.repository.verifiedOwner;
+  const [task] = await db.select().from(tasks).where(eq(tasks.id, receipt.taskId));
+  if (!task || task.remoteId !== pin.remoteId || task.projectId !== receipt.projectId)
+    throw new PinnedArchivePendingError("Task request changed");
+  if (pin.poll?.artifactId) {
+    const { artifacts } = await import("@/server/db/schema");
+    const [artifact] = await db
+      .select()
+      .from(artifacts)
+      .where(and(eq(artifacts.id, pin.poll.artifactId), eq(artifacts.taskId, task.id)));
+    if (
+      artifact?.type !== "pr" ||
+      artifact.prNumber !== terminal.number ||
+      artifact.prUrl !== proof.url ||
+      artifact.refData.providerId !== terminal.providerPullRequestId ||
+      artifact.refData.headBranch !== terminal.headBranch ||
+      artifact.refData.headSha !== terminal.terminalHeadSha ||
+      task.baseBranch !== proof.baseBranch
+    )
+      throw new PinnedArchivePendingError("Polled request changed");
+    return;
+  }
+  if (proof.journalId) {
+    const q = db
+      .select()
+      .from(forgeSelfOperations)
+      .where(eq(forgeSelfOperations.id, proof.journalId));
+    const [op] = "$client" in db ? await q : await q.for("share");
+    const ev = op?.prEvidence;
+    const req = ev?.request;
+    if (
+      task.codeTarget ||
+      !op ||
+      op.taskId !== task.id ||
+      op.accountId !== pin.accountId ||
+      op.provider !== owner.provider ||
+      op.repoId !== owner.repositoryId ||
+      op.host !== new URL(pin.repository.repoUrl).host ||
+      op.ownerKey !== pinnedKey(op.kind === "pr_open" ? "possible" : "adopt", op.id) ||
+      op.target !== terminal.headBranch ||
+      !ev?.completedAt ||
+      ev.knownUnsent ||
+      ev.headBranch !== terminal.headBranch ||
+      ev.baseBranch !== proof.baseBranch ||
+      ev.projectId !== receipt.projectId ||
+      !sameRepositoryUrl(ev.repoUrl, pin.repository.repoUrl, owner.provider) ||
+      req?.number !== terminal.number ||
+      req.id !== terminal.providerPullRequestId ||
+      req.url !== proof.url ||
+      req.sourceRepositoryId !== owner.repositoryId ||
+      req.targetRepositoryId !== owner.repositoryId
+    )
+      throw new PinnedArchivePendingError("Original request proof unavailable");
+  } else if (
+    task.codeTarget?.branch !== terminal.headBranch ||
+    task.codeTarget.baseBranch !== proof.baseBranch ||
+    (await linkedRequestNumber(db, task, {
+      accountId: pin.accountId,
+      provider: owner.provider,
+      repoUrl: pin.repository.repoUrl,
+      forgeRepoId: owner.repositoryId,
+    })) !== terminal.number
+  )
+    throw new PinnedArchivePendingError("Admitted request proof unavailable");
+}
+
+/** Candidate coordinates only. The locked repair writes a real designation after lineage proof. */
+async function archiveRepairCandidate(
+  db: AppDb | Tx,
+  receipt: Receipt,
+  archive: PinnedArchiveSettlement,
+) {
+  const proof = archive.pin.request;
+  if (!proof || !receipt.taskId) return;
+  const terminal = parseProviderEventPayload(receipt.eventKind, receipt.eventPayload);
+  const query = db
+    .select({ effect: taskEffects, agent: agents })
+    .from(taskResults)
+    .innerJoin(resultAttempts, eq(resultAttempts.id, taskResults.currentAttemptId))
+    .innerJoin(agents, eq(agents.id, resultAttempts.coordinatorAgentId))
+    .innerJoin(
+      taskEffects,
+      and(
+        eq(taskEffects.taskId, taskResults.taskId),
+        eq(taskEffects.target, resultAttempts.id),
+        eq(taskEffects.effectKind, "result_publish"),
+      ),
+    )
+    .where(
+      and(
+        eq(taskResults.taskId, receipt.taskId),
+        eq(taskResults.cycle, archive.cycle),
+        eq(taskResults.state, "open"),
+      ),
+    );
+  const [row, duplicate] = "$client" in db ? await query : await query.for("share");
+  if (!row || duplicate) return;
+  const p = EFFECT_INTENT_SPECS.result_publish.payloadSchema.safeParse(row.effect.payload).data;
+  if (
+    !p ||
+    p.baseBranch !== proof.baseBranch ||
+    !sameRepositoryUrl(p.repoUrl, archive.pin.repository.repoUrl, p.provider) ||
+    row.agent.taskId !== receipt.taskId ||
+    row.agent.executionGeneration !== p.executionGeneration ||
+    row.agent.turnIncarnationId !== p.spawnIncarnationId ||
+    row.agent.executionRepo?.kind !== "git" ||
+    row.agent.executionRepo.verifiedOwner?.repositoryId !==
+      archive.pin.repository.verifiedOwner.repositoryId
+  )
+    return;
+  const source: Publication = {
+    id: "intent:" + row.effect.id,
+    projectId: p.projectId,
+    taskId: p.taskId,
+    resultId: p.resultId,
+    attemptId: p.attemptId,
+    primaryItemId: p.primaryItemId,
+    provider: p.provider,
+    providerPullRequestId: terminal.providerPullRequestId,
+    providerPullRequestNumber: terminal.number,
+    providerPullRequestUrl: proof.url,
+    baseBranch: proof.baseBranch,
+    headBranch: terminal.headBranch,
+    submittedHeadSha: p.submittedHeadSha,
+    publicationCommandId: p.publicationCommandId,
+    createdAt: row.effect.createdAt,
+  };
+  if (!matchesPinnedArchivePublication(source, archive.pin)) return;
+  const intent = await loadCurrentPublicationIntent(db, receipt, source, !("$client" in db), true);
+  if (intent.kind === "live")
+    throw new PinnedArchivePendingError("Current publisher still owns the request");
+  if (
+    intent.kind !== "recoverable" ||
+    intent.attempt.validationStanding === "failed" ||
+    intent.attempt.validationStanding === "running" ||
+    intent.item.snapshotSourceTaskId !== receipt.taskId
+  )
+    return;
+  return {
+    kind: "recover" as const,
+    sourcePublication: source,
+    attemptId: p.attemptId,
+    primaryItemId: p.primaryItemId,
+    effectId: intent.effect.id,
+  };
+}
+
+async function provenCandidate(
+  db: AppDb | Tx,
+  receipt: Receipt,
+  archive: PinnedArchiveSettlement,
+  candidate: Publication,
+) {
+  const terminal = parseProviderEventPayload(receipt.eventKind, receipt.eventPayload);
+  if (terminal.terminalHeadSha.toLowerCase() === candidate.submittedHeadSha.toLowerCase())
+    return true;
+  if ("$client" in db && archive.parent) {
+    const verdict = await readOrArmRepositoryLineageProbe(db, archive.parent, receipt, candidate);
+    if (verdict === "ancestor" || verdict === "not_ancestor") return verdict === "ancestor";
+  } else {
+    const origin = repositoryLineageProbeOrigin(
+      receipt.id,
+      candidate.submittedHeadSha,
+      terminal.terminalHeadSha,
+    );
+    const [probe] = await db
+      .select()
+      .from(taskEffects)
+      .where(
+        and(
+          eq(taskEffects.taskId, candidate.taskId),
+          eq(taskEffects.effectKind, "repository_lineage_probe"),
+          eq(taskEffects.originKey, origin),
+          eq(taskEffects.state, "succeeded"),
+        ),
+      )
+      .for("share");
+    if (probe?.result && "verdict" in probe.result) return probe.result.verdict === "ancestor";
+  }
+  throw new PinnedArchivePendingError("Pinned request ancestry is pending");
+}
+
+export async function assertProbeCandidate(
+  tx: Tx,
+  parent: typeof taskEffects.$inferSelect,
+  receipt: Receipt,
+  attemptId: string,
+  sha: string,
+) {
+  const p = EFFECT_INTENT_SPECS.provider_merge_reconcile.payloadSchema.parse(parent.payload);
+  if (
+    p.mode !== "receipt" ||
+    p.receiptId !== receipt.id ||
+    !p.pinnedArchive ||
+    parent.taskId !== receipt.taskId ||
+    receipt.resolution !== "pending" ||
+    parent.effectKind !== "provider_merge_reconcile" ||
+    !["leased", "pending"].includes(parent.state)
+  )
+    throw new PinnedArchivePendingError("Reconciliation owner changed");
+  await checkArchiveRequest(tx, receipt, p.pinnedArchive);
+  const repair = await archiveRepairCandidate(tx, receipt, {
+    pin: p.pinnedArchive,
+    cycle: parent.originCycle,
+  });
+  const pinned = p.pinnedArchive;
+  const candidates = await candidatePublications(tx, receipt);
+  if (
+    !(repair?.attemptId === attemptId && repair.sourcePublication.submittedHeadSha === sha) &&
+    !candidates.some(
+      (c) =>
+        c.taskId === receipt.taskId &&
+        c.attemptId === attemptId &&
+        c.submittedHeadSha === sha &&
+        c.providerPullRequestNumber === receipt.providerSubjectNumber &&
+        matchesPinnedArchivePublication(c, pinned),
+    )
+  )
+    throw new PinnedArchivePendingError("Lineage candidate changed");
+  return p.pinnedArchive;
+}
+
+/** A derived binding may reuse only the exact, immutable merged observation. */
+export async function originalPollPin(db: AppDb, receipt: Receipt) {
+  if (!receipt.taskId || !receipt.ingressLifecycleEventId) return;
+  const [effect, duplicate] = await db
+    .select({ payload: taskEffects.payload })
+    .from(taskEffects)
+    .where(
+      and(
+        eq(taskEffects.taskId, receipt.taskId),
+        eq(taskEffects.effectKind, "provider_merge_reconcile"),
+        eq(taskEffects.target, receipt.id),
+        eq(taskEffects.originKey, lifecycleEffectOriginKey(receipt.ingressLifecycleEventId)),
+      ),
+    )
+    .limit(2);
+  const payload = EFFECT_INTENT_SPECS.provider_merge_reconcile.payloadSchema.safeParse(
+    effect?.payload,
+  ).data;
+  if (duplicate || payload?.mode !== "receipt" || payload.receiptId !== receipt.id) return;
+  const pin = payload.pinnedArchive;
+  if (pin?.poll?.artifactId && pin.request && pin.poll.deliveryId === receipt.deliveryId)
+    return pin;
+  return undefined;
+}
+
+/** In the settlement transaction the entity boundary already holds the task row. */
+async function readPinnedMemberArchiveTarget(
+  db: AppDb | Tx,
+  taskId: string,
+  projectId: string,
+  accountId: string,
+) {
+  const remote = projectGitRemotes;
+  const query = db
+    .select({ task: tasks, remote })
+    .from(tasks)
+    .innerJoin(remote, and(eq(remote.id, tasks.remoteId), eq(remote.projectId, tasks.projectId)))
+    .where(
+      and(
+        eq(tasks.id, taskId),
+        eq(tasks.projectId, projectId),
+        eq(remote.accountId, accountId),
+        eq(remote.state, "attached"),
+      ),
+    );
+  const [target] = "$client" in db ? await query : await query.for("share", { of: remote });
+  return target;
+}
+
+/** Select the current missing designation before considering older attempts. */
+async function selectPinnedArchivePublication(
+  db: AppDb | Tx,
+  receipt: Receipt,
+  archive: PinnedArchiveSettlement,
+  lockedMember?: typeof resultMemberMergeCommands.$inferSelect,
+): Promise<Publication | null> {
+  const { pin } = archive;
+  const taskId = receipt.taskId;
+  const owner = pin.repository.verifiedOwner;
+  const terminal = parseProviderEventPayload(receipt.eventKind, receipt.eventPayload);
+  if (
+    !taskId ||
+    (receipt.eventKind !== "pull_request_merged" && !pin.poll) ||
+    (pin.poll
+      ? receipt.deliveryId !==
+        (archive.repairAttemptId
+          ? repairDeliveryId(taskId, archive.repairAttemptId)
+          : pin.poll.deliveryId)
+      : pin.memberCommandId
+        ? receipt.deliveryId !== "provider-status:" + pin.memberCommandId
+        : !receipt.deliveryId.startsWith(`provider-status:archive:${taskId}:`)) ||
+    receipt.provider !== owner.provider ||
+    receipt.providerSubjectId !== terminal.providerPullRequestId ||
+    receipt.providerSubjectNumber !== terminal.number
+  )
+    throw new PinnedArchivePendingError("Pinned Archive receipt evidence changed");
+  const target = pin.memberCommandId
+    ? await readPinnedMemberArchiveTarget(db, taskId, receipt.projectId, pin.accountId)
+    : undefined;
+  const remote = pin.memberCommandId
+    ? target?.remote
+    : await readTaskPinnedRepository(
+        db,
+        { accountId: pin.accountId, projectId: receipt.projectId, taskId },
+        "$client" in db ? {} : { lock: "share" },
+      );
+  if (
+    remote?.id !== pin.remoteId ||
+    remote.origin !== owner.forgeOrigin ||
+    remote.forgeRepoId !== owner.repositoryId ||
+    remote.repositoryConflictRevision !== null ||
+    !matchesRepositoryRoute(remote, {
+      gitProvider: owner.provider,
+      repoUrl: pin.repository.repoUrl,
+    })
+  )
+    throw new PinnedArchivePendingError("Pinned Archive repository evidence changed");
+  await checkArchiveRequest(db, receipt, pin);
+  if (pin.poll && receipt.eventKind === "pull_request_closed") return null;
+  const discovered =
+    "$client" in db && pin.memberCommandId && !pin.poll
+      ? await memberArchiveCandidates(db, receipt, terminal, owner.provider, pin.memberCommandId)
+      : undefined;
+  const candidates = (
+    discovered?.publications ?? (await candidatePublications(db, receipt))
+  ).filter((row) => row.taskId === taskId);
+  const matching = candidates.filter(
+    (row) =>
+      row.providerPullRequestNumber === terminal.number &&
+      (!pin.request ||
+        (row.baseBranch === pin.request.baseBranch &&
+          row.providerPullRequestUrl === pin.request.url)) &&
+      matchesPinnedArchivePublication(row, pin),
+  );
+  if (!matching.length) {
+    if (candidates.length)
+      throw new PinnedArchivePendingError("Pinned Archive publication owner could not be verified");
+  }
+  if (pin.poll) {
+    if (!pin.poll.designationId || archive.repairAttemptId) {
+      // Artifact-only polls can recover the exact current publication, not
+      // choose an older designation or infer ancestry from the branch.
+      if (!pin.poll.artifactId || !pin.request)
+        throw new PinnedArchivePendingError("Missing poll artifact");
+      const repair = await archiveRepairCandidate(db, receipt, archive);
+      if (
+        repair &&
+        repair.sourcePublication.submittedHeadSha === terminal.terminalHeadSha &&
+        (!archive.repairAttemptId || repair.attemptId === archive.repairAttemptId)
+      ) {
+        archive.repair = repair;
+        return repair.sourcePublication;
+      }
+      if (
+        archive.repairAttemptId ||
+        (await hasUnresolvedArchivePublication(db, receipt, archive, matching))
+      )
+        throw new PinnedArchivePendingError("Polled publication is not settled");
+      return null;
+    }
+    const exact = matching.find(
+      (p) => p.id === pin.poll?.designationId && p.submittedHeadSha === terminal.terminalHeadSha,
+    );
+    if (!exact) throw new PinnedArchivePendingError("Polled designation changed");
+    return exact;
+  }
+  if (pin.memberCommandId) {
+    const [command] = discovered
+      ? [discovered.command]
+      : lockedMember?.id === pin.memberCommandId
+        ? [lockedMember]
+        : await db
+            .select()
+            .from(resultMemberMergeCommands)
+            .where(eq(resultMemberMergeCommands.id, pin.memberCommandId));
+    const publication = matching.find((row) => row.id === command?.resultPublicationId);
+    if (
+      !command ||
+      command.taskId !== taskId ||
+      command.cycle !== archive.cycle ||
+      command.state !== "reconciling" ||
+      publication?.attemptId !== command.attemptId ||
+      publication.resultId !== command.resultId ||
+      publication.submittedHeadSha !== terminal.terminalHeadSha ||
+      command.submittedHeadSha !== publication.submittedHeadSha ||
+      command.prNumber !== terminal.number ||
+      command.branch !== publication.headBranch ||
+      command.provider !== receipt.provider
+    )
+      throw new PinnedArchivePendingError("Member merge command changed");
+    const task = target?.task;
+    if (
+      !task ||
+      task.baseBranch !== publication.baseBranch ||
+      (task.codeTarget &&
+        (await linkedRequestNumber(db, task, {
+          accountId: pin.accountId,
+          provider: owner.provider,
+          repoUrl: pin.repository.repoUrl,
+          forgeRepoId: owner.repositoryId,
+        })) !== terminal.number)
+    )
+      throw new PinnedArchivePendingError("Member merge target changed");
+    return publication;
+  }
+  const repair = await archiveRepairCandidate(db, receipt, archive);
+  if (repair) {
+    if (await provenCandidate(db, receipt, archive, repair.sourcePublication)) {
+      archive.repair = repair;
+      return repair.sourcePublication;
+    }
+  } else if (await hasUnresolvedArchivePublication(db, receipt, archive, matching))
+    throw new PinnedArchivePendingError("Pinned Archive is waiting for Result publication");
+  if (!matching.length) return null;
+  const exact = exactHeadCandidate(matching, terminal.terminalHeadSha);
+  if (exact) return exact;
+  if (!pin.request) {
+    if (matching.length === 1 && matching[0]) return matching[0];
+    throw new PinnedArchivePendingError("Missing request proof for pinned ancestry");
+  }
+  for (const candidate of matching)
+    if (await provenCandidate(db, receipt, archive, candidate)) return candidate;
+  return null;
+}
+
+async function assertPinnedArchiveSelection(
+  tx: Tx,
+  locked: Receipt,
+  expected: Receipt,
+  archive: PinnedArchiveSettlement,
+  publicationId: string | null,
+  lockedMember?: typeof resultMemberMergeCommands.$inferSelect,
+) {
+  if (
+    locked.projectId !== expected.projectId ||
+    locked.taskId !== expected.taskId ||
+    locked.ingressLifecycleEventId !== expected.ingressLifecycleEventId ||
+    locked.payloadHash !== expected.payloadHash
+  )
+    throw new PinnedArchivePendingError("Pinned Archive receipt evidence changed");
+  const current: PinnedArchiveSettlement = {
+    pin: archive.pin,
+    cycle: archive.cycle,
+    repairAttemptId: archive.repairAttemptId,
+  };
+  const selected = await selectPinnedArchivePublication(tx, locked, current, lockedMember);
+  if (
+    !isDeepStrictEqual(current.repair, archive.repair) ||
+    (selected?.id ?? null) !== publicationId
+  )
+    throw new PinnedArchivePendingError("Pinned Archive publication evidence changed");
+}
+
+async function lockPinnedArchiveSettlementProject(
+  tx: Tx,
+  projectId: string,
+  archive: PinnedArchiveSettlement,
+) {
+  const project = await lockProjectRow(tx, projectId, "share");
+  if (project?.accountId !== archive.pin.accountId)
+    throw new PinnedArchivePendingError("Pinned Archive project owner changed");
 }
 
 export async function loadCurrentPublicationIntent(
@@ -246,9 +878,26 @@ export async function loadCurrentPublicationIntent(
   receipt: Receipt,
   sourcePublication: Publication,
   lock = false,
+  pinnedLineage = false,
+  projectEvidence = false,
 ): Promise<CurrentPublicationIntent> {
   if (receipt.eventKind !== "pull_request_merged" || !receipt.taskId) return { kind: "none" };
   const terminal = parseProviderEventPayload(receipt.eventKind, receipt.eventPayload);
+  const project = projectEvidence && !lock;
+  const designationQuery = (
+    attempt: string | typeof resultAttempts.id,
+    item: string | typeof resultItems.id,
+  ) =>
+    db
+      .select({ id: resultAttemptPublications.id })
+      .from(resultAttemptPublications)
+      .where(
+        and(
+          eq(resultAttemptPublications.attemptId, attempt),
+          eq(resultAttemptPublications.primaryItemId, item),
+        ),
+      )
+      .limit(1);
   const query = db
     .select({
       result: taskResults,
@@ -256,6 +905,10 @@ export async function loadCurrentPublicationIntent(
       item: resultItems,
       effect: taskEffects,
       state: taskStates,
+      origin: project ? { payload: events.payload, createdAt: events.createdAt } : sql<null>`NULL`,
+      hasDesignation: project
+        ? sql<boolean>`${exists(designationQuery(resultAttempts.id, resultItems.id))}`
+        : sql<null>`NULL`,
     })
     .from(taskResults)
     .innerJoin(resultAttempts, eq(resultAttempts.id, taskResults.currentAttemptId))
@@ -276,6 +929,19 @@ export async function loadCurrentPublicationIntent(
       ),
     )
     .innerJoin(taskStates, eq(taskStates.taskId, resultAttempts.taskId))
+    .$dynamic();
+  if (project) {
+    query.leftJoin(
+      events,
+      and(
+        sql`${events.id} = CASE WHEN left(${taskEffects.originKey}, 10) = 'lifecycle:'
+          THEN substring(${taskEffects.originKey} from 11) END`,
+        eq(events.taskId, receipt.taskId),
+        eq(events.eventType, "ResultPublicationRequested"),
+      ),
+    );
+  }
+  const candidates = query
     .where(
       and(
         eq(taskResults.id, sourcePublication.resultId),
@@ -284,7 +950,7 @@ export async function loadCurrentPublicationIntent(
       ),
     )
     .limit(2);
-  const rows = lock ? await query.for("update") : await query;
+  const rows = lock ? await candidates.for("update") : await candidates;
   if (rows.length !== 1) return { kind: "none" };
   const row = rows[0];
   if (!row) return { kind: "none" };
@@ -304,18 +970,13 @@ export async function loadCurrentPublicationIntent(
       ),
     )
     .limit(1);
-  const [origin] = lock ? await originQuery.for("update") : await originQuery;
+  const origin = project
+    ? row.origin
+    : (lock ? await originQuery.for("update") : await originQuery)[0];
   const parsedOrigin = taskLifecycleEventPayloadSchema.safeParse(origin?.payload);
-  const [designation] = await db
-    .select({ id: resultAttemptPublications.id })
-    .from(resultAttemptPublications)
-    .where(
-      and(
-        eq(resultAttemptPublications.attemptId, row.attempt.id),
-        eq(resultAttemptPublications.primaryItemId, row.item.id),
-      ),
-    )
-    .limit(1);
+  const designation = project
+    ? row.hasDesignation
+    : (await designationQuery(row.attempt.id, row.item.id))[0];
   const occurredAt = new Date(terminal.occurredAt);
   if (
     designation ||
@@ -337,7 +998,9 @@ export async function loadCurrentPublicationIntent(
     row.item.snapshotProvider !== payload.provider ||
     row.item.snapshotBranch !== terminal.headBranch ||
     row.item.snapshotBranch !== payload.headBranch ||
-    row.item.snapshotHeadSha?.toLowerCase() !== terminal.terminalHeadSha.toLowerCase() ||
+    !row.item.snapshotHeadSha ||
+    (!pinnedLineage &&
+      row.item.snapshotHeadSha.toLowerCase() !== terminal.terminalHeadSha.toLowerCase()) ||
     row.item.snapshotHeadSha.toLowerCase() !== payload.submittedHeadSha.toLowerCase() ||
     row.effect.taskId !== payload.taskId ||
     row.effect.target !== payload.attemptId ||
@@ -519,6 +1182,7 @@ async function settleWithoutReview(
   effect: TaskEffectRow,
   receipt: Receipt,
   resolution: "unmatched" | null,
+  archive?: PinnedArchiveSettlement,
 ): Promise<{ outcome: "settled" | "lost_lease" }> {
   if (!effect.leaseToken) return { outcome: "lost_lease" };
   const leaseToken = effect.leaseToken;
@@ -528,6 +1192,9 @@ async function settleWithoutReview(
       taskId: effect.taskId,
       projectId: receipt.projectId,
       writerKind: "provider",
+      beforeTaskLock: archive
+        ? (tx) => lockPinnedArchiveSettlementProject(tx, receipt.projectId, archive)
+        : undefined,
       // An unmatched merge cancels the Result of the cycle it closed.
       entitySources: ["result_attempts", "task_results", "task_effects", "provider_event_receipts"],
       signals: [{ tag: "taskChanged" }, { tag: "taskListChanged" }],
@@ -546,6 +1213,7 @@ async function settleWithoutReview(
       }
       let changed = false;
       if (resolution && locked.resolution === "pending") {
+        if (archive) await assertPinnedArchiveSelection(tx, locked, receipt, archive, null);
         await tx
           .update(providerEventReceipts)
           .set({ resolution, resolvedAt: new Date() })
@@ -817,6 +1485,7 @@ async function acceptProviderMergeInTransaction(
     resultOwner: typeof taskResults.$inferSelect;
     review: { id: string; commandId: string; requestHash: string };
     memberMerge: MemberMergeCommand | undefined;
+    taskLocks?: TaskEntityMutationTaskLocks;
   },
 ): Promise<ProviderMergeAcceptance> {
   const { attempt, publication, receipt, resultOwner, memberMerge } = input;
@@ -896,15 +1565,19 @@ async function acceptProviderMergeInTransaction(
     .limit(1);
   if (proposal || goalDocumentHead || (await hasUnsettledHeads(tx, input.taskId))) {
     const repositoryMerge = matchedRepositoryMergeSatisfaction(input);
-    await prepareProviderResultDocumentApplicationInTransaction(tx, {
-      projectId: publication.projectId,
-      taskId: publication.taskId,
-      resultId: publication.resultId,
-      attemptId: publication.attemptId,
-      eventSource: "system",
-      eventAgentId: null,
-      repositoryMerge,
-    });
+    await prepareProviderResultDocumentApplicationInTransaction(
+      tx,
+      {
+        projectId: publication.projectId,
+        taskId: publication.taskId,
+        resultId: publication.resultId,
+        attemptId: publication.attemptId,
+        eventSource: "system",
+        eventAgentId: null,
+        repositoryMerge,
+      },
+      input.taskLocks,
+    );
     collectNotificationPublicationKeys(
       tx,
       await resolveNotificationSubjects(tx, [`merge-blocked:${receipt.id}`]),
@@ -1005,21 +1678,13 @@ export async function documentApplicationHoldsMemberMerge(
 export async function settleMemberMergeFromProviderReview(
   db: AppDb,
   input: {
-    commandRowId: string;
+    command: Pick<MemberMergeCommand, "id" | "taskId" | "projectId">;
     reviewId: string;
     /** Status-read values for a review that stored no head or merge SHA. */
     fallback: { acceptedHeadSha: string; mergeSha: string };
   },
 ): Promise<MemberMergeProviderReviewSettlement> {
-  const [owner] = await db
-    .select({
-      taskId: resultMemberMergeCommands.taskId,
-      projectId: resultMemberMergeCommands.projectId,
-    })
-    .from(resultMemberMergeCommands)
-    .where(eq(resultMemberMergeCommands.id, input.commandRowId))
-    .limit(1);
-  if (!owner) throw new McpToolError("Result merge command is missing");
+  const owner = input.command;
   const settled = await commitOptionalTaskCardMutation<MemberMergeProviderReviewSettlement>(
     db,
     {
@@ -1034,10 +1699,11 @@ export async function settleMemberMergeFromProviderReview(
       const [command] = await tx
         .select()
         .from(resultMemberMergeCommands)
-        .where(eq(resultMemberMergeCommands.id, input.commandRowId))
+        .where(eq(resultMemberMergeCommands.id, owner.id))
         .for("update")
         .limit(1);
-      if (!command) throw new McpToolError("Result merge command is missing");
+      if (!command || command.taskId !== owner.taskId || command.projectId !== owner.projectId)
+        throw new McpToolError("Result merge command is missing");
       if (command.state === "committed") {
         await assertMergedGoalDocumentsRecoverable(tx, command.taskId);
         return { changed: false, value: "committed" as const };
@@ -1169,6 +1835,7 @@ async function finalizeMatched(
   effect: TaskEffectRow,
   receipt: Receipt,
   selection: PublicationSelection,
+  archive?: PinnedArchiveSettlement,
 ): Promise<{
   outcome: "settled" | "lost_lease";
   changed?: boolean;
@@ -1190,6 +1857,9 @@ async function finalizeMatched(
       taskId: receipt.taskId,
       projectId: receipt.projectId,
       writerKind: "provider",
+      beforeTaskLock: archive
+        ? (tx) => lockPinnedArchiveSettlementProject(tx, receipt.projectId, archive)
+        : undefined,
       // The matched branch stamps the review row, the attempt state and, when the
       // attempt is still current, the result's acceptance columns. `completeEffect`
       // settles the effect row in the same write.
@@ -1204,8 +1874,11 @@ async function finalizeMatched(
       signals: [{ tag: "taskChanged" }, { tag: "taskListChanged" }],
       slices: ["results"],
     },
-    async (tx) => {
-      const lease = await lockActiveEffectLeaseForCommit(tx, {
+    async (tx, taskLocks) => {
+      const lockLease = archive?.pin.memberCommandId
+        ? lockActiveEffectLeaseAtGrant
+        : lockActiveEffectLeaseForCommit;
+      const lease = await lockLease(tx, {
         id: effect.id,
         leaseToken: effect.leaseToken ?? "",
       });
@@ -1231,21 +1904,33 @@ async function finalizeMatched(
         )
         .for("update")
         .limit(1);
-      const [lockedReceipt] = await tx
-        .select(providerMergeReceiptSelection())
-        .from(providerEventReceipts)
-        .where(eq(providerEventReceipts.id, receipt.id))
-        .for("update")
-        .limit(1);
-      const [lockedPublication] = await tx
-        .select()
-        .from(resultAttemptPublications)
-        .where(eq(resultAttemptPublications.id, selectedPublication.id))
-        .for("update")
-        .limit(1);
-      if (!lockedReceipt || !lockedPublication) {
+      const receiptOwner = await lockProviderMergeRepairReceipt(
+        tx,
+        receipt.id,
+        providerMergeReceiptSelection().ingressEvent,
+      );
+      const lockedReceipt = receiptOwner?.receipt;
+      const [lockedPublication] =
+        archive?.repair && selection.kind === "recover"
+          ? [selectedPublication]
+          : await tx
+              .select()
+              .from(resultAttemptPublications)
+              .where(eq(resultAttemptPublications.id, selectedPublication.id))
+              .for("update")
+              .limit(1);
+      if (!receiptOwner || !lockedReceipt || !lockedPublication) {
         return { changed: false, value: { outcome: "lost_lease" as const } };
       }
+      if (archive && lockedReceipt.resolution === "pending")
+        await assertPinnedArchiveSelection(
+          tx,
+          lockedReceipt,
+          receipt,
+          archive,
+          lockedPublication.id,
+          lockedMemberMerge,
+        );
       let boundPublication = lockedPublication;
       if (selection.kind === "recover") {
         const intent = await loadCurrentPublicationIntent(
@@ -1253,6 +1938,7 @@ async function finalizeMatched(
           lockedReceipt,
           lockedPublication,
           true,
+          !!archive,
         );
         if (
           intent.kind !== "recoverable" ||
@@ -1349,17 +2035,54 @@ async function finalizeMatched(
       ) {
         return { changed: false, value: { outcome: "lost_lease" as const } };
       }
-      if (existingReview) {
+      // Archive closes the conversation, but the checkpoint already reviewed
+      // this exact publication and merge. Keep its acceptance evidence intact.
+      const [checkpoint] =
+        archive &&
+        !archive.pin.memberCommandId &&
+        !archive.pin.poll &&
+        lockedReceipt.resolution === "pending" &&
+        attempt.state === "accepted" &&
+        payload.mergeCommitSha
+          ? await tx
+              .select({ id: resultReviews.id })
+              .from(resultReviews)
+              .innerJoin(
+                providerEventReceipts,
+                eq(providerEventReceipts.id, resultReviews.providerEventReceiptId),
+              )
+              .innerJoin(events, eq(events.id, providerEventReceipts.ingressLifecycleEventId))
+              .where(
+                and(
+                  eq(resultReviews.resultPublicationId, boundPublication.id),
+                  eq(resultReviews.attemptId, attempt.id),
+                  eq(resultReviews.decision, "provider_merge"),
+                  eq(resultReviews.state, "committed"),
+                  eq(resultReviews.acceptedHeadSha, payload.terminalHeadSha),
+                  eq(resultReviews.goalMergeSha, payload.mergeCommitSha),
+                  eq(events.eventType, "TaskRepositoryMergeObserved"),
+                ),
+              )
+              .limit(1)
+          : [];
+      if (existingReview || checkpoint) {
+        if (checkpoint) {
+          await tx
+            .update(providerEventReceipts)
+            .set({
+              resultPublicationId: boundPublication.id,
+              resolution: "matched",
+              resolvedAt: new Date(),
+            })
+            .where(eq(providerEventReceipts.id, lockedReceipt.id));
+        }
         await assertMergedGoalDocumentsRecoverable(tx, effect.taskId);
         const completed = await completeEffect(tx, {
           id: effect.id,
           leaseToken: effect.leaseToken ?? "",
         });
-        // A re-dispatch of an already-reviewed receipt settles the effect row and
-        // nothing else. The effect state is not an entity input, so it declares
-        // nothing and publishes no frame.
         return {
-          changed: false,
+          changed: !!checkpoint,
           value: { outcome: completed.outcome === "applied" ? "settled" : "lost_lease" } as const,
         };
       }
@@ -1448,6 +2171,7 @@ async function finalizeMatched(
             requestHash: providerReviewRequestHash,
           },
           memberMerge,
+          taskLocks,
         });
         // An open member merge command keeps a finding-held Result open: its
         // retry reruns this acceptance once the decision lands. Anything else
@@ -1525,7 +2249,7 @@ async function finalizeMatched(
         id: effect.id,
         leaseToken: effect.leaseToken ?? "",
       });
-      await armProviderMergeRepair(tx, { receiptId: lockedReceipt.id });
+      await receiptOwner.armRepair();
       // The review, attempt and result rows are written by this point whatever the
       // effect row does, so the card version and the frame are owed either way.
       return {
@@ -1595,12 +2319,60 @@ async function handleProviderMergeReconcileEffectInner(db: AppDb, effect: TaskEf
     return { outcome: "compensated" as const, error: "provider receipt owner is invalid" };
   }
   parseProviderEventPayload(receipt.eventKind, receipt.eventPayload);
-  if (receipt.eventKind === "pull_request_merged" && !(await readProviderMergeIngress(db, receipt)))
+  const ingress = await readProviderMergeIngress(db, receipt);
+  if (receipt.eventKind === "pull_request_merged" && !ingress)
     return { outcome: "compensated" as const, error: "provider merge ingress is not applied" };
+  const exactArchivePublicationId =
+    payload.mode === "receipt" ? payload.exactArchivePublicationId : undefined;
+  const pinnedArchive = payload.pinnedArchive;
   try {
     if (receipt.resolution !== "pending") {
       if (!(await renew(db, effect))) return { outcome: "lost_lease" as const };
       return await settleWithoutReview(db, effect, receipt, null);
+    }
+    if (pinnedArchive) {
+      if (
+        (!ingress && !(pinnedArchive.poll && receipt.eventKind === "pull_request_closed")) ||
+        (ingress &&
+          ingress.kind !== "terminal" &&
+          !pinnedArchive.memberCommandId &&
+          !pinnedArchive.poll)
+      )
+        throw new PinnedArchivePendingError("Pinned Archive terminal ingress is unavailable");
+      if (
+        payload.mode === "binding_repair" &&
+        (!sourceReceipt ||
+          !pinnedArchive.poll?.artifactId ||
+          sourceReceipt.payloadHash !== receipt.payloadHash ||
+          !isDeepStrictEqual(pinnedArchive, await originalPollPin(db, sourceReceipt)))
+      )
+        throw new PinnedArchivePendingError("Original poll evidence changed");
+      const archive: PinnedArchiveSettlement = {
+        pin: pinnedArchive,
+        repairAttemptId: payload.mode === "binding_repair" ? payload.attemptId : undefined,
+        cycle: ingress?.cycle ?? effect.originCycle,
+        parent: effect,
+      };
+      const publication = await selectPinnedArchivePublication(db, receipt, archive);
+      if (!(await renew(db, effect))) return { outcome: "lost_lease" as const };
+      return publication
+        ? await finalizeMatched(
+            db,
+            effect,
+            receipt,
+            archive.repair ?? { kind: "existing", publication },
+            archive,
+          )
+        : await settleWithoutReview(db, effect, receipt, "unmatched", archive);
+    }
+    if (exactArchivePublicationId) {
+      // Exact pinned Archive settlement is local and cannot fall back to a provider probe.
+      const publication =
+        ingress?.kind === "terminal" ? await exactArchivePublicationForReceipt(db, receipt) : null;
+      if (publication?.id !== exactArchivePublicationId)
+        return { outcome: "retryable" as const, error: "exact archive publication is unavailable" };
+      if (!(await renew(db, effect))) return { outcome: "lost_lease" as const };
+      return await finalizeMatched(db, effect, receipt, { kind: "existing", publication });
     }
     await assertEffectExternalOperation("getPullRequest");
     const publication = await selectPublication(
@@ -1631,7 +2403,14 @@ async function handleProviderMergeReconcileEffectInner(db: AppDb, effect: TaskEf
     if (error instanceof UnsentDispatchContentionError)
       return { outcome: "contention_waiting" as const, site: error.site };
     if (error instanceof ExternalEffectLeaseLostError) return { outcome: "lost_lease" as const };
+    if (error instanceof PinnedArchivePendingError)
+      return { outcome: "retryable" as const, error: error.message };
     if (error instanceof RepositoryEvidenceError || error instanceof Error) {
+      if (pinnedArchive || exactArchivePublicationId)
+        return {
+          outcome: "retryable" as const,
+          error: reportPublicFailure(error, "provider-merge-reconciliation"),
+        };
       const external = await effectExternalFailure(error, "getPullRequest");
       return {
         outcome: "retryable" as const,

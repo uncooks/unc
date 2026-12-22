@@ -1,3 +1,9 @@
+import { appRouter } from "@/server/trpc/router";
+import { insertProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
+import { workflowRouter } from "@/server/trpc/routers/workflow";
+import { countChildPoliciesBlockingWorkflowKindChange } from "@/server/engine/workflow-kind";
+import { listLinkedDevTargets } from "@/server/engine/linked-dev-targets";
+import { buildMcpSession } from "../helpers/fixtures";
 import { createParticipationPeer, expectTaskParticipation } from "../helpers/task-participation";
 import { taskRouter } from "@/server/trpc/routers/task";
 import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signals";
@@ -374,13 +380,36 @@ describe("task-orchestration settings mutations", () => {
         });
         expect((await taskRow(db, s.taskId))?.requirePlanApproval).toBe(false);
         expect((await taskRow(db, s.taskId))?.executionPolicy.planApproval).toBe(false);
-        const recomputed = await commitSetupTaskEdit(db, {
-          taskId: s.taskId,
-          projectId: s.projectId,
-          deliverable: "answer",
-          requireSetup: false,
-          projectSupportsDeliverable: () => true,
+
+        const changeToAnswer = async ({ taskId, projectId }: Scaffold) =>
+          commitSetupTaskEdit(db, {
+            taskId,
+            projectId,
+            deliverable: "answer",
+            requireSetup: false,
+            expectedCardChangeSeq: (await taskRow(db, taskId))?.cardChangeSeq ?? undefined,
+          });
+        await expect(changeToAnswer(s)).rejects.toMatchObject({ reason: "not_setup" });
+
+        const project = await scaffoldTask(db, { taskStatus: "created" });
+        const draft = await appRouter.createCaller(buildCtx(db, project)).task.create({
+          projectId: project.projectId,
+          slug: "approval-draft",
+          title: "Approval draft",
+          content: "Draft",
+          deliverable: "code",
+          requirePlanApproval: true,
         });
+        const setup = { ...project, taskId: draft.id };
+        const setupCaller = taskOrchestrationRouter.createCaller(buildCtx(db, setup));
+        await setupCaller.setRequirePlanApproval({
+          projectId: setup.projectId,
+          taskId: setup.taskId,
+          requirePlanApproval: false,
+        });
+        expect((await taskRow(db, setup.taskId))?.executionPolicy.planApproval).toBe(false);
+        const recomputed = await changeToAnswer(setup);
+        expect(recomputed.deliveryCode).toBe("not_required");
         expect(recomputed.requirePlanApproval).toBe(false);
         expect(recomputed.executionPolicy.planApproval).toBe(false);
         expect(recomputed.deliveryCode).toBe(recomputed.executionPolicy.deliveryCode);
@@ -859,6 +888,7 @@ describe("collab child-workflow policy", () => {
       userId: s.userId,
       withWorker: false,
       taskNumber: 1,
+      repository: false,
     });
     const linkId = ulid();
     await db.insert(projectLinks).values({
@@ -871,6 +901,96 @@ describe("collab child-workflow policy", () => {
     return { s, t, linkId, caller };
   }
   const cfg = { type: "claude" as const, model: "opus" };
+
+  it("keeps a linked Goal restriction while Git is unavailable, across edits and reattachment", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { s, t, caller } = await collabWithLink(db);
+      const projectId = t.projectId;
+      const session = buildMcpSession(s, "coordinator", {
+        taskKind: "collab",
+        childParent: "collab",
+        scopeTaskId: s.taskId,
+      });
+      const discover = async () =>
+        (await listLinkedDevTargets(db, session)).find((row) => row.projectId === projectId);
+      const choices = async () =>
+        (
+          await workflowRouter
+            .createCaller(buildCtx(db, s))
+            .childConfigs({ projectId, includeGoal: true })
+        ).map((w) => w.id);
+      const goalId = ulid(),
+        second = ulid();
+      const base = { projectId, coordinatorRoleId: t.coordinatorRoleId };
+      await db.insert(workflows).values([
+        { ...base, id: goalId, name: "Goal", isGoalWorkflow: true },
+        { ...base, id: second, name: "Second" },
+      ]);
+      const attach = () =>
+        db.transaction((tx) =>
+          insertProjectRemote(tx, {
+            accountId: s.accountId,
+            projectId,
+            gitProvider: "github",
+            origin: "https://github.com",
+            repoUrl: "https://github.com/team/work",
+            defaultBranch: "trunk",
+            state: "attached",
+            forgeRepoId: "42",
+          }),
+        );
+      const remote = await attach();
+      const goalOnly = { [`${goalId}:${t.coordinatorRoleId}`]: cfg };
+      const standard = { [`${second}:${t.coordinatorRoleId}`]: cfg };
+      const write = (overrides: Record<string, typeof cfg>, expected: Record<string, typeof cfg>) =>
+        caller.setWorkerAgentOverrides({
+          projectId: s.projectId,
+          taskId: s.taskId,
+          childPolicyKind: "collab",
+          overrides,
+          expected,
+          childGroups: [{ projectId, staysRestricted: true }],
+        });
+      const blockers = () =>
+        countChildPoliciesBlockingWorkflowKindChange(db, second, {
+          isGoalWorkflow: true,
+          isCollabWorkflow: false,
+        });
+      expect(await choices()).toContain(goalId);
+      await write(goalOnly, {});
+      expect(await discover()).toMatchObject({
+        hasRepo: true,
+        defaultBranch: "trunk",
+        workflows: [{ id: goalId }],
+      });
+      await db.transaction(async (tx) => {
+        await retireProjectRemote(tx, remote, "retiring");
+        await retireProjectRemote(tx, remote, "retired");
+      });
+      expect((await choices()).sort()).toEqual([t.workflowId, second].sort());
+      expect(await discover()).toMatchObject({
+        hasRepo: false,
+        defaultBranch: null,
+        workflows: [],
+      });
+      await write({ ...goalOnly, ...standard }, goalOnly);
+      expect(await discover()).toMatchObject({ workflows: [{ id: second }] });
+      expect(await blockers()).toBe(1);
+      await attach();
+      expect((await discover())?.workflows.map((w) => w.id).sort()).toEqual(
+        [second, goalId].sort(),
+      );
+      expect(await blockers()).toBe(0);
+      await db
+        .update(projects)
+        .set({ canvasDeletionStartedAt: new Date() })
+        .where(eq(projects.id, projectId));
+      expect(await discover()).toBeUndefined();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
 
   it("accepts own and linked workflows, refuses collab, unlinked and repo-less goal keys, and keeps stale keys", async () => {
     const { db, pglite } = await createTestDatabase();
@@ -922,10 +1042,6 @@ describe("collab child-workflow policy", () => {
         coordinatorRoleId: t.coordinatorRoleId,
         isGoalWorkflow: true,
       });
-      await db
-        .update(projects)
-        .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
-        .where(eq(projects.id, t.projectId));
       await expect(
         write(
           { ...own, ...linked, [`${goalWf}:${t.coordinatorRoleId}`]: cfg },

@@ -156,7 +156,12 @@ export async function rearmEffect(
   }
   if (rows.length > 0) {
     wakeDueWorkJobs(["socket-free-effects"]);
-    await wakeEffectRecipients(db, [effectId], options.now);
+    await wakeEffectRecipients(
+      db,
+      [effectId],
+      options.now,
+      rows.map((row) => row.effectKind),
+    );
   }
   return rows;
 }

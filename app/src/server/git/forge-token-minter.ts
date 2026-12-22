@@ -9,14 +9,18 @@ import { readGitlabComOAuthCredentials } from "@/server/integrations/gitlab-inst
 import { loadGitlabInstance } from "@/server/integrations/gitlab-instance/storage";
 import { readPrivateForgeHosts } from "@/server/network/private-forge-host-settings";
 import type { PrivateForgeHosts } from "@/server/network/private-forge-hosts";
-import { publicFetch } from "@/server/network/public-fetch";
+import { fencedSend, publicFetch, type SendFence } from "@/server/network/public-fetch";
 import {
   forgeOAuthEndpoints,
   forgeOAuthRedirectUri,
   forgeOAuthFetchOptions,
 } from "@/server/auth/forge-oauth-endpoints";
 import { getDb } from "@/server/db/client";
-import { loadGithubAppCredentials, type GithubAppCredentials } from "./github-app/config";
+import {
+  readWebhookSigner,
+  loadGithubAppCredentials,
+  type GithubAppCredentials,
+} from "./github-app/config";
 import {
   GithubAppClient,
   GithubAppNotConfiguredError,
@@ -86,7 +90,10 @@ export class ForgeOAuthTokenError extends Error {
  */
 export interface ForgeTokenMinter {
   /** Live diagnostic App capabilities; optional for remote minters without metadata support. */
-  getApp?(signal?: AbortSignal): Promise<GithubAppMetadata>;
+  getApp?(
+    signal?: AbortSignal,
+    fence?: InstallationTokenOptions["mintFence"],
+  ): Promise<GithubAppMetadata>;
   /**
    * Installation token for one GitHub App installation, optionally narrowed.
    * `signal` bounds this caller's wait only; issuance shared with other
@@ -101,14 +108,20 @@ export interface ForgeTokenMinter {
   getInstallation(
     installationId: number,
     signal?: AbortSignal,
+    fence?: InstallationTokenOptions["mintFence"],
   ): Promise<GithubAppInstallation | null>;
   /** One page of the App's webhook deliveries, newest first. Metadata only. */
   listAppHookDeliveries(
     cursor: string | null,
     signal?: AbortSignal,
+    fence?: InstallationTokenOptions["mintFence"],
   ): Promise<GithubAppHookDeliveryPage>;
   /** Ask GitHub to redeliver one App webhook delivery. */
-  redeliverAppHookDelivery(deliveryId: number, signal?: AbortSignal): Promise<void>;
+  redeliverAppHookDelivery(
+    deliveryId: number,
+    signal?: AbortSignal,
+    fence?: InstallationTokenOptions["mintFence"],
+  ): Promise<void>;
   /** Resolve config before acquiring a credential-account lock. The handle contains no serializable secrets. */
   resolveOAuthClient(
     provider: ForgeOAuthProvider,
@@ -177,10 +190,21 @@ function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Pro
   });
 }
 
+export function fencedGithubAppFetch(input: string, init: RequestInit, sendFence: SendFence) {
+  if (process.env.UNC_FORGE_FAKE === "1")
+    return fencedSend(sendFence, () => {
+      const fake = forgeE2eAppFetch(input, init);
+      if (!fake) throw new Error("Missing GitHub App fixture");
+      return fake;
+    });
+  return publicFetch(input, init, { ...githubAppFetchOptions(input), sendFence });
+}
+
 export class InAppForgeTokenMinter implements ForgeTokenMinter {
   private readonly oauthClients = new WeakMap<ResolvedForgeOAuthClient, OAuthClientCredentials>();
   private client: {
     identity: string;
+    generation?: string;
     client: GithubAppClient;
     tokens: InstallationTokenCache;
   } | null = null;
@@ -189,9 +213,10 @@ export class InAppForgeTokenMinter implements ForgeTokenMinter {
 
   /** One client per App identity, so a learned clock offset survives across calls. */
   private async githubApp(): Promise<NonNullable<InAppForgeTokenMinter["client"]>> {
-    const credentials = await (
-      this.deps.loadCredentials ?? (() => loadGithubAppCredentials(this.deps.db ?? getDb()))
-    )();
+    const credentials: (GithubAppCredentials & { generation?: string }) | null = this.deps
+      .loadCredentials
+      ? await this.deps.loadCredentials()
+      : await readWebhookSigner(this.deps.db ?? getDb());
     if (!credentials) {
       this.client = null;
       throw new GithubAppNotConfiguredError();
@@ -199,6 +224,7 @@ export class InAppForgeTokenMinter implements ForgeTokenMinter {
     const identity = createHash("sha256")
       .update(
         JSON.stringify([
+          credentials.generation,
           credentials.source,
           credentials.appId,
           credentials.slug,
@@ -216,12 +242,18 @@ export class InAppForgeTokenMinter implements ForgeTokenMinter {
     const client = new GithubAppClient(credentials, {
       ...this.deps,
       apiOrigin: this.deps.apiOrigin ?? new URL(forgeOAuthEndpoints("github").userUrl).origin,
+      fencedFetch: this.deps.fetch ? undefined : fencedGithubAppFetch,
       fetch:
         this.deps.fetch ??
         ((input, init) =>
           forgeE2eAppFetch(input, init) ?? publicFetch(input, init, githubAppFetchOptions(input))),
     });
-    this.client = { identity, client, tokens: new InstallationTokenCache() };
+    this.client = {
+      identity,
+      generation: credentials.generation,
+      client,
+      tokens: new InstallationTokenCache(),
+    };
     return this.client;
   }
 
@@ -234,37 +266,53 @@ export class InAppForgeTokenMinter implements ForgeTokenMinter {
     const app = await untilAborted(this.githubApp(), signal);
     // An aborted caller never joins or starts the shared POST.
     signal?.throwIfAborted();
+    if (options?.mintFence)
+      return untilAborted(app.client.mintInstallationToken(installationId, options), signal);
+    const miss = options?.mintOnMiss;
     return untilAborted(
       app.tokens.mint(
         installationId,
         options ?? {},
-        () => app.client.mintInstallationToken(installationId, options),
+        () =>
+          app.client.mintInstallationToken(
+            installationId,
+            miss ? { ...options, mintOnMiss: (send) => miss(send, app.generation) } : options,
+          ),
         this.deps.now,
       ),
       signal,
     );
   }
 
-  async getApp(signal?: AbortSignal): Promise<GithubAppMetadata> {
-    return (await this.githubApp()).client.getApp(signal);
+  async getApp(
+    signal?: AbortSignal,
+    fence?: InstallationTokenOptions["mintFence"],
+  ): Promise<GithubAppMetadata> {
+    return (await this.githubApp()).client.getApp(signal, fence);
   }
 
   async getInstallation(
     installationId: number,
     signal?: AbortSignal,
+    fence?: InstallationTokenOptions["mintFence"],
   ): Promise<GithubAppInstallation | null> {
-    return (await this.githubApp()).client.getInstallation(installationId, signal);
+    return (await this.githubApp()).client.getInstallation(installationId, signal, fence);
   }
 
   async listAppHookDeliveries(
     cursor: string | null,
     signal?: AbortSignal,
+    fence?: InstallationTokenOptions["mintFence"],
   ): Promise<GithubAppHookDeliveryPage> {
-    return (await this.githubApp()).client.listHookDeliveries(cursor, signal);
+    return (await this.githubApp()).client.listHookDeliveries(cursor, signal, fence);
   }
 
-  async redeliverAppHookDelivery(deliveryId: number, signal?: AbortSignal): Promise<void> {
-    await (await this.githubApp()).client.redeliverHookDelivery(deliveryId, signal);
+  async redeliverAppHookDelivery(
+    deliveryId: number,
+    signal?: AbortSignal,
+    fence?: InstallationTokenOptions["mintFence"],
+  ): Promise<void> {
+    await (await this.githubApp()).client.redeliverHookDelivery(deliveryId, signal, fence);
   }
 
   async resolveOAuthClient(

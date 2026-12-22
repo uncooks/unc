@@ -1367,7 +1367,8 @@ describe("Pause and Resume browser endpoints", () => {
 
   it("refuses child Resume while its goal remains paused", async () => {
     const { db, fixture: goal, ctx, input } = await setup({ coordinatorState: "unknown" });
-    await updateTaskPolicy(db, goal.taskId, { kind: "goal" });
+    const [goalTask] = await updateTaskPolicy(db, goal.taskId, { kind: "goal" });
+    if (!goalTask?.remoteId || !goalTask.baseBranch) throw new Error("Missing goal repository pin");
     const child = await scaffoldTask(db, {
       accountId: goal.accountId,
       userId: goal.userId,
@@ -1378,6 +1379,8 @@ describe("Pause and Resume browser endpoints", () => {
     });
     await updateTaskPolicy(db, child.taskId, {
       projectId: goal.projectId,
+      remoteId: goalTask.remoteId,
+      baseBranch: goalTask.baseBranch,
       goalTaskId: goal.taskId,
       relatedTaskId: goal.taskId,
     });

@@ -1,3 +1,4 @@
+import { seedVerifiedGitAgents } from "../helpers/verified-git-execution";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { and, asc, eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -85,6 +86,10 @@ async function reviewFixture() {
     count: 1,
     executionGenerations: [2],
   });
+  await seedVerifiedGitAgents(database.db, s, [
+    s.coordinator.id,
+    ...topology.validators.map(({ agent }) => agent.id),
+  ]);
   const result = await seedSubmittedResultV2(database.db, s.taskId, { summary: "Ready" });
   return { ...database, s, topology, result };
 }

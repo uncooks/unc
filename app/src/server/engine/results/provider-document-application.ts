@@ -16,7 +16,7 @@ import {
   STALE_RESULT_DOCUMENT_APPLICATION_MESSAGE,
   consumeResultDocumentExecutionProof,
   type ResultDocumentExecutionProof,
-  loadDocumentApplicationOwner,
+  loadDocumentApplicationOwnership,
   lockDocumentApplicationTask,
   releaseUnstartedResultDocumentApplication,
 } from "./document-application-owner";
@@ -174,8 +174,11 @@ import type { AcceptResultAttemptInput } from "./review";
 import {
   itemizedRepairProposalIds,
   loadPostmergeResultDocumentRepairForAttempt,
+  loadPostmergeResultDocumentRepairForReceipt,
   loadRecordedResultDocumentRepair,
+  loadResultDocumentApplicationAdmission,
   postmergeRepairCarriesDocuments,
+  primaryRepositoryRepairReceipt,
   recordedRepairUnresolvedProposalIds,
   type PostmergeResultDocumentRepairContext,
   recordResultDocumentRepairOpened,
@@ -299,15 +302,21 @@ export async function assertResultRepositoryMergeSatisfactionForAttemptInTransac
     attemptId: string;
     satisfaction: ResultRepositoryMergeSatisfaction;
   },
+  repairOwner?: { receipt: JsonValue | undefined },
 ): Promise<{
   decidedByUserId: string | null;
   documentPublication: ResultDocumentPublicationRef | null;
   receipt: ProviderMergeReceipt;
 }> {
-  const repair = await loadPostmergeResultDocumentRepairForAttempt(tx, {
-    taskId: input.taskId,
-    attemptId: input.attemptId,
-  });
+  const repair = repairOwner
+    ? await loadPostmergeResultDocumentRepairForReceipt(tx, {
+        taskId: input.taskId,
+        receipt: repairOwner.receipt,
+      })
+    : await loadPostmergeResultDocumentRepairForAttempt(tx, {
+        taskId: input.taskId,
+        attemptId: input.attemptId,
+      });
   return assertResultRepositoryMergeSatisfactionInTransaction(tx, {
     ...input,
     ...(repair
@@ -1564,6 +1573,7 @@ export async function prepareProviderResultDocumentApplicationInTransaction(
     /** Recovery only: preserve a stale merged Result and ask for a fresh goal Result. */
     goalDocumentResubmission?: true;
   },
+  taskLocks?: import("@/server/task-state/entity-mutation").TaskEntityMutationTaskLocks,
 ): Promise<TaskEffectRow> {
   if (input.acceptance?.parentAcceptance) {
     await prelockCollabParentReview(
@@ -1573,8 +1583,9 @@ export async function prepareProviderResultDocumentApplicationInTransaction(
     );
     await authorizeCollabParentCommand(tx, input.taskId, input.acceptance.parentAcceptance);
   }
-  await lockDocumentApplicationTask(tx, input.taskId);
-  const applicationOwner = await loadDocumentApplicationOwner(tx, input.taskId, input.attemptId);
+  if (!taskLocks?.holds(tx, input.taskId)) await lockDocumentApplicationTask(tx, input.taskId);
+  const ownership = await loadDocumentApplicationOwnership(tx, input.taskId, input.attemptId);
+  const applicationOwner = ownership.owner;
   if (applicationOwner) {
     const frozen = effectPayloadSchema.safeParse(applicationOwner.payload);
     if (
@@ -1592,19 +1603,7 @@ export async function prepareProviderResultDocumentApplicationInTransaction(
       return applicationOwner;
     throw new McpToolError("Another document application generation owns this Result attempt");
   }
-  const [generationRow] = await tx
-    .select({
-      generation: sql<number>`coalesce(max(${taskEffects.resultDocumentGeneration}), 0) + 1`,
-    })
-    .from(taskEffects)
-    .where(
-      and(
-        eq(taskEffects.taskId, input.taskId),
-        eq(taskEffects.target, input.attemptId),
-        eq(taskEffects.effectKind, "result_document_apply"),
-      ),
-    );
-  const generation = generationRow?.generation ?? 1;
+  const generation = ownership.nextGeneration;
   let preflight: ResultDocumentApplicationPreflight;
   const goalConflicts: GoalDocumentPublicationConflictError[] = [];
   if (input.goalDocumentResubmission) {
@@ -1783,27 +1782,37 @@ export async function prepareProviderResultDocumentApplicationInTransaction(
   if (!preflight.handoff.repositoryMergeRequired && input.repositoryMerge) {
     throw new McpToolError("repository merge satisfaction has no frozen repository item");
   }
-  const [owner] = await tx
-    .select({ cycle: resultAttempts.cycle, projectId: resultAttempts.projectId })
-    .from(resultAttempts)
-    .where(
-      and(
-        eq(resultAttempts.id, input.attemptId),
-        eq(resultAttempts.taskId, input.taskId),
-        eq(resultAttempts.resultId, input.resultId),
-      ),
-    )
-    .limit(1);
+  const coordinates = and(
+    eq(resultAttempts.id, input.attemptId),
+    eq(resultAttempts.taskId, input.taskId),
+    eq(resultAttempts.resultId, input.resultId),
+  );
+  const scope = { cycle: resultAttempts.cycle, projectId: resultAttempts.projectId };
+  const repairItem = input.repositoryMerge?.memberMerge
+    ? primaryRepositoryRepairReceipt(tx, input.attemptId).as("member_repair_item")
+    : undefined;
+  const [owner]: { cycle: number; projectId: string; receipt?: JsonValue | null }[] = repairItem
+    ? await tx
+        .select({ ...scope, receipt: repairItem.receipt })
+        .from(resultAttempts)
+        .leftJoinLateral(repairItem, sql`true`)
+        .where(coordinates)
+        .limit(1)
+    : await tx.select(scope).from(resultAttempts).where(coordinates).limit(1);
   if (!owner || owner.projectId !== input.projectId)
     throw new McpToolError("Result attempt is stale");
   if (input.repositoryMerge) {
-    await assertResultRepositoryMergeSatisfactionForAttemptInTransaction(tx, {
-      projectId: input.projectId,
-      taskId: input.taskId,
-      resultId: input.resultId,
-      attemptId: input.attemptId,
-      satisfaction: input.repositoryMerge,
-    });
+    await assertResultRepositoryMergeSatisfactionForAttemptInTransaction(
+      tx,
+      {
+        projectId: input.projectId,
+        taskId: input.taskId,
+        resultId: input.resultId,
+        attemptId: input.attemptId,
+        satisfaction: input.repositoryMerge,
+      },
+      repairItem ? { receipt: owner.receipt } : undefined,
+    );
   }
   const started = await insertTaskEventRowIfAbsent(tx, {
     taskId: input.taskId,
@@ -1903,22 +1912,25 @@ export async function prepareProviderResultDocumentApplicationInTransaction(
     ]),
   );
   if (!effect) throw new McpToolError("Result document application effect was not armed");
-  const [review] = await tx
-    .select({ id: resultReviews.id })
-    .from(resultReviews)
-    .where(
-      and(
-        eq(resultReviews.taskId, input.taskId),
-        eq(resultReviews.attemptId, input.attemptId),
-        input.serverCompletion
-          ? eq(resultReviews.id, input.serverCompletion.reviewId)
-          : input.acceptanceRequestHash
-            ? eq(resultReviews.requestHash, input.acceptanceRequestHash)
-            : sql`false`,
-        eq(resultReviews.state, "pending"),
-      ),
-    )
-    .limit(1);
+  const reviewSelector = input.serverCompletion
+    ? eq(resultReviews.id, input.serverCompletion.reviewId)
+    : input.acceptanceRequestHash
+      ? eq(resultReviews.requestHash, input.acceptanceRequestHash)
+      : undefined;
+  const [review] = reviewSelector
+    ? await tx
+        .select({ id: resultReviews.id })
+        .from(resultReviews)
+        .where(
+          and(
+            eq(resultReviews.taskId, input.taskId),
+            eq(resultReviews.attemptId, input.attemptId),
+            reviewSelector,
+            eq(resultReviews.state, "pending"),
+          ),
+        )
+        .limit(1)
+    : [];
   await tx
     .update(taskEffects)
     .set({
@@ -2756,19 +2768,31 @@ export async function handleResultDocumentApplyEffect(
   // A reopen landing after this read makes the repair fail once; the retry
   // compensates here. Only an exact closed-cycle goal resubmission record may
   // recover a cancelled source; its documents still require a fresh acceptance.
-  const [resultOwner] = await db
-    .select({ state: taskResults.state })
-    .from(taskResults)
-    .where(
-      and(eq(taskResults.id, parsed.data.resultId), eq(taskResults.taskId, parsed.data.taskId)),
-    )
-    .limit(1);
-  const recordedRepair = await loadRecordedResultDocumentRepair(db, {
+  const repairIdentity = {
     taskId: parsed.data.taskId,
     attemptId: parsed.data.attemptId,
     applicationEffectId: effect.id,
     applicationGeneration: effect.resultDocumentGeneration ?? 0,
-  });
+  };
+  const { resultOwner, recordedRepair } = parsed.data.repositoryMerge?.memberMerge
+    ? await loadResultDocumentApplicationAdmission(db, {
+        ...repairIdentity,
+        resultId: parsed.data.resultId,
+      })
+    : await (async () => {
+        const [resultOwner] = await db
+          .select({ state: taskResults.state })
+          .from(taskResults)
+          .where(
+            and(
+              eq(taskResults.id, parsed.data.resultId),
+              eq(taskResults.taskId, parsed.data.taskId),
+            ),
+          )
+          .limit(1);
+        const recordedRepair = await loadRecordedResultDocumentRepair(db, repairIdentity);
+        return { resultOwner, recordedRepair };
+      })();
   const [closedGoal] = recordedRepair?.payload.goalDocumentResubmission
     ? await db
         .select({ cycle: taskStates.cycle })

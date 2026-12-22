@@ -25,7 +25,6 @@ import {
   agents,
   artifacts,
   events,
-  projects,
   resultAttempts,
   resultItems,
   taskEffects,
@@ -33,7 +32,8 @@ import {
 import { ulid } from "ulid";
 import { createTestDatabase, destroyTestDatabase } from "../../helpers/db";
 import { scaffoldTask } from "../../helpers/fixtures";
-import { createTestRuntime } from "../../helpers/runtime-fixtures";
+import { connectTestRuntime, createTestRuntime } from "../../helpers/runtime-fixtures";
+import { seedVerifiedGitCoordinator } from "../../helpers/verified-git-execution";
 import type { WorktreeStatusResult } from "@/server/runtime/protocol";
 import type { RuntimeCommandBody } from "@/server/runtime/protocol";
 
@@ -45,11 +45,6 @@ const BRANCH = "unc/t-1/coordinator";
 
 let probe: (() => Promise<WorktreeStatusResult>) | null = null;
 const sentCommands: RuntimeCommandBody[] = [];
-
-vi.mock("@/server/runtime/connection", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
-  isRuntimeConnected: vi.fn(() => probe !== null),
-}));
 
 vi.mock("@/server/runtime/commands", async (importOriginal) => {
   const { checkedRuntimeCommandMock } = await import("../../helpers/runtime-command-mocks");
@@ -78,24 +73,26 @@ beforeEach(() => {
   vi.clearAllMocks();
 });
 
-async function seed(db: Awaited<ReturnType<typeof createTestDatabase>>["db"], taskNumber: number) {
+async function seed(
+  db: Awaited<ReturnType<typeof createTestDatabase>>["db"],
+  taskNumber: number,
+  connected = true,
+) {
   const seeded = await scaffoldTask(db, {
     taskNumber,
     taskSlug: `repository-fence-${String(taskNumber)}`,
     coordinatorState: "working",
   });
   const { runtimeId } = await createTestRuntime(db, {
-    accountId: crypto.randomUUID(),
+    accountId: seeded.accountId,
   });
+  if (connected) await connectTestRuntime(db, runtimeId);
+  await seedVerifiedGitCoordinator(db, seeded);
   await setRuntimeStateStream(db, runtimeId, { epoch: STREAM_EPOCH, sequence: 42 });
   await db
     .update(agents)
     .set({ runtimeId, branchName: BRANCH, turnIncarnationId: crypto.randomUUID() })
     .where(eq(agents.id, seeded.coordinator.id));
-  await db
-    .update(projects)
-    .set({ repoUrl: "https://example.test/org/repo.git", gitProvider: "github" })
-    .where(eq(projects.id, seeded.projectId));
   await updateTaskPolicy(db, seeded.taskId, {
     deliveryCode: "required",
     resultRequirement: "required",
@@ -230,10 +227,6 @@ describe("repository Result fence", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const seeded = await seed(db, 3110);
-      await db
-        .update(projects)
-        .set({ defaultBranch: "main" })
-        .where(eq(projects.id, seeded.projectId));
       const policy = await (
         await import("@/server/engine/results/policy")
       ).resolveResultPolicy(db, seeded.taskId);
@@ -364,7 +357,7 @@ describe("repository Result fence", () => {
   it("refuses while the coordinator's runtime is disconnected", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const seeded = await seed(db, 3104);
+      const seeded = await seed(db, 3104, false);
       // The socket is down, the newer commit's signal
       // sits in the runtime's outbox, and the newest commit artifact is an
       // earlier attempt's head. Freezing it is the bug, so nothing freezes.

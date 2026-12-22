@@ -16,10 +16,15 @@ import { idleReplies, PLAN_APPROVED } from "./helpers/behavioral-programs";
 import { releaseObservedCommit, required } from "./helpers/behavioral-result-cases";
 import { assertScriptedTurns, waitForAcceptedResult } from "./helpers/behavioral-result-evidence";
 import { withBehavioralRuntime } from "./helpers/behavioral-runtime";
-import { connectSlack, liveCanvasDocument, slackScenario } from "./helpers/behavioral-slack";
+import {
+  bootCanvasMerge,
+  connectSlack,
+  liveCanvasDocument,
+  slackScenario,
+} from "./helpers/behavioral-slack";
 import { memoryChanges } from "./helpers/behavioral-memory";
 import { behavioralState } from "./helpers/behavioral-state";
-import { createGitLabWebhooks, type GitLabDelivery } from "./helpers/gitlab-webhooks";
+import type { GitLabDelivery } from "./helpers/gitlab-webhooks";
 
 const ROLLOUT = ["Enable the flag for staff.", "Enable the flag for everyone."];
 const PAUSE = "Pause if the error rate doubles.";
@@ -44,16 +49,10 @@ test("SLK-04 A GitLab merge applies a repository Result's Canvas proposal", asyn
       },
     },
     async (fixture) => {
-      const provider = required(fixture.provider, "Fake GitLab");
       const { client, projectId } = fixture.seeded;
       const state = behavioralState(fixture);
-      const hooks = createGitLabWebhooks({
-        provider,
-        baseURL: required(testInfo.project.use.baseURL, "Playwright baseURL"),
-      });
       const commitGate = fixture.gate("slk-04-commit");
-      await fixture.boot();
-      await hooks.ensureRegistered(client, projectId);
+      const { provider, hooks } = await bootCanvasMerge(fixture);
       const slack = await connectSlack(fixture, { unique });
       try {
         const live = await liveCanvasDocument(fixture, slack, {

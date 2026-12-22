@@ -7,6 +7,9 @@ import {
 } from "@/server/replica/publication-batch";
 import { browserPublications, installBrowserPublications } from "@/server/replica/browser";
 import { collectPostcommitPublication } from "@/server/scheduler/dispatch-collection";
+import { emitIntegrationChange } from "@/server/integrations/change-events";
+import { publishProjectListChanged } from "@/server/engine/user-signals";
+import { scaffoldTask } from "../helpers/fixtures";
 import { createUserHub } from "@/server/ui/user-hub";
 import { BrowserPublications, type BrowserMessage } from "@/server/replica/browser";
 import { ReplicaTransport } from "@/server/replica/transport";
@@ -16,7 +19,7 @@ import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type { WebSocket } from "ws";
 import type { AppDb } from "@/server/db/client";
-import type { UserSignal } from "@/lib/user-event-wire";
+import { parseUserSignalJson, type UserSignal } from "@/lib/user-event-wire";
 import { setUserSignalFanoutAdmissionForTests } from "@/server/ui/membership-authority";
 import {
   registerUserSubscriber as registerUserSubscriberWithIdentity,
@@ -82,6 +85,73 @@ describe("user-hub", () => {
   afterEach(() => {
     setUserSignalFanoutAdmissionForTests(undefined);
     resetUserHubForTests();
+  });
+
+  it("publishes account-safe credential hints only on commit and preserves deletion list frames", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { accountId, projectId } = await scaffoldTask(db);
+      const same = new MockWebSocket(),
+        other = new MockWebSocket(),
+        revoked = new MockWebSocket();
+      registerTestUserSubscriber(accountId, asWs(same));
+      registerTestUserSubscriber("other", asWs(other));
+      registerUserSubscriberWithIdentity(
+        { membershipId: "revoked", userId: "former", accountId },
+        asWs(revoked),
+      );
+      setUserSignalFanoutAdmissionForTests((identity) => identity.membershipId !== "revoked");
+      const change = {
+        accountId,
+        integrationId: "public-id",
+        provider: "git_pat",
+        kind: "removed",
+        lifecycleRevision: 5,
+        accessRevision: 2,
+      } as const;
+      await expect(
+        db.transaction(async (tx) => {
+          await emitIntegrationChange(tx, change);
+          throw new Error("rollback");
+        }),
+      ).rejects.toThrow("rollback");
+      await db.transaction(async (tx) => {
+        await emitIntegrationChange(tx, change);
+        expect(same.sentMessages).toEqual([]);
+      });
+      await publishProjectListChanged(db, accountId, projectId);
+      expect(same.sentMessages.map(parseUserSignalJson)).toEqual([
+        { type: "repositoryCoverageChanged", accountId, patId: change.integrationId },
+        { type: "projectListChanged" },
+        { type: "projectDeletionChanged", accountId, projectId },
+      ]);
+      expect(other.sentMessages).toEqual([]);
+      expect(revoked.sentMessages).toEqual([]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("still refreshes PAT grants when list replication fails after local delivery", async () => {
+    const accountId = "acc-1";
+    const projectId = "project-1";
+    const ws = new MockWebSocket();
+    registerTestUserSubscriber(accountId, asWs(ws));
+    const publish = vi
+      .spyOn(browserPublications(), "publish")
+      .mockRejectedValueOnce(new Error("replica unavailable"));
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await publishProjectListChanged(admissionOnlyDb, accountId, projectId);
+      expect(ws.sentMessages.map(parseUserSignalJson)).toEqual([
+        { type: "projectListChanged" },
+        { type: "projectDeletionChanged", accountId, projectId },
+      ]);
+      expect(publish).toHaveBeenCalledTimes(2);
+    } finally {
+      log.mockRestore();
+      publish.mockRestore();
+    }
   });
 
   it("registerUserSubscriber creates set on first call and returns unsubscribe", () => {

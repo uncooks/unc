@@ -403,6 +403,7 @@ async fn spawn_quota_supervisor() -> (
         // No docker in these tests: an inert claim reaps nothing.
         unc_runtime::docker::DockerClaim::none(),
         tokio::sync::mpsc::unbounded_channel().1,
+        std::sync::Arc::new(unc_runtime::engine::agent_supervisor::LiveSessionFacts::default()),
     ));
 
     // scratch dir only needed for build_command; safe to drop now.
@@ -501,6 +502,7 @@ async fn spawn_resume_supervisor(
         // No docker in these tests: an inert claim reaps nothing.
         unc_runtime::docker::DockerClaim::none(),
         tokio::sync::mpsc::unbounded_channel().1,
+        std::sync::Arc::new(unc_runtime::engine::agent_supervisor::LiveSessionFacts::default()),
     ));
 
     drop(scratch);

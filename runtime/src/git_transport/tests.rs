@@ -219,6 +219,72 @@ fn forge_refs(forge: &TestForge, name: &str) -> Vec<String> {
 }
 
 #[test]
+fn deleted_source_lineage_uses_exact_pre_squash_request_object() {
+    use crate::types::GitProviderKind;
+    for (provider, namespace) in [
+        (GitProviderKind::Github, "pull"),
+        (GitProviderKind::Gitlab, "merge-requests"),
+    ] {
+        let forge = TestForge::start(ForgeOptions::default());
+        let initial = seed_repo(&forge, "repo");
+        let remote = forge.repo_path("repo");
+        let origin = git2::Repository::open_bare(&remote).unwrap();
+        origin
+            .reference(
+                "refs/heads/work",
+                git2::Oid::from_str(&initial).unwrap(),
+                false,
+                "fixture",
+            )
+            .unwrap();
+        let submitted = commit_on(&remote, "work", "submitted");
+        let (_dir, bare) = runtime_clone(&forge, "repo");
+        let tip = commit_on(&remote, "work", "advanced");
+        let squash = commit_on(&remote, "main", "squash");
+        let target = git2::Oid::from_str(&tip).unwrap();
+        origin
+            .reference(
+                &format!("refs/{namespace}/3/head"),
+                target,
+                false,
+                "fixture",
+            )
+            .unwrap();
+        origin
+            .find_reference("refs/heads/work")
+            .unwrap()
+            .delete()
+            .unwrap();
+        let url = forge.url("repo");
+        fetch(&bare, &url, &token(), FAST).result.unwrap();
+        let local = git2::Repository::open_bare(&bare).unwrap();
+        assert!(local.find_commit(target).is_err());
+        let from = git2::Oid::from_str(&submitted).unwrap();
+        assert!(!local
+            .graph_descendant_of(git2::Oid::from_str(&squash).unwrap(), from)
+            .unwrap());
+        assert!(
+            ensure_request_head(&bare, &url, &token(), provider, 3, &"e".repeat(40), None).is_err()
+        );
+        ensure_request_head(&bare, &url, &token(), provider, 3, &tip, None).unwrap();
+        assert!(local.graph_descendant_of(target, from).unwrap());
+        assert_eq!(
+            local.refname_to_id("refs/unc/request-heads/3").unwrap(),
+            target
+        );
+        origin
+            .find_reference(&format!("refs/{namespace}/3/head"))
+            .unwrap()
+            .delete()
+            .unwrap();
+        ensure_request_head(&bare, &url, &token(), provider, 3, &tip, None).unwrap();
+        assert!(
+            ensure_request_head(&bare, &url, &token(), provider, 3, &"f".repeat(40), None).is_err()
+        );
+    }
+}
+
+#[test]
 fn single_ref_fetch_updates_only_requested_tracking_branch_without_tags() {
     let forge = TestForge::start(ForgeOptions::default());
     let initial = seed_repo(&forge, "repo");
@@ -1454,7 +1520,7 @@ fn github_installation_token_expiry_is_auth_rejected_without_same_token_retry() 
         fetched.result.unwrap_err().error_class(),
         FailureClass::AuthRejected
     );
-    let pushed = push(
+    let pushed = push_branch(
         &bare,
         &forge.url("repo"),
         &credential,
@@ -1477,7 +1543,7 @@ fn github_installation_token_expiry_is_auth_rejected_without_same_token_retry() 
     fetch(&bare, &forge.url("repo"), &replacement, FAST)
         .result
         .unwrap();
-    push(
+    push_branch(
         &bare,
         &forge.url("repo"),
         &replacement,
@@ -2767,9 +2833,11 @@ fn late_success_is_kept_only_when_accepted() {
             });
             force_deadline_expired(false);
             assert_eq!((calls, result.attempts), (1, 1), "{late_success:?} {stop}");
-            match late_success {
-                LateSuccess::Accept => assert_eq!(result.result.unwrap(), 7, "{stop}"),
-                LateSuccess::Refuse => {
+            match (late_success, stop) {
+                (LateSuccess::Accept, "deadline" | "control deadline") => {
+                    assert_eq!(result.result.unwrap(), 7, "{stop}")
+                }
+                (LateSuccess::Accept | LateSuccess::Refuse, _) => {
                     let error = result.result.unwrap_err();
                     assert!(
                         error.to_string().contains("deadline elapsed"),
@@ -3177,6 +3245,66 @@ fn start_point_sha_fetch_refusal_is_permanent_safe_and_bounded() {
         forge.events().len(),
         events,
         "cancelled spawn must not access remote"
+    );
+}
+
+fn verified_token(forge: &TestForge, path: &str, repository_id: &str) -> Credential {
+    let binding = crate::repo::RepoBinding::new(
+        &forge.url(path),
+        crate::types::GitProviderKind::Gitlab,
+        &format!("https://localhost:{}", forge.port),
+        repository_id,
+    )
+    .unwrap();
+    Credential::for_repository(
+        &binding,
+        TOKEN,
+        Some(crate::types::GitAuthScheme::GitlabPrivateToken),
+        Some(&crate::types::RepoProbeCredential {
+            git_token: "separate-read-token".into(),
+            auth_scheme: crate::types::GitAuthScheme::GitlabPrivateToken,
+        }),
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn same_host_redirect_cannot_connect_to_another_repository() {
+    let forge = TestForge::start(ForgeOptions::default());
+    seed_repo(&forge, "team/wrong");
+    let (_dir, bare) = runtime_clone(&forge, "team/wrong");
+    forge.set_repository_identity(31, "team/right");
+    forge.set_read_token("separate-read-token");
+    forge.redirect_repository("team/right", "team/wrong");
+    let before = forge.events().len();
+    let url = forge.url("team/right");
+    let credential = verified_token(&forge, "team/right", "31");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime
+        .block_on(runtime.spawn_blocking(move || {
+            let fetched = fetch(&bare, &url, &credential, FAST).result;
+            assert!(fetched
+                .unwrap_err()
+                .to_string()
+                .contains("redirect refused"));
+            let head = remote_branch_head(&bare, &url, &credential, "feature", FAST).result;
+            assert!(head.unwrap_err().to_string().contains("redirect refused"));
+        }))
+        .unwrap();
+    let traffic = forge.events();
+    assert!(
+        matches!(
+            traffic[before..],
+            [
+                Event::Probe { status: 200, .. },
+                Event::Redirected { .. },
+                Event::Probe { status: 200, .. },
+                Event::Redirected { .. },
+            ]
+        ),
+        "unexpected redirect traffic: {:?}",
+        &traffic[before..]
     );
 }
 
@@ -3589,6 +3717,83 @@ fn a_fetch_applies_more_updated_branches_than_it_offers_haves() {
             .symbolic_target()
             .unwrap(),
         Some("refs/remotes/origin/main")
+    );
+}
+
+#[test]
+fn verified_transport_streams_git_and_reprobes_after_reassignment() {
+    let forge = TestForge::start(ForgeOptions::default());
+    seed_repo(&forge, "team/project");
+    forge.set_repository_identity(31, "team/project");
+    forge.set_read_token("separate-read-token");
+    let url = forge.url("team/project");
+    let credential = verified_token(&forge, "team/project", "31");
+    let dir = tempfile::tempdir().unwrap();
+    let bare = dir.path().join("repo.git");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (bare, url, credential) = runtime
+        .block_on(runtime.spawn_blocking(move || {
+            clone_bare(&bare, &url, &credential, FAST).result.unwrap();
+            let lease = remote_branch_head(&bare, &url, &credential, "feature", FAST)
+                .result
+                .unwrap()
+                .unwrap()
+                .to_string();
+            let head = commit_file(&bare, "feature", "data.txt", "a verified push");
+            assert_eq!(
+                push_branch(
+                    &bare,
+                    &url,
+                    &credential,
+                    "feature",
+                    None,
+                    Some(&lease),
+                    None,
+                    None,
+                    FAST
+                )
+                .result
+                .unwrap(),
+                head,
+            );
+            (bare, url, credential)
+        }))
+        .unwrap();
+    assert!(forge.events().iter().any(|e| matches!(e, Event::Served {
+        method, path, status: 200, ..
+    } if method == "POST" && path.ends_with("git-receive-pack"))));
+    let before = forge.events().len();
+    let expected = git(&bare, &["rev-parse", "refs/remotes/origin/feature"]);
+    forge.set_faults([Fault::Reassign(32)]);
+    let error = runtime
+        .block_on(runtime.spawn_blocking(move || {
+            let error = fetch(&bare, &url, &credential, FAST).result.unwrap_err();
+            assert_eq!(
+                git(&bare, &["rev-parse", "refs/remotes/origin/feature"]),
+                expected
+            );
+            error
+        }))
+        .unwrap();
+    assert!(
+        error.to_string().contains("identity or path differs"),
+        "{error}"
+    );
+    let traffic = forge.events();
+    assert!(
+        matches!(
+            traffic[before..],
+            [
+                Event::Probe { status: 200, .. },
+                Event::Fault {
+                    fault: Fault::Reassign(32),
+                    ..
+                },
+                Event::Probe { status: 200, .. },
+            ]
+        ),
+        "no Git request may follow the failed retry probe: {:?}",
+        &traffic[before..]
     );
 }
 

@@ -162,6 +162,7 @@ interface Entry {
   stale: Set<string>;
 }
 
+const wholeTaskFields = Object.keys(getColumns(tasks));
 const contextsByHandle = new WeakMap<object, OwnerContext>();
 /** Module-private method keys: only this module can create entries or drive savepoints. */
 const recordEntry = Symbol("owner-context.record");
@@ -245,16 +246,38 @@ export class OwnerContext {
     key: string | number,
     options: { lock: OwnerLockMode; fields: readonly F[] },
   ): Readonly<Pick<OwnerKinds[K], F>> | null {
+    return this.pickHeld(
+      tx,
+      kind,
+      key,
+      options.lock,
+      options.fields as readonly string[],
+    ) as Readonly<Pick<OwnerKinds[K], F>> | null;
+  }
+
+  /** Requires every column from the exact task owner lock, not a narrow projection. */
+  heldTaskRow(tx: Tx, taskId: string, lock: "share" | "no_key_update") {
+    return this.pickHeld(tx, "task", taskId, lock, wholeTaskFields) as Readonly<
+      typeof tasks.$inferSelect
+    > | null;
+  }
+
+  private pickHeld(
+    tx: AppDbOrTx,
+    kind: OwnerKind,
+    key: string | number,
+    lock: OwnerLockMode,
+    fields: readonly string[],
+  ): Readonly<Record<string, OwnerValue>> | null {
     this.assertUsable(tx);
     const entry = this.entries.get(`${kind}:${key}`);
-    if (!entry || MODE_RANK[entry.mode] < MODE_RANK[options.lock]) return null;
+    if (!entry || MODE_RANK[entry.mode] < MODE_RANK[lock]) return null;
     const picked: Record<string, OwnerValue> = {};
-    for (const field of options.fields) {
-      const name = field as string;
-      if (entry.stale.has(name) || !(name in entry.row)) return null;
-      picked[name] = entry.row[name];
+    for (const field of fields) {
+      if (entry.stale.has(field) || !(field in entry.row)) return null;
+      picked[field] = entry.row[field];
     }
-    return Object.freeze(picked) as Readonly<Pick<OwnerKinds[K], F>>;
+    return Object.freeze(picked);
   }
 
   /** Update fields of an existing entry from the writer's own RETURNING. */

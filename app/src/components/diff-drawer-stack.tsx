@@ -27,7 +27,8 @@ import {
 import { useIsNarrow } from "@/hooks/use-mobile";
 import { parseCommitRefData } from "@/lib/commit-artifact";
 import { snapshotPatchUrl, SnapshotEmpty } from "@/components/diff-review/snapshot-presentation";
-import { branchUrlFor, commitUrlFor } from "@/lib/git-urls";
+import { useHistoricalBranchOpen } from "@/hooks/use-historical-branch-open";
+import { branchUrlFor } from "@/lib/git-urls";
 
 import { useCommandDraftStore } from "@/components/command-draft-provider";
 import { useCommandOutbox } from "@/components/command-outbox-provider";
@@ -200,10 +201,19 @@ function CommitDrawerEntryRenderer({
   onScopeChange: (scope: DiffScope) => void;
 }) {
   const [peekedPath, setPeekedPath] = useState<string | null>(null);
-  const artifactSlice = trpc.task.artifactSlice.useQuery({
-    projectId: entry.projectId,
-    taskId: entry.taskId,
-  });
+  // Remote retirement need not change the task card version. A cached slice
+  // can display and copy refs, but only a current drawer read can offer Open.
+  const artifactSlice = trpc.task.artifactSlice.useQuery(
+    {
+      projectId: entry.projectId,
+      taskId: entry.taskId,
+    },
+    { refetchOnMount: "always" },
+  );
+  const eligible =
+    artifactSlice.isSuccess &&
+    artifactSlice.isFetchedAfterMount &&
+    artifactSlice.data.commitCandidates.includes(entry.artifactId);
   const artifactSummary = artifactSlice.data?.artifacts.find(
     (candidate) => candidate.id === entry.artifactId,
   );
@@ -216,7 +226,7 @@ function CommitDrawerEntryRenderer({
     ...(identity ? { sha: identity.sha } : {}),
   });
   const isLoading = artifactSlice.isLoading;
-  const links = useRepoLinks(entry.projectId);
+
   const isNarrow = useIsNarrow();
 
   // The comment draft lives HERE, not inside `DiffReview`.
@@ -314,14 +324,15 @@ function CommitDrawerEntryRenderer({
                 <>
                   <ShaRef
                     sha={commit.sha}
-                    links={links}
+                    entry={entry}
+                    remoteId={eligible ? artifactSlice.data.remoteId : null}
                     withdrawn={commit.rewriteRetired === true}
                   />
                   <ScopeFacts
                     scope={shownScope}
                     branch={shownBranch}
                     baseLabel={diff.data?.baseLabel ?? null}
-                    links={links}
+                    links={null}
                     withdrawn={commit.rewriteRetired === true}
                   />
                   <DiffQualityChips diff={entry.expanded ? diff : commitSnapshot} />
@@ -518,13 +529,14 @@ function ScopeFacts({
   branch,
   baseLabel,
   links,
+
   withdrawn = false,
 }: {
   scope: DiffScope;
   branch: string;
   baseLabel: string | null;
   links: RepoLinks;
-  /** The branch no longer carries the commit this drawer names. */
+  /** The branch no longer carries this commit, so its sha links nowhere. */
   withdrawn?: boolean;
 }) {
   // A scope drawer opened for an agent with no branch yet has nothing to name.
@@ -565,21 +577,28 @@ function ScopeFacts({
  */
 function ShaRef({
   sha,
-  links,
-  withdrawn = false,
+  entry,
+  remoteId,
+  withdrawn,
 }: {
   sha: string;
-  links: RepoLinks;
-  withdrawn?: boolean;
+  entry: CommitDrawerEntry;
+  remoteId: string | null | undefined;
+  withdrawn: boolean;
 }) {
+  const { projectId, taskId, artifactId } = entry;
+  const { open, pending } = useHistoricalBranchOpen(
+    remoteId && !withdrawn && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(sha)
+      ? { projectId, taskId, remoteId, artifactId, sha }
+      : null,
+    projectId,
+  );
   return (
     <CopyableRef
       value={sha}
       display={sha.slice(0, 7)}
-      // A rewritten branch dropped this commit. The provider would answer
-      // 404, so the sha is plain text rather than a link that goes nowhere.
-      href={links && !withdrawn ? commitUrlFor(links.gitProvider, links.repoUrl, sha) : undefined}
-      linkProps={{ "data-testid": "commit-drawer-sha-link" }}
+      action={open ? { open, pending, testId: "commit-drawer-sha-link" } : undefined}
+      textProps={{ "data-testid": "commit-drawer-sha-text" }}
       copyLabel="Copy commit sha"
       className={withdrawn ? "shrink-0 line-through" : "shrink-0"}
     />
@@ -594,7 +613,7 @@ function ShaRef({
  * crushed both sides to nothing and left a row of two link glyphs and an
  * ellipsis. Refusing to shrink makes an over-long ref take a LINE of its own
  * instead, where `max-w-full` caps it at the drawer's width and the truncation
- * finally costs only the head of one long branch name. The link's `title`
+ * finally costs only the head of one long branch name. The ref's `title`
  * carries the whole thing for anyone who needs the rest.
  */
 function BranchRef({ branch, links }: { branch: string; links: RepoLinks }) {
@@ -603,6 +622,7 @@ function BranchRef({ branch, links }: { branch: string; links: RepoLinks }) {
       value={branch}
       href={links ? branchUrlFor(links.gitProvider, links.repoUrl, branch) : undefined}
       linkProps={{ title: branch, "data-testid": "commit-drawer-branch-link" }}
+      textProps={{ title: branch, "data-testid": "commit-drawer-branch" }}
       copyLabel="Copy branch name"
       className="max-w-full shrink-0"
     />

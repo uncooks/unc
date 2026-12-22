@@ -13,6 +13,7 @@ export const taskEntityLazySliceEnum = [
   "validation",
   "validationTargets",
   "taskMeta",
+  "rollover",
   "runtime",
   "goal",
   "documents",

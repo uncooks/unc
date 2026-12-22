@@ -1,3 +1,13 @@
+import { z } from "zod";
+import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
+import { PINNED_PUBLICATION_CAPABILITY } from "./protocol";
+import {
+  pinnedSocketPolicy,
+  REMOTE_READ_POLICY,
+  executeDispatchPolicy,
+  validateDispatchPolicy,
+} from "./dispatch-policy";
+import { safeGitPatVerificationAck } from "./git-pat-ack";
 import {
   verifyTrusteeAdmission,
   sameTrusteeIdentity,
@@ -7,7 +17,6 @@ import { sharedSourceAdmission } from "./source-admission";
 import { RuntimeAlreadyConnectedError, StaleAdmissionError } from "@/server/kbs/admission-errors";
 import { finalizeRuntimeCompletion } from "./completion-finalizer";
 import { restoreRuntimeRelayError } from "@/server/replica/runtime";
-import { drainTaskTelemetryPublications } from "@/server/engine/task-telemetry-publication";
 import { advanceRuntimeSignalPrefix } from "./state-stream-order";
 import {
   RuntimeSignalLanes,
@@ -55,6 +64,9 @@ import {
   isEphemeralRuntimeTelemetrySignal,
   describeInvalidRuntimeFrame,
   parseInboundFromRuntime,
+  pinnedPushCapability,
+  providerOperationCapability,
+  BRANCH_RULE_CREDENTIALS_CAPABILITY,
   RUNTIME_PROTOCOL_VERSION,
   serializeControlPlaneMessage,
   serializeHandshakeAck,
@@ -952,7 +964,8 @@ function wireRuntimeClient(
     if (
       signal.type === "GitPushFinished" ||
       signal.type === "PrePushHookStarted" ||
-      signal.type === "GitPushCredentialRenewalRequested"
+      signal.type === "GitPushCredentialRenewalRequested" ||
+      signal.type === "GitPushSshPermissionRequested"
     )
       return `git-push:${signal.pushId}`;
     if (!TASK_LANE_SIGNALS.has(signal.type) || !("agentId" in signal))
@@ -1002,6 +1015,8 @@ function wireRuntimeClient(
   drainSocketWork.set(ws, drain);
   deps.observeSocketWork?.(ws, async () => {
     await drain();
+    const { drainTaskTelemetryPublications } =
+      await import("@/server/engine/task-telemetry-publication");
     await drainTaskTelemetryPublications();
   });
   // Durable and best-effort telemetry share arrival order but have separate
@@ -2255,6 +2270,19 @@ export function localRuntimePresence(): RuntimePresence[] {
   return sessions;
 }
 
+// Logical callers may join a physical fetch only within the same repository
+// authority. The dispatch descriptor travels with both local and relayed sends.
+const fetchScope = z.object({
+  target: z.object({ projectId: z.string() }),
+  pinnedAccess: z.object({ remoteId: z.string() }).optional(),
+});
+
+function boundedFetchScope(fence?: RuntimeDispatchFence) {
+  if (fence?.policy?.kind !== "repo-runtime") return null;
+  const { target, pinnedAccess } = fetchScope.parse(fence.policy.args);
+  return [target.projectId, pinnedAccess?.remoteId ?? null];
+}
+
 export async function sendCommandWithAckLocal(
   runtimeId: string,
   message: ControlPlaneToRuntimeMessage,
@@ -2264,13 +2292,15 @@ export async function sendCommandWithAckLocal(
   /** Durable outbox marker committed only after a usable socket is selected. */
   beforeDispatch?: () => Promise<void>,
   /** Hold a durable authorization lock through synchronous registry + ws.send. */
-  dispatchFence?: (dispatch: () => void) => Promise<void>,
+  dispatchFence?: RuntimeDispatchFence,
   deadline: number = Date.now() + timeoutMs,
 ): Promise<CommandAckMessage> {
   assertRuntimeIoOutsideTransaction(message.command.type);
   const ws = socketsByRuntimeId.get(runtimeId);
   if (!ws || isSocketInvalidated(ws) || ws.readyState !== WebSocket.OPEN) {
-    throw new CommandNotDispatchedError(`Runtime not connected: ${runtimeId}`);
+    throw new CommandNotDispatchedError(`Runtime not connected: ${runtimeId}`, {
+      sessionUnavailable: true,
+    });
   }
   // A draining runtime drops commands without an ACK; the work waits for the
   // next instance's ready snapshot instead.
@@ -2301,17 +2331,56 @@ export async function sendCommandWithAckLocal(
       ),
     );
   }
-  const capabilities = capabilitiesBySocket.get(ws);
-  for (const requiredCapability of typeof requiredCapabilities === "string"
-    ? [requiredCapabilities]
-    : (requiredCapabilities ?? [])) {
-    if (!capabilities?.has(requiredCapability)) {
-      throw new CommandNotDispatchedError(
-        `Runtime ${runtimeId} connection does not support required capability: ${requiredCapability}`,
-        { missingCapabilities: [requiredCapability] },
-      );
-    }
+  const required = new Set(
+    typeof requiredCapabilities === "string" ? [requiredCapabilities] : requiredCapabilities,
+  );
+  const pushCapability = pinnedPushCapability(message.command);
+  if (pushCapability) required.add(pushCapability);
+  // The socket owner also derives provider requirements from the message; a
+  // relay request cannot omit the capability and downgrade the operation.
+  if (message.command.type === "ProviderOp") {
+    if (message.command.resultFeatures?.includes("branch_rule_credentials"))
+      required.add(BRANCH_RULE_CREDENTIALS_CAPABILITY);
+    const capability = providerOperationCapability(message.command.op);
+    if (capability !== undefined) required.add(capability);
   }
+  if (message.command.type === "FetchRepo" && message.command.requestHead) {
+    const policy = dispatchFence?.policy;
+    if (
+      !authority ||
+      policy?.kind !== "repo-runtime" ||
+      !policy.args ||
+      typeof policy.args !== "object" ||
+      !("lineageDigest" in policy.args) ||
+      policy.args.lineageDigest !== hashTaskStatePayload(message.command)
+    )
+      throw new CommandNotDispatchedError("Missing request lineage policy");
+    required.add("pinned-lineage-v1");
+  }
+  const pinned = pinnedSocketPolicy(message.command, dispatchFence?.policy, !!beforeDispatch);
+  if (pinned) {
+    if (!authority) throw new CommandNotDispatchedError("Missing publication session");
+    validateDispatchPolicy(pinned);
+    required.add(PINNED_PUBLICATION_CAPABILITY);
+  }
+  const requireSocketCapabilities = () => {
+    const capabilities = capabilitiesBySocket.get(ws);
+    for (const capability of required) {
+      if (!capabilities?.has(capability)) {
+        throw new CommandNotDispatchedError(
+          `Runtime ${runtimeId} connection does not support required capability: ${capability}`,
+          { missingCapabilities: [capability] },
+        );
+      }
+    }
+  };
+  requireSocketCapabilities();
+  if (
+    message.command.type === "ProviderOp" &&
+    message.command.op.type === "checkStartBranch" &&
+    (beforeDispatch || !authority || dispatchFence?.policy?.kind !== REMOTE_READ_POLICY)
+  )
+    throw new CommandNotDispatchedError("Pinned Start requires its repository dispatch policy");
 
   const dispatchedMessage = message;
   const { commandId } = dispatchedMessage;
@@ -2342,7 +2411,13 @@ export async function sendCommandWithAckLocal(
       ? JSON.stringify([
           runtimeId,
           dispatchedMessage.command.repoUrl,
+          dispatchedMessage.command.verifiedOwner.provider,
+          dispatchedMessage.command.verifiedOwner.forgeOrigin,
+          dispatchedMessage.command.verifiedOwner.repositoryId,
           dispatchedMessage.command.branch ?? null,
+          boundedFetchScope(dispatchFence),
+          dispatchedMessage.command.requestHead?.number ?? null,
+          dispatchedMessage.command.requestHead?.sha ?? null,
         ])
       : undefined;
   let dispatch!: () => void;
@@ -2357,6 +2432,10 @@ export async function sendCommandWithAckLocal(
       // and ws.send(). This executor is synchronous, so replacement cannot
       // interleave between the server-issued sequence check and dispatch.
       const dispatchAuthority = authorityBySocket.get(ws);
+      if (!isSocketOpen(ws))
+        throw new CommandNotDispatchedError(`Runtime not connected: ${runtimeId}`, {
+          sessionUnavailable: true,
+        });
       if (
         isSocketInvalidated(ws) ||
         socketsByRuntimeId.get(runtimeId) !== ws ||
@@ -2386,6 +2465,7 @@ export async function sendCommandWithAckLocal(
         reject(error);
         throw error;
       }
+      requireSocketCapabilities();
       // The socket owner retains the physical operation across relay/client timeouts.
       // Joining still runs the caller's dispatch fence.
       const existingFetch =
@@ -2440,7 +2520,8 @@ export async function sendCommandWithAckLocal(
         ws,
         connectionId: connectionIdBySocket.get(ws),
         activeConnectionSeq: authorityBySocket.get(ws)?.activeConnectionSeq,
-        resolve: (ack) => {
+        resolve: (receivedAck) => {
+          const ack = safeGitPatVerificationAck(dispatchedMessage.command, receivedAck);
           span.setStatus({ code: SpanStatusCode.OK });
           if (ack.error) {
             span.setAttribute("ack.error", ack.error);
@@ -2485,7 +2566,13 @@ export async function sendCommandWithAckLocal(
   // as an unhandled rejection; the returned promise still rejects for callers.
   void result.catch(() => undefined);
   try {
-    if (dispatchFence) await dispatchFence(dispatch);
+    if (pinned && authority) {
+      await executeDispatchPolicy(
+        { db: getDb(), authority, command: message.command },
+        pinned,
+        dispatch,
+      );
+    } else if (dispatchFence) await dispatchFence(dispatch);
     else dispatch();
     if (!progress.entered)
       throw new CommandNotDispatchedError("Runtime dispatch policy declined the command");
@@ -2654,7 +2741,7 @@ export function localReadySessions(): LocalReadySession[] {
   return [...readySessions.values()].map((session) => ({ ...session }));
 }
 
-/** Ready routing candidates across replicas; maintenance uses localReadySessions. */
+/** Ready routing candidates across replicas. */
 export function readyRuntimeSessions(): LocalReadySession[] {
   const sessions = new Map(localReadySessions().map((session) => [session.runtimeId, session]));
   const port = runtimeReplicaPort();

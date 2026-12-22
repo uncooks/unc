@@ -121,11 +121,10 @@ test.describe("Slack transport (ingress route + in-module fake)", () => {
     const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join("; ");
     const client = createTrpcClient(origin, cookieHeader);
 
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `slack-${unique}`,
     });
-    if (!project) throw new Error("failed to create project");
     projectId = project.id;
     projectSlug = project.slug;
 
@@ -291,15 +290,14 @@ test.describe("Slack transport (ingress route + in-module fake)", () => {
       projectBaseURL(),
       (await page.context().cookies()).map((c) => `${c.name}=${c.value}`).join("; "),
     );
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: isolated.organizationId,
       slug: `no-runtime-${unique}`,
     });
-    const target = await client.project.createForAccount.mutate({
+    const target = await client.projectRemotes.createForAccount.mutate({
       accountId: isolated.organizationId,
       slug: `add-runtime-${unique}`,
     });
-    if (!project || !target) throw new Error("missing runtime-free project");
     const role = await client.role.create.mutate({
       projectId: project.id,
       name: "Coordinator",
@@ -373,7 +371,7 @@ test.describe("Slack transport (ingress route + in-module fake)", () => {
       projectBaseURL(),
       cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; "),
     );
-    await client.project.createForAccount.mutate({
+    await client.projectRemotes.createForAccount.mutate({
       accountId: savedSeed.organizationId,
       slug: `kms-slack-${unique}`,
     });
@@ -698,11 +696,10 @@ test.describe("Slack transport (ingress route + in-module fake)", () => {
     const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join("; ");
     const client = createTrpcClient(projectBaseURL(), cookieHeader);
     const suffix = crypto.randomUUID().replaceAll("-", "").slice(0, 10);
-    const disposableProject = await client.project.createForAccount.mutate({
+    const disposableProject = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `slack-delete-${suffix}`,
     });
-    if (!disposableProject) throw new Error("failed to create disposable deletion project");
     const role = await client.role.create.mutate({
       projectId: disposableProject.id,
       name: "Coordinator",
@@ -1459,16 +1456,14 @@ test.describe("Slack transport (ingress route + in-module fake)", () => {
       },
     });
     const suffix = crypto.randomUUID().slice(0, 8);
-    const addedProject = await client.project.createForAccount.mutate({
+    const addedProject = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `runtime-binding-${suffix}`,
     });
-    if (!addedProject) throw new Error("missing added project");
-    const resetProject = await client.project.createForAccount.mutate({
+    const resetProject = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `runtime-reset-${suffix}`,
     });
-    if (!resetProject) throw new Error("missing reset project");
     const addedRole = await client.role.create.mutate({
       projectId: addedProject.id,
       name: "Coordinator",

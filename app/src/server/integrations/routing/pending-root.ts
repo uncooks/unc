@@ -1,4 +1,6 @@
+import { claimProof } from "../forge/held-route";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
+import { isStagedForgeDelivery, routingDeliveryLaneSql } from "./delivery-lane";
 import { readRoutingProfile } from "./claim-profile";
 import { createHash } from "node:crypto";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
@@ -257,9 +259,51 @@ export async function isRoutingRootEcho(db: AppDb | Tx, inbox: InboxOccurrence):
   );
 }
 
+/** A staged hold has one deadline. Only an authenticated root confirmation can shorten it. */
+export async function holdForgeInput(
+  tx: Tx,
+  delivery: InboxDelivery,
+  reason: "parent_unresolved" | "decision_unavailable",
+) {
+  const until =
+    delivery.holdUntil ?? new Date(delivery.admittedAt.getTime() + PENDING_ROOT_HOLD_MS);
+  if (until <= (await dueWorkTime(tx))) {
+    await settleRoutingDelivery(tx, delivery, "ignored", reason);
+    return;
+  }
+  await tx
+    .update(integrationInboxDeliveries)
+    .set({ status: "held", reason, holdUntil: until, dueAt: until, retryNotBefore: until })
+    .where(
+      and(
+        eq(integrationInboxDeliveries.id, delivery.id),
+        eq(integrationInboxDeliveries.claimToken, delivery.claimToken ?? ""),
+      ),
+    );
+}
+
 /** Parent-bearing occurrences cannot fall through to loops while their root is unknown. */
 export async function routePendingRoot(db: AppDb, context: RoutingStageContext): Promise<boolean> {
   const { inbox } = context;
+  if (isStagedForgeDelivery(inbox)) {
+    if (inbox.parentSubjectKey || context.delivery.status === "held") {
+      const confirmed = readConfirmedRootInbox(inbox, context.delivery);
+      if (
+        !confirmed.parentSubjectKey &&
+        context.delivery.routingTrace.some((t) => t.step === "pending_root_confirmed")
+      ) {
+        inbox.routingKeys = confirmed.routingKeys;
+        inbox.parentSubjectKey = null;
+        if (await routeExistingClaims(db, context)) return true;
+        throw new RoutingRefusal("owner_unauthorized");
+      }
+      await db.transaction(async (tx) =>
+        holdForgeInput(tx, await lockRoutingDelivery(tx, context.delivery), "parent_unresolved"),
+      );
+      return true;
+    }
+    return routeExistingClaims(db, context);
+  }
   const confirmed = readConfirmedRootInbox(inbox, context.delivery);
   inbox.routingKeys = confirmed.routingKeys;
   inbox.parentSubjectKey = confirmed.parentSubjectKey;
@@ -542,7 +586,10 @@ export async function confirmPendingRoot(
     })
     .where(eq(taskSubscriptions.id, claim.id));
   const waiting = await tx
-    .select({ id: integrationInboxDeliveries.id })
+    .select({
+      id: integrationInboxDeliveries.id,
+      staged: routingDeliveryLaneSql("staged-forge").mapWith(Boolean),
+    })
     .from(integrationInboxDeliveries)
     .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
     .where(
@@ -552,6 +599,14 @@ export async function confirmPendingRoot(
         eq(integrationInbox.connectionKey, connection.connectionKey),
         eq(integrationInboxDeliveries.status, "held"),
         or(
+          routingDeliveryLaneSql("scalar"),
+          and(
+            eq(integrationInboxDeliveries.reason, "parent_unresolved"),
+            eq(integrationInbox.conversationKey, conversationKey.key),
+            sql`${integrationInbox.accessTarget}#>>'{frozen,routing,owner,taskId}'=${claim.taskId}`,
+          ),
+        ),
+        or(
           eq(integrationInbox.parentSubjectKey, claim.key),
           sql`${integrationInboxDeliveries.preparedOccurrence}->>'parentRootMarker' = ${claim.key}`,
           sql`${integrationInbox.routingKeys} @> ${JSON.stringify([{ scope: claim.keyScope, key: claim.key }])}::jsonb`,
@@ -559,6 +614,17 @@ export async function confirmPendingRoot(
       ),
     );
   if (waiting.length) {
+    // UPDATE can evaluate its predicate before waiting for a row lock.
+    // Take staged locks first so the wake deadline is checked after contention.
+    const staged = waiting.filter((row) => row.staged).map((row) => row.id);
+    if (staged.length)
+      await tx
+        .select({ id: integrationInboxDeliveries.id })
+        .from(integrationInboxDeliveries)
+        .where(inArray(integrationInboxDeliveries.id, staged))
+        .orderBy(integrationInboxDeliveries.id)
+        .for("update");
+
     await tx
       .update(integrationInboxDeliveries)
       .set({
@@ -566,19 +632,19 @@ export async function confirmPendingRoot(
         holdUntil: null,
         dueAt: dbNow(),
         retryNotBefore: null,
-        routingTrace: sql`${integrationInboxDeliveries.routingTrace} || ${JSON.stringify([{ step: "pending_root_confirmed", reason: JSON.stringify(conversationKey) }])}::jsonb`,
+        routingTrace: sql`${integrationInboxDeliveries.routingTrace} || case when ${routingDeliveryLaneSql("staged-forge")} then ${JSON.stringify([{ step: "pending_root_confirmed", reason: JSON.stringify({ ...conversationKey, claim: claimProof({ ...claim, keyScope: conversationKey.scope, key: conversationKey.key, acceptance: { ...claim.acceptance, pendingRootMarker: marker } }) }) }])}::jsonb else ${JSON.stringify([{ step: "pending_root_confirmed", reason: JSON.stringify(conversationKey) }])}::jsonb end`,
       })
       .where(
         and(
           eq(integrationInboxDeliveries.status, "held"),
-          sql`${integrationInboxDeliveries.holdUntil} > ${dbNow()}`,
+          sql`${integrationInboxDeliveries.holdUntil} > case when ${routingDeliveryLaneSql("staged-forge")} then clock_timestamp() else ${dbNow()} end`,
           inArray(
             integrationInboxDeliveries.id,
             waiting.map((row) => row.id),
           ),
         ),
       );
-    wakeDueWorkJobs(["integration-inbox-delivery"]);
+    wakeDueWorkJobs(["integration-inbox-delivery", "staged-forge-inbox-delivery"]);
   }
 }
 let registered = false;

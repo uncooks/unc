@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import { mcpSetCollabProgress } from "@/server/engine/collab-child-tools";
 import { buildMcpSession, childStatusEffects } from "../helpers/fixtures";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -98,6 +99,7 @@ async function setupGoal(
   },
 ): Promise<{ goal: ScaffoldResult; kindId: string }> {
   const goal = await scaffoldTask(db, {
+    freezeGitExecution: true,
     withWorker: false,
     taskNumber: opts?.taskNumber ?? 1,
     taskSlug: opts?.taskSlug ?? "goal-1",
@@ -156,6 +158,7 @@ async function insertGoalChild(
       createdBy: goal.userId,
       workflowId: goal.workflowId,
 
+      ...(await fixtureCodePin(db, goal.projectId)),
       deliveryCode: "required",
       resultRequirement: "required",
     }),
@@ -190,6 +193,7 @@ describe("goal terminal cascade", () => {
           .where(eq(agents.id, goal.coordinator.id));
         if (!coordinator?.runtimeId) throw new Error("goal runtime missing");
         const topology = await createValidatorTopology(db, goal, {
+          freezeExecution: true,
           count: 1,
           runtimeIds: [coordinator.runtimeId],
           executionGenerations: [7],
@@ -205,6 +209,7 @@ describe("goal terminal cascade", () => {
           })
           .where(eq(agents.id, reviewer.agent.id));
         const child = await scaffoldTask(db, {
+          freezeGitExecution: true,
           accountId: goal.accountId,
           userId: goal.userId,
           taskNumber: 2,
@@ -880,9 +885,14 @@ describe("collab linked-child lifecycle", () => {
   it("stops a collab root at a nested collab, which owns its children's drafts", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const outer = await scaffoldTask(db, { withWorker: false, taskNumber: 600 });
+      const outer = await scaffoldTask(db, {
+        freezeGitExecution: true,
+        withWorker: false,
+        taskNumber: 600,
+      });
       await updateTaskPolicy(db, outer.taskId, { kind: "collab" });
       const inner = await scaffoldTask(db, {
+        freezeGitExecution: true,
         accountId: outer.accountId,
         userId: outer.userId,
         withWorker: false,
@@ -891,6 +901,7 @@ describe("collab linked-child lifecycle", () => {
       await updateTaskPolicy(db, inner.taskId, { kind: "collab", projectId: outer.projectId });
       await db.update(tasks).set({ parentTaskId: outer.taskId }).where(eq(tasks.id, inner.taskId));
       const child = await scaffoldTask(db, {
+        freezeGitExecution: true,
         accountId: outer.accountId,
         userId: outer.userId,
         withWorker: false,
@@ -1017,6 +1028,7 @@ describe("collab linked-child lifecycle", () => {
         ).rejects.toThrow(/active|unfinished|children/);
         expect(await readTaskStatus(db, f.parent.taskId)).toBe("running");
         const residue = await scaffoldTask(db, {
+          freezeGitExecution: true,
           accountId: f.parent.accountId,
           userId: f.parent.userId,
           withWorker: false,

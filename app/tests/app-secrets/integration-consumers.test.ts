@@ -2,12 +2,12 @@ import { lockAccountNotDeleting } from "@/server/db/account-deletion-authority";
 import { createHmac } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { POST } from "@/app/api/webhooks/[projectId]/route";
+import { POST } from "@/app/api/webhooks/[projectId]/[remoteId]/route";
 import * as secrets from "@/server/app-secrets";
 import {
   accountIntegrations,
   members,
-  projects,
+  projectGitRemotes,
   slackInstallationSecrets,
   userPushSubscriptions,
 } from "@/server/db/schema";
@@ -24,7 +24,7 @@ import {
 import { e2eRouter } from "@/server/trpc/routers/e2e";
 import type { TRPCContext } from "@/server/trpc/init";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
-import { scaffoldTask } from "../helpers/fixtures";
+import { attachFixtureRepository, scaffoldTask, seedFixtureRemoteHook } from "../helpers/fixtures";
 import { seedSlackAccountIntegration } from "../helpers/slack";
 import { must } from "../helpers/assert";
 
@@ -167,15 +167,26 @@ it("finds shared Slack tokens across accounts and kids and skips revoking a live
 });
 
 it.each(["github", "gitlab"] as const)(
-  "verifies %s with the decrypted project webhook secret and rejects wrong credentials",
+  "verifies %s with the decrypted exact remote webhook secret and rejects wrong credentials",
   async (provider) => {
     const secret = "synthetic-forge-secret";
-    const ref = { table: "projects", column: "webhook_secret_ciphertext", rowId: f.projectId };
-    await db
-      .update(projects)
-      .set({ gitProvider: provider, webhookSecret: secrets.encryptAppSecret(ref, secret) })
-      .where(eq(projects.id, f.projectId));
-    const body = JSON.stringify({ zen: "synthetic ping" });
+    const repoUrl =
+      provider === "github" ? "https://github.com/o/secret" : "https://gitlab.com/o/secret";
+    const remote = await attachFixtureRepository(db, f, {
+      repoUrl,
+      forgeRepoId: "7",
+      name: "secret-hook",
+    });
+    const target = await seedFixtureRemoteHook(
+      db,
+      { accountId: f.accountId, projectId: f.projectId, remoteId: remote.id },
+      secret,
+    );
+    const body = JSON.stringify(
+      provider === "github"
+        ? { repository: { id: 7, html_url: repoUrl } }
+        : { project_id: 7, project: { id: 7, web_url: repoUrl } },
+    );
     async function deliver(value: string) {
       const headers: Record<string, string> =
         provider === "github"
@@ -185,18 +196,19 @@ it.each(["github", "gitlab"] as const)(
             }
           : { "x-gitlab-event": "System Hook", "x-gitlab-token": value };
       return POST(
-        new Request(`http://localhost/api/webhooks/${f.projectId}`, {
+        new Request(target.url, {
           method: "POST",
           headers: { "content-type": "application/json", ...headers },
           body,
         }),
-        { params: Promise.resolve({ projectId: f.projectId }) },
+        { params: Promise.resolve({ projectId: f.projectId, remoteId: remote.id }) },
       );
     }
     expect((await deliver(secret)).status).toBe(200);
     expect((await deliver("wrong-secret")).status).toBe(401);
     expect(
-      (await db.select().from(projects).where(eq(projects.id, f.projectId)))[0]?.webhookSecret,
+      (await db.select().from(projectGitRemotes).where(eq(projectGitRemotes.id, remote.id)))[0]
+        ?.webhookSecret,
     ).toMatch(/^as1\.test\./);
   },
 );

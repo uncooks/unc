@@ -17,11 +17,29 @@ fn spawn() -> Value {
 #[test]
 fn every_secret_field_checks_all_binding_components_before_opening() {
     let mut cases: Vec<(Value, &str)> = vec![];
+    let owner =
+        json!({"provider":"gitlab","forgeOrigin":"https://forge.example","repositoryId":"17"});
     for kind in ["GitPush", "PrepareRepo", "FetchRepo", "RefreshWorktree"] {
-        cases.push((json!({"type":kind,"credentialExpiresAt":null,"agentId":"42","repoUrl":"https://forge.example/o/r","authScheme": "github_token", "gitToken":"token","branch":"main","pushId":"push","prePushHookTimeoutSecs":10,"parentBranch":"main","defaultBranch":"main"}), "/gitToken"));
+        cases.push((json!({"type":kind,"credentialExpiresAt":null,"agentId":"42","repoUrl":"https://forge.example/o/r","verifiedOwner":owner,"authScheme":"gitlab_private_token","gitToken":"token","branch":"main","pushId":"push","prePushHookTimeoutSecs":10,"defaultBranch":"main"}), "/gitToken"));
     }
-    cases.push((json!({"type":"GitPushSsh","agentId":"42","repoUrl":"https://forge.example/o/r","sshPrivateKey":"key","branch":"main","pushId":"push","prePushHookTimeoutSecs":10}), "/sshPrivateKey"));
+    let mut oauth_push = cases[0].0.clone();
+    oauth_push["authScheme"] = json!("gitlab_oauth");
+    oauth_push["probeCredential"] = json!({"authScheme":"gitlab_private_token","gitToken":"probe"});
+    let mut renewal = oauth_push.clone();
+    renewal["type"] = json!("RenewGitPushCredential");
+    renewal["renewalId"] = json!("550e8400-e29b-41d4-a716-446655440000");
+    for command in [oauth_push, renewal] {
+        cases.push((command.clone(), "/gitToken"));
+        cases.push((command, "/probeCredential/gitToken"));
+    }
+    cases.push((json!({"type":"GitPushSsh","agentId":"42","repoUrl":"https://forge.example/o/r","verifiedOwner":owner,"taskId":"1","expectedExecutionGeneration":0,"expectedSpawnIncarnationId":"550e8400-e29b-41d4-a716-446655440000","worktreePath":"/worktrees/owned/42","sshPrivateKey":"key","branch":"main","pushId":"push","prePushHookTimeoutSecs":10}), "/sshPrivateKey"));
     cases.push((json!({"type":"ProviderOp", "authScheme": "github_token","provider":"github","repoUrl":"https://forge.example/o/r","token":"token","deadlineMs":20000,"op":{"type":"probe"}}), "/token"));
+    let start = json!({"type":"ProviderOp", "authScheme":"github_token","provider":"github",
+        "repoUrl":"https://github.com/o/r","token":"signing","existenceToken":"existence",
+        "deadlineMs":20000,"op":{"type":"checkStartBranch","branch":"main",
+            "expectedRepositoryId":"17","credentialMode":"split"}});
+    cases.push((start.clone(), "/token"));
+    cases.push((start, "/existenceToken"));
     cases.push((json!({"type":"McpOAuthRefresh","integrationId":"integration","serverUrl":"https://mcp.example/api","clientId":"client","refreshToken":"refresh"}), "/refreshToken"));
     for name in ["key", "device_code"] {
         cases.push((
@@ -55,8 +73,8 @@ fn every_secret_field_checks_all_binding_components_before_opening() {
     ));
     let mut command = spawn();
     command["config"]["sealedEnv"] = json!({"API_KEY":"env-secret"});
-    command["gitConfig"] = json!({"repoUrl":"https://forge.example/o/r","authScheme": "github_token", "gitToken":"git-secret","worktree":{"type":"Detached","parentBranch":"main"}});
-    command["linkedRepos"] = json!([{"dirName":"linked","repoUrl":"https://linked.example/o/r","authScheme": "github_token", "gitToken":"linked-token","defaultBranch":"main"}]);
+    command["gitConfig"] = json!({"repoUrl":"https://forge.example/o/r","verifiedOwner":owner,"authScheme":"gitlab_private_token","gitToken":"git-secret","worktree":{"type":"Detached","parentBranch":"main"}});
+    command["linkedRepos"] = json!([{"dirName":"linked","repoUrl":"https://linked.example/o/r","verifiedOwner":{"provider":"gitlab","forgeOrigin":"https://linked.example","repositoryId":"18"},"authScheme":"gitlab_private_token","gitToken":"linked-token","defaultBranch":"main"}]);
     command["mcpConfig"]["servers"]["custom"] = json!({"url":"https://mcp.example/api?project=one","integrationId":"integration","auth":{"bearer":"bearer","oauthAccess":"access","headers":{"X-Api-Key":"static"}}});
     for pointer in [
         "/config/sealedEnv/API_KEY",
@@ -117,6 +135,82 @@ fn every_secret_field_checks_all_binding_components_before_opening() {
             .unwrap();
         }
     }
+}
+
+#[test]
+fn check_start_branch_admits_only_bound_credential_modes() {
+    let mut wrapped = json!({"command":{"type":"ProviderOp","authScheme":"github_token","provider":"github",
+        "repoUrl":"https://github.com/o/r","token":"start-signing-sentinel",
+        "existenceToken":"start-existence-sentinel","deadlineMs":20000,
+        "op":{"type":"checkStartBranch","branch":"main","expectedRepositoryId":"17","credentialMode":"split"}}});
+    assert!(serde_json::from_value::<WireCommand>(wrapped["command"].clone()).is_err());
+    fixtures::seal_command(&mut wrapped);
+    let command = wrapped["command"].clone();
+    let mut keys = AccountKeyStore::default();
+    keys.insert(fixtures::KID.into(), fixtures::account_private())
+        .unwrap();
+    let redactor = crate::redaction::Redactor::default();
+    keys.redactor = Some(redactor.clone());
+    let mut admitted: WireCommand = serde_json::from_value(command.clone()).unwrap();
+    admitted.open_secrets(&keys).unwrap();
+    let crate::types::Command::ProviderOp {
+        token,
+        existence_token,
+        ..
+    } = crate::wire::wire_command_to_command(admitted).unwrap()
+    else {
+        panic!("expected Start ProviderOp");
+    };
+    assert_eq!(token.as_str(), "start-signing-sentinel");
+    assert_eq!(
+        existence_token.unwrap().as_str(),
+        "start-existence-sentinel"
+    );
+    for plaintext in [
+        b"start-signing-sentinel".as_slice(),
+        b"start-existence-sentinel",
+    ] {
+        assert_eq!(redactor.redact_bytes(plaintext), crate::redaction::REDACTED);
+    }
+
+    let mut absent = command.clone();
+    absent.as_object_mut().unwrap().remove("existenceToken");
+    let mut unexpected = command.clone();
+    unexpected["op"]["credentialMode"] = json!("existenceOnly");
+    let mut wrong_provider = command.clone();
+    wrong_provider["provider"] = json!("gitlab");
+    wrong_provider["authScheme"] = json!("gitlab_private_token");
+    let mut legacy = command.clone();
+    legacy["op"] = json!({"type":"checkBranch","branch":"main","expectedRepositoryId":"17"});
+    for form in [absent, unexpected, wrong_provider, legacy] {
+        let mut wire: WireCommand = serde_json::from_value(form).unwrap();
+        assert_eq!(
+            wire.open_secrets(&AccountKeyStore::default()).unwrap_err(),
+            "invalid Start branch credential mode"
+        );
+    }
+    let mut missing_id = command.clone();
+    missing_id["op"]
+        .as_object_mut()
+        .unwrap()
+        .remove("expectedRepositoryId");
+    assert!(serde_json::from_value::<WireCommand>(missing_id).is_err());
+    for (field, invalid_values) in [
+        (
+            "expectedRepositoryId",
+            vec![Value::Null, json!(17), json!("017")],
+        ),
+        ("credentialMode", vec![Value::Null, json!("shared")]),
+    ] {
+        for invalid in invalid_values {
+            let mut wire = command.clone();
+            wire["op"][field] = invalid;
+            assert!(serde_json::from_value::<WireCommand>(wire).is_err());
+        }
+    }
+    let mut null_token = command;
+    null_token["existenceToken"] = Value::Null;
+    assert!(serde_json::from_value::<WireCommand>(null_token).is_err());
 }
 
 #[test]
@@ -188,6 +282,52 @@ fn provider_deadline_is_clamped_at_admission() {
     assert_eq!(deadline_ms, 120_000);
     assert!(result_features.is_empty());
     assert!((before_admission..=after_admission).contains(&admitted_at));
+}
+
+#[test]
+fn git_pat_rejects_matching_http_binding_and_oauth_before_secret_open() {
+    for (repo_url, auth_scheme) in [
+        ("http://forge.example/g/p", "gitlab_private_token"),
+        ("https://forge.example/g/p", "gitlab_oauth"),
+    ] {
+        let mut wrapped = json!({"command":{
+            "type":"ProviderOp", "provider":"gitlab", "repoUrl":repo_url,
+            "token":"git-pat-admission-sentinel", "authScheme":auth_scheme, "deadlineMs":30000,
+            "op":{"type":"verifyGitPatRepository"}
+        }});
+        fixtures::seal_command(&mut wrapped);
+        let mut command: WireCommand = serde_json::from_value(wrapped["command"].clone()).unwrap();
+        assert_eq!(
+            command
+                .open_secrets(&AccountKeyStore::default())
+                .unwrap_err(),
+            "PAT verification requires an HTTPS repository and PAT auth"
+        );
+        assert!(matches!(
+            command,
+            WireCommand::ProviderOp {
+                token: WireSecret::Sealed(_),
+                ..
+            }
+        ));
+
+        // The binding and key are themselves valid, and legacy probe admission
+        // accepts this command with the same credential and origin.
+        wrapped["command"]["op"] = json!({"type":"probe"});
+        let mut probe: WireCommand = serde_json::from_value(wrapped["command"].clone()).unwrap();
+        let mut keys = AccountKeyStore::default();
+        keys.insert(fixtures::KID.into(), fixtures::account_private())
+            .unwrap();
+        keys.redactor = Some(crate::redaction::Redactor::default());
+        probe.open_secrets(&keys).unwrap();
+        assert!(matches!(
+            probe,
+            WireCommand::ProviderOp {
+                token: WireSecret::Opened(_),
+                ..
+            }
+        ));
+    }
 }
 
 #[test]
@@ -305,17 +445,30 @@ fn provider_content_policy_redacts_nested_result_values() {
 }
 
 #[test]
-fn local_repositories_require_omitted_git_credentials() {
+fn fetch_admission_allows_omitted_https_credentials_and_rejects_local_wire_routes() {
+    let base = json!({
+        "type":"FetchRepo","agentId":"42","repoUrl":"https://forge.example/o/r","authScheme":null,
+        "verifiedOwner":{"provider":"gitlab","forgeOrigin":"https://forge.example","repositoryId":"17"},
+    });
     for token in [None, Some(Value::Null)] {
-        let mut command = json!({"type":"FetchRepo","agentId":"42","repoUrl":"/tmp/local-repo","authScheme":null,"defaultBranch":"main"});
+        let mut command = base.clone();
         if let Some(token) = token {
             command["gitToken"] = token;
         }
-        let mut command: WireCommand = serde_json::from_value(command).unwrap();
-        command.open_secrets(&AccountKeyStore::default()).unwrap();
+        let mut valid: WireCommand = serde_json::from_value(command.clone()).unwrap();
+        valid.open_secrets(&AccountKeyStore::default()).unwrap();
+        command["repoUrl"] = json!("/tmp/local-repo");
+        let mut invalid: WireCommand = serde_json::from_value(command).unwrap();
+        assert_eq!(
+            invalid
+                .open_secrets(&AccountKeyStore::default())
+                .unwrap_err(),
+            "invalid git repository route"
+        );
     }
-    let mut command = json!({"type":"FetchRepo","agentId":"42","repoUrl":"/tmp/local-repo","authScheme":null,"defaultBranch":"main"});
-    command["authScheme"] = json!("github_token");
+    let mut command = base;
+    command["repoUrl"] = json!("/tmp/local-repo");
+    command["authScheme"] = json!("gitlab_private_token");
     command["gitToken"] = fixtures::sealed_for(
         "",
         crate::kbs::envelope::SecretBinding::new("git-token", "", ""),
@@ -325,8 +478,15 @@ fn local_repositories_require_omitted_git_credentials() {
         command
             .open_secrets(&AccountKeyStore::default())
             .unwrap_err(),
-        "secret_binding_mismatch"
+        "invalid git repository route"
     );
+    assert!(matches!(
+        command,
+        WireCommand::FetchRepo {
+            git_token: Some(WireSecret::Sealed(_)),
+            ..
+        }
+    ));
 }
 
 #[test]

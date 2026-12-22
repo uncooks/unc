@@ -156,10 +156,23 @@ pub fn seal_command(value: &mut serde_json::Value) {
         return;
     };
     match command["type"].as_str().unwrap_or("") {
-        "GitPush" | "PrepareRepo" | "FetchRepo" | "RefreshWorktree" => {
-            git(command, "gitToken", false)
+        "GitPush" | "RenewGitPushCredential" => {
+            let origin = canonical_origin(command["repoUrl"].as_str().unwrap_or_default())
+                .unwrap_or_default();
+            if let Some(probe) = command.get_mut("probeCredential") {
+                field_at(
+                    probe,
+                    "gitToken",
+                    SecretBinding::new("git-token", &origin, ""),
+                );
+            }
+            git(command, "gitToken", false);
         }
-        "ProviderOp" => git(command, "token", false),
+        "PrepareRepo" | "FetchRepo" | "RefreshWorktree" => git(command, "gitToken", false),
+        "ProviderOp" => {
+            git(command, "token", false);
+            git(command, "existenceToken", false);
+        }
         "GitPushSsh" => git(command, "sshPrivateKey", true),
         "SpawnAgent" => {
             if let Some(config) = command.get_mut("mcpConfig").and_then(|v| v.as_object_mut()) {

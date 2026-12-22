@@ -217,6 +217,8 @@ export type AppendTaskLifecycleInput<TApplied = never> = Omit<
     previousLifecycleEventId: string | null | typeof LOCKED_TASK_LIFECYCLE_HEAD;
     /** Same-transaction proof that the exact task row is held; the task-state row is re-read. */
     lockedTaskPrefix?: LockedLifecycleTaskPrefix;
+    /** Member merge owns a fresh prefix in the close savepoint, including projection hooks. */
+    useTerminalTaskPrefixForHooks?: true;
     /** One-use facts read with this transaction's locked task-state owner. */
     appendOwner?: TaskAppendOwner;
   };
@@ -881,21 +883,25 @@ export async function appendAndProjectTaskLifecycle<TApplied = never>(
     ) released WHERE runtime_id IS NOT NULL`);
       for (const row of released.rows) await requestRuntimeSlotWake(tx, row.runtimeId);
     }
-    await armTaskRowDeadlines(tx, input.taskId, [
-      "reviewNotify",
-      "conditionCheck",
-      "taskDataRetention",
-      "conversationRetention",
-    ]);
+    await armTaskRowDeadlines(
+      tx,
+      input.taskId,
+      ["reviewNotify", "conditionCheck", "taskDataRetention", "conversationRetention"],
+      { taskPrefix: input.useTerminalTaskPrefixForHooks ? input.lockedTaskPrefix : undefined },
+    );
     await armTaskDueWork(tx, input.taskId, { taskRowArmed: true });
   }
   if (reduction.applied) await markResultCardsForLifecycleFact(tx, input.payload);
   if (projectionChanged || domainMutation?.channelStatusRefreshRequired)
     await requestChannelStatusRefresh(tx, input.taskId);
   const taskViewsChanged = projectionChanged || domainTaskViewsChanged;
+  if (reduction.applied && projection.phase === "closed" && stored.phase !== "closed") {
+    const { retirePinnedRequests } = await import("@/server/integrations/forge/ci-demand");
+    await retirePinnedRequests(tx, input.taskId, input.lockedTaskPrefix);
+  }
   if (reduction.applied && input.payload.type === "TaskReopened") {
-    const { demandTaskArtifactCi } = await import("@/server/integrations/forge/ci-demand");
-    await demandTaskArtifactCi(tx, input.taskId);
+    const { reopenPinnedCi } = await import("@/server/integrations/forge/ci-demand");
+    await reopenPinnedCi(tx, input.taskId);
   }
   return {
     status: "inserted",

@@ -976,9 +976,7 @@ export async function loadDocumentAuthorityProjections(
   for (const row of providerRows) {
     if (
       row.documentId === null ||
-      row.provider === "gitlab_instance" ||
-      row.provider === "github_app" ||
-      row.provider === "gitlab_bot" ||
+      (row.provider !== "slack" && row.provider !== "mcp") ||
       (evidenceRevisionIds !== undefined &&
         evidenceRevisionIds.get(row.documentId) !== row.documentRevisionId)
     )

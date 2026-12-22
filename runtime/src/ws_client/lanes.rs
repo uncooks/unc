@@ -21,6 +21,7 @@ pub(super) enum LaneKey {
     Integration(String),
     /// Refresh-only work must not occupy the coordinator's command lane.
     BoundedFetch(String),
+    SshPushPermission,
     /// Long housekeeping over every clone, kept off the global lane so CLI
     /// auth and worktree listing never wait behind it.
     Maintenance,
@@ -104,6 +105,7 @@ pub(super) fn command_lane_keys(command: &WireCommand) -> Vec<LaneKey> {
         | WireCommand::StartPreviewTunnel { agent_id, .. }
         | WireCommand::StopPreviewTunnel { agent_id, .. }
         | WireCommand::PurgeAgentSession { agent_id, .. } => vec![agent(agent_id)],
+        WireCommand::SetGitPushSshPermission(_) => vec![LaneKey::SshPushPermission],
         WireCommand::RefuseGitPushCredentialRenewal { .. }
         | WireCommand::RenewGitPushCredential { .. }
         | WireCommand::ListRetainedMetadata { .. }
@@ -181,12 +183,12 @@ mod tests {
     #[test]
     fn bounded_fetch_lane_leaves_agent_commands_responsive() {
         let bounded: WireCommand = serde_json::from_value(serde_json::json!({
-            "type":"FetchRepo", "agentId":"coordinator", "repoUrl":"https://forge/repo",
+            "type":"FetchRepo", "agentId":"coordinator", "repoUrl":"https://forge/repo","verifiedOwner":{"provider":"gitlab","forgeOrigin":"https://forge","repositoryId":"17"},
             "gitToken":null, "authScheme":null, "branch":"main", "deadlineMs":123,
         }))
         .unwrap();
         let normal: WireCommand = serde_json::from_value(serde_json::json!({
-            "type":"FetchRepo", "agentId":"coordinator", "repoUrl":"https://forge/repo", "gitToken":null, "authScheme":null,
+            "type":"FetchRepo", "agentId":"coordinator", "repoUrl":"https://forge/repo","verifiedOwner":{"provider":"gitlab","forgeOrigin":"https://forge","repositoryId":"17"}, "gitToken":null, "authScheme":null,
         })).unwrap();
         assert_eq!(command_lane_keys(&normal), vec![agent("coordinator")]);
         let mut lanes = LaneScheduler::new();
@@ -204,7 +206,7 @@ mod tests {
             ),
             (
                 "push",
-                serde_json::json!({"type":"GitPush","agentId":"coordinator","repoUrl":"https://forge/repo","gitToken":null,"authScheme":null,"credentialExpiresAt":null,"branch":"feature","pushId":"push","prePushHookTimeoutSecs":30}),
+                serde_json::json!({"type":"GitPush","agentId":"coordinator","repoUrl":"https://forge/repo","verifiedOwner":{"provider":"gitlab","forgeOrigin":"https://forge","repositoryId":"17"},"gitToken":null,"authScheme":null,"credentialExpiresAt":null,"branch":"feature","pushId":"push","prePushHookTimeoutSecs":30}),
             ),
         ];
         for (label, value) in commands {

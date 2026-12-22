@@ -231,9 +231,12 @@ describe("preferred validation effort", () => {
           .set({ deletedAt: new Date() })
           .where(eq(workflows.id, s.workflowId));
 
-        await taskRouter
-          .createCaller(buildCtx(db, s))
-          .setTaskKind({ projectId: s.projectId, taskId: s.taskId, kind: "regular" });
+        await taskRouter.createCaller(buildCtx(db, s)).setTaskKind({
+          projectId: s.projectId,
+          taskId: s.taskId,
+          kind: "regular",
+          expectedCardChangeSeq: (await taskRow(db, s.taskId))?.cardChangeSeq ?? undefined,
+        });
 
         const row = await taskRow(db, s.taskId);
         expect(row?.kind).toBe("regular");
@@ -249,16 +252,24 @@ describe("preferred validation effort", () => {
         await setPrefs(db, s.userId, { validationEffort: "medium" });
         const workflowId = await insertWorkflow(db, s, { validator: true });
         await updateTaskPolicy(db, s.taskId, { workflowId, validationEffort: "off" });
-
-        await taskRouter.createCaller(buildCtx(db, s)).setTaskKind({
+        const caller = taskRouter.createCaller(buildCtx(db, s));
+        const { id } = await caller.createQuick({
           projectId: s.projectId,
-          taskId: s.taskId,
+          brief: "Do the thing",
+          workflowId,
+        });
+        await updateTaskPolicy(db, id, { validationEffort: "off" });
+
+        await caller.setTaskKind({
+          projectId: s.projectId,
+          taskId: id,
           kind: "regular",
           workflowId,
           deliverable: "answer",
+          expectedCardChangeSeq: (await taskRow(db, id))?.cardChangeSeq ?? undefined,
         });
 
-        const row = await taskRow(db, s.taskId);
+        const row = await taskRow(db, id);
         expect(row?.deliveryCode).toBe("not_required");
         expect(row?.workflowId).toBe(workflowId);
         expect(row?.validationEffort).toBe("off");

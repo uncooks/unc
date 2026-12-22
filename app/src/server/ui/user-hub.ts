@@ -44,6 +44,8 @@ export function createUserHub(replication: () => BrowserPublicationPort = browse
     switch (signal.type) {
       case "runtimeUsageChanged":
         return { kind: "runtime", runtimeId: signal.runtimeId };
+      case "repositoryCoverageChanged":
+      case "projectDeletionChanged":
       case "projectListChanged":
       case "runtimeChanged":
       // Account-scoped for admission (membership in the org gates the send); the

@@ -1,8 +1,18 @@
+import { RuntimeGitProvider } from "@/server/git/provider";
+import { ExecutionRepoUnavailableError } from "@/server/engine/agent-execution-repo";
+import {
+  FIXTURE_GIT_ROUTE,
+  fixtureGitProbe,
+  seedVerifiedGitCoordinator,
+} from "../helpers/verified-git-execution";
 import { RepoNotReadyError } from "@/server/git/repo-not-ready";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import {
+  accountIntegrationProjects,
+  accountIntegrations,
   agents,
   events,
+  projectGitRemotes,
   projects,
   runtimes,
   spawnCredentialWitnesses,
@@ -12,11 +22,19 @@ import {
 } from "@/server/db/schema";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { spawnCoordinatorAndDeliverTask } from "@/server/engine/scheduled-dispatch";
-import { resolveGitCredential, setGitCredentialResolverForTests } from "@/server/git/credentials";
+import * as remoteCredentials from "@/server/git/remote-credentials";
+import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
+import { GITHUB_APP_OPERATION_PERMISSIONS } from "@/server/git/github-app/operation-permissions";
 import { restoreRuntimeRelayError } from "@/server/replica/runtime";
 import { RuntimeDrainingError } from "@/server/runtime/command-errors";
 import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/commands";
-import { authorityForRuntime, markRuntimeReady } from "@/server/runtime/connection";
+import * as commands from "@/server/runtime/commands";
+import {
+  isRuntimeConnected,
+  runtimeHasCapability,
+  authorityForRuntime,
+  markRuntimeReady,
+} from "@/server/runtime/connection";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { handleRuntimeSignal } from "@/server/runtime/signals";
@@ -30,7 +48,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { installTestCodeTarget } from "../helpers/code-target";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
-import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
+import {
+  checkedSpyOn,
+  acceptRuntimeCommand,
+  runSendBoundary,
+} from "../helpers/runtime-command-mocks";
 import { createTestRuntime, setRuntimeStateStream } from "../helpers/runtime-fixtures";
 import {
   TEST_STREAM_EPOCH,
@@ -39,32 +61,19 @@ import {
   testSignalContext,
 } from "../helpers/runtime-signal";
 
-vi.mock("@/server/runtime/connection", async (original) => {
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(
-    await original<typeof import("@/server/runtime/connection")>(),
-    {
-      runtimeHasCapability: vi.fn(() => true),
-    },
-  );
-});
-vi.mock("@/server/runtime/commands", async (original) => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  return {
-    ...(await original<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
-  };
-});
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
 let db: TestDb;
 let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
 beforeEach(async () => {
   ({ db, pglite } = await createTestDatabase());
-  vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
+  checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(acceptRuntimeCommand);
+  vi.mocked(isRuntimeConnected).mockReturnValue(true);
+  vi.mocked(runtimeHasCapability).mockReturnValue(true);
   vi.mocked(authorityForRuntime).mockImplementation((id) => sessionAuthority(id, `test:${id}`, 1));
 });
 afterEach(async () => {
-  setGitCredentialResolverForTests(null);
+  vi.restoreAllMocks();
   await flushBackgroundWork();
   await destroyTestDatabase(pglite);
 });
@@ -73,7 +82,7 @@ async function effect(id: string) {
   if (!row) throw new Error("missing first-start effect");
   return row;
 }
-async function fixture(target = false) {
+async function fixture(target = false, proof: "verified" | "missing" | "conflicting" = "verified") {
   const s = await scaffoldTask(db, {
     taskStatus: "created",
     withWorker: false,
@@ -104,8 +113,24 @@ async function fixture(target = false) {
     .where(eq(runtimes.id, runtimeId));
   await setRuntimeStateStream(db, runtimeId, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
   markRuntimeReady(runtimeId, `test:${runtimeId}`, 1);
+  if (proof !== "missing") await seedVerifiedGitCoordinator(db, s);
+  if (proof === "conflicting")
+    await db
+      .update(projectGitRemotes)
+      .set({ forgeRepoId: "456" })
+      .where(eq(projectGitRemotes.projectId, s.projectId));
+  vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(fixtureGitProbe);
+  vi.spyOn(RuntimeGitProvider.prototype, "checkStartBranch").mockResolvedValue({
+    signing: { ok: true, value: { requiresSignedCommits: false } },
+    existence: { ok: true, value: { exists: true } },
+  });
+  vi.spyOn(RuntimeGitProvider.prototype, "branchRules").mockResolvedValue({
+    requiresSignedCommits: false,
+  });
+  vi.spyOn(RuntimeGitProvider.prototype, "checkBranch").mockResolvedValue({ exists: true });
   if (target)
     await installTestCodeTarget(db, s.taskId, {
+      forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
       branch: "feature/trigger-head",
       remoteHeadSha: null,
     });
@@ -191,6 +216,20 @@ async function dispatchRetry(s: Awaited<ReturnType<typeof fixture>>) {
   await runEffectSweep(db, { effectIds: [retry.id], now: retry.availableAt });
 }
 
+it.each(["missing", "conflicting"] as const)(
+  "refuses %s frozen Git ownership without retargeting",
+  async (proof) => {
+    await expect(fixture(false, proof)).rejects.toThrow(ExecutionRepoUnavailableError);
+    const [agent] = await db.select().from(agents);
+    if (proof === "missing") expect(agent?.executionRepo).toBeNull();
+    else expect(agent?.executionRepo).toMatchObject(FIXTURE_GIT_ROUTE);
+    expect(
+      await db.select().from(taskEffects).where(eq(taskEffects.effectKind, "runtime_spawn")),
+    ).toEqual([]);
+    expect(sendRuntimeCommand).not.toHaveBeenCalled();
+  },
+);
+
 describe("first-start transient SpawnFailed", () => {
   it.each([false, true])(
     "reports terminal preparation only if the spawn still owns its lease (lost=%s)",
@@ -236,7 +275,9 @@ describe("first-start transient SpawnFailed", () => {
 
   it("does not duplicate a repo_not_ready spawn marker with a preparation row", async () => {
     const s = await fixture();
-    setGitCredentialResolverForTests(() => Promise.reject(new RepoNotReadyError("test-repo", [])));
+    vi.spyOn(remoteCredentials, "prepareExecutionFetchCredential").mockRejectedValueOnce(
+      new RepoNotReadyError("test-repo", []),
+    );
     await dispatchRuntimeSpawnEffectById(db, s.spawn.id);
     const [agent] = await db
       .select({ errorType: agents.errorType })
@@ -465,26 +506,52 @@ describe("first-start transient SpawnFailed", () => {
   );
 });
 
+async function mintSpawnCredential(
+  { projectId, accountId }: { projectId: string; accountId: string },
+  timeToExpiry: number,
+) {
+  await db
+    .delete(accountIntegrationProjects)
+    .where(eq(accountIntegrationProjects.projectId, projectId));
+  await db.insert(accountIntegrations).values({
+    id: ulid(),
+    accountId,
+    provider: "github_app",
+    externalId: "1777",
+    displayName: "Spawn installation",
+    config: {
+      targetLogin: "o",
+      targetType: "Organization",
+      repositorySelection: "selected",
+      suspendedAt: null,
+      boundByUserId: null,
+      coverageSyncedAt: null,
+      capabilities: {
+        events: null,
+        appPermissions: null,
+        permissions: GITHUB_APP_OPERATION_PERMISSIONS.push,
+        checkedAt: new Date().toISOString(),
+      },
+    },
+    coverage: [{ repoId: "123", key: "o/r", fullName: "o/r" }],
+  });
+  return vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockImplementation((_id, opts) =>
+    Promise.resolve({
+      token: opts?.fresh ? "replacement" : "initial",
+      expiresAt: new Date(Date.now() + (opts?.fresh ? 3600_000 : timeToExpiry)),
+      permissions: { contents: "read", metadata: "read" },
+      repositoryIds: [123],
+      repositorySelection: "selected",
+    }),
+  );
+}
+
 describe("spawn credential expiry", () => {
   it.each([false, true])(
     "reissues one expired credential with a new command, failure while leased=%s",
     async (leased) => {
       const s = await fixture();
-      const base = await resolveGitCredential(db, {
-        projectId: s.projectId,
-        op: "fetch",
-        actor: null,
-      });
-      const requests: boolean[] = [];
-      setGitCredentialResolverForTests((_db, request) => {
-        requests.push(request.fresh === true);
-        return Promise.resolve({
-          ...base,
-          expiresAt: new Date(request.fresh ? Date.now() + 3600_000 : Date.now() - 1),
-        });
-      });
-      const [project] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
-      expect(project).toBeDefined();
+      const mint = await mintSpawnCredential(s, 30_000);
       if (leased) {
         vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
           await runSendBoundary(args);
@@ -513,7 +580,7 @@ describe("spawn credential expiry", () => {
       expect(witnesses).toHaveLength(2);
       expect(witnesses.every((w) => w.reissued)).toBe(true);
       expect(new Set(witnesses.map((w) => w.commandId)).size).toBe(2);
-      expect(requests).toEqual([false, true]);
+      expect(mint.mock.calls.map(([, options]) => options?.fresh === true)).toEqual([false, true]);
       // A second auth failure is terminal even if its replacement token expired.
       await db
         .update(spawnCredentialWitnesses)
@@ -531,20 +598,8 @@ describe("spawn credential expiry", () => {
     "keeps %s authentication failures terminal",
     async (reason) => {
       const s = await fixture();
-      const base = await resolveGitCredential(db, {
-        projectId: s.projectId,
-        op: "fetch",
-        actor: null,
-      });
-      setGitCredentialResolverForTests(() =>
-        Promise.resolve({
-          ...base,
-          expiresAt:
-            reason === "nonexpiring"
-              ? null
-              : new Date(Date.now() + (reason === "unexpired" ? 3600_000 : -1)),
-        }),
-      );
+      if (reason !== "nonexpiring")
+        await mintSpawnCredential(s, reason === "unexpired" ? 3600_000 : 30_000);
       await dispatchRuntimeSpawnEffectById(db, s.spawn.id);
       const [witness] = await db.select().from(spawnCredentialWitnesses);
       await fail(
@@ -573,6 +628,7 @@ describe("trigger-head launch confirmation", () => {
         .mocked(sendRuntimeCommand)
         .mock.calls.find(([, command]) => command.type === "SpawnAgent")?.[1];
       if (command?.type !== "SpawnAgent") throw new Error("Missing spawn command");
+      expect(command.gitConfig).toMatchObject(FIXTURE_GIT_ROUTE);
       if (target) {
         expect(command.gitConfig?.worktree).toMatchObject({
           type: "Branch",

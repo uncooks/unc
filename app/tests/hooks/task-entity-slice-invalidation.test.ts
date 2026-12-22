@@ -96,6 +96,18 @@ describe("task-entity-slice-invalidation", () => {
       expect(utils.task.joinableRolesSlice.invalidate).toHaveBeenCalledWith(scope);
       expect(utils.task.agentSlice.invalidate).not.toHaveBeenCalled();
     });
+    it("refreshes rollover metadata alone and preserves a combined channel update", async () => {
+      const utils = utilsFixture();
+      const targets = new Set<string>();
+      await invalidateTaskEntitySliceQueries(utils, scope, "rollover", targets);
+      expect(utils.task.taskMetaSlice.invalidate).toHaveBeenCalledExactlyOnceWith(scope);
+      expect(utils.task.channels.list.invalidate).not.toHaveBeenCalled();
+      await invalidateTaskEntitySliceQueries(utils, scope, "taskMeta", targets);
+      expect(utils.task.taskMetaSlice.invalidate).toHaveBeenCalledOnce();
+      expect(utils.task.channels.list.invalidate).toHaveBeenCalledExactlyOnceWith({
+        taskId: scope.taskId,
+      });
+    });
     it("dedupes overlapping taskMeta and goal dispatchability targets within each frame", async () => {
       const utils = utilsFixture();
       const targets = new Set<string>();

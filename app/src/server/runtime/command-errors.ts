@@ -39,13 +39,16 @@ export class CommandAckLostError extends SessionSupersededError {
 /** The command was rejected before `ws.send`; retrying the same identity is safe. */
 export class CommandNotDispatchedError extends Error {
   readonly missingCapabilities?: readonly string[];
+  /** A vanished socket or relay route, before any possible write. */
+  readonly sessionUnavailable?: true;
 
   constructor(
     message: string,
-    options?: ErrorOptions & { missingCapabilities?: readonly string[] },
+    options?: ErrorOptions & { missingCapabilities?: readonly string[]; sessionUnavailable?: true },
   ) {
     super(message, options);
     this.name = "CommandNotDispatchedError";
+    if (options?.sessionUnavailable) this.sessionUnavailable = true;
     if (options?.missingCapabilities) this.missingCapabilities = options.missingCapabilities;
   }
 }
@@ -79,7 +82,7 @@ export function isTaskExecutionPausedError(error: object): boolean {
  */
 export class RuntimeDrainingError extends CommandNotDispatchedError {
   constructor(readonly runtimeId: string) {
-    super(`Runtime is draining: ${runtimeId}`);
+    super(`Runtime is draining: ${runtimeId}`, { sessionUnavailable: true });
     this.name = "RuntimeDrainingError";
   }
 }
@@ -136,3 +139,11 @@ export class CommandAckTimeoutError extends CommandAckLostError {
     this.timeoutMs = input.timeoutMs;
   }
 }
+
+export class RetiredParkSiblingError extends Error {
+  override name = "RetiredParkSiblingError";
+  constructor() {
+    super("Parked checkout inventory changed");
+  }
+}
+registerRuntimePolicyError("RetiredParkSiblingError", RetiredParkSiblingError.prototype);

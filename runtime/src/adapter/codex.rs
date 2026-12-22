@@ -961,6 +961,9 @@ impl HttpProtocol for CodexHttpProtocol {
             establishing.deadline = None;
             resume_target = Some(resolved.thread_id.clone());
 
+            ctx.live_facts
+                .set_session(&resolved.thread_id, resolved.rollout_path.as_deref());
+
             // A Codex session does not become resumable merely because the
             // app-server returned an id. Link SessionStarted to its exact
             // expected rollout path before publishing either fact.
@@ -1038,6 +1041,9 @@ impl HttpProtocol for CodexHttpProtocol {
                         return;
                     }
                 };
+                if !ctx.signal_tx.review_ready().await {
+                    return;
+                }
                 if let Some(state) = state.as_mut() {
                     state.session_candidate = Some(candidate);
                 }
@@ -1076,10 +1082,7 @@ impl HttpProtocol for CodexHttpProtocol {
                             .ok()
                             .flatten();
                     }
-                    if let Some(path) = resolved.rollout_path.as_ref() {
-                        // Authoritative for session export, which otherwise has
-                        // to guess the file by session-id suffix.
-                        ctx.live_facts.set_codex_rollout_path(path);
+                    if resolved.rollout_path.is_some() {
                         let cold_resume =
                             ctx.resume_session_id.is_some() || ctx.fork_from.is_some();
                         s.rollout_cold_resume = cold_resume;
@@ -1094,9 +1097,6 @@ impl HttpProtocol for CodexHttpProtocol {
                     s.thread_id = resolved.thread_id.clone();
                     if resolved.rollout_path.is_some() {
                         s.rollout_path = resolved.rollout_path.clone();
-                        if let Some(path) = resolved.rollout_path.as_ref() {
-                            ctx.live_facts.set_codex_rollout_path(path);
-                        }
                         s.rollout_cold_resume = true;
                     }
                     s.turn_starting = false;
@@ -3334,6 +3334,13 @@ async fn resolve_thread_controlled(
             .and_then(|i| i.as_str())
             .ok_or_else(|| "thread/resume: no thread.id in response".to_string())?
             .to_string();
+        if ctx.session_resume_policy == crate::types::SessionResumePolicy::RequiredPark
+            && new_id != prior
+        {
+            return Err(CodexEstablishError::SessionRejected(
+                "thread/resume returned a different thread".into(),
+            ));
+        }
         let active_turn_id = active_turn_from_thread(thread);
         let waiting_on_user_input = thread_waiting_on_user_input(thread);
         tracing::info!(
@@ -5539,7 +5546,7 @@ async fn sleep_until_optional(at: Option<Instant>) {
 // ============================================================================
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::types::{DeliveryDisposition, DeliveryDispositionEntry, McpServerEntry};
     use std::collections::HashMap;
@@ -8095,6 +8102,7 @@ mod tests {
     enum FakeAppServerMode {
         /// Answer every request.
         Normal,
+        WrongThread,
         /// Close every connection when `initialize` arrives, before replying.
         DropOnInitialize,
         /// Close the first connection right after `thread/start` answers, and
@@ -8115,6 +8123,37 @@ mod tests {
         rollout_dir: std::path::PathBuf,
         mode: FakeAppServerMode,
     ) -> FakeAppServer {
+        start_fake_app_server(rollout_dir, mode, false).await
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub(crate) enum ParkedReply {
+        Reject,
+        WrongThread,
+        Accept,
+    }
+
+    pub(crate) async fn parked_app_server(
+        rollout_dir: std::path::PathBuf,
+        reply: ParkedReply,
+    ) -> String {
+        let mode = if reply == ParkedReply::WrongThread {
+            FakeAppServerMode::WrongThread
+        } else {
+            FakeAppServerMode::Normal
+        };
+        let server = start_fake_app_server(rollout_dir, mode, true).await;
+        if reply == ParkedReply::Accept {
+            server.threads.lock().unwrap().insert("sess-1".into());
+        }
+        server.base_url
+    }
+
+    async fn start_fake_app_server(
+        rollout_dir: std::path::PathBuf,
+        mode: FakeAppServerMode,
+        probe: bool,
+    ) -> FakeAppServer {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let threads = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
@@ -8122,6 +8161,19 @@ mod tests {
         let server_threads = threads.clone();
         let server_connections = connections.clone();
         tokio::spawn(async move {
+            if probe {
+                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut http = BufReader::new(stream);
+                let mut line = String::new();
+                while http.read_line(&mut line).await.unwrap() != 0 && line != "\r\n" {
+                    line.clear();
+                }
+                http.get_mut()
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
             while let Ok((stream, _)) = listener.accept().await {
                 let connection = server_connections.fetch_add(1, Ordering::SeqCst) + 1;
                 let threads = server_threads.clone();
@@ -8158,7 +8210,9 @@ mod tests {
                             "thread/resume" => {
                                 let target =
                                     frame["params"]["threadId"].as_str().unwrap().to_owned();
-                                if threads.lock().unwrap().contains(&target) {
+                                if mode == FakeAppServerMode::WrongThread {
+                                    json!({ "id": id, "result": { "thread": thread("different") } })
+                                } else if threads.lock().unwrap().contains(&target) {
                                     json!({ "id": id, "result": { "thread": thread(&target) } })
                                 } else {
                                     json!({ "id": id, "error": {
@@ -8254,6 +8308,23 @@ mod tests {
         };
         assert!(matches!(error, CodexEstablishError::SessionRejected(_)));
         assert!(error.to_string().contains("no rollout found"));
+    }
+
+    #[tokio::test]
+    async fn parked_resume_never_substitutes_another_thread() {
+        for mode in [FakeAppServerMode::Normal, FakeAppServerMode::WrongThread] {
+            let rollouts = tempfile::tempdir().unwrap();
+            let server = fake_app_server(rollouts.path().to_path_buf(), mode).await;
+            let (mut ctx, _commands, mut signals) = test_ctx();
+            ctx.base_url = server.base_url.clone();
+            ctx.resume_session_id = Some("sess-1".into());
+            ctx.session_resume_policy = crate::types::SessionResumePolicy::RequiredPark;
+            CodexHttpProtocol.run(ctx).await;
+            assert!(server.threads.lock().unwrap().is_empty());
+            assert!(drain_signals(&mut signals)
+                .iter()
+                .any(|signal| matches!(signal, Signal::SpawnFailed { .. })));
+        }
     }
 
     #[tokio::test]

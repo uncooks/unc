@@ -130,6 +130,7 @@ async function scaffoldStoppedWorker(
     })
     .where(eq(runtimes.id, runtimeId));
   const s = await scaffoldTask(db, {
+    freezeGitExecution: true,
     withWorker: true,
     taskStatus: opts.taskStatus ?? "running",
     withRuntime: { coordinatorRuntimeId: runtimeId, workerRuntimeId: runtimeId },

@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { roles, projectLinks, projects, workflowRoles, workflows } from "@/server/db/schema";
@@ -191,22 +192,26 @@ describe("role.project-scope", () => {
     agent: { type: "claude" as const, model: "sonnet" },
   };
 
+  let nextRepository = 400;
   async function insertProject(db: TestDb, accountId: string, slug: string, repo: boolean) {
     const id = ulid();
     await db.insert(projects).values({
       id,
       accountId,
       slug,
-      ...(repo
-        ? {
-            repoUrl: `https://github.com/acme/${slug}`,
-            defaultBranch: `${slug}-main`,
-            gitProvider: "github" as const,
-          }
-        : {}),
     });
-    if (repo)
+    if (repo) {
+      await attachFixtureRepository(
+        db,
+        { accountId, projectId: id },
+        {
+          repoUrl: `https://github.com/acme/${slug}`,
+          defaultBranch: `${slug}-main`,
+          forgeRepoId: String(++nextRepository),
+        },
+      );
       await seedProjectGitToken(db, { accountId, projectId: id, plaintext: `${slug}-token` });
+    }
     return id;
   }
 

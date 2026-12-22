@@ -7,7 +7,6 @@ import { deferredPostCommitWork } from "@/server/task-state/effects/deferred-dis
 import { resolveTaskState } from "@/server/task-state/resolve";
 
 import { createTestRuntime, connectTestRuntime } from "../helpers/runtime-fixtures";
-import { sealTestSecret } from "../helpers/secrets";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 /** Manager creation from a brief, ordinary Go, onboarding pre-creation and PAT-host refusal. */
 /* eslint-disable @typescript-eslint/restrict-loop-expressions */
@@ -35,18 +34,6 @@ import { ensureManagerTask } from "@/server/engine/manager-provisioning";
 import { must } from "../helpers/assert";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask, signUpAndCreateOrganization } from "../helpers/fixtures";
-
-vi.mock("@/server/git/validate-project-credentials", async (original) => ({
-  ...(await original<typeof import("@/server/git/validate-project-credentials")>()),
-  validateProjectGitCredentials: vi.fn(() =>
-    Promise.resolve({
-      repoId: "test-repo",
-      login: "test",
-      email: null,
-    }),
-  ),
-  checkBranchExists: vi.fn(() => Promise.resolve({ exists: true })),
-}));
 
 vi.mock("@/server/runtime/connection", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
@@ -101,19 +88,30 @@ async function createProject(
   db: TestDb,
   caller: ReturnType<typeof appRouter.createCaller>,
   accountId: string,
+  repository = true,
 ) {
   const runtimeId = await seedConnectedRuntime(db, accountId);
-  const project = must(
-    await caller.project.createForAccount({
-      accountId,
-      slug: `p-${Date.now()}`,
-      repoUrl: "https://github.com/o/r",
-      defaultBranch: "main",
-      gitProvider: "github",
-      gitToken: await sealTestSecret(db, accountId, "tok"),
-    }),
-    "project",
-  );
+  const input = { accountId, slug: `p-${Date.now()}` };
+  const create = async () => {
+    if (!repository) return caller.projectRemotes.createForAccount(input);
+    const previousE2eDb = process.env.E2E_DB;
+    vi.stubEnv("E2E_DB", "pglite");
+    try {
+      return await caller.e2e.seedRepositoryProject({
+        ...input,
+        repo: {
+          repoUrl: "https://github.com/o/r",
+          gitProvider: "github",
+          forgeRepoId: "123",
+          defaultBranch: "main",
+          gitToken: "tok",
+        },
+      });
+    } finally {
+      vi.stubEnv("E2E_DB", previousE2eDb);
+    }
+  };
+  const project = must(await create(), "project");
   const [persistedProject] = await db.select().from(projects).where(eq(projects.id, project.id));
   const [role] = await db
     .select()
@@ -175,12 +173,7 @@ describe("task.createManager", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const { caller, accountId, userId } = await adminCaller(db);
-        const { project } = await createProject(db, caller, accountId);
-        if (product === "other")
-          await db
-            .update(projects)
-            .set({ repoUrl: null, gitProvider: null, defaultBranch: null })
-            .where(eq(projects.id, project.id));
+        const { project } = await createProject(db, caller, accountId, product === "code");
         const pat = await ensureManagerTask(db, { projectId: project.id, userId });
         const commandId = crypto.randomUUID();
         const brief = "## Plan the billing rewrite\n\nSplit it into tasks on our workflows.";
@@ -339,11 +332,7 @@ describe("manager brief admission and start", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, accountId, userId } = await adminCaller(db);
-      const { project } = await createProject(db, caller, accountId);
-      await db
-        .update(projects)
-        .set({ repoUrl: null, gitProvider: null, defaultBranch: null })
-        .where(eq(projects.id, project.id));
+      const { project } = await createProject(db, caller, accountId, false);
       const draftId = crypto.randomUUID(),
         uploadId = crypto.randomUUID();
       await db.insert(uploads).values({
@@ -401,11 +390,7 @@ describe("manager brief admission and start", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, accountId } = await adminCaller(db);
-      const { project, runtimeId } = await createProject(db, caller, accountId);
-      await db
-        .update(projects)
-        .set({ repoUrl: null, gitProvider: null, defaultBranch: null })
-        .where(eq(projects.id, project.id));
+      const { project, runtimeId } = await createProject(db, caller, accountId, false);
       const brief = "Propose a release checklist";
       const created = await caller.task.createManager({
         projectId: project.id,
@@ -582,7 +567,7 @@ describe("onboarding Manager tasks", () => {
     try {
       const { caller, accountId } = await adminCaller(db);
       const repoLess = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId,
           slug: `scratch-${Date.now()}`,
           memoryEnabled: false,

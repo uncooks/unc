@@ -1,13 +1,8 @@
+import { projectRepositoryMetadata } from "@/server/git/project-repository-metadata";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
-import {
-  projectLinks,
-  projects,
-  tasks,
-  workflows,
-  type ValidationEffort,
-} from "@/server/db/schema";
+import { projectLinks, tasks, workflows, type ValidationEffort } from "@/server/db/schema";
 import { lockWorkflowForKind, type WorkflowKindDb } from "@/server/engine/workflow-kind";
 import { workflowsWithDefaultValidator } from "@/server/engine/validator-selection";
 import type { AgentConfig, WorkerAgentOverrides } from "@/server/db/json-types";
@@ -74,6 +69,7 @@ export async function resolveChildWorkflowPolicy(
   }
   if (byWorkflow.size === 0) return null; // only role-id keys → unrestricted
 
+  // A temporarily unavailable Goal still restricts a collab. Filter availability in discovery only.
   // Keep only keys that are eligible child workflows of the target project; a
   // workflow deleted after being pinned drops out (and if that empties the
   // set, the project reads as unrestricted rather than dead-ended).
@@ -181,6 +177,7 @@ export async function collabChildPolicyRefusal(
   workflowIds: readonly string[],
   options: { effort?: ValidationEffort } = {},
 ): Promise<string | null> {
+  const goalTargets = new Map<string, string>();
   for (const workflowId of [...new Set(workflowIds)].sort()) {
     const wf = await lockWorkflowForKind(tx, workflowId, "share");
     if (wf?.deletedAt !== null) return `Child workflow ${workflowId} is not active`;
@@ -199,15 +196,7 @@ export async function collabChildPolicyRefusal(
         .limit(1);
       if (!link) return `Child workflow "${wf.name}" is not in this project or a linked project`;
     }
-    if (wf.isGoalWorkflow) {
-      const [project] = await tx
-        .select({ repoUrl: projects.repoUrl })
-        .from(projects)
-        .where(eq(projects.id, wf.projectId))
-        .limit(1);
-      if (!project?.repoUrl)
-        return `Child workflow "${wf.name}" is a goal workflow in a project without a repository`;
-    }
+    if (wf.isGoalWorkflow) goalTargets.set(wf.projectId, wf.name);
     if (options.effort !== undefined) {
       if (wf.isGoalWorkflow) return "A goal child has no validation effort of its own";
       if (
@@ -216,6 +205,11 @@ export async function collabChildPolicyRefusal(
       )
         return "This workflow has no validator role";
     }
+  }
+  const repositories = await projectRepositoryMetadata(tx, [...goalTargets.keys()]);
+  for (const [id, name] of goalTargets) {
+    if (!repositories.get(id)?.hasRepository)
+      return `Child workflow "${name}" is a goal workflow in a project without a repository`;
   }
   return null;
 }

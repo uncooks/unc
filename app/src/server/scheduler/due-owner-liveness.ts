@@ -1,4 +1,5 @@
-import { liveCiAttemptSql } from "@/server/integrations/forge/ci-attempt-liveness";
+import { adoptedGitlabMrHostSql } from "@/server/engine/results/pinned-pr-key";
+import { liveCiAttemptForOpenTaskSql } from "@/server/integrations/forge/ci-attempt-liveness";
 import { sql, type SQL } from "drizzle-orm";
 
 /**
@@ -18,11 +19,10 @@ export function closedTaskSql(taskId: SQL): SQL<boolean> {
  * A CI head belongs to the tasks of its pending Result attempts, of PR artifacts
  * it witnessed by number (which survive the PR advancing to another head), and of
  * PR/branch-pushed artifacts at its sha. Yields one `task_id` per linked task.
- * Closed-owner retirement uses all links; polling filters pending links to live attempts.
  */
-function forgeCiHeadOwnerLinksSql(pendingFilter = sql``): SQL {
+function forgeCiHeadOwnerLinksSql(): SQL {
   return sql`SELECT owner_pa->>'taskId' AS task_id
-        FROM jsonb_array_elements(forge_ci_head_states.pending_attempts) owner_pa ${pendingFilter}
+        FROM jsonb_array_elements(forge_ci_head_states.pending_attempts) owner_pa
       UNION
       SELECT owner_a.task_id
       FROM jsonb_array_elements(forge_ci_head_states.pr_witnesses) owner_w
@@ -58,17 +58,87 @@ function forgeCiHeadOwnersClosedSql(): SQL<boolean> {
       WHERE ts.task_id = owner_links.task_id LIMIT 1) owner_ts) IS TRUE)`;
 }
 
-/** The `forge_ci_head_states` row in scope links at least one task. */
-export function forgeCiHeadHasOwnerSql(): SQL<boolean> {
-  const livePending = liveCiAttemptSql(
-    {
-      taskId: sql`owner_pa->>'taskId'`,
-      attemptId: sql`owner_pa->>'attemptId'`,
-      projectId: sql`owner_pa->>'projectId'`,
-    },
-    sql`forge_ci_head_states.head_sha`,
-  );
-  return sql<boolean>`EXISTS (${forgeCiHeadOwnerLinksSql(sql`WHERE ${livePending}`)})`;
+/** Frozen request owners, independent of the current credential or runtime.
+ * Task projections supply rt (task), rm (attached remote) and the phase check
+ * inside the request lookup. The matching publication proves the attempt's
+ * head; ci_open checks the submitted attempt independently of the candidate.
+ * Linked handoffs cannot use an artifact owner.
+ */
+export function liveRequestOwnerSql(i: SQL, projection?: "linked" | "review"): SQL<boolean> {
+  const r = sql`${i}.payload`;
+  const sha = sql`${r}->>'sha'`;
+  const linked = sql`publication.id IS NOT NULL AND lower(rt.code_target_remote_head_sha)=${sha}
+        AND rt.code_target->>'branch'=${r}->>'branch' AND rt.code_target->>'baseBranch'=rt.base_branch
+        AND rt.code_target#>>'{repository,forgeRepoId}'=rm.forge_repo_id
+        AND EXISTS (SELECT 1 FROM (
+          SELECT * FROM integration_inbox_deliveries WHERE id=rt.inbox_delivery_id LIMIT 1
+        ) link
+        WHERE link.task_id=rt.id AND link.status='settled' AND link.decision='created'
+          AND (SELECT src.payload#>>'{target,number}' FROM integration_inbox src
+            WHERE src.id=link.inbox_id LIMIT 1)=${r}->>'number')`;
+  // A publication replaces just its matching artifact poll. Do not copy
+  // a changed task base into an adopted request without provider evidence.
+  return sql<boolean>`EXISTS (
+    SELECT 1 FROM ${
+      projection
+        ? sql`(SELECT 1) request_seed`
+        : sql`tasks rt
+    JOIN task_states rs ON rs.task_id=rt.id AND rs.phase<>'closed'
+    JOIN project_git_remotes rm ON rm.id=rt.remote_id AND rm.project_id=rt.project_id`
+    }
+    LEFT JOIN LATERAL (
+      SELECT rp.id,rp.base_branch FROM result_attempt_publications rp
+      WHERE rp.task_id=rt.id AND rp.project_id=rt.project_id AND rp.provider=rm.git_provider
+        AND rp.submitted_head_sha=${sha} AND rp.head_branch=${r}->>'branch'
+        AND rp.provider_pull_request_number::text=${r}->>'number'
+        AND rp.provider_pull_request_id=${r}->>'requestId'
+        AND rp.provider_pull_request_url=${r}->>'url'
+        AND ${
+          projection
+            ? sql`rp.attempt_id=(SELECT current_attempt_id FROM ci_open WHERE submitted)`
+            : liveCiAttemptForOpenTaskSql(sql`rp.attempt_id`, sql`rt.id`, sha)
+        }
+      OFFSET 0
+    ) publication ON true
+    WHERE rt.id=${i}.task_id AND rt.id=${r}->>'taskId' AND rt.project_id=${r}->>'projectId'
+      AND rt.base_branch=${r}->>'base' AND rm.id=${r}->>'remoteId'
+      AND rm.state='attached' AND rm.forge_repo_id=${r}->>'repoId'
+      AND rm.account_id=${i}.account_id AND rm.git_provider=${i}.provider
+      AND publication.id IS NOT DISTINCT FROM (${r}->>'designationId')
+      AND (publication.id IS NULL OR publication.base_branch=rt.base_branch)
+      AND ${
+        projection === "linked"
+          ? sql`(${r}->>'artifactId' IS NULL AND ${linked})`
+          : sql`CASE WHEN ${r}->>'artifactId' IS NULL THEN ${linked}
+      ELSE EXISTS (
+        SELECT 1 FROM (
+          SELECT * FROM artifacts WHERE id=${r}->>'artifactId' AND task_id=rt.id LIMIT 1
+        ) pr WHERE pr.project_id=rt.project_id
+          AND pr.type='pr' AND ${artifactHeadShaSql(sql`pr`)}=${sha}
+          AND pr.pr_number::text=${r}->>'number' AND pr.pr_url=${r}->>'url'
+          AND pr.ref_data->>'providerId'=${r}->>'requestId' AND pr.ref_data->>'headBranch'=${r}->>'branch'
+          AND pr.ref_data#>>'{repository,forgeRepoId}'=rm.forge_repo_id
+          AND pr.ref_data#>>'{repository,provider}'=rm.git_provider
+          AND (pr.ref_data#>>'{repository,host}'=split_part(rm.origin,'://',2) OR ${adoptedGitlabMrHostSql(sql`pr`, projection ? sql`rt` : undefined)}=split_part(rm.origin,'://',2))
+          AND coalesce(pr.ref_data->>'providerTargetBranch',rt.base_branch)=rt.base_branch
+          AND (publication.id IS NOT NULL OR rt.base_branch=coalesce(pr.ref_data->>'providerTargetBranch',(
+            SELECT CASE WHEN count(DISTINCT op.pr_evidence->>'baseBranch')=1 THEN min(op.pr_evidence->>'baseBranch') END
+            FROM forge_self_operations op
+            WHERE op.task_id=rt.id AND op.account_id=rm.account_id AND op.provider=rm.git_provider
+              AND op.host=pr.ref_data#>>'{repository,host}' AND op.repo_id=rm.forge_repo_id
+              AND op.kind IN ('pr_open','pr_adopt') AND op.target=${r}->>'branch'
+              AND op.pr_evidence->>'completedAt' IS NOT NULL
+              AND op.pr_evidence->>'projectId'=rt.project_id AND op.pr_evidence->>'repoUrl'=rm.repo_url
+              AND op.pr_evidence->>'headBranch'=op.target
+              AND op.pr_evidence#>>'{request,id}'=${r}->>'requestId'
+              AND op.pr_evidence#>>'{request,number}'=${r}->>'number'
+              AND op.pr_evidence#>>'{request,url}'=${r}->>'url'
+              AND op.pr_evidence#>>'{request,sourceRepositoryId}'=rm.forge_repo_id
+              AND op.pr_evidence#>>'{request,targetRepositoryId}'=rm.forge_repo_id
+          )))
+      ) END`
+      }
+  )`;
 }
 
 /** Lowercased head of a `pr` or `branch-pushed` artifact; matches `artifacts_forge_head_sha_idx`. */

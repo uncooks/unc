@@ -1,10 +1,15 @@
+import { canRecover, lockRemoteActor } from "@/server/git/setup-actor";
+import { fixtureRepositoryInput, prepareFixtureRepository } from "@/server/e2e/repository-fixture";
+import { PROJECT_DESCRIPTION_MAX } from "@/lib/project-description";
+import { projectSlugFieldSchema } from "@/lib/slug-regex";
+import { projectRepositoryMetadata } from "@/server/git/project-repository-metadata";
 import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { MAX_RUNTIME_AGENTS } from "@/lib/runtime-limits";
 import { releaseApprovedPlan as releaseApprovedPlanInternal } from "@/server/engine/plan";
 import { e2eFixturesEnabled } from "@/lib/e2e-mode";
 import { forgeAutomationChoicesSchema } from "@/lib/forge-automation";
-import { computeLast4, gitTokenBinding, sealSecret } from "@/lib/sealed-secret";
 import { executionPolicyFields, withTaskExecutionPolicy } from "@/lib/task-policy";
+import { normalizeBranchName } from "@/lib/git-ref";
 import {
   seedMemoryApplicationFixture,
   seedMemoryStageFixtures,
@@ -61,10 +66,6 @@ import {
   lockExternalCauseMutation,
 } from "@/server/external-failure/mutation-fence";
 import {
-  connectForgeAutomation,
-  currentForgeConnection,
-} from "@/server/integrations/forge/automation";
-import {
   assertNestedRuntimeE2eGate,
   inspectMcpOAuthFixtureState,
   loopbackMcpIntegrationFixtureSchema,
@@ -73,7 +74,6 @@ import {
 import { enqueueOutboxOp } from "@/server/integrations/outbound/enqueue";
 import { recordProviderHealth } from "@/server/integrations/outbound/provider-health";
 
-import { brokerFor } from "@/server/kbs/key-broker";
 import {
   admitInboxOccurrence,
   prepareInboxAdmissionAccount,
@@ -122,16 +122,12 @@ import { IDLE_TODOS_NUDGE_GRACE_MS } from "@/lib/nudge-timings";
 import { terminallyRemovePendingInputsMatching } from "@/server/engine/pending-input-outbox";
 import { latestRuntimeIdleSince } from "@/server/engine/quiescence-nudges";
 import { handleTaskQuiescence } from "@/server/engine/review";
-import { setResultPublishHoldForE2e } from "@/server/engine/results/publication-e2e-hold";
+import {
+  setLandingHoldForE2e,
+  setResultPublishHoldForE2e,
+} from "@/server/engine/results/publication-e2e-hold";
 import { appendUserResultDecision } from "@/server/engine/results/user-decisions";
 import { requestTaskDispatch } from "@/server/engine/scheduler-dispatch";
-import {
-  projectHasGitToken,
-  deleteSecrets,
-  getEnvelope,
-  putSealedSecret,
-  SECRET_NAMES,
-} from "@/server/kbs/secrets-store";
 import { withNotificationPublicationTransaction } from "@/server/notifications/notifications";
 import { setRuntimeMaxAgents } from "@/server/runtime-max-agents";
 import { listAccountRuntimeCatalogs } from "@/server/runtime/account-catalog";
@@ -176,8 +172,10 @@ import {
   externalIdentityClaims,
   findingDecisions,
   gitProviderEnum,
+  gitPushRequestOrigins,
   gitPushRequests,
   hardDeletionRequests,
+  accounts,
   invitations,
   members,
   memories,
@@ -186,6 +184,9 @@ import {
   planApprovalEnum,
   plans,
   projectHookCleanups,
+  projectWebhookRegistrations,
+  projectGitRemotes,
+  forgeSelfOperations,
   projectIntegrations,
   projects,
   resultAttemptPublications,
@@ -224,6 +225,17 @@ import {
   insertArtifact,
   reserveArtifactInsert,
 } from "@/server/engine/artifacts";
+import { withPrArtifactRepository } from "@/server/engine/pr-artifact-repository";
+import {
+  insertProjectRemote,
+  defaultProjectRemote,
+  readProjectRemote,
+  retireProjectRemote,
+  setDefaultProjectRemote,
+} from "@/server/git/project-remotes";
+import { repositoryCoordinates } from "@/server/git/repo-url";
+import { frozenForgeSource } from "@/server/git/source-authority";
+import { branchUrlFor } from "@/lib/git-urls";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { defaultDormancyDeps, runDormancySweepForTask } from "@/server/engine/dormancy";
 import {
@@ -233,11 +245,7 @@ import {
   mintTaskEventId,
   publishInsertedTaskEvent,
 } from "@/server/engine/events";
-import {
-  createHardDeletionCompletionJob,
-  hardDeletionRequestColumns,
-  requestHardDeletion,
-} from "@/server/engine/hard-deletion";
+import { requestHardDeletion } from "@/server/engine/hard-deletion";
 import { sweepIdleAgentProcesses } from "@/server/engine/idle-agent-park";
 import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
 import { ensureTaskPlanCycleClaimTx, nextTaskPlanRevisionTx } from "@/server/engine/plan-serial";
@@ -245,7 +253,7 @@ import { UNC_KIND_NAME } from "@/server/engine/prompts/unc";
 import { taskDeliverableEnum } from "@/server/engine/repo";
 import {
   abandonMemberMergeClaim,
-  settleMemberMergeFromProviderStatus,
+  settleMemberMergeForE2e,
 } from "@/server/engine/results/member-merge";
 import {
   resultMemberMergeHeldForE2e,
@@ -269,6 +277,7 @@ import {
   publishCommittedTaskMutation,
   publishCommittedTaskMutationWithoutPreImage,
   publishNoticesToConnectedMembers,
+  publishProjectChanged,
   publishProjectListChanged,
 } from "@/server/engine/user-signals";
 import { passReportPayload } from "@/server/engine/validation-rounds";
@@ -322,12 +331,16 @@ import { memoryKindNameSchema } from "@/server/mcp/memory-schemas";
 import { getTaskEntityStore } from "@/server/process-task-entity-store";
 import { hasRuntimeDueWork, isRuntimeQuiet, markRuntimeIdleIfQuiet } from "@/server/runtime/idle";
 import { runtimeAdapterTypeSchema } from "@/server/runtime/protocol";
-import { claimDueRows, completeDueRow, dueWorkOutcome } from "@/server/scheduler/due-work";
+import { completeDueRow, dueWorkOutcome } from "@/server/scheduler/due-work";
 import { conversationRetentionColumns } from "@/server/scheduler/due-work-jobs";
 import { armTaskQuiescence } from "@/server/scheduler/due-work-producers";
 import { abandonBlob, lockPendingBlob, publishBlob } from "@/server/storage/blobs";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { insertChildAdmission } from "@/server/engine/child-admissions";
+import { readTaskRepositoryIdentity } from "@/server/git/task-repository";
+import { pinnedKey } from "@/server/engine/results/pinned-pr-key";
+import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
+import { completeEffect } from "@/server/task-state/effects/lease";
 import { runEffectSweep, type RunEffectSweepResult } from "@/server/task-state/effects/dispatcher";
 import { createTaskEntityMutationBoundary } from "@/server/task-state/entity-mutation";
 import {
@@ -340,6 +353,7 @@ import { resolveTaskState } from "@/server/task-state/resolve";
 import type { Tx } from "@/server/task-state/tx";
 import {
   assertAdminOfAccount,
+  assertOwnerOfAccount,
   assertExplicitRuntimeEligible,
   assertMemberOfAccount,
   getProjectForUser,
@@ -351,7 +365,11 @@ import { directoryRouter } from "@/server/trpc/routers/directory";
 import { documentRouter } from "@/server/trpc/routers/document";
 import { memoryRouter } from "@/server/trpc/routers/memory";
 import { projectAccessSql } from "@/server/db/normal-work-authority";
-import { createProjectInAccount } from "@/server/trpc/routers/project";
+import {
+  createProjectInAccount,
+  setupAccountProject,
+  loadBrowserProject,
+} from "@/server/trpc/routers/project";
 import { roleRouter } from "@/server/trpc/routers/role";
 import { taskRouter } from "@/server/trpc/routers/task";
 import { workflowRouter } from "@/server/trpc/routers/workflow";
@@ -362,18 +380,6 @@ import crypto from "node:crypto";
 import { ulid } from "ulid";
 import { z } from "zod";
 
-async function sealFixtureGitToken(
-  db: AppDb,
-  accountId: string,
-  plaintext: string,
-  repoUrl: string,
-) {
-  const key = await (await brokerFor(db, accountId)).publicKey(accountId);
-  return {
-    envelope: await sealSecret(key.publicKey, key.kid, plaintext, gitTokenBinding(repoUrl)),
-    last4: computeLast4(plaintext),
-  };
-}
 async function setFixtureResultPolicy(
   db: AppDb,
   taskId: string,
@@ -401,31 +407,6 @@ async function setFixtureResultPolicy(
   });
 }
 
-async function ensureFixtureGitToken(db: AppDb, projectId: string): Promise<void> {
-  if (await getEnvelope(db, { scope: "project", scopeId: projectId, name: SECRET_NAMES.gitToken }))
-    return;
-  const [project] = await db
-    .select({ accountId: projects.accountId, repoUrl: projects.repoUrl })
-    .from(projects)
-    .where(eq(projects.id, projectId))
-    .limit(1);
-  if (!project) throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
-  const token = await sealFixtureGitToken(
-    db,
-    project.accountId,
-    "e2e-token",
-    project.repoUrl ?? "https://github.com/e2e/fixture",
-  );
-  await db.transaction(async (tx) => {
-    await putSealedSecret(tx, {
-      accountId: project.accountId,
-      scope: "project",
-      scopeId: projectId,
-      name: SECRET_NAMES.gitToken,
-      ...token,
-    });
-  });
-}
 /** Ten years: a seeded publication state keeps its result_publish effect out of every pass. */
 const PARKED_PUBLICATION_DELAY_SECONDS = 10 * 365 * 24 * 60 * 60;
 /** Minimal valid agent config for E2E-seeded roles (never actually spawned). */
@@ -460,17 +441,7 @@ const behavioralScenarioSchema = z
   .object({
     accountId: z.string().min(1),
     slug: slugFieldSchema(128),
-    repo: z
-      .object({
-        repoUrl: z.url(),
-        defaultBranch: z.string().min(1).max(256),
-        gitProvider: z.enum(gitProviderEnum),
-        forgeRepoId: z.string().regex(/^\d+$/).optional(),
-        gitToken: z.string().min(1).max(4096),
-      })
-      .strict()
-      .nullable()
-      .optional(),
+    repo: fixtureRepositoryInput.nullable().optional(),
     roles: z
       .array(
         z
@@ -594,11 +565,12 @@ async function e2eAccountProject(
 ) {
   await assertAdminOfAccount(db, userId, input.accountId);
   const [project] = await db
-    .select({ repoUrl: projects.repoUrl, gitProvider: projects.gitProvider })
+    .select({ id: projects.id })
     .from(projects)
     .where(and(eq(projects.id, input.projectId), eq(projects.accountId, input.accountId)));
   if (!project) throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
-  return project;
+  const remote = await defaultProjectRemote(db, input);
+  return { ...project, remote };
 }
 
 async function assertE2eRuntimeAccess(
@@ -1001,7 +973,216 @@ async function ensureE2eArtifactAgent(
   return agentId;
 }
 
+async function seedRepositoryProject(
+  db: AppDb,
+  actorUserId: string,
+  input: {
+    accountId: string;
+    slug: string;
+    description?: string;
+    memoryEnabled?: boolean;
+    defaultKinds?: boolean;
+    playbookIds?: string[];
+    onboardingManagerTasks?: boolean;
+    repo?: z.infer<typeof fixtureRepositoryInput> | null;
+  },
+) {
+  const { accountId, repo } = input;
+  const attach = repo ? await prepareFixtureRepository(db, { accountId, actorUserId }, repo) : null;
+  const id = await setupAccountProject(
+    db,
+    accountId,
+    { ...input, createdBy: actorUserId },
+    {
+      hasRepository: !!attach,
+      async lock(tx) {
+        if (!canRecover((await lockRemoteActor(tx, accountId, actorUserId)).role))
+          throw new TRPCError({ code: "FORBIDDEN" });
+      },
+      async attach(tx, id) {
+        await attach?.(tx, id);
+      },
+    },
+  );
+  await publishProjectListChanged(db, accountId);
+  return db.transaction((tx) => loadBrowserProject(tx, id), { isolationLevel: "repeatable read" });
+}
+
+async function attachFixtureRepository(
+  db: AppDb,
+  project: { accountId: string; id: string },
+  actorUserId: string,
+  input: z.infer<typeof fixtureRepositoryInput>,
+) {
+  const attach = await prepareFixtureRepository(
+    db,
+    { accountId: project.accountId, actorUserId },
+    input,
+  );
+  return db.transaction((tx) => attach(tx, project.id));
+}
+
+async function seedResultRepository(
+  db: AppDb,
+  owner: { accountId: string; id: string },
+  actorUserId: string,
+  input: { taskId: string; coordinatorAgentId: number; branch: string },
+) {
+  const remote = await attachFixtureRepository(db, owner, actorUserId, {
+    repoUrl: "https://github.com/e2e/result",
+    gitProvider: "github",
+    forgeRepoId: "7",
+    defaultBranch: "main",
+  });
+  await db.transaction(async (tx) => {
+    await tx
+      .update(tasks)
+      .set({ remoteId: remote.id, baseBranch: remote.defaultBranch })
+      .where(and(eq(tasks.id, input.taskId), eq(tasks.projectId, owner.id)));
+    await tx
+      .update(agents)
+      .set({
+        executionProjectId: owner.id,
+        branchName: input.branch,
+        executionRepo: {
+          kind: "git",
+          projectId: owner.id,
+          repoUrl: remote.repoUrl,
+          effectiveRepoUrl: remote.repoUrl,
+          readOnly: false,
+          defaultBranch: remote.defaultBranch,
+          gitProvider: remote.gitProvider,
+          verifiedOwner: {
+            provider: remote.gitProvider,
+            forgeOrigin: remote.origin,
+            repositoryId: "7",
+          },
+        },
+      })
+      .where(and(eq(agents.id, input.coordinatorAgentId), eq(agents.taskId, input.taskId)));
+  });
+  return remote;
+}
+
 export const e2eRouter = router({
+  seedRepositoryProject: protectedProcedure
+    .input(
+      z.strictObject({
+        accountId: z.string().min(1),
+        slug: projectSlugFieldSchema(),
+        description: z.string().max(PROJECT_DESCRIPTION_MAX).optional(),
+        memoryEnabled: z.boolean().optional(),
+        defaultKinds: z.boolean().optional(),
+        playbookIds: z.array(z.string().min(1)).max(20).optional(),
+        repo: fixtureRepositoryInput,
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      assertBehavioralE2eGate();
+      await assertAdminOfAccount(ctx.db, ctx.session.user.id, input.accountId);
+      return seedRepositoryProject(ctx.db, ctx.session.user.id, input);
+    }),
+
+  /**
+   * Attaches a remote to a project through the production insert, as a
+   * verified attachment would. The first remote of a project is `origin`;
+   * a project with any remote reads and saves each task's repository pair.
+   */
+  attachProjectRemote: protectedProcedure
+    .input(
+      z.strictObject({
+        projectId: z.string().min(1),
+        name: z.string().min(1).max(64),
+        repoUrl: z.url(),
+        defaultBranch: z.string().min(1).max(255),
+        forgeRepoId: z.string().min(1).max(64),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      assertBehavioralE2eGate();
+      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const remote = await ctx.db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          accountId: project.accountId,
+          projectId: project.id,
+          ...repositoryCoordinates(input.repoUrl),
+          name: input.name,
+          forgeRepoId: input.forgeRepoId,
+          defaultBranch: input.defaultBranch,
+          state: "attached",
+        }),
+      );
+      return { id: remote.id, name: remote.name };
+    }),
+
+  /**
+   * Moves a remote's recorded default branch as the provider would report it,
+   * with no provider check, and tells the project's viewers.
+   */
+  setRemoteDefaultBranch: protectedProcedure
+    .input(
+      z.strictObject({
+        accountId: z.string().min(1),
+        projectId: z.string().min(1),
+        remoteId: z.string().min(1),
+        defaultBranch: z.string().min(1).max(255),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      assertBehavioralE2eGate();
+      await assertAdminOfAccount(ctx.db, ctx.session.user.id, input.accountId);
+      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      if (project.accountId !== input.accountId)
+        throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
+      const branch = normalizeBranchName(input.defaultBranch);
+      if (!branch.ok || !branch.value) fixtureBadRequest("Invalid default branch");
+      const defaultBranch = branch.value;
+      const updated = await ctx.db.transaction((tx) =>
+        tx
+          .update(projectGitRemotes)
+          .set({ defaultBranch, updatedAt: sql`date_trunc('milliseconds', now())` })
+          .where(
+            and(
+              eq(projectGitRemotes.id, input.remoteId),
+              eq(projectGitRemotes.projectId, project.id),
+              eq(projectGitRemotes.accountId, input.accountId),
+              eq(projectGitRemotes.state, "attached"),
+            ),
+          )
+          .returning({ id: projectGitRemotes.id }),
+      );
+      if (!updated.length) throw new TRPCError({ code: "NOT_FOUND", message: "Remote not found" });
+      await publishProjectChanged(ctx.db, project.id);
+      return { defaultBranch };
+    }),
+
+  // Read the same settings version as the settings form.
+  remoteSettingsVersion: protectedProcedure
+    .input(z.strictObject({ accountId: z.string().min(1), projectId: z.string().min(1) }))
+    .query(async ({ ctx, input }) => {
+      assertBehavioralE2eGate();
+      await assertAdminOfAccount(ctx.db, ctx.session.user.id, input.accountId);
+      const { projectRemotesRouter } = await import("./project-remotes");
+      return (await projectRemotesRouter.createCaller(ctx).get(input)).version;
+    }),
+
+  setDefaultRemote: protectedProcedure
+    .input(
+      z.strictObject({
+        accountId: z.string().min(1),
+        projectId: z.string().min(1),
+        remoteId: z.string().min(1),
+        version: z.string().min(1),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      assertBehavioralE2eGate();
+      await assertAdminOfAccount(ctx.db, ctx.session.user.id, input.accountId);
+      const { projectRemotesRouter } = await import("./project-remotes");
+      await projectRemotesRouter.createCaller(ctx).setDefault(input);
+      return { remoteId: input.remoteId };
+    }),
+
   releaseApprovedPlan: protectedProcedure
     .input(z.object({ projectId: z.string().min(1), taskId: z.string().min(1) }))
     .mutation(async ({ ctx, input }) => {
@@ -1217,27 +1398,34 @@ export const e2eRouter = router({
         .limit(1);
       if (!task) throw new TRPCError({ code: "NOT_FOUND" });
       const repoUrl = "https://github.com/acme/api";
-      await ctx.db
-        .update(projects)
-        .set({ repoUrl, gitProvider: "github", forgeRepoId: "7", defaultBranch: "main" })
-        .where(eq(projects.id, project.id));
-      await ensureFixtureGitToken(ctx.db, project.id);
-      const current = await currentForgeConnection(ctx.db, project.id);
-      if (!current?.repositoryId) throw new Error("Missing forge repository");
-      await connectForgeAutomation(
+      const remote = await attachFixtureRepository(ctx.db, project, ctx.session.user.id, {
+        repoUrl,
+        gitProvider: "github",
+        forgeRepoId: "7",
+        defaultBranch: "main",
+      });
+      const ref = { accountId: project.accountId, projectId: project.id, remoteId: remote.id };
+      const { getRemoteForgeAutomationStatus, connectRemoteForgeAutomation } =
+        await import("@/server/integrations/forge/automation");
+      const { status } = await getRemoteForgeAutomationStatus(ctx.db, ref, ctx.session.user.id);
+      if (!status.epoch || !status.authorityVersion) throw new Error("Missing Forge authority");
+      await connectRemoteForgeAutomation(
         ctx.db,
         {
-          projectId: input.projectId,
+          ...ref,
+          expectedEpoch: status.epoch,
+          expectedAuthorityVersion: status.authorityVersion,
           runtimeId: input.runtimeId,
           implementWorkflowId: input.implementWorkflowId,
           converseWorkflowId: input.converseWorkflowId,
           runAsUserId: input.runAsUserId,
-          host: current.host,
-          repositoryId: current.repositoryId,
-          connectionKey: current.connectionKey,
         },
         ctx.session.user.id,
       );
+      await ctx.db
+        .update(tasks)
+        .set({ remoteId: remote.id, baseBranch: remote.defaultBranch })
+        .where(eq(tasks.id, task.id));
       await ctx.db.transaction(async (tx) => {
         await tx.insert(gitPushRequests).values({
           id: ulid(),
@@ -1583,18 +1771,19 @@ export const e2eRouter = router({
       const slack = await inspectSlackAppSecretStorage(ctx.db, input.accountId);
       const projectRows = await ctx.db
         .select({
-          id: projects.id,
-          webhookSecret: projects.webhookSecret,
-          webhookCutoverIntegrationId: projects.webhookCutoverIntegrationId,
+          id: projectGitRemotes.projectId,
+          remoteId: projectGitRemotes.id,
+          webhookSecret: projectGitRemotes.webhookSecret,
+          webhookCutoverIntegrationId: projectGitRemotes.webhookCutoverIntegrationId,
         })
-        .from(projects)
+        .from(projectGitRemotes)
         .where(
           and(
-            eq(projects.accountId, input.accountId),
-            input.projectId ? eq(projects.id, input.projectId) : undefined,
+            eq(projectGitRemotes.accountId, input.accountId),
+            input.projectId ? eq(projectGitRemotes.projectId, input.projectId) : undefined,
           ),
         )
-        .orderBy(asc(projects.id));
+        .orderBy(asc(projectGitRemotes.projectId), asc(projectGitRemotes.id));
       const pushSubscriptions = await ctx.db
         .select({
           id: userPushSubscriptions.id,
@@ -2010,6 +2199,98 @@ export const e2eRouter = router({
       };
     }),
 
+  setValidationPushWindow: protectedProcedure
+    .input(
+      z.strictObject({
+        projectId: z.string(),
+        taskId: z.string(),
+        pushId: z.string(),
+        expired: z.boolean(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      assertBehavioralE2eGate();
+      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      await assertAdminOfAccount(ctx.db, ctx.session.user.id, project.accountId);
+      const { rows } = await ctx.db.execute<{ deadline: string; round: string }>(sql`
+        update git_push_requests g set deadline_claim_token='e2e:'||v.id,deadline_claim_until=clock_timestamp()+interval '1 day',
+        deadline_at=v.opened_at + ${input.expired ? -1 : 1000} * interval '1 millisecond'
+        from validation_rounds v,task_effects e where v.task_id=${input.taskId} and v.status='running'
+        and e.id=g.owner_effect_id and v.attempt_id=e.target and e.effect_kind='result_publish'
+        and g.task_id=v.task_id and g.project_id=${project.id} and g.id=${input.pushId} and g.state='dispatching'
+        returning g.deadline_at::text deadline,v.id as round`);
+      if (!rows[0]) throw Error("Held reservation missing");
+      return { roundId: rows[0].round, oldDeadline: new Date(rows[0].deadline).getTime() };
+    }),
+  runPublicationPushDeadline: protectedProcedure
+    .input(
+      z.strictObject({
+        projectId: z.string().min(1),
+        taskId: z.string().min(1),
+        pushId: z.string().min(1),
+        probeAt: z.number().optional(),
+        heldRefund: z.object({ roundId: z.string(), oldDeadline: z.number() }).optional(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      assertBehavioralE2eGate();
+      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      await assertAdminOfAccount(ctx.db, ctx.session.user.id, project.accountId);
+      const push = gitPushRequests;
+      const scope = and(
+        eq(push.id, input.pushId),
+        eq(push.taskId, input.taskId),
+        eq(push.projectId, project.id),
+        eq(push.origin, "publication"),
+      );
+      const [row] = await ctx.db.select().from(push).where(scope);
+      if (!row) throw new TRPCError({ code: "NOT_FOUND" });
+      // Advance the clock only for this reservation, never for other tests' live pushes.
+      const { claimGitPushDeadlines, runClaimedGitPushDeadline } =
+        await import("@/server/engine/git-push-requests");
+      if (input.heldRefund) {
+        // Replay the claim reserved by setValidationPushWindow, even if the
+        // socket fence has already invalidated it. The refund is still blocked.
+        const { roundId, oldDeadline } = input.heldRefund;
+        const now = new Date(oldDeadline + 1);
+        await runClaimedGitPushDeadline(ctx.db, {
+          row: { ...row, deadlineClaimToken: "e2e:" + roundId, deadlineAt: new Date(oldDeadline) },
+          now,
+        });
+        const [after] = await ctx.db.select().from(push).where(scope);
+        return {
+          id: input.pushId,
+          rearmed:
+            after?.state === "dispatching" &&
+            after.sendAttempts === 1 &&
+            after.failureCause === null &&
+            after.deadlineAt > now &&
+            after.deadlineClaimToken === null,
+        };
+      }
+      const now = new Date(input.probeAt ?? row.deadlineAt.getTime() + 1);
+      // Reserve the simulated sweep against background workers until release.
+      const [claim] = row.deadlineClaimToken?.startsWith("e2e:")
+        ? [{ row, now }]
+        : await claimGitPushDeadlines(ctx.db, { limit: 1, now, pushId: input.pushId });
+      if (input.probeAt !== undefined) {
+        if (claim || row.sendAttempts !== 0 || row.state !== "dispatching" || row.deadlineAt <= now)
+          throw Error("Reservation did not survive release");
+        return { id: input.pushId, rearmed: true };
+      }
+      if (!claim)
+        throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Deadline not claimed" });
+      await runClaimedGitPushDeadline(ctx.db, claim);
+      const [after] = await ctx.db
+        .select({ deadline: push.deadlineAt, claimed: push.deadlineClaimToken })
+        .from(push)
+        .where(scope);
+      return {
+        id: claim.row.id,
+        rearmed: !!after && after.deadline > now && after.claimed === null,
+      };
+    }),
+
   inspectCodeTargetPushState: protectedProcedure
     .input(z.strictObject({ projectId: z.string().min(1), taskId: z.string().min(1) }))
     .query(async ({ ctx, input }) => {
@@ -2102,36 +2383,14 @@ export const e2eRouter = router({
 
       // A scenario declares every kind and task it uses, so the project starts
       // without its type's default kinds or the onboarding Manager tasks.
-      const project = await createProjectInAccount(ctx.db, input.accountId, {
+      const project = await seedRepositoryProject(ctx.db, ctx.session.user.id, {
+        accountId: input.accountId,
         slug: input.slug,
-        createdBy: ctx.session.user.id,
         defaultKinds: false,
         onboardingManagerTasks: false,
+        repo: input.repo,
       });
-      if (!project?.managerRoleId) {
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "Behavioral scenario project creation failed",
-        });
-      }
-      if (input.repo) {
-        const { repoUrl, defaultBranch, gitProvider, forgeRepoId, gitToken } = input.repo;
-        const token = await sealFixtureGitToken(ctx.db, input.accountId, gitToken, repoUrl);
-        // Repository fixtures precede runtime admission, so no provider is reachable yet.
-        await ctx.db.transaction(async (tx) => {
-          await tx
-            .update(projects)
-            .set({ repoUrl, defaultBranch, gitProvider, forgeRepoId })
-            .where(eq(projects.id, project.id));
-          await putSealedSecret(tx, {
-            accountId: input.accountId,
-            scope: "project",
-            scopeId: project.id,
-            name: SECRET_NAMES.gitToken,
-            ...token,
-          });
-        });
-      }
+      if (!project.managerRoleId) throw new Error("Behavioral scenario Manager role missing");
 
       const memoryCaller = memoryRouter.createCaller(ctx);
       const documentCaller = documentRouter.createCaller(ctx);
@@ -3677,7 +3936,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
       if (!e2eFixturesEnabled()) {
         throw new TRPCError({ code: "FORBIDDEN", message: "E2E-only endpoint" });
       }
-      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
       const [coordinator] = await ctx.db
         .select({
           taskId: agents.taskId,
@@ -3689,38 +3948,12 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
       if (coordinator?.taskId !== input.taskId) {
         throw new TRPCError({ code: "NOT_FOUND", message: "Coordinator not found" });
       }
-      const [repoConfig] = await ctx.db
-        .select({
-          repoUrl: projects.repoUrl,
-          defaultBranch: projects.defaultBranch,
-          gitProvider: projects.gitProvider,
-          forgeRepoId: projects.forgeRepoId,
-        })
-        .from(projects)
-        .where(eq(projects.id, input.projectId))
-        .limit(1);
-      if (!repoConfig) throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
+      const priorDefault = await defaultProjectRemote(ctx.db, {
+        accountId: project.accountId,
+        projectId: project.id,
+      });
       await setFixtureResultPolicy(ctx.db, input.taskId, "required");
-      const hadGitToken =
-        (await getEnvelope(ctx.db, {
-          scope: "project",
-          scopeId: input.projectId,
-          name: SECRET_NAMES.gitToken,
-        })) !== null;
-      await ctx.db
-        .update(projects)
-        .set({
-          repoUrl: "https://github.com/e2e/result",
-          defaultBranch: "main",
-          gitProvider: "github",
-          forgeRepoId: "7",
-        })
-        .where(eq(projects.id, input.projectId));
-      await ensureFixtureGitToken(ctx.db, input.projectId);
-      await ctx.db
-        .update(agents)
-        .set({ branchName: input.branch })
-        .where(eq(agents.id, input.coordinatorAgentId));
+      const remote = await seedResultRepository(ctx.db, project, ctx.session.user.id, input);
       const prUrl = `https://github.com/e2e/result/pull/${String(input.prNumber)}`;
       const supportingArtifactId = ulid();
       await insertE2eArtifactRow(ctx.db, {
@@ -3897,18 +4130,26 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
             eq(resultItems.registeredType, "repository_snapshot"),
           ),
         );
-      await ctx.db.transaction(async (tx) => {
-        await tx.update(projects).set(repoConfig).where(eq(projects.id, input.projectId));
-        if (!hadGitToken)
-          await deleteSecrets(tx, "project", input.projectId, [SECRET_NAMES.gitToken]);
-      });
+      if (!priorDefault) {
+        const target = { accountId: project.accountId, projectId: project.id, id: remote.id };
+        await ctx.db.transaction(async (tx) => {
+          await retireProjectRemote(tx, target, "retiring");
+          await retireProjectRemote(tx, target, "retired");
+        });
+      }
       return attempt;
     }),
 
   setResultPublishHold: protectedProcedure
     .input(
       z
-        .object({ projectId: z.string().min(1), taskId: z.string().min(1), hold: z.boolean() })
+        .object({
+          projectId: z.string().min(1),
+          taskId: z.string().min(1),
+          hold: z.boolean(),
+          chainRefund: z.boolean().optional(),
+          landing: z.enum(["beforeRefund", "beforeSend", "push", "linkedRead"]).optional(),
+        })
         .strict(),
     )
     .mutation(async ({ ctx, input }) => {
@@ -3920,6 +4161,11 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         .where(and(eq(tasks.id, input.taskId), eq(tasks.projectId, input.projectId)))
         .limit(1);
       if (!task) throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
+      if (input.landing) {
+        const pushId = setLandingHoldForE2e(task.id, input.hold, input.landing);
+        if (input.chainRefund) setLandingHoldForE2e(task.id, true, "beforeRefund");
+        return { held: input.hold, pushId };
+      }
       setResultPublishHoldForE2e(task.id, input.hold);
       return { held: input.hold };
     }),
@@ -3985,10 +4231,46 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         if (owner.command.state === "abandoned")
           throw new TRPCError({ code: "CONFLICT", message: "Result merge command is abandoned" });
         if (owner.command.state !== "committed") {
-          await settleMemberMergeFromProviderStatus(
-            ctx.db,
-            owner.command,
-            {
+          const [task] = await ctx.db
+            .select()
+            .from(tasks)
+            .where(and(eq(tasks.id, input.taskId), eq(tasks.projectId, input.projectId)))
+            .limit(1);
+          if (!task) throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
+          const pin = await readTaskRepositoryIdentity(ctx.db, task);
+          const repositoryId = pin.verifiedOwner.repositoryId;
+          // The fixture supplies a provider reply, so it can claim this exact
+          // held effect even when no serving runtime is connected.
+          const leaseToken = crypto.randomUUID();
+          const [effect] = await ctx.db
+            .update(taskEffects)
+            .set({
+              state: "leased",
+              attemptState: "claimed",
+              leaseToken,
+              leaseExpiresAt: sql`clock_timestamp() + interval '30 seconds'`,
+              attempts: sql`${taskEffects.attempts} + 1`,
+              dispatchedAt: null,
+              updatedAt: new Date(),
+            })
+            .where(
+              and(
+                eq(taskEffects.taskId, input.taskId),
+                eq(taskEffects.target, owner.command.id),
+                eq(taskEffects.effectKind, "result_member_merge"),
+                eq(taskEffects.originCycle, owner.command.cycle),
+                eq(taskEffects.state, "pending"),
+              ),
+            )
+            .returning();
+          if (!effect)
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: "Result merge effect is not available",
+            });
+          const ref = { id: effect.id, leaseToken };
+          try {
+            const settled = await settleMemberMergeForE2e(ctx.db, effect, {
               id: owner.publication.providerPullRequestId,
               number: owner.command.prNumber,
               state: "merged",
@@ -3997,15 +4279,33 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
               mergeable: true,
               headBranch: owner.command.branch,
               headSha: owner.command.submittedHeadSha,
+              sourceRepositoryId: repositoryId,
+              targetRepositoryId: repositoryId,
               mergeCommitSha: crypto
                 .createHash("sha256")
                 .update(`e2e-member-merge:${owner.command.id}`)
                 .digest("hex")
                 .slice(0, 40),
               mergedAt: new Date().toISOString(),
-            },
-            owner.publication.providerPullRequestId,
-          );
+            });
+            if (settled !== "application_pending") await completeEffect(ctx.db, ref);
+          } finally {
+            await ctx.db
+              .update(taskEffects)
+              .set({
+                state: "pending",
+                attemptState: null,
+                leaseToken: null,
+                leaseExpiresAt: null,
+              })
+              .where(
+                and(
+                  eq(taskEffects.id, ref.id),
+                  eq(taskEffects.state, "leased"),
+                  eq(taskEffects.leaseToken, leaseToken),
+                ),
+              );
+          }
         }
       } else {
         if (owner.command.state !== "abandoned") {
@@ -4055,7 +4355,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
       if (!e2eFixturesEnabled()) {
         throw new TRPCError({ code: "FORBIDDEN", message: "E2E-only endpoint" });
       }
-      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
       const [coordinator] = await ctx.db
         .select({
           taskId: agents.taskId,
@@ -4089,19 +4389,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         .update(agents)
         .set({ branchName: input.branch })
         .where(eq(agents.id, input.coordinatorAgentId));
-      // The project keeps this repository. The publication effect freezes its
-      // provider and URL, and retry eligibility requires the project to still
-      // name them.
-      await ctx.db
-        .update(projects)
-        .set({
-          repoUrl: "https://github.com/e2e/result",
-          defaultBranch: "main",
-          gitProvider: "github",
-          forgeRepoId: "7",
-        })
-        .where(eq(projects.id, input.projectId));
-      await ensureFixtureGitToken(ctx.db, input.projectId);
+      const remote = await seedResultRepository(ctx.db, project, ctx.session.user.id, input);
       const prNumber = 75;
       const prUrl = `https://github.com/e2e/result/pull/${String(prNumber)}`;
       await insertE2eArtifactRow(ctx.db, {
@@ -4175,42 +4463,71 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
       }
       if (input.publicationState === "designated") {
         const publishedAt = new Date();
-        const [item] = await ctx.db
-          .select({ id: resultItems.id })
-          .from(resultItems)
-          .where(and(eq(resultItems.attemptId, attempt.attemptId), eq(resultItems.role, "primary")))
-          .limit(1);
-        if (!item) throw new Error("Submitted repository Result primary item missing");
-        await ctx.db.insert(resultAttemptPublications).values({
-          id: ulid(),
-          projectId: input.projectId,
-          taskId: input.taskId,
-          resultId: attempt.resultId,
-          attemptId: attempt.attemptId,
-          primaryItemId: item.id,
-          provider: "github",
-          providerPullRequestId: `e2e-pr-${input.taskId}`,
-          providerPullRequestNumber: prNumber,
-          providerPullRequestUrl: prUrl,
-          baseBranch: "main",
-          headBranch: input.branch,
-          submittedHeadSha: input.headSha,
-          publicationCommandId: `e2e-publication:${attempt.attemptId}`,
+        const providerPullRequestId = String(crypto.randomInt(100_000, 2 ** 47 - 1));
+        const payload = EFFECT_INTENT_SPECS.result_publish.payloadSchema.parse(effect.payload);
+        if (!remote.forgeRepoId) throw new Error("Result fixture requires a verified remote");
+        const repositoryId = remote.forgeRepoId;
+        const operationId = crypto.randomUUID();
+        await ctx.db.transaction(async (tx) => {
+          await tx.insert(forgeSelfOperations).values({
+            id: operationId,
+            accountId: project.accountId,
+            taskId: input.taskId,
+            provider: remote.gitProvider,
+            host: new URL(remote.origin).host,
+            repoId: repositoryId,
+            kind: "pr_open",
+            ownerKey: pinnedKey("possible", operationId),
+            target: payload.headBranch,
+            sha: payload.submittedHeadSha,
+            prEvidence: {
+              projectId: payload.projectId,
+              cycle: effect.originCycle,
+              repoUrl: remote.repoUrl,
+              headBranch: payload.headBranch,
+              baseBranch: payload.baseBranch,
+              deadlineAt: publishedAt.toISOString(),
+              completedAt: publishedAt.toISOString(),
+              request: {
+                id: providerPullRequestId,
+                number: prNumber,
+                url: prUrl,
+                sourceRepositoryId: repositoryId,
+                targetRepositoryId: repositoryId,
+              },
+            },
+          });
+          await tx.insert(resultAttemptPublications).values({
+            id: ulid(),
+            projectId: payload.projectId,
+            taskId: payload.taskId,
+            resultId: payload.resultId,
+            attemptId: payload.attemptId,
+            primaryItemId: payload.primaryItemId,
+            provider: payload.provider,
+            providerPullRequestId,
+            providerPullRequestNumber: prNumber,
+            providerPullRequestUrl: prUrl,
+            baseBranch: payload.baseBranch,
+            headBranch: payload.headBranch,
+            submittedHeadSha: payload.submittedHeadSha,
+            publicationCommandId: payload.publicationCommandId,
+          });
+          await tx
+            .update(taskEffects)
+            .set({
+              state: "succeeded",
+              attemptState: "acked",
+              lastError: null,
+              resultPublishStage: "finalize",
+              resultPublishCallStartedAt: publishedAt,
+              resultPublishCallCompletedAt: publishedAt,
+              resultPublishProviderPullRequestId: providerPullRequestId,
+              resultPublishProviderPullRequestNumber: prNumber,
+              resultPublishProviderPullRequestUrl: prUrl,
+            })
+            .where(eq(taskEffects.id, effect.id));
         });
-        await ctx.db
-          .update(taskEffects)
-          .set({
-            state: "succeeded",
-            attemptState: "acked",
-            lastError: null,
-            resultPublishStage: "finalize",
-            resultPublishCallStartedAt: publishedAt,
-            resultPublishCallCompletedAt: publishedAt,
-            resultPublishProviderPullRequestId: `e2e-pr-${input.taskId}`,
-            resultPublishProviderPullRequestNumber: prNumber,
-            resultPublishProviderPullRequestUrl: prUrl,
-          })
-          .where(eq(taskEffects.id, effect.id));
       }
       return attempt;
     }),
@@ -5278,8 +5595,8 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         progressPct: z.number().int().min(0).max(100).optional(),
         progressNote: z.string().optional(),
         failAfterChildIndex: z.number().int().min(0).optional(),
-        // Explicit null models a repo-less goal. Omission preserves the
-        // historical repo-backed fixture branch used by existing specs.
+        // Explicit null models a repo-less goal. Otherwise pin the current
+        // attachment, using a fixture goal branch when no branch is supplied.
         baseBranch: z.string().min(1).max(256).nullable().optional(),
       }),
     )
@@ -5287,7 +5604,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
       if (!e2eFixturesEnabled()) {
         throw new TRPCError({ code: "FORBIDDEN", message: "E2E-only endpoint" });
       }
-      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
       const userId = ctx.session.user.id;
       const seeded = await ctx.db.transaction(async (tx) => {
         // Serialize fixture number allocation and keep the goal, children,
@@ -5304,6 +5621,24 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
 
         const goalTaskId = ulid();
         const goalNumber = await allocateProjectOwnedSerial(tx, input.projectId, "task");
+        const remote =
+          input.baseBranch === null
+            ? null
+            : await defaultProjectRemote(tx, {
+                accountId: project.accountId,
+                projectId: project.id,
+              });
+        if (!remote && (input.baseBranch || input.childStatuses.length))
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Goal branches and direct children need an attached repository",
+          });
+        const baseBranch = remote ? (input.baseBranch ?? `goal/${String(goalNumber)}`) : null;
+        const repository = {
+          remoteId: remote?.id ?? null,
+          baseBranch,
+          deliveryCode: remote ? ("required" as const) : ("not_required" as const),
+        };
         await createTaskWithLifecycle(tx, {
           task: withTaskExecutionPolicy({
             id: goalTaskId,
@@ -5314,13 +5649,11 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
             title: `Goal ${String(goalNumber)}`,
             content: "",
             brief: "E2E goal seed",
-            baseBranch:
-              input.baseBranch === undefined ? `goal/${String(goalNumber)}` : input.baseBranch,
+            ...repository,
             progressPct: input.progressPct ?? null,
             progressNote: input.progressNote ?? null,
             createdBy: userId,
 
-            deliveryCode: "required",
             resultRequirement: "required",
           }),
           commandId: `e2e:goal:${input.projectId}:${String(goalNumber)}`,
@@ -5356,7 +5689,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
               relatedTaskId: goalTaskId,
               createdBy: userId,
 
-              deliveryCode: "required",
+              ...repository,
               resultRequirement: "required",
             }),
             commandId: `e2e:goal-child:${goalTaskId}:${String(i)}`,
@@ -5583,19 +5916,24 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         throw new TRPCError({ code: "FORBIDDEN", message: "E2E-only endpoint" });
       }
       const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
-      const forgeRepoId = project.forgeRepoId ?? input.forgeRepoId;
-      if (!project.repoUrl || !project.gitProvider || !forgeRepoId)
-        throw new TRPCError({
-          code: "PRECONDITION_FAILED",
-          message: "Fixture requires immutable repository identity",
-        });
-      if (input.forgeRepoId && input.forgeRepoId !== forgeRepoId)
-        throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Fixture source mismatch" });
       const trows = await ctx.db.select().from(tasks).where(eq(tasks.id, input.taskId)).limit(1);
       const task = trows[0];
       if (task?.projectId !== input.projectId) {
         throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
       }
+
+      const ref = { accountId: project.accountId, projectId: project.id };
+      const remote = task.remoteId
+        ? await readProjectRemote(ctx.db, { ...ref, id: task.remoteId })
+        : await defaultProjectRemote(ctx.db, ref);
+      const forgeRepoId = remote?.forgeRepoId;
+      if (!remote || !forgeRepoId || (input.forgeRepoId && input.forgeRepoId !== forgeRepoId))
+        throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Fixture source mismatch" });
+      if (!task.remoteId)
+        await ctx.db
+          .update(tasks)
+          .set({ remoteId: remote.id, baseBranch: remote.defaultBranch })
+          .where(eq(tasks.id, task.id));
 
       // Resolve an agent for the NOT-NULL FK: given → existing on task → mint one.
       const agentId =
@@ -5632,8 +5970,8 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         refData: {
           ...refData,
           repository: {
-            provider: project.gitProvider,
-            host: new URL(project.repoUrl).host,
+            provider: remote.gitProvider,
+            host: new URL(remote.repoUrl).host,
             forgeRepoId,
           },
         },
@@ -5644,18 +5982,329 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
     }),
 
   /**
-   * Insert a `type='commit'` artifact plus the `ArtifactCreated` transcript row
-   * that links to it, bypassing the runtime's `CommitDetected` signal.
+   * Historical branch evidence and the repository transitions that must deny it.
    *
-   * Both halves are required: the artifact is what `task.getArtifact` reads
-   * when the drawer opens, and the event row is the only thing in the
-   * transcript a person can click to open it.
-   *
-   * `refData` carries the widened per-file shape (`kind`, `oldPath`,
-   * `additions`, `deletions`) — the fields the manifest renders. A fixture that
-   * omitted them would pass while the schema silently stripped them, which is
-   * exactly the failure this shape exists to prevent.
+   * `pin` attaches repository A and pins the task to it. `push` records one
+   * branch push the way the engine does: the `branch-pushed` artifact and its
+   * succeeded push request share coordinates and the DB clock, and the event
+   * carries what each shape stores (`v35`: link and artifact id, `ssh`: artifact
+   * id only, `legacy`: link only). `sibling-default` attaches a sibling as the
+   * project's default, `replace` gives remote A another forge repository at the
+   * same path, and `retire` retires remote A; each publishes `projectChanged`.
+   * `access-signal` only publishes `projectListChanged`, with no access change.
    */
+  historicalBranchFixture: protectedProcedure
+    .input(
+      z.discriminatedUnion("kind", [
+        z.strictObject({ kind: z.literal("shape"), projectId: z.string().min(1) }),
+        z.strictObject({
+          kind: z.literal("pin"),
+          saveBase: z.boolean().optional(),
+          execution: z
+            .strictObject({ agentId: z.number().int().positive(), branch: z.string().min(1) })
+            .optional(),
+          projectId: z.string().min(1),
+          taskId: z.string().min(1),
+          repoUrl: z.url(),
+          gitProvider: z.enum(gitProviderEnum),
+          forgeRepoId: z.string().min(1),
+        }),
+        z.strictObject({
+          kind: z.literal("push"),
+          projectId: z.string().min(1),
+          taskId: z.string().min(1),
+          branch: z.string().min(1),
+          sha: z.string().regex(/^[0-9a-f]{40}$/),
+          origin: z.enum(gitPushRequestOrigins),
+          event: z.enum(["none", "v35", "ssh", "legacy"]),
+          staleUrl: z.url().optional(),
+        }),
+        z.strictObject({
+          kind: z.literal("sibling-default"),
+          convert: z.boolean().optional(),
+          projectId: z.string().min(1),
+          repoUrl: z.url(),
+          forgeRepoId: z.string().min(1),
+        }),
+        z.strictObject({
+          kind: z.literal("replace"),
+          projectId: z.string().min(1),
+          remoteId: z.string().min(1),
+          forgeRepoId: z.string().min(1),
+        }),
+        z.strictObject({
+          kind: z.literal("retire"),
+          projectId: z.string().min(1),
+          remoteId: z.string().min(1),
+        }),
+        z.strictObject({ kind: z.literal("access-signal"), projectId: z.string().min(1) }),
+      ]),
+    )
+    .mutation(async ({ ctx, input }) => {
+      if (!e2eFixturesEnabled()) {
+        throw new TRPCError({ code: "FORBIDDEN", message: "E2E-only endpoint" });
+      }
+      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const owner = { accountId: project.accountId, projectId: project.id };
+      const ownedTask = async (taskId: string) => {
+        const [task] = await ctx.db
+          .select({ remoteId: tasks.remoteId })
+          .from(tasks)
+          .where(and(eq(tasks.id, taskId), eq(tasks.projectId, project.id)))
+          .limit(1);
+        if (!task) throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
+        return task;
+      };
+      const pinnedRemote = async (remoteId: string | null) => {
+        const remote = remoteId
+          ? await readProjectRemote(ctx.db, { ...owner, id: remoteId })
+          : null;
+        if (remote?.state !== "attached" || !remote.forgeRepoId) {
+          throw new TRPCError({
+            code: "PRECONDITION_FAILED",
+            message: "No attached pinned remote",
+          });
+        }
+        return { ...remote, forgeRepoId: remote.forgeRepoId };
+      };
+
+      switch (input.kind) {
+        case "shape": {
+          const remotes = await ctx.db
+            .select({
+              state: projectGitRemotes.state,
+              isDefault: projectGitRemotes.isDefault,
+              repoUrl: projectGitRemotes.repoUrl,
+              defaultBranch: projectGitRemotes.defaultBranch,
+            })
+            .from(projectGitRemotes)
+            .where(eq(projectGitRemotes.projectId, project.id));
+          const selected = remotes.find((remote) => remote.isDefault);
+          return {
+            repoUrl: selected?.repoUrl ?? null,
+            defaultBranch: selected?.defaultBranch ?? null,
+            remotes,
+          };
+        }
+        case "pin": {
+          await ownedTask(input.taskId);
+          const remoteId = await ctx.db.transaction(async (tx) => {
+            const coordinates = repositoryCoordinates(input.repoUrl);
+            const [existing] = await tx
+              .select({ id: projectGitRemotes.id, defaultBranch: projectGitRemotes.defaultBranch })
+              .from(projectGitRemotes)
+              .where(
+                and(
+                  eq(projectGitRemotes.projectId, project.id),
+                  eq(projectGitRemotes.state, "attached"),
+                  eq(projectGitRemotes.origin, coordinates.origin),
+                  eq(projectGitRemotes.forgeRepoId, input.forgeRepoId),
+                ),
+              )
+              .limit(1);
+            const remote =
+              existing ??
+              (await insertProjectRemote(tx, {
+                ...owner,
+                repoUrl: input.repoUrl,
+                gitProvider: input.gitProvider,
+                origin: coordinates.origin,
+                forgeRepoId: input.forgeRepoId,
+                defaultBranch: "main",
+                state: "attached",
+              }));
+            const { id, defaultBranch } = remote;
+            await tx
+              .update(tasks)
+              .set({
+                remoteId: id,
+                ...(input.saveBase ? { baseBranch: defaultBranch, deliveryCode: "required" } : {}),
+              })
+              .where(eq(tasks.id, input.taskId));
+            if (input.execution) {
+              await tx
+                .update(agents)
+                .set({
+                  executionProjectId: project.id,
+                  branchName: input.execution.branch,
+                  executionRepo: {
+                    kind: "git",
+                    projectId: project.id,
+                    readOnly: false,
+                    gitProvider: input.gitProvider,
+                    defaultBranch: defaultBranch,
+                    repoUrl: input.repoUrl,
+                    effectiveRepoUrl: input.repoUrl,
+                    verifiedOwner: {
+                      provider: input.gitProvider,
+                      forgeOrigin: coordinates.origin,
+                      repositoryId: input.forgeRepoId,
+                    },
+                  },
+                })
+                .where(
+                  and(eq(agents.taskId, input.taskId), eq(agents.id, input.execution.agentId)),
+                );
+            }
+            return id;
+          });
+          return { remoteId };
+        }
+        case "push": {
+          const task = await ownedTask(input.taskId);
+          const remote = await pinnedRemote(task.remoteId);
+          const [coordinator] = await ctx.db
+            .select({ id: agents.id })
+            .from(agents)
+            .where(and(eq(agents.taskId, input.taskId), eq(agents.wireName, "coordinator")))
+            .limit(1);
+          if (!coordinator) {
+            throw new TRPCError({
+              code: "PRECONDITION_FAILED",
+              message: "Task has no coordinator",
+            });
+          }
+          const source = frozenForgeSource({
+            provider: remote.gitProvider,
+            repoUrl: remote.repoUrl,
+            forgeRepoId: remote.forgeRepoId,
+          });
+          if (!source) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "No source" });
+          const postcommit: FrozenResultInvalidationPostcommitCollector = [];
+          const boundary = productionTaskEntityMutationBoundary(ctx.db);
+          const committed = await ctx.db.transaction(async (tx) => {
+            const reservation = await reserveArtifactInsert(tx, {
+              projectId: project.id,
+              taskId: input.taskId,
+            });
+            const row = await insertArtifact(
+              tx,
+              {
+                id: ulid(),
+                taskId: input.taskId,
+                agentId: coordinator.id,
+                type: "branch-pushed",
+                title: input.branch,
+                refData: withPrArtifactRepository(
+                  { sha: input.sha, branch: input.branch, message: `Pushed ${input.branch}` },
+                  source,
+                ),
+              },
+              { reservation, resultInvalidationPostcommit: postcommit },
+            );
+            // Completed at the artifact's own instant, read from the same DB clock.
+            await tx.insert(gitPushRequests).values({
+              id: ulid(),
+              taskId: input.taskId,
+              projectId: project.id,
+              runtimeId: "fixture-runtime",
+              coordinatorAgentId: coordinator.id,
+              repoUrl: remote.repoUrl,
+              forgeRepoId: remote.forgeRepoId,
+              gitProvider: remote.gitProvider,
+              defaultBranch: remote.defaultBranch,
+              branch: input.branch,
+              origin: input.origin,
+              timeoutSeconds: 60,
+              deadlineAt: row.createdAt,
+              state: "succeeded",
+              completedAt: row.createdAt,
+              headSha: input.sha,
+            });
+            const publication = postcommit.length
+              ? null
+              : await boundary.captureCommittedBatchInTransaction(tx, [
+                  { taskId: input.taskId, sources: ["artifacts"] },
+                ]);
+            return { row, publication };
+          });
+          if (committed.publication) {
+            await boundary.settle(Promise.resolve(committed.publication), [input.taskId]);
+          } else {
+            await flushFrozenResultInvalidationPostcommit(ctx.db, postcommit);
+          }
+          const url =
+            input.staleUrl ?? branchUrlFor(remote.gitProvider, remote.repoUrl, input.branch);
+          const event =
+            input.event === "none"
+              ? undefined
+              : await appendTaskEvent(ctx.db, {
+                  taskId: input.taskId,
+                  agentId: coordinator.id,
+                  eventType: "ArtifactCreated",
+                  source: "system",
+                  payload: {
+                    type: "ArtifactCreated",
+                    artifactType: "branch-pushed",
+                    title: input.branch,
+                    ...(input.event === "ssh" ? {} : { url }),
+                    ...(input.event === "legacy" ? {} : { artifactId: committed.row.id }),
+                  },
+                });
+          return { artifactId: committed.row.id, eventId: event?.id ?? null };
+        }
+        case "sibling-default": {
+          const coordinates = repositoryCoordinates(input.repoUrl);
+          const previous = await defaultProjectRemote(ctx.db, owner);
+          await ctx.db.transaction(async (tx) => {
+            const sibling = await insertProjectRemote(tx, {
+              ...owner,
+              name: `sibling-${input.forgeRepoId}`,
+              repoUrl: input.repoUrl,
+              gitProvider: coordinates.gitProvider,
+              origin: coordinates.origin,
+              forgeRepoId: input.forgeRepoId,
+              defaultBranch: previous?.defaultBranch ?? "main",
+              state: "attached",
+            });
+            await setDefaultProjectRemote(tx, { ...owner, id: sibling.id });
+            if (input.convert) {
+              await tx
+                .update(projectGitRemotes)
+                .set({ defaultBranch: "new-base" })
+                .where(eq(projectGitRemotes.projectId, project.id));
+            }
+          });
+          await publishProjectChanged(ctx.db, project.id);
+          return { ok: true };
+        }
+        case "replace": {
+          const remote = await pinnedRemote(input.remoteId);
+          const replacement = await ctx.db.transaction(async (tx) => {
+            const target = { ...owner, id: remote.id };
+            await retireProjectRemote(tx, target, "retiring");
+            await retireProjectRemote(tx, target, "retired");
+            return insertProjectRemote(tx, {
+              ...owner,
+              name: remote.name,
+              repoUrl: remote.repoUrl,
+              gitProvider: remote.gitProvider,
+              origin: remote.origin,
+              forgeRepoId: input.forgeRepoId,
+              defaultBranch: remote.defaultBranch,
+              state: "attached",
+            });
+          });
+          await publishProjectChanged(ctx.db, project.id);
+          return { remoteId: replacement.id };
+        }
+        case "retire": {
+          const remote = await pinnedRemote(input.remoteId);
+          await ctx.db.transaction(async (tx) => {
+            const target = { ...owner, id: remote.id };
+            await retireProjectRemote(tx, target, "retiring");
+            await retireProjectRemote(tx, target, "retired");
+          });
+          await publishProjectChanged(ctx.db, project.id);
+          return { ok: true };
+        }
+        case "access-signal": {
+          await publishProjectListChanged(ctx.db, project.accountId);
+          return { ok: true };
+        }
+      }
+    }),
+
   /**
    * One artifact through the production insert, so it carries the project id
    * and the project-local `seq` the canonical ref addresses.
@@ -5787,6 +6436,19 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
       }
     }),
 
+  /**
+   * Insert a `type='commit'` artifact plus the `ArtifactCreated` transcript row
+   * that links to it, bypassing the runtime's `CommitDetected` signal.
+   *
+   * Both halves are required: the artifact is what `task.getArtifact` reads
+   * when the drawer opens, and the event row is the only thing in the
+   * transcript a person can click to open it.
+   *
+   * `refData` carries the widened per-file shape (`kind`, `oldPath`,
+   * `additions`, `deletions`) — the fields the manifest renders. A fixture that
+   * omitted them would pass while the schema silently stripped them, which is
+   * exactly the failure this shape exists to prevent.
+   */
   injectCommitArtifact: protectedProcedure
     .input(
       z.object({
@@ -5896,6 +6558,10 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
           taskId: z.string().min(1),
           artifactId: z.string().min(1),
           withdrawn: z.boolean(),
+          sha: z
+            .string()
+            .regex(/^[a-f0-9]{40}$/)
+            .optional(),
         })
         .strict(),
     )
@@ -5919,9 +6585,11 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
             const updated = await ownerTx
               .update(artifacts)
               .set({
-                refData: input.withdrawn
-                  ? sql`${artifacts.refData} || '{"rewriteRetired": true}'::jsonb`
-                  : sql`${artifacts.refData} - 'rewriteRetired'`,
+                refData: input.sha
+                  ? sql`jsonb_set(${artifacts.refData},'{sha}',to_jsonb(${input.sha}::text))`
+                  : input.withdrawn
+                    ? sql`${artifacts.refData} || '{"rewriteRetired": true}'::jsonb`
+                    : sql`${artifacts.refData} - 'rewriteRetired'`,
               })
               .where(
                 and(
@@ -6164,7 +6832,21 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
           (session) =>
             session.runtimeId === input.runtimeId && session.connectionId === connectionId,
         );
-      return { connectionId, ready };
+      // Startup safety and worktree jobs both claim the runtime row needed by hook dispatch.
+      const [runtime] = await ctx.db
+        .select({
+          swept: sql<boolean>`${runtimes.worktreeSweepDueAt} > now()`,
+          safetyReady: sql<boolean>`${runtimes.claimToken} is null and (${runtimes.safetyCheckAt} is null or ${runtimes.safetyCheckAt} > now())`,
+        })
+        .from(runtimes)
+        .where(eq(runtimes.id, input.runtimeId));
+      return {
+        connectionId,
+        ready,
+        hookDispatchReady:
+          runtime?.safetyReady === true &&
+          (process.env.WORKTREE_SWEEP_DISABLED === "true" || runtime.swept),
+      };
     }),
 
   /** The hosting layer's quiet-runtime sleep, for a runtime the caller may use in the project. */
@@ -7128,7 +7810,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
 
   /**
    * Populate a repo-less project created through production
-   * `project.createForAccount`. This seam deliberately owns only project
+   * `projectRemotes.createForAccount`. This seam deliberately owns only project
    * content: it creates neither a project nor a collab workflow.
    *
    * Project creation seeds only the Manager role, so the caller must have
@@ -7146,12 +7828,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
     .mutation(async ({ ctx, input }) => {
       assertCapstoneE2eGate();
       const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
-      if (
-        project.repoUrl != null ||
-        project.defaultBranch != null ||
-        project.gitProvider != null ||
-        (await projectHasGitToken(ctx.db, project.id))
-      ) {
+      if ((await projectRepositoryMetadata(ctx.db, [project.id])).get(project.id)?.hasRepository) {
         throw new TRPCError({
           code: "PRECONDITION_FAILED",
           message: "Collab fixtures require a repo-less project",
@@ -7839,14 +8516,13 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
       const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
       await assertAdminOfAccount(ctx.db, ctx.session.user.id, project.accountId);
       if (input.repository)
-        await ctx.db
-          .update(projects)
-          .set({
-            repoUrl: "https://github.com/fixture/repo",
-            gitProvider: "github",
-            defaultBranch: "main",
-          })
-          .where(eq(projects.id, project.id));
+        await attachFixtureRepository(ctx.db, project, ctx.session.user.id, {
+          repoUrl: "https://github.com/fixture/repo",
+          gitProvider: "github",
+          defaultBranch: "main",
+          forgeRepoId: "1",
+          gitToken: null,
+        });
       let noticeTaskId: string | null = null;
       if (input.participantId) {
         await assertMemberOfAccount(ctx.db, input.participantId, project.accountId);
@@ -7969,6 +8645,29 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
       });
       return { userId };
     }),
+  /**
+   * Publishes one real user signal frame through the production publishers, so
+   * a spec can assert what an open view refetches for exactly that frame kind.
+   */
+  publishUserSignal: protectedProcedure
+    .input(
+      z.discriminatedUnion("kind", [
+        z.strictObject({ kind: z.literal("projectListChanged"), accountId: z.string().min(1) }),
+        z.strictObject({ kind: z.literal("projectChanged"), projectId: z.string().min(1) }),
+      ]),
+    )
+    .mutation(async ({ ctx, input }) => {
+      if (!e2eFixturesEnabled())
+        throw new TRPCError({ code: "FORBIDDEN", message: "E2E-only endpoint" });
+      if (input.kind === "projectListChanged") {
+        await assertMemberOfAccount(ctx.db, ctx.session.user.id, input.accountId);
+        await publishProjectListChanged(ctx.db, input.accountId);
+      } else {
+        await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+        await publishProjectChanged(ctx.db, input.projectId);
+      }
+      return { published: input.kind };
+    }),
   /** A bound GitHub App installation row in one of its UI states. */
   seedGithubAppInstallation: protectedProcedure
     .input(
@@ -7978,8 +8677,22 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         targetLogin: z.string().min(1),
         targetType: z.enum(["User", "Organization"]),
         repositorySelection: z.enum(["all", "selected"]),
-        repositories: z.array(z.string().min(1)).max(500),
+        repositories: z
+          .array(
+            z.union([
+              z.string().min(1),
+              z.strictObject({
+                fullName: z.string().min(1),
+                repoId: z.string().regex(/^[1-9][0-9]{0,19}$/),
+              }),
+            ]),
+          )
+          .max(500),
+        pushReady: z.boolean().optional(),
         state: z.enum(["active", "suspended", "sync_failed", "uninstalled"]),
+        capabilities: z
+          .strictObject({ permissions: z.record(z.string(), z.enum(["read", "write"])) })
+          .optional(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
@@ -8006,8 +8719,8 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         id,
         accountId: input.accountId,
         projectId: input.projectId,
-        provider: project.gitProvider ?? "github",
-        repoUrl: project.repoUrl ?? "https://github.com/e2e/dispatch-lease",
+        provider: project.remote?.gitProvider ?? "github",
+        repoUrl: project.remote?.repoUrl ?? "https://github.com/e2e/dispatch-lease",
         hookId: `e2e-lease-${id}`,
         completedAt: sql`clock_timestamp()`,
         outcome: "cancelled",
@@ -8023,11 +8736,15 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         accountId: z.string().min(1),
         projectId: z.string().min(1),
         leaseId: z.string().min(1),
+        accountDeletion: z.literal(true).optional(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
       assertBehavioralE2eGate();
       await e2eAccountProject(ctx.db, ctx.session.user.id, input);
+      if (input.accountDeletion) {
+        await assertOwnerOfAccount(ctx.db, ctx.session.user.id, input.accountId);
+      }
       const released = await ctx.db
         .update(projectHookCleanups)
         .set({ providerDispatchLeaseUntil: sql`clock_timestamp() - interval '1 second'` })
@@ -8044,7 +8761,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         .set({ dueAt: sql`clock_timestamp()`, retryNotBefore: null })
         .where(
           and(
-            eq(hardDeletionRequests.id, input.projectId),
+            eq(hardDeletionRequests.id, input.accountDeletion ? input.accountId : input.projectId),
             isNull(hardDeletionRequests.blockedReason),
           ),
         );
@@ -8104,38 +8821,100 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
       await publishProjectListChanged(ctx.db, input.accountId);
       return { seeded: true };
     }),
-  /** Run one due `hard-deletion-completion` attempt for a project's pending deletion. */
-  runProjectDeletionCompletion: protectedProcedure
-    .input(z.strictObject({ accountId: z.string().min(1), projectId: z.string().min(1) }))
-    .mutation(async ({ ctx, input }) => {
+  // Advance only the residual dispatch lease of an acknowledged fixture operation.
+  runRemoteCleanup: protectedProcedure
+    .input(
+      z.strictObject({
+        accountId: z.string().min(1),
+        projectId: z.string().min(1),
+        remoteId: z.string().min(1),
+        phase: z.enum(["registered", "retiring"]),
+      }),
+    )
+    .mutation(async ({ ctx, input }): Promise<void> => {
       assertBehavioralE2eGate();
-      await assertAdminOfAccount(ctx.db, ctx.session.user.id, input.accountId);
-      const [existing] = await ctx.db
-        .select({ accountId: projects.accountId })
-        .from(projects)
-        .where(eq(projects.id, input.projectId));
-      // A deletion that already completed has nothing left to run.
-      if (!existing) return { ran: false, deleted: true };
-      if (existing.accountId !== input.accountId)
-        throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
-      const job = createHardDeletionCompletionJob(ctx.db);
-      const [row] = await claimDueRows(ctx.db, {
-        ...hardDeletionRequestColumns,
+      await e2eAccountProject(ctx.db, ctx.session.user.id, input);
+      const expired = sql`clock_timestamp() - interval '1 millisecond'`;
+      if (input.phase === "registered") {
+        const attempts = projectWebhookRegistrations;
+        const released = await ctx.db
+          .update(attempts)
+          .set({ providerDispatchLeaseUntil: expired })
+          .where(
+            and(
+              eq(attempts.projectId, input.projectId),
+              eq(attempts.remoteId, input.remoteId),
+              eq(attempts.state, "retired"),
+              isNotNull(attempts.webhookId),
+            ),
+          )
+          .returning({ id: attempts.id });
+        if (!released.length) fixtureBadRequest("Expected retired registration");
+        return;
+      }
+      const { getRepositoryRoot } = await import("../repository-root");
+      const job = getRepositoryRoot(ctx.db).automation.jobs.cleanup;
+      const { claimRemoteHookCleanups } = await import("@/server/git/remote-hook-jobs");
+      const [item] = await claimRemoteHookCleanups(ctx.db, { limit: 1, target: input });
+      if (!item) fixtureBadRequest("Expected retiring hook");
+      await job.complete(item, await job.run(item));
+      const rows = await ctx.db
+        .update(projectHookCleanups)
+        .set({ providerDispatchLeaseUntil: expired })
+        .where(
+          and(
+            eq(projectHookCleanups.id, item.row.id),
+            eq(projectHookCleanups.outcome, "deleted"),
+            isNotNull(projectHookCleanups.completedAt),
+          ),
+        )
+        .returning({ id: projectHookCleanups.id });
+      if (!rows.length) fixtureBadRequest("Expected confirmed hook cleanup");
+    }),
+
+  /** Drive one due deletion on the same binding as its requesting router. */
+  runProjectDeletionCompletion: protectedProcedure
+    .input(
+      z.union([
+        z.strictObject({ accountId: z.string().min(1), projectId: z.string().min(1) }),
+        z.strictObject({ accountId: z.string().min(1), accountDeletion: z.literal(true) }),
+      ]),
+    )
+    .mutation(async ({ ctx, input }): Promise<{ ran: boolean; deleted: boolean }> => {
+      assertBehavioralE2eGate();
+      const accountDeletion = "accountDeletion" in input;
+      if (accountDeletion) {
+        await assertOwnerOfAccount(ctx.db, ctx.session.user.id, input.accountId);
+      } else {
+        await assertAdminOfAccount(ctx.db, ctx.session.user.id, input.accountId);
+        const [existing] = await ctx.db
+          .select({ accountId: projects.accountId })
+          .from(projects)
+          .where(eq(projects.id, input.projectId));
+        if (!existing) return { ran: false, deleted: true };
+        if (existing.accountId !== input.accountId)
+          throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
+      }
+      const job = (await import("../repository-root")).getRepositoryRoot(ctx.db).automation.jobs
+        .deletion;
+      const [item] = await job.claim(ctx.db, {
         limit: 1,
-        leaseMs: 300_000,
-        extraPredicate: and(
-          eq(hardDeletionRequests.id, input.projectId),
-          isNull(hardDeletionRequests.blockedReason),
-        ),
+        target: accountDeletion
+          ? { kind: "account", accountId: input.accountId }
+          : { kind: "project", accountId: input.accountId, projectId: input.projectId },
       });
-      if (row) {
-        const item = { row };
-        await job.complete(item, await job.run(item));
+      if (item) await job.run(item);
+      if (accountDeletion) {
+        const [account] = await ctx.db
+          .select({ id: accounts.id })
+          .from(accounts)
+          .where(eq(accounts.id, input.accountId));
+        return { ran: item !== undefined, deleted: !account };
       }
       const [project] = await ctx.db
         .select({ id: projects.id })
         .from(projects)
         .where(eq(projects.id, input.projectId));
-      return { ran: row !== undefined, deleted: !project };
+      return { ran: item !== undefined, deleted: !project };
     }),
 });

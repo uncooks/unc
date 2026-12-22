@@ -1124,6 +1124,13 @@ describe("fake forge OAuth", () => {
       );
     }
     try {
+      for (const token of [undefined, "invalid-app-token"]) {
+        expect((await call("/app", { token })).status).toBe(401);
+        expect((await call("/app/installations/42", { token })).status).toBe(401);
+        expect(
+          (await call("/app/installations/42/access_tokens", { token, body: "{}" })).status,
+        ).toBe(401);
+      }
       for (const github of [true, false]) {
         const identity = {
           id: github ? 1001 : 1002,

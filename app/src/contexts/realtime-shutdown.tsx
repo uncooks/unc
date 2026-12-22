@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useSyncExternalStore, type ReactNode } from "react";
+import { reopenHistoricalBranchOpens } from "@/lib/historical-branch-open";
 
 /**
  * A one-way latch that stops all realtime ingest before a sign-out purge.
@@ -58,6 +59,8 @@ export function useRealtimeShutdown(): boolean {
  */
 export function RealtimeShutdownProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
+    // Same reasoning for historical branch opens, latched by sign-out or auth loss.
+    reopenHistoricalBranchOpens();
     if (!shutdown) return;
     shutdown = false;
     emit();

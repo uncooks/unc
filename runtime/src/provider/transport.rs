@@ -1,4 +1,7 @@
-use super::error_body::{self, PublicCode};
+use super::{
+    error_body::{self, PublicCode},
+    pat::Denial,
+};
 use crate::{
     kbs::SecretString,
     types::{GitProviderKind, ProviderResultFeature},
@@ -127,6 +130,16 @@ pub(super) struct Reply {
     pub bytes: Vec<u8>,
     pub truncated: bool,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PatRequest {
+    Repository,
+    Identity,
+    GitlabGroup,
+    GitlabDirectMember,
+    PublicCollaborator,
+}
+
 impl Reply {
     pub fn json(self) -> Result<Value> {
         self.check()?;
@@ -388,6 +401,18 @@ impl Transport {
     /// Verify the mutable path, then address all repository requests by immutable id.
     /// Clones share mutation state, response budget, and the original deadline.
     pub(super) async fn bind_repository(&self, expected: &str) -> Result<Self> {
+        self.bind_repository_at_path(expected, None).await
+    }
+
+    /// Derive another credential lane before binding either lane to a repository.
+    pub(super) fn with_token(&self, token: SecretString) -> Self {
+        Self {
+            token,
+            ..self.clone()
+        }
+    }
+
+    async fn bind_repository_at_path(&self, expected: &str, path: Option<&str>) -> Result<Self> {
         if expected.is_empty()
             || expected.len() > 20
             || expected.starts_with('0')
@@ -396,7 +421,16 @@ impl Transport {
             return Err(ProviderError::invalid("invalid expected repository id"));
         }
         let repository = self.get("", &[]).await?;
-        if id(&repository, "id")? != expected {
+        let exact_path_matches = match (self.provider, path) {
+            (GitProviderKind::Github, Some(path)) => {
+                string(&repository, "full_name")?.eq_ignore_ascii_case(path)
+            }
+            (GitProviderKind::Gitlab, Some(path)) => {
+                string(&repository, "path_with_namespace")? == path
+            }
+            (_, None) => true,
+        };
+        if !exact_path_matches || id(&repository, "id")? != expected {
             return Err(ProviderError::class(
                 "repository_identity_mismatch",
                 "repository identity does not match frozen authority",
@@ -541,6 +575,115 @@ impl Transport {
         let response = self.send(method, suffix, query, body, root, accept).await?;
         self.read_response(response, logs).await
     }
+
+    pub(super) fn is_classic_github_pat(&self) -> bool {
+        self.token
+            .as_str()
+            .strip_prefix("ghp_")
+            .is_some_and(|suffix| !suffix.is_empty())
+    }
+
+    /// Keep forge response content out of the generic diagnostic paths.
+    pub(super) async fn pat_get(
+        &self,
+        suffix: &str,
+        root: bool,
+        purpose: PatRequest,
+    ) -> std::result::Result<Reply, Denial> {
+        if self.repository_url.scheme() != "https"
+            || self.auth_scheme == crate::types::GitAuthScheme::GitlabOauth
+        {
+            return Err(Denial::Unverified);
+        }
+        let accept =
+            (self.provider == GitProviderKind::Github).then_some("application/vnd.github+json");
+        let query = if purpose == PatRequest::GitlabGroup {
+            &[("with_projects", "false")][..]
+        } else {
+            &[]
+        };
+        let response = self
+            .send(Method::GET, suffix, query, None, root, accept)
+            .await
+            .map_err(Denial::transport)?;
+        let status = response.status();
+        let headers = response.headers();
+        let code = status.as_u16();
+        let gitlab_grant_lookup = matches!(
+            purpose,
+            PatRequest::GitlabGroup | PatRequest::GitlabDirectMember
+        );
+        let empty_reply = || Reply {
+            provider: self.provider,
+            status,
+            headers: HeaderMap::new(),
+            bytes: Vec::new(),
+            truncated: false,
+        };
+        if code == 429 || code >= 500 || matches!(code, 408 | 425) {
+            return Err(Denial::Transient);
+        }
+        if code == 403
+            && (headers.contains_key("retry-after")
+                || headers
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|h| h == "0"))
+        {
+            return Err(Denial::Transient);
+        }
+        if code == 401 {
+            return Err(Denial::CredentialRejected);
+        }
+        if matches!(code, 301 | 308) && purpose == PatRequest::Repository {
+            return Err(Denial::RepositoryIdentityMismatch);
+        }
+        if code == 403 {
+            let saml_required = self.provider == GitProviderKind::Github
+                && matches!(
+                    purpose,
+                    PatRequest::Repository | PatRequest::PublicCollaborator
+                )
+                && headers
+                    .get("x-github-sso")
+                    .and_then(|header| header.to_str().ok())
+                    .and_then(|header| header.split(';').next())
+                    .is_some_and(|state| state.trim().eq_ignore_ascii_case("required"));
+            // Secondary rate limits can lack headers. Inspect the bounded body
+            // for the fixed marker without formatting or logging its contents.
+            let reply = self
+                .read_response(response, false)
+                .await
+                .map_err(Denial::transport)?;
+            if reply.is_rate_limited() {
+                return Err(Denial::Transient);
+            }
+            if saml_required {
+                return Err(Denial::WriteDenied);
+            }
+            if gitlab_grant_lookup {
+                return Ok(empty_reply());
+            }
+            return Err(if purpose == PatRequest::PublicCollaborator {
+                Denial::PublicWriteUnverified
+            } else {
+                Denial::Unverified
+            });
+        }
+        if (purpose == PatRequest::PublicCollaborator && code == 204)
+            || (gitlab_grant_lookup && code == 404)
+        {
+            return Ok(empty_reply());
+        }
+        if purpose == PatRequest::PublicCollaborator {
+            return Err(Denial::PublicWriteUnverified);
+        }
+        if code != 200 {
+            return Err(Denial::Unverified);
+        }
+        self.read_response(response, false)
+            .await
+            .map_err(Denial::transport)
+    }
     async fn send(
         &self,
         method: Method,
@@ -550,9 +693,36 @@ impl Transport {
         root: bool,
         accept: Option<&str>,
     ) -> Result<reqwest::Response> {
+        let mutation = method != Method::GET && method != Method::HEAD;
+        self.send_marked(method, suffix, query, body, root, accept, mutation)
+            .await
+    }
+
+    /// A read-only GraphQL query. It is sent as a POST but never marks the
+    /// operation as mutated, so its deadline stays a plain `deadline`.
+    pub(super) async fn graphql_read(&self, body: Value) -> Result<Reply> {
+        let response = self
+            .send_marked(Method::POST, "/graphql", &[], Some(body), true, None, false)
+            .await?;
+        self.read_response(response, false).await
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The request shape plus whether it may change provider state."
+    )]
+    async fn send_marked(
+        &self,
+        method: Method,
+        suffix: &str,
+        query: &[(&str, &str)],
+        body: Option<Value>,
+        root: bool,
+        accept: Option<&str>,
+        mutation: bool,
+    ) -> Result<reqwest::Response> {
         let remaining = self.remaining()?;
         let url = self.url(suffix, query, root)?;
-        let mutation = method != Method::GET && method != Method::HEAD;
         let mut request = self.client.request(method, url).timeout(remaining);
         request = match self.auth_scheme {
             crate::types::GitAuthScheme::GithubToken => request
@@ -746,4 +916,52 @@ impl Transport {
     pub async fn get(&self, suffix: &str, query: &[(&str, &str)]) -> Result<Value> {
         self.json(Method::GET, suffix, query, None).await
     }
+}
+
+/// Verify the repository named by the actual Git route. Do not send an ID-routed
+/// probe: it could succeed after the mutable Git path has been reassigned.
+pub(super) async fn verify_git_repository(
+    binding: &crate::repo::RepoBinding,
+    token: SecretString,
+    auth: crate::types::GitAuthScheme,
+    ca_bundle: Option<&Path>,
+    budget: Duration,
+) -> Result<()> {
+    let owner = binding.owner();
+    let mut transport = Transport::new(
+        owner.provider,
+        binding.endpoint(),
+        &owner.forge_origin,
+        token,
+        auth,
+        Instant::now(),
+        budget.as_millis().try_into().unwrap_or(u64::MAX),
+        ca_bundle,
+        false,
+    )?;
+
+    let raw = transport.repository_url.path().trim_matches('/');
+    let raw = if raw.to_ascii_lowercase().ends_with(".git") {
+        &raw[..raw.len() - 4]
+    } else {
+        raw
+    };
+    let path = percent_encoding::percent_decode_str(raw)
+        .decode_utf8()
+        .map_err(|_| ProviderError::invalid("invalid Git repository path"))?;
+    let parts: Vec<_> = path.split('/').collect();
+    if parts.len() < 2 || parts.iter().any(|part| part.is_empty()) {
+        return Err(ProviderError::invalid("unsupported Git repository path"));
+    }
+    transport.project = match owner.provider {
+        GitProviderKind::Github if parts.len() == 2 => {
+            format!("repos/{}/{}", segment(parts[0])?, segment(parts[1])?)
+        }
+        GitProviderKind::Gitlab => format!("projects/{}", segment(&path)?),
+        _ => return Err(ProviderError::invalid("unsupported Git repository path")),
+    };
+    transport
+        .bind_repository_at_path(&owner.repository_id, Some(&path))
+        .await?;
+    Ok(())
 }

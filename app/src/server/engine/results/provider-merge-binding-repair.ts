@@ -1,17 +1,13 @@
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import { providerMergeReceiptSelection } from "./provider-merge-checkpoint";
 import { readProviderMergeIngress } from "./provider-merge-checkpoint";
-import { runForgeDueUnit, forgeDueCall } from "@/server/git/forge-retry";
 import { reportPublicFailure } from "@/server/public-error";
-import { projectRepoSelection } from "@/server/engine/repo";
-import { createHash } from "node:crypto";
 import { and, eq, inArray, ne, notExists, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { ulid } from "ulid";
 import { parseProviderEventPayload } from "@/lib/provider-event-receipts";
 import type { AppDb } from "@/server/db/client";
 import {
-  projects,
   providerEventReceipts,
   resultAttemptPublications,
   resultAttempts,
@@ -21,10 +17,7 @@ import {
   taskStates,
   tasks,
 } from "@/server/db/schema";
-import { createGitProviderForProject } from "@/server/git/provider";
 import type { DueWorkOutcome } from "@/server/scheduler/due-work";
-import { isRuntimeAbsentError } from "@/server/git/runtime-required";
-import { repositoryRuntimeWait } from "@/server/runtime/repository-reach";
 import { publishTaskEntitySources } from "@/server/engine/user-signals";
 import { armOriginKeyEffects, preallocateEffectIntents } from "@/server/task-state/effects/arm";
 import { commitOptionalTaskCardMutation } from "@/server/task-state/card-publication";
@@ -33,21 +26,16 @@ import { effectRetryReset } from "@/server/task-state/effects/retry-state";
 import { closedTaskReceiptFenced } from "@/server/scheduler/due-owner-liveness";
 import {
   loadCurrentPublicationIntent,
+  originalPollPin,
+  repairDeliveryId,
   resultBindingRepairOriginKey,
 } from "./provider-merge-reconciliation";
-
-const PROVIDER_READ_TIMEOUT_MS = 20_000;
-
-function repairDeliveryId(taskId: string, attemptId: string): string {
-  return `provider-status:result-binding-repair:${taskId}:${attemptId}`;
-}
 
 async function readRepairCandidate(db: AppDb, receiptId: string) {
   const repairReceipt = alias(providerEventReceipts, "result_binding_repair_receipt");
   const [candidate] = await db
     .select({
       receipt: providerMergeReceiptSelection(),
-      project: projectRepoSelection(),
       currentAttemptId: resultAttempts.id,
       sourceReviewId: resultReviews.id,
       sourceReviewActionEventId: resultReviews.actionEventId,
@@ -67,7 +55,6 @@ async function readRepairCandidate(db: AppDb, receiptId: string) {
     )
     .innerJoin(taskStates, eq(taskStates.taskId, providerEventReceipts.taskId))
     .innerJoin(tasks, eq(tasks.id, providerEventReceipts.taskId))
-    .innerJoin(projects, eq(projects.id, providerEventReceipts.projectId))
     .where(
       and(
         eq(providerEventReceipts.eventKind, "pull_request_merged"),
@@ -125,12 +112,7 @@ async function repairProviderMergeBinding(db: AppDb, receiptId: string): Promise
   const sourcePublicationId = candidate.receipt.resultPublicationId;
   const taskId = candidate.receipt.taskId;
   const ingressLifecycleEventId = candidate.receipt.ingressLifecycleEventId;
-  if (
-    !sourcePublicationId ||
-    !taskId ||
-    !ingressLifecycleEventId ||
-    candidate.project.gitProvider !== candidate.receipt.provider
-  ) {
+  if (!sourcePublicationId || !taskId || !ingressLifecycleEventId) {
     return;
   }
   const [sourcePublication] = await db
@@ -159,54 +141,13 @@ async function repairProviderMergeBinding(db: AppDb, receiptId: string): Promise
     .limit(1);
   if (existing) return;
 
-  const provider = await forgeDueCall(
-    () =>
-      createGitProviderForProject(db, {
-        projectId: candidate.project.id,
-        taskId: candidate.receipt.taskId ?? undefined,
-        actor: null,
-      }),
-    () => false,
+  const pinnedArchive = await originalPollPin(db, candidate.receipt);
+  if (!pinnedArchive) return;
+  const eventPayload = parseProviderEventPayload(
+    "pull_request_merged",
+    candidate.receipt.eventPayload,
   );
-  const controller = new AbortController();
-  const timeout = setTimeout(() => {
-    controller.abort();
-  }, PROVIDER_READ_TIMEOUT_MS);
-  let status: Awaited<ReturnType<typeof provider.getPullRequestStatus>>;
-  try {
-    status = await forgeDueCall(
-      () =>
-        provider.getPullRequestStatus({
-          number: sourcePublication.providerPullRequestNumber,
-          deadlineAt: Date.now() + PROVIDER_READ_TIMEOUT_MS,
-          signal: controller.signal,
-        }),
-      () => true,
-      () => provider.probe(),
-    );
-  } finally {
-    clearTimeout(timeout);
-  }
-  if (
-    status.state !== "merged" ||
-    status.id !== sourcePublication.providerPullRequestId ||
-    status.number !== sourcePublication.providerPullRequestNumber ||
-    status.headBranch !== intent.payload.headBranch ||
-    status.headSha.toLowerCase() !== intent.payload.submittedHeadSha.toLowerCase() ||
-    !status.mergeCommitSha ||
-    !status.mergedAt
-  ) {
-    return;
-  }
-  const eventPayload = parseProviderEventPayload("pull_request_merged", {
-    providerPullRequestId: status.id,
-    number: status.number,
-    headBranch: status.headBranch,
-    terminalHeadSha: status.headSha,
-    mergeCommitSha: status.mergeCommitSha,
-    occurredAt: new Date(status.mergedAt).toISOString(),
-  });
-  const payloadHash = createHash("sha256").update(JSON.stringify(eventPayload)).digest("hex");
+  const payloadHash = candidate.receipt.payloadHash;
   const armed = await db.transaction(async (tx) => {
     await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, taskId)).for("no key update");
     const currentIngress = await readProviderMergeIngress(tx, candidate.receipt);
@@ -244,8 +185,8 @@ async function repairProviderMergeBinding(db: AppDb, receiptId: string): Promise
         payloadHash,
         eventKind: "pull_request_merged",
         subjectKind: "pull_request",
-        providerSubjectId: status.id,
-        providerSubjectNumber: status.number,
+        providerSubjectId: eventPayload.providerPullRequestId,
+        providerSubjectNumber: eventPayload.number,
         taskId,
         eventPayload,
         ingressLifecycleSubjectKind: "task",
@@ -267,6 +208,7 @@ async function repairProviderMergeBinding(db: AppDb, receiptId: string): Promise
         target: receiptId,
         payload: {
           mode: "binding_repair",
+          pinnedArchive,
           receiptId,
           sourceReceiptId: candidate.receipt.id,
           attemptId: exactIntent.attempt.id,
@@ -357,7 +299,18 @@ async function repairPendingReceipt(
         )
         .for("update")
         .limit(1);
-      if (!effect) {
+      if (effect && !(SETTLED_EFFECT_STATES as readonly string[]).includes(effect.state))
+        return { changed: false, value: "live" as const };
+      // Recheck the claim's closed-owner policy under the receipt/task locks.
+      const [state] =
+        effect && closedTaskReceiptFenced(receipt)
+          ? await tx
+              .select({ phase: taskStates.phase })
+              .from(taskStates)
+              .where(eq(taskStates.taskId, taskId))
+              .limit(1)
+          : [];
+      if (!effect || state?.phase === "closed") {
         await tx
           .update(providerEventReceipts)
           .set({ resolution: "ignored", resolvedAt: new Date() })
@@ -365,9 +318,6 @@ async function repairPendingReceipt(
         return { changed: true, value: "settled" as const };
       }
       const settled = inArray(taskEffects.state, [...SETTLED_EFFECT_STATES]);
-      if (!(SETTLED_EFFECT_STATES as readonly string[]).includes(effect.state)) {
-        return { changed: false, value: "live" as const };
-      }
       // A given-up episode would refuse the rearm; the revival starts a fresh one.
       await tx
         .update(taskEffects)
@@ -456,7 +406,7 @@ async function runProviderMergeBindingRepairInner(
   db: AppDb,
   receipt: string | ReceiptHint,
   options: { now?: Date; log?: (message: string) => void } = {},
-): Promise<Date | null | DueWorkOutcome> {
+): Promise<null | DueWorkOutcome> {
   const receiptId = typeof receipt === "string" ? receipt : receipt.id;
   try {
     const pending = await repairPendingReceipt(
@@ -471,16 +421,6 @@ async function runProviderMergeBindingRepairInner(
     return null;
   } catch (error) {
     if (error instanceof UnsentDispatchContentionError) throw error;
-    const cause = error instanceof Error ? error : null;
-    if (isRuntimeAbsentError(cause)) {
-      const [owner] = await db
-        .select({ accountId: projects.accountId })
-        .from(providerEventReceipts)
-        .innerJoin(projects, eq(projects.id, providerEventReceipts.projectId))
-        .where(eq(providerEventReceipts.id, receiptId));
-      const wait = await repositoryRuntimeWait(db, owner?.accountId, cause, options.now);
-      if (wait) return wait;
-    }
     options.log?.(
       `provider Result binding repair failed for ${receiptId}: ${
         error instanceof Error ? error.message : String(error)
@@ -498,11 +438,5 @@ export async function runProviderMergeBindingRepair(
   receipt: string | ReceiptHint,
   options: { now?: Date; log?: (message: string) => void } = {},
 ): Promise<DueWorkOutcome> {
-  return runForgeDueUnit(
-    db,
-    "provider_event_receipts",
-    typeof receipt === "string" ? receipt : receipt.id,
-    () => runProviderMergeBindingRepairInner(db, receipt, options),
-    options.now,
-  );
+  return (await runProviderMergeBindingRepairInner(db, receipt, options)) ?? { next: null };
 }

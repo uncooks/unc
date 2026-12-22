@@ -74,22 +74,26 @@ async fn engine(repos: &std::path::Path) -> RuntimeEngine {
     engine
 }
 
-fn published_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let mut files = Vec::new();
+fn assert_no_publication(
+    root: &std::path::Path,
+    mut signals: tokio::sync::broadcast::Receiver<Signal>,
+) {
+    assert!(matches!(
+        signals.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
     let mut pending = vec![root.to_path_buf()];
     while let Some(path) = pending.pop() {
-        if let Ok(entries) = std::fs::read_dir(path) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    pending.push(path);
-                } else {
-                    files.push(path);
-                }
+        for entry in std::fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                pending.push(path);
+            } else if path != root.join(".unc-repo-stores/volume.lock") {
+                panic!("unexpected published file: {}", path.display());
             }
         }
     }
-    files
 }
 
 #[test]
@@ -210,6 +214,7 @@ async fn wrong_hash_malformed_png_and_wrong_dimensions_publish_nothing() {
         let (origin, server) = server(app).await;
         let repos = tempfile::tempdir().unwrap();
         let engine = engine(repos.path()).await;
+        let signals = engine.subscribe_signals();
         let mut bad_hash = command(&origin, &json);
         if let Command::AttachWireframeBundle { json_sha256, .. } = &mut bad_hash {
             *json_sha256 = "0".repeat(64);
@@ -224,7 +229,7 @@ async fn wrong_hash_malformed_png_and_wrong_dimensions_publish_nothing() {
             .handle_command(command(&origin, &json))
             .await
             .is_err());
-        assert!(published_files(repos.path()).is_empty());
+        assert_no_publication(repos.path(), signals);
         server.abort();
     }
 }
@@ -259,12 +264,13 @@ async fn redirect_and_partial_response_fail_without_publication() {
         );
     let (origin, server) = server(app).await;
     let repos = tempfile::tempdir().unwrap();
-    assert!(engine(repos.path())
-        .await
+    let engine = engine(repos.path()).await;
+    let signals = engine.subscribe_signals();
+    assert!(engine
         .handle_command(command(&origin, &json))
         .await
         .is_err());
-    assert!(published_files(repos.path()).is_empty());
+    assert_no_publication(repos.path(), signals);
     server.abort();
 }
 
@@ -302,13 +308,14 @@ async fn admission_retry_is_bounded_and_exhaustion_leaves_no_bundle() {
         );
     let (origin, server) = server(app).await;
     let repos = tempfile::tempdir().unwrap();
-    assert!(engine(repos.path())
-        .await
+    let engine = engine(repos.path()).await;
+    let signals = engine.subscribe_signals();
+    assert!(engine
         .handle_command(command(&origin, &json))
         .await
         .is_err());
     assert_eq!(attempts.load(Ordering::SeqCst), 3);
-    assert!(published_files(repos.path()).is_empty());
+    assert_no_publication(repos.path(), signals);
     server.abort();
 }
 
@@ -404,13 +411,14 @@ async fn denied_or_invalid_retry_header_does_not_retry() {
             );
         let (origin, server) = server(app).await;
         let repos = tempfile::tempdir().unwrap();
-        assert!(engine(repos.path())
-            .await
+        let engine = engine(repos.path()).await;
+        let signals = engine.subscribe_signals();
+        assert!(engine
             .handle_command(command(&origin, &json))
             .await
             .is_err());
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
-        assert!(published_files(repos.path()).is_empty());
+        assert_no_publication(repos.path(), signals);
         server.abort();
     }
 }
@@ -454,6 +462,7 @@ async fn retry_stops_after_execution_is_replaced() {
     let (origin, server) = server(app).await;
     let repos = tempfile::tempdir().unwrap();
     let engine = engine(repos.path()).await;
+    let signals = engine.subscribe_signals();
     let future = {
         let engine = engine.clone();
         let command = command(&origin, &json);
@@ -469,7 +478,7 @@ async fn retry_stops_after_execution_is_replaced() {
         .await;
     assert!(future.await.unwrap().is_err());
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
-    assert!(published_files(repos.path()).is_empty());
+    assert_no_publication(repos.path(), signals);
     server.abort();
 }
 

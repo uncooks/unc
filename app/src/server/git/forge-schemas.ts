@@ -89,6 +89,7 @@ const itemSummary = z.strictObject({
 });
 const itemBody = z.string().refine((value) => Buffer.byteLength(value, "utf8") <= 65536);
 export const listForgeItemsResultSchema = z.strictObject({
+  recoveryComplete: z.boolean().optional(),
   items: z.array(itemSummary).max(50),
   nextPage: page.optional(),
 });
@@ -115,7 +116,11 @@ export const readForgeItemResultSchema = z.strictObject({
   truncated: z.boolean(),
 });
 export const forgeOperationSchemas = [
-  listForgeItemsInputSchema.extend({ type: z.literal("listForgeItems"), expectedRepositoryId }),
+  listForgeItemsInputSchema.extend({
+    type: z.literal("listForgeItems"),
+    recoveryBranch: z.string().min(1).max(512).optional(),
+    expectedRepositoryId,
+  }),
   readForgeItemInputSchema.extend({ type: z.literal("readForgeItem"), expectedRepositoryId }),
   z.strictObject({ type: z.literal("readConversation"), expectedRepositoryId, target }),
   z.strictObject({

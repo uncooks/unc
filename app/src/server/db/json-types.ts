@@ -8,8 +8,13 @@ import type { ChildTaskTransitionPayload } from "@/lib/child-task-transition";
 import type { ExternalFailureOperation } from "@/lib/chat-failure-operation";
 import type { RuntimeAdapterType, RuntimeModelTier } from "@/lib/adapter-types";
 import type { HistoricalRuntimeSignal } from "@/server/runtime/protocol";
-import type { PendingAgentInputKind, GitProvider } from "@/server/db/schema";
+import type {
+  FrozenDocumentManifestEntry,
+  PendingAgentInputKind,
+  GitProvider,
+} from "@/server/db/schema";
 import type { LegacyTaskStatus, TaskStateTransitionEvent } from "@/lib/task-state/events";
+import type { GoalBaseProvisionIntent } from "@/lib/task-state/first-start-provision";
 import type { AgentLifecycleEventPayload, TaskLifecycleEventPayload } from "@/lib/lifecycle-events";
 import { z } from "zod";
 /** Typed JSON payloads stored in jsonb columns (no `unknown`). */
@@ -419,6 +424,8 @@ export type PendingAnswerJson = SlackModalPendingAnswerJson;
 
 /** Task-bound provider-operation evidence. Times are ISO strings in JSON. */
 export interface PullRequestOperationEvidence {
+  /** Only the landing that opened this request may initiate reviewer automation. */
+  firstPushId?: string;
   projectId: string;
   cycle: number;
   repoUrl: string;
@@ -435,6 +442,12 @@ export interface PullRequestOperationEvidence {
     targetRepositoryId: string;
   };
   closure?: { kind: "abandoned" | "error_archived"; stamp: string };
+  cleanup?: {
+    cycle: number;
+    kind: "abandoned" | "error_archived";
+    stamp: string;
+    disposition: "terminal" | "shared";
+  };
   closeOccurredAt?: string;
   observedOpenAt?: string;
 }
@@ -601,6 +614,8 @@ export type ControlEvent =
       command?: Readonly<{ actorId: string; requestHash: string }>;
       userId: string;
       text: string;
+      /** Durable replay receipt for an atomic browser Git sync. */
+      gitSync?: Readonly<{ requestHash: string; baseBranch: string }>;
       followupIntent?: Readonly<{ kind: "closed_success_followup"; cycle: number }>;
       attachedChannelIds?: string[];
       channelAttachmentNotice?: string;
@@ -1067,6 +1082,7 @@ export type InternalDocumentEventPayload =
 
 /** Strict JSON payload stored in `events.payload`. */
 export type InternalBrowserCommandEventPayload =
+  | GoalBaseProvisionIntent
   | Readonly<{
       type: "TaskExecutionCommandAccepted";
       paused: boolean;
@@ -1375,6 +1391,8 @@ export const githubAppCapabilitiesSchema = z.strictObject({
   /** Null when App metadata was unavailable or ownerless; absent on older snapshots. */
   app: githubAppIdentitySchema.nullable().optional(),
   checkedAt: z.iso.datetime(),
+  /** Separate only when the snapshot retains App metadata from another read. */
+  permissionsCheckedAt: z.iso.datetime().optional(),
 });
 export type GithubAppCapabilities = z.infer<typeof githubAppCapabilitiesSchema>;
 
@@ -1410,6 +1428,7 @@ export const gitlabBotMembershipSchema = z
   .object({
     kind: z.enum(["group", "project"]),
     path: z.string().min(1).max(1024),
+    membershipExpiresAt: z.iso.datetime().nullable().optional(),
     accessLevel: z.number().int().min(0).max(100),
     projectId: z
       .string()
@@ -1441,6 +1460,13 @@ export const gitlabBotConfigSchema = z
     tokenExpiresAt: z.string().nullable(),
     coverageRefreshedAt: z.string(),
     refreshSeq: z.number().int().nonnegative(),
+    writeEvidence: z
+      .strictObject({
+        secretId: z.string(),
+        updatedAt: z.iso.datetime({ precision: 6 }),
+        canPush: z.boolean(),
+      })
+      .optional(),
     namespaces: z.array(gitlabBotMembershipSchema).max(2000),
   })
   .strict();
@@ -1448,11 +1474,42 @@ export type GitlabBotConfig = z.infer<typeof gitlabBotConfigSchema>;
 
 export type GitlabBotCoverageEntry = GitlabBotMembership;
 
+export const gitPatConfigSchema = z.strictObject({
+  provider: z.enum(["github", "gitlab"]),
+  origin: z.string().min(1),
+  owner: z.strictObject({ login: z.string().min(1).nullable(), email: z.string().nullable() }),
+  expiresAt: z.iso.datetime().nullable(),
+  refreshSeq: z.number().int().nonnegative(),
+  verifiedSecret: z
+    .strictObject({
+      id: z.string().min(1),
+      updatedAt: z.iso.datetime({ precision: 6 }),
+    })
+    .nullable(),
+});
+export const gitPatCoverageSchema = z
+  .array(
+    z.strictObject({
+      forgeRepoId: z.string().regex(/^[1-9][0-9]{0,19}$/),
+      repoUrl: z.string().max(4096),
+      repoUrlKey: z.string().min(1),
+      verifiedAt: z.iso.datetime().nullable(),
+      // Older verified snapshots have no recorded membership deadline.
+      membershipExpiresAt: z.iso.datetime().nullable().optional(),
+    }),
+  )
+  .max(2000);
+type GitPatCoverageEntry = z.infer<typeof gitPatCoverageSchema>[number];
+
 export type AccountIntegrationConfig =
+  | z.infer<typeof gitPatConfigSchema>
   | GitlabInstanceConfig
   | GithubAppInstallationConfig
   | GitlabBotConfig;
-export type AccountIntegrationCoverageEntry = GithubAppCoverageEntry | GitlabBotCoverageEntry;
+export type AccountIntegrationCoverageEntry =
+  | GithubAppCoverageEntry
+  | GitlabBotCoverageEntry
+  | GitPatCoverageEntry;
 
 /** The github_app entries of a stored coverage array. */
 export function githubAppCoverageEntries(
@@ -1468,7 +1525,7 @@ export function gitlabBotCoverageEntries(
   return (coverage ?? []).filter((entry): entry is GitlabBotCoverageEntry => "kind" in entry);
 }
 
-/** `projects.webhook_bot_denied`: the bot got 403 on hook admin at this lifecycle revision. */
+/** `project_git_remotes.webhook_bot_denied`: the bot got 403 on hook admin at this lifecycle revision. */
 export const webhookBotDeniedSchema = z
   .object({ integrationId: z.string().min(1), lifecycleRevision: z.number().int().nonnegative() })
   .strict();
@@ -1493,7 +1550,8 @@ export interface WebhookSetupFailure {
   at: string;
 }
 
-export type WebhookDeliveryScope = "installation" | "project" | "app";
+export type LegacyWebhookDeliveryScope = "installation" | "project" | "app";
+export type WebhookDeliveryScope = LegacyWebhookDeliveryScope | "remote";
 export type WebhookDeliveryStatus = "claimed" | "done" | "failed";
 export type WebhookRetryRoute = "project" | "app";
 
@@ -1509,6 +1567,7 @@ export type IntegrationChangeKind =
   | "synced"
   | "sync_failed"
   | "access_changed"
+  | `access_changed:v1:${string}`
   | "uninstalled"
   | "removed";
 
@@ -1572,10 +1631,12 @@ export type InstanceSettingValue =
   | UncCloudSettingValue
   | PrivateForgeHostsSettingValue;
 
-/** Credential-free expiry evidence, frozen for one dispatched command. */
+/** Expiry and sealed bound credential evidence, frozen for one dispatched command. */
 export interface SpawnRepoExpiry {
+  legacyPark?: import("@/server/git/verified-repository-owner").LegacyPark;
   repoUrl: string;
   expiresAt: string | null;
+  remote?: import("@/server/task-state/spawn-dispatch-contract").SpawnRemoteCredential;
 }
 
 /** Persisted policy axes; task provenance never selects lifecycle behavior. */
@@ -1719,6 +1780,25 @@ export interface RenderedSegment {
 }
 
 export interface TaskIntegrationProvenance {
+  forgeAssignment?: {
+    notificationId: string;
+    agentId: number;
+    executionGeneration: number;
+    pendingId: string;
+    payload: string;
+    documentManifest: readonly FrozenDocumentManifestEntry[];
+    refused?: true;
+  };
+  forgeStart?: {
+    edit?: { accessTarget: IntegrationAccessTarget; actor: IntegrationActor; eventType: string };
+    deliveryId: string;
+    runtimeId: string;
+    actorId: string;
+    subscriptionId: string;
+    revisionId: string;
+    subjectRevision: string | null;
+    baseBranch: string | null;
+  };
   title?: RenderedSegment[];
   brief?: RenderedSegment[];
   content?: RenderedSegment[];
@@ -1756,6 +1836,11 @@ export type TaskCodeTarget = z.infer<typeof taskCodeTargetSchema>;
 const codeTargetLaunchIdentity = {
   branch: z.string().min(1).max(256),
   repositoryUrl: z.string().min(1),
+  repositoryProvider: z.enum(["github", "gitlab"]).optional(),
+  expectedRepositoryId: z
+    .string()
+    .regex(/^[1-9][0-9]{0,19}$/)
+    .optional(),
   epoch: z.number().int().nonnegative(),
 };
 const codeTargetLaunchShaSchema = z

@@ -33,7 +33,6 @@ import {
 } from "@/server/db/schema";
 import type { RepairCoordinatorObligationInput } from "@/server/engine/memory/repair-coordinator-contract";
 import { setRuntimeStateStream } from "../helpers/runtime-fixtures";
-import { deleteSecrets, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { describe, expect, it, beforeEach, vi, afterEach } from "vitest";
@@ -61,7 +60,11 @@ import {
 import { ValidationCancellationConflictError } from "@/server/engine/validation-cancellation-errors";
 import { SHARED_POLICY_ATTEMPTS, useFakeContentionClock } from "../helpers/contention-clock";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
-import { scaffoldTask, seedCoveringUserChat } from "../helpers/fixtures";
+import {
+  scaffoldTask as scaffold,
+  seedCoveringUserChat,
+  type ScaffoldOpts,
+} from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
@@ -165,6 +168,10 @@ beforeEach(() => {
   vi.mocked(buildInitialPrompt).mockResolvedValue("test-initial-prompt");
   process.env.VITEST = "true";
 });
+
+function scaffoldTask(db: Parameters<typeof scaffold>[0], opts?: ScaffoldOpts) {
+  return scaffold(db, { freezeGitExecution: true, ...opts });
+}
 
 describe("quiescence without Result authority", () => {
   it("keeps ordinary work running when all agents are idle", async () => {
@@ -499,6 +506,7 @@ describe("reopenCompletedTaskForAgent", () => {
           taskStatus: "running",
           coordinatorState: "unknown",
           withWorker: false,
+          repository: mode === "conversation" ? false : undefined,
         });
         if (mode === "conversation")
           await db
@@ -759,6 +767,7 @@ describe("reopenCompletedTaskForAgent", () => {
           taskStatus: "running",
           coordinatorState: "unknown",
           withWorker: false,
+          repository: mode === "conversation" ? false : undefined,
         });
         if (mode === "conversation")
           await db
@@ -1192,6 +1201,7 @@ describe("reopenCompletedTaskForAgent", () => {
           taskStatus: "running",
           coordinatorState: "unknown",
           withWorker: false,
+          repository: mode === "conversation" ? false : undefined,
         });
         if (mode === "conversation")
           await db
@@ -2345,12 +2355,11 @@ describe("reopenCompletedTaskForAgent", () => {
   it("reuses a repo-less scratch workspace under a fresh generation", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { taskStatus: "running", coordinatorState: "unknown" });
-      await db
-        .update(projects)
-        .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
-        .where(eq(projects.id, s.projectId));
-      await deleteSecrets(db, "project", s.projectId, [SECRET_NAMES.gitToken]);
+      const s = await scaffoldTask(db, {
+        taskStatus: "running",
+        coordinatorState: "unknown",
+        repository: false,
+      });
       const retainedScratch = `/repos/agents/${String(s.coordinator.id)}/scratch`;
       await db
         .update(agents)
@@ -2431,12 +2440,11 @@ describe("reopenCompletedTaskForAgent", () => {
   it("starts fresh scratch when terminal cleanup recorded removal instead of retention", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { taskStatus: "running", coordinatorState: "unknown" });
-      await db
-        .update(projects)
-        .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
-        .where(eq(projects.id, s.projectId));
-      await deleteSecrets(db, "project", s.projectId, [SECRET_NAMES.gitToken]);
+      const s = await scaffoldTask(db, {
+        taskStatus: "running",
+        coordinatorState: "unknown",
+        repository: false,
+      });
       await db
         .update(agents)
         .set({
@@ -2540,8 +2548,13 @@ describe("read-only review spawn credential expiry", () => {
   ] as const)("bounds durable reissue: %s", async (outcome) => {
     const { db, pglite } = await createTestDatabase();
     const { executeDurableSpawn } = await import("@/server/engine/durable-spawn");
-    const { resolveGitCredential, setGitCredentialResolverForTests } =
-      await import("@/server/git/credentials");
+    const { prepareExecutionFetchCredential } = await import("@/server/git/remote-credentials");
+    const { getForgeTokenMinter } = await import("@/server/git/forge-token-minter");
+    const { GITHUB_APP_OPERATION_PERMISSIONS } =
+      await import("@/server/git/github-app/operation-permissions");
+    const { readTaskExecutionRepository } = await import("@/server/git/task-repository");
+    const { seedVerifiedGitCoordinator } = await import("../helpers/verified-git-execution");
+    const { accountIntegrations, accountIntegrationProjects } = await import("@/server/db/schema");
     const actualLifecycle = await vi.importActual<typeof import("@/server/engine/lifecycle")>(
       "@/server/engine/lifecycle",
     );
@@ -2558,6 +2571,7 @@ describe("read-only review spawn credential expiry", () => {
         coordinatorState: "unknown",
         withWorker: false,
       });
+      await seedVerifiedGitCoordinator(db, s);
       const rt = await createTestRuntime(db, { accountId: s.accountId });
       let authority = registerStubRuntimeSocket(rt.runtimeId);
       let connectionId = authority.connectionId;
@@ -2584,18 +2598,47 @@ describe("read-only review spawn credential expiry", () => {
         })
         .where(eq(agents.id, s.coordinator.id));
       const [agent] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
-      const [project] = await db.select().from(projects).where(eq(projects.id, s.projectId));
-      if (!agent || !project?.repoUrl) throw new Error("Review fixture missing");
-      const base = await resolveGitCredential(db, {
-        projectId: s.projectId,
-        op: "fetch",
-        actor: null,
+      const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+      if (!agent || !task) throw new Error("Review fixture missing");
+      const repo = await readTaskExecutionRepository(db, task);
+      if (repo.kind !== "pinned") throw new Error("Missing exact checkout");
+      await db
+        .delete(accountIntegrationProjects)
+        .where(eq(accountIntegrationProjects.projectId, s.projectId));
+      await db.insert(accountIntegrations).values({
+        id: ulid(),
+        accountId: s.accountId,
+        provider: "github_app",
+        externalId: "1777",
+        displayName: "Review installation",
+        config: {
+          targetLogin: "o",
+          targetType: "Organization",
+          repositorySelection: "selected",
+          suspendedAt: null,
+          boundByUserId: null,
+          coverageSyncedAt: null,
+          capabilities: {
+            events: null,
+            appPermissions: null,
+            permissions: GITHUB_APP_OPERATION_PERMISSIONS.push,
+            checkedAt: new Date().toISOString(),
+          },
+        },
+        coverage: [{ repoId: "123", key: "o/r", fullName: "o/r" }],
       });
-      const fresh: boolean[] = [];
-      setGitCredentialResolverForTests((_db, request) => {
-        fresh.push(request.fresh === true);
-        return Promise.resolve({ ...base, expiresAt: new Date(Date.now() - 1) });
-      });
+      const mint = vi
+        .spyOn(getForgeTokenMinter(), "mintInstallationToken")
+        .mockImplementation((_id, opts) =>
+          Promise.resolve({
+            token: opts?.fresh ? "replacement" : "initial",
+            expiresAt: new Date(Date.now() + 30_000),
+            permissions: { contents: "read", metadata: "read" },
+            repositoryIds: [123],
+            repositorySelection: "selected",
+          }),
+        );
+      const base = await prepareExecutionFetchCredential(db, repo);
       let sends = 0;
       const admitted: Extract<
         import("@/server/runtime/protocol").RuntimeCommandBody,
@@ -2669,12 +2712,14 @@ describe("read-only review spawn credential expiry", () => {
         model: agent.agentConfig.model,
         authority,
         gitConfig: {
-          repoUrl: project.repoUrl,
+          repoUrl: repo.repoUrl,
+          verifiedOwner: repo.verifiedOwner,
           gitToken: base.envelope,
           authScheme: base.authScheme,
-          expiresAt: new Date(Date.now() - 1),
+          expiresAt: base.expiresAt,
+          remoteCredential: base.witness,
           credentialProjectId: s.projectId,
-          worktree: { type: "Detached", parentBranch: project.defaultBranch ?? "main" },
+          worktree: { type: "Detached", parentBranch: repo.baseBranch },
         },
         autoResumeOnQuota: false,
       });
@@ -2727,9 +2772,11 @@ describe("read-only review spawn credential expiry", () => {
         await runEffectSweep(db, { effectIds: [owner.id], limit: 1 });
       }
       expect(sends).toBe(outcome === "ambiguous" ? 1 : 2);
-      expect(fresh).toEqual(outcome === "ambiguous" ? [] : [true]);
+      expect(mint.mock.calls.map(([, options]) => options?.fresh === true)).toEqual(
+        outcome === "ambiguous" ? [false] : [false, true],
+      );
     } finally {
-      setGitCredentialResolverForTests(null);
+      vi.restoreAllMocks();
       await destroyTestDatabase(pglite);
     }
   });

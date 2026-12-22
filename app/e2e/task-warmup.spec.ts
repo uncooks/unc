@@ -1,4 +1,3 @@
-import { sealForAccount } from "./helpers/sealed-secrets";
 import { expect, test, type Page } from "@playwright/test";
 import { seedCacheFixture, holdCacheNetwork, waitForCheckpointedTask } from "./helpers/cache-first";
 import { gotoResolved } from "./helpers/nav";
@@ -175,15 +174,17 @@ test.describe("Background task warm-up", () => {
     const a = await seedCacheFixture(page, request, baseURL);
     // A second project with a repository. A's page caches only A's project
     // row, so B's Git controls depend on the warm-up caching B's.
-    const other = await a.client.project.createForAccount.mutate({
+    const other = await a.client.e2e.seedRepositoryProject.mutate({
       accountId: a.seed.organizationId,
       slug: `warm-git-${crypto.randomUUID().slice(0, 8)}`,
-      repoUrl: "https://github.com/torvalds/linux",
-      defaultBranch: "master",
-      gitProvider: "github",
-      gitToken: await sealForAccount(a.client, a.seed.organizationId, "test-placeholder-token"),
+      repo: {
+        repoUrl: "https://github.com/torvalds/linux",
+        defaultBranch: "master",
+        gitProvider: "github",
+        forgeRepoId: "1",
+        gitToken: "test-placeholder-token",
+      },
     });
-    if (!other) throw new Error("project missing");
     const role = await a.client.role.create.mutate({
       projectId: other.id,
       name: "Warm-Coordinator",

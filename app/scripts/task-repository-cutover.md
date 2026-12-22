@@ -1,0 +1,20 @@
+# Repository migration runbook
+
+Deploy the application, workers, relays and runtimes as one matched release. Rehearse on an isolated restore of the published migration chain. Never use a database from a draft migration chain.
+
+1. Pause user writes. Drain deliveries on the original workers while keeping the original authenticated webhook endpoint reachable for provider redelivery. Include retryable failures and expired claims. Close webhook ingress, stop every writer, scheduler, relay and runtime, and recheck the stopped database. No running tasks, unprocessed receipts, claimed deliveries, retryable failed receipts or live recovery leases may remain. If the check fails before any schema change, resume the original build and authenticated endpoint, drain again and repeat the stop and check. Never edit or discard receipts.
+2. Take a consistent backup of PostgreSQL, encryption keys and key services, deployment configuration (including public URL and subdomain policy), uploads, and repository, worktree and runtime volumes. Keep the matching binaries. Verify that the whole backup restores before proceeding.
+3. With the original keys, `UNC_PUBLIC_URL` and `UNC_ACCOUNT_SUBDOMAINS` configured, run `pnpm db:migrate` from the application package. Keep ingress closed. This requires only database access; migration neither contacts providers nor modifies volumes. The runner checks the drain before copying repository owners. The repository copy and its ledger entry commit together. The retirement tail then installs `20261220201649_retire_scalar_repository_seed_triggers`, followed by `20261220201653_drop_scalar_project_git_columns`. The tail retains attachment and Slack invalidation and removes the project Git columns.
+4. If interrupted, keep everything stopped and rerun `pnpm db:migrate` with the same build and configuration. The additive token type and account schema may already be committed even when the runner refuses conversion. Do not edit the journal.
+5. On success, start the matched release and reopen ingress and writes. No separate verification or activation step is required.
+
+## Isolated rehearsal only
+
+1. Run the command twice on empty and populated restores. Check that the second run leaves both data and ledger unchanged.
+2. Verify attached and disconnected repositories, exact task bases and checkout ownership, grants and hook routes. Saved signed and unsigned observations should retain their repository, branch and observation time without provider preflight. An undated migrated PAT is not fresh verification. Restore missing original evidence before using a blocked repository; never substitute a current default, reattach a historical repository automatically or treat a signed callback as permission to delete a hook.
+3. In the populated rehearsal, use ordinary Start on a new Code task pinned to a saved non-default repository. Restart and publish the exact head to a single PR with CI and Result on that repository. Use ordinary Resume on a converted parked checkout with the matched worker and runtime. Verify the original base, worktree and session; mismatched ownership must still block execution. No execution flag or operator activation is needed.
+4. Verify atomic App intake and replay, direct signed delivery on the migrated original route and the exact remote route, independent retries, pinned CI and review notification, and regular release checks. Check app-secret rotation and its read-only check on a copy: only the remote carries the hook secret. When removing a remote, poll only the read-only removal preflight. After pending work or leases clear, retry authorized Remove. Check for orphan warnings after removal and reload. A provider hook may still exist even though local delivery is disabled.
+
+## Rollback
+
+Once any migration change has applied, or if its status is uncertain, rollback requires stopping all peers and restoring the entire matched backup before restarting the original build or endpoint. Do not run old readers on converted data. Restoring a backup discards later writes and cannot undo external provider operations.

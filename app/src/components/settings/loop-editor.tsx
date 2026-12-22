@@ -1,7 +1,7 @@
 "use client";
 
 import { getMutationKey, getQueryKey } from "@trpc/react-query";
-import { useIsMutating } from "@tanstack/react-query";
+import { useIsMutating, useQueryClient } from "@tanstack/react-query";
 import { useAsyncControl } from "@/hooks/use-async-control";
 import { useEditorSubmission } from "@/hooks/use-editor-submission";
 import { useSettingSource } from "@/hooks/use-setting-source";
@@ -78,6 +78,7 @@ import {
 import {
   clearFilterField,
   connectionOptionKey,
+  connectionOptionValue,
   loopEventAvailability,
   loopConnectionOptions,
   filterFieldValue,
@@ -231,6 +232,7 @@ function LoopEditorForm({
   const [revealDraft, setRevealDraft] = useState<LoopEditorState | null>(null);
   const submission = useEditorSubmission(`loop:${projectId}:${initialLoopId ?? "new"}`);
   const utils = trpc.useUtils();
+  const queryClient = useQueryClient();
   const create = trpc.loop.create.useMutation();
   const publish = trpc.loop.publish.useMutation();
   const remove = trpc.loop.delete.useMutation();
@@ -358,14 +360,13 @@ function LoopEditorForm({
     { projectId, branch: debouncedBranch },
     { enabled: needsBranchCheck && !!debouncedBranch },
   );
+  const checkingBranch = branch !== debouncedBranch || branchCheck.fetchStatus !== "idle";
   const branchBlocked =
     state.action === "create" &&
     state.product === "code" &&
     (!normalizedBranch.ok ||
       (needsBranchCheck &&
-        (branch !== debouncedBranch ||
-          branchCheck.isFetching ||
-          branchCheck.data?.exists !== true)));
+        (checkingBranch || branchCheck.isError || branchCheck.data?.exists !== true)));
   const busy =
     preparing || create.isPending || publish.isPending || remove.isPending || rotate.isPending;
   const disabled = !canWrite || remove.isPending || rotate.isPending;
@@ -530,6 +531,21 @@ function LoopEditorForm({
             workflowOptions.find((option) => option.id === draft.workflowId)?.isCollabWorkflow ===
             true,
         });
+        // A schedule preview can span a default switch. Check the exact
+        // submitted branch in the cache, even before React renders the signal.
+        if (needsBranchCheck) {
+          const current = queryClient.getQueryState<{ exists: boolean }>(
+            getQueryKey(trpc.project.checkBranchExists, { projectId, branch }, "query"),
+          );
+          if (
+            current?.fetchStatus !== "idle" ||
+            current.isInvalidated ||
+            current.status !== "success" ||
+            current.data?.exists !== true ||
+            liveState.current.baseBranch !== draft.baseBranch
+          )
+            throw new Error("Check the base branch and save again.");
+        }
         if (loopId) {
           const { projectId: omittedProjectId, ...definition } = input;
           void omittedProjectId;
@@ -872,9 +888,14 @@ function LoopEditorForm({
                     placeholder="Choose connection"
                     value={connectionOptionKey(state.authorityConfig, connectionOptions)}
                     disabled={disabled || connections.isFetching}
-                    options={connectionOptions.map((o) => ({ value: o.key, label: o.label }))}
+                    options={connectionOptions.map((o) => ({
+                      value: connectionOptionValue(o),
+                      label: o.label,
+                    }))}
                     onChange={(value) => {
-                      const option = connectionOptions.find((o) => o.key === value);
+                      const option = connectionOptions.find(
+                        (o) => connectionOptionValue(o) === value,
+                      );
                       if (option && isJsonObject(option.authorityConfig))
                         updateField("authorityConfig", option.authorityConfig);
                     }}
@@ -1663,12 +1684,14 @@ function LoopEditorForm({
                         <p role="status" className="text-xs text-destructive">
                           {!normalizedBranch.ok
                             ? "Invalid base branch"
-                            : ((branchCheck.error
-                                ? loopReasonLabel(branchCheck.error.message)
-                                : null) ??
-                              (branchCheck.data?.exists === false
-                                ? "Base branch does not exist"
-                                : "Checking base branch…"))}
+                            : checkingBranch
+                              ? "Checking base branch…"
+                              : ((branchCheck.error
+                                  ? loopReasonLabel(branchCheck.error.message)
+                                  : null) ??
+                                (branchCheck.data?.exists === false
+                                  ? "Base branch does not exist"
+                                  : "Checking base branch…"))}
                         </p>
                       )}
                       {fieldError(/base.?branch/i) && (

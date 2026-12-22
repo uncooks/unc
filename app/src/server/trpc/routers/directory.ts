@@ -1,3 +1,7 @@
+import { lockGitCoverageChange } from "@/server/git/coverage-gates";
+import { lockNormalWorkAccounts, lockNormalWorkProjects } from "@/server/db/normal-work-authority";
+import { publishRepositoryGrantLoss } from "@/server/git/repository-grant-loss";
+import { visibleIntegrationProvider } from "@/server/integrations/visible-provider";
 import { listProjectWakeBots } from "@/server/integrations/wake-bot-settings";
 import { MAX_INPUT_IDS } from "@/server/trpc/input-bounds";
 import { latestResultCardObservation } from "@/server/integrations/slack/result-card-projections";
@@ -18,7 +22,7 @@ import { setConnectionDefaultProject } from "@/server/integrations/routing/admis
 import { seedLoopsForBinding } from "@/server/integrations/routing/loop-seeds";
 import { syntheticGitlabComIntegrationProjection } from "@/server/integrations/slack/provider-storage";
 import { onMcpCredentialsChanged } from "@/server/mcp/live-config";
-import { emitIntegrationChange } from "@/server/integrations/change-events";
+import { captureGrantChange, emitIntegrationChange } from "@/server/integrations/change-events";
 import { mergeDueDemandForColumn } from "@/server/scheduler/retry-demand";
 import { requestBindingChannelStatusRefresh } from "@/server/integrations/outbound/status-refresh";
 // Directory + identity administration.
@@ -146,6 +150,43 @@ interface AccessRuleInput {
   projects: AccessProjectInput[];
 }
 
+// A Selected edit excludes readers of this project, including absence
+// checks. Replacing All with its complement needs the whole definition.
+async function lockProjectAccessEdit(
+  tx: DirectoryTx,
+  original: Awaited<ReturnType<typeof getAccountIntegrationForAdmin>>,
+  input: { accountIntegrationId: string; projectId: string; accessRevision: number },
+) {
+  const git = isCoverageProvider(original.provider);
+  const selected = git && original.accessMode === "selected_projects";
+  if (git) {
+    await lockNormalWorkAccounts(tx, { accountIds: [original.accountId] });
+    if (selected) await lockGitCoverageChange(tx, original.accountId, input.projectId);
+  }
+  const [integration] = await tx
+    .select()
+    .from(accountIntegrations)
+    .where(visibleIntegrationId(input.accountIntegrationId))
+    .limit(1)
+    .for(selected ? "no key update" : "update");
+  if (!integration) {
+    throw new TRPCError({ code: "NOT_FOUND", message: "integration_not_found" });
+  }
+  if (
+    integration.accountId !== original.accountId ||
+    integration.provider !== original.provider ||
+    (git && integration.accessMode !== original.accessMode) ||
+    integration.accessRevision !== input.accessRevision
+  ) {
+    throw new TRPCError({ code: "CONFLICT", message: "integration_access_changed" });
+  }
+  return { integration, selected };
+}
+
+function visibleIntegrationId(id: string) {
+  return and(visibleIntegrationProvider(), eq(accountIntegrations.id, id));
+}
+
 async function getAccountIntegrationForAdmin(
   ctx: { db: Parameters<typeof assertAdminOfAccount>[0]; session: { user: { id: string } } },
   accountIntegrationId: string,
@@ -208,14 +249,15 @@ async function emitGithubAppAccessChange(
   tx: DirectoryTx,
   integration: { id: string; accountId: string; provider: string; lifecycleRevision: number },
   accessRevision: number,
+  grantChange: Awaited<ReturnType<typeof captureGrantChange>> | undefined,
 ): Promise<void> {
-  if (!isCoverageProvider(integration.provider)) return;
+  if (!isCoverageProvider(integration.provider) || !grantChange) return;
 
   await emitIntegrationChange(tx, {
     accountId: integration.accountId,
     integrationId: integration.id,
     provider: integration.provider,
-    kind: "access_changed",
+    kind: await grantChange(),
     lifecycleRevision: integration.lifecycleRevision,
     accessRevision,
   });
@@ -811,7 +853,7 @@ export const directoryRouter = router({
       const [owner] = await ctx.db
         .select({ accountId: accountIntegrations.accountId })
         .from(accountIntegrations)
-        .where(eq(accountIntegrations.id, input.id))
+        .where(visibleIntegrationId(input.id))
         .limit(1);
       if (!owner) {
         throw new TRPCError({ code: "NOT_FOUND", message: "integration_not_found" });
@@ -911,7 +953,7 @@ export const directoryRouter = router({
             totalAccountIntegrations: sql<number>`(
               SELECT count(*)::int FROM ${accountIntegrations}
               WHERE ${accountIntegrations.accountId} = ${project.accountId}
-                AND ${accountIntegrations.provider} <> 'gitlab_instance'
+                AND ${visibleIntegrationProvider()} AND ${accountIntegrations.provider} <> 'gitlab_instance'
             )`,
           })
           .from(accounts)
@@ -998,10 +1040,10 @@ export const directoryRouter = router({
         const [integration] = await tx
           .select()
           .from(accountIntegrations)
-          .where(eq(accountIntegrations.id, input.accountIntegrationId))
+          .where(visibleIntegrationId(input.accountIntegrationId))
           .limit(1)
           .for("update");
-        if (!integration) {
+        if (!integration || integration.provider === "git_pat") {
           throw new TRPCError({ code: "NOT_FOUND", message: "integration_not_found" });
         }
         if (integration.provider === "gitlab_instance") {
@@ -1036,6 +1078,9 @@ export const directoryRouter = router({
           input,
           ctx.session.user.id,
         );
+        const grantChange = isCoverageProvider(integration.provider)
+          ? await captureGrantChange(tx, integration.accountId, integration.id)
+          : undefined;
         const lostProjectIds = await computeLostProjectIds(tx, integration, input);
 
         await tx
@@ -1120,6 +1165,7 @@ export const directoryRouter = router({
           tx,
           integration,
           updated?.accessRevision ?? input.accessRevision + 1,
+          grantChange,
         );
         return {
           accessRevision: updated?.accessRevision ?? input.accessRevision + 1,
@@ -1127,6 +1173,8 @@ export const directoryRouter = router({
           defaultProjectCleared: defaultLost,
         };
       });
+      if (isCoverageProvider(original.provider))
+        await publishRepositoryGrantLoss(ctx.db, result.stoppedProjectIds);
       await onMcpCredentialsChanged(ctx.db, input.accountIntegrationId);
       return result;
     }),
@@ -1151,28 +1199,20 @@ export const directoryRouter = router({
       const now = new Date();
       const result = await withRoutingMetadataRetry(() =>
         ctx.db.transaction(async (tx) => {
-          const preparedBindingId = await prepareDirectoryRoutingMetadata(
-            tx,
-            {
-              accountId: original.accountId,
-              provider: original.provider,
-              connectionKey: original.id,
-            },
-            input.projectId,
-            ctx.session.user.id,
-          );
-          const [integration] = await tx
-            .select()
-            .from(accountIntegrations)
-            .where(eq(accountIntegrations.id, input.accountIntegrationId))
-            .limit(1)
-            .for("update");
-          if (!integration) {
-            throw new TRPCError({ code: "NOT_FOUND", message: "integration_not_found" });
-          }
-          if (integration.accessRevision !== input.accessRevision) {
-            throw new TRPCError({ code: "CONFLICT", message: "integration_access_changed" });
-          }
+          const git = isCoverageProvider(original.provider);
+          const preparedBindingId = git
+            ? null
+            : await prepareDirectoryRoutingMetadata(
+                tx,
+                {
+                  accountId: original.accountId,
+                  provider: original.provider,
+                  connectionKey: original.id,
+                },
+                input.projectId,
+                ctx.session.user.id,
+              );
+          const { integration } = await lockProjectAccessEdit(tx, original, input);
           if (integration.provider !== "slack" && input.binding) {
             throw new TRPCError({
               code: "BAD_REQUEST",
@@ -1206,6 +1246,8 @@ export const directoryRouter = router({
             throw new TRPCError({ code: "BAD_REQUEST", message: "project_not_in_account" });
           }
 
+          if (git)
+            await lockNormalWorkProjects(tx, [input.projectId], "share", { nonWaiting: true });
           let bindingId: string | null = existingBinding?.id ?? null;
           let bindingRevision: number | null = existingBinding?.bindingRevision ?? null;
           let bindingSetChanged = false;
@@ -1291,6 +1333,7 @@ export const directoryRouter = router({
                     message: `Slack integration ${integration.id} has no stored installation; reconnect it`,
                   });
                 }
+                if (!preparedBindingId) throw Error("Missing Slack binding preparation");
                 bindingId = preparedBindingId;
                 await tx.insert(projectIntegrations).values({
                   id: bindingId,
@@ -1350,6 +1393,9 @@ export const directoryRouter = router({
             }
           }
 
+          const grantChange = isCoverageProvider(integration.provider)
+            ? await captureGrantChange(tx, integration.accountId, integration.id)
+            : undefined;
           let accessChanged = bindingSetChanged;
           if (integration.accessMode === "selected_projects") {
             const inserted = await tx
@@ -1377,7 +1423,7 @@ export const directoryRouter = router({
             accessRevision = updated?.accessRevision ?? integration.accessRevision + 1;
             if (integration.provider === "slack")
               await requestCanvasSyncForProjects(tx, [input.projectId]);
-            await emitGithubAppAccessChange(tx, integration, accessRevision);
+            await emitGithubAppAccessChange(tx, integration, accessRevision, grantChange);
           }
           if (integration.provider === "slack") {
             const policy = await loadSlackInstallationAdminProjection(tx, integration.id);
@@ -1492,7 +1538,7 @@ export const directoryRouter = router({
         const [integration] = await tx
           .select()
           .from(accountIntegrations)
-          .where(eq(accountIntegrations.id, input.accountIntegrationId))
+          .where(visibleIntegrationId(input.accountIntegrationId))
           .limit(1)
           .for("update");
         if (!integration) {
@@ -1645,21 +1691,10 @@ export const directoryRouter = router({
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      await getAccountIntegrationForAdmin(ctx, input.accountIntegrationId);
+      const original = await getAccountIntegrationForAdmin(ctx, input.accountIntegrationId);
       const now = new Date();
       const result = await ctx.db.transaction(async (tx) => {
-        const [integration] = await tx
-          .select()
-          .from(accountIntegrations)
-          .where(eq(accountIntegrations.id, input.accountIntegrationId))
-          .limit(1)
-          .for("update");
-        if (!integration) {
-          throw new TRPCError({ code: "NOT_FOUND", message: "integration_not_found" });
-        }
-        if (integration.accessRevision !== input.accessRevision) {
-          throw new TRPCError({ code: "CONFLICT", message: "integration_access_changed" });
-        }
+        const { integration, selected } = await lockProjectAccessEdit(tx, original, input);
         const slackStorage =
           integration.provider === "slack"
             ? await loadSlackInstallationAdminProjection(tx, integration.id)
@@ -1667,12 +1702,20 @@ export const directoryRouter = router({
         const accountProjects = await tx
           .select({ id: projects.id })
           .from(projects)
-          .where(eq(projects.accountId, integration.accountId))
+          .where(
+            and(
+              eq(projects.accountId, integration.accountId),
+              selected ? eq(projects.id, input.projectId) : undefined,
+            ),
+          )
           .for("share");
         if (!accountProjects.some((project) => project.id === input.projectId)) {
           throw new TRPCError({ code: "BAD_REQUEST", message: "project_not_in_account" });
         }
 
+        const grantChange = isCoverageProvider(integration.provider)
+          ? await captureGrantChange(tx, integration.accountId, integration.id)
+          : undefined;
         let changed = integration.accessMode === "all_projects";
         if (integration.accessMode === "all_projects") {
           await tx
@@ -1770,6 +1813,7 @@ export const directoryRouter = router({
           tx,
           integration,
           updated?.accessRevision ?? integration.accessRevision + 1,
+          grantChange,
         );
         return {
           accessRevision: updated?.accessRevision ?? integration.accessRevision + 1,
@@ -1777,6 +1821,8 @@ export const directoryRouter = router({
           defaultProjectCleared,
         };
       });
+      if (isCoverageProvider(original.provider) && result.accessRevision !== input.accessRevision)
+        await publishRepositoryGrantLoss(ctx.db, [input.projectId]);
       await onMcpCredentialsChanged(ctx.db, input.accountIntegrationId);
       return result;
     }),
@@ -1807,7 +1853,7 @@ export const directoryRouter = router({
           const [integration] = await tx
             .select()
             .from(accountIntegrations)
-            .where(eq(accountIntegrations.id, input.accountIntegrationId))
+            .where(visibleIntegrationId(input.accountIntegrationId))
             .limit(1)
             .for("update");
           if (!integration) {
@@ -2325,7 +2371,7 @@ export const directoryRouter = router({
         const [integration] = await tx
           .select()
           .from(accountIntegrations)
-          .where(eq(accountIntegrations.id, original.id))
+          .where(visibleIntegrationId(original.id))
           .limit(1)
           .for("update");
         if (!integration) {
@@ -2388,7 +2434,7 @@ export const directoryRouter = router({
         const [integration] = await tx
           .select()
           .from(accountIntegrations)
-          .where(eq(accountIntegrations.id, input.accountIntegrationId))
+          .where(visibleIntegrationId(input.accountIntegrationId))
           .limit(1)
           .for("update");
         if (!integration) {

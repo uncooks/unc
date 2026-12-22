@@ -12,8 +12,8 @@
 //! # Why nothing here consults the live agent map
 //!
 //! The download must work for an agent whose process exited hours ago, which is
-//! the whole point of the feature. Every path is rebuilt from `--repos-dir` +
-//! agent id + repo url, exactly like [`crate::types::Command::PurgeAgentSession`].
+//! the whole point of the feature. The engine admits the exact execution cwd
+//! or proves the existing workspace before it hands the paths to this job.
 //! A live handle is used only to *improve* two things (codex's authoritative
 //! rollout path, opencode's HTTP transcript), never as a precondition.
 //!
@@ -34,7 +34,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt as _;
 
-use crate::engine::agent_supervisor::LiveSessionFacts;
+use crate::engine::agent_supervisor::SessionExportFacts;
 use crate::types::AgentId;
 
 /// A 17 MB transcript over a slow link is normal, a 5-minute one is not.
@@ -76,8 +76,8 @@ pub struct ExportJob {
     /// Descriptor pinned when the runtime admitted `$CODEX_HOME`.
     pub codex_root: crate::safe_remove::PinnedRoot,
     pub(crate) durable_store: Option<std::sync::Arc<crate::ws_client::DurableSignalStore>>,
-    /// Present only when the agent happens to still be running.
-    pub live_facts: Option<std::sync::Arc<LiveSessionFacts>>,
+    /// Session-matched facts captured before the job started.
+    pub live_facts: Option<SessionExportFacts>,
 }
 
 /// One file destined for the zip.
@@ -89,7 +89,7 @@ struct Member {
 
 /// Accumulates members + warnings while collectors run.
 #[derive(Default)]
-struct Collected {
+pub(super) struct Collected {
     members: Vec<Member>,
     warnings: Vec<String>,
     truncated_pty_recording: bool,
@@ -113,7 +113,7 @@ impl Collected {
 /// Run one export to completion. Never returns an error: the outcome is
 /// reported to the control plane over HTTP, because that is the only channel
 /// the browser tab waiting on the download is listening to.
-pub async fn run_export(job: ExportJob) {
+pub(super) async fn run_export(job: ExportJob, members: Collected) {
     retry_pending_cleanups(&job).await;
     let staging = job.staging_root.join(format!("export-{}", job.export_id));
     let owner_token = match job.durable_store.as_ref() {
@@ -163,7 +163,7 @@ pub async fn run_export(job: ExportJob) {
     };
     let outcome = tokio::time::timeout(
         EXPORT_JOB_TIMEOUT,
-        build_and_upload(&job, &staging, owner_token),
+        build_and_upload(&job, &staging, owner_token, members),
     )
     .await
     .map_err(|_| "session export job timed out".to_string())
@@ -316,10 +316,28 @@ pub(crate) async fn sweep_pending_export_cleanups(
     }
 }
 
+/// Open local members while the admitted workspace owner cannot be replaced.
+/// The background job reads these descriptors, not names in a reusable cwd.
+pub(super) fn capture_local_members(job: &ExportJob) -> Collected {
+    let mut collected = Collected::default();
+    match job.adapter.as_str() {
+        "claude" => collect_claude(job, &mut collected),
+        "codex" => collect_codex(job, &mut collected),
+        "opencode" => {}
+        other => collected.warn(format!(
+            "unknown adapter {other:?}: no transcript collected"
+        )),
+    }
+    collect_spawn_snapshot(job, &mut collected);
+    collect_pty_recording_sync(job, &mut collected);
+    collected
+}
+
 async fn build_and_upload(
     job: &ExportJob,
     staging: &Path,
     owner_token: Option<uuid::Uuid>,
+    mut collected: Collected,
 ) -> Result<(), String> {
     let staging_name = staging.file_name().ok_or("staging dir has no name")?;
     let staging_name = staging_name.to_owned();
@@ -341,36 +359,24 @@ async fn build_and_upload(
         .build()
         .map_err(|e| format!("build HTTP client: {e}"))?;
 
-    let mut collected = Collected::default();
-
-    // 1. Events — the only fatal collector.
+    // Events are the only fatal collector.
     let events_path = staging.join("events.jsonl");
     download_events(&client, &job.events_url, &events_path).await?;
-    let collect_job = job.clone();
-    collected = crate::blocking::run_blocking(move || {
-        collected.add(MEMBER_EVENTS, secure_open_regular(&events_path)?);
-        match collect_job.adapter.as_str() {
-            "claude" => collect_claude(&collect_job, &mut collected),
-            "codex" => collect_codex(&collect_job, &mut collected),
-            "opencode" => {}
-            other => collected.warn(format!(
-                "unknown adapter {other:?}: no transcript collected"
-            )),
-        }
-        collect_spawn_snapshot(&collect_job, &mut collected);
-        collect_pty_recording_sync(&collect_job, &mut collected);
-        Ok::<_, String>(collected)
-    })
-    .await
-    .map_err(|error| error.to_string())??;
+    let events = crate::blocking::run_blocking(move || secure_open_regular(&events_path))
+        .await
+        .map_err(|error| error.to_string())??;
+    collected.members.insert(
+        0,
+        Member {
+            name: MEMBER_EVENTS.to_owned(),
+            source: events,
+        },
+    );
     if job.adapter == "opencode" {
         collect_opencode(job, &staging, &client, &mut collected).await;
     }
 
-    // 4. PTY recording (PTY-mode adapters only; absent is normal for codex and
-    //    opencode, which run as HTTP servers with no terminal).
-
-    // 5. Manifest last: it lists everything above.
+    // The manifest lists all collected members.
     let manifest_path = staging.join("manifest.json");
     write_manifest(job, &collected, &manifest_path).await?;
     let manifest = crate::blocking::run_blocking(move || secure_open_regular(&manifest_path))
@@ -438,35 +444,6 @@ async fn secure_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// Path reconstruction
-// ---------------------------------------------------------------------------
-
-/// Rebuild an agent's cwd from `--repos-dir` alone.
-///
-/// The ordering is load-bearing and identical to `PurgeAgentSession`'s:
-/// canonicalize `repos_dir` **first**, then derive the workspace path from the
-/// canonical root. Deriving first and canonicalizing later cannot work — by
-/// export time the worktree may be gone, so there is nothing left to
-/// canonicalize, and the literal path yields the wrong Claude cwd hash whenever
-/// `repos_dir` sits under a symlink (`/tmp` on macOS, for one).
-///
-/// An **empty** `repo_url` counts as absent: a control plane with a nullable
-/// repo column happily sends `""`, and `normalize_repo_name("")` is `""`, which
-/// would name a third path matching neither layout.
-pub fn reconstruct_worktree_path(
-    repos_dir: &Path,
-    repo_url: Option<&str>,
-    agent_id: &str,
-) -> PathBuf {
-    let canonical_repos =
-        std::fs::canonicalize(repos_dir).unwrap_or_else(|_| repos_dir.to_path_buf());
-    match repo_url.filter(|u| !u.is_empty()) {
-        Some(url) => crate::repo::worktree_dir_for(&canonical_repos, url, agent_id),
-        None => crate::repo::scratch_workspace_dir_for(&canonical_repos, agent_id),
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Collectors
 // ---------------------------------------------------------------------------
 
@@ -511,21 +488,30 @@ async fn download_events(
     Ok(())
 }
 
-/// Claude keeps a session's whole transcript tree under one cwd-hashed project
-/// directory — the main `<session>.jsonl` plus `<session>/subagents/` and
-/// `<session>/tool-results/` sidecars. That directory is agent-exclusive (it is
-/// what `PurgeAgentSession` deletes wholesale), so "everything under it" is
-/// exactly this agent's data and nobody else's.
+/// Claude sessions share a cwd project directory across restarts. Include
+/// only the requested transcript and its own sidecars.
 fn collect_claude(job: &ExportJob, out: &mut Collected) {
-    let Some(project_root) = job.claude_project_root.as_ref() else {
-        out.warn("claude transcript dir not found".to_string());
+    let Some(id) = job
+        .session_id
+        .as_deref()
+        .filter(|id| crate::engine::is_safe_filename(id))
+    else {
+        out.warn("claude export has no safe session id");
         return;
     };
-    let before = out.members.len();
-    walk_pinned(project_root, Path::new(""), "transcript/claude", out);
-    if out.members.len() == before {
-        out.warn("claude transcript dir is empty".to_string());
+    let Some(project_root) = job.claude_project_root.as_ref() else {
+        out.warn("claude transcript dir not found");
+        return;
+    };
+    let name = format!("{id}.jsonl");
+    match project_root.open_regular(Path::new(&name)) {
+        Ok(file) => out.add(format!("transcript/claude/{name}"), file),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            out.warn("requested Claude transcript not found")
+        }
+        Err(error) => out.warn(error.to_string()),
     }
+    walk_pinned(project_root, Path::new(id), "transcript/claude", out);
 }
 
 /// Depth-first add of every regular file under `root`, mapped to
@@ -598,7 +584,8 @@ fn collect_codex(job: &ExportJob, out: &mut Collected) {
     let live_file = job
         .live_facts
         .as_ref()
-        .and_then(|f| f.codex_rollout_path())
+        .filter(|f| f.session_id.as_deref() == Some(session_id))
+        .and_then(|f| f.codex_rollout_path.as_deref())
         .and_then(|p| {
             p.strip_prefix(job.codex_root.path())
                 .ok()
@@ -651,13 +638,29 @@ fn find_codex_session_file(
             if kind.is_dir() {
                 pending.push(child);
             } else if kind.is_file() && entry.file_name().to_string_lossy().ends_with(&suffix) {
-                if let Ok(file) = root.open_regular(&child) {
-                    return Some((child, file));
+                if let Ok(mut file) = root.open_regular(&child) {
+                    if codex_rollout_names_session(&mut file, session_id) {
+                        return Some((child, file));
+                    }
                 }
             }
         }
     }
     None
+}
+
+/// A path search only nominates candidates. Read the bounded header from
+/// the same open file that would be exported and require its exact thread id.
+pub(super) fn codex_rollout_names_session(file: &mut std::fs::File, session_id: &str) -> bool {
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+    let mut line = Vec::new();
+    let mut header = BufReader::new((&mut *file).take(1024 * 1024));
+    let matches = header.read_until(b'\n', &mut line).is_ok()
+        && line.last() == Some(&b'\n')
+        && serde_json::from_slice::<Value>(&line).is_ok_and(|v| {
+            v["type"] == "session_meta" && v["payload"]["id"].as_str() == Some(session_id)
+        });
+    matches && file.seek(SeekFrom::Start(0)).is_ok()
 }
 
 /// OpenCode has no per-agent file store — its transcript lives in a sqlite DB
@@ -670,11 +673,20 @@ async fn collect_opencode(
     client: &reqwest::Client,
     out: &mut Collected,
 ) {
-    let Some(session_id) = job.session_id.as_deref() else {
-        out.warn("opencode export has no session id".to_string());
+    let Some(session_id) = job
+        .session_id
+        .as_deref()
+        .filter(|id| crate::engine::is_safe_codex_session_id(id))
+    else {
+        out.warn("opencode export has no safe session id");
         return;
     };
-    let Some(base_url) = job.live_facts.as_ref().and_then(|f| f.http_base_url()) else {
+    let Some(base_url) = job
+        .live_facts
+        .as_ref()
+        .filter(|f| f.session_id.as_deref() == Some(session_id))
+        .and_then(|f| f.http_base_url.as_deref())
+    else {
         out.warn(
             "opencode transcript unavailable: the agent is not running (opencode keeps no \
              durable per-agent store, so only events were exported)"
@@ -684,9 +696,11 @@ async fn collect_opencode(
     };
     let worktree = job.worktree_path.to_string_lossy().into_owned();
 
-    match crate::adapter::opencode_http::get_session(client, &base_url, &worktree, session_id).await
+    match crate::adapter::opencode_http::get_session(client, base_url, &worktree, session_id).await
     {
-        Ok(crate::adapter::opencode_http::SessionLookup::Found(value)) => {
+        Ok(crate::adapter::opencode_http::SessionLookup::Found(value))
+            if value["id"].as_str() == Some(session_id) =>
+        {
             write_json_member(
                 staging,
                 "session.json",
@@ -696,18 +710,30 @@ async fn collect_opencode(
             )
             .await;
         }
+        Ok(crate::adapter::opencode_http::SessionLookup::Found(_)) => {
+            out.warn("OpenCode response did not match the requested session");
+            return;
+        }
         Ok(crate::adapter::opencode_http::SessionLookup::NotFound) => {
             out.warn(format!(
                 "opencode session {session_id} not found on its server"
             ));
+            return;
         }
-        Err(e) => out.warn(format!("opencode session fetch failed: {e}")),
+        Err(e) => {
+            out.warn(format!("opencode session fetch failed: {e}"));
+            return;
+        }
     }
 
-    match crate::adapter::opencode_http::list_messages(client, &base_url, &worktree, session_id)
+    match crate::adapter::opencode_http::list_messages(client, base_url, &worktree, session_id)
         .await
     {
-        Ok(messages) => {
+        Ok(messages)
+            if messages
+                .iter()
+                .all(|m| m["info"]["sessionID"].as_str() == Some(session_id)) =>
+        {
             write_json_member(
                 staging,
                 "messages.json",
@@ -717,6 +743,7 @@ async fn collect_opencode(
             )
             .await;
         }
+        Ok(_) => out.warn("OpenCode messages did not match the requested session"),
         Err(e) => out.warn(format!("opencode messages fetch failed: {e}")),
     }
 }
@@ -1341,63 +1368,6 @@ mod tests {
             .collect()
     }
 
-    // ── path reconstruction ────────────────────────────────────────────────
-
-    #[test]
-    fn reconstructs_both_layouts_from_repos_dir_alone() {
-        let repos = tempfile::tempdir().unwrap();
-        let with_repo =
-            reconstruct_worktree_path(repos.path(), Some("https://example.com/o/repo"), "42");
-        assert!(with_repo.ends_with("42"));
-        assert!(with_repo.starts_with(
-            std::fs::canonicalize(repos.path())
-                .unwrap()
-                .join("worktrees")
-        ));
-
-        let scratch = reconstruct_worktree_path(repos.path(), None, "42");
-        assert_eq!(
-            scratch,
-            crate::repo::scratch_workspace_dir_for(
-                &std::fs::canonicalize(repos.path()).unwrap(),
-                "42"
-            )
-        );
-        assert_ne!(with_repo, scratch);
-    }
-
-    /// An empty `repoUrl` is what a nullable control-plane column actually
-    /// sends for a repo-less project. Treating it as a repo name would name a
-    /// third path that matches neither layout.
-    #[test]
-    fn empty_repo_url_is_the_scratch_layout() {
-        let repos = tempfile::tempdir().unwrap();
-        assert_eq!(
-            reconstruct_worktree_path(repos.path(), Some(""), "7"),
-            reconstruct_worktree_path(repos.path(), None, "7")
-        );
-    }
-
-    /// The ordering gotcha: with `repos_dir` under a symlink, canonicalizing
-    /// *after* deriving would produce a different cwd — and therefore a
-    /// different Claude project hash — than the running agent used.
-    #[cfg(unix)]
-    #[test]
-    fn symlinked_repos_dir_resolves_to_the_real_path() {
-        let real = tempfile::tempdir().unwrap();
-        let parent = tempfile::tempdir().unwrap();
-        let link = parent.path().join("repos-link");
-        std::os::unix::fs::symlink(real.path(), &link).unwrap();
-
-        let via_link = reconstruct_worktree_path(&link, None, "9");
-        let direct = reconstruct_worktree_path(real.path(), None, "9");
-        assert_eq!(
-            via_link, direct,
-            "a symlinked repos dir must yield the same cwd as the real one"
-        );
-        assert!(!via_link.starts_with(parent.path()));
-    }
-
     // ── collectors ─────────────────────────────────────────────────────────
 
     fn job_with(worktree: PathBuf, artifacts: PathBuf, staging: PathBuf) -> ExportJob {
@@ -1595,22 +1565,32 @@ mod tests {
         assert!(out.warnings[0].contains("launch snapshot"));
     }
 
-    /// Codex rollout files are named `rollout-<date>-<session>.jsonl`, so the
-    /// lookup is by suffix — and it must reach into `archived_sessions/` too.
     #[test]
-    fn codex_collector_resolves_a_rollout_by_suffix() {
+    fn codex_collector_resolves_only_rollout_with_exact_session_header() {
         let home = tempfile::tempdir().unwrap();
-        let day = home.path().join("sessions/2026/08/20");
+        let day = home.path().join("archived_sessions/2026/08/20");
         std::fs::create_dir_all(&day).unwrap();
         let rollout = day.join("rollout-2026-08-20T10-00-00-sess-1.jsonl");
-        std::fs::write(&rollout, b"{}\n").unwrap();
+        let impostor = day.join("rollout-other-prefix-sess-1.jsonl");
+        std::fs::write(
+            &impostor,
+            b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"prefix-sess-1\"}}\n",
+        )
+        .unwrap();
+        let pinned = crate::safe_remove::PinnedRoot::admit(home.path(), false).unwrap();
+        assert!(find_codex_session_file(&pinned, "sess-1").is_none());
+        std::fs::write(
+            &rollout,
+            b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"sess-1\"}}\n",
+        )
+        .unwrap();
 
         let pinned = crate::safe_remove::PinnedRoot::admit(home.path(), false).unwrap();
         let found = find_codex_session_file(&pinned, "sess-1");
         assert_eq!(
             found.as_ref().map(|(path, _)| path.as_path()),
             Some(Path::new(
-                "sessions/2026/08/20/rollout-2026-08-20T10-00-00-sess-1.jsonl"
+                "archived_sessions/2026/08/20/rollout-2026-08-20T10-00-00-sess-1.jsonl"
             ))
         );
     }
@@ -1622,7 +1602,8 @@ mod tests {
         let home = parent.path().join("codex");
         let rollout = home.join("sessions/2026/08/20/rollout-safe-sess-1.jsonl");
         std::fs::create_dir_all(rollout.parent().unwrap()).unwrap();
-        std::fs::write(&rollout, b"safe").unwrap();
+        let contents = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"sess-1\"}}\nsafe";
+        std::fs::write(&rollout, contents).unwrap();
         let pinned = crate::safe_remove::PinnedRoot::admit(&home, false).unwrap();
         let moved = parent.path().join("codex-moved");
         std::fs::rename(&home, &moved).unwrap();
@@ -1637,7 +1618,7 @@ mod tests {
         let mut bytes = String::new();
         use std::io::Read as _;
         file.read_to_string(&mut bytes).unwrap();
-        assert_eq!(bytes, "safe");
+        assert_eq!(bytes, contents);
     }
 
     #[test]

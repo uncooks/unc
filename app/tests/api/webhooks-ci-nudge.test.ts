@@ -1,7 +1,7 @@
-import { POST } from "@/app/api/webhooks/[projectId]/route";
+import { POST } from "@/app/api/webhooks/[projectId]/[remoteId]/route";
 import type { JsonObject } from "@/lib/json-value";
-import { encryptAppSecret } from "@/server/app-secrets";
 import { setTestDb } from "@/server/db/client";
+import { RuntimeGitProvider } from "@/server/git/provider";
 import {
   agents,
   artifacts,
@@ -9,9 +9,8 @@ import {
   gitPushRequests,
   integrationInbox,
   integrationInboxDeliveries,
-  integrationReceipts,
   pendingAgentInputs,
-  projects,
+  webhookDeliveries,
   resultAttemptPublications,
   resultAttempts,
   resultItems,
@@ -19,10 +18,8 @@ import {
   taskEffects,
   uploads,
 } from "@/server/db/schema";
-import { projectRepoSelection } from "@/server/engine/repo";
 import { commitResultSubmission } from "@/server/engine/results/submission";
-import { handleCheckCompleted } from "../helpers/forge-state";
-import { processIntegrationDelivery } from "@/server/integrations/routing/processor";
+import { getRepositoryRoot } from "@/server/trpc/repository-root";
 import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { and, eq } from "drizzle-orm";
@@ -30,25 +27,25 @@ import { createHmac } from "node:crypto";
 import { ulid } from "ulid";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
-import { scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
+import {
+  hostExecutionTarget,
+  scaffoldTask,
+  seedFixtureRemoteHook,
+  updateTaskPolicy,
+} from "../helpers/fixtures";
+import { defaultProjectRemote } from "@/server/git/project-remotes";
 import { seedProjectGitToken } from "../helpers/secrets";
 
-const providerReads = vi.hoisted(() => ({
-  logs: vi.fn(() => Promise.resolve({ annotations: [], logText: "error: secret log" })),
-}));
-vi.mock("@/server/git/provider", async () => ({
-  ...(await vi.importActual<typeof import("@/server/git/provider")>("@/server/git/provider")),
-  createGitProviderForProject: vi.fn(() => ({
-    getCheckRunDetails: providerReads.logs,
-    listFiles: vi.fn(() => Promise.resolve({ files: [], truncated: false })),
-    listOpenMergeRequests: vi.fn(() => Promise.resolve([])),
-  })),
-}));
+const checkRunDetails = vi.fn(() =>
+  Promise.resolve({ annotations: [], logText: "error: fixture log" }),
+);
 beforeEach(() => {
   process.env.VITEST = "true";
-  providerReads.logs.mockClear();
+  checkRunDetails.mockClear();
+  vi.spyOn(RuntimeGitProvider.prototype, "getCheckRunDetails").mockImplementation(checkRunDetails);
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   setTestDb(null);
 });
 const HEAD = "a".repeat(40);
@@ -58,25 +55,21 @@ async function setup(provider: "github" | "gitlab" = "github") {
   const result = await createTestDatabase();
   const { db } = result;
   setTestDb(db);
-  const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
-  await db
-    .update(projects)
-    .set({
-      gitProvider: provider,
-      repoUrl: `https://${provider}.com/o/r`,
-      forgeRepoId: "7",
-      webhookSecret: encryptAppSecret(
-        { table: "projects", column: "webhook_secret_ciphertext", rowId: s.projectId },
-        SECRET,
-      ),
-    })
-    .where(eq(projects.id, s.projectId));
-  await seedProjectGitToken(db, { accountId: s.accountId, projectId: s.projectId, plaintext: "t" });
-  return { ...result, s };
+  const s = await scaffoldTask(db, {
+    withWorker: false,
+    coordinatorState: "working",
+    repository: { repoUrl: `https://${provider}.com/o/r`, forgeRepoId: "7" },
+  });
+  const remote = await defaultProjectRemote(db, s);
+  if (!remote) throw new Error("Missing CI attachment");
+  const installed = await seedFixtureRemoteHook(db, { ...s, remoteId: remote.id }, SECRET);
+  await seedProjectGitToken(db, s);
+  return { ...result, s, installed };
 }
+
 async function hook(
   db: TestDb,
-  projectId: string,
+  installed: { projectId: string; remoteId: string; url: string },
   provider: "github" | "gitlab",
   event: string,
   payload: JsonObject,
@@ -92,17 +85,15 @@ async function hook(
         }
       : { "x-gitlab-event": event, "x-gitlab-token": SECRET, "x-gitlab-event-uuid": deliveryId };
   const response = await POST(
-    new Request(`http://localhost/api/webhooks/${projectId}`, {
+    new Request(installed.url, {
       method: "POST",
       headers: { "content-type": "application/json", ...headers },
       body,
     }),
-    { params: Promise.resolve({ projectId }) },
+    { params: Promise.resolve(installed) },
   );
   expect(response.status).toBe(200);
-  // Admission does not run owner engines; durable fact processing does.
-  for (const row of await db.select().from(integrationInboxDeliveries))
-    if (row.status === "pending") await processIntegrationDelivery(db, row.id);
+  await getRepositoryRoot(db).machine.replay();
 }
 function githubFailure(prNumber = 42): JsonObject {
   return {
@@ -134,19 +125,21 @@ async function assertNoLegacyDelivery(db: TestDb, taskId: string) {
       (row) => row.eventType === "SystemInput",
     ),
   ).toHaveLength(0);
-  expect(providerReads.logs).not.toHaveBeenCalled();
+  expect(checkRunDetails).not.toHaveBeenCalled();
 }
 
 describe("registered CI state facts leave delivery to loops", () => {
-  it("applies a signed GitHub failure once without a coordinator notice or log fetch", async () => {
-    const { db, pglite, s } = await setup();
+  it("records a signed GitHub check once without a coordinator notice or log fetch", async () => {
+    const { db, pglite, s, installed } = await setup();
     try {
       const id = ulid();
       await db.insert(artifacts).values({
         seq: 1,
         id,
         taskId: s.taskId,
+        projectId: s.projectId,
         type: "pr",
+        prUrl: "https://github.com/o/r/pull/42",
         prNumber: 42,
         refData: {
           headSha: HEAD,
@@ -154,11 +147,14 @@ describe("registered CI state facts leave delivery to loops", () => {
         },
       });
       const deliveryId = crypto.randomUUID();
-      await hook(db, s.projectId, "github", "check_run", githubFailure(), deliveryId);
-      await hook(db, s.projectId, "github", "check_run", githubFailure(), deliveryId);
+      await hook(db, installed, "github", "check_run", githubFailure(), deliveryId);
+      await hook(db, installed, "github", "check_run", githubFailure(), deliveryId);
+      expect(await db.select().from(integrationInbox)).toMatchObject([
+        { eventType: "github.ci.state", payload: { ci: { headSha: HEAD } } },
+      ]);
       expect(
         (await db.select().from(artifacts).where(eq(artifacts.id, id)))[0]?.refData,
-      ).toMatchObject({ ci_tests: "failure", ci_tests_err: "Tests failed" });
+      ).not.toHaveProperty("ci_tests");
       // A GitHub check run settles its gate only; the head's chat settle
       // event comes from the settled commit-check inventory.
       expect(
@@ -167,22 +163,15 @@ describe("registered CI state facts leave delivery to loops", () => {
           .from(events)
           .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "WebhookCheckCompleted"))),
       ).toHaveLength(0);
-      expect(
-        await db
-          .select()
-          .from(integrationReceipts)
-          .where(eq(integrationReceipts.eventClass, "provider_state_fact")),
-      ).toMatchObject([
+      expect(await db.select().from(webhookDeliveries)).toMatchObject([
         {
-          accountId: s.accountId,
-          provider: "github",
-          connectionKey: `pat:${s.projectId}`,
-          occurrenceId: expect.stringContaining('"core:check_run"') as string,
-          decision: "action",
-          reason: "state_fact_recorded",
+          projectId: s.projectId,
+          remoteId: installed.remoteId,
+          scope: "remote",
+          deliveryId,
+          status: "done",
         },
       ]);
-      expect(await db.select().from(integrationInbox)).toEqual([]);
       expect(await db.select().from(integrationInboxDeliveries)).toEqual([]);
       await assertNoLegacyDelivery(db, s.taskId);
     } finally {
@@ -190,7 +179,7 @@ describe("registered CI state facts leave delivery to loops", () => {
     }
   });
   it("retains the submitted Result when only a raw GitHub failure is available", async () => {
-    const { db, pglite, s } = await setup();
+    const { db, pglite, s, installed } = await setup();
     try {
       const branch = "reviewed-43";
       const headSha = "a".repeat(40);
@@ -199,7 +188,11 @@ describe("registered CI state facts leave delivery to loops", () => {
         resultRequirement: "required",
         validationEffort: "off",
       });
-      await db.update(agents).set({ branchName: branch }).where(eq(agents.id, s.coordinator.id));
+      const checkout = await hostExecutionTarget(db, s.projectId);
+      await db
+        .update(agents)
+        .set({ branchName: branch, executionRepo: checkout.snapshot })
+        .where(eq(agents.id, s.coordinator.id));
       const sourceArtifactId = ulid();
       await db.insert(artifacts).values({
         seq: 2,
@@ -300,7 +293,7 @@ describe("registered CI state facts leave delivery to loops", () => {
         prUrl: "https://github.com/o/r/pull/43",
       });
 
-      await hook(db, s.projectId, "github", "check_run", githubFailure(43));
+      await hook(db, installed, "github", "check_run", githubFailure(43));
       expect(
         (await db.select().from(resultAttempts).where(eq(resultAttempts.id, attempt.attemptId)))[0]
           ?.state,
@@ -316,15 +309,17 @@ describe("registered CI state facts leave delivery to loops", () => {
       await destroyTestDatabase(pglite);
     }
   });
-  it("settles a signed GitLab pipeline and clears skipped jobs without out-of-loop delivery", async () => {
-    const { db, pglite, s } = await setup("gitlab");
+  it("stages a terminal GitLab pipeline without treating its raw jobs as settled checks", async () => {
+    const { db, pglite, s, installed } = await setup("gitlab");
     try {
       const id = ulid();
       await db.insert(artifacts).values({
         seq: 4,
         id,
         taskId: s.taskId,
+        projectId: s.projectId,
         type: "pr",
+        prUrl: "https://gitlab.com/o/r/-/merge_requests/7",
         prNumber: 7,
         refData: {
           headSha: HEAD,
@@ -332,7 +327,7 @@ describe("registered CI state facts leave delivery to loops", () => {
           repository: { provider: "gitlab", host: "gitlab.com", forgeRepoId: "7" },
         },
       });
-      await hook(db, s.projectId, "gitlab", "Pipeline Hook", {
+      await hook(db, installed, "gitlab", "Pipeline Hook", {
         object_kind: "pipeline",
         project: { id: 7, path_with_namespace: "o/r", web_url: "https://gitlab.com/o/r" },
         object_attributes: { id: 500, status: "failed", ref: "feature", sha: HEAD },
@@ -343,28 +338,28 @@ describe("registered CI state facts leave delivery to loops", () => {
         ],
       });
       const refData = (await db.select().from(artifacts).where(eq(artifacts.id, id)))[0]?.refData;
-      expect(refData).toMatchObject({ ci_tests: "failure" });
-      expect(refData).not.toHaveProperty("ci_deploy");
+      expect(await db.select().from(integrationInbox)).toMatchObject([
+        { eventType: "gitlab.ci.state", payload: { ci: { terminal: true, headSha: HEAD } } },
+      ]);
+      expect(refData).not.toHaveProperty("ci_tests");
+      expect(refData).toHaveProperty("ci_deploy", "running");
       await assertNoLegacyDelivery(db, s.taskId);
     } finally {
       await destroyTestDatabase(pglite);
     }
   });
   it("deduplicates CI presentation without invoking a legacy decision checkpoint", async () => {
-    const { db, pglite, s } = await setup();
+    const { db, pglite, s, installed } = await setup();
     const stageModule = await import("@/server/task-state/effects/webhook-stages");
     const stageSpy = vi.spyOn(stageModule, "advanceWebhookEffectStage");
     try {
-      const [project] = await db
-        .select(projectRepoSelection())
-        .from(projects)
-        .where(eq(projects.id, s.projectId));
-      if (!project) throw new Error("project missing");
       await db.insert(artifacts).values({
         seq: 5,
         id: ulid(),
         taskId: s.taskId,
+        projectId: s.projectId,
         type: "pr",
+        prUrl: "https://github.com/o/r/pull/42",
         prNumber: 42,
         refData: {
           headSha: HEAD,
@@ -372,14 +367,8 @@ describe("registered CI state facts leave delivery to loops", () => {
         },
       });
       stageSpy.mockRejectedValueOnce(new Error("checkpoint unavailable"));
-      const payload = {
-        prNumber: 42,
-        headSha: HEAD,
-        succeeded: [],
-        failed: ["Tests"],
-        failedJobs: [{ id: "777", name: "Tests" }],
-      };
-      await handleCheckCompleted(project, payload);
+      const deliveryId = crypto.randomUUID();
+      await hook(db, installed, "github", "check_run", githubFailure(), deliveryId);
       expect(stageSpy).not.toHaveBeenCalled();
       expect(
         await db
@@ -392,7 +381,7 @@ describe("registered CI state facts leave delivery to loops", () => {
             ),
           ),
       ).toEqual([]);
-      await handleCheckCompleted(project, payload);
+      await hook(db, installed, "github", "check_run", githubFailure(), deliveryId);
       expect(
         await db
           .select()

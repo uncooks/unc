@@ -1,11 +1,10 @@
+import { fixtureGitProbe, scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
 import { readStateFactSubjects } from "../helpers/forge-state";
 import {
   agents,
   artifacts,
-  credentialAccounts,
   events,
   pendingAgentInputs,
-  projects,
   taskEffects,
   taskDormantEpisodeOwners,
   taskResults,
@@ -17,9 +16,7 @@ import { readDeliverableReviewOwnerId } from "@/server/engine/task-owner-state";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { deliverOrQueueToAgent } from "@/server/engine/delivery";
-import { projectRepoSelection, requireRepo } from "@/server/engine/repo";
 import { resumeTaskFromFailed, resumeTaskFromReview } from "@/server/engine/review";
-import { resolveGitCredential } from "@/server/git/credentials";
 import * as gitProviders from "@/server/git/provider";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import {
@@ -33,7 +30,7 @@ import { resolveTaskState } from "@/server/task-state/resolve";
 import { and, eq } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import { ulid } from "ulid";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi, onTestFinished } from "vitest";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask, seedCoveringUserChat } from "../helpers/fixtures";
 import { ingestAndDrainForgeFacts } from "../helpers/forge-routing";
@@ -44,30 +41,14 @@ beforeEach(() => {
   process.env.VITEST = "true";
 });
 
-const originalCreateProvider = gitProviders.createGitProviderForProject;
-async function authorizeWebhookCommenter(
-  db: Awaited<ReturnType<typeof createTestDatabase>>["db"],
-  userId: string,
-) {
-  await db
-    .insert(credentialAccounts)
-    .values({ id: ulid(), providerId: "github", accountId: "1", userId });
-  vi.spyOn(gitProviders, "createGitProviderForProject").mockImplementationOnce(
-    async (connection, opts) => {
-      const provider = await originalCreateProvider(connection, opts);
-      provider.getCollaboratorPermission = async (input) => {
-        const credential = await resolveGitCredential(connection, {
-          projectId: opts.projectId,
-          actor: null,
-          op: "provider_read",
-          operation: "getCollaboratorPermission",
-        });
-        opts.onCredentialUsed?.({ type: "getCollaboratorPermission", ...input }, credential);
-        return { permission: "write", userId: input.userId };
-      };
-      return provider;
-    },
-  );
+function githubWebhookTarget(owner: { projectId: string; accountId: string }) {
+  return {
+    id: owner.projectId,
+    accountId: owner.accountId,
+    repoUrl: "https://github.com/o/r",
+    gitProvider: "github" as const,
+    forgeRepoId: "123",
+  };
 }
 
 async function scaffoldReviewTask(
@@ -85,7 +66,10 @@ async function scaffoldReleasedReview(
   db: Awaited<ReturnType<typeof createTestDatabase>>["db"],
   incarnation: string,
 ) {
-  const s = await scaffoldTask(db, { taskStatus: "running", coordinatorState: "unknown" });
+  const s = await scaffoldVerifiedGitTask(db, {
+    taskStatus: "running",
+    coordinatorState: "unknown",
+  });
   const result = await seedSubmittedResultV2(db, s.taskId);
   const rt = await createTestRuntime(db, { accountId: s.accountId });
   await connectTestRuntime(db, rt.runtimeId);
@@ -124,6 +108,12 @@ async function scaffoldReleasedReview(
 
 describe("resumeTaskFromReview", () => {
   it("wakes a released review in place: the durable wake owns the spawn and the chat stays queued", async () => {
+    const probe = vi
+      .spyOn(gitProviders.RuntimeGitProvider.prototype, "probe")
+      .mockImplementation(fixtureGitProbe);
+    onTestFinished(() => {
+      probe.mockRestore();
+    });
     const { db, pglite } = await createTestDatabase();
     try {
       const { s, rt, episode, result } = await scaffoldReleasedReview(
@@ -509,7 +499,6 @@ describe("resumeTaskFromReview", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { taskStatus: "running" });
-      await authorizeWebhookCommenter(db, s.userId);
 
       const prNumber = 42;
       await db.insert(artifacts).values({
@@ -525,15 +514,6 @@ describe("resumeTaskFromReview", () => {
         createdAt: new Date(),
       });
 
-      const project = (
-        await db
-          .select(projectRepoSelection())
-          .from(projects)
-          .where(eq(projects.id, s.projectId))
-          .limit(1)
-      )[0];
-      if (!project) throw new Error("project not found");
-
       const webhookPayload = {
         action: "created",
         issue: { number: prNumber, pull_request: {} },
@@ -546,7 +526,7 @@ describe("resumeTaskFromReview", () => {
       };
       expect(
         await ingestAndDrainForgeFacts(db, {
-          project: { ...project, ...requireRepo(project) },
+          project: githubWebhookTarget(s),
           route: "project",
           event: "issue_comment",
           payload: webhookPayload,
@@ -594,15 +574,6 @@ describe("resumeTaskFromReview", () => {
         createdAt: new Date(),
       });
 
-      const project = (
-        await db
-          .select(projectRepoSelection())
-          .from(projects)
-          .where(eq(projects.id, s.projectId))
-          .limit(1)
-      )[0];
-      if (!project) throw new Error("project not found");
-
       const payload = {
         action: "created",
         issue: { number: prNumber, pull_request: {} },
@@ -610,7 +581,7 @@ describe("resumeTaskFromReview", () => {
       };
       expect(
         await ingestAndDrainForgeFacts(db, {
-          project: { ...project, ...requireRepo(project) },
+          project: githubWebhookTarget(s),
           route: "project",
           event: "issue_comment",
           payload,
@@ -758,145 +729,37 @@ describe("resumeTaskFromFailed", () => {
   });
 });
 
-describe("transactional project webhook ingest", () => {
-  it("defers cores to state facts and rolls back semantic keys with failed core writes", async () => {
-    const { db, pglite } = await createTestDatabase();
-    const { ingestProjectWebhook } = await import("@/server/git/webhook-ingest");
-    const { drainForgeStateFacts } = await import("../helpers/forge-routing");
-    const { applyForgeStateFact } = await import("@/server/integrations/forge/state-facts");
-    const { emptyWebhookCoreResult } = await import("@/server/integrations/forge/state-result");
-    const { webhookDeliveries, integrationInbox, integrationInboxDeliveries } =
-      await import("@/server/db/schema");
-    const ciState = await import("@/server/integrations/forge/artifact-state");
-    const ciCore = vi.spyOn(ciState, "handleCheckCompletedInTransaction");
-    try {
-      const s = await scaffoldReviewTask(db);
-      const input = {
-        project: {
-          id: s.projectId,
-          accountId: s.accountId,
-          repoUrl: "https://github.com/o/r",
-          gitProvider: "github" as const,
-          forgeRepoId: null,
-        },
-        route: "project" as const,
-        event: "check_run",
-        deliveryId: "old-hook",
-        payloadHash: "a".repeat(64),
-        payload: {
-          repository: { id: 7 },
-          action: "completed",
-          check_run: {
-            id: 99,
-            name: "test",
-            status: "completed",
-            conclusion: "success",
-            check_suite: { head_sha: "a".repeat(40), pull_requests: [{ number: 1 }] },
-          },
-        },
-      };
-      ciCore.mockImplementation(async (tx) => {
-        await tx
-          .update(projects)
-          .set({ description: "rolled-back-core" })
-          .where(eq(projects.id, s.projectId));
-        throw new Error("core failed");
-      });
-      expect((await ingestProjectWebhook(db, input)).outcome).toBe("done");
-      expect(await readStateFactSubjects(db)).toHaveLength(0);
-      expect(await db.select().from(webhookDeliveries)).toHaveLength(0);
-      const [inbox] = await db
-        .select()
-        .from(integrationInbox)
-        .where(eq(integrationInbox.eventClass, "provider_state_fact"));
-      if (!inbox) throw new Error("state inbox missing");
-      const [delivery] = await db
-        .update(integrationInboxDeliveries)
-        .set({ claimToken: crypto.randomUUID(), claimUntil: new Date(Date.now() + 60000) })
-        .where(eq(integrationInboxDeliveries.inboxId, inbox.id))
-        .returning();
-      if (!delivery) throw new Error("state delivery missing");
-      await expect(
-        db.transaction((tx) => applyForgeStateFact(tx, { inbox, delivery })),
-      ).rejects.toThrow("core failed");
-      expect(await readStateFactSubjects(db)).toHaveLength(0);
-      expect(
-        (await db.select().from(projects).where(eq(projects.id, s.projectId)))[0]?.description,
-      ).not.toBe("rolled-back-core");
-      expect(
-        (
-          await db
-            .select()
-            .from(integrationInboxDeliveries)
-            .where(eq(integrationInboxDeliveries.id, delivery.id))
-        )[0]?.status,
-      ).toBe("pending");
-      ciCore.mockImplementation(async (tx) => {
-        await tx
-          .update(projects)
-          .set({ description: "committed-core" })
-          .where(eq(projects.id, s.projectId));
-        return emptyWebhookCoreResult();
-      });
-      await db
-        .update(integrationInboxDeliveries)
-        .set({ claimToken: null, claimUntil: null })
-        .where(eq(integrationInboxDeliveries.id, delivery.id));
-      await drainForgeStateFacts(db);
-      expect((await ingestProjectWebhook(db, { ...input, deliveryId: "app-copy" })).outcome).toBe(
-        "duplicate",
-      );
-      await drainForgeStateFacts(db);
-      expect(await readStateFactSubjects(db)).toHaveLength(1);
-      expect(
-        (await db.select().from(projects).where(eq(projects.id, s.projectId)))[0]?.description,
-      ).toBe("committed-core");
-    } finally {
-      ciCore.mockRestore();
-      await destroyTestDatabase(pglite);
-    }
-  });
-
-  it("refuses an old-repo replay and preserves a done receipt when failure is recorded late", async () => {
-    const { db, pglite } = await createTestDatabase();
-    const { ingestAndDrainForgeFacts } = await import("../helpers/forge-routing");
-    const { recordFailedProjectWebhook } = await import("@/server/git/webhook-ingest");
-    const { webhookDeliveries } = await import("@/server/db/schema");
-    try {
-      const s = await scaffoldReviewTask(db);
-      const input = {
-        project: {
-          id: s.projectId,
-          accountId: s.accountId,
-          repoUrl: "https://github.com/old/repo",
-          gitProvider: "github" as const,
-          forgeRepoId: null,
-        },
-        route: "project" as const,
-        event: "issue_comment",
-        deliveryId: "repointed",
-        payloadHash: "b".repeat(64),
-        payload: {},
-      };
-      await recordFailedProjectWebhook(db, input);
-      expect((await ingestAndDrainForgeFacts(db, input)).outcome).toBe("rejected");
-      await recordFailedProjectWebhook(db, input);
-      expect((await db.select().from(webhookDeliveries))[0]).toMatchObject({
-        status: "done",
-        retryPayload: null,
-      });
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
+it("rejects a signed delivery for another repository at the pinned hook", async () => {
+  const { db, pglite } = await createTestDatabase();
+  try {
+    const s = await scaffoldReviewTask(db);
+    const input = {
+      project: githubWebhookTarget(s),
+      route: "project" as const,
+      event: "issue_comment",
+      deliveryId: "another-repository",
+      payloadHash: "b".repeat(64),
+      payload: {
+        repository: { id: 7 },
+        action: "created",
+        issue: { number: 42, pull_request: {} },
+        comment: { id: 99, body: "@unc follow-up", user: { login: "writer", id: 1 } },
+      },
+    };
+    expect((await ingestAndDrainForgeFacts(db, input)).outcome).toBe("repository_mismatch");
+    expect(await readStateFactSubjects(db)).toHaveLength(0);
+    expect(await db.select().from(todos).where(eq(todos.taskId, s.taskId))).toHaveLength(0);
+    expect(await resolveTaskState(db, s.taskId)).toMatchObject({ phase: "assess" });
+  } finally {
+    await destroyTestDatabase(pglite);
+  }
 });
 
-it("journals comment copies without a legacy assignment when no routing loop is installed", async () => {
+it("journals signed comment copies without assignment when no routing loop is installed", async () => {
   const { db, pglite } = await createTestDatabase();
   const { ingestAndDrainForgeFacts } = await import("../helpers/forge-routing");
   try {
     const s = await scaffoldTask(db, { taskStatus: "running" });
-    await authorizeWebhookCommenter(db, s.userId);
     await db.insert(artifacts).values({
       seq: 3,
       id: ulid(),
@@ -909,19 +772,13 @@ it("journals comment copies without a legacy assignment when no routing loop is 
       prUrl: "https://github.com/o/r/pull/42",
     });
     const input = {
-      project: {
-        id: s.projectId,
-        accountId: s.accountId,
-        repoUrl: "https://github.com/o/r",
-        gitProvider: "github" as const,
-        forgeRepoId: null,
-      },
+      project: githubWebhookTarget(s),
       route: "project" as const,
       event: "issue_comment",
       payloadHash: "c".repeat(64),
       payload: {
         action: "created",
-        repository: { id: 7 },
+        repository: { id: 123 },
         issue: { number: 42, pull_request: {} },
         comment: {
           id: 99,
@@ -931,8 +788,15 @@ it("journals comment copies without a legacy assignment when no routing loop is 
         },
       },
     };
-    await ingestAndDrainForgeFacts(db, { ...input, deliveryId: "old-hook-copy" });
-    await ingestAndDrainForgeFacts(db, { ...input, deliveryId: "app-copy" });
+    expect(
+      (await ingestAndDrainForgeFacts(db, { ...input, deliveryId: "first-copy" })).outcome,
+    ).toBe("done");
+    expect(
+      (await ingestAndDrainForgeFacts(db, { ...input, deliveryId: "second-copy" })).outcome,
+    ).toBe("done");
+    expect(
+      (await ingestAndDrainForgeFacts(db, { ...input, deliveryId: "second-copy" })).outcome,
+    ).toBe("duplicate");
     expect(await db.select().from(todos).where(eq(todos.taskId, s.taskId))).toHaveLength(0);
     expect(
       await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, s.taskId)),
@@ -994,19 +858,17 @@ it("keeps a cleared check terminal when its delayed created delivery arrives", a
   }
 });
 
-it.each(["old_hook", "replay", "app_first", "old_hook_first"] as const)(
+it.each(["repository hook", "App first", "repository first"] as const)(
   "drops the configured App bot comment through %s",
   async (path) => {
     const { db, pglite } = await createTestDatabase();
-    const { accountIntegrations, webhookDeliveries } = await import("@/server/db/schema");
+    const { accountIntegrations } = await import("@/server/db/schema");
     const { ingestAndDrainForgeFacts } = await import("../helpers/forge-routing");
-    const { recordFailedProjectWebhook } = await import("@/server/git/webhook-ingest");
-    const { createProjectWebhookReplayer } = await import("@/server/git/webhook-delivery-recovery");
     const { stubFakeGithubAppEnv } = await import("../helpers/fake-github-app");
     const { vi } = await import("vitest");
     stubFakeGithubAppEnv(vi.stubEnv);
     try {
-      const s = await scaffoldTask(db);
+      const s = await scaffoldTask(db, { withWorker: false });
       await db.insert(artifacts).values({
         seq: 5,
         id: ulid(),
@@ -1034,16 +896,15 @@ it.each(["old_hook", "replay", "app_first", "old_hook_first"] as const)(
           boundByUserId: null,
           coverageSyncedAt: new Date().toISOString(),
         },
-        coverage: [{ repoId: "7", fullName: "o/r", key: "o/r" }],
+        coverage: [{ repoId: "123", fullName: "o/r", key: "o/r" }],
       });
-      await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
       const input = {
         project: {
           id: s.projectId,
           accountId: s.accountId,
           repoUrl: "https://github.com/o/r",
           gitProvider: "github" as const,
-          forgeRepoId: "7",
+          forgeRepoId: "123",
         },
         route: "project" as const,
         event: "issue_comment",
@@ -1051,7 +912,7 @@ it.each(["old_hook", "replay", "app_first", "old_hook_first"] as const)(
         payloadHash: "a".repeat(64),
         payload: {
           action: "created",
-          repository: { id: 7 },
+          repository: { id: 123 },
           issue: { number: 42, pull_request: {} },
           comment: {
             id: 700,
@@ -1063,42 +924,20 @@ it.each(["old_hook", "replay", "app_first", "old_hook_first"] as const)(
       };
       const app = {
         ...input,
-        project: { ...input.project, candidateRepoId: "7" },
+        project: { ...input.project, candidateRepoId: "123" },
         route: "app" as const,
         fence: { integrationId, lifecycleRevision: 0, accessRevision: 0 },
         appSlug: "unc-test",
         deliveryId: "app-bot-copy",
       };
-      if (path === "replay") {
-        await recordFailedProjectWebhook(db, input);
-        const token = "11111111-1111-4111-8111-111111111111";
-        const [row] = await db
-          .update(webhookDeliveries)
-          .set({ recoveryClaimToken: token })
-          .returning();
-        if (!row) throw new Error("receipt missing");
-        const result = await createProjectWebhookReplayer(db)(
-          [{ ...row, recoveryClaimToken: token }],
-          { now: new Date() },
-        );
-        expect(result.get(row.id)).toBe("requested");
-      } else {
-        if (path === "app_first")
-          expect((await ingestAndDrainForgeFacts(db, app)).outcome).toBe("done");
-        expect((await ingestAndDrainForgeFacts(db, input)).outcome).toBe(
-          path === "app_first" ? "duplicate" : "done",
-        );
-        if (path === "old_hook_first")
-          expect((await ingestAndDrainForgeFacts(db, app)).outcome).toBe("duplicate");
-      }
+      if (path === "App first") await ingestAndDrainForgeFacts(db, app);
+      await ingestAndDrainForgeFacts(db, input);
+      if (path === "repository first") await ingestAndDrainForgeFacts(db, app);
       expect(await readStateFactSubjects(db)).toHaveLength(0);
       expect(await db.select().from(todos).where(eq(todos.taskId, s.taskId))).toHaveLength(0);
       expect(
         await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, s.taskId)),
       ).toHaveLength(0);
-      expect(
-        (await db.select().from(webhookDeliveries)).every((row) => row.status === "done"),
-      ).toBe(true);
     } finally {
       vi.unstubAllEnvs();
       await destroyTestDatabase(pglite);
@@ -1112,7 +951,6 @@ it("keeps the newest terminal CI job when an older pipeline and pending copy arr
     await import("@/server/integrations/forge/artifact-state");
   try {
     const s = await scaffoldTask(db, { withWorker: false });
-    await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
     const headSha = "b".repeat(40);
     const id = ulid();
     await db.insert(artifacts).values({
@@ -1124,14 +962,20 @@ it("keeps the newest terminal CI job when an older pipeline and pending copy arr
       prNumber: 42,
       refData: {
         headSha,
-        repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
+        repository: { provider: "github", host: "github.com", forgeRepoId: "123" },
       },
     });
-    const [project] = await db
-      .select(projectRepoSelection())
-      .from(projects)
-      .where(eq(projects.id, s.projectId));
-    if (!project) throw new Error("project missing");
+    const [exactArtifact] = await db.select().from(artifacts).where(eq(artifacts.id, id));
+    if (!exactArtifact) throw new Error("Missing check artifact");
+    const project = {
+      exactArtifact,
+      source: {
+        provider: "github" as const,
+        host: "github.com",
+        repoUrl: "https://github.com/o/r",
+        forgeRepoId: "123",
+      },
+    };
     const job = { id: 200, key: "tests", name: "Tests", status: "failure" as const };
     await db.transaction((tx) =>
       handleCheckCompletedInTransaction(tx, project, {
@@ -1165,29 +1009,12 @@ it("keeps the newest terminal CI job when an older pipeline and pending copy arr
   }
 });
 
-it.each([false, true])("keeps GitLab bot notes out of legacy cores, replay=%s", async (replay) => {
+it("suppresses GitLab bot notes on signed receipt and duplicate delivery", async () => {
   const { db, pglite } = await createTestDatabase();
-  const { accountIntegrations, webhookDeliveries } = await import("@/server/db/schema");
-  const { recordFailedProjectWebhook } = await import("@/server/git/webhook-ingest");
-  const { createProjectWebhookReplayer } = await import("@/server/git/webhook-delivery-recovery");
-  const dispatch = await import("@/server/git/project-webhook-dispatch");
-  const prState = await import("@/server/engine/pr-reconcile");
-  const { emptyWebhookCoreResult } = await import("@/server/integrations/forge/state-result");
-  const normalizer = dispatch.normalizeProjectWebhook;
-  const normalize = vi.spyOn(dispatch, "normalizeProjectWebhook").mockImplementation((input) => {
-    const normalized = normalizer(input);
-    normalized.cores.push({ kind: "pr", payload: { prNumber: 42 } });
-    return normalized;
-  });
-  const reconcile = vi
-    .spyOn(prState, "armPrReconcile")
-    .mockImplementation(() => Promise.resolve(emptyWebhookCoreResult()));
+  const { accountIntegrations, integrationInbox } = await import("@/server/db/schema");
   try {
-    const s = await scaffoldTask(db);
-    await db
-      .update(projects)
-      .set({ repoUrl: "https://gitlab.example:8443/o/r", gitProvider: "gitlab" })
-      .where(eq(projects.id, s.projectId));
+    const repoUrl = "https://gitlab.example:8443/o/r";
+    const s = await scaffoldTask(db, { repository: { repoUrl, forgeRepoId: "7" } });
     await db.insert(accountIntegrations).values({
       id: ulid(),
       accountId: s.accountId,
@@ -1210,9 +1037,9 @@ it.each([false, true])("keeps GitLab bot notes out of legacy cores, replay=%s", 
       project: {
         id: s.projectId,
         accountId: s.accountId,
-        repoUrl: "https://gitlab.example:8443/o/r",
+        repoUrl,
         gitProvider: "gitlab" as const,
-        forgeRepoId: null,
+        forgeRepoId: "7",
       },
       route: "project" as const,
       event: "Note Hook",
@@ -1230,76 +1057,14 @@ it.each([false, true])("keeps GitLab bot notes out of legacy cores, replay=%s", 
         },
       },
     };
-    if (replay) {
-      await recordFailedProjectWebhook(db, input);
-      const token = "11111111-1111-4111-8111-111111111111";
-      const [row] = await db
-        .update(webhookDeliveries)
-        .set({ recoveryClaimToken: token })
-        .returning();
-      if (!row) throw new Error("receipt missing");
-      const result = await createProjectWebhookReplayer(db)(
-        [{ ...row, recoveryClaimToken: token }],
-        { now: new Date() },
-      );
-      expect(result.get(row.id)).toBe("requested");
-    } else await ingestAndDrainForgeFacts(db, input);
-    expect(normalize).not.toHaveBeenCalled();
-    expect(reconcile).not.toHaveBeenCalled();
+    await ingestAndDrainForgeFacts(db, input);
+    expect((await ingestAndDrainForgeFacts(db, input)).outcome).toBe("duplicate");
     expect(await readStateFactSubjects(db)).toHaveLength(0);
-    expect((await db.select().from(webhookDeliveries)).every((row) => row.status === "done")).toBe(
-      true,
-    );
-    expect(await db.select().from(todos)).toHaveLength(0);
+    expect(
+      (await db.select().from(integrationInbox)).filter((row) => row.eventClass === "fresh"),
+    ).toHaveLength(0);
+    expect(await db.select().from(todos).where(eq(todos.taskId, s.taskId))).toHaveLength(0);
   } finally {
-    normalize.mockRestore();
-    reconcile.mockRestore();
     await destroyTestDatabase(pglite);
   }
 });
-
-it.each([false, true])(
-  "suppresses only the duplicate review comment while keeping PR reconciliation, bot=%s",
-  async (bot) => {
-    const { db, pglite } = await createTestDatabase();
-    const prState = await import("@/server/engine/pr-reconcile");
-    const { emptyWebhookCoreResult } = await import("@/server/integrations/forge/state-result");
-    const reconcile = vi
-      .spyOn(prState, "armPrReconcile")
-      .mockImplementation(() => Promise.resolve(emptyWebhookCoreResult()));
-    try {
-      const s = await scaffoldTask(db);
-      const input = {
-        project: {
-          id: s.projectId,
-          accountId: s.accountId,
-          repoUrl: "https://github.com/o/r",
-          gitProvider: "github" as const,
-          forgeRepoId: null,
-        },
-        route: "project" as const,
-        event: "pull_request_review_comment",
-        appSlug: "unc-test",
-        payloadHash: "a".repeat(64),
-        payload: {
-          action: "created",
-          repository: { id: 7 },
-          pull_request: { number: 42 },
-          comment: {
-            id: 99,
-            body: "@unc fix",
-            user: { login: bot ? "unc-test[bot]" : "writer", type: bot ? "Bot" : "User" },
-          },
-        },
-      };
-      await ingestAndDrainForgeFacts(db, { ...input, deliveryId: "first" });
-      expect((await ingestAndDrainForgeFacts(db, { ...input, deliveryId: "second" })).outcome).toBe(
-        "duplicate",
-      );
-      expect(reconcile).toHaveBeenCalledTimes(1);
-    } finally {
-      reconcile.mockRestore();
-      await destroyTestDatabase(pglite);
-    }
-  },
-);

@@ -18,6 +18,7 @@
 // never truncated; the runtime is skipped instead.
 import { and, eq, gte, inArray, isNotNull, ne, or, sql, type SQL } from "drizzle-orm";
 import { alias, union } from "drizzle-orm/pg-core";
+import type { JsonValue } from "@/lib/json-value";
 import {
   CLOSURE_CAUSES,
   taskOutcomeEnum,
@@ -25,7 +26,8 @@ import {
   type TaskOutcome,
 } from "@/lib/task-state/axes";
 import type { AppDb } from "@/server/db/client";
-import { agents, projects, tasks, taskStates } from "@/server/db/schema";
+import { agents, tasks, taskStates } from "@/server/db/schema";
+import { verifiedGitRepositorySchema } from "@/server/git/verified-repository-owner";
 import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
 import {
   PRUNE_BRANCHES_ACK_TIMEOUT_MS,
@@ -93,6 +95,7 @@ export interface BranchKeepRepo {
 
 export type BranchKeepSet =
   | { status: "ok"; repos: BranchKeepRepo[]; branches: number }
+  | { status: "unproven_repository" }
   /** Past a wire cap; sending a truncated keep set would delete live branches. */
   | { status: "too_large"; reason: "branches" | "repos" };
 
@@ -101,9 +104,9 @@ export type BranchKeepSet =
  *
  * In scope: tasks pinned to the runtime and tasks with any agent row on it.
  * Every in-scope task that is not proven terminal contributes the non-empty
- * branch name of each of its agents, wherever they run. The repo is the
- * agent's git snapshot URL, the task project's URL for a legacy agent with no
- * snapshot, and none for a scratch agent.
+ * branch name of each of its agents, wherever they run. Only a proven scratch
+ * execution can omit a repository. A branch without a durable endpoint
+ * prevents pruning: the runtime would otherwise apply an empty keep set to it.
  */
 export async function loadBranchKeepSet(db: AppDb, runtimeId: string): Promise<BranchKeepSet> {
   const scopeAgents = alias(agents, "branch_prune_scope_agents");
@@ -114,22 +117,23 @@ export async function loadBranchKeepSet(db: AppDb, runtimeId: string): Promise<B
       .from(scopeAgents)
       .where(eq(scopeAgents.runtimeId, runtimeId)),
   );
-  const repoUrl = sql<string | null>`case
-    when ${agents.executionRepo}->>'kind' = 'git' then ${agents.executionRepo}->>'repoUrl'
-    when ${agents.executionRepo}->>'kind' = 'scratch' then null
-    else ${projects.repoUrl} end`;
   const rows = await db
-    .selectDistinct({ repoUrl, branchName: agents.branchName })
+    .selectDistinct({
+      kind: sql<string | null>`${agents.executionRepo}->>'kind'`,
+      provider: sql<string | null>`${agents.executionRepo}->>'gitProvider'`,
+      repoUrl: sql<string | null>`${agents.executionRepo}->>'effectiveRepoUrl'`,
+      verifiedOwner: sql<JsonValue>`${agents.executionRepo}->'verifiedOwner'`,
+      branchName: agents.branchName,
+    })
     .from(tasks)
     .innerJoin(agents, eq(agents.taskId, tasks.id))
-    .leftJoin(projects, eq(projects.id, tasks.projectId))
     .leftJoin(taskStates, eq(taskStates.taskId, tasks.id))
     .where(
       and(
         inArray(tasks.id, scope),
         sql`not ${provenTerminalTaskStateSql}`,
         ne(agents.branchName, ""),
-        sql`coalesce(${repoUrl}, '') <> ''`,
+        sql`${agents.executionRepo}->>'kind' IS DISTINCT FROM 'scratch'`,
       ),
     )
     // One past the cap tells an oversized keep set from one exactly at it.
@@ -137,23 +141,35 @@ export async function loadBranchKeepSet(db: AppDb, runtimeId: string): Promise<B
   if (rows.length > PRUNE_BRANCHES_MAX_KEEP_BRANCHES) {
     return { status: "too_large", reason: "branches" };
   }
-  const byRepo = new Map<string, string[]>();
+  const byRepo = new Map<string, Set<string>>();
   for (const row of rows) {
-    if (row.repoUrl === null) continue;
-    const names = byRepo.get(row.repoUrl);
-    if (names) names.push(row.branchName);
-    else byRepo.set(row.repoUrl, [row.branchName]);
+    const repo = verifiedGitRepositorySchema.safeParse({
+      repoUrl: row.repoUrl,
+      verifiedOwner: row.verifiedOwner,
+    });
+    if (!repo.success || row.kind !== "git" || row.provider !== repo.data.verifiedOwner.provider)
+      return { status: "unproven_repository" };
+    const names = byRepo.get(repo.data.repoUrl);
+    if (names) names.add(row.branchName);
+    else byRepo.set(repo.data.repoUrl, new Set([row.branchName]));
   }
   if (byRepo.size > PRUNE_BRANCHES_MAX_REPOS) return { status: "too_large", reason: "repos" };
   const repos = [...byRepo]
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    .map(([url, names]) => ({ repoUrl: url, keepBranches: names.sort() }));
-  return { status: "ok", repos, branches: rows.length };
+    .map(([url, names]) => ({ repoUrl: url, keepBranches: [...names].sort() }));
+  return {
+    status: "ok",
+    repos,
+    branches: repos.reduce((sum, repo) => sum + repo.keepBranches.length, 0),
+  };
 }
 
 export type BranchPruneOutcome =
   | { status: "pruned"; result: PruneBranchesResult }
-  | { status: "skipped"; reason: "unsupported" | "keep_set_too_large" | "not_dispatched" };
+  | {
+      status: "skipped";
+      reason: "unsupported" | "unproven_repository" | "keep_set_too_large" | "not_dispatched";
+    };
 
 /**
  * Send one runtime its keep set. Skips a runtime without `prune_branches_v1`
@@ -170,6 +186,9 @@ export async function pruneRuntimeBranches(
     return { status: "skipped", reason: "unsupported" };
   }
   const keep = await loadBranchKeepSet(db, runtimeId);
+  if (keep.status === "unproven_repository") {
+    return { status: "skipped", reason: "unproven_repository" };
+  }
   if (keep.status === "too_large") {
     console.warn(
       `[branch-prune] runtime ${runtimeId}: keep set exceeds the ${

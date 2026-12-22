@@ -3,6 +3,7 @@ import { updateTaskPolicy } from "../helpers/fixtures";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import {
+  agents,
   accountIntegrations,
   accounts,
   members,
@@ -19,7 +20,7 @@ import {
 } from "@/server/integrations/slack/teardown";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { drainDueJob } from "../helpers/drain-due-job";
-import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
+import { scaffoldTask as scaffold, type ScaffoldResult } from "../helpers/fixtures";
 import { taskCreationPolicy } from "@/lib/task-policy";
 import {
   seedSlackTaskChannel,
@@ -27,6 +28,13 @@ import {
   seedSlackIntegration,
   seedSlackProjectAccess,
 } from "../helpers/slack";
+
+// These fixtures exercise Slack teardown without an independent runtime cleanup debt.
+async function scaffoldTask(...args: Parameters<typeof scaffold>) {
+  const task = await scaffold(args[0], { repository: false, ...args[1] });
+  await args[0].update(agents).set({ worktreePath: "" }).where(eq(agents.taskId, task.taskId));
+  return task;
+}
 
 const callOrder: string[] = [];
 let channelsOpenWhenDrainReturned: number | null = null;

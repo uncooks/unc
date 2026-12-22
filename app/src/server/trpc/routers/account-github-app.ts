@@ -1,3 +1,9 @@
+import {
+  grantedRepositoryProjects,
+  publishRepositoryGrantLoss,
+} from "@/server/git/repository-grant-loss";
+import { appEpoch, lockCurrentBinding } from "@/server/git/github-app/installation-binding";
+import { retireInstallationDemand } from "@/server/git/github-app/reconcile-pending";
 import { and, eq } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
@@ -35,6 +41,7 @@ async function installationForAdmin(db: AppDb, userId: string, integrationId: st
   const [row] = await db
     .select({
       id: accountIntegrations.id,
+      epoch: appEpoch,
       accountId: accountIntegrations.accountId,
       externalId: accountIntegrations.externalId,
       disabledAt: accountIntegrations.disabledAt,
@@ -166,7 +173,7 @@ export const accountGithubAppRouter = router({
   refreshCoverage: protectedProcedure.input(integrationInput).mutation(async ({ ctx, input }) => {
     const row = await installationForAdmin(ctx.db, ctx.session.user.id, input.integrationId);
     if (row.disabledAt) throw new TRPCError({ code: "BAD_REQUEST", message: "uninstalled" });
-    const expect = { integrationId: row.id, accountId: row.accountId };
+    const expect = { integrationId: row.id, accountId: row.accountId, epoch: row.epoch };
     let outcome;
     try {
       outcome = await syncInstallation(ctx.db, {
@@ -202,13 +209,23 @@ export const accountGithubAppRouter = router({
   /** Unbinds the installation from unc. Nothing changes on GitHub. */
   remove: protectedProcedure.input(integrationInput).mutation(async ({ ctx, input }) => {
     const row = await installationForAdmin(ctx.db, ctx.session.user.id, input.integrationId);
-    await ctx.db.transaction(async (tx) => {
+    const lost = await ctx.db.transaction(async (tx) => {
       await installationAdvisoryLock(tx, row.installationId);
+      if (
+        !(await lockCurrentBinding(tx, String(row.installationId), {
+          accountId: row.accountId,
+          integrationId: row.id,
+          epoch: row.epoch,
+        }))
+      )
+        throw new TRPCError({ code: "NOT_FOUND", message: "integration_not_found" });
+      const projectIds = await grantedRepositoryProjects(tx, row.id);
       const [deleted] = await tx
         .delete(accountIntegrations)
         .where(eq(accountIntegrations.id, row.id))
         .returning();
       if (!deleted) throw new TRPCError({ code: "NOT_FOUND", message: "integration_not_found" });
+      await retireInstallationDemand(tx, String(row.installationId));
       await emitIntegrationChange(tx, {
         accountId: deleted.accountId,
         integrationId: deleted.id,
@@ -217,7 +234,9 @@ export const accountGithubAppRouter = router({
         lifecycleRevision: deleted.lifecycleRevision,
         accessRevision: deleted.accessRevision,
       });
+      return projectIds;
     });
+    await publishRepositoryGrantLoss(ctx.db, lost);
     return { removed: true };
   }),
 });

@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { pauseTaskExecution, resumeTaskExecution } from "@/server/engine/task-pause";
@@ -643,6 +644,7 @@ describePostgres("review and dormancy dream claims", () => {
           task: withTaskExecutionPolicy({
             id: childTaskId,
             projectId: scaffold.projectId,
+            ...(await fixtureCodePin(seeder.db, scaffold.projectId)),
             number: 20_001,
             kind: "regular",
             workflowId: scaffold.workflowId,

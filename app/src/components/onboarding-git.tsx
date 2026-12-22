@@ -22,16 +22,16 @@ import {
   useGithubAppVisibility,
 } from "@/components/github-app-visibility";
 import { GitlabBotAddSubview } from "@/components/settings/gitlab-bot-settings";
-import { GithubAppConnectSubview } from "@/components/settings/github-app-settings";
+import {
+  GithubAppConnectSubview,
+  githubAppRefreshErrorMessage,
+} from "@/components/settings/github-app-settings";
 import { reconnectForgeLink } from "@/components/settings/linked-accounts-settings";
 import { SettingsLoading, SettingsRow } from "@/components/ui/settings";
 import { useServerHealth } from "@/components/settings/use-server-health";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { TRPCClientError } from "@trpc/client";
-import type { AppRouter } from "@/server/trpc/router";
-import type { ConnectionInput } from "@/server/git/select-validation-credential";
 import { useSealGitToken } from "@/hooks/use-seal-git-token";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import { inputErrors } from "@/lib/trpc-input-errors";
@@ -42,8 +42,11 @@ import {
   RepoUrlRow,
   gitProviderFromUrl,
   repositoryUrlError,
+  strictRepositoryUrl,
   useRepositoryCoverage,
 } from "@/components/repository-fields";
+import { type ActionGuard, requireCurrentAction } from "@/hooks/use-form-actions";
+import { isRepositoryRuntimeRequired, trpcErrorCode } from "@/lib/write-outcome";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -143,6 +146,8 @@ function GithubPanel({
   expiryStep,
   refresh,
   coveredIntegrationId,
+  installationGone,
+  onConnected,
   beforeRedirect,
 }: {
   accountId: string;
@@ -150,12 +155,14 @@ function GithubPanel({
   expiryStep: "create" | "install" | null;
   refresh: () => Promise<void>;
   coveredIntegrationId: string | null;
+  installationGone: boolean;
+  onConnected: () => void;
   beforeRedirect: () => Promise<boolean>;
 }) {
   const requestErrorMessage = useRequestErrorMessage();
   const params = useSearchParams();
   const router = useRouter();
-  const [connecting, setConnecting] = useState(params.get("githubApp") === "connect");
+  const [connecting, setConnecting] = useState(false);
   const config = trpc.instanceAdmin.githubApp.get.useQuery();
   const status = trpc.accountGithubApp.installStatus.useQuery({ accountId });
   const integrations = trpc.directory.listAccountIntegrations.useQuery({ accountId });
@@ -219,7 +226,7 @@ function GithubPanel({
       </p>
     ) : null;
   }
-  if (connecting)
+  if (connecting || params.get("githubApp") === "connect")
     return (
       <GithubAppConnectSubview
         onboarding
@@ -228,6 +235,7 @@ function GithubPanel({
         accountId={accountId}
         installationHint={params.get("installationId") ?? undefined}
         onDone={() => {
+          onConnected();
           setConnecting(false);
           router.replace(clearGithubConnectParams(params));
           void refresh();
@@ -273,7 +281,12 @@ function GithubPanel({
   };
   return (
     <div>
-      {hasApp ? (
+      {installationGone ? (
+        <p role="alert" className="text-13 text-destructive">
+          This GitHub installation is no longer available. Install the App on GitHub or connect
+          another installation that covers this repository.
+        </p>
+      ) : hasApp ? (
         <p className="text-13 text-t3">Your App doesn&apos;t cover this repository yet.</p>
       ) : null}
       {!configured ? (
@@ -552,6 +565,11 @@ function firstSource(sources: OnboardingSources): Source | null {
   return sources.github ? "github" : sources.gitlab ? "gitlab" : sources.pat ? "pat" : null;
 }
 
+/** When a verification was refused, compared with coverage answers' fetch times. */
+function denialTime(): number {
+  return Date.now();
+}
+
 function isGithubOrigin(origin: string): boolean {
   return origin === "https://github.com" || origin === "https://www.github.com";
 }
@@ -567,6 +585,7 @@ export function OnboardingGit({
   outcome,
   save,
   refresh,
+  saved,
 }: {
   accountId: string;
   sources: OnboardingSources;
@@ -576,8 +595,19 @@ export function OnboardingGit({
   stagedToken: OnboardingStagedToken | null;
   onStageToken: (token: OnboardingStagedToken | null) => void;
   outcome: GithubOutcome | null;
-  save: (values: GitSave, composedRevision: number) => Promise<boolean>;
+  /**
+   * Resolves to the saved revision, or null when the write was refused. A
+   * guard binds a Continue's writes to that Continue while they wait in the queue.
+   */
+  save: (
+    values: GitSave,
+    composedRevision: number,
+    exactRevision?: number,
+    guard?: ActionGuard,
+  ) => Promise<number | null>;
   refresh: () => Promise<void>;
+  /** The progress the server last saved. */
+  saved: { draft: OnboardingDraft; sources: OnboardingSources };
 }) {
   const params = useSearchParams();
   const router = useRouter();
@@ -591,8 +621,9 @@ export function OnboardingGit({
     { refetchOnMount: "always" },
   );
   const [repoUrl, setRepoUrl] = useState(initialDraft.repoUrl);
+  const connectReturn = params.get("githubApp") === "connect";
   const [selection, setSelection] = useState<Source | null>(() =>
-    params.get("githubApp") === "connect" &&
+    connectReturn &&
     safeOnboardingRepositoryUrl(initialDraft.repoUrl) &&
     isGithubOrigin(new URL(initialDraft.repoUrl).origin)
       ? "github"
@@ -604,7 +635,15 @@ export function OnboardingGit({
   const [probing, setProbing] = useState(false);
   const [error, setError] = useState<GitError | null>(null);
   const [runtimeDialog, setRuntimeDialog] = useState(false);
-  const safeUrl = safeOnboardingRepositoryUrl(repoUrl);
+  // When the last verification on the project remotes contract was refused, and
+  // for which source: native coverage must be fetched again after it, a PAT
+  // needs a corrected token.
+  const [denial, setDenial] = useState<{ at: number; source: Source } | null>(null);
+  // Browser sanitization first; the project remotes contract also needs the
+  // sanitized value credential-free and HTTPS before anything uses it.
+  const sanitizedUrl = safeOnboardingRepositoryUrl(repoUrl);
+  const strict = sanitizedUrl ? strictRepositoryUrl(sanitizedUrl) : null;
+  const safeUrl = strict?.error ? "" : sanitizedUrl;
   // Text that is no http(s) URL is refused once typing pauses, not on every keystroke.
   const settledUrl = useDebouncedValue(repoUrl.trim(), 400);
   const origin = safeUrl ? new URL(safeUrl).origin : "";
@@ -630,7 +669,12 @@ export function OnboardingGit({
     { enabled: activeSource === "pat" },
   );
   const forgeLinkLabel = forgeLink.data ? providerLabel(forgeLink.data.provider) : null;
-  const coverage = useRepositoryCoverage({ accountId, repoUrl: safeUrl, refetchOnMount: "always" });
+  const coverage = useRepositoryCoverage({
+    accountId,
+    repoUrl: strict?.url ?? "",
+    refetchOnMount: "always",
+    deniedAt: denial?.at,
+  });
   const coveredKind = !coverage.pending && coverage.integrationId ? coverage.kind : null;
   const coveredIntegrationId = coveredKind ? coverage.integrationId : null;
   const coveredBot = coveredKind === "gitlab_bot" ? coveredIntegrationId : null;
@@ -652,11 +696,46 @@ export function OnboardingGit({
       : `Must be under ${botCoverage}.`;
   const hasBot = integrations.data?.some((i) => i.provider === "gitlab_bot");
   const usableToken = activeSource === "pat" && stagedToken?.origin === origin ? stagedToken : null;
+  // After a PAT denial only a corrected token retries, and only while the saved
+  // Git intent is still this PAT and this URL. Coverage is advisory for a PAT.
+  const patIntentSaved =
+    saved.sources.pat &&
+    saved.draft.source === "pat" &&
+    safeOnboardingRepositoryUrl(saved.draft.repoUrl) === safeUrl;
+  const coverageRefresh = async () => {
+    await Promise.all([
+      integrations.refetch(),
+      utils.projectRemotes.coverage.invalidate({ accountId }),
+      refresh(),
+    ]);
+  };
+  // A failed sync removes the installation from coverage. Keep the retry on
+  // this form, not in the permission notice or the eligible credential.
+  const appSync = trpc.accountGithubApp.refreshCoverage.useMutation({ onSettled: coverageRefresh });
+  const refreshError =
+    appSync.isError &&
+    (!coverage.appRefreshIntegrationId ||
+      coverage.appRefreshIntegrationId === appSync.variables.integrationId)
+      ? appSync.error
+      : null;
+  const installationGone =
+    refreshError?.message === "uninstalled" || trpcErrorCode(refreshError) === "NOT_FOUND";
+  const retryIntegrationId =
+    appSync.isPending || (refreshError && !installationGone)
+      ? appSync.variables?.integrationId
+      : undefined;
+  const refreshIntegrationId =
+    !connectReturn && !installationGone && activeSource === "github" && coveredKind !== "github_app"
+      ? (retryIntegrationId ?? coverage.appRefreshIntegrationId)
+      : undefined;
+  const refreshFailure = requestErrorMessage(refreshError, () =>
+    githubAppRefreshErrorMessage(refreshError?.message ?? ""),
+  );
   const ready =
     activeSource === "pat"
-      ? !!(token.trim() || usableToken)
+      ? !!(token.trim() || usableToken) && (denial?.source !== "pat" || patIntentSaved)
       : activeSource === "github"
-        ? coveredKind === "github_app"
+        ? !appSync.isPending && coveredKind === "github_app"
         : activeSource === "gitlab" && coveredKind === "gitlab_bot";
   const generation = useRef(0);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -675,19 +754,13 @@ export function OnboardingGit({
       onStageToken(null);
   }, [stagedToken, origin, activeSource, onStageToken]);
 
-  const coverageRefresh = async () => {
-    await Promise.all([
-      integrations.refetch(),
-      utils.project.repositoryCoverage.invalidate({ accountId }),
-      refresh(),
-    ]);
-  };
   const githubReturn = outcome?.code ?? params.get("githubApp");
   useEffect(() => {
-    if (githubReturn)
-      void utils.project.repositoryCoverage.invalidate({ accountId }, undefined, {
+    if (githubReturn) {
+      void utils.projectRemotes.coverage.invalidate({ accountId }, undefined, {
         cancelRefetch: false,
       });
+    }
   }, [githubReturn, accountId, utils]);
 
   function draftFor(source: Source | null): OnboardingDraftPatch {
@@ -766,19 +839,32 @@ export function OnboardingGit({
     timer.current = null;
   }
 
-  async function persist(source = activeSource): Promise<boolean> {
+  /**
+   * Flushes the draft; resolves to the revision it saved, or null when refused
+   * or superseded. Continue's flush carries its guard, so an edit made while it
+   * waits behind an earlier save keeps the abandoned draft from being written.
+   */
+  async function persist(source = activeSource, guard?: ActionGuard): Promise<number | null> {
     cancelTimer();
     const started = generation.current;
     const values = { sources: oneSource(source), draft: draftFor(source) };
     attempted.current = JSON.stringify(values);
-    const saved = await save(values, revision);
-    return saved && generation.current === started;
+    const savedRevision = await (guard
+      ? save(values, revision, undefined, guard)
+      : save(values, revision));
+    return savedRevision !== null && generation.current === started ? savedRevision : null;
+  }
+
+  /** One Continue: current while the draft it read is unedited and the form is mounted. */
+  function continueGuard(started: number): ActionGuard {
+    const current = () => generation.current === started;
+    return { current };
   }
 
   async function flushForRedirect(): Promise<boolean> {
     setSaving(true);
     try {
-      return await persist();
+      return (await persist()) !== null;
     } catch (failure) {
       report(failure, "github");
       return false;
@@ -794,6 +880,7 @@ export function OnboardingGit({
   }
 
   function edited(cancelDraft = true) {
+    appSync.reset();
     generation.current += 1;
     if (cancelDraft) {
       cancelTimer();
@@ -853,7 +940,7 @@ export function OnboardingGit({
       }
       if (next !== "github") clearGithubReturn();
       setSelection(next);
-      if (!(await persist(next))) return;
+      if ((await persist(next)) === null) return;
       if (enabled && !connected) setRuntimeDialog(true);
     } catch (failure) {
       if (generation.current === started) report(failure, source);
@@ -868,7 +955,7 @@ export function OnboardingGit({
     setToken("");
     setSaving(true);
     try {
-      if (!(await persist())) return;
+      if ((await persist()) === null) return;
       await save(
         {
           step: "project",
@@ -890,7 +977,7 @@ export function OnboardingGit({
     edited();
     setSaving(true);
     try {
-      if (!(await persist())) return;
+      if ((await persist()) === null) return;
       await save({ step: runtimeId ? "connect" : "runtime" }, revision);
     } catch (failure) {
       report(failure, activeSource);
@@ -899,74 +986,95 @@ export function OnboardingGit({
     }
   }
 
+  /**
+   * Git Continue on the project remotes contract: flush the draft to R, verify
+   * the saved repository against R, then move to Project only from exactly R.
+   */
   async function continueWithRepository() {
-    if (!activeSource || !ready || !safeUrl || probing) return;
+    const source = activeSource;
+    if (!source || !ready || !safeUrl || probing) return;
+    const canonical = strict?.url;
+    if (!canonical) return;
     const started = generation.current;
+    const guard = continueGuard(started);
     setError(null);
     setProbing(true);
-    let probeInFlight = false;
+    let sealed: Awaited<ReturnType<typeof sealGitToken>> | undefined;
+    let flushed: number | null = null;
     try {
-      if (!(await persist()) || generation.current !== started) return;
-      const connection: ConnectionInput =
-        activeSource === "pat"
-          ? { kind: "pat" }
-          : {
-              kind: activeSource === "github" ? "github_app" : "gitlab_bot",
-              integrationId: coveredIntegrationId ?? "",
-            };
-      const sealed =
-        activeSource === "pat"
+      flushed = await persist(source, guard);
+      if (flushed === null || generation.current !== started) return;
+      sealed =
+        source === "pat"
           ? usableToken
             ? { envelope: usableToken.envelope, last4: usableToken.last4 }
             : await sealGitToken(token, safeUrl)
           : undefined;
       if (generation.current !== started) return;
-      probeInFlight = true;
-      await utils.client.project.probeRepository.mutate({
+      requireCurrentAction(guard.current);
+      await utils.client.projectRemotes.probeOnboarding.mutate({
         accountId,
-        repoUrl: safeUrl,
-        gitToken: sealed,
-        connection,
+        repoUrl: canonical,
+        step: "git",
+        revision: flushed,
+        ...(sealed ? { gitToken: sealed } : {}),
       });
-      probeInFlight = false;
       if (generation.current !== started) return;
       if (sealed) {
         onStageToken({ ...sealed, origin });
         setToken("");
       }
       setSaving(true);
-      const saved = await save(
+      const moved = await save(
         {
           step: "project",
-          sources: oneSource(activeSource),
+          sources: oneSource(source),
           draft: {
-            ...draftFor(activeSource),
+            ...draftFor(source),
             connectRepository: true,
             ...(!initialDraft.connectRepository ? { playbookIds: [] } : {}),
           },
         },
         revision,
+        flushed,
+        guard,
       );
-      if (!saved && sealed) onStageToken(null);
+      if (moved === null) {
+        if (sealed) onStageToken(null);
+        void refresh();
+      }
     } catch (failure) {
       if (generation.current !== started) return;
-      void refresh();
-      if (
-        probeInFlight &&
-        failure instanceof TRPCClientError &&
-        (failure as TRPCClientError<AppRouter>).data?.code === "PRECONDITION_FAILED"
-      ) {
+      await refresh();
+      if (generation.current !== started) return;
+      if (isRepositoryRuntimeRequired(failure)) {
         setSelection(null);
         setToken("");
         onStageToken(null);
         try {
-          if (await persist(null)) setRuntimeDialog(true);
+          if ((await persist(null)) !== null) setRuntimeDialog(true);
         } catch (saveFailure) {
-          report(saveFailure, activeSource);
+          report(saveFailure, source);
         }
         return;
       }
-      report(failure, activeSource);
+      const code = trpcErrorCode(failure);
+      const latest = utils.bootstrap.status.getData()?.progress?.revision;
+      // A conflict after newer progress remounts this form on it; one at the
+      // same revision is the server refusing the saved connection.
+      if (code === "CONFLICT" && flushed !== null && latest !== undefined && latest > flushed)
+        return;
+      if (code === "BAD_REQUEST" || code === "CONFLICT") {
+        setDenial({ at: denialTime(), source });
+        if (source === "pat") {
+          // The refused token is never offered again; a corrected one retries.
+          setToken("");
+          onStageToken(null);
+        }
+        void utils.projectRemotes.coverage.invalidate({ accountId, repoUrl: canonical });
+        void utils.directory.listAccountIntegrations.invalidate({ accountId });
+      }
+      report(failure, source);
     } finally {
       if (generation.current === started) {
         setProbing(false);
@@ -1000,6 +1108,7 @@ export function OnboardingGit({
   const urlError =
     (error?.source === "repoUrl" ? error.message : null) ??
     coverageUrlError ??
+    (strict?.error && settledUrl === repoUrl.trim() ? strict.error : null) ??
     (settledUrl && settledUrl === repoUrl.trim()
       ? safeUrl
         ? repositoryUrlError(safeUrl)
@@ -1128,11 +1237,40 @@ export function OnboardingGit({
                         />
                       )
                     ) : row.key === "github" ? (
-                      coverage.pending && params.get("githubApp") !== "connect" ? (
+                      refreshIntegrationId ? (
+                        <div className="flex flex-col items-start gap-2">
+                          {refreshFailure ? (
+                            <p role="alert" className="text-13 text-destructive">
+                              {refreshFailure}
+                            </p>
+                          ) : coverage.appRefreshIntegrationId === refreshIntegrationId &&
+                            coverage.missingAppPermissions ? (
+                            <p role="alert" className="text-13 text-t3">
+                              This GitHub App covers the repository but needs{" "}
+                              {coverage.missingAppPermissions.join(", ")}. Ask the App owner to
+                              request these permissions and the installation owner to approve them
+                              on GitHub. Then refresh the installation here.
+                            </p>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="btn btn-ghost"
+                            disabled={appSync.isPending}
+                            onClick={() => {
+                              appSync.mutate({ integrationId: refreshIntegrationId });
+                            }}
+                          >
+                            <RefreshCw width={14} height={14} />
+                            {refreshError ? "Retry installation refresh" : "Refresh installation"}
+                          </button>
+                        </div>
+                      ) : coverage.pending && !connectReturn ? (
                         <SettingsLoading />
                       ) : (
                         <GithubPanel
                           accountId={accountId}
+                          installationGone={installationGone && activeSource === "github"}
+                          onConnected={appSync.reset}
                           outcome={outcome}
                           expiryStep={expiryStep}
                           coveredIntegrationId={
@@ -1181,9 +1319,19 @@ export function OnboardingGit({
                       </p>
                     ) : null}
                     {row.key !== "pat" && coverageError ? (
-                      <p role="alert" className="text-13 text-destructive">
-                        {coverageError}
-                      </p>
+                      <div className="flex flex-wrap items-center gap-3">
+                        <p role="alert" className="text-13 text-destructive">
+                          {coverageError}
+                        </p>
+                        <button
+                          type="button"
+                          className="btn btn-ghost"
+                          onClick={coverage.retry}
+                          data-testid="onboarding-coverage-retry"
+                        >
+                          Retry
+                        </button>
+                      </div>
                     ) : null}
                   </div>
                 ) : null}

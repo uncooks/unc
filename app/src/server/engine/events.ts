@@ -215,6 +215,7 @@ export function eventToUserSignals(payload: EventPayloadJson): UserSignalTemplat
     case "UserSpawnCoordinator":
     case "ResultAcceptanceRefusalRecorded":
     case "TaskExecutionCommandAccepted":
+    case "GoalBaseProvisionIntent":
       return [];
 
     // Validation passes — refresh the validations slice (plan panel + buttons)
@@ -305,6 +306,7 @@ export function eventToUserSignals(payload: EventPayloadJson): UserSignalTemplat
     case "ForkContextFailed":
     case "GitPushFinished":
     case "GitPushCredentialRenewalRequested":
+    case "GitPushSshPermissionRequested":
     case "RepoFetchDue":
     case "TaskDocumentAttachmentChanged":
     case "DocumentMutationOutcome":

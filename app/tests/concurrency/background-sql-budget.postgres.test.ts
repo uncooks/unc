@@ -1901,10 +1901,8 @@ describePostgres("scheduler pass and background job SQL budgets", () => {
       "deletion-only long statement allowance",
     ).toHaveLength(1);
     const finalCards = queries.filter((q) => q.sql.includes("WITH card_input ("));
-    expect(
-      finalCards,
-      "one repair publication per member plus batched delete markers",
-    ).toHaveLength(n + 1);
+    expect(finalCards, "only batched delete markers for agents with no workspace").toHaveLength(1);
+    expect(queries.filter((q) => /^update "agents" /i.test(q.sql))).toEqual([]);
     expect(
       finalCards.filter((q) => q.transaction === deletion),
       "all delete cursors share the final statement",
@@ -1923,8 +1921,8 @@ describePostgres("scheduler pass and background job SQL budgets", () => {
       ...new Set(witnessProbes.map((q) => must(q.transaction, "cleanup gate transaction"))),
     ];
     // These archived fixtures have one agent and no connected runtime:
-    // gate poll-guardrail cleanup, session handling, agent projection and uploads.
-    expect(witnessProbes, "one witness probe per cleanup gate").toHaveLength(4 * n);
+    // gate poll-guardrail cleanup, workspace inspection and uploads.
+    expect(witnessProbes, "one witness probe per cleanup gate").toHaveLength(3 * n);
     expect(gates, "one transaction per cleanup gate").toHaveLength(witnessProbes.length);
     for (const transaction of gates) {
       const gate = must(byTransaction.get(transaction), "traced cleanup gate");
@@ -2361,6 +2359,11 @@ describePostgres("scheduler pass and background job SQL budgets", () => {
       relatedTaskId: goal.taskId,
       validationEffort: "off",
     });
+    const { fixtureExecution } = await import("../helpers/fixtures");
+    await rig.db
+      .update(agents)
+      .set(await fixtureExecution(rig.db, child.taskId))
+      .where(eq(agents.id, child.coordinator.id));
     // A retired goalie drops the notice; the producer arms its retry effect.
     await rig.db
       .update(agents)

@@ -63,6 +63,13 @@ export interface TaskEntityLockedOwner {
   task: Pick<typeof tasks.$inferSelect, "id" | "projectId" | "cardChangeSeq" | "redNotifiedAt">;
 }
 
+/** Only row ownership, not a snapshot of task fields. Scoped to one mutation callback. */
+const taskEntityMutationTaskLocks = Symbol("TaskEntityMutationTaskLocks");
+export interface TaskEntityMutationTaskLocks {
+  readonly [taskEntityMutationTaskLocks]: true;
+  holds(tx: Tx, taskId: string, projectId?: string): boolean;
+}
+
 export interface TaskEntityMutationFrame {
   taskId: string;
   projectId: string;
@@ -278,10 +285,22 @@ function snapshotOf(
  * and the next part change replaces from a fresh read.
  */
 /** The lazy slices a frame names once its agent patch carries the usage rows. */
-function frameLazySlices(impact: TaskEntityDependencyImpact): readonly TaskEntityLazySlice[] {
-  return impact.lazySlices.includes("agents")
-    ? impact.lazySlices
-    : impact.lazySlices.filter((slice) => slice !== "usage");
+function frameLazySlices(
+  impact: TaskEntityDependencyImpact,
+  sources: readonly TaskEntityDependencySource[],
+  changes: Partial<TaskEntityRecomputeFields>,
+): readonly TaskEntityLazySlice[] {
+  return impact.lazySlices.filter((slice) => {
+    if (slice === "usage") return impact.lazySlices.includes("agents");
+    // taskMeta already covers the warning. Other reducer changes (e.g.
+    // pausing) cannot change which cycle's refusal is visible.
+    if (slice === "rollover")
+      return (
+        !impact.lazySlices.includes("taskMeta") &&
+        (sources.includes("task_effects.rollover") || "phase" in changes || "cycle" in changes)
+      );
+    return true;
+  });
 }
 
 /** A cursor covers changes whose dependency sources are not known here. */
@@ -521,14 +540,17 @@ export class TaskEntityMutationBoundary {
   async mutateInTransaction<T>(
     tx: Tx,
     taskId: string,
-    mutate: (tx: Tx) => Promise<TaskEntitySingleMutation<T>>,
+    mutate: (
+      tx: Tx,
+      taskLocks?: TaskEntityMutationTaskLocks,
+    ) => Promise<TaskEntitySingleMutation<T>>,
     lockedOwner?: TaskEntityLockedOwner,
   ): Promise<TaskEntityMutationCommit<T>> {
     return this.mutateBatchInTransaction(
       tx,
       [taskId],
-      async (ownerTx) => {
-        const mutation = await mutate(ownerTx);
+      async (ownerTx, taskLocks) => {
+        const mutation = await mutate(ownerTx, taskLocks);
         return {
           value: mutation.value,
           targets: [{ taskId, sources: mutation.sources }],
@@ -775,7 +797,7 @@ export class TaskEntityMutationBoundary {
             }
           }
         }
-        const lazySlices = frameLazySlices(impact);
+        const lazySlices = frameLazySlices(impact, sources, entityChanges);
         const actions = impact.actionsChanged ? (["task.actions"] as const) : [];
         installs.push(
           this.#prepareInstall(
@@ -823,7 +845,10 @@ export class TaskEntityMutationBoundary {
   async mutateBatchInTransaction<T>(
     tx: Tx,
     taskIds: Iterable<string>,
-    mutate: (tx: Tx) => Promise<TaskEntityBatchMutation<T>>,
+    mutate: (
+      tx: Tx,
+      taskLocks?: TaskEntityMutationTaskLocks,
+    ) => Promise<TaskEntityBatchMutation<T>>,
     lockedOwners?: readonly TaskEntityLockedOwner[],
   ): Promise<TaskEntityMutationCommit<T>> {
     const orderedTaskIds = sortedTaskIds(taskIds);
@@ -879,7 +904,21 @@ export class TaskEntityMutationBoundary {
         }
       }
 
-      const mutation = await mutate(tx);
+      let activeMutation = true;
+      let mutation: TaskEntityBatchMutation<T>;
+      try {
+        mutation = await mutate(tx, {
+          [taskEntityMutationTaskLocks]: true,
+          holds: (candidateTx, taskId, projectId) =>
+            activeMutation &&
+            candidateTx === tx &&
+            (projectId === undefined
+              ? existingIds.has(taskId)
+              : owners.some((owner) => owner.id === taskId && owner.projectId === projectId)),
+        });
+      } finally {
+        activeMutation = false;
+      }
       const sourcesByTask = new Map<string, Set<TaskEntityDependencySource>>();
       const armDueWork = new Set<string>();
       const committed = new Set<string>();
@@ -941,7 +980,7 @@ export class TaskEntityMutationBoundary {
         })),
       );
       const installs: TaskEntityMutationInstall[] = [];
-      for (const { target, before, impact: initialImpact } of prepared) {
+      for (const { target, before, impact: initialImpact, sources } of prepared) {
         let impact = initialImpact;
         const recomputed = postImages.get(target.taskId) ?? null;
         if (recomputed === null)
@@ -978,7 +1017,7 @@ export class TaskEntityMutationBoundary {
               impact,
               recomputed.agentParts ?? undefined,
             );
-        const lazySlices = frameLazySlices(impact);
+        const lazySlices = frameLazySlices(impact, sources, entityChanges);
         const changed =
           (target.deferred && initialImpact.agentParts.length > 0) ||
           Object.keys(entityChanges).length > 0 ||

@@ -1,12 +1,37 @@
+import type { BehavioralRuntime } from "./behavioral-runtime";
 import { expect } from "@playwright/test";
 import { createHmac, randomUUID } from "node:crypto";
 import type { JsonObject } from "@/lib/json-value";
 import type { FakeGitLabProvider } from "./fake-gitlab";
 
+import type { createTrpcClient } from "./trpc-client";
+
+type Client = ReturnType<typeof createTrpcClient>;
+type Remotes = Client["projectRemotes"];
 interface WebhookClient {
   project: {
-    getWebhookStatus: { query: (input: { id: string }) => Promise<{ isSet: boolean }> };
-    setupWebhook: { mutate: (input: { id: string }) => Promise<object> };
+    get: {
+      query: (input: Parameters<Client["project"]["get"]["query"]>[0]) => Promise<{
+        accountId: string;
+      }>;
+    };
+  };
+  projectRemotes: {
+    get: {
+      query: (input: Parameters<Remotes["get"]["query"]>[0]) => Promise<{
+        remotes: { id: string; repoUrl: string }[];
+      }>;
+    };
+    hookStatus: {
+      query: (input: Parameters<Remotes["hookStatus"]["query"]>[0]) => Promise<{
+        isSet: boolean;
+        registrationPending: boolean;
+        version: string;
+      }>;
+    };
+    registerHook: {
+      mutate: Remotes["registerHook"]["mutate"];
+    };
   };
 }
 
@@ -106,7 +131,7 @@ export function pipelineHook(provider: FakeGitLabProvider, iid = 1): GitLabHook 
         status,
         web_url: `${provider.repoUrl}/-/pipelines/${String(pipeline.id)}`,
       },
-      merge_request: { iid, target_branch: mr.target_branch },
+      merge_request: { iid, id: mr.id, target_project_id: 1, target_branch: mr.target_branch },
       builds: pipeline.jobs.map((job) => ({
         id: job.id,
         name: job.name,
@@ -216,22 +241,38 @@ export function noteHook(
 /** Delivers to the real ingress route. Registration must precede delivery. */
 export function createGitLabWebhooks(options: { provider: FakeGitLabProvider; baseURL: string }) {
   const { provider } = options;
-  let registered: { projectId: string; token: string } | null = null;
+  let registered: { projectId: string; remoteId: string; pathname: string; token: string } | null =
+    null;
 
   async function ensureRegistered(client: WebhookClient, projectId: string) {
-    if (!(await client.project.getWebhookStatus.query({ id: projectId })).isSet) {
-      await client.project.setupWebhook.mutate({ id: projectId });
+    const { accountId } = await client.project.get.query({ id: projectId });
+    const project = { accountId, projectId };
+    const settings = await client.projectRemotes.get.query(project);
+    const remote = settings.remotes.find(({ repoUrl }) => repoUrl === provider.repoUrl);
+    if (!remote) throw new Error("Missing attachment for the fake GitLab repository");
+    const ref = { ...project, remoteId: remote.id };
+    const status = () => client.projectRemotes.hookStatus.query(ref);
+    const initial = await status();
+    if (!initial.isSet && !initial.registrationPending) {
+      await client.projectRemotes.registerHook.mutate({ ...ref, version: initial.version });
     }
-    if (!(await client.project.getWebhookStatus.query({ id: projectId })).isSet) {
-      throw new Error("Project webhook is unset. Check the E2E server's UNC_PUBLIC_URL");
-    }
-    const pathname = `/api/webhooks/${projectId}`;
+    await expect
+      .poll(async () => (await status()).isSet, {
+        timeout: 60_000,
+        message: "Exact GitLab attachment's registered hook",
+      })
+      .toBe(true);
+    return captureRegistration(projectId, remote.id);
+  }
+
+  function captureRegistration(projectId: string, remoteId: string) {
+    const pathname = `/api/webhooks/${encodeURIComponent(projectId)}/${encodeURIComponent(remoteId)}`;
     const hook = provider.registeredWebhook(pathname);
     const secret = hook?.signingToken ?? hook?.token;
     if (!hook || !secret || !Object.values(hook.events).some(Boolean)) {
       throw new Error(`No enabled authenticated fake GitLab webhook for project ${projectId}`);
     }
-    registered = { projectId, token: secret };
+    registered = { projectId, remoteId, pathname, token: secret };
     return { ...registered };
   }
 
@@ -270,6 +311,7 @@ export function createGitLabWebhooks(options: { provider: FakeGitLabProvider; ba
 
   return {
     ensureRegistered,
+    captureRegistration,
     pipelineHook: (iid = 1) => pipelineHook(provider, iid),
     mergeRequestHook: (
       iid = 1,
@@ -288,10 +330,10 @@ export function createGitLabWebhooks(options: { provider: FakeGitLabProvider; ba
             : hook.event === "Note Hook"
               ? "note_events"
               : "push_events";
-      if (!provider.registeredWebhook(`/api/webhooks/${registered.projectId}`)?.events[event])
+      if (!provider.registeredWebhook(registered.pathname)?.events[event])
         throw new Error(`Fake GitLab webhook subscription is disabled: ${hook.event}`);
       return send({
-        url: `${options.baseURL.replace(/\/$/, "")}/api/webhooks/${registered.projectId}`,
+        url: `${options.baseURL.replace(/\/$/, "")}${registered.pathname}`,
         token: registered.token,
         event: hook.event,
         uuid: randomUUID(),
@@ -300,4 +342,48 @@ export function createGitLabWebhooks(options: { provider: FakeGitLabProvider; ba
     },
     replay: (delivery: GitLabDelivery) => send(delivery),
   };
+}
+
+export async function connectNativeForgeAutomation(
+  {
+    client,
+    projectId,
+    workflowId,
+  }: Pick<BehavioralRuntime["seeded"], "client" | "projectId" | "workflowId">,
+  runtimeId: string,
+  runAsUserId: string,
+) {
+  const code = await client.workflow.get.query({ projectId, id: workflowId });
+  if (!code) throw new Error("Missing native code workflow");
+  const conversation = await client.workflow.create.mutate({
+    projectId,
+    name: "Native-forge-conversation",
+    coordinatorRoleId: code.coordinatorRoleId,
+    roleIds: [],
+    isCollabWorkflow: true,
+  });
+  const { accountId } = await client.project.get.query({ id: projectId });
+  const project = { accountId, projectId };
+  const remoteId = (await client.projectRemotes.get.query(project)).defaultRemoteId;
+  if (!remoteId) throw new Error("Missing native forge attachment");
+  const ref = { ...project, remoteId };
+  const { status } = await client.projectRemotes.forgeAutomation.query(ref);
+  if (!conversation || !status.authorityVersion)
+    throw new Error("Missing native forge prerequisites");
+  await client.projectRemotes.connectForgeAutomation.mutate({
+    ...ref,
+    expectedEpoch: status.epoch,
+    expectedAuthorityVersion: status.authorityVersion,
+    runtimeId,
+    implementWorkflowId: workflowId,
+    converseWorkflowId: conversation.id,
+    runAsUserId,
+  });
+  const connections = await client.loop.listConnections.query({
+    projectId,
+    authorityKind: "gitlab_repository",
+  });
+  const connection = connections.find((item) => item.key === status.connectionKey);
+  if (!connection) throw new Error("Missing pinned native forge connection");
+  return connection.authorityConfig;
 }

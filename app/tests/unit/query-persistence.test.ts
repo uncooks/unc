@@ -50,6 +50,13 @@ describe("isNonPersistedQuery", () => {
     ).toBe(true);
   });
 
+  it("keeps repository setup and coverage reads out of the persisted cache", () => {
+    expect(isNonPersistedQuery(key("projectRemotes.get", { projectId: "p" }))).toBe(true);
+    expect(isNonPersistedQuery(key("projectRemotes.coverage", { repoUrl: "https://x/y" }))).toBe(
+      true,
+    );
+  });
+
   it("keeps shell queries in kv and memberships in the entity checkpoint", () => {
     expect(isNonPersistedQuery(key("task.list"))).toBe(true);
     expect(isNonPersistedQuery(key("task.listDone"))).toBe(true);
@@ -73,6 +80,9 @@ describe("isNonPersistedQuery", () => {
       "task.documentsSlice",
       "task.getValidationTarget",
       "task.projectSetupSlice",
+      "task.repositorySetup",
+      "project.listRepoFiles",
+      "project.checkBranchExists",
       "task.childrenSlice",
     ]) {
       expect(isNonPersistedQuery(key(path, { taskId: "t-1" }))).toBe(true);

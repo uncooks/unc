@@ -19,7 +19,11 @@ import { withProviderEffectDispatch } from "./provider-dispatch";
  * One generic effect sweep. Production registration is only an optimization;
  * database leases remain the multi-instance correctness boundary.
  */
-import type { SpawnFailureMarker } from "@/server/engine/agent-execution-repo";
+import {
+  invalidationProgress,
+  type SpawnFailureMarker,
+} from "@/server/engine/agent-execution-repo";
+import type { Tx } from "@/server/task-state/tx";
 import { reportPublicFailure } from "@/server/public-error";
 import type { TaskEffectKind } from "@/lib/task-state/effects";
 import type { AppDb } from "@/server/db/client";
@@ -39,6 +43,8 @@ import {
   failEffect,
   deferEffectForRuntime,
   killEffect,
+  lockActiveEffectLeaseForCommit,
+  type LeaseMutationResult,
   markAmbiguous,
   markDispatched,
   requiresRuntimeOwnerReconciliation,
@@ -52,6 +58,7 @@ import {
 } from "./routing";
 import {
   recheckEffectExecution,
+  recheckRuntimeSpawnBeforeDispatch,
   runtimeEffectExecutionPaused,
   type EffectExecutionFenceFailure,
 } from "./pre-execution";
@@ -74,6 +81,7 @@ import { settlementSources, settleEffectOwnerMutation } from "./settlement";
 import { noteEffectWaiting } from "@/server/logging/effect-waiting";
 
 export interface RunEffectSweepDependencies {
+  workspaceDeletion?: import("@/server/engine/workspace-deletion").InvalidationOwner;
   claimedEffects?: readonly ClaimedTaskEffect[];
   lane?: ClaimEffectsOptions["lane"];
   runtimeId?: string;
@@ -208,6 +216,34 @@ async function settleRuntimeInput(
   return entitySettlement.value.outcome === "applied" ? "applied" : "lost_lease";
 }
 
+function settleDispatchFailure(
+  db: AppDb,
+  effect: TaskEffectRow,
+  leaseToken: string,
+  settle: (tx: Tx) => Promise<LeaseMutationResult>,
+) {
+  return settleEffectOwnerMutation(db, effect, async (tx) => {
+    if (
+      effect.effectKind === "runtime_stop" &&
+      typeof effect.payload === "object" &&
+      effect.payload !== null &&
+      "executionInvalidationCleanup" in effect.payload
+    ) {
+      // ActiveAgents can join a new stop address while the predecessor ACK is
+      // in flight. Hold the lease row through settlement: the old command's
+      // failure says nothing about the unsent witnessed command.
+      const current = await lockActiveEffectLeaseForCommit(tx, { id: effect.id, leaseToken });
+      if (current.outcome === "lost_lease") return current;
+      if (
+        invalidationProgress(current.effect)?.witness?.eventId !==
+        invalidationProgress(effect)?.witness?.eventId
+      )
+        return deferEffectForRuntime(tx, { effect: current.effect, leaseToken });
+    }
+    return settle(tx);
+  });
+}
+
 async function recordFailure(
   db: AppDb,
   effect: TaskEffectRow,
@@ -223,7 +259,7 @@ async function recordFailure(
     effectKind: effect.effectKind,
     error: sanitizeEffectDiagnostic(error),
   });
-  return settleEffectOwnerMutation(db, effect, (tx) =>
+  return settleDispatchFailure(db, effect, leaseToken, (tx) =>
     failEffect(tx, {
       effect,
       leaseToken,
@@ -358,7 +394,15 @@ export async function runEffectSweep(
     const witness = createSendWitness();
     let handlerEntered = false;
     try {
-      if (await runtimeEffectExecutionPaused(db, claimed)) {
+      const startFence =
+        fence === undefined && claimed.effectKind === "runtime_spawn"
+          ? await recheckRuntimeSpawnBeforeDispatch(db, claimed)
+          : undefined;
+      if (
+        startFence
+          ? startFence.outcome === "paused"
+          : await runtimeEffectExecutionPaused(db, claimed)
+      ) {
         const settled =
           claimed.dispatchedAt === null
             ? await settleEffectOwnerMutation(db, claimed, (tx) =>
@@ -379,7 +423,7 @@ export async function runEffectSweep(
         return;
       }
       if (fence === undefined) {
-        const executionFence = await recheckEffectExecution(db, claimed);
+        const executionFence = startFence ?? (await recheckEffectExecution(db, claimed));
         if (executionFence.outcome === "rejected") {
           await rejectExecution(claimed, executionFence);
           return;
@@ -409,6 +453,7 @@ export async function runEffectSweep(
           db,
           now,
           sendWitness: witness,
+          workspaceDeletion: deps.workspaceDeletion,
           recordEffectSnapshot(effect) {
             routedEffect = effect;
           },
@@ -470,7 +515,7 @@ export async function runEffectSweep(
                 lastError: sanitizeEffectDiagnostic(routed.detail.summary),
                 detail: routed.detail,
               })
-            : await settleEffectOwnerMutation(db, routedEffect, (tx) =>
+            : await settleDispatchFailure(db, routedEffect, claimed.leaseToken, (tx) =>
                 markAmbiguous(tx, ref, routed.detail),
               );
         if (settlementApplied(ambiguous)) {
@@ -565,7 +610,7 @@ export async function runEffectSweep(
             routed.reason,
           );
         } else {
-          killed = await settleEffectOwnerMutation(db, routedEffect, (tx) =>
+          killed = await settleDispatchFailure(db, routedEffect, claimed.leaseToken, (tx) =>
             killEffect(tx, ref, routed.error, routed.chatFailure),
           );
         }

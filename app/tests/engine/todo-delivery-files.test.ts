@@ -1,3 +1,4 @@
+import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { storeTestBlob } from "../helpers/upload-storage";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,7 +12,6 @@ import {
   uploads,
   projectLinks,
 } from "@/server/db/schema";
-import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import {
   formatAnswerLine,
   formatAssignmentFinishedLine,

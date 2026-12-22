@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use unc_runtime::wire::{validate_signal_envelope, SignalEnvelope, WireSignal};
 
 const EXPECTED_VARIANTS: &[&str] = &[
@@ -52,6 +52,7 @@ const EXPECTED_VARIANTS: &[&str] = &[
     "PlaywrightSessionsChanged",
     "InputDeliveryDropped",
     "GitPushCredentialRenewalRequested",
+    "GitPushSshPermissionRequested",
     "PrePushHookStarted",
     "GitPushFinished",
 ];
@@ -121,6 +122,7 @@ fn variant_name(signal: &WireSignal) -> &'static str {
         WireSignal::PlaywrightSessionsChanged { .. } => "PlaywrightSessionsChanged",
         WireSignal::InputDeliveryDropped { .. } => "InputDeliveryDropped",
         WireSignal::GitPushCredentialRenewalRequested { .. } => "GitPushCredentialRenewalRequested",
+        WireSignal::GitPushSshPermissionRequested(_) => "GitPushSshPermissionRequested",
         WireSignal::PrePushHookStarted { .. } => "PrePushHookStarted",
         WireSignal::GitPushFinished { .. } => "GitPushFinished",
     }
@@ -785,9 +787,11 @@ fn provider_operation_name(op: &unc_runtime::types::ProviderOperation) -> &'stat
         ListOpenPullRequestsByHead { .. } => "listOpenPullRequestsByHead",
         GetPullRequestTarget { .. } => "getPullRequestTarget",
         BranchRules { .. } => "branch_rules",
-        Probe => "probe",
+        Probe { .. } => "probe",
         ValidateCredentials { .. } => "validateCredentials",
+        VerifyGitPatRepository { .. } => "verifyGitPatRepository",
         CheckBranch { .. } => "checkBranch",
+        CheckStartBranch { .. } => "checkStartBranch",
         PushBranch { .. } => "pushBranch",
         RegisterWebhook { .. } => "registerWebhook",
         FindWebhookRegistration { .. } => "findWebhookRegistration",
@@ -812,6 +816,76 @@ fn provider_operation_name(op: &unc_runtime::types::ProviderOperation) -> &'stat
         GitlabProjectLookup { .. } => "gitlabProjectLookup",
         CheckUserPushAccess { .. } => "checkUserPushAccess",
         RequestReviewers { .. } => "request_reviewers",
+    }
+}
+
+fn assert_provider_authority_fixtures(name: &str, command: &Value, acks: &[Value]) {
+    let assert_ack = |result: Value| {
+        assert!(
+            acks.iter().any(|ack| ack["result"] == result),
+            "{name} is missing the ACK result {result}"
+        );
+    };
+    let observation = |repo_id: &str| {
+        json!({
+            "gitProvider": command["provider"],
+            "repoUrl": command["repoUrl"],
+            "repoId": repo_id,
+        })
+    };
+    let op = &command["op"];
+    match name {
+        "registerWebhook" | "findWebhookRegistration" | "updateWebhookEvents" | "deleteWebhook" => {
+            assert_eq!(op["expectedRepositoryId"], "8");
+            let callback = if name == "deleteWebhook" {
+                "url"
+            } else {
+                "webhookUrl"
+            };
+            assert_eq!(op[callback], "https://control.example/webhook");
+            if name == "registerWebhook" {
+                assert_ack(json!({"ok":false,"error":{
+                    "class":"deadline","message":"provider operation deadline exceeded","unsent":true
+                }}));
+            } else if name == "deleteWebhook" {
+                assert_ack(json!({"ok":false,"error":{
+                    "class":"invalid","message":"HOOK_CALLBACK_MISMATCH","unsent":true
+                }}));
+            }
+        }
+        "probe" => {
+            assert_eq!(op["expectedRepositoryId"], "17");
+            let mut proof = observation("17");
+            proof["defaultBranch"] = json!("main");
+            assert_ack(json!({"ok":true,"value":proof}));
+            assert_ack(json!({"ok":true,"value":{
+                "denied":"repository_identity_mismatch","repositoryObservation":observation("18")
+            }}));
+        }
+        "verifyGitPatRepository" => {
+            let denied = if command["provider"] == "gitlab" {
+                "repository_identity_mismatch"
+            } else {
+                "write_denied"
+            };
+            assert_ack(json!({"ok":true,"value":{
+                "denied":denied,"repositoryObservation":observation("18")
+            }}));
+        }
+        "gitlabBotCoverage" => {
+            assert_eq!(op["includeEvidence"], true);
+            let observations = json!([{
+                "gitProvider":"gitlab","repoUrl":"https://gitlab.example/Team/Platform","repoId":"91"
+            }]);
+            assert_eq!(
+                acks[0]["result"]["value"]["repositoryObservations"],
+                observations
+            );
+            assert_ack(json!({"ok":true,"value":{
+                "denied":"transient","repositoryObservations":observations
+            }}));
+        }
+        _ => {}
     }
 }
 
@@ -843,9 +917,36 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
     )
     .unwrap();
     let mut operations = std::collections::BTreeSet::new();
+    let mut verification_providers = std::collections::BTreeSet::new();
     let mut error_classes = std::collections::BTreeSet::new();
+    let plaintext = |name| {
+        vectors["envelopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|vector| vector["name"] == name)
+            .unwrap()["plaintext"]
+            .as_str()
+            .unwrap()
+    };
+    let assert_gitlab_credentials =
+        |owner: unc_runtime::types::VerifiedRepoOwner,
+         token: unc_runtime::kbs::SecretString,
+         probe: Option<unc_runtime::types::RepoProbeCredential>| {
+            assert_eq!(owner.provider, unc_runtime::types::GitProviderKind::Gitlab);
+            assert_eq!(owner.forge_origin, "https://gitlab.example");
+            assert_eq!(owner.repository_id, "91");
+            assert_eq!(token.as_str(), plaintext("gitlab-user-write"));
+            let probe = probe.expect("separate project read credential");
+            assert_eq!(
+                probe.auth_scheme,
+                unc_runtime::types::GitAuthScheme::GitlabPrivateToken
+            );
+            assert_eq!(probe.git_token.as_str(), plaintext("gitlab-project-probe"));
+        };
     let mut renewal_count = 0;
     let mut refusal_count = 0;
+    let mut permission_count = 0;
     let mut refresh_count = 0;
     let mut update_count = 0;
     for case in cases {
@@ -879,10 +980,12 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
         match command {
             Command::PrepareRepo {
                 repo_url,
+                verified_owner,
                 git_token,
                 auth_scheme,
             } => {
                 assert_eq!(repo_url, "https://github.com/owner/repo");
+                assert_eq!(verified_owner.repository_id, "17");
                 assert!(!git_token.is_empty());
                 assert_eq!(
                     auth_scheme,
@@ -891,17 +994,49 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                 assert!(acks[0].get("result").is_none());
             }
             Command::GitPush {
+                pinned,
                 agent_id,
                 repo_url,
+                verified_owner,
+                git_token,
+                auth_scheme,
+                probe_credential,
                 branch,
                 push_id,
                 expected_remote_head_sha,
                 already_landed_proof_sha,
                 ..
+            } => {
+                assert_eq!(agent_id.to_string(), "1");
+                assert_eq!(branch, "feature/x");
+                assert_eq!(push_id, "explicit-lease");
+                assert_eq!(expected_remote_head_sha, Some("a".repeat(40)));
+                assert_eq!(already_landed_proof_sha, None);
+                assert_eq!(acks[0]["result"]["started"], true);
+                if case["name"] == "git-push-explicit-lease" {
+                    assert_eq!(pinned.unwrap().source_sha, Some("c".repeat(40)));
+                }
+                if case["name"] == "gitlab-oauth-push" {
+                    assert_eq!(repo_url, "https://gitlab.example/team/repo");
+                    assert_eq!(
+                        auth_scheme,
+                        Some(unc_runtime::types::GitAuthScheme::GitlabOauth)
+                    );
+                    assert_gitlab_credentials(verified_owner, git_token, probe_credential);
+                } else {
+                    assert_eq!(repo_url, "https://github.com/owner/repo");
+                    assert_eq!(verified_owner.repository_id, "17");
+                    assert!(probe_credential.is_none());
+                }
             }
-            | Command::GitPushSsh {
+            Command::GitPushSsh {
                 agent_id,
                 repo_url,
+                verified_owner,
+                task_id,
+                worktree_path,
+                expected_execution_generation,
+                expected_spawn_incarnation_id,
                 branch,
                 push_id,
                 expected_remote_head_sha,
@@ -910,6 +1045,14 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
             } => {
                 assert_eq!(agent_id.to_string(), "1");
                 assert_eq!(repo_url, "https://github.com/owner/repo");
+                assert_eq!(verified_owner.repository_id, "17");
+                assert_eq!(task_id, "9");
+                assert_eq!(worktree_path, "/runtime/repos/worktrees/opaque-bucket/1");
+                assert_eq!(expected_execution_generation, 7);
+                assert_eq!(
+                    expected_spawn_incarnation_id.to_string(),
+                    "00000000-0000-4000-8000-00000000c005"
+                );
                 assert_eq!(branch, "feature/x");
                 assert_eq!(push_id, "explicit-lease");
                 assert_eq!(expected_remote_head_sha, Some("a".repeat(40)));
@@ -921,6 +1064,21 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                 assert_eq!(agent_id.to_string(), "1");
                 assert_eq!(push_id, "push-credential-renewal");
                 assert_eq!(acks[0]["result"]["running"], false);
+            }
+            Command::SetGitPushSshPermission {
+                push_id,
+                permission_id,
+                allowed,
+            } => {
+                permission_count += 1;
+                let request = corpus()
+                    .into_iter()
+                    .find(|entry| entry["signal"]["type"] == "GitPushSshPermissionRequested")
+                    .expect("SSH permission signal fixture");
+                assert_eq!(request["signal"]["pushId"], push_id);
+                assert_eq!(request["signal"]["permissionId"], permission_id.to_string());
+                assert!(allowed);
+                assert!(acks[0].get("result").is_none());
             }
             Command::RefuseGitPushCredentialRenewal {
                 push_id,
@@ -940,7 +1098,9 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                 push_id,
                 renewal_id,
                 repo_url,
+                verified_owner,
                 git_token,
+                probe_credential,
                 auth_scheme,
                 credential_expires_at,
             } => {
@@ -950,20 +1110,138 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                     renewal_id.to_string(),
                     "00000000-0000-4000-8000-00000000c004"
                 );
-                assert_eq!(repo_url, "https://github.com/owner/repo");
-                assert!(!git_token.is_empty());
-                assert_eq!(auth_scheme, unc_runtime::types::GitAuthScheme::GithubToken);
+                if case["name"] == "renew-gitlab-oauth-credential" {
+                    assert_eq!(repo_url, "https://gitlab.example/team/repo");
+                    assert_eq!(auth_scheme, unc_runtime::types::GitAuthScheme::GitlabOauth);
+                    assert_gitlab_credentials(verified_owner, git_token, probe_credential);
+                } else {
+                    assert_eq!(repo_url, "https://github.com/owner/repo");
+                    assert_eq!(verified_owner.repository_id, "17");
+                    assert!(!git_token.is_empty());
+                    assert!(probe_credential.is_none());
+                    assert_eq!(auth_scheme, unc_runtime::types::GitAuthScheme::GithubToken);
+                }
                 assert_eq!(credential_expires_at, None);
                 assert!(acks[0].get("result").is_none());
             }
             Command::ProviderOp {
                 op,
                 token,
+                existence_token,
                 deadline_ms,
                 ..
             } => {
                 let name = provider_operation_name(&op);
-                assert!(operations.insert(name), "duplicate {name}");
+                assert_provider_authority_fixtures(name, &case["message"]["command"], acks);
+                let new_operation = operations.insert(name);
+                if name == "verifyGitPatRepository" {
+                    let provider = case["message"]["command"]["provider"].as_str().unwrap();
+                    assert!(verification_providers.insert(provider.to_owned()));
+                    let expected_id = &case["message"]["command"]["op"]["expectedRepositoryId"];
+                    let success = &acks[0]["result"]["value"];
+                    assert_eq!(success["gitProvider"], provider);
+                    assert_eq!(success["repoId"], "17");
+                    assert_eq!(success["owner"]["userId"], "42");
+                    if provider == "gitlab" {
+                        assert_eq!(expected_id, "17");
+                        assert_eq!(success["expiresAt"], "2030-01-01T00:00:00Z");
+                        assert_eq!(success["membershipExpiresAt"], "2029-12-01T00:00:00Z");
+                    } else {
+                        assert!(case["message"]["command"]["op"]
+                            .get("expectedRepositoryId")
+                            .is_none());
+                        assert!(success["expiresAt"].is_null());
+                        assert_eq!(success.get("membershipExpiresAt"), Some(&Value::Null));
+                    }
+                    let membership_denials: Vec<_> = acks
+                        .iter()
+                        .map(|ack| &ack["result"]["value"])
+                        .filter(|value| value["denied"] == "membership_expired")
+                        .collect();
+                    if provider == "gitlab" {
+                        assert_eq!(
+                            membership_denials,
+                            vec![&serde_json::json!({
+                                "denied":"membership_expired","repoId":"17",
+                                "membershipExpiresAt":"2020-12-01T00:00:00Z",
+                                "repositoryObservation": {
+                                    "gitProvider":"gitlab",
+                                    "repoId":"17",
+                                    "repoUrl":"https://gitlab.example/team/repo",
+                                },
+                            })]
+                        );
+                    } else {
+                        assert!(membership_denials.is_empty());
+                    }
+                    let denied = acks
+                        .iter()
+                        .filter_map(|ack| ack["result"]["value"]["denied"].as_str())
+                        .filter(|denied| *denied != "membership_expired")
+                        .collect::<std::collections::BTreeSet<_>>();
+                    assert_eq!(
+                        denied,
+                        std::collections::BTreeSet::from([
+                            "credential_rejected",
+                            "repository_identity_mismatch",
+                            "write_denied",
+                            "public_write_unverified",
+                            "unverified",
+                            "transient",
+                        ])
+                    );
+                } else {
+                    assert!(new_operation, "duplicate {name}");
+                }
+                if matches!(name, "checkBranch" | "pushBranch" | "listRepoFiles") {
+                    assert_eq!(
+                        case["message"]["command"]["op"]["expectedRepositoryId"],
+                        "17"
+                    );
+                }
+                if name == "checkStartBranch" {
+                    let operation = &case["message"]["command"]["op"];
+                    assert_eq!(operation["expectedRepositoryId"], "17");
+                    assert_eq!(operation["credentialMode"], "split");
+                    assert!(!existence_token
+                        .expect("sealed existence credential")
+                        .is_empty());
+                    let mixed = &acks[1]["result"]["value"];
+                    assert_eq!(mixed["signing"]["value"]["credentialRejected"], true);
+                    assert_eq!(mixed["existence"]["error"]["httpStatus"], 403);
+                } else {
+                    assert!(existence_token.is_none());
+                }
+                if name == "pushBranch" {
+                    assert_eq!(
+                        case["message"]["command"]["op"]["baseShaOrRef"],
+                        "refs/heads/main"
+                    );
+                }
+                if matches!(
+                    name,
+                    "registerWebhook"
+                        | "findWebhookRegistration"
+                        | "updateWebhookEvents"
+                        | "deleteWebhook"
+                ) {
+                    let wire = &case["message"]["command"]["op"];
+                    assert_eq!(wire["expectedRepositoryId"], "8");
+                    if name == "registerWebhook" {
+                        assert!(acks.iter().any(|ack| {
+                            let error = &ack["result"]["error"];
+                            error["class"] == "deadline" && error["unsent"] == true
+                        }));
+                    } else if name == "deleteWebhook" {
+                        assert_eq!(wire["url"], "https://control.example/webhook");
+                        assert!(acks.iter().any(|ack| {
+                            let error = &ack["result"]["error"];
+                            error["class"] == "invalid"
+                                && error["message"] == "HOOK_CALLBACK_MISMATCH"
+                                && error["unsent"] == true
+                        }));
+                    }
+                }
                 if matches!(
                     name,
                     "findPullRequests"
@@ -1139,7 +1417,9 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
             "branch_rules",
             "probe",
             "validateCredentials",
+            "verifyGitPatRepository",
             "checkBranch",
+            "checkStartBranch",
             "pushBranch",
             "registerWebhook",
             "findWebhookRegistration",
@@ -1182,6 +1462,10 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
         ])
     );
     assert_eq!(
+        verification_providers,
+        std::collections::BTreeSet::from(["github".to_owned(), "gitlab".to_owned()])
+    );
+    assert_eq!(
         error_classes,
         std::collections::BTreeSet::from(
             [
@@ -1189,6 +1473,7 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                 "unauthorized",
                 "forbidden",
                 "repository_identity_mismatch",
+                "create_refused",
                 "merge_refused",
                 "merge_raced",
                 "merge_target_changed",
@@ -1203,8 +1488,9 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
             .map(str::to_string)
         )
     );
-    assert_eq!(renewal_count, 1);
+    assert_eq!(renewal_count, 2);
     assert_eq!(refusal_count, 1);
+    assert_eq!(permission_count, 1);
     assert_eq!(refresh_count, 1);
     assert_eq!(update_count, 2);
 }

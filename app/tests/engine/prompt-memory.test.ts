@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { expect, it, describe, beforeEach } from "vitest";
@@ -166,10 +167,12 @@ describe("memory-disabled-prompt", () => {
       id: linkedId,
       accountId: s.accountId,
       slug,
-      repoUrl: `https://x/${slug}`,
-      defaultBranch: "main",
-      gitProvider: "github",
     });
+    await attachFixtureRepository(
+      db,
+      { accountId: s.accountId, projectId: linkedId },
+      { repoUrl: `https://github.com/x/${slug}`, defaultBranch: "main", forgeRepoId: "123" },
+    );
     await seedProjectGitToken(db, { accountId: s.accountId, projectId: linkedId, plaintext: "t" });
     await db.insert(projectLinks).values({
       id: ulid(),
@@ -599,8 +602,9 @@ describe("projected-memory-context", () => {
       const s = await scaffoldTask(db, { withWorker: false });
       await db
         .update(projects)
-        .set({ description: "HOST DESCRIPTION", defaultBranch: "host-main" })
+        .set({ description: "HOST DESCRIPTION" })
         .where(eq(projects.id, s.projectId));
+      await db.update(tasks).set({ baseBranch: "host-main" }).where(eq(tasks.id, s.taskId));
       const targetId = ulid(),
         linkedId = ulid();
       await db.insert(projects).values([
@@ -609,20 +613,24 @@ describe("projected-memory-context", () => {
           accountId: s.accountId,
           slug: "be",
           description: "TARGET DESCRIPTION",
-          repoUrl: "https://x/be",
-          defaultBranch: "target-main",
-          gitProvider: "github",
         },
         {
           id: linkedId,
           accountId: s.accountId,
           slug: "billing",
           description: "BILLING DESCRIPTION",
-          repoUrl: "https://x/billing",
-          defaultBranch: "main",
-          gitProvider: "github",
         },
       ]);
+      await attachFixtureRepository(
+        db,
+        { accountId: s.accountId, projectId: targetId },
+        { repoUrl: "https://github.com/x/be", defaultBranch: "target-main", forgeRepoId: "123" },
+      );
+      await attachFixtureRepository(
+        db,
+        { accountId: s.accountId, projectId: linkedId },
+        { repoUrl: "https://github.com/x/billing", defaultBranch: "main", forgeRepoId: "123" },
+      );
       await seedProjectGitToken(db, {
         accountId: s.accountId,
         projectId: targetId,
@@ -770,10 +778,12 @@ describe("projected-memory-context", () => {
         accountId: s.accountId,
         slug: "linked",
         description: "LINKED DESCRIPTION",
-        repoUrl: "https://x/linked",
-        defaultBranch: "main",
-        gitProvider: "github",
       });
+      await attachFixtureRepository(
+        db,
+        { accountId: s.accountId, projectId: linkedId },
+        { repoUrl: "https://github.com/x/linked", defaultBranch: "main", forgeRepoId: "123" },
+      );
       await seedProjectGitToken(db, {
         accountId: s.accountId,
         projectId: linkedId,
@@ -883,10 +893,12 @@ describe("validator-memory-audience", () => {
           id: projectId,
           slug: "proj",
           accountId,
-          repoUrl: "https://x/y",
-          defaultBranch: "main",
-          gitProvider: "github",
         });
+        await attachFixtureRepository(
+          db,
+          { accountId: accountId, projectId: projectId },
+          { repoUrl: "https://github.com/x/y", defaultBranch: "main", forgeRepoId: "123" },
+        );
         await seedProjectGitToken(db, {
           accountId: accountId,
           projectId: projectId,

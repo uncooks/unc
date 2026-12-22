@@ -33,6 +33,12 @@ export interface BehavioralRuntime {
   /** Test-transport gate: ProviderOps stay live while new spawns wait for scripts. */
   holdRoutedSpawns: () => void;
   releaseRoutedSpawns: () => void;
+  /**
+   * Agent ids, in arrival order, whose SpawnAgent reached the test transport
+   * under `bindAgentPrograms`. The control plane sends one only after its
+   * dispatch authority check, so an id here is a start past that check.
+   */
+  transportSpawns: () => readonly string[];
   crashRuntime: () => Promise<void>;
   shutdownRuntime: () => Promise<void>;
   restartRuntime: () => Promise<void>;
@@ -58,6 +64,7 @@ export interface BehavioralRuntime {
   boot: (hooks?: {
     beforeConnect?: (runtimeId: string) => Promise<void>;
     afterConnect?: (runtimeId: string) => Promise<void>;
+    deferNavigation?: true;
   }) => Promise<void>;
   /** Open the task, or the project when the scenario seeded no task. */
   navigate: (task?: BehavioralTask) => Promise<void>;
@@ -89,6 +96,8 @@ export async function withBehavioralRuntime(
     adapters?: readonly ("opencode" | "claude")[];
     runtimeWsProxy?: boolean;
     providerBridge?: boolean;
+    beforePushReport?: (pushId: string) => Promise<void>;
+    beforeGitPush?: (commandId: string) => Promise<void>;
     bindAgentPrograms?: boolean;
     allowPrivateUpstreams?: boolean;
     upstreamCaBundle?: string;
@@ -130,7 +139,7 @@ export async function withBehavioralRuntime(
     if (options.fakeGitLab)
       provider = await startFakeGitLabProvider({
         additionalPushTokens: options.providerBridge
-          ? ["forge-fixture-token-not-a-credential"]
+          ? ["e2e-fixture-token-not-a-credential", "e2e-github-writer-token"]
           : [],
       });
     for (let index = 0; index < (options.extraFakeGitLab ?? 0); index++)
@@ -143,6 +152,7 @@ export async function withBehavioralRuntime(
     };
     const taskPrograms = new Map<string, string>();
     let routedSpawnsHeld = false;
+    const transportSpawns: string[] = [];
     const programmedBranch = (handle: string, owner?: BehavioralTask) => {
       const target = requireTask(owner);
       if (handle.toLowerCase() === "coordinator") {
@@ -169,7 +179,7 @@ export async function withBehavioralRuntime(
       if (!runtime) throw new Error("Runtime has not booted");
       return runtime;
     };
-    const waitForConnection = async (connected: boolean) => {
+    const waitForConnection = async (connected: boolean, startingGitLab = false) => {
       const id = requireRuntime().runtimeId;
       await expect
         .poll(
@@ -183,13 +193,13 @@ export async function withBehavioralRuntime(
       // A connected socket takes commands only once its ready snapshot is applied.
       await expect
         .poll(
-          async () =>
-            (
-              await seeded.client.e2e.runtimeRoutingSession.query({
-                projectId: seeded.projectId,
-                runtimeId: id,
-              })
-            ).ready,
+          async () => {
+            const session = await seeded.client.e2e.runtimeRoutingSession.query({
+              projectId: seeded.projectId,
+              runtimeId: id,
+            });
+            return session.ready && (!startingGitLab || session.hookDispatchReady);
+          },
           { timeout: 40_000 },
         )
         .toBe(true);
@@ -210,6 +220,7 @@ export async function withBehavioralRuntime(
       releaseRoutedSpawns: () => {
         routedSpawnsHeld = false;
       },
+      transportSpawns: () => [...transportSpawns],
       crashRuntime: async () => {
         await requireRuntime().crash();
         await waitForConnection(false);
@@ -276,10 +287,7 @@ export async function withBehavioralRuntime(
           name: `Behavioral ${unique}`,
           accountId: seeded.user.accountId,
         });
-        if (hooks?.beforeConnect) {
-          await navigate();
-          await hooks.beforeConnect(created.id);
-        }
+        await hooks?.beforeConnect?.(created.id);
         await installScriptedOpencode(binDir);
         if (options.adapters?.includes("claude")) await installScriptedClaude(binDir);
         if (options.runtimeWsProxy) {
@@ -297,8 +305,11 @@ export async function withBehavioralRuntime(
           }
           providerBridge = await startRuntimeProviderBridge(upstream.href, githubGitProxy, {
             scriptGithub: options.providerBridge === true,
+            beforePushReport: options.beforePushReport,
+            beforeGitPush: options.beforeGitPush,
             beforeForward: async ({ command }) => {
               if (!options.bindAgentPrograms || command.type !== "SpawnAgent") return;
+              transportSpawns.push(command.agentId);
               // Admission may precede script registration. Hold only the test
               // transport's spawn; runtime presence and ProviderOps remain real.
               let binding: string | undefined;
@@ -357,12 +368,11 @@ export async function withBehavioralRuntime(
           scenarioUser: seeded.user.userHandle,
           startedAt,
         });
-        await waitForConnection(true);
-        if (hooks?.afterConnect) {
-          await navigate();
-          await hooks.afterConnect(created.id);
-        }
-        await navigate();
+        const startsWithHookSetup =
+          options.fakeGitLab && !options.providerBridge && (!seededTask || !!hooks?.afterConnect);
+        await waitForConnection(true, startsWithHookSetup);
+        await hooks?.afterConnect?.(created.id);
+        if (!hooks?.deferNavigation) await navigate();
       },
       navigate,
       go: async () => {

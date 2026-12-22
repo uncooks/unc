@@ -19,6 +19,7 @@ import type { RuntimeStageResult } from "@/server/scheduler/types";
 import { deferAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
 import { sanitizeEffectDiagnostic } from "@/server/task-state/effects/sanitize";
 import type { Tx } from "@/server/task-state/tx";
+import type { ValidationRemovalLocks } from "./validation-rounds";
 
 export const PENDING_INPUT_CANCELLATION_LEASE_MS = 60_000;
 
@@ -79,8 +80,29 @@ export async function reservePendingInputCancellation(
 export async function reservePendingInputCancellations(
   tx: Tx,
   inputs: readonly CancellationIdentity[],
+  validationLocks?: ValidationRemovalLocks,
 ): Promise<void> {
   if (inputs.length === 0) return;
+  if (validationLocks && inputs.every(({ agentId }) => validationLocks.holdsAgent(tx, agentId))) {
+    const values = inputs.map(
+      ({ agentId, deliveryAttemptId, spawnIncarnationId }, ordinal) =>
+        sql`(${ordinal}::integer, ${ulid()}::text, ${agentId}::integer, ${deliveryAttemptId}::text, ${spawnIncarnationId}::text)`,
+    );
+    const inserted = await tx.execute<{ runtimeId: string }>(sql`
+      INSERT INTO ${pendingInputCancellations}
+        (id, agent_id, runtime_id, delivery_attempt_id, spawn_incarnation_id)
+      SELECT requested.id, requested.agent_id, ${agents.runtimeId}, requested.delivery_attempt_id,
+             requested.spawn_incarnation_id
+      FROM (VALUES ${sql.join(values, sql`, `)})
+        AS requested(ordinal, id, agent_id, delivery_attempt_id, spawn_incarnation_id)
+      INNER JOIN ${agents} ON ${agents.id} = requested.agent_id
+      WHERE ${agents.runtimeId} IS NOT NULL AND ${agents.runtimeId} <> ''
+      ORDER BY requested.ordinal
+      ON CONFLICT (delivery_attempt_id) DO NOTHING
+      RETURNING runtime_id AS "runtimeId"`);
+    deferPendingInputCancellationDispatch(inserted.rows);
+    return;
+  }
   const owners = await tx
     .select({ id: agents.id, runtimeId: agents.runtimeId })
     .from(agents)
@@ -96,6 +118,10 @@ export async function reservePendingInputCancellations(
     .values(values)
     .onConflictDoNothing({ target: pendingInputCancellations.deliveryAttemptId })
     .returning();
+  deferPendingInputCancellationDispatch(inserted);
+}
+
+function deferPendingInputCancellationDispatch(inserted: readonly { runtimeId: string }[]) {
   const runtimeIds = [...new Set(inserted.map((row) => row.runtimeId))].sort();
   if (runtimeIds.length === 0) return;
   deferAfterCommit("pending input cancellation dispatch", async (root) => {

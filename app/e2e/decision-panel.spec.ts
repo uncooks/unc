@@ -64,11 +64,10 @@ test.describe("Finding decision panel", () => {
       baseURL(),
       cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; "),
     );
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `decisions-${unique}`,
     });
-    if (!project) throw new Error("Project creation failed");
     projectId = project.id;
     const role = await client.role.create.mutate({
       projectId,

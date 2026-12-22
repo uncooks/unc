@@ -25,6 +25,7 @@ import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
  * acknowledgements are not owner truth and may not authorize a retry.
  */
 import { and, eq, sql, getColumns, type SQL } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import {
   EFFECT_SEMANTICS,
   type TaskEffectKind,
@@ -37,7 +38,7 @@ import { dbNow, dbNowPlus } from "@/server/db/sql-clock";
 import { armProviderMergeRepair } from "@/server/scheduler/due-work-producers";
 import { retryAfterFailure } from "@/server/retry-policy";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
-import { effectRetryReset } from "./retry-state";
+import { dependencyOwnsRetry, effectRetryReset } from "./retry-state";
 import type { Tx } from "@/server/task-state/tx";
 import { rearmEffect, type RearmEffectOptions } from "./rearm";
 import type { TaskEffectRow } from "./claim";
@@ -55,6 +56,63 @@ export interface EffectLeaseRef {
   leaseToken: string;
 }
 
+type EffectCommitRef = EffectLeaseRef & {
+  attemptState?: NonNullable<TaskEffectRow["attemptState"]>;
+};
+
+function lockEffectForCommit(tx: Tx, ref: EffectCommitRef) {
+  return tx
+    .select()
+    .from(taskEffects)
+    .where(
+      and(
+        leasedFence(ref),
+        ref.attemptState === undefined ? undefined : eq(taskEffects.attemptState, ref.attemptState),
+      ),
+    )
+    .for("update")
+    .limit(1);
+}
+
+function matchesCommitLease(
+  effect: TaskEffectRow | undefined,
+  ref: EffectCommitRef,
+): effect is TaskEffectRow {
+  return (
+    !!effect &&
+    effect.id === ref.id &&
+    effect.state === "leased" &&
+    effect.leaseToken === ref.leaseToken &&
+    (ref.attemptState === undefined || effect.attemptState === ref.attemptState)
+  );
+}
+
+function effectLeaseAt(effect: TaskEffectRow, now: Date | undefined): LeaseMutationResult {
+  if (!(now instanceof Date)) throw new Error("database wall clock did not return a Date");
+  return !effect.leaseExpiresAt || effect.leaseExpiresAt <= now
+    ? { outcome: "lost_lease" }
+    : { outcome: "applied", effect };
+}
+
+/** Project wall time only after the materialized lock emits the exact leased row. */
+export async function lockActiveEffectLeaseAtGrant(
+  tx: Tx,
+  ref: EffectCommitRef,
+): Promise<LeaseMutationResult> {
+  const name = "effect_commit_owner";
+  const locked = tx.$with(name).as(lockEffectForCommit(tx, ref));
+  locked._.materialized = true;
+  const [row] = await tx
+    .with(locked)
+    .select({
+      effect: getColumns(alias(taskEffects, name)),
+      now: sql`clock_timestamp()`.mapWith(taskEffects.leaseExpiresAt),
+    })
+    .from(locked);
+  if (!row || !matchesCommitLease(row.effect, ref)) return { outcome: "lost_lease" };
+  return effectLeaseAt(row.effect, row.now);
+}
+
 /**
  * Lock the exact live lease immediately before a handler's durable write.
  * The wall-clock read is deliberately a second statement: PostgreSQL `now()`
@@ -63,46 +121,18 @@ export interface EffectLeaseRef {
  */
 export async function lockActiveEffectLeaseForCommit(
   tx: Tx,
-  ref: EffectLeaseRef & { attemptState?: NonNullable<TaskEffectRow["attemptState"]> },
+  ref: EffectCommitRef,
   /** Must be read FOR UPDATE in this transaction, with no intervening lease/attempt mutation. */
   heldEffect?: TaskEffectRow,
 ): Promise<LeaseMutationResult> {
-  const rows = heldEffect
-    ? [heldEffect]
-    : await tx
-        .select()
-        .from(taskEffects)
-        .where(
-          and(
-            leasedFence(ref),
-            ref.attemptState === undefined
-              ? undefined
-              : eq(taskEffects.attemptState, ref.attemptState),
-          ),
-        )
-        .for("update")
-        .limit(1);
+  const rows = heldEffect ? [heldEffect] : await lockEffectForCommit(tx, ref);
   const effect = rows[0];
-  if (
-    !effect ||
-    effect.id !== ref.id ||
-    effect.state !== "leased" ||
-    effect.leaseToken !== ref.leaseToken ||
-    (ref.attemptState !== undefined && effect.attemptState !== ref.attemptState)
-  )
-    return { outcome: "lost_lease" };
+  if (!matchesCommitLease(effect, ref)) return { outcome: "lost_lease" };
 
   const clockRows = await tx
     .select({ now: sql`clock_timestamp()`.mapWith(taskEffects.leaseExpiresAt) })
     .from(sql`(SELECT 1) AS effect_commit_clock`);
-  const now = clockRows[0]?.now;
-  if (!(now instanceof Date)) {
-    throw new Error("database wall clock did not return a Date");
-  }
-  if (!effect.leaseExpiresAt || effect.leaseExpiresAt <= now) {
-    return { outcome: "lost_lease" };
-  }
-  return { outcome: "applied", effect };
+  return effectLeaseAt(effect, clockRows[0]?.now ?? undefined);
 }
 
 export type RuntimeOwnerReconciliation =
@@ -533,6 +563,7 @@ export async function deferEffectForRuntime(
     effect: TaskEffectRow;
     leaseToken: string;
     now?: Date;
+    resetDependencyRetry?: boolean;
     capacityWaiting?: boolean;
     provisionWaitUntil?: Date | null;
     parkUnsent?: boolean;
@@ -643,7 +674,8 @@ export async function deferEffectForRuntime(
     ),
     changes: {
       ...input.contention?.rearm.changes,
-      ...(input.provisionWaitUntil !== undefined && isLegacyFirstStartProvisionWait(owned)
+      ...(input.resetDependencyRetry ||
+      (input.provisionWaitUntil !== undefined && isLegacyFirstStartProvisionWait(owned))
         ? effectRetryReset
         : {}),
       ...(input.contention ? { attempts: sql`greatest(0, ${taskEffects.attempts} - 1)` } : {}),
@@ -714,6 +746,8 @@ export async function failEffect(
     .for("update")
     .limit(1);
   if (!current) return { outcome: "lost_lease" };
+  if (classification === "pending" && !external && (await dependencyOwnsRetry(db, current)))
+    return deferEffectForRuntime(db, { ...input, resetDependencyRetry: true });
   const externalCause =
     external && classification === "pending"
       ? await recordExternalFailure(db, external, {

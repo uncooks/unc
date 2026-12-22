@@ -24,9 +24,8 @@ import {
 import type { AppDb } from "@/server/db/client";
 import { allocateProjectOwnedSerial, lockProjectInsertFence } from "@/server/engine/serials";
 import { isUniqueViolation } from "@/server/db/errors";
-import { projects, tasks, uploads } from "@/server/db/schema";
+import { tasks, uploads } from "@/server/db/schema";
 import { extractUploadIds, rewriteUploadMentions } from "@/server/engine/uploads";
-import { codeDeliverableNotReady, projectRepoSelection } from "@/server/engine/repo";
 import {
   createTaskWithLifecycle,
   DuplicateCreateClaim,
@@ -201,17 +200,6 @@ async function executeClone(
     if (row === undefined) throw new Error("task clone receipt points at a missing task");
     return row;
   }
-  // A Code clone needs a repository something can clone, like every other
-  // creation surface. A committed winner above replays regardless.
-  if (source.deliveryCode === "required") {
-    const [project] = await db
-      .select(projectRepoSelection())
-      .from(projects)
-      .where(eq(projects.id, source.projectId))
-      .limit(1);
-    const notReady = project ? await codeDeliverableNotReady(db, project, "code") : null;
-    if (notReady) throw notReady;
-  }
   const prepared = await prepareUploads(db, source, spec, key);
   try {
     const taskId = randomUUID();
@@ -237,6 +225,7 @@ async function executeClone(
           await lockProjectInsertFence(tx, source.projectId);
           const number = await allocateProjectOwnedSerial(tx, source.projectId, "task");
           createRequest = {
+            requireRepositoryPin: true,
             task: withTaskExecutionPolicy({
               ...fields,
               id: taskId,

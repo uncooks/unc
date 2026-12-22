@@ -1,3 +1,6 @@
+import { attachFixtureRepository, DEFAULT_FIXTURE_REPOSITORY } from "../helpers/fixtures";
+import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
+import { tasks } from "@/server/db/schema";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 /**
  * `set_project_description` + the four project-scoped prompt injections.
@@ -114,9 +117,6 @@ async function scaffold(db: TestDb): Promise<Scaffold> {
     id: projectId,
     slug: `product-${accountId.slice(0, 6).toLowerCase()}`,
     accountId,
-    repoUrl: null,
-    defaultBranch: null,
-    gitProvider: null,
   });
   await db.insert(memoryKinds).values({
     id: ulid(),
@@ -167,6 +167,7 @@ async function scaffold(db: TestDb): Promise<Scaffold> {
     task: withTaskExecutionPolicy({
       id: taskId,
       projectId,
+      deliveryCode: "not_required",
       number: 2,
       workflowId,
       slug: "t-2",
@@ -202,6 +203,46 @@ async function scaffold(db: TestDb): Promise<Scaffold> {
 }
 
 describe("set_project_description", () => {
+  it("describes the attached default without moving an existing task", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffold(db);
+      const attach = (name: string, forgeRepoId: string) =>
+        db.transaction((tx) =>
+          insertProjectRemote(tx, {
+            accountId: s.accountId,
+            projectId: s.projectId,
+            name,
+            forgeRepoId,
+            state: "attached",
+            origin: "https://github.com",
+            gitProvider: "github",
+            repoUrl: "https://github.com/team/" + name,
+            defaultBranch: name,
+          }),
+        );
+      const a = await attach("first", "11");
+      await db
+        .update(tasks)
+        .set({ remoteId: a.id, baseBranch: a.defaultBranch })
+        .where(eq(tasks.id, s.taskId));
+      const b = await attach("second", "12");
+      const summary = async () =>
+        (await callTool(s.rawToken, "get_project")).result?.content[0]?.text;
+      expect(await summary()).toContain(a.repoUrl);
+      await db.transaction((tx) => setDefaultProjectRemote(tx, b));
+      const text = await summary();
+      expect(text).toContain(b.repoUrl);
+      expect(text).toContain("default branch: second");
+      expect(text).not.toContain(a.repoUrl);
+      expect(await db.select().from(tasks).where(eq(tasks.id, s.taskId))).toMatchObject([
+        { remoteId: a.id, baseBranch: a.defaultBranch },
+      ]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("writes, surfaces via get_project, and clears back to null", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
@@ -338,14 +379,7 @@ describe("project description injection", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffold(db);
-      await db
-        .update(projects)
-        .set({
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-        })
-        .where(eq(projects.id, s.projectId));
+      await attachFixtureRepository(db, s, DEFAULT_FIXTURE_REPOSITORY);
       const manager = await buildManagerContext(db, {
         projectId: s.projectId,
         creatorId: s.userId,

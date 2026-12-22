@@ -1213,9 +1213,9 @@ describe("structured loop setup", () => {
 });
 
 describe("loop settings readable labels and list recovery", () => {
-  it("covers literal settlement, preview, trace, and adapter reasons with explicit copy", () => {
+  it("covers literal settlement, preview, trace, and adapter reasons with explicit copy or exact tag fallbacks", () => {
     const root = fileURLToPath(new URL("../../src/server/integrations/", import.meta.url));
-    const missing: string[] = [];
+    const fallbackCodes = new Set<string>();
     for (const file of readdirSync(root, { recursive: true, encoding: "utf8" })) {
       if (!file.endsWith(".ts")) continue;
       const source = readFileSync(join(root, file), "utf8");
@@ -1244,9 +1244,19 @@ describe("loop settings readable labels and list recovery", () => {
         codes.push(...Array.from(allowed.matchAll(/"(\w+)"/g), ([, code]) => code), fallback);
       }
       for (const code of codes)
-        if (code && !Object.hasOwn(LOOP_REASON_LABELS, code)) missing.push(`${file}: ${code}`);
+        if (code && !Object.hasOwn(LOOP_REASON_LABELS, code)) fallbackCodes.add(code);
     }
-    expect(missing).toEqual([]);
+    const tagFallbacks = {
+      tag_proof_expired: "Tag proof expired",
+      tag_history_incomplete: "Tag history incomplete",
+      tag_admission_pending: "Tag admission pending",
+      tag_observation_changed: "Tag observation changed",
+      owner_unverified: "Owner unverified",
+      tag_evidence_busy: "Tag evidence busy",
+    };
+    expect(fallbackCodes).toEqual(new Set(Object.keys(tagFallbacks)));
+    for (const [code, label] of Object.entries(tagFallbacks))
+      expect(loopReasonLabel(code)).toBe(label);
   });
 
   it.each([

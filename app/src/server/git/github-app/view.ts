@@ -1,9 +1,11 @@
+import { readRegisteredForgeApp } from "@/server/e2e/forge-network";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import type { AppDb } from "@/server/db/client";
 import { accountIntegrations, instanceSettings } from "@/server/db/schema";
 import { githubAppInstallationConfigSchema } from "@/server/db/json-types";
-import { githubAppIdentity, nextCapabilitySnapshot } from "./capabilities";
+import { deferRepositoryCoverageChanged } from "@/server/integrations/change-events";
+import { githubAppIdentity, nextCapabilitySnapshot, pushAdmissionChanged } from "./capabilities";
 import { loadGithubAppCredentials } from "./config";
 import { GithubAppClient, type GithubAppClientDeps, type GithubAppMetadata } from "./client";
 import { readGithubAppEnv, readStoredGithubApp } from "./config";
@@ -91,25 +93,37 @@ async function refreshInstallationCapabilities(
         try {
           const installation = await client.getInstallation(Number(row.externalId));
           if (!installation) return;
+          const app = await (readRegisteredForgeApp(row.externalId, () => client.getApp()) ??
+            metadata);
           const capabilities = nextCapabilitySnapshot(config.data.capabilities, {
-            events: metadata.events,
-            appPermissions: metadata.permissions,
+            events: app.events,
+            appPermissions: app.permissions,
             permissions: installation.permissions ?? null,
-            app: githubAppIdentity(metadata),
+            app: githubAppIdentity(app),
             checkedAt: new Date().toISOString(),
           });
-          await db
-            .update(accountIntegrations)
-            .set({
-              config: sql`jsonb_set(${accountIntegrations.config}, '{capabilities}', ${JSON.stringify(capabilities)}::jsonb)`,
-            })
-            .where(
-              and(
-                eq(accountIntegrations.id, row.id),
-                eq(accountIntegrations.lifecycleRevision, row.lifecycleRevision),
-                eq(accountIntegrations.config, config.data),
-              ),
-            );
+          await db.transaction(async (tx) => {
+            await tx
+              .select({ id: accountIntegrations.id })
+              .from(accountIntegrations)
+              .where(eq(accountIntegrations.id, row.id))
+              .for("update");
+            const [written] = await tx
+              .update(accountIntegrations)
+              .set({
+                config: sql`jsonb_set(${accountIntegrations.config}, '{capabilities}', ${JSON.stringify(capabilities)}::jsonb)`,
+              })
+              .where(
+                and(
+                  eq(accountIntegrations.id, row.id),
+                  eq(accountIntegrations.lifecycleRevision, row.lifecycleRevision),
+                  eq(accountIntegrations.config, config.data),
+                ),
+              )
+              .returning({ accountId: accountIntegrations.accountId });
+            if (written && pushAdmissionChanged(config.data.capabilities, capabilities))
+              deferRepositoryCoverageChanged(written.accountId);
+          });
         } catch {
           // Capability diagnostics do not invalidate healthy installation coverage.
         }

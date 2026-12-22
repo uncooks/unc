@@ -6,9 +6,10 @@ import {
   type RuntimeSignalLifecycleOwnerRows,
 } from "@/server/runtime/signal-owner-rows";
 import { mergeDueDemandForColumn } from "./retry-demand";
-import { and, or, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import { and, or, eq, getColumns, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import type { PgColumn, PgTable } from "drizzle-orm/pg-core";
+import type { EventPayloadJson } from "@/server/db/json-types";
 import {
   agents,
   artifacts,
@@ -27,6 +28,7 @@ import { dbNow } from "@/server/db/sql-clock";
 import type { Tx } from "@/server/task-state/tx";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { OwnerContext } from "@/server/task-state/owner-context";
+import type { LockedLifecycleTaskPrefix } from "@/server/lifecycle/owner-locks";
 
 export interface DueProducerOptions {
   taskAlreadyLocked?: boolean;
@@ -35,81 +37,6 @@ export interface DueProducerOptions {
   dueAt?: Date;
 }
 const clock = (now?: Date): SQL => (now ? sql`${now}::timestamptz` : dbNow());
-
-/** A changed PR head starts a new retry episode and fences its predecessor. */
-function mergeabilityEpisodeWrites(head: SQL, demand: SQL): DeadlineWrite[] {
-  const changed = sql`${artifacts.mergeabilityRetryHeadSha} IS DISTINCT FROM ${head}`;
-  return [
-    { column: artifacts.mergeabilityNextCheckAt, next: demand },
-    { column: artifacts.mergeabilityRetryHeadSha, next: head },
-    { column: artifacts.mergeabilityRetryAttempts, next: sql`0` },
-    { column: artifacts.mergeabilityRetryFirstFailedAt, next: sql`NULL::timestamptz` },
-    { column: artifacts.mergeabilityRetryNotBefore, next: sql`NULL::timestamptz` },
-    { column: artifacts.mergeabilityRetryGaveUpAt, next: sql`NULL::timestamptz` },
-    { column: artifacts.mergeabilityRetryLastError, next: sql`NULL::text` },
-    {
-      column: artifacts.mergeabilityClaimToken,
-      next: sql`CASE WHEN ${changed} THEN NULL::text ELSE ${artifacts.mergeabilityClaimToken} END`,
-    },
-    {
-      column: artifacts.mergeabilityClaimUntil,
-      next: sql`CASE WHEN ${changed} THEN NULL::timestamptz ELSE ${artifacts.mergeabilityClaimUntil} END`,
-    },
-    { column: artifacts.mergeabilityCheckAttempts, next: sql`0` },
-  ];
-}
-
-/** Request a live CI snapshot for the PR head without disturbing its active lease. */
-export async function armCiReconcile(
-  tx: AppDbOrTx,
-  artifactId: string,
-  headSha: string,
-  _now?: Date,
-): Promise<void> {
-  const { demandArtifactCi } = await import("@/server/integrations/forge/ci-demand");
-  const run = async (ownerTx: Tx) => {
-    const [artifact] = await ownerTx
-      .select({ headSha: sql<string>`${artifacts.refData}->>'headSha'` })
-      .from(artifacts)
-      .where(eq(artifacts.id, artifactId));
-    if (artifact?.headSha === headSha) await demandArtifactCi(ownerTx, artifactId);
-  };
-  if ("$client" in tx) await tx.transaction(run);
-  else await run(tx);
-}
-
-export async function armMergeabilityRecheck(
-  tx: AppDbOrTx,
-  artifactId: string,
-  now?: Date,
-  headSha?: string | null,
-): Promise<void> {
-  if ("$client" in tx)
-    return tx.transaction((ownerTx) => armMergeabilityRecheck(ownerTx, artifactId, now, headSha));
-  const { forgeDueObservationSql, gateForgeDueDemand } = await import("@/server/git/forge-retry");
-  const updated = await armLocked(
-    tx,
-    artifacts,
-    eq(artifacts.id, artifactId),
-    mergeabilityEpisodeWrites(
-      headSha === undefined ? sql`${artifacts.refData}->>'headSha'` : sql`${headSha}::text`,
-      sql`${clock(now)} + interval '3 seconds'`,
-    ),
-    false,
-    {
-      idColumn: artifacts.id,
-      observation: forgeDueObservationSql("artifacts", sql`${artifacts.id}`, true),
-    },
-  );
-  for (const row of updated)
-    await gateForgeDueDemand(tx, "artifacts", row.id, undefined, row.external_observation);
-}
-
-export async function clearMergeabilityRecheck(tx: AppDbOrTx, artifactId: string) {
-  await armLocked(tx, artifacts, eq(artifacts.id, artifactId), [
-    { column: artifacts.mergeabilityNextCheckAt, next: sql`NULL::timestamptz` },
-  ]);
-}
 
 /** Merge task deadlines into an owner UPDATE that already changes the task row. */
 export function taskDueWorkValues(now?: Date) {
@@ -170,11 +97,11 @@ async function armLocked(
   table: PgTable,
   scope: SQL | undefined,
   writes: readonly DeadlineWrite[],
-  taskAlreadyLocked = false,
+  ownerAlreadyLocked = false,
   external?: { idColumn: PgColumn; observation: SQL<boolean> },
 ): Promise<{ id: string; external_observation: boolean }[]> {
   const run = async (tx: AppDbOrTx): Promise<{ id: string; external_observation: boolean }[]> => {
-    if (!taskAlreadyLocked)
+    if (!ownerAlreadyLocked)
       await tx.execute(
         sql`SELECT 1 FROM ${table} WHERE ${scope} ${lockOrder(table)} FOR NO KEY UPDATE`,
       );
@@ -211,7 +138,11 @@ export async function armTaskRowDeadlines(
   db: AppDbOrTx,
   taskId: string,
   deadlines: readonly TaskRowDeadline[],
-  options: { now?: Date; owners?: RuntimeSignalLifecycleOwnerRows } = {},
+  options: {
+    now?: Date;
+    owners?: RuntimeSignalLifecycleOwnerRows;
+    taskPrefix?: LockedLifecycleTaskPrefix;
+  } = {},
 ): Promise<void> {
   const at = clock(options.now);
   const heldTask = OwnerContext.bound(db)?.held(db, "task", taskId, {
@@ -224,6 +155,7 @@ export async function armTaskRowDeadlines(
     eq(tasks.id, taskId),
     deadlines.map((deadline) => merge(TASK_DEADLINE_COLUMNS[deadline], at)),
     (usableRuntimeSignalOwners(db as Tx, options.owners) && options.owners.task.id === taskId) ||
+      (options.taskPrefix?.transaction === db && options.taskPrefix.taskId === taskId) ||
       heldTask != null,
   );
 }
@@ -254,8 +186,7 @@ export async function armProviderMergeRepair(
 ): Promise<void> {
   if ("$client" in tx)
     return tx.transaction((ownerTx) => armProviderMergeRepair(ownerTx, target, options));
-  const { forgeDueObservationSql, gateForgeDueDemand } = await import("@/server/git/forge-retry");
-  const updated = await armLocked(
+  await armLocked(
     tx,
     providerEventReceipts,
     // An exact receipt arms whatever its kind; task-wide binding repair covers matched merges.
@@ -267,24 +198,53 @@ export async function armProviderMergeRepair(
           eq(providerEventReceipts.resolution, "matched"),
         ),
     [merge(providerEventReceipts.repairDueAt, clock(options.now))],
-    false,
-    {
-      idColumn: providerEventReceipts.id,
-      observation: forgeDueObservationSql(
-        "provider_event_receipts",
-        sql`${providerEventReceipts.id}`,
-        true,
-      ),
-    },
   );
-  for (const row of updated)
-    await gateForgeDueDemand(
-      tx,
-      "provider_event_receipts",
-      row.id,
-      undefined,
-      row.external_observation,
-    );
+}
+
+/** Bind a member close's receipt and arm its existing retry policy in the same owner write. */
+export async function bindMemberMergeRepairReceipt(
+  tx: Tx,
+  input: { receiptId: string; taskId: string; eventId: string; ignored: boolean },
+): Promise<void> {
+  // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Binds only the exact ingress receipt and its scheduler deadline.
+  await tx
+    .update(providerEventReceipts)
+    .set({
+      taskId: input.taskId,
+      ingressLifecycleSubjectKind: "task",
+      ingressLifecycleEventId: input.eventId,
+      ...(input.ignored ? { resolution: "ignored" as const, resolvedAt: new Date() } : {}),
+      repairDueAt: mergeDueDemandForColumn(providerEventReceipts.repairDueAt, dbNow()),
+    })
+    .where(eq(providerEventReceipts.id, input.receiptId));
+  wakeDueWorkColumns([providerEventReceipts.repairDueAt]);
+}
+
+/** Reconciliation locks this receipt before changing its owner. The armer retains only that lock's identity. */
+export async function lockProviderMergeRepairReceipt(
+  tx: Tx,
+  receiptId: string,
+  ingressEvent: SQL<{ id: string; payload: EventPayloadJson } | null>,
+) {
+  const [receipt] = await tx
+    .select({ ...getColumns(providerEventReceipts), ingressEvent })
+    .from(providerEventReceipts)
+    .where(eq(providerEventReceipts.id, receiptId))
+    .for("update")
+    .limit(1);
+  if (!receipt) return null;
+  return {
+    receipt,
+    async armRepair(now?: Date) {
+      await armLocked(
+        tx,
+        providerEventReceipts,
+        eq(providerEventReceipts.id, receiptId),
+        [merge(providerEventReceipts.repairDueAt, clock(now))],
+        true,
+      );
+    },
+  };
 }
 
 /** Owner writers collect demand in their transaction; uncollected handles arm immediately. */

@@ -109,7 +109,7 @@ describe("Result acceptance lock order", () => {
     );
     const hintStart = body.indexOf("const hintRows = await tx");
     const replayStart = body.indexOf("if (retainedHint?.resultPublicationId)");
-    const freshStart = body.indexOf("await lockMemberMergeTask");
+    const freshStart = body.indexOf("const [owner] = await tx", replayStart);
     expect(hintStart).toBeGreaterThanOrEqual(0);
     expect(replayStart).toBeGreaterThan(hintStart);
     expect(freshStart).toBeGreaterThan(replayStart);

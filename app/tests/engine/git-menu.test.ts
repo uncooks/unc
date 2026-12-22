@@ -1,14 +1,19 @@
-import { RepoNotReadyError } from "@/server/git/repo-not-ready";
+import { sshKeyBinding } from "@/lib/sealed-secret";
+import { resolveAgentSnapshotTarget } from "@/server/engine/agent-execution-repo";
 import { GithubAppTokenRefusedError } from "@/server/git/errors";
-import { setGitCredentialResolverForTests } from "@/server/git/credentials";
+import { GithubAppApiError } from "@/server/git/github-app/client";
+import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
+import {
+  PINNED_PUBLICATION_CAPABILITY,
+  REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+} from "@/server/runtime/protocol";
 import {
   createParticipationPeer,
   expectTaskParticipation,
   participationContext,
 } from "../helpers/task-participation";
-import { sealTestSecret } from "../helpers/secrets";
-import { seedProjectGitToken } from "../helpers/secrets";
-import { connectTestRuntime } from "../helpers/runtime-fixtures";
+import { sealTestSecret, seedTestGitPat } from "../helpers/secrets";
+
 import {
   identifiedRuntimeSignal,
   TEST_SPAWN_INCARNATION_ID,
@@ -26,30 +31,57 @@ import {
 import { afterAll, beforeAll, beforeEach, afterEach, describe, it, expect, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
-import { agents, artifacts, events, pendingAgentInputs, projects, tasks } from "@/server/db/schema";
+import {
+  accountIntegrationProjects,
+  accountIntegrations,
+  agents,
+  artifacts,
+  events,
+  pendingAgentInputs,
+  projectLinks,
+  projects,
+  tasks,
+  gitPushRequests,
+} from "@/server/db/schema";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
-import { scaffoldTask, hostExecutionTarget } from "../helpers/fixtures";
-import { createTestRuntime } from "../helpers/runtime-fixtures";
+import {
+  attachFixtureRepository,
+  scaffoldTask,
+  hostExecutionTarget,
+  scopedExecutionTarget,
+} from "../helpers/fixtures";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { seedAcceptedResult, seedSubmittedResult } from "../helpers/result-fixtures";
 import type { RuntimeSignalContext } from "@/server/runtime/connection";
 import * as runtimeConnection from "@/server/runtime/connection";
 import * as runtimeCommands from "@/server/runtime/commands";
 import * as userSignals from "@/server/engine/user-signals";
-import * as gitProvider from "@/server/git/provider";
-import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
+import * as spawnRepair from "@/server/engine/spawn-repair";
+import {
+  acceptRuntimeCommand,
+  checkedSpyOn,
+  setMockGitPushOutcome,
+} from "../helpers/runtime-command-mocks";
 import { readTaskStatus } from "../helpers/task-lifecycle";
 import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
+import { FIXTURE_GIT_ROUTE, scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
+import {
+  defaultProjectRemote,
+  retireProjectRemote,
+  setDefaultProjectRemote,
+} from "@/server/git/project-remotes";
 
 let deliveryModule: typeof import("@/server/engine/delivery");
 
 beforeAll(async () => {
   deliveryModule = await import("@/server/engine/delivery");
   vi.spyOn(deliveryModule, "deliverOrQueueToAgent");
+  vi.spyOn(spawnRepair, "dispatchQueuedInputAfterCommit").mockResolvedValue(undefined);
   vi.spyOn(runtimeConnection, "isRuntimeConnected");
   vi.spyOn(runtimeConnection, "authorityForRuntime");
   checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
   vi.spyOn(userSignals, "publishCommittedTaskMutationWithoutPreImage");
-  vi.spyOn(gitProvider, "createGitProviderForProject");
+  vi.spyOn(runtimeConnection, "runtimeHasCapability");
 });
 
 // ---------------------------------------------------------------------------
@@ -66,10 +98,123 @@ function fakeCtx(runtimeId: string): RuntimeSignalContext {
   });
 }
 
+async function acceptGitMenuCommand(
+  ...args: Parameters<typeof runtimeCommands.sendRuntimeCommand>
+) {
+  const ack = await acceptRuntimeCommand(...args);
+  const command = args[1];
+  if (command.type !== "ProviderOp") return ack;
+  expect(command.repoUrl).toBe(FIXTURE_GIT_ROUTE.repoUrl);
+  expect(command.op).toMatchObject({
+    expectedRepositoryId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+  });
+  switch (command.op.type) {
+    case "branch_rules":
+      return { ...ack, result: { ok: true, value: { requiresSignedCommits: false } } };
+    case "checkBranch":
+      return { ...ack, result: { ok: true, value: { exists: true } } };
+    case "findPullRequests":
+      return { ...ack, result: { ok: true, value: [] } };
+    case "createPullRequest":
+      return {
+        ...ack,
+        result: {
+          ok: true,
+          value: {
+            id: "pr-1",
+            number: 1,
+            webUrl: `${FIXTURE_GIT_ROUTE.repoUrl}/pull/1`,
+            sourceRepositoryId: "123",
+            targetRepositoryId: "123",
+            headSha: command.op.expectedHeadSha,
+          },
+        },
+      };
+    case "getPullRequest":
+      return {
+        ...ack,
+        result: {
+          ok: true,
+          value: {
+            id: "pr-1",
+            number: 1,
+            webUrl: `${FIXTURE_GIT_ROUTE.repoUrl}/pull/1`,
+            sourceRepositoryId: "123",
+            targetRepositoryId: "123",
+            headSha: "c".repeat(40),
+            headBranch: "b1",
+            targetBranch: "main",
+            state: "open",
+            mergeable: true,
+            mergeCommitSha: null,
+            mergedAt: null,
+          },
+        },
+      };
+    default:
+      throw new Error(`Unexpected fixture provider operation: ${command.op.type}`);
+  }
+}
+
+function sentOperations() {
+  return vi
+    .mocked(runtimeCommands.sendRuntimeCommand)
+    .mock.calls.map(([, command]) =>
+      command.type === "ProviderOp" ? command.op.type : command.type,
+    );
+}
+
+async function seedAdvisoryTarget(
+  db: Awaited<ReturnType<typeof createTestDatabase>>["db"],
+  host: { accountId: string; projectId: string },
+  agentId: number,
+) {
+  const projectId = ulid();
+  await db.insert(projects).values({
+    id: projectId,
+    slug: `advisory-${projectId.toLowerCase()}`,
+    accountId: host.accountId,
+  });
+  const remote = await attachFixtureRepository(
+    db,
+    { accountId: host.accountId, projectId },
+    {
+      repoUrl: "https://github.com/o/advisory",
+      forgeRepoId: "8",
+      defaultBranch: "target-main",
+    },
+  );
+  await seedTestGitPat(db, {
+    accountId: host.accountId,
+    gitProvider: remote.gitProvider,
+    origin: remote.origin,
+    projectIds: [projectId],
+    repositories: [remote],
+  });
+  await db.insert(projectLinks).values({
+    id: ulid(),
+    accountId: host.accountId,
+    sourceProjectId: host.projectId,
+    targetProjectId: projectId,
+  });
+  const target = await scopedExecutionTarget(db, projectId);
+  await db
+    .update(agents)
+    .set({ executionProjectId: projectId, executionRepo: target.snapshot })
+    .where(eq(agents.id, agentId));
+}
+
 beforeEach(() => {
   process.env.VITEST = "true";
   runtimeConnection.resetRuntimeConnectionsForTests();
+  setMockGitPushOutcome(() => "no-report");
   vi.mocked(runtimeConnection.isRuntimeConnected).mockReturnValue(true);
+  vi.mocked(runtimeConnection.runtimeHasCapability).mockImplementation(
+    (_id, feature) =>
+      feature === PINNED_PUBLICATION_CAPABILITY ||
+      feature === REPOSITORY_BOUND_BRANCHES_CAPABILITY ||
+      feature === "repository-bound-reads-v1",
+  );
   vi.mocked(runtimeConnection.authorityForRuntime).mockImplementation((runtimeId) => ({
     runtimeId,
     connectionId: `test:${runtimeId}`,
@@ -78,28 +223,15 @@ beforeEach(() => {
     runFenced: (db, mutate) => db.transaction(mutate),
   }));
   vi.mocked(runtimeCommands.sendRuntimeCommand).mockReset();
-  vi.mocked(runtimeCommands.sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
+  vi.mocked(runtimeCommands.sendRuntimeCommand).mockImplementation(acceptGitMenuCommand);
   vi.mocked(deliveryModule.deliverOrQueueToAgent).mockReset();
   vi.mocked(deliveryModule.deliverOrQueueToAgent).mockResolvedValue({ outcome: "sent" });
   vi.mocked(userSignals.publishCommittedTaskMutationWithoutPreImage).mockReset();
   vi.mocked(userSignals.publishCommittedTaskMutationWithoutPreImage).mockResolvedValue(undefined);
-  vi.mocked(gitProvider.createGitProviderForProject).mockReset();
-  vi.mocked(gitProvider.createGitProviderForProject).mockReturnValue({
-    findPullRequests: vi.fn(() => Promise.resolve([])),
-    createPullRequest: vi.fn(() =>
-      Promise.resolve({
-        id: "pr-1",
-        number: 1,
-        webUrl: "https://example.com/pr/1",
-        headSha: "c".repeat(40),
-        sourceRepositoryId: "7",
-        targetRepositoryId: "7",
-      }),
-    ),
-  } as never);
 });
 
 afterEach(() => {
+  setMockGitPushOutcome(null);
   vi.clearAllMocks();
 });
 
@@ -108,48 +240,29 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 describe("pushCoordinator — unconditional push", () => {
-  async function markAdvisory(
-    db: Awaited<ReturnType<typeof createTestDatabase>>["db"],
-    agentId: number,
-    projectId: string,
-  ) {
-    await db.execute(sql`alter table agents add column if not exists execution_repo jsonb`);
-    await db.execute(sql`alter table agents add column if not exists execution_project_id text`);
-    await db.execute(sql`
-      update agents set execution_repo = ${JSON.stringify({
-        kind: "git",
-        projectId,
-        repoUrl: "https://github.com/target/read-only",
-        defaultBranch: "target-main",
-        gitProvider: "github",
-        readOnly: true,
-      })}::jsonb, execution_project_id = ${projectId}
-      where id = ${agentId}
-    `);
-  }
-
   it("refuses manual and automatic push/PR for advisory coordinators before runtime/provider/artifact side effects", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const manual = await scaffoldTask(db, { coordinatorState: "idle", withWorker: false });
-      const automatic = await scaffoldTask(db, {
+      const manual = await scaffoldVerifiedGitTask(db, {
+        coordinatorState: "idle",
+        withWorker: false,
+      });
+      const automatic = await scaffoldVerifiedGitTask(db, {
         coordinatorState: "idle",
         withWorker: false,
         taskNumber: 2,
         taskSlug: "auto-advisory",
       });
-      const rt = await createTestRuntime(db, { accountId: manual.accountId });
-      await connectTestRuntime(db, rt.runtimeId);
       for (const s of [manual, automatic]) {
+        const rt = await createTestRuntime(db, { accountId: s.accountId });
+        await connectTestRuntime(db, rt.runtimeId);
         await db
           .update(agents)
-          .set({ runtimeId: rt.runtimeId })
+          .set({ runtimeId: rt.runtimeId, turnIncarnationId: TEST_SPAWN_INCARNATION_ID })
           .where(eq(agents.id, s.coordinator.id));
-        await markAdvisory(db, s.coordinator.id, s.projectId);
+        await seedAdvisoryTarget(db, s, s.coordinator.id);
       }
       await db.update(tasks).set({ dirty: true }).where(eq(tasks.id, automatic.taskId));
-      const provider = vi.mocked(gitProvider.createGitProviderForProject);
-      provider.mockClear();
       vi.mocked(runtimeCommands.sendRuntimeCommand).mockClear();
       const automaticEventsBefore = await db
         .select()
@@ -165,7 +278,6 @@ describe("pushCoordinator — unconditional push", () => {
       );
 
       expect(vi.mocked(runtimeCommands.sendRuntimeCommand)).not.toHaveBeenCalled();
-      expect(provider).not.toHaveBeenCalled();
       expect(await db.select().from(artifacts).where(eq(artifacts.taskId, manual.taskId))).toEqual(
         [],
       );
@@ -202,15 +314,14 @@ describe("pushCoordinator — unconditional push", () => {
   it("issues GitPush even when tasks.dirty=false and sets dirty=false on success", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { coordinatorState: "idle", withWorker: false });
+      const s = await scaffoldVerifiedGitTask(db, { coordinatorState: "idle", withWorker: false });
       const rt = await createTestRuntime(db, { accountId: s.accountId });
       await connectTestRuntime(db, rt.runtimeId);
-      await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
 
       // Connect coordinator to a runtime.
       await db
         .update(agents)
-        .set({ runtimeId: rt.runtimeId })
+        .set({ runtimeId: rt.runtimeId, turnIncarnationId: TEST_SPAWN_INCARNATION_ID })
         .where(eq(agents.id, s.coordinator.id));
       // Ensure dirty=false (the conditional path would short-circuit here).
       await db.update(tasks).set({ dirty: false }).where(eq(tasks.id, s.taskId));
@@ -218,9 +329,11 @@ describe("pushCoordinator — unconditional push", () => {
       const { pushCoordinator } = await import("@/server/engine/push");
       await pushCoordinator(db, s.taskId);
 
-      // sendRuntimeCommand was called with a GitPush command for the coordinator branch.
-      expect(vi.mocked(runtimeCommands.sendRuntimeCommand)).toHaveBeenCalledTimes(1);
-      const [, cmd] = vi.mocked(runtimeCommands.sendRuntimeCommand).mock.calls[0] ?? [];
+      const pushCalls = vi
+        .mocked(runtimeCommands.sendRuntimeCommand)
+        .mock.calls.filter(([, body]) => body.type === "GitPush");
+      expect(pushCalls).toHaveLength(1);
+      const [, cmd] = pushCalls[0] ?? [];
       expect(cmd).toMatchObject({
         credentialExpiresAt: null,
         type: "GitPush",
@@ -229,6 +342,19 @@ describe("pushCoordinator — unconditional push", () => {
         branch: "b1",
       });
 
+      const [push] = await db
+        .select()
+        .from(gitPushRequests)
+        .where(eq(gitPushRequests.taskId, s.taskId));
+      if (!push) throw new Error("Missing explicit push");
+      const { handleRuntimeSignal } = await import("@/server/runtime/signals");
+      await handleRuntimeSignal(
+        { type: "GitPushFinished", pushId: push.id, branch: "b1", headSha: "c".repeat(40) },
+        fakeCtx(rt.runtimeId),
+      );
+      expect(
+        (await db.select().from(gitPushRequests).where(eq(gitPushRequests.id, push.id)))[0],
+      ).toMatchObject({ state: "succeeded", headSha: "c".repeat(40) });
       // dirty stays false after an explicit push.
       const taskRow = (await db.select().from(tasks).where(eq(tasks.id, s.taskId)).limit(1))[0];
       expect(taskRow?.dirty).toBe(false);
@@ -248,7 +374,6 @@ describe("pushCoordinator — unconditional push", () => {
       });
       const rt = await createTestRuntime(db, { accountId: s.accountId });
       await connectTestRuntime(db, rt.runtimeId);
-      await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
       await db
         .update(agents)
         .set({ runtimeId: rt.runtimeId, branchName: "" })
@@ -264,17 +389,17 @@ describe("pushCoordinator — unconditional push", () => {
   });
 
   it.each(["manual", "auto", "ssh"] as const)(
-    "pushes the retained repo on the task pin while its coordinator is stopped: %s",
+    "requires the retained checkout runtime even while the coordinator is stopped: %s",
     async (mode) => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const s = await scaffoldTask(db, { coordinatorState: "idle", withWorker: false });
-        const pinned = await createTestRuntime(db, { accountId: s.accountId });
-        await connectTestRuntime(db, pinned.runtimeId);
-        await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
-        const foreign = await createTestRuntime(db, {
-          accountId: "another-account",
+        const s = await scaffoldVerifiedGitTask(db, {
+          coordinatorState: "idle",
+          withWorker: false,
         });
+        const pinned = await createTestRuntime(db, s);
+        await connectTestRuntime(db, pinned.runtimeId);
+        const foreign = await createTestRuntime(db, { accountId: "another-account" });
         await connectTestRuntime(db, foreign.runtimeId);
         await db
           .update(tasks)
@@ -284,29 +409,63 @@ describe("pushCoordinator — unconditional push", () => {
           .update(agents)
           .set({
             runtimeId: foreign.runtimeId,
+            executionGeneration: 8,
+            turnIncarnationId: TEST_SPAWN_INCARNATION_ID,
             state: "unknown",
             pid: null,
             intentionalStopAt: new Date(),
             stopReason: "dormancy_park",
           })
           .where(eq(agents.id, s.coordinator.id));
+
         const { pushCoordinator, pushCoordinatorIfDirty, pushCoordinatorWithSshKey } =
           await import("@/server/engine/push");
-        if (mode === "manual") await pushCoordinator(db, s.taskId);
-        else if (mode === "ssh")
-          await pushCoordinatorWithSshKey(
-            db,
-            s.taskId,
-            (await sealTestSecret(db, s.accountId, "TEST-SSH-KEY")).envelope,
-          );
-        else expect(await pushCoordinatorIfDirty(db, s.taskId)).toEqual({ started: true });
-        expect(vi.mocked(runtimeCommands.sendRuntimeCommand).mock.calls[0]?.[0]).toBe(
-          pinned.runtimeId,
+        const key = await sealTestSecret(
+          db,
+          s.accountId,
+          "TEST-SSH-KEY",
+          sshKeyBinding(FIXTURE_GIT_ROUTE.repoUrl),
         );
-        expect(vi.mocked(runtimeCommands.sendRuntimeCommand).mock.calls[0]?.[1]).toMatchObject({
+        const push = () =>
+          mode === "auto"
+            ? pushCoordinatorIfDirty(db, s.taskId)
+            : mode === "ssh"
+              ? pushCoordinatorWithSshKey(db, s.taskId, key.envelope)
+              : pushCoordinator(db, s.taskId);
+        if (mode === "auto")
+          expect(await push()).toEqual({
+            started: false,
+            reason: "code_target_repository_mismatch",
+          });
+        else await expect(push()).rejects.toThrow("code_target_repository_mismatch");
+        expect(runtimeCommands.sendRuntimeCommand).not.toHaveBeenCalled();
+        expect(
+          await db.select().from(gitPushRequests).where(eq(gitPushRequests.taskId, s.taskId)),
+        ).toEqual([]);
+
+        await db
+          .update(agents)
+          .set({ runtimeId: pinned.runtimeId })
+          .where(eq(agents.id, s.coordinator.id));
+        await push();
+        const [runtimeId, command] =
+          vi
+            .mocked(runtimeCommands.sendRuntimeCommand)
+            .mock.calls.find(([, body]) => body.type === "GitPush" || body.type === "GitPushSsh") ??
+          [];
+        expect(runtimeId).toBe(pinned.runtimeId);
+        expect(command).toMatchObject({
           type: mode === "ssh" ? "GitPushSsh" : "GitPush",
           branch: "b1",
-          repoUrl: "https://github.com/o/r",
+          ...FIXTURE_GIT_ROUTE,
+          ...(mode === "ssh"
+            ? {
+                expectedExecutionGeneration: 8,
+                expectedSpawnIncarnationId: TEST_SPAWN_INCARNATION_ID,
+                taskId: s.taskId,
+                worktreePath: "/w1",
+              }
+            : {}),
         });
       } finally {
         await destroyTestDatabase(pglite);
@@ -333,7 +492,6 @@ describe("pushCoordinator — unconditional push", () => {
       const s = await scaffoldTask(db, { coordinatorState: "idle", withWorker: false });
       const rt = await createTestRuntime(db, { accountId: s.accountId });
       await connectTestRuntime(db, rt.runtimeId);
-      await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
       await db
         .update(agents)
         .set({ runtimeId: rt.runtimeId })
@@ -385,7 +543,7 @@ async function setupGitMenuCaller(
   }
   const { headers, organizationId, userId } = identity;
 
-  const s = await scaffoldTask(db, {
+  const s = await scaffoldVerifiedGitTask(db, {
     accountId: organizationId,
     userId,
     coordinatorState: "idle",
@@ -417,19 +575,7 @@ describe("gitRebase tRPC mutation", () => {
 
   it("refuses advisory rebase before fetch, interrupt, or coordinator delivery", async () => {
     const { s, caller } = await setupGitMenuCaller(db);
-    await db.execute(sql`alter table agents add column if not exists execution_repo jsonb`);
-    await db.execute(sql`alter table agents add column if not exists execution_project_id text`);
-    await db.execute(sql`
-        update agents set execution_repo = ${JSON.stringify({
-          kind: "git",
-          projectId: s.projectId,
-          repoUrl: "https://github.com/target/read-only",
-          defaultBranch: "target-main",
-          gitProvider: "github",
-          readOnly: true,
-        })}::jsonb, execution_project_id = ${s.projectId}
-        where id = ${s.coordinator.id}
-      `);
+    await seedAdvisoryTarget(db, s, s.coordinator.id);
     vi.mocked(runtimeCommands.sendRuntimeCommand).mockClear();
     vi.mocked(deliveryModule.deliverOrQueueToAgent).mockClear();
 
@@ -441,8 +587,8 @@ describe("gitRebase tRPC mutation", () => {
     expect(vi.mocked(deliveryModule.deliverOrQueueToAgent)).not.toHaveBeenCalled();
   });
 
-  it("sends FetchRepo as a plain pre-fetch (no defaultBranch / base-SHA resolution)", async () => {
-    const { s, rt } = await setupGitMenuCaller(db);
+  it("fetches the validated exact base without asking the runtime to resolve a default", async () => {
+    const { s } = await setupGitMenuCaller(db);
 
     const peerId = await createParticipationPeer(db, s.accountId);
     const { appRouter } = await import("@/server/trpc/router");
@@ -450,35 +596,68 @@ describe("gitRebase tRPC mutation", () => {
     await caller.task.gitRebase({ projectId: s.projectId, taskId: s.taskId });
 
     await expectTaskParticipation(db, s.taskId, s.userId, [peerId]);
-    // First call: FetchRepo — credentialed pre-fetch only.
     const calls = vi.mocked(runtimeCommands.sendRuntimeCommand).mock.calls;
-    expect(calls.length).toBeGreaterThanOrEqual(1);
-    const [, fetchCmd] = calls[0] ?? [];
+    expect(sentOperations()).toEqual(["branch_rules", "checkBranch", "FetchRepo"]);
+    const fetchCmd = calls[2]?.[1];
     expect(fetchCmd).toMatchObject({
       type: "FetchRepo",
       agentId: String(s.coordinator.id),
+      ...FIXTURE_GIT_ROUTE,
     });
-    expect((fetchCmd as { defaultBranch?: string }).defaultBranch).toBeUndefined();
-    void rt; // suppress unused-var
+    expect(fetchCmd).toMatchObject({ branch: "main" });
+    expect(fetchCmd).not.toHaveProperty("defaultBranch");
   }, 30_000);
+
+  it("does not fetch or queue a rebase if the exact remote is missing the base branch", async () => {
+    const { s, caller } = await setupGitMenuCaller(db);
+    vi.mocked(runtimeCommands.sendRuntimeCommand).mockImplementation(async (...args) => {
+      const ack = await acceptGitMenuCommand(...args);
+      const command = args[1];
+      if (command.type === "ProviderOp" && command.op.type === "checkBranch") {
+        expect(command.op.branch).toBe("main");
+        return { ...ack, result: { ok: true, value: { exists: false } } };
+      }
+      return ack;
+    });
+
+    await expect(
+      caller.task.gitRebase({ projectId: s.projectId, taskId: s.taskId }),
+    ).rejects.toThrow('Base branch "main" does not exist in the selected repository.');
+
+    expect(sentOperations()).toEqual(["branch_rules", "checkBranch"]);
+    expect(deliveryModule.deliverOrQueueToAgent).not.toHaveBeenCalled();
+    expect(
+      await db
+        .select()
+        .from(events)
+        .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "UserChat"))),
+    ).toEqual([]);
+  });
 
   it("delivers the plain rebase prompt as a standard user message with interruptAfterInput:true", async () => {
     const { s, caller } = await setupGitMenuCaller(db);
 
     await caller.task.gitRebase({ projectId: s.projectId, taskId: s.taskId });
 
-    // deliverOrQueueToAgent called with the plain prompt — no commit SHA.
-    expect(vi.mocked(deliveryModule.deliverOrQueueToAgent)).toHaveBeenCalledTimes(1);
-    const [, deliverArgs] = vi.mocked(deliveryModule.deliverOrQueueToAgent).mock.calls[0] ?? [];
-    expect(deliverArgs).toMatchObject({
-      taskId: s.taskId,
+    const [queued] = await db
+      .select()
+      .from(pendingAgentInputs)
+      .where(
+        and(
+          eq(pendingAgentInputs.taskId, s.taskId),
+          eq(pendingAgentInputs.kind, "git_sync_request"),
+        ),
+      );
+    const [chat] = await db
+      .select()
+      .from(events)
+      .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "UserChat")));
+    expect(queued).toMatchObject({
       targetAgentId: s.coordinator.id,
       payload: REBASE_TEXT,
       interruptAfterInput: true,
-      recordSystemInput: false,
+      triggeringEventId: chat?.id,
     });
-    // Threads the UserChat event id so the client pending-bubble correlates.
-    expect((deliverArgs as { triggeringEventId?: string | null }).triggeringEventId).toBeTruthy();
   }, 30_000);
 
   it("appends a UserChat event for the coordinator with the rebase text", async () => {
@@ -500,13 +679,7 @@ describe("gitRebase tRPC mutation", () => {
 
     await caller.task.gitRebase({ projectId: s.projectId, taskId: s.taskId });
 
-    const calls = vi.mocked(runtimeCommands.sendRuntimeCommand).mock.calls;
-    const interrupts = calls.filter(
-      ([, cmd]) => (cmd as { type?: string }).type === "InterruptAgent",
-    );
-    expect(interrupts).toHaveLength(0);
-    expect(calls).toHaveLength(1);
-    expect((calls[0]?.[1] as { type?: string }).type).toBe("FetchRepo");
+    expect(sentOperations()).toEqual(["branch_rules", "checkBranch", "FetchRepo"]);
   }, 30_000);
 
   it.each(["git-comment", "result-invalidated"] as const)(
@@ -530,17 +703,19 @@ describe("gitRebase tRPC mutation", () => {
         caller.task.gitRebase({ projectId: s.projectId, taskId: s.taskId }),
       ).resolves.toMatchObject({ rebaseRequested: true });
 
-      const commandTypes = vi
-        .mocked(runtimeCommands.sendRuntimeCommand)
-        .mock.calls.map(([, command]) => command.type);
-      expect(commandTypes).toEqual(["FetchRepo"]);
+      expect(sentOperations()).toEqual(["branch_rules", "checkBranch", "FetchRepo"]);
       const [pending] = await db
         .select({
           notificationId: pendingAgentInputs.notificationId,
           dispatchClaimedAt: pendingAgentInputs.dispatchClaimedAt,
         })
         .from(pendingAgentInputs)
-        .where(eq(pendingAgentInputs.targetAgentId, s.coordinator.id));
+        .where(
+          and(
+            eq(pendingAgentInputs.targetAgentId, s.coordinator.id),
+            eq(pendingAgentInputs.notificationId, notificationId),
+          ),
+        );
       expect(pending).toEqual({ notificationId, dispatchClaimedAt: null });
     },
     30_000,
@@ -584,8 +759,12 @@ describe("gitFetch tRPC mutation", () => {
 
     // The whole point of Fetch: refresh origin, say nothing to the agent.
     const calls = vi.mocked(runtimeCommands.sendRuntimeCommand).mock.calls;
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.[1]).toMatchObject({ type: "FetchRepo", agentId: String(s.coordinator.id) });
+    expect(calls.map(([, command]) => command.type)).toEqual(["FetchRepo"]);
+    expect(calls[0]?.[1]).toMatchObject({
+      type: "FetchRepo",
+      agentId: String(s.coordinator.id),
+      ...FIXTURE_GIT_ROUTE,
+    });
     expect(vi.mocked(deliveryModule.deliverOrQueueToAgent)).not.toHaveBeenCalled();
 
     const rows = await db.select().from(events).where(eq(events.taskId, s.taskId));
@@ -599,13 +778,17 @@ describe("gitFetch tRPC mutation", () => {
       if (action === "amendGoalBase")
         await db.update(tasks).set({ kind: "goal" }).where(eq(tasks.id, s.taskId));
       const input = { projectId: s.projectId, taskId: s.taskId, requestId: crypto.randomUUID() };
-      vi.mocked(runtimeCommands.sendRuntimeCommand).mockRejectedValue(
-        new runtimeCommands.CommandAckRejectedError(
-          "fetch-ack",
-          "private fetch diagnostic",
-          undefined,
-          "auth_rejected",
-        ),
+      vi.mocked(runtimeCommands.sendRuntimeCommand).mockImplementation((...args) =>
+        args[1].type === "FetchRepo"
+          ? Promise.reject(
+              new runtimeCommands.CommandAckRejectedError(
+                "fetch-ack",
+                "private fetch diagnostic",
+                undefined,
+                "auth_rejected",
+              ),
+            )
+          : acceptGitMenuCommand(...args),
       );
       const run = () =>
         action === "amendGoalBase"
@@ -635,17 +818,20 @@ describe("gitFetch tRPC mutation", () => {
       .then((rows) => rows.filter((row) => row.payload.type === "SystemExternalFailed"));
 
   it.each([
-    ["rejected", "repointed"],
-    ["warning", "repointed"],
+    ["rejected", "retired"],
+    ["warning", "retired"],
     ["rejected", "new generation"],
     ["rejected", "unchanged"],
     ["warning", "unchanged"],
+    ["warning", "default sibling"],
+    ["rejected", "default sibling"],
   ] as const)("fences a delayed %s FetchRepo ACK when the target is %s", async (reply, change) => {
     const { s, caller } = await setupGitMenuCaller(db);
     const sent = Promise.withResolvers<undefined>();
     const releaseAck = Promise.withResolvers<undefined>();
     const refusal = new runtimeCommands.CommandAckRejectedError("fetch-ack", "private diagnostic");
-    vi.mocked(runtimeCommands.sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+    vi.mocked(runtimeCommands.sendRuntimeCommand).mockImplementation(async (...args) => {
+      if (args[1].type !== "FetchRepo") return acceptGitMenuCommand(...args);
       const ack = await acceptRuntimeCommand(...args);
       sent.resolve(undefined);
       await releaseAck.promise;
@@ -666,12 +852,18 @@ describe("gitFetch tRPC mutation", () => {
         : expect(request).resolves.toEqual({ fetched: true });
     try {
       await Promise.race([sent.promise, outcome]);
-      if (change === "repointed") {
-        // The project update commits before execution invalidation advances the generation.
-        await db
-          .update(projects)
-          .set({ repoUrl: "https://github.com/o/repointed", forgeRepoId: "97531" })
-          .where(eq(projects.id, s.projectId));
+      if (change === "retired") {
+        const remote = await defaultProjectRemote(db, s);
+        if (!remote) throw new Error("Missing exact fetch attachment");
+        await db.transaction((tx) => retireProjectRemote(tx, remote, "retiring"));
+      } else if (change === "default sibling") {
+        const sibling = await attachFixtureRepository(db, s, {
+          name: "unrelated",
+          repoUrl: "https://github.com/o/unrelated",
+          forgeRepoId: "97531",
+          defaultBranch: "next",
+        });
+        await db.transaction((tx) => setDefaultProjectRemote(tx, sibling));
       } else if (change === "new generation") {
         await db
           .update(agents)
@@ -684,7 +876,7 @@ describe("gitFetch tRPC mutation", () => {
     await outcome;
     expect(runtimeCommands.sendRuntimeCommand).toHaveBeenCalledTimes(1);
     expect(await fetchNotices(s.taskId)).toEqual(
-      change === "unchanged"
+      change === "unchanged" || change === "default sibling"
         ? [
             {
               agentId: s.coordinator.id,
@@ -724,42 +916,58 @@ describe("gitFetch tRPC mutation", () => {
     ]);
   });
 
-  it("reports credential admission without sending a command", async () => {
+  it("refuses a revoked exact grant without sending a command or writing an unrelated diagnostic", async () => {
     const { s, caller } = await setupGitMenuCaller(db);
-    setGitCredentialResolverForTests(() => Promise.reject(new RepoNotReadyError("test-repo", [])));
-    try {
-      await expect(
-        caller.task.gitFetch({
-          projectId: s.projectId,
-          taskId: s.taskId,
-          requestId: crypto.randomUUID(),
-        }),
-      ).rejects.toThrow();
-      expect(runtimeCommands.sendRuntimeCommand).not.toHaveBeenCalled();
-      expect(await fetchNotices(s.taskId)).toEqual([
-        {
-          agentId: s.coordinator.id,
-          payload: {
-            type: "SystemExternalFailed",
-            operation: "fetch",
-            reason:
-              "Repository access is missing or was revoked. Reconnect the credential in Project settings › Repository & Git, then retry",
-          },
-        },
-      ]);
-    } finally {
-      setGitCredentialResolverForTests(null);
-    }
+    await db
+      .delete(accountIntegrationProjects)
+      .where(eq(accountIntegrationProjects.projectId, s.projectId));
+    await expect(
+      caller.task.gitFetch({
+        projectId: s.projectId,
+        taskId: s.taskId,
+        requestId: crypto.randomUUID(),
+      }),
+    ).rejects.toThrow("Repository access changed");
+    expect(runtimeCommands.sendRuntimeCommand).not.toHaveBeenCalled();
+    expect(await fetchNotices(s.taskId)).toEqual([]);
   });
 
   it("reports a GitHub App token mint refusal once without sending FetchRepo", async () => {
-    const { s, caller } = await setupGitMenuCaller(db);
-    const input = { projectId: s.projectId, taskId: s.taskId, requestId: crypto.randomUUID() };
-    const refusal = new GithubAppTokenRefusedError();
-    setGitCredentialResolverForTests(() => Promise.reject(refusal));
+    const { s, caller } = await setupGitMenuCaller(db, true);
+    await db
+      .delete(accountIntegrationProjects)
+      .where(eq(accountIntegrationProjects.projectId, s.projectId));
+    await db.insert(accountIntegrations).values({
+      id: ulid(),
+      accountId: s.accountId,
+      provider: "github_app",
+      externalId: "1777",
+      displayName: "Git menu installation",
+      config: {
+        targetLogin: "o",
+        targetType: "Organization",
+        repositorySelection: "selected",
+        suspendedAt: null,
+        boundByUserId: null,
+        coverageSyncedAt: null,
+        capabilities: {
+          events: null,
+          appPermissions: null,
+          checkedAt: new Date().toISOString(),
+          permissions: { contents: "write", metadata: "read", workflows: "write" },
+        },
+      },
+      coverage: [{ repoId: "123", key: "o/r", fullName: "o/r" }],
+    });
+    const mint = vi
+      .spyOn(getForgeTokenMinter(), "mintInstallationToken")
+      .mockRejectedValue(new GithubAppApiError("installation token", 422));
     try {
+      const input = { projectId: s.projectId, taskId: s.taskId, requestId: crypto.randomUUID() };
+      const refusal = new GithubAppTokenRefusedError();
       await expect(caller.task.gitFetch(input)).rejects.toThrow(refusal.message);
       await expect(caller.task.gitFetch(input)).rejects.toThrow(refusal.message);
+      expect(mint).toHaveBeenCalledWith(1777, expect.objectContaining({ repositoryIds: [123] }));
       expect(runtimeCommands.sendRuntimeCommand).not.toHaveBeenCalled();
       expect(await fetchNotices(s.taskId)).toEqual([
         {
@@ -773,27 +981,39 @@ describe("gitFetch tRPC mutation", () => {
         },
       ]);
     } finally {
-      setGitCredentialResolverForTests(null);
+      mint.mockRestore();
     }
   });
 
-  it("reports one git_setup warning without reporting a downstream merge refusal", async () => {
+  it("replays merge without another fetch, input or git_setup warning", async () => {
     const { s, caller } = await setupGitMenuCaller(db);
     const input = { projectId: s.projectId, taskId: s.taskId, requestId: crypto.randomUUID() };
-    vi.mocked(runtimeCommands.sendRuntimeCommand).mockImplementation(async (...args) => ({
-      ...(await acceptRuntimeCommand(...args)),
-      result: {
-        warnings: [
-          { substep: "local_default", cause: "git_command_failed" },
-          { substep: "origin_head", cause: "git_command_failed" },
-        ],
-      },
-    }));
-    vi.mocked(deliveryModule.deliverOrQueueToAgent).mockRejectedValue(
-      new Error("merge delivery refused"),
-    );
-    await expect(caller.task.gitMerge(input)).rejects.toThrow("merge delivery refused");
-    await expect(caller.task.gitMerge(input)).rejects.toThrow("merge delivery refused");
+    vi.mocked(runtimeCommands.sendRuntimeCommand).mockImplementation(async (...args) => {
+      if (args[1].type !== "FetchRepo") return acceptGitMenuCommand(...args);
+      return {
+        ...(await acceptRuntimeCommand(...args)),
+        result: {
+          warnings: [
+            { substep: "local_default", cause: "git_command_failed" },
+            { substep: "origin_head", cause: "git_command_failed" },
+          ],
+        },
+      };
+    });
+    const first = await caller.task.gitMerge(input);
+    await expect(caller.task.gitMerge(input)).resolves.toEqual(first);
+    expect(sentOperations()).toEqual(["branch_rules", "checkBranch", "FetchRepo"]);
+    expect(
+      await db
+        .select()
+        .from(pendingAgentInputs)
+        .where(
+          and(
+            eq(pendingAgentInputs.taskId, s.taskId),
+            eq(pendingAgentInputs.kind, "git_sync_request"),
+          ),
+        ),
+    ).toHaveLength(1);
     expect(await fetchNotices(s.taskId)).toEqual([
       {
         agentId: s.coordinator.id,
@@ -838,18 +1058,21 @@ describe("gitMerge tRPC mutation", () => {
     const result = await caller.task.gitMerge({ projectId: s.projectId, taskId: s.taskId });
     expect(result).toMatchObject({ mergeRequested: true, baseBranch: "main" });
 
-    const calls = vi.mocked(runtimeCommands.sendRuntimeCommand).mock.calls;
-    expect(calls).toHaveLength(1);
-    expect((calls[0]?.[1] as { type?: string }).type).toBe("FetchRepo");
+    expect(sentOperations()).toEqual(["branch_rules", "checkBranch", "FetchRepo"]);
 
-    expect(vi.mocked(deliveryModule.deliverOrQueueToAgent)).toHaveBeenCalledTimes(1);
-    const [, deliverArgs] = vi.mocked(deliveryModule.deliverOrQueueToAgent).mock.calls[0] ?? [];
-    expect(deliverArgs).toMatchObject({
-      taskId: s.taskId,
+    const [queued] = await db
+      .select()
+      .from(pendingAgentInputs)
+      .where(
+        and(
+          eq(pendingAgentInputs.taskId, s.taskId),
+          eq(pendingAgentInputs.kind, "git_sync_request"),
+        ),
+      );
+    expect(queued).toMatchObject({
       targetAgentId: s.coordinator.id,
       payload: MERGE_TEXT,
       interruptAfterInput: true,
-      recordSystemInput: false,
     });
 
     const rows = await db.select().from(events).where(eq(events.taskId, s.taskId));
@@ -893,7 +1116,7 @@ describe("BranchStatus signal handler", () => {
   it("isolates scoped-worker commit and branch signals from a mixed host task and quiescence", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, {
+      const s = await scaffoldVerifiedGitTask(db, {
         taskStatus: "running",
         coordinatorState: "idle",
         workerState: "idle",
@@ -901,7 +1124,6 @@ describe("BranchStatus signal handler", () => {
       if (!s.worker) throw new Error("expected worker");
       const rt = await createTestRuntime(db, { accountId: s.accountId });
       await connectTestRuntime(db, rt.runtimeId);
-      await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
       await db
         .update(agents)
         .set({ runtimeId: rt.runtimeId, turnIncarnationId: TEST_SPAWN_INCARNATION_ID })
@@ -910,32 +1132,7 @@ describe("BranchStatus signal handler", () => {
       await seedAgentLifecycleProjection(db, s.worker.id);
       await db.update(tasks).set({ dirty: false }).where(eq(tasks.id, s.taskId));
       await seedAcceptedResult(db, s.taskId, "host work complete");
-      const targetId = crypto.randomUUID();
-      await db.insert(projects).values({
-        id: targetId,
-        slug: `signal-target-${targetId.slice(0, 8)}`,
-        accountId: s.accountId,
-        repoUrl: "https://github.com/o/advisory",
-        defaultBranch: "target-main",
-        gitProvider: "github",
-      });
-      await seedProjectGitToken(db, {
-        accountId: s.accountId,
-        projectId: targetId,
-        plaintext: "target-token",
-      });
-      await db.execute(sql`alter table agents add column if not exists execution_repo jsonb`);
-      await db.execute(sql`alter table agents add column if not exists execution_project_id text`);
-      await db.execute(sql`
-        update agents set execution_repo = ${JSON.stringify({
-          kind: "git",
-          projectId: targetId,
-          repoUrl: "https://github.com/o/advisory",
-          defaultBranch: "target-main",
-          gitProvider: "github",
-          readOnly: true,
-        })}::jsonb, execution_project_id = ${targetId} where id = ${s.worker.id}
-      `);
+      await seedAdvisoryTarget(db, s, s.worker.id);
 
       const { handleRuntimeSignal } = await import("@/server/runtime/signals");
       await handleRuntimeSignal(
@@ -989,7 +1186,11 @@ describe("BranchStatus signal handler", () => {
           .mocked(runtimeCommands.sendRuntimeCommand)
           .mock.calls.some(([, command]) => command.type === "GitPush"),
       ).toBe(false);
-      expect(gitProvider.createGitProviderForProject).not.toHaveBeenCalled();
+      expect(
+        vi
+          .mocked(runtimeCommands.sendRuntimeCommand)
+          .mock.calls.filter(([, command]) => command.type === "ProviderOp"),
+      ).toEqual([]);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -998,10 +1199,9 @@ describe("BranchStatus signal handler", () => {
   it("sets agents.branchStatus to { ahead, behind, base } and triggers agentChanged publish", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { coordinatorState: "idle", withWorker: false });
+      const s = await scaffoldVerifiedGitTask(db, { coordinatorState: "idle", withWorker: false });
       const rt = await createTestRuntime(db, { accountId: s.accountId });
       await connectTestRuntime(db, rt.runtimeId);
-      await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
       await db
         .update(agents)
         .set({ runtimeId: rt.runtimeId, turnIncarnationId: TEST_SPAWN_INCARNATION_ID })
@@ -1043,10 +1243,9 @@ describe("BranchStatus signal handler", () => {
   it("does NOT write any timeline event for BranchStatus", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { coordinatorState: "idle", withWorker: false });
+      const s = await scaffoldVerifiedGitTask(db, { coordinatorState: "idle", withWorker: false });
       const rt = await createTestRuntime(db, { accountId: s.accountId });
       await connectTestRuntime(db, rt.runtimeId);
-      await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
       await db
         .update(agents)
         .set({ runtimeId: rt.runtimeId, turnIncarnationId: TEST_SPAWN_INCARNATION_ID })
@@ -1089,7 +1288,7 @@ describe("buildCoordinatorInitialPrompt — gitStatus block", () => {
   it("contains coordinator branch and origin/<defaultBranch> rebase target", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, {
+      const s = await scaffoldVerifiedGitTask(db, {
         coordinatorState: "idle",
         withWorker: false,
         taskSlug: "my-feature",
@@ -1119,19 +1318,28 @@ describe("buildCoordinatorInitialPrompt — gitStatus block", () => {
   it("rebase target uses the task's custom baseBranch over the project default", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, {
+      const s = await scaffoldVerifiedGitTask(db, {
         coordinatorState: "idle",
         withWorker: false,
         taskSlug: "my-feature",
         taskNumber: 42,
       });
-      await db.update(tasks).set({ baseBranch: "release-xyz" }).where(eq(tasks.id, s.taskId));
+      const [task] = await db
+        .update(tasks)
+        .set({ baseBranch: "release-xyz" })
+        .where(eq(tasks.id, s.taskId))
+        .returning();
+      const [coordinator] = await db
+        .select({ executionRepo: agents.executionRepo })
+        .from(agents)
+        .where(eq(agents.id, s.coordinator.id));
+      if (!task || !coordinator?.executionRepo) throw new Error("Missing Git execution fixture");
 
       const { buildCoordinatorInitialPrompt } = await import("@/server/engine/lifecycle");
       const prompt = await buildCoordinatorInitialPrompt(db, {
         taskId: s.taskId,
         projectId: s.projectId,
-        executionTarget: await hostExecutionTarget(db, s.projectId),
+        executionTarget: await resolveAgentSnapshotTarget(db, task, coordinator.executionRepo),
         roleId: s.coordinatorRoleId,
         adapterType: "claude",
       });
@@ -1152,10 +1360,9 @@ describe("task.snapshot — branchStatus on coordinator agent", () => {
   it("exposes branchStatus on the coordinator agent row after BranchStatus signal", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { coordinatorState: "idle", withWorker: false });
+      const s = await scaffoldVerifiedGitTask(db, { coordinatorState: "idle", withWorker: false });
       const rt = await createTestRuntime(db, { accountId: s.accountId });
       await connectTestRuntime(db, rt.runtimeId);
-      await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
       await db
         .update(agents)
         .set({ runtimeId: rt.runtimeId })

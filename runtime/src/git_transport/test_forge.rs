@@ -60,8 +60,12 @@ impl TestCa {
 /// this before reading `GIT_SSL_CAINFO`, so the CA is registered whichever
 /// test makes the first transport call.
 pub fn trusted_ca() -> &'static TestCa {
+    &trusted_ca_files().0
+}
+
+fn trusted_ca_files() -> &'static (TestCa, tempfile::TempDir) {
     static CA: OnceLock<(TestCa, tempfile::TempDir)> = OnceLock::new();
-    &CA.get_or_init(|| {
+    CA.get_or_init(|| {
         let ca = TestCa::new("unc test forge CA");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ca.pem");
@@ -71,7 +75,6 @@ pub fn trusted_ca() -> &'static TestCa {
         unsafe { std::env::set_var("GIT_SSL_CAINFO", &path) };
         (ca, dir)
     })
-    .0
 }
 
 pub fn untrusted_ca() -> &'static TestCa {
@@ -88,18 +91,34 @@ pub enum Fault {
     /// Close the first connection after reading its request, without a
     /// response.
     DropConnection,
+    /// Reassign the Git path, then return a retryable transfer failure.
+    Reassign(u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// Injected fault on this request.
-    Fault { path: String, fault: Fault },
+    Fault {
+        path: String,
+        fault: Fault,
+    },
     /// Answered with a 401 challenge (no Authorization header).
-    Challenge { path: String },
+    Challenge {
+        path: String,
+    },
     /// Authorization header present but wrong.
-    Rejected { path: String, authorization: String },
+    Rejected {
+        path: String,
+        authorization: String,
+    },
     /// Redirected elsewhere.
-    Redirected { path: String },
+    Redirected {
+        path: String,
+    },
+    Probe {
+        path: String,
+        status: u16,
+    },
     /// Served by `git http-backend`.
     Served {
         method: String,
@@ -189,6 +208,9 @@ impl TestForge {
             ),
             hold_gate: hold_gate.clone(),
             redirect_to: options.redirect_to,
+            redirect_repo: Mutex::new(None),
+            repository_identity: Mutex::new(None),
+            read_token: Mutex::new(TOKEN.to_owned()),
             before_receive_pack: Mutex::new(options.before_receive_pack),
             truncate_push_reply: options.truncate_push_reply,
         });
@@ -269,6 +291,23 @@ impl TestForge {
         *self.shared.token.lock().unwrap() = token.to_owned();
     }
 
+    pub fn set_repository_identity(&self, id: u64, path: &str) {
+        *self.shared.repository_identity.lock().unwrap() = Some((id, path.to_owned()));
+    }
+
+    pub fn set_read_token(&self, token: &str) {
+        *self.shared.read_token.lock().unwrap() = token.to_owned();
+    }
+
+    pub fn ca_path(&self) -> PathBuf {
+        test_ca_path()
+    }
+
+    pub fn redirect_repository(&self, from: &str, to: &str) {
+        *self.shared.redirect_repo.lock().unwrap() =
+            Some((format!("/{from}.git/"), format!("/{to}.git/")));
+    }
+
     pub fn reject_push(&self, reason: &str) {
         *self.shared.rejection.lock().unwrap() = Some(reason.into());
     }
@@ -306,6 +345,9 @@ struct Shared {
     faults: Mutex<VecDeque<Fault>>,
     hold_gate: Arc<crate::blocking::DelayGate>,
     redirect_to: Option<String>,
+    redirect_repo: Mutex<Option<(String, String)>>,
+    repository_identity: Mutex<Option<(u64, String)>>,
+    read_token: Mutex<String>,
     before_receive_pack: Mutex<Option<Hook>>,
     truncate_push_reply: Option<bool>,
 }
@@ -328,6 +370,41 @@ impl Shared {
             format!("{path}?{query}")
         };
 
+        if let Some(api_path) = path.strip_prefix("/api/v4/projects/") {
+            let api_path = percent_encoding::percent_decode_str(api_path).decode_utf8_lossy();
+            let read_token = self.read_token.lock().unwrap();
+            let private_token = request
+                .headers()
+                .get("private-token")
+                .and_then(|v| v.to_str().ok());
+            let bearer = request
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "));
+            let (status, body) = if private_token != Some(read_token.as_str())
+                && bearer != Some(read_token.as_str())
+            {
+                (403, Vec::new())
+            } else {
+                match self.repository_identity.lock().unwrap().as_ref() {
+                    Some((id, path)) if path == &api_path => (
+                        200,
+                        serde_json::to_vec(
+                            &serde_json::json!({"id": id, "path_with_namespace": path}),
+                        )
+                        .unwrap(),
+                    ),
+                    _ => (404, Vec::new()),
+                }
+            };
+            self.events
+                .lock()
+                .unwrap()
+                .push(Event::Probe { path, status });
+            return response(status, &[("Content-Type", "application/json")], body);
+        }
+
         let fault = self.faults.lock().unwrap().pop_front();
         if let Some(fault) = fault {
             self.events.lock().unwrap().push(Event::Fault {
@@ -343,6 +420,12 @@ impl Shared {
                         .unwrap();
                 }
                 Fault::DropConnection => unreachable!("drop fault is handled on accept"),
+                Fault::Reassign(replacement) => {
+                    if let Some((id, _)) = self.repository_identity.lock().unwrap().as_mut() {
+                        *id = replacement;
+                    }
+                    return response(503, &[], Vec::new());
+                }
             }
         }
 
@@ -352,6 +435,16 @@ impl Shared {
             });
             let location = format!("{}{}", base.trim_end_matches('/'), path_and_query);
             return response(302, &[("Location", &location)], Vec::new());
+        }
+
+        if let Some((from, to)) = self.redirect_repo.lock().unwrap().as_ref() {
+            if let Some(rest) = path_and_query.strip_prefix(from) {
+                self.events.lock().unwrap().push(Event::Redirected {
+                    path: path_and_query.clone(),
+                });
+                let location = format!("{to}{rest}");
+                return response(302, &[("Location", &location)], Vec::new());
+            }
         }
 
         let authorization = request
@@ -570,6 +663,7 @@ pub fn seed_repo(forge: &TestForge, name: &str) -> String {
     git(work.path(), &["commit", "-q", "-m", "seed"]);
     git(work.path(), &["branch", "feature"]);
     let bare = forge.repo_path(name);
+    std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
     git(
         forge.root.path(),
         &[
@@ -732,4 +826,8 @@ impl ProcScanner {
         self.stop.store(true, Ordering::SeqCst);
         self.handle.take().unwrap().join().unwrap()
     }
+}
+
+pub(crate) fn test_ca_path() -> PathBuf {
+    trusted_ca_files().1.path().join("ca.pem")
 }

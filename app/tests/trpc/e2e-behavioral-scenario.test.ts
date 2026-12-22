@@ -1,11 +1,12 @@
 import { IDLE_AGENT_PROCESS_TTL_MS } from "@/server/engine/idle-agent-rest";
 import { claimPendingInputDispatchRow } from "@/server/engine/delivery";
 import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
-import { gitTokenBinding } from "@/lib/sealed-secret";
+import { gitTransportTokenBinding } from "@/lib/sealed-secret";
 import { getAuth } from "@/server/auth/auth";
 import {
   agents,
   events,
+  projectWebhookRegistrations,
   projects,
   schedulerWakeups,
   taskEffects,
@@ -19,8 +20,6 @@ import {
 } from "@/server/engine/results/publication-e2e-hold";
 import { runConversationRetention } from "@/server/engine/retention/conversation-retention";
 import { resumeRetryParkedAgent } from "@/server/engine/scheduled-dispatch";
-import { validateProjectGitCredentials } from "@/server/git/validate-project-credentials";
-import { setupProjectWebhook } from "@/server/git/webhook-setup";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { readSchedulerRetryResumeCandidates, runRuntimeRetryPass } from "@/server/scheduler/tick";
@@ -45,11 +44,6 @@ import { seedIdleDreamTask } from "../helpers/idle-dream-wake";
 import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
 import { seedSchedulerRuntime } from "../helpers/scheduler-foundation";
 import { projectGitEnvelope as envelopeForProject } from "../helpers/secrets";
-
-vi.mock("@/server/git/webhook-setup", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/git/webhook-setup")>()),
-  setupProjectWebhook: vi.fn(() => Promise.resolve("registered" as const)),
-}));
 
 vi.mock("@/server/runtime/connection", async (importOriginal) => {
   const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
@@ -558,20 +552,33 @@ describe("e2e behavioral scenario fixtures", () => {
     const seeded = await caller.e2e.seedBehavioralScenario({
       accountId,
       ...baseScenario("relation-goal-children"),
+      repo: {
+        repoUrl: "https://gitlab.example.test/fixture/goal-children",
+        gitProvider: "gitlab",
+        forgeRepoId: "7",
+        defaultBranch: "main",
+      },
     });
 
     const goal = await caller.e2e.seedGoalWithChildren({
       projectId: seeded.projectId,
       childStatuses: ["created", "running"],
-      baseBranch: null,
+      baseBranch: "goal/main",
     });
 
     const children = await db.select().from(tasks).where(eq(tasks.goalTaskId, goal.goalTaskId));
     expect(children.map(({ id }) => id).sort()).toEqual([...goal.childTaskIds].sort());
     expect(children).toHaveLength(2);
+    const { defaultRemoteId } = await caller.projectRemotes.get({
+      accountId,
+      projectId: seeded.projectId,
+    });
+    expect(defaultRemoteId).not.toBeNull();
     for (const child of children) {
       expect(child).toMatchObject({
         relatedTaskId: goal.goalTaskId,
+        remoteId: defaultRemoteId,
+        baseBranch: "goal/main",
         goalTaskId: goal.goalTaskId,
       });
     }
@@ -636,7 +643,7 @@ describe("e2e behavioral scenario fixtures", () => {
   it("seeds repository-backed tasks before runtime admission with real git enabled", async () => {
     const previousRealGit = process.env.UNC_E2E_REAL_GIT;
     vi.stubEnv("UNC_E2E_REAL_GIT", "1");
-    vi.mocked(setupProjectWebhook).mockClear();
+    const previousCommands = vi.mocked(sendRuntimeCommand).mock.calls.length;
     try {
       const spec = baseScenario("pre-admission-repository");
       const seeded = await caller.e2e.seedBehavioralScenario({
@@ -656,42 +663,39 @@ describe("e2e behavioral scenario fixtures", () => {
           { ...scenarioTask(), deliverable: "code", workflow: "Goal" },
         ],
       });
-      const [project] = await db.select().from(projects).where(eq(projects.id, seeded.projectId));
-      expect(project).toMatchObject({
+      const { defaultRemoteId, remotes } = await caller.projectRemotes.get({
+        accountId,
+        projectId: seeded.projectId,
+      });
+      const [remote] = remotes;
+      if (!remote) throw new Error("Missing exact fixture repository");
+      expect(defaultRemoteId).toBe(remote.id);
+      expect(remote).toMatchObject({
         repoUrl: "https://gitlab.example.test/fixture/pre-admission",
         defaultBranch: "main",
         gitProvider: "gitlab",
         forgeRepoId: "1",
-        webhookId: null,
-        gitTokenLogin: null,
+        state: "attached",
+        isDefault: true,
       });
       const rows = await db.select().from(tasks).where(eq(tasks.projectId, seeded.projectId));
       expect(rows).toHaveLength(3);
-      expect(rows.every((row) => row.runtimeId === null)).toBe(true);
+      for (const row of rows)
+        expect(row).toMatchObject({ runtimeId: null, remoteId: remote.id, baseBranch: "main" });
       expect(rows.find((row) => row.id === seeded.tasks[2]?.id)?.kind).toBe("goal");
-      expect(setupProjectWebhook).not.toHaveBeenCalled();
+      expect(vi.mocked(sendRuntimeCommand).mock.calls).toHaveLength(previousCommands);
+      expect(
+        await db
+          .select()
+          .from(projectWebhookRegistrations)
+          .where(eq(projectWebhookRegistrations.remoteId, remote.id)),
+      ).toHaveLength(0);
       const envelope = await envelopeForProject(db, seeded.projectId);
       expect(envelope).toMatchObject({
         v: 2,
-        bind: gitTokenBinding("https://gitlab.example.test/fixture/pre-admission"),
+        bind: gitTransportTokenBinding(remote.repoUrl),
       });
       expect(JSON.stringify(envelope)).not.toContain("pre-admission-fixture-token");
-      if (!envelope) throw new Error("Seeded git credential missing");
-      await expect(
-        validateProjectGitCredentials(
-          {
-            accountId,
-            repoUrl: "https://gitlab.example.test/fixture/pre-admission",
-            defaultBranch: "main",
-            gitProvider: "gitlab",
-            gitToken: envelope,
-          },
-          db,
-        ),
-      ).rejects.toMatchObject({
-        name: "RuntimeRequiredError",
-        message: "Connect a runtime to reach the repository.",
-      });
     } finally {
       vi.stubEnv("UNC_E2E_REAL_GIT", previousRealGit);
     }
@@ -706,6 +710,7 @@ describe("e2e behavioral scenario fixtures", () => {
         repoUrl: "https://gitlab.example.test/fixture/repository",
         defaultBranch: "main",
         gitProvider: "gitlab",
+        forgeRepoId: "1",
         gitToken: "fixture-token",
       },
       extraWorkflows: [{ ...spec.workflow, name: "Goal", isGoalWorkflow: true }],
@@ -1031,6 +1036,7 @@ describe("e2e behavioral scenario fixtures", () => {
         resultPublishStage: "pr_lookup",
         resultPublishCallAttempts: 1,
         retryAttempts: 3,
+        attempts: 4,
         availableAt,
         retryNotBefore,
         lastError: "provider unavailable",
@@ -1079,6 +1085,7 @@ describe("e2e behavioral scenario fixtures", () => {
       attemptState: null,
       resultPublishStage: "pr_lookup",
       retryAttempts: 3,
+      attempts: 4,
       availableAt,
       retryNotBefore,
       lastError: "provider unavailable",

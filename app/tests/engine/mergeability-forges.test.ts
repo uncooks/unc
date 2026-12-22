@@ -3,30 +3,45 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Agent, fetch as trustedFetch } from "undici";
+import { WebSocket } from "ws";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
-import { agents, runtimes, artifacts, events, projects, taskEffects } from "@/server/db/schema";
-import { projectRepoSelection } from "@/server/engine/repo";
+import {
+  agents,
+  artifacts,
+  events,
+  integrationInboxDeliveries,
+  pendingAgentInputs,
+  projectGitRemotes,
+  projects,
+  runtimes,
+  taskEffects,
+  tasks,
+} from "@/server/db/schema";
+import { RuntimeGitProvider } from "@/server/git/provider";
+import { admitEvidence } from "@/server/integrations/forge/ci-demand";
+import { createForgeMachine } from "@/server/integrations/forge/machine";
+import { createForgeMachineJobs } from "@/server/integrations/forge/machine-jobs";
+import { canonicalVerifiedForgeOrigin } from "@/server/git/verified-repository-owner";
 import {
   applyMergeabilityStatusInTransaction,
   applyMergeabilityStatus,
   updateWebhookArtifactInTransaction,
 } from "../helpers/forge-state";
 import { mergeabilityEpisode, withMergeabilityHead } from "@/server/engine/mergeability-state";
-import { dueWorkOutcome } from "@/server/scheduler/due-work";
-import { createMergeabilityRecheckJob } from "@/server/scheduler/due-work-jobs";
-import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
+import { executeDueWorkItem } from "@/server/scheduler/due-work";
+import { ExternalAdmissionSupersededError } from "@/server/external-failure/types";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
-import { sessionAuthority } from "@/server/runtime/session-authority";
-import { createTestRuntime } from "../helpers/runtime-fixtures";
-import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
+import { stubRuntimeSocketForTests } from "@/server/runtime/connection";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
 import { handleMergeabilityProbe } from "@/server/engine/mergeability-probe";
 import { pullRequestStatusSchema } from "@/server/git/schemas";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
-import { sealTestSecret } from "../helpers/secrets";
+import { sealTestSecret, seedProjectGitToken } from "../helpers/secrets";
 import { createFakeGithubApp } from "../helpers/fake-github-app";
 import { createFakeGithubProvider } from "../helpers/fake-github-provider";
 import {
@@ -37,24 +52,21 @@ import {
 import { fakeGitLabRuntimeResults } from "../../e2e/helpers/fake-gitlab-runtime";
 import { buildFakeRuntimeResult } from "../../e2e/helpers/fake-runtime";
 import { TEST_SEALED_ENVELOPE } from "../fixtures/sealed-envelope";
-import { RUNTIME_PROTOCOL_VERSION, gitMergeabilityResultSchema } from "@/server/runtime/protocol";
+import {
+  PINNED_GITLAB_CI,
+  RUNTIME_PROTOCOL_VERSION,
+  gitMergeabilityResultSchema,
+  type CommandAckMessage,
+  type RuntimeCommandBody,
+} from "@/server/runtime/protocol";
 
 const runtime = vi.hoisted(() => ({
-  repoAvailable: true,
-  authority: null as ReturnType<typeof sessionAuthority> | null,
-  status: vi.fn<() => Promise<import("@/server/git/schemas").PullRequestStatus>>(),
-  send: vi.fn<typeof import("@/server/engine/repo-runtime").sendRepoRuntimeCommand>(),
-  fetch: vi.fn<typeof import("@/server/engine/repo-fetch").sendTaskFetchRepo>(),
-}));
-vi.mock("@/server/runtime/connection", async (original) => ({
-  ...(await original<typeof import("@/server/runtime/connection")>()),
-  authorityForRuntime: () => runtime.authority,
-  isRuntimeConnected: () => runtime.authority !== null,
-}));
-vi.mock("@/server/git/provider", async (original) => ({
-  ...(await original<typeof import("@/server/git/provider")>()),
-  createGitProviderForProject: () => ({ getPullRequestStatus: runtime.status }),
-  prepareForgeRuntimeProvider: () => ({ getPullRequestStatus: runtime.status }),
+  send: vi.fn<
+    (
+      command: Extract<RuntimeCommandBody, { type: "InspectGitMergeability" }>,
+    ) => Promise<CommandAckMessage>
+  >(),
+  fetch: vi.fn<() => Promise<void>>(),
 }));
 vi.mock("@/server/runtime/commands", async (original) => {
   const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
@@ -63,21 +75,6 @@ vi.mock("@/server/runtime/commands", async (original) => {
     sendRuntimeCommand: checkedRuntimeCommandMock(),
   };
 });
-vi.mock("@/server/engine/repo-runtime", async (original) => ({
-  ...(await original<typeof import("@/server/engine/repo-runtime")>()),
-  resolveRepoRuntimeTarget: () =>
-    Promise.resolve(
-      runtime.repoAvailable
-        ? { outcome: "available", target: { runtimeId: "test-runtime" } }
-        : { outcome: "unavailable", reason: "Repository runtime is disconnected" },
-    ),
-  sendRepoRuntimeCommand: runtime.send,
-}));
-vi.mock("@/server/git/credentials", async (original) => ({
-  ...(await original<typeof import("@/server/git/credentials")>()),
-  resolveGitCredential: () => Promise.resolve({}),
-}));
-vi.mock("@/server/engine/repo-fetch", () => ({ sendTaskFetchRepo: runtime.fetch }));
 
 function must<T>(value: T | undefined | null): T {
   if (value == null) throw new Error("missing fixture");
@@ -112,14 +109,12 @@ describe.each(["github", "gitlab"] as const)(
       vi.stubGlobal("fetch", (input: string, init?: RequestInit) =>
         trustedFetch(input, { ...init, dispatcher } as Parameters<typeof trustedFetch>[1]),
       );
-      runtime.repoAvailable = true;
-      runtime.authority = null;
-      runtime.status.mockReset();
       vi.mocked(sendRuntimeCommand).mockReset().mockImplementation(acceptRuntimeCommand);
       runtime.send.mockReset();
       runtime.fetch.mockReset();
     });
     afterEach(async () => {
+      vi.restoreAllMocks();
       vi.unstubAllGlobals();
       await live.close();
       await dispatcher.close();
@@ -132,7 +127,23 @@ describe.each(["github", "gitlab"] as const)(
 
     async function fixture(conflicting = false) {
       const { db } = database;
-      const seeded = await scaffoldTask(db, { withWorker: false, coordinatorState: "idle" });
+      const repoUrl = forge === "gitlab" ? live.repoUrl : "https://github.com/acme/api";
+      const seeded = await scaffoldTask(db, {
+        withWorker: false,
+        coordinatorState: "idle",
+        repository: { repoUrl, forgeRepoId: "1", defaultBranch: "main" },
+      });
+      const { runtimeId } = await createTestRuntime(db, seeded);
+      await db
+        .update(runtimes)
+        .set({ capabilities: [...PINNED_GITLAB_CI] })
+        .where(eq(runtimes.id, runtimeId));
+      const session = await connectTestRuntime(db, runtimeId);
+      const [task] = await db.select().from(tasks).where(eq(tasks.id, seeded.taskId));
+      const remoteId = must(task?.remoteId);
+      await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, seeded.taskId));
+      await seedProjectGitToken(db, seeded);
+
       const clone = path.join(root, "clone");
       const { execFile } = await import("node:child_process");
       const { promisify } = await import("node:util");
@@ -171,19 +182,38 @@ describe.each(["github", "gitlab"] as const)(
           content: "base change\n",
           message: "base drift",
         });
-      const repoUrl = forge === "gitlab" ? live.repoUrl : "https://github.com/acme/api";
       await db
         .update(projects)
-        .set({ repoUrl, gitProvider: forge, forgeRepoId: "1" })
+        .set({ nudgeOnMergeConflict: true })
         .where(eq(projects.id, seeded.projectId));
-      const project = must(
-        (
-          await db
-            .select(projectRepoSelection())
-            .from(projects)
-            .where(eq(projects.id, seeded.projectId))
-        )[0],
-      );
+      await db
+        .update(agents)
+        .set({
+          runtimeId,
+          executionRepo: {
+            kind: "git",
+            projectId: seeded.projectId,
+            repoUrl,
+            effectiveRepoUrl: repoUrl,
+            verifiedOwner: {
+              provider: forge,
+              forgeOrigin: must(canonicalVerifiedForgeOrigin(repoUrl, forge)),
+              repositoryId: "1",
+            },
+            gitProvider: forge,
+            defaultBranch: "main",
+            readOnly: false,
+          },
+        })
+        .where(eq(agents.id, seeded.coordinator.id));
+      const project = {
+        id: seeded.projectId,
+        accountId: seeded.accountId,
+        repoUrl,
+        gitProvider: forge,
+        forgeRepoId: "1",
+        nudgeOnMergeConflict: true,
+      };
       const github = createFakeGithubProvider({
         github: createFakeGithubApp(),
         db,
@@ -257,9 +287,16 @@ describe.each(["github", "gitlab"] as const)(
               );
         if (!response || typeof response !== "object" || !("value" in response))
           throw new Error("provider read failed");
-        return pullRequestStatusSchema.parse(response.value);
+        const current = pullRequestStatusSchema.parse(response.value);
+        return {
+          ...current,
+          sourceRepositoryId: current.sourceRepositoryId ?? "1",
+          targetRepositoryId: current.targetRepositoryId ?? "1",
+        };
       };
-      runtime.status.mockImplementation(read);
+      const readStatus = vi
+        .spyOn(RuntimeGitProvider.prototype, "getPullRequestStatus")
+        .mockImplementation(read);
       const refuse = async () => {
         if (forge === "github") {
           const response = await github.execute({
@@ -306,6 +343,7 @@ describe.each(["github", "gitlab"] as const)(
             .values({
               seq: 1,
               id: ulid(),
+              projectId: seeded.projectId,
               taskId: seeded.taskId,
               agentId: seeded.coordinator.id,
               type: "pr",
@@ -318,6 +356,7 @@ describe.each(["github", "gitlab"] as const)(
                   providerId: firstStatus.id,
                   headSha: head,
                   headBranch: "feature",
+                  providerTargetBranch: "main",
                   repository: { provider: forge, host: new URL(repoUrl).host, forgeRepoId: "1" },
                 },
                 "main",
@@ -353,15 +392,26 @@ describe.each(["github", "gitlab"] as const)(
       };
       runtime.fetch.mockImplementation(async () => {
         await asyncGit("git", ["-C", clone, "fetch", "origin"], { env: gitEnv });
-        return {
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck",
-          commandId: ulid(),
-          accepted: true,
-        };
       });
-      runtime.send.mockImplementation((_db, _target, command) => {
-        if (command.type !== "InspectGitMergeability") throw new Error("unexpected command");
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        const command = args[1];
+        if (command.type === "FetchRepo") {
+          await runSendBoundary(args);
+          await runtime.fetch();
+          return {
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId: ulid(),
+            accepted: true,
+          };
+        }
+        if (command.type === "InspectGitMergeability") {
+          await runSendBoundary(args);
+          return runtime.send(command);
+        }
+        return acceptRuntimeCommand(...args);
+      });
+      runtime.send.mockImplementation((command) => {
         const source = git("-C", clone, "rev-parse", "origin/feature");
         const base = git("-C", clone, "rev-parse", "origin/main");
         if (source !== command.expectedHeadSha) throw new Error("moved head");
@@ -395,80 +445,111 @@ describe.each(["github", "gitlab"] as const)(
           )[0],
         );
       };
-      return { db, seeded, project, artifact, current, observe, probe, set, head, refuse };
+      const job = must(
+        createForgeMachineJobs(
+          db,
+          createForgeMachine(db, {
+            upgrade: () => Promise.reject(new Error("No hooks in this poll")),
+          }),
+        ).jobs.find((lane) => lane.name === "forge-pinned-delivery"),
+      );
+      const work = async () =>
+        must(
+          (
+            await db
+              .select()
+              .from(integrationInboxDeliveries)
+              .where(eq(integrationInboxDeliveries.machineKind, "request"))
+          )[0],
+        );
+      const arm = async (checkingWitness = true) => {
+        if (checkingWitness)
+          await db.transaction((tx) =>
+            applyMergeabilityStatusInTransaction(tx, project, artifact, "checking", {
+              prNumber: 1,
+              targetBranch: "main",
+            }),
+          );
+        expect(
+          await db.transaction((tx) =>
+            admitEvidence(tx, {
+              taskId: seeded.taskId,
+              artifactId: artifact.id,
+              sha: head,
+            }),
+          ),
+        ).toBe(true);
+      };
+      const poll = async () => {
+        await db
+          .update(integrationInboxDeliveries)
+          .set({ dueAt: sql`clock_timestamp()` })
+          .where(eq(integrationInboxDeliveries.id, (await work()).id));
+        const [claim] = await job.claim(db, { limit: 1 });
+        await executeDueWorkItem(job, must(claim));
+        expect((await work()).retryAttempts).toBe(0);
+      };
+      return {
+        db,
+        seeded,
+        project,
+        artifact,
+        remoteId,
+        session,
+        current,
+        observe,
+        probe,
+        set,
+        head,
+        refuse,
+        arm,
+        poll,
+        work,
+        readStatus,
+      };
     }
 
-    it("restarts an exhausted same-head round and observes computation beyond one minute", async () => {
+    it("keeps polling an exact checking request and can confirm the same-head conflict", async () => {
       const f = await fixture(true);
-      await f.db
-        .update(artifacts)
-        .set({ mergeabilityCheckAttempts: 6, mergeabilityRetryGaveUpAt: new Date() })
-        .where(eq(artifacts.id, f.artifact.id));
-      await f.db.transaction((tx) =>
-        applyMergeabilityStatusInTransaction(tx, f.project, f.artifact, "checking", {
-          prNumber: 1,
-          targetBranch: "main",
-        }),
-      );
-      expect((await f.current()).mergeabilityCheckAttempts).toBe(0);
-      expect((await f.current()).mergeabilityRetryGaveUpAt).toBeNull();
+      await f.arm();
       f.set(null, "checking");
-      const job = createMergeabilityRecheckJob(f.db);
-      const start = must((await f.current()).mergeabilityNextCheckAt).getTime();
-      for (let i = 0; i < 5; i++) {
-        const at = must((await f.current()).mergeabilityNextCheckAt);
-        const claimed = must((await job.claim(f.db, { limit: 1, now: at }))[0]);
-        const outcome = await job.run(claimed);
-        if ("retryable" in outcome) throw new Error(outcome.retryable);
-        await job.complete(claimed, dueWorkOutcome(outcome.next));
-      }
-      expect(must((await f.current()).mergeabilityNextCheckAt).getTime() - start).toBeGreaterThan(
-        60000,
-      );
+      for (let i = 0; i < 5; i++) await f.poll();
+      expect(f.readStatus).toHaveBeenCalledTimes(5);
+      expect((await f.work()).dueAt).not.toBeNull();
+      expect((await f.current()).refData.merge_conflict).toBe("checking");
       f.set(false);
-      const claimed = must(
-        (
-          await job.claim(f.db, {
-            limit: 1,
-            now: must((await f.current()).mergeabilityNextCheckAt),
-          })
-        )[0],
-      );
-      const outcome = await job.run(claimed);
-      if ("retryable" in outcome) throw new Error(outcome.retryable);
-      await job.complete(claimed, dueWorkOutcome(outcome.next));
+      await f.poll();
       expect((await f.current()).refData.merge_conflict).toBe("true");
       expect(
         await f.db.select().from(events).where(eq(events.eventType, "WebhookMergeConflict")),
       ).toHaveLength(1);
     });
 
-    it("retains verification through exhausted false polls and recovers after runtime and fetch failure", async () => {
+    it("retains verification through repeated false polls and recovers after runtime and fetch failure", async () => {
       const f = await fixture(true);
-      runtime.repoAvailable = false;
-      await f.db.transaction((tx) =>
-        applyMergeabilityStatusInTransaction(tx, f.project, f.artifact, "checking", {
-          prNumber: 1,
-          targetBranch: "main",
-        }),
-      );
-      const job = createMergeabilityRecheckJob(f.db);
-      for (let i = 0; i < 6; i++) {
-        const at = must((await f.current()).mergeabilityNextCheckAt);
-        const claimed = must((await job.claim(f.db, { limit: 1, now: at }))[0]);
-        const outcome = await job.run(claimed);
-        if ("retryable" in outcome) throw new Error(outcome.retryable);
-        await job.complete(claimed, dueWorkOutcome(outcome.next));
-      }
-      expect((await f.current()).mergeabilityNextCheckAt).toBeNull();
-      expect((await f.current()).mergeabilityCheckAttempts).toBe(6);
+      const fetch = must(runtime.fetch.getMockImplementation());
+      runtime.fetch.mockRejectedValue(new Error("fetch temporarily unavailable"));
+      await f.arm(false);
+      for (let i = 0; i < 6; i++) await f.poll();
+      expect(f.readStatus).toHaveBeenCalledTimes(6);
+      expect((await f.work()).dueAt).not.toBeNull();
+      expect(
+        await f.db.select().from(events).where(eq(events.eventType, "WebhookMergeConflict")),
+      ).toHaveLength(0);
       const probe = await f.probe();
-      expect(await handleMergeabilityProbe(f.db, probe)).toMatchObject({
-        outcome: "retryable",
-        error: "Repository runtime is disconnected",
-      });
-      expect(runtime.send).not.toHaveBeenCalled();
-      runtime.repoAvailable = true;
+      runtime.fetch.mockImplementation(fetch);
+      runtime.send.mockClear();
+      const socket = must(stubRuntimeSocketForTests(f.session.runtimeId));
+      Reflect.set(socket, "readyState", WebSocket.CLOSED);
+      try {
+        expect(await handleMergeabilityProbe(f.db, probe)).toMatchObject({
+          outcome: "retryable",
+          error: "Repository runtime is disconnected",
+        });
+        expect(runtime.send).not.toHaveBeenCalled();
+      } finally {
+        Reflect.set(socket, "readyState", WebSocket.OPEN);
+      }
       runtime.fetch.mockRejectedValueOnce(new Error("fetch temporarily unavailable"));
       expect(await handleMergeabilityProbe(f.db, probe)).toMatchObject({
         outcome: "retryable",
@@ -523,29 +604,12 @@ describe.each(["github", "gitlab"] as const)(
       expect(
         await f.db.select().from(events).where(eq(events.eventType, "WebhookMergeConflict")),
       ).toHaveLength(1);
-      const { runtimeId } = await createTestRuntime(f.db, {
-        accountId: f.seeded.accountId,
-      });
-      await f.db
-        .update(runtimes)
-        .set({ status: "connected", activeConnectionId: "connection-1", activeConnectionSeq: 1 })
-        .where(eq(runtimes.id, runtimeId));
-      await f.db
-        .update(agents)
-        .set({
-          runtimeId,
-          state: "idle",
-          pid: 42,
-          turnIncarnationId: "00000000-0000-4000-8000-000000000993",
-        })
-        .where(eq(agents.id, f.seeded.coordinator.id));
-      runtime.authority = sessionAuthority(runtimeId, "connection-1", 1);
-      expect(await dispatchPendingInputsForAgent(f.db, f.seeded.coordinator.id)).toBe("sent");
       expect(
-        vi
-          .mocked(sendRuntimeCommand)
-          .mock.calls.filter(([, command]) => command.type === "SendInput"),
-      ).toHaveLength(1);
+        await f.db
+          .select()
+          .from(pendingAgentInputs)
+          .where(eq(pendingAgentInputs.notificationId, `merge-conflict:${event.id}`)),
+      ).toEqual([expect.objectContaining({ kind: "merge_conflict_notice" })]);
     });
 
     it("quarantines repeated false reads after publication pre-records a repaired head; newer clean evidence fences the probe", async () => {
@@ -612,18 +676,19 @@ describe.each(["github", "gitlab"] as const)(
             );
           else if (invalidation === "repository")
             await f.db
-              .update(projects)
+              .update(projectGitRemotes)
               .set({ forgeRepoId: "2" })
-              .where(eq(projects.id, f.project.id));
+              .where(eq(projectGitRemotes.id, f.remoteId));
           else {
             f.set(true);
             await f.observe();
           }
           return ack;
         });
-        expect(await handleMergeabilityProbe(f.db, probe)).toMatchObject({
-          outcome: invalidation === "repository" ? "retryable" : "settled",
-        });
+        const completion = handleMergeabilityProbe(f.db, probe);
+        if (invalidation === "repository")
+          await expect(completion).rejects.toBeInstanceOf(ExternalAdmissionSupersededError);
+        else await expect(completion).resolves.toMatchObject({ outcome: "settled" });
         expect(
           await f.db.select().from(events).where(eq(events.eventType, "WebhookMergeConflict")),
         ).toHaveLength(0);
@@ -641,11 +706,14 @@ describe.each(["github", "gitlab"] as const)(
         await f.observe();
         await f.observe();
         const probe = await f.probe();
-        expect(await handleMergeabilityProbe(f.db, probe)).toMatchObject({
-          outcome: "settled",
-        });
+        runtime.fetch.mockClear();
+        runtime.send.mockClear();
+        expect(await handleMergeabilityProbe(f.db, probe)).toEqual({ outcome: "settled" });
+        // The probe fetch preceded inspection. Confirming a conflict also fetches
+        // before queueing its coordinator notice.
         expect(runtime.fetch).toHaveBeenCalledTimes(conflicting ? 2 : 1);
-        expect(runtime.send.mock.calls[0]?.[2]).toMatchObject({
+        expect(runtime.send).toHaveBeenCalledOnce();
+        expect(runtime.send.mock.calls[0]?.[0]).toMatchObject({
           type: "InspectGitMergeability",
           expectedHeadSha: f.head,
           branch: "feature",

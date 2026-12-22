@@ -44,7 +44,7 @@ export function sameMemberships(
   b: readonly GitlabBotMembership[],
 ): boolean {
   const key = (entry: GitlabBotMembership) =>
-    `${entry.kind}:${entry.path}:${String(entry.accessLevel)}:${entry.projectId ?? ""}`;
+    `${entry.kind}:${entry.path}:${String(entry.accessLevel)}:${entry.projectId ?? ""}:${String(entry.membershipExpiresAt)}`;
   const left = (a ?? []).map(key).sort();
   const right = b.map(key).sort();
   return left.length === right.length && left.every((value, index) => value === right[index]);

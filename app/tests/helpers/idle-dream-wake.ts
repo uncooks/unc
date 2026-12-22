@@ -43,6 +43,7 @@ export async function seedIdleDreamTask(db: AppDb, opts: ScaffoldOpts = {}, idle
     accountId: "test",
   });
   const fixture = await scaffoldTask(db, {
+    freezeGitExecution: true,
     coordinatorState: "unknown",
     workerState: "unknown",
     withRuntime: { coordinatorRuntimeId: runtimeId, workerRuntimeId: runtimeId },

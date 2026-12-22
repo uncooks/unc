@@ -19,6 +19,7 @@ const TEXT_BYTES: usize = 1024 * 1024;
 pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Value> {
     match op {
         ProviderOperation::ListForgeItems {
+            recovery_branch,
             expected_repository_id,
             target_kind,
             state,
@@ -34,6 +35,17 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                 return Err(ProviderError::invalid("invalid forge item list options"));
             }
             let bound = t.bind_repository(&expected_repository_id).await?;
+            if let Some(head) = recovery_branch {
+                if target_kind != ForgeCommentKind::Pr
+                    || !matches!(state, ForgeItemListState::All)
+                    || query.is_some()
+                    || page != 1
+                    || head.is_empty()
+                {
+                    return Err(ProviderError::invalid("invalid PR recovery"));
+                }
+                return recovery(&bound, &head).await;
+            }
             list(&bound, target_kind, state, query.as_deref(), page).await
         }
         ProviderOperation::ReadForgeItem {
@@ -56,6 +68,72 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         }
         _ => unreachable!("only forge item browsing operations route here"),
     }
+}
+
+// Only a complete history for this source can establish unique ownership.
+async fn recovery(t: &Transport, head: &str) -> Result<Value> {
+    let kind = ForgeCommentKind::Pr;
+    let github = is_github(t);
+    let qualified = format!("{}:{head}", t.owner);
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    let mut previous = None;
+    for page in 1..=2 {
+        let n = page.to_string();
+        let mut params = vec![("state", "all"), ("per_page", "25"), ("page", n.as_str())];
+        if github {
+            params.extend([
+                ("head", qualified.as_str()),
+                ("sort", "created"),
+                ("direction", "desc"),
+            ]);
+        } else {
+            params.extend([
+                ("source_branch", head),
+                ("order_by", "created_at"),
+                ("sort", "desc"),
+            ]);
+        }
+        let reply = t
+            .request(
+                Method::GET,
+                collection(t, kind),
+                &params,
+                None,
+                false,
+                None,
+                false,
+            )
+            .await?;
+        reply.check()?;
+        let data: Value = serde_json::from_slice(&reply.bytes)
+            .map_err(|_| ProviderError::invalid("invalid recovery page"))?;
+        let rows = array(&data)?;
+        if reply.truncated || rows.len() > 25 {
+            break;
+        }
+        for row in rows {
+            let at = timestamp(row, "created_at")?;
+            let source = if github {
+                &row["head"]["ref"]
+            } else {
+                &row["source_branch"]
+            };
+            if previous.is_some_and(|p| p < at)
+                || source != head
+                || !seen.insert(item_number(t, row)?)
+                || confidential(t, kind, row)?
+            {
+                return Err(ProviderError::invalid("inconsistent PR recovery page"));
+            }
+            previous = Some(at);
+            items.push(summary(t, kind, row)?);
+        }
+        if !continuation(&reply, page, rows.len())? && rows.len() < 25 {
+            return Ok(json!({"items":items,"recoveryComplete":true}));
+        }
+    }
+    Ok(json!({"items":[],"recoveryComplete":false}))
 }
 
 fn is_github(t: &Transport) -> bool {

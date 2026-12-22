@@ -1,3 +1,4 @@
+import { stagedPrompt } from "../outbound/forge-lane";
 import { createForgeChannelRead } from "./channel-read";
 import type { ChannelReadOperation } from "../routing/registry";
 import type {
@@ -10,7 +11,7 @@ import { assertSendAuthorityProof } from "../routing/registry";
 import {
   forgeAuthorityKind,
   forgeConversationKey,
-  forgeCoordinatesSchema,
+  forgeSendCoordinatesSchema,
   forgeLogicalCoordinates,
   type ForgeProvider,
 } from "./contracts";
@@ -20,14 +21,13 @@ import {
   checkForgeDestination,
   resolveForgeDestination,
 } from "./destinations";
-import { resolveForgeIdentityPromptOrigin } from "./authority";
 
 export function forgeSendFence(provider: ForgeProvider, input: OutboundDestinationInput) {
   if (input.subject === "task_user") throw new Error("Unsupported Forge subject");
   const key =
     input.subject === "connection_user"
       ? input.connection.connectionKey
-      : forgeCoordinatesSchema.parse(
+      : forgeSendCoordinatesSchema.parse(
           input.subject === "task_channel"
             ? input.channelRow.coordinates
             : input.destination.coordinates,
@@ -41,18 +41,17 @@ export function forgeSendFence(provider: ForgeProvider, input: OutboundDestinati
       }
     : { authorityKind: forgeAuthorityKind(provider), lockOwner: key, projectId: input.projectId };
 }
-export async function recheckForgeSendDestination(
+export function recheckForgeSendDestination(
   tx: Parameters<ChannelOutboundSpec["recheckDestination"]>[0],
   input: OutboundDestinationInput,
   proof: Parameters<ChannelOutboundSpec["recheckDestination"]>[2],
 ) {
   assertSendAuthorityProof(tx, input, proof);
   if (input.subject === "connection_user") {
-    if (!("identity_hold" in input.authorization)) return { refused: "destination_unauthorized" };
-    const origin = await resolveForgeIdentityPromptOrigin(tx, input.authorization.identity_hold);
-    return origin ? { ok: true as const } : { refused: "destination_unauthorized" };
+    if (!("identity_hold" in input.authorization) || !stagedPrompt(input.outboxRow))
+      return Promise.resolve({ refused: "destination_unauthorized" });
   }
-  return { ok: true as const };
+  return Promise.resolve({ ok: true as const });
 }
 export function createForgeChannelKinds(
   provider: ForgeProvider,

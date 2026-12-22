@@ -1,3 +1,10 @@
+import { settleTransportReceipt, type TransportReceipt } from "@/server/engine/input-transport";
+import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
+import {
+  sameVerifiedGitRepository,
+  verifiedGitRepositorySchema,
+  type VerifiedGitRepository,
+} from "@/server/git/verified-repository-owner";
 import {
   TaskLocalRuntimeProcessingError,
   asTaskLocalRuntimeProcessingError,
@@ -78,7 +85,10 @@ import {
 } from "@/server/engine/idle-agent-park";
 import { isReversibleIdleRest } from "@/server/engine/idle-agent-rest";
 import { endActivePollGuardrailEpisode } from "@/server/engine/poll-guardrails";
-import { EXECUTION_REPO_INVALIDATED } from "@/server/engine/agent-execution-repo";
+import {
+  EXECUTION_REPO_INVALIDATED,
+  joinInvalidationWitness,
+} from "@/server/engine/agent-execution-repo";
 import { armCoordinatorNoRecoveryFailure } from "@/server/engine/coordinator-exhaustion";
 import {
   armErrorOccurrenceFollowups,
@@ -623,6 +633,31 @@ export async function reconcileActiveAgents(
       // A dropped first assignment can close a replacement and therefore needs
       // the goal prefix. The runtime lock stabilizes claim ownership while we
       // discover those exact rows and lock their parents before any child.
+      const receipts = new Map<string, TransportReceipt>();
+      const conflicts = new Set(signal.agents.flatMap((s) => s.pendingDeliveryIds ?? []));
+      for (const snap of signal.agents) {
+        if (!snap.spawnIncarnationId) continue;
+        for (const disposition of snap.deliveryDispositions ?? []) {
+          const receipt: TransportReceipt = {
+            agentId: Number(snap.agentId),
+            runtimeId,
+            executionGeneration: snap.executionGeneration ?? 0,
+            incarnation: snap.spawnIncarnationId,
+            attemptId: disposition.id,
+            verdict: disposition.disposition,
+          };
+          const prior = receipts.get(disposition.id);
+          if (
+            prior &&
+            (prior.verdict !== receipt.verdict ||
+              prior.agentId !== receipt.agentId ||
+              prior.incarnation !== receipt.incarnation ||
+              prior.executionGeneration !== receipt.executionGeneration)
+          )
+            conflicts.add(disposition.id);
+          receipts.set(disposition.id, receipt);
+        }
+      }
       const droppedDeliveryByAttemptId = new Map<
         string,
         { agentId: number; spawnIncarnationId: string }
@@ -662,6 +697,13 @@ export async function reconcileActiveAgents(
         }
       }
 
+      for (const receipt of receipts.values()) {
+        if (receipt.verdict === "dropped" && !conflicts.has(receipt.attemptId))
+          droppedDeliveryByAttemptId.set(receipt.attemptId, {
+            agentId: receipt.agentId,
+            spawnIncarnationId: receipt.incarnation,
+          });
+      }
       const replacementParentLocksByTaskId = new Map<string, ReplacementStartFailureParentLocks>();
       const droppedAttemptIds = [...droppedDeliveryByAttemptId.keys()];
       const firstAssignmentTasks = new Map<string, string | null>();
@@ -769,6 +811,9 @@ export async function reconcileActiveAgents(
           stateByTaskId.set(state.taskId, state);
           if (state.phase === "closed") closedTaskIds.add(state.taskId);
         }
+      }
+      for (const receipt of receipts.values()) {
+        if (!conflicts.has(receipt.attemptId)) await settleTransportReceipt(tx, receipt);
       }
       const excludedCandidateIds = new Set(
         [...excluded.values()].flatMap(({ candidates }) =>
@@ -887,6 +932,10 @@ export async function reconcileActiveAgents(
       const groups = new Map<string, TaskGroup>();
       let promptSuperseded = false;
       const postCommit: PostCommit[] = [];
+      const liveInvalidations = new Map<
+        number,
+        { executionGeneration: number; worktreePath: string }
+      >();
       /**
        * Errored entries whose reported error the owner mutation writes; the
        * followups it owes (no_recovery, attention, retries exhaustion,
@@ -1069,6 +1118,10 @@ export async function reconcileActiveAgents(
           });
           let mutation: TaskOwnerMutation | undefined;
           if (liveWitness && snap.worktreePath) {
+            liveInvalidations.set(cur.id, {
+              executionGeneration: snapshotGeneration,
+              worktreePath: snap.worktreePath,
+            });
             mutation = {
               ownerKind: "agent",
               ownerId: cur.id,
@@ -1161,28 +1214,75 @@ export async function reconcileActiveAgents(
             id,
             snapshotGeneration,
             "stale execution generation",
-            false,
+            true,
             snapshotIncarnation,
           );
           if (snap.worktreePath && snapshotIncarnation !== null) {
             const worktreePath = snap.worktreePath;
-            postCommit.push({
-              taskId: cur?.taskId ?? `orphan-agent:${String(id)}`,
-              run: async () => {
-                await sendRuntimeCommand(
-                  runtimeId,
-                  removeWorktreeCommand(undefined, worktreePath, {
-                    agentId: String(id),
-                    executionGeneration: snapshotGeneration,
-                    spawnIncarnationId: snapshotIncarnation,
-                  }),
-                  undefined,
-                  authority,
-                ).catch((error) => {
-                  console.warn(`[signals] remove stale worktree for agent ${String(id)}:`, error);
+            let repository: VerifiedGitRepository | undefined;
+            let conflicting = false;
+            if (cur) {
+              // This is a predecessor, not the current row's checkout. Recover
+              // only the repository frozen for the exact reported launch.
+              const launches = await tx
+                .select({ payload: taskEffects.payload })
+                .from(taskEffects)
+                .where(
+                  and(
+                    eq(taskEffects.taskId, cur.taskId),
+                    eq(taskEffects.agentId, String(id)),
+                    eq(taskEffects.runtimeId, runtimeId),
+                    eq(taskEffects.executionGeneration, snapshotGeneration),
+                    eq(taskEffects.spawnIncarnationId, snapshotIncarnation),
+                    eq(taskEffects.effectKind, "runtime_spawn"),
+                  ),
+                );
+              for (const { payload } of launches) {
+                if (typeof payload !== "object" || payload === null || !("launch" in payload))
+                  continue;
+                const launch = EFFECT_INTENT_SPECS.runtime_spawn.payloadSchema.safeParse(payload);
+                if (!launch.success) {
+                  conflicting = true;
+                  break;
+                }
+                const config = launch.data.launch?.gitConfig;
+                if (!config?.verifiedOwner) continue;
+                const proof = verifiedGitRepositorySchema.safeParse({
+                  repoUrl: config.repoUrl,
+                  verifiedOwner: config.verifiedOwner,
                 });
-              },
-            });
+                if (
+                  !proof.success ||
+                  (repository && !sameVerifiedGitRepository(repository, proof.data))
+                ) {
+                  conflicting = true;
+                  break;
+                }
+                repository = proof.data;
+              }
+            }
+            if (!conflicting) {
+              const command = removeWorktreeCommand(repository, worktreePath, {
+                agentId: String(id),
+                executionGeneration: snapshotGeneration,
+                spawnIncarnationId: snapshotIncarnation,
+              });
+              postCommit.push({
+                taskId: cur?.taskId ?? `orphan-agent:${String(id)}`,
+                run: async () => {
+                  // Historical predecessors without a frozen store witness
+                  // still require runtime-local ownership proof.
+                  await sendRuntimeCommand(runtimeId, command, undefined, authority).catch(
+                    (error) => {
+                      console.warn(
+                        `[signals] remove stale worktree for agent ${String(id)}:`,
+                        error,
+                      );
+                    },
+                  );
+                },
+              });
+            }
           }
           continue;
         }
@@ -1377,7 +1477,7 @@ export async function reconcileActiveAgents(
           // flight right now.
           const outstanding = new Set(snap.pendingDeliveryIds ?? []);
           for (const disposition of snap.deliveryDispositions ?? []) {
-            if (outstanding.has(disposition.id)) continue;
+            if (outstanding.has(disposition.id) || conflicts.has(disposition.id)) continue;
             if (disposition.disposition === "started") {
               if (
                 await consumeDeliveredInput(tx, {
@@ -2112,6 +2212,9 @@ export async function reconcileActiveAgents(
               }
               throw error;
             });
+            const live = liveInvalidations.get(current.id);
+            if (live && mutation)
+              await joinInvalidationWitness(tx, current, { ...live, eventId: lifecycle.event.id });
             taskViewsChanged ||= lifecycle.publicationIntent !== null;
             transitions.push(lifecycle);
             if (current.processUnconfirmedAt !== null && current.lastErrorAt !== null) {

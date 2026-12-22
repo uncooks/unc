@@ -1,4 +1,4 @@
-import { sealTestSecret, seedRuntimeEnv } from "./helpers/secrets";
+import { seedRuntimeEnv } from "./helpers/secrets";
 import { describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { getAuth } from "@/server/auth/auth";
@@ -280,13 +280,9 @@ describe("account router — org page", () => {
       const caller = appRouter.createCaller(ctx);
 
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "p-cascade",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(getDb(), organizationId, "tok"),
         }),
         "project",
       );
@@ -326,7 +322,7 @@ describe("account router — org page", () => {
         roleId: coord.id,
         state: "working",
         agentConfig: { type: "claude", model: "opus" },
-        worktreePath: "/w",
+        worktreePath: "",
         branchName: "b",
         wireName: "coord",
         instanceIndex: 1,

@@ -1,5 +1,5 @@
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
-import { seedProjectGitToken } from "../helpers/secrets";
+import { seedTestGitPat } from "../helpers/secrets";
 /** First-start refusal before runtime admission performs no provider I/O. */
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { eq } from "drizzle-orm";
@@ -18,7 +18,7 @@ import {
 import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
-import { signUpAndCreateOrganization } from "../helpers/fixtures";
+import { attachFixtureRepository, signUpAndCreateOrganization } from "../helpers/fixtures";
 import { GitProviderError } from "@/server/git/errors";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { actionCredentials } from "../helpers/action-envelope";
@@ -31,20 +31,15 @@ vi.mock("@/server/engine/runtime-pinning", async (importOriginal) => {
   return { ...actual, resolveTaskRuntime: vi.fn(actual.resolveTaskRuntime) };
 });
 
-vi.mock("@/server/git/validate-project-credentials", async () => {
-  const actual = await vi.importActual<typeof import("@/server/git/validate-project-credentials")>(
-    "@/server/git/validate-project-credentials",
-  );
-  return {
-    ...actual,
-    checkBranchExists: vi.fn(),
-  };
+vi.mock("@/server/git/remote-credentials", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/server/git/remote-credentials")>();
+  return { ...actual, createSelectedBranchProvider: vi.fn(actual.createSelectedBranchProvider) };
 });
 
-import { checkBranchExists } from "@/server/git/validate-project-credentials";
+import { createSelectedBranchProvider } from "@/server/git/remote-credentials";
 
 beforeEach(() => {
-  vi.mocked(checkBranchExists).mockReset();
+  vi.mocked(createSelectedBranchProvider).mockReset();
 });
 
 async function seedStartableTask(
@@ -61,14 +56,23 @@ async function seedStartableTask(
     id: projectId,
     slug: `p-${projectId.slice(0, 8)}`,
     accountId: opts.accountId,
-    repoUrl: "https://github.com/o/r",
-    defaultBranch: "main",
-    gitProvider: "github",
   });
-  await seedProjectGitToken(db, {
+  const repository = {
+    repoUrl: "https://github.com/o/r",
+    forgeRepoId: "123",
+    defaultBranch: "main",
+  };
+  const remote = await attachFixtureRepository(
+    db,
+    { accountId: opts.accountId, projectId },
+    repository,
+  );
+  await seedTestGitPat(db, {
     accountId: opts.accountId,
-    projectId,
-    plaintext: "t",
+    gitProvider: "github",
+    origin: "https://github.com",
+    projectIds: [projectId],
+    repositories: [{ ...repository, repoUrlKey: "github.com/o/r" }],
   });
   await db.insert(roles).values([
     {
@@ -108,7 +112,8 @@ async function seedStartableTask(
       content: "c",
       requirePlanApproval: false,
       createdBy: opts.userId,
-      baseBranch: opts.baseBranch ?? null,
+      remoteId: remote.id,
+      baseBranch: opts.baseBranch ?? repository.defaultBranch,
 
       deliveryCode: "required",
       resultRequirement: "required",
@@ -222,7 +227,7 @@ describe("task.startTask — custom base branch validation", () => {
           model: "sonnet",
         }),
       ).rejects.toMatchObject({ code: "FORBIDDEN" });
-      expect(checkBranchExists).not.toHaveBeenCalled();
+      expect(createSelectedBranchProvider).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -245,8 +250,6 @@ describe("task.startTask — custom base branch validation", () => {
         baseBranch: "no-such-branch",
       });
 
-      vi.mocked(checkBranchExists).mockResolvedValue({ exists: false });
-
       const ctx = await createTRPCContext(headers);
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
@@ -260,7 +263,7 @@ describe("task.startTask — custom base branch validation", () => {
           model: "sonnet",
         }),
       ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
-      expect(checkBranchExists).not.toHaveBeenCalled();
+      expect(createSelectedBranchProvider).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -282,7 +285,6 @@ describe("task.startTask — custom base branch validation", () => {
         accountId: organizationId,
         baseBranch: "missing-shadow-branch",
       });
-      vi.mocked(checkBranchExists).mockResolvedValue({ exists: false });
 
       const ctx = await createTRPCContext(headers);
       ctx.db = db;
@@ -295,7 +297,7 @@ describe("task.startTask — custom base branch validation", () => {
           model: "sonnet",
         }),
       ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
-      expect(checkBranchExists).not.toHaveBeenCalled();
+      expect(createSelectedBranchProvider).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -318,7 +320,9 @@ describe("task.startTask — custom base branch validation", () => {
         baseBranch: "feature-base",
       });
 
-      vi.mocked(checkBranchExists).mockRejectedValue(new GitProviderError("token rejected", 401));
+      vi.mocked(createSelectedBranchProvider).mockRejectedValue(
+        new GitProviderError("token rejected", 401),
+      );
 
       const ctx = await createTRPCContext(headers);
       ctx.db = db;
@@ -355,8 +359,6 @@ describe("task.startTask — custom base branch validation", () => {
         baseBranch: "feature-base",
       });
 
-      vi.mocked(checkBranchExists).mockResolvedValue({ exists: true });
-
       const ctx = await createTRPCContext(headers);
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
@@ -375,7 +377,7 @@ describe("task.startTask — custom base branch validation", () => {
     }
   });
 
-  it("skips the branch check entirely when baseBranch is empty/null (uses project default)", async () => {
+  it("refuses missing runtime before reading the pinned default branch", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const auth = await getAuth();
@@ -405,7 +407,7 @@ describe("task.startTask — custom base branch validation", () => {
           model: "sonnet",
         }),
       ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
-      expect(checkBranchExists).not.toHaveBeenCalled();
+      expect(createSelectedBranchProvider).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(pglite);
     }

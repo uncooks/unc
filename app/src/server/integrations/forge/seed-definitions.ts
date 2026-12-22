@@ -6,9 +6,11 @@ import {
   forgeSeedSystemKey,
   type ForgeProvider,
   type ForgeRepository,
-  type ForgeAuthorityConfig,
+  type ForgeRemoteAuthorityConfig,
 } from "./contracts";
 import { FORGE_OWNER_RESOLVER } from "./routing-types";
+
+export const CI_FOLLOWUP_TEMPLATE = "{payload.failureSummary}";
 
 export interface ForgeSeedDefinition {
   definition: z.input<typeof createLoopInput>;
@@ -21,7 +23,7 @@ export function forgeSeedDefinitions(
   project: { id: string },
   choices: ForgeAutomation,
   repository: ForgeRepository,
-  config: ForgeAuthorityConfig,
+  config: ForgeRemoteAuthorityConfig,
   connectionKey: string,
   refreshUntouched?: boolean,
 ): ForgeSeedDefinition[] {
@@ -313,7 +315,7 @@ export function forgeSeedDefinitions(
           ...renamedLogFirst,
           config: {
             ...renamedLogFirst.config,
-            messages: { [`${provider}.${event}`]: "{payload.failureSummary}" },
+            messages: { [`${provider}.${event}`]: CI_FOLLOWUP_TEMPLATE },
           },
         },
         {

@@ -67,7 +67,10 @@ impl PruneProbe {
 /// Bare clones under `repos_dir`: directories (not symlinks) named
 /// `<name>.git`, sorted by name, with the count of clones past
 /// [`PRUNE_MAX_CLONES`].
-fn inventory_bare_clones(repos_dir: &Path) -> std::io::Result<(Vec<String>, u64)> {
+fn inventory_bare_clones(
+    repos_dir: &Path,
+    budget: &PruneBudget,
+) -> std::io::Result<(Vec<String>, u64)> {
     let entries = match std::fs::read_dir(repos_dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
@@ -75,6 +78,7 @@ fn inventory_bare_clones(repos_dir: &Path) -> std::io::Result<(Vec<String>, u64)
     };
     let mut clones = Vec::new();
     for entry in entries {
+        budget.check()?;
         let entry = entry?;
         // `file_type` does not follow symlinks.
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
@@ -100,10 +104,7 @@ impl RuntimeEngine {
         &self,
         repos: Vec<BranchKeepSet>,
     ) -> Result<Option<serde_json::Value>> {
-        let repos_dir = self
-            .repos_dir
-            .clone()
-            .ok_or_else(|| RuntimeError::Other("--repos-dir required for PruneBranches".into()))?;
+        let stores = self.repo_store()?.clone();
         #[cfg(test)]
         let seams = self.prune_seams.lock().unwrap().clone();
         #[cfg(test)]
@@ -128,25 +129,34 @@ impl RuntimeEngine {
             PruneProbe::default(),
         );
 
-        // URL aliases share one clone, so their keep sets union.
+        // Only a proved store marker can attach this endpoint's KEEP set to a
+        // physical bucket. Alias variants contribute to the same set.
         let mut keep: HashMap<String, HashSet<String>> = HashMap::new();
         for entry in repos {
-            keep.entry(repo::normalize_repo_name(&entry.repo_url))
-                .or_default()
-                .extend(entry.keep_branches);
+            budget.check()?;
+            let key = repo::prune_endpoint_key(&entry.repo_url).map_err(|_| {
+                RuntimeError::Other("PruneBranches has an invalid KEEP endpoint".into())
+            })?;
+            keep.entry(key).or_default().extend(entry.keep_branches);
         }
-        let inventory_dir = repos_dir.clone();
-        let (clones, overflow) =
-            crate::blocking::run_short_blocking(move || inventory_bare_clones(&inventory_dir))
-                .await
+        let keep = Arc::new(keep);
+        let inventory_root = stores.root().clone();
+        let inventory_budget = budget.clone();
+        let (clones, overflow) = tokio::select! {
+            result = crate::blocking::run_short_blocking(move || {
+                inventory_bare_clones(&inventory_root.descriptor_path(), &inventory_budget)
+            }) => result
                 .map_err(|e| RuntimeError::Other(format!("PruneBranches inventory panicked: {e}")))?
-                .map_err(|e| RuntimeError::Other(format!("PruneBranches inventory: {e}")))?;
+                .map_err(|e| RuntimeError::Other(format!("PruneBranches inventory: {e}")))?,
+            () = budget.expired() => return Err(
+                RuntimeError::Other("PruneBranches budget expired during inventory".into()),
+            ),
+        };
 
         let (mut deleted, mut failed, mut skipped) = (0u64, 0u64, overflow);
         for clone in clones {
-            let keep = Arc::new(keep.remove(&clone).unwrap_or_default());
             let pass = self
-                .prune_clone(&repos_dir, &clone, keep, &budget, chunk, &probe)
+                .prune_clone(&stores, &clone, &keep, &budget, chunk, &probe)
                 .await;
             deleted += pass.deleted;
             failed += pass.failed;
@@ -173,15 +183,17 @@ impl RuntimeEngine {
     /// one that has, so no job runs unaccounted.
     async fn prune_clone(
         &self,
-        repos_dir: &Path,
+        stores: &repo::RepoStore,
         clone: &str,
-        keep: Arc<HashSet<String>>,
+        keep: &Arc<HashMap<String, HashSet<String>>>,
         budget: &PruneBudget,
         chunk: usize,
         probe: &PruneProbe,
     ) -> ClonePass {
-        let bare = repos_dir.join(format!("{clone}.git"));
-        let mutex = self.repo_locks.try_lock_normalized(clone).await;
+        let mutex = tokio::select! {
+            mutex = self.repo_locks.try_lock_normalized(clone) => mutex,
+            () = budget.expired() => return ClonePass { skipped: true, ..ClonePass::default() },
+        };
         let spawned = self.repo_locks.spawned().clone();
         // Names a chunk kept or failed to delete; later chunks pass over them.
         let mut settled: Arc<HashSet<String>> = Arc::default();
@@ -196,7 +208,8 @@ impl RuntimeEngine {
             let job = crate::blocking::global_executor().run({
                 let state = state.clone();
                 let mutex = mutex.clone();
-                let bare = bare.clone();
+                let bucket = clone.to_owned();
+                let stores = stores.clone();
                 let keep = keep.clone();
                 let spawned = spawned.clone();
                 let settled = settled.clone();
@@ -219,8 +232,8 @@ impl RuntimeEngine {
                     let Ok(_guard) = mutex.try_lock_owned() else {
                         return ChunkJob::Busy;
                     };
-                    ChunkJob::Ran(repo::prune_branches_chunk(
-                        &bare, &keep, &spawned, &settled, &budget, chunk,
+                    ChunkJob::Ran(repo::prune_verified_branches_chunk(
+                        &stores, &bucket, &keep, &spawned, &settled, &budget, chunk,
                     ))
                 }
             });
@@ -298,11 +311,45 @@ mod tests {
         RuntimeEngine::new().with_repos_dir(Some(repos.to_owned()))
     }
 
+    fn verified_owner() -> crate::types::VerifiedRepoOwner {
+        crate::types::VerifiedRepoOwner {
+            provider: crate::types::GitProviderKind::Gitlab,
+            forge_origin: "https://example.com".into(),
+            repository_id: "1".into(),
+        }
+    }
+
+    fn binding(url: &str) -> repo::RepoBinding {
+        repo_binding_for_command(url, &verified_owner()).unwrap()
+    }
+
+    fn bucket_of(engine: &RuntimeEngine, url: &str) -> String {
+        engine
+            .repo_store()
+            .unwrap()
+            .provisional(&binding(url))
+            .unwrap()
+            .bucket()
+            .to_owned()
+    }
+
     fn clone_of(engine: &RuntimeEngine, url: &str) -> PruneRepo {
-        PruneRepo::init(&repo::bare_clone_dir_for(
-            engine.repos_dir.as_ref().unwrap(),
-            url,
-        ))
+        let stores = engine.repo_store().unwrap();
+        let binding = binding(url);
+        let layout = stores.provisional(&binding).unwrap();
+        let mut fixture = None;
+        stores
+            .initialize(&layout, &binding, |stage| {
+                let repo = PruneRepo::init(stage.path());
+                repo.git(&["config", "remote.origin.url", url]);
+                fixture = Some(PruneRepo {
+                    bare: layout.bare_path(),
+                    ..repo
+                });
+                Ok(())
+            })
+            .unwrap();
+        fixture.unwrap()
     }
 
     fn prune_command(repos: &[(&str, &[&str])]) -> Command {
@@ -389,6 +436,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prune_requires_attested_legacy_and_keyed_stores_without_mutating_proof() {
+        let _executors = crate::blocking::isolate_test_executors(4, 4);
+        let repos = tempfile::tempdir().unwrap();
+        let engine = engine_in(repos.path());
+        let stores = engine.repo_store().unwrap();
+        let marked_url = "https://example.com/org/old.git";
+        let marked = PruneRepo::init(&repos.path().join("legacy.git"));
+        marked.git(&["config", "remote.origin.url", marked_url]);
+        marked.branch("parked", &marked.base);
+        marked.branch("done", &marked.base);
+        stores
+            .record_legacy_offline("legacy", &binding(marked_url), marked_url)
+            .unwrap();
+
+        let unknown = PruneRepo::init(&repos.path().join("unmarked.git"));
+        unknown.git(&[
+            "config",
+            "remote.origin.url",
+            "https://example.com/org/unmarked.git",
+        ]);
+        unknown.branch("done", &unknown.base);
+        let current = clone_of(&engine, "https://example.com/org/current.git");
+        let retired = repos.path().join("retired");
+        std::fs::rename(&current.bare, &retired).unwrap();
+        let replacement = PruneRepo::init(&current.bare);
+        replacement.git(&[
+            "config",
+            "remote.origin.url",
+            "https://example.com/org/current.git",
+        ]);
+        replacement.branch("done", &replacement.base);
+
+        let value = engine
+            .handle_command(prune_command(&[(marked_url, &["parked"])]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            value,
+            json!({ "deleted": 1, "failed": 0, "reposSkipped": 2 })
+        );
+        assert!(marked.has_branch("parked"));
+        assert!(!marked.has_branch("done"));
+        assert!(unknown.has_branch("done"));
+        assert!(replacement.has_branch("done"));
+        assert!(
+            std::fs::read_dir(repos.path().join(".unc-repo-stores/quarantine"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn expiry_during_read_only_store_proof_starts_no_deletion() {
+        let _executors = crate::blocking::isolate_test_executors(4, 4);
+        let repos = tempfile::tempdir().unwrap();
+        let engine = engine_in(repos.path());
+        let url = "https://example.com/org/a.git";
+        let repo = clone_of(&engine, url);
+        repo.branch("done", &repo.base);
+        let private = repos.path().join(".unc-repo-stores");
+        let owner = private
+            .join("owners")
+            .join(format!("{}.json", bucket_of(&engine, url)));
+        let original = std::fs::read(&owner).unwrap();
+        let gate = Arc::new(DelayGate::default());
+        let _release = ReleaseGateOnDrop(gate.clone());
+        let budget = PruneBudget::new(repo::PRUNE_BRANCHES_BUDGET).during_proof({
+            let gate = gate.clone();
+            move || gate.wait()
+        });
+        let mut events = install(&engine, &budget, 1);
+
+        let run = start(&engine, prune_command(&[]));
+        gate.wait_for_entries(1).await;
+        budget.force_expiry();
+        reached(&mut events, "awaiting_running_job").await;
+        gate.release();
+
+        assert_eq!(
+            run.await.unwrap().unwrap().unwrap(),
+            json!({ "deleted": 0, "failed": 0, "reposSkipped": 1 })
+        );
+        assert!(repo.has_branch("done"));
+        assert_eq!(std::fs::read(owner).unwrap(), original);
+        assert!(std::fs::read_dir(private.join("quarantine"))
+            .unwrap()
+            .next()
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn held_repo_lock_leaves_the_clone_skipped_at_expiry() {
         let _executors = crate::blocking::isolate_test_executors(4, 4);
         let repos = tempfile::tempdir().unwrap();
@@ -398,7 +538,10 @@ mod tests {
         repo.branch("done", &repo.base);
         let budget = PruneBudget::new(repo::PRUNE_BRANCHES_BUDGET);
         let mut events = install(&engine, &budget, repo::PRUNE_BRANCHES_CHUNK);
-        let held = engine.repo_locks.hold_for_test(url).await;
+        let held = engine
+            .repo_locks
+            .acquire_normalized(&bucket_of(&engine, url))
+            .await;
 
         let run = start(&engine, prune_command(&[]));
         reached(&mut events, "lock_wait").await;
@@ -443,7 +586,11 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(
-            engine.repo_locks.try_acquire_for_test(url).await.is_some(),
+            engine
+                .repo_locks
+                .try_acquire_bucket(&bucket_of(&engine, url))
+                .await
+                .is_some(),
             "a queued prune job holds the repo lock"
         );
         budget.force_expiry();
@@ -550,7 +697,7 @@ mod tests {
         *engine.spawn_git_gate.lock().unwrap() = Some(gate.clone());
         let agent = AgentId::new("prune-registration");
         let url = "https://example.com/org/registration.git".to_owned();
-        let clone = repo::normalize_repo_name(&url);
+        let clone = bucket_of(&engine, &url);
         engine
             .handle_command(Command::SpawnAgent {
                 task_id: "1".into(),
@@ -560,6 +707,7 @@ mod tests {
                 mcp: McpConfig::default(),
                 git: Some(GitConfig {
                     repo_url: url.clone(),
+                    verified_owner: verified_owner(),
                     git_token: Default::default(),
                     auth_scheme: None,
                     worktree: WorktreeKind::Branch {
@@ -618,7 +766,7 @@ mod tests {
             .contains("task/1"));
         gate.release();
         // The git job holds the repo lock to the end, so this waits for it.
-        drop(engine.repo_locks.acquire(&url).await);
+        drop(engine.repo_locks.acquire_normalized(&clone).await);
         let finished = std::time::Instant::now();
         assert!(spawned.excluded(&clone, finished).contains("task/1"));
         assert!(!spawned

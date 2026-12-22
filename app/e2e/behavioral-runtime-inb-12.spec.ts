@@ -54,7 +54,7 @@ for (const kind of ["github", "gitlab"] as const) {
         bindAgentPrograms: true,
         scenario: (id, provider) => {
           unique = id;
-          return inboxScenario(id, provider);
+          return inboxScenario(id, provider, kind === "github");
         },
       },
       async (fixture) => {
@@ -86,7 +86,6 @@ for (const kind of ["github", "gitlab"] as const) {
           });
           writerUserId = writer.userId;
           provider.setMemberAccessLevel("2", 40);
-          await client.project.update.mutate({ id: projectId, defaultBranch: "main" });
           await configureNativeForgeAutomation(inbox);
           await expect
             .poll(
@@ -264,6 +263,30 @@ for (const kind of ["github", "gitlab"] as const) {
           for (const task of [tasks.code, tasks.conversation])
             expect(originalClaims.filter((claim) => claim.taskId === task.id)).toHaveLength(1);
           await test.step("INB-F12-Continuation — held physical dispatch and existing claims before disabled loops", async () => {
+            // Each routed first start has passed its dispatch authority check
+            // and waits at the test transport before the loops are disabled.
+            let heldCoordinators: string[] = [];
+            await expect
+              .poll(
+                async () => {
+                  const ids = await Promise.all(
+                    [tasks.code, tasks.conversation].map(async (task) => {
+                      const coordinator = (
+                        await client.e2e.agentRows.query({ projectId, taskId: task.id })
+                      ).agents.find((row) => row.wireName === "coordinator");
+                      return coordinator ? String(coordinator.id) : null;
+                    }),
+                  );
+                  const spawns = fixture.transportSpawns();
+                  const held = ids.filter(
+                    (agentId): agentId is string => agentId !== null && spawns.includes(agentId),
+                  );
+                  if (held.length === ids.length) heldCoordinators = held;
+                  return heldCoordinators.length;
+                },
+                { timeout: 40000 },
+              )
+              .toBe(2);
             await client.loop.setEnabled.mutate({
               loopId: codeLoop.id,
               enabled: false,
@@ -285,30 +308,35 @@ for (const kind of ["github", "gitlab"] as const) {
                 const source = view.inbox.filter((row) => obj(row.payload).commentId === commentId);
                 const deliveries = view.deliveries.filter((row) => row.inboxId === source[0]?.id);
                 const delivery = deliveries[0];
-                const flow = await inbox.flow(loop.id);
                 return {
                   view,
                   source,
                   deliveries,
                   delivery,
-                  mailbox: flow.mailbox.filter(
-                    (row) => row.deliveryId === delivery?.id && !row.drained,
-                  ),
+                  mailbox: view.inputs.filter((row) => row.deliveryId === delivery?.id),
                   pending: view.pendingInputs.filter(
                     (row) => row.integrationDeliveryId === delivery?.id,
                   ),
                 };
               };
+              // The drain marks the mailbox row and inserts its pending input in
+              // one commit, but a sample reads them in separate statements. Wait
+              // for the finished handoff, which lasts while the transport is
+              // held, and assert against the sample that saw it.
+              let current = await continuation();
               await expect
                 .poll(
                   async () => {
-                    const current = await continuation();
-                    return current.mailbox.length + current.pending.length;
+                    current = await continuation();
+                    return {
+                      status: current.delivery?.status,
+                      drained: current.mailbox.map((row) => row.drainedAt !== null),
+                      pending: current.pending.length,
+                    };
                   },
                   { timeout: 40000 },
                 )
-                .toBe(1);
-              const current = await continuation();
+                .toEqual({ status: "settled", drained: [true], pending: 1 });
               expect(current.source).toHaveLength(1);
               expect(obj(current.source[0]?.payload).body).toBe(text);
               expect(current.deliveries).toHaveLength(1);
@@ -326,10 +354,9 @@ for (const kind of ["github", "gitlab"] as const) {
               expect(current.view.tasks.map((row) => row.id).sort()).toEqual(
                 [tasks.code.id, tasks.conversation.id].sort(),
               );
-              // Exactly one undelivered representation; transport holds do not hold DB first-start.
-              expect(current.mailbox.length + current.pending.length).toBe(1);
-              for (const row of current.mailbox)
-                expect(row).toMatchObject({ taskId: task.id, drained: false });
+              // Exactly one undelivered input; transport holds do not hold DB first-start.
+              expect(current.mailbox.map((row) => row.taskId)).toEqual([task.id]);
+              expect(current.pending).toHaveLength(1);
               const sourceChannel = current.view.channels.find(
                 (row) =>
                   row.taskId === task.id &&
@@ -364,6 +391,10 @@ for (const kind of ["github", "gitlab"] as const) {
                 expect(await readAgentTurns(fixture.fakeAgentDir, branch)).toEqual([]);
               }
             }
+            // Still held: each coordinator's first start reached the transport exactly once.
+            const spawns = fixture.transportSpawns();
+            for (const held of heldCoordinators)
+              expect(spawns.filter((agentId) => agentId === held)).toHaveLength(1);
           });
           const commit = fixture.gate("inb-f12-code-commit");
           const publish = fixture.gate("inb-f12-code-publish");
@@ -430,6 +461,10 @@ for (const kind of ["github", "gitlab"] as const) {
             ).build(),
             tasks.conversation,
           );
+          // Continuations have landed under disabled loops. Physical first
+          // spawn revalidates the live origin subscription before dispatch.
+          for (const loop of [codeLoop, converseLoop])
+            await client.loop.setEnabled.mutate({ loopId: loop.id, enabled: true });
           await inbox.unpause();
           await fixture.waitForGate(commit);
           const observed = await observeAgentCommit(fixture, "coordinator", tasks.code);
@@ -482,7 +517,6 @@ for (const kind of ["github", "gitlab"] as const) {
             ).artifacts.filter((row) => row.type === "commit"),
           ).toEqual([]);
           await test.step("INB-F12-Authority — bot and repository-denied writer cannot activate", async () => {
-            await client.loop.setEnabled.mutate({ loopId: codeLoop.id, enabled: true });
             const before = (await inspect()).tasks.length;
             const bot = await deliver(
               comment("@unc implement forbidden bot activation", 3, writerId, true),

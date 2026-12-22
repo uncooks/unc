@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import type { RawData } from "ws";
 import { seedAccount, seedProjectGitToken } from "../helpers/secrets";
@@ -323,10 +324,12 @@ describe("e2e flow: coordinator + 2 workers with blocker delegation", () => {
         id: projectId,
         slug: projectSlug,
         accountId,
-        repoUrl: "https://github.com/o/r",
-        defaultBranch: "main",
-        gitProvider: "github",
       });
+      await attachFixtureRepository(
+        db,
+        { accountId: accountId, projectId: projectId },
+        { repoUrl: "https://github.com/o/r", defaultBranch: "main", forgeRepoId: "123" },
+      );
       await seedProjectGitToken(db, {
         accountId,
         projectId: projectId,

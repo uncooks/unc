@@ -47,9 +47,6 @@ const declarations: Record<string, ExternalWorkRegistration> = {
     "uploadCiArtifacts",
     "getPullRequestTarget",
   ]),
-  forge_pr_read: entry("github", "Pull request", ["getPullRequest"]),
-  forge_mergeability_read: entry("github", "Mergeability", ["getPullRequest"]),
-  forge_binding_repair: entry("github", "Merge binding", ["getPullRequest"]),
   forge_webhook_admin: entry("github", "Webhook registration", [
     "registerWebhook",
     "findWebhookRegistration",
@@ -59,7 +56,6 @@ const declarations: Record<string, ExternalWorkRegistration> = {
     "deleteWebhook",
     "findWebhookRegistration",
   ]),
-  forge_tag_read: entry("github", "Tag confirmation", ["resolveTagCommit"]),
   github_app_installation: entry("github", "Installation coverage", [
     "getInstallation",
     "listRepositories",
@@ -67,7 +63,7 @@ const declarations: Record<string, ExternalWorkRegistration> = {
   ]),
   github_app_hook_redelivery: entry("github", "Webhook redelivery", ["getDelivery", "redeliver"]),
   forge_merge: entry("github", "Result merge", ["getPullRequest", "mergePullRequest"]),
-  forge_branch_write: entry("github", "Base branch", ["checkBranch", "pushBranch"]),
+  forge_branch_write: entry("github", "Base branch", ["checkBranch", "pushBranch", "branch_rules"]),
   forge_publish: entry("github", "Result publication", [
     "push",
     "findPullRequests",
@@ -143,6 +139,7 @@ const declarations: Record<string, ExternalWorkRegistration> = {
   web_push: entry("web_push", "Push delivery", ["sendNotification"]),
   mcp_oauth_refresh: entry("mcp", "OAuth refresh", ["McpOAuthRefresh"]),
   forge_inbound_pr_read: entry("github", "Inbound pull request", [
+    "getCommentTarget",
     "listOpenPullRequestsByHead",
     "getPullRequestTarget",
   ]),

@@ -1,5 +1,4 @@
-import { artifacts, events, projects } from "@/server/db/schema";
-import { projectRepoSelection } from "@/server/engine/repo";
+import { artifacts, events } from "@/server/db/schema";
 import { handleCheckCompleted, handleMergeConflictEvent } from "../helpers/forge-state";
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -11,49 +10,51 @@ beforeEach(() => {
   process.env.VITEST = "true";
 });
 
+const headSha = "a".repeat(40);
+
 describe("SystemInput event emission from webhooks", () => {
   describe("handleCheckCompleted", () => {
     it("records CI failure without an out-of-loop SystemInput", async () => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const s = await scaffoldTask(db, { withWorker: false });
-        await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
+        const s = await scaffoldTask(db, {
+          withWorker: false,
+          repository: { repoUrl: "https://github.com/o/r", forgeRepoId: "7" },
+        });
 
         // Create an artifact for a PR associated with this task
         const prNumber = 42;
         await db.insert(artifacts).values({
           seq: 1,
           id: ulid(),
+          projectId: s.projectId,
           taskId: s.taskId,
           agentId: s.coordinator.id,
           type: "pr",
           title: "Test PR",
-          refData: { repository: { provider: "github", host: "github.com", forgeRepoId: "7" } },
+          refData: {
+            headSha,
+            headBranch: "b1",
+            repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
+          },
           prNumber,
           prUrl: "https://github.com/o/r/pull/42",
           createdAt: new Date(),
         });
 
-        // Get the project info
-        const projectRow = (
-          await db
-            .select(projectRepoSelection())
-            .from(projects)
-            .where(eq(projects.id, s.projectId))
-            .limit(1)
-        )[0];
-        if (!projectRow) throw new Error("project not found");
-        const project = projectRow;
-
         // Call handleCheckCompleted with a CI failure
-        await handleCheckCompleted(project, {
-          prNumber,
-          succeeded: [],
-          failed: ["Tests"],
-          errorByCheck: { Tests: "Build failed" },
-          failedJobs: [{ name: "Tests", id: "123" }],
-          outputSummary: "Some tests failed",
-        });
+        await handleCheckCompleted(
+          { id: s.projectId },
+          {
+            prNumber,
+            headSha,
+            succeeded: [],
+            failed: ["Tests"],
+            errorByCheck: { Tests: "Build failed" },
+            failedJobs: [{ name: "Tests", id: "123" }],
+            outputSummary: "Some tests failed",
+          },
+        );
 
         const systemInputEvents = await db
           .select()
@@ -79,37 +80,39 @@ describe("SystemInput event emission from webhooks", () => {
     it("does not nudge the coordinator on pure-success deliveries", async () => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const s = await scaffoldTask(db, { withWorker: false });
-        await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
+        const s = await scaffoldTask(db, {
+          withWorker: false,
+          repository: { repoUrl: "https://github.com/o/r", forgeRepoId: "7" },
+        });
 
         const prNumber = 43;
         await db.insert(artifacts).values({
           seq: 2,
           id: ulid(),
+          projectId: s.projectId,
           taskId: s.taskId,
           agentId: s.coordinator.id,
           type: "pr",
           title: "Test PR",
-          refData: { repository: { provider: "github", host: "github.com", forgeRepoId: "7" } },
+          refData: {
+            headSha,
+            headBranch: "b1",
+            repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
+          },
           prNumber,
           prUrl: "https://github.com/o/r/pull/43",
           createdAt: new Date(),
         });
 
-        const project = (
-          await db
-            .select(projectRepoSelection())
-            .from(projects)
-            .where(eq(projects.id, s.projectId))
-            .limit(1)
-        )[0];
-        if (!project) throw new Error("project not found");
-
-        await handleCheckCompleted(project, {
-          prNumber,
-          succeeded: ["Tests"],
-          failed: [],
-        });
+        await handleCheckCompleted(
+          { id: s.projectId },
+          {
+            prNumber,
+            headSha,
+            succeeded: ["Tests"],
+            failed: [],
+          },
+        );
 
         // No SystemInput nudge for a pure-success transition.
         const systemInputEvents = await db
@@ -137,41 +140,40 @@ describe("SystemInput event emission from webhooks", () => {
     it("emits SystemInput event with merge_conflict_notice kind on merge conflict", async () => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const s = await scaffoldTask(db, { withWorker: false });
-        await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
+        const s = await scaffoldTask(db, {
+          withWorker: false,
+          repository: { repoUrl: "https://github.com/o/r", forgeRepoId: "7" },
+        });
 
         // Create an artifact for a PR associated with this task
         const prNumber = 42;
         await db.insert(artifacts).values({
           seq: 3,
           id: ulid(),
+          projectId: s.projectId,
           taskId: s.taskId,
           agentId: s.coordinator.id,
           type: "pr",
           title: "Test PR",
-          refData: { repository: { provider: "github", host: "github.com", forgeRepoId: "7" } },
+          refData: {
+            headSha,
+            headBranch: "b1",
+            repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
+          },
           prNumber,
           prUrl: "https://github.com/o/r/pull/42",
           createdAt: new Date(),
         });
 
-        // Get the project info
-        const projectRow = (
-          await db
-            .select(projectRepoSelection())
-            .from(projects)
-            .where(eq(projects.id, s.projectId))
-            .limit(1)
-        )[0];
-        if (!projectRow) throw new Error("project not found");
-        const project = projectRow;
-
         // Call handleMergeConflictEvent
-        await handleMergeConflictEvent(project, {
-          evidence: "git",
-          prNumber,
-          targetBranch: "main",
-        });
+        await handleMergeConflictEvent(
+          { id: s.projectId },
+          {
+            evidence: "git",
+            prNumber,
+            targetBranch: "main",
+          },
+        );
 
         // Verify SystemInput event was created
         const systemInputEvents = await db

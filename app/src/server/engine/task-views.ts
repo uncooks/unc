@@ -1,3 +1,12 @@
+import { taskPinColumns, taskLinkMetadata } from "@/server/git/task-repository-metadata";
+import { isJsonObject } from "@/lib/json-value";
+import { isCiRefDataKey } from "@/lib/ci-status";
+import {
+  adoptedProgressSql,
+  retainedGitlabMrSql,
+  adoptedGitlabMrHostSql,
+} from "./results/pinned-pr-key";
+import { projectRepositoryMetadata } from "@/server/git/project-repository-metadata";
 import {
   FIRST_START_PROVISION_FAILURE,
   FIRST_START_PROVISION_UNVERIFIED,
@@ -435,14 +444,26 @@ export async function resolveArtifacts(db: AppDb | Tx, taskId: string, viewerUse
   // lazy-loads the whole artifact (diffs included) via `task.getArtifact` on
   // open. The sidebar/list needs only sha/branch/message/CI metadata. On rows
   // whose refData has no `changedFiles`, `- 'changedFiles'` is a no-op.
-  const owned = await db
+  const stored = await db
     .select({
       ...getColumns(artifacts),
+      adoptedHost: adoptedGitlabMrHostSql(sql`artifacts`),
+      showCi: sql<boolean | null>`CASE WHEN ${retainedGitlabMrSql(sql`artifacts`)}
+        THEN ${adoptedProgressSql(sql`artifacts`)} ELSE null END`,
       refData: sql<ArtifactRefData>`${artifacts.refData} - 'changedFiles'`,
     })
     .from(artifacts)
     .where(eq(artifacts.taskId, taskId))
     .orderBy(desc(artifacts.createdAt));
+  const owned = stored.map(({ adoptedHost, showCi, ...row }): typeof artifacts.$inferSelect => {
+    const source = row.refData.repository;
+    if (showCi !== null && (!showCi || !adoptedHost))
+      row.refData = Object.fromEntries(
+        Object.entries(row.refData).filter(([key]) => !isCiRefDataKey(key)),
+      );
+    if (!adoptedHost || !source || !isJsonObject(source)) return row;
+    return { ...row, refData: { ...row.refData, repository: { ...source, host: adoptedHost } } };
+  });
   // A source conversation copy has no ref in this task's project, so its `seq` is null.
   const rows: (Omit<(typeof owned)[number], "seq"> & { seq: number | null })[] = owned;
   const incoming = await db
@@ -1274,14 +1295,9 @@ export async function resolveChildWorkflowConfigs(
 ) {
   // A collab's children may also use goal workflows, but a goal child is Code,
   // so they are offered only where the project has a repository.
-  const [project] = options.includeGoal
-    ? await db
-        .select({ repoUrl: projects.repoUrl })
-        .from(projects)
-        .where(eq(projects.id, projectId))
-        .limit(1)
-    : [];
-  const includeGoal = project?.repoUrl != null;
+  const includeGoal =
+    options.includeGoal &&
+    (await projectRepositoryMetadata(db, [projectId])).get(projectId)?.hasRepository;
   const wfs = await db
     .select({
       id: workflows.id,
@@ -1879,7 +1895,7 @@ async function resolveSlackChannelName(db: AppDb, trow: ClientTaskRow): Promise<
 
 export async function resolveSidebarContext(
   db: AppDb | Tx,
-  project: ProjectRow,
+  project: Pick<ProjectRow, "id">,
   trow: ClientTaskRow,
   viewerUserId?: string,
 ) {
@@ -1888,6 +1904,11 @@ export async function resolveSidebarContext(
   const artifactRows = await resolveArtifacts(db, trow.id, viewerUserId);
   const planRows = await resolvePlanSummaries(db, trow.id);
   const workflowRow = await resolveWorkflow(readDb, trow.workflowId);
+  const [pin] = await db
+    .select(taskPinColumns)
+    .from(tasks)
+    .where(and(eq(tasks.id, trow.id), eq(tasks.projectId, project.id)));
+  const repo = pin && (await taskLinkMetadata(db, pin));
   const roleRows = await resolveRoles(readDb, project.id);
   const workflowListRows = await resolveAllWorkflows(readDb, project.id);
   const usage = await resolveUsageBundle(readDb, trow.id);
@@ -1914,7 +1935,7 @@ export async function resolveSidebarContext(
     tokenUsage: usage.tokenUsage,
     subagentUsage: usage.subagentUsage,
     contextLength: usage.contextLength,
-    project: { gitProvider: project.gitProvider, repoUrl: project.repoUrl },
+    project: { gitProvider: repo?.gitProvider ?? null, repoUrl: repo?.repoUrl ?? null },
     prEventStatuses,
     // Read at render time so a `channel_rename` reaches rows already written.
     slackChannelName,
@@ -1987,7 +2008,7 @@ async function resolveLatestEventId(
  */
 export async function resolveTaskSnapshot(
   db: AppDb,
-  project: ProjectRow,
+  project: Pick<ProjectRow, "id">,
   trow: Pick<ClientTaskRow, "id" | "projectId">,
   viewerUserId: string,
 ) {
@@ -2002,7 +2023,7 @@ export async function resolveTaskSnapshot(
 
 async function resolveTaskSnapshotInTransaction(
   db: Tx,
-  project: ProjectRow,
+  project: Pick<ProjectRow, "id">,
   trow: Pick<ClientTaskRow, "id" | "projectId">,
   verbosity: ChatVerbosity | null,
 ) {

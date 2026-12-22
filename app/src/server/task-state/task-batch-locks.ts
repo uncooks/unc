@@ -59,17 +59,28 @@ export async function lockRootCollabTaskRows(
   }
 }
 
+/** Exclude only committed closure. An in-flight transition still needs the task lock. */
+export function taskNotClosedSql() {
+  return sql`NOT EXISTS (SELECT 1 FROM task_states s WHERE s.task_id=${tasks.id} AND s.phase='closed')`;
+}
+
 /** Lock the entire publication set before deriving images or taking shared counters. */
 export async function lockTaskBatch(
   tx: Tx,
   taskIds: Iterable<string>,
-  options: { noWait?: boolean; skipLocked?: never } | { skipLocked: true } = {},
+  options:
+    | { noWait?: boolean; skipLocked?: never; excludeClosed?: never }
+    | { noWait: true; skipLocked?: never; excludeClosed: true }
+    | { skipLocked: true } = {},
 ) {
   const ids = [...new Set(taskIds)];
   if (ids.length === 0) return [];
   if (!options.skipLocked && !options.noWait) {
     for (const id of ids) markTaskOwnerAcquisition(tx, id);
   }
+  const stillEligible =
+    !options.skipLocked && options.excludeClosed ? taskNotClosedSql() : undefined;
+  const eligible = (batch: string[]) => and(inArray(tasks.id, batch), stillEligible);
   // Callers with earlier task locks must enter through this same order.
   const query = tx
     .select({
@@ -79,7 +90,7 @@ export async function lockTaskBatch(
       redNotifiedAt: tasks.redNotifiedAt,
     })
     .from(tasks)
-    .where(inArray(tasks.id, ids))
+    .where(eligible(ids))
     .orderBy(...parentFirstTaskOrder);
   if (!options.skipLocked && options.noWait) {
     return acquireRowLocks(tx, {
@@ -88,7 +99,7 @@ export async function lockTaskBatch(
       lock: () => query.for(TASK_ROW_LOCK, { skipLocked: true }),
       idOf: (row) => row.id,
       existing: async (missing, db) =>
-        (await db.select({ id: tasks.id }).from(tasks).where(inArray(tasks.id, missing))).map(
+        (await db.select({ id: tasks.id }).from(tasks).where(eligible(missing))).map(
           (row) => row.id,
         ),
       onLocked: ({ id }) => {

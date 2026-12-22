@@ -24,8 +24,10 @@ import type {
   GitCredentialPrincipal,
   CoverageFence,
 } from "@/lib/connection-label";
+import type { GitCredentialAuthority } from "@/server/git/credentials";
 import type { RuntimeCommandBody } from "@/server/runtime/protocol";
 import type { WireCommandId } from "@/server/runtime/command-id";
+import type { VerifiedRepositoryOwner } from "@/server/git/verified-repository-owner";
 import type { AnyPgColumn, PgTableExtraConfigValue } from "drizzle-orm/pg-core";
 import {
   bigint,
@@ -138,6 +140,10 @@ import type {
   InstanceSettingKey,
   InstanceSettingValue,
 } from "./json-types";
+import type {
+  RemoteHookCredentialWitness,
+  RemoteHookRegistrarKind,
+} from "@/server/git/remote-hook-contracts";
 import type { ProjectHarnessSettings } from "@/lib/harness-settings";
 import { PENDING_AGENT_INPUT_MAX_PAYLOAD_BYTES } from "@/lib/pending-agent-input";
 import { chatTextVec } from "@/server/db/text-search";
@@ -612,6 +618,7 @@ export const integrationProviderEnum = pgEnum("integration_provider", [
   "gitlab_instance",
   "github_app",
   "gitlab_bot",
+  "git_pat",
 ]);
 export type IntegrationProvider = (typeof integrationProviderEnum.enumValues)[number];
 
@@ -639,39 +646,49 @@ export type McpAuthType = "none" | "bearer" | "oauth";
 /** Default retention window for conversational task data when the project override is NULL. */
 export const DEFAULT_CONVERSATION_RETENTION_DAYS = 90;
 
+function repositoryHookColumns() {
+  return {
+    webhookSecret: text("webhook_secret_ciphertext"),
+    webhookId: text("webhook_id"),
+    /** Integration whose App delivery mode requires a PAT hook restore after coverage ends. */
+    webhookCutoverIntegrationId: text("webhook_cutover_integration_id"),
+    /**
+     * The `WEBHOOK_EVENTS_VERSION` (`git/hook-policy.ts`) the hook named by
+     * `webhookId` subscribes. A verified delivery from a lower version adds the
+     * missing events to the hook once.
+     */
+    webhookEventsVersion: integer("webhook_events_version").notNull().default(0),
+    /**
+     * Integration id of the GitLab bot that registered the hook named by
+     * `webhookId`; NULL means the registrar is not a GitLab bot. No FK: a removed bot leaves
+     * the id behind, and the mismatch with the selected credential re-registers.
+     */
+    webhookIntegrationId: text("webhook_integration_id"),
+    /**
+     * Set before the preceding hook is deleted for a replacement, cleared only
+     * by a successful registration write. Non-null keeps this attachment unreconciled.
+     */
+    webhookReplacementPendingAt: timestamp("webhook_replacement_pending_at", {
+      mode: "date",
+      withTimezone: true,
+    }),
+    /** The selected GitLab bot got 403 on hook admin at this lifecycle revision. */
+    webhookBotDenied: jsonb("webhook_bot_denied").$type<WebhookBotDenied>(),
+    webhookSetupFailure: jsonb("webhook_setup_failure").$type<WebhookSetupFailure>(),
+  };
+}
+
 export const projects = pgTable(
   "projects",
   {
+    // Drizzle uses the first selected column to detect a missing project in left joins.
     id: text("id").primaryKey(),
     slug: text("slug").notNull(),
     accountId: text("account_id")
       .notNull()
       .references(() => accounts.id, { onDelete: "cascade" }),
-    /**
-     * Repository coordinates are nullable for repo-less projects.
-     * `server/engine/repo.ts` owns repository checks. Git credentials live in
-     * project-scoped secrets under `git_token`.
-     */
-    repoUrl: text("repo_url"),
-    defaultBranch: text("default_branch"),
     /** Null selects the default task branch naming scheme. */
     branchNameTemplate: text("branch_name_template"),
-    gitProvider: text("git_provider").$type<GitProvider>(),
-    /**
-     * Forge-side repository id from the selected coverage candidate or the
-     * authenticated PAT repository validation. Written with `repoUrl`; null
-     * when the repository identity has not been resolved.
-     */
-    forgeRepoId: text("forge_repo_id"),
-    /** Explicit repository-bound bootstrap choices; retained when a choice becomes invalid. */
-    forgeAutomation: jsonb("forge_automation").$type<ForgeAutomation>(),
-    /** Durable staging authority; repository saves and explicit Connect rotate it. */
-    forgeAutomationEpoch: text("forge_automation_epoch")
-      .notNull()
-      .default(sql`gen_random_uuid()::text`),
-    /** PAT owner identity cached when the project token is validated. */
-    gitTokenLogin: text("git_token_login"),
-    gitTokenEmail: text("git_token_email"),
     /**
      * Free-text "what is this project" blurb, injected into every agent's
      * initial prompt (coordinator/worker via `buildSharedContext`, manager via
@@ -688,33 +705,6 @@ export const projects = pgTable(
     description: text("description"),
     /** FK to roles.id maintained via migration SQL (avoids circular type ref with roles table). */
     managerRoleId: text("manager_role_id"),
-    webhookSecret: text("webhook_secret_ciphertext"),
-    webhookId: text("webhook_id"),
-    /** Integration whose App delivery mode requires a PAT hook restore after coverage ends. */
-    webhookCutoverIntegrationId: text("webhook_cutover_integration_id"),
-    /**
-     * The `WEBHOOK_EVENTS_VERSION` (`git/webhook-setup.ts`) the hook named by
-     * `webhookId` subscribes. A verified delivery from a lower version adds the
-     * missing events to the hook once.
-     */
-    webhookEventsVersion: integer("webhook_events_version").notNull().default(0),
-    /**
-     * Integration id of the GitLab bot that registered the hook named by
-     * `webhookId`; NULL means the project PAT did. No FK: a removed bot leaves
-     * the id behind, and the mismatch with the selected credential re-registers.
-     */
-    webhookIntegrationId: text("webhook_integration_id"),
-    /**
-     * Set before the preceding hook is deleted for a replacement, cleared only
-     * by a successful registration write. Non-null keeps the project unreconciled.
-     */
-    webhookReplacementPendingAt: timestamp("webhook_replacement_pending_at", {
-      mode: "date",
-      withTimezone: true,
-    }),
-    /** The selected GitLab bot got 403 on hook admin at this lifecycle revision. */
-    webhookBotDenied: jsonb("webhook_bot_denied").$type<WebhookBotDenied>(),
-    webhookSetupFailure: jsonb("webhook_setup_failure").$type<WebhookSetupFailure>(),
     nudgeOnMergeConflict: boolean("nudge_on_merge_conflict").notNull().default(true),
     autoResumeOnQuota: boolean("auto_resume_on_quota").notNull().default(true),
     /**
@@ -801,9 +791,6 @@ export const projects = pgTable(
     createdAt: timestamp("created_at", { mode: "date", withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
-    index("projects_forge_seed_targets_idx")
-      .on(t.gitProvider, t.id)
-      .where(sql`${t.forgeAutomation} IS NOT NULL`),
     uniqueIndex("projects_account_slug_uidx").on(t.accountId, t.slug),
     unique("projects_account_id_uidx").on(t.accountId, t.id),
     index("projects_account_id_idx").on(t.accountId),
@@ -850,6 +837,7 @@ export const projects = pgTable(
 export const projectBranchRules = pgTable(
   "project_branch_rules",
   {
+    remoteId: text("remote_id"),
     projectId: text("project_id")
       .notNull()
       .references(() => projects.id, { onDelete: "cascade" }),
@@ -860,7 +848,17 @@ export const projectBranchRules = pgTable(
     readError: text("read_error").$type<"github_app_administration_read_required">(),
     checkedAt: timestamp("checked_at", { withTimezone: true }).notNull(),
   },
-  (table) => [primaryKey({ columns: [table.projectId, table.branch] })],
+  (t) => [
+    uniqueIndex("project_branch_rules_remote_uidx").on(t.remoteId, t.branch),
+    uniqueIndex("project_branch_rules_unbound_uidx")
+      .on(t.projectId, t.branch)
+      .where(sql`${t.remoteId} IS NULL`),
+    foreignKey({
+      name: "project_branch_rules_remote_owner_fk",
+      columns: [t.projectId, t.remoteId],
+      foreignColumns: [projectGitRemotes.projectId, projectGitRemotes.id],
+    }).onDelete("cascade"),
+  ],
 );
 
 /** One portable, native-dispatch command prefix. Policies combine additively. */
@@ -1163,6 +1161,24 @@ export const accountIntegrations = pgTable(
           AND ${t.oauthClientId} IS NULL AND ${t.oauthScopes} IS NULL
           AND ${t.oauthClientSource} IS NULL AND ${t.oauthClientRedirectUri} IS NULL
           AND ${t.oauthClientScope} IS NULL)
+        OR (${t.provider}::text = 'git_pat'
+          AND ${t.externalId} IS NULL
+          AND ${t.config} IS NOT NULL AND jsonb_typeof(${t.config}) = 'object'
+          AND ${t.config} ?& ARRAY['provider','origin','owner','expiresAt','refreshSeq','verifiedSecret']
+          AND coalesce(${t.config}->>'provider','') IN ('github','gitlab')
+          AND jsonb_typeof(${t.config}->'origin') = 'string'
+          AND jsonb_typeof(${t.config}->'owner') = 'object'
+          AND jsonb_typeof(${t.config}->'refreshSeq') = 'number'
+          AND ${t.coverage} IS NOT NULL AND jsonb_typeof(${t.coverage}) = 'array'
+          AND ((${t.config}->'verifiedSecret' = 'null'::jsonb AND ${t.coverage} = '[]'::jsonb)
+            OR (jsonb_typeof(${t.config}->'verifiedSecret') = 'object'
+              AND (${t.config}->'verifiedSecret') ?& ARRAY['id','updatedAt']))
+          AND ${t.mcpTransport} IS NULL AND ${t.mcpStdioCommand} IS NULL
+          AND ${t.mcpStdioPackage} IS NULL AND ${t.mcpStdioArgs} IS NULL
+          AND ${t.alias} IS NULL AND ${t.url} IS NULL AND ${t.authType} IS NULL
+          AND ${t.oauthClientId} IS NULL AND ${t.oauthScopes} IS NULL
+          AND ${t.oauthClientSource} IS NULL AND ${t.oauthClientRedirectUri} IS NULL
+          AND ${t.oauthClientScope} IS NULL)
         OR (${t.provider}::text = 'gitlab_bot'
           AND ${t.mcpTransport} IS NULL AND ${t.mcpStdioCommand} IS NULL
           AND ${t.mcpStdioPackage} IS NULL AND ${t.mcpStdioArgs} IS NULL
@@ -1273,8 +1289,9 @@ export const githubAppInstallationReconciles = pgTable(
 export const projectHookReconciles = pgTable(
   "project_hook_reconciles",
   {
+    remoteId: text("remote_id"),
     projectId: text("project_id")
-      .primaryKey()
+      .notNull()
       .references(() => projects.id, { onDelete: "cascade" }),
     demandGeneration: bigint("demand_generation", { mode: "number" }).notNull().default(0),
     dueAt: timestamp("due_at", { mode: "date", withTimezone: true }),
@@ -1289,9 +1306,19 @@ export const projectHookReconciles = pgTable(
     updatedAt: timestamp("updated_at", { mode: "date", withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
+    uniqueIndex("project_hook_reconciles_remote_uidx").on(t.remoteId),
+    uniqueIndex("project_hook_reconciles_unbound_uidx")
+      .on(t.projectId)
+      .where(sql`${t.remoteId} IS NULL`),
+    foreignKey({
+      name: "project_hook_reconciles_remote_owner_fk",
+      columns: [t.projectId, t.remoteId],
+      foreignColumns: [projectGitRemotes.projectId, projectGitRemotes.id],
+    }).onDelete("cascade"),
+
     index("project_hook_reconciles_expiry_idx").on(t.createdAt, t.projectId),
     index("project_hook_reconciles_due_idx")
-      .on(effectiveDueAtSql(t.dueAt, t.retryNotBefore), t.projectId)
+      .on(effectiveDueAtSql(t.dueAt, t.retryNotBefore), t.remoteId)
       .where(
         sql`${t.dueAt} IS NOT NULL AND ${t.claimToken} IS NULL AND ${t.retryGaveUpAt} IS NULL`,
       ),
@@ -1316,6 +1343,13 @@ export const projectHookCleanups = pgTable(
       .notNull()
       .references(() => accounts.id, { onDelete: "cascade" }),
     projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
+    // Frozen identity survives project deletion; projectId is the optional live owner.
+    remoteId: text("remote_id"),
+    remoteProjectId: text("remote_project_id"),
+    forgeRepoId: text("forge_repo_id"),
+    callbackUrl: text("callback_url"),
+    credentialWitness: jsonb("credential_witness").$type<RemoteHookCredentialWitness>(),
+    installedGeneration: uuid("installed_generation"),
     provider: text("provider").$type<GitProvider>().notNull(),
     repoUrl: text("repo_url").notNull(),
     hookId: text("hook_id").notNull(),
@@ -1372,7 +1406,31 @@ export const projectHookCleanups = pgTable(
       "project_hook_cleanups_claim_pair_check",
       sql`(${t.claimToken} IS NULL) = (${t.claimUntil} IS NULL)`,
     ),
-    uniqueIndex("project_hook_cleanups_target_uidx").on(t.projectId, t.repoUrl, t.hookId),
+    uniqueIndex("project_hook_cleanups_legacy_target_uidx")
+      .on(t.projectId, t.repoUrl, t.hookId)
+      .where(sql`${t.remoteId} IS NULL`),
+    uniqueIndex("project_hook_cleanups_remote_target_uidx")
+      .on(t.remoteId, t.hookId)
+      .where(sql`${t.remoteId} IS NOT NULL`),
+    foreignKey({
+      name: "project_hook_cleanups_remote_owner_fk",
+      columns: [t.accountId, t.projectId, t.remoteId],
+      foreignColumns: [
+        projectGitRemotes.accountId,
+        projectGitRemotes.projectId,
+        projectGitRemotes.id,
+      ],
+    }),
+    check(
+      "project_hook_cleanups_remote_shape_check",
+      sql`(${t.remoteId} IS NULL AND ${t.remoteProjectId} IS NULL AND ${t.forgeRepoId} IS NULL
+          AND ${t.callbackUrl} IS NULL AND ${t.credentialWitness} IS NULL AND ${t.installedGeneration} IS NULL)
+        OR (${t.remoteId} IS NOT NULL AND ${t.remoteProjectId} IS NOT NULL
+          AND (${t.projectId} IS NULL OR ${t.projectId} = ${t.remoteProjectId})
+          AND ${t.forgeRepoId} IS NOT NULL AND ${t.forgeRepoId} ~ '^[1-9][0-9]{0,19}$'
+          AND ${t.callbackUrl} IS NOT NULL AND (${t.credentialWitness} IS NOT NULL
+            OR (${t.outcome} IS NOT DISTINCT FROM 'gave_up' AND ${t.completedAt} IS NOT NULL)))`,
+    ),
     check(
       "project_hook_cleanups_outcome_check",
       sql`${t.outcome} IS NULL OR ${t.outcome} IN ('deleted', 'cancelled', 'gave_up')`,
@@ -1454,6 +1512,7 @@ export const webhookDeliveries = pgTable(
     scope: text("scope").$type<WebhookDeliveryScope>().notNull(),
     installationId: text("installation_id"),
     projectId: text("project_id").references(() => projects.id, { onDelete: "cascade" }),
+    remoteId: text("remote_id"),
     deliveryId: text("delivery_id").notNull(),
     bodySha256: text("body_sha256").notNull(),
     event: text("event").notNull(),
@@ -1493,6 +1552,17 @@ export const webhookDeliveries = pgTable(
     uniqueIndex("webhook_deliveries_app_delivery_uidx")
       .on(t.deliveryId)
       .where(sql`${t.scope} = 'app'`),
+    uniqueIndex("webhook_deliveries_remote_delivery_uidx")
+      .on(t.remoteId, t.deliveryId)
+      .where(sql`${t.scope} = 'remote'`),
+    index("webhook_deliveries_remote_pending_idx")
+      .on(t.remoteId, t.id)
+      .where(sql`${t.scope} = 'remote' AND ${t.status} <> 'done'`),
+    foreignKey({
+      name: "webhook_deliveries_remote_owner_fk",
+      columns: [t.projectId, t.remoteId],
+      foreignColumns: [projectGitRemotes.projectId, projectGitRemotes.id],
+    }).onDelete("cascade"),
     index("webhook_deliveries_failed_due_idx")
       .on(t.nextAttemptAt)
       .where(sql`${t.status} = 'failed' AND ${t.retryGaveUpAt} IS NULL`),
@@ -1501,9 +1571,10 @@ export const webhookDeliveries = pgTable(
       .where(sql`${t.status} = 'claimed'`),
     check(
       "webhook_deliveries_scope_check",
-      sql`(${t.scope} = 'installation' AND ${t.installationId} IS NOT NULL AND ${t.projectId} IS NULL)
-        OR (${t.scope} = 'project' AND ${t.projectId} IS NOT NULL AND ${t.installationId} IS NULL)
-        OR (${t.scope} = 'app' AND ${t.installationId} IS NULL AND ${t.projectId} IS NULL)`,
+      sql`(${t.scope} = 'installation' AND ${t.installationId} IS NOT NULL AND ${t.projectId} IS NULL AND ${t.remoteId} IS NULL)
+        OR (${t.scope} = 'project' AND ${t.projectId} IS NOT NULL AND ${t.installationId} IS NULL AND ${t.remoteId} IS NULL)
+        OR (${t.scope} = 'app' AND ${t.installationId} IS NULL AND ${t.projectId} IS NULL AND ${t.remoteId} IS NULL)
+        OR (${t.scope} = 'remote' AND ${t.projectId} IS NOT NULL AND ${t.remoteId} IS NOT NULL AND ${t.installationId} IS NULL)`,
     ),
     check(
       "webhook_deliveries_status_check",
@@ -1588,6 +1659,15 @@ export const projectWebhookRegistrations = pgTable(
     projectId: text("project_id")
       .notNull()
       .references(() => projects.id, { onDelete: "cascade" }),
+    remoteId: text("remote_id"),
+    forgeRepoId: text("forge_repo_id"),
+    callbackUrl: text("callback_url"),
+    credentialWitness: jsonb("credential_witness").$type<
+      RemoteHookCredentialWitness & {
+        restore?: { claimToken: string; demandGeneration: number; marker: string | null };
+      }
+    >(),
+    expectedInstalledGeneration: uuid("expected_installed_generation"),
     repoUrl: text("repo_url").notNull(),
     provider: text("provider").$type<"github" | "gitlab">().notNull(),
     /** `update` journals an event upgrade of the installed hook; recovery reads only `register`. */
@@ -1614,6 +1694,21 @@ export const projectWebhookRegistrations = pgTable(
   },
   (t) => [
     index("project_webhook_registrations_project_idx").on(t.projectId, t.createdAt),
+    index("project_webhook_registrations_remote_idx")
+      .on(t.remoteId, t.createdAt)
+      .where(sql`${t.remoteId} IS NOT NULL`),
+    foreignKey({
+      name: "project_webhook_registrations_remote_owner_fk",
+      columns: [t.projectId, t.remoteId],
+      foreignColumns: [projectGitRemotes.projectId, projectGitRemotes.id],
+    }).onDelete("cascade"),
+    check(
+      "project_webhook_registrations_remote_shape_check",
+      sql`(${t.remoteId} IS NULL AND ${t.forgeRepoId} IS NULL AND ${t.callbackUrl} IS NULL
+          AND ${t.credentialWitness} IS NULL AND ${t.expectedInstalledGeneration} IS NULL)
+        OR (${t.remoteId} IS NOT NULL AND ${t.forgeRepoId} IS NOT NULL AND ${t.forgeRepoId} ~ '^[1-9][0-9]{0,19}$'
+          AND ${t.callbackUrl} IS NOT NULL AND ${t.credentialWitness} IS NOT NULL)`,
+    ),
     check(
       "project_webhook_registrations_state_check",
       sql`${t.state} IN ('creating', 'ready', 'failed', 'unknown', 'retired')`,
@@ -2280,10 +2375,101 @@ export const taskSourceEnum = pgEnum("task_source", [
 ]);
 export type TaskSource = (typeof taskSourceEnum.enumValues)[number];
 
+export type ProjectRemoteState = "attached" | "quarantined" | "retiring" | "retired";
+
+export const projectGitRemotes = pgTable(
+  "project_git_remotes",
+  {
+    id: text("id").primaryKey(),
+    accountId: text("account_id").notNull(),
+    projectId: text("project_id").notNull(),
+    name: text("name").notNull(),
+    repoUrl: text("repo_url").notNull(),
+    repoUrlKey: text("repo_url_key").notNull(),
+    defaultBranch: text("default_branch").notNull(),
+    gitProvider: text("git_provider").$type<GitProvider>().notNull(),
+    origin: text("origin").notNull(),
+    forgeRepoId: text("forge_repo_id"),
+    repositoryConflictRevision: uuid("repository_conflict_revision"),
+    state: text("state").$type<ProjectRemoteState>().notNull(),
+    isDefault: boolean("is_default").notNull().default(false),
+    ...repositoryHookColumns(),
+    webhookCallbackUrl: text("webhook_callback_url"),
+    webhookRegistrarKind: text("webhook_registrar_kind").$type<RemoteHookRegistrarKind>(),
+    webhookCredentialWitness: jsonb(
+      "webhook_credential_witness",
+    ).$type<RemoteHookCredentialWitness>(),
+    /** Hook/secret generation; encryption key rotation does not change it. */
+    webhookInstalledGeneration: uuid("webhook_installed_generation"),
+    forgeAutomation: jsonb("forge_automation").$type<ForgeAutomation>(),
+    forgeAutomationEpoch: text("forge_automation_epoch")
+      .notNull()
+      .default(sql`gen_random_uuid()::text`),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.accountId, t.projectId],
+      foreignColumns: [projects.accountId, projects.id],
+      name: "project_git_remotes_oLV9tlJ5VUM9_fkey",
+    }).onDelete("cascade"),
+    unique("project_git_remotes_project_id_uidx").on(t.projectId, t.id),
+    unique("project_git_remotes_account_project_id_uidx").on(t.accountId, t.projectId, t.id),
+    uniqueIndex("project_git_remotes_name_uidx")
+      .on(t.projectId, t.name)
+      .where(sql`${t.state} <> 'retired'`),
+    uniqueIndex("project_git_remotes_url_uidx")
+      .on(t.projectId, t.repoUrlKey)
+      .where(sql`${t.state} <> 'retired'`),
+    uniqueIndex("project_git_remotes_identity_uidx")
+      .on(t.projectId, t.gitProvider, t.origin, t.forgeRepoId)
+      .where(sql`${t.state} <> 'retired'`),
+    uniqueIndex("project_git_remotes_default_uidx")
+      .on(t.projectId)
+      .where(sql`${t.isDefault}`),
+    index("project_git_remotes_identity_idx").on(
+      t.accountId,
+      t.gitProvider,
+      t.origin,
+      t.forgeRepoId,
+    ),
+    check(
+      "project_git_remotes_state_check",
+      sql`${t.state} IN ('attached','retiring','retired','quarantined')
+      AND (NOT ${t.isDefault} OR ${t.state} = 'attached')
+      AND (${t.state} = 'quarantined' OR ${t.forgeRepoId} IS NOT NULL)`,
+    ),
+    check(
+      "project_git_remotes_identity_check",
+      sql`${t.gitProvider} IN ('github','gitlab')
+      AND ${t.name} ~ '^[a-z0-9][a-z0-9._-]*$'
+      AND ${t.forgeRepoId} ~ '^[1-9][0-9]{0,19}$' IS NOT FALSE
+      AND length(trim(${t.defaultBranch})) > 0 AND length(${t.repoUrlKey}) > 0
+      AND length(${t.origin}) > 0 AND length(${t.repoUrl}) > 0`,
+    ),
+    check(
+      "project_git_remotes_webhook_evidence_check",
+      sql`(${t.webhookCallbackUrl} IS NULL AND ${t.webhookRegistrarKind} IS NULL
+          AND ${t.webhookCredentialWitness} IS NULL AND ${t.webhookInstalledGeneration} IS NULL)
+        OR (${t.webhookCallbackUrl} IS NOT NULL AND ${t.webhookRegistrarKind} IS NULL
+          AND ${t.webhookCredentialWitness} IS NULL AND ${t.webhookInstalledGeneration} IS NOT NULL
+          AND ${t.webhookSecret} IS NOT NULL AND ${t.webhookId} IS NOT NULL)
+        OR (${t.webhookCallbackUrl} IS NOT NULL AND ${t.webhookRegistrarKind} IS NOT NULL
+          AND ${t.webhookRegistrarKind} IN ('git_pat', 'gitlab_bot') AND ${t.webhookIntegrationId} IS NOT NULL
+          AND (${t.webhookRegistrarKind} <> 'gitlab_bot' OR ${t.gitProvider} = 'gitlab')
+          AND ${t.webhookInstalledGeneration} IS NOT NULL AND ${t.webhookSecret} IS NOT NULL
+          AND (${t.webhookCredentialWitness}->>'kind' = ${t.webhookRegistrarKind}
+            AND ${t.webhookCredentialWitness}->>'integrationId' = ${t.webhookIntegrationId}) IS TRUE)`,
+    ),
+  ],
+);
+
 export const tasks = pgTable(
   "tasks",
   {
     id: text("id").primaryKey(),
+    remoteId: text("remote_id"),
     reviewNotifyRetryAttempts: integer("review_notify_retry_attempts").notNull().default(0),
     reviewNotifyRetryFirstFailedAt: timestamp("review_notify_retry_first_failed_at", {
       mode: "date",
@@ -2722,6 +2908,12 @@ export const tasks = pgTable(
       .on(t.conditionCheckClaimUntil)
       .where(sql`${t.conditionCheckClaimUntil} IS NOT NULL`),
 
+    index("tasks_remote_idx").on(t.remoteId),
+    foreignKey({
+      columns: [t.projectId, t.remoteId],
+      foreignColumns: [projectGitRemotes.projectId, projectGitRemotes.id],
+      name: "tasks_0ZiH71uq8p1Y_fkey",
+    }).onDelete("no action"),
     uniqueIndex("tasks_project_number_uidx").on(t.projectId, t.number),
     unique("tasks_project_id_uidx").on(t.projectId, t.id),
     uniqueIndex("tasks_pat_host_per_user_uidx")
@@ -3504,6 +3696,10 @@ export type AgentExecutionRepo =
       kind: "git";
       projectId: string;
       repoUrl: string;
+      legacyPark?: import("@/server/git/verified-repository-owner").LegacyPark;
+      /** Absent on historical snapshots that still require independent ownership proof. */
+      effectiveRepoUrl?: string;
+      verifiedOwner?: VerifiedRepositoryOwner;
       /**
        * The project's default branch when the agent was born. Not part of the
        * repository identity: readers take the current branch from the project.
@@ -6249,7 +6445,35 @@ export type ReviewReminderOwner =
     };
 
 /** Eligibility facts persisted with a runtime input and checked under owner locks. */
+export interface InputTransportAttempt {
+  taskId: string;
+  agentId: number;
+  deadline: string;
+  verdict?: "started" | "dropped";
+  phase: "pre_frame" | "possible_send";
+  runtimeId: string;
+  executionGeneration: number;
+  incarnation: string;
+  attemptId: string;
+  pendingId: string;
+}
+
 export type PendingInputDispatchGuard =
+  | {
+      kind: "integration_input";
+      slotId: string | null;
+      deliveryId: string;
+      staged: boolean;
+      scalarRequeue?: true;
+      prior?: InputTransportAttempt;
+      attempt?: InputTransportAttempt;
+    }
+  | {
+      kind: "forge_assignment";
+      deliveryId: string;
+      executionGeneration: number;
+      attempt?: InputTransportAttempt;
+    }
   | { kind: "git_push_remote_head_moved"; cycle: number; coordinatorAgentId: number; epoch: number }
   | {
       kind: "nudge";
@@ -7590,6 +7814,7 @@ export const gitReviewRequests = pgTable(
     projectId: text("project_id")
       .notNull()
       .references(() => projects.id, { onDelete: "cascade" }),
+    /** Literal scalar URL or namespaced pinned repository/request/operation key. */
     repoUrl: text("repo_url").notNull(),
     prNumber: integer("pr_number").notNull(),
     linkId: text("link_id").notNull(),
@@ -7734,6 +7959,32 @@ export const forgeTagConfirmations = pgTable(
  * unknown or not failed. `merge_check_base` (publication rows only, frozen at
  * insert) is the base branch the runtime merges the head with before pushing.
  */
+type StoredPushProbeAuthority = Extract<GitCredentialAuthority, { kind: "pat" | "bot" }>;
+/** Landing-only evidence, never authority to send Git or to select credentials. */
+interface LandingReview {
+  pushId: string;
+  linkId: string;
+  accountId: string;
+  providerId: string;
+  connectionKey: string;
+}
+export interface PinnedPushFence {
+  review?: LandingReview | null;
+  /** Current landing that releases this failed automatic writer. */
+  publishedByPushId?: string;
+  checkout: import("zod").infer<
+    typeof import("../task-state/effects/git-push-witness").sshPushExecutionSchema
+  >;
+  sourceSha?: string;
+  actorId: string | null;
+  generation?: Omit<import("../git/remote-connection").RemoteAnchor, "remoteId">;
+  /** Absent: no wait. Null: waiting for current proof. An id names the superseding landing. */
+  recoveredByPushId?: string | null;
+  episode?: { causeId: string; episode: number; failureRevision: number; credentialEpoch: number };
+}
+type StoredTokenPushCommand = Extract<RuntimeCommandBody, { type: "GitPush" }>;
+type StoredPushRenewal = Extract<RuntimeCommandBody, { type: "RenewGitPushCredential" }>;
+
 export const gitPushRequests = pgTable(
   "git_push_requests",
   {
@@ -7757,7 +8008,11 @@ export const gitPushRequests = pgTable(
       onDelete: "set null",
     }),
     actorUserId: text("actor_user_id").references(() => users.id, { onDelete: "set null" }),
-    command: jsonb("command").$type<Extract<RuntimeCommandBody, { type: "GitPush" }>>(),
+    command: jsonb("command").$type<
+      StoredTokenPushCommand & {
+        probeAuthority?: StoredPushProbeAuthority;
+      }
+    >(),
     credentialReissueOf: text("credential_reissue_of")
       .unique()
       .references((): AnyPgColumn => gitPushRequests.id, { onDelete: "cascade" }),
@@ -7774,14 +8029,17 @@ export const gitPushRequests = pgTable(
      * Coverage revisions `command` was issued under, written with `command`.
      * Every send of the frozen command re-checks it; NULL (PAT or legacy) skips.
      */
-    credentialFence: jsonb("credential_fence").$type<CoverageFence>(),
+    credentialFence: jsonb("credential_fence").$type<
+      CoverageFence | PinnedPushFence | { review: LandingReview | null }
+    >(),
     /** Exact cause key and generation of the credential sealed into `command`. */
     credentialIdentity: jsonb("credential_identity").$type<CredentialIdentity>(),
     credentialExpiresAt: timestamp("credential_expires_at", { mode: "date", withTimezone: true }),
     renewalRequestId: text("renewal_request_id"),
     renewalCommand: jsonb("renewal_command").$type<{
       commandId: WireCommandId;
-      body: Extract<RuntimeCommandBody, { type: "RenewGitPushCredential" }>;
+      body: StoredPushRenewal;
+      probeAuthority?: StoredPushProbeAuthority;
     }>(),
     /** Coverage revisions `renewalCommand` was issued under, written with it. */
     renewalCredentialFence: jsonb("renewal_credential_fence").$type<CoverageFence>(),
@@ -12081,6 +12339,7 @@ export const integrationInboxDeliveries = pgTable(
     destinationProjectId: text("destination_project_id").references(() => projects.id, {
       onDelete: "set null",
     }),
+    machineKind: text("machine_kind").$type<"request" | "ci">(),
     status: integrationDeliveryStatusEnum("status").notNull().default("pending"),
     holdUntil: routingTimestamp("hold_until"),
     routingTrace: jsonb("routing_trace")
@@ -12274,6 +12533,11 @@ export const integrationInboxDeliveries = pgTable(
       ${t.decisionReserved} AND ${t.decisionState}->'outcome' <> 'null'::jsonb AND ${t.decisionState}->'actor' <> 'null'::jsonb
     )`,
     ),
+    index("integration_inbox_deliveries_hold_expiry_idx")
+      .on(t.identityExpiresAt, t.id)
+      .where(
+        sql`${t.identityKey} LIKE 'forge-hold:%' AND ${t.status} IN ('pending','held','awaiting_identity') AND ${t.inputRearmedAt} IS NULL AND ${t.taskId} IS NULL AND ${t.identityExpiresAt} IS NOT NULL`,
+      ),
     index("integration_inbox_deliveries_identity_group_idx").on(t.identityGroupId),
     check(
       "integration_inbox_deliveries_identity_active_check",
@@ -12283,6 +12547,16 @@ export const integrationInboxDeliveries = pgTable(
       "integration_inbox_deliveries_identity_fields_check",
       sql`NOT ${t.identityHoldActive} OR (${t.identityKey} IS NOT NULL AND ${t.identityExpiresAt} IS NOT NULL)`,
     ),
+    index("integration_inbox_deliveries_machine_due_idx")
+      .on(effectiveDueAtSql(t.dueAt, t.retryNotBefore), t.id)
+      .where(
+        sql`${t.status} = 'pending' AND ${t.machineKind} IN ('request','ci') AND ${t.dueAt} IS NOT NULL AND ${t.claimToken} IS NULL AND ${t.retryGaveUpAt} IS NULL`,
+      ),
+    index("integration_inbox_deliveries_machine_lease_idx")
+      .on(t.claimUntil, t.id)
+      .where(
+        sql`${t.status} = 'pending' AND ${t.machineKind} = 'request' AND ${t.claimToken} IS NOT NULL AND ${t.claimUntil} IS NOT NULL`,
+      ),
     index("integration_inbox_deliveries_due_idx")
       .on(effectiveDueAtSql(t.dueAt, t.retryNotBefore), t.id)
       .where(
@@ -12627,6 +12901,46 @@ export const integrationChannelContext = pgTable(
   ],
 );
 
+/** Canonical same-head checkout for one resolver-selected subject. */
+export interface ForgeTargetAdoption {
+  taskId: string;
+  originalId: string;
+  remoteId: string;
+  projectId: string;
+  pushId: string;
+  branch: string;
+  head: string;
+  artifactId: string;
+  number: number;
+  epoch: number;
+  launchEpoch: number;
+  eventId: string;
+}
+
+/** Private admission evidence; never part of a transcript or client presentation. */
+export interface ForgeMailObligation {
+  originalId: string;
+  revisionId: string;
+  subscriptionId: string | null;
+  subjectRevision: string | null;
+  reopen: boolean;
+  acceptedAt: string;
+  acceptedCycle: number;
+  originalUserId: string;
+  targetProof?: ForgeTargetAdoption & { slotId: string };
+  cycle: number;
+  expiresAt?: string;
+  claim?: {
+    id: string;
+    generation: number;
+    keyScope: string;
+    key: string;
+    channelId: string | null;
+  };
+  stagedActor?: IntegrationActor;
+  stagedSource?: import("@/server/db/json-types").IntegrationAccessTarget;
+}
+
 export const taskInputMailbox = pgTable(
   "task_input_mailbox",
   {
@@ -12644,6 +12958,7 @@ export const taskInputMailbox = pgTable(
       .$type<import("@/server/engine/system-input-payload").SystemInputSender>()
       .notNull(),
     presentation: jsonb("presentation").$type<{
+      obligation?: ForgeMailObligation;
       body: string;
       integration: IntegrationInputPresentationJson;
     }>(),
@@ -12656,8 +12971,13 @@ export const taskInputMailbox = pgTable(
     index("task_input_mailbox_task_sequence_idx")
       .on(t.taskId, t.sequence)
       .where(sql`${t.drainedAt} IS NULL`),
+    index("task_input_mailbox_repair_idx")
+      .on(t.sequence, t.id)
+      .where(
+        sql`${t.presentation}->'obligation' IS NOT NULL AND ${t.drainedAt} IS NULL AND ${t.dueAt} IS NULL AND ${t.retryGaveUpAt} IS NULL`,
+      ),
     index("task_input_mailbox_exhausted_idx")
-      .on(t.sequence)
+      .on(t.sequence, t.id)
       .where(sql`${t.drainedAt} IS NULL AND ${t.retryGaveUpAt} IS NOT NULL`),
     index("task_input_mailbox_due_idx")
       .on(effectiveDueAtSql(t.dueAt, t.retryNotBefore), t.id)
@@ -13884,6 +14204,9 @@ export const fullSchema = {
   uiMembershipInvalidations,
   invitations,
   projects,
+  projectGitRemotes,
+  projectBranchRules,
+  projectHookReconciles,
   accountIntegrations,
   gitlabInstanceIdReservations,
   accountIntegrationProjects,

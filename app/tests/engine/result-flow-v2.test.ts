@@ -1,3 +1,5 @@
+import { fixtureExecution } from "../helpers/fixtures";
+import { fixtureCodePin } from "../helpers/fixtures";
 import * as dbTime from "@/server/task-state/time";
 import { formatTaskRef } from "@/lib/unc-ref";
 import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
@@ -31,6 +33,7 @@ import {
   memoryStages,
   pendingAgentInputs,
   projects,
+  projectGitRemotes,
   runtimes,
   resultAttempts,
   resultItems,
@@ -299,6 +302,7 @@ describe("Result validation v2 flow", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const fixture = await scaffoldTask(db, {
+        freezeGitExecution: true,
         taskStatus: "running",
         coordinatorState: "idle",
         workerState: "idle",
@@ -445,6 +449,7 @@ describe("Result validation v2 flow", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const fixture = await scaffoldTask(db, {
+        freezeGitExecution: true,
         taskStatus: "running",
         coordinatorState: "idle",
         workerState: "idle",
@@ -959,6 +964,7 @@ it("releases a frozen goal child for lease-owned memory repair despite parked go
     await db
       .update(tasks)
       .set({
+        ...(await fixtureCodePin(db, goal.projectId)),
         projectId: goal.projectId,
         goalTaskId: goal.taskId,
         parentTaskId: goal.taskId,
@@ -966,6 +972,10 @@ it("releases a frozen goal child for lease-owned memory repair despite parked go
         runtimeId,
       })
       .where(eq(tasks.id, child.taskId));
+    await db
+      .update(agents)
+      .set(await fixtureExecution(db, child.taskId))
+      .where(eq(agents.id, child.coordinator.id));
     const result = await seedGoalChildResultAtAttemptFive(db, child.taskId);
     const stoppedAt = new Date();
     await db
@@ -1195,6 +1205,7 @@ async function pendingGoalAcceptance(
   await db
     .update(tasks)
     .set({
+      ...(await fixtureCodePin(db, goal.projectId)),
       projectId: goal.projectId,
       goalTaskId: goal.taskId,
       parentTaskId: goal.taskId,
@@ -1203,6 +1214,10 @@ async function pendingGoalAcceptance(
       runtimeId: repairRuntime?.runtimeId ?? null,
     })
     .where(eq(tasks.id, child.taskId));
+  await db
+    .update(agents)
+    .set(await fixtureExecution(db, child.taskId))
+    .where(eq(agents.id, child.coordinator.id));
   const result = await seedSubmittedGoalChildResultV2(db, child.taskId);
   const advanceDocument = options.withDocument
     ? await frozenAcceptanceDocument(db, goal.projectId, child, result.attempt_id, 1)
@@ -1740,19 +1755,19 @@ describe("durable conversation branch rollover", () => {
           resultRequirement: "optional",
           runtimeId,
         });
-        const [project] = await db.select().from(projects).where(eq(projects.id, s.projectId));
+        const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+        const repo = await (
+          await import("@/server/git/task-repository")
+        ).readTaskExecutionRepository(db, must(task, "fixture missing"));
+        if (repo.kind !== "pinned") throw new Error("Missing task attachment");
         const snapshot = {
           kind: "git" as const,
           projectId: s.projectId,
-          repoUrl: must(must(project, "fixture missing").repoUrl, "repository fixture missing"),
-          defaultBranch: must(
-            must(project, "fixture missing").defaultBranch,
-            "repository fixture missing",
-          ),
-          gitProvider: must(
-            must(project, "fixture missing").gitProvider,
-            "repository fixture missing",
-          ),
+          repoUrl: repo.savedUrl,
+          effectiveRepoUrl: repo.repoUrl,
+          defaultBranch: repo.baseBranch,
+          gitProvider: repo.verifiedOwner.provider,
+          verifiedOwner: repo.verifiedOwner,
           readOnly: false,
         };
         await db
@@ -1763,7 +1778,7 @@ describe("durable conversation branch rollover", () => {
             sessionId: "retained-session",
           })
           .where(eq(agents.taskId, s.taskId));
-        if (!live)
+        if (!live && budget !== "finished")
           await db
             .update(agents)
             .set({ executionRepo: null, executionProjectId: null })
@@ -1892,14 +1907,20 @@ describe("durable conversation branch rollover", () => {
         if (revoke) {
           if (revoke === "repository")
             await db
-              .update(projects)
-              .set({ repoUrl: "https://github.com/changed/repository.git" })
-              .where(eq(projects.id, s.projectId));
+              .update(projectGitRemotes)
+              .set({ state: "retiring", isDefault: false })
+              .where(eq(projectGitRemotes.id, repo.ref.remoteId));
           else await db.update(tasks).set({ runtimeId: null }).where(eq(tasks.id, s.taskId));
           expect((await handleConversationBranchRollover(db, leased)).outcome).toBe("settled");
-          const { activeConversationBranchRollover } =
+          const { activeConversationBranchRollover, ROLLOVER_REPOSITORY_ERROR } =
             await import("@/server/engine/results/conversation-branch-rollover-query");
-          expect(await activeConversationBranchRollover(db, s.taskId)).toBeNull();
+          const rollover = await activeConversationBranchRollover(db, s.taskId);
+          if (revoke === "repository")
+            expect(rollover).toMatchObject({
+              state: "dead",
+              lastError: ROLLOVER_REPOSITORY_ERROR,
+            });
+          else expect(rollover).toBeNull();
           expect(
             (await db.select().from(agents).where(eq(agents.taskId, s.taskId))).every(
               (row) => row.executionGeneration === 0,
@@ -2000,7 +2021,7 @@ describe("durable conversation branch rollover", () => {
             .where(eq(taskEffects.id, participant.wakeEffectId));
           expect(must(wake, "fixture missing").payload).toMatchObject({
             freshBranch: true,
-            firstStartParentBranch: must(project, "fixture missing").defaultBranch,
+            firstStartParentBranch: repo.baseBranch,
           });
         }
         if (budget) {
@@ -2252,6 +2273,7 @@ async function seedTaskScopeSnapshot(
 
 async function entityRefFixture(db: TestDb) {
   const fixture = await scaffoldTask(db, {
+    freezeGitExecution: true,
     taskStatus: "running",
     coordinatorState: "idle",
     workerState: "idle",

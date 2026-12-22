@@ -20,6 +20,8 @@ import {
   onClientCacheReset,
 } from "@/lib/client-cache/generation";
 import { handlePolicyClose } from "@/lib/auth-redirect";
+import { invalidateDraftUploads, setUploadSocket } from "@/lib/upload-link-authority";
+import { setHistoricalCommitSocket } from "@/lib/historical-branch-open";
 import {
   KEEPALIVE_SILENCE_TOLERANCE_MS,
   readyStateOf,
@@ -66,6 +68,7 @@ export function useUserUiEvents(
   onResync?: () => Promise<void>,
   recoverTaskCard?: TaskCardRecovery,
   onVisible?: () => Promise<void> | undefined,
+  onSubscribed?: () => Promise<void>,
 ) {
   const [connectionState, setConnectionState] = useState<RealtimeConnectionState>("idle");
   const dispatchRef = useRef(dispatch);
@@ -85,6 +88,10 @@ export function useUserUiEvents(
   useEffect(() => {
     onVisibleRef.current = onVisible;
   }, [onVisible]);
+  const onSubscribedRef = useRef(onSubscribed);
+  useEffect(() => {
+    onSubscribedRef.current = onSubscribed;
+  }, [onSubscribed]);
   const journalHeadsRef = useRef<JournalHeadsRequester | null>(null);
 
   useEffect(() => {
@@ -98,6 +105,8 @@ export function useUserUiEvents(
     let active = true;
     const sync = registerSyncSource("user");
     const report = (state: RealtimeConnectionState) => {
+      // A lost or replaced socket can miss repository and access changes.
+      if (state === "reconnecting") setRepositorySocket(null);
       setConnectionState(state);
       sync.report(state);
     };
@@ -124,9 +133,21 @@ export function useUserUiEvents(
     });
 
     const deferredRecovery = new Map<string, MalformedTaskCardScope>();
+    const deferredLists = new Set<string>();
     let needsResync = false;
+    let subscription: "waiting" | "deferred" | "caughtUp" = "waiting";
+    const catchUpSubscription = () => {
+      if (document.visibilityState === "hidden") {
+        subscription = "deferred";
+        return;
+      }
+      subscription = "caughtUp";
+      const work = onSubscribedRef.current?.();
+      if (work) void sync.track(work);
+    };
     const stopReset = onClientCacheReset(() => {
       deferredRecovery.clear();
+      deferredLists.clear();
       needsResync = false;
     });
     const resync = () => {
@@ -135,6 +156,7 @@ export function useUserUiEvents(
         needsResync = true;
         return;
       }
+      deferredLists.clear();
       needsResync = false;
       const work = onResyncRef.current?.();
       if (work) void sync.track(work);
@@ -149,13 +171,14 @@ export function useUserUiEvents(
     };
     const dispatchVisible = (signal: UserSignal) => {
       if (!active || !isClientCacheGeneration(generation)) return;
+      if (signal.type === "taskListChanged") invalidateDraftUploads(signal.projectId);
       if (document.visibilityState === "hidden") {
         if (signal.type === "taskCardChanged") {
           recover({ projectId: signal.projectId, taskId: signal.taskId });
           return;
         }
         if (signal.type === "taskListChanged") {
-          needsResync = true;
+          deferredLists.add(signal.projectId);
           return;
         }
       }
@@ -178,6 +201,7 @@ export function useUserUiEvents(
         report("reconnecting");
       },
       onOpen: (isInitial) => {
+        subscription = "waiting";
         journalHeads.onOpen();
         // On a reconnect (not the initial mount, whose queries fetch on their
         // own — unless its socket stalled, which the channel reports as a
@@ -186,14 +210,25 @@ export function useUserUiEvents(
         // fresh state so e.g. a pending ask_user question surfaces without a
         // manual page reload.
         if (!isInitial) {
+          setRepositorySocket(null);
           resync();
         }
         report(recoveryController.hasPending() ? "recovering" : "open");
       },
       onMessage: (raw) => {
-        routeUserSignalFrame(raw, dispatchVisible, recover, (result) => {
+        const route = routeUserSignalFrame(raw, dispatchVisible, recover, (result) => {
           journalHeads.onResult(result);
         });
+        // The channel fences frames by socket identity. Both frame types
+        // require registration in the authenticated user hub.
+        if (
+          active &&
+          isClientCacheGeneration(generation) &&
+          (route === "dispatched" || route === "journalHeads")
+        ) {
+          setRepositorySocket(channel?.socket() ?? null);
+          if (subscription === "waiting") catchUpSubscription();
+        }
       },
       onDisconnect: (code) => {
         report("reconnecting");
@@ -236,17 +271,23 @@ export function useUserUiEvents(
           ),
         );
       }
-      const visibleWork = onVisibleRef.current?.();
-      if (visibleWork) void sync.track(visibleWork);
       deferredRecovery.clear();
       const msSinceLastFrame = Date.now() - channel.lastFrameAt();
-      if (
-        shouldReconnectOnVisible({ msSinceLastFrame, socketState: readyStateOf(channel.socket()) })
-      ) {
+      const socketState = readyStateOf(channel.socket());
+      if (shouldReconnectOnVisible({ msSinceLastFrame, socketState })) {
         channel.forceReconnect();
-      } else if (needsResync) {
-        resync();
+      } else if (socketState === "open") {
+        if (subscription === "deferred") catchUpSubscription();
+        // A replacement handshake consumes deferred lists via resync on open.
+        if (needsResync) resync();
+        else {
+          for (const projectId of deferredLists)
+            dispatchRef.current({ type: "taskListChanged", projectId });
+          deferredLists.clear();
+        }
       }
+      const visibleWork = onVisibleRef.current?.();
+      if (visibleWork) void sync.track(visibleWork);
     };
 
     const onOnline = () => {
@@ -261,6 +302,7 @@ export function useUserUiEvents(
 
     return () => {
       active = false;
+      setRepositorySocket(null);
       sync.dispose();
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("online", onOnline);
@@ -283,4 +325,9 @@ export function useUserUiEvents(
   );
 
   return { connectionState, requestJournalHeads };
+}
+
+function setRepositorySocket(socket: WebSocket | null) {
+  setHistoricalCommitSocket(socket);
+  setUploadSocket(socket);
 }

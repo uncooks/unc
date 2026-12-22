@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import { Pool } from "pg";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
@@ -145,6 +146,7 @@ async function createOwnedTask(db: TestDb, s: ScaffoldResult, number: number, go
   const id = ulid();
   await createTaskWithLifecycle(db, {
     task: withTaskExecutionPolicy({
+      ...(goal ? await fixtureCodePin(db, s.projectId) : {}),
       id,
       projectId: s.projectId,
       workflowId: s.workflowId,
@@ -507,7 +509,11 @@ describe("MCP user pause endpoint gate", () => {
       });
       await db
         .update(tasks)
-        .set({ projectId: host.projectId, kind: "goal" })
+        .set({
+          ...(await fixtureCodePin(db, host.projectId)),
+          projectId: host.projectId,
+          kind: "goal",
+        })
         .where(eq(tasks.id, goal.taskId));
       const child = await scaffoldTask(db, {
         accountId: host.accountId,
@@ -519,6 +525,7 @@ describe("MCP user pause endpoint gate", () => {
       await db
         .update(tasks)
         .set({
+          ...(await fixtureCodePin(db, host.projectId)),
           projectId: host.projectId,
           goalTaskId: goal.taskId,
           parentTaskId: goal.taskId,

@@ -35,6 +35,7 @@ import { formatDocumentRef, formatDocumentRevisionRef } from "@/lib/unc-ref";
 import { getMcpJwtSecret, signMcpJwt } from "@/server/mcp/auth";
 import { handleMcpRequest } from "@/server/mcp/handler";
 import {
+  agents,
   artifacts,
   resultAttempts,
   resultItems,
@@ -48,8 +49,8 @@ import {
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { buildMcpSession, scaffoldTask, scaffoldTaskDocumentSource } from "../helpers/fixtures";
 import { insertDocumentFixtures, docClientHeaders } from "../helpers/document-fixtures";
-import { createTestRuntime } from "../helpers/runtime-fixtures";
-import { isRuntimeConnected } from "@/server/runtime/connection";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
 import { requestResultChanges } from "@/server/engine/results/review";
 import {
   createDocumentProposal,
@@ -58,17 +59,6 @@ import {
 
 vi.mock("@/server/engine/worktree-cleanup", () => ({
   cleanupTaskWorktrees: vi.fn(() => Promise.resolve()),
-}));
-
-vi.mock("@/server/git/provider", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/git/provider")>()),
-  createGitProviderForProject: vi.fn(),
-}));
-
-vi.mock("@/server/runtime/connection", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
-  isRuntimeConnected: vi.fn(() => true),
-  runtimeHasCapability: vi.fn(() => true),
 }));
 
 vi.mock("@/server/runtime/commands", async (importOriginal) => {
@@ -81,6 +71,7 @@ vi.mock("@/server/runtime/commands", async (importOriginal) => {
 
 beforeEach(() => {
   process.env.VITEST = "true";
+  resetRuntimeConnectionsForTests();
 });
 
 async function callTool(token: string, name: string, args: object, machine = false) {
@@ -154,11 +145,13 @@ function bodyJson(body: Awaited<ReturnType<typeof callTool>>) {
 async function scaffoldSubmittingTask(
   db: Awaited<ReturnType<typeof createTestDatabase>>["db"],
   opts: NonNullable<Parameters<typeof scaffoldTask>[1]>,
+  connected = true,
 ) {
-  const { runtimeId } = await createTestRuntime(db, {
-    accountId: crypto.randomUUID(),
-  });
-  return scaffoldTask(db, { ...opts, withRuntime: { coordinatorRuntimeId: runtimeId } });
+  const seeded = await scaffoldTask(db, opts);
+  const { runtimeId } = await createTestRuntime(db, { accountId: seeded.accountId });
+  if (connected) await connectTestRuntime(db, runtimeId);
+  await db.update(agents).set({ runtimeId }).where(eq(agents.id, seeded.coordinator.id));
+  return seeded;
 }
 
 let reopenSequence = 0;
@@ -496,12 +489,16 @@ describe("submit_result MCP", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const taskNumber = deliveryCode === "required" ? 2131 : 2130;
-        const seeded = await scaffoldSubmittingTask(db, {
-          withWorker: false,
-          taskNumber,
-          taskSlug: `sr-offline-${String(taskNumber)}`,
-          coordinatorState: "working",
-        });
+        const seeded = await scaffoldSubmittingTask(
+          db,
+          {
+            withWorker: false,
+            taskNumber,
+            taskSlug: `sr-offline-${String(taskNumber)}`,
+            coordinatorState: "working",
+          },
+          false,
+        );
         await updateTaskPolicy(db, seeded.taskId, { deliveryCode, resultRequirement: "required" });
         await db.insert(artifacts).values({
           seq: 2,
@@ -518,7 +515,6 @@ describe("submit_result MCP", () => {
           taskNumber,
           coordinatorWire: seeded.coordinator.wireName,
         });
-        vi.mocked(isRuntimeConnected).mockReturnValue(false);
         const refused = await callTool(token, "submit_result", {
           command_id: `disconnected-${deliveryCode}`,
           summary: "Submitted while the socket is down.",
@@ -532,7 +528,6 @@ describe("submit_result MCP", () => {
           await db.select().from(taskResults).where(eq(taskResults.taskId, seeded.taskId)),
         ).toHaveLength(0);
       } finally {
-        vi.mocked(isRuntimeConnected).mockReturnValue(true);
         await destroyTestDatabase(pglite);
       }
     },

@@ -1345,6 +1345,7 @@ describe("chat-transcript-events ArtifactCreated mapping", () => {
   const artifactEvent = (payload: {
     artifactType: string;
     title: string;
+    url?: string;
     artifactId?: string;
     taskDbId?: string;
     memorySeq?: number;
@@ -1384,6 +1385,31 @@ describe("chat-transcript-events ArtifactCreated mapping", () => {
     if (result?.kind !== "artifact") throw new Error("expected artifact event");
     expect(result.artifactType).toBe("commit");
     expect(result.memorySeq).toBeUndefined();
+  });
+
+  it("drops a stored URL from a pushed branch only, keeping its identity", () => {
+    const stale = "https://github.com/acme/api/tree/fix/retry%2Bmetrics";
+    const branch = mapUiEventWireToTranscriptEvent(
+      artifactEvent({
+        artifactType: "branch-pushed",
+        title: "fix/retry+metrics",
+        url: stale,
+        artifactId: "b",
+      }),
+    );
+    if (branch?.kind !== "artifact") throw new Error("expected artifact event");
+    expect(branch).not.toHaveProperty("url");
+    expect(branch).toMatchObject({ id: "art-1", artifactId: "b", title: "fix/retry+metrics" });
+    expect(JSON.stringify(branch)).not.toContain(stale);
+
+    const pr = mapUiEventWireToTranscriptEvent(
+      artifactEvent({
+        artifactType: "pr",
+        title: "Fix",
+        url: "https://github.com/acme/api/pull/7",
+      }),
+    );
+    expect(pr).toMatchObject({ kind: "artifact", url: "https://github.com/acme/api/pull/7" });
   });
 
   it("carries task identity for openable task outcome rows", () => {

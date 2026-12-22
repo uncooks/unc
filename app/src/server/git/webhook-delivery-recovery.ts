@@ -1,6 +1,11 @@
 import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import type { DueWorkJob } from "@/server/scheduler/due-work";
-import { forgeDueObservationSql, forgeDueSuppressedSql } from "./forge-due-sql";
+import { liveDeadline } from "./github-app/reconcile-pending";
+import {
+  liveRecoveryBinding,
+  forgeDueObservationSql,
+  forgeDueSuppressedSql,
+} from "./forge-due-sql";
 import { forgeDueAdmission, gateForgeDueDemand } from "./forge-retry";
 import {
   recordExternalFailure,
@@ -10,9 +15,7 @@ import {
   type ExternalFailureReport,
   type ExternalAdmission,
 } from "@/server/external-failure";
-import { ingestProjectWebhook } from "./webhook-ingest";
-import { isJsonObject } from "@/lib/json-value";
-import { projects, webhookDeliveries } from "@/server/db/schema";
+import { accounts, accountIntegrations, webhookDeliveries } from "@/server/db/schema";
 import { randomUUID } from "node:crypto";
 import { dbNow } from "@/server/db/sql-clock";
 import { type SQL, getColumns, sql, and, asc, eq, inArray, isNull, lt, lte, or } from "drizzle-orm";
@@ -21,9 +24,9 @@ import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { WebhookDeliveryScope } from "@/server/db/json-types";
 import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
-import { retryColumns } from "./webhook-deliveries";
+import { legacyWebhookDeliverySql, lockRecoveryReceipt, retryColumns } from "./webhook-deliveries";
 import { createAppHookRedeliverer } from "./github-app/hook-redelivery";
-import { GITHUB_APP_ROUTED_EVENTS } from "./github-app/project-fanout";
+import { GITHUB_APP_ROUTED_EVENTS } from "./github-app/routed-events";
 
 export const WEBHOOK_RECOVERY_BATCH = 20;
 export const WEBHOOK_RECOVERY_CLAIM_MS = 2 * 60_000;
@@ -62,7 +65,7 @@ const redeliveryEvents = new Map<WebhookDeliveryScope, readonly string[]>();
 
 /** Rows of a scope without a redeliverer are never claimed and stay due. */
 export function registerWebhookRedeliverer(
-  scope: WebhookDeliveryScope,
+  scope: Exclude<WebhookDeliveryScope, "project">,
   redeliver: WebhookRedeliverer,
   options: { events?: readonly string[] } = {},
 ): () => void {
@@ -114,6 +117,7 @@ function expiredWebhookLeaseCandidatesQuery(
   const query = db
     .select({
       id: webhookDeliveries.id,
+      scope: webhookDeliveries.scope,
       deliveryId: webhookDeliveries.deliveryId,
       retryAttempts: webhookDeliveries.retryAttempts,
       retryFirstFailedAt: webhookDeliveries.retryFirstFailedAt,
@@ -122,6 +126,9 @@ function expiredWebhookLeaseCandidatesQuery(
     .where(
       and(
         sql`${webhookDeliveries.status} = 'claimed'`,
+        inArray(webhookDeliveries.scope, ["app", "installation"]),
+        legacyWebhookDeliverySql(),
+        liveRecoveryBinding(),
         lt(webhookDeliveries.leaseUntil, now),
         webhookRecoveryFreeSql(now),
       ),
@@ -157,6 +164,9 @@ function failedWebhookRecoveryCandidatesQuery(
     .where(
       and(
         sql`${webhookDeliveries.status} = 'failed'`,
+        inArray(webhookDeliveries.scope, ["app", "installation"]),
+        legacyWebhookDeliverySql(),
+        liveRecoveryBinding(),
         isNull(webhookDeliveries.retryGaveUpAt),
         lte(webhookDeliveries.nextAttemptAt, now),
         or(
@@ -183,6 +193,77 @@ function webhookRecoveryProbeSql(db: AppDbOrTx, now?: Date) {
   return sql`SELECT 1 WHERE EXISTS (${expired}) ${scopes.length ? sql`OR EXISTS (${failedWebhookRecoveryCandidatesQuery(db, at, 1, scopes, false)})` : sql``}`;
 }
 
+// Ingress locks the owner before the receipt. Recovery already has the receipts,
+// so skip busy owners and recheck their proofs in a fresh snapshot after locking.
+async function lockRecoveryBindings<T extends Pick<WebhookRecoveryRow, "id" | "scope">>(
+  tx: AppDbOrTx,
+  candidates: T[],
+) {
+  const ids = candidates.filter((row) => row.scope === "installation").map((row) => row.id);
+  if (!ids.length) return candidates;
+  const owners = await tx
+    .select({ id: accounts.id })
+    .from(accounts)
+    .where(
+      and(
+        isNull(accounts.deletionStartedAt),
+        inArray(
+          accounts.id,
+          tx
+            .select({ id: accountIntegrations.accountId })
+            .from(accountIntegrations)
+            .innerJoin(
+              webhookDeliveries,
+              eq(accountIntegrations.externalId, webhookDeliveries.installationId),
+            )
+            .where(
+              and(
+                inArray(webhookDeliveries.id, ids),
+                eq(accountIntegrations.provider, "github_app"),
+              ),
+            ),
+        ),
+      ),
+    )
+    .orderBy(accounts.id)
+    .for("share", { skipLocked: true });
+  if (!owners.length) return candidates.filter((c) => c.scope !== "installation");
+  const locked = await tx
+    .select({ id: webhookDeliveries.id })
+    .from(webhookDeliveries)
+    .innerJoin(
+      accountIntegrations,
+      eq(accountIntegrations.externalId, webhookDeliveries.installationId),
+    )
+    .innerJoin(accounts, eq(accounts.id, accountIntegrations.accountId))
+    .where(
+      and(
+        inArray(webhookDeliveries.id, ids),
+        inArray(
+          accounts.id,
+          owners.map((o) => o.id),
+        ),
+        eq(accountIntegrations.provider, "github_app"),
+        isNull(accounts.deletionStartedAt),
+      ),
+    )
+    .for("key share", { of: accountIntegrations, skipLocked: true });
+  const current = await tx
+    .select({ id: webhookDeliveries.id })
+    .from(webhookDeliveries)
+    .where(
+      and(
+        inArray(
+          webhookDeliveries.id,
+          locked.map((row) => row.id),
+        ),
+        liveRecoveryBinding(),
+      ),
+    );
+  const live = new Set(current.map((row) => row.id));
+  return candidates.filter((row) => row.scope !== "installation" || live.has(row.id));
+}
+
 export async function claimWebhookRecoveries(
   db: AppDb,
   options: { limit?: number; now?: Date } = {},
@@ -197,7 +278,7 @@ export async function claimWebhookRecoveries(
     const now = await dueWorkTime(tx, options.now);
     const limit = options.limit ?? WEBHOOK_RECOVERY_BATCH;
     const expired = await expiredWebhookLeaseCandidatesQuery(tx, now, limit);
-    for (const row of expired) {
+    for (const row of await lockRecoveryBindings(tx, expired)) {
       await tx
         .update(webhookDeliveries)
         .set({
@@ -215,7 +296,7 @@ export async function claimWebhookRecoveries(
     const due = await failedWebhookRecoveryCandidatesQuery(tx, now, limit, scopes);
     const batches = new Map<WebhookDeliveryScope, WebhookRecoveryRow[]>();
     const until = new Date(now.getTime() + WEBHOOK_RECOVERY_CLAIM_MS);
-    for (const row of due) {
+    for (const row of await lockRecoveryBindings(tx, due)) {
       if (row.scope === "installation") {
         if (row.externalObservation)
           await gateForgeDueDemand(tx, "webhook_deliveries", row.id, undefined, true, now);
@@ -261,6 +342,8 @@ export async function claimWebhookRecoveries(
   });
 }
 
+class ExpiredRecoveryClaim extends Error {}
+
 /**
  * Asks the scope's redeliverer for every row, then schedules each row's next
  * attempt. Each write is fenced by the row's recovery token and `failed`
@@ -303,68 +386,70 @@ export async function runWebhookRecoveryBatch(
     else if (result === "unmatched") counts.unmatched += 1;
     else counts.errors += 1;
     const settledAt = batch.now;
-    await db.transaction(async (tx) => {
-      const [current] = await tx
-        .select()
-        .from(webhookDeliveries)
-        .where(
-          and(
-            eq(webhookDeliveries.id, row.id),
-            eq(webhookDeliveries.status, "failed"),
-            eq(webhookDeliveries.recoveryClaimToken, row.recoveryClaimToken),
-          ),
-        )
-        .for("update");
-      if (!current) return;
-      const external = typeof report === "string" ? undefined : report.external;
-      const cause = external
-        ? await recordExternalFailure(tx, external, {
-            now: settledAt,
-            // The row clock may hold a runtime wait; only the admission clock attributes the cause.
-            firstFailedAt: external.admission.firstFailedAt,
-            owner: { workKind: "webhook_deliveries", workId: row.id, projectId: row.projectId },
+    await db
+      .transaction(async (tx) => {
+        const current = await lockRecoveryReceipt(tx, row);
+        if (!current) return;
+        const external = typeof report === "string" ? undefined : report.external;
+        const cause = external
+          ? await recordExternalFailure(tx, external, {
+              now: settledAt,
+              // The row clock may hold a runtime wait; only the admission clock attributes the cause.
+              firstFailedAt: external.admission.firstFailedAt,
+              owner: { workKind: "webhook_deliveries", workId: row.id, projectId: row.projectId },
+            })
+          : null;
+        if (typeof report !== "string")
+          for (const success of report.externalSuccesses ?? [])
+            if (success.observedFailure) await clearExternalFailureCause(tx, success, settledAt);
+        const decision = external
+          ? externalRetryDecision(
+              { attempts: current.retryAttempts, firstFailedAt: current.retryFirstFailedAt },
+              external,
+              cause,
+              settledAt,
+            )
+          : null;
+        await tx
+          .update(webhookDeliveries)
+          .set({
+            ...(decision
+              ? {
+                  retryAttempts: decision.attempts,
+                  retryFirstFailedAt: decision.firstFailedAt,
+                  nextAttemptAt: decision.notBefore,
+                  retryGaveUpAt: decision.gaveUpAt,
+                }
+              : retryColumns(
+                  current,
+                  result === "requested" ? "redelivery_requested" : `redelivery_${result}`,
+                  settledAt,
+                )),
+            ...(result === "requested"
+              ? { redeliveryRequestedAt: settledAt }
+              : {
+                  lastError: cause?.blockedAt ? "external_cause_blocked" : `redelivery_${result}`,
+                }),
+            recoveryClaimToken: null,
+            recoveryClaimUntil: null,
+            updatedAt: settledAt,
           })
-        : null;
-      if (typeof report !== "string")
-        for (const success of report.externalSuccesses ?? [])
-          if (success.observedFailure) await clearExternalFailureCause(tx, success, settledAt);
-      const decision = external
-        ? externalRetryDecision(
-            { attempts: current.retryAttempts, firstFailedAt: current.retryFirstFailedAt },
-            external,
-            cause,
-            settledAt,
-          )
-        : null;
-      await tx
-        .update(webhookDeliveries)
-        .set({
-          ...(decision
-            ? {
-                retryAttempts: decision.attempts,
-                retryFirstFailedAt: decision.firstFailedAt,
-                nextAttemptAt: decision.notBefore,
-                retryGaveUpAt: decision.gaveUpAt,
-              }
-            : retryColumns(
-                current,
-                result === "requested" ? "redelivery_requested" : `redelivery_${result}`,
-                settledAt,
-              )),
-          ...(result === "requested"
-            ? { redeliveryRequestedAt: settledAt }
-            : { lastError: cause?.blockedAt ? "external_cause_blocked" : `redelivery_${result}` }),
-          recoveryClaimToken: null,
-          recoveryClaimUntil: null,
-          updatedAt: settledAt,
-        })
-        .where(
-          and(
-            eq(webhookDeliveries.id, row.id),
-            eq(webhookDeliveries.recoveryClaimToken, row.recoveryClaimToken),
-          ),
-        );
-    });
+          .where(
+            and(
+              eq(webhookDeliveries.id, row.id),
+              eq(webhookDeliveries.recoveryClaimToken, row.recoveryClaimToken),
+            ),
+          );
+        // Cause mutation can wait. Consuming the token and changing evidence must roll back together.
+        if (
+          row.scope === "installation" &&
+          (!current.recoveryClaimUntil || !(await liveDeadline(tx, current.recoveryClaimUntil)))
+        )
+          throw new ExpiredRecoveryClaim();
+      })
+      .catch((error: Error) => {
+        if (!(error instanceof ExpiredRecoveryClaim)) throw error;
+      });
   }
   console.info("[webhook] recovery batch", { scope: batch.scope, ...counts });
   return counts;
@@ -372,7 +457,6 @@ export async function runWebhookRecoveryBatch(
 
 /** Due-work job: poll 30 s, one batch at a time. */
 export function createWebhookDeliveryRecoveryJob(db: AppDb): DueWorkJob<WebhookRecoveryBatch> {
-  if (!redeliverers.has("project")) redeliverers.set("project", createProjectWebhookReplayer(db));
   if (!redeliverers.has("installation")) {
     registerWebhookRedeliverer("installation", createAppHookRedeliverer({ db }), {
       events: [...GITHUB_APP_ROUTED_EVENTS],
@@ -389,12 +473,6 @@ export function createWebhookDeliveryRecoveryJob(db: AppDb): DueWorkJob<WebhookR
         key: "webhook-delivery-recovery:expired",
         selectiveOn: ["lease_until"],
         build: (db) => expiredWebhookLeaseCandidatesQuery(db, new Date(), 4).getSQL(),
-      },
-      {
-        key: "webhook-delivery-recovery:project",
-        selectiveOn: ["next_attempt_at"],
-        build: (db) =>
-          failedWebhookRecoveryCandidatesQuery(db, new Date(), 4, ["project"]).getSQL(),
       },
       {
         key: "webhook-delivery-recovery:installation",
@@ -426,66 +504,5 @@ export function createWebhookDeliveryRecoveryJob(db: AppDb): DueWorkJob<WebhookR
     complete: async () => {
       /* Each row's settlement checks its recovery token. */
     },
-  };
-}
-
-/** Replays the verified input under its original repository and coverage authority. */
-export function createProjectWebhookReplayer(db: AppDb): WebhookRedeliverer {
-  return async (rows) => {
-    const results = new Map<string, RedeliveryResult>();
-
-    for (const recovery of rows) {
-      const [row] = await db
-        .select()
-        .from(webhookDeliveries)
-        .where(
-          and(
-            eq(webhookDeliveries.id, recovery.id),
-            eq(webhookDeliveries.status, "failed"),
-            eq(webhookDeliveries.recoveryClaimToken, recovery.recoveryClaimToken),
-          ),
-        )
-        .limit(1);
-      if (
-        !row?.projectId ||
-        !row.retryRepoSnapshot ||
-        !row.retryProvider ||
-        !row.retryRoute ||
-        !row.retryEvent ||
-        !isJsonObject(row.retryPayload)
-      ) {
-        results.set(recovery.id, "unmatched");
-        continue;
-      }
-      const [project] = await db
-        .select({ accountId: projects.accountId })
-        .from(projects)
-        .where(eq(projects.id, row.projectId))
-        .limit(1);
-      if (!project) {
-        results.set(recovery.id, "unmatched");
-        continue;
-      }
-      try {
-        await ingestProjectWebhook(db, {
-          project: {
-            ...row.retryRepoSnapshot,
-            id: row.projectId,
-            accountId: project.accountId,
-            gitProvider: row.retryProvider,
-          },
-          route: row.retryRoute,
-          fence: row.retryFence,
-          event: row.retryEvent,
-          payload: row.retryPayload,
-          deliveryId: row.deliveryId,
-          payloadHash: row.bodySha256,
-        });
-        results.set(recovery.id, "requested");
-      } catch {
-        results.set(recovery.id, "error");
-      }
-    }
-    return results;
   };
 }

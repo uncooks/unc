@@ -2,6 +2,21 @@ import type { GitCredentialOperation } from "@/server/git/credentials";
 import type { InstallationTokenOptions } from "./client";
 
 export type GithubAppPermissions = NonNullable<InstallationTokenOptions["permissions"]>;
+export function hasPushPermissions(
+  permissions: Record<string, string> | null | undefined,
+): boolean {
+  return missingPushPermissions(permissions).length === 0;
+}
+
+export function missingPushPermissions(permissions: Record<string, string> | null | undefined) {
+  return Object.entries(GITHUB_APP_OPERATION_PERMISSIONS.push).flatMap(([name, level]) => {
+    const actual = permissions?.[name];
+    return actual === level || actual === "write" || actual === "admin"
+      ? []
+      : [`${name.charAt(0).toUpperCase()}${name.slice(1)} ${level}`];
+  });
+}
+
 const repoRead = { contents: "read", metadata: "read" } as const;
 const prRead = { pull_requests: "read", metadata: "read" } as const;
 const commentRead = { issues: "read", metadata: "read" } as const;
@@ -33,7 +48,10 @@ export const GITHUB_APP_OPERATION_PERMISSIONS = {
   push: { contents: "write", workflows: "write", metadata: "read" },
   probe: repoRead,
   validateCredentials: repoRead,
+  verifyGitPatRepository: null,
   checkBranch: repoRead,
+  // Start uses the existing per-component operation grants, never a union.
+  checkStartBranch: null,
   branch_rules: { metadata: "read", administration: "read" },
   listRepoFiles: repoRead,
   pushBranch: { contents: "write", metadata: "read" },

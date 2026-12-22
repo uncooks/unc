@@ -9,7 +9,6 @@
 export type ConnectionKind = "github_app" | "gitlab_bot" | "pat";
 export type GitCredentialPrincipal = ConnectionKind | `user:${string}`;
 export type CoverageSourceKind = Exclude<ConnectionKind, "pat">;
-export const COVERAGE_SOURCE_KINDS = ["github_app", "gitlab_bot"] as const;
 
 /** Structured label input. Sources return parts; only this module formats them. */
 export type ConnectionLabelParts =
@@ -77,11 +76,25 @@ export const NO_CREDENTIAL_SETTINGS_MESSAGE =
   "Nothing can clone or push to this repository. Set a Git token below, or install the App or add the bot in org integrations.";
 export const AMBIGUOUS_COVERAGE_MESSAGE =
   "More than one integration covers this repository at the same level. Remove one integration's access to this project in org integrations.";
+/** Coverage line of a project remotes form when no integration covers the URL. */
+export const NO_INTEGRATION_COVERS_MESSAGE = "No integration covers this repository.";
+/** Settings callout of a project remote nothing can reach. Remotes carry no token. */
+export const REMOTE_NO_CREDENTIAL_MESSAGE =
+  "Nothing can clone or push to this repository. Give an integration access to it in org integrations.";
+
+/** The copy a project remote's settings callout shows for one problem. */
+export function remoteProblemMessage(problem: ConnectionProblem): string {
+  return problem.code === NO_CREDENTIAL_PROBLEM ? REMOTE_NO_CREDENTIAL_MESSAGE : problem.message;
+}
+
 /** Form-level error when nothing covers a repository and no token was given. */
 export const UNCOVERED_REPOSITORY_MESSAGE =
   "No GitHub App or GitLab bot covers this repository. Install the App or add the bot for it, or enter a personal access token.";
 
 export const NOT_CONNECTED_LABEL = "Not connected";
+export const REPOSITORY_IDENTITY_CONFLICT_PROBLEM = "repository_identity_conflict";
+export const REPOSITORY_IDENTITY_CONFLICT_MESSAGE =
+  "Repository identity conflict. Ask an admin to restore the original repository at this URL and reverify it in Repository & Git.";
 
 export function formatConnectionLabel(parts: ConnectionLabelParts | null): string {
   if (parts === null) return NOT_CONNECTED_LABEL;

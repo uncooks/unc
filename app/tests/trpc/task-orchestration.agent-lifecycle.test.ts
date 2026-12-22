@@ -182,6 +182,88 @@ describe("resetConversation", () => {
     }
   });
 
+  it.each(["goal", "collab"] as const)(
+    "reads the fixed %s replacement base only when it is on origin",
+    async (parentKind) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const { seedReplacementGoalChildFixture } =
+          await import("../helpers/replacement-goal-child");
+        const { scaffold, replacementTaskId: taskId } = await seedReplacementGoalChildFixture(db);
+        const { defaultProjectRemote } = await import("@/server/git/project-remotes");
+        const { projectId, accountId } = scaffold;
+        const remote = await defaultProjectRemote(db, scaffold);
+        if (!remote) throw new Error("Missing replacement repository");
+        const local = parentKind === "goal";
+        const [child] = await db
+          .update(tasks)
+          .set({
+            remoteId: remote.id,
+            ...(!local && {
+              goalTaskId: null,
+              parentTaskId: scaffold.taskId,
+              baseBranch: "release/inherited",
+              startPointRequestSha: "a".repeat(40),
+            }),
+          })
+          .where(eq(tasks.id, taskId))
+          .returning();
+        const { appRouter } = await import("@/server/trpc/router");
+        const caller = appRouter.createCaller(buildCtx(db, scaffold));
+        const setup = await caller.task.repositorySetup({ projectId, taskId });
+        expect(setup).toMatchObject({
+          remoteId: remote.id,
+          baseBranch: child?.baseBranch,
+          local,
+          fixed: true,
+        });
+        if (!setup.baseBranch) throw new Error("Missing inherited branch");
+        const scope = { taskId, expectedCardChangeSeq: setup.cardChangeSeq, remoteId: remote.id };
+        if (!local) {
+          const git = await import("@/server/git/remote-credentials");
+          const listFiles = vi
+            .fn()
+            .mockResolvedValue({ files: [{ path: "readme.md", type: "blob" }], truncated: false });
+          const checkBranch = vi.fn().mockResolvedValue({ exists: true });
+          const provider = vi.spyOn(git, "createRemoteProvider").mockResolvedValue({
+            listFiles,
+            checkBranch,
+            branchRules: vi.fn().mockResolvedValue({ requiresSignedCommits: false }),
+          } as never);
+          try {
+            expect(await caller.project.listRepoFiles({ projectId, scope })).toMatchObject({
+              remoteId: remote.id,
+              baseBranch: "release/inherited",
+            });
+            expect(
+              await caller.project.checkBranchExists({
+                projectId,
+                scope,
+                branch: "release/inherited",
+              }),
+            ).toMatchObject({ exists: true });
+            expect(provider).toHaveBeenCalledWith(db, {
+              accountId,
+              projectId,
+              remoteId: remote.id,
+            });
+            expect(listFiles).toHaveBeenCalledWith({ ref: "release/inherited" });
+            expect(checkBranch).toHaveBeenCalledWith("release/inherited");
+          } finally {
+            provider.mockRestore();
+          }
+          return;
+        }
+        expect(await caller.project.listRepoFiles({ projectId, scope })).toEqual({ files: [] });
+        await expect(
+          caller.project.checkBranchExists({ projectId, scope, branch: setup.baseBranch }),
+        ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
   it("settles an unconsumed replacement assignment and removes its ordinary queued rows", async () => {
     const { db, pglite } = await createTestDatabase();
     try {

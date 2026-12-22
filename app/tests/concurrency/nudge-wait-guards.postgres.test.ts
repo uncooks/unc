@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 /**
@@ -269,6 +270,7 @@ describePostgres("nudge wait guards under contention", () => {
         task: withTaskExecutionPolicy({
           id: childId,
           projectId: s.projectId,
+          ...(await fixtureCodePin(tx, s.projectId)),
           slug: `wave-one-${childId.slice(-8).toLowerCase()}`,
           number: 9_001,
           title: "Wave one",

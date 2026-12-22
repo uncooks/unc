@@ -474,11 +474,10 @@ test.describe("Manager status recovery", () => {
       await expect(status.getByText("Working", { exact: true })).toBeVisible();
       await expect(page.getByText(prose, { exact: true })).toHaveCount(1);
 
-      const other = await fixture.client.project.createForAccount.mutate({
+      const other = await fixture.client.projectRemotes.createForAccount.mutate({
         accountId: fixture.user.organizationId,
         slug: `other-manager-${crypto.randomUUID()}`,
       });
-      if (!other) throw new Error("second project missing");
       await fixture.client.tokens.create.mutate({
         projectId: other.id,
         label: "Other external client",

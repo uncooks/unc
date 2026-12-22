@@ -1,3 +1,4 @@
+import { beforeTagOwnerChange } from "@/server/integrations/forge/tag-owner";
 import { isManagerKind } from "@/lib/manager-task";
 import { isRetryableDbError } from "@/server/db/error";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
@@ -42,7 +43,11 @@ import {
   prepareTaskDocumentsForRetention,
   preDeleteTaskRetentionResults,
 } from "@/server/db/wave1-deletion";
-import { cleanupTaskWorktrees } from "@/server/engine/worktree-cleanup";
+import {
+  cleanupTaskWorktrees,
+  CleanupAuthorityLostError,
+  WorktreeCleanupPendingError,
+} from "@/server/engine/worktree-cleanup";
 import { archiveTaskAnalytics } from "@/server/db/analytics-archive";
 import { lockCanvasTasksInTransaction } from "@/server/integrations/slack/canvas-lock";
 import { markCanvasMirrorsForTasksDirty } from "@/server/integrations/slack/canvas-mirror";
@@ -73,6 +78,7 @@ import {
   outboxBlocksSql,
   receiptBlocksSql,
   reconcileBlocksSql,
+  pendingTaskRequestSql,
   renewThroughCleanupGate,
   timestampAt,
   type RetentionBlocker,
@@ -144,7 +150,11 @@ async function providerWorkBlocker(
     .from(taskEffects)
     .where(and(inArray(taskEffects.taskId, taskIds), reconcileBlocksSql()))
     .limit(1);
-  if (reconciliation) return receiptWork;
+  if (
+    reconciliation ||
+    (await tx.execute(sql`select 1 where ${pendingTaskRequestSql(taskIds)}`)).rows.length
+  )
+    return receiptWork;
   if (lockReceipts) {
     const merges = await tx
       .select({ id: resultMemberMergeCommands.id, blocks: sql<boolean>`${mergeBlocksSql()}` })
@@ -246,7 +256,7 @@ async function checkLockedRetentionInspection(
   // Policy writers lock every closed task of the project. Read the policy again
   // after these locks, rather than taking an earlier snapshot of the owner rows.
   const policyRows = await tx
-    .select({ id: projects.id, days: projects.taskDataRetentionDays, repoUrl: projects.repoUrl })
+    .select({ id: projects.id, days: projects.taskDataRetentionDays })
     .from(projects)
     .innerJoin(accounts, eq(accounts.id, projects.accountId))
     .where(
@@ -584,6 +594,7 @@ export async function runTaskDataRetention(
             renewThroughCleanupGate(tx, {
               ownerId: row.id,
               memberId,
+              taskIds: candidate.taskIds,
               token,
               leaseMs: LEASE_MS,
               now,
@@ -596,18 +607,25 @@ export async function runTaskDataRetention(
         });
       if (!passed) throw new RetentionAuthorityChanged("task retention cleanup proof refused");
     };
+    let cleanupPending = false;
     for (const member of candidate.members) {
-      await cleanupTaskWorktrees(
-        db,
-        member.id,
-        candidate.policies.get(member.projectId)?.repoUrl ?? null,
-        {
+      try {
+        await cleanupTaskWorktrees(db, member.id, null, {
           deleteAllUploads: true,
           purgeSessions: true,
           beforeCleanup: () => beforeCleanup(member.id),
-        },
-      );
+          retentionClaim: { ownerTaskId: row.id, token, clock: now },
+        });
+      } catch (error) {
+        if (
+          !(error instanceof WorktreeCleanupPendingError) ||
+          error instanceof CleanupAuthorityLostError
+        )
+          throw error;
+        cleanupPending = true;
+      }
     }
+    if (cleanupPending) return { retryable: "Runtime cleanup is pending" };
     const deleted = await withDbRetry(
       () =>
         withNotificationPublicationTransaction(db, async (tx) => {
@@ -650,6 +668,7 @@ export async function runTaskDataRetention(
             return false;
           await markCanvasMirrorsForTasksDirty(tx, checked.taskIds);
           await applyTaskAttachmentRelease(tx, scope, release, checked.at);
+          await beforeTagOwnerChange(tx, checked.taskIds);
           const { validatedTaskIds } = await preDeleteTaskRetentionResults(tx, checked.taskIds);
           for (const member of checked.members) {
             registerTaskCardDelete(tx, {

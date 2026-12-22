@@ -1,6 +1,10 @@
+import { seedPinnedGithubCredential } from "./helpers/verified-git-execution";
 import { taskParticipants } from "@/server/db/schema";
-import { updateTaskPolicy } from "./helpers/fixtures";
-import { sealTestSecret } from "./helpers/secrets";
+import {
+  attachFixtureRepository,
+  DEFAULT_FIXTURE_REPOSITORY,
+  updateTaskPolicy,
+} from "./helpers/fixtures";
 /**
  * Backlog labels (`taskLabel`, `task.setLabel`), per-user seen state
  * (`taskSeen`, creator-seen, `text_seq`) and `task.relatedChain`.
@@ -48,13 +52,9 @@ async function callerFor(handle: string) {
 
 async function makeProject(caller: Caller, accountId: string, slug: string) {
   return must(
-    await caller.project.createForAccount({
+    await caller.projectRemotes.createForAccount({
       accountId,
       slug,
-      repoUrl: "https://github.com/o/r",
-      defaultBranch: "main",
-      gitProvider: "github",
-      gitToken: await sealTestSecret(getDb(), accountId, "tok"),
       defaultKinds: false,
     }),
     `project ${slug}`,
@@ -443,6 +443,12 @@ describe("taskSeen", () => {
     try {
       const { caller, organizationId, project } = await setup("seen");
       const projectId = project.id;
+      const remote = await attachFixtureRepository(
+        getDb(),
+        { accountId: organizationId, projectId },
+        DEFAULT_FIXTURE_REPOSITORY,
+      );
+      await seedPinnedGithubCredential(getDb(), organizationId, [remote]);
       const task = await makeTask(caller, projectId, "t");
       // The create response carries the seq the creator was marked seen at,
       // which their open sidebar patches into its seen list.
@@ -461,7 +467,16 @@ describe("taskSeen", () => {
       // A write that rewrites the same text, or touches no text, bumps nothing
       // and marks nothing.
       const same = await caller.task.update({ projectId, taskId: task.id, title: "t" });
-      const branch = await caller.task.update({ projectId, taskId: task.id, baseBranch: "dev" });
+      const [version] = await getDb()
+        .select({ cardChangeSeq: tasks.cardChangeSeq })
+        .from(tasks)
+        .where(eq(tasks.id, task.id));
+      const branch = await caller.task.update({
+        projectId,
+        taskId: task.id,
+        baseBranch: "dev",
+        expectedCardChangeSeq: must(version?.cardChangeSeq, "card version"),
+      });
       expect([same.seenSeq, branch.seenSeq]).toEqual([null, null]);
       expect(await textSeq()).toBe(0);
 
@@ -498,7 +513,6 @@ describe("taskSeen", () => {
         projectId,
         taskId: task.id,
         content: "agent content",
-        projectSupportsDeliverable: () => true,
       });
       expect(await textSeq()).toBe(5);
       expect(await seenSeq()).toBe(3);

@@ -1,4 +1,5 @@
 import Dexie, { type Table } from "dexie";
+import { clearSessionFlags } from "@/lib/session-flags";
 import type { CommandRow } from "@/lib/command-contract";
 import {
   clientCacheGeneration,
@@ -388,16 +389,19 @@ export async function writeTaskCardCursor(
   });
 }
 
-/** Purge every durable table and fence pending bootstrap and writer work. */
 /**
- * Empties every table. `keepCommandsForUserId` keeps that user's durable
- * command rows, for a sign-in after an expired session: the outbox resends
- * them under the same command id once the signed-in tree mounts. Every other
- * user's rows still go.
+ * Purges every durable table and the viewer's session flags, and fences
+ * pending bootstrap and writer work. `keepCommandsForUserId` keeps that user's
+ * durable command rows, for a sign-in after an expired session: the outbox
+ * resends them under the same command id once the signed-in tree mounts. Every
+ * other user's rows still go.
  */
 export async function clearAllClientCache(
   options: { keepCommandsForUserId?: string } = {},
 ): Promise<void> {
+  // Flags first: the generation reset notifies mounted subscribers
+  // synchronously, and a read during that must find nothing to restore.
+  clearSessionFlags();
   resetClientCacheGeneration();
   const db = getDb();
   if (!db) return;

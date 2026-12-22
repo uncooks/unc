@@ -98,6 +98,7 @@ describePostgres("a validator restart capturing the passes its stopped process o
       accountId: scaffold.accountId,
     });
     const topology = await createValidatorTopology(seeder.db, scaffold, {
+      freezeExecution: true,
       count: 1,
       state: "working",
       runtimeIds: [runtimeId],

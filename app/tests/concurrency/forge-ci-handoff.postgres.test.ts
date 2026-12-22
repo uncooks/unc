@@ -23,17 +23,15 @@ import {
   taskCardChanges,
 } from "@/server/db/schema";
 import { drizzle } from "drizzle-orm/node-postgres";
-import {
-  createForgeCiHeadJob,
-  FORGE_CI_LEASE_MS,
-  forgeCiHeadDueClaim,
-  wakeParkedCiHeads,
-} from "@/server/integrations/forge/ci-settle";
+import { createForgeMachine } from "@/server/integrations/forge/machine";
+import { createForgeMachineJobs } from "@/server/integrations/forge/machine-jobs";
+import { discover } from "@/server/integrations/forge/machine-discovery";
+import { placeableAccount } from "@/server/integrations/forge/machine-access";
 import { mergeCiHeadDemand } from "@/server/integrations/forge/ci-demand";
 import { runTasklessExpiry, TASKLESS_EXPIRY_TABLES } from "@/server/scheduler/taskless-expiry";
-import { wakePlaceableParkedCiHeadsSql } from "@/server/runtime/repository-reach";
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
+import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
 import { recomputeTaskEntityFields } from "@/server/task-state/entity-recompute";
 import { scaffoldTask } from "../helpers/fixtures";
@@ -139,11 +137,28 @@ describePostgres("CI outcome handoff commits", () => {
     return row?.dueAt ?? null;
   }
 
-  it("the wake sweep skips a locked parked head without waiting, and the next sweep wakes it", async () => {
+  function machineFor(db: AppDb) {
+    return createForgeMachine(db, { upgrade: () => Promise.reject(new Error("No CI hooks")) });
+  }
+
+  const placeable = (accountId: string) => {
+    const api = createForgeMachineJobs(reader.db, machineFor(reader.db));
+    return reader.db.transaction((tx) => api.placeable(tx, accountId));
+  };
+  async function headId(accountId: string) {
+    const [row] = await reader.db
+      .select({ id: forgeCiHeadStates.id })
+      .from(forgeCiHeadStates)
+      .where(eq(forgeCiHeadStates.accountId, accountId));
+    if (!row) throw Error("missing CI head");
+    return row.id;
+  }
+
+  it("exact placement skips a locked parked head without waiting", async () => {
     const fixture = await seedPreparing();
     await parkHead(fixture.accountId);
     expect((await readHandoff(fixture.taskId))?.ciOutcomeHandoff).toBeNull();
-    await wakeParkedCiHeads(reader.db);
+    await placeable(fixture.accountId);
     expect(await headDueAt(fixture.accountId)).toBeNull();
     await asleepRuntime(fixture.accountId);
     await holdOpen(
@@ -155,19 +170,15 @@ describePostgres("CI outcome handoff commits", () => {
           .for("update");
       },
       async () => {
-        await wakeParkedCiHeads(reader.db);
+        await placeable(fixture.accountId);
         expect(await headDueAt(fixture.accountId)).toBeNull();
       },
     );
-    await wakeParkedCiHeads(reader.db);
+    await placeable(fixture.accountId);
     expect(await headDueAt(fixture.accountId)).toBeInstanceOf(Date);
-    expect((await readHandoff(fixture.taskId))?.ciOutcomeHandoff).toEqual({
-      headSha,
-      stage: "preparing",
-    });
   });
 
-  it("the wake sweep leaves a head parked while all its owner tasks are closed", async () => {
+  it("exact CI preflight retires the placed head of a closed task", async () => {
     const fixture = await seedPreparing();
     await parkHead(fixture.accountId);
     await asleepRuntime(fixture.accountId);
@@ -180,17 +191,18 @@ describePostgres("CI outcome handoff commits", () => {
         finishedAt: new Date(),
       })
       .where(eq(taskStates.taskId, fixture.taskId));
-    await wakeParkedCiHeads(reader.db);
+    await placeable(fixture.accountId);
+    expect(
+      await machineFor(reader.db).ci.scheduledClaim(await headId(fixture.accountId)),
+    ).toBeNull();
     expect(await headDueAt(fixture.accountId)).toBeNull();
   });
 
-  it("a claim returns while the wake sweep's publication waits on its owner task's lock", async () => {
+  it("exact CI discovery returns unrelated work without waiting for a task lock", async () => {
     const parked = await seedPreparing();
     await parkHead(parked.accountId);
     await asleepRuntime(parked.accountId);
     const due = await seedPreparing();
-    // Keep the in-flight claim on unrelated work even if the parked head is
-    // rearmed before the claimant's snapshot.
     await seeder.db
       .update(forgeCiHeadStates)
       .set({ dueAt: new Date(0) })
@@ -198,7 +210,11 @@ describePostgres("CI outcome handoff commits", () => {
     const pooled = withDispatchCollection(
       drizzle({ client: env.pool(4), relations: appRelations }),
     );
-    const job = createForgeCiHeadJob(pooled);
+    const machine = machineFor(pooled);
+    const api = createForgeMachineJobs(pooled, machine);
+    const job = api.jobs.find((lane) => lane.name === "forge-pinned-ci");
+    if (!job) throw Error("missing exact CI lane");
+    const id = await headId(due.accountId);
     await holdOpen(
       async (tx) => {
         await tx
@@ -208,33 +224,14 @@ describePostgres("CI outcome handoff commits", () => {
           .for("update");
       },
       async () => {
-        const claimed = await job.claim(pooled, { limit: 1 });
-        expect(claimed.map((row) => row.accountId)).toEqual([due.accountId]);
-        const sweep = job.wakeSweep();
-        expect(sweep).not.toBeNull();
-        // The sweep's handoff publication waits on the owner task's lock.
-        let waiting = 0;
-        for (let poll = 0; poll < 1000 && waiting === 0; poll++) {
-          const [row] = await env.readCommitted<{ n: number }>(
-            `SELECT count(*)::int AS n FROM pg_stat_activity
-             WHERE datname = current_database() AND wait_event_type = 'Lock'`,
-          );
-          waiting = row?.n ?? 0;
-        }
-        expect(waiting).toBeGreaterThan(0);
-        expect(job.wakeSweep()).toBe(sweep);
+        const [claim] = await job.claim(pooled, { limit: 1 });
+        expect(claim?.id).toBe(id);
       },
     );
-    await job.wakeSweep();
-    expect(await headDueAt(parked.accountId)).toBeInstanceOf(Date);
-    expect((await readHandoff(parked.taskId))?.ciOutcomeHandoff).toEqual({
-      headSha,
-      stage: "preparing",
-    });
   });
 
   it.each([false, true])(
-    "serializes CI demand behind expired head replacement (pending attempt: %s)",
+    "serializes CI demand behind expiry or retains a live attempt (pending attempt: %s)",
     async (withPendingAttempt) => {
       const fixture = await seedPreparing();
       const now = new Date();
@@ -280,6 +277,7 @@ describePostgres("CI outcome handoff commits", () => {
             .where(eq(taskResults.id, resultId));
         });
       }
+      await seeder.db.delete(artifacts).where(eq(artifacts.id, `handoff-${fixture.taskId}`));
       const [head] = await seeder.db
         .update(forgeCiHeadStates)
         .set({
@@ -325,18 +323,20 @@ describePostgres("CI outcome handoff commits", () => {
       );
       const results = Promise.allSettled([expiry, merge]);
       try {
-        expect(await env.waitUntilBlocked(reader, { operation: merge })).toContain(writer.pid);
+        if (!withPendingAttempt)
+          expect(await env.waitUntilBlocked(reader, { operation: merge })).toContain(writer.pid);
       } finally {
         commit.release();
         await results;
       }
-      expect((await expiry).byTable.forge_ci_head_states).toBe(1);
+      expect((await expiry).byTable.forge_ci_head_states).toBe(withPendingAttempt ? 0 : 1);
       await merge;
       const [recreated] = await seeder.db
         .select()
         .from(forgeCiHeadStates)
         .where(eq(forgeCiHeadStates.accountId, fixture.accountId));
-      expect(recreated?.id).not.toBe(head.id);
+      if (withPendingAttempt) expect(recreated?.id).toBe(head.id);
+      else expect(recreated?.id).not.toBe(head.id);
       expect(recreated).toMatchObject({
         generation: 0,
         observationRevision: 1,
@@ -346,7 +346,7 @@ describePostgres("CI outcome handoff commits", () => {
     },
   );
 
-  it("keeps the CI head behind a producer that passed its conflict-no-op insert", async () => {
+  it("expiry skips a head whose demand producer holds the identity, then retries", async () => {
     const fixture = await seedPreparing();
     const now = new Date();
     const [head] = await seeder.db
@@ -355,6 +355,7 @@ describePostgres("CI outcome handoff commits", () => {
       .where(eq(forgeCiHeadStates.accountId, fixture.accountId))
       .returning();
     if (!head) throw new Error("CI head missing");
+    await seeder.db.delete(artifacts).where(eq(artifacts.id, `handoff-${fixture.taskId}`));
     const holder = await env.session("hold CI row before merge select");
     await holder.query("BEGIN");
     await holder.query("SELECT id FROM forge_ci_head_states WHERE id = $1 FOR UPDATE", [head.id]);
@@ -374,16 +375,14 @@ describePostgres("CI outcome handoff commits", () => {
         [writer.pid],
       );
       expect(activity?.query).toMatch(/^select .*forge_ci_head_states.*for update/i);
-      const expiry = runTasklessExpiry(reader.db, { tables: ["forge_ci_head_states"], now });
-      const finished = Promise.allSettled([producer, expiry]);
-      try {
-        expect(await env.waitUntilBlocked(reader, { operation: expiry })).toContain(writer.pid);
-      } finally {
-        await holder.query("COMMIT");
-        await finished;
-      }
+      expect(
+        await runTasklessExpiry(reader.db, { tables: ["forge_ci_head_states"], now }),
+      ).toMatchObject({ deleted: 0 });
+      await holder.query("COMMIT");
       await producer;
-      expect(await expiry).toMatchObject({ deleted: 1 });
+      expect(
+        await runTasklessExpiry(reader.db, { tables: ["forge_ci_head_states"], now }),
+      ).toMatchObject({ deleted: 1 });
     } finally {
       await holder.query("ROLLBACK");
       await producerDone;
@@ -391,7 +390,7 @@ describePostgres("CI outcome handoff commits", () => {
     }
   });
 
-  it("publishes the expired CI head for an open reader in a different project", async () => {
+  it("retains a CI head for an open reader in a different project", async () => {
     const fixture = await seedPreparing();
     const peer = await scaffoldTask(seeder.db, {
       accountId: fixture.accountId,
@@ -417,6 +416,7 @@ describePostgres("CI outcome handoff commits", () => {
       prNumber: artifact.prNumber,
       refData: artifact.refData,
     });
+    await seeder.db.delete(artifacts).where(eq(artifacts.id, artifact.id));
     const now = new Date();
     await seeder.db
       .update(forgeCiHeadStates)
@@ -433,9 +433,11 @@ describePostgres("CI outcome handoff commits", () => {
     });
     expect(
       await runTasklessExpiry(writer.db, { tables: ["forge_ci_head_states"], now }),
-    ).toMatchObject({ deleted: 1 });
-    expect(await peerChanges()).toHaveLength(before.length + 1);
-    expect((await readHandoff(peer.taskId))?.ciOutcomeHandoff).toBeNull();
+    ).toMatchObject({ deleted: 0 });
+    expect(await peerChanges()).toEqual(before);
+    expect((await readHandoff(peer.taskId))?.ciOutcomeHandoff).toMatchObject({
+      stage: "preparing",
+    });
   });
 
   it("admission shows sending only once the delivery and the settled demand commit", async () => {
@@ -614,105 +616,48 @@ describePostgres("parked CI head wake and claim cost", () => {
       await session.query("ROLLBACK");
     }
   }
-  const setPlaceable = (runtimeIds: string[], placeable: boolean) =>
-    Promise.all(
-      runtimeIds.map((id) =>
-        session.db
-          .update(runtimes)
-          .set({ status: placeable ? "idle" : "disconnected" })
-          .where(eq(runtimes.id, id)),
-      ),
+  it("exact parked discovery bounds a foreign backlog and keeps its cursor", async () => {
+    const unavailable = await seedHeadAccount(false);
+    const available = await seedHeadAccount(true);
+    await park(eq(forgeCiHeadStates.id, available.headId));
+    // Explain the scoped wake statement emitted by the real placement path,
+    // excluding the advisory lock statement from the scan budget.
+    const statements: SQL[] = [];
+    await placeableAccount(
+      new Proxy(session.db, {
+        get(target, key) {
+          if (key !== "execute") return target[key as keyof typeof target];
+          return (statement: SQL) => {
+            statements.push(statement);
+            return Promise.resolve();
+          };
+        },
+      }),
+      available.accountId,
     );
-  function expectBounded(
-    backlog: Awaited<ReturnType<typeof work>>,
-    none: Awaited<ReturnType<typeof work>>,
-  ) {
-    // The wake sweep must not read the unrelated backlog. ModifyTable also
-    // counts buffer activity from index/heap writes, which is not scan cost.
-    const bounded =
-      backlog.scanBuffers <= none.scanBuffers + 8 && backlog.headRows <= none.headRows + 8;
-    const observed = (root: PlanNode) =>
-      nodes(root)
-        .filter((node) => node["Relation Name"] && node["Actual Loops"] > 0)
-        .map((node) =>
-          [
-            node["Relation Name"],
-            node["Node Type"],
-            node["Index Name"],
-            `rows=${node["Actual Rows"]}`,
-            `removed=${node["Rows Removed by Filter"] ?? 0}`,
-            `loops=${node["Actual Loops"]}`,
-            `blocks=${node["Shared Hit Blocks"] + node["Shared Read Blocks"]}`,
-          ]
-            .filter(Boolean)
-            .join(" "),
-        )
-        .join("\n");
-    const detail = bounded
-      ? undefined
-      : `Unparked:\n${observed(none.plan)}\nParked:\n${observed(backlog.plan)}`;
-    expect(backlog.scanBuffers, detail).toBeLessThanOrEqual(none.scanBuffers + 8);
-    expect(backlog.headRows, detail).toBeLessThanOrEqual(none.headRows + 8);
-  }
+    const [, wake] = statements;
+    if (!wake || statements.length !== 2) throw new Error("Missing scoped placement statement");
+    // Keep table cardinality fixed; only eligibility in the parked index differs.
+    await cloneHead(unavailable.headId, 769);
+    await session.query("VACUUM (ANALYZE, INDEX_CLEANUP ON) forge_ci_head_states");
+    const baseline = await work(wake);
+    expect(baseline.headRows).toBeGreaterThan(0);
 
-  it("an unplaceable account's parked backlog adds at most 8 pages to the wake sweep", async () => {
-    const sweep = () => work(wakePlaceableParkedCiHeadsSql());
-    const unplaceable = await seedHeadAccount(false);
-    const backlogHeads = eq(forgeCiHeadStates.accountId, unplaceable.accountId);
-    const runtimeIds: string[] = [];
-    for (let index = 0; index < 4; index++) {
-      const account = await seedHeadAccount(true);
-      if (!account.runtimeId) throw new Error("placeable runtime missing");
-      runtimeIds.push(account.runtimeId);
-      await park(eq(forgeCiHeadStates.id, account.headId));
-    }
-    await session.query("ANALYZE forge_ci_head_states");
-    const empty = await sweep();
-    expect(empty.headRows).toBeGreaterThanOrEqual(4);
-    // Reclaim the empty sweep's rolled-back updates before introducing the backlog.
-    await session.query("VACUUM (INDEX_CLEANUP ON) forge_ci_head_states");
-    // The account's 770 heads as runs leave them: overdue, then settled, then parked.
-    await cloneHead(unplaceable.headId, 769);
-    await session.db
-      .update(forgeCiHeadStates)
-      .set({ dueAt: new Date(Date.now() - 3600_000) })
-      .where(backlogHeads);
-    await session.db
-      .update(forgeCiHeadStates)
-      .set({ dueAt: null, runtimeUnplaceableSince: null })
-      .where(backlogHeads);
-    // Start the comparison without dead versions from the overdue fixture stage.
-    await session.query("VACUUM (INDEX_CLEANUP ON) forge_ci_head_states");
-    await setPlaceable(runtimeIds, false);
-    const unparkedAsleep = await sweep();
-    await setPlaceable(runtimeIds, true);
-    // Both active samples probe and update the same rows, including each head's
-    // artifact and task; only the unrelated account's heads become parked.
-    const unparked = await sweep();
-    // Clear the rolled-back sample's dead row/index versions before parking.
-    // Do not vacuum the parked backlog: its fresh index entries are the witness.
-    await session.query("VACUUM (INDEX_CLEANUP ON) forge_ci_head_states");
-    await park(backlogHeads);
-    const parked = await sweep();
-    expectBounded(parked, unparked);
-    // No parked backlog row is read: the sweep scans what it scans on an empty table.
-    expect(parked.headRows).toBe(empty.headRows);
-    const lookup = nodes(parked.plan).find(
-      (node) =>
-        node["Index Name"] === "forge_ci_head_states_parked_idx" && node["Actual Loops"] > 0,
+    await park(eq(forgeCiHeadStates.accountId, unavailable.accountId));
+    await session.query("VACUUM (ANALYZE, INDEX_CLEANUP ON) forge_ci_head_states");
+    const backlog = await work(wake);
+    expect(backlog.scanBuffers).toBeLessThanOrEqual(baseline.scanBuffers + 8);
+    expect(backlog.headRows).toBeLessThanOrEqual(baseline.headRows + 8);
+
+    const { rows } = await session.db.execute<{
+      id: string;
+      source: string;
+      action: string | null;
+    }>(discover("parked", undefined, available.accountId));
+    expect(rows.filter(({ action }) => action)).toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: available.headId, source: "hint" })]),
     );
-    expect(lookup?.["Index Cond"]).toContain("account_id >= ready.account_id");
-    expect(lookup?.["Index Cond"]).toContain("account_id <= ready.account_id");
-    expect(lookup?.["Actual Loops"]).toBe(4);
-    expect(lookup?.["Actual Rows"]).toBe(1);
-    expect(lookup?.["Rows Removed by Filter"] ?? 0).toBe(0);
-    const updateRead = nodes(parked.plan).find(
-      (node) =>
-        node["Node Type"] === "Tid Scan" && node["Relation Name"] === "forge_ci_head_states",
-    );
-    expect(updateRead?.["Actual Rows"]).toBe(4);
-    await setPlaceable(runtimeIds, false);
-    expectBounded(await sweep(), unparkedAsleep);
+    expect(rows.every(({ id, action }) => id === available.headId || action === null)).toBe(true);
   });
 
   it("a parked backlog costs the claim no more than the same heads overdue", async () => {
@@ -734,18 +679,11 @@ describePostgres("parked CI head wake and claim cost", () => {
       .update(forgeCiHeadStates)
       .set({ dueAt: new Date(Date.now() - 3600_000), runtimeUnplaceableSince: null })
       .where(eq(forgeCiHeadStates.accountId, backlog.accountId));
-    await session.query("ANALYZE forge_ci_head_states");
-    const claim = () =>
-      work(
-        // No injected `now`: the compiled statement production claims with.
-        forgeCiHeadDueClaim().query(session.db, {
-          limit: 4,
-          leaseMs: FORGE_CI_LEASE_MS,
-          at: new Date(),
-        }),
-      );
+    await session.query("VACUUM (ANALYZE, INDEX_CLEANUP ON) forge_ci_head_states");
+    const claim = () => work(discover("ci"));
     const overdue = await claim();
     await park(eq(forgeCiHeadStates.accountId, backlog.accountId));
+    await session.query("VACUUM (ANALYZE, INDEX_CLEANUP ON) forge_ci_head_states");
     const parked = await claim();
     expect(parked.buffers).toBeLessThanOrEqual(overdue.buffers);
     expect(parked.headRows).toBeLessThanOrEqual(overdue.headRows);

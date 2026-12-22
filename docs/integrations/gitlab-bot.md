@@ -31,7 +31,7 @@ unc talks to GitLab through a connected runtime of the organization, so connect 
 
 ## Coverage
 
-The bot covers a repository when it is a direct member of the repository's project, or of a group above it, with Developer or higher. Access through a shared group or a shared project doesn't count. Repositories that the bot doesn't cover use the project's personal access token.
+The bot covers a repository when it is a direct member of the repository's project, or of a group above it, with Developer or higher. Access through a shared group or a shared project doesn't count. For repositories outside the bot’s coverage, add and verify a PAT in **Organization settings → Integrations**. Only **All projects** coverage applies to a new project; **Selected projects** grants apply to existing projects.
 
 New repositories under a covered group are covered at once. Other membership changes on GitLab show up after you click **Refresh** on the bot.
 
@@ -46,9 +46,9 @@ New repositories under a covered group are covered at once. Other membership cha
 
 ## Repositories and webhooks
 
-When a bot covers a project's repository, unc uses the bot and ignores the project's personal access token. A project membership beats a group membership. A deeper group beats a shallower one. If two bots cover a repository equally, git operations stop until you narrow one bot's **Project access**.
+When a bot covers the repository and has a project grant, it takes precedence over an eligible PAT. A project membership beats a group membership. A deeper group beats a shallower one. If two bots cover a repository equally, git operations stop until you narrow one bot's **Project access**.
 
-The bot registers the project's webhook. GitLab needs Maintainer for that. With a Developer bot, unc registers the webhook with the project's personal access token. Without a token, the project shows "The GitLab bot needs Maintainer to manage webhooks; events won't reach unc." Promote the bot to Maintainer and click **Refresh**.
+GitLab requires Maintainer to register a direct webhook. If the bot cannot register it, promote the bot and click **Refresh** in **Organization settings → Integrations**. You can also verify a PAT that has webhook permission and grant it to the project. In **Repository & Git**, check the webhook status on the attachment before registering.
 
 When a bot is removed or stops covering a project, unc registers the webhook again with whatever the project uses next.
 

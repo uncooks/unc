@@ -1,16 +1,21 @@
 import * as runtimeRows from "@/server/runtime/runtime-row-lock";
 import * as authorityGates from "@/server/runtime/authority-gate";
 import { RowLockBusyError } from "@/server/db/row-lock-busy";
-import { seedRuntimeAuthorityGates } from "../helpers/runtime-fixtures";
+import { connectTestRuntime, seedRuntimeAuthorityGates } from "../helpers/runtime-fixtures";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
-import { ulid } from "ulid";
 import { checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { scaffoldTask } from "../helpers/fixtures";
-import { gitPushRequests, projects, agents } from "@/server/db/schema";
-import { gitTokenBinding } from "@/lib/sealed-secret";
-import * as credentials from "@/server/git/credentials";
+import { gitPushRequests, accountIntegrations, agents, tasks } from "@/server/db/schema";
+import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
+import { readTaskRepositoryIdentity } from "@/server/git/task-repository";
+import * as remoteCoverage from "@/server/git/remote-connection";
 import * as repoRuntime from "@/server/engine/repo-runtime";
-import { driveGitPush, sendGitPushCredentialRenewal } from "@/server/engine/git-push-requests";
+import {
+  driveGitPush,
+  prepareGitPushCredentialRenewal,
+  sendGitPushCredentialRenewal,
+  startCoordinatorPush,
+} from "@/server/engine/git-push-requests";
 import * as custody from "@/server/kbs/account-custody";
 import { putSealedSecret } from "@/server/kbs/secrets-store";
 import { runtimeRouter } from "@/server/trpc/routers/runtime";
@@ -34,7 +39,7 @@ import {
   users,
   kbsAccountCreations,
 } from "@/server/db/schema";
-import { LocalKbsBroker } from "@/server/kbs/key-broker";
+import { LocalKbsBroker, RemoteKbsBroker } from "@/server/kbs/key-broker";
 import * as hpkeNode from "@/server/kbs/hpke-node";
 import { hashApiKey } from "@/server/runtime/api-key-hash";
 import { handleHandshakeSignal } from "@/server/runtime/signals/handshake";
@@ -775,92 +780,114 @@ describePostgres("retirement producer fences", () => {
     for (const order of ["producer first", "retire first"] as const) {
       it(`${kind}: ${order} rechecks the kid under the fence`, async () => {
         const f = await seed();
-        const [key] = await holder.db
+        const [retiringKey] = await holder.db
           .select()
           .from(accountKeys)
-          .where(eq(accountKeys.id, f.activeKid));
-        assert(key);
-        const publicKey = vi.spyOn(LocalKbsBroker.prototype, "publicKey").mockResolvedValue({
-          accountId: f.accountId,
-          kid: key.id,
-          publicKey: key.publicKey,
-          status: "active",
-        });
+          .where(eq(accountKeys.id, f.oldKid));
+        assert(retiringKey);
+        const repoUrl = "https://github.com/rotation/fence";
         const task = await scaffoldTask(holder.db, {
           accountId: f.accountId,
           userId: f.userId,
+          repository: { repoUrl, forgeRepoId: "7" },
           withWorker: false,
           withRuntime: { coordinatorRuntimeId: f.runtimeId },
         });
-        publicKey.mockRestore();
-        const repoUrl = "https://github.com/rotation/fence";
+        const [row] = await holder.db.select().from(tasks).where(eq(tasks.id, task.taskId));
+        assert(row);
+        const pin = await readTaskRepositoryIdentity(holder.db, row);
         await holder.db
-          .update(projects)
-          .set({ repoUrl, forgeRepoId: "7", gitProvider: "github", defaultBranch: "main" })
-          .where(eq(projects.id, task.projectId));
-        const [coordinator] = await holder.db
-          .select()
-          .from(agents)
+          .update(agents)
+          .set({
+            executionProjectId: task.projectId,
+            executionRepo: {
+              kind: "git",
+              projectId: task.projectId,
+              repoUrl: pin.savedUrl,
+              effectiveRepoUrl: pin.repoUrl,
+              defaultBranch: pin.baseBranch,
+              gitProvider: pin.verifiedOwner.provider,
+              verifiedOwner: pin.verifiedOwner,
+              readOnly: false,
+            },
+            turnIncarnationId: randomUUID(),
+          })
           .where(eq(agents.id, task.coordinator.id));
-        assert(coordinator?.branchName);
-        const pushId = ulid(),
-          renewalId = ulid();
-        await holder.db.insert(gitPushRequests).values({
-          id: pushId,
-          taskId: task.taskId,
-          projectId: task.projectId,
-          runtimeId: f.runtimeId,
-          forgeRepoId: "7",
-          coordinatorAgentId: coordinator.id,
-          repoUrl,
-          gitProvider: "github",
-          defaultBranch: "main",
-          branch: coordinator.branchName,
-          origin: "manual",
-          state: kind === "renewal" ? "running" : "dispatching",
-          timeoutSeconds: 60,
-          deadlineAt: new Date(Date.now() + 300_000),
-          renewalRequestId: kind === "renewal" ? renewalId : null,
-          command:
-            kind === "renewal"
-              ? {
-                  type: "GitPush",
-                  agentId: String(coordinator.id),
-                  repoUrl,
-                  branch: coordinator.branchName,
-                  pushId,
-                  prePushHookTimeoutSecs: 60,
-                  credentialExpiresAt: null,
-                  gitToken: { ...f.envelope, kid: f.activeKid, bind: gitTokenBinding(repoUrl) },
-                  authScheme: "github_token",
-                }
-              : null,
-        });
-        const gitEnvelope = { ...f.envelope, bind: gitTokenBinding(repoUrl) };
-        vi.spyOn(credentials, "resolveGitCredential").mockResolvedValue({
-          envelope: gitEnvelope,
-          principal: "pat",
-          authScheme: "github_token",
-          expiresAt: null,
-          coverageFence: null,
-          authority: null,
-        });
-        vi.spyOn(repoRuntime, "resolveRepoRuntimeTarget").mockResolvedValue({
-          outcome: "available",
-          target: {
-            taskId: task.taskId,
-            projectId: task.projectId,
-            runtimeId: f.runtimeId,
-            taskRuntimeId: null,
-            fallbackAgentId: coordinator.id,
-            authority: sessionAuthority(f.runtimeId, randomUUID(), 1),
+        await holder.db.insert(accountIntegrations).values({
+          id: randomUUID(),
+          accountId: f.accountId,
+          provider: "github_app",
+          externalId: String(
+            4242 + (kind === "renewal" ? 2 : 0) + (order === "retire first" ? 1 : 0),
+          ),
+          displayName: "Pinned push key fence fixture",
+          accessMode: "all_projects",
+          config: {
+            targetLogin: "rotation",
+            targetType: "Organization",
+            repositorySelection: "selected",
+            suspendedAt: null,
+            boundByUserId: f.userId,
+            coverageSyncedAt: new Date().toISOString(),
+            capabilities: {
+              events: null,
+              appPermissions: null,
+              permissions: { contents: "write", workflows: "write", metadata: "read" },
+              checkedAt: new Date().toISOString(),
+            },
           },
+          coverage: [{ repoId: "7", fullName: "rotation/fence", key: "rotation/fence" }],
         });
-        vi.spyOn(repoRuntime, "sendRepoRuntimeCommand").mockResolvedValue({
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck",
-          commandId: randomUUID(),
-          accepted: true,
+        const mint = vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
+          token: "synthetic-installation-push-token",
+          expiresAt: new Date(Date.now() + 3_600_000),
+          repositorySelection: "selected",
+          repositoryIds: [7],
+          permissions: { contents: "write", workflows: "write", metadata: "read" },
+        });
+        await holder.db
+          .update(runtimes)
+          .set({ capabilities: ["pinned_push_v1"] })
+          .where(eq(runtimes.id, f.runtimeId));
+        await connectTestRuntime(holder.db, f.runtimeId);
+        vi.spyOn(repoRuntime, "sendRepoRuntimeCommand").mockImplementation(
+          (_db, _target, command) =>
+            Promise.resolve({
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "commandAck",
+              commandId: randomUUID(),
+              accepted: true,
+              ...(command.type === "GitPush"
+                ? { result: { pushId: command.pushId, started: true } }
+                : {}),
+            }),
+        );
+        const started = await startCoordinatorPush(holder.db, {
+          taskId: task.taskId,
+          origin: "manual",
+        });
+        assert(started.started, JSON.stringify(started));
+        const pushId = started.pushId;
+        const renewalId = randomUUID();
+        if (kind === "renewal") {
+          const initial = await driveGitPush(holder.db, pushId, { credential: { kind: "token" } });
+          expect(initial).toMatchObject({
+            state: "running",
+            command: { gitToken: { kid: f.activeKid } },
+            credentialPrincipal: "github_app",
+          });
+          expect(
+            await holder.db.transaction((tx) =>
+              prepareGitPushCredentialRenewal(tx, { runtimeId: f.runtimeId, pushId, renewalId }),
+            ),
+          ).toBe(true);
+        }
+        // Model a producer that obtained the old public key immediately before the rotation.
+        const brokerKey = vi.spyOn(RemoteKbsBroker.prototype, "publicKey").mockResolvedValue({
+          accountId: f.accountId,
+          kid: retiringKey.id,
+          publicKey: retiringKey.publicKey,
+          status: "retiring",
         });
         const produce = () =>
           kind === "freeze"
@@ -907,15 +934,17 @@ describePostgres("retirement producer fences", () => {
               ?.pendingPushes,
           ).toBe(1);
         } else {
-          // Pause at the *real* producer fence, after its advisory validation.
-          // tx1 completes while the writer is parked immediately before acquiring it.
-          const lock = custody.lockAccountKeyGenerations;
-          vi.spyOn(custody, "lockAccountKeyGenerations").mockImplementation(async (...args) => {
+          // Pause after the advisory check, before either producer owner lock.
+          // Coverage locks the account before the key fence, so retirement
+          // cannot get to tx1 while the producer holds it.
+          const lock = remoteCoverage.lockRemoteCoverage;
+          vi.spyOn(remoteCoverage, "lockRemoteCoverage").mockImplementation(async (...args) => {
             if (args[1] === f.accountId) {
+              expect(brokerKey).toHaveBeenCalledWith(f.accountId);
               locked.release();
               await release.wait;
             }
-            await lock(...args);
+            return lock(...args);
           });
           producing = produce().then(() => undefined);
           produced = observe(producing);
@@ -936,6 +965,8 @@ describePostgres("retirement producer fences", () => {
           expect(kind === "freeze" ? push?.command : push?.renewalCommand).toBeNull();
         }
         expect((await produced)[0]?.status).toBe("fulfilled");
+        expect(mint).toHaveBeenCalledTimes(kind === "renewal" ? 2 : 1);
+        expect(brokerKey).toHaveBeenCalledWith(f.accountId);
       });
     }
   }

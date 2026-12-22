@@ -40,7 +40,11 @@ import {
 } from "@/server/engine/results/cancellation";
 import type { ExternalResult } from "@/server/engine/results/external-view";
 import type { ClosingResult } from "@/lib/lifecycle-events";
-import { cancelRound, prelockCancelRoundOwnerTasks } from "@/server/engine/validation-rounds";
+import {
+  cancelRound,
+  prelockCancelRoundOwnerTasks,
+  prelockCancelRoundOwnersWithReplacementHint,
+} from "@/server/engine/validation-rounds";
 import { terminallyRemovePendingInputsForTask } from "@/server/engine/pending-input-outbox";
 import {
   lockReplacementStartFailureParentRows,
@@ -96,6 +100,11 @@ interface CloseTransitionOptions extends CloseTransitionIdentity {
    * reads its identity and kind without another query.
    */
   heldTask?: typeof tasks.$inferSelect;
+  /** Consume the identities returned by an applied savepoint, never its preallocated IDs. */
+  memberMerge?: {
+    receiptId: string;
+    applied: (eventId: string, effectId: string) => void;
+  };
   goalParentPrefix?: LockedLifecycleTaskPrefix;
 }
 
@@ -301,16 +310,23 @@ async function closeTaskWithLifecycleAttempt(
         throw new Error("terminal goal prefix belongs to another transaction or goal");
       if ("$client" in db) await acquireGoalChildEntry(tx, taskId, task.parentTaskId);
       else assertGoalChildEntry(tx, taskId, task.parentTaskId);
-      await prelockCancelRoundOwnerTasks(tx, taskId);
+      const replacementHint = input.memberMerge
+        ? await prelockCancelRoundOwnersWithReplacementHint(tx, taskId)
+        : (await prelockCancelRoundOwnerTasks(tx, taskId), undefined);
       let replacementParentLocks: ReplacementStartFailureParentLocks | undefined;
       if (input.status === "completed" || input.status === "cancelled") {
         // A queued replacement has no first-assignment row yet, but its clean
         // terminal close still releases the source attempt and carried findings.
         // Take the goal prefix before the child task regardless of row presence.
-        replacementParentLocks = await lockReplacementStartFailureParentRows(tx, taskId);
+        replacementParentLocks = await lockReplacementStartFailureParentRows(
+          tx,
+          taskId,
+          replacementHint,
+        );
       }
       const result = await runGuardedTerminalCommand(tx, {
         taskId,
+        memberMergeReceiptId: input.memberMerge?.receiptId,
         commandId: input.commandId,
         ingress: input.ingress,
         actionOwner: input.actionOwner ?? { ownerKind: "task", ownerId: null },
@@ -437,6 +453,9 @@ async function closeTaskWithLifecycleAttempt(
   if (!transition.applied) {
     const [unchanged] = await db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
     return unchanged ?? null;
+  }
+  if (input.memberMerge && transition.memberMergeReceiptEffectId) {
+    input.memberMerge.applied(transition.eventId, transition.memberMergeReceiptEffectId);
   }
 
   if ("$client" in db) {

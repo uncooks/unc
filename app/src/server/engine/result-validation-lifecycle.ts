@@ -6,7 +6,7 @@ import {
   acquireValidatorInstance,
   type PreparedValidatorInstance,
 } from "@/server/engine/goal-validator-instances";
-import { and, count, desc, eq, inArray, max, or } from "drizzle-orm";
+import { sql, and, count, desc, eq, inArray, max, or } from "drizzle-orm";
 import type { ValidationRequest } from "@/lib/task-state/validation-request";
 import type { AppDb } from "@/server/db/client";
 import {
@@ -409,6 +409,7 @@ export async function requestResultValidationLifecycle(
                   });
 
                 await tx.insert(validationRounds).values({
+                  openedAt: sql`clock_timestamp()`,
                   id: roundId,
                   projectId: input.task.projectId,
                   taskId: input.task.id,

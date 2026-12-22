@@ -18,6 +18,7 @@ import {
  * the same process reuses it.
  */
 import { setTestDb } from "@/server/db/client";
+import type { JsonValue } from "@/lib/json-value";
 import {
   agents,
   pendingAgentInputs,
@@ -41,6 +42,7 @@ import {
 } from "@/server/runtime/connection";
 import {
   controlPlaneToRuntimeMessageSchema,
+  PINNED_START_BRANCH_CHECK_CAPABILITY,
   RUNTIME_PROTOCOL_VERSION,
   type RuntimeCommandBody,
 } from "@/server/runtime/protocol";
@@ -56,7 +58,6 @@ import { ulid } from "ulid";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import type { RawData } from "ws";
 import { waitFor } from "../helpers/assert";
-import { scaffoldTask } from "../helpers/fixtures";
 import {
   barrier,
   createPostgresTestEnv,
@@ -67,6 +68,7 @@ import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { activeAgentsSignal, signalEnvelope } from "../helpers/runtime-signal";
 import WebSocket from "../helpers/runtime-test-websocket";
 import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
+import { FIXTURE_GIT_ROUTE, scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
 
 const ADAPTERS = [
   {
@@ -81,6 +83,15 @@ const ADAPTERS = [
 
 type Db = Awaited<ReturnType<PostgresTestEnv["session"]>>["db"];
 
+const FIXTURE_REPO_PROBE_RESULT = {
+  ok: true,
+  value: {
+    gitProvider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+    defaultBranch: "main",
+    repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+  },
+};
+
 interface Peer {
   ws: WebSocket;
   instanceId: string;
@@ -88,8 +99,9 @@ interface Peer {
   streamEpoch: string;
   commands: { commandId: string; command: RuntimeCommandBody }[];
   autoAck: boolean;
+  autoAckBranch: boolean;
   ackedCommands: string[];
-  ack: (commandId: string) => void;
+  ack: (commandId: string, result?: JsonValue) => void;
   signal: (signal: object) => void;
   /** Send an ordered state signal on this process's own stream. */
   ordered: (signal: object) => void;
@@ -107,7 +119,12 @@ function rawText(raw: RawData): string {
 async function connectPeer(
   port: number,
   runtime: { runtimeId: string; apiKey: string },
-  opts: { instanceId: string; autoAck: boolean; protocolVersion?: number },
+  opts: {
+    instanceId: string;
+    autoAck: boolean;
+    protocolVersion?: number;
+    pinnedFirstStart?: boolean;
+  },
 ): Promise<Peer> {
   const ws = new WebSocket(`ws://127.0.0.1:${String(port)}/ws/runtime`);
   await new Promise<void>((resolve, reject) => {
@@ -126,9 +143,16 @@ async function connectPeer(
     streamEpoch: crypto.randomUUID(),
     commands: [],
     autoAck: opts.autoAck,
+    autoAckBranch: true,
     ackedCommands: [],
-    ack: (commandId) => {
-      send({ v: RUNTIME_PROTOCOL_VERSION, kind: "commandAck", commandId, accepted: true });
+    ack: (commandId, result) => {
+      send({
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck",
+        commandId,
+        accepted: true,
+        ...(result === undefined ? {} : { result }),
+      });
       peer.ackedCommands.push(commandId);
     },
     signal: (signal) => {
@@ -152,8 +176,36 @@ async function connectPeer(
   ws.on("message", (raw: RawData) => {
     const parsed = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(rawText(raw)));
     if (!parsed.success) return;
-    peer.commands.push({ commandId: parsed.data.commandId, command: parsed.data.command });
-    if (peer.autoAck) peer.ack(parsed.data.commandId);
+    const { commandId, command } = parsed.data;
+    peer.commands.push({ commandId, command });
+    // The test peer stands in for a provider at this exact route. Lifecycle ACKs
+    // can still be controlled independently to model an unacked spawn or wake.
+    if (
+      opts.pinnedFirstStart &&
+      command.type === "ProviderOp" &&
+      command.op.type === "checkStartBranch"
+    ) {
+      expect(command).toMatchObject({
+        provider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+        repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+        op: { branch: "main", expectedRepositoryId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId },
+      });
+      if (peer.autoAckBranch)
+        peer.ack(commandId, {
+          ok: true,
+          value: {
+            signing: { ok: true, value: { requiresSignedCommits: false } },
+            existence: { ok: true, value: { exists: true } },
+          },
+        });
+    } else if (
+      command.type === "ProviderOp" &&
+      command.op.type === "probe" &&
+      command.provider === FIXTURE_GIT_ROUTE.verifiedOwner.provider &&
+      command.repoUrl === FIXTURE_GIT_ROUTE.repoUrl
+    ) {
+      peer.ack(commandId, FIXTURE_REPO_PROBE_RESULT);
+    } else if (peer.autoAck) peer.ack(commandId);
   });
   peers.push(peer);
   const handshake = signalEnvelope({
@@ -164,7 +216,7 @@ async function connectPeer(
     connectionId: peer.connectionId,
     apiKey: runtime.apiKey,
     version: "test",
-    capabilities: [],
+    capabilities: opts.pinnedFirstStart ? [PINNED_START_BRANCH_CHECK_CAPABILITY] : [],
     availableAdapters: ADAPTERS,
   });
   send(opts.protocolVersion === undefined ? handshake : { ...handshake, v: opts.protocolVersion });
@@ -231,20 +283,21 @@ async function startProcess(
   opts: {
     instanceId: string;
     autoAck: boolean;
+    pinnedFirstStart?: boolean;
     report?: Parameters<typeof activeAgentsSignal>[0];
   },
 ): Promise<Peer> {
   const peer = await connectPeer(port, runtime, opts);
   await waitForAuthority(db, runtime.runtimeId, peer);
   peer.snapshot(opts.report ?? []);
-  await waitForSnapshot(db, runtime.runtimeId, peer);
   await peer.ws.waitForReady();
+  await waitForSnapshot(db, runtime.runtimeId, peer);
   return peer;
 }
 
 /** A dormant coordinator with a queued input. */
 async function seedDormantCoordinator(db: Db) {
-  const scaffold = await scaffoldTask(db, {
+  const scaffold = await scaffoldVerifiedGitTask(db, {
     taskStatus: "running",
     withWorker: false,
     coordinatorState: "unknown",
@@ -368,6 +421,7 @@ async function wakeForQueuedInput(
     );
     if (sent.command.type !== "SpawnAgent") throw new Error("not a spawn command");
     const command = sent.command;
+    expect(command.gitConfig).toMatchObject(FIXTURE_GIT_ROUTE);
     const start = await waitFor(
       async () => {
         const [row] = await db
@@ -407,7 +461,7 @@ async function wakeForQueuedInput(
 
 /** A created task whose coordinator has never started. */
 async function seedFirstStart(db: Db) {
-  const scaffold = await scaffoldTask(db, {
+  const scaffold = await scaffoldVerifiedGitTask(db, {
     taskStatus: "created",
     withWorker: false,
     coordinatorState: "unknown",
@@ -486,6 +540,7 @@ describePostgres("lost runtime commands", () => {
       await withHarness(`first start contention ${phase}`, async (db, port, idle) => {
         const s = await seedFirstStart(db);
         const peer = await startProcess(port, db, s, {
+          pinnedFirstStart: true,
           instanceId: crypto.randomUUID(),
           autoAck: true,
         });
@@ -539,9 +594,29 @@ describePostgres("lost runtime commands", () => {
         });
         let sweep: ReturnType<typeof runEffectSweep> | undefined;
         try {
-          if (phase === "before markDispatched") await hold();
+          if (phase === "before markDispatched") peer.autoAckBranch = false;
           sweep = runEffectSweep(dispatchedDb, { effectIds: [spawn.id] });
           const drained = Promise.allSettled([sweep]);
+          if (phase === "before markDispatched") {
+            // Hold the runtime row after the branch check left the socket but before
+            // the start can mark dispatch. This targets the start's lock,
+            // rather than the independent provider dispatch fence.
+            const probe = await waitFor(() =>
+              peer.commands.find(
+                ({ command }) =>
+                  command.type === "ProviderOp" && command.op.type === "checkStartBranch",
+              ),
+            );
+            await hold();
+            peer.autoAckBranch = true;
+            peer.ack(probe.commandId, {
+              ok: true,
+              value: {
+                signing: { ok: true, value: { requiresSignedCommits: false } },
+                existence: { ok: true, value: { exists: true } },
+              },
+            });
+          }
           await env.waitUntilBlocked(worker, { operation: sweep });
           expect(await sweep).toMatchObject({ claimed: 1, failed: 0, ambiguous: 0 });
           await drained;
@@ -848,6 +923,8 @@ describePostgres("lost runtime commands", () => {
       await waitFor(() => old.ws.readyState === WebSocket.CLOSED, {
         message: "the old protocol Handshake was not refused",
       });
+      expect(old.commands).toEqual([]);
+      expect(old.ackedCommands).toEqual([]);
       expect({
         effect: await effectRow(db, start.id),
         agent: await agentRow(db, s.coordinator.id),
@@ -864,7 +941,11 @@ describePostgres("lost runtime commands", () => {
   it("first-start retry: an acked retry with no later snapshot waits for evidence", async () => {
     await withHarness("first start retry", async (db, port) => {
       const s = await seedFirstStart(db);
-      const a = await startProcess(port, db, s, { instanceId: crypto.randomUUID(), autoAck: true });
+      const a = await startProcess(port, db, s, {
+        instanceId: crypto.randomUUID(),
+        autoAck: true,
+        pinnedFirstStart: true,
+      });
       const spawn = await dispatchFirstStart(db, s);
       expect(await effectRow(db, spawn.id)).toMatchObject({
         state: "ambiguous",
@@ -873,7 +954,11 @@ describePostgres("lost runtime commands", () => {
       });
 
       await closePeer(a, db, s.runtimeId);
-      const b = await startProcess(port, db, s, { instanceId: crypto.randomUUID(), autoAck: true });
+      const b = await startProcess(port, db, s, {
+        instanceId: crypto.randomUUID(),
+        autoAck: true,
+        pinnedFirstStart: true,
+      });
       await waitFor(async () => (await effectRow(db, spawn.id)).state === "pending", {
         message: "the lost first start was never re-armed",
       });
@@ -917,7 +1002,11 @@ describePostgres("lost runtime commands", () => {
   it("a lease that expires after the lost-start read leaves the start to the next session", async () => {
     await withHarness("lost start stale after read", async (db, port) => {
       const s = await seedFirstStart(db);
-      const a = await startProcess(port, db, s, { instanceId: crypto.randomUUID(), autoAck: true });
+      const a = await startProcess(port, db, s, {
+        pinnedFirstStart: true,
+        instanceId: crypto.randomUUID(),
+        autoAck: true,
+      });
       const spawn = await dispatchFirstStart(db, s);
       await closePeer(a, db, s.runtimeId);
       // Process B holds the next connection through another replica; its
@@ -1061,7 +1150,11 @@ describePostgres("lost runtime commands", () => {
   it("atomicity: a failed coordinator-loss close commits nothing, the due job then settles it", async () => {
     await withHarness("atomicity", async (db, port, idle) => {
       const s = await seedFirstStart(db);
-      const a = await startProcess(port, db, s, { instanceId: crypto.randomUUID(), autoAck: true });
+      const a = await startProcess(port, db, s, {
+        pinnedFirstStart: true,
+        instanceId: crypto.randomUUID(),
+        autoAck: true,
+      });
       const spawn = await dispatchFirstStart(db, s);
       await db
         .update(taskEffects)

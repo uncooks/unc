@@ -1,12 +1,30 @@
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
+import { resolveOwnedArtifactRef } from "@/server/engine/artifacts";
+import { formatArtifactRef } from "@/lib/unc-ref";
+import { withProviderEffectDispatch } from "@/server/task-state/effects/provider-dispatch";
+import * as runtimeCommands from "@/server/runtime/commands";
+import { registerStubRuntimeSocket } from "@/server/runtime/connection";
+import { PINNED_PUBLICATION_CAPABILITY } from "@/server/runtime/protocol";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
+import { connectTestRuntime } from "../helpers/runtime-fixtures";
+import { conversionHookMode, conversionProjects } from "../../scripts/conversion-project";
+import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
+import { retryPushId } from "@/server/engine/persisted-push";
+import { agents, taskEffects } from "@/server/db/schema";
+import { requireRemoteSelection, currentRemoteSelection } from "@/server/git/remote-connection";
+import { legacyOriginId } from "@/server/git/legacy-authority";
+import { decryptAppSecret, encryptAppSecret } from "@/server/app-secrets/aead";
+import { appRelations, members, users, tasks } from "@/server/db/schema";
+import { provisionTestAccountKeys, sealTestSecret } from "../helpers/secrets";
 import { LOOP_SEED_INVALIDATION_SQL } from "@/server/db/loop-seed-invalidation";
 import { TEST_APP_SECRETS_KEYRING } from "../fixtures/app-secrets";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { access, cp, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { access, cp, mkdir, mkdtemp, readdir, rm, writeFile, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { sql } from "drizzle-orm";
+import { sql, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { Client, Pool } from "pg";
@@ -15,6 +33,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
 import {
   describePostgres,
   createPostgresTestEnv,
+  instrumentPostgresPool,
   trackPostgresPoolClosure,
   runPostgresCleanup,
   postgresTestUrl,
@@ -207,6 +226,7 @@ describePostgres("migration runner", () => {
     expect(result.code, result.output).toBe(0);
     const ledger = await journal();
     expect(ledger.map((row) => row.name)).toEqual(migrations);
+    await expectFinalRepositoryModel();
     const storageTables = await client.query(
       "SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_name IN ('file_blobs','session_exports','storage_maintenance') ORDER BY table_name",
     );
@@ -232,6 +252,913 @@ describePostgres("migration runner", () => {
     expect(rerun.code, rerun.output).toBe(0);
     expect(await journal()).toEqual(ledger);
   }, 180_000);
+
+  async function expectFinalRepositoryModel() {
+    const ledger = await journal();
+    const tail = [
+      "20261220201649_retire_scalar_repository_seed_triggers",
+      "20261220201653_drop_scalar_project_git_columns",
+    ];
+    expect(ledger.slice(-tail.length).map(({ name, hash }) => ({ name, hash }))).toEqual(
+      await Promise.all(
+        tail.map(async (name) => {
+          const ddl = await readFile(join(MIGRATIONS, name, "migration.sql"));
+          return { name, hash: createHash("sha256").update(ddl).digest("hex") };
+        }),
+      ),
+    );
+    const columns = (
+      await client.query<{ column_name: string }>(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='projects'",
+      )
+    ).rows.map(({ column_name }) => column_name);
+    expect(columns).toContain("branch_name_template");
+    expect(columns).toContain("auto_resume_on_quota");
+    for (const column of [
+      "repo_url",
+      "default_branch",
+      "git_provider",
+      "forge_repo_id",
+      "git_token_login",
+      "git_token_email",
+      "forge_automation",
+      "forge_automation_epoch",
+      "webhook_secret_ciphertext",
+      "webhook_id",
+      "webhook_cutover_integration_id",
+      "webhook_events_version",
+      "webhook_integration_id",
+      "webhook_replacement_pending_at",
+      "webhook_bot_denied",
+      "webhook_setup_failure",
+    ]) {
+      expect(columns).not.toContain(column);
+    }
+    const { rows: routines } = await client.query<{ proname: string }>(`
+      select proname from pg_proc p join pg_namespace n on n.oid=p.pronamespace
+      where n.nspname='public' and proname in (
+        'unc_dirty_loop_seeds', 'unc_dirty_loop_seed_installation', 'unc_dirty_remote_loop_seeds',
+        'unc_dirty_remote_loop_seed_installation', 'unc_dirty_slack_loop_seeds'
+      ) order by proname`);
+    expect(routines.map(({ proname }) => proname)).toEqual([
+      "unc_dirty_remote_loop_seed_installation",
+      "unc_dirty_remote_loop_seeds",
+      "unc_dirty_slack_loop_seeds",
+    ]);
+    const { rows: triggers } = await client.query<{ tgname: string; definition: string }>(`
+      select tgname, pg_get_triggerdef(oid) as definition from pg_trigger where tgrelid='public.projects'::regclass
+        and tgname in ('unc_loop_seed_input_changed', 'task_retention_project_policy')`);
+    expect(triggers.map(({ tgname }) => tgname)).toEqual(["task_retention_project_policy"]);
+    expect(triggers[0]?.definition).toContain("task_data_retention_days");
+    expect(triggers[0]?.definition).not.toContain("repo_url");
+    const { rows: keptIndexes } = await client.query<{ relname: string; valid: boolean }>(`
+      select c.relname, i.indisvalid as valid from pg_class c join pg_index i on i.indexrelid=c.oid
+       where c.relname in ('integration_inbox_deliveries_hold_expiry_idx','task_input_mailbox_repair_idx')
+       order by c.relname`);
+    expect(keptIndexes).toEqual([
+      { relname: "integration_inbox_deliveries_hold_expiry_idx", valid: true },
+      { relname: "task_input_mailbox_repair_idx", valid: true },
+    ]);
+  }
+
+  async function publishedPrefix(tip: "common" | "dev" = "dev") {
+    const prefix = join(directory, database);
+    await mkdir(prefix);
+    const draftIndex = migrations.findIndex((name) => name.endsWith("_git_pat"));
+    expect(draftIndex).toBeGreaterThan(0);
+    expect(migrations.slice(draftIndex - 2, draftIndex)).toEqual([
+      "20261215134903_task_retention_point_guard_locks",
+      "20261219132528_artifact_seq_not_null",
+    ]);
+    const prefixNames = migrations.slice(0, tip === "dev" ? draftIndex : draftIndex - 1);
+    for (const name of prefixNames) {
+      await cp(join(MIGRATIONS, name), join(prefix, name), { recursive: true });
+    }
+    await migrate(drizzle({ client }), { migrationsFolder: prefix });
+    const prefixLedger = await journal();
+    expect(prefixLedger.map(({ name }) => name)).toEqual(prefixNames);
+
+    return { prefixLedger, draftIndex };
+  }
+
+  it.each(["common", "dev"] as const)(
+    "copies the %s published prefix once with artifact refs, frozen pins, routing and hook demand",
+    rehearsePublishedUpgrade,
+    180_000,
+  );
+
+  async function rehearsePublishedUpgrade(tip: "common" | "dev") {
+    const { prefixLedger } = await publishedPrefix(tip);
+    const repoUrl = "https://github.com/team/legacy";
+    const column = "webhook_secret_ciphertext";
+    const secret = encryptAppSecret({ table: "projects", rowId: "legacy", column }, "hook-secret");
+    const automation = {
+      provider: "github",
+      connectionKey: "pat:legacy",
+      host: "github.com",
+      repositoryId: "42",
+      runtimeId: null,
+      implementWorkflowId: "work",
+      converseWorkflowId: "chat",
+      runAsUserId: "author",
+    };
+    await client.query(`
+      insert into accounts(id,slug,created_at) values ('account','account',now());
+      insert into users(id,name,email) values ('author','Author','author@example.org');
+      insert into projects(id,slug,account_id,repo_url,default_branch,git_provider,forge_repo_id)
+        select name,name,'account','https://github.com/team/'||name,'develop','github',repo
+        from (values ('legacy','42'),('selected','43'),('global','44'),('ordinary','45')) p(name,repo);
+      insert into tasks(id,project_id,slug,number,title,content,created_by,execution_policy,delivery_code,base_branch)
+        values ('current','legacy','current',1,'current','','author','{}','required','stable'),
+               ('historical','legacy','historical',2,'historical','','author','{}','required','release');
+      insert into project_artifact_serials(project_id,value) values ('legacy',7);
+      insert into artifacts(id,task_id,project_id,seq,type,ref_data)
+        values ('prior','current','legacy',7,'commit','{}');
+      insert into git_push_requests(id,task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,forge_repo_id,default_branch,branch,origin,timeout_seconds,deadline_at,completed_at,state,head_sha)
+        select id,id,'legacy','runtime',99,'https://github.com/team/'||repo,'github',repo_id,'main','work','manual',60,now(),now(),'succeeded',repeat('a',40)
+        from (values ('current','legacy','42'),('historical','old','41')) p(id,repo,repo_id);
+      insert into account_integrations(id,account_id,provider,display_name,external_id,access_mode,config,coverage)
+        select name,'account','github_app',name,installation,mode::integration_access_mode,
+          '{"targetLogin":"team","targetType":"Organization","repositorySelection":"selected","boundByUserId":"author"}',repos::jsonb
+        from (values ('all-app','1','all_projects','[{"repoId":"44","key":"team/global"}]'),
+                     ('selected-app','2','selected_projects','[{"repoId":"43","key":"team/renamed"},{"repoId":"45","key":"team/ordinary"}]'))
+          a(name,installation,mode,repos);
+      insert into account_integration_projects(account_id,project_id,account_integration_id) values ('account','selected','selected-app');
+      insert into project_branch_rules(project_id,repo_url,git_provider,branch,requires_signed_commits,checked_at)
+        select id,repo_url,'github',default_branch,true,now() from projects where id='selected';
+      insert into project_webhook_reconciles(project_id,due_at,retry_attempts,retry_last_error)
+        select id,'2025-01-01Z',2,'ordinary' from projects;
+      insert into project_hook_reconciles(project_id,due_at,demand_generation,retry_attempts,retry_last_error)
+        select id,'2025-01-02Z',4,3,'app' from projects;
+      insert into webhook_deliveries(id,scope,project_id,delivery_id,event,body_sha256,status,completed_at)
+        values ('archive','project','legacy','old','push',repeat('1',64),'done',now());
+    `);
+    await client.query(
+      `update projects set git_token_login='alice',git_token_email='alice@example.org',
+      webhook_id='27',webhook_secret_ciphertext=$1,webhook_events_version=2,webhook_cutover_integration_id='gone',
+      forge_automation=$2,forge_automation_epoch='epoch' where id='legacy'`,
+      [secret, automation],
+    );
+    const db = drizzle({ client: appPool, relations: appRelations });
+    // Restore and waiting both retain App demand, so check the choice before moving the slot.
+    const cutoverMode = () =>
+      db.transaction(async (tx) => {
+        const [project] = await tx
+          .select()
+          .from(conversionProjects)
+          .where(eq(conversionProjects.id, "legacy"));
+        if (!project) throw Error("Missing cutover project");
+        return conversionHookMode(tx, project);
+      });
+    expect(await cutoverMode()).toBe("waiting");
+    await provisionTestAccountKeys(db, "account");
+    const {
+      envelope: { kid, enc, ct },
+    } = await sealTestSecret(db, "account", "test-project-token");
+    await client.query(
+      `insert into secrets(id,account_id,scope,scope_id,name,kid,ciphertext,bind_purpose,bind_target,bind_label,updated_at)
+      values ('original','account','project','legacy','git_token',$1,$2,'git-token','https://github.com','','2025-01-01T00:00:00.123456Z')`,
+      [kid, enc + "." + ct],
+    );
+    expect(await cutoverMode()).toBe("restore");
+    await client.query(`
+      insert into integration_connection_defaults values ('account','github','pat:legacy','legacy');
+      insert into integration_loop_seed_states(project_id,provider,connection_key,schema_version) values ('legacy','github','pat:legacy',7);
+    `);
+    const receipts = async () =>
+      (
+        await client.query<{ receipt: object }>(
+          "select to_jsonb(d)-'remote_id' AS receipt from webhook_deliveries d",
+        )
+      ).rows;
+    const history = await receipts();
+    const remoteId = legacyOriginId({ accountId: "account", projectId: "legacy" });
+    let ledger = prefixLedger;
+    for (const pass of [1, 2]) {
+      const result = await cli(
+        MASTER,
+        {
+          NODE_ENV: "production",
+          UNC_PUBLIC_URL: "https://unc.example.test",
+          UNC_ACCOUNT_SUBDOMAINS: "true",
+        },
+        true,
+      ).done;
+      expect(result.code, result.output).toBe(0);
+      const applied = await journal();
+      expect(applied.slice(0, ledger.length)).toEqual(ledger);
+      expect(applied.map((row) => row.name)).toEqual(migrations);
+      if (pass === 1) ledger = applied;
+      const published = migrations.slice(
+        0,
+        migrations.indexOf("20261219132528_artifact_seq_not_null") + 1,
+      );
+      expect(applied.slice(0, published.length).map(({ name, hash }) => ({ name, hash }))).toEqual(
+        await Promise.all(
+          published.map(async (name) => ({
+            name,
+            hash: createHash("sha256")
+              .update(await readFile(join(MIGRATIONS, name, "migration.sql")))
+              .digest("hex"),
+          })),
+        ),
+      );
+      expect(
+        await resolveOwnedArtifactRef(db, "current", formatArtifactRef("legacy", 7)),
+      ).toMatchObject({
+        id: "prior",
+        projectId: "legacy",
+        seq: 7,
+      });
+      expect(
+        (await client.query("select value from project_artifact_serials where project_id='legacy'"))
+          .rows,
+      ).toEqual([{ value: 7 }]);
+      expect(await receipts()).toEqual(history);
+      expect(
+        (await client.query("select project_id from project_webhook_reconciles")).rows,
+      ).toEqual([]);
+      expect(
+        (
+          await client.query(
+            "select r.project_id,b.requires_signed_commits from project_branch_rules b join project_git_remotes r on r.id=b.remote_id",
+          )
+        ).rows,
+      ).toEqual([{ project_id: "selected", requires_signed_commits: true }]);
+      expect(
+        (
+          await client.query(`select t.id,t.base_branch,r.repo_url,r.forge_repo_id,r.state,r.default_branch
+        from tasks t join project_git_remotes r on r.id=t.remote_id order by t.id`)
+        ).rows,
+      ).toEqual([
+        {
+          id: "current",
+          base_branch: "stable",
+          repo_url: repoUrl,
+          forge_repo_id: "42",
+          state: "attached",
+          default_branch: "develop",
+        },
+        {
+          id: "historical",
+          base_branch: "release",
+          repo_url: "https://github.com/team/old",
+          forge_repo_id: "41",
+          state: "retired",
+          default_branch: "main",
+        },
+      ]);
+      const [remote] = (
+        await client.query<{
+          webhook_secret_ciphertext: string;
+          webhook_installed_generation: string | null;
+        }>("select * from project_git_remotes where id=$1", [remoteId])
+      ).rows;
+      expect(remote).toMatchObject({
+        name: "origin",
+        is_default: true,
+        webhook_id: "27",
+        webhook_events_version: 2,
+        webhook_cutover_integration_id: "gone",
+        webhook_callback_url: "https://unc.example.test/api/webhooks/legacy",
+        forge_automation: automation,
+        forge_automation_epoch: "epoch",
+      });
+      if (!remote) throw Error("Missing converted repository");
+      expect(remote.webhook_installed_generation).toBeTypeOf("string");
+      expect(
+        decryptAppSecret(
+          { table: "project_git_remotes", rowId: remoteId, column },
+          remote.webhook_secret_ciphertext,
+        ),
+      ).toBe("hook-secret");
+      await expectFinalRepositoryModel();
+      expect(
+        (
+          await client.query(`select s.kid,s.ciphertext,s.bind_purpose,s.bind_target,s.bind_label,
+        to_char(s.updated_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') stamp,
+        i.config->'verifiedSecret' witness,i.access_mode,i.config->'owner' owner,i.coverage,g.project_id
+        from secrets s join account_integrations i on i.id=s.scope_id and i.account_id=s.account_id
+        join account_integration_projects g on g.account_integration_id=i.id
+        where s.scope='account' and s.name='git_pat_token' and s.id='original' and i.provider='git_pat'`)
+        ).rows,
+      ).toEqual([
+        {
+          kid,
+          ciphertext: enc + "." + ct,
+          bind_purpose: "git-token",
+          bind_target: "https://github.com",
+          bind_label: "",
+          stamp: "2025-01-01T00:00:00.123456Z",
+          witness: { id: "original", updatedAt: "2025-01-01T00:00:00.123456Z" },
+          access_mode: "selected_projects",
+          owner: { login: "alice", email: "alice@example.org" },
+          project_id: "legacy",
+          coverage: [
+            { repoUrl, repoUrlKey: "github.com/team/legacy", forgeRepoId: "42", verifiedAt: null },
+          ],
+        },
+      ]);
+      expect(
+        (await client.query("select connection_key from integration_connection_defaults")).rows,
+      ).toEqual([
+        {
+          connection_key: JSON.stringify([
+            "forge-repository-default-v1",
+            "pat:legacy",
+            "https://github.com",
+            "42",
+          ]),
+        },
+      ]);
+      expect(
+        (
+          await client.query(
+            "select connection_key,schema_version from integration_loop_seed_states",
+          )
+        ).rows,
+      ).toEqual([
+        {
+          connection_key: JSON.stringify(["forge-remote-seed-v1", "pat:legacy", remoteId]),
+          schema_version: 7,
+        },
+      ]);
+      expect(
+        (
+          await client.query(`select project_id,due_at,demand_generation::int,retry_attempts,retry_last_error
+        from project_hook_reconciles where remote_id is not null order by project_id`)
+        ).rows,
+      ).toEqual(
+        ["global", "legacy", "ordinary", "selected"].map((project_id) => ({
+          project_id,
+          demand_generation: 5,
+          ...(project_id === "ordinary"
+            ? { due_at: new Date("2025-01-01Z"), retry_attempts: 2, retry_last_error: "ordinary" }
+            : { due_at: new Date("2025-01-02Z"), retry_attempts: 3, retry_last_error: "app" }),
+        })),
+      );
+    }
+    // The trigger lanes on real migrated DDL reach only selected recipients.
+    const remoteSeed = {
+      project_id: "legacy",
+      provider: "github",
+      connection_key: JSON.stringify(["forge-remote-seed-v1", "pat:legacy", remoteId]),
+    };
+    const slackSeed = { project_id: "legacy", provider: "slack", connection_key: "slack-team" };
+    const demand = async (expected: object[]) => {
+      const { rows } = await client.query(
+        "select project_id, provider, connection_key from integration_loop_seed_demands order by provider, project_id, connection_key",
+      );
+      expect(rows).toEqual(expected);
+      await client.query("delete from integration_loop_seed_demands");
+    };
+    await client.query("delete from integration_loop_seed_demands");
+    await client.query(`
+      insert into roles(id,project_id,name,description,system_prompt,agent) values ('coord','legacy','coord','','','{}');
+      insert into workflows(id,project_id,name,coordinator_role_id) values ('work','legacy','Work','coord');
+    `);
+    await demand([remoteSeed]);
+    await client.query(`
+      insert into account_integrations(id,account_id,provider,display_name)
+        values ('slack-team','account','slack','Slack');
+      insert into project_integrations(id,account_id,project_id,account_integration_id,workflow_id,created_by)
+        values ('slack-binding','account','legacy','slack-team','work','author');
+    `);
+    await demand([slackSeed]);
+    await client.query("update workflows set name='Updated' where id='work'");
+    await demand([remoteSeed, slackSeed]);
+    await client.query("update projects set nudge_on_merge_conflict=false where id='legacy'");
+    await demand([]);
+    await client.query(
+      "update project_git_remotes set forge_automation_epoch='new-epoch' where id=$1",
+      [remoteId],
+    );
+    await demand([remoteSeed]);
+    await client.query(`
+      insert into account_integrations(id,account_id,provider,display_name,external_id,config,coverage)
+        values ('fresh-app','account','github_app','New App','99',
+          '{"targetLogin":"team","targetType":"Organization","repositorySelection":"selected","boundByUserId":"author"}',
+          '[{"repoId":"42","fullName":"Team/Legacy","key":"team/legacy"}]');
+    `);
+    await demand([remoteSeed]);
+    await client.query(
+      "update account_integrations set updated_at=clock_timestamp(), display_name='Renamed' where id='fresh-app'",
+    );
+    await demand([]);
+    await client.query(
+      "update account_integrations set disabled_at=now(), disabled_reason='uninstalled' where id='fresh-app'",
+    );
+    await demand([remoteSeed]);
+    await client.query(
+      "delete from account_integration_projects where project_id='legacy' and account_integration_id=(select scope_id from secrets where id='original')",
+    );
+    await demand([remoteSeed]);
+    expect(await allocateProjectArtifactSerial(db, "current")).toEqual({
+      projectId: "legacy",
+      seq: 8,
+    });
+  }
+
+  it.each([
+    "empty",
+    "populated",
+    "unproved-project",
+    "unproved-account",
+    "unproved-page-project",
+    "unproved-page-account",
+  ] as const)(
+    "upgrades the %s dev tip offline and reruns unchanged",
+    async (fixture) => {
+      const { prefixLedger, draftIndex } = await publishedPrefix();
+      const repoUrl = fixture.includes("page")
+        ? "https://github.com/team/legacy/tree/main"
+        : "https://github.com/team/legacy";
+      if (fixture.startsWith("unproved")) {
+        await client.query(
+          "insert into accounts(id,slug,created_at) values ('account','account',now())",
+        );
+        const secret = encryptAppSecret(
+          { table: "projects", rowId: "legacy", column: "webhook_secret_ciphertext" },
+          "secret",
+        );
+        await client.query(
+          `insert into projects(id,slug,account_id,repo_url,default_branch,git_provider,webhook_id,webhook_secret_ciphertext)
+          values('legacy','legacy','account',$1,'main','github','27',$2)`,
+          [repoUrl, secret],
+        );
+      }
+      if (fixture === "populated") {
+        await client.query(`
+        INSERT INTO accounts (id, slug, created_at) VALUES ('account', 'account', now());
+        INSERT INTO projects (id, slug, account_id) VALUES
+          ('legacy', 'legacy', 'account'), ('no-git', 'no-git', 'account');
+      `);
+        await client.query(
+          `UPDATE projects SET repo_url=$1, default_branch='main', git_provider='github',
+          forge_repo_id='42' WHERE id='legacy'`,
+          [repoUrl],
+        );
+        await client.query(`
+          insert into users(id,name,email)values('author','Author','author@example.org');
+          insert into tasks(id,project_id,slug,number,title,content,created_by,execution_policy,delivery_code)
+          select task,'legacy',task,n,task,'','author','{}','required' from (values('inherited',1),('conflicting',2),('before',3),('push-only',4),('reset',5)) t(task,n);
+          insert into roles(id,project_id,name,description,system_prompt,agent) values('coord','legacy','Coordinator','','','{}');
+          insert into agents(task_id,role_id,wire_name,worktree_path,branch_name,state,agent_config,execution_generation,execution_project_id,execution_repo)
+          select id,'coord','coordinator','/work','work','unknown','{}',case when id='reset' then 1 else 0 end,'legacy',
+            '{"kind":"git","readOnly":false,"projectId":"legacy","repoUrl":"https://github.com/team/legacy","defaultBranch":"main","gitProvider":"github"}'
+          from tasks where id in ('inherited','before','reset','conflicting');
+          insert into git_push_requests(id,task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,forge_repo_id,default_branch,branch,origin,timeout_seconds,deadline_at,completed_at,state,head_sha)
+          select push,task,'legacy','runtime',coalesce(a.id,99),'https://github.com/team/legacy','github',case when push='new' then '43' else '42' end,base,'work','manual',60,now(),now(),'succeeded',repeat('a',40)
+          from (values ('saved','inherited','main'),('missing','push-only','main'),('later','reset','main'),('old','conflicting','main'),('new','conflicting','main')) t(push,task,base) left join agents a on a.task_id=t.task;
+          insert into runtimes(id,account_id,name,api_key_hash,status) values('runtime','account','runtime','fixture','offline');
+          update agents set runtime_id='runtime',turn_incarnation_id=gen_random_uuid(),worktree_path='/data/worktrees/team-legacy/'||id where task_id in ('inherited','before');
+          update tasks set runtime_id='runtime' where id in ('inherited','before');
+          insert into events(id,task_id,event_type,source,payload,lifecycle_subject_kind,lifecycle_task_id)
+            values(repeat('0',26),'inherited','task_created','system','{}','task','inherited'),
+                  (repeat('1',26),'before','task_created','system','{}','task','before');
+          insert into task_states(task_id,lifecycle_version,cycle,phase,plan_gate,assess_mode,phase_changed_at,last_lifecycle_event_id,last_lifecycle_subject_kind)
+            values('inherited',1,1,'execute','none','none',now(),repeat('0',26),'task'),
+                  ('before',1,1,'execute','none','none',now(),repeat('1',26),'task');
+          insert into task_effects(id,task_id,effect_kind,target,origin_cycle,payload)
+            values('push-effect','inherited','git_push','saved',1,'{"autoRetry":1,"retryOf":"saved","pushId":"${retryPushId("push-effect", 1)}"}');
+          update git_push_requests set origin='auto',owner_effect_id='push-effect',state='failed',head_sha=null,error_class='transient',send_attempts=1 where id='saved';
+          update projects set default_branch='develop' where id='legacy';
+          insert into git_push_requests(id,task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,forge_repo_id,default_branch,branch,origin,timeout_seconds,deadline_at,completed_at,state,head_sha)
+          select 'after-edit',a.task_id,p.id,'runtime',a.id,p.repo_url,p.git_provider,p.forge_repo_id,p.default_branch,'work','manual',60,now(),now(),'succeeded',repeat('a',40)
+          from agents a join projects p on p.id=a.execution_project_id where a.task_id='before';
+          insert into task_effects(id,task_id,effect_kind,target,origin_cycle,payload,state)
+            values('completed','before','git_push','after-edit',1,'{"pushId":"after-edit"}','succeeded'),
+                  ('subsequent','before','git_push','failed-check',1,'{"pushId":"failed-check"}','succeeded');
+          update git_push_requests set owner_effect_id='completed',send_attempts=1 where id='after-edit';
+          insert into git_push_requests(id,task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,forge_repo_id,default_branch,branch,origin,timeout_seconds,deadline_at,completed_at,state,send_attempts,owner_effect_id,created_at)
+          select 'failed-check',task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,forge_repo_id,default_branch,branch,origin,timeout_seconds,deadline_at + interval '2 seconds',completed_at + interval '2 seconds','failed',1,'subsequent',created_at + interval '1 second'
+          from git_push_requests where id='after-edit';
+        `);
+        await client.query(
+          `
+          insert into git_push_requests(id,task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,forge_repo_id,default_branch,branch,origin,timeout_seconds,deadline_at,completed_at,state,head_sha,send_attempts,owner_effect_id)
+          select $1,task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,forge_repo_id,default_branch,branch,origin,60,now(),now(),'succeeded',repeat('b',40),1,owner_effect_id
+          from git_push_requests where id='saved'`,
+          [retryPushId("push-effect", 1)],
+        );
+        const db = drizzle({ client: appPool, relations: appRelations });
+        await provisionTestAccountKeys(db, "account");
+        const { envelope } = await sealTestSecret(db, "account", "test-project-token");
+        const { kid, enc, ct } = envelope;
+        await client.query(
+          `
+          update git_push_requests set dispatch_instance_id='original-runtime', command=jsonb_build_object(
+            'type','GitPush','pushId',id,'agentId',coordinator_agent_id::text,'repoUrl',repo_url,
+            'branch',branch,'prePushHookTimeoutSecs',timeout_seconds,'gitToken',$1::jsonb,
+            'authScheme','github_token','credentialExpiresAt',null)
+          where id in ($2,'after-edit','failed-check')`,
+          [JSON.stringify(envelope), retryPushId("push-effect", 1)],
+        );
+        await client.query(
+          "insert into secrets(id,account_id,scope,scope_id,name,kid,ciphertext,bind_purpose,bind_target,bind_label) values ('original','account','project','legacy','git_token',$1,$2,'git-token','https://github.com','')",
+          [kid, enc + "." + ct],
+        );
+        await client.query(
+          `insert into project_webhook_reconciles(project_id,due_at,claim_token,claim_until,retry_attempts,retry_last_error)
+           values('legacy',now(),'ordinary','2030-01-02Z',2,'ordinary error'),('no-git',now(),null,null,1,'unmapped');
+           insert into project_hook_reconciles(project_id,due_at,claim_token,claim_until,demand_generation)
+           values('legacy',now(),'incidental','2030-01-03Z',4)`,
+        );
+      }
+      const ordinaryJobs = async () =>
+        (
+          await client.query<{ project_id: string; retry_last_error: string | null }>(
+            "select project_id,retry_last_error from project_webhook_reconciles order by project_id",
+          )
+        ).rows;
+      const state = async () => ({
+        ordinary: await ordinaryJobs(),
+        mapped: (
+          await client.query(
+            "select remote_id,demand_generation::int,claim_token,claim_until,retry_attempts,retry_last_error from project_hook_reconciles where remote_id is not null",
+          )
+        ).rows,
+        receipts: (
+          await client.query(
+            "SELECT key,value FROM instance_settings WHERE key LIKE 'git_%' ORDER BY key",
+          )
+        ).rows,
+        remotes: (
+          await client.query(
+            "SELECT id,project_id,repo_url,forge_repo_id,state FROM project_git_remotes ORDER BY id",
+          )
+        ).rows,
+      });
+      const migrateDefault = () =>
+        cli(
+          MASTER,
+          {
+            NODE_ENV: "production",
+            UNC_PUBLIC_URL: "https://unc.example.test",
+            UNC_ACCOUNT_SUBDOMAINS: "true",
+          },
+          true,
+        ).done;
+      const owner = { accountId: "account", projectId: "legacy" };
+      const ref = { ...owner, remoteId: legacyOriginId(owner) };
+      const db = drizzle({ client: appPool, relations: appRelations });
+      const original = async () =>
+        (
+          await client.query<Record<string, string>>(
+            "select ciphertext,kid,bind_purpose,bind_label,bind_target,updated_at::text from secrets where id='original'",
+          )
+        ).rows;
+      const before = await original();
+      const receipts = async () =>
+        (
+          await client.query<{ to_jsonb: object }>(
+            "select to_jsonb(d)-'remote_id' from webhook_deliveries d order by id",
+          )
+        ).rows;
+      if (fixture === "populated") {
+        await client.query(`
+          insert into project_branch_rules(project_id,repo_url,git_provider,branch,requires_signed_commits,checked_at)
+           values('legacy','https://github.com/team/legacy','github','stable',true,'2025-01-01Z'),('legacy','https://github.com/team/legacy','github','topic/off',false,'2025-01-02Z');
+          insert into webhook_deliveries(id,scope,project_id,delivery_id,event,body_sha256,status,claim_token,lease_until,completed_at)
+           values ('inflight','project','legacy','new','push',repeat('0',64),'claimed','expired',now(),null),
+                  ('archive','app',null,'old','push',repeat('1',64),'done',null,null,now());
+        `);
+        expect((await migrateDefault()).code).not.toBe(0);
+        const prefix = await journal();
+        expect(prefix.map(({ name }) => name)).toEqual(migrations.slice(0, draftIndex + 2));
+        await client.query("update webhook_deliveries set status='failed' where id='inflight'");
+        expect((await migrateDefault()).code).not.toBe(0);
+        await client.query(`
+          update webhook_deliveries set retry_gave_up_at=now() where id='inflight';
+          insert into secrets(id,account_id,scope,scope_id,name,kid,ciphertext,bind_purpose,bind_target,bind_label)
+           select 'other-token','account','account','other','git_pat_token',kid,ciphertext,bind_purpose,bind_target,bind_label from secrets where id='original';
+          insert into account_integrations(id,account_id,provider,display_name,access_mode,config,coverage)
+           select 'other','account','git_pat','Existing','selected_projects',
+            jsonb_build_object('provider','github','origin','https://github.com','owner',jsonb_build_object('login','existing','email',null),
+              'verifiedSecret',jsonb_build_object('id',id,'updatedAt',to_char(updated_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')),
+              'expiresAt',null,'refreshSeq',0),
+            '[{"repoUrl":"https://github.com/team/legacy","repoUrlKey":"github.com/team/legacy","forgeRepoId":"42","verifiedAt":"2026-01-01T00:00:00.000Z"}]'
+           from secrets where id='other-token';
+          insert into account_integration_projects(account_id,project_id,account_integration_id) values ('account','legacy','other');
+          create function interrupt_move() returns trigger language plpgsql as $$begin raise exception 'interrupt conversion';end$$;
+          create trigger fail_move after update of repo_url on projects for each row execute function interrupt_move();
+        `);
+        const interrupted = await migrateDefault();
+        expect(interrupted.code).not.toBe(0);
+        expect(await journal()).toEqual(prefix);
+        expect(await ordinaryJobs()).toMatchObject([
+          { project_id: "legacy" },
+          { project_id: "no-git" },
+        ]);
+        expect(
+          (
+            await client.query(
+              "select to_regclass('project_git_remotes') as table_name,scope from secrets where id='original'",
+            )
+          ).rows,
+        ).toEqual([{ table_name: null, scope: "project" }]);
+        expect(
+          (
+            await client.query(
+              "select 1 from information_schema.columns where table_name in ('project_branch_rules','project_hook_reconciles') and column_name='remote_id'",
+            )
+          ).rows,
+        ).toEqual([]);
+        expect(
+          (
+            await client.query(
+              "select tgenabled from pg_trigger where tgrelid='projects'::regclass and tgname='unc_loop_seed_input_changed'",
+            )
+          ).rows,
+        ).toEqual([{ tgenabled: "O" }]);
+        await client.query("drop trigger fail_move on projects;drop function interrupt_move()");
+      }
+      const history = await receipts();
+      const initial = await migrateDefault();
+      expect(initial.code, initial.output).toBe(0);
+      const ledger = await journal();
+      expect(ledger.slice(0, draftIndex)).toEqual(prefixLedger);
+      expect(ledger.map(({ name }) => name)).toEqual(migrations);
+      const startChecks = async (afterPublication = false) => {
+        const { readTaskExecutionRepository, assertPinnedRepositoryReady } =
+          await import("@/server/git/task-repository");
+        for (const id of ["inherited", "before", "conflicting", "push-only", "reset"]) {
+          const [task] = await db.select().from(tasks).where(eq(tasks.id, id));
+          if (!task) throw Error("Missing legacy task");
+          if (id !== "inherited" && id !== "before") {
+            expect(task.remoteId).toBeNull();
+            await expect(readTaskExecutionRepository(db, task)).rejects.toThrow(
+              "Task repository or base branch is unavailable",
+            );
+            continue;
+          }
+          const selection = await readTaskExecutionRepository(db, task);
+          if (selection.kind !== "pinned") throw Error("Missing inherited base");
+          expect(selection).toMatchObject({ ref, baseBranch: "main", repoUrl });
+          await assertPinnedRepositoryReady(db, selection);
+          const { legacyParkedResume } = await import("@/server/engine/legacy-park");
+          const [agent] = await db.select().from(agents).where(eq(agents.taskId, id));
+          if (!agent) throw Error("Missing parked coordinator");
+          expect(await legacyParkedResume(db, task, agent, "runtime")).toMatchObject({
+            verifiedOwner: selection.verifiedOwner,
+            legacyPark: {
+              worktreePath: agent.worktreePath,
+              spawnIncarnationId: agent.turnIncarnationId,
+              localBranch: { branch: "work" },
+              publishedHeads: [],
+            },
+          });
+          const reliesOnOriginalPush = id !== "inherited" || !afterPublication;
+          for (const mismatch of [
+            ...(reliesOnOriginalPush ? [{ branchName: "other" }, { executionGeneration: 1 }] : []),
+            { runtimeId: "another-runtime" },
+            { worktreePath: "/data/worktrees/team-legacy/another" },
+            { turnIncarnationId: null },
+          ])
+            expect(
+              await legacyParkedResume(db, task, { ...agent, ...mismatch }, "runtime"),
+            ).toBeNull();
+        }
+      };
+      const converted = await state();
+      if (fixture === "populated") {
+        await startChecks();
+        await client.query(
+          "update project_git_remotes set default_branch='trunk' where project_id='legacy'",
+        );
+        expect(converted.receipts).toEqual([]);
+        expect(converted.remotes).toMatchObject([
+          { project_id: "legacy", repo_url: repoUrl, forge_repo_id: "42", state: "attached" },
+        ]);
+      } else if (fixture.startsWith("unproved")) {
+        expect(converted.remotes).toMatchObject([
+          { project_id: "legacy", state: "quarantined", forge_repo_id: null },
+        ]);
+      } else expect(converted.remotes).toEqual([]);
+
+      expect(await receipts()).toEqual(history);
+      if (fixture === "populated") {
+        expect(converted.ordinary).toEqual([
+          { project_id: "no-git", retry_last_error: "unmapped" },
+        ]);
+        expect(converted.mapped).toEqual([
+          {
+            remote_id: ref.remoteId,
+            demand_generation: 5,
+            claim_token: "incidental",
+            claim_until: new Date("2030-01-03Z"),
+            retry_attempts: 2,
+            retry_last_error: "ordinary error",
+          },
+        ]);
+        expect(await original()).toEqual(before);
+        expect(
+          (
+            await client.query(
+              "select remote_id,branch,requires_signed_commits,checked_at from project_branch_rules order by branch",
+            )
+          ).rows,
+        ).toEqual([
+          {
+            remote_id: ref.remoteId,
+            branch: "stable",
+            requires_signed_commits: true,
+            checked_at: new Date("2025-01-01Z"),
+          },
+          {
+            remote_id: ref.remoteId,
+            branch: "topic/off",
+            requires_signed_commits: false,
+            checked_at: new Date("2025-01-02Z"),
+          },
+        ]);
+        expect(
+          (
+            await client.query(
+              "select remote_id from project_hook_reconciles where remote_id is not null and due_at is not null",
+            )
+          ).rows,
+        ).toEqual([{ remote_id: ref.remoteId }]);
+        const selected = await requireRemoteSelection(db, ref);
+        expect(selected.anchor.slot?.secretId).toBe("original");
+        await currentRemoteSelection(db, selected.anchor, { branchIndependent: true });
+        expect(
+          (
+            await client.query(
+              "select config#>>'{owner,login}' as login,coverage#>>'{0,verifiedAt}' as verified from account_integrations where id=$1",
+              [selected.anchor.integrationId],
+            )
+          ).rows,
+        ).toEqual([{ login: null, verified: null }]);
+        expect(
+          (
+            await client.query(
+              "select project_id from account_integration_projects where account_integration_id='other'",
+            )
+          ).rows,
+        ).toEqual([{ project_id: "legacy" }]);
+        await client.query(
+          "delete from account_integration_projects where account_integration_id=$1",
+          [selected.anchor.integrationId],
+        );
+        await expect(currentRemoteSelection(db, selected.anchor)).rejects.toThrow();
+        expect((await requireRemoteSelection(db, ref)).anchor.integrationId).toBe("other");
+        await client.query("update projects set slug='changed' where id='no-git'");
+      }
+      const rerun = await migrateDefault();
+      expect(rerun.code, rerun.output).toBe(0);
+      expect(await journal()).toEqual(ledger);
+      expect(await state()).toEqual(converted);
+      expect(await receipts()).toEqual(history);
+      if (fixture.startsWith("unproved")) {
+        const { createRepositoryDeletion } = await import("@/server/engine/repository-deletion");
+        await db.insert(users).values({ id: "owner", name: "Owner", email: "owner@example.org" });
+        await db.insert(members).values({
+          id: "m",
+          userId: "owner",
+          organizationId: "account",
+          role: "owner",
+          createdAt: new Date(),
+        });
+        expect(
+          (await client.query("select webhook_id, webhook_callback_url from project_git_remotes"))
+            .rows,
+        ).toEqual([{ webhook_id: "27", webhook_callback_url: null }]);
+        expect(
+          await createRepositoryDeletion(db).remove({
+            target: fixture.endsWith("project")
+              ? { kind: "project", ...owner }
+              : { kind: "account", accountId: owner.accountId },
+            actorUserId: "owner",
+            forceAbandonSlackCanvases: false,
+            forceAbandonSlackTokens: false,
+          }),
+        ).toMatchObject({ status: "deleted" });
+        expect((await client.query("select id from projects")).rows).toEqual([]);
+        expect(
+          (await client.query("select abandoned_hooks from hard_deletion_outcomes")).rows,
+        ).toMatchObject([
+          {
+            abandoned_hooks: [
+              {
+                projectId: "legacy",
+                remoteId: ref.remoteId,
+                repoUrl,
+                hookId: "27",
+                reason: "Unproved hook target",
+              },
+            ],
+          },
+        ]);
+      }
+      if (fixture === "populated") {
+        const { handleGitPushEffect } = await import("@/server/engine/git-push-requests");
+        const [leased] = await db
+          .update(taskEffects)
+          .set({
+            state: "leased",
+            leaseToken: randomUUID(),
+            leaseExpiresAt: new Date(Date.now() + 120000),
+          })
+          .where(eq(taskEffects.id, "push-effect"))
+          .returning();
+        if (!leased?.leaseToken) throw Error("Missing converted retry");
+        await connectTestRuntime(db, "runtime", {
+          session: registerStubRuntimeSocket("runtime", [PINNED_PUBLICATION_CAPABILITY]),
+        });
+        const pr = {
+          id: "1",
+          number: 1,
+          webUrl: `${repoUrl}/pull/1`,
+          headSha: "b".repeat(40),
+          sourceRepositoryId: "42",
+          targetRepositoryId: "42",
+        };
+        const operations: string[] = [];
+        const send = checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(
+          async (...args) => {
+            const ack = await acceptRuntimeCommand(...args);
+            const [runtimeId, command] = args;
+            expect(runtimeId).toBe("runtime");
+            if (command.type !== "ProviderOp") throw Error("Expected pinned provider operation");
+            expect(command).toMatchObject({ repoUrl, pinnedPublication: true });
+            operations.push(command.op.type);
+            switch (command.op.type) {
+              case "findPullRequests":
+                expect(command.op).toMatchObject({ baseBranch: "main", headBranch: "work" });
+                return { ...ack, result: { ok: true, value: [] } };
+              case "createPullRequest":
+                expect(command.op).toMatchObject({ baseBranch: "main", headBranch: "work" });
+                return { ...ack, result: { ok: true, value: pr } };
+              case "getPullRequest":
+                return {
+                  ...ack,
+                  result: {
+                    ok: true,
+                    value: {
+                      ...pr,
+                      targetBranch: "main",
+                      headBranch: "work",
+                      state: "open",
+                      mergeable: true,
+                      mergeCommitSha: null,
+                      mergedAt: null,
+                    },
+                  },
+                };
+              default:
+                throw Error(`Unexpected provider operation: ${command.op.type}`);
+            }
+          },
+        );
+        const trace = instrumentPostgresPool(appPool);
+        trace.start();
+        try {
+          const effectDb = withDispatchCollection(db);
+          const push = await withProviderEffectDispatch(
+            effectDb,
+            { id: leased.id, leaseToken: leased.leaseToken },
+            () => handleGitPushEffect(effectDb, leased),
+          );
+          expect(push, JSON.stringify(push)).toMatchObject({ outcome: "succeeded" });
+          expect(operations).toEqual(["findPullRequests", "createPullRequest", "getPullRequest"]);
+          const gates = trace.queries.filter(({ sql }) =>
+            /^with external_key as/i.test(sql.trimStart()),
+          );
+          expect(gates).toHaveLength(operations.length);
+          expect(gates.every(({ transaction }) => transaction === null)).toBe(true);
+          expect(
+            trace.queries.filter(({ sql }) =>
+              /(?:insert into|update) "?external_failure_/i.test(sql),
+            ),
+          ).toEqual([]);
+        } finally {
+          trace.restore();
+          send.mockRestore();
+        }
+        expect(
+          (
+            await client.query(
+              "select ref_data->>'sha' sha from artifacts where task_id='inherited' and type='branch-pushed'",
+            )
+          ).rows,
+        ).toEqual([{ sha: "b".repeat(40) }]);
+        expect(
+          (
+            await client.query(
+              "select pr_url, ref_data->>'headSha' head, ref_data#>>'{repository,forgeRepoId}' repo from artifacts where task_id='inherited' and type='pr'",
+            )
+          ).rows,
+        ).toEqual([{ pr_url: pr.webUrl, head: pr.headSha, repo: "42" }]);
+        await startChecks(true);
+        expect((await requireRemoteSelection(db, ref)).anchor.integrationId).toBe("other");
+        expect((await client.query("select slug from projects where id='no-git'")).rows).toEqual([
+          { slug: "changed" },
+        ]);
+      }
+    },
+    180_000,
+  );
 
   it("upgrades persisted legacy attachments and retries failed classification without SQL replay", async () => {
     const env = {

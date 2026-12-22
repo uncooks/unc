@@ -192,6 +192,12 @@ jobs:
         run: |
           unset PLAYWRIGHT_BASE_URL
           pnpm test:e2e account-subdomains.spec.ts
+      - name: Test onboarding remote fixtures
+        if: matrix.shard == 1
+        working-directory: app
+        run: |
+          unset PLAYWRIGHT_BASE_URL
+          pnpm test:e2e onboarding-remote-fixtures.spec.ts
 
   # The ONLY lane that can prove a concurrency claim.
   #

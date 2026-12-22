@@ -1,3 +1,14 @@
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
+import { restoreRuntimeRelayError } from "@/server/replica/runtime";
+import { CommandAckLostError } from "@/server/runtime/command-errors";
+import { parkOrdinary, queuedWake } from "../helpers/parked-execution";
+import { seedVerifiedGitTaskAgents, FIXTURE_GIT_ROUTE } from "../helpers/verified-git-execution";
+import { RuntimeGitProvider } from "@/server/git/provider";
+import { fullGitShaSchema } from "@/server/db/json-types";
+import { sealTestSecret } from "../helpers/secrets";
+import { insertProjectRemote } from "@/server/git/project-remotes";
+import { GITHUB_APP_OPERATION_PERMISSIONS } from "@/server/git/github-app/operation-permissions";
+import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
 import { AUTO_START_MAX } from "@/server/engine/auto-start-budget";
 import { claimEffects } from "@/server/task-state/effects/claim";
 import { EFFECT_HANDLERS } from "@/server/task-state/effects/routing";
@@ -34,14 +45,20 @@ import { markRuntimeReady } from "@/server/runtime/connection";
 /* eslint-disable @typescript-eslint/no-restricted-types --
    The atomicity spec proxies `db.transaction`, whose callback result is opaque
    until it is narrowed against the owned-delivery shape. */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi, onTestFinished } from "vitest";
 import { ulid } from "ulid";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import {
   agents,
+  artifacts,
+  roles,
+  accountIntegrations,
+  spawnCredentialWitnesses,
+  gitPushRequests,
   pendingAgentInputs,
   plans,
+  projectGitRemotes,
   projects,
   runtimes,
   taskEffects,
@@ -52,8 +69,13 @@ import { dbNow } from "@/server/db/sql-clock";
 import { ensureTaskPlanCycleClaimTx } from "@/server/engine/plan-serial";
 import { eligibleRuntimeStartDemandSql } from "@/server/task-state/runtime-start-demand";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
-import { scaffoldTask, updateTaskPolicy, type ScaffoldResult } from "../helpers/fixtures";
-import { createTestRuntime } from "../helpers/runtime-fixtures";
+import {
+  createValidatorTopology,
+  scaffoldTask,
+  updateTaskPolicy,
+  type ScaffoldResult,
+} from "../helpers/fixtures";
+import { createTestRuntime, setRuntimeStateStream } from "../helpers/runtime-fixtures";
 import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
 
 vi.mock("@/server/runtime/connection", { spy: true });
@@ -394,7 +416,7 @@ beforeEach(() => {
 });
 
 /** A task whose worker was pre-created and has never spawned. */
-async function scaffoldNeverSpawnedWorker(db: AppDb): Promise<ScaffoldResult> {
+async function scaffoldNeverSpawnedWorker(db: AppDb, repository?: false): Promise<ScaffoldResult> {
   const { runtimeId } = await createTestRuntime(db, { accountId: "acct" });
   await db
     .update(runtimes)
@@ -418,7 +440,25 @@ async function scaffoldNeverSpawnedWorker(db: AppDb): Promise<ScaffoldResult> {
   vi.mocked(authorityForRuntime).mockImplementation((candidate) =>
     candidate === runtimeId ? sessionAuthority(runtimeId, "spawn-repair-connection", 1) : null,
   );
-  const s = await scaffoldTask(db, { withWorker: true, workerState: "unknown" });
+  const s = await scaffoldTask(db, { withWorker: true, workerState: "unknown", repository });
+  if (repository !== false) await seedVerifiedGitTaskAgents(db, s);
+  const probe = vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(function (
+    this: RuntimeGitProvider,
+  ) {
+    if (
+      this.repository.repoUrl !== FIXTURE_GIT_ROUTE.repoUrl ||
+      this.repository.provider !== FIXTURE_GIT_ROUTE.verifiedOwner.provider
+    )
+      throw new Error("Unexpected spawn repair repository");
+    return Promise.resolve({
+      gitProvider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+      defaultBranch: "main",
+      repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+    });
+  });
+  onTestFinished(() => {
+    probe.mockRestore();
+  });
   await db.update(runtimes).set({ accountId: s.accountId }).where(eq(runtimes.id, runtimeId));
   if (!s.worker) throw new Error("need a worker");
   // The exact shape from the incident: no runtime pin, no session to resume,
@@ -432,11 +472,16 @@ async function scaffoldNeverSpawnedWorker(db: AppDb): Promise<ScaffoldResult> {
   return s;
 }
 
-async function deliverAssignment(db: AppDb, s: ScaffoldResult, payload: string) {
-  if (!s.worker) throw new Error("need a worker");
+async function deliverAssignment(
+  db: AppDb,
+  s: ScaffoldResult,
+  payload: string,
+  targetAgentId = s.worker?.id,
+) {
+  if (!targetAgentId) throw new Error("need a worker");
   const result = await deliverOrQueueToAgent(db, {
     taskId: s.taskId,
-    targetAgentId: s.worker.id,
+    targetAgentId,
     payload,
     interruptAfterInput: false,
     kind: "review_notice",
@@ -486,6 +531,1054 @@ async function dispatchOnlySpawnChild(db: AppDb, taskId: string) {
   expect(children[0]?.payload).toMatchObject({ restartBudget: "charge" });
   return dispatchRuntimeSpawnEffectById(db, children[0]?.id ?? "");
 }
+
+async function replayParkReceipt(
+  db: AppDb,
+  runtimeId: string,
+  id: number,
+  worktreePath: string,
+  incarnation: string,
+) {
+  const { handleRuntimeSignal } = await import("@/server/runtime/signals");
+  const { identifiedRuntimeSignal, testSignalContext, TEST_STREAM_EPOCH } =
+    await import("../helpers/runtime-signal");
+  const authority = sessionAuthority(runtimeId, "spawn-repair-connection", 1);
+  // Project the exact ActiveAgents successor and advance its stream high-water.
+  await setRuntimeStateStream(db, runtimeId, { epoch: TEST_STREAM_EPOCH, sequence: 4 });
+  await db.update(agents).set({ state: "idle", pid: 5000 }).where(eq(agents.id, id));
+  await settleRuntimeSpawnEffectsFromEvidence(db, {
+    agentId: id,
+    runtimeId,
+    executionGeneration: 0,
+    spawnIncarnationId: incarnation,
+  });
+  for (const stale of [true, false]) {
+    await handleRuntimeSignal(
+      identifiedRuntimeSignal({
+        type: "AgentSpawned",
+        agentId: String(id),
+        executionGeneration: 0,
+        spawnIncarnationId: stale ? crypto.randomUUID() : incarnation,
+        worktreePath,
+        pid: 5100,
+        turnEpoch: 0,
+        stateSequence: stale ? 1 : 2,
+      }),
+      testSignalContext({
+        runtimeId,
+        connectionId: authority.connectionId,
+        signalId: crypto.randomUUID(),
+        sessionAuthority: authority,
+      }),
+    );
+    const [row] = await db.select().from(agents).where(eq(agents.id, id));
+    expect(row?.pid).toBe(5000);
+    expect(row?.executionRepo && "legacyPark" in row.executionRepo).toBe(stale);
+  }
+}
+async function exerciseParkedSiblings(
+  db: AppDb,
+  f: ScaffoldResult,
+  runtimeId: string,
+  bucket: string,
+  snapshot: Extract<typeof agents.$inferSelect.executionRepo, { kind: "git" }>,
+  effectiveRepoUrl: string,
+) {
+  const { resolveNewAgentExecutionTarget } = await import("@/server/engine/agent-execution-repo");
+  const { handleRuntimeSignal } = await import("@/server/runtime/signals");
+  const { identifiedRuntimeSignal, testSignalContext, TEST_STREAM_EPOCH } =
+    await import("../helpers/runtime-signal");
+  const authority = sessionAuthority(runtimeId, "spawn-repair-connection", 1);
+  await setRuntimeStateStream(db, runtimeId, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
+  const { validators } = await createValidatorTopology(db, f, {
+    count: 2,
+    state: "unknown",
+    runtimeIds: [runtimeId, runtimeId],
+  });
+  const parks = validators.map(({ agent }) => ({
+    id: agent.id,
+    incarnation: crypto.randomUUID(),
+  }));
+  const [first, second] = parks;
+  if (!first || !second || !f.worker) throw new Error("Missing sibling agents");
+  for (const park of parks) {
+    await db
+      .update(agents)
+      .set({
+        executionProjectId: f.projectId,
+        executionRepo: snapshot,
+        worktreePath: bucket + String(park.id),
+        turnIncarnationId: park.incarnation,
+      })
+      .where(eq(agents.id, park.id));
+  }
+  async function launch(id: number, predecessor?: string) {
+    await deliverAssignment(db, f, "inspect the plan", id);
+    const child = (await spawnChildren(db, f.taskId)).find((row) => row.agentId === String(id));
+    if (child?.state === "pending") await dispatchRuntimeSpawnEffectById(db, child.id);
+    const command = vi
+      .mocked(sendRuntimeCommand)
+      .mock.calls.map(([, body]) => body)
+      .find((body) => body.type === "SpawnAgent" && body.agentId === String(id));
+    if (command?.type !== "SpawnAgent") throw new Error("Missing sibling spawn: " + String(id));
+    const worktreePath = bucket + String(id);
+    expect(command.gitConfig?.repoUrl).toBe(effectiveRepoUrl);
+    if (predecessor) {
+      expect(command.gitConfig?.legacyPark).toMatchObject({
+        frozenRepoUrl: snapshot.repoUrl,
+        worktreePath,
+        spawnIncarnationId: predecessor,
+      });
+    } else expect(command.gitConfig?.legacyPark).toBeUndefined();
+    await handleRuntimeSignal(
+      identifiedRuntimeSignal({
+        type: "AgentSpawned",
+        agentId: String(id),
+        executionGeneration: 0,
+        spawnIncarnationId: command.spawnIncarnationId,
+        worktreePath,
+        pid: 500 + id,
+        turnEpoch: 0,
+      }),
+      testSignalContext({
+        runtimeId,
+        connectionId: authority.connectionId,
+        signalId: crypto.randomUUID(),
+        sessionAuthority: authority,
+      }),
+    );
+    await flushBackgroundWork();
+    const [installed] = await db.select().from(agents).where(eq(agents.id, id));
+    expect(installed).toMatchObject({ worktreePath, pid: 500 + id });
+    expect(installed?.executionRepo).not.toHaveProperty("legacyPark");
+  }
+  await launch(first.id, first.incarnation);
+  const [task] = await db.select().from(tasks).where(eq(tasks.id, f.taskId));
+  if (!task) throw new Error("Missing pinned task");
+  const worker = await resolveNewAgentExecutionTarget(
+    db,
+    f.projectId,
+    f.workerRoleId,
+    "required",
+    task,
+  );
+  expect(worker.snapshot).toMatchObject({ repoUrl: effectiveRepoUrl, effectiveRepoUrl });
+  await db
+    .update(agents)
+    .set({
+      runtimeId,
+      executionRepo: worker.snapshot,
+      executionProjectId: f.projectId,
+      worktreePath: "",
+    })
+    .where(eq(agents.id, f.worker.id));
+  await launch(f.worker.id);
+  const [untouched] = await db.select().from(agents).where(eq(agents.id, second.id));
+  expect(untouched).toMatchObject({
+    executionRepo: snapshot,
+    turnIncarnationId: second.incarnation,
+  });
+  expect(untouched?.executionRepo).not.toHaveProperty("verifiedOwner");
+  await launch(second.id, second.incarnation);
+}
+
+describe("legacy parked resume", () => {
+  const cases = [
+    "wake",
+    "queued",
+    "broken-wake",
+    "unknown-wake",
+    "cross-first",
+    "cross-revoked",
+    "ordinary",
+    "cleaned",
+    "after-mark",
+    "reply-lost",
+    "pin",
+    "cleanup-ack",
+    "rotated",
+    "provisional",
+    "coordinator",
+    "adopt",
+    "moved",
+    "trailing",
+    "notices",
+    "pr-only",
+    "pr-wrong",
+    "drift",
+    "joint",
+    "valid",
+    "ordered-wakes",
+    "sibling-owner",
+    "missing",
+    "conflict",
+    "stale-park",
+  ] as const;
+  it.each(cases)(
+    "checks the parked execution and sibling repository evidence through dispatch: %s",
+    async (mode) => {
+      const { db, pglite } = await createTestDatabase();
+      const mint = vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
+        token: "parked-validator",
+        expiresAt: new Date(Date.now() + 3600000),
+        permissions: { contents: "read", metadata: "read" },
+        repositoryIds: [17],
+        repositorySelection: "selected",
+      });
+      try {
+        const f = await scaffoldNeverSpawnedWorker(db, false);
+        if (!f.worker) throw new Error("Missing validator");
+        const id = f.worker.id;
+        const [rt] = await db
+          .select()
+          .from(runtimes)
+          .where(eq(runtimes.activeConnectionId, "spawn-repair-connection"));
+        if (!rt) throw new Error("Missing runtime");
+        const effectiveRepoUrl = "https://github.com/o/pinned";
+        const defaultPort = mode === "ordered-wakes" || mode.startsWith("sibling-");
+        const repoUrl = defaultPort ? "https://github.com:443/o/pinned" : effectiveRepoUrl;
+        const bucket = "/repos/worktrees/" + repoUrl.slice(8).replaceAll("/", "-") + "/";
+        const remote = await db.transaction((tx) =>
+          insertProjectRemote(tx, {
+            accountId: f.accountId,
+            projectId: f.projectId,
+            defaultBranch: "main",
+            state: "attached",
+            gitProvider: "github",
+            origin: "https://github.com",
+            name: "original",
+            repoUrl,
+            forgeRepoId: "17",
+          }),
+        );
+        await db.insert(accountIntegrations).values({
+          id: ulid(),
+          accountId: f.accountId,
+          provider: "github_app",
+          externalId: "1917",
+          displayName: "Validator installation",
+          config: {
+            targetLogin: "o",
+            targetType: "Organization",
+            repositorySelection: "selected",
+            suspendedAt: null,
+            boundByUserId: null,
+            coverageSyncedAt: null,
+            capabilities: {
+              events: null,
+              appPermissions: null,
+              permissions: GITHUB_APP_OPERATION_PERMISSIONS.push,
+              checkedAt: new Date().toISOString(),
+            },
+          },
+          coverage: [{ repoId: "17", key: "o/pinned", fullName: "o/pinned" }],
+        });
+        const sha = fullGitShaSchema.parse("a".repeat(40));
+        const failParkedLaunch = async (
+          witness: typeof spawnCredentialWitnesses.$inferSelect,
+          failure: {
+            error: string;
+            errorClass: "permanent" | "auth_rejected";
+            failedRepoUrl?: string;
+          },
+        ) => {
+          const { handleRuntimeSignal } = await import("@/server/runtime/signals");
+          const { identifiedRuntimeSignal, testSignalContext, TEST_STREAM_EPOCH } =
+            await import("../helpers/runtime-signal");
+          const authority = sessionAuthority(rt.id, "spawn-repair-connection", 1);
+          await setRuntimeStateStream(db, rt.id, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
+          await handleRuntimeSignal(
+            identifiedRuntimeSignal({
+              type: "SpawnFailed",
+              agentId: String(id),
+              executionGeneration: witness.generation,
+              spawnIncarnationId: witness.incarnation,
+              ...failure,
+            }),
+            testSignalContext({
+              runtimeId: rt.id,
+              connectionId: authority.connectionId,
+              signalId: crypto.randomUUID(),
+              sessionAuthority: authority,
+            }),
+          );
+        };
+        const reissue = async (
+          witness: typeof spawnCredentialWitnesses.$inferSelect | undefined,
+          childId: string,
+        ) => {
+          if (!witness) throw new Error("Missing parked credential witness");
+          const expiresAt = new Date(0).toISOString();
+          const expiry = witness.repoExpiries[0];
+          if (!expiry?.remote) throw new Error("Missing main credential");
+          expiry.expiresAt = expiresAt;
+          expiry.remote.witness.expiresAt = expiresAt;
+          await db
+            .update(spawnCredentialWitnesses)
+            .set({ repoExpiries: witness.repoExpiries })
+            .where(eq(spawnCredentialWitnesses.commandId, witness.commandId));
+          await failParkedLaunch(witness, {
+            error: "history clone rejected",
+            errorClass: "auth_rejected",
+            failedRepoUrl: effectiveRepoUrl,
+          });
+          const [retry] = await spawnChildren(db, f.taskId);
+          expect(retry).toMatchObject({ state: "pending", attemptState: null });
+          expect(retry?.spawnIncarnationId).not.toBe(witness.incarnation);
+          await runEffectSweep(db, { effectIds: [childId] });
+          return retry;
+        };
+        const ordinary = [
+          "wake",
+          "queued",
+          "broken-wake",
+          "unknown-wake",
+          "cross-first",
+          "cross-revoked",
+          "ordinary",
+          "cleaned",
+          "after-mark",
+          "reply-lost",
+          "pin",
+          "cleanup-ack",
+          "rotated",
+          "provisional",
+          "coordinator",
+          "adopt",
+          "moved",
+          "trailing",
+          "notices",
+          "pr-only",
+          "pr-wrong",
+          "drift",
+          "joint",
+        ].includes(mode);
+        const published = "b".repeat(40);
+        if (!ordinary && mode !== "ordered-wakes") {
+          // A cached ID on a URL-only success cannot attest a deleted branch.
+          const { envelope } = await sealTestSecret(db, f.accountId, "test-token");
+          for (const kind of ["verified", "cached", "wrong-owner"]) {
+            if (mode === "missing" && kind === "verified") continue;
+            if (mode !== "conflict" && kind === "wrong-owner") continue;
+            const owner = {
+              provider: "github",
+              forgeOrigin: "https://github.com",
+              repositoryId: kind === "wrong-owner" ? "18" : "17",
+            } as const;
+            const pushId = ulid();
+            const execution = {
+              expectedExecutionGeneration: 0,
+              expectedSpawnIncarnationId: crypto.randomUUID(),
+              worktreePath: bucket + String(f.coordinator.id),
+            };
+            const headSha =
+              kind === "verified" ? published : kind === "cached" ? "c".repeat(40) : "d".repeat(40);
+            await db.insert(gitPushRequests).values({
+              id: pushId,
+              projectId: f.projectId,
+              taskId: f.taskId,
+              runtimeId: rt.id,
+              coordinatorAgentId: f.coordinator.id,
+              gitProvider: "github",
+              repoUrl: remote.repoUrl,
+              forgeRepoId: "17",
+              branch: kind,
+              defaultBranch: "main",
+              origin: "manual",
+              timeoutSeconds: 30,
+              state: "succeeded",
+              headSha,
+              completedAt: new Date(),
+              deadlineAt: new Date(),
+              sendAttempts: 1,
+              dispatchInstanceId: "test",
+              credentialFence: {
+                checkout: { ...execution, verifiedOwner: owner },
+                actorId: null,
+                sourceSha: headSha,
+              },
+              command: {
+                type: "GitPush",
+                pushId,
+                agentId: String(f.coordinator.id),
+                repoUrl: effectiveRepoUrl,
+                branch: kind,
+                prePushHookTimeoutSecs: 30,
+                pinned: { ...execution, taskId: f.taskId, sourceSha: headSha },
+                verifiedOwner: owner,
+                gitToken: envelope,
+                authScheme: "github_token",
+                credentialExpiresAt: null,
+              },
+            });
+            if (kind === "cached")
+              await db
+                .update(gitPushRequests)
+                .set({
+                  command: sql`${gitPushRequests.command} - 'verifiedOwner' - 'pinned'`,
+                  credentialFence: null,
+                })
+                .where(eq(gitPushRequests.id, pushId));
+          }
+        }
+        await updateTaskPolicy(db, f.taskId, {
+          runtimeId: rt.id,
+          baseBranch: "main",
+          deliveryCode: "required",
+          remoteId: remote.id,
+          ...(mode === "missing" || mode.startsWith("pr-")
+            ? {}
+            : {
+                codeTarget: {
+                  kind: "trigger_pr_head" as const,
+                  branch: "feature",
+                  baseBranch: "main",
+                  initialHeadSha: sha,
+                  repository: { forgeRepoId: "17", repoUrl, provider: "github" as const },
+                },
+                codeTargetRemoteHeadSha: sha,
+                codeTargetAdoptFromSha: mode === "adopt" ? sha : null,
+                codeTargetEpoch: 1,
+              }),
+        });
+        const worktreePath = bucket + String(id);
+        const incarnation = crypto.randomUUID();
+        const snapshot = {
+          kind: "git",
+          projectId: f.projectId,
+          repoUrl,
+          defaultBranch: "main",
+          gitProvider: "github",
+          readOnly: false,
+        } as const;
+        if (ordinary) {
+          if (
+            [
+              "wake",
+              "queued",
+              "broken-wake",
+              "unknown-wake",
+              "cross-first",
+              "cross-revoked",
+            ].includes(mode)
+          ) {
+            const id = f.coordinator.id;
+            const prior = await parkOrdinary(
+              db,
+              f.taskId,
+              id,
+              rt.id,
+              "feature",
+              bucket,
+              snapshot,
+              "wake",
+            );
+            const { child, parent } = await queuedWake(db, f.taskId, id);
+            if (!parent) throw new Error("Missing repair");
+            // v35 committed this child and repair result without enriching the scalar owner.
+            if (mode !== "wake")
+              await db.update(agents).set({ executionRepo: snapshot }).where(eq(agents.id, id));
+            if (mode === "broken-wake")
+              await db
+                .update(taskEffects)
+                .set({ result: null })
+                .where(eq(taskEffects.id, parent.id));
+            if (mode === "unknown-wake")
+              await db
+                .update(taskEffects)
+                .set({
+                  state: "ambiguous",
+                  attemptState: "dispatched",
+                  dispatchedAt: new Date(),
+                  ambiguousAt: new Date(),
+                })
+                .where(eq(taskEffects.id, child.id));
+            const claimRows = () =>
+              db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.targetAgentId, id));
+            const beforeClaims = await claimRows();
+            const sendWake = async (afterRuntimeDispatchMarked?: () => Promise<void>) => {
+              await runEffectSweep(db, { effectIds: [child.id], afterRuntimeDispatchMarked });
+              const [after] = await db
+                .select()
+                .from(taskEffects)
+                .where(eq(taskEffects.id, child.id));
+              const command = vi
+                .mocked(sendRuntimeCommand)
+                .mock.calls.map((c) => c[1])
+                .find((c) => c.type === "SpawnAgent" && c.agentId === String(id));
+              if (mode === "broken-wake") {
+                expect(after).toMatchObject({
+                  state: "dead",
+                  lastError:
+                    "Parked checkout cannot start: its original repository or execution could not be verified",
+                });
+                expect((await db.select().from(agents).where(eq(agents.id, id)))[0]).toMatchObject({
+                  errorType: "spawn_failed",
+                  executionRepo: snapshot,
+                  worktreePath: bucket + id,
+                  turnIncarnationId: child.spawnIncarnationId,
+                });
+                expect(await claimRows()).toEqual(beforeClaims);
+                expect(command).toBeUndefined();
+                expect(after?.dispatchedAt).toBeNull();
+                return;
+              }
+              expect(command, after?.lastError ?? "missing wake").toMatchObject({
+                type: "SpawnAgent",
+                spawnIncarnationId: child.spawnIncarnationId,
+                gitConfig: {
+                  legacyPark: {
+                    spawnIncarnationId: prior,
+                    executionGeneration: 0,
+                    wakeGeneration: 1,
+                    localBranch: { branch: "feature", headSha: "e".repeat(40) },
+                  },
+                },
+              });
+              const [witness] = await db
+                .select()
+                .from(spawnCredentialWitnesses)
+                .where(eq(spawnCredentialWitnesses.effectId, child.id));
+              expect(witness?.repoExpiries[0]?.legacyPark).toEqual({
+                frozenRepoUrl: repoUrl,
+                runtimeId: rt.id,
+                executionGeneration: 0,
+                spawnIncarnationId: prior,
+                worktreePath: bucket + id,
+                publishedHeads: [],
+              });
+              return command;
+            };
+            if (mode.startsWith("cross-") || mode === "unknown-wake") {
+              const other = await scaffoldTask(db, {
+                accountId: f.accountId,
+                userId: f.userId,
+                withWorker: true,
+                workerState: "unknown",
+                repository: false,
+              });
+              if (!other.worker) throw new Error("Missing sibling");
+              const otherRemote = await db.transaction((tx) =>
+                insertProjectRemote(tx, {
+                  accountId: f.accountId,
+                  projectId: other.projectId,
+                  defaultBranch: "main",
+                  state: "attached",
+                  gitProvider: "github",
+                  origin: "https://github.com",
+                  name: "other",
+                  repoUrl,
+                  forgeRepoId: "17",
+                }),
+              );
+              const [pinned] = await db.select().from(tasks).where(eq(tasks.id, f.taskId));
+              await updateTaskPolicy(db, other.taskId, {
+                deliveryCode: "required",
+                remoteId: otherRemote.id,
+                baseBranch: "main",
+                runtimeId: rt.id,
+                codeTarget: pinned?.codeTarget,
+                codeTargetRemoteHeadSha: sha,
+                codeTargetEpoch: 1,
+              });
+              const worker = other.worker.id;
+              await parkOrdinary(
+                db,
+                other.taskId,
+                worker,
+                rt.id,
+                "other",
+                bucket,
+                { ...snapshot, projectId: other.projectId },
+                "ordinary",
+                "f".repeat(40),
+              );
+              if (mode === "cross-revoked") {
+                const connection = await import("@/server/git/remote-connection");
+                const grant = vi
+                  .spyOn(connection, "observeRemoteAutomationAnchor")
+                  .mockResolvedValue(null);
+                onTestFinished(() => {
+                  grant.mockRestore();
+                });
+              }
+              const before = await db.select().from(agents).where(eq(agents.id, id));
+              const wakeBefore = await db
+                .select()
+                .from(taskEffects)
+                .where(eq(taskEffects.id, child.id));
+              await dispatchManualAgentSpawn(db, {
+                taskId: other.taskId,
+                agentId: worker,
+                executionGeneration: 0,
+              });
+              expect(await db.select().from(agents).where(eq(agents.id, id))).toEqual(before);
+              expect(
+                await db.select().from(taskEffects).where(eq(taskEffects.id, child.id)),
+              ).toEqual(wakeBefore);
+              const command = vi
+                .mocked(sendRuntimeCommand)
+                .mock.calls.map((c) => c[1])
+                .find((c) => c.type === "SpawnAgent" && c.agentId === String(worker));
+              if (mode === "unknown-wake" || mode === "cross-revoked") {
+                expect(command).toMatchObject({
+                  gitConfig: { legacyPark: { localBranch: { branch: "other" } } },
+                });
+                expect(command).not.toHaveProperty("gitConfig.legacyPark.siblings");
+                return;
+              }
+              expect(command).toMatchObject({
+                gitConfig: {
+                  legacyPark: {
+                    siblings: [
+                      { agentId: String(id), spawnIncarnationId: prior, headSha: "e".repeat(40) },
+                    ],
+                  },
+                },
+              });
+              if (command?.type !== "SpawnAgent") throw new Error("Missing sibling");
+              const sent = await sendWake(() =>
+                replayParkReceipt(db, rt.id, worker, bucket + worker, command.spawnIncarnationId),
+              );
+              expect(sent).toHaveProperty("gitConfig.legacyPark.siblings");
+              return;
+            }
+            await sendWake();
+            return;
+          }
+          const coord = ["coordinator", "adopt", "moved", "drift"].includes(mode);
+          const target = coord ? f.coordinator.id : id;
+          const branch = coord && mode !== "moved" ? "feature" : "task/worker";
+          const prior = await parkOrdinary(
+            db,
+            f.taskId,
+            target,
+            rt.id,
+            branch,
+            bucket,
+            snapshot,
+            mode,
+          );
+          const sessionId = crypto.randomUUID();
+          if (mode === "provisional") {
+            await db
+              .update(runtimes)
+              .set({
+                availableAdapters: [
+                  { id: "codex", name: "Codex", models: [{ id: "gpt-5.5", efforts: [] }] },
+                ],
+              })
+              .where(eq(runtimes.id, rt.id));
+            await db
+              .update(agents)
+              .set({
+                sessionId,
+                sessionProvisional: true,
+                agentConfig: { type: "codex", model: "gpt-5.5" },
+              })
+              .where(eq(agents.id, target));
+          }
+          if (mode.startsWith("pr-"))
+            await db.insert(artifacts).values({
+              ...(await allocateProjectArtifactSerial(db, f.taskId)),
+              id: ulid(),
+              type: "pr",
+              taskId: f.taskId,
+              prNumber: 5,
+              prUrl: `https://github.com/o/${mode === "pr-wrong" ? "other" : "pinned"}/pull/5`,
+              refData: {
+                repository: { host: "github.com", provider: "github", forgeRepoId: "17" },
+              },
+            });
+          if (["joint", "cleaned", "after-mark", "reply-lost"].includes(mode))
+            await parkOrdinary(
+              db,
+              f.taskId,
+              f.coordinator.id,
+              rt.id,
+              "feature",
+              bucket,
+              snapshot,
+              mode,
+              "f".repeat(40),
+            );
+          await db
+            .update(projectGitRemotes)
+            .set({ defaultBranch: "unrelated" })
+            .where(eq(projectGitRemotes.id, remote.id));
+          const clean = async () => {
+            await db
+              .update(agents)
+              .set({ workspaceCleanedAt: new Date(), executionRepo: null })
+              .where(eq(agents.id, f.coordinator.id));
+          };
+          if (mode === "cleaned") await clean();
+          if (mode === "pin") {
+            await updateTaskPolicy(db, f.taskId, { remoteId: null });
+            await armAgentSpawnRepairInTransaction(db, {
+              taskId: f.taskId,
+              agentId: target,
+              executionGeneration: 0,
+              restartBudget: "manual_reset",
+            });
+            await sweepClaims(db);
+            expect(await spawnChildren(db, f.taskId)).toHaveLength(0);
+            expect((await db.select().from(agents).where(eq(agents.id, target)))[0]).toMatchObject({
+              turnIncarnationId: prior,
+              executionRepo: snapshot,
+            });
+            await updateTaskPolicy(db, f.taskId, { remoteId: remote.id });
+          }
+          const request = await armAgentSpawnRepairInTransaction(db, {
+            taskId: f.taskId,
+            agentId: target,
+            executionGeneration: 0,
+            restartBudget: "manual_reset",
+          });
+          if (!request) throw new Error("Missing request");
+          await sweepClaims(db);
+          const [child] = await spawnChildren(db, f.taskId);
+          if (["pr-wrong", "adopt", "moved", "trailing"].includes(mode)) {
+            expect(child).toBeUndefined();
+            const [unchanged] = await db.select().from(agents).where(eq(agents.id, target));
+            expect(unchanged).toMatchObject({ turnIncarnationId: prior, executionRepo: snapshot });
+            return;
+          }
+          if (!child)
+            throw new Error(
+              "No child: " + JSON.stringify((await claims(db, f.taskId)).map((c) => c.lastError)),
+            );
+          if (coord)
+            expect(child.payload).toMatchObject({ codeTargetLaunch: { mode: "preserve", branch } });
+          if (mode === "joint")
+            await db.update(roles).set({ isValidator: true }).where(eq(roles.id, f.workerRoleId));
+          if (mode === "rotated") {
+            const claims = () =>
+              db
+                .select()
+                .from(pendingAgentInputs)
+                .where(eq(pendingAgentInputs.targetAgentId, target));
+            const before = await claims();
+            await db.update(agents).set({ executionRepo: snapshot }).where(eq(agents.id, target));
+            await runEffectSweep(db, { effectIds: [child.id] });
+            const [after] = await spawnChildren(db, f.taskId);
+            expect(await claims()).toEqual(before);
+            expect(after).toMatchObject({
+              state: "dead",
+              lastError:
+                "Parked checkout cannot start: its original repository or execution could not be verified",
+            });
+            expect((await db.select().from(agents).where(eq(agents.id, target)))[0]).toMatchObject({
+              errorType: "spawn_failed",
+              worktreePath: bucket + target,
+            });
+            expect(after).toMatchObject({
+              id: child.id,
+              dispatchedAt: null,
+              spawnIncarnationId: child.spawnIncarnationId,
+            });
+            expect(
+              vi.mocked(sendRuntimeCommand).mock.calls.some((c) => c[1].type === "SpawnAgent"),
+            ).toBe(false);
+            expect((await db.select().from(agents).where(eq(agents.id, target)))[0]).toMatchObject({
+              executionRepo: snapshot,
+              turnIncarnationId: child.spawnIncarnationId,
+            });
+            return;
+          }
+          const sent = vi.fn();
+          vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+            const result = await acceptRuntimeCommand(...args).catch((error) => {
+              if (
+                mode === "reply-lost" &&
+                error instanceof Error &&
+                error.name === "RetiredParkSiblingError"
+              )
+                throw new CommandAckLostError({
+                  message: "relay response lost",
+                  runtimeId: rt.id,
+                  commandId: String(args[4]),
+                  commandType: "SpawnAgent",
+                  dispatchedAt: new Date(),
+                });
+              if (mode === "after-mark" && error instanceof Error)
+                throw restoreRuntimeRelayError(error);
+              throw error;
+            });
+            if (mode === "cleanup-ack" && !sent.mock.calls.length) {
+              sent("rejected");
+              throw new CommandAckRejectedError(
+                String(args[4]),
+                "busy",
+                "workspace_cleanup_in_progress",
+              );
+            }
+            sent(args[1]);
+            return result;
+          });
+          await runEffectSweep(db, {
+            effectIds: [child.id],
+            afterRuntimeDispatchMarked: async () => {
+              if (mode === "after-mark" || mode === "reply-lost") await clean();
+              if (mode === "drift")
+                await db.update(agents).set({ branchName: "other" }).where(eq(agents.id, target));
+            },
+          });
+          const [outcome] = await spawnChildren(db, f.taskId);
+          const [witness] = await db
+            .select()
+            .from(spawnCredentialWitnesses)
+            .where(eq(spawnCredentialWitnesses.effectId, child.id));
+          expect(
+            witness?.repoExpiries[0]?.legacyPark,
+            outcome?.lastError ?? "missing witness",
+          ).toEqual({
+            runtimeId: rt.id,
+            frozenRepoUrl: repoUrl,
+            worktreePath: bucket + target,
+            spawnIncarnationId: prior,
+            executionGeneration: 0,
+            publishedHeads: [],
+          });
+          if (mode === "reply-lost") {
+            expect(sent).not.toHaveBeenCalled();
+            expect(outcome?.dispatchedAt).toBeInstanceOf(Date);
+            expect(outcome).toMatchObject({
+              state: "ambiguous",
+              attemptState: "dispatched",
+
+              dispatchConnectionSeq: 1,
+            });
+            return;
+          }
+          if (mode === "cleanup-ack") {
+            expect(outcome).toMatchObject({ state: "pending", dispatchedAt: null });
+            await db
+              .update(taskEffects)
+              .set({ availableAt: new Date(0) })
+              .where(eq(taskEffects.id, child.id));
+            await runEffectSweep(db, {
+              effectIds: [child.id],
+              now: await effectRetryClock(db, { effectIds: [child.id] }),
+            });
+            expect(sent.mock.calls[1]?.[0]).toHaveProperty(
+              "gitConfig.legacyPark.spawnIncarnationId",
+              prior,
+            );
+            return;
+          }
+          if (mode === "cleaned" || mode === "after-mark") {
+            expect(sent).toHaveBeenCalledTimes(1);
+            expect(sent.mock.calls[0]?.[0]).not.toHaveProperty("gitConfig.legacyPark.siblings");
+          }
+          if (mode === "drift") {
+            expect(sent).not.toHaveBeenCalled();
+            return;
+          }
+          expect(sent.mock.calls[0]?.[0]).toMatchObject({
+            type: "SpawnAgent",
+            gitConfig: {
+              repoUrl,
+              assignedBranchOnly: true,
+              worktree: { type: "Branch", branch, parentBranch: "main" },
+              legacyPark: {
+                spawnIncarnationId: prior,
+                publishedHeads: [],
+                localBranch: { branch, ...(mode === "notices" ? {} : { headSha: "e".repeat(40) }) },
+                ...(mode === "joint"
+                  ? {
+                      siblings: [
+                        {
+                          agentId: String(f.coordinator.id),
+                          branch: "feature",
+                          headSha: "f".repeat(40),
+                        },
+                      ],
+                    }
+                  : {}),
+              },
+            },
+          });
+          if (mode === "provisional") {
+            expect(sent.mock.calls[0]?.[0]).toMatchObject({
+              adapterType: "codex",
+              sessionId,
+              sessionResumePolicy: "required",
+            });
+            if (!witness) throw new Error("Missing parked credential witness");
+            await failParkedLaunch(witness, {
+              error: "codex session establish: thread/resume returned a different thread",
+              errorClass: "permanent",
+            });
+            const [failed] = await db.select().from(agents).where(eq(agents.id, id));
+            expect(failed).toMatchObject({
+              sessionProvisional: true,
+              state: "errored",
+              sessionId,
+              executionRepo: { legacyPark: { spawnIncarnationId: prior, localBranch: { branch } } },
+            });
+            await dispatchManualAgentSpawn(db, {
+              agentId: id,
+              taskId: f.taskId,
+              executionGeneration: witness.generation,
+            });
+            expect(sent.mock.calls[1]?.[0]).toMatchObject({
+              type: "SpawnAgent",
+              adapterType: "codex",
+              sessionId,
+              sessionResumePolicy: "required",
+              gitConfig: { legacyPark: { spawnIncarnationId: prior, localBranch: { branch } } },
+            });
+          }
+          if (mode === "joint") {
+            const retry = await reissue(witness, child.id);
+            expect(sent.mock.calls[1]?.[0]).toMatchObject({
+              type: "SpawnAgent",
+              spawnIncarnationId: retry?.spawnIncarnationId,
+              gitConfig: {
+                assignedBranchOnly: true,
+                legacyPark: {
+                  spawnIncarnationId: prior,
+                  localBranch: { branch, headSha: "e".repeat(40) },
+                  siblings: [{ agentId: String(f.coordinator.id), headSha: "f".repeat(40) }],
+                },
+              },
+            });
+          }
+          if (mode === "ordinary") {
+            await replayParkReceipt(
+              db,
+              rt.id,
+              target,
+              bucket + target,
+              child.spawnIncarnationId ?? "",
+            );
+            await db
+              .update(agents)
+              .set({ state: "unknown", pid: null })
+              .where(eq(agents.id, target));
+            await dispatchManualAgentSpawn(db, {
+              agentId: target,
+              taskId: f.taskId,
+              executionGeneration: 0,
+            });
+            expect(sent.mock.calls[1]?.[0]).toMatchObject({
+              type: "SpawnAgent",
+              gitConfig: { assignedBranchOnly: true },
+            });
+            expect(sent.mock.calls[1]?.[0]).not.toHaveProperty("gitConfig.legacyPark");
+          }
+          if (mode === "notices")
+            expect(sent.mock.calls[0]?.[0]).not.toHaveProperty(
+              "gitConfig.legacyPark.localBranch.headSha",
+            );
+          return;
+        }
+        if (mode === "ordered-wakes") {
+          await exerciseParkedSiblings(db, f, rt.id, bucket, snapshot, effectiveRepoUrl);
+          return;
+        }
+        await db.update(roles).set({ isValidator: true }).where(eq(roles.id, f.workerRoleId));
+        if (defaultPort) {
+          await db
+            .update(agents)
+            .set({
+              runtimeId: rt.id,
+              worktreePath: bucket + String(f.coordinator.id),
+              executionProjectId: f.projectId,
+              executionRepo: {
+                ...snapshot,
+                repoUrl: remote.repoUrl,
+                effectiveRepoUrl: remote.repoUrl,
+                verifiedOwner: {
+                  provider: "github",
+                  forgeOrigin: "https://github.com",
+                  repositoryId: mode === "sibling-owner" ? "18" : "17",
+                },
+              },
+            })
+            .where(eq(agents.id, f.coordinator.id));
+        }
+        await db
+          .update(agents)
+          .set({
+            runtimeId: rt.id,
+            worktreePath,
+            turnIncarnationId: incarnation,
+            branchName: "validator",
+            executionProjectId: f.projectId,
+            executionRepo: snapshot,
+          })
+          .where(eq(agents.id, id));
+        await db.update(runtimes).set({ connectionLeaseAt: new Date(0) });
+        vi.mocked(isRuntimeConnected).mockReturnValue(false);
+        await deliverAssignment(db, f, "review");
+        vi.mocked(isRuntimeConnected).mockReturnValue(true);
+        await db.update(runtimes).set({ connectionLeaseAt: new Date() });
+        await makeClaimsAvailable(db, f.taskId);
+        await sweepClaims(db);
+        const children = await spawnChildren(db, f.taskId);
+        if (mode === "missing" || mode === "conflict" || mode.startsWith("sibling-")) {
+          expect(children).toHaveLength(0);
+          const [saved] = await db.select().from(agents).where(eq(agents.id, id));
+          expect(saved).toMatchObject({ executionRepo: snapshot, turnIncarnationId: incarnation });
+          return;
+        }
+        const [child] = children;
+        if (!child) throw new Error("Missing runtime spawn child");
+        const park = {
+          frozenRepoUrl: repoUrl,
+          executionGeneration: 0,
+          spawnIncarnationId: incarnation,
+          worktreePath,
+          runtimeId: rt.id,
+          publishedHeads: [published],
+        };
+        const sent = vi.fn();
+        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+          const result = await acceptRuntimeCommand(...args);
+          sent(args[1]);
+          return result;
+        });
+        const marked = vi.fn(async () => {
+          if (mode === "stale-park")
+            await db
+              .update(agents)
+              .set({
+                executionRepo: sql`jsonb_set(${agents.executionRepo},'{legacyPark,spawnIncarnationId}',to_jsonb(${crypto.randomUUID()}::text))`,
+              })
+              .where(eq(agents.id, id));
+        });
+        await runEffectSweep(db, { effectIds: [child.id], afterRuntimeDispatchMarked: marked });
+        const [outcome] = await spawnChildren(db, f.taskId);
+        expect(marked, JSON.stringify([outcome?.state, outcome?.lastError])).toHaveBeenCalledOnce();
+        const [witness] = await db
+          .select()
+          .from(spawnCredentialWitnesses)
+          .where(eq(spawnCredentialWitnesses.effectId, child.id));
+        expect(witness?.repoExpiries[0]?.legacyPark).toEqual(park);
+        if (mode === "valid")
+          expect(sent.mock.calls[0]?.[0]).toMatchObject({
+            type: "SpawnAgent",
+            gitConfig: {
+              repoUrl: effectiveRepoUrl,
+              legacyPark: park,
+              verifiedOwner: {
+                provider: "github",
+                forgeOrigin: "https://github.com",
+                repositoryId: "17",
+              },
+            },
+          });
+        else expect(sent).not.toHaveBeenCalled();
+      } finally {
+        mint.mockRestore();
+        vi.unstubAllEnvs();
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+});
 
 describe("delivery-owned agent spawn claim", () => {
   it("survives the post-restart socket gap and spawns once the socket registers", async () => {

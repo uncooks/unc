@@ -24,7 +24,6 @@ import {
 import type { FakeGitLabProvider } from "./fake-gitlab";
 import { createGitLabWebhooks } from "./gitlab-webhooks";
 import type { BehavioralScenarioSpec } from "./scenario";
-import { sealForAccount } from "./sealed-secrets";
 import {
   cardActionPayload,
   postSignedSlack,
@@ -543,6 +542,21 @@ function e2eBaseURL(): string {
   return value;
 }
 
+export async function bootCanvasMerge(fixture: BehavioralRuntime) {
+  const { client, projectId } = fixture.seeded;
+  const { provider } = fixture;
+  if (!provider) throw new Error("Canvas merge requires Fake GitLab");
+  const hooks = createGitLabWebhooks({ provider, baseURL: e2eBaseURL() });
+  await fixture.boot({
+    deferNavigation: true,
+    // afterConnect waits for hook dispatch readiness, including startup maintenance.
+    afterConnect: async () => {
+      await hooks.ensureRegistered(client, projectId);
+    },
+  });
+  return { provider, hooks };
+}
+
 export const SLACK_WORKFLOW = "Slack-threads";
 
 const SLACK_ROLE = {
@@ -810,11 +824,10 @@ export async function slackHub(fixture: BehavioralRuntime, unique: string) {
   if (!provider || !frontendProvider) throw new Error("slackHub needs two fake GitLab providers");
   const baseURL = e2eBaseURL();
   const slugSuffix = unique.slice(-12);
-  const hub = await client.project.createForAccount.mutate({
+  const hub = await client.projectRemotes.createForAccount.mutate({
     accountId: user.accountId,
     slug: `hub-${slugSuffix}`,
   });
-  if (!hub) throw new Error("Hub project was not created");
   const hubRole = await client.role.create.mutate({
     projectId: hub.id,
     name: SLACK_ROLE.name,
@@ -832,20 +845,17 @@ export async function slackHub(fixture: BehavioralRuntime, unique: string) {
   });
   if (!hubWorkflow) throw new Error("Hub workflow was not created");
 
-  const frontend = await client.project.createForAccount.mutate({
+  const frontend = await client.e2e.seedRepositoryProject.mutate({
     accountId: user.accountId,
     slug: `frontend-${slugSuffix}`,
-    repoUrl: frontendProvider.repoUrl,
-    defaultBranch: "main",
-    gitProvider: "gitlab",
-    gitToken: await sealForAccount(
-      client,
-      user.accountId,
-      "loopback-fixture-token",
-      frontendProvider.repoUrl,
-    ),
+    repo: {
+      repoUrl: frontendProvider.repoUrl,
+      defaultBranch: "main",
+      gitProvider: "gitlab",
+      forgeRepoId: "1",
+      gitToken: "loopback-fixture-token",
+    },
   });
-  if (!frontend) throw new Error("Frontend project was not created");
   const frontendRole = await client.role.create.mutate({
     projectId: frontend.id,
     name: "Coordinator",

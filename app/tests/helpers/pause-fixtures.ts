@@ -1,3 +1,5 @@
+import { fixtureCodePin } from "./fixtures";
+import type { AppDb } from "@/server/db/client";
 import { eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -119,6 +121,7 @@ export async function seedPauseFixture(
     taskStatus: "created",
     coordinatorState: "unknown",
     withWorker: false,
+    ...(identity === "manager" ? { repository: false } : {}),
   });
   const runtime = await createTestRuntime(db, { accountId: base.accountId });
   let taskId = base.taskId;
@@ -129,12 +132,7 @@ export async function seedPauseFixture(
     // Manager admission in a scratch project does not need a provider.
     await db
       .update(projects)
-      .set({
-        repoUrl: null,
-        gitProvider: null,
-        defaultBranch: null,
-        managerRoleId: base.coordinatorRoleId,
-      })
+      .set({ managerRoleId: base.coordinatorRoleId })
       .where(eq(projects.id, base.projectId));
     await db.insert(workflows).values({
       id: workflowId,
@@ -232,6 +230,7 @@ export async function seedPauseChild(
   });
   await createTaskWithLifecycle(f.db, {
     task: withTaskExecutionPolicy({
+      ...(parentKind === "goal" ? await fixtureCodePin(f.db, f.projectId) : {}),
       id,
       number,
       projectId: f.projectId,
@@ -335,7 +334,7 @@ export async function requestPauseFixtureAgent(
   }
   return { incarnation, requested };
 }
-export async function provePauseFixtureStop(db: TestDb, id: number) {
+export async function provePauseFixtureStop(db: AppDb, id: number) {
   const [agent] = await db.select().from(agents).where(eq(agents.id, id));
   const [owner] = await db
     .select()

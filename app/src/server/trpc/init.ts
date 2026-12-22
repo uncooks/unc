@@ -1,3 +1,4 @@
+import { SigningCredentialRefusal } from "@/server/git/errors";
 import { queryBatch, type createProjectAccessBatch, type TaskIngress } from "@/server/trpc/access";
 import { ForgeAutomationChoicesError } from "@/lib/forge-automation";
 import { ProjectDeletionStartedError } from "@/server/db/normal-work-authority";
@@ -52,6 +53,7 @@ export interface SessionPayload {
 export interface TRPCContext {
   db: AppDb;
   session: SessionPayload | null;
+  requestCallCount?: number;
   projectAccessBatch?: ReturnType<typeof createProjectAccessBatch>;
   requestHeaders?: Headers;
   taskIngress?: TaskIngress | null;
@@ -116,6 +118,10 @@ const t = initTRPC
           code: shape.data.code,
           httpStatus: shape.data.httpStatus,
           path: shape.data.path,
+          ...(shape.data.path === "project.checkBranchExists" &&
+          error.cause instanceof SigningCredentialRefusal
+            ? { signingVeto: true as const }
+            : {}),
           ...(error.cause instanceof AccessRedirectError
             ? { accessRedirectUrl: error.cause.url }
             : {}),

@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import { jsonValueSchema } from "@/lib/json-value";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -329,6 +330,10 @@ describePostgres("paused accepted fork ownership", () => {
     ]);
   }
 
+  it("offline preflight counts queued fork attempts and deferred source batches", async () => {
+    await fixture(2, true);
+  });
+
   it.each(["before_marker", "after_marker"] as const)(
     "pause wins at the %s direct fork send fence",
     async (boundary) => {
@@ -496,6 +501,7 @@ describePostgres("paused accepted fork ownership", () => {
           .update(tasks)
           .set({
             projectId: goal.projectId,
+            ...(await fixtureCodePin(seed.db, goal.projectId)),
             number: index + 2,
             slug: `notice-child-${index}`,
             goalTaskId: goal.taskId,

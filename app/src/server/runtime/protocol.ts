@@ -1,3 +1,4 @@
+import { legacyParkSchema } from "@/server/git/verified-repository-owner";
 import { agentResourceUsageSchema } from "@/lib/agent-resource-usage";
 import { wireFeedbackRequestSchema } from "@/lib/feedback";
 import { toolchainsErrorTailSchema } from "@/lib/toolchains-error-tail";
@@ -20,6 +21,14 @@ import {
   forgeOperationSchemas,
   forgeOperationValueSchemas,
 } from "@/server/git/forge-schemas";
+import {
+  effectiveGitRepoUrlSchema,
+  repositoryOwnerMatchesEndpoint,
+  savedGitRepoUrlSchema,
+  verifiedGitRepositorySchema,
+  verifiedRepositoryOwnerSchema,
+  type VerifiedRepositoryOwner,
+} from "@/server/git/verified-repository-owner";
 // DO_NOT_TRACK also opts out previews of revisions without the unc cloud access gate.
 export const DIAL_OUT_OFF_PREFIX = "export UNC_CLOUD_ACCESS=none DO_NOT_TRACK=1\n";
 import { base64UrlSchema, publicKeySchema, sealedEnvelopeSchema } from "@/lib/sealed-secret";
@@ -54,7 +63,7 @@ export const wireSecretSchema = sealedEnvelopeSchema;
 export type WireSecret = z.infer<typeof wireSecretSchema>;
 
 /** Wire protocol version; bump when breaking JSON shape. */
-export const RUNTIME_PROTOCOL_VERSION = 35 as const;
+export const RUNTIME_PROTOCOL_VERSION = 36 as const;
 
 /**
  * WebSocket close code for a Handshake refused because another runtime process
@@ -98,8 +107,27 @@ export const MCP_STDIO_CAPABILITY = "mcp-stdio-v1" as const;
  */
 export const SPAWN_CONTINUE_INPUT_CAPABILITY = "spawn-continue-input-v1" as const;
 
+/** Provider branch lookup and create-only provisioning can bind an immutable repository ID. */
+export const REPOSITORY_EDITOR_READS_CAPABILITY = "repository-editor-reads-v1" as const;
+export const REPOSITORY_BOUND_BRANCHES_CAPABILITY = "repository-bound-branches-v1" as const;
+const REPOSITORY_BOUND_READS_CAPABILITY = "repository-bound-reads-v1" as const;
+/**
+ * A flagged `branch_rules` also reads GitHub's classic protection inventory
+ * and answers `branchPolicy`, the policy a missing branch would get.
+ */
+export const GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY = "github-branch-policy-evidence-v1" as const;
+export const BRANCH_RULE_CREDENTIALS_CAPABILITY = "branch-rule-credentials-v1" as const;
+export const PINNED_START_BRANCH_CHECK_CAPABILITY = "pinned-start-branch-check-v1" as const;
+/** Provision checks signing rules before checking or creating the branch. */
+export const REPOSITORY_BOUND_PROVISION_CAPABILITIES = [
+  REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+  REPOSITORY_BOUND_READS_CAPABILITY,
+] as const;
+
 export const TOOLCHAINS_CAPABILITY = "toolchains-v1" as const;
 
+export const PINNED_PUBLICATION_CAPABILITY = "pinned-publication-v1";
+export const REPOSITORY_BOUND_HOOKS_CAPABILITY = "repository-bound-hooks-v1" as const;
 /**
  * The runtime knows the `PruneBranches` command. A runtime without it would
  * fail to decode the whole frame, so the command never goes out without it.
@@ -168,6 +196,17 @@ const exactAgentCommandIdentitySchema = {
   expectedExecutionGeneration: z.number().int().nonnegative(),
   expectedSpawnIncarnationId: z.uuid(),
 } as const;
+const exactTaskExecutionFields = {
+  taskId: z
+    .string()
+    .min(1)
+    .max(256)
+    .refine((value) => Buffer.byteLength(value, "utf8") <= 256, "Task id exceeds 256 UTF-8 bytes"),
+  ...exactAgentCommandIdentitySchema,
+  expectedSpawnIncarnationId: z.uuid().lowercase(),
+} as const;
+// Repository-scoped inspection can outlive an agent row and never selects a checkout.
+const repositoryInspectionAgentIdSchema = z.union([wireAgentIdSchema, z.literal("repository")]);
 
 /** Correlates streaming `AgentResponseDelta` chunks with final `AgentMessage` (Rust `u64`). */
 export const wireResponseIdSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -593,15 +632,74 @@ function matchingGitCredential(input: {
   return (input.gitToken == null) === (input.authScheme === null);
 }
 
+// On the wire repoUrl is the verified effective HTTPS route, never the
+// logical selection stored on the project or frozen execution.
+const verifiedGitRepositoryFields = verifiedGitRepositorySchema.shape;
+const optionalVerifiedGitRepositoryFields = {
+  repoUrl: effectiveGitRepoUrlSchema.optional(),
+  verifiedOwner: verifiedRepositoryOwnerSchema.optional(),
+};
+
+function matchingOptionalGitRepository(input: {
+  repoUrl?: string | null;
+  verifiedOwner?: VerifiedRepositoryOwner;
+}): boolean {
+  if (input.repoUrl == null || input.verifiedOwner === undefined)
+    return input.repoUrl == null && input.verifiedOwner === undefined;
+  return repositoryOwnerMatchesEndpoint({
+    repoUrl: input.repoUrl,
+    verifiedOwner: input.verifiedOwner,
+  });
+}
+
+function matchingSessionGitRepository(input: {
+  repoUrl?: string | null;
+  verifiedOwner?: VerifiedRepositoryOwner;
+}): boolean {
+  // An old URL is only a locator hint. With no verified owner the runtime
+  // needs independent execution-bound evidence, not a URL-only store lookup.
+  return (
+    input.verifiedOwner === undefined ||
+    (effectiveGitRepoUrlSchema.safeParse(input.repoUrl).success &&
+      matchingOptionalGitRepository(input))
+  );
+}
+
+function matchingGitProvider(input: {
+  verifiedOwner: VerifiedRepositoryOwner;
+  authScheme: z.infer<typeof gitAuthSchemeSchema> | null;
+}): boolean {
+  return (
+    input.authScheme === null ||
+    (input.verifiedOwner.provider === "github") === (input.authScheme === "github_token")
+  );
+}
+
+const gitPushProbeCredentialSchema = z.strictObject({
+  gitToken: sealedEnvelopeSchema,
+  authScheme: z.enum(["gitlab_private_token", "gitlab_oauth"]),
+});
+
+function matchingGitPushProbeCredential(input: {
+  authScheme: z.infer<typeof gitAuthSchemeSchema> | null;
+  probeCredential?: z.infer<typeof gitPushProbeCredentialSchema>;
+}): boolean {
+  return (input.authScheme === "gitlab_oauth") === (input.probeCredential !== undefined);
+}
+
 export const gitConfigSchema = z
   .object({
-    repoUrl: z.string().min(1).max(4096),
+    ...verifiedGitRepositoryFields,
     ...gitCredentialFields,
     worktree: worktreeKindSchema,
+    assignedBranchOnly: z.literal(true).optional(),
+    legacyPark: legacyParkSchema.optional(),
     userName: z.string().max(256).optional(),
     userEmail: z.string().max(320).optional(),
   })
   .strict()
+  .refine(repositoryOwnerMatchesEndpoint, "Repository endpoint and forge origin do not match")
+  .refine(matchingGitProvider, "authScheme does not match provider")
   .refine(matchingGitCredential, "gitToken and authScheme must both be present or null");
 
 /**
@@ -615,11 +713,13 @@ export const gitConfigSchema = z
 export const linkedRepoSchema = z
   .object({
     dirName: z.string().min(1).max(128),
-    repoUrl: z.string().min(1).max(4096),
+    ...verifiedGitRepositoryFields,
     ...gitCredentialFields,
     defaultBranch: z.string().min(1).max(256),
   })
   .strict()
+  .refine(repositoryOwnerMatchesEndpoint, "Repository endpoint and forge origin do not match")
+  .refine(matchingGitProvider, "authScheme does not match provider")
   .refine(matchingGitCredential, "gitToken and authScheme must both be present or null");
 
 const credentialsSchema = z.record(nonEmptyLabelSchema, sealedEnvelopeSchema).optional();
@@ -724,6 +824,19 @@ export type GitlabProjectsCursor = z.infer<typeof gitlabProjectsCursorSchema>;
 
 export const providerOperationSchema = z.discriminatedUnion("type", [
   ...forgeOperationSchemas,
+  z.strictObject({
+    type: z.literal("checkStartBranch"),
+    expectedRepositoryId: forgeWireIdSchema,
+    branch: z
+      .string()
+      .min(1)
+      .max(256)
+      .refine((value) => {
+        const branch = normalizeBranchName(value);
+        return branch.ok && branch.value === value;
+      }),
+    credentialMode: z.enum(["signingOnly", "existenceOnly", "split"]).optional(),
+  }),
   z
     .object({
       type: z.literal("resolveUser"),
@@ -749,20 +862,65 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("checkUserPushAccess"),
+      expectedRepositoryId: forgeWireIdSchema.optional(),
       userId: z.string().regex(/^[1-9]\d*$/),
       login: z.string().min(1).max(256),
     })
     .strict(),
-  z.object({ type: z.literal("branch_rules"), branch: z.string().min(1).max(256) }).strict(),
-  z.object({ type: z.literal("probe") }).strict(),
+  z
+    .object({
+      type: z.literal("branch_rules"),
+      expectedRepositoryId: forgeWireIdSchema.optional(),
+      branch: z.string().min(1).max(256),
+      /**
+       * Whose Administration read backs the evidence: the App installation
+       * token, or an account token that must prove it per repository.
+       */
+      branchPolicyEvidence: z.enum(["installation", "account"]).optional(),
+    })
+    .strict(),
+  z
+    .object({ type: z.literal("probe"), expectedRepositoryId: forgeWireIdSchema.optional() })
+    .strict(),
   z
     .object({ type: z.literal("validateCredentials"), defaultBranch: z.string().min(1).max(256) })
     .strict(),
-  z.object({ type: z.literal("checkBranch"), branch: z.string().min(1).max(256) }).strict(),
-  pushBranchInputSchema.extend({ type: z.literal("pushBranch") }).strict(),
+  z.strictObject({
+    type: z.literal("verifyGitPatRepository"),
+    bot: z
+      .strictObject({
+        userId: forgeWireIdSchema,
+        kind: z.enum(["group", "project"]),
+        path: z.string().min(1).max(1024),
+      })
+      .optional(),
+    expectedRepositoryId: forgeWireIdSchema.optional(),
+  }),
+  z.strictObject({
+    type: z.literal("checkBranch"),
+    branch: z.string().min(1).max(256),
+    expectedRepositoryId: forgeWireIdSchema.optional(),
+  }),
+  pushBranchInputSchema
+    .extend({
+      type: z.literal("pushBranch"),
+      expectedRepositoryId: forgeWireIdSchema.optional(),
+      baseShaOrRef: z.string().min(1).max(267),
+    })
+    .strict()
+    .refine(
+      ({ baseShaOrRef, expectedRepositoryId }) =>
+        baseShaOrRef.length <= 256 ||
+        (expectedRepositoryId !== undefined && baseShaOrRef.startsWith("refs/heads/")),
+      {
+        path: ["baseShaOrRef"],
+        message: "Expected a branch name, commit SHA, or bound branch ref",
+      },
+    ),
   z
     .object({
       type: z.literal("registerWebhook"),
+      expectedRepositoryId: forgeWireIdSchema.optional(),
       webhookUrl: z.url(),
       secret: z.string(),
       signingSecret: z.string().optional(),
@@ -773,6 +931,7 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("findWebhookRegistration"),
+      expectedRepositoryId: forgeWireIdSchema.optional(),
       registrationId: z.uuid(),
       webhookUrl: z.url(),
     })
@@ -780,14 +939,31 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("updateWebhookEvents"),
+      expectedRepositoryId: forgeWireIdSchema.optional(),
       webhookId: z.string(),
       webhookUrl: z.url(),
       secret: z.string(),
       disabled: z.boolean().optional(),
     })
     .strict(),
-  z.object({ type: z.literal("deleteWebhook"), webhookId: z.string() }).strict(),
-  z.object({ type: z.literal("listRepoFiles"), ref: z.string() }).strict(),
+  z
+    .strictObject({
+      type: z.literal("deleteWebhook"),
+      expectedRepositoryId: forgeWireIdSchema.optional(),
+      webhookId: z.string(),
+      url: z.url().optional(),
+    })
+    .refine((op) => op.expectedRepositoryId === undefined || op.url !== undefined, {
+      path: ["url"],
+      message: "Repository-bound webhook deletion requires the frozen callback URL",
+    }),
+  z
+    .object({
+      type: z.literal("listRepoFiles"),
+      expectedRepositoryId: forgeWireIdSchema.optional(),
+      ref: z.string(),
+    })
+    .strict(),
   z
     .object({
       type: z.literal("findPullRequests"),
@@ -799,6 +975,10 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   createPullRequestInputSchema
     .extend({
       type: z.literal("createPullRequest"),
+      expectedHeadSha: z
+        .string()
+        .regex(/^[0-9a-f]{40,64}$/i)
+        .optional(),
       expectedRepositoryId: forgeWireIdSchema,
       body: createPullRequestInputSchema.shape.body.unwrap().nullish(),
     })
@@ -823,6 +1003,7 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("mergePullRequest"),
+      expectedRepositoryId: forgeWireIdSchema.optional(),
       number: z.number().int().positive(),
       expectedHeadSha: z.string().regex(/^[0-9a-f]{7,64}$/i),
       expectedBaseBranch: z.string().min(1),
@@ -854,6 +1035,11 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("readCommitChecks"),
+      verifyEmptyCommit: z.literal(true).optional(),
+      separatePipelines: z.literal(true).optional(),
+      proveTagExclusions: z.literal(true).optional(),
+      expectedPullRequestId: forgeWireIdSchema.optional(),
+      retainedPipelineIds: z.array(forgeWireIdSchema).max(100).optional(),
       expectedRepositoryId: forgeWireIdSchema,
       sha: z.string().regex(/^[a-fA-F0-9]{40}$/),
       pullRequestNumber: z.number().int().positive().optional(),
@@ -893,6 +1079,7 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("gitlabBotCoverage"),
+      includeEvidence: z.literal(true).optional(),
       userId: z.string().regex(/^[1-9][0-9]{0,19}$/),
     })
     .strict(),
@@ -907,6 +1094,60 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("gitlabProjectLookup"), path: z.string().min(3).max(1024) }).strict(),
 ]);
 export type ProviderOperation = z.infer<typeof providerOperationSchema>;
+
+/** A known hook ID now points at a different callback and requires manual resolution. */
+export const HOOK_CALLBACK_MISMATCH = "HOOK_CALLBACK_MISMATCH" as const;
+
+/** Shared by runtime preference and the last physical-socket check. */
+export function pinnedPushCapability(command: RuntimeCommandBody) {
+  return (command.type === "GitPush" || command.type === "RenewGitPushCredential") && command.pinned
+    ? "pinned_push_v1"
+    : undefined;
+}
+
+export function repositoryHookCapability(op: ProviderOperation) {
+  if (
+    (op.type === "registerWebhook" ||
+      op.type === "findWebhookRegistration" ||
+      op.type === "updateWebhookEvents" ||
+      op.type === "deleteWebhook") &&
+    op.expectedRepositoryId !== undefined
+  ) {
+    return REPOSITORY_BOUND_HOOKS_CAPABILITY;
+  }
+  return undefined;
+}
+
+export const GITLAB_CI_PROOF = "gitlab-ci-proof-v2";
+export const SCOPED_GITLAB_CI = "gitlab-ci-proof-v6";
+export const PINNED_GITLAB_CI = [GITLAB_CI_PROOF, SCOPED_GITLAB_CI] as const;
+/** Shared by runtime preference and the last physical-socket check. */
+export function providerOperationCapability(op: ProviderOperation) {
+  if (op.type === "checkStartBranch") return PINNED_START_BRANCH_CHECK_CAPABILITY;
+  if (op.type === "mergePullRequest" && op.expectedRepositoryId) return "pinned-merge-v1";
+  if (op.type === "readCommitChecks" && op.separatePipelines) return SCOPED_GITLAB_CI;
+  if (op.type === "readCommitChecks" && op.verifyEmptyCommit) return GITLAB_CI_PROOF;
+  const hook = repositoryHookCapability(op);
+  if (hook) return hook;
+  if (op.type === "checkBranch" || op.type === "pushBranch") {
+    return op.expectedRepositoryId === undefined ? undefined : REPOSITORY_BOUND_BRANCHES_CAPABILITY;
+  }
+  if (op.type === "listRepoFiles") {
+    return op.expectedRepositoryId === undefined ? undefined : REPOSITORY_EDITOR_READS_CAPABILITY;
+  }
+  if (op.type === "branch_rules" && op.branchPolicyEvidence !== undefined)
+    return GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY;
+  const required =
+    op.type === "gitlabBotCoverage"
+      ? op.includeEvidence
+      : op.type === "verifyGitPatRepository"
+        ? op.bot !== undefined
+        : (op.type === "probe" ||
+            op.type === "branch_rules" ||
+            op.type === "checkUserPushAccess") &&
+          op.expectedRepositoryId !== undefined;
+  return required ? REPOSITORY_BOUND_READS_CAPABILITY : undefined;
+}
 /** Provider operations that run against a bare GitLab origin. */
 export const GITLAB_HOST_OPERATION_TYPES = [
   "gitlabBotIdentity",
@@ -942,6 +1183,7 @@ export const providerOpErrorSchema = z
       "not_found",
       "unauthorized",
       "forbidden",
+      "create_refused",
       "merge_refused",
       "merge_raced",
       "merge_target_changed",
@@ -956,7 +1198,7 @@ export const providerOpErrorSchema = z
     httpStatus: z.number().int().min(100).max(599).optional(),
     publicCode: z.enum(providerPublicFailureCodes).optional(),
     diagnostic: utf8Text(1, 2048).optional(),
-    /** A merge that failed before any mutating request was sent. */
+    /** The runtime certifies that this operation sent no mutating request. */
     unsent: z.literal(true).optional(),
   })
   .strict();
@@ -1017,10 +1259,23 @@ export const readCommitChecksValueSchema = z.discriminatedUnion("status", [
   z
     .object({
       status: z.literal("ok"),
+      commonPipelineIds: z.array(forgeWireIdSchema).optional(),
+      excludedTagPipelineIds: z.array(forgeWireIdSchema).max(100).optional(),
+      commonReplacements: z
+        .array(z.strictObject({ previous: forgeWireIdSchema, current: forgeWireIdSchema }))
+        .max(100)
+        .optional(),
+      /** Bound GitLab MR only: null proves that the MR has no head pipeline. */
+      mrPipelineId: z
+        .string()
+        .regex(/^[1-9]\d*$/)
+        .nullable()
+        .optional(),
       items: z.array(
         z
           .object({
             kind: z.enum(["suite", "run", "workflow_run", "status", "pipeline", "job", "bridge"]),
+            pipelineId: forgeWireIdSchema.optional(),
             id: z.string(),
             attempt: z.number().int().nullable(),
             name: z.string().max(256),
@@ -1086,6 +1341,19 @@ const providerFailedJobDetailsSchema = z
       .optional(),
   })
   .strict();
+const observedRepositoryUrlSchema = utf8Text(1, 4096);
+const repositoryObservationSchema = z.strictObject({
+  gitProvider: z.enum(["github", "gitlab"]),
+  repoUrl: observedRepositoryUrlSchema,
+  repoId: forgeWireIdSchema,
+});
+export type RepositoryObservation = z.infer<typeof repositoryObservationSchema>;
+
+const botRepositoryObservationsSchema = z
+  .array(repositoryObservationSchema.extend({ gitProvider: z.literal("gitlab") }))
+  .max(10_000)
+  .refine((value) => Buffer.byteLength(JSON.stringify(value), "utf8") <= 4 * 1024 * 1024);
+
 const providerOperationValueSchemas = {
   ...forgeOperationValueSchemas,
   resolveUser: z
@@ -1101,17 +1369,26 @@ const providerOperationValueSchemas = {
         ),
     })
     .strict(),
-  probe: z
-    .object({
-      gitProvider: z.enum(["github", "gitlab"]),
-      defaultBranch: z.string().min(1),
-      repoId: z
-        .string()
-        .regex(/^[1-9][0-9]*$/)
-        .nullable()
-        .optional(),
-    })
-    .strict(),
+  probe: z.union([
+    z
+      .strictObject({
+        gitProvider: z.enum(["github", "gitlab"]),
+        defaultBranch: z.string().min(1),
+        repoId: z
+          .string()
+          .regex(/^[1-9][0-9]*$/)
+          .nullable()
+          .optional(),
+        repoUrl: observedRepositoryUrlSchema.optional(),
+      })
+      .refine(
+        (value) => value.repoUrl === undefined || forgeWireIdSchema.safeParse(value.repoId).success,
+      ),
+    z.strictObject({
+      denied: z.enum(["repository_identity_mismatch", "unverified", "transient"]),
+      repositoryObservation: repositoryObservationSchema.optional(),
+    }),
+  ]),
   validateCredentials: z
     .object({
       login: z.string().nullable(),
@@ -1123,8 +1400,60 @@ const providerOperationValueSchemas = {
         .optional(),
     })
     .strict(),
-  branch_rules: z.object({ requiresSignedCommits: z.boolean().nullable() }).strict(),
+  verifyGitPatRepository: z.union([
+    z
+      .strictObject({
+        gitProvider: z.enum(["github", "gitlab"]),
+        repoId: forgeWireIdSchema,
+        repoUrl: z.string().min(1).max(4096),
+        owner: z.strictObject({
+          userId: forgeWireIdSchema,
+          login: z.string().min(1).max(256),
+          email: z.string().nullable(),
+        }),
+        expiresAt: z.iso.datetime().nullable(),
+        membershipExpiresAt: z.iso.datetime().nullable(),
+      })
+      .refine(
+        (proof) => proof.gitProvider === "gitlab" || proof.membershipExpiresAt === null,
+        "GitHub membership expiry must be null",
+      ),
+    z.strictObject({
+      denied: z.enum([
+        "credential_rejected",
+        "repository_identity_mismatch",
+        "write_denied",
+        "public_write_unverified",
+        "unverified",
+        "transient",
+      ]),
+      repositoryObservation: repositoryObservationSchema.optional(),
+    }),
+    z.strictObject({
+      denied: z.literal("membership_expired"),
+      repoId: forgeWireIdSchema,
+      membershipExpiresAt: z.iso.datetime(),
+      repositoryObservation: repositoryObservationSchema.optional(),
+    }),
+  ]),
+  branch_rules: z
+    .object({
+      requiresSignedCommits: z.boolean().nullable(),
+      credentialRejected: z.literal(true).optional(),
+      /** Present only when a flagged read settled the policy. */
+      branchPolicy: z.object({ requiresSignedCommits: z.boolean() }).strict().optional(),
+    })
+    .strict(),
   checkBranch: z.object({ exists: z.boolean() }).strict(),
+  checkStartBranch: z.strictObject({
+    signing: providerResultSchema(
+      z.strictObject({
+        requiresSignedCommits: z.boolean().nullable(),
+        credentialRejected: z.literal(true).optional(),
+      }),
+    ).nullable(),
+    existence: providerResultSchema(z.strictObject({ exists: z.boolean() })).nullable(),
+  }),
   pushBranch: pushBranchResultSchema,
   findWebhookRegistration: z.object({ id: z.string().nullable() }).strict(),
   registerWebhook: z
@@ -1209,8 +1538,11 @@ const providerOperationValueSchemas = {
       tokenExpiresAt: z.string().nullable(),
     })
     .strict(),
-  gitlabBotCoverage: z
-    .object({
+  gitlabBotCoverage: z.union([
+    z.strictObject({
+      writeEvidence: z
+        .strictObject({ canPush: z.boolean(), tokenExpiresAt: z.iso.date().nullable() })
+        .optional(),
       memberships: z
         .array(
           z
@@ -1218,6 +1550,7 @@ const providerOperationValueSchemas = {
               kind: z.enum(["group", "project"]),
               path: z.string().min(1),
               accessLevel: z.number().int().nonnegative(),
+              membershipExpiresAt: z.iso.datetime().nullable().optional(),
               projectId: z
                 .string()
                 .regex(/^[1-9][0-9]{0,19}$/)
@@ -1226,8 +1559,15 @@ const providerOperationValueSchemas = {
             .strict(),
         )
         .max(2000),
-    })
-    .strict(),
+      repositoryObservations: botRepositoryObservationsSchema.optional(),
+    }),
+    z
+      .strictObject({
+        denied: z.enum(["unverified", "transient"]),
+        repositoryObservations: botRepositoryObservationsSchema,
+      })
+      .refine((reply) => reply.repositoryObservations.length > 0),
+  ]),
   gitlabBotProjects: z
     .object({
       projects: z.array(
@@ -1277,8 +1617,12 @@ export const providerOpResultSchemas = {
   resolveTagCommit: providerResultSchema(providerOperationValueSchemas.resolveTagCommit),
   probe: providerResultSchema(providerOperationValueSchemas.probe),
   validateCredentials: providerResultSchema(providerOperationValueSchemas.validateCredentials),
+  verifyGitPatRepository: providerResultSchema(
+    providerOperationValueSchemas.verifyGitPatRepository,
+  ),
   branch_rules: providerResultSchema(providerOperationValueSchemas.branch_rules),
   checkBranch: providerResultSchema(providerOperationValueSchemas.checkBranch),
+  checkStartBranch: providerResultSchema(providerOperationValueSchemas.checkStartBranch),
   pushBranch: providerResultSchema(providerOperationValueSchemas.pushBranch),
   findWebhookRegistration: providerResultSchema(
     providerOperationValueSchemas.findWebhookRegistration,
@@ -1453,8 +1797,7 @@ const configureToolchainsCommandSchema = z.strictObject({
   toolchains: z.array(runtimeToolchainSchema).max(RUNTIME_TOOLCHAINS_MAX),
   repoRetentionDays: z
     .array(
-      z.strictObject({
-        repo: z.string().min(1),
+      verifiedGitRepositorySchema.safeExtend({
         days: z.number().int().min(1).max(3650).nullable(),
       }),
     )
@@ -1502,6 +1845,12 @@ export const retainedPageSchema = z
 export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
   rewrapAccountSecretsCommandSchema,
   configureToolchainsCommandSchema,
+  z.strictObject({
+    type: z.literal("SetGitPushSshPermission"),
+    pushId: gitPushIdSchema,
+    permissionId: z.uuid(),
+    allowed: z.boolean(),
+  }),
   z
     .object({
       type: z.literal("GetGitPushStatus"),
@@ -1520,24 +1869,33 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("RenewGitPushCredential"),
+      pinned: z.literal(true).optional(),
       pushId: gitPushIdSchema,
       renewalId: z.uuid(),
-      repoUrl: z.string().min(1).max(4096),
+      ...verifiedGitRepositoryFields,
       gitToken: sealedEnvelopeSchema,
       authScheme: gitAuthSchemeSchema,
+      probeCredential: gitPushProbeCredentialSchema.optional(),
       credentialExpiresAt: z.iso.datetime({ offset: true }).nullable(),
     })
-    .strict(),
+    .strict()
+    .refine(repositoryOwnerMatchesEndpoint, "Repository endpoint and forge origin do not match")
+    .refine(matchingGitProvider, "authScheme does not match provider")
+    .refine(matchingGitPushProbeCredential, "GitLab linked-user push requires a probe credential"),
   z
     .object({
       type: z.literal("ProviderOp"),
+      pinnedPublication: z.literal(true).optional(),
       provider: z.enum(["github", "gitlab"]),
       repoUrl: z.string().min(1).max(4096),
       token: sealedEnvelopeSchema,
+      existenceToken: sealedEnvelopeSchema.optional(),
       authScheme: gitAuthSchemeSchema,
       deadlineMs: z.number().int().nonnegative(),
       op: providerOperationSchema,
-      resultFeatures: z.array(z.enum(["missing_commit", "component_detail"])).optional(),
+      resultFeatures: z
+        .array(z.enum(["missing_commit", "component_detail", "branch_rule_credentials"]))
+        .optional(),
     })
     .strict()
     .refine(
@@ -1546,6 +1904,23 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
           ? input.authScheme === "github_token"
           : input.authScheme !== "github_token",
       "authScheme does not match provider",
+    )
+    .refine(
+      (input) =>
+        input.op.type === "checkStartBranch"
+          ? !input.pinnedPublication &&
+            !input.resultFeatures &&
+            (input.op.credentialMode === "split"
+              ? input.provider === "github" && !!input.existenceToken
+              : input.existenceToken === undefined)
+          : input.existenceToken === undefined,
+      "Existence credential requires a split GitHub Start check",
+    )
+    .refine(
+      (input) =>
+        input.op.type !== "verifyGitPatRepository" ||
+        (input.repoUrl.startsWith("https://") && input.authScheme !== "gitlab_oauth"),
+      "Git PAT verification requires HTTPS and a PAT",
     ),
   z
     .object({
@@ -1655,10 +2030,18 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("GitPush"),
+      pinned: z
+        .strictObject({
+          ...exactTaskExecutionFields,
+          worktreePath: pathStringSchema,
+          sourceSha: remoteHeadShaSchema.optional(),
+        })
+        .optional(),
       credentialExpiresAt: z.iso.datetime({ offset: true }).nullable(),
       agentId: wireAgentIdSchema,
-      repoUrl: z.string().min(1).max(4096),
+      ...verifiedGitRepositoryFields,
       ...gitCredentialFields,
+      probeCredential: gitPushProbeCredentialSchema.optional(),
       branch: z.string().min(1).max(4096),
       expectedRemoteHeadSha: remoteHeadShaSchema.optional(),
       alreadyLandedProofSha: pushAttemptShaSchema.optional(),
@@ -1670,6 +2053,9 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
       mergeCheckBase: z.string().min(1).max(4096).optional(),
     })
     .strict()
+    .refine(repositoryOwnerMatchesEndpoint, "Repository endpoint and forge origin do not match")
+    .refine(matchingGitProvider, "authScheme does not match provider")
+    .refine(matchingGitPushProbeCredential, "GitLab linked-user push requires a probe credential")
     .refine(matchingGitCredential, "gitToken and authScheme must both be present or null")
     .refine((command) => {
       if (command.expectedRemoteHeadSha === undefined) return true;
@@ -1682,7 +2068,9 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
     .object({
       type: z.literal("GitPushSsh"),
       agentId: wireAgentIdSchema,
-      repoUrl: z.string().min(1).max(4096),
+      ...exactTaskExecutionFields,
+      ...verifiedGitRepositoryFields,
+      worktreePath: pathStringSchema,
       sshPrivateKey: sealedEnvelopeSchema,
       branch: z.string().min(1).max(4096),
       expectedRemoteHeadSha: remoteHeadShaSchema.optional(),
@@ -1691,6 +2079,7 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
       prePushHookTimeoutSecs: prePushHookTimeoutSecsSchema,
     })
     .strict()
+    .refine(repositoryOwnerMatchesEndpoint, "Repository endpoint and forge origin do not match")
     .refine((command) => {
       if (command.expectedRemoteHeadSha === undefined) return true;
       const branch = normalizeBranchName(command.branch);
@@ -1706,30 +2095,23 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
       expectedSpawnIncarnationId: z.uuid(),
     })
     .strict(),
-  // `repoUrl` is OPTIONAL: it exists to locate the bare repo for the
-  // `git worktree remove`/prune steps, and an orphan (`hasGitdir: false`) has no
-  // bare-repo metadata left to prune. Omitting it tells the runtime to skip
-  // straight to the unlink — which is the only thing it can do for a directory
-  // whose project row was deleted out from under it.
-  //
-  // SECURITY: with `repoUrl` omitted this is "delete this absolute path", so the
-  // RUNTIME must canonicalise `worktreePath` (resolving symlinks) and REJECT —
-  // as a CommandAck error, not a silent skip — anything that does not land
-  // strictly under `<repos_dir>/worktrees/`, whether or not `repoUrl` was given.
-  // That prefix confinement is what bounds an otherwise unbounded primitive.
-  // The control plane additionally refuses to send a path that is inconsistent
-  // with the `repo`/`agentId` it was enumerated under (see `worktree-sweep.ts`),
-  // but that is defense in depth — the runtime check is the load-bearing one.
+  // A qualified request supplies the effective endpoint and its verified
+  // owner together. Without them the runtime must independently prove the
+  // opaque path, the workspace and any associated store before mutating.
+  // The enumerating runtime is authoritative for the path and its confinement;
+  // the control plane corroborates the path with the reported bucket/agent and
+  // any surviving owner before sending.
   z
     .object({
       type: z.literal("RemoveWorktree"),
-      repoUrl: z.string().min(1).max(4096).optional(),
+      ...optionalVerifiedGitRepositoryFields,
       worktreePath: z.string().min(1).max(MAX_PATH_LEN),
       expectedAgentId: wireAgentIdSchema.optional(),
       expectedExecutionGeneration: z.number().int().nonnegative().optional(),
       expectedSpawnIncarnationId: z.uuid().optional(),
     })
-    .strict(),
+    .strict()
+    .refine(matchingOptionalGitRepository, "Expected a matching repository URL and owner"),
   // Run the project's cleanup command inside a worktree the control plane is
   // KEEPING, to drop the build artifacts a finished agent left behind. It is not
   // a delete: the tree, its git state and its dependencies stay.
@@ -1766,7 +2148,7 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
     })
     .strict(),
   // Read-only enumeration of the worktree directories a runtime holds on disk.
-  // `repoUrl` is OPTIONAL, and omitting it (enumerate every repo) is the case
+  // The repository binding is optional. Omitting both fields (enumerate every repo) is the case
   // that motivates the command: when a project or account is deleted the
   // `tasks → agents` cascade drops the rows, so the control plane no longer
   // knows either the agent ids or the repo URL of the worktrees left behind.
@@ -1774,7 +2156,7 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("ListWorktrees"),
-      repoUrl: z.string().min(1).max(4096).optional(),
+      ...optionalVerifiedGitRepositoryFields,
       // Recursive sizing is EXPENSIVE — benchmarked at 155s for 305 entries /
       // 8.76M files on a real host, against a 30s `DEFAULT_COMMAND_TIMEOUT_MS`.
       // Default false: no walk, `sizeBytes: null`, completes in milliseconds.
@@ -1791,7 +2173,8 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
       // Exact-path absence check instead of pagination; no listing absence inference.
       checkPaths: z.array(pathStringSchema).min(1).max(LIST_WORKTREES_MAX_CHECK_PATHS).optional(),
     })
-    .strict(),
+    .strict()
+    .refine(matchingOptionalGitRepository, "Expected a matching repository URL and owner"),
   // Delete local branches (`refs/heads/*`) of the runtime's bare clones. `repos`
   // is the KEEP set, grouped by repo URL: the branch names that must survive.
   // The runtime inventories its clones itself, treats a clone without an entry
@@ -1849,17 +2232,18 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
     .object({
       type: z.literal("InspectGitMergeability"),
       agentId: wireAgentIdSchema,
-      repoUrl: z.string().min(1).max(4096),
+      ...verifiedGitRepositoryFields,
       branch: z.string().min(1).max(512),
       baseBranch: z.string().min(1).max(512),
       expectedHeadSha: z.string().regex(/^[0-9a-f]{40}$/i),
     })
-    .strict(),
+    .strict()
+    .refine(repositoryOwnerMatchesEndpoint, "Repository endpoint and forge origin do not match"),
   z
     .object({
       type: z.literal("InspectGitMerge"),
-      agentId: wireAgentIdSchema,
-      repoUrl: z.string().min(1).max(4096),
+      agentId: repositoryInspectionAgentIdSchema,
+      ...verifiedGitRepositoryFields,
       submittedSha: z.string().regex(/^[0-9a-f]{7,64}$/i),
       acceptedHeadSha: z
         .string()
@@ -1872,19 +2256,21 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
         .max(512)
         .optional(),
     })
-    .strict(),
+    .strict()
+    .refine(repositoryOwnerMatchesEndpoint, "Repository endpoint and forge origin do not match"),
   // The commits the named branch carries that its base does not, for the
   // commit-artifact reconcile. `branch` is the ref to walk, never HEAD.
   z
     .object({
       type: z.literal("ListBranchCommits"),
       agentId: wireAgentIdSchema,
-      repoUrl: z.string().min(1).max(4096),
+      ...verifiedGitRepositoryFields,
       branch: z.string().min(1).max(512),
       baseBranch: z.string().min(1).max(512).optional(),
       knownShas: z.array(z.string().regex(/^[0-9a-f]{7,64}$/i)).max(MAX_BRANCH_COMMITS),
     })
-    .strict(),
+    .strict()
+    .refine(repositoryOwnerMatchesEndpoint, "Repository endpoint and forge origin do not match"),
   z
     .object({
       type: z.literal("SendInput"),
@@ -1994,32 +2380,45 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
     .object({
       type: z.literal("RefreshWorktree"),
       agentId: wireAgentIdSchema,
-      repoUrl: z.string().min(1).max(4096),
+      ...verifiedGitRepositoryFields,
       ...gitCredentialFields,
       defaultBranch: z.string().min(1).max(256),
     })
     .strict()
+    .refine(repositoryOwnerMatchesEndpoint, "Repository endpoint and forge origin do not match")
+    .refine(matchingGitProvider, "authScheme does not match provider")
     .refine(matchingGitCredential, "gitToken and authScheme must both be present or null"),
   z
     .object({
       type: z.literal("PrepareRepo"),
-      repoUrl: z.string().min(1).max(4096),
+      ...verifiedGitRepositoryFields,
       ...gitCredentialFields,
     })
     .strict()
+    .refine(repositoryOwnerMatchesEndpoint, "Repository endpoint and forge origin do not match")
+    .refine(matchingGitProvider, "authScheme does not match provider")
     .refine(matchingGitCredential, "gitToken and authScheme must both be present or null"),
   z
     .object({
       type: z.literal("FetchRepo"),
-      agentId: wireAgentIdSchema,
-      repoUrl: z.string().min(1).max(4096),
+      agentId: repositoryInspectionAgentIdSchema,
+      ...verifiedGitRepositoryFields,
       ...gitCredentialFields,
+      requestHead: z
+        .strictObject({
+          number: z.number().int().positive(),
+          sha: z.string().regex(/^(?!0+$)(?:[a-f0-9]{40}|[a-f0-9]{64})$/i),
+        })
+        .optional(),
       branch: z.string().min(1).max(256).optional(),
       deadlineMs: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
     })
     .strict()
+    .refine(repositoryOwnerMatchesEndpoint, "Repository endpoint and forge origin do not match")
+    .refine(matchingGitProvider, "authScheme does not match provider")
     .refine(matchingGitCredential, "gitToken and authScheme must both be present or null")
     .refine((command) => {
+      if (command.requestHead && (!command.deadlineMs || command.branch)) return false;
       if (command.branch === undefined) return true;
       const branch = normalizeBranchName(command.branch);
       return branch.ok && branch.value === command.branch;
@@ -2161,12 +2560,12 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
       sessionId: z.string().min(1).max(MAX_SHORT_TEXT).nullable(),
       /**
        * Repository the agent executes against, or null for a repo-less agent.
-       * The runtime rebuilds the agent's cwd from `repos_dir` + this + `agentId`
-       * (git worktree layout vs scratch workspace), exactly as
-       * `PurgeAgentSession` does — so an export works for an agent whose
-       * `worktreePath` column has already been blanked by teardown.
+       * This and the path hint do not replace runtime evidence of the original
+       * cwd. Never derive a transcript path from a prospective checkout.
        */
-      repoUrl: z.string().max(MAX_SHORT_TEXT).nullable(),
+      repoUrl: savedGitRepoUrlSchema.nullable(),
+      verifiedOwner: verifiedRepositoryOwnerSchema.optional(),
+      worktreePath: pathStringSchema.optional(),
       /** Correlation id; also names the ZIP on the control plane's disk. */
       exportId: z.string().min(1).max(MAX_SHORT_TEXT),
       /** Short-lived capability URL the runtime GETs for the event NDJSON. */
@@ -2180,7 +2579,8 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
        */
       manifest: z.string().min(1).max(MAX_LONG_TEXT),
     })
-    .strict(),
+    .strict()
+    .refine(matchingSessionGitRepository, "Repository endpoint and forge origin do not match"),
   z
     .object({
       type: z.literal("StartPreviewTunnel"),
@@ -2211,25 +2611,19 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
       expectedExecutionGeneration: z.number().int().nonnegative().optional(),
     })
     .strict(),
-  // Permanently delete an agent's Claude CLI session transcript dir, keyed on
-  // its worktree cwd (reconstructed runtime-side from repoUrl + agentId). Sent
-  // only from permanent-delete paths (task-data retention, project delete).
-  //
-  // `repoUrl` is OPTIONAL, and its absence is MEANINGFUL — deliberately unlike
-  // `RemoveWorktree`, where the path arrives on the wire. Here the cwd is
-  // *derived*, so this field is the only thing that says which layout to derive
-  // from: present → `<repos>/worktrees/<repo>/<agentId>`; absent → a repo-less
-  // agent's scratch workspace, `<repos>/agents/<agentId>/scratch`. Get it
-  // wrong and the runtime hashes a path that never existed, reports "already
-  // gone", and leaves the real transcript on disk forever. The runtime treats an
-  // EMPTY string as absent too, but the control plane omits the field outright.
+  // Permanent-delete paths address the original execution, not a replacement.
+  // The runtime proves the exact saved cwd before deleting its transcript.
   z
     .object({
       type: z.literal("PurgeAgentSession"),
-      repoUrl: z.string().min(1).max(4096).optional(),
       agentId: wireAgentIdSchema,
+      ...exactTaskExecutionFields,
+      repoUrl: savedGitRepoUrlSchema.optional(),
+      verifiedOwner: verifiedRepositoryOwnerSchema.optional(),
+      worktreePath: pathStringSchema.optional(),
     })
-    .strict(),
+    .strict()
+    .refine(matchingSessionGitRepository, "Repository endpoint and forge origin do not match"),
 ]);
 
 export type RuntimeCommandBody = z.infer<typeof runtimeCommandBodySchema>;
@@ -2488,10 +2882,10 @@ export const compactAgentOutcomeSchema = z
 /**
  * Shape of `CommandAck.result` for a `ListWorktrees` command.
  *
- * `repo` is the runtime's NORMALISED repo directory name (the middle segment of
- * `<repos_dir>/worktrees/<repo>/<agentId>`), not the repo URL. The sweeper needs
- * it to reconstruct a path for `RemoveWorktree` in exactly the case where no DB
- * row survives to tell it which repo the agent belonged to.
+ * `repo` is the runtime's opaque directory bucket (the middle segment of
+ * `<repos_dir>/worktrees/<repo>/<agentId>`), not a repository URL or identity.
+ * Consumers may corroborate the reported absolute path for orphan checks, but
+ * must not derive a bucket from a URL or synthesize a replacement path.
  *
  * `hasGitdir: false` marks an orphan — the worktree's `.git` file points at a
  * `<repo>.git/worktrees/<agentId>` metadata directory that no longer exists.
@@ -3417,6 +3811,13 @@ const runtimeSignalOptionsExceptSpawnFailed = [
     .strict(),
   z
     .object({
+      type: z.literal("GitPushSshPermissionRequested"),
+      pushId: gitPushIdSchema,
+      permissionId: z.uuid(),
+    })
+    .strict(),
+  z
+    .object({
       type: z.literal("GitPushCredentialRenewalRequested"),
       pushId: gitPushIdSchema,
       renewalId: z.uuid(),
@@ -3947,6 +4348,7 @@ export const RUNTIME_SIGNAL_PROJECTION_STREAM = {
   PrePushHookStarted: "signal_id_only",
   GitPushFinished: "signal_id_only",
   GitPushCredentialRenewalRequested: "signal_id_only",
+  GitPushSshPermissionRequested: "signal_id_only",
   RepoFetchDue: "signal_id_only",
   InputSent: "signal_id_only",
   AgentExited: "ordered_state",
@@ -4036,6 +4438,7 @@ export const RUNTIME_SIGNAL_EXECUTION_IDENTITY = {
   PrePushHookStarted: "none",
   GitPushFinished: "none",
   GitPushCredentialRenewalRequested: "none",
+  GitPushSshPermissionRequested: "none",
   RepoFetchDue: "process",
   InputSent: "turn",
   AgentExited: "process",

@@ -1,3 +1,4 @@
+import { connectNativeForgeAutomation } from "./gitlab-webhooks";
 import { connectForge } from "./behavioral-forge";
 import { connectInbox } from "./behavioral-inbox";
 import type { BehavioralRuntime } from "./behavioral-runtime";
@@ -70,33 +71,5 @@ export function configureForgeChecks(
 export async function configureNativeForgeAutomation(
   inbox: Awaited<ReturnType<typeof connectInbox>>,
 ) {
-  const { client, projectId, workflowId, runAsUserId, slack } = inbox;
-  const code = await client.workflow.get.query({ projectId, id: workflowId });
-  if (!code) throw new Error("Missing native code workflow");
-  const conversation = await client.workflow.create.mutate({
-    projectId,
-    name: "Native-forge-conversation",
-    coordinatorRoleId: code.coordinatorRoleId,
-    roleIds: [],
-    isCollabWorkflow: true,
-  });
-  const { status } = await client.project.forgeAutomation.query({ projectId });
-  if (!conversation || !status?.repositoryId) throw new Error("Missing native forge prerequisites");
-  await client.project.connectForgeAutomation.mutate({
-    projectId,
-    connectionKey: status.connectionKey,
-    host: status.host,
-    repositoryId: status.repositoryId,
-    runtimeId: slack.runtimeId,
-    implementWorkflowId: workflowId,
-    converseWorkflowId: conversation.id,
-    runAsUserId,
-  });
-  const connections = await client.loop.listConnections.query({
-    projectId,
-    authorityKind: "gitlab_repository",
-  });
-  const connection = connections.find((item) => item.key === status.connectionKey);
-  if (!connection) throw new Error("Missing pinned native forge connection");
-  return connection.authorityConfig;
+  return connectNativeForgeAutomation(inbox, inbox.slack.runtimeId, inbox.runAsUserId);
 }

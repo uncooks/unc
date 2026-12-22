@@ -1,9 +1,24 @@
+import { sql } from "drizzle-orm";
+import { externalCauseKeyPredicate } from "@/server/external-failure/predicates";
+import { prepareRemoteCredential } from "@/server/git/remote-credentials";
+import { prepareEffectExternalOperation } from "@/server/task-state/effects/external";
+import { onTestFinished } from "vitest";
+import { REPOSITORY_BOUND_PROVISION_CAPABILITIES } from "@/server/runtime/protocol";
+import { runtimes } from "@/server/db/schema";
+import { connectTestRuntime } from "../helpers/runtime-fixtures";
+import {
+  currentPinnedPublisher,
+  ensureExternalEffectsRegistered,
+} from "@/server/task-state/effects/external";
 import * as forgeChatFailureStages from "@/server/engine/chat-failure-stages/forge";
 import { providerErrorCause } from "@/server/engine/chat-failure-copy";
 import type { ChatFailureNotice } from "@/server/engine/chat-failure-events";
 import * as gitPushRequests from "@/server/engine/git-push-requests";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import { repositoryLineageProbeOrigin } from "@/server/engine/results/repository-lineage-probe";
+import { observeRemoteAutomationAnchor } from "@/server/git/remote-connection";
+import { readTaskRepositoryIdentity } from "@/server/git/task-repository";
+import { readSelectedBaseProvisionIntent } from "@/server/task-state/goal-base-provision-intent";
 import * as runtimePinning from "@/server/engine/runtime-pinning";
 import {
   externalEffectRetryError,
@@ -32,10 +47,14 @@ import {
   runEffectExternalOperation,
 } from "@/server/task-state/effects/external";
 import type { TaskEffectKind } from "@/lib/task-state/effects";
-import { externalFailureCauses, externalFailureBlockedWork, projects } from "@/server/db/schema";
+import {
+  externalFailureCauses,
+  externalFailureBlockedWork,
+  projectGitRemotes,
+} from "@/server/db/schema";
 import { GitProviderError } from "@/server/git/errors";
 import { must } from "../helpers/assert";
-import { scaffoldTask } from "../helpers/fixtures";
+import { scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
 import { sweepExpiredLeases } from "@/server/task-state/effects/recovery";
@@ -188,11 +207,75 @@ describe("task-state-effect-retry-exhaustion", () => {
   ];
   async function seedProviderEffect(kind: TaskEffectKind) {
     const fixture = await scaffoldTask(db, { withWorker: false });
-    await db.update(projects).set({ forgeRepoId: "123" }).where(eq(projects.id, fixture.projectId));
+    if (kind === "base_branch_provision") {
+      const { runtimeId } = await createTestRuntime(db, {
+        accountId: fixture.accountId,
+        assigneeUserId: fixture.userId,
+      });
+      await db
+        .update(runtimes)
+        .set({ capabilities: [...REPOSITORY_BOUND_PROVISION_CAPABILITIES] })
+        .where(eq(runtimes.id, runtimeId));
+      await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, fixture.taskId));
+      await connectTestRuntime(db, runtimeId, { now: NOW });
+    }
+    const provision =
+      kind === "base_branch_provision" ? await fixtureBranchProvision(fixture) : null;
+    const reconcile = kind === "commit_artifact_reconcile" ? await fixtureReconcile(fixture) : null;
     const state = must(
       (await db.select().from(taskStates).where(eq(taskStates.taskId, fixture.taskId)))[0],
       "task state",
     );
+    // These synthetic outbox rows exercise the generic admission contract.
+    // Pin one explicit transport operation per fixture; only the local commit
+    // walk records its own pre-claim key in production.
+    let operation = new Map<TaskEffectKind, string>([
+      ["base_branch_provision", "forge_branch_write:checkBranch"],
+      ["result_publish", "forge_publish:findPullRequests"],
+      ["result_member_merge", "forge_merge:mergePullRequest"],
+      ["repository_mergeability_probe", "repository_mergeability_probe:VerifyMergeability"],
+      ["repository_lineage_probe", "repository_lineage_probe:VerifyRepositoryLineage"],
+      ["provider_merge_reconcile", "provider_merge_reconcile:getPullRequest"],
+    ]).get(kind);
+    ensureExternalEffectsRegistered();
+    if (operation) {
+      const task = must(
+        (await db.select().from(tasks).where(eq(tasks.id, fixture.taskId)))[0],
+        "task",
+      );
+      const selected = await readTaskRepositoryIdentity(db, task);
+      const anchor = must(await observeRemoteAutomationAnchor(db, selected.ref), "credential");
+      const publisher = await currentPinnedPublisher(db, { taskId: task.id, effectKind: kind });
+      if (anchor.kind !== "pat" || !anchor.slot) throw new Error("expected fixture PAT");
+      const coordinates = publisher ?? {
+        accountId: fixture.accountId,
+        system: kind.startsWith("repository_") ? ("git" as const) : anchor.provider,
+        scopeKey: `repo:${anchor.provider}:${new URL(anchor.repoUrl).host}:${anchor.forgeRepoId}`,
+        credentialKey: `pat:${anchor.slot.secretId}`,
+      };
+      const unregister = registerExternalEffectAdmission(kind, (tx, effect, now) => {
+        if (effect.taskId !== task.id) throw new Error("Unexpected admission owner");
+        const key = { ...coordinates, workKind: must(operation, "fixture operation") };
+        return externalCauseGate(tx, key, {
+          now,
+          projectId: fixture.projectId,
+          integrationId: anchor.integrationId,
+          scopedOwnerLink: publisher !== null,
+          firstFailedAt:
+            externalEffectRetryOperation(effect.retryLastError) === operation &&
+            effect.retryFirstFailedAt
+              ? sql<Date | null>`CASE WHEN NOT EXISTS (SELECT 1 FROM external_failure_causes WHERE ${externalCauseKeyPredicate(key)}) THEN ${effect.retryFirstFailedAt}::timestamptz END`
+              : null,
+          owner: {
+            workKind: "task_effects",
+            workId: effect.id,
+            taskId: task.id,
+            projectId: fixture.projectId,
+          },
+        });
+      });
+      onTestFinished(unregister);
+    }
     const add = async (leased = false) => {
       const [effect] = await db
         .insert(taskEffects)
@@ -200,14 +283,14 @@ describe("task-state-effect-retry-exhaustion", () => {
           id: ulid(),
           taskId: fixture.taskId,
           effectKind: kind,
-          target: ulid(),
+          target: provision?.branch ?? ulid(),
           originCycle: state.cycle,
           availableAt: NOW,
-          payload: {},
+          payload: provision ?? reconcile ?? {},
           state: leased ? "leased" : "pending",
           leaseToken: leased ? ulid() : null,
           leaseExpiresAt: leased ? at(60_000) : null,
-          attemptState: "claimed",
+          attemptState: leased ? "claimed" : null,
           ...(kind === "result_publish"
             ? { resultPublishStage: "push_reconciliation" as const, resultPublishCallAttempts: 0 }
             : {}),
@@ -215,7 +298,66 @@ describe("task-state-effect-retry-exhaustion", () => {
         .returning();
       return must(effect, "effect");
     };
-    return { fixture, add };
+    return {
+      fixture,
+      add,
+      selectPush: () => {
+        operation = "forge_branch_write:pushBranch";
+      },
+    };
+  }
+
+  // For transport-scoped effects, discover the exact blocked owner link
+  // before the claim sweep. The recorded commit walk can discover it in SQL.
+  async function discoverBlock(effect: typeof taskEffects.$inferSelect, now: Date) {
+    if (effect.effectKind === "commit_artifact_reconcile") return;
+    expect(
+      await db.transaction((tx) => prepareExternalEffectAdmission(tx, effect, now)),
+    ).toMatchObject({ blocked: true });
+    expect(await claimEffects(db, { effectIds: [effect.id], limit: 1, now })).toEqual([]);
+  }
+
+  async function fixtureReconcile(fixture: Awaited<ReturnType<typeof scaffoldTask>>) {
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, fixture.taskId));
+    const selected = await readTaskRepositoryIdentity(db, must(task, "pinned task"));
+    const anchor = must(await observeRemoteAutomationAnchor(db, selected.ref), "fetch credential");
+    if (anchor.kind !== "pat" || !anchor.slot) throw new Error("Missing fixture PAT slot");
+    return {
+      agentId: fixture.coordinator.id,
+      branch: "b1",
+      baseBranch: selected.baseBranch,
+      observedHead: "a".repeat(40),
+      repository: { repoUrl: selected.repoUrl, verifiedOwner: selected.verifiedOwner },
+      pinned: { executionGeneration: 0, credentialKey: `pat:${anchor.slot.secretId}` },
+    };
+  }
+
+  async function fixtureBranchProvision(fixture: Awaited<ReturnType<typeof scaffoldTask>>) {
+    await updateTaskPolicy(db, fixture.taskId, { kind: "goal", baseBranch: "feature" });
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, fixture.taskId));
+    const selected = await readTaskRepositoryIdentity(db, must(task, "pinned task"));
+    await db.insert(events).values({
+      id: ulid(),
+      taskId: fixture.taskId,
+      eventType: "GoalBaseProvisionIntent",
+      source: "user",
+      payload: {
+        type: "GoalBaseProvisionIntent",
+        actorId: fixture.userId,
+        intent: {
+          kind: "grant",
+          remoteId: selected.ref.remoteId,
+          repoUrl: selected.savedUrl,
+          repositoryOwner: selected.verifiedOwner,
+          branch: selected.baseBranch,
+          sourceRef: selected.remoteDefaultBranch,
+        },
+      },
+    });
+    return must(
+      await readSelectedBaseProvisionIntent(db, must(task, "goal"), selected),
+      "branch recipe",
+    );
   }
 
   describe("terminal effect chat notice", () => {
@@ -269,6 +411,7 @@ describe("task-state-effect-retry-exhaustion", () => {
         await rearmEffect(db, effect.id);
         expect((await row(effect.id)).failureNotice).toEqual(notice);
         if (writer === "fail") {
+          await db.update(runtimes).set({ connectionLeaseAt: at(RETRY_GIVE_UP_MS - 1) });
           const retried = await claim(effect.id, at(RETRY_GIVE_UP_MS - 1));
           expect(await record(retried, at(RETRY_GIVE_UP_MS), notice)).toMatchObject({
             classification: "dead",
@@ -301,6 +444,7 @@ describe("task-state-effect-retry-exhaustion", () => {
     it("stays silent for missing owners, non-opted kills and rolled-back deaths", async () => {
       const { add } = await seedProviderEffect("base_branch_provision");
       const absent = await add(true);
+      vi.spyOn(forgeChatFailureStages, "forgeChatFailureOwner").mockResolvedValue(null);
       const absentRef = { id: absent.id, leaseToken: must(absent.leaseToken, "lease") };
       await killEffect(db, absentRef, "owner stale", notice);
       allowCurrentOwner();
@@ -388,28 +532,8 @@ describe("task-state-effect-retry-exhaustion", () => {
     ] as const)(
       "uses the current HTTP $status diagnostic and matching copy when settlement blocks a forge effect",
       async ({ status, errorClass, publicCode, reason, diagnosis }) => {
-        const { add, fixture } = await seedProviderEffect("base_branch_provision");
-        const [project] = await db
-          .select()
-          .from(projects)
-          .where(eq(projects.id, fixture.projectId));
-        if (!project?.repoUrl || !project.defaultBranch) throw new Error("missing repository");
-        await db.update(tasks).set({ baseBranch: "feature" }).where(eq(tasks.id, fixture.taskId));
-        const seeded = await add(true);
-        const [owned] = await db
-          .update(taskEffects)
-          .set({
-            target: "feature",
-            payload: {
-              projectId: fixture.projectId,
-              branch: "feature",
-              defaultBranch: project.defaultBranch,
-              repoUrl: project.repoUrl,
-            },
-          })
-          .where(eq(taskEffects.id, seeded.id))
-          .returning();
-        const effect = must(owned, "exact branch owner");
+        const { add } = await seedProviderEffect("base_branch_provision");
+        const effect = await add(true);
         const admission = (now: Date) =>
           db.transaction((tx) => prepareExternalEffectAdmission(tx, effect, now));
         const error = new GitProviderError("unselected provider body", status, errorClass, {
@@ -460,13 +584,7 @@ describe("task-state-effect-retry-exhaustion", () => {
     it.each([false, true])(
       "uses access-only copy on a blocked claim (saved notice: %s)",
       async (saved) => {
-        const { add, fixture } = await seedProviderEffect("base_branch_provision");
-        const [project] = await db
-          .select()
-          .from(projects)
-          .where(eq(projects.id, fixture.projectId));
-        if (!project?.repoUrl || !project.defaultBranch) throw new Error("missing repository");
-        await db.update(tasks).set({ baseBranch: "feature" }).where(eq(tasks.id, fixture.taskId));
+        const { add } = await seedProviderEffect("base_branch_provision");
         const source = await add(true);
         const admission = must(
           await db.transaction((tx) => prepareExternalEffectAdmission(tx, source, NOW)),
@@ -496,14 +614,9 @@ describe("task-state-effect-retry-exhaustion", () => {
                   },
                 }
               : {}),
-            payload: {
-              projectId: fixture.projectId,
-              branch: "feature",
-              defaultBranch: project.defaultBranch,
-              repoUrl: project.repoUrl,
-            },
           })
           .where(eq(taskEffects.id, candidate.id));
+        await discoverBlock(candidate, NOW);
         expect(await claimEffects(db, { limit: 1, effectIds: [candidate.id], now: NOW })).toEqual(
           [],
         );
@@ -642,30 +755,28 @@ describe("task-state-effect-retry-exhaustion", () => {
   });
 
   it("keeps base-branch provider fence contention pending without an external failure", async () => {
-    const { add, fixture } = await seedProviderEffect("base_branch_provision");
-    const created = await add();
-    await db.update(tasks).set({ baseBranch: "feature" }).where(eq(tasks.id, fixture.taskId));
+    const { add } = await seedProviderEffect("base_branch_provision");
+    const created = await add(true);
     await db
       .update(taskEffects)
       .set({
-        payload: {
-          projectId: fixture.projectId,
-          branch: "feature",
-          defaultBranch: "main",
-          repoUrl: "https://github.com/o/r",
-        },
         attempts: 2,
         retryAttempts: 1,
         retryFirstFailedAt: at(-1000),
       })
       .where(eq(taskEffects.id, created.id));
     const before = await row(created.id);
-    const claimed = must(
-      (await claimEffects(db, { limit: 1, effectIds: [created.id], now: NOW }))[0],
-      "claim",
-    );
+    expect(before.state).toBe("leased");
+    expect(before.attemptState).toBe("claimed");
+    const claimed = {
+      ...before,
+      state: "leased" as const,
+      attemptState: "claimed" as const,
+      leaseToken: must(before.leaseToken, "effect lease"),
+      leaseExpiresAt: must(before.leaseExpiresAt, "effect lease expiration"),
+    };
     const proof = new UnsentDispatchContentionError("base branch owner", "55P03");
-    vi.spyOn(runtimePinning, "ensureBaseBranchAvailable").mockRejectedValueOnce(proof);
+    vi.spyOn(runtimePinning, "ensureSelectedBaseBranchAvailable").mockRejectedValueOnce(proof);
     const outcome = await EFFECT_HANDLERS.base_branch_provision(claimed, { db });
     expect(outcome).toEqual({ outcome: "contention_waiting", site: proof.site });
     const counts = await runEffectSweep(db, {
@@ -676,7 +787,7 @@ describe("task-state-effect-retry-exhaustion", () => {
     expect(counts.failed).toBe(0);
     expect(await row(created.id)).toMatchObject({
       state: "pending",
-      attempts: before.attempts,
+      attempts: before.attempts - 1,
       retryAttempts: before.retryAttempts,
       retryFirstFailedAt: before.retryFirstFailedAt,
     });
@@ -691,23 +802,16 @@ describe("task-state-effect-retry-exhaustion", () => {
     ["result_member_merge", "unknown"],
     ["result_member_merge", "wait"],
   ] as const)("keeps %s %s reconciliation on its domain retry clock", async (kind, disposition) => {
-    const { add, fixture } = await seedProviderEffect(kind);
+    const { add } = await seedProviderEffect(kind);
     const created = await add(true);
     await db
       .update(taskEffects)
       .set({ retryAttempts: 2, retryFirstFailedAt: at(-1000) })
       .where(eq(taskEffects.id, created.id));
     const effect = await row(created.id);
-    const admission = await externalCauseGate(
-      db,
-      {
-        accountId: fixture.accountId,
-        system: "github",
-        scopeKey: "github:repository:123",
-        workKind: "forge_pr_read:getPullRequest",
-        credentialKey: "pat:fixture",
-      },
-      { now: NOW },
+    const admission = must(
+      await db.transaction((tx) => prepareExternalEffectAdmission(tx, effect, NOW)),
+      "reconciliation admission",
     );
     const report = externalFailureReport(admission, new GitProviderError("", null, "ambiguous"));
     await failEffect(db, {
@@ -763,7 +867,7 @@ describe("task-state-effect-retry-exhaustion", () => {
   );
 
   it("retains a blocked expired owner's link when repository selection changes", async () => {
-    const { fixture, add } = await seedProviderEffect("provider_merge_reconcile");
+    const { fixture, add } = await seedProviderEffect("commit_artifact_reconcile");
     const effect = await add(true);
     const admission = must(
       await db.transaction((tx) => prepareExternalEffectAdmission(tx, effect, NOW)),
@@ -774,7 +878,10 @@ describe("task-state-effect-retry-exhaustion", () => {
       externalFailureReport(admission, new GitProviderError("private", 403, "forbidden")),
       { now: NOW },
     );
-    await db.update(projects).set({ forgeRepoId: "456" }).where(eq(projects.id, fixture.projectId));
+    await db
+      .update(projectGitRemotes)
+      .set({ forgeRepoId: "456" })
+      .where(eq(projectGitRemotes.projectId, fixture.projectId));
     await db
       .update(taskEffects)
       .set({ leaseExpiresAt: at(-1) })
@@ -834,11 +941,13 @@ describe("task-state-effect-retry-exhaustion", () => {
         state: "dead",
         retryLastError: "external_cause_blocked",
       });
+      await discoverBlock(sibling, NOW);
       expect(await row(sibling.id)).toMatchObject({
         state: "dead",
         retryLastError: "external_cause_blocked",
       });
       const fresh = await add();
+      await discoverBlock(fresh, NOW);
       expect(await claimEffects(db, { effectIds: [fresh.id], limit: 1, now: NOW })).toEqual([]);
       expect((await row(fresh.id)).state).toBe("dead");
       const links = await db.select().from(externalFailureBlockedWork);
@@ -900,6 +1009,8 @@ describe("task-state-effect-retry-exhaustion", () => {
     expect(
       await db.transaction((tx) => prepareExternalEffectAdmission(tx, later, at(RETRY_GIVE_UP_MS))),
     ).toMatchObject({ blocked: true });
+    await discoverBlock(later, at(RETRY_GIVE_UP_MS));
+    await discoverBlock(await row(effect.id), at(RETRY_GIVE_UP_MS));
     expect((await row(later.id)).state).toBe("dead");
     expect((await row(effect.id)).state).toBe("dead");
   });
@@ -1069,23 +1180,30 @@ describe("task-state-effect-retry-exhaustion", () => {
   });
 
   it("retains the innermost failure operation only within its effect attempt", async () => {
-    const { add } = await seedProviderEffect("result_member_merge");
+    const { add } = await seedProviderEffect("base_branch_provision");
     const effect = await add(true);
+    const key = must(await prepareExternalEffectAdmission(db, effect, NOW), "operation key").key;
     const error = new GitProviderError("private", 403, "forbidden");
     await withExternalEffect(db, effect, async () => {
-      const merge = must(await effectExternalFailure(error, "mergePullRequest"), "merge report");
-      const outer = await effectExternalFailure(error, "getPullRequest");
-      expect(merge.admission.key.workKind).toBe("forge_merge:mergePullRequest");
+      await prepareEffectExternalOperation("pushBranch", key.credentialKey, undefined, {
+        recordedKey: true,
+      });
+      const merge = must(await effectExternalFailure(error, "pushBranch"), "merge report");
+      const outer = await effectExternalFailure(error, "checkBranch");
+      expect(merge.admission.key.workKind).toBe("forge_branch_write:pushBranch");
       expect(outer).toBe(merge);
     });
     await withExternalEffect(db, effect, async () => {
-      const next = must(await effectExternalFailure(error, "getPullRequest"), "next report");
-      expect(next.admission.key.workKind).toBe("forge_merge:getPullRequest");
+      await prepareEffectExternalOperation("checkBranch", key.credentialKey, undefined, {
+        recordedKey: true,
+      });
+      const next = must(await effectExternalFailure(error, "checkBranch"), "next report");
+      expect(next.admission.key.workKind).toBe("forge_branch_write:checkBranch");
     });
   });
 
   it("keeps exact-operation success isolated and revives only same-cycle linked effects", async () => {
-    const { add } = await seedProviderEffect("base_branch_provision");
+    const { add, selectPush } = await seedProviderEffect("base_branch_provision");
     const effect = await add(true);
     const admission = must(
       await db.transaction((tx) => prepareExternalEffectAdmission(tx, effect, NOW)),
@@ -1105,12 +1223,21 @@ describe("task-state-effect-retry-exhaustion", () => {
       externalFailureReport(push, new GitProviderError("private", 503, "transient")),
       { now: NOW },
     );
+    const task = must(
+      (await db.select().from(tasks).where(eq(tasks.id, effect.taskId)))[0],
+      "goal",
+    );
+    const selected = await readTaskRepositoryIdentity(db, task);
+    const { credential } = await prepareRemoteCredential(db, selected.ref, "push");
     await withExternalEffect(db, effect, () =>
-      runEffectExternalOperation("checkBranch", null, () => Promise.resolve({ exists: true })),
+      runEffectExternalOperation("checkBranch", credential, () =>
+        Promise.resolve({ exists: true }),
+      ),
     );
     const causes = await db.select().from(externalFailureCauses);
     expect(causes.find((cause) => cause.workKind === checkKey.workKind)?.firstFailedAt).toBeNull();
     expect(causes.find((cause) => cause.workKind === pushKey.workKind)?.firstFailedAt).toEqual(NOW);
+    selectPush();
     const valid = await add();
     const stale = await add();
     await db
@@ -1119,6 +1246,8 @@ describe("task-state-effect-retry-exhaustion", () => {
       .where(eq(taskEffects.id, stale.id));
     const blocked = await externalCauseGate(db, pushKey, { now: at(RETRY_GIVE_UP_MS) });
     expect(blocked.blocked).toBe(true);
+    await discoverBlock(valid, at(RETRY_GIVE_UP_MS));
+    await discoverBlock(stale, at(RETRY_GIVE_UP_MS));
     expect((await row(valid.id)).state).toBe("dead");
     await clearExternalFailureCauses(
       db,

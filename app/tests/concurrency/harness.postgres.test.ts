@@ -24,6 +24,7 @@ import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { sql } from "drizzle-orm";
 import { MemoryWorkBudget } from "@/server/scheduler/memory-work-budget";
 import { createServer, type Socket } from "node:net";
+import { attachFixtureRepository, DEFAULT_FIXTURE_REPOSITORY } from "../helpers/fixtures";
 import { expectRowLockWait, nowaitProbe } from "../helpers/postgres-lock-probes";
 import { Client, Pool } from "pg";
 import {
@@ -77,6 +78,11 @@ describePostgres("real-Postgres concurrency harness", () => {
     env = await createPostgresTestEnv({ label: "harness", schema: { kind: "app" } });
     const seeder = await env.session("seeder");
     await seeder.query(SEED);
+    await attachFixtureRepository(
+      seeder.db,
+      { accountId: "acct", projectId: "project" },
+      DEFAULT_FIXTURE_REPOSITORY,
+    );
     for (const [id, number, title] of [
       ["task-1", 1, "One"],
       ["task-2", 2, "Two"],

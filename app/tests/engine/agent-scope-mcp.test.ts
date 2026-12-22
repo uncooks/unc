@@ -1,3 +1,9 @@
+import { sessionAuthority } from "@/server/runtime/session-authority";
+import {
+  buildExecutionSpawnGitConfig,
+  resolveStoredAgentExecutionTarget,
+} from "@/server/engine/agent-execution-repo";
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
 import { MCP_STDIO_CAPABILITY, SPAWN_CONTINUE_INPUT_CAPABILITY } from "@/server/runtime/protocol";
 import { seedProjectGitToken, seedMcpSecrets, sealTestSecret } from "../helpers/secrets";
@@ -91,10 +97,12 @@ async function linkedProject(
     id,
     accountId,
     slug,
-    repoUrl: `https://x/${slug}`,
-    defaultBranch: "main",
-    gitProvider: "github",
   });
+  await attachFixtureRepository(
+    db,
+    { accountId: accountId, projectId: id },
+    { repoUrl: `https://github.com/x/${slug}`, defaultBranch: "main", forgeRepoId: "123" },
+  );
   await seedProjectGitToken(db, { accountId, projectId: id, plaintext: "t" });
   if (opts?.link !== false) {
     await db.insert(projectLinks).values({
@@ -143,14 +151,8 @@ async function setExecutionRepo(
   await db
     .update(agents)
     .set({
-      executionRepo: {
-        kind: "git",
-        projectId,
-        repoUrl: "https://x/repo",
-        defaultBranch: "main",
-        gitProvider: "github",
-        readOnly,
-      },
+      executionRepo: (await (readOnly ? scopedExecutionTarget : hostExecutionTarget)(db, projectId))
+        .snapshot,
       executionProjectId: projectId,
     })
     .where(eq(agents.id, agentId));
@@ -429,12 +431,29 @@ describe("the spawn command itself", () => {
     await db.update(runtimes).set({ capabilities }).where(eq(runtimes.id, runtimeId));
     // A continue rides only on an owned spawn attempt.
     const spawnIncarnationId = crypto.randomUUID();
-    if (continueInput)
-      await db
-        .update(agents)
-        .set({ runtimeId, turnIncarnationId: spawnIncarnationId, pid: null })
-        .where(eq(agents.id, s.coordinator.id));
+    await db
+      .update(agents)
+      .set({ runtimeId, turnIncarnationId: spawnIncarnationId, pid: null })
+      .where(eq(agents.id, s.coordinator.id));
+    const [agent] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+    if (!agent) throw new Error("Missing coordinator");
+    const session = await connectTestRuntime(db, runtimeId);
+    const gitConfig = agent.executionRepo
+      ? await buildExecutionSpawnGitConfig(db, await resolveStoredAgentExecutionTarget(db, agent), {
+          worktree: (repo) => ({
+            type: "Branch",
+            parentBranch: repo.defaultBranch,
+            branch: agent.branchName,
+          }),
+          user: undefined,
+          actor: { userId: s.userId },
+          wireName: agent.wireName,
+        })
+      : null;
     await executeSpawnWorker({
+      gitConfig,
+      spawnIncarnationId,
+      authority: sessionAuthority(runtimeId, session.connectionId, session.activeConnectionSeq),
       db,
       coordinatorRuntimeId: runtimeId,
       workerAgentId: s.coordinator.id,

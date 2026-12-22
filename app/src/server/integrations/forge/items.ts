@@ -1,20 +1,25 @@
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import type { ChannelSpec, ForgeItemIntent } from "@/server/db/json-types";
-import { projects } from "@/server/db/schema";
-import { connectionProjectSelection } from "@/server/engine/repo";
-import { FrozenForgeAuthorityStaleError, GitProviderError } from "@/server/git/errors";
-import type { ConnectionProjectInput } from "@/server/git/connection";
-import { createForgeRuntimeProvider } from "@/server/git/provider";
+import { projectGitRemotes, tasks } from "@/server/db/schema";
+import { GitProviderError } from "@/server/git/errors";
+import { createRemoteProvider } from "@/server/git/remote-credentials";
+import { CoverageChangedError } from "@/server/git/coverage-changed-error";
+import { effectiveGitRepoUrl } from "@/server/git/repo-url";
 import { assertCanonicalRepoPath, canonicalRepoUrl } from "@/server/git/repo-url";
 import { RuntimeRequiredError } from "@/server/git/runtime-required";
 import { channelLogicalKey } from "../routing/channel-identity";
-import { freezeForgeProjectConnection, revalidateForgeConnection } from "./authority";
+import {
+  forgeRemoteRef,
+  prepareForgeRemoteAuthority,
+  revalidateForgeRemoteAuthority,
+} from "./remote-authority";
 import {
   forgeConnectionKey,
   forgeLogicalCoordinates,
   type ForgeCoordinates,
-  type ForgeFrozenAuthority,
+  type ForgeRoutingAuthority,
+  type ForgeRemoteAuthority,
   type ForgeProvider,
   type ForgeRuntimeOperations,
   type ForgeTarget,
@@ -25,7 +30,10 @@ export interface ForgeItemRef {
   number: number;
 }
 type ListInput = ForgeRuntimeOperations["listForgeItems"]["input"];
-type ItemProject = Pick<ConnectionProjectInput, "gitProvider" | "repoUrl">;
+interface ItemProject {
+  gitProvider: ForgeProvider | null;
+  repoUrl: string | null;
+}
 
 /** Callers authorize the actor against the project before any provider I/O. */
 export interface ForgeItemsContext {
@@ -99,7 +107,7 @@ export function parseForgeItemRef(project: ItemProject, input: string): ForgeIte
   return null;
 }
 
-export function forgeItemLinks(frozen: ForgeFrozenAuthority, target: ForgeItemRef) {
+export function forgeItemLinks(frozen: ForgeRoutingAuthority, target: ForgeItemRef) {
   const { targetKind, number } = target;
   const kind = targetKind === "issue" ? "issue" : frozen.provider === "github" ? "pr" : "mr";
   const repo = repositoryUrl(frozen.repository.url);
@@ -110,8 +118,8 @@ export function forgeItemLinks(frozen: ForgeFrozenAuthority, target: ForgeItemRe
 }
 
 /** Canonical attachment identity, independent of forge-authored display fields. */
-export function forgeItemChannel(frozen: ForgeFrozenAuthority, target: ForgeItemRef) {
-  const coordinates: ForgeCoordinates = {
+export function forgeItemChannel(frozen: ForgeRoutingAuthority, target: ForgeItemRef) {
+  const coordinates = {
     connectionKey: forgeConnectionKey(frozen.provider, frozen.config),
     host: frozen.repository.host,
     repoId: frozen.repository.id,
@@ -120,7 +128,7 @@ export function forgeItemChannel(frozen: ForgeFrozenAuthority, target: ForgeItem
     authority: frozen,
     number: target.number,
     confidential: false,
-  };
+  } satisfies Omit<ForgeCoordinates, "authority"> & { authority: ForgeRoutingAuthority };
   const channel = {
     provider: frozen.provider,
     kind: target.targetKind === "issue" ? "issue_comment" : "pr_comment",
@@ -135,35 +143,55 @@ async function projectConnection(
   ctx: ForgeItemsContext,
   missing: "forge_not_connected" | "channel_attachment_target_changed" = "forge_not_connected",
 ) {
-  const [project] = await ctx.db
-    .select(connectionProjectSelection())
-    .from(projects)
-    .where(eq(projects.id, ctx.projectId));
-  const frozen = project && (await freezeForgeProjectConnection(ctx.db, project));
-  if (!project || !frozen) throw new ForgeItemsError(missing);
-  return { project, frozen };
+  const query = ctx.db
+    .select({
+      accountId: projectGitRemotes.accountId,
+      projectId: projectGitRemotes.projectId,
+      remoteId: projectGitRemotes.id,
+    })
+    .from(projectGitRemotes);
+  const scope = and(
+    eq(projectGitRemotes.projectId, ctx.projectId),
+    eq(projectGitRemotes.state, "attached"),
+  );
+  const [ref] = ctx.taskId
+    ? await query
+        .innerJoin(
+          tasks,
+          and(
+            eq(tasks.id, ctx.taskId),
+            eq(tasks.projectId, projectGitRemotes.projectId),
+            eq(tasks.remoteId, projectGitRemotes.id),
+          ),
+        )
+        .where(scope)
+        .limit(1)
+    : await query.where(and(scope, eq(projectGitRemotes.isDefault, true))).limit(1);
+  const frozen = ref && (await prepareForgeRemoteAuthority(ctx.db, ref));
+  if (!frozen) throw new ForgeItemsError(missing);
+  return {
+    project: { gitProvider: frozen.provider, repoUrl: effectiveGitRepoUrl(frozen.repository.url) },
+    frozen,
+  };
 }
 
 async function runAgainstFrozen<T>(
   ctx: ForgeItemsContext,
-  frozen: ForgeFrozenAuthority,
-  fn: (provider: ReturnType<typeof createForgeRuntimeProvider>) => Promise<T>,
+  frozen: ForgeRemoteAuthority,
+  fn: (provider: Awaited<ReturnType<typeof createRemoteProvider>>) => Promise<T>,
 ): Promise<T> {
-  const client = createForgeRuntimeProvider(ctx.db, frozen, {
-    projectId: ctx.projectId,
-    taskId: ctx.taskId,
-    signal: ctx.signal,
-  });
   try {
+    const client = await createRemoteProvider(ctx.db, forgeRemoteRef(frozen), frozen.anchor, {
+      signal: ctx.signal,
+      branchIndependent: true,
+    });
     const result = await fn(client);
-    const valid = await ctx.db.transaction((tx) =>
-      revalidateForgeConnection(tx, frozen, ctx.projectId),
-    );
-    if (!valid) throw new ForgeItemsError("forge_connection_changed");
+    if (!(await revalidateForgeRemoteAuthority(ctx.db, frozen)))
+      throw new ForgeItemsError("forge_connection_changed");
     return result;
   } catch (error) {
     if (error instanceof RuntimeRequiredError) throw new ForgeItemsError("forge_not_connected");
-    if (error instanceof FrozenForgeAuthorityStaleError)
+    if (error instanceof CoverageChangedError)
       throw new ForgeItemsError("forge_connection_changed");
     if (
       error instanceof GitProviderError &&

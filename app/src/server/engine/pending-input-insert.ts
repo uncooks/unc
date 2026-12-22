@@ -6,7 +6,11 @@ import {
   type PendingInputReservation,
 } from "./pending-input-drain-lanes";
 import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
-import { assertChatRoutingActive, chatRoutingContext } from "@/server/engine/chat-routing-context";
+import {
+  assertChatRoutingActive,
+  chatRoutingContext,
+  holdsChatRoutingTaskLock,
+} from "@/server/engine/chat-routing-context";
 import { markChannelStatusDirty } from "@/server/integrations/outbound/status-snapshot";
 /**
  * The one writer of `pending_agent_inputs`.
@@ -185,6 +189,8 @@ export interface InsertPendingAgentInputOptions {
   reserveForOwner?: boolean;
   /** Owner context of the caller's transaction: held task / agent / repair facts. */
   owners?: OwnerContext;
+  /** Exact task lock for ordinary chat routing; not a source of task or agent facts. */
+  routingTaskLock?: OwnerContext;
 }
 
 export interface InsertedPendingAgentInput {
@@ -275,7 +281,7 @@ export async function insertPendingAgentInput(
   transcript: PendingInputTranscript,
   opts: InsertPendingAgentInputOptions = {},
 ): Promise<InsertedPendingAgentInput> {
-  await assertChatRoutingActive(tx, values.taskId);
+  await assertChatRoutingActive(tx, values.taskId, opts.routingTaskLock);
   const context = chatRoutingContext.getStore();
   const chatOrigin =
     values.chatOrigin ?? (context?.taskId === values.taskId ? context.origin : undefined);
@@ -305,7 +311,10 @@ export async function insertPendingAgentInput(
 
   const owners = opts.owners;
   // Match stop dispatch lock order before the input foreign key takes KEY SHARE.
-  if (!owners?.held(tx, "task", values.taskId, { lock: "no_key_update", fields: ["id"] }))
+  if (
+    !holdsChatRoutingTaskLock(tx, values.taskId, opts.routingTaskLock) &&
+    !owners?.held(tx, "task", values.taskId, { lock: "no_key_update", fields: ["id"] })
+  )
     await tx
       .select({ id: tasks.id })
       .from(tasks)

@@ -1,3 +1,17 @@
+import { projectAccessSql } from "@/server/db/normal-work-authority";
+import {
+  readTaskBinding,
+  remoteIdentityColumns,
+  taskPinColumns,
+} from "@/server/git/task-repository-metadata";
+import { executionGitRepository } from "@/server/git/verified-repository-owner";
+import {
+  pinnedRepository,
+  pinnedRepositoryMatchesSnapshot,
+  TaskRepositoryUnavailable,
+} from "@/server/git/task-repository";
+import { GitProviderError } from "@/server/git/errors";
+import { taskRepositoryMode } from "@/server/git/task-repository";
 import {
   mcpListCollabChildren,
   mcpCollabFindingDecision,
@@ -33,8 +47,6 @@ import {
 } from "@/server/engine/messages/untrusted-input";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 
-import { projectRepoSelection } from "@/server/engine/repo";
-
 import { publishPostCommitTaskMutation } from "@/server/engine/user-signals";
 
 import { presentedAgentState } from "@/server/engine/idle-agent-rest";
@@ -56,6 +68,8 @@ import type { AppDb } from "@/server/db/client";
 import {
   agents,
   projects,
+  projectLinks,
+  projectGitRemotes as remotes,
   taskStates,
   tasks,
   workflows,
@@ -111,8 +125,6 @@ import {
 
 import { loadAgentRoleDescription } from "@/server/mcp/session";
 
-import { codeDeliverableNotReady, defaultTaskDeliverable } from "@/server/engine/repo";
-
 import { taskCreationPolicy } from "@/lib/task-policy";
 
 import { allocateProjectOwnedSerial, lockProjectInsertFence } from "@/server/engine/serials";
@@ -124,6 +136,7 @@ import {
 
 import {
   createTaskWithLifecycle,
+  withInferredProductReplay,
   DuplicateCreateClaim,
   recoverTaskCreateClaim,
   type CreateTaskWithLifecycleInput,
@@ -557,14 +570,92 @@ export function registerCoordinatorTools(
         // the immutable execution snapshot and link-validated at session
         // resolve — no second derivation, no throw, no write.
         const ownerProjectId = session.scopeProjectId ?? session.projectId;
-        const rows = await db
-          .select(projectRepoSelection())
-          .from(projects)
-          .where(eq(projects.id, ownerProjectId))
-          .limit(1);
-        const p = rows[0];
-        if (!p) throw new McpToolError("project not found");
         const scoped = ownerProjectId !== session.projectId;
+        const p = await db.transaction(
+          async (tx) => {
+            const [row] = await tx
+              .select({ slug: projects.slug, task: taskPinColumns, snapshot: agents.executionRepo })
+              .from(tasks)
+              .innerJoin(agents, and(eq(agents.taskId, tasks.id), eq(agents.id, session.agentId)))
+              .innerJoin(
+                projects,
+                and(eq(projects.id, ownerProjectId), eq(projects.accountId, session.accountId)),
+              )
+              .where(
+                and(
+                  eq(tasks.id, session.taskId),
+                  eq(tasks.projectId, session.projectId),
+                  projectAccessSql(projects.id),
+                  projectAccessSql(tasks.projectId),
+                ),
+              );
+            if (!row) throw new McpToolError("project not found");
+            const { slug, task, snapshot } = row;
+            const empty = { slug, repoUrl: null, gitProvider: null, defaultBranch: null };
+            if (!scoped) {
+              const binding = await readTaskBinding(tx, task);
+              if (
+                binding.kind !== "pinned" ||
+                (snapshot && !pinnedRepositoryMatchesSnapshot(binding, snapshot))
+              )
+                return empty;
+              return {
+                slug,
+                repoUrl: binding.savedUrl,
+                gitProvider: binding.verifiedOwner.provider,
+                defaultBranch: binding.baseBranch,
+              };
+            }
+            const [link] = await tx
+              .select({ id: projectLinks.id })
+              .from(projectLinks)
+              .where(
+                and(
+                  eq(projectLinks.sourceProjectId, session.projectId),
+                  eq(projectLinks.targetProjectId, ownerProjectId),
+                  eq(projectLinks.accountId, session.accountId),
+                ),
+              );
+            if (!link) throw new McpToolError("project not found");
+            const owner = executionGitRepository(snapshot)?.verifiedOwner;
+            if (!owner || snapshot?.kind !== "git" || !snapshot.readOnly) return empty;
+            const [remote] = await tx
+              .select(remoteIdentityColumns)
+              .from(remotes)
+              .where(
+                and(
+                  eq(remotes.accountId, session.accountId),
+                  eq(remotes.projectId, ownerProjectId),
+                  eq(remotes.state, "attached"),
+                  eq(remotes.origin, owner.forgeOrigin),
+                  eq(remotes.gitProvider, owner.provider),
+                  eq(remotes.forgeRepoId, owner.repositoryId),
+                  isNull(remotes.repositoryConflictRevision),
+                ),
+              );
+            if (!remote) return empty;
+            try {
+              if (
+                !pinnedRepositoryMatchesSnapshot(
+                  pinnedRepository(remote, snapshot.defaultBranch),
+                  snapshot,
+                )
+              )
+                return empty;
+            } catch (error) {
+              if (error instanceof TaskRepositoryUnavailable || error instanceof GitProviderError)
+                return empty;
+              throw error;
+            }
+            return {
+              slug,
+              repoUrl: remote.repoUrl,
+              gitProvider: remote.gitProvider,
+              defaultBranch: snapshot.defaultBranch,
+            };
+          },
+          { isolationLevel: "repeatable read", accessMode: "read only" },
+        );
         return {
           // Identity stays the HOST's: every other tool this agent calls —
           // tasks, todos, memory writes — is host-owned, so an id/slug naming
@@ -776,7 +867,7 @@ export function registerCoordinatorTools(
             if (!parent?.createdBy) throw new McpToolError("task not found");
 
             const projectRows = await db
-              .select(projectRepoSelection())
+              .select()
               .from(projects)
               .where(eq(projects.id, session.projectId))
               .limit(1);
@@ -841,9 +932,9 @@ export function registerCoordinatorTools(
                 let artifactReservation:
                   | Awaited<ReturnType<typeof reserveArtifactInsert>>
                   | undefined;
-                const deliverable = kind === "collab" ? "answer" : defaultTaskDeliverable(project);
-                const notReady = await codeDeliverableNotReady(tx, project, deliverable);
-                if (notReady) throw new McpToolError(notReady.message);
+                const mode = await taskRepositoryMode(tx, session.projectId);
+                const deliverable =
+                  kind === "collab" ? "answer" : mode === "attached" ? "code" : "answer";
                 const num = await allocateProjectOwnedSerial(tx, session.projectId, "task");
                 newNumber = num;
                 const creationPolicy = taskCreationPolicy({
@@ -857,7 +948,7 @@ export function registerCoordinatorTools(
                   currentEffort: "off",
                   workflowId: resolvedWorkflowId,
                 });
-                createRequest = {
+                createRequest = withInferredProductReplay({
                   task: withTaskExecutionPolicy({
                     id,
                     projectId: session.projectId,
@@ -908,7 +999,7 @@ export function registerCoordinatorTools(
                     return null;
                   },
                   resultInvalidationPostcommit,
-                };
+                });
                 taskId = await createTaskWithLifecycle(tx, createRequest);
                 // The prelock holds every candidate owner, so a closing owner
                 // either committed first (refuse here) or waits for this draft.
@@ -1063,7 +1154,6 @@ export function registerCoordinatorTools(
             // scoped to brief-created tasks.
             requireSetup: false,
             requireBrief: true,
-            projectSupportsDeliverable: () => true,
           },
           {
             beforeCommit: async (tx) => {
@@ -1279,7 +1369,6 @@ export function registerCoordinatorTools(
             content: input.content,
             brief: input.brief,
             requireSetup: true,
-            projectSupportsDeliverable: () => true,
           },
           {
             beforeCommit: async (tx) => {

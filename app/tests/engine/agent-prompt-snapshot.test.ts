@@ -1,3 +1,8 @@
+import * as runtimeCommands from "@/server/runtime/commands";
+import { checkedSpyOn, acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
+import { createTestRuntime, connectTestRuntime } from "../helpers/runtime-fixtures";
+import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { loadAgentManagerAuthority } from "@/server/engine/manager-authority";
 import { seedProjectGitToken } from "../helpers/secrets";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -27,7 +32,7 @@ import {
   loadAgentAudience,
 } from "@/server/engine/agent-rule-prompts";
 import { buildCoordinatorInitialPrompt } from "@/server/engine/lifecycle";
-import { cleanupTaskWorktrees } from "@/server/engine/worktree-cleanup";
+import { cleanupTaskWorktreeEffect } from "@/server/engine/worktree-cleanup";
 import { createTestDatabase, destroyTestDatabase, observeTestDatabase } from "../helpers/db";
 import { hostExecutionTarget, scaffoldTask, scopedExecutionTarget } from "../helpers/fixtures";
 import type { TestDb } from "../helpers/db";
@@ -164,8 +169,12 @@ describe("agent prompt snapshots", () => {
       id: targetId,
       accountId: s.accountId,
       slug: "scope-target",
-      repoUrl: "https://github.com/o/scope-target",
     });
+    await attachFixtureRepository(
+      db,
+      { accountId: s.accountId, projectId: targetId },
+      { repoUrl: "https://github.com/o/scope-target", defaultBranch: "main", forgeRepoId: "123" },
+    );
     const opts = {
       hostProjectId: s.projectId,
       accountId: s.accountId,
@@ -255,7 +264,8 @@ describe("agent prompt snapshots", () => {
 
   it("keeps forge browsing guidance in an established session snapshot, but rechecks the connection for a new launch", async () => {
     const s = await scaffoldTask(db, { withWorker: false });
-    await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
+    const remote = await defaultProjectRemote(db, s);
+    if (!remote) throw new Error("Missing fixture attachment");
     const agentConfig = { type: "claude" as const, model: "opus" };
     const renderPrompt = async () =>
       buildCoordinatorInitialPrompt(db, {
@@ -280,7 +290,7 @@ describe("agent prompt snapshots", () => {
       .update(agents)
       .set({ sessionId: "established-forge-session" })
       .where(eq(agents.id, s.coordinator.id));
-    await db.update(projects).set({ forgeRepoId: null }).where(eq(projects.id, s.projectId));
+    await db.transaction((tx) => retireProjectRemote(tx, remote, "retiring"));
     expect((await launch()).initialPrompt).toBe(first.initialPrompt);
     await db.update(agents).set({ sessionId: null }).where(eq(agents.id, s.coordinator.id));
     expect((await launch()).initialPrompt).not.toContain(browse);
@@ -485,10 +495,18 @@ describe("agent prompt snapshots", () => {
   });
 
   it("clears the full snapshot triad when provider sessions are purged", async () => {
-    const s = await scaffoldTask(db, { withWorker: false });
+    const s = await scaffoldTask(db, { freezeGitExecution: true, withWorker: false });
+    const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+    await connectTestRuntime(db, runtimeId);
+    const incarnation = crypto.randomUUID();
+    const send = checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(
+      acceptRuntimeCommand,
+    );
     await db
       .update(agents)
       .set({
+        runtimeId,
+        turnIncarnationId: incarnation,
         sessionId: "purged-session",
         sessionProvisional: true,
         promptSnapshot: "purged-prompt",
@@ -500,7 +518,20 @@ describe("agent prompt snapshots", () => {
       })
       .where(eq(agents.id, s.coordinator.id));
 
-    await cleanupTaskWorktrees(db, s.taskId, "https://github.com/o/r", { purgeSessions: true });
+    try {
+      await cleanupTaskWorktreeEffect(db, {
+        taskId: s.taskId,
+        agentId: s.coordinator.id,
+        effectId: ulid(),
+        worktreePath: "/w1",
+        runtimeId,
+        spawnIncarnationId: incarnation,
+        executionGeneration: 0,
+        purgeSessions: true,
+      });
+    } finally {
+      send.mockRestore();
+    }
     const row = (await db.select().from(agents).where(eq(agents.id, s.coordinator.id)).limit(1))[0];
     expect(row?.sessionId).toBeNull();
     expect(row?.sessionProvisional).toBe(false);
@@ -539,10 +570,16 @@ describe("agent prompt snapshots", () => {
       id: projectedId,
       accountId: s.accountId,
       slug: "policy-projected",
-      repoUrl: "https://github.com/o/policy-projected",
-      defaultBranch: "main",
-      gitProvider: "github",
     });
+    await attachFixtureRepository(
+      db,
+      { accountId: s.accountId, projectId: projectedId },
+      {
+        repoUrl: "https://github.com/o/policy-projected",
+        defaultBranch: "main",
+        forgeRepoId: "123",
+      },
+    );
     await seedProjectGitToken(db, {
       accountId: s.accountId,
       projectId: projectedId,
@@ -719,10 +756,12 @@ describe("project rule prompt integration", () => {
       id: projectedId,
       accountId: s.accountId,
       slug: "projected",
-      repoUrl: "https://github.com/o/projected",
-      defaultBranch: "main",
-      gitProvider: "github",
     });
+    await attachFixtureRepository(
+      db,
+      { accountId: s.accountId, projectId: projectedId },
+      { repoUrl: "https://github.com/o/projected", defaultBranch: "main", forgeRepoId: "123" },
+    );
     await seedProjectGitToken(db, {
       accountId: s.accountId,
       projectId: projectedId,

@@ -1,4 +1,3 @@
-import { sealForAccount } from "./helpers/sealed-secrets";
 import { test, expect, type Locator, type Page, type Request } from "@playwright/test";
 import { GENERAL_DOCUMENT_KIND_NAME } from "@/lib/document-markdown";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
@@ -105,15 +104,17 @@ test.describe("Sidebar global search + N-done collapse", () => {
     slugPrefix: string,
   ): Promise<{ projectId: string; slug: string; workflowId: string; coordinatorRoleId: string }> {
     const unique = uniqueSuffix();
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.e2e.seedRepositoryProject.mutate({
       accountId: seed.organizationId,
       slug: `${slugPrefix}-${unique}`,
-      repoUrl: "https://github.com/torvalds/linux",
-      defaultBranch: "master",
-      gitProvider: "github",
-      gitToken: await sealForAccount(client, seed.organizationId, "test-placeholder-token"),
+      repo: {
+        repoUrl: "https://github.com/torvalds/linux",
+        defaultBranch: "master",
+        gitProvider: "github",
+        forgeRepoId: "1",
+        gitToken: "test-placeholder-token",
+      },
     });
-    if (!project) throw new Error("Failed to create project");
 
     const coordinator = await client.role.create.mutate({
       projectId: project.id,

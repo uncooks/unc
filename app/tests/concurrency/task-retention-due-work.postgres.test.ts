@@ -1,3 +1,11 @@
+import * as executionRepo from "@/server/engine/agent-execution-repo";
+import { createTestRuntime } from "../helpers/runtime-fixtures";
+import {
+  claimGitPushDeadlines,
+  runClaimedGitPushDeadline,
+  settleGitPush,
+} from "@/server/engine/git-push-requests";
+import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import {
   applyTaskRefAttachmentsInTransaction,
   discoverTaskRefAttachmentsInTransaction,
@@ -87,6 +95,7 @@ import {
   artifacts,
   pendingAgentInputs,
   taskEffects,
+  gitPushRequests,
   taskAttachments,
   taskRetentionClaims,
   taskRetentionBlockedWitnesses,
@@ -842,6 +851,177 @@ describePostgres("task-owned retention concurrency", () => {
     });
     return id;
   }
+
+  it.each([true, false])(
+    "drives only the surviving linked execution before deleting its repository (closed=%s)",
+    async (closed) => {
+      const target = await seedArchivedRetentionTask(seed.db);
+      const { userId, accountId } = target;
+      const host = await scaffoldTask(seed.db, {
+        accountId,
+        userId,
+        withWorker: true,
+        ...(closed ? { taskStatus: "completed" as const } : {}),
+      });
+      const { runtimeId } = await createTestRuntime(seed.db, { accountId });
+      const id = host.coordinator.id;
+      await seed.db
+        .update(agents)
+        .set({
+          runtimeId,
+          turnIncarnationId: crypto.randomUUID(),
+          executionProjectId: target.projectId,
+          executionGeneration: 3,
+          executionRepo: {
+            kind: "git",
+            gitProvider: "github",
+            repoUrl: "https://github.com/o/r",
+            defaultBranch: "main",
+            projectId: target.projectId,
+            readOnly: true,
+          },
+          worktreePath: "/linked",
+        })
+        .where(eq(agents.id, id));
+      const other = () =>
+        seed.db
+          .select()
+          .from(agents)
+          .where(eq(agents.id, must(host.worker, "worker").id));
+      const before = await other();
+      const remove = () =>
+        createRepositoryDeletion(seed.db).remove({
+          target: { kind: "project", accountId, projectId: target.projectId },
+          actorUserId: userId,
+          forceAbandonSlackCanvases: false,
+          forceAbandonSlackTokens: false,
+        });
+      const stops = () =>
+        seed.db
+          .select()
+          .from(taskEffects)
+          .where(
+            and(eq(taskEffects.taskId, host.taskId), eq(taskEffects.effectKind, "runtime_stop")),
+          );
+      const ensure = executionRepo.ensureExecutionInvalidationTeardown;
+      using stale = vi
+        .spyOn(executionRepo, "ensureExecutionInvalidationTeardown")
+        .mockImplementationOnce(async (...args) => {
+          await seed.query("update hard_deletion_requests set claim_until=to_timestamp(1)");
+          return ensure(...args);
+        });
+      expect(await remove()).toMatchObject({ status: "deleting" });
+      expect(stale).toHaveBeenCalledOnce();
+      expect(await stops()).toHaveLength(0);
+      expect(await seed.db.select().from(agents).where(eq(agents.id, id))).toMatchObject([
+        { executionGeneration: 3 },
+      ]);
+      await seed.query(
+        "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
+      );
+      expect(await remove()).toMatchObject({ status: "deleting" });
+      const [stop] = await stops();
+      expect(stop).toMatchObject({
+        agentId: String(id),
+        executionGeneration: 3,
+        payload: { executionInvalidationCleanup: { worktreePath: "/linked" } },
+      });
+      await seed.db
+        .update(taskEffects)
+        .set({ state: "succeeded" })
+        .where(eq(taskEffects.id, must(stop, "stop").id));
+      await seed.query(
+        "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
+      );
+      expect(await remove()).toEqual({ status: "deleted" });
+      expect(await stops()).toHaveLength(1);
+      expect(await other()).toEqual(before);
+      expect(await seed.db.$count(tasks, eq(tasks.id, host.taskId))).toBe(1);
+    },
+  );
+
+  async function latePush(s: ScaffoldResult, mode = "SSH") {
+    await seed.query(
+      `insert into git_push_requests(id,task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,default_branch,branch,origin,timeout_seconds,deadline_at,completed_at,state,failure_cause,send_attempts)
+    select 'late',id,project_id,'runtime',1,'git@github.com:org/repo','github','main','work',$2,60,now(),now(),'failed','runtime_no_report',1 from tasks where id=$1`,
+      [s.taskId, mode === "SSH" ? "ssh" : "manual"],
+    );
+    const report = (branch: string) =>
+      settleGitPush(seed.db, {
+        pushId: "late",
+        runtimeId: "runtime",
+        authenticatedReport: { branch, receiptReplay: true },
+        outcome: mode.endsWith("failure")
+          ? { state: "failed", error: "rejected" }
+          : { state: "succeeded", headSha: "a".repeat(40) },
+      });
+    expect(await report("wrong")).toMatchObject({ settled: false });
+    return async () => {
+      expect(await report("work")).toMatchObject({ settled: true });
+      expect(await report("work")).toMatchObject({ settled: false });
+    };
+  }
+  it.each(["SSH", "scalar failure", "scalar success"])(
+    "resumes a project cascade only after an exact late %s report",
+    async (mode) => {
+      const s = await seedArchivedRetentionTask(seed.db);
+      const settle = await latePush(s, mode);
+      if (mode !== "SSH")
+        await seed.query("update git_push_requests set link_change_pending=true where id='late'");
+      const input = {
+        target: { kind: "project" as const, accountId: s.accountId, projectId: s.projectId },
+        actorUserId: s.userId,
+        forceAbandonSlackCanvases: false,
+        forceAbandonSlackTokens: false,
+      };
+      expect(await createRepositoryDeletion(seed.db).remove(input)).toMatchObject({
+        status: "deleting",
+      });
+      expect(
+        await env.readCommitted("select id from git_push_requests where id='late'"),
+      ).toHaveLength(1);
+      await settle();
+      const restarted = createRepositoryDeletion(seed.db).job;
+      await seed.query(
+        "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
+      );
+      const item = must((await restarted.claim(seed.db, { limit: 1 }))[0], "reclaimed deletion");
+      await restarted.run(item);
+      expect(
+        await env.readCommitted("select id from projects where id=$1", [s.projectId]),
+      ).toHaveLength(0);
+    },
+  );
+
+  it.each(["SSH", "scalar failure", "scalar success", "pinned failure"])(
+    "keeps a timed out %s dispatch until its report even without an effect owner",
+    async (mode) => {
+      const s = await seedArchivedRetentionTask(seed.db);
+      await armForTest(seed.db, taskDataRetentionColumns, s.taskId);
+      const claim = await claimRetention(seed.db, taskDataRetentionColumns, s.taskId);
+      const settle = await latePush(s, mode);
+      if (mode === "pinned failure")
+        await seed.query(
+          `update git_push_requests set credential_fence='{"checkout":{},"recoveredByPushId":null}' where id='late'`,
+        );
+      vi.spyOn(worktree, "cleanupTaskWorktrees").mockImplementation(
+        async (_db, _id, _repo, options) => {
+          await options?.beforeCleanup?.();
+        },
+      );
+      expect(await runTaskDataRetention(seed.db, claim, now)).toMatchObject({
+        retryable: "provider_receipt_work_pending",
+      });
+      expect(
+        await env.readCommitted("select id from git_push_requests where id='late'"),
+      ).toHaveLength(1);
+      await settle();
+      expect(await runTaskDataRetention(seed.db, claim, now)).toBeNull();
+      expect(await env.readCommitted("select id from tasks where id=$1", [s.taskId])).toHaveLength(
+        0,
+      );
+    },
+  );
 
   it("waits for the settled receipt lock then deletes receipts, agents and lifecycle events together", async () => {
     const s = await seedArchivedRetentionTask(seed.db),
@@ -1984,7 +2164,7 @@ describePostgres("task-owned retention concurrency", () => {
     return { goal, child };
   }
   /** Cleanup mock with two fenced steps per member and a hook after the first step. */
-  function steppedCleanup(between: () => Promise<void>) {
+  function steppedCleanup(between: () => Promise<void>, purge?: () => void) {
     let steps = 0,
       fired = false;
     vi.spyOn(worktree, "cleanupTaskWorktrees").mockImplementation(
@@ -1996,6 +2176,7 @@ describePostgres("task-owned retention concurrency", () => {
           await between();
         }
         await options?.beforeCleanup?.();
+        purge?.();
         steps += 1;
       },
     );
@@ -2070,6 +2251,40 @@ describePostgres("task-owned retention concurrency", () => {
     });
     expect((await runMember(goal)).outcome).toEqual({ retryable: "provider_receipt_work_pending" });
     expect(steps()).toBe(1);
+    expect(await seed.db.select().from(tasks)).toHaveLength(2);
+    expect(await seed.db.select().from(taskRetentionClaims)).toEqual([]);
+  });
+
+  it("stops the next cleanup send and purge when a push deadline leaves a clean witness", async () => {
+    const { goal, child } = await acceptedGoalGroup();
+    const writer = await env.session("push deadline between cleanup steps");
+    const purge = vi.fn();
+    const steps = steppedCleanup(async () => {
+      await writer.query(
+        `insert into git_push_requests
+           (id,task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,
+            default_branch,branch,origin,timeout_seconds,deadline_at,state,send_attempts)
+         values ('deadline',$1,$2,'runtime',$3,'git@github.com:org/repo','github',
+                 'main','work','ssh',60,$4,'running',1)`,
+        [child.taskId, child.projectId, child.coordinator.id, shifted(-DAY_MS)],
+      );
+      const [claim] = await claimGitPushDeadlines(writer.db, { limit: 1, now });
+      await runClaimedGitPushDeadline(writer.db, must(claim, "push deadline claim"));
+      expect(
+        await writer.db
+          .select({ failure: gitPushRequests.failureCause })
+          .from(gitPushRequests)
+          .where(eq(gitPushRequests.id, "deadline")),
+      ).toEqual([{ failure: "runtime_no_report" }]);
+      expect(
+        await writer.db
+          .select({ dirty: taskRetentionCleanupWitnesses.dirty })
+          .from(taskRetentionCleanupWitnesses),
+      ).toEqual([{ dirty: false }]);
+    }, purge);
+    expect((await runMember(goal)).outcome).toEqual({ retryable: "provider_receipt_work_pending" });
+    expect(steps()).toBe(1);
+    expect(purge).not.toHaveBeenCalled();
     expect(await seed.db.select().from(tasks)).toHaveLength(2);
     expect(await seed.db.select().from(taskRetentionClaims)).toEqual([]);
   });
@@ -2372,9 +2587,28 @@ describePostgres("task-owned retention concurrency", () => {
       expect(checks.filter((q) => q.sql.includes("WITH owner_lease AS MATERIALIZED"))).toHaveLength(
         gates,
       );
-      expect(checks.map((q) => q.sql).join("\n")).not.toMatch(
-        /task_attachments|task_results|result_attempts|task_states|provider_event_receipts|integration_outbox/,
+      const exactForgeState = /join task_states s on s\.task_id=t\.id\s+where t\.id=op\.task_id/;
+      const gateSql = checks.map((q) => q.sql.replace(exactForgeState, "")).join("\n");
+      expect(gateSql).not.toMatch(
+        /task_attachments|task_results|result_attempts|task_states|provider_event_receipts/,
       );
+      const outboxChecks = checks.filter((q) => q.sql.includes('"integration_outbox"'));
+      expect(outboxChecks).toHaveLength(gates);
+      for (const { sql, parameters } of outboxChecks) {
+        expect(sql).toContain("UPDATE tasks t SET task_data_retention_claim_until");
+        expect(sql.match(/\b(?:FROM|JOIN) "integration_outbox"/gi)).toHaveLength(1);
+        const scoped = must(
+          /SELECT 1 FROM "integration_outbox"\s+WHERE "integration_outbox"\."task_id" in \(([^)]+)\) AND/.exec(
+            sql,
+          )?.[1],
+          "exact unresolved remote send scope",
+        );
+        const ids = scoped
+          .split(",")
+          .map((placeholder) => parameters?.[Number(placeholder.trim().slice(1)) - 1]);
+        expect(new Set(ids)).toEqual(new Set(members.map(({ taskId }) => taskId)));
+        expect(sql).toContain("\"integration_outbox\".\"status\" in ('sending','unconfirmed')");
+      }
     } finally {
       trace.restore();
     }
@@ -2779,7 +3013,7 @@ describePostgres("task-owned retention concurrency", () => {
           );
           await tx
             .update(projects)
-            .set({ repoUrl: "https://example.test/aggregate-writer.git" })
+            .set({ nudgeOnMergeConflict: false })
             .where(eq(projects.id, f.task.projectId));
         });
         await writer.db

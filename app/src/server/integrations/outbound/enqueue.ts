@@ -1,3 +1,7 @@
+import { readSendAuthorityProof } from "../routing/registry";
+import { forgeReplyOperation, remoteCoordinates } from "./forge-lane";
+import { checkReplyAdmission } from "../forge/reply-authority";
+import { remoteRoutingEvidence } from "../forge/remote-routing";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { admitExternalOutboxEnqueue, outboxEnqueueObservationSql } from "./external-failure";
 import { isRegisteredNoticeCleanup, readOutboundNotice } from "./notice-kinds";
@@ -250,6 +254,27 @@ async function enqueue(tx: Tx, input: EnqueueOutboxInput, lifecycle: boolean): P
       .where(and(eq(taskChannels.id, subject.channelId), eq(taskChannels.taskId, subject.taskId)))
       .for("update");
     if (!task || !project || !channel) throw new OutboxError("channel_not_found");
+    if (input.actor.kind === "agent" && input.op === "post") checkReplyAdmission(tx, channel);
+    if (remoteCoordinates(channel.coordinates)) {
+      if (input.op === "result_card") {
+        if (
+          input.actor.kind !== "system" ||
+          !("op" in input.payload) ||
+          input.payload.op !== "result_card" ||
+          (input.payload.phase === "review"
+            ? lifecycle || !input.disclosure || channel.kind !== "pr_comment"
+            : !lifecycle || input.laneRole !== "terminal" || input.disclosure)
+        )
+          throw new OutboxError("unsupported_op");
+      } else if (
+        input.op !== "post" ||
+        input.actor.kind !== "agent" ||
+        input.payload.notice ||
+        input.payload.automaticResult ||
+        lifecycle
+      )
+        throw new OutboxError("unsupported_op");
+    }
     if (input.disclosure)
       await authorizeDisclosureEnqueue(tx, input.disclosure, task.id, channel.id, {
         op: input.op,
@@ -419,6 +444,8 @@ async function enqueue(tx: Tx, input: EnqueueOutboxInput, lifecycle: boolean): P
       })
       .returning(outboxProjection());
     if (!row) throw new OutboxError("outbox_failed");
+    if (remoteCoordinates(channel.coordinates) && !forgeReplyOperation(row))
+      throw new OutboxError("unsupported_op");
     wakeDueWorkJobs(["integration-outbox-dispatch"]);
     return row;
   }
@@ -689,6 +716,11 @@ async function enqueue(tx: Tx, input: EnqueueOutboxInput, lifecycle: boolean): P
       destination,
     );
     if (!proof || "refused" in proof) throw new OutboxError("destination_unauthorized");
+    // A projectless prompt gets its exact coordinates from the locked authority.
+    op.destination.coordinates = readSendAuthorityProof(
+      tx,
+      proof,
+    ).outboxRow.destination.coordinates;
     assertSendAuthorityProof(tx, destination, proof);
     const [saved] = await insertOutbox(tx)
       .values({ ...op, dueAt: dbNow(), createdAt: dbNow(), updatedAt: dbNow() })
@@ -779,11 +811,23 @@ async function enqueue(tx: Tx, input: EnqueueOutboxInput, lifecycle: boolean): P
     },
   ]);
   await lockRoutingAuthorityFences(tx, prepared.fences);
+  let destination = subject.destination;
   let revisions: { accessRevision: number | null; bindingRevision: number | null };
   try {
     const [proof] = resolveTaskChannelDestinations(tx, prepared);
     if (!proof) throw new OutboxError("destination_unauthorized");
-    revisions = readTaskChannelDestination(tx, projectId, proof).destination;
+    const resolved = readTaskChannelDestination(tx, projectId, proof).destination;
+    revisions = resolved;
+    if (remoteRoutingEvidence(inbox)) {
+      if (!resolved.coordinates) throw new OutboxError("destination_unauthorized");
+      const connectionKey = kind.connectionKey(resolved.coordinates);
+      if (!connectionKey) throw new OutboxError("destination_unauthorized");
+      destination = {
+        ...destination,
+        connection: { ...destination.connection, connectionKey },
+        coordinates: resolved.coordinates,
+      };
+    }
   } catch (error) {
     if (error instanceof RoutingRefusal) throw new OutboxError("destination_unauthorized");
     throw error;
@@ -794,7 +838,7 @@ async function enqueue(tx: Tx, input: EnqueueOutboxInput, lifecycle: boolean): P
       projectId,
       deliveryId: delivery.id,
       subjectKind: "pre_task",
-      destination: subject.destination,
+      destination,
       accessRevision: revisions.accessRevision,
       bindingRevision: revisions.bindingRevision,
       op: input.op,

@@ -64,6 +64,7 @@ import { setTestDb } from "@/server/db/client";
 import {
   agents,
   accountIntegrations,
+  projects,
   documents,
   members,
   users,
@@ -117,7 +118,7 @@ import { withCanvasTaskLocks } from "@/server/integrations/slack/canvas-lock";
 import { appRouter } from "@/server/trpc/router";
 import { closeConversationAsMember } from "@/server/engine/conversation-close";
 import { resolveTaskState } from "@/server/task-state/resolve";
-import { deleteProjectRows } from "@/server/engine/hard-deletion";
+import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { buildMcpSession, scaffoldTask, scaffoldTaskView } from "../helpers/fixtures";
 import {
   createSlackCanvasImportSource,
@@ -166,7 +167,10 @@ interface CommitGate {
 }
 
 /** Hold a production transaction after its body so its full lock set stays observable. */
-function gateBeforeCommit(session: PostgresSession): CommitGate {
+function gateBeforeCommit(
+  session: PostgresSession,
+  when?: (tx: Parameters<Parameters<AppDb["transaction"]>[0]>[0]) => Promise<boolean>,
+): CommitGate {
   const done = barrier();
   const mayCommit = barrier();
   const db = new Proxy(session.db, {
@@ -182,6 +186,7 @@ function gateBeforeCommit(session: PostgresSession): CommitGate {
             result.every((row: object) => "claimToken" in row && "documentId" in row)
           )
             return result;
+          if (when && !(await when(tx))) return result;
           done.release();
           await mayCommit.wait;
           return result;
@@ -268,6 +273,8 @@ describePostgres("Canvas access reconcile races", () => {
     const withHost = opts.withHost ?? true;
     taskNumber += 1;
     const owner = await scaffoldTask(seeder.db, {
+      withoutCheckout: true,
+      repository: false,
       taskNumber,
       taskSlug: `canvas-access-owner-${String(taskNumber)}`,
       withWorker: false,
@@ -303,6 +310,7 @@ describePostgres("Canvas access reconcile races", () => {
     if (withHost) {
       taskNumber += 1;
       host = await scaffoldTask(seeder.db, {
+        withoutCheckout: true,
         accountId: owner.accountId,
         userId: owner.userId,
         taskNumber,
@@ -433,7 +441,7 @@ describePostgres("Canvas access reconcile races", () => {
     });
     // Only the settled provider calls' leases end; the deletion clock is untouched.
     await elapseCompletedCanvasCalls(fixture.bindingId);
-    await finalProjectDeletion(seeder.db, fixture.owner.accountId, fixture.owner.projectId);
+    await drainDueJob(seeder.db, "hard-deletion-completion", new Date(Date.now() + 10 * 60_000));
   }
 
   /** Every access call as `method:principal`, in call order. */
@@ -523,8 +531,23 @@ describePostgres("Canvas access reconcile races", () => {
   }
 
   /** Production deletion includes the shared preparation and high-water settlement. */
-  function finalProjectDeletion(db: AppDb, accountId: string, projectId: string) {
-    return deleteProjectRows(db, { accountId, projectId });
+  function finalProjectDeletion(
+    db: AppDb,
+    { accountId, projectId, userId }: AccessFixture["owner"],
+  ) {
+    const transport = vi
+      .spyOn(slackTransport, "defaultSlackClientFactory")
+      .mockImplementation(() => createFakeSlackClient());
+    return createRepositoryDeletion(db)
+      .remove({
+        target: { kind: "project", accountId, projectId },
+        actorUserId: userId,
+        forceAbandonSlackCanvases: false,
+        forceAbandonSlackTokens: false,
+      })
+      .finally(() => {
+        transport.mockRestore();
+      });
   }
 
   async function projectRowsLeft(fixture: AccessFixture) {
@@ -636,7 +659,7 @@ describePostgres("Canvas access reconcile races", () => {
       await import("@/server/integrations/outbound/processor");
     registerFixtureOutboundProvider();
     fixtureOutboundControls.reset();
-    const s = await scaffoldTask(seeder.db, { withWorker: false });
+    const s = await scaffoldTask(seeder.db, { withoutCheckout: true, withWorker: false });
     const key = randomUUID(),
       provider = `repair-lease-${randomUUID()}`;
     await insertFixtureCredential(seeder.db, {
@@ -2832,18 +2855,14 @@ describePostgres("Canvas access reconcile races", () => {
     paused.proceed();
     expect(await env.waitUntilBlocked(mirror)).toEqual([gate.pid]);
 
-    const deletion = finalProjectDeletion(
-      writer.db,
-      fixture.owner.accountId,
-      fixture.owner.projectId,
-    );
+    const deletion = finalProjectDeletion(writer.db, fixture.owner);
     expect(await env.waitUntilBlocked(writer)).toEqual([mirror.pid]);
     await gate.query("COMMIT");
 
     const [swept, deleted] = await Promise.allSettled([pass, deletion]);
     expectNoDeadlock(swept);
     expectNoDeadlock(deleted);
-    expect(rejectionOf(deleted)).toMatchObject({ name: "HardDeleteCleanupPending" });
+    expect(deleted).toEqual({ status: "fulfilled", value: { status: "deleting" } });
     expect(swept.status).toBe("fulfilled");
     expect(client.callsTo("canvases.access.set")).toHaveLength(1);
     await finishProjectDeletion(fixture, client);
@@ -2915,14 +2934,28 @@ describePostgres("Canvas access reconcile races", () => {
   it("A1 aborts an allocation that starts while the final project deletion is open", async () => {
     const fixture = await seedAccessCanvas({ withHost: false, ownerGranted: false });
     const claim = await claimForAllocation(fixture);
-    const deleterGate = gateBeforeCommit(writer);
-    const deletion = finalProjectDeletion(
-      deleterGate.db,
-      fixture.owner.accountId,
-      fixture.owner.projectId,
-    );
-    await deleterGate.bodyDone;
-
+    const deleterGate = gateBeforeCommit(writer, async (tx) => {
+      const [project] = await tx
+        .select({ id: projects.id })
+        .from(projects)
+        .where(eq(projects.id, fixture.owner.projectId));
+      return !project;
+    });
+    const deletion = finalProjectDeletion(deleterGate.db, fixture.owner).then(async (outcome) => {
+      if (outcome.status !== "deleting") throw new Error(JSON.stringify(outcome));
+      await elapseCompletedCanvasCalls(fixture.bindingId);
+      return drainDueJob(
+        deleterGate.db,
+        "hard-deletion-completion",
+        new Date(Date.now() + 10 * 60_000),
+      );
+    });
+    await Promise.race([
+      deleterGate.bodyDone,
+      deletion.then((outcome) => {
+        throw new Error("Deletion returned before cascade: " + JSON.stringify(outcome));
+      }),
+    ]);
     const allocation = allocateGrant(mirror.db, fixture, claim);
     expect(await env.waitUntilBlocked(mirror)).toContain(writer.pid);
     deleterGate.commit();
@@ -2976,13 +3009,13 @@ describePostgres("Canvas access reconcile races", () => {
       allocation = allocateGrant(mirror.db, fixture, claim);
       expect(await env.waitUntilBlocked(mirror)).toEqual([control.pid]);
 
-      deletion = finalProjectDeletion(writer.db, fixture.owner.accountId, fixture.owner.projectId);
+      deletion = finalProjectDeletion(writer.db, fixture.owner);
       expect(await env.waitUntilBlocked(writer)).toContain(mirror.pid);
       await control.query("COMMIT");
       const settled = await Promise.allSettled([allocation, deletion]);
       settled.forEach(expectNoDeadlock);
       expect(settled[0].status).toBe("fulfilled");
-      expect(rejectionOf(settled[1])).toMatchObject({ name: "HardDeleteCleanupPending" });
+      expect(settled[1]).toEqual({ status: "fulfilled", value: { status: "deleting" } });
       expect(await allocation).toMatchObject({ joined: false, op: { status: "ready" } });
     } finally {
       await control.query("ROLLBACK").catch(() => undefined);

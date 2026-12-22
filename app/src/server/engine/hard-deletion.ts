@@ -1,9 +1,11 @@
+import { retireAccountInstallationDemand } from "@/server/git/github-app/reconcile-pending";
 import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { taskStateDbNow } from "@/server/task-state/time";
 import { wakeDetachedParentDocumentApplications } from "@/server/engine/results/document-application-owner";
 import { asError } from "@/server/tracing";
-import { randomUUID } from "node:crypto";
+import { TRPCError } from "@trpc/server";
+import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
 import { isDeepStrictEqual } from "node:util";
 import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import {
@@ -59,8 +61,11 @@ import {
   captureValidationEntityPublication,
   enclosedValidationEntityPublication,
 } from "@/server/engine/validation-entity-publication";
-import { cleanupProjectWorktrees } from "@/server/engine/worktree-cleanup";
-import { invalidateAgentExecutionTargets } from "@/server/engine/agent-execution-repo";
+import {
+  cleanupProjectWorktrees,
+  CleanupAuthorityLostError,
+  WorktreeCleanupPendingError,
+} from "@/server/engine/worktree-cleanup";
 import {
   CanvasCleanupError,
   cleanupProjectCanvasMirrors,
@@ -94,15 +99,13 @@ import {
   publishProjectListChangedToFormerMembers,
 } from "@/server/engine/user-signals";
 import { publicErrorMessage } from "@/server/public-error";
+import { describeDbError } from "@/server/db/error";
 import { LockContentionBusyError } from "@/server/db/lock-contention-busy";
-import {
-  HookTeardownPending,
-  projectHooksSettledForDeletion,
-  teardownProjectHooksForDeletion,
-} from "@/server/git/hook-cleanup";
+import { HookTeardownPending } from "@/server/git/errors";
+import type { RemoteHookHardDeletion } from "@/server/git/remote-hook-cleanup";
 import type { Tx } from "@/server/task-state/tx";
 import type { DueWorkJob, DueWorkOutcome } from "@/server/scheduler/due-work";
-import { claimDueRows, completeDueRow, defineDueClaim } from "@/server/scheduler/due-work";
+import { claimDueRows, defineDueClaim } from "@/server/scheduler/due-work";
 
 class AccountRuntimeInventoryChanged extends Error {
   readonly code = "40001";
@@ -146,19 +149,24 @@ const REQUEST_RECOVERY_MS = 5 * 60_000;
 const COMPLETION_LEASE_MS = 300_000;
 
 type Disposition =
-  | { kind: "deferred"; message: string; notBefore?: Date | null }
+  | { kind: "deferred"; message: string; notBefore?: Date | null; preferChildDeadline?: boolean }
   | { kind: "blocked"; reason: HardDeletionBlockedReason; message: string };
 
 /**
  * In-flight provider work and transient refusals keep the deletion accepted;
  * force-required refusals wait for the owner; anything else is a failure.
  */
-export function classifyHardDeletionError(error: Error): Disposition {
+export function classifyHardDeletionError(error: Error, fenced = false): Disposition {
+  if (fenced && describeDbError(error)?.code === "55P03")
+    return { kind: "deferred", message: "Deletion is waiting for a database lock" };
   const message = publicErrorMessage(error);
+  if (fenced && error instanceof HardDeleteCleanupPending)
+    return { kind: "deferred", message, preferChildDeadline: true };
   if (error instanceof HookTeardownPending)
     return { kind: "deferred", message, notBefore: error.notBefore };
   if (
     error instanceof HardDeleteCleanupPending ||
+    error instanceof WorktreeCleanupPendingError ||
     error instanceof LockContentionBusyError ||
     error instanceof ResultCardDrainError ||
     (error instanceof CanvasCleanupError && error.disposition === "transient")
@@ -186,10 +194,56 @@ export type AcceptedHardDeletion = HardDeletionInput & { waitingUntil: Date | nu
 export async function requestHardDeletion(
   db: AppDb,
   input: HardDeletionInput,
+  immediateToken?: string,
 ): Promise<AcceptedHardDeletion> {
   const { target } = input;
   const id = requestId(target);
   return db.transaction(async (tx) => {
+    if (immediateToken) {
+      const account = await lockAccountDeletionAuthority(tx, target.accountId, "update");
+      if (!input.actorUserId) throw new TRPCError({ code: "FORBIDDEN" });
+      const [actor] = await tx
+        .select({ role: members.role })
+        .from(members)
+        .where(
+          and(eq(members.organizationId, target.accountId), eq(members.userId, input.actorUserId)),
+        )
+        .for("share");
+      if (
+        !actor ||
+        (actor.role !== "owner" &&
+          (actor.role !== "admin" ||
+            target.kind === "account" ||
+            input.forceAbandonSlackCanvases ||
+            input.forceAbandonSlackTokens))
+      )
+        throw new TRPCError({ code: "FORBIDDEN" });
+      if (target.kind === "project") {
+        const [owner] = await tx
+          .select({ id: projects.id })
+          .from(projects)
+          .where(and(eq(projects.id, target.projectId), eq(projects.accountId, target.accountId)))
+          .for("update");
+        if (!owner || account.deletionStartedAt) throw new TRPCError({ code: "NOT_FOUND" });
+      } else {
+        // Account custody parks child requests without shortening outstanding leases.
+        await tx
+          .update(hardDeletionRequests)
+          .set({ dueAt: null })
+          .where(
+            and(
+              eq(hardDeletionRequests.accountId, target.accountId),
+              eq(hardDeletionRequests.kind, "project"),
+            ),
+          );
+      }
+    }
+    const lease = immediateToken
+      ? {
+          claimToken: immediateToken,
+          claimUntil: sql`clock_timestamp()+make_interval(secs => ${COMPLETION_LEASE_MS / 1000})`,
+        }
+      : {};
     if (target.kind === "account") await markAccountHardDeletionStarted(tx, target.accountId);
     else await markProjectHardDeletionStarted(tx, [target.projectId]);
     const [existing] = await tx
@@ -199,19 +253,33 @@ export async function requestHardDeletion(
         requestedByUserId: hardDeletionRequests.requestedByUserId,
         forceAbandonSlackCanvases: hardDeletionRequests.forceAbandonSlackCanvases,
         forceAbandonSlackTokens: hardDeletionRequests.forceAbandonSlackTokens,
+        live: sql<
+          string | null
+        >`case when ${hardDeletionRequests.claimUntil}>clock_timestamp() then ${hardDeletionRequests.claimUntil} end`,
         waitingUntil: sql<Date | null>`CASE WHEN ${hardDeletionRequests.retryNotBefore} > clock_timestamp() THEN ${hardDeletionRequests.retryNotBefore} END`,
       })
       .from(hardDeletionRequests)
       .where(eq(hardDeletionRequests.id, id))
       .for("update");
-    if (existing?.blockedReason === null)
+    if (existing?.blockedReason === null) {
+      if (immediateToken && !existing.live && !existing.waitingUntil)
+        await tx
+          .update(hardDeletionRequests)
+          .set({ ...lease, dueAt: null })
+          .where(eq(hardDeletionRequests.id, id));
       return {
         target,
         actorUserId: existing.requestedByUserId ?? input.actorUserId,
         forceAbandonSlackCanvases: existing.forceAbandonSlackCanvases,
         forceAbandonSlackTokens: existing.forceAbandonSlackTokens,
-        waitingUntil: existing.waitingUntil ? new Date(existing.waitingUntil) : null,
+        waitingUntil:
+          immediateToken && existing.live
+            ? new Date(existing.live)
+            : existing.waitingUntil
+              ? new Date(existing.waitingUntil)
+              : null,
       };
+    }
     const consent = {
       forceAbandonSlackCanvases:
         input.forceAbandonSlackCanvases || existing?.forceAbandonSlackCanvases === true,
@@ -223,11 +291,16 @@ export async function requestHardDeletion(
         ? [...new Set([...(existing?.audienceUserIds ?? []), ...(await memberIds(tx, id))])]
         : [];
     const values = {
+      ...lease,
       requestedByUserId: input.actorUserId,
       ...consent,
       blockedReason: null,
       audienceUserIds: audience,
-      dueAt: sql`clock_timestamp() + make_interval(secs => ${REQUEST_RECOVERY_MS / 1000})`,
+      // Like a scheduled claim, a fenced immediate claim consumes demand.
+      // Lease expiry recovers a crash; new demand belongs to its children.
+      dueAt: immediateToken
+        ? null
+        : sql`clock_timestamp() + make_interval(secs => ${REQUEST_RECOVERY_MS / 1000})`,
       retryAttempts: 0,
       retryNotBefore: null,
       retryLastError: null,
@@ -247,30 +320,79 @@ export async function requestHardDeletion(
   });
 }
 
-async function markRequest(db: AppDb, id: string, disposition: Disposition): Promise<void> {
-  await db
-    .update(hardDeletionRequests)
-    .set(
-      disposition.kind === "deferred"
-        ? {
-            blockedReason: null,
-            // A teardown backoff holds every caller's next attempt, the job's and a replay's.
-            ...(disposition.notBefore
-              ? { dueAt: disposition.notBefore, retryNotBefore: disposition.notBefore }
-              : {
-                  dueAt: sql`least(${hardDeletionRequests.dueAt}, clock_timestamp() + interval '1 second')`,
-                }),
-            retryLastError: disposition.message,
-            updatedAt: sql`clock_timestamp()`,
-          }
-        : {
-            blockedReason: disposition.reason,
-            dueAt: null,
-            retryLastError: disposition.message,
-            updatedAt: sql`clock_timestamp()`,
-          },
-    )
-    .where(eq(hardDeletionRequests.id, id));
+async function markRequest(
+  db: AppDb,
+  id: string,
+  disposition: Disposition,
+  claim?: { token: string; target: HardDeletionTarget },
+) {
+  const token = claim?.token;
+  const release = token ? { claimToken: null, claimUntil: null } : {};
+  // Each child enforces its own retry gate. A parked hook must not move
+  // a sibling's wake later, on either the scheduled or direct entry path.
+  const gate = disposition.kind === "deferred" ? disposition.notBefore : null;
+  const next =
+    token && gate
+      ? sql`least(${hardDeletionRequests.dueAt},${gate.toISOString()}::timestamptz)`
+      : gate;
+  const settle = (connection: Tx | AppDb) =>
+    connection
+      .update(hardDeletionRequests)
+      .set(
+        disposition.kind === "deferred"
+          ? {
+              ...release,
+              blockedReason: null,
+              ...(next
+                ? { dueAt: next, retryNotBefore: next }
+                : {
+                    dueAt: disposition.preferChildDeadline
+                      ? sql`coalesce(${hardDeletionRequests.dueAt},clock_timestamp()+interval '1 second')`
+                      : sql`least(${hardDeletionRequests.dueAt}, clock_timestamp() + interval '1 second')`,
+                    ...(disposition.preferChildDeadline
+                      ? { retryNotBefore: sql`${hardDeletionRequests.dueAt}` }
+                      : {}),
+                  }),
+              retryLastError: disposition.message,
+              updatedAt: sql`clock_timestamp()`,
+            }
+          : {
+              ...release,
+              blockedReason: disposition.reason,
+              dueAt: null,
+              retryLastError: disposition.message,
+              updatedAt: sql`clock_timestamp()`,
+            },
+      )
+      .where(
+        and(
+          eq(hardDeletionRequests.id, id),
+          token
+            ? and(
+                eq(hardDeletionRequests.claimToken, token),
+                sql`${hardDeletionRequests.claimUntil}>clock_timestamp()`,
+                isNull(hardDeletionRequests.blockedReason),
+              )
+            : undefined,
+        ),
+      )
+      .returning({ id: hardDeletionRequests.id });
+  if (!claim) {
+    await settle(db);
+    return true;
+  }
+  return db.transaction(async (tx) => {
+    // Order against takeover before taking the request lock. A statement
+    // snapshot alone can predate a concurrent account acceptance.
+    const [account] = await tx
+      .select({ clock: accounts.deletionStartedAt })
+      .from(accounts)
+      .where(eq(accounts.id, claim.target.accountId))
+      .for("share");
+    if (!account || (claim.target.kind === "project" ? account.clock : !account.clock))
+      return false;
+    return (await settle(tx)).length > 0;
+  });
 }
 
 function requestId(target: HardDeletionTarget): string {
@@ -289,9 +411,15 @@ async function memberIds(db: AppDb | Tx, accountId: string): Promise<string[]> {
  * One idempotent attempt; throws the pipeline's own errors. `claimed` runs hold
  * the request's durable completion claim and recover a crashed attempt's fences.
  */
-async function runPipeline(db: AppDb, input: HardDeletionInput, claimed = false): Promise<void> {
+async function runPipeline(
+  db: AppDb,
+  input: HardDeletionInput,
+  claimed: boolean,
+  remoteHooks: RemoteHookHardDeletion,
+): Promise<void> {
+  await remoteHooks.drain();
   if (input.target.kind === "project")
-    await runProjectDeletion(db, { ...input, ...input.target, claimed });
+    await runProjectDeletion(db, { ...input, ...input.target, claimed, remoteHooks });
   else {
     const { accountId } = input.target;
     const [request] = await db
@@ -301,12 +429,16 @@ async function runPipeline(db: AppDb, input: HardDeletionInput, claimed = false)
     const formerMembers = [
       ...new Set([...(request?.audienceUserIds ?? []), ...(await memberIds(db, accountId))]),
     ];
-    await runAccountDeletion(db, { ...input, accountId, claimed, formerMembers });
+    await runAccountDeletion(db, { ...input, accountId, claimed, formerMembers, remoteHooks });
   }
 }
 
 async function publishDeletionListChanged(db: AppDb, target: HardDeletionInput["target"]) {
-  await publishProjectListChanged(db, target.accountId);
+  await publishProjectListChanged(
+    db,
+    target.accountId,
+    target.kind === "project" ? target.projectId : undefined,
+  );
   if (target.kind === "project") await publishNoticesToConnectedMembers(db, target.accountId);
 }
 
@@ -319,8 +451,9 @@ async function publishDeletionListChanged(db: AppDb, target: HardDeletionInput["
 export async function deleteOrAcceptHardDeletion(
   db: AppDb,
   input: HardDeletionInput,
+  remoteHooks: RemoteHookHardDeletion,
 ): Promise<HardDeletionResult> {
-  const accepted = await requestHardDeletion(db, input);
+  const accepted = await requestHardDeletion(db, input, remoteHooks.deletionClaim);
   if (accepted.waitingUntil) {
     // The committed deletion clock already hides the target from `project.list`;
     // the attempt that would announce it waits out the backoff.
@@ -328,12 +461,17 @@ export async function deleteOrAcceptHardDeletion(
     return { status: "deleting" };
   }
   try {
-    await runPipeline(db, accepted);
+    if (input.target.kind === "project")
+      await publishProjectListChanged(db, input.target.accountId, input.target.projectId);
+    await runPipeline(db, accepted, false, remoteHooks);
   } catch (error) {
-    const disposition = classifyHardDeletionError(asError(error));
-    await markRequest(db, requestId(input.target), disposition);
+    const disposition = classifyHardDeletionError(asError(error), true);
+    const applied = await markRequest(db, requestId(input.target), disposition, {
+      token: remoteHooks.deletionClaim,
+      target: input.target,
+    });
     await publishDeletionListChanged(db, input.target);
-    if (disposition.kind === "deferred") return { status: "deleting" };
+    if (!applied || disposition.kind === "deferred") return { status: "deleting" };
     if (disposition.reason !== "failed")
       return { status: "blocked", reason: disposition.reason, ownerForceAvailable: true };
     throw error;
@@ -372,26 +510,19 @@ function inputOf(row: HardDeletionRequestRow): HardDeletionInput {
 export async function completeHardDeletionRequest(
   db: AppDb,
   row: HardDeletionRequestRow,
+  remoteHooks: RemoteHookHardDeletion,
 ): Promise<DueWorkOutcome> {
   const input = inputOf(row);
   try {
-    await runPipeline(db, input, true);
+    await runPipeline(db, input, true, remoteHooks);
   } catch (caught) {
-    const error = asError(caught);
-    const disposition = classifyHardDeletionError(error);
-    if (disposition.kind === "blocked" && disposition.reason !== "failed") {
-      await markRequest(db, row.id, disposition);
-      await publishDeletionListChanged(db, input.target);
-      return { next: null };
-    }
-    if (disposition.kind === "deferred" && disposition.notBefore) {
-      await markRequest(db, row.id, disposition);
-      return { next: disposition.notBefore, preserveRetry: true };
-    }
-    return {
-      retryable: disposition.message,
-      error,
-    };
+    const disposition = classifyHardDeletionError(asError(caught), true);
+    await markRequest(db, row.id, disposition, {
+      token: remoteHooks.deletionClaim,
+      target: input.target,
+    });
+    await publishDeletionListChanged(db, input.target);
+    return { next: null };
   }
   if (input.target.kind === "project") await publishDeletionListChanged(db, input.target);
   return { next: null };
@@ -399,37 +530,51 @@ export async function completeHardDeletionRequest(
 
 export function createHardDeletionCompletionJob(
   db: AppDb,
-): DueWorkJob<{ row: HardDeletionRequestRow; now?: Date }> {
-  const claim = defineDueClaim({
-    ...hardDeletionRequestColumns,
-    name: "hard-deletion-completion",
-    extraPredicate: isNull(hardDeletionRequests.blockedReason),
-  });
+  bind: (row: HardDeletionRequestRow) => RemoteHookHardDeletion,
+) {
+  const defineClaim = (target?: HardDeletionTarget) =>
+    defineDueClaim({
+      ...hardDeletionRequestColumns,
+      name: "hard-deletion-completion",
+      extraPredicate: and(
+        isNull(hardDeletionRequests.blockedReason),
+        sql`(${hardDeletionRequests.kind}='account' OR NOT EXISTS (SELECT FROM accounts a WHERE a.id=${hardDeletionRequests.accountId} and a.deletion_started_at is not null))`,
+        target && eq(hardDeletionRequests.accountId, target.accountId),
+        target && eq(hardDeletionRequests.kind, target.kind),
+        target &&
+          eq(
+            hardDeletionRequests.id,
+            target.kind === "account" ? target.accountId : target.projectId,
+          ),
+      ),
+    });
+  const claim = defineClaim();
   return {
     planCases: () => claim.planCases(),
     name: "hard-deletion-completion",
     pollMs: 2000,
     concurrency: 2,
-    claim: async (connection, { limit, now }) =>
-      (await claimDueRows(connection, claim, { limit, now, leaseMs: COMPLETION_LEASE_MS })).map(
-        (row) => ({ row, now }),
-      ),
-    run: ({ row }) => completeHardDeletionRequest(db, row),
-    complete: async ({ row, now }, outcome) => {
-      await completeDueRow(db, {
-        ...hardDeletionRequestColumns,
-        id: row.id,
-        token: row.claimToken ?? randomUUID(),
-        now,
-        outcome,
-      });
+    claim: async (
+      connection,
+      { limit, now, target }: { limit: number; now?: Date; target?: HardDeletionTarget },
+    ) =>
+      (
+        await claimDueRows(connection, target ? defineClaim(target) : claim, {
+          limit,
+          now,
+          leaseMs: COMPLETION_LEASE_MS,
+        })
+      ).map((row) => ({ row, now })),
+    run: ({ row }) => completeHardDeletionRequest(db, row, bind(row)),
+    async complete() {
+      // The authorized request owner settles the claim in its pipeline.
     },
-  };
+  } satisfies DueWorkJob<{ row: HardDeletionRequestRow; now?: Date }>;
 }
 
 /** Pending request states for list reads, keyed by project or account id. */
 export async function loadHardDeletionStates(
-  db: AppDb,
+  db: AppDb | Tx,
   ids: readonly string[],
 ): Promise<Map<string, HardDeletionState>> {
   if (!ids.length) return new Map();
@@ -662,17 +807,19 @@ export async function settleExactTaskDeletion(
  * and worktree cleanup before it.
  */
 
-export async function deleteProjectRows(
+async function deleteProjectRows(
   db: AppDb,
   input: Readonly<{ accountId: string; projectId: string }>,
+  remoteHooks: RemoteHookHardDeletion,
 ): Promise<void> {
   await startProjectHardDeletion(db, [input.projectId]);
-  await runProjectDeletionTransaction(() => deleteProjectRowsOnce(db, input));
+  await runProjectDeletionTransaction(() => deleteProjectRowsOnce(db, input, remoteHooks));
 }
 
 async function deleteProjectRowsOnce(
   db: AppDb,
   input: Readonly<{ accountId: string; projectId: string }>,
+  remoteHooks: RemoteHookHardDeletion,
 ): Promise<void> {
   const settled = await withNotificationPublicationTransaction(db, async (tx) => {
     const projectIds = [input.projectId];
@@ -680,6 +827,7 @@ async function deleteProjectRowsOnce(
     await prepareHardDelete(tx, {
       taskIds: [],
       projectIds,
+      afterCanvasLocks: remoteHooks.prefix,
       authorityProjectIds: release.projectIds,
     });
     await prelockProjectHandoffDeletion(tx, input.projectId);
@@ -691,7 +839,7 @@ async function deleteProjectRowsOnce(
           throw new HardDeletePreparationChanged();
         const settled = await settleProjectHandoffDeletion(tx, input.accountId, input.projectId);
         if (settled.status === "deferred") return settled;
-        if (!(await projectHooksSettledForDeletion(tx, [input.projectId])))
+        if (!(await remoteHooks.settledForDeletion(tx, projectIds)))
           return { status: "deferred", reason: "cleanup_unavailable" } as const;
         await detachDeletedResultReviewActors(tx, { projectIds });
         return settled;
@@ -730,7 +878,10 @@ async function deleteProjectRowsOnce(
   if (settled.status === "deferred") throw new HardDeleteCleanupPending();
 }
 
-type PipelineInput = Omit<HardDeletionInput, "target"> & { claimed: boolean };
+type PipelineInput = Omit<HardDeletionInput, "target"> & {
+  claimed: boolean;
+  remoteHooks: RemoteHookHardDeletion;
+};
 
 /**
  * Removes every remote hook the projects still own; a pending target defers
@@ -740,12 +891,17 @@ async function teardownProjectHooks(
   db: AppDb,
   input: { accountId: string; requestId: string },
   projectIds: readonly string[],
+  remoteHooks: RemoteHookHardDeletion,
 ): Promise<void> {
   let settled = true;
   let waitAll = false;
   let notBefore: Date | null = null;
   for (const projectId of projectIds) {
-    const state = await teardownProjectHooksForDeletion(db, { ...input, projectId });
+    const state = await remoteHooks.teardownForDeletion(db, {
+      ...input,
+      projectId,
+      deletionClaim: remoteHooks.deletionClaim,
+    });
     if (state.settled) continue;
     settled = false;
     if (!state.notBefore) waitAll = true;
@@ -760,7 +916,7 @@ async function runProjectDeletion(
   input: PipelineInput & { accountId: string; projectId: string },
 ): Promise<void> {
   const [project] = await db
-    .select({ repoUrl: projects.repoUrl })
+    .select({ id: projects.id })
     .from(projects)
     .where(and(eq(projects.id, input.projectId), eq(projects.accountId, input.accountId)))
     .limit(1);
@@ -771,7 +927,7 @@ async function runProjectDeletion(
     await startProjectHardDeletion(db, [input.projectId]);
     // The committed access fence already drops the project from `project.list`;
     // clients must hear it before cleanup, or a mounted sidebar keeps reading it.
-    await publishProjectListChanged(db, input.accountId);
+    if (input.claimed) await publishProjectListChanged(db, input.accountId, input.projectId);
     cardDeletionToken = await beginResultCardDeletion(db, [input.projectId], {
       takeOver: input.claimed,
     });
@@ -781,9 +937,12 @@ async function runProjectDeletion(
     abandoned = cleanup.abandoned;
     await preflightHardDelete(db, { taskIds: [], projectIds: [input.projectId] });
     // Remote hooks go while the project's credentials, secret and registrations still exist.
-    await teardownProjectHooks(db, { accountId: input.accountId, requestId: input.projectId }, [
-      input.projectId,
-    ]);
+    await teardownProjectHooks(
+      db,
+      { accountId: input.accountId, requestId: input.projectId },
+      [input.projectId],
+      input.remoteHooks,
+    );
     // Slack teardown runs AFTER canvas cleanup and BEFORE the delete
     // transaction below — load-bearing in both directions. Canvas cleanup
     // calls Slack, and outbound calls are refused once a binding is
@@ -803,14 +962,17 @@ async function runProjectDeletion(
     // cannot be drained is a defect, and deletion fails closed rather
     // than inventing a failure mode that cannot occur.
     await drainSlackProjectBindingsForDeletion(db, input.projectId, new Date());
-    await invalidateAgentExecutionTargets(db, { executionProjectId: input.projectId });
-    // Reclaim every task's worktrees (and stop live agents) BEFORE the rows are
-    // deleted — the delete below cascade-drops `agents` with no runtime teardown,
-    // orphaning worktrees and leaving live processes running. Best-effort: a
-    // disconnected owning runtime falls through to the retention sweeper, never
-    // blocking the delete. Runs OUTSIDE the transaction (sends runtime commands).
-    await cleanupProjectWorktrees(db, input.projectId, project.repoUrl);
-    await deleteProjectRows(db, { accountId: input.accountId, projectId: input.projectId });
+    // Keep the owning rows until runtime cleanup has settled; an unavailable
+    // runtime does not authorize the tenant cascade.
+    await cleanupProjectWorktrees(db, input.projectId, {
+      requestId: input.projectId,
+      token: input.remoteHooks.deletionClaim,
+    });
+    await deleteProjectRows(
+      db,
+      { accountId: input.accountId, projectId: input.projectId },
+      input.remoteHooks,
+    );
   } finally {
     await clearResultCardDeletionFence(db, [input.projectId], cardDeletionToken).catch((error) => {
       console.warn(
@@ -844,14 +1006,9 @@ async function runAccountDeletion(
     .limit(1);
   if (!account) return;
 
-  // Reclaim every project's task worktrees (and stop live agents) BEFORE any
-  // rows are deleted — the account cascade drops `agents` with no runtime
-  // teardown, orphaning worktrees and leaving live processes running. Runs
-  // with connections intact and rows still joinable; it is best-effort:
-  // a disconnected owning runtime falls through to the retention sweeper and
-  // never blocks the delete.
+  // Keep runtime connections and ownership rows intact through reclamation.
   const projectsToReclaim = await db
-    .select({ id: projects.id, repoUrl: projects.repoUrl })
+    .select({ id: projects.id })
     .from(projects)
     .where(eq(projects.accountId, input.accountId));
   const abandoned: (CanvasAbandonment & { projectId: string })[] = [];
@@ -888,11 +1045,26 @@ async function runAccountDeletion(
       db,
       { accountId: input.accountId, requestId: input.accountId },
       projectIdsToReclaim,
+      input.remoteHooks,
     );
+    let worktreeCleanupPending = false;
     for (const project of projectsToReclaim) {
       await drainSlackProjectBindingsForDeletion(db, project.id, new Date());
-      await cleanupProjectWorktrees(db, project.id, project.repoUrl);
+      try {
+        await cleanupProjectWorktrees(db, project.id, {
+          requestId: input.accountId,
+          token: input.remoteHooks.deletionClaim,
+        });
+      } catch (error) {
+        if (
+          !(error instanceof WorktreeCleanupPendingError) ||
+          error instanceof CleanupAuthorityLostError
+        )
+          throw error;
+        worktreeCleanupPending = true;
+      }
     }
+    if (worktreeCleanupPending) throw new WorktreeCleanupPendingError();
     // The drain is local-only; recheck the same complete scope before credential teardown.
     await preflightHardDelete(db, deletionScope);
 
@@ -929,6 +1101,7 @@ async function runAccountDeletion(
           taskIds: [],
           projectIds,
           accountIds: [input.accountId],
+          afterCanvasLocks: input.remoteHooks.prefix,
           authorityProjectIds: release.projectIds,
         });
         for (const projectId of projectIds) await prelockProjectHandoffDeletion(tx, projectId);
@@ -978,7 +1151,7 @@ async function runAccountDeletion(
                   : publication.mutate(ownerTx, taskId, run),
             });
             await armStrandedRepairForRuntimes(tx, runtimeIds);
-            if (!(await projectHooksSettledForDeletion(tx, projectIds)))
+            if (!(await input.remoteHooks.settledForDeletion(tx, projectIds)))
               return { status: "deferred", reason: "cleanup_unavailable" } as const;
             await detachDeletedResultReviewActors(tx, { projectIds });
             return settled;
@@ -1029,6 +1202,7 @@ async function runAccountDeletion(
             .where(inArray(pendingInputCancellations.runtimeId, runtimeIds));
           await tx.delete(runtimes).where(inArray(runtimes.id, runtimeIds));
         }
+        await retireAccountInstallationDemand(tx, input.accountId);
         await tx.delete(accounts).where(eq(accounts.id, input.accountId));
         await bumpAuthConfigRevision(tx);
         return { status: "ready" as const, publication };

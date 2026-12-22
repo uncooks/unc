@@ -1,6 +1,5 @@
 import { seedTaskOwners } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
-import { sealTestSecret } from "../helpers/secrets";
 import { describe, expect, it } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { type TestDb, createTestDatabase, destroyTestDatabase } from "../helpers/db";
@@ -60,13 +59,9 @@ describe("task.list-archived", () => {
         const { caller, organizationId } = await adminCaller(db);
 
         const project = must(
-          await caller.project.createForAccount({
+          await caller.projectRemotes.createForAccount({
             accountId: organizationId,
             slug: "p-arch",
-            repoUrl: "https://github.com/o/r",
-            defaultBranch: "main",
-            gitProvider: "github",
-            gitToken: await sealTestSecret(db, organizationId, "tok"),
           }),
           "project",
         );
@@ -235,13 +230,9 @@ describe("task.list-attention", () => {
         const { caller, organizationId } = await adminCaller(db);
 
         const project = must(
-          await caller.project.createForAccount({
+          await caller.projectRemotes.createForAccount({
             accountId: organizationId,
             slug: "p-attn",
-            repoUrl: "https://github.com/o/r",
-            defaultBranch: "main",
-            gitProvider: "github",
-            gitToken: await sealTestSecret(db, organizationId, "tok"),
           }),
           "project",
         );
@@ -555,13 +546,9 @@ describe("task.list-attention", () => {
         const { caller, organizationId } = await adminCaller(db);
 
         const project = must(
-          await caller.project.createForAccount({
+          await caller.projectRemotes.createForAccount({
             accountId: organizationId,
             slug: "p-ci",
-            repoUrl: "https://github.com/o/r",
-            defaultBranch: "main",
-            gitProvider: "github",
-            gitToken: await sealTestSecret(db, organizationId, "tok"),
           }),
           "project",
         );

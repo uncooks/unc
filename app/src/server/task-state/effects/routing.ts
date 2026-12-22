@@ -1,3 +1,4 @@
+import { verifiedGitRepositorySchema } from "@/server/git/verified-repository-owner";
 import { handlePrCloseEffect } from "@/server/engine/results/pr-cleanup";
 import type { ChatFailureNotice, StoredFailureNotice } from "@/server/engine/chat-failure-events";
 import { deliverChildStatusNotice } from "@/server/engine/child-status-notice";
@@ -87,7 +88,7 @@ import {
 } from "@/server/engine/plan";
 import { handleWebhookMergeConflictNotice, handleWebhookCiCompletion } from "./webhook-followups";
 import { handleBrowserFollowup } from "./browser-followups";
-import { handleMergeabilityProbe } from "@/server/engine/mergeability-probe";
+
 import { handleRepositoryLineageProbe } from "@/server/engine/results/repository-lineage-probe";
 import { handleResultMemberMergeEffect } from "@/server/engine/results/member-merge";
 import { handleProviderMergeReconcileEffect } from "@/server/engine/results/provider-merge-reconciliation";
@@ -121,10 +122,17 @@ import type { SessionAuthority } from "@/server/runtime/session-authority";
 import { RuntimeCapacityExhaustedError } from "@/server/task-state/runtime-capacity-error";
 import { reportPublicFailure, reportRuntimeDispatchFailure } from "@/server/public-error";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
-import type { SpawnFailureMarker } from "@/server/engine/agent-execution-repo";
+import {
+  invalidationProgress,
+  type SpawnFailureMarker,
+} from "@/server/engine/agent-execution-repo";
 import { decryptPushAuth } from "@/server/app-secrets";
 import { wireCommandId } from "@/server/runtime/command-id";
-import { archiveRetirementCleanupSchema, dbRepairPayloadSchema } from "./intents";
+import {
+  archiveRetirementCleanupSchema,
+  dbRepairPayloadSchema,
+  EFFECT_INTENT_SPECS,
+} from "./intents";
 import { effectRoutingSql } from "./lanes";
 import { rearmEffect } from "./rearm";
 import { isReversibleIdleRest } from "@/server/engine/idle-agent-rest";
@@ -137,7 +145,6 @@ import type { Tx } from "@/server/task-state/tx";
 import {
   agents,
   plans,
-  projects,
   roles,
   taskEffects,
   taskStates,
@@ -252,6 +259,7 @@ export type EffectHandlerResult =
   | { outcome: "not_implemented_in_wave_1" };
 
 export interface EffectHandlerContext {
+  workspaceDeletion?: import("@/server/engine/workspace-deletion").InvalidationOwner;
   sendWitness?: SendWitness;
   db: AppDb;
   now?: Date;
@@ -288,6 +296,7 @@ async function handleWorktreeCleanup(
       runtimeId: z.string().min(1).nullable(),
       executionGeneration: z.number().int().nonnegative(),
       spawnIncarnationId: z.string().min(1).nullable(),
+      repository: verifiedGitRepositorySchema.optional(),
       purgeSessions: z.boolean().optional(),
       deleteAllUploads: z.boolean().optional(),
       archiveRetirement: archiveRetirementCleanupSchema.optional(),
@@ -316,13 +325,6 @@ async function handleWorktreeCleanup(
 
   const held = await holdTeardownForClosureReviewDream(context.db, effect);
   if (held !== null) return held;
-  const [project] = await context.db
-    .select({ repoUrl: projects.repoUrl })
-    .from(tasks)
-    .innerJoin(projects, eq(projects.id, tasks.projectId))
-    .where(eq(tasks.id, effect.taskId))
-    .limit(1);
-  if (project === undefined) return { outcome: "succeeded" };
   try {
     const cleanup = await cleanupTaskWorktreeEffect(context.db, {
       effectId: effect.id,
@@ -332,11 +334,12 @@ async function handleWorktreeCleanup(
       runtimeId: payload.runtimeId,
       executionGeneration: payload.executionGeneration,
       spawnIncarnationId: payload.spawnIncarnationId,
-      repoUrl: project.repoUrl,
+      repository: payload.repository,
       purgeSessions: payload.purgeSessions,
       deleteAllUploads: payload.deleteAllUploads,
       mustStop: payload.archiveRetirement?.mustStop,
       originCycle: effect.originCycle,
+      lease: effectDispatchWitness(effect),
     });
     if (cleanup.outcome === "unrecoverable") {
       return {
@@ -367,21 +370,7 @@ async function handleTaskDataPurge(
       error: "task data purge target does not match its task",
     };
   }
-  const payload = z
-    .object({
-      deleteAllUploads: z.boolean().optional(),
-      sessionOwners: z.array(
-        z
-          .object({
-            agentId: z.number().int().positive(),
-            runtimeId: z.string().min(1),
-            repoUrl: z.string().nullable(),
-          })
-          .strict(),
-      ),
-    })
-    .strict()
-    .parse(effect.payload);
+  const payload = EFFECT_INTENT_SPECS.task_data_purge.payloadSchema.parse(effect.payload);
   try {
     await purgeTaskDataEffect(context.db, {
       effectId: effect.id,
@@ -730,6 +719,7 @@ async function handleDbRepair(
         lease: { id: effect.id, leaseToken: effect.leaseToken },
       });
       if (typeof recovered === "object") {
+        if ("refused" in recovered) return { outcome: "compensated", error: recovered.refused };
         const [deferred] = await rearmEffect(context.db, effect.id, {
           availableAt: recovered.waitForRetryAt,
           predicate: and(
@@ -741,6 +731,12 @@ async function handleDbRepair(
         return deferred ? { outcome: "retry_scheduled" } : { outcome: "lost_lease" };
       }
       switch (recovered) {
+        case "waiting_cleanup":
+          return {
+            outcome: "waiting",
+            reason: "Waiting for invalidated execution cleanup",
+            diagnosticOwner: { agentId: targetAgentId },
+          };
         case "retryable_no_runtime":
           return {
             outcome: "waiting",
@@ -1946,17 +1942,12 @@ export const reconcileRuntimeEffectOwner: RuntimeOwnerReconciliationProvider = a
     owner.turnIncarnationId === effect.spawnIncarnationId &&
     owner.errorType === "execution_repo_invalidated"
   ) {
-    const purgeSession =
-      "purgeSession" in invalidationCleanup && invalidationCleanup.purgeSession === true;
-    const cleanupConfirmed =
-      owner.worktreePath === "" && (!purgeSession || owner.sessionId === null);
-    return cleanupConfirmed
-      ? {
-          status: "confirmed_succeeded",
-          expected,
-          observed,
-          checkedAgainstPersistedOwner: true,
-        }
+    const [current] = await db
+      .select({ result: taskEffects.result })
+      .from(taskEffects)
+      .where(eq(taskEffects.id, effect.id));
+    return current && invalidationProgress(current)?.stopAccepted
+      ? { status: "confirmed_continuation", expected, observed, checkedAgainstPersistedOwner: true }
       : { status: "unavailable" };
   }
   if (
@@ -1998,8 +1989,11 @@ export const EFFECT_HANDLERS = {
     context ? handleBrowserFollowup(context.db, effect) : notImplemented(effect),
   agent_session_purge: (effect: TaskEffectRow, context?: { db: AppDb }) =>
     context ? purgeAgentSessionsEffect(context.db, effect) : notImplemented(effect),
-  repository_mergeability_probe: (effect: TaskEffectRow, context?: { db: AppDb }) =>
-    context ? handleMergeabilityProbe(context.db, effect) : notImplemented(effect),
+  repository_mergeability_probe: async (effect: TaskEffectRow, context?: { db: AppDb }) => {
+    if (!context) return notImplemented(effect);
+    const { getRepositoryRoot } = await import("@/server/trpc/repository-root");
+    return getRepositoryRoot(context.db).machine.probe(effect);
+  },
   repository_lineage_probe: (effect: TaskEffectRow, context?: { db: AppDb }) =>
     context ? handleRepositoryLineageProbe(context.db, effect) : notImplemented(effect),
   worktree_cleanup: (effect: TaskEffectRow, context?: EffectHandlerContext) =>

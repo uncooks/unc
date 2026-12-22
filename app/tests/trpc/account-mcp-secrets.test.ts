@@ -16,7 +16,7 @@ const REPLACEMENT_URL = "https://replacement.example.test/api";
 
 async function setup() {
   const { db, pglite } = await createTestDatabase();
-  const s = await scaffoldTask(db, { withWorker: false });
+  const s = await scaffoldTask(db, { withWorker: false, repository: false });
   const now = new Date();
   const context = {
     db,

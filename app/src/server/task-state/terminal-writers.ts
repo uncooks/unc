@@ -1,3 +1,10 @@
+import { carryMail } from "@/server/integrations/routing/owed-input";
+import { executionGitRepository } from "@/server/git/verified-repository-owner";
+import {
+  EXECUTION_REPO_INVALIDATED,
+  readInvalidatedSessionOwner,
+} from "@/server/engine/agent-execution-repo";
+import { purgeRepository, type SessionPurgeOwner } from "@/server/engine/session-purge-owner";
 import { isDeepStrictEqual } from "node:util";
 import {
   runtimeProcessingFailurePayloadSchema,
@@ -104,7 +111,10 @@ import {
   publishCommittedTaskMutationWithoutPreImage,
   publishTaskEntitySources,
 } from "@/server/engine/user-signals";
-import { readLifecycleOwnerIds } from "@/server/engine/task-owner-state";
+import {
+  readLifecycleOwnerIds,
+  readLifecycleOwnerIdsAndCommandEvent,
+} from "@/server/engine/task-owner-state";
 import { prepareUnconsumedReplacementRelease } from "@/server/engine/goal-child-replacement-release";
 import { requestCanvasSyncForTasks } from "@/server/integrations/slack/canvas-sync-requests";
 
@@ -130,6 +140,7 @@ export interface TaskLifecycleCommandResult {
   replayed: boolean;
   applied: boolean;
   effectIds: readonly string[];
+  memberMergeReceiptEffectId?: string;
 }
 
 export function lifecycleCommandDedupeKey(commandId: string): string {
@@ -142,6 +153,13 @@ async function taskStateWithExactOwners(
 ): Promise<TaskState> {
   const state = taskStateFromRow(stateRow);
   const owners = await readLifecycleOwnerIds(tx, stateRow.taskId, stateRow.cycle);
+  return stateWithOwners(state, owners);
+}
+
+function stateWithOwners(
+  state: ReturnType<typeof taskStateFromRow>,
+  owners: Awaited<ReturnType<typeof readLifecycleOwnerIds>>,
+): TaskState {
   return taskStateFromProjection(state, {
     attention: [],
     activity: [],
@@ -502,6 +520,8 @@ export type ReopenProposal =
   | { type: "success_followup"; toPhase: "execute" };
 
 export interface GuardedTerminalCommandInput {
+  /** The member ingress asks for the effect actually armed for its receipt. */
+  memberMergeReceiptId?: string;
   /** Explicit admitted human; never inferred from lifecycle ingress. */
   participantUserId?: string;
   /** Fence ingress authority before any task-owner locks; held through commit. */
@@ -592,6 +612,8 @@ export function normalizeTerminalFailureReason(value: string | null | undefined)
 }
 
 interface GuardedReopenCommandBase {
+  /** Repository owners are checked before any non-replay mutation. */
+  assertReopenOwners?: (tx: Tx, task: typeof tasks.$inferSelect) => Promise<void>;
   authenticatedHandoffReturn?: import("@/server/engine/handoff-return-contract").AuthenticatedHandoffReturn;
   beforeTaskLock?: (tx: Tx) => Promise<void>;
   /** The ingress transaction records this reservation after its source mutation. */
@@ -714,7 +736,6 @@ async function runGuardedTerminalCommandInTransaction(
   const [lockedTask] = await tx
     .select({
       task: tasks,
-      repoUrl: projects.repoUrl,
       ...goalChildInputPresence(tx, input.taskId, sql`"tasks"."parent_task_id"`),
     })
     .from(tasks)
@@ -723,7 +744,6 @@ async function runGuardedTerminalCommandInTransaction(
     .for(TASK_ROW_LOCK, { of: tasks })
     .limit(1);
   if (lockedTask === undefined) throw new Error("task not found");
-  const projectRef = { repoUrl: lockedTask.repoUrl };
   const task = lockedTask.task;
   assertGoalChildEntry(tx, task.id, task.parentTaskId);
   const [stateRow] = await tx
@@ -733,23 +753,31 @@ async function runGuardedTerminalCommandInTransaction(
     .for("update")
     .limit(1);
   if (stateRow === undefined) throw new Error("task state not found");
-  const state = await taskStateWithExactOwners(tx, stateRow);
+  const lockedTaskPrefix = lifecycleTaskPrefixFromLockedRows(tx, task, stateRow);
+  const baseState = taskStateFromRow(stateRow);
+  const dedupeKey = lifecycleCommandDedupeKey(input.commandId);
+  const projected = input.memberMergeReceiptId
+    ? await readLifecycleOwnerIdsAndCommandEvent(tx, lockedTaskPrefix, dedupeKey)
+    : undefined;
+  const state = stateWithOwners(
+    baseState,
+    projected?.owners ?? (await readLifecycleOwnerIds(tx, stateRow.taskId, stateRow.cycle)),
+  );
   const arrivalOrderedAuthority =
     lifecycleSource(input.ingress) === "user" ||
     (input.proposal.closure.outcome === "success" &&
       input.proposal.closure.cause === "pr_merged") ||
     (input.proposal.closure.outcome === "abandoned" &&
       input.proposal.closure.cause === "pr_closed");
-  const [recorded] = await tx
-    .select()
-    .from(events)
-    .where(
-      and(
-        eq(events.taskId, input.taskId),
-        eq(events.dedupeKey, lifecycleCommandDedupeKey(input.commandId)),
-      ),
-    )
-    .limit(1);
+  const recorded = projected
+    ? projected.recorded
+    : (
+        await tx
+          .select()
+          .from(events)
+          .where(and(eq(events.taskId, input.taskId), eq(events.dedupeKey, dedupeKey)))
+          .limit(1)
+      )[0];
   if (recorded) {
     assertExactTerminalReplay(recorded, input);
     return {
@@ -849,7 +877,9 @@ async function runGuardedTerminalCommandInTransaction(
   const needsCleanup = sql<boolean>`(${or(
     isNotNull(agents.runtimeId),
     ne(agents.worktreePath, ""),
-    ...(input.cleanup?.purgeSessions ? [isNotNull(agents.sessionId)] : []),
+    ...(input.cleanup?.purgeSessions
+      ? [isNotNull(agents.sessionId), isNotNull(agents.turnIncarnationId)]
+      : []),
     sql`(${agents.pid} IS NOT NULL OR ${agents.state} NOT IN ('unknown', 'errored'))`,
   )})`;
   const hasRetryMarker = sql<boolean>`(${or(
@@ -868,6 +898,7 @@ async function runGuardedTerminalCommandInTransaction(
       wireName: agents.wireName,
       executionRepo: agents.executionRepo,
       sessionId: agents.sessionId,
+      errorType: agents.errorType,
       needsCleanup,
       hasRetryMarker,
     })
@@ -955,8 +986,9 @@ async function runGuardedTerminalCommandInTransaction(
   const cleanupIntents: TaskEffectIntent[] =
     failedClosure && !reclaimFailedWorktrees
       ? []
-      : cleanupOwners.flatMap((agent): TaskEffectIntent[] =>
-          retainedScratchOwnerIds.has(agent.id)
+      : cleanupOwners.flatMap((agent): TaskEffectIntent[] => {
+          const repository = executionGitRepository(agent.executionRepo);
+          return retainedScratchOwnerIds.has(agent.id)
             ? []
             : [
                 {
@@ -967,10 +999,11 @@ async function runGuardedTerminalCommandInTransaction(
                     runtimeId: agent.runtimeId,
                     executionGeneration: agent.executionGeneration,
                     spawnIncarnationId: agent.spawnIncarnationId,
+                    ...(repository === null ? {} : { repository }),
                   },
                 },
-              ],
-        );
+              ];
+        });
 
   /*
    * The liveness predicate is the one `cleanupTaskWorktreeEffect` stops on, so
@@ -1062,6 +1095,38 @@ async function runGuardedTerminalCommandInTransaction(
     ...retentionStopIntents,
   ];
   if (input.cleanup?.purgeSessions || input.cleanup?.deleteAllUploads) {
+    const sessionOwners: SessionPurgeOwner[] = [];
+    if (input.cleanup.purgeSessions) {
+      for (const agent of cleanupOwners) {
+        if (
+          agent.runtimeId === null &&
+          agent.worktreePath === "" &&
+          agent.sessionId === null &&
+          agent.spawnIncarnationId === null
+        )
+          continue;
+        const address = {
+          agentId: agent.id,
+          runtimeId: agent.runtimeId,
+          worktreePath: agent.worktreePath,
+          ...purgeRepository(agent.executionRepo),
+        };
+        if (agent.errorType === EXECUTION_REPO_INVALIDATED) {
+          const invalidated = await readInvalidatedSessionOwner(tx, {
+            ...agent,
+            taskId: task.id,
+            turnIncarnationId: agent.spawnIncarnationId,
+          });
+          sessionOwners.push(invalidated?.owner ?? address);
+        } else {
+          sessionOwners.push({
+            ...address,
+            executionGeneration: agent.executionGeneration,
+            spawnIncarnationId: agent.spawnIncarnationId,
+          });
+        }
+      }
+    }
     effects = [
       ...effects,
       {
@@ -1069,22 +1134,12 @@ async function runGuardedTerminalCommandInTransaction(
         target: input.taskId,
         payload: {
           ...(input.cleanup.deleteAllUploads ? { deleteAllUploads: true } : {}),
-          sessionOwners: input.cleanup.purgeSessions
-            ? cleanupOwners.flatMap((agent) => {
-                if (agent.runtimeId === null) return [];
-                const repoUrl =
-                  agent.executionRepo?.kind === "git"
-                    ? agent.executionRepo.repoUrl
-                    : agent.executionRepo?.kind === "scratch"
-                      ? null
-                      : projectRef.repoUrl;
-                return [{ agentId: agent.id, runtimeId: agent.runtimeId, repoUrl }];
-              })
-            : [],
+          sessionOwners,
         },
       },
     ];
   }
+
   if (
     retainedScratchOwnerIds.size === 0 &&
     !reclaimFailedWorktrees &&
@@ -1256,7 +1311,8 @@ async function runGuardedTerminalCommandInTransaction(
   const effectIntents = preallocateEffectIntents(effects);
   const appended = await appendAndProjectTaskLifecycle(tx, {
     taskId: input.taskId,
-    lockedTaskPrefix: lifecycleTaskPrefixFromLockedRows(tx, task, stateRow),
+    lockedTaskPrefix,
+    useTerminalTaskPrefixForHooks: input.memberMergeReceiptId ? true : undefined,
     dedupeKey: lifecycleCommandDedupeKey(input.commandId),
     previousLifecycleEventId: stateRow.lastLifecycleEventId,
     source: lifecycleSource(input.ingress),
@@ -1381,13 +1437,25 @@ async function runGuardedTerminalCommandInTransaction(
         .set({ lifecycleVersion: parsedState.revision })
         .where(eq(taskStates.taskId, task.id));
       registerTaskCardUpsert(ownerTx, { projectId: task.projectId, taskId: task.id });
-      await armLifecycleEffects(
+      const armed = await armLifecycleEffects(
         ownerTx,
         { taskId: task.id, lifecycleEventId: event.id, originCycle: state.cycle },
         effectIntents,
       );
       await requestDispatch(ownerTx, dispatchRuntimeIds);
-      return { value: parsedState, taskViewsChanged: true };
+      return {
+        value: {
+          state: parsedState,
+          memberMergeReceiptEffectId: input.memberMergeReceiptId
+            ? armed.find(
+                (row) =>
+                  row.effectKind === "provider_merge_reconcile" &&
+                  row.target === input.memberMergeReceiptId,
+              )?.id
+            : undefined,
+        },
+        taskViewsChanged: true,
+      };
     },
   });
   if (!appended.applied) {
@@ -1420,23 +1488,25 @@ async function runGuardedTerminalCommandInTransaction(
   await armTerminalTransactionHooks(
     tx,
     task,
-    appliedResult,
+    appliedResult.state,
     appended.event.id,
     appended.event.createdAt,
     terminalFailureReason ?? undefined,
     effects.find((effect) => effect.kind === "provider_merge_reconcile")?.target,
     input.closingResult,
     reclaimFailedWorktrees,
+    input.memberMergeReceiptId !== undefined,
   );
   return {
     id: appended.event.id,
     taskId: task.id,
     eventId: appended.event.id,
-    revision: appliedResult.revision,
-    state: appliedResult,
+    revision: appliedResult.state.revision,
+    state: appliedResult.state,
     replayed: false,
     applied: true,
     effectIds: effectIntents.map((effect) => effect.id),
+    memberMergeReceiptEffectId: appliedResult.memberMergeReceiptEffectId,
   };
 }
 
@@ -1589,6 +1659,7 @@ export async function runGuardedReopenCommand(
     if (!exactTerminal) {
       throw new Error("task is not eligible for the requested reopen");
     }
+    await input.assertReopenOwners?.(tx, task);
     if (input.authenticatedHandoffReturn) {
       if (input.proposal.type !== "success_followup")
         throw new Error("handoff return cannot authorize error retry");
@@ -1620,6 +1691,7 @@ export async function runGuardedReopenCommand(
         await applyTaskOwnerMutations(ownerTx, task, ownerMutations);
         await input.afterOwnerMutations?.(ownerTx, event);
         await reactivateRoutingClaimsOnReopen(ownerTx, task.id);
+        await carryMail(ownerTx, task.id, state.cycle);
 
         await cancelPriorCycleOpenResultInTransaction(ownerTx, {
           taskId: task.id,

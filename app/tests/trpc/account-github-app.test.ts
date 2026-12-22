@@ -1,12 +1,17 @@
+import { githubAppInstallationConfigSchema } from "@/server/db/json-types";
+import { changedRemotes } from "@/server/integrations/change-events";
+import * as hub from "@/server/ui/user-hub";
 import type { JsonValue } from "@/lib/json-value";
+import { registerForgeE2eOrigin } from "@/server/e2e/forge-network";
 import { clearGithubAppMetadataCache, githubAppPublicView } from "@/server/git/github-app/view";
 import { githubAppEventAvailability } from "@/server/git/github-app/capabilities";
+import { remoteConnections } from "@/server/git/remote-connection";
 import { syncInstallation } from "@/server/git/github-app/installation-sync";
 import { reconcilePendingInstallation } from "@/server/git/github-app/installation-lifecycle";
 import { credentialAccountTokenRef } from "@/server/app-secrets/credential-accounts";
 import { randomUUID } from "node:crypto";
 import { users, workflows } from "@/server/db/schema";
-import { projects, projectLoops } from "@/server/db/schema";
+import { projectGitRemotes, projectLoops } from "@/server/db/schema";
 import { reconcileIntegrationLoopSeeds } from "@/server/integrations/routing/loop-seeds";
 import { forgeAutomationChoices } from "../helpers/forge-routing";
 import { GET as setupRoute } from "@/app/api/integrations/github-app/setup/route";
@@ -403,26 +408,18 @@ describe("GitHub App management", () => {
   });
 
   it("All projects coverage and reconciliation activate only the explicitly connected project", async () => {
-    const one = await scaffoldTask(db, { accountId, userId });
-    const two = await scaffoldTask(db, { accountId, userId });
-    await db
-      .update(projects)
-      .set({
-        repoUrl: "https://github.com/acme/api",
-        defaultBranch: "main",
-        gitProvider: "github",
-        forgeRepoId: "7",
-      })
-      .where(eq(projects.id, one.projectId));
-    await db
-      .update(projects)
-      .set({
-        repoUrl: "https://github.com/acme/web",
-        defaultBranch: "main",
-        gitProvider: "github",
-        forgeRepoId: "8",
-      })
-      .where(eq(projects.id, two.projectId));
+    const one = await scaffoldTask(db, {
+      accountId,
+      userId,
+      repository: { repoUrl: "https://github.com/acme/api", forgeRepoId: "7" },
+    });
+    const two = await scaffoldTask(db, {
+      accountId,
+      userId,
+      repository: { repoUrl: "https://github.com/acme/web", forgeRepoId: "8" },
+    });
+    const status = (projectId: string) =>
+      db.select().from(projectGitRemotes).where(eq(projectGitRemotes.projectId, projectId));
     const integration = await bind();
     const selected = await caller.directory.setIntegrationAccess({
       accountIntegrationId: integration.id,
@@ -437,11 +434,26 @@ describe("GitHub App management", () => {
       accessRevision: selected.accessRevision,
     });
     await caller.accountGithubApp.refreshCoverage({ integrationId: integration.id });
+    const [snapshot] = await rows();
+    const config = githubAppInstallationConfigSchema.parse(snapshot?.config);
+    // Exact automation requires fresh push capability from the installation.
+    await db
+      .update(accountIntegrations)
+      .set({
+        config: {
+          ...config,
+          capabilities: {
+            events: null,
+            appPermissions: null,
+            permissions: { contents: "write", workflows: "write", metadata: "read" },
+            checkedAt: new Date().toISOString(),
+          },
+        },
+      })
+      .where(eq(accountIntegrations.id, integration.id));
     await reconcileIntegrationLoopSeeds(db);
     for (const id of [one.projectId, two.projectId]) {
-      expect(
-        (await db.select().from(projects).where(eq(projects.id, id)))[0]?.forgeAutomation,
-      ).toBeNull();
+      expect((await status(id))[0]?.forgeAutomation).toBeNull();
       expect(
         await db.select().from(projectLoops).where(eq(projectLoops.projectId, id)),
       ).toHaveLength(0);
@@ -471,12 +483,16 @@ describe("GitHub App management", () => {
       userId: explicitMember,
       workflowId: explicitCode,
     });
-    await caller.project.connectForgeAutomation({
-      projectId: one.projectId,
-      connectionKey: `github_app:${integration.id}`,
-      host: "github.com",
-      repositoryId: "7",
+    const remoteId = (await status(one.projectId))[0]?.id;
+    if (!remoteId) throw new Error("Missing exact fixture repository");
+    const ref = { accountId, projectId: one.projectId, remoteId };
+    const { status: options } = await caller.projectRemotes.forgeAutomation(ref);
+    if (!options.authorityVersion) throw new Error("Missing exact fixture authority");
+    await caller.projectRemotes.connectForgeAutomation({
+      ...ref,
       ...choices,
+      expectedEpoch: options.epoch,
+      expectedAuthorityVersion: options.authorityVersion,
     });
     await caller.accountGithubApp.refreshCoverage({ integrationId: integration.id });
     await reconcileIntegrationLoopSeeds(db);
@@ -492,9 +508,7 @@ describe("GitHub App management", () => {
             : choices.implementWorkflowId,
         });
     }
-    expect(
-      (await db.select().from(projects).where(eq(projects.id, two.projectId)))[0]?.forgeAutomation,
-    ).toBeNull();
+    expect((await status(two.projectId))[0]?.forgeAutomation).toBeNull();
     expect(await caller.loop.list({ projectId: two.projectId })).toHaveLength(0);
   });
 
@@ -666,7 +680,17 @@ describe("GitHub App management", () => {
 
   it("emits access_changed from every grant writer and refuses unsupported procedures", async () => {
     const row = await bind();
-    const { projectId } = await scaffoldTask(db, { accountId, userId, withWorker: false });
+    const { projectId } = await scaffoldTask(db, {
+      accountId,
+      userId,
+      withWorker: false,
+      repository: { repoUrl: "https://github.com/acme/api", forgeRepoId: "7" },
+    });
+    const [remote] = await db
+      .select()
+      .from(projectGitRemotes)
+      .where(eq(projectGitRemotes.projectId, projectId));
+    if (!remote) throw new Error("Missing exact fixture repository");
     const set = await caller.directory.setIntegrationAccess({
       accountIntegrationId: row.id,
       mode: "selected_projects",
@@ -685,11 +709,17 @@ describe("GitHub App management", () => {
     });
     const access = (
       await db.select().from(integrationChangeEvents).orderBy(integrationChangeEvents.id)
-    ).filter((event) => event.kind === "access_changed");
+    ).filter((event) => changedRemotes(event.kind) !== undefined);
     expect(access.map((event) => event.accessRevision)).toEqual([
       set.accessRevision,
       granted.accessRevision,
       revoked.accessRevision,
+    ]);
+
+    expect(access.map((event) => changedRemotes(event.kind))).toEqual([
+      [remote.id],
+      [remote.id],
+      [remote.id],
     ]);
     await expect(
       caller.directory.grantProjectAccess({
@@ -1421,6 +1451,108 @@ describe("GitHub App capability snapshots across replicas", () => {
     await setup(await stateFor());
   }
 
+  it("publishes only committed push admission changes from diagnostics and unchanged-coverage sync", async () => {
+    await bind();
+    const row = await installation();
+    const publish = vi.spyOn(hub, "publishUserSignal");
+    const signals = () =>
+      publish.mock.calls.flatMap(([, , signal]) =>
+        signal.type === "repositoryCoverageChanged" ? [signal] : [],
+      );
+    try {
+      permissions = { contents: "write", workflows: "write", metadata: "read" };
+      await sync();
+      expect(signals()).toEqual([{ type: "repositoryCoverageChanged", accountId: row.accountId }]);
+      await sync();
+      expect(signals()).toHaveLength(1);
+      // A focused form can still display the grant after its 24h deadline.
+      const expired = "2001-01-01T00:00:00Z";
+      await db
+        .update(accountIntegrations)
+        .set({
+          config: sql`jsonb_set(${accountIntegrations.config}, '{capabilities,permissionsCheckedAt}', to_jsonb(${expired}::text))`,
+        })
+        .where(eq(accountIntegrations.id, row.id));
+      permissions = { contents: "read", metadata: "read" };
+      const pause = hold("/app/installations/42");
+      const pending = view();
+      await pause.reached;
+      await db
+        .update(accountIntegrations)
+        .set({ lifecycleRevision: row.lifecycleRevision + 1 })
+        .where(eq(accountIntegrations.id, row.id));
+      pause.release();
+      await pending;
+      expect(signals()).toHaveLength(1);
+      await view();
+      expect(signals()).toHaveLength(2);
+      await view();
+      expect(signals()).toHaveLength(2);
+      expect((await installation()).lifecycleRevision).toBe(row.lifecycleRevision + 1);
+    } finally {
+      publish.mockRestore();
+    }
+  });
+
+  it("keeps instance metadata on the launcher and pairs installation diagnostics by ID", async () => {
+    await bind();
+    vi.stubEnv("E2E_DB", "pglite");
+    vi.stubEnv("UNC_FORGE_FAKE", "1");
+    const launcher = "https://127.0.0.1:9443";
+    vi.stubEnv("UNC_E2E_FORGE_OAUTH_ORIGIN", launcher);
+    const origin = "http://127.0.0.1:9800";
+    registerForgeE2eOrigin(42, origin);
+    registerForgeE2eOrigin(43, "http://127.0.0.1:9801");
+    const requests: { url: string; authenticated: boolean }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      requests.push({ url, authenticated: new Headers(init?.headers).has("authorization") });
+      if (url === origin + "/app/installations/42") {
+        return Promise.resolve(
+          Response.json({
+            id: 42,
+            account: { login: "acme", type: "Organization" },
+            repository_selection: "selected",
+            suspended_at: null,
+            permissions: { checks: "read" },
+          }),
+        );
+      }
+      if (url !== origin + "/app" && url !== launcher + "/app")
+        return Promise.reject(new Error("Unexpected fixture request"));
+      const instance = url === launcher + "/app";
+      return Promise.resolve(
+        Response.json({
+          id: 1,
+          slug: "fixture",
+          owner: { login: "acme", type: "Organization" },
+          name: instance ? "Launcher" : "Registered Forge",
+          html_url: "https://github.com/apps/fixture",
+          events: instance ? ["push"] : ["pull_request", "issues", "check_run"],
+          permissions: instance ? { contents: "write" } : { checks: "read" },
+        }),
+      );
+    });
+
+    expect(await githubAppPublicView(db)).toMatchObject({
+      name: "Launcher",
+      events: ["push"],
+      metadataError: null,
+    });
+    expect(requests).toEqual([
+      { url: launcher + "/app", authenticated: true },
+      { url: origin + "/app/installations/42", authenticated: false },
+      { url: origin + "/app", authenticated: false },
+    ]);
+    expect((await installation()).config).toMatchObject({
+      capabilities: {
+        events: ["pull_request", "issues", "check_run"],
+        appPermissions: { checks: "read" },
+        permissions: { checks: "read" },
+      },
+    });
+  });
+
   it("a fresh sync is not undone by a later view (audit F18)", async () => {
     await bind();
     await view();
@@ -1513,6 +1645,33 @@ describe("GitHub App capability snapshots across replicas", () => {
     expect(await availability("repository")).toMatchObject({ state: "available" });
     const config = (await installation()).config as { capabilities?: { permissions?: JsonValue } };
     expect(config.capabilities?.permissions).toEqual({ checks: "read" });
+  });
+
+  it("refreshes remote push eligibility without renewing expired App metadata when /app fails", async () => {
+    events = ["repository"];
+    await bind();
+    const row = await installation();
+    const stale = "2001-01-01T00:00:00Z";
+    await db
+      .update(accountIntegrations)
+      .set({
+        config: sql`jsonb_set(${accountIntegrations.config}, '{capabilities,checkedAt}', to_jsonb(${stale}::text))`,
+      })
+      .where(eq(accountIntegrations.id, row.id));
+    const target = { accountId, projectId: null, repoUrl: "https://github.com/acme/api" };
+    expect(await remoteConnections(db, [target])).toMatchObject([{ ready: false }]);
+    appFails = true;
+    permissions = { metadata: "read", contents: "write", workflows: "write" };
+    expect(await sync()).toMatchObject({ kind: "synced" });
+    expect((await installation()).config).toMatchObject({
+      capabilities: { checkedAt: stale, permissions },
+    });
+    expect(await availability("repository")).toMatchObject({
+      reasonCode: "capabilities_unchecked",
+    });
+    expect(await remoteConnections(db, [target])).toMatchObject([
+      { ready: true, kind: "github_app", integrationId: row.id },
+    ]);
   });
 
   it("shows cached App metadata after a failed fresh read without writing it", async () => {

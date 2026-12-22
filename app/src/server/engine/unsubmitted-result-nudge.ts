@@ -1,3 +1,4 @@
+import { projectPresenceSql } from "@/server/git/project-repository-metadata";
 import { readTaskExecutionPaused } from "@/server/task-state/pause-policy";
 import { loadGoalCompletionBlockers } from "@/server/engine/goal-blockers";
 
@@ -7,7 +8,7 @@ import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { taskEventIdSql } from "@/server/engine/event-id";
-import { deriveCiState } from "@/lib/ci-status";
+import { deriveCiState, failingCiCheckNames } from "@/lib/ci-status";
 import { UNSUBMITTED_RESULT_NUDGE_THROTTLE_MS } from "@/lib/nudge-timings";
 import { hasConversationRetention } from "@/lib/task-policy";
 import type { AppDb } from "@/server/db/client";
@@ -16,15 +17,16 @@ import {
   artifacts,
   events,
   pendingAgentInputs,
+  projectGitRemotes,
   projects,
   taskStates,
   resultAttempts,
+  resultAttemptPublications,
   taskResults,
   todos,
   tasks,
   validations,
 } from "@/server/db/schema";
-import { failingCheckNames } from "@/server/engine/ci-failing-check-names";
 import { taskWorkersEngaged } from "@/server/engine/delegated-work";
 import { deliverOrQueueToAgent } from "@/server/engine/delivery";
 import {
@@ -42,7 +44,12 @@ import { isReversibleIdleRest, publicAgentState } from "@/server/engine/idle-age
 import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
 import { planningNudgeDispatchFence } from "@/server/engine/planning-nudges";
 import { latestRuntimeIdleSince, runtimeIdleEvidenceSql } from "@/server/engine/quiescence-nudges";
-import { hasRepo } from "@/server/engine/repo";
+import {
+  remoteIdentityColumns,
+  taskBindingFromRow,
+  type readTaskBinding,
+  matchesTaskPr,
+} from "@/server/git/task-repository-metadata";
 import { hasCoordinatorCommitEvidence } from "@/server/engine/results/coordinator-commit-evidence";
 import {
   restOwnsIgnoredReminders,
@@ -162,16 +169,21 @@ export async function maybeFireUnsubmittedResultNudge(
     const [lockedRows] = await tx
       .select({
         state: taskStates,
+        remote: remoteIdentityColumns,
+        projectHasRepository: projectPresenceSql(),
         ignoredReminder: preRestReminderIgnoredSql(taskId, preRestReminderMode(locked)),
         memoryRepairOnly: terminalMemoryRepairOnlySql(tx, taskId),
-        project: {
-          repoUrl: projects.repoUrl,
-          defaultBranch: projects.defaultBranch,
-          gitProvider: projects.gitProvider,
-        },
       })
       .from(taskStates)
       .innerJoin(projects, eq(projects.id, locked.projectId))
+      .leftJoin(
+        projectGitRemotes,
+        and(
+          eq(projectGitRemotes.id, locked.remoteId ?? sql`null`),
+          eq(projectGitRemotes.projectId, projects.id),
+          eq(projectGitRemotes.accountId, projects.accountId),
+        ),
+      )
       .where(eq(taskStates.taskId, taskId))
       .limit(1);
     if (!lockedRows || lockedRows.memoryRepairOnly) return null;
@@ -179,7 +191,10 @@ export async function maybeFireUnsubmittedResultNudge(
     if (!armMatchesTask(arm, locked, state.phase)) return null;
     if (await restOwnsIgnoredReminders(tx, locked, lockedRows.ignoredReminder)) return null;
 
-    const policy = resolveResultPolicySubject(locked, lockedRows.project);
+    const binding = taskBindingFromRow(locked, lockedRows.remote);
+    const policy = resolveResultPolicySubject(locked);
+    if (binding.kind === "unbound" && (policy.primaryKind !== "itemless" || policy.goalParent))
+      return null;
     const subject = resultSubjectFor(policy.goalParent, policy.primaryKind);
     if (subject === null) return null;
 
@@ -257,10 +272,12 @@ export async function maybeFireUnsubmittedResultNudge(
     }
 
     const ci =
-      subject === "itemless" || owed.attemptId === null ? null : await failingCi(tx, taskId);
+      subject === "itemless" || owed.attemptId === null
+        ? null
+        : await failingCi(tx, taskId, owed.attemptId, binding);
     const nudgeText = formatUnsubmittedResultNudge({
       subject,
-      projectHasRepository: hasRepo(lockedRows.project),
+      projectHasRepository: lockedRows.projectHasRepository,
       reason: reasonFor(arm, owed.attemptState),
       recordedCommitsSinceAttempt,
       failingChecks: ci?.failingChecks,
@@ -508,16 +525,45 @@ async function newestNudgeAt(tx: Tx, taskId: string): Promise<Date | null> {
 async function failingCi(
   tx: Tx,
   taskId: string,
+  attemptId: string,
+  binding: Awaited<ReturnType<typeof readTaskBinding>>,
 ): Promise<{ failingChecks: readonly string[]; firstError: string | undefined } | null> {
+  if (binding.kind === "unbound") return null;
+  const [publication] = await tx
+    .select()
+    .from(resultAttemptPublications)
+    .where(
+      and(
+        eq(resultAttemptPublications.attemptId, attemptId),
+        eq(resultAttemptPublications.taskId, taskId),
+        eq(resultAttemptPublications.projectId, binding.ref.projectId),
+        eq(resultAttemptPublications.provider, binding.verifiedOwner.provider),
+        eq(resultAttemptPublications.baseBranch, binding.baseBranch),
+      ),
+    );
+  if (!publication) return null;
   const [pr] = await tx
-    .select({ refData: artifacts.refData })
+    .select({ refData: artifacts.refData, prNumber: artifacts.prNumber, prUrl: artifacts.prUrl })
     .from(artifacts)
-    .where(and(eq(artifacts.taskId, taskId), eq(artifacts.type, "pr")))
+    .where(
+      and(
+        eq(artifacts.taskId, taskId),
+        eq(artifacts.type, "pr"),
+        eq(artifacts.prNumber, publication.providerPullRequestNumber),
+        eq(artifacts.prUrl, publication.providerPullRequestUrl),
+      ),
+    )
     .orderBy(desc(artifacts.createdAt), desc(artifacts.id))
     .limit(1);
   if (!pr) return null;
+  if (
+    !matchesTaskPr(binding, pr) ||
+    publication.providerPullRequestId !== pr.refData.providerId ||
+    publication.submittedHeadSha !== pr.refData.headSha
+  )
+    return null;
   const ci = deriveCiState(pr.refData);
   if (!ci.hasFailure) return null;
-  const failingChecks = await failingCheckNames(tx, taskId, pr.refData);
+  const failingChecks = failingCiCheckNames(pr.refData);
   return { failingChecks, firstError: ci.errorLines[0] };
 }

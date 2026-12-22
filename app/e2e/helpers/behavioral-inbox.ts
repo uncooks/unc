@@ -7,10 +7,11 @@ import type { BehavioralRuntime, BehavioralTask } from "./behavioral-runtime";
 import type { FakeGitLabProvider } from "./fake-gitlab";
 import { z } from "zod";
 
-export function inboxScenario(unique: string, provider?: FakeGitLabProvider) {
+export function inboxScenario(unique: string, provider?: FakeGitLabProvider, backingOnly = false) {
   const base = slackScenario(unique, provider);
   return {
     ...base,
+    repo: backingOnly ? undefined : base.repo,
     tasks: [],
     workflow: { ...base.workflow, name: "Inbox-workflow", isCollabWorkflow: false },
     extraWorkflows: [{ ...base.workflow, isCollabWorkflow: true }],

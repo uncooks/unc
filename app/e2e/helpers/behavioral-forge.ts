@@ -435,6 +435,10 @@ export async function startForgeRest(provider: "github" | "gitlab", repoPath: st
     requests,
     comments,
     boundOperations,
+    hasBranch(branch: string) {
+      if (!branchHeadReader) return branch === "main";
+      return branchHeadReader(branch) !== null;
+    },
     setBranchHeadReader(read: (branch: string) => string | null) {
       branchHeadReader = read;
     },
@@ -573,6 +577,16 @@ export function forgeRuntimeResults(rest: ForgeRest): FakeProviderOpResults {
         repoId: scalar((await request(base)).id),
       },
     }),
+    checkStartBranch: async ({ op }) => {
+      if (!(await identity(op.expectedRepositoryId))) return mismatch;
+      return {
+        ok: true,
+        value: {
+          signing: { ok: true, value: { requiresSignedCommits: null } },
+          existence: { ok: true, value: { exists: rest.hasBranch(op.branch) } },
+        },
+      };
+    },
     checkUserPushAccess: () => ({ ok: true, value: { allowed: true } }),
     branch_rules: () => ({ ok: true, value: { requiresSignedCommits: null } }),
     checkBranch: () => ({ ok: true, value: { exists: true } }),
@@ -913,7 +927,11 @@ export async function connectForge<T extends ForgeExecutionRuntime | undefined =
     (!input.separateProviderRuntime ? input.executionRuntime : undefined) ??
     (ownedRuntime = await connectFakeRuntime(client, origin, {
       ackCommands: true,
-      capabilities: [],
+      capabilities: [
+        "repository-bound-reads-v1",
+        "repository-bound-branches-v1",
+        "pinned-start-branch-check-v1",
+      ],
       results: {
         ProviderOp: forgeRuntimeResults(rest),
         InspectGitMergeability: (command) => ({
@@ -935,6 +953,7 @@ export async function connectForge<T extends ForgeExecutionRuntime | undefined =
     input.executionRuntime.providerBridge.bindRepository(
       rest.repoUrl,
       input.executionRuntime.backingRepoUrl,
+      rest.origin,
     );
   }
   const installationId = Math.floor(Math.random() * 1_000_000_000) + 1;
@@ -947,6 +966,7 @@ export async function connectForge<T extends ForgeExecutionRuntime | undefined =
       runtimeId: input.executionRuntime?.runtimeId ?? runtime.runtimeId,
       provider: input.provider,
       auth: input.auth,
+      linkedGithubPush: input.provider === "github" && input.executionRuntime ? true : undefined,
       installationId,
       fixtureOrigin: rest.origin,
       repoPath,
@@ -972,21 +992,32 @@ export async function connectForge<T extends ForgeExecutionRuntime | undefined =
     isCollabWorkflow: true,
   });
   const self = await client.user.getSelf.query();
-  const { status } = await client.project.forgeAutomation.query({ projectId: input.projectId });
-  if (!converse || !self || !status?.repositoryId)
+  const { accountId } = await client.project.get.query({ id: input.projectId });
+  const automationRef = { accountId, projectId: input.projectId, remoteId: seed.remoteId };
+  const readAutomation = () => client.projectRemotes.forgeAutomation.query(automationRef);
+  const { status } = await readAutomation();
+  if (!converse || !self || !status.connectionKey || !status.repositoryId)
     throw new Error("Forge automation prerequisites missing");
   const automationInput = {
-    projectId: input.projectId,
     connectionKey: status.connectionKey,
     host: status.host,
     repositoryId: status.repositoryId,
-    runtimeId: input.executionRuntime?.runtimeId ?? runtime.runtimeId,
-    implementWorkflowId: input.workflowId,
-    converseWorkflowId: converse.id,
-    runAsUserId: self.id,
   };
-  if (input.activateAutomation !== false)
-    await client.project.connectForgeAutomation.mutate(automationInput);
+  const connectAutomation = async (expectedAuthorityVersion?: string) => {
+    const { status: current } = await readAutomation();
+    const version = expectedAuthorityVersion ?? current.authorityVersion;
+    if (!version) throw new Error("Forge automation authority unavailable");
+    return client.projectRemotes.connectForgeAutomation.mutate({
+      ...automationRef,
+      expectedEpoch: current.epoch,
+      expectedAuthorityVersion: version,
+      runtimeId: input.executionRuntime?.runtimeId ?? runtime.runtimeId,
+      implementWorkflowId: input.workflowId,
+      converseWorkflowId: converse.id,
+      runAsUserId: self.id,
+    });
+  };
+  if (input.activateAutomation !== false) await connectAutomation();
   if (seed.appSlug) rest.setBotLogin(`${seed.appSlug}[bot]`);
   const actor = (id = writerId): JsonObject =>
     input.provider === "github"
@@ -1107,6 +1138,8 @@ export async function connectForge<T extends ForgeExecutionRuntime | undefined =
         };
   return {
     automationInput,
+    connectAutomation,
+    readAutomation,
     seed,
     rest,
     runtime: (input.executionRuntime ?? runtime) as T extends undefined
@@ -1317,7 +1350,7 @@ export async function connectForge<T extends ForgeExecutionRuntime | undefined =
       const response = await fetch(
         input.provider === "github" && seed.integrationId
           ? `${origin}/api/webhooks/github-app`
-          : `${origin}/api/webhooks/${input.projectId}`,
+          : `${origin}${seed.callbackPath}`,
         {
           method: "POST",
           headers: {

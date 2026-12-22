@@ -43,6 +43,20 @@ export function eligibleRuntimeStartDemandSql(input: {
     ? sql`AND (e.retry_not_before IS NULL OR e.retry_not_before <= ${timestamptzArg(input.now)})
     AND (e.capacity_waiting_since IS NOT NULL OR e.available_at <= ${timestamptzArg(input.now)})`
     : sql``;
+  // Cleanup-blocked Start still needs a database claim to settle or defer.
+  // Only ready FIFO predecessors must prove teardown before reserving a slot.
+  const cleanupReady = ready
+    ? sql`AND CASE WHEN e.payload ? 'invalidationBinding' THEN
+      a.error_type = 'execution_repo_invalidated' AND a.worktree_path = '' AND a.session_id IS NULL
+      AND (SELECT stop.state = 'succeeded' AND stop.runtime_id = a.runtime_id
+            AND stop.spawn_incarnation_id = a.turn_incarnation_id
+          FROM task_effects stop
+          WHERE stop.task_id = a.task_id AND stop.agent_id = a.id::text
+            AND stop.effect_kind = 'runtime_stop'
+            AND stop.payload->'executionInvalidationCleanup'->>'supersedingExecutionGeneration' = a.execution_generation::text
+          ORDER BY stop.created_at DESC, stop.id DESC LIMIT 1)
+      ELSE true END`
+    : sql``;
   const forkRequirement = runtimeForkSlotRequirementSql(sql`f`);
   // Check restrictive capacity against the projected weight before taking the FIFO prefix.
   const forkFeasible =
@@ -55,34 +69,41 @@ export function eligibleRuntimeStartDemandSql(input: {
     input.includeProcessReservation ? sql`, ${agent}.process_unconfirmed_at IS NOT NULL` : sql``;
   const arms = [
     sql`
-    SELECT e.id AS "effectId", a.id AS "agentId", e.demand_at AS "demandAt",
-      coalesce(e.demand_order_id, e.id) AS "demandOrderId", 1::integer AS "requiredSlots", e.effect_kind AS kind, NULL::integer AS "sourceAgentId"${includeReservation(sql`a`)}
-    FROM agents a JOIN task_states s ON s.task_id = e.task_id
-    WHERE a.id = ${effectAgentIdIntegerSql(sql`e.agent_id`)}
+    SELECT e.id,a.id,e.demand_at,
+      coalesce(e.demand_order_id,e.id),1,e.effect_kind,NULL::integer${includeReservation(sql`a`)}
+    FROM agents a, LATERAL (SELECT task_id,phase,assess_mode,paused_at FROM task_states WHERE task_id=e.task_id OFFSET 0) s
+    WHERE (SELECT true FROM ok_task WHERE id=e.task_id) AND a.id = ${effectAgentIdIntegerSql(sql`e.agent_id`)}
       AND ${runtimeUnsentStartOwnerSql({ effect: sql`e`, agent: sql`a`, state: sql`s` })}
       AND ${agentOwnTaskUnpausedSql(sql`a`, sql`s`)}
+AND NOT EXISTS (SELECT 1 FROM task_effects provision
+        WHERE provision.id = e.payload->>'firstStartProvisionEffectId'
+          AND provision.task_id = e.task_id
+          AND provision.effect_kind = 'base_branch_provision'
+          AND provision.payload ? 'bound'
+          AND provision.state IN ('pending','leased','ambiguous'))
       ${input.includeCommittedReplacements ? sql`` : sql`AND a.process_unconfirmed_at IS NULL`}
       ${ordinaryReady}
     `,
-    sql`SELECT e.id, a.id, e.demand_at, coalesce(e.demand_order_id, e.id), 1::integer, e.effect_kind, NULL::integer${input.includeProcessReservation ? sql`, false` : sql``}
+    sql`SELECT e.id, a.id, e.demand_at, coalesce(e.demand_order_id, e.id), 1, e.effect_kind, NULL::integer${input.includeProcessReservation ? sql`, false` : sql``}
     FROM agents a
-    JOIN tasks t ON t.id = e.task_id JOIN task_states s ON s.task_id = t.id
+    , LATERAL (SELECT * FROM ok_task WHERE id=e.task_id OFFSET 0) t JOIN task_states s ON s.task_id=t.id
     WHERE a.id = ${effectAgentIdIntegerSql(sql`split_part(e.target, ':', 1)`)} AND a.task_id=e.task_id
       AND a.process_unconfirmed_at IS NULL
       AND ${spawnRequestConversionEligibilitySql({ effect: sql`e`, agent: sql`a`, task: sql`t`, state: sql`s`, now: input.now, ownTaskJoined: true })}
+      ${cleanupReady}
       AND ${spawnRequestRuntimeEligibleSql({ effect: sql`e`, agent: sql`a`, task: sql`t`, runtimeId: sql`${input.runtimeId}`, now: input.now })}
-      AND NOT EXISTS (SELECT 1 FROM task_effects wire WHERE wire.agent_id = a.id::text
+      AND (SELECT true FROM task_effects wire WHERE wire.agent_id = a.id::text
         AND wire.task_id = e.task_id AND wire.execution_generation = a.execution_generation
-        AND wire.effect_kind IN ('runtime_spawn','runtime_wake') AND wire.state IN ('pending','leased','ambiguous'))
+        AND wire.effect_kind IN ('runtime_spawn','runtime_wake') AND wire.state IN ('pending','leased','ambiguous') LIMIT 1) IS NOT TRUE
       ${ordinaryReady}
     `,
-    sql`SELECT f.attempt_id, f.agent_id, f.demand_at, coalesce(f.demand_order_id,f.attempt_id), ${forkRequirement}, 'fork', f.source_agent_id${includeReservation(sql`fork_target`)}
+    sql`SELECT f.attempt_id, f.agent_id, f.demand_at, coalesce(f.demand_order_id,f.attempt_id), ${forkRequirement}, 'fork', f.source_agent_id${includeReservation(sql`ft`)}
     FROM task_states s
-    JOIN agents fork_target ON fork_target.id=f.agent_id AND fork_target.task_id=f.task_id
-      AND fork_target.execution_generation=f.generation AND fork_target.turn_incarnation_id=f.incarnation
-      AND fork_target.runtime_id=f.runtime_id AND fork_target.pid IS NULL AND fork_target.intentional_stop_at IS NULL
-    WHERE s.task_id=f.task_id
-      AND ${agentOwnTaskUnpausedSql(sql`fork_target`, sql`s`)}
+    JOIN agents ft ON ft.id=f.agent_id AND ft.task_id=f.task_id
+      AND ft.execution_generation=f.generation AND ft.turn_incarnation_id=f.incarnation
+      AND ft.runtime_id=f.runtime_id AND ft.pid IS NULL AND ft.intentional_stop_at IS NULL
+    WHERE s.task_id=f.task_id AND (SELECT true FROM ok_task WHERE id=f.task_id)
+      AND ${agentOwnTaskUnpausedSql(sql`ft`, sql`s`)}
       AND s.phase <> 'closed' AND NOT (s.phase='assess' AND s.assess_mode='dormant')
       ${
         ready
@@ -109,17 +130,22 @@ export function eligibleRuntimeStartDemandSql(input: {
     const filter = input.filter
       ? sql`(${input.filter})${feasible ? sql` AND ${feasible}` : sql``}`
       : feasible;
-    return sql`(SELECT admitted.* FROM ${sources[i]}
-    CROSS JOIN LATERAL (SELECT demand.* FROM (${arm}) demand("effectId", "agentId", "demandAt", "demandOrderId", "requiredSlots", kind, "sourceAgentId"${input.includeProcessReservation ? sql`, "processUnconfirmed"` : sql``})
+    return sql`(SELECT v.* FROM ${sources[i]}
+    CROSS JOIN LATERAL (${
+      filter
+        ? sql`SELECT demand.* FROM (${arm}) demand("effectId", "agentId", "demandAt", "demandOrderId", "requiredSlots", kind, "sourceAgentId"${input.includeProcessReservation ? sql`, "processUnconfirmed"` : sql``})
       ${input.filter ? sql`JOIN agents spawn_owner ON spawn_owner.id=demand."agentId"` : sql``}
-      ${filter ? sql`WHERE ${filter}` : sql``}
-      OFFSET 0) admitted
+      WHERE ${filter}`
+        : arm
+    }
+      OFFSET 0) v
     WHERE ${sourceFilters[i]}
       ${input.beforeKey ? sql`AND (${i === 2 ? sql`f.demand_at,coalesce(f.demand_order_id,f.attempt_id)` : sql`e.demand_at,coalesce(e.demand_order_id,e.id)`}) < (${input.beforeKey.demandAt}::timestamptz,${input.beforeKey.demandOrderId})` : sql``}
     ${input.agentId ? sql`` : sql`ORDER BY ${i === 2 ? sql`f.demand_at,coalesce(f.demand_order_id,f.attempt_id)` : sql`e.demand_at,coalesce(e.demand_order_id,e.id)`}`}
     LIMIT ${input.prefixLimit ?? null})`;
   });
-  return sql`SELECT * FROM (${sql.join(boundedArms, sql` UNION ALL `)}) fifo
+  return sql`WITH ok_task AS NOT MATERIALIZED (SELECT id,project_id,created_by,runtime_id FROM tasks)
+    SELECT * FROM (${sql.join(boundedArms, sql` UNION ALL `)}) fifo("effectId","agentId","demandAt","demandOrderId","requiredSlots",kind,"sourceAgentId"${input.includeProcessReservation ? sql`,"processUnconfirmed"` : sql``})
     ${input.agentId ? sql`` : sql`ORDER BY "demandAt", "demandOrderId"`} LIMIT ${input.prefixLimit ?? null}`;
 }
 

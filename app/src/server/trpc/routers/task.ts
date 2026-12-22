@@ -1,10 +1,16 @@
+import { commitGitSync } from "@/server/engine/git-sync-action";
+import { repositorySetup, repositorySetupInput } from "@/server/trpc/task-repository-read";
+import { lockNormalTaskCreation } from "@/server/db/normal-work-authority";
+import {
+  readPinnedRepositoryReadiness,
+  readTaskExecutionRepository,
+  taskRepositoryMode,
+  setupRepositoryPatch,
+  type TaskExecutionRepositoryInput,
+} from "@/server/git/task-repository";
+import { revokeGoalBaseProvisionIntent } from "@/server/task-state/goal-base-provision-intent";
 import { isMemberValidationCancellation } from "@/lib/lifecycle-events";
 import { documentRefsInputSchema } from "@/server/trpc/input-bounds";
-import {
-  forgeFailureDetail,
-  forgeFailureReason,
-  providerErrorCause,
-} from "@/server/engine/chat-failure-copy";
 import { detachTaskChannel } from "@/server/integrations/routing/manual-attachment";
 import { listHumanTaskChannels } from "@/server/integrations/routing/channel-roster";
 import { LOCK_TIMEOUT_CONTENTION_RETRY, withDbRetry } from "@/server/db/retry";
@@ -13,6 +19,13 @@ import { assertTrpcMarkdownDiagrams } from "@/server/trpc/markdown-diagrams";
 import { isChildConfigKey } from "@/lib/child-workflow-keys";
 import { managerKindSql } from "@/lib/manager-task";
 import { not } from "drizzle-orm";
+import { branchUrlFor, commitUrlFor } from "@/lib/git-urls";
+import { isDeepStrictEqual } from "node:util";
+import {
+  currentHistoricalRepositorySource,
+  historicalCommitEvidence,
+  currentHistoricalBranchArtifactSource,
+} from "@/server/git/source-authority";
 import { taskVisibleToUserSql } from "@/server/db/task-visibility";
 import { recordHumanTaskAction } from "@/server/engine/task-participants";
 import { taskParticipantUserIdsSql } from "@/server/task-state/entity-recompute";
@@ -26,9 +39,7 @@ import type { Tx } from "@/server/task-state/tx";
 import { projectHandoffEvents } from "@/server/engine/handoff-authority";
 import { projectHandoffArtifact } from "@/server/engine/handoff-authority";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
-import { GitProviderError } from "@/server/git/errors";
 import { deleteUploads } from "@/server/storage/uploads";
-import { assertBranchRules } from "@/server/git/branch-rules";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { NormalWorkPreparationChangedError } from "@/server/db/normal-work-authority";
 import { TRPCError } from "@trpc/server";
@@ -92,15 +103,12 @@ import {
   taskUpdateContentSchema,
 } from "@/lib/task-schemas";
 import {
-  getProjectForDeliverable,
+  getTaskForUser,
+  getMetadataProject,
   getProjectForUser,
   withProjectReadSnapshot,
 } from "@/server/trpc/access";
-import {
-  codeDeliverableNotReady,
-  supportsTaskDeliverable,
-  taskDeliverableEnum,
-} from "@/server/engine/repo";
+import { taskDeliverableEnum } from "@/server/engine/repo";
 import {
   lockWorkflowForKind,
   resolveGeneralTaskKindForWorkflow,
@@ -121,7 +129,7 @@ import {
   taskDetailSelect,
   taskAcceptsFindingOwnerActions,
 } from "@/server/engine/task-views";
-import { requestGitRebase, taskOrchestrationRouter } from "./task-orchestration";
+import { taskMutationResponse, taskOrchestrationRouter } from "./task-orchestration";
 import { taskHeavySlicesRouter } from "./task-heavy-slices";
 import { taskLabelingRouter } from "./task-labeling";
 import { markTaskSeen } from "./task-seen";
@@ -132,15 +140,8 @@ import {
   type CreateTaskWithLifecycleInput,
 } from "@/server/task-state/create";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
-import {
-  commitOptionalTaskCardMutation,
-  commitTaskCardMutation,
-} from "@/server/task-state/card-publication";
+import { commitOptionalTaskCardMutation } from "@/server/task-state/card-publication";
 import { OwnerContext } from "@/server/task-state/owner-context";
-import {
-  armCommitArtifactReconcileForBaseChange,
-  reconcileBaseBranch,
-} from "@/server/task-state/effects/commit-artifact-reconcile";
 import {
   compositeTaskEntitySelect,
   materializeSelectedTaskEntity,
@@ -173,12 +174,25 @@ import { getExternalDocumentUrlPolicy } from "@/server/routing/document-url-poli
 import { findingViews, type FindingView } from "@/server/engine/findings";
 import { InvalidTaskStateProjectionError } from "@/server/task-state/query";
 import {
-  commitSetupTaskEdit,
+  commitSetupTaskEditReport,
   SetupTaskMutationRejectedError,
 } from "@/server/task-state/setup-owner-mutation";
+import { captureTaskCardVersion } from "@/server/task-state/card-cursor";
 
 const taskDeliverableSchema = z.enum(taskDeliverableEnum);
 const taskSlugSchema = slugFieldSchema(31);
+
+async function assertTaskSetupRepositoryReady(tx: Tx, task: TaskExecutionRepositoryInput) {
+  if (task.remoteId === null) return;
+  const selected = await readTaskExecutionRepository(tx, task);
+  if (selected.kind !== "pinned") throw new Error("Missing pinned setup repository");
+  if (!(await readPinnedRepositoryReadiness(tx, selected))?.ready) {
+    throw new TRPCError({
+      code: "PRECONDITION_FAILED",
+      message: "The selected repository connection is not ready",
+    });
+  }
+}
 
 async function taskRowWithCompositeState(
   db: AppDb,
@@ -241,7 +255,7 @@ async function withDonePaneRead<T>(
   read: (db: AppDb | Tx, excluded: string[]) => Promise<T>,
 ): Promise<T> {
   if (!input.tasksPaneOnly) {
-    await getProjectForUser(db, viewerUserId, input.projectId);
+    await getMetadataProject(db, viewerUserId, input.projectId);
     return read(db, []);
   }
   return withDbRetry(
@@ -265,7 +279,7 @@ const taskCrudRouter = router({
         .strict(),
     )
     .query(async ({ ctx, input }) => {
-      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      await getMetadataProject(ctx.db, ctx.session.user.id, input.projectId);
       return ctx.db.transaction(
         async (tx) => {
           const [task] = await tx
@@ -771,14 +785,15 @@ const taskCrudRouter = router({
           content: taskContentSchema,
           requirePlanApproval: z.boolean().default(true),
           deliverable: taskDeliverableSchema.optional(),
-          // Empty/omitted means "use project.defaultBranch".
+          // The selected repository supplies the default base.
+          remoteId: z.string().min(1).optional(),
           baseBranch: z.string().max(256).optional(),
           documentRefs: documentRefsInputSchema.optional(),
         })
         .strict(),
     )
     .mutation(async ({ ctx, input }) => {
-      const project = await getProjectForDeliverable(ctx.db, ctx.session.user.id, input.projectId);
+      const project = await getMetadataProject(ctx.db, ctx.session.user.id, input.projectId);
       await assertTrpcMarkdownDiagrams([{ field: "content", markdown: input.content }]);
       const id = crypto.randomUUID();
       const commandId = ulid();
@@ -834,22 +849,18 @@ const taskCrudRouter = router({
           }
           kind = workflowKind;
         }
-        const deliverable = input.deliverable ?? (kind === "collab" ? "answer" : "code");
+        const mode = await taskRepositoryMode(tx, input.projectId);
+        const scratchDefault =
+          kind === "regular" && mode !== "attached" && !input.remoteId && !input.baseBranch?.trim();
+        const deliverable =
+          input.deliverable ?? (kind === "collab" || scratchDefault ? "answer" : "code");
         if (kind === "collab" && deliverable === "code") {
           throw new TRPCError({
             code: "BAD_REQUEST",
             message: "Collab workflows require an answer deliverable",
           });
         }
-        const notReady = await codeDeliverableNotReady(tx, project, deliverable);
-        if (notReady)
-          throw new TRPCError({ code: "PRECONDITION_FAILED", message: notReady.message });
-        if (!supportsTaskDeliverable(project, deliverable)) {
-          throw new TRPCError({
-            code: "BAD_REQUEST",
-            message: "Code tasks require a project with a repository",
-          });
-        }
+
         const number = await allocateProjectOwnedSerial(tx, input.projectId, "task");
         const policy = taskCreationPolicy({ product: deliverable === "code" ? "code" : "other" });
         const preferredEffort = await preferredValidationEffort(tx, {
@@ -875,6 +886,7 @@ const taskCrudRouter = router({
             ...policy,
             ...(preferredEffort !== null ? { validationEffort: preferredEffort } : {}),
             origin: "ui",
+            ...(input.remoteId !== undefined ? { remoteId: input.remoteId } : {}),
             // Answer work has no branch even when a stale/hand-written client
             // submits one. This is part of the insert, not a repair mutation.
             baseBranch:
@@ -888,6 +900,7 @@ const taskCrudRouter = router({
           commandId,
           ingress: "browser",
           receipt: { scope: "project", scopeId: input.projectId },
+          beforeLifecycleEvent: assertTaskSetupRepositoryReady,
           resultInvalidationPostcommit,
         });
         attachmentNotices = await applyDirectHumanTaskRefsInTransaction(tx, {
@@ -922,7 +935,8 @@ const taskCrudRouter = router({
         requirePlanApproval: z.boolean().optional(),
         deliverable: taskDeliverableSchema.optional(),
         draftId: z.uuid().optional(),
-        // Empty/omitted means "use project.defaultBranch".
+        // The selected repository supplies the default base.
+        remoteId: z.string().min(1).optional(),
         baseBranch: z.string().max(256).optional(),
         // 'goal' inserts a kind='goal' task: brief is the goal seed text,
         // title/content stay empty until the goalie fills content itself —
@@ -935,7 +949,7 @@ const taskCrudRouter = router({
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      const project = await getProjectForDeliverable(ctx.db, ctx.session.user.id, input.projectId);
+      const project = await getMetadataProject(ctx.db, ctx.session.user.id, input.projectId);
       const brief = normalizeMarkdown(input.brief);
       await assertTrpcMarkdownDiagrams([{ field: "brief", markdown: brief }]);
       const slug = slugFromBrief(brief);
@@ -1002,22 +1016,21 @@ const taskCrudRouter = router({
               message: `Workflow ${wf.name} is a ${kind} workflow, not a ${input.kind} workflow`,
             });
           }
-          const deliverable = input.deliverable ?? (kind === "collab" ? "answer" : "code");
+          const mode = await taskRepositoryMode(tx, input.projectId);
+          const scratchDefault =
+            kind === "regular" &&
+            mode !== "attached" &&
+            !input.remoteId &&
+            !input.baseBranch?.trim();
+          const deliverable =
+            input.deliverable ?? (kind === "collab" || scratchDefault ? "answer" : "code");
           if (kind === "collab" && deliverable === "code") {
             throw new TRPCError({
               code: "BAD_REQUEST",
               message: "Collab workflows require an answer deliverable",
             });
           }
-          const notReady = await codeDeliverableNotReady(tx, project, deliverable);
-          if (notReady)
-            throw new TRPCError({ code: "PRECONDITION_FAILED", message: notReady.message });
-          if (!supportsTaskDeliverable(project, deliverable)) {
-            throw new TRPCError({
-              code: "BAD_REQUEST",
-              message: "Code tasks require a project with a repository",
-            });
-          }
+
           if (kind === "goal" && deliverable === "answer") {
             throw new TRPCError({
               code: "BAD_REQUEST",
@@ -1050,6 +1063,7 @@ const taskCrudRouter = router({
               ...policy,
               ...(preferredEffort !== null ? { validationEffort: preferredEffort } : {}),
               origin: "ui",
+              ...(input.remoteId !== undefined ? { remoteId: input.remoteId } : {}),
               // Answer work has no branch even when a stale/hand-written client
               // submits one. This is part of the insert, not a repair mutation.
               baseBranch:
@@ -1063,14 +1077,39 @@ const taskCrudRouter = router({
             commandId,
             ingress: "browser",
             receipt: { scope: "project", scopeId: input.projectId },
+            beforeLifecycleEvent: assertTaskSetupRepositoryReady,
             resultInvalidationPostcommit,
           };
-          if ((input.documentRefs?.length ?? 0) > 0) {
-            createRequest.receiptPayloadHash = hashTaskStatePayload({
-              kind: "browser_quick_create_with_documents",
-              taskPayloadHash: deriveCreateReplayIdentity(createRequest),
-              documentRefs: input.documentRefs,
+          const hasDocuments = (input.documentRefs?.length ?? 0) > 0;
+          const repositoryDraft = input.draftId !== undefined;
+          if (hasDocuments || repositoryDraft) {
+            // Scalar drafts encode omitted regular deliverables as Code, even
+            // when the converted project now has only retired repositories.
+            const taskPayloadHash = deriveCreateReplayIdentity({
+              ...createRequest,
+              task:
+                repositoryDraft && scratchDefault && input.deliverable === undefined
+                  ? { ...createRequest.task, ...taskCreationPolicy({ product: "code" }) }
+                  : createRequest.task,
             });
+            const legacyHash = hasDocuments
+              ? hashTaskStatePayload({
+                  kind: "browser_quick_create_with_documents",
+                  taskPayloadHash,
+                  documentRefs: input.documentRefs,
+                })
+              : taskPayloadHash;
+            if (repositoryDraft) {
+              createRequest.receiptPayloadHash = hashTaskStatePayload({
+                kind: "browser_repository_draft",
+                ...input,
+                brief,
+                userId,
+              });
+              createRequest.legacyReceiptPayloadHashes = [legacyHash];
+            } else {
+              createRequest.receiptPayloadHash = legacyHash;
+            }
           }
           await createTaskWithLifecycle(tx, createRequest);
           attachmentNotices = await applyDirectHumanTaskRefsInTransaction(tx, {
@@ -1171,23 +1210,49 @@ const taskCrudRouter = router({
 
   update: protectedProcedure
     .input(
-      z.object({
-        projectId: z.string().min(1),
-        taskId: z.string().min(1),
-        title: taskTitleSchema.optional(),
-        brief: z.string().max(65535).optional(),
-        // Empty content is a real edit: deleting a field's only pill saves "".
-        content: taskUpdateContentSchema.optional(),
-        deliverable: taskDeliverableSchema.optional(),
-        // Empty string clears the override (falls back to project.defaultBranch).
-        baseBranch: z.string().max(256).optional(),
-        documentRefs: documentRefsInputSchema.optional(),
-        /** Uploads the setup editors created; reconciled against the saved text. */
-        uploadIds: z.array(z.uuid()).max(100).optional(),
-      }),
+      z
+        .object({
+          projectId: z.string().min(1),
+          taskId: z.string().min(1),
+          title: taskTitleSchema.optional(),
+          brief: z.string().max(65535).optional(),
+          // Empty content is a real edit: deleting a field's only pill saves "".
+          content: taskUpdateContentSchema.optional(),
+          deliverable: taskDeliverableSchema.optional(),
+          remoteId: z.string().min(1).optional(),
+          expectedCardChangeSeq: z.number().int().nonnegative().optional(),
+          // Empty string clears the override (falls back to project.defaultBranch).
+          baseBranch: z.string().max(256).optional(),
+          documentRefs: documentRefsInputSchema.optional(),
+          /** Uploads the setup editors created; reconciled against the saved text. */
+          uploadIds: z.array(z.uuid()).max(100).optional(),
+          /**
+           * Consent to create a standalone goal's missing base branch from the
+           * source default, for the pair saved at `expectedCardChangeSeq`.
+           */
+          goalBaseProvision: z
+            .strictObject({
+              remoteId: z.string().min(1),
+              branch: z.string().min(1).max(256),
+              sourceRef: z.string().min(1).max(256),
+            })
+            .optional(),
+        })
+        .refine(
+          (input) =>
+            input.goalBaseProvision === undefined ||
+            (input.expectedCardChangeSeq !== undefined &&
+              input.remoteId === undefined &&
+              input.baseBranch === undefined &&
+              input.deliverable === undefined),
+          {
+            message:
+              "goalBaseProvision needs expectedCardChangeSeq and excludes remoteId, baseBranch and deliverable",
+          },
+        ),
     )
     .mutation(async ({ ctx, input }) => {
-      const project = await getProjectForDeliverable(ctx.db, ctx.session.user.id, input.projectId);
+      const project = await getMetadataProject(ctx.db, ctx.session.user.id, input.projectId);
       await assertTrpcMarkdownDiagrams([
         {
           field: "brief",
@@ -1198,11 +1263,6 @@ const taskCrudRouter = router({
           markdown: input.content === undefined ? undefined : normalizeMarkdown(input.content),
         },
       ]);
-      if (input.deliverable !== undefined) {
-        const notReady = await codeDeliverableNotReady(ctx.db, project, input.deliverable);
-        if (notReady)
-          throw new TRPCError({ code: "PRECONDITION_FAILED", message: notReady.message });
-      }
       const urlPolicy = getExternalDocumentUrlPolicy();
       const editsText = input.brief !== undefined || input.content !== undefined;
       const normalizedBrief =
@@ -1218,94 +1278,117 @@ const taskCrudRouter = router({
       // to them once the response is in.
       const marked: { seenSeq: number | null } = { seenSeq: null };
       try {
-        const updated = await commitSetupTaskEdit(
-          ctx.db,
-          {
-            ...input,
-            requireSetup: input.documentRefs !== undefined ? true : undefined,
-            projectSupportsDeliverable: (deliverable) =>
-              supportsTaskDeliverable(project, deliverable),
-          },
-          {
-            rootPrelock: async (tx) => {
-              if (!editsText && input.documentRefs === undefined) return;
-              if (editsText) {
-                [observedText] = await tx
-                  .select({ brief: tasks.brief, content: tasks.content })
-                  .from(tasks)
-                  .where(and(eq(tasks.id, input.taskId), eq(tasks.projectId, input.projectId)))
-                  .limit(1);
-                if (!observedText) return; // The owner check returns NOT_FOUND.
-              }
-              preparedRefs = await discoverDirectHumanTaskRefsInTransaction(tx, {
-                kind: "direct_human_message",
-                taskId: input.taskId,
-                host: { projectId: project.id, accountId: project.accountId },
-                userId: ctx.session.user.id,
-                origin: "setup",
-                normalizedText: setupMarkdownFields({
-                  brief: normalizedBrief,
-                  content: normalizedContent,
-                }),
-                selectedDocumentRefs: input.documentRefs,
-                urlPolicy,
-                unresolvable: "throw",
-                retainedSetupFields: observedText
-                  ? setupMarkdownFields({
-                      brief: normalizedBrief ?? observedText.brief,
-                      content: normalizedContent ?? observedText.content,
-                    })
-                  : undefined,
-              });
-              await prelockDirectHumanTaskRefsInTransaction(tx, preparedRefs);
+        // The card revision the edit stamped, which a client that changed the
+        // pair may later present as the revision it saw its own write at.
+        const {
+          value: { task: updated, pairChanged },
+          version,
+        } = await captureTaskCardVersion(input.taskId, () =>
+          commitSetupTaskEditReport(
+            ctx.db,
+            {
+              ...input,
+              requireSetup: input.documentRefs !== undefined ? true : undefined,
             },
-            beforeCommit: async (tx, finalTask, previousTask) => {
-              await recordHumanTaskAction(tx, {
-                taskId: input.taskId,
-                userId: ctx.session.user.id,
-              });
-
-              if (input.baseBranch !== undefined && previousTask.codeTarget !== null)
-                throw new TRPCError({
-                  code: "PRECONDITION_FAILED",
-                  message: `Task ${String(previousTask.number)} follows PR branch ${previousTask.codeTarget.branch}, so its base branch stays ${previousTask.codeTarget.baseBranch}`,
-                });
-              if (finalTask.textSeq > previousTask.textSeq) {
-                await markTaskSeen(tx, {
-                  userId: ctx.session.user.id,
-                  taskId: finalTask.id,
-                  seq: finalTask.textSeq,
-                  textSeq: finalTask.textSeq,
-                });
-                marked.seenSeq = finalTask.textSeq;
-              }
-              if (
-                observedText &&
-                (observedText.brief !== previousTask.brief ||
-                  observedText.content !== previousTask.content)
-              )
-                throw new NormalWorkPreparationChangedError();
-              if (preparedRefs)
-                attachmentNotices = await applyDirectHumanTaskRefsInTransaction(tx, {
-                  prepared: preparedRefs,
+            {
+              ...(input.goalBaseProvision
+                ? {
+                    goalBaseProvision: {
+                      actor: { userId: ctx.session.user.id },
+                      request: {
+                        kind: "create_if_missing" as const,
+                        expectedCardChangeSeq: input.expectedCardChangeSeq ?? null,
+                        ...input.goalBaseProvision,
+                      },
+                    },
+                  }
+                : {}),
+              rootPrelock: async (tx) => {
+                if (!editsText && input.documentRefs === undefined) return;
+                if (editsText) {
+                  [observedText] = await tx
+                    .select({ brief: tasks.brief, content: tasks.content })
+                    .from(tasks)
+                    .where(and(eq(tasks.id, input.taskId), eq(tasks.projectId, input.projectId)))
+                    .limit(1);
+                  if (!observedText) return; // The owner check returns NOT_FOUND.
+                }
+                preparedRefs = await discoverDirectHumanTaskRefsInTransaction(tx, {
+                  kind: "direct_human_message",
                   taskId: input.taskId,
-                  emitted,
+                  host: { projectId: project.id, accountId: project.accountId },
+                  userId: ctx.session.user.id,
+                  origin: "setup",
+                  normalizedText: setupMarkdownFields({
+                    brief: normalizedBrief,
+                    content: normalizedContent,
+                  }),
+                  selectedDocumentRefs: input.documentRefs,
+                  urlPolicy,
+                  unresolvable: "throw",
+                  retainedSetupFields: observedText
+                    ? setupMarkdownFields({
+                        brief: normalizedBrief ?? observedText.brief,
+                        content: normalizedContent ?? observedText.content,
+                      })
+                    : undefined,
                 });
-              if (!editsText) return;
-              await reconcileSetupTaskUploadsInTransaction(tx, {
-                projectId: finalTask.projectId,
-                taskId: input.taskId,
-                previousFields: setupMarkdownFields(previousTask),
-                nextFields: setupMarkdownFields(finalTask),
-                ownedUploadIds: input.uploadIds,
-              });
+                await prelockDirectHumanTaskRefsInTransaction(tx, preparedRefs);
+              },
+              beforeCommit: async (tx, finalTask, previousTask) => {
+                if (finalTask.remoteId !== previousTask.remoteId)
+                  await assertTaskSetupRepositoryReady(tx, finalTask);
+                await recordHumanTaskAction(tx, {
+                  taskId: input.taskId,
+                  userId: ctx.session.user.id,
+                });
+
+                if (input.baseBranch !== undefined && previousTask.codeTarget !== null)
+                  throw new TRPCError({
+                    code: "PRECONDITION_FAILED",
+                    message: `Task ${String(previousTask.number)} follows PR branch ${previousTask.codeTarget.branch}, so its base branch stays ${previousTask.codeTarget.baseBranch}`,
+                  });
+                if (finalTask.textSeq > previousTask.textSeq) {
+                  await markTaskSeen(tx, {
+                    userId: ctx.session.user.id,
+                    taskId: finalTask.id,
+                    seq: finalTask.textSeq,
+                    textSeq: finalTask.textSeq,
+                  });
+                  marked.seenSeq = finalTask.textSeq;
+                }
+                if (
+                  observedText &&
+                  (observedText.brief !== previousTask.brief ||
+                    observedText.content !== previousTask.content)
+                )
+                  throw new NormalWorkPreparationChangedError();
+                if (preparedRefs)
+                  attachmentNotices = await applyDirectHumanTaskRefsInTransaction(tx, {
+                    prepared: preparedRefs,
+                    taskId: input.taskId,
+                    emitted,
+                  });
+                if (!editsText) return;
+                await reconcileSetupTaskUploadsInTransaction(tx, {
+                  projectId: finalTask.projectId,
+                  taskId: input.taskId,
+                  previousFields: setupMarkdownFields(previousTask),
+                  nextFields: setupMarkdownFields(finalTask),
+                  ownedUploadIds: input.uploadIds,
+                });
+              },
             },
-          },
+          ),
         );
         await emitted.publish(ctx.db);
         await dispatchDocumentAttachmentNotices(ctx.db, attachmentNotices);
         await requestArmedChildStart(ctx.db, updated);
-        return { ...updated, seenSeq: marked.seenSeq };
+        return {
+          ...taskMutationResponse(updated),
+          seenSeq: marked.seenSeq,
+          repositoryPairRevision: pairChanged ? version : null,
+        };
       } catch (error) {
         if (error instanceof NormalWorkPreparationChangedError)
           throw new TRPCError({
@@ -1359,6 +1442,9 @@ const taskCrudRouter = router({
           // project's first workflow of that kind is used (regular/goal only).
           workflowId: z.string().min(1).optional(),
           deliverable: taskDeliverableSchema.optional(),
+          expectedCardChangeSeq: z.number().int().nonnegative().optional(),
+          remoteId: z.string().min(1).optional(),
+          baseBranch: z.string().max(256).optional(),
         })
         .refine((input) => input.kind !== "collab" || input.workflowId !== undefined, {
           message: "A collab task needs a collab workflow",
@@ -1366,7 +1452,7 @@ const taskCrudRouter = router({
         }),
     )
     .mutation(async ({ ctx, input }) => {
-      const project = await getProjectForDeliverable(ctx.db, ctx.session.user.id, input.projectId);
+      await getMetadataProject(ctx.db, ctx.session.user.id, input.projectId);
       const existing = await ctx.db
         .select({ id: tasks.id })
         .from(tasks)
@@ -1381,9 +1467,10 @@ const taskCrudRouter = router({
       if (!existing[0]) {
         throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
       }
-      const updated = await commitTaskCardMutation(
+      const { value: updated } = await commitOptionalTaskCardMutation(
         ctx.db,
         {
+          beforeTaskLock: (tx) => lockNormalTaskCreation(tx, input.projectId),
           taskId: input.taskId,
           projectId: input.projectId,
           writerKind: "task",
@@ -1464,18 +1551,18 @@ const taskCrudRouter = router({
                 : (input.deliverable ?? currentDeliverable);
           // Readiness gates only an Other → Code change; an existing Code
           // draft may change workflow on a disconnected repository.
-          if (deliverable === "code" && currentDeliverable !== "code") {
-            const notReady = await codeDeliverableNotReady(tx, project, deliverable);
-            if (notReady)
-              throw new TRPCError({ code: "PRECONDITION_FAILED", message: notReady.message });
-            if (!supportsTaskDeliverable(project, deliverable)) {
-              throw new TRPCError({
-                code: "BAD_REQUEST",
-                message: "Code tasks require a project with a repository",
-              });
-            }
-          }
-
+          const pair = await setupRepositoryPatch(
+            tx,
+            task,
+            input,
+            deliverable === "code" ? "required" : "not_required",
+          );
+          if (pair.remoteId !== task.remoteId)
+            await assertTaskSetupRepositoryReady(tx, {
+              ...task,
+              ...pair,
+              deliveryCode: deliverable === "code" ? "required" : "not_required",
+            });
           // Resolve candidates by stored identity, not "non-goal": collab is a
           // distinct workflow kind and must never become a regular task's default.
           // Lock and revalidate each candidate before writing so an identity flip
@@ -1577,6 +1664,7 @@ const taskCrudRouter = router({
               ...childPolicyReset,
               ...policy,
               ...answerFields,
+              ...pair,
               ...(preferredEffort !== null
                 ? {
                     validationEffort: preferredEffort,
@@ -1585,16 +1673,23 @@ const taskCrudRouter = router({
                 : {}),
             })
             .where(and(eq(tasks.id, input.taskId), taskVisibleToUserSql(ctx.session.user.id)));
+          if (
+            task.kind === "goal" &&
+            (input.kind !== task.kind ||
+              pair.remoteId !== task.remoteId ||
+              pair.baseBranch !== task.baseBranch)
+          )
+            await revokeGoalBaseProvisionIntent(tx, task.id, ctx.session.user.id);
           await recordHumanTaskAction(tx, { taskId: input.taskId, userId: ctx.session.user.id });
           const updatedRows = await tx
             .select()
             .from(tasks)
             .where(and(eq(tasks.id, input.taskId), taskVisibleToUserSql(ctx.session.user.id)))
             .limit(1);
-          return updatedRows[0] ?? task;
+          return { changed: true, value: updatedRows[0] ?? task };
         },
       );
-      return updated;
+      return taskMutationResponse(updated);
     }),
 
   /**
@@ -1751,100 +1846,14 @@ const taskCrudRouter = router({
           message: `This is a ${task.kind} task; only goal tasks can amend their base branch`,
         });
       }
-      // Blank input clears the override (falls back to project.defaultBranch).
-      const trimmedBase = input.baseBranch.trim();
-      const nextBase = trimmedBase.length > 0 ? trimmedBase : null;
-      const effectiveBase = nextBase ?? project.defaultBranch;
-      if (effectiveBase) {
-        try {
-          await assertBranchRules(ctx.db, project.id, effectiveBase, {
-            userId: ctx.session.user.id,
-          });
-        } catch (error) {
-          if (!(error instanceof GitProviderError)) throw error;
-          throw new TRPCError({
-            code: "PRECONDITION_FAILED",
-            message: error.wireDetail
-              ? forgeFailureReason({
-                  ...forgeFailureDetail(error),
-                  cause: providerErrorCause(error),
-                  operation: "check branch rules",
-                })
-              : error.message,
-            cause: error,
-          });
-        }
-      }
-      // Runtime I/O intentionally happens outside a transaction and before the
-      // mutation. The proposed target requires a successful fetch and a
-      // durably sent or queued coordinator input.
-      const { baseBranch } = await requestGitRebase(ctx.db, {
+      const { task: updatedTask, baseBranch } = await commitGitSync(ctx.db, {
         project,
         task,
         userId: ctx.session.user.id,
-        proposedBaseBranch: nextBase,
+        proposedBaseBranch: input.baseBranch.trim() || null,
         requestId: input.requestId,
       });
-      // Do not let an older, slower runtime request overwrite a base accepted
-      // and persisted by a newer request. Runtime I/O stays outside a DB
-      // transaction; the originally-read base is the optimistic revision.
-      const originalBaseCondition =
-        task.baseBranch === null ? isNull(tasks.baseBranch) : eq(tasks.baseBranch, task.baseBranch);
-      const updatedTask = await commitTaskCardMutation(
-        ctx.db,
-        {
-          taskId: input.taskId,
-          projectId: input.projectId,
-          writerKind: "task",
-          entitySources: ["tasks", "task_effects"],
-          signals: [{ tag: "taskChanged" }],
-        },
-        async (tx) => {
-          const updatedRows = await tx
-            .update(tasks)
-            .set({ baseBranch: nextBase })
-            .where(
-              and(
-                eq(tasks.id, input.taskId),
-                eq(tasks.projectId, input.projectId),
-                originalBaseCondition,
-              ),
-            )
-            .returning();
-          const persisted = updatedRows[0];
-          if (!persisted) {
-            const currentRows = await tx
-              .select({ baseBranch: tasks.baseBranch })
-              .from(tasks)
-              .where(
-                and(
-                  taskVisibleToUserSql(ctx.session.user.id),
-                  eq(tasks.id, input.taskId),
-                  eq(tasks.projectId, input.projectId),
-                ),
-              )
-              .limit(1);
-            const describe = (branch: string | null | undefined) =>
-              branch ?? `the project default (${project.defaultBranch ?? "none"})`;
-            throw new TRPCError({
-              code: "CONFLICT",
-              message: `Goal base branch changed while the rebase was requested: it is now ${describe(currentRows[0]?.baseBranch)}, not ${describe(task.baseBranch)}; reload and retry`,
-            });
-          }
-          // The rebase can leave the head where it was, and then nothing
-          // re-walks the commit artifacts against the new base.
-          await armCommitArtifactReconcileForBaseChange(tx, {
-            taskId: input.taskId,
-            baseBranch: reconcileBaseBranch({
-              baseBranch: nextBase,
-              defaultBranch: project.defaultBranch,
-            }),
-          });
-          await recordHumanTaskAction(tx, { taskId: input.taskId, userId: ctx.session.user.id });
-          return persisted;
-        },
-      );
-      return { ...updatedTask, rebaseRequested: true as const, baseBranch };
+      return { ...taskMutationResponse(updatedTask), rebaseRequested: true as const, baseBranch };
     }),
 
   getPendingPlan: protectedProcedure
@@ -1895,6 +1904,76 @@ const taskCrudRouter = router({
       // display "asking @user_<target>" — answer attribution still follows
       // whoever actually clicks Submit (see answerUserQuestion mutation).
       return resolvePendingUserQuestion(ctx.db, input.taskId);
+    }),
+
+  // POST only: current proof is for this explicit open, never a cacheable task field.
+  resolveHistoricalCommitLink: protectedProcedure
+    .input(
+      z.strictObject({
+        projectId: z.string().min(1),
+        taskId: z.string().min(1),
+        remoteId: z.string().min(1),
+        artifactId: z.string().min(1),
+        sha: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      if ((ctx.requestCallCount ?? 1) !== 1) return null;
+      const userId = ctx.session.user.id;
+      const { taskId, projectId, remoteId, sha } = input;
+      const { accountId, task, membershipId } = await getTaskForUser(ctx.db, userId, taskId);
+      if (task.projectId !== projectId || task.remoteId !== remoteId) return null;
+      const evidence = await historicalCommitEvidence(ctx.db, input);
+      if (!evidence) return null;
+      const source = await currentHistoricalRepositorySource(
+        ctx.db,
+        { accountId, projectId, taskId, userId, membershipId },
+        evidence.frozen,
+        async (tx) => {
+          const current = await getTaskForUser(tx, userId, taskId);
+          return (
+            current.accountId === accountId &&
+            current.membershipId === membershipId &&
+            current.task.projectId === projectId &&
+            current.task.remoteId === remoteId &&
+            current.task.cardChangeSeq === task.cardChangeSeq &&
+            isDeepStrictEqual(evidence, await historicalCommitEvidence(tx, input))
+          );
+        },
+      );
+      if (!source || /\.git$/i.test(source.repoUrl)) return null;
+      return commitUrlFor(source.gitProvider, source.repoUrl, sha);
+    }),
+
+  resolveHistoricalBranchLink: protectedProcedure
+    .input(
+      z.union([
+        z.strictObject({ taskId: z.string().min(1), artifactId: z.string().min(1) }),
+        z.strictObject({ taskId: z.string().min(1), eventId: z.string().min(1) }),
+      ]),
+    )
+    .mutation(async ({ ctx, input }) => {
+      if ((ctx.requestCallCount ?? 1) !== 1) return null;
+      const userId = ctx.session.user.id;
+      const { taskId } = input;
+      const { accountId, task, membershipId } = await getTaskForUser(ctx.db, userId, taskId);
+      const source = await currentHistoricalBranchArtifactSource(
+        ctx.db,
+        { accountId, projectId: task.projectId, taskId, userId, membershipId },
+        input,
+      );
+      // The proof supplies a web base. Never strip a second clone suffix
+      // and accidentally route a literal repository name to its sibling.
+      if (!source || /\.git$/i.test(source.repoUrl)) return null;
+      const current = await getTaskForUser(ctx.db, userId, taskId);
+      if (
+        current.accountId !== accountId ||
+        current.membershipId !== membershipId ||
+        current.task.projectId !== task.projectId ||
+        current.task.remoteId !== task.remoteId
+      )
+        return null;
+      return branchUrlFor(source.gitProvider, source.repoUrl, source.branch);
     }),
 
   listArtifacts: protectedProcedure
@@ -2233,7 +2312,7 @@ const taskCrudRouter = router({
   sidebarContext: protectedProcedure
     .input(z.object({ projectId: z.string().min(1), taskId: z.string().min(1) }))
     .query(async ({ ctx, input }) => {
-      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const project = await getMetadataProject(ctx.db, ctx.session.user.id, input.projectId);
       const trow = (
         await ctx.db
           .select()
@@ -2248,7 +2327,7 @@ const taskCrudRouter = router({
   snapshot: protectedProcedure
     .input(z.object({ projectId: z.string().min(1), taskId: z.string().min(1) }))
     .query(async ({ ctx, input }) => {
-      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const project = await getMetadataProject(ctx.db, ctx.session.user.id, input.projectId);
       const trow = (
         await ctx.db
           .select({ id: tasks.id, projectId: tasks.projectId })
@@ -2387,6 +2466,9 @@ async function markCreatorSeen(
 const PREVIOUS_SESSION_WIRE_CAPABILITIES = { boundFeedback: false, crossTaskKinds: true };
 
 export const taskRouter = router({
+  repositorySetup: protectedProcedure
+    .input(repositorySetupInput)
+    .query(({ ctx, input }) => repositorySetup(ctx.db, ctx.session.user.id, input)),
   channels: router({
     list: protectedProcedure
       .input(z.strictObject({ taskId: z.string().min(1) }))

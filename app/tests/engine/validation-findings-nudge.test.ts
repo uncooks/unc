@@ -168,10 +168,14 @@ describe("maybeFireUnaddressedValidationFindingsNudge", () => {
           await seedOpenFinding(db, fixture, { severity });
         } else {
           const scaffold = await scaffoldTask(db, {
+            freezeGitExecution: true,
             taskStatus: "planning",
             coordinatorState: "idle",
           });
-          const topology = await createValidatorTopology(db, scaffold, { count: 1 });
+          const topology = await createValidatorTopology(db, scaffold, {
+            freezeExecution: true,
+            count: 1,
+          });
           const validator = topology.validators[0];
           if (!validator) throw new Error("validator missing");
           const planId = ulid();
@@ -322,6 +326,7 @@ describe("maybeFireUnaddressedValidationFindingsNudge", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const s = await scaffoldTask(db, {
+          freezeGitExecution: true,
           taskStatus: kind === "plan" ? "planning" : "running",
           requirePlanApproval: true,
           coordinatorState: "idle",
@@ -463,6 +468,7 @@ describe("maybeFireUnaddressedValidationFindingsNudge", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const s = await scaffoldTask(db, {
+          freezeGitExecution: true,
           taskStatus: "planning",
           coordinatorState: "working",
           requirePlanApproval: true,
@@ -482,7 +488,7 @@ describe("maybeFireUnaddressedValidationFindingsNudge", () => {
         }
         const {
           validators: [validator],
-        } = await createValidatorTopology(db, s, { count: 1 });
+        } = await createValidatorTopology(db, s, { freezeExecution: true, count: 1 });
         if (!validator) throw new Error("validator missing");
         const planId = ulid();
         await installExactCurrentPlanSnapshot(db, {

@@ -30,7 +30,7 @@ import {
 } from "@/components/ui/settings";
 import { useSettingsSubview } from "./settings-modal-shell";
 import { LoopEditorView } from "./loop-editor";
-import { ForgeAutomationStatus } from "./forge-automation";
+import { RemoteForge } from "./forge-automation";
 import { LoopEventsView } from "./loop-events";
 
 export type SettingsLoop = inferRouterOutputs<AppRouter>["loop"]["get"];
@@ -86,7 +86,14 @@ export function LoopSubscriptionAutomationWarning() {
 }
 export function ProjectSettingsLoops({ projectId }: { projectId: string }) {
   const loops = trpc.loop.list.useQuery({ projectId });
-  const automation = trpc.project.forgeAutomation.useQuery({ projectId });
+  const project = trpc.project.get.useQuery({ id: projectId });
+  const accountId = project.data?.accountId ?? "";
+  const remotes = trpc.projectRemotes.get.useQuery(
+    { accountId, projectId },
+    { enabled: !!accountId },
+  );
+  const attached = remotes.data?.remotes.filter((r) => r.state === "attached") ?? [];
+  const failedSetup = project.error ? project.refetch : remotes.error ? remotes.refetch : null;
   const catalog = trpc.loop.triggerCatalog.useQuery({ projectId });
   const destinations = trpc.loop.listDestinations.useQuery({ projectId });
   const workflows = trpc.workflow.list.useQuery({ projectId });
@@ -192,7 +199,7 @@ export function ProjectSettingsLoops({ projectId }: { projectId: string }) {
       }
       action={
         <div className="flex flex-wrap gap-2">
-          {automation.data?.status ? (
+          {attached.length > 0 ? (
             <button
               type="button"
               className="btn btn-ghost"
@@ -223,7 +230,21 @@ export function ProjectSettingsLoops({ projectId }: { projectId: string }) {
       }
     >
       <LoopSubscriptionAutomationWarning />
-      <ForgeAutomationStatus projectId={projectId} notice />
+      {failedSetup ? (
+        <div role="alert" className="flex flex-wrap items-center gap-3 text-13 text-t2">
+          <span>Couldn&apos;t check repository settings.</span>
+          <button type="button" className="btn btn-ghost" onClick={() => void failedSetup()}>
+            Retry
+          </button>
+        </div>
+      ) : null}
+      {attached.map((remote) => (
+        <RemoteForge
+          key={remote.id}
+          target={{ projectId, accountId, remoteId: remote.id }}
+          notice={remote.name}
+        />
+      ))}
       <div className="my-3 flex flex-wrap gap-2">
         <Input
           aria-label="Search loops"

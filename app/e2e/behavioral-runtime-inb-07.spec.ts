@@ -48,7 +48,7 @@ test("INB-F07 Ordinary publication leaves its PR unattached until addressed, ret
       bindAgentPrograms: true,
       scenario: (id, provider) => {
         unique = id;
-        return inboxScenario(id, provider);
+        return inboxScenario(id, provider, true);
       },
     },
     async (fixture) => {
@@ -120,6 +120,7 @@ test("INB-F07 Ordinary publication leaves its PR unattached until addressed, ret
                 responds("Consumed the actual PR discovery."),
               )
               .on(OFFLINE, responds("Consumed the complete offline review using the frozen claim."))
+              .on(/^continue$/, responds("Resumed the interrupted audit turn."))
               .on(
                 /CI check .* failed\./,
                 responds("Observed authoritative current-head CI failure before any Result."),
@@ -162,7 +163,6 @@ test("INB-F07 Ordinary publication leaves its PR unattached until addressed, ret
           await forge.route();
           const own = await forge.inspect();
           expect(own.tasks).toHaveLength(1);
-          expect(own.deliveries.some((row) => row.reason === "self_activity")).toBe(true);
           expect(
             (await forge.inspect()).channels.filter((row) => row.provider === "github"),
           ).toEqual([]);
@@ -195,7 +195,23 @@ test("INB-F07 Ordinary publication leaves its PR unattached until addressed, ret
             .toBe(1);
           const view = await forge.inspect();
           expect(view.tasks).toHaveLength(1);
-          expect(view.channels.filter((row) => row.provider === "github")).toHaveLength(1);
+          // route() wakes workers; the addressed delivery follows the push and PR echo.
+          const echo = view.inbox.find(
+            (row) => row.eventType === "github.push" && obj(row.payload).headSha === observed.sha,
+          );
+          expect(echo).toBeDefined();
+          expect(view.deliveries.find((row) => row.inboxId === echo?.id)).toMatchObject({
+            reason: "self_activity",
+            decision: "ignored",
+          });
+          expect(view.channels.filter((row) => row.provider === "github")).toEqual([
+            expect.objectContaining({
+              kind: "pr_comment",
+              targetNumber: 1,
+              status: "active",
+              result: true,
+            }),
+          ]);
           const followed = view.deliveries.find(
             (row) => row.taskId === task.id && row.decision === "followup",
           );
@@ -207,10 +223,18 @@ test("INB-F07 Ordinary publication leaves its PR unattached until addressed, ret
           ).toBe(true);
           await expect
             .poll(
-              () =>
-                forge.rest.comments.some((row) =>
-                  row.body.includes("Audit PR belongs to this task."),
-                ),
+              async () => {
+                // Finish the initial head observation before disconnecting
+                // the only reader for the offline-reply exercise.
+                const ci = (await forge.inspect()).ci.find((row) => row.headSha === observed.sha);
+                return (
+                  ci?.lastOutcome === "passed" &&
+                  ci.coveredDemandRevision === ci.demandRevision &&
+                  forge.rest.comments.some((row) =>
+                    row.body.includes("Audit PR belongs to this task."),
+                  )
+                );
+              },
               { timeout: 40000 },
             )
             .toBe(true);
@@ -219,6 +243,54 @@ test("INB-F07 Ordinary publication leaves its PR unattached until addressed, ret
           const loops = await client.loop.list.query({ projectId });
           for (const row of loops.filter((row) => row.subscription?.provider === "github"))
             await client.loop.setEnabled.mutate({ loopId: row.id, enabled: false });
+          const submit = async (text: string, id: number, number = 1) => {
+            const payload = forge.prComment(text, number);
+            obj(payload.comment).id = id;
+            expect((await forge.deliver("issue_comment", payload)).status).toBe(200);
+            return async () => {
+              const view = await forge.inspect();
+              const source = view.inbox.find((row) => obj(row.payload).body === text);
+              const delivery = view.deliveries.find((row) => row.inboxId === source?.id);
+              return { delivery, mail: view.inputs.find((row) => row.deliveryId === delivery?.id) };
+            };
+          };
+          const unmatched = await submit("@unc implement another review", 9010, 2);
+          await expect
+            .poll(unmatched, { timeout: 40000 })
+            .toMatchObject({ delivery: { status: "settled", decision: "ignored", taskId: null } });
+          const gate = (action: "hold" | "rotate" | "release", claimId?: string) =>
+            client.e2e.gateForgeMail.mutate({ ...state.owner, action, claimId });
+          await gate("hold");
+          const stale = await submit("Review with stale claim", 9011);
+          const queued = {
+            mail: { taskId: task.id, drainedAt: null, claimId: expect.any(String) },
+          };
+          await expect.poll(stale, { timeout: 40000 }).toMatchObject(queued);
+          const claimId = (await stale()).mail?.claimId;
+          if (!claimId) throw Error("Queued continuation claim missing");
+          await gate("rotate", claimId);
+          await fixture.shutdownRuntime();
+          await fixture.restartRuntime();
+          await gate("release");
+          await expect.poll(stale, { timeout: 60000 }).toMatchObject({
+            delivery: { status: "settled", decision: "refused", reason: "owner_changed" },
+          });
+          await gate("hold");
+          const revoked = await submit("Review after writer removal", 9012);
+          await expect.poll(revoked, { timeout: 40000 }).toMatchObject(queued);
+          await fixture.shutdownRuntime();
+          forge.rest.setPermission(String(forge.writerId), 10);
+          await fixture.restartRuntime();
+          await gate("release");
+          await expect.poll(revoked, { timeout: 60000 }).toMatchObject({
+            delivery: { status: "settled", decision: "refused", reason: "context_only" },
+          });
+          expect(
+            (await turns()).some((turn) =>
+              /Review with stale claim|Review after writer removal/.test(turn.input),
+            ),
+          ).toBe(false);
+          forge.rest.setPermission(String(forge.writerId), 40);
           await fixture.shutdownRuntime();
           const comment = forge.prComment(OFFLINE);
           const delivered = await forge.deliver("issue_comment", comment);

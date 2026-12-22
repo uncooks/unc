@@ -1,19 +1,44 @@
-import { projects } from "@/server/db/schema";
-import { afterEach, beforeEach, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import {
+  assertSpawnRepositoryCredentials,
+  spawnRepoExpiry,
+} from "@/server/engine/spawn-repository-credentials";
+import {
+  lockExecutionCredentialCoverage,
+  prepareExecutionFetchCredential,
+} from "@/server/git/remote-credentials";
+import { readTaskRepositoryIdentity } from "@/server/git/task-repository";
+import type { AppDb } from "@/server/db/client";
+import { ExecutionRepoUnavailableError } from "@/server/engine/agent-execution-repo";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import {
   agents,
+  events,
   forkSpawnAttempts,
+  projectGitRemotes,
+  runtimes,
   spawnCredentialWitnesses,
   taskEffects,
+  taskStates,
+  tasks,
 } from "@/server/db/schema";
-import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
+import {
+  appendAndProjectAgentLifecycle,
+  appendAndProjectTaskLifecycle,
+} from "@/server/lifecycle/projector";
 import { rearmSpawnAfterCredentialExpiry } from "@/server/runtime/signals/spawn-failure";
 import { rearmForkAfterCredentialExpiry } from "@/server/engine/fork-spawn-reissue";
 import { derivedWireCommandId } from "@/server/runtime/derived-command-id";
+import { seedProjectGitToken } from "../helpers/secrets";
 import { scaffoldTask } from "../helpers/fixtures";
-import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import {
+  scaffoldVerifiedGitTask,
+  seedVerifiedGitCoordinator,
+} from "../helpers/verified-git-execution";
+import { installTestCodeTarget } from "../helpers/code-target";
+import { expectRowLockWait } from "../helpers/postgres-lock-probes";
 import {
   barrier,
   createPostgresTestEnv,
@@ -34,6 +59,7 @@ describePostgres("spawn credential reissue CAS", () => {
     second = await env.session("duplicate failure receipt");
   }, 120_000);
   afterEach(async () => {
+    vi.unstubAllEnvs();
     await env.destroy();
   });
 
@@ -189,64 +215,190 @@ describePostgres("spawn credential reissue CAS", () => {
       }
     },
   );
-  it("holds a durable launch repository through dispatch and rejects a repoint on the next check", async () => {
-    const { assertDurableSpawnRepositories } = await import("@/server/engine/durable-spawn");
-    const s = await scaffoldTask(seed.db, { coordinatorState: "unknown", withWorker: false });
-    const [project] = await seed.db.select().from(projects).where(eq(projects.id, s.projectId));
-    if (!project?.repoUrl) throw new Error("Repository missing");
-    const attempt: import("@/server/task-state/effects/runtime-spawn-contract").RuntimeSpawnAttempt =
-      {
-        effectId: ulid(),
-        taskId: s.taskId,
-        agentId: s.coordinator.id,
-        runtimeId: ulid(),
-        executionGeneration: 0,
-        spawnIncarnationId: crypto.randomUUID(),
-        commandId: derivedWireCommandId(crypto.randomUUID()),
-        originKey: `durable_spawn:${ulid()}`,
-        originCycle: 0,
-        restartBudget: "none",
-        launch: {
-          initialPrompt: "coordinator",
-          adapterType: "claude",
-          model: "opus",
-          jwtRole: "coordinator",
-          linkedRepos: [],
-          gitConfig: {
-            repoUrl: project.repoUrl,
-            authScheme: null,
-            credentialProjectId: project.id,
-            worktree: { type: "Branch", branch: "unc/task/coordinator", parentBranch: "main" },
-          },
-        },
-      };
+  it("holds the verified repository through dispatch and rejects a same-route replacement", async () => {
+    const s = await scaffoldVerifiedGitTask(seed.db, {
+      coordinatorState: "unknown",
+      withWorker: false,
+    });
+    const [task] = await seed.db.select().from(tasks).where(eq(tasks.id, s.taskId));
+    const [agent] = await seed.db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+    if (!task || !agent?.executionRepo || !task.remoteId) throw new Error("Missing Git fixture");
+    const remoteId = task.remoteId;
+    const repository = await readTaskRepositoryIdentity(seed.db, task);
+    const credential = await prepareExecutionFetchCredential(seed.db, repository);
+    const expiry = spawnRepoExpiry({
+      repoUrl: repository.repoUrl,
+      verifiedOwner: repository.verifiedOwner,
+      gitToken: credential.envelope,
+      authScheme: credential.authScheme,
+      expiresAt: credential.expiresAt,
+      worktree: { type: "Detached", parentBranch: repository.baseBranch },
+      remoteCredential: credential.witness,
+    });
+    const verify = async (tx: Parameters<Parameters<AppDb["transaction"]>[0]>[0]) => {
+      await lockExecutionCredentialCoverage(tx, s.accountId, [credential], () => Promise.resolve());
+      await assertSpawnRepositoryCredentials(tx, task, agent.executionRepo, [expiry]);
+    };
     const entered = barrier(),
       hold = barrier();
     const dispatch = first.db.transaction(async (tx) => {
-      await assertDurableSpawnRepositories(tx, attempt);
+      await verify(tx);
       entered.release();
       await hold.wait;
     });
-    await entered.wait;
-    const repoint = second.db
-      .update(projects)
-      .set({ repoUrl: "https://github.com/o/repointed" })
-      .where(eq(projects.id, project.id));
-    const waiting = Promise.resolve(repoint);
+    await Promise.race([entered.wait, dispatch]);
+    const replacement = second.db
+      .update(projectGitRemotes)
+      .set({ forgeRepoId: "456" })
+      .where(eq(projectGitRemotes.id, remoteId));
+    const waiting = Promise.resolve(replacement);
     try {
       expect(await env.waitUntilBlocked(second)).toContain(first.pid);
-      const committed = await env.readCommitted<{ repo_url: string }>(
-        "SELECT repo_url FROM projects WHERE id=$1",
-        [project.id],
+      const committed = await env.readCommitted<{ forge_repo_id: string }>(
+        "SELECT forge_repo_id FROM project_git_remotes WHERE id=$1",
+        [remoteId],
       );
-      expect(committed[0]?.repo_url).toBe(project.repoUrl);
+      expect(committed[0]?.forge_repo_id).toBe("123");
     } finally {
       hold.release();
     }
     await dispatch;
     await waiting;
-    await expect(
-      seed.db.transaction((tx) => assertDurableSpawnRepositories(tx, attempt)),
-    ).rejects.toThrow("Durable spawn repository changed");
+    await expect(seed.db.transaction(verify)).rejects.toThrow(ExecutionRepoUnavailableError);
   });
+
+  it.each(["same owner", "replaced owner"] as const)(
+    "rechecks the frozen checkout after closed PR follow-up preflight: %s",
+    async (change) => {
+      const { reopenCompletedTaskForAgent } = await import("@/server/engine/review");
+      const { CodeTargetRepositoryMismatchError } =
+        await import("@/server/engine/code-target-launch");
+      const { registerStubRuntimeSocket } = await import("@/server/runtime/connection");
+      const { HOST_RUNTIME_CAPABILITIES } = await import("@/server/runtime/protocol");
+      const repoUrl = "https://github.com/test/origin";
+      const f = await scaffoldTask(seed.db, {
+        taskStatus: "running",
+        coordinatorState: "unknown",
+        withWorker: false,
+        repository: { repoUrl, forgeRepoId: "42" },
+      });
+      const verifiedOwner = {
+        provider: "github",
+        forgeOrigin: "https://github.com",
+        repositoryId: "42",
+      } as const;
+      await seedVerifiedGitCoordinator(seed.db, f, { repoUrl, verifiedOwner });
+      await seedProjectGitToken(seed.db, f);
+      const { runtimeId } = await createTestRuntime(seed.db, { accountId: f.accountId });
+      await seed.db
+        .update(runtimes)
+        .set({
+          availableAdapters: [
+            { id: "claude", name: "Claude", models: [{ id: "sonnet", efforts: [] }] },
+          ],
+        })
+        .where(eq(runtimes.id, runtimeId));
+      const session = registerStubRuntimeSocket(runtimeId, HOST_RUNTIME_CAPABILITIES);
+      await connectTestRuntime(seed.db, runtimeId, { session });
+      const { target, task } = await installTestCodeTarget(seed.db, f.taskId);
+      await seed.db.update(tasks).set({ runtimeId }).where(eq(tasks.id, f.taskId));
+      const [coordinator] = await seed.db
+        .update(agents)
+        .set({
+          runtimeId: null,
+          pid: null,
+          worktreePath: "",
+          branchName: target.branch,
+          sessionId: "saved-session",
+          agentConfig: { type: "claude", model: "sonnet" },
+        })
+        .where(eq(agents.id, f.coordinator.id))
+        .returning();
+      const snapshot = coordinator?.executionRepo;
+      if (!coordinator || snapshot?.kind !== "git") throw new Error("Missing frozen checkout");
+      const [state] = await seed.db
+        .select()
+        .from(taskStates)
+        .where(eq(taskStates.taskId, f.taskId));
+      if (!state) throw new Error("Missing task lifecycle");
+      await seed.db.transaction((tx) =>
+        appendAndProjectTaskLifecycle(tx, {
+          taskId: f.taskId,
+          previousLifecycleEventId: state.lastLifecycleEventId,
+          dedupeKey: `test-close:${f.taskId}`,
+          source: "system",
+          payload: { type: "TaskCompleted", cycle: state.cycle, cause: "user" },
+        }),
+      );
+      const replacement = {
+        ...snapshot,
+        verifiedOwner: { ...verifiedOwner, repositoryId: change === "same owner" ? "42" : "456" },
+      };
+      let witnessed = false;
+      await first.query("BEGIN");
+      let reopen: ReturnType<typeof reopenCompletedTaskForAgent> | undefined;
+      let settled:
+        | Promise<PromiseSettledResult<Awaited<ReturnType<typeof reopenCompletedTaskForAgent>>>[]>
+        | undefined;
+      try {
+        // The preliminary SELECT sees the committed checkout. The locked
+        // agent read must wait and re-read after the competing owner commits.
+        await first.db
+          .update(agents)
+          .set({ executionRepo: replacement })
+          .where(eq(agents.id, coordinator.id));
+        reopen = reopenCompletedTaskForAgent(second.db, f.taskId, coordinator, {
+          source: "user",
+          userId: f.userId,
+        });
+        settled = Promise.allSettled([reopen]);
+        await expectRowLockWait(
+          env,
+          second,
+          first,
+          { table: "agents", ids: [coordinator.id] },
+          {
+            operation: reopen,
+          },
+        );
+        expect(
+          await env.readCommitted("SELECT phase, cycle FROM task_states WHERE task_id=$1", [
+            f.taskId,
+          ]),
+        ).toEqual([{ phase: "closed", cycle: state.cycle }]);
+        witnessed = true;
+      } finally {
+        try {
+          await first.query(witnessed ? "COMMIT" : "ROLLBACK");
+        } finally {
+          await settled;
+        }
+      }
+      if (change === "same owner")
+        await expect(reopen).resolves.toMatchObject({ outcome: "reopened" });
+      else await expect(reopen).rejects.toThrow(CodeTargetRepositoryMismatchError);
+      const [after] = await seed.db.select().from(tasks).where(eq(tasks.id, f.taskId));
+      const [ownerAfter] = await seed.db.select().from(agents).where(eq(agents.id, coordinator.id));
+      const count = change === "same owner" ? 1 : 0;
+      expect(after).toMatchObject({
+        remoteId: task.remoteId,
+        codeTargetEpoch: 3 + count,
+        codeTargetAdoptFromSha: count ? target.initialHeadSha : null,
+      });
+      expect(ownerAfter?.executionGeneration).toBe(coordinator.executionGeneration + count);
+      if (!count) expect(ownerAfter?.turnIncarnationId).toBe(coordinator.turnIncarnationId);
+      expect(
+        await seed.db
+          .select()
+          .from(events)
+          .where(and(eq(events.taskId, f.taskId), eq(events.eventType, "TaskReopened"))),
+      ).toHaveLength(count);
+      expect(
+        await seed.db
+          .select()
+          .from(taskEffects)
+          .where(and(eq(taskEffects.taskId, f.taskId), eq(taskEffects.effectKind, "runtime_wake"))),
+      ).toHaveLength(count);
+    },
+  );
 });

@@ -105,6 +105,7 @@ async function fixture(db: TestDb, plan = false) {
   });
   child.projectId = goal.projectId;
   const topology = await createValidatorTopology(db, goal, {
+    freezeExecution: true,
     count: 2,
     defaultIndex: 0,
     sessionIds: ["GVA", "GVB"],
@@ -186,7 +187,7 @@ describe("goal reviewer isolation and repair availability", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const f = await fixture(db);
-        await createValidatorTopology(db, f.child, { count: 1 });
+        await createValidatorTopology(db, f.child, { freezeExecution: true, count: 1 });
         const result = await seedSubmittedResultV2(db, f.child.taskId, { attemptNumber: 2 });
         const old = await seedValidationRound(db, f.child, {
           target: { targetKind: "result", ...result },
@@ -1086,7 +1087,11 @@ describe("manual own-goal pending Plan validation", () => {
           withWorker: false,
         });
         await updateTaskPolicy(db, goal.taskId, { kind: "goal", validationEffort: "off" });
-        const topology = await createValidatorTopology(db, goal, { count: 1, defaultIndex: 0 });
+        const topology = await createValidatorTopology(db, goal, {
+          freezeExecution: true,
+          count: 1,
+          defaultIndex: 0,
+        });
         const reviewer = topology.validators[0];
         if (!reviewer) throw new Error("missing reviewer");
         const session = buildMcpSession(goal, "coordinator", {
@@ -1283,7 +1288,11 @@ it("lets the goalie triage its own Plan findings and resubmit", async () => {
       withWorker: false,
     });
     await updateTaskPolicy(db, goal.taskId, { kind: "goal", validationEffort: "off" });
-    const topology = await createValidatorTopology(db, goal, { count: 1, defaultIndex: 0 });
+    const topology = await createValidatorTopology(db, goal, {
+      freezeExecution: true,
+      count: 1,
+      defaultIndex: 0,
+    });
     const reviewer = topology.validators[0];
     if (!reviewer) throw new Error("missing reviewer");
     const session = buildMcpSession(goal, "coordinator", {
@@ -1379,6 +1388,7 @@ it("queues a browser own-goal Plan repair on its original recycling reviewer", a
     });
     await updateTaskPolicy(db, goal.taskId, { kind: "goal", validationEffort: "off" });
     const topology = await createValidatorTopology(db, goal, {
+      freezeExecution: true,
       count: 1,
       defaultIndex: 0,
       sessionIds: ["OWN-ORIGINAL"],

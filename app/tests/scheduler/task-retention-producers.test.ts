@@ -1,5 +1,6 @@
 import { formatTaskRef } from "@/lib/unc-ref";
 import {
+  agents,
   events,
   integrationActionReceipts,
   pendingAgentInputs,
@@ -21,11 +22,9 @@ import { handleGoalChildReplacementRetire } from "@/server/engine/goal-child-rep
 import { mcpCancelGoalChild, mcpCreateGoalChild } from "@/server/engine/goal-tools";
 import { startRoutedTask } from "@/server/engine/routed-task-start";
 import { terminallyRemovePendingInput } from "@/server/engine/pending-input-outbox";
-import { projectRepoSelection } from "@/server/engine/repo";
 import { runConversationRetention } from "@/server/engine/retention/conversation-retention";
 import { runTaskDataRetention } from "@/server/engine/retention/task-data-retention";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
-import { repointProjectRepository } from "@/server/git/webhook-setup";
 import { rebuildTaskLifecycleProjection } from "@/server/lifecycle/projector";
 import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
 import {
@@ -75,10 +74,6 @@ import {
   shifted,
 } from "../helpers/task-retention-due-work";
 
-vi.mock("@/server/git/validate-project-credentials", async (original) => ({
-  ...(await original<typeof import("@/server/git/validate-project-credentials")>()),
-  validateProjectGitCredentials: vi.fn(() => Promise.resolve({ login: null, email: null })),
-}));
 vi.mock("@/server/engine/agent-execution-repo", async (original) => ({
   ...(await original<typeof import("@/server/engine/agent-execution-repo")>()),
   invalidateAgentExecutionTargets: vi.fn(() => Promise.resolve()),
@@ -195,7 +190,6 @@ describe("task retention demand from real writers", () => {
       archiveFailedTaskClosure(writer, {
         taskId: s.taskId,
         projectId: s.projectId,
-        repoUrl: null,
         commandId: ulid(),
         ingress: "browser",
         actionOwner: { ownerKind: "task", ownerId: null },
@@ -358,6 +352,8 @@ describe("task retention demand from real writers", () => {
         withWorker: false,
         taskNumber: 2,
       });
+      // This cross-project fixture has no runtime execution.
+      await db.update(agents).set({ worktreePath: "" }).where(eq(agents.id, source.coordinator.id));
       const receiptId = ulid();
       if (kind === "attachment") await documentPin(host, source);
       else {
@@ -503,107 +499,83 @@ describe("replacement retirement retention producers", () => {
 });
 
 describe("task-data policy mutation producers", () => {
-  it.each(["project.update", "repository-repoint"] as const)(
-    "%s re-arms shorten, lengthen, disable and re-enable with transaction rollback",
-    async (path) => {
-      const s = await seedArchivedRetentionTask(db);
-      await db.update(taskStates).set({ finishedAt: now }).where(eq(taskStates.taskId, s.taskId));
-      const parked = await scaffoldTask(db, {
-        accountId: s.accountId,
-        userId: s.userId,
-        withWorker: false,
-        taskStatus: "running",
-        taskNumber: 2,
+  it("project.update re-arms shorten, lengthen, disable and re-enable with transaction rollback", async () => {
+    const s = await seedArchivedRetentionTask(db);
+    await db.update(taskStates).set({ finishedAt: now }).where(eq(taskStates.taskId, s.taskId));
+    const parked = await scaffoldTask(db, {
+      accountId: s.accountId,
+      userId: s.userId,
+      withWorker: false,
+      taskStatus: "running",
+      repository: false,
+      taskNumber: 2,
+    });
+    await db.update(tasks).set({ projectId: s.projectId }).where(eq(tasks.id, parked.taskId));
+    expect((await applyDormancyPark(db, await prepareRetentionPark(db, parked, now))).parked).toBe(
+      true,
+    );
+    await db
+      .update(tasks)
+      .set({ conversationRetentionDueAt: null })
+      .where(eq(tasks.id, parked.taskId));
+    const edit = (days: number | null, writer = db) =>
+      projectRouter.createCaller(retentionContext(writer, s)).update({
+        id: s.projectId,
+        taskDataRetentionDays: days,
+        conversationRetentionOverrideDays: days,
       });
-      await db.update(tasks).set({ projectId: s.projectId }).where(eq(tasks.id, parked.taskId));
-      expect(
-        (await applyDormancyPark(db, await prepareRetentionPark(db, parked, now))).parked,
-      ).toBe(true);
+    await expect(edit(7, failTaskDemand(s.taskId))).rejects.toThrow("retention producer rollback");
+    expect(
+      (await db.select().from(projects).where(eq(projects.id, s.projectId)))[0]
+        ?.taskDataRetentionDays,
+    ).toBe(30);
+    expect((await loadRetentionTask(db, s.taskId)).taskDataRetentionDueAt).toBeNull();
+    expect((await loadRetentionTask(db, parked.taskId)).conversationRetentionDueAt).toBeNull();
+    expect(
+      (await db.select().from(projects).where(eq(projects.id, s.projectId)))[0]
+        ?.conversationRetentionOverrideDays,
+    ).toBeNull();
+    for (const days of [7, 180, null, 30]) {
       await db
         .update(tasks)
-        .set({ conversationRetentionDueAt: null })
+        .set({ taskDataRetentionDueAt: days === 180 ? shifted(365 * DAY_MS) : null })
+        .where(eq(tasks.id, s.taskId));
+      await db
+        .update(tasks)
+        .set({
+          conversationRetentionDueAt: days === 180 ? shifted(365 * DAY_MS) : null,
+        })
         .where(eq(tasks.id, parked.taskId));
-      const edit = async (days: number | null, writer = db) => {
-        if (path === "project.update")
-          return projectRouter.createCaller(retentionContext(writer, s)).update({
-            id: s.projectId,
-            taskDataRetentionDays: days,
-            conversationRetentionOverrideDays: days,
-          });
-        return repointProjectRepository(
-          writer,
-          must(
-            (
-              await db
-                .select(projectRepoSelection())
-                .from(projects)
-                .where(eq(projects.id, s.projectId))
-            )[0],
-            "project",
-          ),
-          {
-            repoUrl: `https://github.com/retention/repo-${String(days)}.git`,
-            taskDataRetentionDays: days,
-            conversationRetentionOverrideDays: days,
-          },
-          () => Promise.resolve(),
-        );
-      };
-      await expect(edit(7, failTaskDemand(s.taskId))).rejects.toThrow(
-        "retention producer rollback",
-      );
+      await edit(days);
       expect(
         (await db.select().from(projects).where(eq(projects.id, s.projectId)))[0]
           ?.taskDataRetentionDays,
-      ).toBe(30);
-      expect((await loadRetentionTask(db, s.taskId)).taskDataRetentionDueAt).toBeNull();
-      expect((await loadRetentionTask(db, parked.taskId)).conversationRetentionDueAt).toBeNull();
+      ).toBe(days);
+      expect((await loadRetentionTask(db, s.taskId)).taskDataRetentionDueAt).toBeInstanceOf(Date);
       expect(
-        (await db.select().from(projects).where(eq(projects.id, s.projectId)))[0]
-          ?.conversationRetentionOverrideDays,
-      ).toBeNull();
-      for (const days of [7, 180, null, 30]) {
-        await db
-          .update(tasks)
-          .set({ taskDataRetentionDueAt: days === 180 ? shifted(365 * DAY_MS) : null })
-          .where(eq(tasks.id, s.taskId));
-        await db
-          .update(tasks)
-          .set({
-            conversationRetentionDueAt: days === 180 ? shifted(365 * DAY_MS) : null,
-          })
-          .where(eq(tasks.id, parked.taskId));
-        await edit(days);
-        expect(
-          (await db.select().from(projects).where(eq(projects.id, s.projectId)))[0]
-            ?.taskDataRetentionDays,
-        ).toBe(days);
-        expect((await loadRetentionTask(db, s.taskId)).taskDataRetentionDueAt).toBeInstanceOf(Date);
-        expect(
-          (await loadRetentionTask(db, parked.taskId)).conversationRetentionDueAt,
-        ).toBeInstanceOf(Date);
-        // Evaluate the re-armed rows against the committed policies.
-        const taskClaim = await claimRetention(db, taskDataRetentionColumns, s.taskId);
-        expect(await runTaskDataRetention(db, taskClaim, now)).toEqual(
-          days === null ? null : shifted(days * DAY_MS),
-        );
-        const conversationClaim = await claimRetention(
-          db,
-          conversationRetentionColumns,
-          parked.taskId,
-        );
-        expect(await runConversationRetention(db, conversationClaim, now)).toEqual(
-          shifted((days ?? 90) * DAY_MS),
-        );
-        await db
-          .update(tasks)
-          .set({ taskDataRetentionClaimToken: null, taskDataRetentionClaimUntil: null })
-          .where(eq(tasks.id, s.taskId));
-        await db
-          .update(tasks)
-          .set({ conversationRetentionClaimToken: null, conversationRetentionClaimUntil: null })
-          .where(eq(tasks.id, parked.taskId));
-      }
-    },
-  );
+        (await loadRetentionTask(db, parked.taskId)).conversationRetentionDueAt,
+      ).toBeInstanceOf(Date);
+      // Evaluate the re-armed rows against the committed policies.
+      const taskClaim = await claimRetention(db, taskDataRetentionColumns, s.taskId);
+      expect(await runTaskDataRetention(db, taskClaim, now)).toEqual(
+        days === null ? null : shifted(days * DAY_MS),
+      );
+      const conversationClaim = await claimRetention(
+        db,
+        conversationRetentionColumns,
+        parked.taskId,
+      );
+      expect(await runConversationRetention(db, conversationClaim, now)).toEqual(
+        shifted((days ?? 90) * DAY_MS),
+      );
+      await db
+        .update(tasks)
+        .set({ taskDataRetentionClaimToken: null, taskDataRetentionClaimUntil: null })
+        .where(eq(tasks.id, s.taskId));
+      await db
+        .update(tasks)
+        .set({ conversationRetentionClaimToken: null, conversationRetentionClaimUntil: null })
+        .where(eq(tasks.id, parked.taskId));
+    }
+  });
 });

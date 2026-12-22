@@ -1,33 +1,34 @@
-import { assertBranchRules } from "@/server/git/branch-rules";
-import { readyRuntimeSessions } from "@/server/runtime/connection";
+import { normalizeBranchName } from "@/lib/git-ref";
+import {
+  boundBaseProvisionSource,
+  type BaseBranchProvisionPayload,
+} from "@/lib/task-state/first-start-provision";
+import type { PinnedExecutionRepository } from "@/server/git/task-repository";
+import { readyRuntimeSessions, runtimeHasCapability } from "@/server/runtime/connection";
 import {
   runtimeActorEligibleSql,
   runtimeTaskEligibleSql,
   sharedFirstOrderSql,
 } from "@/server/runtime/ownership";
 import { RuntimeRequiredError } from "@/server/git/runtime-required";
-import { getDb } from "@/server/db/client";
 import { acquireRowLocks } from "@/server/db/row-lock-busy";
-import type { GitActor } from "@/server/git/credentials";
-import { type RepoProject } from "@/server/engine/repo";
 import { taskRuntimeCandidateIdsSql } from "@/server/engine/runtime-candidates";
 import { requestDispatch } from "@/server/scheduler/wakeups";
 import { and, eq, getColumns, sql, type Column, type SQL } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { agents, projects, runtimes, tasks } from "@/server/db/schema";
 import { McpToolError } from "@/server/engine/mcp-tool-error";
-import { requireRepo } from "@/server/engine/repo";
 import {
   asleepRuntimeMessage,
   isRuntimeAsleep,
   isRuntimeConnectedDb,
   isRuntimePlaceableDb,
+  runtimeAsleepSql,
   runtimeConnectedSql,
   runtimePlaceableSql,
 } from "@/server/runtime/presence";
 import { GitProviderError } from "@/server/git/errors";
-import { createGitProviderForProject } from "@/server/git/provider";
-import { skipE2EBranchOperations } from "@/server/git/e2e-branch-operations";
+import type { SelectedBranchProvider } from "@/server/git/remote-credentials";
 import type { AppDbOrTx, SessionAuthority } from "@/server/runtime/session-authority";
 import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signals";
 import type { TaskEntityMutationCommit } from "@/server/task-state/entity-mutation";
@@ -64,87 +65,85 @@ export function assertRuntimeLive(rt: Pick<typeof runtimes.$inferSelect, "status
   if (isRuntimeAsleep(rt.status)) throw new RuntimeOfflineError(asleepRuntimeMessage(rt.status));
 }
 
-/**
- * Resolve the branch a task's worktrees are cut from, and the branch its
- * rebase/PR/CI messaging targets. `task.baseBranch` is a user-specified
- * override captured at task creation (immutable thereafter); null falls back
- * to the project's `defaultBranch` — the historical, still-default behavior.
- */
+/** Resolve a task branch against an already proved execution snapshot. */
 export function taskBaseBranch(
   task: Pick<typeof tasks.$inferSelect, "baseBranch">,
-  // NOT `Pick<projects, "defaultBranch">`: that column is nullable now, and a
-  // repo-less project has no base branch at all. Callers must narrow first
-  // (`requireRepo`, or a `hasRepo` degrade branch) so "which branch?" is never
-  // asked of a project that has none.
-  project: { defaultBranch: string },
+  execution: { defaultBranch: string },
 ): string {
-  return task.baseBranch ?? project.defaultBranch;
+  return task.baseBranch ?? execution.defaultBranch;
 }
 
-/**
- * Check-or-provision counterpart to `checkBranchExists`, for a task's custom
- * `baseBranch` before it's used as a spawn's `parentBranch`.
- *
- * - `bypassOriginCheck: true` skips validation entirely — no REST round-trip
- *   at all. Reserved for a goal-context spawn whose parent is the goal's own
- *   local, never-pushed branch (B2 children branch off `refs/heads/<goal
- *   branch>`, which by design never exists on origin). No B1 caller sets
- *   this yet; `startTask` always passes `false`/omits it.
- * - Otherwise: `checkBranchExists` the branch. Already exists → no-op.
- *   Missing + `provisionIfMissing: true` (goal task setup only)
- *   → create it on origin at `project.defaultBranch`'s
- *   tip via `GitProvider.pushBranch`, the SAME git-provider REST flow
- *   `checkBranchExists` itself uses (no bespoke runtime command). Missing +
- *   `provisionIfMissing: false` (regular tasks, unchanged behavior) →
- *   throws `GitProviderError` so the caller maps it to its usual 400.
- *
- * Skipped under `E2E_DB` (Vitest/Playwright) before the provisioning call as
- * defense in depth — `checkBranchExists` already short-circuits to
- * `{exists:true}` in that mode so this branch is normally unreachable in
- * tests, but a direct/mocked call to this function shouldn't be able to hit
- * a live provider either.
- */
-export async function ensureBaseBranchAvailable(
-  project: Pick<
-    RepoProject,
-    | "id"
-    | "accountId"
-    | "gitProvider"
-    | "repoUrl"
-    | "defaultBranch"
-    | "hasGitToken"
-    | "connectionReady"
-  >,
-  branch: string,
-  opts: {
-    provisionIfMissing: boolean;
-    bypassOriginCheck?: boolean;
-    taskId?: string;
-    actor?: GitActor;
-  },
-  db: AppDb = getDb(),
-): Promise<void> {
-  if (opts.bypassOriginCheck) return;
+/** Check the exact writable branch before branch existence or creation. */
+async function checkSelectedBranch(db: AppDb, target: SelectedBranchProvider, branch: string) {
+  const normalized = normalizeBranchName(branch);
+  if (!normalized.ok || normalized.value !== branch)
+    throw new GitProviderError("Invalid base branch.");
+  const { assertSelectedRemoteBranchRules } = await import("@/server/git/remote-branch-rules");
+  await assertSelectedRemoteBranchRules(db, target, branch);
+  return target.provider.checkBranch(branch);
+}
 
-  // Genuinely repo-requiring: there is no origin to check a branch against.
-  const repo = requireRepo(project);
+export async function checkSelectedBaseBranch(
+  db: AppDb,
+  selected: PinnedExecutionRepository,
+  opts?: { branch?: string },
+): Promise<{ exists: boolean }> {
+  const { createSelectedBranchProvider } = await import("@/server/git/remote-credentials");
+  return checkSelectedBranch(
+    db,
+    await createSelectedBranchProvider(db, selected),
+    opts?.branch ?? selected.baseBranch,
+  );
+}
 
-  if (skipE2EBranchOperations()) return;
-  const branchName = branch.trim();
-  if (!branchName) throw new GitProviderError("Branch is required.");
-  await assertBranchRules(db, project.id, branchName, opts.actor ?? null);
-  const gitProvider = await createGitProviderForProject(db, {
-    projectId: project.id,
-    taskId: opts.taskId,
-    actor: opts.actor ?? null,
-  });
-  const branchCheck = await gitProvider.checkBranch(branchName);
-  if (branchCheck.exists) return;
+export async function checkPinnedFirstStartBranch(
+  db: AppDb,
+  selected: PinnedExecutionRepository & { prepareProvider?: () => SelectedBranchProvider },
+  runtimeId: string,
+) {
+  const { baseBranch: branch, taskWitness } = selected;
+  const normalized = normalizeBranchName(branch);
+  if (!normalized.ok || normalized.value !== branch || !taskWitness)
+    throw new GitProviderError("Invalid base branch.");
+  const { settleFirstStartBranch } = await import("@/server/git/remote-branch-rules");
+  const { createSelectedBranchProvider } = await import("@/server/git/remote-credentials");
+  return settleFirstStartBranch(
+    db,
+    selected.prepareProvider?.() ?? (await createSelectedBranchProvider(db, selected)),
+    {
+      branch,
+      runtimeId,
+      taskId: taskWitness.id,
+    },
+  );
+}
 
-  if (!opts.provisionIfMissing) {
-    throw new GitProviderError(`Branch "${branch}" does not exist on origin`, 404);
+/** Retry by lookup, never by blindly replaying the potentially accepted creation. */
+export async function ensureSelectedBaseBranchAvailable(
+  db: AppDb,
+  selected: PinnedExecutionRepository,
+  recipe: BaseBranchProvisionPayload,
+) {
+  if (!recipe.bound || !selected.taskWitness || recipe.branch !== selected.baseBranch)
+    throw new GitProviderError("Base branch provisioning authority is missing.");
+  const normalized = normalizeBranchName(recipe.branch);
+  if (!normalized.ok || normalized.value !== recipe.branch)
+    throw new GitProviderError("Invalid base branch.");
+  const { createSelectedBranchProvider } = await import("@/server/git/remote-credentials");
+  const { assertSelectedRemoteBranchRules, settleSelectedMissingBranchPolicy } =
+    await import("@/server/git/remote-branch-rules");
+  const target = await createSelectedBranchProvider(db, selected, recipe);
+  // One existence read. An existing branch only needs its signing check; a
+  // missing one needs this caller's own fresh, committed clear before creation.
+  if ((await target.provider.checkBranch(recipe.branch)).exists) {
+    await assertSelectedRemoteBranchRules(db, target, recipe.branch);
+    return;
   }
-  await gitProvider.pushBranch({ branchName: branch, baseShaOrRef: repo.defaultBranch });
+  await settleSelectedMissingBranchPolicy(db, target, recipe.branch);
+  await target.provider.pushBranch({
+    branchName: recipe.branch,
+    baseShaOrRef: boundBaseProvisionSource(recipe),
+  });
 }
 
 /**
@@ -665,6 +664,12 @@ export async function selectUnpinnedRuntimeCandidates(
           .orderBy(sharedFirstOrderSql("runtimes"), runtimes.id)
       ).filter(({ runtime }) => runtimeMatchesTaskOwner(runtime, createdBy));
   if (placementsById.length === 0) return [];
+  // Affinity can only reorder candidates, never admit an unreachable owner.
+  const only = placementsById[0];
+  if (only && placementsById.length === 1) {
+    opts.actorAdmission?.assertEligible(only.actorEligible === true);
+    return [only.runtime];
+  }
   const reachableById = placementsById.map(({ runtime }) => runtime);
   // Stable partition: every tier walk below inherits connected-before-asleep.
   const reachable = [
@@ -801,31 +806,56 @@ export async function pinTaskRuntime(
 }
 
 /**
- * Provider operations use this replica's ready sockets. Foreign socket owners
- * cannot dispatch here. A fallback leaves the task's worktree pin unchanged.
+ * Select across ready replicas. The socket owner rechecks readiness at send.
+ * A fallback leaves the task's worktree pin unchanged.
  */
 export async function selectRuntimeForProviderOp(
   db: AppDbOrTx,
-  opts: { accountId: string; taskId?: string },
+  opts: {
+    accountId: string;
+    taskId?: string;
+    executionRuntimeId?: string;
+    requiredCapability?: string;
+    requiredCapabilities?: readonly string[];
+  },
 ): Promise<typeof runtimes.$inferSelect> {
   const ready = readyRuntimeSessions();
-  const connected = await accountScopedRuntimes(db, opts.accountId, runtimeConnectedSql());
-  const candidates = connected.filter((runtime) =>
-    ready.some(
-      (session) =>
-        session.runtimeId === runtime.id &&
-        session.connectionId === runtime.activeConnectionId &&
-        session.activeConnectionSeq === runtime.activeConnectionSeq,
-    ),
+  const executionId = opts.executionRuntimeId;
+  const connected = await accountScopedRuntimes(
+    db,
+    opts.accountId,
+    executionId
+      ? sql`(${runtimeConnectedSql()} OR (${runtimes.id} = ${executionId} AND ${runtimeAsleepSql()}))`
+      : runtimeConnectedSql(),
   );
-  const [task] = opts.taskId
-    ? await db
-        .select({ runtimeId: tasks.runtimeId })
-        .from(tasks)
-        .innerJoin(projects, eq(projects.id, tasks.projectId))
-        .where(and(eq(tasks.id, opts.taskId), eq(projects.accountId, opts.accountId)))
-        .limit(1)
-    : [];
+  const asleep =
+    executionId !== undefined &&
+    connected.some((row) => row.id === executionId && isRuntimeAsleep(row.status));
+  const candidates = connected.filter(
+    (runtime) =>
+      runtime.status === "connected" &&
+      (!executionId || asleep || runtime.id === executionId) &&
+      (!opts.requiredCapability || runtimeHasCapability(runtime.id, opts.requiredCapability)) &&
+      (opts.requiredCapabilities?.every((capability) =>
+        runtimeHasCapability(runtime.id, capability),
+      ) ??
+        true) &&
+      ready.some(
+        (session) =>
+          session.runtimeId === runtime.id &&
+          session.connectionId === runtime.activeConnectionId &&
+          session.activeConnectionSeq === runtime.activeConnectionSeq,
+      ),
+  );
+  const [task] =
+    opts.taskId && !executionId
+      ? await db
+          .select({ runtimeId: tasks.runtimeId })
+          .from(tasks)
+          .innerJoin(projects, eq(projects.id, tasks.projectId))
+          .where(and(eq(tasks.id, opts.taskId), eq(projects.accountId, opts.accountId)))
+          .limit(1)
+      : [];
   const pin = candidates.find((runtime) => runtime.id === task?.runtimeId);
   const ordered = pin
     ? [pin, ...candidates.filter((runtime) => runtime.id !== pin.id)]

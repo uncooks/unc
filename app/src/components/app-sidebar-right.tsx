@@ -1,5 +1,6 @@
 "use client";
 
+import { effectiveGitEndpoint, samePullRequestPath } from "@/lib/git-endpoint";
 import { useToolchainsPreparing } from "@/hooks/use-toolchains-preparing";
 
 import { getVerifiedSealingKey } from "@/lib/kbs-account-key";
@@ -33,10 +34,13 @@ import { useAsyncControl, useAsyncWrite, type AsyncState } from "@/hooks/use-asy
 import { useTaskSettingSources } from "@/hooks/use-task-setting-source";
 import { useTaskWorkerOverrides, type WorkerRoleEdit } from "@/hooks/use-task-worker-overrides";
 import { PendingIcon } from "@/components/ui/pending-icon";
+import { Spinner } from "@/components/ui/spinner";
+import { useHistoricalBranchOpen } from "@/hooks/use-historical-branch-open";
 import {
   Fragment,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -52,6 +56,8 @@ import {
 } from "@/components/sidebar-change-row";
 import { SidebarAddColleague } from "@/components/sidebar-add-colleague";
 import { useTaskDetailReadiness } from "@/hooks/use-task-detail-readiness";
+import { useTaskRepositorySetup } from "@/hooks/use-task-repository-setup";
+import { REPOSITORY_UNVERIFIED } from "@/lib/task-repository-pair";
 import { useTaskHeavySlices } from "@/hooks/use-task-heavy-slices";
 import { useNoteTaskSeen } from "@/hooks/use-mark-task-seen";
 import {
@@ -439,11 +445,6 @@ export function agentErrorTooltip(
 
 import { useUncLink } from "@/contexts/unc-link";
 import {
-  shouldCheckGoalBaseBranch,
-  showGitControls,
-  baseBranchValidation,
-} from "@/lib/task-ui-capabilities";
-import {
   agentDisplayState,
   agentStateLabel,
   agentStateMark,
@@ -455,6 +456,7 @@ import { useNow } from "@/hooks/use-now";
 import {
   deriveCiProgress,
   deriveCiState,
+  readGitlabCiScope,
   readCiRun,
   type CiJobStatus,
   type CiProgress,
@@ -1046,6 +1048,7 @@ export interface PartitionedArtifacts {
   childTasks: SidebarArtifact[];
   git: {
     pr: SidebarArtifact | null;
+    /** The newest pushed branch. The full Git section shows the PR in its place. */
     branch: SidebarArtifact | null;
     commits: SidebarArtifact[];
   };
@@ -1053,14 +1056,6 @@ export interface PartitionedArtifacts {
   files: SidebarArtifact[];
 }
 
-/**
- * Partition the deduped artifact list into the four right-sidebar sections.
- * Branch is folded into PR — if a PR exists for the same branch, the branch
- * row is dropped from output (the user only ever needs one git-ref entry).
- *
- * Exported for tests: which section a type lands in is exactly the kind of
- * thing that silently drifts when a new artifact type shows up.
- */
 /**
  * The rows the sidebar lists: withdrawn commits dropped, then one row per
  * identity (a commit's sha, a PR's number, a branch, a child task, a memory).
@@ -1102,6 +1097,16 @@ export function visibleSidebarArtifacts<T extends SidebarArtifact>(arts: readonl
   return out;
 }
 
+/**
+ * Partition the deduped artifact list into the right-sidebar sections. Git
+ * keeps the newest PR and the newest branch side by side, whatever branch the
+ * PR names. Only the full Git section lets the PR stand in for the branch; the
+ * retained section drawn without Git controls shows the branch even when a PR
+ * exists, so the partition must never drop it.
+ *
+ * Exported for tests: which section a type lands in is exactly the kind of
+ * thing that silently drifts when a new artifact type shows up.
+ */
 export function partitionArtifacts(arts: SidebarArtifact[]): PartitionedArtifacts {
   const childTasks: SidebarArtifact[] = [];
   const commits: SidebarArtifact[] = [];
@@ -1146,9 +1151,6 @@ export function partitionArtifacts(arts: SidebarArtifact[]): PartitionedArtifact
     }
   }
 
-  // Fold branch into PR when both exist
-  if (pr && branch) branch = null;
-
   return {
     childTasks,
     git: { pr, branch, commits: sortCommitsChronologically(commits) },
@@ -1158,26 +1160,20 @@ export function partitionArtifacts(arts: SidebarArtifact[]): PartitionedArtifact
 }
 
 function repoWebBase(repoUrl: string): string {
-  return repoUrl.replace(/\.git$/i, "").replace(/\/$/, "");
+  return repoUrl.replace(/\/+$/, "").replace(/\.git$/i, "");
 }
 
-function artifactHref(
-  gitProvider: GitProvider,
-  repoUrl: string,
-  artifact: { type: ArtifactType; refData: ArtifactRefData; prUrl: string | null },
-): string | null {
-  if (artifact.type === "pr") return artifact.prUrl;
-  const base = repoWebBase(repoUrl);
-  const sep = gitProvider === "gitlab" ? "/-" : "";
-  const sha = artifact.refData.sha;
-  const branch = artifact.refData.branch;
-  if (artifact.type === "commit" && typeof sha === "string") {
-    return `${base}${sep}/commit/${sha}`;
-  }
-  if (artifact.type === "branch-pushed" && typeof branch === "string") {
-    return `${base}${sep}/tree/${encodeURIComponent(branch)}`;
-  }
-  return null;
+/** Stored Git history survives loss of checkout eligibility. */
+export function taskSidebarGitSection(input: {
+  hasCodeRepo: boolean;
+  git: PartitionedArtifacts["git"];
+}):
+  | { kind: "full" }
+  | { kind: "history"; branch: SidebarArtifact | null; pr: SidebarArtifact | null }
+  | null {
+  if (input.hasCodeRepo) return { kind: "full" };
+  const { branch, pr } = input.git;
+  return branch || pr || input.git.commits.length > 0 ? { kind: "history", branch, pr } : null;
 }
 
 /**
@@ -1308,6 +1304,8 @@ export function prCiHandoff(
   handoff: CiOutcomeHandoff | null,
   refData: ArtifactRefData,
 ): CiOutcomeHandoff | null {
+  const scope = readGitlabCiScope(refData)?.status;
+  if (scope === "success" || scope === "running") return null;
   return handoff &&
     typeof refData.headSha === "string" &&
     refData.headSha.toLowerCase() === handoff.headSha.toLowerCase()
@@ -1486,6 +1484,15 @@ function SubagentDrawerBody({ subagent }: { subagent: SubagentTranscriptEvent })
       )}
     </div>
   );
+}
+
+/** The task and repository an SSH push dialog was opened for. */
+interface SshPushScope {
+  remoteId: string | null;
+  projectId: string;
+  taskId: string;
+  /** The repository URL the key is sealed for. */
+  binding: string;
 }
 
 interface TokenBreakdown {
@@ -1892,6 +1899,21 @@ function TaskRightSidebar() {
       : SIDEBAR_HEAVY_SLICES,
   });
   const data = heavySlices.data;
+  // The task's repository setup, through the same task-keyed projection the
+  // setup view reads. The goal amendment and SSH push follow its selected
+  // remote, which is unknown until a current answer.
+  const repository = useTaskRepositorySetup({
+    projectId: projectId ?? "",
+    taskId: taskId ?? "",
+    cardVersion: snapshot?.task.version,
+    enabled: isTaskView,
+  });
+  const repositorySetup = repository.confirmed ? repository.data : undefined;
+  const repositoryMode: RepositoryMode = repositorySetup === undefined ? "unknown" : "converted";
+  const selectedRemote =
+    repositoryMode === "converted" && repositorySetup
+      ? (repositorySetup.remotes.find(({ id }) => id === repositorySetup.remoteId) ?? null)
+      : null;
   const runtimeUsage = useRuntimeUsage(data?.runtime?.id, data?.runtime?.lastUsage);
   const readiness = useTaskDetailReadiness(projectId ?? "", taskId ?? "");
   const agentsLoading = snapshotLoading || heavySlices.slices.agent === undefined;
@@ -2018,10 +2040,62 @@ function TaskRightSidebar() {
     setCancelDialogOpen(false);
     setRestartDialogOpen(false);
   }
-  /** "Push with SSH key…" dialog open state + textarea contents. The key is
-   * cleared whenever the dialog closes (cancel or successful push). */
-  const [sshPushDialogOpen, setSshPushDialogOpen] = useState(false);
-  const [sshPushKey, setSshPushKey] = useState("");
+  /**
+   * "Push with SSH key…": open while set. The pasted key belongs to the task
+   * and repository the dialog was opened for. Any close (Cancel, dismissal, a
+   * push started) discards it, and so does leaving that scope: another task,
+   * another selected remote or host. It is sealed only for that scope.
+   */
+  const [openedSshPush, setSshPush] = useState<{ scope: SshPushScope; key: string } | null>(null);
+  // Seal the key only for the task's current, verified pin.
+  const sshPushKnownBinding = selectedRemote?.webUrl ?? null;
+  const sshPushBinding = (): string | null =>
+    repository.confirmed && !repository.isHeld() ? sshPushKnownBinding : null;
+  // A known changed pin or another task ends the dialog; an unverified pin
+  // holds it until a current setup arrives.
+  const sshPushLeft =
+    openedSshPush !== null &&
+    (openedSshPush.scope.projectId !== projectId ||
+      openedSshPush.scope.taskId !== taskId ||
+      (repositoryMode !== "unknown" &&
+        (sshPushKnownBinding !== openedSshPush.scope.binding ||
+          (selectedRemote?.id ?? null) !== openedSshPush.scope.remoteId)));
+  if (sshPushLeft) setSshPush(null);
+  const sshPush = sshPushLeft ? null : openedSshPush;
+  const sealing = useRef<SshPushScope | null>(null);
+  const closeSshPush = () => {
+    sealing.current = null;
+    setSshPush(null);
+  };
+  const sshCurrent = useRef<(() => boolean) | null>(null);
+  useLayoutEffect(() => {
+    const scope = sshPush?.scope;
+    sshCurrent.current = () => {
+      if (
+        !scope ||
+        sshPushBinding() !== scope.binding ||
+        !repository.confirmed ||
+        repository.isHeld()
+      )
+        return false;
+      const cached = repository.readCached();
+      return (
+        !!cached &&
+        scope.remoteId !== null &&
+        cached.remoteId === scope.remoteId &&
+        cached.remotes.some((r) => r.id === scope.remoteId && r.webUrl === scope.binding)
+      );
+    };
+    return () => {
+      sshCurrent.current = null;
+    };
+  });
+  useLayoutEffect(
+    () => () => {
+      sealing.current = null;
+    },
+    [sshPush?.scope],
+  );
 
   const utils = trpc.useUtils();
   const settingsScope = { projectId: projectId ?? "", taskId: taskId ?? "" };
@@ -2286,8 +2360,7 @@ function TaskRightSidebar() {
   const gitPushSsh = trpc.task.gitPushWithSshKey.useMutation({
     onSuccess: () => {
       toast.success("SSH push started. The result appears in task chat.");
-      setSshPushDialogOpen(false);
-      setSshPushKey("");
+      setSshPush(null);
       void utils.task.snapshot.invalidate({
         projectId: projectId ?? "",
         taskId: taskId ?? "",
@@ -2590,13 +2663,8 @@ function TaskRightSidebar() {
         awaitingApproval: data?.taskState.planGate === "awaiting_user",
       })
     : null;
-  const projectGit = projectRow;
-  const hasCodeRepo = data
-    ? showGitControls({
-        deliveryCode: data.task.deliveryCode,
-        repoUrl: projectGit?.repoUrl ?? null,
-      })
-    : false;
+  const projectGit = heavySlices.repository;
+  const hasCodeRepo = data?.task.deliveryCode === "required" && projectGit?.bound === true;
   const filteredArtifacts =
     filterAgentId != null
       ? artifactList.filter(
@@ -2606,6 +2674,18 @@ function TaskRightSidebar() {
   const visibleArtifacts = visibleSidebarArtifacts(filteredArtifacts);
 
   const partitioned = partitionArtifacts(visibleArtifacts);
+  const livePr =
+    partitioned.git.pr &&
+    projectGit &&
+    boundPrRepository(
+      partitioned.git.pr,
+      projectGit.gitProvider,
+      projectGit.repoUrl,
+      projectGit.forgeRepoId,
+    )
+      ? partitioned.git.pr
+      : null;
+  const gitSection = taskSidebarGitSection({ hasCodeRepo, git: partitioned.git });
   // A collab task's own children are listed in its Children section; their
   // creation artifacts would repeat them in the Task section.
   const listedChildIds = new Set(
@@ -2615,15 +2695,25 @@ function TaskRightSidebar() {
     const target = childTaskArtifactTargetId(a.refData);
     return target === null || !listedChildIds.has(target);
   });
-  // Newest commit first. `partitionArtifacts` keeps the chronological order the
-  // commit history reads in; this section is read from the latest work back.
-  const commitsNewestFirst = [...partitioned.git.commits].reverse();
+  const commitRows = (
+    <SidebarCommitRows
+      commits={partitioned.git.commits}
+      expanded={commitsExpanded}
+      onToggle={() => {
+        setCommitsExpanded((v) => !v);
+      }}
+      onSelect={openArtifact}
+      onCommitClick={(artifactId) => {
+        if (diffDrawerCtx && projectId && taskId) {
+          diffDrawerCtx.openCommit({ projectId, taskId, artifactId });
+        }
+      }}
+    />
+  );
   // The Git title's Task review counts the task's commits unfiltered, like
   // `coordinatorChanges`: the chat filter only narrows what the rows show.
   const taskHasCommits =
     partitionArtifacts(visibleSidebarArtifacts(artifactList)).git.commits.length > 0;
-  const headCommits = commitsNewestFirst.slice(0, SIDEBAR_SECTION_HEAD);
-  const tailCommits = commitsNewestFirst.slice(SIDEBAR_SECTION_HEAD);
   const filteredTodos = (todoData ?? [])
     .filter((t) => !(t.kind === "question" && t.targetType === "user"))
     .filter((t) => {
@@ -2948,7 +3038,8 @@ function TaskRightSidebar() {
                     groupProjectId={group.projectId}
                     value={goalChildOverrides}
                     onChange={persistCollabChildOverrides}
-                    render={(control) => (
+                    render={(control) => collabChildSelect(group, control)}
+                    row={(content) => (
                       // The slug truncates first so the select stays usable.
                       <div
                         className="flex h-[26px] min-w-0 items-center gap-1.5"
@@ -2960,7 +3051,7 @@ function TaskRightSidebar() {
                         <span className="sect shrink-0" aria-hidden="true">
                           ·
                         </span>
-                        <div className="shrink-0">{collabChildSelect(group, control)}</div>
+                        <div className="min-w-0 truncate">{content}</div>
                       </div>
                     )}
                   />
@@ -2978,8 +3069,10 @@ function TaskRightSidebar() {
           progressPct={data.task.progressPct}
           progressNote={data.task.progressNote}
           baseBranch={data.task.baseBranch}
-          defaultBranch={projectRow?.defaultBranch}
-          hasRepo={hasCodeRepo}
+          mode={repositoryMode}
+          remoteDefault={selectedRemote?.defaultBranch ?? null}
+          repository={repository}
+          hasRepo={repositoryMode === "converted" ? selectedRemote !== null : hasCodeRepo}
           goalChildren={data.taskChildren}
           childrenLoading={heavySlices.slices.taskChildren === undefined}
           planRow={planRow}
@@ -3424,8 +3517,8 @@ function TaskRightSidebar() {
           );
         })()}
 
-      {/* Git actions/artifacts only apply to code deliverables backed by a repository. */}
-      {!!data && hasCodeRepo && (
+      {/* Only a bound code task gets live Git controls. */}
+      {!!data && gitSection?.kind === "full" && (
         <section>
           <div className="flex items-center justify-between mb-1.5">
             {(() => {
@@ -3434,7 +3527,7 @@ function TaskRightSidebar() {
               // The base the coordinator actually measured against, else
               // the one the task is configured to use (its own override,
               // or the project default it inherits).
-              const base = bs?.base ?? data.task.baseBranch ?? projectRow?.defaultBranch ?? null;
+              const base = bs?.base ?? data.task.baseBranch ?? projectGit?.defaultBranch ?? null;
               const counts = bs && (bs.ahead > 0 || bs.behind > 0) ? bs : null;
               const title = <h3 className="sect">Git</h3>;
               const countsMark = counts ? (
@@ -3619,17 +3712,29 @@ function TaskRightSidebar() {
                   <PendingIcon pending={gitPush.isPending} icon={Upload} />
                   Push
                 </DropdownMenuItem>
+                {/* Closes the menu: the dialog takes its place, and a menu
+                    left open behind it drifts past a phone's edge. */}
                 <DropdownMenuItem
-                  closeOnClick={false}
                   onClick={() => {
                     if (gitBusy) {
                       toast.info("A git action is already running");
                       return;
                     }
-                    if (projectId && taskId)
-                      setTimeout(() => {
-                        setSshPushDialogOpen(true);
-                      }, 0);
+                    if (!projectId || !taskId) return;
+                    const binding = sshPushBinding();
+                    if (binding === null) {
+                      toast.error(REPOSITORY_UNVERIFIED);
+                      return;
+                    }
+                    const scope = {
+                      projectId,
+                      taskId,
+                      binding,
+                      remoteId: selectedRemote?.id ?? null,
+                    };
+                    setTimeout(() => {
+                      setSshPush({ scope, key: "" });
+                    }, 0);
                   }}
                   disabled={
                     !readiness.canEditSettings ||
@@ -3657,74 +3762,64 @@ function TaskRightSidebar() {
             {partitioned.git.pr && (
               <ArtifactRow
                 artifact={partitioned.git.pr}
+                forgeRepoId={projectGit?.forgeRepoId}
                 onSelect={openArtifact}
                 gitProvider={projectGit?.gitProvider ?? null}
                 repoUrl={projectGit?.repoUrl ?? null}
                 prStatus={
-                  partitioned.git.pr.prNumber != null
-                    ? derivePrStatus(
-                        partitioned.git.pr.refData,
-                        data.prEventStatuses[partitioned.git.pr.prNumber],
-                      )
+                  livePr?.prNumber != null
+                    ? derivePrStatus(livePr.refData, data.prEventStatuses[livePr.prNumber])
                     : undefined
                 }
                 ciProgress={
-                  partitioned.git.pr.prNumber != null &&
-                  data.prEventStatuses[partitioned.git.pr.prNumber] === undefined
-                    ? deriveCiProgress(partitioned.git.pr.refData)
+                  livePr?.prNumber != null && data.prEventStatuses[livePr.prNumber] === undefined
+                    ? deriveCiProgress(livePr.refData)
                     : null
                 }
-                ciHandoff={prCiHandoff(data.task.ciOutcomeHandoff, partitioned.git.pr.refData)}
+                ciHandoff={livePr && prCiHandoff(data.task.ciOutcomeHandoff, livePr.refData)}
               />
             )}
-            {partitioned.git.branch && (
+            {/* Only a bound PR stands in for its branch here. */}
+            {!livePr && partitioned.git.branch && (
               <ArtifactRow
                 artifact={partitioned.git.branch}
                 onSelect={openArtifact}
                 gitProvider={projectGit?.gitProvider ?? null}
                 repoUrl={projectGit?.repoUrl ?? null}
+                historicalBranchOwner={projectId && taskId ? { projectId, taskId } : null}
               />
             )}
-            {headCommits.map((a) => (
+            {commitRows}
+          </div>
+        </section>
+      )}
+
+      {/* History outlives the project's repository: a pushed branch stays
+          readable, and opens only if its original repository still verifies. */}
+      {!!data && gitSection?.kind === "history" && (
+        <section>
+          <div className="flex items-center justify-between mb-1.5">
+            <h3 className="sect">Git</h3>
+          </div>
+          <div className="flex flex-col gap-0.5">
+            {gitSection.pr && (
               <ArtifactRow
-                key={a.id}
-                artifact={a}
+                artifact={gitSection.pr}
                 onSelect={openArtifact}
-                onCommitClick={(artifactId) => {
-                  if (diffDrawerCtx && projectId && taskId) {
-                    diffDrawerCtx.openCommit({ projectId, taskId, artifactId });
-                  }
-                }}
-                gitProvider={projectGit?.gitProvider ?? null}
-                repoUrl={projectGit?.repoUrl ?? null}
+                gitProvider={null}
+                repoUrl={null}
               />
-            ))}
-            {/* Between head and tail: expanding adds older commits BELOW
-                      the row you clicked, never above it. */}
-            <SectionMoreRow
-              testId="sidebar-commits-more"
-              noun="older"
-              hiddenCount={tailCommits.length}
-              open={commitsExpanded}
-              onToggle={() => {
-                setCommitsExpanded((v) => !v);
-              }}
-            />
-            {commitsExpanded &&
-              tailCommits.map((a) => (
-                <ArtifactRow
-                  key={a.id}
-                  artifact={a}
-                  onSelect={openArtifact}
-                  onCommitClick={(artifactId) => {
-                    if (diffDrawerCtx && projectId && taskId) {
-                      diffDrawerCtx.openCommit({ projectId, taskId, artifactId });
-                    }
-                  }}
-                  gitProvider={projectGit?.gitProvider ?? null}
-                  repoUrl={projectGit?.repoUrl ?? null}
-                />
-              ))}
+            )}
+            {gitSection.branch && (
+              <ArtifactRow
+                artifact={gitSection.branch}
+                onSelect={openArtifact}
+                gitProvider={null}
+                repoUrl={null}
+                historicalBranchOwner={projectId && taskId ? { projectId, taskId } : null}
+              />
+            )}
+            {commitRows}
           </div>
         </section>
       )}
@@ -4025,10 +4120,9 @@ function TaskRightSidebar() {
        * persisted on this side.
        */}
       <Dialog
-        open={sshPushDialogOpen}
+        open={sshPush !== null}
         onOpenChange={(open) => {
-          setSshPushDialogOpen(open);
-          if (!open) setSshPushKey("");
+          if (!open) closeSshPush();
         }}
       >
         <DialogContent className="sm:max-w-lg">
@@ -4040,9 +4134,10 @@ function TaskRightSidebar() {
             </DialogDescription>
           </DialogHeader>
           <Textarea
-            value={sshPushKey}
+            value={sshPush?.key ?? ""}
             onChange={(e) => {
-              setSshPushKey(e.target.value);
+              const key = e.target.value;
+              setSshPush((current) => (current ? { ...current, key } : current));
             }}
             placeholder={
               "-----BEGIN OPENSSH PRIVATE KEY-----\n…\n-----END OPENSSH PRIVATE KEY-----"
@@ -4058,7 +4153,7 @@ function TaskRightSidebar() {
             <Button
               variant="outline"
               onClick={() => {
-                setSshPushDialogOpen(false);
+                closeSshPush();
               }}
               disabled={gitPushSsh.isPending}
             >
@@ -4066,38 +4161,67 @@ function TaskRightSidebar() {
             </Button>
             <Button
               onClick={() => {
-                if (
-                  !readiness.canEditSettings ||
-                  !readiness.canControlAgents ||
-                  !projectId ||
-                  !taskId
-                )
-                  return;
-                const trimmed = sshPushKey.trim();
+                const opened = sshPush;
+                if (!readiness.canEditSettings || !readiness.canControlAgents || !opened) return;
+                const trimmed = opened.key.trim();
                 if (trimmed.length === 0) return;
+                const { scope } = opened;
+                // Sealed only for the scope the dialog opened with, and only
+                // while the current projection still names it.
+                const bindingUrl = sshPushBinding();
+                if (bindingUrl === null) {
+                  toast.error(REPOSITORY_UNVERIFIED);
+                  return;
+                }
+                if (
+                  bindingUrl !== scope.binding ||
+                  scope.projectId !== projectId ||
+                  scope.taskId !== taskId
+                ) {
+                  closeSshPush();
+                  return;
+                }
+                if (sealing.current || !projectRow || !sshCurrent.current?.()) return;
+                sealing.current = scope;
+                const signal = repository.readSignal();
+                const stillCurrent = () =>
+                  sealing.current === scope &&
+                  repository.readSignal() === signal &&
+                  sshCurrent.current?.();
+                setSshPush({ scope, key: "" });
                 void (async () => {
                   try {
-                    if (!projectRow) return;
                     const key = await getVerifiedSealingKey(
                       await utils.account.publicKey.fetch({
                         accountId: projectRow.accountId,
                       }),
                       { accountId: projectRow.accountId },
                     );
+                    if (!stillCurrent()) return;
                     const envelope = await sealSecret(
                       key.publicKey,
                       key.kid,
                       trimmed,
-                      sshKeyBinding(projectRow.repoUrl ?? ""),
+                      sshKeyBinding(bindingUrl),
                     );
+                    // The dialog may have closed or left its scope while the
+                    // key was sealed: that envelope is dropped.
+                    if (!stillCurrent()) return;
+                    closeSshPush();
                     gitPushSsh.mutate({
-                      projectId,
-                      taskId,
+                      projectId: scope.projectId,
+                      taskId: scope.taskId,
                       requestId: crypto.randomUUID(),
                       sshPrivateKey: envelope,
+                      ...(scope.remoteId
+                        ? { expectedRoute: { remoteId: scope.remoteId, webUrl: scope.binding } }
+                        : {}),
                     });
                   } catch (error) {
-                    toast.error(errorText(error, "Could not seal SSH key"));
+                    if (sealing.current === scope)
+                      toast.error(errorText(error, "Could not seal SSH key"));
+                  } finally {
+                    if (sealing.current === scope) closeSshPush();
                   }
                 })();
               }}
@@ -4106,7 +4230,7 @@ function TaskRightSidebar() {
                 !readiness.canControlAgents ||
                 !projectId ||
                 !taskId ||
-                sshPushKey.trim().length === 0 ||
+                (sshPush?.key.trim().length ?? 0) === 0 ||
                 gitPushSsh.isPending
               }
             >
@@ -4496,13 +4620,18 @@ export function SidebarTaskProgress({
   );
 }
 
-function GoalModeSections({
+/** What the task's repository setup says about the project, once current. */
+type RepositoryMode = "unknown" | "converted";
+
+export function GoalModeSections({
   projectId,
   taskId,
   progressPct,
   progressNote,
   baseBranch,
-  defaultBranch,
+  mode,
+  remoteDefault,
+  repository,
   hasRepo,
   goalChildren,
   planRow,
@@ -4514,8 +4643,11 @@ function GoalModeSections({
   progressPct: number | null;
   progressNote: string | null;
   baseBranch: string | null;
-  /** Null for a repo-less project — the base-branch row falls back to a placeholder. */
-  defaultBranch: string | null | undefined;
+  /** A held setup shows the saved branch and submits nothing. */
+  mode: RepositoryMode;
+  /** The selected remote's default branch, with remotes. */
+  remoteDefault: string | null;
+  repository: { confirmed: boolean; isHeld: () => boolean };
   hasRepo: boolean;
   childrenLoading?: boolean;
   goalChildren: TaskItem[];
@@ -4542,35 +4674,14 @@ function GoalModeSections({
         baseBranch,
       }),
   });
-  // Amend-base control — same debounced origin check as the task-setup view's
-  // BaseBranchControl, so an invalid branch disables the action upfront instead
-  // of surfacing as an opaque rebase failure.
+  // The amendment validates the branch on the selected remote.
   const [baseOpen, setBaseOpen] = useState(false);
   const [baseInput, setBaseInput] = useState<string | null>(null);
   const baseValue = baseInput ?? baseBranch ?? "";
   const trimmedBase = baseValue.trim();
-  const proposedBase = trimmedBase.length > 0 ? trimmedBase : (defaultBranch ?? "");
-  const [debouncedBase, setDebouncedBase] = useState(proposedBase);
-  useEffect(() => {
-    const t = setTimeout(() => {
-      setDebouncedBase(proposedBase);
-    }, 400);
-    return () => {
-      clearTimeout(t);
-    };
-  }, [proposedBase]);
-  const { data: baseCheck, error: baseCheckError } = trpc.project.checkBranchExists.useQuery(
-    { projectId, branch: debouncedBase },
-    { enabled: shouldCheckGoalBaseBranch({ hasRepo, branch: debouncedBase }) },
-  );
-  const baseValidation = baseBranchValidation({
-    branch: proposedBase,
-    checkedBranch: debouncedBase,
-    exists: baseCheck?.exists,
-    error: baseCheckError,
-  });
-  const baseError = baseValidation.message;
-  const baseInvalid = baseValidation.blocking;
+  const fallbackBase = mode === "converted" ? remoteDefault : null;
+  const baseError = mode === "converted" ? (amend.error?.message ?? null) : null;
+  const baseSubmitBlocked = mode === "unknown" || (trimmedBase === "" && !remoteDefault);
 
   // Same split the left sidebar's task lists use: done ≡ archived, and the done
   // ones collapse into a group. `isArchivedSidebarTask` is shared so the two
@@ -4639,16 +4750,13 @@ function GoalModeSections({
                     type="button"
                     variant="ghost"
                     size="sm"
-                    className={cn(
-                      "h-6 shrink-0 gap-1 px-1.5 text-xs",
-                      baseInvalid ? "text-destructive" : "text-t3",
-                    )}
+                    className="h-6 shrink-0 gap-1 px-1.5 text-xs text-t3"
                   />
                 }
                 data-testid="goal-base-branch-trigger"
               >
                 <GitBranch className="size-3.5" />
-                <span className="font-mono">{baseBranch ?? defaultBranch ?? "base"}</span>
+                <span className="font-mono">{baseBranch ?? fallbackBase ?? "base"}</span>
               </PopoverTrigger>
               <PopoverContent align="end" className="w-60">
                 <div className="flex flex-col gap-1.5">
@@ -4661,34 +4769,33 @@ function GoalModeSections({
                     data-testid="goal-base-branch-input"
                     {...amendWrite.asyncProps}
                     className="h-7 text-base md:text-xs"
-                    placeholder={defaultBranch ?? "default"}
+                    placeholder={fallbackBase ?? "default"}
                     value={baseValue}
-                    aria-invalid={baseInvalid}
+                    aria-invalid={baseError !== null}
                     onChange={(e) => {
                       setBaseInput(e.target.value);
+                      amend.reset();
                     }}
                   />
                   {baseError !== null && (
-                    <div
-                      className={
-                        baseInvalid ? "text-13 text-[var(--tone-error)]" : "text-13 text-t3"
-                      }
-                    >
-                      {baseError}
-                    </div>
+                    <div className="text-13 text-[var(--tone-error)]">{baseError}</div>
                   )}
                   <Button
                     size="sm"
                     className="h-7"
                     data-testid="goal-base-branch-save"
                     disabled={
-                      !readiness.canEditSettings || amendWrite.state === "saving" || baseInvalid
+                      !readiness.canEditSettings ||
+                      amendWrite.state === "saving" ||
+                      baseSubmitBlocked
                     }
                     onClick={() => {
                       if (
                         !readiness.canEditSettings ||
-                        baseInvalid ||
-                        amendWrite.state === "saving"
+                        baseSubmitBlocked ||
+                        amendWrite.state === "saving" ||
+                        !repository.confirmed ||
+                        repository.isHeld()
                       )
                         return;
                       void amendWrite.submit(trimmedBase);
@@ -4770,6 +4877,46 @@ type ArtifactRowLinks = Pick<
   "onSelect" | "onOpenViewer" | "gitProvider" | "repoUrl"
 >;
 
+/** Local diffs need only the stored artifact. External opens are verified by the drawer. */
+export function SidebarCommitRows({
+  commits,
+  expanded,
+  onToggle,
+  onSelect,
+  onCommitClick,
+}: {
+  commits: SidebarArtifact[];
+  expanded: boolean;
+  onToggle: () => void;
+} & Pick<ComponentProps<typeof ArtifactRow>, "onSelect" | "onCommitClick">) {
+  // The partition is chronological; leave the latest work above the disclosure.
+  const newestFirst = [...commits].reverse();
+  const older = newestFirst.slice(SIDEBAR_SECTION_HEAD);
+  const renderCommit = (artifact: SidebarArtifact) => (
+    <ArtifactRow
+      key={artifact.id}
+      artifact={artifact}
+      onSelect={onSelect}
+      onCommitClick={onCommitClick}
+      gitProvider={null}
+      repoUrl={null}
+    />
+  );
+  return (
+    <>
+      {newestFirst.slice(0, SIDEBAR_SECTION_HEAD).map(renderCommit)}
+      <SectionMoreRow
+        testId="sidebar-commits-more"
+        noun="older"
+        hiddenCount={older.length}
+        open={expanded}
+        onToggle={onToggle}
+      />
+      {expanded && older.map(renderCommit)}
+    </>
+  );
+}
+
 /** A stored-file section (Screenshots, Files): the tail folds past five rows. */
 export function SidebarFileArtifactsSection({
   title,
@@ -4847,19 +4994,47 @@ function ChildTaskArtifactRow({
   return <ArtifactRow {...row} artifact={artifact} demoted cancelled={cancelled} id={id} />;
 }
 
+function boundPrRepository(
+  artifact: Pick<SidebarArtifact, "type" | "prUrl" | "refData">,
+  provider: GitProvider | null,
+  repoUrl: string | null,
+  id?: string | null,
+): string | null {
+  if (artifact.type !== "pr" || !provider || !repoUrl || !artifact.prUrl) return null;
+  try {
+    const repo = effectiveGitEndpoint(repoUrl);
+    const pr = new URL(artifact.prUrl);
+    if (pr.username || pr.password || !samePullRequestPath(pr, repo, provider)) return null;
+    const source = artifact.refData.repository;
+    if (source == null) return id == null ? repo.href : null;
+    if (typeof source !== "object" || !("provider" in source) || source.provider !== provider)
+      return null;
+    if (!("host" in source)) return id == null ? repo.href : null;
+    // Scalar publication stamps the saved URL's host, which drops HTTP's default port.
+    if (source.host !== repo.host && (id != null || source.host !== new URL(repoUrl).host))
+      return null;
+    if (id != null && (!("forgeRepoId" in source) || source.forgeRepoId !== id)) return null;
+    return repo.href;
+  } catch {
+    return null;
+  }
+}
+
 export function ArtifactRow({
   artifact,
   onSelect,
   onOpenViewer,
   onCommitClick,
   gitProvider,
+  forgeRepoId,
   repoUrl,
   demoted = false,
   cancelled = false,
   id = null,
-  prStatus,
-  ciProgress = null,
-  ciHandoff = null,
+  prStatus: status,
+  ciProgress: progress = null,
+  ciHandoff: handoff = null,
+  historicalBranchOwner = null,
 }: {
   artifact: {
     id: string;
@@ -4890,6 +5065,7 @@ export function ArtifactRow({
    */
   onCommitClick?: (artifactId: string) => void;
   gitProvider: GitProvider | null;
+  forgeRepoId?: string | null;
   repoUrl: string | null;
   /** Demoted child-task rendering (muted icon, "Subtask" label). */
   demoted?: boolean;
@@ -4903,6 +5079,12 @@ export function ArtifactRow({
   ciProgress?: CiProgress | null;
   /** PR-only: this head's failed CI outcome is on its way to the coordinator. */
   ciHandoff?: Pick<CiOutcomeHandoff, "stage"> | null;
+  /**
+   * Branch-only: the task that owns this pushed branch. With it the row opens
+   * the branch after the server verifies its original repository; without it
+   * the row is plain text.
+   */
+  historicalBranchOwner?: { projectId: string; taskId: string } | null;
 }) {
   const viewType = artifact.type;
   const typeLabel = ((): string => {
@@ -4981,16 +5163,15 @@ export function ArtifactRow({
   const isViewerArtifact = rowAction === "viewer";
   const hasDrawer = rowAction === "drawer" && artifactDrawerTarget(artifact) !== null;
 
-  const href =
-    rowAction === "link" && gitProvider && repoUrl
-      ? artifactHref(gitProvider, repoUrl, artifact)
-      : null;
+  const bound = boundPrRepository(artifact, gitProvider, repoUrl, forgeRepoId);
+  const prStatus = bound ? status : undefined;
+  const ciProgress = bound ? progress : null;
+  const ciHandoff = bound ? handoff : null;
+  const href = rowAction === "link" && bound ? artifact.prUrl : null;
 
   // The PR and CI destinations are sibling links within the shared tooltip trigger.
   const prDotHref =
-    artifact.type === "pr" && prStatus && gitProvider && repoUrl
-      ? ciRunHref(gitProvider, repoUrl, artifact.refData)
-      : null;
+    gitProvider && bound && prStatus ? ciRunHref(gitProvider, bound, artifact.refData) : null;
   const ciTitle =
     gitProvider === "gitlab"
       ? ciProgress?.pipelineId != null
@@ -5039,9 +5220,9 @@ export function ArtifactRow({
         })()
       : null;
 
-  const inner = (
+  const renderInner = (leading: ReactNode) => (
     <>
-      {icon}
+      {leading}
       {/* A static row is a generic element with no name of its own, so the
           type it does not draw is read out here; an actionable row's
           aria-label overrides this text. */}
@@ -5063,12 +5244,28 @@ export function ArtifactRow({
       {cancelled ? <span className="sr-only"> (cancelled)</span> : null}
     </>
   );
+  const inner = renderInner(icon);
 
   const tooltipContent = (
     <TooltipContent side="left" align="center">
       {tooltipLabel}
     </TooltipContent>
   );
+
+  if (artifact.type === "branch-pushed" && historicalBranchOwner) {
+    return (
+      <HistoricalBranchArtifactRow
+        projectId={historicalBranchOwner.projectId}
+        taskId={historicalBranchOwner.taskId}
+        artifactId={artifact.id}
+        className={cn(rowClass, "cursor-pointer text-left")}
+        ariaLabel={tooltipLabel}
+        tooltip={tooltipContent}
+        idle={inner}
+        pending={renderInner(<Spinner aria-hidden="true" className={iconClass} />)}
+      />
+    );
+  }
 
   if (isViewerArtifact && onOpenViewer) {
     const openViewer = onOpenViewer;
@@ -5220,6 +5417,54 @@ export function ArtifactRow({
         {inner}
       </TooltipTrigger>
       {tooltipContent}
+    </Tooltip>
+  );
+}
+
+/**
+ * A pushed branch from this task's history. Nothing is fetched on render: a
+ * click asks the server whether the branch's original repository is still the
+ * one the task pushed to, and opens it in a new tab only on a fresh yes.
+ */
+function HistoricalBranchArtifactRow({
+  projectId,
+  taskId,
+  artifactId,
+  className,
+  ariaLabel,
+  tooltip,
+  idle,
+  pending,
+}: {
+  projectId: string;
+  taskId: string;
+  artifactId: string;
+  className: string;
+  ariaLabel: string;
+  tooltip: ReactNode;
+  idle: ReactNode;
+  pending: ReactNode;
+}) {
+  const item = useMemo(() => ({ taskId, artifactId }), [taskId, artifactId]);
+  const branch = useHistoricalBranchOpen(item, projectId);
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <button
+            type="button"
+            onClick={branch.open ?? undefined}
+            className={className}
+            data-artifact-id={artifactId}
+            data-testid="sidebar-historical-branch"
+            aria-label={ariaLabel}
+            aria-busy={branch.pending || undefined}
+          />
+        }
+      >
+        {branch.pending ? pending : idle}
+      </TooltipTrigger>
+      {tooltip}
     </Tooltip>
   );
 }

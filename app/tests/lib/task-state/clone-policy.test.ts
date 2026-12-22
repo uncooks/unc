@@ -155,6 +155,7 @@ const FIELD_MATRIX = [
   ["planValidationPassOffset", "interactive_duplicate", "exclude"],
   ["resultValidationPassOffset", "interactive_duplicate", "exclude"],
   ["goalChildValidationEffort", "interactive_duplicate", "copy"],
+  ["remoteId", "interactive_duplicate", "copy"],
   ["baseBranch", "interactive_duplicate", "copy"],
   ["coordinatorAgentOverride", "interactive_duplicate", "copy"],
   ["workerAgentOverrides", "interactive_duplicate", "copy"],
@@ -193,7 +194,7 @@ describe("TASK_CLONE_FIELD_POLICY", () => {
   });
 
   it("covers every tasks column once for the interactive purpose", () => {
-    expect(TASK_CLONE_COLUMNS).toHaveLength(110);
+    expect(TASK_CLONE_COLUMNS).toHaveLength(111);
     for (const column of TASK_CLONE_COLUMNS) {
       const rows = FIELD_MATRIX.filter(([c]) => c === column);
       expect(rows.map(([, p]) => p)).toEqual(["interactive_duplicate"]);
@@ -238,6 +239,22 @@ describe("TASK_CLONE_FIELD_POLICY", () => {
 /* ------------------------------------------------------------------------ */
 
 describe("buildTaskCloneSpec field materialization", () => {
+  it("resets goal-local bases only for pinned children and clears the repository for standalone Other", () => {
+    const clone = (patch: Partial<typeof regularUiSource>) =>
+      asSpec(buildTaskCloneSpec(interactiveRequest({ ...regularUiSource, ...patch }))).fields;
+    expect(clone({ goalTaskId: "goal", remoteId: null, baseBranch: "local/only" })).toMatchObject({
+      remoteId: null,
+      baseBranch: "local/only",
+    });
+    expect(clone({ goalTaskId: "goal", baseBranch: "local/only" })).toMatchObject({
+      remoteId: "repo-1",
+      baseBranch: null,
+    });
+    expect(clone({ deliveryCode: "not_required" })).toMatchObject({
+      remoteId: null,
+      baseBranch: null,
+    });
+  });
   it.each(taskClonePurposeEnum)(
     "%s materializes exactly the columns the matrix marks copy",
     (purpose) => {

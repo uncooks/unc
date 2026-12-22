@@ -12,6 +12,9 @@
 //! code readable forever; without the second, linking a project whose slug
 //! matches a directory the agent created deletes the agent's work.
 
+#[path = "support/repo_owner.rs"]
+mod repo_owner;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command as StdCommand;
@@ -50,6 +53,7 @@ fn linked(dir_name: &str, repo: &Path) -> LinkedRepo {
     LinkedRepo {
         dir_name: dir_name.to_string(),
         repo_url: repo.to_string_lossy().to_string(),
+        verified_owner: repo_owner::local(),
         git_token: Default::default(),
         auth_scheme: None,
         default_branch: "main".to_string(),
@@ -116,6 +120,25 @@ async fn spawn(
 }
 
 /// Stop keeping the workspace — the dormancy path a respawn comes back through.
+async fn expect_spawn_refused(
+    engine: &RuntimeEngine,
+    signals: &mut tokio::sync::broadcast::Receiver<Signal>,
+    command: Command,
+) {
+    engine.handle_command(command).await.expect("spawn ACK");
+    let result = wait_for(signals, Duration::from_secs(10), |signal| {
+        matches!(
+            signal,
+            Signal::SpawnFailed { .. } | Signal::AgentSpawned { .. }
+        )
+    })
+    .await;
+    assert!(
+        matches!(result, Some(Signal::SpawnFailed { .. })),
+        "{result:?}"
+    );
+}
+
 async fn stop_keeping_workspace(eng: &RuntimeEngine, agent_id: &str) {
     eng.handle_command(Command::StopAgent {
         agent_id: AgentId::new(agent_id),
@@ -402,11 +425,22 @@ async fn a_forged_manifest_entry_cannot_delete_the_agents_own_directory() {
         r#"{{"version":1,"repos":[{{"dir":"notes","repo_url":"{url}"}},{{"dir":"be","repo_url":"https://example.com/o/somewhere-else"}}]}}"#,
         url = be.to_string_lossy()
     );
-    fs::write(manifest_path(repos_dir.path(), "5108"), forged).unwrap();
+    fs::write(manifest_path(repos_dir.path(), "5108"), &forged).unwrap();
 
     // Nothing is linked any more, so a manifest-trusting reconcile would delete
     // both directories.
-    let scratch = spawn(&eng, &mut sig, "5108", vec![]).await;
+    let restarted = RuntimeEngine::new().with_repos_dir(Some(repos_dir.path().to_path_buf()));
+    let mut restarted_signals = restarted.subscribe_signals();
+    expect_spawn_refused(
+        &restarted,
+        &mut restarted_signals,
+        spawn_command("5108", vec![]),
+    )
+    .await;
+    assert_eq!(
+        fs::read_to_string(manifest_path(repos_dir.path(), "5108")).unwrap(),
+        forged
+    );
     assert_eq!(
         fs::read_to_string(scratch.join("notes/plan.md")).unwrap(),
         "months of work",
@@ -498,10 +532,9 @@ async fn a_repo_url_change_reclaims_the_old_checkout_even_when_the_new_clone_fai
 }
 
 /// Two different repositories whose URLs flatten to one bare-clone cache key.
-/// The old checkout must go, and the shared store must not be presented as
-/// the new repository.
+/// Each URL gets its own physical store and the revoked checkout disappears.
 #[tokio::test]
-async fn a_repo_url_change_to_a_colliding_cache_key_fails_closed() {
+async fn a_repo_url_change_to_a_colliding_legacy_key_is_isolated() {
     let repos_dir = tempfile::tempdir().unwrap();
     let src = tempfile::tempdir().unwrap();
     let old = src.path().join("x-y").join("z");
@@ -520,14 +553,14 @@ async fn a_repo_url_change_to_a_colliding_cache_key_fails_closed() {
     let mut sig = eng.subscribe_signals();
     let scratch = spawn(&eng, &mut sig, "5111", vec![linked("be", &old)]).await;
     assert!(scratch.join("be/old.rs").exists());
+    let old_registration = fs::read_to_string(scratch.join("be/.git")).unwrap();
     stop_keeping_workspace(&eng, "5111").await;
 
     let scratch = spawn(&eng, &mut sig, "5111", vec![linked("be", &new)]).await;
-    assert!(
-        !scratch.join("be").exists(),
-        "neither the old tree nor a checkout from the shared store may remain"
-    );
-    assert!(manifest_entries(repos_dir.path(), "5111").is_empty());
+    let new_registration = fs::read_to_string(scratch.join("be/.git")).unwrap();
+    assert_ne!(old_registration, new_registration);
+    assert!(!scratch.join("be/old.rs").exists());
+    assert!(scratch.join("be/new.rs").exists());
 }
 
 /// Replacement goes through the same git witness as revocation: a directory
@@ -551,22 +584,28 @@ async fn a_repo_url_change_never_deletes_an_agent_directory_at_the_dir() {
     fs::create_dir_all(scratch.join("be")).unwrap();
     fs::write(scratch.join("be/draft.md"), "agent's own work").unwrap();
 
-    let scratch = spawn(&eng, &mut sig, "5112", vec![linked("be", &new)]).await;
+    let before = fs::read(manifest_path(repos_dir.path(), "5112")).unwrap();
+    expect_spawn_refused(
+        &eng,
+        &mut sig,
+        spawn_command("5112", vec![linked("be", &new)]),
+    )
+    .await;
     assert_eq!(
         fs::read_to_string(scratch.join("be/draft.md")).unwrap(),
         "agent's own work"
     );
     assert!(!scratch.join("be/new.rs").exists());
-    assert!(
-        manifest_entries(repos_dir.path(), "5112").is_empty(),
-        "neither the stale claim nor a refused one is recorded"
+    assert_eq!(
+        fs::read(manifest_path(repos_dir.path(), "5112")).unwrap(),
+        before
     );
 }
 
 /// An existing bare store that cannot say which repository it holds is
 /// refused before any fetch or checkout.
-#[test]
-fn a_linked_checkout_is_refused_when_the_bare_store_has_no_origin() {
+#[tokio::test]
+async fn a_linked_checkout_is_refused_when_the_bare_store_has_no_origin() {
     let repos_dir = tempfile::tempdir().unwrap();
     let src = tempfile::tempdir().unwrap();
     let be = src.path().join("be");
@@ -602,18 +641,99 @@ fn a_linked_checkout_is_refused_when_the_bare_store_has_no_origin() {
     let config_before = fs::read_to_string(bare.join("config")).unwrap();
     assert!(refs_before.contains("refs/heads/main"));
 
-    let (scratch, _) =
-        unc_runtime::repo::ensure_scratch_workspace(repos_dir.path(), "5113").unwrap();
-    let mut reconciler =
-        unc_runtime::linked_repos::LinkedRepoReconciler::new(repos_dir.path(), &scratch, "5113");
-    reconciler.reclaim_stale(&[linked("be", &be)]);
-    assert!(reconciler.claim(&linked("be", &be)).is_none());
-    let failures = reconciler.finish();
-    assert!(
-        failures.iter().any(|f| f.contains("no readable origin")),
-        "{failures:?}"
-    );
-    assert!(!scratch.join("be").exists());
+    use unc_runtime::types::{ExitReason, RuntimeFailureScope, RuntimeOperation};
+
+    let engine = RuntimeEngine::new()
+        .try_with_repos_dir(Some(repos_dir.path().to_path_buf()))
+        .unwrap();
+    let mut signals = engine.subscribe_signals();
+    let mut command = spawn_command("5113", vec![linked("be", &be)]);
+    let token = uuid::Uuid::new_v4();
+    let Command::SpawnAgent { spawn, .. } = &mut command else {
+        unreachable!()
+    };
+    spawn.execution_generation = Some(1);
+    spawn.spawn_incarnation_id = Some(token);
+    engine
+        .handle_command(command)
+        .await
+        .expect("scratch spawn ACK");
+
+    // Non-auth linked failures are best effort and reported independently
+    // of scratch startup. Both must identify this execution.
+    let mut reported = false;
+    let mut spawned = false;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !reported || !spawned {
+            match signals.recv().await.unwrap() {
+                Signal::RuntimeOperationFailed(failure) => {
+                    assert!(!reported);
+                    assert_eq!(failure.operation, RuntimeOperation::LinkedRepoCheckout);
+                    assert!(failure.error.contains("unclassified bucket"), "{failure:?}");
+                    assert!(matches!(failure.scope, RuntimeFailureScope::Execution {
+                        agent_id, execution_generation: 1, spawn_incarnation_id, ..
+                    } if agent_id.0 == "5113" && spawn_incarnation_id == token));
+                    reported = true;
+                }
+                Signal::AgentSpawned {
+                    agent_id,
+                    execution_generation,
+                    spawn_incarnation_id,
+                    worktree_path,
+                    ..
+                } => {
+                    assert!(!spawned);
+                    assert_eq!(agent_id.0, "5113");
+                    assert_eq!(execution_generation, Some(1));
+                    assert_eq!(spawn_incarnation_id, Some(token));
+                    assert_eq!(
+                        worktree_path.unwrap(),
+                        repos_dir
+                            .path()
+                            .canonicalize()
+                            .unwrap()
+                            .join("agents/5113/scratch")
+                    );
+                    spawned = true;
+                }
+                signal @ (Signal::SpawnFailed { .. } | Signal::AgentExited { .. }) => {
+                    panic!("{signal:?}")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    engine
+        .handle_command(Command::StopAgent {
+            agent_id: AgentId::new("5113"),
+            reason: None,
+            keep_worktree: true,
+            expected_execution_generation: Some(1),
+            expected_spawn_incarnation_id: Some(token),
+        })
+        .await
+        .unwrap();
+    let mut stopped = false;
+    while let Ok(signal) = signals.try_recv() {
+        match signal {
+            Signal::AgentExited {
+                agent_id,
+                execution_generation: Some(1),
+                spawn_incarnation_id: Some(id),
+                exit_reason: ExitReason::Stopped,
+                ..
+            } if agent_id.0 == "5113" && id == token && !stopped => stopped = true,
+            Signal::AgentSpawned { .. }
+            | Signal::AgentExited { .. }
+            | Signal::SpawnFailed { .. }
+            | Signal::RuntimeOperationFailed(_) => panic!("unexpected signal: {signal:?}"),
+            _ => {}
+        }
+    }
+    assert!(stopped);
+    assert!(!repos_dir.path().join("agents/5113/scratch/be").exists());
     assert!(manifest_entries(repos_dir.path(), "5113").is_empty());
     assert_eq!(
         git_out(&["for-each-ref"]),
@@ -673,6 +793,7 @@ async fn ack_rejects_unusable_linked_repo_payloads() {
         mcp: McpConfig::default(),
         git: Some(GitConfig {
             repo_url: be.to_string_lossy().to_string(),
+            verified_owner: repo_owner::local(),
             git_token: Default::default(),
             auth_scheme: None,
             worktree: WorktreeKind::Detached {
@@ -694,4 +815,29 @@ async fn ack_rejects_unusable_linked_repo_payloads() {
         .await
         .expect_err("linkedRepos belongs to a repo-less spawn only");
     assert!(err.to_string().contains("repo-less spawn"), "{err}");
+}
+
+#[tokio::test]
+async fn restart_refuses_to_launch_over_a_linked_checkout_with_no_manifest() {
+    let repos_dir = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    init_repo(source.path(), "source.rs");
+    let engine = RuntimeEngine::new().with_repos_dir(Some(repos_dir.path().to_owned()));
+    let mut signals = engine.subscribe_signals();
+    let scratch = spawn(
+        &engine,
+        &mut signals,
+        "5116",
+        vec![linked("be", source.path())],
+    )
+    .await;
+    stop_keeping_workspace(&engine, "5116").await;
+    fs::remove_file(manifest_path(repos_dir.path(), "5116")).unwrap();
+
+    let restarted = RuntimeEngine::new().with_repos_dir(Some(repos_dir.path().to_owned()));
+    let mut signals = restarted.subscribe_signals();
+    expect_spawn_refused(&restarted, &mut signals, spawn_command("5116", vec![])).await;
+    assert!(scratch.join("be/.git").is_file());
+    assert!(scratch.join("be/source.rs").is_file());
+    assert!(restarted.active_agents().await.is_empty());
 }

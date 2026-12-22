@@ -1,3 +1,5 @@
+import { setDefaultProjectRemote } from "@/server/git/project-remotes";
+import { attachFixtureRepository } from "../helpers/fixtures";
 import assert from "node:assert/strict";
 import os from "node:os";
 /**
@@ -37,10 +39,13 @@ import { appRouter } from "@/server/trpc/router";
 import { POST as UPLOAD_POST } from "@/app/api/session-export/[exportId]/route";
 import { GET as EVENTS_GET } from "@/app/api/session-export/[exportId]/events/route";
 import { getExport, exportBlob } from "@/server/engine/session-export-store";
+import { cleanupTaskWorktrees } from "@/server/engine/worktree-cleanup";
 import { getFileStorage, setFileStorageForTests } from "@/server/storage";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { scaffoldTask, signUpAndCreateOrganization } from "../helpers/fixtures";
-import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import { runSendBoundary } from "../helpers/runtime-command-mocks";
+import { TEST_SPAWN_INCARNATION_ID } from "../helpers/runtime-signal";
 import type { PGlite } from "@electric-sql/pglite";
 
 vi.mock("@/server/runtime/connection", async () => {
@@ -62,9 +67,26 @@ vi.mock("@/server/runtime/commands", async () => {
   };
 });
 
-import { isRuntimeConnected } from "@/server/runtime/connection";
+import {
+  isRuntimeConnected,
+  resetRuntimeConnectionsForTests,
+  sendCommandWithAck,
+} from "@/server/runtime/connection";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
-import type { RuntimeCommandBody } from "@/server/runtime/protocol";
+import { RUNTIME_PROTOCOL_VERSION, type RuntimeCommandBody } from "@/server/runtime/protocol";
+
+async function selectReplacementDefault(
+  db: TestDb,
+  owner: { accountId: string; projectId: string },
+) {
+  const replacement = await attachFixtureRepository(db, owner, {
+    repoUrl: "https://github.com/o/replacement",
+    forgeRepoId: "8",
+    name: "replacement",
+  });
+  await db.transaction((tx) => setDefaultProjectRemote(tx, replacement));
+  return replacement.repoUrl;
+}
 
 const connectedMock = vi.mocked(isRuntimeConnected);
 const sendMock = vi.mocked(sendRuntimeCommand);
@@ -83,6 +105,12 @@ function asExportCommand(body: RuntimeCommandBody | undefined): ExportCommand {
 let dir: string;
 let db: TestDb;
 let pglite: PGlite;
+const verifiedOwner = {
+  provider: "github",
+  forgeOrigin: "https://github.com",
+  repositoryId: "7",
+} as const;
+const pinnedRepoUrl = "https://www.github.com/o/parked";
 
 beforeEach(async () => {
   process.env.VITEST = "true";
@@ -97,6 +125,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  resetRuntimeConnectionsForTests();
   await destroyTestDatabase(pglite);
   await fsp.rm(dir, { recursive: true, force: true });
   delete process.env.UPLOADS_DIR;
@@ -105,7 +134,10 @@ afterEach(async () => {
 });
 
 /** Signed-in user + org + task + agents, with a caller bound to the test db. */
-async function setup(label: string, opts?: { withRuntime?: boolean }) {
+async function setup(
+  label: string,
+  opts?: { withRuntime?: boolean; relay?: boolean; taskStatus?: "completed" },
+) {
   const unique = ulid().slice(0, 10).toLowerCase();
   const { headers, organizationId, userId } = await signUpAndCreateOrganization({
     auth: await getAuth(),
@@ -122,11 +154,82 @@ async function setup(label: string, opts?: { withRuntime?: boolean }) {
     accountId: organizationId,
     userId,
     taskSlug: `${label}-${unique}`,
+    taskStatus: opts?.taskStatus,
     ...(runtimeId === null ? {} : { withRuntime: { coordinatorRuntimeId: runtimeId } }),
   });
+  if (runtimeId !== null && !opts?.relay) {
+    await connectTestRuntime(db, runtimeId);
+  }
+  await db
+    .update(agents)
+    .set({
+      state: "unknown",
+      worktreePath: `/repos/worktrees/frozen-store/${String(s.coordinator.id)}`,
+      executionProjectId: s.projectId,
+      executionRepo: {
+        kind: "git",
+        projectId: s.projectId,
+        repoUrl: "https://github.com/o/parked",
+        effectiveRepoUrl: pinnedRepoUrl,
+        verifiedOwner,
+        gitProvider: "github",
+        defaultBranch: "main",
+        readOnly: false,
+      },
+    })
+    .where(eq(agents.id, s.coordinator.id));
   const ctx = await createTRPCContext(headers);
   ctx.db = db;
   return { caller: appRouter.createCaller(ctx), headers, s, organizationId, runtimeId };
+}
+
+async function terminallyCleanedGitSession(label: string) {
+  const fixture = await setup(label, { taskStatus: "completed" });
+  const { s, runtimeId } = fixture;
+  const agentId = s.coordinator.id;
+  const sessionId = crypto.randomUUID();
+  await db
+    .update(agents)
+    .set({
+      sessionId,
+      sessionProvisional: false,
+      turnIncarnationId: TEST_SPAWN_INCARNATION_ID,
+    })
+    .where(eq(agents.id, agentId));
+  const replacementUrl = await selectReplacementDefault(db, s);
+
+  const remove = vi.fn<(runtime: string, command: RuntimeCommandBody) => void>();
+  sendMock.mockImplementationOnce(async (...args) => {
+    await runSendBoundary(args, () => {
+      remove(args[0], args[1]);
+    });
+    return {
+      v: RUNTIME_PROTOCOL_VERSION,
+      kind: "commandAck",
+      commandId: "cleaned",
+      accepted: true,
+    };
+  });
+  await cleanupTaskWorktrees(db, s.taskId, replacementUrl);
+  expect(remove).toHaveBeenCalledOnce();
+  expect(remove.mock.calls[0]?.[0]).toBe(runtimeId);
+  expect(remove.mock.calls[0]?.[1]).toMatchObject({
+    type: "RemoveWorktree",
+    repoUrl: pinnedRepoUrl,
+    verifiedOwner,
+    worktreePath: `/repos/worktrees/frozen-store/${String(agentId)}`,
+    expectedSpawnIncarnationId: TEST_SPAWN_INCARNATION_ID,
+  });
+  const [cleaned] = await db.select().from(agents).where(eq(agents.id, agentId));
+  expect(cleaned).toMatchObject({
+    worktreePath: "",
+    sessionId,
+    sessionProvisional: false,
+    runtimeId,
+    executionRepo: { kind: "git", effectiveRepoUrl: pinnedRepoUrl, verifiedOwner },
+  });
+  assert(cleaned?.executionRepo?.kind === "git");
+  return { ...fixture, sessionId, executionRepo: cleaned.executionRepo };
 }
 
 async function seedEvents(taskId: string, agentId: number, n: number): Promise<string[]> {
@@ -231,13 +334,23 @@ describe("task.exportAgentSession — runtime-fed happy path", () => {
   it("hands the runtime two working capability URLs and returns the delivered ZIP", async () => {
     const { caller, s } = await setup("exp");
     const ids = await seedEvents(s.taskId, s.coordinator.id, 4);
+    await selectReplacementDefault(db, s);
     // A sibling agent's rows, to prove the capability is scoped to one agent.
     await seedEvents(s.taskId, s.worker?.id ?? 0, 3);
 
-    sendMock.mockImplementation((async (_rt: string, cmd: RuntimeCommandBody) => {
+    sendMock.mockImplementation(async (_rt, cmd, _timeout, _authority, _id, _before, fence) => {
+      assert(fence);
+      const send = vi.fn();
+      await fence(send);
+      expect(send).toHaveBeenCalledOnce();
       await actAsRuntime(asExportCommand(cmd));
-      return { commandId: "c", accepted: true };
-    }) as never);
+      return {
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck",
+        commandId: "c",
+        accepted: true,
+      };
+    });
 
     const result = await caller.task.exportAgentSession({
       projectId: s.projectId,
@@ -249,7 +362,11 @@ describe("task.exportAgentSession — runtime-fed happy path", () => {
     expect(cmd.type).toBe("ExportAgentSession");
     expect(cmd.agentId).toBe(String(s.coordinator.id));
     expect(cmd.adapter).toBe("claude");
-    expect(cmd.repoUrl).toBe("https://github.com/o/r");
+    expect(cmd).toMatchObject({
+      repoUrl: pinnedRepoUrl,
+      verifiedOwner,
+      worktreePath: `/repos/worktrees/frozen-store/${String(s.coordinator.id)}`,
+    });
     // The delivered ZIP keeps the command's exportId — no fresh id on success.
     expect(result.url).toBe(`/api/session-export/${cmd.exportId}/download`);
     expect(result.filename).toBe(`unc-session-${s.taskId}-${String(s.coordinator.id)}.zip`);
@@ -285,6 +402,46 @@ describe("task.exportAgentSession — runtime-fed happy path", () => {
     });
   });
 
+  it("requests the exact retained Git session after terminal worktree cleanup", async () => {
+    const { caller, s, sessionId, runtimeId } = await terminallyCleanedGitSession("closed-export");
+    await seedEvents(s.taskId, s.coordinator.id, 2);
+    const physicalSend = vi.fn<(runtime: string, command: ExportCommand) => void>();
+    sendMock.mockImplementationOnce(async (...args) => {
+      const cmd = asExportCommand(args[1]);
+      await runSendBoundary(args, () => {
+        physicalSend(args[0], cmd);
+      });
+      await actAsRuntime(cmd);
+      return {
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck",
+        commandId: "exported",
+        accepted: true,
+      };
+    });
+
+    const result = await caller.task.exportAgentSession({
+      projectId: s.projectId,
+      taskId: s.taskId,
+      agentId: s.coordinator.id,
+    });
+
+    expect(physicalSend).toHaveBeenCalledOnce();
+    const [host, cmd] = physicalSend.mock.calls[0] ?? [];
+    expect(host).toBe(runtimeId);
+    expect(cmd).toMatchObject({
+      agentId: String(s.coordinator.id),
+      sessionId,
+      repoUrl: pinnedRepoUrl,
+      verifiedOwner,
+    });
+    assert(cmd);
+    expect(cmd).not.toHaveProperty("worktreePath");
+    expect(result.url).toBe(`/api/session-export/${cmd.exportId}/download`);
+    const zip = await readZip(cmd.exportId);
+    expect(await zip.file("transcript.jsonl")?.async("string")).toContain("adapter transcript");
+  });
+
   it("exports a codex agent with no sessionId and a scratch (repo-less) execution target", async () => {
     // No adapter check, no sessionId requirement, no live-process gate — the
     // session most worth keeping usually belongs to an agent whose process is
@@ -296,6 +453,7 @@ describe("task.exportAgentSession — runtime-fed happy path", () => {
         agentConfig: { type: "codex", model: "gpt-5" },
         sessionId: null,
         state: "unknown",
+        worktreePath: `/repos/agents/${String(s.coordinator.id)}/scratch`,
         executionRepo: { kind: "scratch", projectId: s.projectId, readOnly: false },
       })
       .where(eq(agents.id, s.coordinator.id));
@@ -318,6 +476,8 @@ describe("task.exportAgentSession — runtime-fed happy path", () => {
     // `scratch` means repo-less, NOT "fall back to the project's repo" — the
     // runtime reads a null here as the scratch workspace layout.
     expect(cmd.repoUrl).toBeNull();
+    expect(cmd.verifiedOwner).toBeUndefined();
+    expect(cmd.worktreePath).toBe(`/repos/agents/${String(s.coordinator.id)}/scratch`);
   });
 });
 
@@ -360,6 +520,89 @@ describe("task.exportAgentSession — degraded paths", () => {
         .split("\n")
         .map((l) => (JSON.parse(l) as { id: string }).id),
     ).toEqual(ids);
+  });
+
+  it("does not export a replacement session using the same checkout path", async () => {
+    const { caller, s } = await setup("replaced");
+    await db.update(agents).set({ sessionId: "session-S" }).where(eq(agents.id, s.coordinator.id));
+    const physicalSend = vi.fn();
+    sendMock.mockImplementationOnce(
+      async (_rt, _body, _timeout, _authority, _id, _before, fence) => {
+        assert(fence);
+        await db
+          .update(agents)
+          .set({ sessionId: "session-T" })
+          .where(eq(agents.id, s.coordinator.id));
+        await fence(physicalSend);
+        throw new Error("Export admitted a replacement session");
+      },
+    );
+    const result = await caller.task.exportAgentSession({
+      projectId: s.projectId,
+      taskId: s.taskId,
+      agentId: s.coordinator.id,
+    });
+    const cmd = lastExportCommand();
+    expect(cmd.sessionId).toBe("session-S");
+    expect(physicalSend).not.toHaveBeenCalled();
+    const zip = await readZip(result.url.split("/")[3] ?? "");
+    expect(zip.file("transcript.jsonl")).toBeNull();
+  });
+
+  it.each(["session", "repository owner"] as const)(
+    "refuses a cleaned Git export when the retained %s changes before the send",
+    async (changed) => {
+      const { caller, s, sessionId, executionRepo } =
+        await terminallyCleanedGitSession("stale-export");
+      await seedEvents(s.taskId, s.coordinator.id, 1);
+      const physicalSend = vi.fn<() => void>();
+      sendMock.mockImplementationOnce(async (...args) => {
+        await db
+          .update(agents)
+          .set(
+            changed === "session"
+              ? { sessionId: crypto.randomUUID() }
+              : {
+                  executionRepo: {
+                    ...executionRepo,
+                    verifiedOwner: { ...verifiedOwner, repositoryId: "9" },
+                  },
+                },
+          )
+          .where(eq(agents.id, s.coordinator.id));
+        await runSendBoundary(args, physicalSend);
+        throw new Error("Export admitted stale retained execution evidence");
+      });
+
+      const result = await caller.task.exportAgentSession({
+        projectId: s.projectId,
+        taskId: s.taskId,
+        agentId: s.coordinator.id,
+      });
+
+      const original = lastExportCommand();
+      expect(original).toMatchObject({ sessionId, repoUrl: pinnedRepoUrl, verifiedOwner });
+      expect(original).not.toHaveProperty("worktreePath");
+      expect(physicalSend).not.toHaveBeenCalled();
+      expect((await getExport(db, original.exportId))?.state).toBe("failed");
+      expect(result.url).not.toBe(`/api/session-export/${original.exportId}/download`);
+      const fallback = await readZip(result.url.split("/")[3] ?? "");
+      expect(fallback.file("transcript.jsonl")).toBeNull();
+      expect(fallback.file("events.jsonl")).not.toBeNull();
+    },
+  );
+
+  it("uses events only when a Git checkout lacks verified ownership", async () => {
+    const { caller, s } = await setup("unverified");
+    await db.update(agents).set({ executionRepo: null }).where(eq(agents.id, s.coordinator.id));
+    const result = await caller.task.exportAgentSession({
+      projectId: s.projectId,
+      taskId: s.taskId,
+      agentId: s.coordinator.id,
+    });
+    expect(sendMock).not.toHaveBeenCalled();
+    const zip = await readZip(result.url.split("/")[3] ?? "");
+    expect(zip.file("transcript.jsonl")).toBeNull();
   });
 
   it("returns a completed runtime export when command failure loses the pending CAS", async () => {
@@ -540,7 +783,7 @@ describe("task.exportAgentSession — tenancy and scoping", () => {
 
 describe("task.exportAgentSession — relayed through a peer replica", () => {
   it("keeps the full export through the caller's Redis outage and empty rediscovery", async () => {
-    const { caller, s, runtimeId } = await setup("relay");
+    const { caller, s, runtimeId } = await setup("relay", { relay: true });
     assert(runtimeId);
     await seedEvents(s.taskId, s.coordinator.id, 2);
     const presence = {
@@ -579,6 +822,7 @@ describe("task.exportAgentSession — relayed through a peer replica", () => {
       validate: () => Promise.resolve(false),
       send: refuse,
     });
+    let command: ExportCommand | undefined;
     const owner = new RuntimeReplicaRouter(db, b, {
       sessions: () => [presence],
       validate: async () => {
@@ -586,7 +830,18 @@ describe("task.exportAgentSession — relayed through a peer replica", () => {
         await renewal;
         return true;
       },
-      send: refuse,
+      send: async (request) => {
+        assert(request.dispatchFence);
+        await request.dispatchFence(() => {
+          command = asExportCommand(request.message.command);
+        });
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: request.message.commandId,
+          accepted: true,
+        };
+      },
     });
     let releaseRenewal: () => void = () => undefined;
     try {
@@ -597,15 +852,28 @@ describe("task.exportAgentSession — relayed through a peer replica", () => {
       installRuntimeReplicaPort(callerRouter);
       expect(callerRouter.remote(runtimeId)).toBeDefined();
       // Each call is one export poll that found the runtime missing from A's view.
-      const polls = vi.spyOn(callerRouter, "presenceComplete");
-      let command: ExportCommand | undefined;
-      sendMock.mockImplementation((async (_rt: string, body: RuntimeCommandBody) => {
-        command = asExportCommand(body);
+      const firstPoll = Promise.withResolvers<null>();
+      const presenceComplete = callerRouter.presenceComplete.bind(callerRouter);
+      const polls = vi.spyOn(callerRouter, "presenceComplete").mockImplementation(() => {
+        firstPoll.resolve(null);
+        return presenceComplete();
+      });
+      sendMock.mockImplementation(async (rt, body, timeout, authority, _id, before, fence) => {
+        assert(fence?.policy?.kind === "session-export");
+        const ack = await sendCommandWithAck(
+          rt,
+          { v: RUNTIME_PROTOCOL_VERSION, kind: "command", commandId: ulid(), command: body },
+          timeout ?? 30_000,
+          undefined,
+          authority,
+          before,
+          fence,
+        );
         // The runtime ACKs; then the shared Redis restarts without its keys.
         await endpointA.disconnect();
         network.flush();
-        return { commandId: "c", accepted: true };
-      }) as never);
+        return ack;
+      });
       const exporting = caller.task.exportAgentSession({
         projectId: s.projectId,
         taskId: s.taskId,
@@ -613,9 +881,12 @@ describe("task.exportAgentSession — relayed through a peer replica", () => {
       });
 
       // 1. A pending poll while A's link is down.
-      await vi.waitFor(() => {
-        expect(polls).toHaveBeenCalled();
-      });
+      await Promise.race([
+        firstPoll.promise,
+        exporting.then(() => {
+          throw new Error("Export settled before polling through the outage");
+        }),
+      ]);
       expect(a.isReady).toBe(false);
 
       // 2. B's re-advertisement is held; A reconnects and scans nothing.

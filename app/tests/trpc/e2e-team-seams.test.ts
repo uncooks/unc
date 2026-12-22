@@ -5,7 +5,7 @@ import {
   agents,
   events,
   members,
-  projects,
+  projectGitRemotes,
   roles,
   runtimes,
   tasks,
@@ -518,7 +518,7 @@ describe("Forge runtime connection fixture", () => {
     const { db, pglite } = await createTestDatabase();
     const forgeFake = process.env.UNC_FORGE_FAKE;
     try {
-      const own = await scaffoldTask(db);
+      const own = await scaffoldTask(db, { repository: false });
       const other = await scaffoldTask(db);
       const runtime = await createTestRuntime(db, { accountId: own.accountId });
       const foreign = await createTestRuntime(db, {
@@ -556,8 +556,9 @@ describe("Forge runtime connection fixture", () => {
         repoId: "7",
       });
       expect(
-        (await db.select().from(projects).where(eq(projects.id, own.projectId)))[0]
-          ?.forgeAutomation,
+        (
+          await db.select().from(projectGitRemotes).where(eq(projectGitRemotes.id, seeded.remoteId))
+        )[0]?.forgeAutomation,
       ).toBeNull();
     } finally {
       if (forgeFake === undefined) delete process.env.UNC_FORGE_FAKE;

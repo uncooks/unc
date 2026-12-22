@@ -31,7 +31,6 @@ import {
   agents,
   members,
   events,
-  projects,
   taskChannels,
   projectLinks,
   tasks,
@@ -1386,7 +1385,7 @@ describe("request_channel_attachment", () => {
     ).toBe(`notice A\n\nnotice B\n\n${status}`);
   });
 
-  it.each(["dismiss", "replaced repository"] as const)(
+  it.each(["dismiss", "retiring repository"] as const)(
     "creates no channel rows when handling a proposal with %s",
     async (scenario) => {
       const { db, pglite } = await createTestDatabase();
@@ -1408,7 +1407,8 @@ describe("request_channel_attachment", () => {
           expect((await questionRows(db, s.taskId))[0]?.completed).toBe(true);
         } else {
           const action = await rendered("answer_question");
-          await db.update(projects).set({ forgeRepoId: "8" }).where(eq(projects.id, s.projectId));
+          const { retireProjectRemote } = await import("@/server/git/project-remotes");
+          await db.transaction((tx) => retireProjectRemote(tx, forge.remote, "retiring"));
           await expect(
             caller.answerUserQuestion({
               ...action,

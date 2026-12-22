@@ -115,8 +115,8 @@ export function NoticeCard({
     if (notice.action.type === "accountSettings") {
       openAccountSettings(notice.action.tab);
     } else if (notice.action.type === "projectSettings") {
-      const { projectId, tab, focus } = notice.action;
-      openProjectSettings(projectId, tab, { focus });
+      const { projectId, tab, focus, remoteId } = notice.action;
+      openProjectSettings(projectId, tab, { focus, remoteId });
     } else {
       window.open(notice.action.href, "_blank", "noopener,noreferrer");
     }

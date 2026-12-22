@@ -1,3 +1,4 @@
+import { router } from "@/server/trpc/init";
 import { uncCloudRouter } from "@/server/trpc/routers/unc-cloud";
 import { uncoverRouter } from "@/server/trpc/routers/uncover";
 import { externalFailureRouter } from "./routers/external-failure";
@@ -6,10 +7,10 @@ import { outgoingWebhooksRouter } from "@/server/trpc/routers/outgoing-webhooks"
 import { linkedAccountsRouter } from "@/server/trpc/routers/linked-accounts";
 import { authRouter } from "@/server/trpc/routers/auth";
 import { accountGithubAppRouter } from "@/server/trpc/routers/account-github-app";
+import { accountGitPatRouter } from "@/server/trpc/routers/account-git-pat";
 import { accountGitlabBotRouter } from "@/server/trpc/routers/account-gitlab-bot";
 import { accountGitlabInstanceRouter } from "@/server/trpc/routers/account-gitlab-instance";
 import { loopRouter } from "@/server/trpc/routers/loop";
-import { router } from "@/server/trpc/init";
 import { accountRouter } from "@/server/trpc/routers/account";
 import { notificationsRouter } from "@/server/trpc/routers/notifications";
 import { pushSubscriptionsRouter } from "@/server/trpc/routers/push-subscriptions";
@@ -45,8 +46,10 @@ import { uploadRouter } from "@/server/trpc/routers/upload";
 import { userRouter } from "@/server/trpc/routers/user";
 import { workflowRouter } from "@/server/trpc/routers/workflow";
 import { wireframeRouter } from "@/server/trpc/routers/wireframe";
+import { projectRemotesRouter } from "./routers/project-remotes";
 
-export const appRouter = router({
+/** Procedures served over `/api/trpc`. */
+const served = {
   externalFailure: externalFailureRouter,
   outgoingWebhooks: outgoingWebhooksRouter,
   loop: loopRouter,
@@ -74,6 +77,7 @@ export const appRouter = router({
   accountMcp: accountMcpRouter,
   accountGithubApp: accountGithubAppRouter,
   accountGitlabBot: accountGitlabBotRouter,
+  accountGitPat: accountGitPatRouter,
   accountGitlabInstance: accountGitlabInstanceRouter,
   projectTransfer: projectTransferRouter,
   role: roleRouter,
@@ -93,6 +97,8 @@ export const appRouter = router({
   image: imageRouter,
   upload: uploadRouter,
   upNext: upNextRouter,
-});
+  projectRemotes: projectRemotesRouter,
+};
 
+export const appRouter = router(served);
 export type AppRouter = typeof appRouter;

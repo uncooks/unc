@@ -1,14 +1,37 @@
+import {
+  markProjectHardDeletionStarted,
+  startProjectHardDeletion,
+  startAccountHardDeletion,
+} from "@/server/engine/hard-delete";
+import { z } from "zod";
+import { tasks } from "@/server/db/schema";
+import { handleRepoFetchDue, REPO_FETCH_DUE_DEADLINE_MS } from "@/server/engine/repo-fetch-due";
+import { sendPinnedTaskFetchRepo } from "@/server/engine/repo-fetch";
+import { resolveRepoRuntimeTarget, sendRepoRuntimeCommand } from "@/server/engine/repo-runtime";
+import * as remoteCredentials from "@/server/git/remote-credentials";
+import { readTaskExecutionRepository } from "@/server/git/task-repository";
+import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
+import { defineDispatchOwnerPolicy } from "@/server/runtime/dispatch-policy";
+import { FIXTURE_GIT_ROUTE, scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
+import { must } from "../helpers/assert";
 import fixture from "../../../runtime/tests/fixtures/commands/configure-toolchains.json";
 import { readFileSync } from "node:fs";
 import { eq } from "drizzle-orm";
 import { agents, projects, runtimes, runtimeToolchains } from "@/server/db/schema";
 import * as toolchainsSync from "@/server/runtime/toolchains-sync";
 import { newWireCommandId } from "@/server/runtime/command-id";
-import { seedAccount } from "../helpers/secrets";
+import { seedAccount, sealTestSecret, seedProjectGitToken } from "../helpers/secrets";
+import { inspect } from "node:util";
+import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
+import { NodeSDK } from "@opentelemetry/sdk-node";
+import { createGitProviderForSnapshot } from "@/server/git/provider";
+import { selectRuntimeForProviderOp } from "@/server/engine/runtime-pinning";
+import { gitTransportTokenBinding } from "@/lib/sealed-secret";
 import { type RawData as WsRawData } from "ws";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "../helpers/runtime-test-websocket";
 import {
+  fetchRepoCommand,
   cleanWorktreeCommand,
   pruneBranchesCommand,
   sendRuntimeCommand,
@@ -20,9 +43,15 @@ import {
   authorityForRuntime,
   markRuntimeDraining,
   markRuntimeReady,
+  sendCommandWithAckLocal,
 } from "@/server/runtime/connection";
 import {
   MCP_STDIO_CAPABILITY,
+  REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+  PINNED_START_BRANCH_CHECK_CAPABILITY,
+  REPOSITORY_EDITOR_READS_CAPABILITY,
+  providerOperationCapability,
+  GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY,
   SPAWN_CONTINUE_INPUT_CAPABILITY,
   RUNTIME_PROTOCOL_VERSION,
   WORKSPACE_CLEAN_TIMEOUT_SECS,
@@ -33,18 +62,21 @@ import {
   configureToolchainsAckResultSchema,
   OPENCODE_AUTH_CAPABILITY,
   opencodeAuthListResultSchema,
+  REPOSITORY_BOUND_HOOKS_CAPABILITY,
   PRUNE_BRANCHES_CAPABILITY,
   pruneBranchesResultSchema,
 } from "@/server/runtime/protocol";
+import { TEST_SEALED_ENVELOPE } from "../fixtures/sealed-envelope";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import {
   activeAgentsSignal,
   signalEnvelope,
   TEST_RUNTIME_INSTANCE_ID,
 } from "../helpers/runtime-signal";
-import { scaffoldTask } from "../helpers/fixtures";
+import { scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
-import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
+import { socketCheckpoint, startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
+import { socketOwnerTestReplicas } from "../helpers/replica";
 
 describe("runtime command dispatch", () => {
   beforeEach(() => {
@@ -91,7 +123,347 @@ describe("runtime command dispatch", () => {
     return ws;
   }
 
+  it("removes Git PAT ACK diagnostics before command telemetry or provider errors", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const server = await startRuntimeWsTestServer();
+    const exporter = new InMemorySpanExporter();
+    const sdk = new NodeSDK({
+      autoDetectResources: false,
+      spanProcessors: [new SimpleSpanProcessor(exporter)],
+    });
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const warnLog = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const infoLog = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    sdk.start();
+    try {
+      const accountId = crypto.randomUUID();
+      const { runtimeId, apiKey } = await createTestRuntime(db, { accountId });
+      const ws = await connect(server.port, runtimeId, apiKey, []);
+      const current = authorityForRuntime(runtimeId);
+      if (!current) throw new Error("Missing runtime authority");
+      markRuntimeReady(runtimeId, current.connectionId, current.activeConnectionSeq);
+
+      const secret = "sentinel-must-not-leak-from-verification-ack";
+      const otherDiagnostic = "legacy-probe-ack-error";
+      let commands = 0;
+      const gitlabProof = {
+        gitProvider: "gitlab",
+        repoId: "7",
+        repoUrl: "https://gitlab.example/o/r",
+        owner: { userId: "42", login: "owner", email: null },
+        expiresAt: "2030-01-01T00:00:00Z",
+        membershipExpiresAt: "2029-12-01T00:00:00Z",
+      };
+      let mode: "reject" | "outer" | "typed" | "verified" = "reject";
+      ws.on("message", (raw) => {
+        const parsed = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(wsRawToUtf8(raw)));
+        if (!parsed.success || parsed.data.command.type !== "ProviderOp") return;
+        const { commandId, command } = parsed.data;
+        commands++;
+        const verification = command.op.type === "verifyGitPatRepository";
+        const accepted = verification && mode !== "reject";
+        ws.send(
+          JSON.stringify({
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId,
+            accepted,
+            error: verification ? secret : otherDiagnostic,
+            ...(verification
+              ? {
+                  errorClass: "worktree_git_failed",
+                  errorCode: "cleanup_permission_denied",
+                  result:
+                    mode === "typed"
+                      ? { ok: true, value: { denied: "public_write_unverified" } }
+                      : mode === "verified"
+                        ? { ok: true, value: gitlabProof }
+                        : {
+                            ok: false,
+                            error: { class: "unauthorized", message: secret, diagnostic: secret },
+                          },
+                }
+              : {}),
+          }),
+        );
+      });
+
+      const repoUrl = "https://github.com/o/r";
+      const { envelope } = await sealTestSecret(
+        db,
+        accountId,
+        "sample-verification-pat",
+        gitTransportTokenBinding(repoUrl),
+      );
+      const provider = await createGitProviderForSnapshot(db, {
+        accountId,
+        provider: "github",
+        repoUrl,
+        envelope,
+      });
+      const failures = [];
+      for (const reply of ["reject", "outer"] as const) {
+        mode = reply;
+        const rejected = provider.verifyGitPatRepository("7");
+        await expect(rejected).rejects.toThrow("Git PAT verification did not complete");
+        await expect(rejected).rejects.toMatchObject({ errorClass: "transient" });
+        const failure = await rejected.catch((error: Error) => error);
+        expect(failure).toBeInstanceOf(Error);
+        if (failure instanceof Error) expect(failure.cause).toBeUndefined();
+        failures.push(failure);
+      }
+      mode = "typed";
+      await expect(provider.verifyGitPatRepository("7")).resolves.toEqual({
+        denied: "public_write_unverified",
+      });
+      const { envelope: gitlabEnvelope } = await sealTestSecret(
+        db,
+        accountId,
+        "sample-gitlab-pat",
+        gitTransportTokenBinding(gitlabProof.repoUrl),
+      );
+      const gitlab = await createGitProviderForSnapshot(db, {
+        accountId,
+        provider: "gitlab",
+        repoUrl: gitlabProof.repoUrl,
+        envelope: gitlabEnvelope,
+      });
+      mode = "verified";
+      await expect(gitlab.verifyGitPatRepository("7")).resolves.toEqual(gitlabProof);
+
+      const httpRepoUrl = "http://gitlab.example/o/r";
+      const { envelope: httpEnvelope } = await sealTestSecret(
+        db,
+        accountId,
+        "sample-http-pat",
+        gitTransportTokenBinding(httpRepoUrl),
+      );
+      const httpProvider = await createGitProviderForSnapshot(db, {
+        accountId,
+        provider: "gitlab",
+        repoUrl: httpRepoUrl,
+        envelope: httpEnvelope,
+      });
+      await expect(httpProvider.verifyGitPatRepository()).rejects.toThrow(
+        "requires an HTTPS repository",
+      );
+      expect(commands).toBe(4);
+
+      await expect(
+        sendRuntimeCommand(runtimeId, {
+          type: "ProviderOp",
+          provider: "github",
+          repoUrl,
+          authScheme: "github_token",
+          token: envelope,
+          deadlineMs: 2000,
+          op: { type: "probe" },
+        }),
+      ).rejects.toThrow(otherDiagnostic);
+      expect(commands).toBe(5);
+
+      const spans = exporter.getFinishedSpans();
+      const sendSpans = spans.filter(
+        (span) =>
+          span.name === "ws.runtime.send" && span.attributes["command.type"] === "ProviderOp",
+      );
+      const commandSpans = spans.filter(
+        (span) =>
+          span.name === "ws.runtime.command" && span.attributes["command.type"] === "ProviderOp",
+      );
+      expect(sendSpans).toHaveLength(5);
+      expect(commandSpans).toHaveLength(5);
+      expect(
+        commandSpans.some((span) => span.status.message?.includes("Git PAT verification rejected")),
+      ).toBe(true);
+      expect(sendSpans.some((span) => span.attributes["ack.error"] === otherDiagnostic)).toBe(true);
+      for (const span of [...sendSpans, ...commandSpans])
+        expect(JSON.stringify([span.attributes, span.status, span.events])).not.toContain(secret);
+      expect(inspect(failures, { depth: null })).not.toContain(secret);
+      expect(
+        inspect([errorLog.mock.calls, warnLog.mock.calls, infoLog.mock.calls], { depth: null }),
+      ).not.toContain(secret);
+    } finally {
+      errorLog.mockRestore();
+      warnLog.mockRestore();
+      infoLog.mockRestore();
+      await sdk.shutdown();
+      await server.close();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   describe("ConfigureToolchains synchronization", () => {
+    const retainedUrl = "https://example.test/org/retained.git";
+    const retainedOwner = {
+      provider: "gitlab",
+      forgeOrigin: "https://example.test",
+      repositoryId: "17",
+    } as const;
+
+    it("refuses a missing checkout snapshot through retirement without blocking scratch", async () => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const { accountId, projectId, coordinator } = await scaffoldTask(db, {
+          withWorker: false,
+          repository: {
+            repoUrl: retainedUrl,
+            forgeRepoId: retainedOwner.repositoryId,
+            defaultBranch: "stable",
+          },
+        });
+        const { runtimeId } = await createTestRuntime(db, { accountId });
+        const read = () => toolchainsSync.readToolchainsConfiguration(db, runtimeId);
+        const unsafe = "unsafe or unverified repository";
+        await db
+          .update(projects)
+          .set({ taskDataRetentionDays: 9 })
+          .where(eq(projects.id, projectId));
+        await db
+          .update(agents)
+          .set({ runtimeId, executionRepo: null })
+          .where(eq(agents.id, coordinator.id));
+        await expect(read()).rejects.toThrow(unsafe);
+        const remote = must(
+          await defaultProjectRemote(db, { accountId, projectId }),
+          "missing retention fixture attachment",
+        );
+        await db.transaction((tx) => retireProjectRemote(tx, remote, "retiring"));
+        await db.transaction((tx) => retireProjectRemote(tx, remote, "retired"));
+        await expect(read()).rejects.toThrow(unsafe);
+        await db
+          .update(agents)
+          .set({ executionRepo: { kind: "scratch", projectId, readOnly: false } })
+          .where(eq(agents.id, coordinator.id));
+        expect((await read()).repoRetentionDays).toEqual([]);
+        await db
+          .update(agents)
+          .set({
+            executionRepo: {
+              kind: "git",
+              projectId,
+              readOnly: false,
+              gitProvider: "gitlab",
+              defaultBranch: "stable",
+              repoUrl: retainedUrl,
+              effectiveRepoUrl: retainedUrl,
+              verifiedOwner: retainedOwner,
+            },
+          })
+          .where(eq(agents.id, coordinator.id));
+        expect((await read()).repoRetentionDays).toEqual([
+          { repoUrl: retainedUrl, verifiedOwner: retainedOwner, days: 9 },
+        ]);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    });
+
+    it("aggregates an exact URL and owner without merging colliding paths or replacement repositories", async () => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const a = await scaffoldTask(db, { withWorker: true });
+        const b = await scaffoldTask(db, { withWorker: false });
+        const replacement = await scaffoldTask(db, { withWorker: false });
+        const { runtimeId } = await createTestRuntime(db, { accountId: a.accountId });
+        const first = "https://example.test/org/a-b/c";
+        const second = "https://example.test/org/a/b-c";
+        const scopes = [
+          { task: a, url: first, id: "17", days: null },
+          { task: b, url: second, id: "18", days: 7 },
+          { task: replacement, url: first, id: "19", days: 12 },
+        ];
+        for (const { task, url, id, days } of scopes) {
+          // Project settings may change while a parked agent retains its exact owner.
+          await db
+            .update(projects)
+            .set({ taskDataRetentionDays: days })
+            .where(eq(projects.id, task.projectId));
+          await db
+            .update(agents)
+            .set({
+              runtimeId,
+              executionRepo: {
+                kind: "git",
+                projectId: task.projectId,
+                repoUrl: url,
+                effectiveRepoUrl: url,
+                defaultBranch: "main",
+                gitProvider: "gitlab",
+                readOnly: false,
+                verifiedOwner: { ...retainedOwner, repositoryId: id },
+              },
+            })
+            .where(eq(agents.taskId, task.taskId));
+        }
+
+        const config = await toolchainsSync.readToolchainsConfiguration(db, runtimeId);
+        expect(config.repoRetentionDays).toEqual([
+          { repoUrl: first, verifiedOwner: retainedOwner, days: null },
+          { repoUrl: first, verifiedOwner: { ...retainedOwner, repositoryId: "19" }, days: 12 },
+          { repoUrl: second, verifiedOwner: { ...retainedOwner, repositoryId: "18" }, days: 7 },
+        ]);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    });
+
+    it.each([
+      "https://user:fixture-secret@example.test/org/retained",
+      "https://example.test/org/retained?token=fixture-secret",
+    ])("refuses a retention snapshot with unsafe stored URL data", async (repoUrl) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const task = await scaffoldTask(db, { withWorker: false });
+        const { runtimeId } = await createTestRuntime(db, { accountId: task.accountId });
+        await db
+          .update(agents)
+          .set({
+            runtimeId,
+            executionRepo: {
+              kind: "git",
+              projectId: task.projectId,
+              repoUrl,
+              effectiveRepoUrl: repoUrl,
+              defaultBranch: "main",
+              gitProvider: "gitlab",
+              readOnly: false,
+              verifiedOwner: retainedOwner,
+            },
+          })
+          .where(eq(agents.id, task.coordinator.id));
+        try {
+          await toolchainsSync.readToolchainsConfiguration(db, runtimeId);
+        } catch (error) {
+          expect(error).toBeInstanceOf(Error);
+          expect(String(error)).not.toContain("fixture-secret");
+          return;
+        }
+        throw new Error("unsafe retention scope was accepted");
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    });
+
+    it("rejects physical bucket entries and an ownerless repository policy on v36", () => {
+      const envelope = {
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "command",
+        commandId: newWireCommandId(),
+      };
+      for (const repoRetentionDays of [
+        [{ repo: "example.test-org-retained", days: 7 }],
+        [{ repoUrl: retainedUrl, days: 7 }],
+      ]) {
+        expect(
+          controlPlaneToRuntimeMessageSchema.safeParse({
+            ...envelope,
+            command: { type: "ConfigureToolchains", toolchains: [], repoRetentionDays },
+          }).success,
+        ).toBe(false);
+      }
+    });
+
     const outcomes = fixture.ackResults.map((result) =>
       configureToolchainsAckResultSchema.parse(result),
     );
@@ -271,16 +643,22 @@ describe("runtime command dispatch", () => {
           });
           await db
             .update(projects)
-            .set({
-              repoUrl: "https://example.test/org/retained.git",
-              taskDataRetentionDays: 7,
-            })
+            .set({ taskDataRetentionDays: 7 })
             .where(eq(projects.id, task.projectId));
           await db
             .update(agents)
             .set({
               runtimeId,
-              executionRepo: null,
+              executionRepo: {
+                kind: "git",
+                projectId: task.projectId,
+                repoUrl: retainedUrl,
+                effectiveRepoUrl: retainedUrl,
+                defaultBranch: "main",
+                gitProvider: "gitlab",
+                readOnly: false,
+                verifiedOwner: retainedOwner,
+              },
             })
             .where(eq(agents.id, task.coordinator.id));
           await db
@@ -305,7 +683,9 @@ describe("runtime command dispatch", () => {
               {
                 type: "ConfigureToolchains",
                 toolchains: [{ tool: "removed-from-registry", version: "1.2.3" }],
-                repoRetentionDays: [{ repo: "example.test-org-retained", days: 7 }],
+                repoRetentionDays: [
+                  { repoUrl: retainedUrl, verifiedOwner: retainedOwner, days: 7 },
+                ],
               },
             ]);
             const command = sent[0];
@@ -474,7 +854,11 @@ describe("runtime command dispatch", () => {
       const { runtimeId, apiKey } = await createTestRuntime(db, {
         accountId: accountId,
       });
-      capable = await connect(port, runtimeId, apiKey, [MCP_STDIO_CAPABILITY]);
+      capable = await connect(port, runtimeId, apiKey, [
+        MCP_STDIO_CAPABILITY,
+        "repository-bound-reads-v1",
+        "gitlab-ci-proof-v2",
+      ]);
       replacement = await connect(port, runtimeId, apiKey, []);
       const received: ControlPlaneToRuntimeMessage["command"][] = [];
       replacement.on("message", (raw) => {
@@ -503,11 +887,662 @@ describe("runtime command dispatch", () => {
         name: "CommandNotDispatchedError",
         missingCapabilities: [MCP_STDIO_CAPABILITY],
       });
+      const { envelope } = await sealTestSecret(db, accountId, "sample");
+      await expect(
+        sendRuntimeCommand(runtimeId, {
+          type: "ProviderOp",
+          provider: "github",
+          repoUrl: "https://github.com/o/r",
+          token: envelope,
+          authScheme: "github_token",
+          deadlineMs: 10000,
+          op: { type: "branch_rules", branch: "main", expectedRepositoryId: "7" },
+        }),
+      ).rejects.toMatchObject({
+        name: "CommandNotDispatchedError",
+        missingCapabilities: ["repository-bound-reads-v1"],
+      });
+      await expect(
+        sendRuntimeCommand(runtimeId, {
+          type: "ProviderOp",
+          provider: "gitlab",
+          repoUrl: "https://gitlab.example/o/r",
+          token: envelope,
+          authScheme: "gitlab_private_token",
+          deadlineMs: 10000,
+          op: {
+            type: "readCommitChecks",
+            expectedRepositoryId: "7",
+            sha: "b".repeat(40),
+            verifyEmptyCommit: true,
+          },
+          resultFeatures: ["missing_commit"],
+        }),
+      ).rejects.toMatchObject({
+        name: "CommandNotDispatchedError",
+        missingCapabilities: ["gitlab-ci-proof-v2"],
+      });
       expect(received).toEqual([]);
     } finally {
       capable?.close();
       replacement?.close();
       await close();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("derives pinned push requirements from the command on the physical socket owner", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const { port, close } = await startRuntimeWsTestServer();
+    try {
+      const { runtimeId, apiKey } = await createTestRuntime(db, {
+        accountId: crypto.randomUUID(),
+      });
+      const received: ControlPlaneToRuntimeMessage["command"][] = [];
+      const attachAck = (ws: WebSocket) => {
+        ws.on("message", (raw) => {
+          const parsed = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(wsRawToUtf8(raw)));
+          if (!parsed.success) return;
+          received.push(parsed.data.command);
+          ws.send(
+            JSON.stringify({
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "commandAck",
+              commandId: parsed.data.commandId,
+              accepted: true,
+              result: { ok: true, value: null },
+            }),
+          );
+        });
+      };
+
+      const common = {
+        repoUrl: "https://github.com/o/r",
+        verifiedOwner: { provider: "github", forgeOrigin: "https://github.com", repositoryId: "7" },
+        gitToken: TEST_SEALED_ENVELOPE,
+        authScheme: "github_token",
+        pushId: "push:1",
+        credentialExpiresAt: null,
+      } as const;
+      const scalar = {
+        ...common,
+        type: "GitPush",
+        agentId: "42",
+        branch: "feature",
+        prePushHookTimeoutSecs: 60,
+      } as const;
+      const start = {
+        ...scalar,
+        pinned: {
+          taskId: "t",
+          worktreePath: "/worktrees/42",
+          expectedExecutionGeneration: 1,
+          expectedSpawnIncarnationId: crypto.randomUUID(),
+        },
+      } as const;
+      const renewal = {
+        ...common,
+        type: "RenewGitPushCredential",
+        renewalId: crypto.randomUUID(),
+        pinned: true,
+      } as const;
+      const viaRelayOwner = (command: typeof start | typeof renewal) =>
+        sendCommandWithAckLocal(
+          runtimeId,
+          { v: RUNTIME_PROTOCOL_VERSION, kind: "command", commandId: newWireCommandId(), command },
+          5_000,
+          [],
+        );
+      attachAck(await connect(port, runtimeId, apiKey, ["pinned_push_v1"]));
+      await sendRuntimeCommand(runtimeId, start, 5000);
+      attachAck(await connect(port, runtimeId, apiKey, []));
+      for (const command of [start, renewal]) {
+        const missing = {
+          name: "CommandNotDispatchedError",
+          missingCapabilities: ["pinned_push_v1"],
+        };
+        await expect(sendRuntimeCommand(runtimeId, command, 5000)).rejects.toMatchObject(missing);
+        await expect(viaRelayOwner(command)).rejects.toMatchObject(missing);
+      }
+      await sendRuntimeCommand(runtimeId, scalar, 5000);
+      attachAck(await connect(port, runtimeId, apiKey, ["pinned_push_v1"]));
+      await viaRelayOwner(renewal);
+      expect(received).toEqual([start, scalar, renewal]);
+    } finally {
+      await close();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("requires the matching v36 capability for bound branches and editor trees at the relay socket", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const { port, close } = await startRuntimeWsTestServer();
+    let replicas: Awaited<ReturnType<typeof socketOwnerTestReplicas>> | undefined;
+    try {
+      const accountId = crypto.randomUUID();
+      const old = await createTestRuntime(db, { accountId });
+      const capable = await createTestRuntime(db, { accountId });
+      const oldSocket = await connect(port, old.runtimeId, old.apiKey, [
+        "repository-bound-reads-v1",
+      ]);
+      const oldAuthority = authorityForRuntime(old.runtimeId);
+      if (!oldAuthority) throw new Error("Missing runtime authority");
+      markRuntimeReady(old.runtimeId, oldAuthority.connectionId, oldAuthority.activeConnectionSeq);
+      const repoUrl = "https://github.com/o/r";
+      const { envelope } = await sealTestSecret(
+        db,
+        accountId,
+        "branch-token",
+        gitTransportTokenBinding(repoUrl),
+      );
+      const base = {
+        type: "ProviderOp",
+        provider: "github",
+        repoUrl,
+        token: envelope,
+        authScheme: "github_token",
+        deadlineMs: 2000,
+      } as const;
+      const ops = [
+        { type: "checkBranch", branch: "topic" },
+        { type: "pushBranch", branchName: "topic", baseShaOrRef: "main" },
+        { type: "listRepoFiles", ref: "topic" },
+      ] as const;
+      function recordAndAck(socket: WebSocket) {
+        const received: ControlPlaneToRuntimeMessage["command"][] = [];
+        socket.on("message", (raw) => {
+          const parsed = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(wsRawToUtf8(raw)));
+          if (!parsed.success) return;
+          received.push(parsed.data.command);
+          socket.send(
+            JSON.stringify({
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "commandAck",
+              commandId: parsed.data.commandId,
+              accepted: true,
+            }),
+          );
+        });
+        return received;
+      }
+      const oldReceived = recordAndAck(oldSocket);
+      const pair = await socketOwnerTestReplicas(db, old.runtimeId);
+      replicas = pair;
+      await vi.waitFor(() => {
+        expect(pair.caller.remote(old.runtimeId)).toBeDefined();
+      });
+      for (const op of ops) {
+        const bound = { ...op, expectedRepositoryId: "7" };
+        const capability =
+          op.type === "listRepoFiles"
+            ? REPOSITORY_EDITOR_READS_CAPABILITY
+            : REPOSITORY_BOUND_BRANCHES_CAPABILITY;
+        const denial = {
+          name: "CommandNotDispatchedError",
+          missingCapabilities: [capability],
+        };
+        await expect(
+          selectRuntimeForProviderOp(db, {
+            accountId,
+            requiredCapability: capability,
+          }),
+        ).rejects.toThrow("Connect a runtime to reach the repository");
+        const command = { ...base, op: bound };
+        await expect(sendRuntimeCommand(old.runtimeId, command)).rejects.toMatchObject(denial);
+        // Even when the relaying caller omits its capability hint, the
+        // socket owner derives the requirement from the operation.
+        await expect(
+          pair.caller.send({
+            runtimeId: old.runtimeId,
+            timeoutMs: 2000,
+            requiredCapabilities: [],
+            message: {
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "command",
+              commandId: newWireCommandId(),
+              command,
+            },
+          }),
+        ).rejects.toMatchObject(denial);
+        await expect(sendRuntimeCommand(old.runtimeId, { ...base, op })).resolves.toMatchObject({
+          accepted: true,
+        });
+      }
+      await expect(
+        sendRuntimeCommand(old.runtimeId, {
+          ...base,
+          op: { type: "branch_rules", branch: "main" },
+          resultFeatures: ["branch_rule_credentials"],
+        }),
+      ).rejects.toMatchObject({
+        name: "CommandNotDispatchedError",
+        missingCapabilities: ["branch-rule-credentials-v1"],
+      });
+      // Branch-policy evidence needs its own capability, bound or not.
+      const evidence = {
+        type: "branch_rules",
+        branch: "feat/x-y",
+        expectedRepositoryId: "7",
+        branchPolicyEvidence: "installation",
+      } as const;
+      expect(providerOperationCapability(evidence)).toBe(GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY);
+      await expect(
+        sendRuntimeCommand(old.runtimeId, { ...base, op: evidence }),
+      ).rejects.toMatchObject({
+        name: "CommandNotDispatchedError",
+        missingCapabilities: [GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY],
+      });
+      expect(oldReceived.map((command) => command.type === "ProviderOp" && command.op)).toEqual(
+        ops,
+      );
+
+      const start = {
+        ...base,
+        op: { type: "checkStartBranch", branch: "topic", expectedRepositoryId: "7" },
+      } as const;
+      const missingStartCapability = {
+        name: "CommandNotDispatchedError",
+        missingCapabilities: [PINNED_START_BRANCH_CHECK_CAPABILITY],
+      };
+      await expect(sendRuntimeCommand(old.runtimeId, start)).rejects.toMatchObject(
+        missingStartCapability,
+      );
+      await expect(
+        pair.caller.send({
+          runtimeId: old.runtimeId,
+          timeoutMs: 2000,
+          requiredCapabilities: [],
+          message: {
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "command",
+            commandId: newWireCommandId(),
+            command: start,
+          },
+        }),
+      ).rejects.toMatchObject(missingStartCapability);
+
+      const socket = await connect(port, capable.runtimeId, capable.apiKey, [
+        REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+        REPOSITORY_EDITOR_READS_CAPABILITY,
+        GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY,
+        PINNED_START_BRANCH_CHECK_CAPABILITY,
+      ]);
+      const current = authorityForRuntime(capable.runtimeId);
+      if (!current) throw new Error("Missing runtime authority");
+      markRuntimeReady(capable.runtimeId, current.connectionId, current.activeConnectionSeq);
+      await expect(
+        selectRuntimeForProviderOp(db, {
+          accountId,
+          executionRuntimeId: old.runtimeId,
+          requiredCapability: PINNED_START_BRANCH_CHECK_CAPABILITY,
+        }),
+      ).rejects.toThrow("Connect a runtime to reach the repository");
+      await expect(
+        selectRuntimeForProviderOp(db, {
+          accountId,
+          executionRuntimeId: capable.runtimeId,
+          requiredCapability: PINNED_START_BRANCH_CHECK_CAPABILITY,
+        }),
+      ).resolves.toMatchObject({ id: capable.runtimeId });
+      await expect(sendRuntimeCommand(capable.runtimeId, start, 2000, current)).rejects.toThrow(
+        "Pinned Start requires its repository dispatch policy",
+      );
+      const capableReceived = recordAndAck(socket);
+      const boundOps = ops.map((op) => ({ ...op, expectedRepositoryId: "7" }));
+      for (const op of boundOps) {
+        await expect(
+          selectRuntimeForProviderOp(db, {
+            accountId,
+            requiredCapability: providerOperationCapability(op),
+          }),
+        ).resolves.toMatchObject({ id: capable.runtimeId });
+        await expect(sendRuntimeCommand(capable.runtimeId, { ...base, op })).resolves.toMatchObject(
+          {
+            accepted: true,
+          },
+        );
+      }
+      await expect(
+        sendRuntimeCommand(capable.runtimeId, { ...base, op: evidence }),
+      ).resolves.toMatchObject({ accepted: true });
+      expect(capableReceived.map((command) => command.type === "ProviderOp" && command.op)).toEqual(
+        [...boundOps, evidence],
+      );
+    } finally {
+      await replicas?.close();
+      await close();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("derives the bound webhook requirement from the command on the physical socket owner", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const { port, close } = await startRuntimeWsTestServer();
+    try {
+      const { runtimeId, apiKey } = await createTestRuntime(db, {
+        accountId: crypto.randomUUID(),
+      });
+      const command = {
+        type: "ProviderOp",
+        provider: "github",
+        repoUrl: "https://github.com/o/r",
+        token: TEST_SEALED_ENVELOPE,
+        authScheme: "github_token",
+        deadlineMs: 10000,
+        op: {
+          type: "deleteWebhook",
+          webhookId: "17",
+          expectedRepositoryId: "7",
+          url: "https://unc.example.test/api/webhooks/project/remote",
+        },
+      } as const;
+      const received: ControlPlaneToRuntimeMessage["command"][] = [];
+      const attachAck = (ws: WebSocket) => {
+        ws.on("message", (raw) => {
+          const parsed = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(wsRawToUtf8(raw)));
+          if (!parsed.success) return;
+          received.push(parsed.data.command);
+          ws.send(
+            JSON.stringify({
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "commandAck",
+              commandId: parsed.data.commandId,
+              accepted: true,
+              result: { ok: true, value: null },
+            }),
+          );
+        });
+      };
+      attachAck(await connect(port, runtimeId, apiKey, ["repository-bound-reads-v1"]));
+      const beforeDispatch = vi.fn(() => Promise.resolve());
+      // The relay can omit requiredCapabilities; operation semantics still gate the owner.
+      await expect(
+        sendCommandWithAckLocal(
+          runtimeId,
+          { v: RUNTIME_PROTOCOL_VERSION, kind: "command", commandId: newWireCommandId(), command },
+          5_000,
+          [],
+          undefined,
+          beforeDispatch,
+        ),
+      ).rejects.toMatchObject({
+        name: "CommandNotDispatchedError",
+        missingCapabilities: [REPOSITORY_BOUND_HOOKS_CAPABILITY],
+      });
+      expect(beforeDispatch).not.toHaveBeenCalled();
+
+      const legacy = { ...command, op: { type: "deleteWebhook", webhookId: "17" } } as const;
+      await expect(sendRuntimeCommand(runtimeId, legacy, 5_000)).resolves.toMatchObject({
+        accepted: true,
+      });
+      expect(received).toEqual([legacy]);
+
+      attachAck(await connect(port, runtimeId, apiKey, [REPOSITORY_BOUND_HOOKS_CAPABILITY]));
+      await expect(sendRuntimeCommand(runtimeId, command, 5_000)).resolves.toMatchObject({
+        accepted: true,
+      });
+      expect(received).toEqual([legacy, command]);
+    } finally {
+      await close();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  async function pin(
+    db: Awaited<ReturnType<typeof createTestDatabase>>["db"],
+    authority: NonNullable<ReturnType<typeof authorityForRuntime>>,
+    s: Awaited<ReturnType<typeof scaffoldVerifiedGitTask>>,
+  ) {
+    const { runtimeId } = authority;
+    const { taskId, coordinator } = s;
+    const [task] = await db
+      .update(tasks)
+      .set({ runtimeId })
+      .where(eq(tasks.id, taskId))
+      .returning();
+    const hint = {
+      type: "RepoFetchDue" as const,
+      agentId: String(coordinator.id),
+      executionGeneration: 2,
+      spawnIncarnationId: crypto.randomUUID(),
+    };
+    await db
+      .update(agents)
+      .set({
+        runtimeId,
+        executionGeneration: 2,
+        turnIncarnationId: hint.spawnIncarnationId,
+        pid: 42,
+        state: "idle",
+      })
+      .where(eq(agents.id, coordinator.id));
+    return {
+      task: must(task, "missing task"),
+      hint,
+      run: () => handleRepoFetchDue(db, authority, hint),
+    };
+  }
+
+  it.each([
+    "account deletion",
+    "project deletion",
+    "PAT rotation",
+    "stop",
+    "before hint",
+    "rollback",
+    "normal",
+  ] as const)("fences pinned refresh at transport dispatch: %s", async (scope) => {
+    const { db, pglite } = await createTestDatabase();
+    const server = await startRuntimeWsTestServer();
+    let ws: WebSocket | undefined;
+    const prepare = remoteCredentials.prepareExecutionFetchCredential;
+    const barrier = vi.spyOn(remoteCredentials, "prepareExecutionFetchCredential");
+    try {
+      const fixture = await scaffoldVerifiedGitTask(db, { withWorker: false });
+      const { accountId, projectId, coordinator } = fixture;
+      const { runtimeId, apiKey } = await createTestRuntime(db, { accountId });
+      const socket = await connect(server.port, runtimeId, apiKey, ["pinned-lineage-v1"]);
+      ws = socket;
+      const authority = must(authorityForRuntime(runtimeId), "missing authority");
+      markRuntimeReady(runtimeId, authority.connectionId, authority.activeConnectionSeq);
+      const owner = await pin(db, authority, fixture);
+      const sent: string[] = [];
+      socket.on("message", (raw) => {
+        const parsed = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(wsRawToUtf8(raw)));
+        if (!parsed.success) return;
+        sent.push(parsed.data.command.type);
+        socket.send(
+          JSON.stringify({
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId: parsed.data.commandId,
+            accepted: true,
+          }),
+        );
+      });
+      const deletions = () => startProjectHardDeletion(db, [projectId]);
+      if (scope === "before hint") {
+        await deletions();
+        await expect(owner.run()).rejects.toThrow("Repository connection changed");
+        expect(barrier).toHaveBeenCalledOnce();
+      } else {
+        barrier.mockImplementationOnce(async (...args) => {
+          const credential = await prepare(...args);
+          if (scope === "account deletion") await startAccountHardDeletion(db, accountId);
+          if (scope === "project deletion") await deletions();
+          if (scope === "PAT rotation")
+            await seedProjectGitToken(db, { accountId, projectId, plaintext: "fixture-rotation" });
+          if (scope === "stop")
+            await db.update(agents).set({ pid: null }).where(eq(agents.id, coordinator.id));
+          if (scope === "rollback")
+            await expect(
+              db.transaction(async (tx) => {
+                await markProjectHardDeletionStarted(tx, [projectId]);
+                throw new Error("rollback deletion");
+              }),
+            ).rejects.toThrow("rollback deletion");
+          return credential;
+        });
+        if (scope === "normal" || scope === "rollback") await owner.run();
+        else
+          await expect(owner.run()).rejects.toThrow(
+            scope === "account deletion"
+              ? "Account is being deleted"
+              : scope === "stop"
+                ? "execution changed"
+                : "Repository connection changed",
+          );
+        expect(barrier).toHaveBeenCalledOnce();
+      }
+      await socketCheckpoint(socket);
+      expect(sent).toEqual(scope === "normal" || scope === "rollback" ? ["FetchRepo"] : []);
+    } finally {
+      barrier.mockRestore();
+      vi.unstubAllEnvs();
+      ws?.terminate();
+      await server.close();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("isolates passive fetch owners and request heads while retaining physical ownership after timeout", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const server = await startRuntimeWsTestServer();
+    let ws: WebSocket | undefined;
+    try {
+      const first = await scaffoldVerifiedGitTask(db, { withWorker: false });
+      const { accountId, userId } = first;
+      const second = await scaffoldVerifiedGitTask(db, { accountId, userId, withWorker: false });
+      const { runtimeId, apiKey } = await createTestRuntime(db, { accountId });
+      const socket = await connect(server.port, runtimeId, apiKey, ["pinned-lineage-v1"]);
+      ws = socket;
+      const authority = must(authorityForRuntime(runtimeId), "missing authority");
+      markRuntimeReady(runtimeId, authority.connectionId, authority.activeConnectionSeq);
+      const pending: ControlPlaneToRuntimeMessage[] = [];
+      socket.on("message", (raw) => {
+        const parsed = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(wsRawToUtf8(raw)));
+        if (parsed.success && parsed.data.command.type === "FetchRepo") pending.push(parsed.data);
+      });
+      const ack = (index: number, accepted = true) => {
+        socket.send(
+          JSON.stringify({
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId: must(pending[index], "missing command").commandId,
+            accepted,
+            ...(accepted ? {} : { error: "busy" }),
+          }),
+        );
+      };
+      await updateTaskPolicy(db, second.taskId, { kind: "manager" });
+      await db
+        .update(agents)
+        .set({ wireName: "manager" })
+        .where(eq(agents.id, second.coordinator.id));
+      const a = await pin(db, authority, first);
+      const b = await pin(db, authority, second);
+      const target = await resolveRepoRuntimeTarget(db, a.task);
+      const selected = await readTaskExecutionRepository(db, a.task);
+      if (target.outcome !== "available" || selected.kind !== "pinned")
+        throw new Error("Missing pinned target");
+      const input = {
+        agentId: String(first.coordinator.id),
+        repository: FIXTURE_GIT_ROUTE,
+        selected,
+        credential: await remoteCredentials.prepareExecutionFetchCredential(db, selected),
+        deferReconcile: true,
+      };
+      // Supersede the process after credential preparation, immediately before
+      // the real socket admission. The replacement can retry without waiting.
+      const prepare = remoteCredentials.prepareExecutionFetchCredential;
+      const barrier = vi
+        .spyOn(remoteCredentials, "prepareExecutionFetchCredential")
+        .mockImplementationOnce(async (...args) => {
+          const prepared = await prepare(...args);
+          await db
+            .update(agents)
+            .set({ executionGeneration: 3 })
+            .where(eq(agents.id, first.coordinator.id));
+          return prepared;
+        });
+      try {
+        await expect(a.run()).rejects.toThrow("Repository fetch execution changed before dispatch");
+        expect(pending).toHaveLength(0);
+      } finally {
+        barrier.mockRestore();
+      }
+      a.hint.executionGeneration = 3;
+      const checked = vi.fn(() => Promise.resolve());
+      const policy = defineDispatchOwnerPolicy("test-fetch-join", z.object({}), checked);
+      const options = { lockOwners: policy.bind({}) };
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const timedOut = expect(a.run()).rejects.toThrow("Supervisor fetch timed out");
+      await vi.waitFor(() => {
+        expect(pending).toHaveLength(1);
+      });
+      await vi.advanceTimersByTimeAsync(REPO_FETCH_DUE_DEADLINE_MS);
+      await timedOut;
+      vi.useRealTimers();
+      const other = expect(b.run()).rejects.toThrow("busy");
+      await vi.waitFor(() => {
+        expect(pending).toHaveLength(2);
+      });
+      expect(pending[1]?.command).toMatchObject({ agentId: String(second.coordinator.id) });
+      ack(1, false);
+      await other;
+      const retry = b.run();
+      await vi.waitFor(() => {
+        expect(pending).toHaveLength(3);
+      });
+      ack(2);
+      await retry;
+      const requestHead = { number: 77, sha: "a".repeat(40) };
+      const request = sendPinnedTaskFetchRepo(
+        db,
+        target.target,
+        { ...input, requestHead },
+        options,
+      );
+      await vi.waitFor(() => {
+        expect(pending).toHaveLength(4);
+      });
+      expect(pending[3]?.command).toMatchObject({ requestHead });
+      ack(3);
+      await request;
+      // The timed-out hint no longer owns a throttle slot. An equivalent
+      // socket caller still joins its physical operation after reauthorization.
+      const joined = sendRepoRuntimeCommand(
+        db,
+        target.target,
+        fetchRepoCommand(
+          input.agentId,
+          input.repository,
+          input.credential,
+          undefined,
+          Date.now() + REPO_FETCH_DUE_DEADLINE_MS,
+        ),
+        { ...options, pinnedRepository: selected, executionFetchCredential: input.credential },
+      );
+      await vi.waitFor(() => {
+        expect(checked).toHaveBeenCalledTimes(2);
+      });
+      await db.select({ id: tasks.id }).from(tasks).limit(1);
+      ack(0);
+      await joined;
+      expect(pending).toHaveLength(4);
+      const fresh = a.run();
+      await vi.waitFor(() => {
+        expect(pending).toHaveLength(5);
+      });
+      ack(4);
+      await fresh;
+      await a.run();
+      expect(pending).toHaveLength(5);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+      ws?.terminate();
+      await server.close();
       await destroyTestDatabase(pglite);
     }
   });
@@ -533,6 +1568,11 @@ describe("runtime command dispatch", () => {
         type: "FetchRepo" as const,
         agentId: "42",
         repoUrl: "https://example.com/repo",
+        verifiedOwner: {
+          provider: "github" as const,
+          forgeOrigin: "https://example.com",
+          repositoryId: "42",
+        },
         gitToken: null,
         authScheme: null,
         branch: "main",

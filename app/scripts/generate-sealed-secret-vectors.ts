@@ -62,6 +62,16 @@ async function main(): Promise<void> {
         plaintext: "synthetic-purpose-secret",
         bind: { purpose: "mcp-oauth-access", target: "https://mcp.example.test/api", label: "" },
       },
+      {
+        name: "gitlab-user-write",
+        plaintext: "synthetic-gitlab-user-write",
+        bind: gitTokenBinding("https://gitlab.example"),
+      },
+      {
+        name: "gitlab-project-probe",
+        plaintext: "synthetic-gitlab-project-probe",
+        bind: gitTokenBinding("https://gitlab.example"),
+      },
     );
     const envelopes = await Promise.all(
       cases.map(async (entry) => ({
@@ -231,6 +241,11 @@ SBKtVM/KGWKomDN5H8+UkLumC3lfCQ/jR9ZtP5mk/1n9l0e9WVM1xa4Gk+H+jiO6
           input: "https://EXAMPLE.com:8443/api",
           canonical: "https://example.com:8443/api",
           origin: "https://example.com:8443",
+        },
+        {
+          input: "https://gitlab.example.test:80/group/a@b.git",
+          canonical: "https://gitlab.example.test:80/group/a@b.git",
+          origin: "https://gitlab.example.test:80",
         },
         {
           input: "ssh://EXAMPLE.com:22/repo",

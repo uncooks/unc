@@ -102,11 +102,10 @@ test.describe("Milkdown editing", () => {
     const cookies = await page.context().cookies();
     client = createTrpcClient(origin, cookies.map((c) => `${c.name}=${c.value}`).join("; "));
 
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `md-editing-${uniqueSuffix()}`,
     });
-    if (!project) throw new Error("Failed to create project");
     projectId = project.id;
 
     const role = await client.role.create.mutate({

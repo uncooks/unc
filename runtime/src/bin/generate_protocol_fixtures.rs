@@ -82,6 +82,15 @@ fn normalize_signals(path: &Path) -> Result<String, String> {
         seeds.push(json!({"v":unc_runtime::wire::PROTOCOL_VERSION,"kind":"signal","signalId":"00000000-0000-4000-8000-00000000fa11","emittedAt":1_798_905_600_000u64,"ordinal":42,
             "signal":{"type":"AgentArtifactFailed","agentId":"1","executionGeneration":7,"spawnIncarnationId":"11111111-1111-4111-8111-111111111111","presentId":"present-failed","error":"upload failed"}}));
     }
+    if !seeds
+        .iter()
+        .any(|e| e["signal"]["type"] == "GitPushSshPermissionRequested")
+    {
+        seeds.push(json!({"v":unc_runtime::wire::PROTOCOL_VERSION,"kind":"signal",
+            "signalId":"00000000-0000-4000-8000-00000000fa18","emittedAt":1_798_905_600_000u64,"ordinal":42,
+            "signal":{"type":"GitPushSshPermissionRequested","pushId":"push-ssh-permission",
+                      "permissionId":"00000000-0000-4000-8000-00000000c006"}}));
+    }
     let failure = json!({
         "v":unc_runtime::wire::PROTOCOL_VERSION,
         "kind":"signal",
@@ -443,6 +452,28 @@ fn secret_vector(purpose: &str) -> Value {
 fn sealed(purpose: &str) -> Value {
     secret_vector(purpose)["envelope"].clone()
 }
+fn sealed_named(name: &str) -> Value {
+    secret_vectors()["envelopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == name)
+        .unwrap_or_else(|| panic!("missing sealed vector {name}"))["envelope"]
+        .clone()
+}
+
+fn github_owner(id: &str) -> Value {
+    json!({"provider":"github", "forgeOrigin":"https://github.com", "repositoryId":id})
+}
+
+fn gitlab_owner() -> Value {
+    json!({"provider":"gitlab", "forgeOrigin":"https://gitlab.example", "repositoryId":"91"})
+}
+
+fn gitlab_probe_credential() -> Value {
+    json!({"gitToken":sealed_named("gitlab-project-probe"), "authScheme":"gitlab_private_token"})
+}
+
 fn sealed_for_target(purpose: &str, target: &str) -> Value {
     secret_vectors()["envelopes"]
         .as_array()
@@ -478,20 +509,25 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
     };
     vec![
         BranchRules {
+            expected_repository_id:None,
             branch: "main".into(),
+            branch_policy_evidence: Some(unc_runtime::types::BranchPolicyAuthority::Installation),
         },
-        Probe,
+        Probe {expected_repository_id:Some("17".into())},
         ValidateCredentials {
             default_branch: "main".into(),
         },
         CheckBranch {
+            expected_repository_id: Some("17".into()),
             branch: "main".into(),
         },
         PushBranch {
+            expected_repository_id: Some("17".into()),
             branch_name: "feature".into(),
-            base_sha_or_ref: "main".into(),
+            base_sha_or_ref: "refs/heads/main".into(),
         },
         RegisterWebhook {
+            expected_repository_id: Some("8".into()),
             webhook_url: "https://control.example/webhook".into(),
             secret: "unc-owned-webhook-secret".into(),
             signing_secret: Some("signing-secret-placeholder".into()),
@@ -499,13 +535,17 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             registration_id: Some("00000000-0000-4000-8000-000000000001".into()),
         },
         FindWebhookRegistration {
+            expected_repository_id: Some("8".into()),
             registration_id: "00000000-0000-4000-8000-000000000001".into(),
             webhook_url: "https://control.example/webhook".into(),
         },
         DeleteWebhook {
+            expected_repository_id: Some("8".into()),
             webhook_id: "17".into(),
+            url: Some("https://control.example/webhook".into()),
         },
         ListRepoFiles {
+            expected_repository_id: Some("17".into()),
             r#ref: "main".into(),
         },
         FindPullRequests {
@@ -514,6 +554,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             base_branch: "main".into(),
         },
         CreatePullRequest {
+            expected_head_sha: Some("a".repeat(40)),
             expected_repository_id: "8".into(),
             head_branch: "feature".into(),
             base_branch: "main".into(),
@@ -532,6 +573,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             number: 7,
         },
         MergePullRequest {
+            expected_repository_id: None,
             number: 7,
             expected_head_sha: "a".repeat(40),
             expected_base_branch: "main".into(),
@@ -541,6 +583,8 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             target_branch: "main".into(),
         },
         ReadCommitChecks {
+            separate_pipelines: None, prove_tag_exclusions: None, retained_pipeline_ids: vec![], verify_empty_commit: None,
+            expected_pull_request_id: None,
             expected_repository_id: "8".into(),
             sha: "a".repeat(40),
             pull_request_number: Some(7),
@@ -563,6 +607,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             max_bytes: 104_857_600,
         },
         UpdateWebhookEvents {
+            expected_repository_id: Some("8".into()),
             webhook_id: "17".into(),
             webhook_url: "https://control.example/webhook".into(),
             secret: "hook-secret".into(),
@@ -570,6 +615,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
         },
         GitlabBotIdentity,
         GitlabBotCoverage {
+            include_evidence: Some(true),
             user_id: "4242".into(),
         },
         GitlabBotProjects {
@@ -596,6 +642,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             user_id: "42".into(),
         },
         CheckUserPushAccess {
+            expected_repository_id:None,
             user_id: "42".into(),
             login: "actor".into(),
         },
@@ -669,6 +716,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             login: "dependabot[bot]".into(),
         },
         ListForgeItems {
+            recovery_branch: None,
             expected_repository_id: "7".into(),
             target_kind: unc_runtime::types::ForgeCommentKind::Issue,
             state: unc_runtime::types::ForgeItemListState::Open,
@@ -742,8 +790,10 @@ fn provider_success(op: &unc_runtime::types::ProviderOperation) -> Value {
             json!({"userId":"4242","username":"group_17_bot_abc","bot":true,"tokenExpiresAt":"2027-01-01"})
         }
         GitlabBotCoverage { .. } => json!({"memberships":[
-            {"kind":"group","path":"team","accessLevel":30},
-            {"kind":"project","path":"team/platform","accessLevel":40,"projectId":"91"}
+            {"kind":"group","path":"team","accessLevel":30,"membershipExpiresAt":null},
+            {"kind":"project","path":"team/platform","accessLevel":40,"projectId":"91","membershipExpiresAt":null}
+        ],"writeEvidence":{"canPush":true,"tokenExpiresAt":null},"repositoryObservations":[
+            {"gitProvider":"gitlab","repoUrl":"https://gitlab.example/Team/Platform","repoId":"91"}
         ]}),
         GitlabBotProjects { .. } => json!({"projects":[
             {"id":"91","pathWithNamespace":"team/platform","httpUrlToRepo":"https://gitlab.example/team/platform.git","defaultBranch":"main"}
@@ -751,10 +801,19 @@ fn provider_success(op: &unc_runtime::types::ProviderOperation) -> Value {
         GitlabProjectLookup { .. } => {
             json!({"id":"91","pathWithNamespace":"team/platform","defaultBranch":null})
         }
-        BranchRules { .. } => json!({"requiresSignedCommits":true}),
-        Probe => json!({"gitProvider":"github","defaultBranch":"main"}),
+        BranchRules { .. } => {
+            json!({"requiresSignedCommits":null,"branchPolicy":{"requiresSignedCommits":false}})
+        }
+        Probe { .. } => {
+            json!({"gitProvider":"github","defaultBranch":"main","repoUrl":"https://github.com/owner/repo","repoId":"17"})
+        }
         ValidateCredentials { .. } => json!({"login":"octocat","email":null}),
+        VerifyGitPatRepository { .. } => unreachable!("built by verification_provider_cases"),
         CheckBranch { .. } => json!({"exists":true}),
+        CheckStartBranch { .. } => json!({
+            "signing":{"ok":true,"value":{"requiresSignedCommits":false}},
+            "existence":{"ok":true,"value":{"exists":true}},
+        }),
         PushBranch { .. } => json!({"branchName":"feature","tipSha":"a".repeat(40)}),
         FindWebhookRegistration { .. } => json!({"id":"17"}),
         RegisterWebhook { .. } => json!({"id":"17","signed":true,"pendingActivation":true}),
@@ -799,6 +858,113 @@ fn provider_success(op: &unc_runtime::types::ProviderOperation) -> Value {
         }
     }
 }
+fn verification_provider_cases() -> impl Iterator<Item = Value> {
+    use unc_runtime::{types::ProviderOperation, wire::CommandAckMessage};
+    [
+        ("github", "github_token", None, Value::Null, Value::Null),
+        (
+            "gitlab",
+            "gitlab_private_token",
+            Some("17".into()),
+            json!("2030-01-01T00:00:00Z"),
+            json!("2029-12-01T00:00:00Z"),
+        ),
+    ]
+    .into_iter()
+    .map(|(provider, scheme, expected_repository_id, expires_at, membership_expires_at)| {
+        let name = format!("provider-verifyGitPatRepository-{provider}");
+        let id = format!("01ARZ3NDEKTSV4RRFFQ69G5FAV:{name}");
+        let (repo_url, token) = if provider == "gitlab" {
+            ("https://gitlab.example/team/repo", sealed_named("gitlab-project-probe"))
+        } else {
+            ("https://github.com/owner/repo", sealed("git-token"))
+        };
+        let op = ProviderOperation::VerifyGitPatRepository {
+            bot:None,
+            expected_repository_id,
+        };
+        let message = command_message(
+            &id,
+            json!({"type":"ProviderOp","provider":provider,"authScheme":scheme,
+                "repoUrl":repo_url,"token":token,"deadlineMs":120000,"op":op}),
+        );
+        let mut acks = vec![CommandAckMessage::accepted_with_result(
+            id.clone(),
+            json!({"ok":true,"value":{
+                "gitProvider":provider,"repoId":"17","repoUrl":repo_url,
+                "owner":{"userId":"42","login":"repo-owner","email":null},"expiresAt":expires_at,
+                "membershipExpiresAt":membership_expires_at
+            }}),
+        )];
+        for denied in [
+            "credential_rejected",
+            "repository_identity_mismatch",
+            "write_denied",
+            "public_write_unverified",
+            "unverified",
+            "transient",
+        ] {
+            let mut value = json!({"denied":denied});
+            if (provider == "gitlab" && denied == "repository_identity_mismatch")
+                || (provider == "github" && denied == "write_denied")
+            {
+                value["repositoryObservation"] = json!({"gitProvider":provider,"repoUrl":repo_url,"repoId":"18"});
+            }
+            acks.push(CommandAckMessage::accepted_with_result(
+                id.clone(),
+                json!({"ok":true,"value":value}),
+            ));
+        }
+        if provider == "gitlab" {
+            acks.push(CommandAckMessage::accepted_with_result(
+                id.clone(),
+                json!({"ok":true,"value":{
+                    "denied":"membership_expired","repoId":"17",
+                    "membershipExpiresAt":"2020-12-01T00:00:00Z",
+                    "repositoryObservation":{"gitProvider":provider,"repoUrl":repo_url,"repoId":"17"}
+                }}),
+            ));
+        }
+        acks.push(CommandAckMessage::accepted_with_result(
+            id,
+            json!({"ok":false,"error":{"class":"invalid","message":"Provider operation failed"}}),
+        ));
+        json!({"name":name,"message":message,"acks":acks})
+    })
+}
+
+fn start_branch_provider_case() -> Value {
+    use unc_runtime::{
+        types::{ProviderOperation, StartBranchCredentialMode},
+        wire::CommandAckMessage,
+    };
+    let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV:provider-checkStartBranch";
+    let op = ProviderOperation::CheckStartBranch {
+        expected_repository_id: "17".into(),
+        branch: "release/next".into(),
+        credential_mode: Some(StartBranchCredentialMode::Split),
+    };
+    let message = command_message(
+        id,
+        json!({
+            "type":"ProviderOp","authScheme":"github_token","provider":"github",
+            "repoUrl":"https://github.com/owner/repo","token":sealed("git-token"),
+            "existenceToken":sealed("git-token"),"deadlineMs":120000,"op":op,
+        }),
+    );
+    let results = [
+        json!({"ok":true,"value":provider_success(&op)}),
+        json!({"ok":true,"value":{
+            "signing":{"ok":true,"value":{"requiresSignedCommits":true,"credentialRejected":true}},
+            "existence":{"ok":false,"error":{"class":"forbidden","httpStatus":403,
+                "message":"Provider request failed","publicCode":"permission_denied"}},
+        }}),
+        json!({"ok":false,"error":{"class":"invalid","message":"invalid Start branch name"}}),
+    ];
+    let acks = results.map(|result| CommandAckMessage::accepted_with_result(id.into(), result));
+    json!({"name":"provider-checkStartBranch","message":message,"acks":acks})
+}
+
 fn secret_operations() -> Value {
     use unc_runtime::{types::ProviderOperation, wire::CommandAckMessage};
     let errors = [
@@ -818,7 +984,7 @@ fn secret_operations() -> Value {
     let mut cases = Vec::new();
     let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV:prepare-repo";
     cases.push(json!({"name":"prepare-repo", "message":command_message(id, json!({
-        "type":"PrepareRepo", "repoUrl":"https://github.com/owner/repo", "gitToken":sealed("git-token"), "authScheme":"github_token"
+        "type":"PrepareRepo", "repoUrl":"https://github.com/owner/repo", "verifiedOwner":github_owner("17"), "gitToken":sealed("git-token"), "authScheme":"github_token"
     })), "acks":[CommandAckMessage::accepted(id.into())]}));
     for (index, op) in provider_operations().into_iter().enumerate() {
         let op_json = serde_json::to_value(&op).unwrap();
@@ -827,13 +993,19 @@ fn secret_operations() -> Value {
         let (provider, scheme, repo_url) = if matches!(
             op,
             ProviderOperation::GetCollaboratorPermission { .. }
+                | ProviderOperation::CreatePullRequest { .. }
+                | ProviderOperation::Probe { .. }
                 | ProviderOperation::ListForgeItems { .. }
                 | ProviderOperation::ReadForgeItem { .. }
+                | ProviderOperation::RegisterWebhook { .. }
+                | ProviderOperation::DeleteWebhook { .. }
         ) {
             ("github", "github_token", "https://github.com/owner/repo")
         } else if matches!(
             op,
-            unc_runtime::types::ProviderOperation::GetMemberAccessLevel { .. }
+            ProviderOperation::GetMemberAccessLevel { .. }
+                | ProviderOperation::FindWebhookRegistration { .. }
+                | ProviderOperation::UpdateWebhookEvents { .. }
         ) {
             (
                 "gitlab",
@@ -845,6 +1017,8 @@ fn secret_operations() -> Value {
             unc_runtime::types::ProviderOperation::ResolveUser { .. }
         ) {
             ("github", "github_token", "https://github.com")
+        } else if matches!(op, ProviderOperation::GitlabBotCoverage { .. }) {
+            ("gitlab", "gitlab_private_token", "https://gitlab.example")
         } else if op.is_host_op() {
             ("gitlab", "gitlab_private_token", "https://github.com")
         } else {
@@ -858,10 +1032,15 @@ fn secret_operations() -> Value {
                 _ => ("gitlab", "gitlab_oauth", "https://github.com/owner/repo"),
             }
         };
-        let message = command_message(
+        let token = if matches!(op, ProviderOperation::GitlabBotCoverage { .. }) {
+            sealed_named("gitlab-project-probe")
+        } else {
+            sealed("git-token")
+        };
+        let mut message = command_message(
             &id,
             json!({"type":"ProviderOp", "authScheme": scheme,"provider":provider,
-            "repoUrl":repo_url,"token":sealed("git-token"),"deadlineMs":120000,"op":op_json}),
+            "repoUrl":repo_url,"token":token,"deadlineMs":120000,"op":op_json}),
         );
         let (class, status) = errors[index % errors.len()];
         let mut error = json!({"class":class,"message":if class == unc_runtime::redaction::CAPACITY_ERROR_CODE {unc_runtime::redaction::CAPACITY_ERROR_MESSAGE} else {"Provider operation failed"}});
@@ -899,10 +1078,35 @@ fn secret_operations() -> Value {
                 ));
             }
         }
+        let hook_error = match op {
+            ProviderOperation::RegisterWebhook {
+                expected_repository_id: Some(_),
+                ..
+            } => Some(
+                json!({"class":"deadline","message":"provider operation deadline exceeded","unsent":true}),
+            ),
+            ProviderOperation::DeleteWebhook {
+                expected_repository_id: Some(_),
+                ..
+            } => Some(json!({"class":"invalid","message":"HOOK_CALLBACK_MISMATCH","unsent":true})),
+            _ => None,
+        };
+        if let Some(error) = hook_error {
+            acks.push(CommandAckMessage::accepted_with_result(
+                id.clone(),
+                json!({"ok":false,"error":error}),
+            ));
+        }
         if matches!(
             op,
             unc_runtime::types::ProviderOperation::CreatePullRequest { .. }
         ) {
+            message["command"]["pinnedPublication"] = json!(true);
+            acks.push(CommandAckMessage::accepted_with_result(
+                id.clone(),
+                json!({"ok":false,"error":{"class":"create_refused","message":"Pull request has no commits",
+                    "httpStatus":422,"publicCode":"pr_no_commits"}}),
+            ));
             acks.push(CommandAckMessage::accepted_with_result(
                 id.clone(),
                 json!({"ok":false,"error":{"class":"invalid","message":"Validation Failed",
@@ -911,6 +1115,17 @@ fn secret_operations() -> Value {
             ));
         }
         let alternate_values = match &op {
+            ProviderOperation::Probe { .. } => vec![
+                json!({"denied":"repository_identity_mismatch","repositoryObservation":{
+                    "gitProvider":"github","repoUrl":repo_url,"repoId":"18"
+                }}),
+                json!({"denied":"unverified"}),
+            ],
+            ProviderOperation::GitlabBotCoverage { .. } => {
+                vec![json!({"denied":"transient","repositoryObservations":[
+                    {"gitProvider":"gitlab","repoUrl":"https://gitlab.example/Team/Platform","repoId":"91"}
+                ]})]
+            }
             unc_runtime::types::ProviderOperation::ReadConversation { .. } => vec![
                 json!({"messages":[{"id":"20","authorId":null,"authorName":null,"body":"Deleted author","createdAt":"2026-11-05T08:01:00Z","url":null,"isBot":false}],"truncated":true}),
                 json!({"messages":[],"truncated":false}),
@@ -951,7 +1166,11 @@ fn secret_operations() -> Value {
             ));
         }
         cases.push(json!({"name":format!("provider-{name}"),"message":message,"acks":acks}));
+        if matches!(op, ProviderOperation::CheckBranch { .. }) {
+            cases.push(start_branch_provider_case());
+        }
     }
+    cases.extend(verification_provider_cases());
     for ssh in [false, true] {
         let name = if ssh {
             "git-push-ssh-explicit-lease"
@@ -959,20 +1178,40 @@ fn secret_operations() -> Value {
             "git-push-explicit-lease"
         };
         let id = format!("01ARZ3NDEKTSV4RRFFQ69G5FAV:{name}");
-        let mut command = json!({"type":if ssh {"GitPushSsh"} else {"GitPush"}, "agentId":"1", "repoUrl":"https://github.com/owner/repo", "branch":"feature/x", "pushId":"explicit-lease", "prePushHookTimeoutSecs":60, "expectedRemoteHeadSha":"a".repeat(40)});
+        let mut command = json!({"type":if ssh {"GitPushSsh"} else {"GitPush"}, "agentId":"1", "repoUrl":"https://github.com/owner/repo", "verifiedOwner":github_owner("17"), "branch":"feature/x", "pushId":"explicit-lease", "prePushHookTimeoutSecs":60, "expectedRemoteHeadSha":"a".repeat(40)});
         if ssh {
             command["sshPrivateKey"] = sealed("ssh-key");
+            command["taskId"] = json!("9");
+            command["worktreePath"] = json!("/runtime/repos/worktrees/opaque-bucket/1");
+            command["expectedExecutionGeneration"] = json!(7);
+            command["expectedSpawnIncarnationId"] = json!("00000000-0000-4000-8000-00000000c005");
         } else {
             command["gitToken"] = sealed("git-token");
             command["authScheme"] = json!("github_token");
             command["credentialExpiresAt"] = Value::Null;
+            command["pinned"] = json!({"taskId":"9","worktreePath":"/repos/worktrees/repo/1","expectedExecutionGeneration":2,"expectedSpawnIncarnationId":"12345678-1234-4123-a123-123456789012","sourceSha":"c".repeat(40)});
         }
         cases.push(json!({"name":name, "message":command_message(&id, command), "acks":[CommandAckMessage::accepted_with_result(id.clone(), json!({"pushId":"explicit-lease", "started":true}))]}));
     }
+    let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV:gitlab-oauth-push";
+    cases.push(json!({"name":"gitlab-oauth-push", "message":command_message(id, json!({
+        "type":"GitPush", "agentId":"1", "repoUrl":"https://gitlab.example/team/repo",
+        "verifiedOwner":gitlab_owner(), "branch":"feature/x", "pushId":"explicit-lease",
+        "prePushHookTimeoutSecs":60, "expectedRemoteHeadSha":"a".repeat(40),
+        "authScheme":"gitlab_oauth", "gitToken":sealed_named("gitlab-user-write"),
+        "probeCredential":gitlab_probe_credential(), "credentialExpiresAt":null
+    })), "acks":[CommandAckMessage::accepted_with_result(id.into(), json!({"pushId":"explicit-lease", "started":true}))]}));
     let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV:get-git-push-status";
     cases.push(json!({"name":"get-git-push-status","message":command_message(id, json!({
         "type":"GetGitPushStatus","agentId":"1","pushId":"push-credential-renewal"
     })),"acks":[CommandAckMessage::accepted_with_result(id.into(), json!({"pushId":"push-credential-renewal","running":false}))]}));
+    let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV:set-git-push-ssh-permission";
+    cases.push(
+        json!({"name":"set-git-push-ssh-permission","message":command_message(id, json!({
+        "type":"SetGitPushSshPermission","pushId":"push-ssh-permission",
+        "permissionId":"00000000-0000-4000-8000-00000000c006","allowed":true
+    })),"acks":[CommandAckMessage::accepted(id.into())]}),
+    );
     let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV:refuse-git-push-renewal";
     cases.push(
         json!({"name":"refuse-git-push-renewal","message":command_message(id, json!({
@@ -986,9 +1225,19 @@ fn secret_operations() -> Value {
         json!({"name":"renew-git-push-credential","message":command_message(id, json!({
         "type":"RenewGitPushCredential","pushId":"push-credential-renewal",
         "renewalId":"00000000-0000-4000-8000-00000000c004",
-        "repoUrl":"https://github.com/owner/repo","gitToken":sealed("git-token"),
+        "repoUrl":"https://github.com/owner/repo","verifiedOwner":github_owner("17"),"gitToken":sealed("git-token"),
         "authScheme":"github_token","credentialExpiresAt":null
     })),"acks":[CommandAckMessage::accepted(id.into())]}),
+    );
+    let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV:renew-gitlab-oauth-credential";
+    cases.push(
+        json!({"name":"renew-gitlab-oauth-credential","message":command_message(id, json!({
+        "type":"RenewGitPushCredential","pushId":"push-credential-renewal",
+        "renewalId":"00000000-0000-4000-8000-00000000c004",
+        "repoUrl":"https://gitlab.example/team/repo", "verifiedOwner":gitlab_owner(),
+        "authScheme":"gitlab_oauth", "gitToken":sealed_named("gitlab-user-write"),
+        "probeCredential":gitlab_probe_credential(), "credentialExpiresAt":null
+    })), "acks":[CommandAckMessage::accepted(id.into())]}),
     );
     let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV:mcp-oauth-refresh";
     let refresh = secret_vector("mcp-oauth-refresh");
@@ -1078,8 +1327,8 @@ fn spawn_message(command_id: &str, incarnation: &str) -> Value {
             "executionGeneration": 7,
             "adapterType": "codex",
             "config": {"model":"gpt-5.4","extraArgs":[],"env":{},"sealedEnv":{env["bind"]["label"].as_str().unwrap():env["envelope"]},"guardrailPolicy":{"commandPrefixes":[]},"inactivityIdleSecs":120,"autoCompactTokens":300000},
-            "gitConfig": {"repoUrl":"https://github.com/owner/repo", "authScheme": "github_token", "gitToken":git, "worktree":{"type":"Detached","parentBranch":"main"}},
-            "linkedRepos":[{"dirName":"linked", "repoUrl":"https://github.com/owner/linked", "authScheme": "github_token", "gitToken":git,"defaultBranch":"main"}],
+            "gitConfig": {"repoUrl":"https://github.com/owner/repo", "verifiedOwner":github_owner("17"), "authScheme": "github_token", "gitToken":git, "worktree":{"type":"Detached","parentBranch":"main"}},
+            "linkedRepos":[{"dirName":"linked", "repoUrl":"https://github.com/owner/linked", "verifiedOwner":github_owner("18"), "authScheme": "github_token", "gitToken":git,"defaultBranch":"main"}],
             "mcpConfig": {"mcpConfigRevision":8,"servers":direct_mcp_servers()},
             "projectSlug": "unc",
             "files": [{"path": "unc/wireframe/schema.json", "content": "{}"}],

@@ -134,6 +134,7 @@ describe("task.cancelValidation", () => {
     const database = await createTestDatabase();
     try {
       const scaffold = await scaffoldTask(database.db, {
+        freezeGitExecution: true,
         taskStatus: "planning",
         requirePlanApproval: true,
       });
@@ -272,7 +273,10 @@ describe("task.cancelValidation", () => {
   it("projects a cancelled Result round to unavailable standing without ending member review", async () => {
     const database = await createTestDatabase();
     try {
-      const scaffold = await scaffoldTask(database.db, { taskStatus: "running" });
+      const scaffold = await scaffoldTask(database.db, {
+        freezeGitExecution: true,
+        taskStatus: "running",
+      });
       await database.db
         .update(roles)
         .set({ isValidator: true })
@@ -391,6 +395,7 @@ describe("task.cancelValidation", () => {
     const database = await createTestDatabase();
     try {
       const scaffold = await scaffoldTask(database.db, {
+        freezeGitExecution: true,
         taskStatus: "planning",
         requirePlanApproval: true,
       });
@@ -414,6 +419,7 @@ describe("task.cancelValidation", () => {
     const database = await createTestDatabase();
     try {
       const scaffold = await scaffoldTask(database.db, {
+        freezeGitExecution: true,
         taskStatus: "planning",
         requirePlanApproval: true,
       });
@@ -448,10 +454,12 @@ describe("task.cancelValidation", () => {
     const database = await createTestDatabase();
     try {
       const scaffold = await scaffoldTask(database.db, {
+        freezeGitExecution: true,
         taskStatus: "planning",
         requirePlanApproval: true,
       });
       const foreign = await scaffoldTask(database.db, {
+        freezeGitExecution: true,
         taskStatus: "planning",
         requirePlanApproval: true,
       });
@@ -508,6 +516,7 @@ describe("task.cancelValidation", () => {
     const database = await createTestDatabase();
     try {
       const scaffold = await scaffoldTask(database.db, {
+        freezeGitExecution: true,
         taskStatus: "planning",
         requirePlanApproval: true,
       });

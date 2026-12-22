@@ -9,7 +9,9 @@ import {
   reachabilityFetch,
   subscribeOnline,
 } from "@/lib/server-reachability";
-import { useQueryClient } from "@tanstack/react-query";
+import { replaceEqualDeep, useQueryClient } from "@tanstack/react-query";
+import { getQueryKey } from "@trpc/react-query";
+import { settleObservedReads } from "@/lib/authoritative-read";
 import { errorText } from "@/lib/error-text";
 import { Check, FolderGit2, GitBranch, Plug, Server, UserPlus } from "lucide-react";
 import { useRouter } from "next/navigation";
@@ -21,6 +23,7 @@ import {
 import { RuntimeCreateForm, type CreatedRuntimePayload } from "@/components/runtime-create-form";
 import { RuntimeCreatedConnectPanel } from "@/components/runtime-created-connect-panel";
 import { OnboardingGit } from "@/components/onboarding-git";
+import { type ActionGuard } from "@/hooks/use-form-actions";
 import { Input } from "@/components/ui/input";
 import { SettingsLoading, SettingsRow, SettingsSection } from "@/components/ui/settings";
 import { Toaster } from "@/components/ui/sonner";
@@ -47,15 +50,31 @@ import { trpc } from "@/components/providers";
 import { cn } from "@/lib/utils";
 import type { inferRouterInputs, inferRouterOutputs } from "@trpc/server";
 import type { AppRouter } from "@/server/trpc/router";
-type RouterOutputs = inferRouterOutputs<AppRouter>;
-type RouterInputs = inferRouterInputs<AppRouter>;
 import {
   safeOnboardingRepositoryUrl,
   type OnboardingDraftPatch,
   type OnboardingStagedToken,
 } from "@/lib/onboarding";
+type RouterOutputs = inferRouterOutputs<AppRouter>;
+type RouterInputs = inferRouterInputs<AppRouter>;
 
 type Progress = NonNullable<RouterOutputs["bootstrap"]["status"]["progress"]>;
+type BootStatus = RouterOutputs["bootstrap"]["status"];
+
+/**
+ * Setup progress only moves forward, whichever read answers last: a status
+ * behind the cached progress revision keeps the cached one, and so does any
+ * progress once the page saw setup complete (`sawProgress` and none cached).
+ */
+function newestStatus(
+  cached: BootStatus | undefined,
+  next: BootStatus,
+  sawProgress: boolean,
+): BootStatus {
+  if (!cached || !next.progress) return next;
+  if (!cached.progress) return sawProgress ? cached : next;
+  return next.progress.revision < cached.progress.revision ? cached : next;
+}
 function projectRepository(
   progress: Progress,
   stagedToken: OnboardingStagedToken | null,
@@ -181,10 +200,23 @@ function OnboardingContent() {
   const session = authClient.useSession();
   const utils = trpc.useUtils();
   const queryClient = useQueryClient();
-  const boot = trpc.bootstrap.status.useQuery(undefined, { retry: false });
+  const progressRef = useRef<Progress | null>(null);
+  const boot = trpc.bootstrap.status.useQuery(undefined, {
+    retry: false,
+    // Every answer lands through here, a refresh's as well as a direct read's:
+    // an older status never replaces the progress this page already shows.
+    structuralSharing: (cached, next) =>
+      replaceEqualDeep(
+        cached,
+        newestStatus(
+          cached as BootStatus | undefined,
+          next as BootStatus,
+          progressRef.current !== null,
+        ),
+      ),
+  });
   const { mutateAsync: saveProgress } = trpc.bootstrap.save.useMutation();
   const replaceMutation = trpc.bootstrap.replaceOnboardingRuntime.useMutation();
-  const progressRef = useRef<Progress | null>(null);
   const progress = boot.data?.progress ?? null;
   const [externalRevision, setExternalRevision] = useState(0);
   const externalRevisionRef = useRef(0);
@@ -250,6 +282,40 @@ function OnboardingContent() {
   const refresh = useCallback(async () => {
     await utils.bootstrap.status.invalidate();
   }, [utils]);
+  /**
+   * Publishes a status read straight from the server unless newer progress is
+   * already known: a progress row older than the one rendered or written, or
+   * any progress once setup completed, is dropped. A status read of the page
+   * still out is newer (the request link queues it behind this one), so it is
+   * waited for rather than cancelled. Resolves to whether it was published.
+   */
+  const publishStatus = useCallback(
+    async (status: BootStatus) => {
+      const newer = () => {
+        if (!status.progress) return true;
+        const cached = utils.bootstrap.status.getData();
+        if (cached && !cached.progress) return false;
+        const known = Math.max(progressRef.current?.revision ?? 0, cached?.progress?.revision ?? 0);
+        return status.progress.revision >= known;
+      };
+      if (!newer()) return false;
+      await settleObservedReads({
+        queryClient,
+        queryKey: getQueryKey(trpc.bootstrap.status, undefined, "query"),
+        join: () => utils.bootstrap.status.fetch(undefined, { staleTime: 0 }),
+      });
+      if (!newer()) return false;
+      utils.bootstrap.status.setData(undefined, status);
+      return true;
+    },
+    [utils, queryClient],
+  );
+  /** Settles an unconfirmed Project create from a fresh status read; rejects when the read fails. */
+  const reconcile = useCallback(async () => {
+    const status = await utils.client.bootstrap.status.query();
+    if (!(await publishStatus(status))) return "superseded" as const;
+    return status.progress ? ("unfinished" as const) : ("completed" as const);
+  }, [utils, publishStatus]);
   useEffect(() => {
     const unsubscribe = browserServerReachability()?.subscribe((reachable) => {
       if (!reachable) void refresh();
@@ -264,7 +330,7 @@ function OnboardingContent() {
       authClient.$store.notify("$sessionSignal");
       void refresh();
       void utils.directory.listAccountIntegrations.invalidate();
-      void utils.project.repositoryCoverage.invalidate();
+      void utils.projectRemotes.coverage.invalidate();
     });
     return () => {
       unsubscribe?.();
@@ -273,17 +339,25 @@ function OnboardingContent() {
     };
   }, [refresh, utils, queryClient]);
   const save = useCallback(
-    (values: Omit<RouterInputs["bootstrap"]["save"], "revision">, composedRevision?: number) => {
+    (
+      values: Omit<RouterInputs["bootstrap"]["save"], "revision">,
+      fence?: { composedRevision: number; step: "git" | "project" },
+      exactRevision?: number,
+      guard?: ActionGuard,
+    ) => {
+      const fenced = fence !== undefined || exactRevision !== undefined || guard !== undefined;
       const operation = queue.current
         .catch(() => undefined)
         .then(async () => {
-          if (!progressRef.current) throw new Error("Setup is no longer in progress");
-          // A refresh can reach the query cache before the render that remounts
-          // the Git form. Local queued saves may advance the revision; external
-          // advances fence out all drafts composed against an earlier revision.
-          if (composedRevision !== undefined) {
+          /** Whether the write may still be sent, from what this tab knows now. */
+          const admitted = () => {
+            if (!progressRef.current) throw new Error("Setup is no longer in progress");
+            if (!fenced) return true;
+            // A refresh can reach the query cache before the render that remounts
+            // the step's form. Local queued saves may advance the revision; external
+            // advances fence out all drafts composed against an earlier revision.
             const observed = utils.bootstrap.status.getData();
-            if (observed && !observed.progress) return undefined;
+            if (observed && !observed.progress) return false;
             if (observed?.progress && observed.progress.revision > progressRef.current.revision) {
               externalRevisionRef.current = observed.progress.revision;
               progressRef.current = observed.progress;
@@ -300,11 +374,21 @@ function OnboardingContent() {
               );
             }
             if (
-              composedRevision < externalRevisionRef.current ||
-              progressRef.current.step !== "git"
+              fence &&
+              (fence.composedRevision < externalRevisionRef.current ||
+                progressRef.current.step !== fence.step)
             )
-              return undefined;
-          }
+              return false;
+            // A transition bound to the revision its own flush saved: any write
+            // since, local or external, refuses it rather than moving newer progress.
+            if (exactRevision !== undefined && progressRef.current.revision !== exactRevision)
+              return false;
+            return true;
+          };
+          if (!admitted()) return undefined;
+          // A queued action may have ended while it waited.
+          if (guard && !guard.current()) return undefined;
+          if (!progressRef.current) throw new Error("Setup is no longer in progress");
           if (
             (!values.draft ||
               JSON.stringify({ ...progressRef.current.draft, ...values.draft }) ===
@@ -321,8 +405,7 @@ function OnboardingContent() {
             ...values,
             revision: progressRef.current.revision,
           });
-          const observed =
-            composedRevision === undefined ? undefined : utils.bootstrap.status.getData();
+          const observed = fenced ? utils.bootstrap.status.getData() : undefined;
           if (observed && (!observed.progress || observed.progress.revision > result.revision))
             return undefined;
           if (progressRef.current.revision > result.revision) return undefined;
@@ -338,16 +421,37 @@ function OnboardingContent() {
     },
     [saveProgress, utils],
   );
+  /** Resolves to the revision the Git step's write saved, or null when it was refused. */
   const saveGit = useCallback(
-    async (values: Omit<RouterInputs["bootstrap"]["save"], "revision">, composedRevision: number) =>
-      (await save(values, composedRevision)) !== undefined,
+    async (
+      values: Omit<RouterInputs["bootstrap"]["save"], "revision">,
+      composedRevision: number,
+      exactRevision?: number,
+      guard?: ActionGuard,
+    ) =>
+      (await save(values, { composedRevision, step: "git" }, exactRevision, guard))?.revision ??
+      null,
     [save],
   );
+  /** Resolves to the revision the Project step's draft saved, or null when it was refused. */
   const saveDraft = useCallback(
-    async (draft: OnboardingDraftPatch) => {
-      await save({ draft });
-    },
+    async (draft: OnboardingDraftPatch, composedRevision: number, guard?: ActionGuard) =>
+      (await save({ draft }, { composedRevision, step: "project" }, undefined, guard))?.revision ??
+      null,
     [save],
+  );
+  /** Leaves the Project step, only from the progress the Project form's own flush saved. */
+  const backFromProject = useCallback(
+    (step: "git" | "connect" | "runtime", revision: number) => {
+      void save({ step }, undefined, revision)
+        .then((saved) => {
+          if (saved === undefined) void refresh();
+        })
+        .catch((e: Error) => {
+          setError(e);
+        });
+    },
+    [save, refresh],
   );
   const go = useCallback(
     (step: "git" | "project" | "connect" | "runtime") => {
@@ -406,6 +510,16 @@ function OnboardingContent() {
       clearTimeout(t);
     };
   }, [progress?.step, progress?.runtimeId, runtimeConnected, go]);
+  // A tab returned to after another one moved setup on reads where it stands.
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void refresh();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [refresh]);
   async function submitRegister() {
     const orgSlug = accountSlugFieldSchema().safeParse(normalizeAccountSlug(orgValue));
     if (collectOrganization && !orgSlug.success) {
@@ -795,6 +909,7 @@ function OnboardingContent() {
                     <Suspense fallback={<SettingsLoading />}>
                       <OnboardingGit
                         key={externalRevision}
+                        saved={{ draft: progress.draft, sources: progress.sources }}
                         accountId={progress.accountId}
                         sources={progress.sources}
                         initialDraft={progress.draft}
@@ -822,17 +937,31 @@ function OnboardingContent() {
                       repository={projectRepository(progress, stagedToken)}
                       onboarding={{
                         initialDraft: progress.draft,
-                        revision: () => getRevision(),
+                        // The form reads this at mount, before the progress effect runs.
+                        revision: () =>
+                          Math.max(progressRef.current?.revision ?? 0, progress.revision),
                         saveDraft,
                         refresh,
-                        onBack: () => {
-                          go("git");
+                        reconcile,
+                        onBack: (revision) => {
+                          backFromProject("git", revision);
+                        },
+                        // A runtime is connected on its own step, or set up again when it was skipped.
+                        onConnectRuntime: (revision) => {
+                          backFromProject(progress.runtimeId ? "connect" : "runtime", revision);
                         },
                       }}
                       cancelLabel="Skip"
-                      onCancel={() => {
-                        void save({ complete: true })
-                          .then(() => {
+                      onCancel={(skippedAt) => {
+                        void save(
+                          { complete: true },
+                          { composedRevision: skippedAt, step: "project" },
+                        )
+                          .then((saved) => {
+                            if (saved === undefined) {
+                              void refresh();
+                              return;
+                            }
                             // No project means no manager chat: open the org's Projects settings.
                             const accountId = progressRef.current?.accountId;
                             const account = orgs.data?.find((a) => a.id === accountId);

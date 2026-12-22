@@ -1,14 +1,78 @@
 import type { AppDb } from "@/server/db/client";
-import { prepareForgeRuntimeProvider } from "@/server/git/provider";
+import { createRemoteProvider, createRemoteReplyProvider } from "@/server/git/remote-credentials";
+import { CoverageChangedError } from "@/server/git/coverage-changed-error";
+import { RoutingRefusal } from "../routing/settlement-errors";
 import type { ForgeOperationOptions, ForgeRuntimeProvider } from "@/server/git/provider-types";
-import type { ForgeFrozenAuthority } from "./contracts";
+import type { ForgeRoutingAuthority } from "./contracts";
+import type { ForgeRoutingClientFactory } from "./client";
+import { forgeRemoteRef, revalidateForgeRemoteAuthority } from "./remote-authority";
 
 export type ForgeClientFactory = (
   db: AppDb,
-  frozen: ForgeFrozenAuthority,
+  frozen: ForgeRoutingAuthority,
   options?: ForgeOperationOptions & { projectId?: string },
 ) => ForgeRuntimeProvider | Promise<ForgeRuntimeProvider>;
-export const defaultForgeClientFactory: ForgeClientFactory = prepareForgeRuntimeProvider;
+export const defaultForgeClientFactory: ForgeClientFactory = (db, frozen, options) => {
+  if (!("mode" in frozen)) throw new CoverageChangedError();
+  if (!options?.dispatchLease || options.projectId !== frozen.anchor.projectId)
+    throw new CoverageChangedError();
+  return createRemoteReplyProvider(db, frozen.anchor, options);
+};
+
+/** Explicit inbound adapter. Unsupported remote reads never borrow scalar credentials. */
+export const createForgeRoutingRuntimeClient: ForgeRoutingClientFactory = async (
+  db,
+  frozen,
+  options,
+) => {
+  if (!("mode" in frozen)) throw new RoutingRefusal("connection_changed");
+  try {
+    const ref = forgeRemoteRef(frozen);
+    if (
+      (options?.projectId !== undefined && options.projectId !== ref.projectId) ||
+      !(await revalidateForgeRemoteAuthority(db, frozen, { activation: "epoch" }))
+    )
+      throw new CoverageChangedError();
+    const remote = await createRemoteProvider(db, ref, frozen.anchor, {
+      ...options,
+      branchIndependent: true,
+    });
+    const bound = async <T>(run: () => Promise<T>): Promise<T> => {
+      try {
+        if (!(await revalidateForgeRemoteAuthority(db, frozen, { activation: "epoch" })))
+          throw new CoverageChangedError();
+        const result = await run();
+        if (!(await revalidateForgeRemoteAuthority(db, frozen, { activation: "epoch" })))
+          throw new CoverageChangedError();
+        return result;
+      } catch (error) {
+        if (error instanceof CoverageChangedError) throw new RoutingRefusal("connection_changed");
+        throw error;
+      }
+    };
+    return {
+      getCommentTarget: (input) => bound(() => remote.getCommentTarget(input)),
+      getPullRequestTarget: (input) => bound(() => remote.getPullRequestTarget(input)),
+      listOpenPullRequestsByHead: (input) => bound(() => remote.listOpenPullRequestsByHead(input)),
+      getCollaboratorPermission: (input) =>
+        bound(() => {
+          if (input.expectedRepositoryId !== frozen.repository.id)
+            throw new RoutingRefusal("repository_identity_mismatch");
+          return remote.getCollaboratorPermission(input);
+        }),
+      getMemberAccessLevel: (input) =>
+        bound(() => {
+          if (input.expectedRepositoryId !== frozen.repository.id)
+            throw new RoutingRefusal("repository_identity_mismatch");
+          return remote.getMemberAccessLevel(input);
+        }),
+      resolveTagCommit: (input) => bound(() => remote.resolveTagCommit(input)),
+    };
+  } catch (error) {
+    if (error instanceof CoverageChangedError) throw new RoutingRefusal("connection_changed");
+    throw error;
+  }
+};
 
 /** A local refusal cannot claim contact; the witness fires at the client call boundary. */
 export function withForgeContactWitness(

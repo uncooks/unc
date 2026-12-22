@@ -1,3 +1,4 @@
+import { executionGitRepository } from "@/server/git/verified-repository-owner";
 import type { ReportedProcessIdentity } from "@/server/runtime/runtime-processing-failure-contract";
 // Durable owner for the terminal teardown intents one transition cannot carry.
 //
@@ -135,6 +136,7 @@ export async function backfillTerminalTeardownEffects(
         state: agents.state,
         pid: agents.pid,
         worktreePath: agents.worktreePath,
+        executionRepo: agents.executionRepo,
         runtimeId: agents.runtimeId,
         executionGeneration: agents.executionGeneration,
         spawnIncarnationId: agents.turnIncarnationId,
@@ -224,6 +226,7 @@ export async function backfillTerminalTeardownEffects(
         runtimeId === null ||
         spawnIncarnationId === null
       ) {
+        const repository = executionGitRepository(owner.executionRepo);
         return {
           kind: "worktree_cleanup",
           target: String(owner.id),
@@ -232,6 +235,7 @@ export async function backfillTerminalTeardownEffects(
             runtimeId: owner.runtimeId,
             executionGeneration: owner.executionGeneration,
             spawnIncarnationId: owner.spawnIncarnationId,
+            ...(repository === null ? {} : { repository }),
           },
         };
       }

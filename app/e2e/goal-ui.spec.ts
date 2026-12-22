@@ -1,6 +1,5 @@
 import { gitLabWebhookRegistrationRequests } from "./helpers/gitlab-webhooks";
 import { fakeGitLabRuntimeResults } from "./helpers/fake-gitlab-runtime";
-import { sealForAccount } from "./helpers/sealed-secrets";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { test, expect, type Page } from "@playwright/test";
@@ -150,20 +149,17 @@ test.describe("Goals B5 — goal UI", () => {
       capabilities: [],
       results: { ProviderOp: fakeGitLabRuntimeResults(fakeGitLab) },
     });
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.e2e.seedRepositoryProject.mutate({
       accountId: seed.organizationId,
       slug: `goalui-${unique}`,
-      repoUrl: fakeGitLab.repoUrl,
-      defaultBranch: "master",
-      gitProvider: "gitlab",
-      gitToken: await sealForAccount(
-        client,
-        seed.organizationId,
-        "loopback-fixture-token",
-        fakeGitLab.repoUrl,
-      ),
+      repo: {
+        repoUrl: fakeGitLab.repoUrl,
+        defaultBranch: "master",
+        gitProvider: "gitlab",
+        forgeRepoId: "1",
+        gitToken: "loopback-fixture-token",
+      },
     });
-    if (!project) throw new Error("Failed to create project");
     projectId = project.id;
 
     const coordinator = await client.role.create.mutate({
@@ -204,14 +200,13 @@ test.describe("Goals B5 — goal UI", () => {
 
     // A repo-less goal still presents operational progress and child state,
     // but must not imply that a Git base branch exists or can be amended.
-    const repoLessProject = await client.project.createForAccount.mutate({
+    const repoLessProject = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `goalui-repoless-${uniqueSuffix()}`,
     });
-    if (!repoLessProject) throw new Error("Failed to create repo-less project");
     const repoLessGoal = await client.e2e.seedGoalWithChildren.mutate({
       projectId: repoLessProject.id,
-      childStatuses: ["running", "completed"],
+      childStatuses: [],
       progressPct: 67,
       progressNote: "Coordinating work without a source repository",
       baseBranch: null,
@@ -674,16 +669,15 @@ test.describe("Goals B5 — goal UI", () => {
     const origin = projectBaseURL();
     await loginViaApi(page, { email: seed.email, password: seed.password });
 
-    const hub = await client.project.createForAccount.mutate({
+    const hub = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `collab-hub-${uniqueSuffix()}`,
     });
-    const linked = await client.project.createForAccount.mutate({
+    const linked = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       // A long, valid slug, for the narrow-row checks below.
       slug: `product-platform-release-automation-service-${uniqueSuffix()}`,
     });
-    if (!hub || !linked) throw new Error("Failed to create collab projects");
     const seeded = await client.e2e.seedCollabWithLinkedChildren.mutate({
       projectId: hub.id,
       targetProjectId: linked.id,
@@ -987,14 +981,104 @@ test.describe("Goals B5 — goal UI", () => {
     );
   });
 
+  test("Quick Create waits for the current default without losing the brief", async ({ page }) => {
+    await loginViaApi(page, { email: seed.email, password: seed.password });
+    const project = await client.projectRemotes.createForAccount.mutate({
+      accountId: seed.organizationId,
+      slug: "defaults-" + uniqueSuffix(),
+    });
+    const id = project.id;
+    const role = await client.role.create.mutate({
+      projectId: id,
+      name: "Lead",
+      description: "Lead",
+      systemPrompt: "Coordinate",
+      agent: { type: "claude", model: "sonnet" },
+    });
+    if (!role) throw new Error("Missing role");
+    await client.workflow.create.mutate({
+      projectId: id,
+      name: "Standard",
+      coordinatorRoleId: role.id,
+    });
+    await client.e2e.seedGithubAppInstallation.mutate({
+      accountId: seed.organizationId,
+      installationId: 7131,
+      targetLogin: "switch",
+      targetType: "Organization",
+      repositorySelection: "selected",
+      repositories: ["switch/first", "switch/third"],
+      state: "active",
+      pushReady: true,
+    });
+    const change = (name: string, forgeRepoId: string) =>
+      client.e2e.historicalBranchFixture.mutate({
+        kind: "sibling-default",
+        projectId: id,
+        repoUrl: "https://github.com/switch/" + name,
+        forgeRepoId,
+      });
+    await change("first", "1");
+    expect((await client.project.get.query({ id })).connection?.ready).toBe(true);
+    await gotoResolved(page, projectBaseURL() + "/api/go/project/" + id);
+    await suppressToastPointerEvents(page);
+    await openQuickCreate(page, id);
+    const code = page.getByTestId("quick-create-deliverable-code");
+    await code.click();
+    const editor = page.locator('[contenteditable="true"]').last();
+    await editor.fill("preserved through refresh");
+    const create = page.getByRole("button", { name: "Create", exact: true });
+    await expect(create).toBeEnabled();
+    const arrived = Promise.withResolvers<undefined>();
+    const release = Promise.withResolvers<undefined>();
+    let submits = 0;
+    page.on("request", (r) => {
+      if (r.url().includes("task.createQuick")) submits++;
+    });
+    await page.route("**/api/trpc/**", async (route) => {
+      const path = decodeURIComponent(route.request().url().split("?")[0] ?? "");
+      if (path.split("/").at(-1)?.split(",").includes("project.get")) {
+        arrived.resolve(undefined);
+        await release.promise;
+      }
+      await route.continue();
+    });
+    try {
+      await change("second", "3");
+      await arrived.promise;
+      await expect(create).toBeDisabled();
+      await create.evaluate((button) => {
+        if (button instanceof HTMLButtonElement) button.click();
+      });
+      await editor.press("Control+Enter");
+      const answer = page.getByTestId("quick-create-deliverable-answer");
+      await answer.click();
+      await expect(create).toBeEnabled();
+      await code.click();
+      await expect(create).toBeDisabled();
+    } finally {
+      release.resolve(undefined);
+    }
+    const reason = (await client.project.get.query({ id })).connection?.problems[0]?.message;
+    if (!reason) throw new Error("Missing blocked reason");
+    await expect(page.getByTestId("quick-create-code-blocked")).toHaveText([reason, reason]);
+    await expect(code).toHaveCount(0);
+    await change("third", "2");
+    await expect(code).toHaveAttribute("aria-pressed", "true");
+    await expect(create).toBeEnabled();
+    await expect(editor).toContainText("preserved through refresh");
+    expect(submits).toBe(0);
+  });
+
   test("collab setup: one Subtasks row per project, each restricting only its own workflows", async ({
     page,
+    browser,
   }) => {
     const origin = projectBaseURL();
     await loginViaApi(page, { email: seed.email, password: seed.password });
     const [hub, linked] = await Promise.all(
       ["setup-hub", "setup-linked"].map((prefix) =>
-        client.project.createForAccount.mutate({
+        client.projectRemotes.createForAccount.mutate({
           accountId: seed.organizationId,
           slug: `${prefix}-${uniqueSuffix()}`,
         }),
@@ -1025,9 +1109,36 @@ test.describe("Goals B5 — goal UI", () => {
       );
     };
     const [collabWorkflow] = await workflowsIn(hub.id, ["Setup-Collab"], true);
-    const [, dropWorkflow] = await workflowsIn(hub.id, ["Hub-Keep", "Hub-Drop"]);
-    await workflowsIn(linked.id, ["Linked-Only"]);
-    if (!collabWorkflow || !dropWorkflow) throw new Error("Workflow fixtures missing");
+    const [keepWorkflow, dropWorkflow] = await workflowsIn(hub.id, ["Hub-Keep", "Hub-Drop"]);
+    const [standard, unused] = await workflowsIn(linked.id, ["Linked-Only", "Linked-Second"]);
+    if (!standard || !unused) throw new Error("Missing standard workflow");
+    const linkedGoal = await client.workflow.create.mutate({
+      projectId: linked.id,
+      name: "Linked-Goal",
+      coordinatorRoleId: standard.coordinatorRoleId,
+      isGoalWorkflow: true,
+    });
+    if (!linkedGoal) throw new Error("Missing Goal");
+    const task = await client.task.create.mutate({
+      projectId: linked.id,
+      workflowId: standard.id,
+      title: "Remote history",
+      deliverable: "answer",
+      slug: "history",
+      content: "History",
+      requirePlanApproval: false,
+    });
+    const pinned = await client.e2e.historicalBranchFixture.mutate({
+      kind: "pin",
+      projectId: linked.id,
+      taskId: task.id,
+      repoUrl: "https://github.com/linked/demo",
+      gitProvider: "github",
+      forgeRepoId: "801",
+    });
+    if (!pinned.remoteId) throw new Error("Missing remote");
+    if (!collabWorkflow || !keepWorkflow || !dropWorkflow)
+      throw new Error("Workflow fixtures missing");
     const collab = await client.task.createQuick.mutate({
       projectId: hub.id,
       workflowId: collabWorkflow.id,
@@ -1035,13 +1146,120 @@ test.describe("Goals B5 — goal UI", () => {
       requirePlanApproval: false,
     });
 
+    const goalKey = linkedGoal.id + ":" + linkedGoal.coordinatorRoleId;
+    const marker = { type: "claude" as const, model: "sonnet" };
+    await client.task.setWorkerAgentOverrides.mutate({
+      projectId: hub.id,
+      taskId: collab.id,
+      childPolicyKind: "collab",
+      expected: {},
+      overrides: { [goalKey]: marker },
+    });
+    await client.e2e.historicalBranchFixture.mutate({
+      kind: "retire",
+      projectId: linked.id,
+      remoteId: pinned.remoteId,
+    });
+    const membership = Promise.withResolvers<undefined>();
+    const arrived = Promise.withResolvers<undefined>();
+    await page.route("**/api/trpc/**", async (route) => {
+      const url = decodeURIComponent(route.request().url());
+      if (url.includes("workflow.list") && url.includes(linked.id)) {
+        arrived.resolve(undefined);
+        await membership.promise;
+      }
+      await route.continue();
+    });
     await gotoResolved(page, `${origin}/api/go/task/${collab.id}`);
     await suppressToastPointerEvents(page);
     const own = page.getByTestId("task-setup-child-workflows-trigger");
+    const linkedTrigger = page.getByTestId(`task-setup-child-workflows-trigger-${linked.slug}`);
+    await arrived.promise;
+    await expect(page.getByText(`Subtasks · ${linked.slug}`)).toBeVisible();
+    await expect(linkedTrigger).toHaveCount(0);
+    membership.resolve(undefined);
     await expect(own).toBeVisible({ timeout: UI_TIMEOUT });
-    await expect(
-      page.getByTestId(`task-setup-child-workflows-trigger-${linked.slug}`),
-    ).toBeVisible();
+    await expect(linkedTrigger).toContainText("0 of 2");
+    await linkedTrigger.click();
+    const choice = page.getByTestId("child-workflow-check-Linked-Only");
+    await expect(choice).not.toBeChecked();
+    await expect(page.getByTestId("child-workflow-check-Linked-Goal")).toHaveCount(0);
+    for (const checked of [true, false]) {
+      const saved = page.waitForResponse((r) => r.url().includes("task.setWorkerAgentOverrides"));
+      await choice.click();
+      const response = await saved;
+      expect(response.ok()).toBe(true);
+      const body = JSON.stringify(response.request().postDataJSON());
+      expect(body).toContain('"staysRestricted":true');
+      expect(body).not.toContain("wasUnrestricted");
+      const snapshot = await client.task.taskMetaSlice.query({
+        projectId: hub.id,
+        taskId: collab.id,
+      });
+      const map = snapshot.task.workerAgentOverrides ?? {};
+      expect(map[goalKey]).toEqual(marker);
+      expect(Object.keys(map)).toHaveLength(checked ? 2 : 1);
+      await expect(choice).toBeChecked({ checked });
+    }
+    // Keep the warm picker open. A second page has no cached choices when
+    // the same reattachment arrives, and its first no-Git reply is held.
+    // Share authentication, not persisted queries: a hydrated list could
+    // batch the initial child lookup with the very read used as a barrier.
+    const cold = await browser.newPage({
+      storageState: { cookies: await page.context().cookies(), origins: [] },
+    });
+    const subscribed = Promise.withResolvers<undefined>();
+    cold.on("websocket", (socket) => {
+      if (new URL(socket.url()).pathname === "/ws/user")
+        socket.on("framereceived", ({ payload }) => {
+          if (payload.toString().includes("noticesChanged")) subscribed.resolve(undefined);
+        });
+    });
+    const computed = Promise.withResolvers<undefined>();
+    const release = Promise.withResolvers<undefined>();
+    let reads = 0;
+    await cold.route("**/api/trpc/**", async (route) => {
+      const url = decodeURIComponent(route.request().url());
+      if (url.includes("workflow.childConfigs") && url.includes(linked.id) && ++reads === 1) {
+        const response = await route.fetch();
+        expect(await response.text()).toContain("Linked-Only");
+        computed.resolve(undefined);
+        await release.promise;
+        return route.fulfill({ response });
+      }
+      await route.continue();
+    });
+    try {
+      await gotoResolved(cold, `${origin}/api/go/task/${collab.id}`);
+      await computed.promise;
+      await subscribed.promise;
+      const flush = cold.waitForRequest((r) => r.url().includes("project.list"));
+      await client.e2e.historicalBranchFixture.mutate({
+        kind: "sibling-default",
+        projectId: linked.id,
+        repoUrl: "https://github.com/linked/demo",
+        forgeRepoId: "801",
+      });
+      await flush;
+      release.resolve(undefined);
+      const restored = cold.getByTestId(`task-setup-child-workflows-trigger-${linked.slug}`);
+      await expect(restored).toContainText("1 of 3");
+      await restored.click();
+      await expect(cold.getByTestId("child-workflow-check-Linked-Goal")).toBeChecked();
+      expect(reads).toBeGreaterThanOrEqual(2);
+    } finally {
+      release.resolve(undefined);
+      await cold.close();
+    }
+    await expect(page.getByTestId("child-workflow-check-Linked-Goal")).toBeChecked();
+    await expect(linkedTrigger).toContainText("1 of 3");
+    await page.keyboard.press("Escape");
+    await client.workflow.delete.mutate({ projectId: linked.id, id: unused.id });
+    await expect(linkedTrigger).toContainText("1 of 2");
+    await linkedTrigger.click();
+    await expect(page.getByTestId("child-workflow-check-Linked-Goal")).toBeChecked();
+    await expect(page.getByTestId("child-workflow-check-Linked-Second")).toHaveCount(0);
+    await page.keyboard.press("Escape");
     await expect(page.getByText(`Subtasks · ${linked.slug}`)).toBeVisible();
     await own.click();
     // The linked group's popover stays mounted (effort selects), hidden.
@@ -1056,7 +1274,8 @@ test.describe("Goals B5 — goal UI", () => {
           });
           const keys = Object.keys(snap.task.workerAgentOverrides ?? {});
           return {
-            restricted: keys.length > 0,
+            restricted:
+              keys.includes(goalKey) && keys.some((key) => key.startsWith(keepWorkflow.id + ":")),
             drops: keys.some((key) => key.startsWith(`${dropWorkflow.id}:`)),
           };
         },

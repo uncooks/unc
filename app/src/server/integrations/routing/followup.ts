@@ -1,3 +1,4 @@
+import { lockRemoteRouting, matchesFrozenForgeCandidate } from "../forge/remote-routing";
 import { readWakeBot, readWakeBotPrincipal } from "./wake-bots";
 import { projectLoopRevisions, tasks, projects, taskStates } from "@/server/db/schema";
 import {
@@ -20,6 +21,7 @@ import type { SystemInputSender } from "@/server/engine/system-input-payload";
 import type { RoutingSourceAuthorization } from "./source-channel";
 import {
   insertIntegrationInput,
+  integrationInputIdentity,
   type IntegrationAdmission,
   type IntegrationAttachmentNotices,
 } from "./mailbox";
@@ -35,6 +37,7 @@ export async function* readFollowUpCandidates(
   createPlan?: import("./processor").RoutingPlan,
 ) {
   for (const candidate of followUpCandidatesBeforeCreate(delivery, createPlan)) {
+    if (!matchesFrozenForgeCandidate(inbox, candidate)) continue;
     const [revision] = await db
       .select()
       .from(projectLoopRevisions)
@@ -62,6 +65,8 @@ export async function deliverIntegrationFollowUp(
     displayBody: string;
     sender: SystemInputSender;
     origin: IntegrationAdmission["origin"];
+    replacesScalarRequeue?: boolean;
+    replacementSlot?: IntegrationAdmission["replacementSlot"];
     createdAt?: Date;
     attachmentNotices?: IntegrationAttachmentNotices;
   },
@@ -76,7 +81,8 @@ export async function deliverIntegrationFollowUp(
   return insertIntegrationInput(tx, {
     sourceAuthorization: input.sourceAuthorization,
     taskId: input.task.id,
-    deliveryId: input.delivery.id,
+    replacementSlot: input.replacementSlot,
+    ...integrationInputIdentity(input.origin.inbox, input.delivery, input.replacesScalarRequeue),
     payload: input.payload,
     displayBody: input.displayBody,
     sender: input.sender,
@@ -123,10 +129,12 @@ export async function routeFollowUpLoops(
       !(await db.transaction((tx) => readWakeBot(tx, candidate.projectId, context.inbox)))
     )
       continue;
-    const resolved = await db.transaction(
-      async (tx) =>
-        (await eventType.resolveFollowUpOwner?.(tx, context.inbox, config.ownerResolver)) ?? null,
-    );
+    const resolved = await db.transaction(async (tx) => {
+      await lockRemoteRouting(tx, context.inbox);
+      return (
+        (await eventType.resolveFollowUpOwner?.(tx, context.inbox, config.ownerResolver)) ?? null
+      );
+    });
     if (!resolved) continue;
     if ("refused" in resolved) throw new RoutingRefusal(resolved.refused);
     const [owner] = await db

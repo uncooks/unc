@@ -694,11 +694,26 @@ export async function publishTaskEntitySources(
   if (commit !== undefined) await boundary.settle(Promise.resolve(commit), taskIds);
 }
 
-export async function publishProjectListChanged(db: AppDb, accountId: string): Promise<void> {
+export async function publishProjectListChanged(
+  db: AppDb,
+  accountId: string,
+  deletingProjectId?: string,
+): Promise<void> {
   try {
     await publishUserSignal(db, accountId, { type: "projectListChanged" });
   } catch (err) {
     console.error("[user-signals] publishProjectListChanged failed:", err);
+  }
+
+  if (!deletingProjectId) return;
+  try {
+    await publishUserSignal(db, accountId, {
+      type: "projectDeletionChanged",
+      accountId,
+      projectId: deletingProjectId,
+    });
+  } catch (err) {
+    console.error("[user-signals] publishProjectDeletionChanged failed:", err);
   }
 }
 
@@ -952,18 +967,26 @@ export function publishPromptRuleChanged(db: AppDb, projectId: string): Promise<
 }
 
 /** Publish after the project owner transaction commits. */
-export async function publishProjectChanged(db: AppDb, projectId: string): Promise<void> {
+export async function publishProjectChanged(
+  db: AppDb,
+  projectId: string,
+  repositoryConflict?: true,
+): Promise<void> {
   if (
     deferPublication(`project changed ${projectId}`, (root) =>
-      publishProjectChangedNow(root, projectId),
+      publishProjectChangedNow(root, projectId, repositoryConflict),
     )
   )
     return;
   if (!("$client" in db)) return;
-  return publishProjectChangedNow(db, projectId);
+  return publishProjectChangedNow(db, projectId, repositoryConflict);
 }
 
-async function publishProjectChangedNow(db: AppDb, projectId: string): Promise<void> {
+async function publishProjectChangedNow(
+  db: AppDb,
+  projectId: string,
+  repositoryConflict?: true,
+): Promise<void> {
   if (!hasAnyUserSubscribers()) return;
   try {
     const [project] = await db
@@ -973,6 +996,7 @@ async function publishProjectChangedNow(db: AppDb, projectId: string): Promise<v
       .limit(1);
     if (project) {
       await publishUserSignal(db, project.accountId, {
+        ...(repositoryConflict ? { repositoryConflict } : {}),
         type: "projectChanged",
         projectId,
         slug: project.slug,

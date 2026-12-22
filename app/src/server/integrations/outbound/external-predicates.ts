@@ -19,12 +19,8 @@ function outboxCauseSelection(intent: "send" | "current") {
   const provider = sql<string>`(${destination}->>'provider')`;
   const connection = sql<string>`(${destination}->'connection'->>'connectionKey')`;
   const coordinates = sql`(${destination}->'coordinates')`;
-  const mutation = sql`CASE integration_outbox.op
-    WHEN 'update' THEN 'updateComment' WHEN 'delete' THEN 'deleteComment'
-    WHEN 'reaction' THEN CASE WHEN integration_outbox.payload->>'remove' = 'true' THEN 'removeReaction' ELSE 'addReaction' END
-    ELSE 'postComment' END`;
   const sendOperations = sql`CASE WHEN ${provider} = 'outgoing_webhook' THEN ARRAY['POST']
-    WHEN ${provider} IN ('github','gitlab') THEN ARRAY['getCommentTarget','getPostingIdentity',${mutation}]
+    WHEN ${provider} IN ('github','gitlab') THEN ARRAY['getCommentTarget','getPostingIdentity','postComment']
     WHEN ${provider} = 'slack' THEN CASE integration_outbox.op
       WHEN 'upload' THEN ARRAY['files.getUploadURLExternal','files.upload','files.completeUploadExternal']
       WHEN 'status' THEN ARRAY['chat.update','assistant.threads.setStatus']
@@ -43,11 +39,13 @@ function outboxCauseSelection(intent: "send" | "current") {
       ELSE 'integration:' || regexp_replace(${connection}, '^destination:', '') END`,
     credentialKey: sql`CASE WHEN ${provider} = 'slack' THEN 'slack:' || ${connection}
       WHEN ${provider} = 'outgoing_webhook' THEN 'none'
-      WHEN ${coordinates}->'authority'->'config'->>'via' = 'pat' THEN 'pat:' || (${coordinates}->'authority'->>'secretId')
-      ELSE CASE WHEN ${provider} = 'github' THEN 'app:' ELSE 'gitlab_bot:' END || (${coordinates}->'authority'->'config'->>'integrationId') END`,
+      WHEN integration_outbox.op='identity_prompt' AND ${coordinates}#>>'{authority,mode}'='remote'
+        THEN ${coordinates}#>>'{prompt,credentialKey}'
+      ELSE NULL END`,
     workKind: sql`outbox_op.work_kind`,
   };
   const reconcileOperations = sql`CASE WHEN ${provider} = 'outgoing_webhook' THEN ARRAY['POST']
+    WHEN ${provider} IN ('github','gitlab') AND integration_outbox.op='identity_prompt' AND ${coordinates}->'prompt' IS NOT NULL THEN ARRAY['getCommentTarget','findCommentByMarker']
     WHEN ${provider} IN ('github','gitlab') THEN ARRAY['findCommentByMarker']
     WHEN ${provider} = 'slack' THEN ARRAY['auth.test', CASE WHEN integration_outbox.op = 'upload' THEN 'files.info' ELSE 'conversations.replies' END, 'conversations.history']
     ELSE ARRAY[]::text[] END`;

@@ -1,3 +1,6 @@
+import { legacyParkedResume } from "./legacy-park";
+import { bestEffortInSavepoint } from "@/server/db/best-effort-savepoint";
+import { TaskRepositoryUnavailable } from "@/server/git/task-repository";
 import { agentBranchName } from "@/server/engine/branch-names";
 import { rearmCatalogRefusedFirstStart } from "@/server/task-state/effects/first-start-finalization";
 import { AUTO_START_MAX, clearAutoStartCharges } from "@/server/engine/auto-start-budget";
@@ -18,6 +21,7 @@ import {
   lockRuntimeEligibilityForTask,
   readTaskRuntimeCandidates,
   type TaskOwnership,
+  taskBaseBranch,
 } from "@/server/engine/runtime-pinning";
 import { requestTaskDispatch } from "@/server/engine/scheduler-dispatch";
 import {
@@ -40,7 +44,7 @@ import { requestDispatch } from "@/server/scheduler/wakeups";
 import { claimEffects } from "@/server/task-state/effects/claim";
 import { lockActiveEffectLeaseForCommit } from "@/server/task-state/effects/lease";
 import { rearmEffect, wakeEffectRecipients } from "@/server/task-state/effects/rearm";
-import { effectRetryReset } from "@/server/task-state/effects/retry-state";
+import { dependencyOwnsRetry, effectRetryReset } from "@/server/task-state/effects/retry-state";
 import { taskEntityDependencySourceEnum } from "@/server/task-state/entity-dependencies";
 import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
 import { effectiveRuntimeMaxAgents } from "@/lib/runtime-limits";
@@ -51,7 +55,10 @@ import {
   automaticRestartBudget,
   isReversibleIdleRest,
 } from "./idle-agent-rest";
-import { spawnRequestConversionEligibilitySql } from "./spawn-request-eligibility";
+import {
+  coordinatorWakeEvidenceSql,
+  spawnRequestConversionEligibilitySql,
+} from "./spawn-request-eligibility";
 // Durable ownership for a spawn required by queued delivery.
 //
 // The pending input and one database-only agent_spawn_request commit together.
@@ -107,6 +114,10 @@ import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { mutateTaskPresentationInTransaction } from "@/server/task-state/presentation-mutation";
 
 import {
+  EXECUTION_REPO_INVALIDATED,
+  ExecutionRepoUnavailableError,
+  invalidatedStartCleanup,
+  resolveNewAgentExecutionTarget,
   insertSpawnFailureMarkerEvent,
   spawnFailureMarkerFields,
   type SpawnFailureMarker,
@@ -608,9 +619,9 @@ async function adoptExistingSpawnOwnerInTransaction(
         ? {
             restartBudget: owner.payload.restartBudget,
             purpose: input.purpose,
-            ...requestContinueTurn(owner),
+            ...requestMarkers(owner),
           }
-        : { purpose: input.purpose, ...requestContinueTurn(owner) };
+        : { purpose: input.purpose, ...requestMarkers(owner) };
     await tx
       .update(taskEffects)
       .set({ payload, updatedAt: dbNow() })
@@ -700,6 +711,8 @@ export async function armAgentSpawnRepairInTransaction(
     taskId: string;
     restartBudget?: "charge" | "manual_reset" | "none";
     purpose?: AgentSpawnRequestPurpose;
+    coordinatorWakeId?: string;
+    invalidationBinding?: string;
     /** A newly created request resumes the failed turn; an adopted owner is unchanged. */
     continueTurn?: true;
   } & AgentSpawnRepairIdentity,
@@ -725,11 +738,36 @@ export async function armAgentSpawnRepairInTransaction(
   const target = agentSpawnRepairTarget(input);
   const wireOwner = await readCompetingSpawnOwner(tx, input);
   const existing = await readLiveClaim(tx, input.taskId, target);
+  if (input.invalidationBinding || input.coordinatorWakeId) {
+    if (
+      wireOwner !== null ||
+      (input.invalidationBinding && agent.errorType !== EXECUTION_REPO_INVALIDATED)
+    )
+      return null;
+    if (existing !== null) {
+      const [claim] = await tx
+        .select()
+        .from(taskEffects)
+        .where(eq(taskEffects.id, existing))
+        .for("update");
+      if (
+        !claim ||
+        requestMarkers(claim).invalidationBinding !== input.invalidationBinding ||
+        requestMarkers(claim).coordinatorWakeId !== input.coordinatorWakeId
+      )
+        return null;
+      return { effectId: existing, agentId: agent.id, publish: null };
+    }
+  }
   if (wireOwner !== null || existing !== null) {
     return await adoptExistingSpawnOwner(tx, input);
   }
 
-  if (input.restartBudget === "manual_reset") {
+  if (
+    !input.invalidationBinding &&
+    !input.coordinatorWakeId &&
+    input.restartBudget === "manual_reset"
+  ) {
     const effectId = await rearmCatalogRefusedFirstStart(tx, agent);
     if (effectId !== null)
       return collectArmedSpawnPublication(tx, {
@@ -759,6 +797,10 @@ export async function armAgentSpawnRepairInTransaction(
               payload: {
                 restartBudget: input.restartBudget ?? automaticRestartBudget(agent),
                 purpose: input.purpose ?? "pending_input",
+                ...(input.coordinatorWakeId ? { coordinatorWakeId: input.coordinatorWakeId } : {}),
+                ...(input.invalidationBinding
+                  ? { invalidationBinding: input.invalidationBinding }
+                  : {}),
                 ...(input.continueTurn ? { continueTurn: input.continueTurn } : {}),
               },
             },
@@ -782,6 +824,8 @@ export async function armAgentSpawnRepairInTransaction(
       // Throwing unwinds the savepoint and the claim with it.
       const competitor = await readCompetingSpawnOwner(inner, input);
       if (competitor !== null) {
+        if (input.invalidationBinding || input.coordinatorWakeId)
+          throw new CompetingSpawnOwnerError(competitor);
         await inner
           .update(taskEffects)
           .set({
@@ -799,6 +843,12 @@ export async function armAgentSpawnRepairInTransaction(
       });
     });
   } catch (error) {
+    if (
+      (input.invalidationBinding || input.coordinatorWakeId) &&
+      (error instanceof CompetingSpawnOwnerError ||
+        (error instanceof Error && isLiveClaimUniqueViolation(error)))
+    )
+      return null;
     if (error instanceof CompetingSpawnOwnerError) {
       return { effectId: error.effectId, agentId: input.agentId, publish: null };
     }
@@ -939,16 +989,22 @@ export async function dispatchAgentSpawnRepair(db: AppDb, effectId: string): Pro
   }
 }
 
-/** A spawn request's resume-the-failed-turn marker, kept across payload rewrites. */
-function requestContinueTurn(effect: Pick<typeof taskEffects.$inferSelect, "payload">): {
+/** Preserve exact request obligations across budget and purpose rewrites. */
+function requestMarkers({ payload }: Pick<typeof taskEffects.$inferSelect, "payload">): {
   continueTurn?: true;
+  coordinatorWakeId?: string;
+  invalidationBinding?: string;
 } {
-  return typeof effect.payload === "object" &&
-    effect.payload !== null &&
-    "continueTurn" in effect.payload &&
-    effect.payload.continueTurn === true
-    ? { continueTurn: true }
-    : {};
+  if (!payload || typeof payload !== "object") return {};
+  return {
+    ...("continueTurn" in payload && payload.continueTurn === true ? { continueTurn: true } : {}),
+    ...("coordinatorWakeId" in payload && typeof payload.coordinatorWakeId === "string"
+      ? { coordinatorWakeId: payload.coordinatorWakeId }
+      : {}),
+    ...("invalidationBinding" in payload && typeof payload.invalidationBinding === "string"
+      ? { invalidationBinding: payload.invalidationBinding }
+      : {}),
+  };
 }
 
 /** Manual Start joins a live wire owner or converts the database request with
@@ -987,7 +1043,7 @@ export async function dispatchManualAgentSpawnEffect(
   await rearmEffect(db, effect.id, {
     predicate: eq(taskEffects.state, "pending"),
     ...(effect.effectKind === "agent_spawn_request"
-      ? { changes: { payload: { restartBudget: "manual_reset", ...requestContinueTurn(effect) } } }
+      ? { changes: { payload: { restartBudget: "manual_reset", ...requestMarkers(effect) } } }
       : {}),
   });
   const [claimed] = await claimEffects(db, {
@@ -1018,6 +1074,95 @@ export async function dispatchManualAgentSpawnEffect(
   if (result.outcome !== "already_settled" || result.childEffectId === undefined) return;
 
   await dispatchRuntimeSpawnEffectById(db, result.childEffectId);
+}
+
+function cleanedReplacementMutation(
+  owner: typeof agents.$inferSelect,
+  executionRepo: AgentExecutionRepo,
+) {
+  return {
+    ownerKind: "agent" as const,
+    ownerId: owner.id,
+    expected: {
+      executionGeneration: owner.executionGeneration,
+      executionRepo: owner.executionRepo,
+      executionProjectId: owner.executionProjectId,
+      state: owner.state,
+      pid: owner.pid,
+      errorType: owner.errorType,
+      autoStartCount: owner.autoStartCount,
+      restartAttempts: owner.restartAttempts,
+      worktreePath: owner.worktreePath,
+      sessionId: owner.sessionId,
+      sessionProvisional: owner.sessionProvisional,
+      promptSnapshot: owner.promptSnapshot,
+      promptSnapshotFingerprint: owner.promptSnapshotFingerprint,
+      intentionalStopAt: owner.intentionalStopAt,
+      stopReason: owner.stopReason,
+      retryNotBefore: owner.retryNotBefore,
+      retryReason: owner.retryReason,
+      turnIncarnationId: owner.turnIncarnationId,
+      turnEpoch: owner.turnEpoch,
+    },
+    changes: {
+      executionGeneration: owner.executionGeneration + 1,
+      executionRepo,
+      executionProjectId: executionRepo.projectId,
+      state: owner.state,
+      pid: owner.pid,
+      errorType: null,
+      autoStartCount: 0,
+      restartAttempts: 0,
+      worktreePath: owner.worktreePath,
+      sessionId: owner.sessionId,
+      sessionProvisional: owner.sessionProvisional,
+      promptSnapshot: owner.promptSnapshot,
+      promptSnapshotFingerprint: owner.promptSnapshotFingerprint,
+      intentionalStopAt: null,
+      stopReason: null,
+      retryNotBefore: null,
+      retryReason: null,
+      turnIncarnationId: null,
+      turnEpoch: 0,
+    },
+  };
+}
+
+export async function invalidatedStartTarget(
+  tx: Tx,
+  task: typeof tasks.$inferSelect,
+  agent: typeof agents.$inferSelect,
+) {
+  const { snapshot } = await resolveNewAgentExecutionTarget(
+    tx,
+    task.projectId,
+    agent.roleId,
+    task.codeTarget ? "required" : task.deliveryCode,
+    task,
+  );
+  // Cleanup clears worktree and session fields. Only durable identity belongs in this witness.
+  const binding = hashTaskStatePayload({
+    taskId: task.id,
+    projectId: task.projectId,
+    runtimePin: task.runtimeId,
+    remoteId: task.remoteId,
+    baseBranch: task.baseBranch,
+    codeTarget: task.codeTarget,
+    codeTargetEpoch: task.codeTargetEpoch,
+    agentId: agent.id,
+    roleId: agent.roleId,
+    wireName: agent.wireName,
+    branchName: agent.branchName,
+    generation: agent.executionGeneration,
+    runtimeId: agent.runtimeId,
+    incarnation: agent.turnIncarnationId,
+    stopReason: agent.stopReason,
+    intentionalStopAt: agent.intentionalStopAt,
+    executionProjectId: agent.executionProjectId,
+    executionRepo: agent.executionRepo,
+    snapshot,
+  });
+  return { binding, snapshot };
 }
 
 /**
@@ -1078,54 +1223,7 @@ export async function armInvalidatedManualAgentSpawnInTransaction(
     executionGeneration: replacementGeneration,
   });
   const mutationInput = {
-    ownerMutations: [
-      {
-        ownerKind: "agent" as const,
-        ownerId: input.agentId,
-        expected: {
-          executionGeneration: input.executionGeneration,
-          executionRepo: owner.executionRepo,
-          executionProjectId: owner.executionProjectId,
-          state: owner.state,
-          pid: owner.pid,
-          errorType: owner.errorType,
-          autoStartCount: owner.autoStartCount,
-          restartAttempts: owner.restartAttempts,
-          worktreePath: owner.worktreePath,
-          sessionId: owner.sessionId,
-          sessionProvisional: owner.sessionProvisional,
-          promptSnapshot: owner.promptSnapshot,
-          promptSnapshotFingerprint: owner.promptSnapshotFingerprint,
-          intentionalStopAt: owner.intentionalStopAt,
-          stopReason: owner.stopReason,
-          retryNotBefore: owner.retryNotBefore,
-          retryReason: owner.retryReason,
-          turnIncarnationId: owner.turnIncarnationId,
-          turnEpoch: owner.turnEpoch,
-        },
-        changes: {
-          executionGeneration: replacementGeneration,
-          executionRepo: input.executionRepo,
-          executionProjectId: input.executionRepo.projectId,
-          state: owner.state,
-          pid: owner.pid,
-          errorType: null,
-          autoStartCount: 0,
-          restartAttempts: 0,
-          worktreePath: owner.worktreePath,
-          sessionId: owner.sessionId,
-          sessionProvisional: owner.sessionProvisional,
-          promptSnapshot: owner.promptSnapshot,
-          promptSnapshotFingerprint: owner.promptSnapshotFingerprint,
-          intentionalStopAt: null,
-          stopReason: null,
-          retryNotBefore: null,
-          retryReason: null,
-          turnIncarnationId: null,
-          turnEpoch: 0,
-        },
-      },
-    ],
+    ownerMutations: [cleanedReplacementMutation(owner, input.executionRepo)],
     effects: [
       {
         kind: "agent_spawn_request" as const,
@@ -1633,6 +1731,166 @@ async function settleSpawnRequestWithoutChild(
     : { outcome: "retryable", reason: "spawn request lease changed" };
 }
 
+export const INVALIDATION_CLEANUP_GUIDANCE =
+  "Create a new task to continue and ask your runtime administrator to manually check the old process, worktree and session.";
+const manualCleanup = "Execution cleanup could not be verified. " + INVALIDATION_CLEANUP_GUIDANCE;
+
+/** Check before placement to end stale attempts offline, then again at the actual claim. */
+async function checkInvalidatedStart(
+  tx: Tx,
+  task: typeof tasks.$inferSelect,
+  agent: typeof agents.$inferSelect,
+  binding: string,
+) {
+  if (
+    agent.errorType !== EXECUTION_REPO_INVALIDATED ||
+    agent.taskId !== task.id ||
+    agent.state !== "errored" ||
+    agent.pid !== null ||
+    (task.runtimeId !== null && task.runtimeId !== agent.runtimeId) ||
+    (task.codeTarget && agent.wireName === "coordinator")
+  )
+    return { outcome: "refused" as const, reason: "Invalidated execution owner changed" };
+  const stop = await invalidatedStartCleanup(tx, agent);
+  if (!stop) return { outcome: "refused" as const, reason: manualCleanup };
+  if (stop.state === "pending" || stop.state === "leased")
+    return { outcome: "retryable" as const, reason: "Waiting for invalidated execution cleanup" };
+  if (
+    stop.state !== "succeeded" ||
+    agent.worktreePath !== "" ||
+    agent.sessionId !== null ||
+    agent.sessionProvisional ||
+    agent.promptSnapshot !== null ||
+    agent.promptSnapshotFingerprint !== null
+  )
+    return { outcome: "refused" as const, reason: manualCleanup };
+  if (
+    (await readLiveSpawnOwner(tx, {
+      taskId: task.id,
+      agentId: agent.id,
+      executionGeneration: agent.executionGeneration + 1,
+    })) !== null
+  )
+    return { outcome: "refused" as const, reason: "Invalidated execution owner changed" };
+  const resolved = await bestEffortInSavepoint(
+    tx,
+    "resolve invalidated Start checkout",
+    (sp) => invalidatedStartTarget(sp, task, agent),
+    {
+      isExpected: (error) =>
+        error instanceof ExecutionRepoUnavailableError ||
+        error instanceof TaskRepositoryUnavailable ||
+        error instanceof TaskRepositoryUnavailable,
+    },
+  );
+  if (!resolved.ok || resolved.value.binding !== binding)
+    return {
+      outcome: "refused" as const,
+      reason: "The admitted checkout or owner changed. Check project access and start again.",
+    };
+  return { outcome: "ready" as const, snapshot: resolved.value.snapshot };
+}
+
+export async function checkInvalidatedCoordinator(
+  tx: Tx,
+  task: typeof tasks.$inferSelect,
+  agent: typeof agents.$inferSelect,
+  binding: string,
+) {
+  const identity = {
+    taskId: task.id,
+    agentId: agent.id,
+    executionGeneration: agent.executionGeneration,
+  };
+  if (
+    agent.wireName !== "coordinator" ||
+    !agent.runtimeId ||
+    !(await isRuntimeEligibleForTask(tx, agent.runtimeId, task.id)) ||
+    (await readCompetingSpawnOwner(tx, identity)) ||
+    (await readLiveClaim(tx, task.id, agentSpawnRepairTarget(identity)))
+  )
+    return { outcome: "refused" as const, reason: "Invalidated coordinator owner changed" };
+  return checkInvalidatedStart(tx, task, agent, binding);
+}
+
+/** A dependent worker can convert only through the coordinator repair admitted with it. */
+async function coordinatorWakeGate(tx: Tx, effect: typeof taskEffects.$inferSelect) {
+  const parentId = requestMarkers(effect).coordinatorWakeId;
+  if (!parentId) return null;
+  const [wake] = (
+    await tx.execute<{
+      converted: boolean;
+      parent_state: string;
+      child_state: string | null;
+      reason: string | null;
+      current_owner: boolean;
+    }>(coordinatorWakeEvidenceSql(parentId, effect.taskId, effect.originCycle))
+  ).rows;
+  if (wake?.converted) {
+    if (wake.child_state === "dead" || !wake.current_owner)
+      return {
+        outcome: "refused" as const,
+        reason: wake.reason ?? "Coordinator wake owner changed",
+      };
+    if (wake.child_state === "succeeded") return null;
+  } else if (!wake || (wake.parent_state !== "pending" && wake.parent_state !== "leased")) {
+    return {
+      outcome: "refused" as const,
+      reason: wake?.reason ?? "Coordinator wake did not start",
+    };
+  }
+  return { outcome: "waiting" as const, reason: "Waiting for coordinator wake" };
+}
+
+async function preflightBoundStart(
+  db: AppDb,
+  effect: typeof taskEffects.$inferSelect,
+  identity: AgentSpawnRepairIdentity,
+  binding: string | undefined,
+  fence?: EffectExecutionFence,
+): Promise<AgentSpawnRecovery | null> {
+  return runEffectOwnerTransaction(db, effect, async (tx) => {
+    await lockLifecycleTaskPrefix(tx, effect.taskId);
+    if (fence) {
+      const checked = await fence.recheck(tx);
+      if (checked.outcome === "rejected") return { outcome: "fence_rejected", rejection: checked };
+    }
+    const [agent] = await tx
+      .select()
+      .from(agents)
+      .where(and(eq(agents.taskId, effect.taskId), eq(agents.id, identity.agentId)))
+      .for("update");
+    if (
+      !effect.leaseToken ||
+      (await lockActiveEffectLeaseForCommit(tx, { id: effect.id, leaseToken: effect.leaseToken }))
+        .outcome === "lost_lease"
+    )
+      return { outcome: "retryable", reason: "spawn request lease changed" };
+    const [task] = await tx.select().from(tasks).where(eq(tasks.id, effect.taskId));
+    if (await dependencyOwnsRetry(tx, effect)) {
+      // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Only the locked, unconverted request's inherited dependency clock.
+      await tx.update(taskEffects).set(effectRetryReset).where(eq(taskEffects.id, effect.id));
+    }
+    const parent = await coordinatorWakeGate(tx, effect);
+    if (!parent && !binding) return null;
+    const block =
+      parent ??
+      (binding &&
+      task &&
+      agent &&
+      agent.executionGeneration === identity.executionGeneration &&
+      (await readCompetingSpawnOwner(tx, { ...identity, taskId: task.id })) === null
+        ? await checkInvalidatedStart(tx, task, agent, binding)
+        : { outcome: "refused" as const, reason: "Invalidated execution owner changed" });
+    if (block.outcome === "ready") return null;
+    if (block.outcome === "retryable" || block.outcome === "waiting") return block;
+    if (!fence) return settleSpawnRequestWithoutChild(tx, effect, block.reason);
+    await fence.complete(tx, block.reason);
+    await wakeSettledSpawnRequest(tx, effect);
+    return { outcome: "completed_in_handler" };
+  });
+}
+
 function requestOwnerMutation(
   agent: typeof agents.$inferSelect,
   input: {
@@ -1766,6 +2024,9 @@ async function convertLeasedSpawnRequest(
         if (state.phase === "closed") {
           return settleWithoutChild("task is closed");
         }
+        const parent = await coordinatorWakeGate(tx, effect);
+        if (parent)
+          return parent.outcome === "refused" ? settleWithoutChild(parent.reason) : parent;
         // Acceptance and ownership conversion serialize on the task/state locks.
         if (state.rolloverActive) {
           return {
@@ -1828,6 +2089,22 @@ async function convertLeasedSpawnRequest(
           agentId: agent.id,
           executionGeneration: agent.executionGeneration,
         });
+        const binding = requestMarkers(effect).invalidationBinding;
+        let replacement: AgentExecutionRepo | undefined;
+        if (binding || currentAgent.errorType === EXECUTION_REPO_INVALIDATED) {
+          if (
+            !binding ||
+            effect.effectKind !== "agent_spawn_request" ||
+            restartBudget !== "manual_reset" ||
+            currentAgent.runtimeId !== runtimeId ||
+            competitor !== null
+          )
+            return settleWithoutChild("Invalidated execution owner changed");
+          const checked = await checkInvalidatedStart(tx, task, currentAgent, binding);
+          if (checked.outcome !== "ready")
+            return checked.outcome === "retryable" ? checked : settleWithoutChild(checked.reason);
+          replacement = checked.snapshot;
+        }
         if (competitor === null && effect.effectKind === "agent_spawn_request") {
           const [gate] = (
             await tx.execute<{ eligible: boolean }>(sql`SELECT
@@ -1848,7 +2125,7 @@ async function convertLeasedSpawnRequest(
           competitor === null &&
           currentAgent.branchName === "" &&
           agent.branchName === "" &&
-          currentAgent.executionRepo?.readOnly === false &&
+          (replacement ?? currentAgent.executionRepo)?.readOnly === false &&
           (task.workflowId !== null || currentAgent.wireName === "coordinator")
             ? currentAgent.wireName === "coordinator" && task.codeTarget
               ? task.codeTarget.branch
@@ -1857,7 +2134,7 @@ async function convertLeasedSpawnRequest(
         const continueInput =
           competitor === null &&
           effect.effectKind === "agent_spawn_request" &&
-          requestContinueTurn(effect).continueTurn
+          requestMarkers(effect).continueTurn
             ? await recordRecoveryContinue(tx, {
                 task,
                 agent: currentAgent,
@@ -1865,6 +2142,49 @@ async function convertLeasedSpawnRequest(
                 dedupeKey: `api-key-recovery:${effect.id}:continue`,
               })
             : null;
+        const resume =
+          !replacement && competitor === null && effect.effectKind === "agent_spawn_request"
+            ? await legacyParkedResume(tx, task, currentAgent, runtimeId)
+            : undefined;
+        if (resume === null)
+          return settleWithoutChild("Parked repository or branch could not be verified");
+        const mutation = requestOwnerMutation(agent, {
+          branchName,
+          manualReset: restartBudget === "manual_reset",
+          runtimeId: competitor === null ? runtimeId : (agent.runtimeId ?? runtimeId),
+          spawnIncarnationId:
+            competitor === null
+              ? spawnIncarnationId
+              : (agent.turnIncarnationId ?? spawnIncarnationId),
+        });
+        const reset = replacement ? cleanedReplacementMutation(currentAgent, replacement) : null;
+        const ownerMutation = reset
+          ? {
+              ...mutation,
+              expected: { ...mutation.expected, ...reset.expected },
+              changes: {
+                ...mutation.changes,
+                ...reset.changes,
+                turnIncarnationId: spawnIncarnationId,
+              },
+            }
+          : resume
+            ? {
+                ...mutation,
+                expected: {
+                  ...mutation.expected,
+                  executionRepo: currentAgent.executionRepo,
+                  executionProjectId: currentAgent.executionProjectId,
+                  worktreePath: currentAgent.worktreePath,
+                },
+                changes: {
+                  ...mutation.changes,
+                  executionRepo: resume,
+                  executionProjectId: currentAgent.executionProjectId,
+                  worktreePath: currentAgent.worktreePath,
+                },
+              }
+            : mutation;
         const transition = await mutateTaskPresentationInTransaction(
           tx,
           {
@@ -1879,17 +2199,7 @@ async function convertLeasedSpawnRequest(
             }),
           },
           serializeProjectionMutationInput({
-            ownerMutations: [
-              requestOwnerMutation(agent, {
-                branchName,
-                manualReset: restartBudget === "manual_reset",
-                runtimeId: competitor === null ? runtimeId : (agent.runtimeId ?? runtimeId),
-                spawnIncarnationId:
-                  competitor === null
-                    ? spawnIncarnationId
-                    : (agent.turnIncarnationId ?? spawnIncarnationId),
-              }),
-            ],
+            ownerMutations: [ownerMutation],
             effects:
               competitor === null
                 ? [
@@ -1900,20 +2210,33 @@ async function convertLeasedSpawnRequest(
                         requestId,
                         restartBudget,
                         recoveryRequestId: effect.id,
+                        // The replacement starts a fresh checkout. Freeze its parent across
+                        // the gap between conversion and the child's first wire dispatch.
+                        ...(replacement?.kind === "git" && !replacement.readOnly
+                          ? { firstStartParentBranch: taskBaseBranch(task, replacement) }
+                          : {}),
                         ...(continueInput === null ? {} : { continueInput }),
                       },
                       runtimeOwner: {
                         runtimeId,
                         agentId: String(agent.id),
-                        executionGeneration: agent.executionGeneration,
+                        executionGeneration: ownerMutation.changes.executionGeneration,
                         spawnIncarnationId,
                       },
                     },
                   ]
                 : [],
           }),
-          { locked: { task, state, agents: [currentAgent] } },
+          // Reservation validates the snapshot installed by this same owner CAS.
+          {
+            locked: {
+              task,
+              state,
+              agents: [resume ? { ...currentAgent, executionRepo: resume } : currentAgent],
+            },
+          },
         );
+        if (reset) await clearAutoStartCharges(tx, currentAgent);
         // Claims of an earlier incarnation are owed to this start. They return
         // to the queue before any SendInput can name the new incarnation.
         if (competitor === null)
@@ -2284,6 +2607,17 @@ export async function recoverAgentSpawn(
     fence?: EffectExecutionFence;
   },
 ): Promise<AgentSpawnRecovery> {
+  const binding = requestMarkers(input.effect).invalidationBinding;
+  if (binding || requestMarkers(input.effect).coordinatorWakeId) {
+    const blocked = await preflightBoundStart(
+      db,
+      input.effect,
+      input.identity,
+      binding,
+      input.fence,
+    );
+    if (blocked) return blocked;
+  }
   const fence = input.fence;
   if (fence) {
     return convertLeasedSpawnRequest(

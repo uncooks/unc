@@ -148,11 +148,10 @@ test.describe("Plan validation cancellation", () => {
     // off so each seeded plan starts with a zero budget.
     await client.user.updateUiPrefs.mutate({ validationEffort: "off" });
 
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `plan-cancel-${uniqueSuffix()}`,
     });
-    if (!project) throw new Error("Failed to create project");
     projectId = project.id;
 
     const coordinator = await client.role.create.mutate({

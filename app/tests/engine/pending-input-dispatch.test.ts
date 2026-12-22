@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { EmittedSystemInputs, insertPendingAgentInput } from "@/server/engine/pending-input-insert";
 import { withSchedulerAdmission } from "@/server/scheduler/admission";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -72,7 +73,8 @@ import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
 import { signalEnvelope } from "../helpers/runtime-signal";
 import { waitFor } from "../helpers/assert";
 import { flushBackgroundWork } from "@/server/engine/background";
-import { createValidatorTopology, preparedValidatorFor, scaffoldTask } from "../helpers/fixtures";
+import { scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
+import { createValidatorTopology, preparedValidatorFor } from "../helpers/fixtures";
 import { createTestRuntime, seedRuntimeAuthorityGates } from "../helpers/runtime-fixtures";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
@@ -144,10 +146,12 @@ async function seed(db: TestDb) {
     id: projectId,
     slug: `project-${projectId}`,
     accountId,
-    repoUrl: "https://example.test/repo",
-    defaultBranch: "main",
-    gitProvider: "github",
   });
+  await attachFixtureRepository(
+    db,
+    { accountId: accountId, projectId: projectId },
+    { repoUrl: "https://github.com/o/r", defaultBranch: "main", forgeRepoId: "123" },
+  );
   await seedProjectGitToken(db, { accountId, projectId: projectId, plaintext: "token" });
   await db.insert(roles).values({
     id: roleId,
@@ -1780,15 +1784,21 @@ describe("pending input dispatch", () => {
     async (kind) => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const s = await scaffoldTask(db, { taskStatus: kind === "plan" ? "planning" : "running" });
+        const s = await scaffoldVerifiedGitTask(db, {
+          taskStatus: kind === "plan" ? "planning" : "running",
+        });
         const topology = await createValidatorTopology(db, s, { count: 1 });
-        const validatorId = topology.validators[0]?.agent.id;
-        if (validatorId === undefined) throw new Error("validator missing");
+        const instance = topology.validators[0]?.agent;
+        if (!instance) throw new Error("validator missing");
+        const validatorId = instance.id;
+        const prepared = await preparedValidatorFor(db, { ...instance, taskId: s.taskId });
         const runtime = await createTestRuntime(db, { accountId: s.accountId });
         await db
           .update(agents)
           .set({
             runtimeId: runtime.runtimeId,
+            executionRepo: prepared.executionRepo,
+            executionProjectId: s.projectId,
             state: "idle",
             pid: 42,
             turnIncarnationId: crypto.randomUUID(),
@@ -1827,7 +1837,7 @@ describe("pending input dispatch", () => {
           try {
             const input = {
               task: withTaskExecutionPolicy(task),
-              prepared: await preparedValidatorFor(db, validator),
+              prepared,
               coordinator,
               automatic: true,
               commandId: `deadlocked-${kind}-validation`,

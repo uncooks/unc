@@ -1,3 +1,5 @@
+import { verifiedReply } from "../forge/reply-authority";
+import { remoteCoordinates } from "./forge-lane";
 import { clearChannelContext } from "../routing/channel-context";
 import { notifyTaskChannelLifecycle } from "../routing/registry";
 import { outboundDisplayName } from "./display-name";
@@ -246,6 +248,13 @@ export async function automaticDeliveryChannels(
     ? task?.integrationOriginChannelKey
     : task?.automaticResultChannelKey;
   if (!record || !task) return [];
+  channels = channels.filter(
+    (channel) =>
+      (channel.provider !== "github" &&
+        channel.provider !== "gitlab" &&
+        !remoteCoordinates(channel.coordinates)) ||
+      (resultAudience && !!verifiedReply(channel, record.accountId, task.projectId)),
+  );
   if (!resultAudience && !originKey) return channels;
   const audience = resultAudience ? await readResultAudienceContext(tx, task, channels) : null;
   const allowed: (typeof taskChannels.$inferSelect)[] = [];

@@ -1,3 +1,4 @@
+import { taskRepositoryMode } from "@/server/git/task-repository";
 import { getTransactionParent } from "@/server/db/transaction-scope";
 import { lockDocumentBindingAuthorities } from "@/server/integrations/provider-sync-storage";
 import {
@@ -9,7 +10,6 @@ import { validateWireframeReferencesInTransaction } from "./wireframe-ref-ingres
 import { runAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
 import { goalOwnedDescendantsSql } from "./goal-ownership";
 import { hasExactTerminalCommandReplay } from "@/server/task-state/terminal-writers";
-import { projectRepoSelection, codeDeliverableNotReady, supportsTaskDeliverable } from "./repo";
 import { childAdmissionMarker } from "./handoff-event";
 import { composeTaskFieldForAgent } from "@/server/integrations/routing/agent-text";
 import {
@@ -483,14 +483,9 @@ export async function mcpCancelCollabChild(
   const target = await resolveCollabChildTarget(db, session, input.task_id, true);
   const state = await readTaskLifecycleState(db, target.child.id);
   if (state?.phase === "closed" && state.outcome === "error") {
-    const [project] = await db
-      .select(projectRepoSelection())
-      .from(projects)
-      .where(eq(projects.id, target.child.projectId));
     const result = await archiveFailedTaskClosure(db, {
       taskId: target.child.id,
       projectId: target.child.projectId,
-      repoUrl: project?.repoUrl ?? null,
       commandId: identity.commandId,
       ingress: "mcp_agent",
       actionOwner: { ownerKind: "task", ownerId: null },
@@ -1188,7 +1183,7 @@ export async function mcpCreateCollabChild(
     if (authority.goal.createdBy !== prepared.principalUserId)
       throw new McpToolError("linked child: admission principal changed");
     const [project] = await tx
-      .select({ ...projectRepoSelection(), slug: projects.slug })
+      .select()
       .from(projects)
       .where(eq(projects.id, prepared.project.id))
       .limit(1);
@@ -1229,8 +1224,10 @@ export async function mcpCreateCollabChild(
     );
     const childWorkerOverrides = Object.keys(pinnedWorkers).length > 0 ? pinnedWorkers : null;
     const childCoordinatorOverride = pinned?.[wf.coordinatorRoleId] ?? null;
-    let product = input.product ?? (project.repoUrl ? "code" : "other");
-    let baseBranch = input.branch ?? project.defaultBranch;
+    const mode = await taskRepositoryMode(tx, prepared.project.id);
+    let product = input.product ?? (mode === "attached" ? "code" : "other");
+    let baseBranch = input.branch ?? null;
+    let remoteId: string | null = null;
     let startPointRequestSha: string | null = null;
     let replacementSourceAttemptId: string | null = null;
     let carried: (typeof validationFindings.$inferSelect)[] = [];
@@ -1297,8 +1294,9 @@ export async function mcpCreateCollabChild(
         )
         .limit(1);
       if (live.length) throw new McpToolError("from_result already has a live replacement");
-      product = source.deliveryCode === "required" ? "code" : "other";
-      baseBranch = source.baseBranch;
+      product = lockedSource.deliveryCode === "required" ? "code" : "other";
+      baseBranch = lockedSource.baseBranch;
+      remoteId = lockedSource.remoteId;
       replacementSourceAttemptId = result.attempt.id;
       if (input.project && input.project !== ref.projectSlug)
         throw new McpToolError("replacement project must match source");
@@ -1362,11 +1360,6 @@ export async function mcpCreateCollabChild(
     }
     if (product === "other" && (input.branch || kind === "goal"))
       throw new McpToolError("Other children cannot specify a branch or use a goal workflow");
-    const deliverable = product === "code" ? "code" : "answer";
-    if (!supportsTaskDeliverable(project, deliverable))
-      throw new McpToolError("Code children require a project with a repository");
-    const notReady = await codeDeliverableNotReady(tx, project, deliverable);
-    if (notReady) throw new McpToolError(notReady.message);
     const admissionId = prepared.project.id !== session.projectId ? ulid() : null;
     let artifactReservation: Awaited<ReturnType<typeof reserveArtifactInsert>> | undefined;
     const id = ulid();
@@ -1419,6 +1412,7 @@ export async function mcpCreateCollabChild(
       goalTaskId: null,
       userManaged: product === "code",
       createdBy: prepared.principalUserId,
+      remoteId,
       baseBranch: product === "code" ? baseBranch : null,
       requirePlanApproval: input.require_plan_approval ?? true,
       workerAgentOverrides: childWorkerOverrides,
@@ -1654,6 +1648,7 @@ export function updateCollabChildPrelock(
 }
 
 export interface UpdateCollabChildInput {
+  expected_card_change_seq?: number;
   task_id: string;
   title?: string;
   content?: string;
@@ -1674,7 +1669,7 @@ export async function mcpUpdateCollabChild(
     prefix?.prepared.child ??
     (await resolveDirectChild(db, session, input.task_id, { discoveryOnly: true }));
   const [project] = await db
-    .select(projectRepoSelection())
+    .select({ id: projects.id })
     .from(projects)
     .where(eq(projects.id, child.projectId));
   if (!project) throw new McpToolError("project unavailable");
@@ -1696,8 +1691,8 @@ export async function mcpUpdateCollabChild(
       deliverable:
         input.product === undefined ? undefined : input.product === "code" ? "code" : "answer",
       baseBranch: input.branch,
+      expectedCardChangeSeq: input.expected_card_change_seq,
       requireSetup: true,
-      projectSupportsDeliverable: (deliverable) => supportsTaskDeliverable(project, deliverable),
     },
     {
       rootPrelock: async (tx) => {

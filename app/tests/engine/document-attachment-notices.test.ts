@@ -1,3 +1,4 @@
+import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import { storeTestBlob } from "../helpers/upload-storage";
 import { flushBackgroundWork } from "@/server/engine/background";
@@ -36,7 +37,6 @@ import {
   type DocumentAttachmentNoticeTrigger,
 } from "@/server/engine/document-attachments";
 import { createDocumentAsHuman, saveDocumentAsHuman } from "@/server/engine/documents";
-import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import type { RuntimeCommandBody } from "@/server/runtime/protocol";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { createValidatorTopology, scaffoldTask } from "../helpers/fixtures";

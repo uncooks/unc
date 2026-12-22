@@ -1,3 +1,6 @@
+import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
+import { RuntimeGitProvider } from "@/server/git/provider";
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { storeTestBlob } from "../helpers/upload-storage";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { seedAccount, seedProjectGitToken } from "../helpers/secrets";
@@ -21,6 +24,7 @@ import { ulid } from "ulid";
 import { and, eq } from "drizzle-orm";
 import {
   agents,
+  tasks,
   members,
   pendingAgentInputs,
   projects,
@@ -34,7 +38,6 @@ import {
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
-import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
 import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
@@ -88,6 +91,10 @@ beforeAll(() => {
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(isRuntimeConnected).mockReturnValue(true);
+  vi.spyOn(RuntimeGitProvider.prototype, "checkStartBranch").mockResolvedValue({
+    signing: { ok: true, value: { requiresSignedCommits: false } },
+    existence: { ok: true, value: { exists: true } },
+  });
 });
 
 function buildTrpcCtx(
@@ -300,10 +307,12 @@ describe("startTask with uploads referenced from task.brief and task.content", (
         id: projectId,
         slug: `proj-${projectId.slice(0, 6).toLowerCase()}`,
         accountId,
-        repoUrl: "https://github.com/o/r",
-        defaultBranch: "main",
-        gitProvider: "github",
       });
+      await attachFixtureRepository(
+        db,
+        { accountId: accountId, projectId: projectId },
+        { repoUrl: "https://github.com/o/r", defaultBranch: "main", forgeRepoId: "123" },
+      );
       await seedProjectGitToken(db, { accountId, projectId: projectId, plaintext: "t" });
 
       const { runtimeId } = await createTestRuntime(db, {
@@ -435,7 +444,13 @@ describe("startTask with uploads referenced from task.brief and task.content", (
       };
       const caller = taskOrchestrationRouter.createCaller(ctx);
 
+      const [editor] = await db
+        .select({ cardChangeSeq: tasks.cardChangeSeq })
+        .from(tasks)
+        .where(eq(tasks.id, taskId));
+      if (editor?.cardChangeSeq == null) throw new Error("Missing editor task");
       const result = await caller.startTask({
+        expectedCardChangeSeq: editor.cardChangeSeq,
         action: { kind: "start_task", ownerKind: "task", ownerId: null },
         commandId: "test-first-start-1",
         projectId,

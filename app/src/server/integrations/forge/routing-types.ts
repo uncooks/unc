@@ -4,6 +4,10 @@ import { forgeEventFields } from "./normalize";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { isDeepStrictEqual } from "node:util";
+import type { Tx } from "@/server/task-state/tx";
+import { forgeRoutingEvidenceSchema } from "./remote-ingress-contracts";
+import { frozenForgeReadAuthority } from "./remote-routing";
+import { forgeHeadOwnerLookup, forgeRemoteOwnerRepository } from "./remote-head-owner";
 import type { ChannelSpec, PayloadSchema } from "@/server/db/json-types";
 import { accountIntegrations } from "@/server/db/schema";
 import { githubAppEventAvailability } from "@/server/git/github-app/capabilities";
@@ -14,12 +18,14 @@ import {
   forgeAuthorityKind,
   forgeConnectionKey,
   forgePayloadSchema,
-  forgeCoreStatePayloadSchema,
-  parseForgeConnectionKey,
+  forgeRemoteSubscriptionConfigSchema,
+  type ForgePayload,
   type ForgeProvider,
+  type ForgeRemoteAuthority,
+  type ForgePushOwnerProof,
 } from "./contracts";
 import {
-  inboxForgeAuthority,
+  inboxForgeRoutingAuthority,
   prepareForgeWriteWitness,
   verifyForgeWriteWitness,
   forgePermissionWitnessSchema,
@@ -120,7 +126,7 @@ const filterSchema = z.strictObject({
 
 export function deriveForgeTriggerChannel(inbox: InboxOccurrence): ChannelSpec | null {
   const payload = forgePayloadSchema.safeParse(inbox.payload),
-    authority = inboxForgeAuthority(inbox);
+    authority = inboxForgeRoutingAuthority(inbox);
   if (!payload.success || !authority || inbox.envelope.ignoredReason) return null;
   const value = payload.data;
   const target =
@@ -147,15 +153,57 @@ export function deriveForgeTriggerChannel(inbox: InboxOccurrence): ChannelSpec |
     },
   };
 }
-export const resolveForgeFollowUpOwner: NonNullable<EventTypeSpec["resolveFollowUpOwner"]> = async (
+/** First binding freezes the owner or refusal, not a live PR head verdict. */
+export async function identifyForgeCodeOwner(
+  tx: Tx,
+  frozen: ForgeRemoteAuthority,
+  payload: ForgePayload,
+  eventType: string,
+): Promise<{ taskId: string; pushOwner?: ForgePushOwnerProof } | { refused: string } | null> {
+  const headLookup = forgeHeadOwnerLookup(frozen, payload, eventType);
+  if (headLookup) {
+    const owner = await resolveCodeOwnership(tx, {
+      ...headLookup,
+      awaitLiveHead: true,
+      capturePushOwner: true,
+    });
+    if (owner.kind !== "owner") return codeOwnershipFollowUpOwner(owner);
+    if (!owner.pushOwner) return { refused: "stale_head" };
+    return { taskId: owner.taskId, pushOwner: owner.pushOwner };
+  }
+  if (payload.kind === "deployment" && payload.headSha)
+    return codeOwnershipFollowUpOwner(
+      await resolveCodeOwnership(tx, {
+        ...forgeRemoteOwnerRepository(frozen),
+        headSha: payload.headSha,
+      }),
+    );
+  if (payload.kind !== "pr" && !(payload.kind === "comment" && payload.target.kind === "pr"))
+    return null;
+  return codeOwnershipFollowUpOwner(
+    await resolveCodeOwnership(tx, {
+      ...forgeRemoteOwnerRepository(frozen),
+      pullRequestNumber: payload.target.number,
+    }),
+  );
+}
+
+export const resolveForgeFollowUpOwner: NonNullable<EventTypeSpec["resolveFollowUpOwner"]> = (
   tx,
   inbox,
   resolver,
-) => {
+) => resolveRetainedForgeOwner(tx, inbox, resolver);
+
+export async function resolveRetainedForgeOwner(
+  ...[tx, inbox, resolver, retained]: [
+    ...Parameters<NonNullable<EventTypeSpec["resolveFollowUpOwner"]>>,
+    retained?: import("@/server/db/schema").ForgeTargetAdoption,
+  ]
+) {
   if (resolver && resolver !== FORGE_OWNER_RESOLVER)
     return { refused: "unsupported_owner_resolver" };
   const payload = forgePayloadSchema.safeParse(inbox.payload),
-    frozen = inboxForgeAuthority(inbox);
+    frozen = inboxForgeRoutingAuthority(inbox);
   if (!payload.success || !frozen) return { refused: "invalid_forge_payload" };
   const value = payload.data;
   if ("routingRefusal" in value && value.routingRefusal) return { refused: value.routingRefusal };
@@ -166,47 +214,68 @@ export const resolveForgeFollowUpOwner: NonNullable<EventTypeSpec["resolveFollow
   const headSha = !mrReview && "headSha" in value ? value.headSha : null;
   if ((value.kind === "release" || value.kind === "tag") && !headSha)
     return { refused: "tag_commit_unverified" };
-  return codeOwnershipFollowUpOwner(
-    await resolveCodeOwnership(tx, {
-      accountId: inbox.accountId,
-      provider: frozen.provider,
-      host: frozen.repository.host,
-      repoId: frozen.repository.id,
-      repoUrl: frozen.repository.url,
-      ...(!mrReview && (value.kind === "pr" || value.kind === "push")
-        ? {
-            livePullRequestHead: value.livePullRequestHead,
-            requireConfirmedPush: value.kind === "push",
-          }
-        : {}),
-      ...(headSha ? { headSha } : {}),
-      ...(value.kind === "tag" || value.kind === "release" ? { tagName: value.tag } : {}),
-      ...(value.kind === "pr"
-        ? {
-            ...(mrReview ? {} : { branch: value.headBranch }),
-            pullRequestNumber: value.target.number,
-          }
-        : {}),
-      ...(value.kind === "comment" ? { pullRequestNumber: value.target.number } : {}),
-      ...(value.kind === "push" && value.discoveredPullRequest
-        ? {
-            branch: value.branch ?? undefined,
-            pullRequestNumber: value.discoveredPullRequest.number,
-          }
-        : {}),
-      ...(value.kind === "ci"
-        ? { runId: value.runId ?? undefined, jobId: value.jobId ?? undefined }
-        : {}),
-    }),
+  const evidence = forgeRoutingEvidenceSchema.safeParse(inbox.accessTarget.frozen).data;
+  if ("mode" in frozen && !evidence) return { refused: "destination_access_revoked" };
+  if (evidence?.routing.ownerRefusal) return { refused: evidence.routing.ownerRefusal };
+  if (evidence?.routing.tagProof)
+    return (await import("./tag-delivery")).retainedTagOwner(tx, evidence, headSha);
+  const liveHead =
+    value.kind === "pr" || value.kind === "push" ? value.livePullRequestHead : undefined;
+  const expectedPushOwner = evidence ? liveHead?.owner : undefined;
+  const expectedOwner = expectedPushOwner ?? evidence?.routing.owner;
+  if (evidence && !expectedOwner) return null;
+  if (evidence?.routing.owner?.headPending && !mrReview && !expectedPushOwner)
+    return { refused: "stale_head" };
+  const owner = codeOwnershipFollowUpOwner(
+    await resolveCodeOwnership(
+      tx,
+      {
+        ...("mode" in frozen ? { remoteMode: true as const } : {}),
+        accountId: inbox.accountId,
+        provider: frozen.provider,
+        host: frozen.repository.host,
+        repoId: frozen.repository.id,
+        repoUrl: frozen.repository.url,
+        ...(!mrReview && (value.kind === "pr" || value.kind === "push")
+          ? {
+              livePullRequestHead: value.livePullRequestHead,
+              expectedPushOwner,
+              requireConfirmedPush: value.kind === "push" || "mode" in frozen,
+            }
+          : {}),
+        ...(headSha ? { headSha } : {}),
+        ...(value.kind === "tag" || value.kind === "release" ? { tagName: value.tag } : {}),
+        ...(value.kind === "pr"
+          ? {
+              ...(mrReview ? {} : { branch: value.headBranch }),
+              pullRequestNumber: value.target.number,
+            }
+          : {}),
+        ...(value.kind === "comment" ? { pullRequestNumber: value.target.number } : {}),
+        ...(value.kind === "push" && value.discoveredPullRequest
+          ? {
+              branch: value.branch ?? undefined,
+              pullRequestNumber: value.discoveredPullRequest.number,
+            }
+          : {}),
+        ...(value.kind === "ci"
+          ? { runId: value.runId ?? undefined, jobId: value.jobId ?? undefined }
+          : {}),
+      },
+      retained,
+    ),
   );
-};
+  if (expectedOwner && (!owner || ("taskId" in owner && owner.taskId !== expectedOwner.taskId)))
+    return { refused: "owner_changed" };
+  return owner;
+}
 function prepareCodeTarget(
   clientFactory: ForgeRoutingClientFactory,
 ): NonNullable<EventTypeSpec["prepareCodeTarget"]> {
   return {
     async prepare(db, { inbox, effectiveUserId }) {
       const parsed = forgePayloadSchema.safeParse(inbox.payload),
-        frozen = inboxForgeAuthority(inbox);
+        frozen = inboxForgeRoutingAuthority(inbox);
       if (!parsed.success || parsed.data.kind !== "pr" || !frozen)
         return { refused: "unsupported_work_on" };
       const payload = parsed.data;
@@ -228,11 +297,18 @@ function prepareCodeTarget(
       );
       if (!witness.canWrite || witness.link?.userId !== effectiveUserId)
         return { refused: "context_only" };
-      const client = await clientFactory(db, frozen);
+      const evidence = forgeRoutingEvidenceSchema.safeParse(inbox.accessTarget.frozen).data;
+      const readAuthority = evidence
+        ? await db.transaction((tx) => frozenForgeReadAuthority(tx, evidence))
+        : frozen;
+      const client = await clientFactory(db, readAuthority);
       const current = await client.getPullRequestTarget({ number: payload.target.number });
       if (
         current.headSha !== payload.headSha ||
         current.headBranch !== payload.headBranch ||
+        ("mode" in frozen &&
+          (current.number !== payload.target.number ||
+            current.targetBranch !== payload.baseBranch)) ||
         !current.headRepository ||
         current.headRepository.id !== frozen.repository.id
       )
@@ -251,7 +327,7 @@ function prepareCodeTarget(
     },
     async revalidate(tx, { inbox, effectiveUserId, prepared }) {
       const payload = forgePayloadSchema.safeParse(inbox.payload),
-        frozen = inboxForgeAuthority(inbox),
+        frozen = inboxForgeRoutingAuthority(inbox),
         witness = forgePermissionWitnessSchema.safeParse(prepared.witness);
       if (
         !payload.success ||
@@ -412,19 +488,11 @@ export function createForgeEventTypes(
     deployment: "Deployment",
     release: "Release",
     tag: "Tag",
-    "pr.state": provider === "github" ? "Pull request state" : "Merge request state",
-    "push.state": "Push state",
-    "ci.state": "CI run status",
-    "deployment.state": "Deployment status",
-    "release.state": "Release status",
-    "tag.state": "Tag status",
   };
   return Object.fromEntries(
     Object.entries(labels).map(([name, label]) => {
       const type = `${provider}.${name}`;
-      const machine =
-        name.endsWith(".state") ||
-        machineTypes.some((prefix) => name === prefix || name === `${prefix}.state`);
+      const machine = machineTypes.includes(name);
       const eventName = name.startsWith("issue")
         ? "issues"
         : name.startsWith("pr") || (provider === "gitlab" && name === "review.submitted")
@@ -444,14 +512,10 @@ export function createForgeEventTypes(
             ? "Settled CI for a verified repository SHA. The branch comes from authenticated provider runs; differing branches on one SHA yield null, so branch filters do not match."
             : undefined,
         machineAuthenticated: machine,
-        eventClass: name.endsWith(".state")
-          ? "provider_state_fact"
-          : name === "comment.edited" || name === "comment.deleted"
-            ? "input_mutation"
-            : "fresh",
+        eventClass:
+          name === "comment.edited" || name === "comment.deleted" ? "input_mutation" : "fresh",
         authorityKind: forgeAuthorityKind(provider),
-        loopTrigger:
-          !name.endsWith(".state") && !["comment.edited", "comment.deleted"].includes(name),
+        loopTrigger: !["comment.edited", "comment.deleted"].includes(name),
         filterSchema,
         catalogPayloadSchema: payloadSchema,
         payloadSchema: () => payloadSchema,
@@ -462,10 +526,6 @@ export function createForgeEventTypes(
           ? { subjectFields: { actorLogin: { type: "string", description: "Sender's login" } } }
           : {}),
         normalizeSample(sample) {
-          if (["pr.state", "push.state", "ci.state"].includes(name)) {
-            const payload = forgeCoreStatePayloadSchema.parse(sample);
-            return forgeEventFields(payload, { machine, eventType: type });
-          }
           const payload = forgePayloadSchema.parse(sample);
           const expectedKind = name.startsWith("issue")
             ? "issue"
@@ -526,22 +586,22 @@ export function createForgeEventTypes(
         ],
         resolveFollowUpOwner: resolveForgeFollowUpOwner,
         async availability(db, { accountId, connection }) {
-          const config = parseForgeConnectionKey(provider, connection.key);
-          if (!config)
+          const config = forgeRemoteSubscriptionConfigSchema.safeParse(connection.authorityConfig);
+          if (!config.success || forgeConnectionKey(provider, config.data) !== connection.key)
             return {
               state: "unavailable",
               reasonCode: "invalid_connection",
               message: "Connection unavailable",
               checkedAt: null,
             };
-          if (provider !== "github" || config.via === "pat")
+          if (provider !== "github" || config.data.via !== "installation")
             return { state: "available", reasonCode: null, message: null, checkedAt: null };
           const [integration] = await db
             .select({ config: accountIntegrations.config })
             .from(accountIntegrations)
             .where(
               and(
-                eq(accountIntegrations.id, config.integrationId),
+                eq(accountIntegrations.id, config.data.integrationId),
                 eq(accountIntegrations.accountId, accountId),
               ),
             )
@@ -576,7 +636,7 @@ export function createForgeEventTypes(
         spec.attachOwnerChannel = async (tx, { task, inbox, attachmentProof }) => {
           if (!isAddressed(inbox)) throw new RoutingRefusal("unaddressed_attachment");
           const payload = forgePayloadSchema.parse(inbox.payload),
-            frozen = inboxForgeAuthority(inbox);
+            frozen = inboxForgeRoutingAuthority(inbox);
           const target =
             payload.kind === "pr"
               ? {
@@ -588,6 +648,12 @@ export function createForgeEventTypes(
                 ? { ...payload.discoveredPullRequest, branch: payload.branch ?? undefined }
                 : null;
           if (!frozen || !target) throw new Error("pr_attachment_evidence_missing");
+          if (
+            "mode" in frozen &&
+            (!(payload.kind === "pr" || payload.kind === "push") ||
+              !payload.livePullRequestHead?.owner)
+          )
+            throw new RoutingRefusal("stale_head");
           return attachTaskPullRequest(tx, {
             task,
             connection: {
@@ -596,6 +662,7 @@ export function createForgeEventTypes(
               host: frozen.repository.host,
               repoId: frozen.repository.id,
               repoUrl: frozen.repository.url,
+              ...("mode" in frozen ? { remoteMode: true as const } : {}),
             },
             prNumber: target.number,
             headSha: target.headSha,
@@ -603,7 +670,10 @@ export function createForgeEventTypes(
             ...(payload.kind === "pr" || payload.kind === "push"
               ? {
                   livePullRequestHead: payload.livePullRequestHead,
-                  requireConfirmedPush: payload.kind === "push",
+                  requireConfirmedPush: payload.kind === "push" || "mode" in frozen,
+                  ...("mode" in frozen
+                    ? { expectedPushOwner: payload.livePullRequestHead?.owner }
+                    : {}),
                 }
               : {}),
             attachmentProof,

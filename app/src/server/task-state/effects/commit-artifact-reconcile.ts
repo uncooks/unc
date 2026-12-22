@@ -1,3 +1,4 @@
+import { remoteAnchorSchema } from "@/server/git/remote-credential-contract";
 import { forgeFailureNotice } from "@/server/engine/chat-failure-stages/forge";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import {
@@ -10,12 +11,31 @@ import { sanitizeEffectDiagnostic } from "./sanitize";
 import {
   assertEffectExternalOperation,
   externalEffectAdmissionSql,
+  ExternalEffectLeaseLostError,
   captureEffectExternalOperation,
   withExternalEffect,
   runEffectExternalOperation,
+  prepareEffectExternalOperation,
   effectExternalFailure,
 } from "@/server/task-state/effects/external";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import { acquireRowLocks } from "@/server/db/row-lock-busy";
+import { lockProjectRow } from "@/server/engine/project-row-lock";
+import {
+  clearExternalFailureCause,
+  ExternalAdmissionSupersededError,
+  withExternalCause,
+} from "@/server/external-failure";
+import { observeRemoteAutomationAnchor, type RemoteAnchor } from "@/server/git/remote-connection";
+import {
+  pinnedRepositoryMatchesSnapshot,
+  readTaskExecutionRepository,
+  TaskRepositoryUnavailable,
+  type PinnedExecutionRepository,
+} from "@/server/git/task-repository";
+import { ProjectRepositoryMismatchError } from "@/server/git/errors";
+import { SessionSupersededError } from "@/server/runtime/session-authority";
 import { defineDispatchOwnerPolicy } from "@/server/runtime/dispatch-policy";
 import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";
 import { reportPublicFailure } from "@/server/public-error";
@@ -49,7 +69,7 @@ import { reportPublicFailure } from "@/server/public-error";
  * holds. When a branch's rows give up a sha nobody else holds live, every
  * other branch walks again and the one still carrying it records it.
  */
-import { and, asc, desc, eq, inArray, isNull, ne, notInArray, sql } from "drizzle-orm";
+import { and, isNotNull, asc, desc, eq, inArray, isNull, ne, notInArray, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { parseCommitRefData } from "@/lib/commit-artifact";
 import type { AppDb } from "@/server/db/client";
@@ -75,6 +95,11 @@ import {
   publishCommittedTaskMutation,
 } from "@/server/engine/user-signals";
 import { listBranchCommitsCommand } from "@/server/runtime/commands";
+import {
+  executionGitRepository,
+  sameVerifiedGitRepository,
+  verifiedGitRepositorySchema,
+} from "@/server/git/verified-repository-owner";
 import {
   listBranchCommitsResultSchema,
   MAX_BRANCH_COMMITS,
@@ -108,32 +133,105 @@ export function commitArtifactReconcileTarget(branch: string, observedHead: stri
   return `${branch}@${observedHead.toLowerCase()}`;
 }
 
-/**
- * The branch a reconcile walks the agent's branch against: the task's own
- * base, else the project default. A null `tasks.base_branch` means "project
- * default", and passing it through raw makes every such task's walk baseless.
- * Null only for a repo-less project.
- */
-export function reconcileBaseBranch(input: {
-  baseBranch: string | null;
-  defaultBranch: string | null;
-}): string | null {
-  return input.baseBranch ?? input.defaultBranch;
-}
-
-/**
- * The task's base as it stands now. Read at run time rather than taken from
- * the payload: `amendGoalBase` can move a goal's base after the reconcile was
- * armed.
- */
+/** The saved branch can change through amendGoalBase after the reconcile was armed. */
 async function currentReconcileBaseBranch(db: AppDbOrTx, taskId: string): Promise<string | null> {
   const [row] = await db
-    .select({ baseBranch: tasks.baseBranch, defaultBranch: projects.defaultBranch })
+    .select({ baseBranch: tasks.baseBranch })
     .from(tasks)
-    .innerJoin(projects, eq(projects.id, tasks.projectId))
-    .where(eq(tasks.id, taskId))
+    .where(and(eq(tasks.id, taskId), isNotNull(tasks.remoteId)))
     .limit(1);
-  return row ? reconcileBaseBranch(row) : null;
+  return row?.baseBranch ?? null;
+}
+
+const reconcileAgentFields = {
+  id: agents.id,
+  taskId: agents.taskId,
+  runtimeId: agents.runtimeId,
+  branchName: agents.branchName,
+  executionGeneration: agents.executionGeneration,
+  executionRepo: agents.executionRepo,
+};
+type ReconcileAgent = Pick<typeof agents.$inferSelect, keyof typeof reconcileAgentFields>;
+type ReconcileTask = typeof tasks.$inferSelect;
+
+async function readReconcileAgent(
+  db: AppDbOrTx,
+  taskId: string,
+  agentId: number,
+  lock?: "share" | "nonwaiting",
+) {
+  const predicate = and(eq(agents.taskId, taskId), eq(agents.id, agentId));
+  const select = (tx: AppDbOrTx) =>
+    tx.select(reconcileAgentFields).from(agents).where(predicate).limit(1);
+  if (lock === "nonwaiting") {
+    const [agent] = await acquireRowLocks(db, {
+      site: "commit reconcile agent",
+      ids: [String(agentId)],
+      lock: (tx) => select(tx).for("share", { skipLocked: true }),
+      idOf: (row) => String(row.id),
+      existing: async (_, tx) => (await select(tx)).map((row) => String(row.id)),
+    });
+    return agent;
+  }
+  const query = select(db);
+  const [agent] = await (lock === "share" ? query.for("share") : query);
+  return agent;
+}
+
+async function readReconcileSelection(db: AppDbOrTx, task: ReconcileTask) {
+  try {
+    const selected = await readTaskExecutionRepository(db, task);
+    return selected.kind === "pinned" ? selected : null;
+    // oxlint-disable-next-line unc/no-swallowed-tx-catch -- Only application-level selection refusals are converted to unavailable; SQL errors escape.
+  } catch (error) {
+    if (error instanceof TaskRepositoryUnavailable) return null;
+    throw error;
+  }
+}
+
+function sameCommitAuthority(a: RemoteAnchor | null, b: RemoteAnchor | null) {
+  return isDeepStrictEqual(a, b && { ...b, defaultBranch: a?.defaultBranch });
+}
+
+function credentialKeyForAnchor(anchor: RemoteAnchor | null) {
+  if (!anchor) return "none";
+  if (anchor.kind === "pat") return anchor.slot ? `pat:${anchor.slot.secretId}` : "none";
+  return `${anchor.kind === "github_app" ? "app" : "gitlab_bot"}:${anchor.integrationId}`;
+}
+
+function matchesPinnedReconcileAgent(
+  selected: PinnedExecutionRepository,
+  agent: ReconcileAgent | undefined,
+  branch: string,
+) {
+  return (
+    !!agent?.executionRepo &&
+    agent.branchName === branch &&
+    pinnedRepositoryMatchesSnapshot(selected, agent.executionRepo)
+  );
+}
+
+/** Retry notices belong to the still-authorized pinned branch walk. */
+export async function pinnedReconcileFailureBase(
+  db: AppDbOrTx,
+  task: ReconcileTask,
+  payload: ReconcilePayload,
+): Promise<string | null> {
+  if (!payload.pinned || !payload.repository) return null;
+  const selected = await readReconcileSelection(db, task);
+  if (selected?.kind !== "pinned") return null;
+  const agent = await readReconcileAgent(db, task.id, payload.agentId);
+  const repository = executionGitRepository(agent?.executionRepo ?? null);
+  if (
+    !repository ||
+    !sameVerifiedGitRepository(payload.repository, repository) ||
+    !matchesPinnedReconcileAgent(selected, agent, payload.branch) ||
+    agent?.executionGeneration !== payload.pinned.executionGeneration ||
+    credentialKeyForAnchor(await observeRemoteAutomationAnchor(db, selected.ref)) !==
+      payload.pinned.credentialKey
+  )
+    return null;
+  return selected.baseBranch;
 }
 
 /**
@@ -280,11 +378,24 @@ async function insertCommitArtifactReconcile(
     .where(eq(taskStates.taskId, input.taskId))
     .limit(1);
   if (!origin) throw new Error(`Task ${input.taskId} has no lifecycle projection`);
+  const [task] = await tx.select().from(tasks).where(eq(tasks.id, input.taskId)).limit(1);
+  if (!task) return false;
+  const agent = await readReconcileAgent(tx, input.taskId, input.agentId);
+  const repository = executionGitRepository(agent?.executionRepo ?? null);
+  const pinned = await readReconcileSelection(tx, task);
+  if (!pinned || !agent || !repository || !matchesPinnedReconcileAgent(pinned, agent, input.branch))
+    return false;
+  const anchor = await observeRemoteAutomationAnchor(tx, pinned.ref);
   const payload: ReconcilePayload = {
     agentId: input.agentId,
     branch: input.branch,
-    baseBranch: input.baseBranch,
+    baseBranch: pinned.baseBranch,
     observedHead: input.head.toLowerCase(),
+    repository,
+    pinned: {
+      executionGeneration: agent.executionGeneration,
+      credentialKey: credentialKeyForAnchor(anchor),
+    },
   };
   const armed = await armOriginKeyEffects(
     tx,
@@ -447,8 +558,52 @@ export async function armCommitArtifactReconcileForBaseChange(
  * the older one is not what the Result receipt reads, and a second fetch
  * finds it `pending` and arms nothing.
  *
- * Returns how many rows it armed.
+ * Call under the task owner lock. Returns how many rows it armed.
  */
+export async function rearmPartialCommitArtifactReconcilesInTransaction(
+  tx: Tx,
+  taskId: string,
+): Promise<number> {
+  const owners = await tx
+    .select({ id: agents.id, branch: agents.branchName })
+    .from(agents)
+    .where(eq(agents.taskId, taskId))
+    .orderBy(asc(agents.id));
+  let baseBranch: string | null | undefined;
+  let armed = 0;
+  for (const owner of owners) {
+    if (!owner.branch) continue;
+    const head = await latestJournaledBranchHead(tx, {
+      taskId,
+      agentId: owner.id,
+      branch: owner.branch,
+    });
+    if (head === null) continue;
+    const newest = await newestReconcileRow(tx, {
+      taskId,
+      target: commitArtifactReconcileTarget(owner.branch, head),
+    });
+    const rerun =
+      newest !== null &&
+      (newest.state === "leased" ||
+        newest.state === "ambiguous" ||
+        (newest.state === "succeeded" && newest.lastError !== null));
+    if (!rerun) continue;
+    baseBranch ??= await currentReconcileBaseBranch(tx, taskId);
+    const inserted = await insertCommitArtifactReconcile(tx, {
+      taskId,
+      agentId: owner.id,
+      branch: owner.branch,
+      baseBranch,
+      head,
+      ownerKey: `${String(owner.id)}:fetch:${ulid()}`,
+    });
+    if (inserted) armed += 1;
+  }
+  return armed;
+}
+
+/** Standalone fetch repair; callers already holding the task owner use the transaction helper. */
 export async function rearmPartialCommitArtifactReconciles(
   db: AppDb,
   taskId: string,
@@ -459,45 +614,10 @@ export async function rearmPartialCommitArtifactReconciles(
       tx,
       taskId,
       async (ownerTx): Promise<TaskEntitySingleMutation<number>> => {
-        const owners = await ownerTx
-          .select({ id: agents.id, branch: agents.branchName })
-          .from(agents)
-          .where(eq(agents.taskId, taskId))
-          .orderBy(asc(agents.id));
-        let baseBranch: string | null | undefined;
-        let armed = 0;
-        for (const owner of owners) {
-          if (!owner.branch) continue;
-          const head = await latestJournaledBranchHead(ownerTx, {
-            taskId,
-            agentId: owner.id,
-            branch: owner.branch,
-          });
-          if (head === null) continue;
-          const newest = await newestReconcileRow(ownerTx, {
-            taskId,
-            target: commitArtifactReconcileTarget(owner.branch, head),
-          });
-          const rerun =
-            newest !== null &&
-            (newest.state === "leased" ||
-              newest.state === "ambiguous" ||
-              (newest.state === "succeeded" && newest.lastError !== null));
-          if (!rerun) continue;
-          baseBranch ??= await currentReconcileBaseBranch(ownerTx, taskId);
-          const inserted = await insertCommitArtifactReconcile(ownerTx, {
-            taskId,
-            agentId: owner.id,
-            branch: owner.branch,
-            baseBranch,
-            head,
-            ownerKey: `${String(owner.id)}:fetch:${ulid()}`,
-          });
-          if (inserted) armed += 1;
-        }
+        const armed = await rearmPartialCommitArtifactReconcilesInTransaction(ownerTx, taskId);
         return {
           value: armed,
-          sources: armed > 0 ? (["task_effects"] as TaskEntityDependencySource[]) : [],
+          sources: armed > 0 ? ["task_effects"] : [],
         };
       },
     ),
@@ -719,7 +839,74 @@ export async function newerCompleteReconcile(
   return row !== undefined;
 }
 
+/**
+ * A stale pinned owner cannot lend its origin/credential to the next walk.
+ * Replace it only with a fresh observation of the same verified store.
+ */
+async function refreshPinnedCommitReconcile(
+  db: AppDb,
+  effect: TaskEffectRow,
+  payload: ReconcilePayload,
+  repository: NonNullable<ReconcilePayload["repository"]>,
+): Promise<EffectHandlerResult> {
+  const [owner] = await db
+    .select({ projectId: tasks.projectId })
+    .from(tasks)
+    .where(eq(tasks.id, effect.taskId))
+    .limit(1);
+  if (!owner) return { outcome: "failed", error: "commit artifact task is unavailable" };
+  const boundary = productionTaskEntityMutationBoundary(db);
+  const committed = await db.transaction(async (tx) => {
+    await lockProjectRow(tx, owner.projectId, "share");
+    return boundary.mutateInTransaction<EffectHandlerResult>(tx, effect.taskId, async (ownerTx) => {
+      const current = await readReconcileAgent(ownerTx, effect.taskId, payload.agentId, "share");
+      const physical = executionGitRepository(current?.executionRepo ?? null);
+      const head = await latestJournaledBranchHead(ownerTx, {
+        taskId: effect.taskId,
+        agentId: payload.agentId,
+        branch: payload.branch,
+      });
+      const lease = await lockActiveEffectLeaseForCommit(ownerTx, {
+        id: effect.id,
+        leaseToken: effect.leaseToken ?? "",
+      });
+      if (lease.outcome === "lost_lease") return { value: { outcome: "lost_lease" }, sources: [] };
+      const armed =
+        head &&
+        physical &&
+        sameVerifiedGitRepository(repository, physical) &&
+        (await insertCommitArtifactReconcile(ownerTx, {
+          taskId: effect.taskId,
+          agentId: payload.agentId,
+          branch: payload.branch,
+          baseBranch: null,
+          head,
+          ownerKey: `${String(payload.agentId)}:stale:${ulid()}`,
+        }));
+      if (!armed)
+        return {
+          value: { outcome: "failed", error: "commit artifact repository owner changed" },
+          sources: [],
+        };
+      const result = await completeEffect(
+        ownerTx,
+        {
+          id: effect.id,
+          leaseToken: effect.leaseToken ?? "",
+        },
+        "superseded by a fresh branch observation",
+      );
+      return {
+        value: { outcome: result.outcome === "applied" ? "retry_scheduled" : "lost_lease" },
+        sources: ["task_effects"],
+      };
+    });
+  });
+  return (await boundary.settleForPublication(Promise.resolve(committed), [effect.taskId])).value;
+}
+
 class CommitReconcileLeaseLostError extends Error {}
+class CommitReconcileChangedError extends Error {}
 
 async function handleCommitArtifactReconcileEffectInner(
   db: AppDb,
@@ -737,32 +924,54 @@ async function handleCommitArtifactReconcileEffectInner(
   }
   const payload = parsedPayload.data;
   const agentId = payload.agentId;
-  const [agent] = await db
-    .select({
-      id: agents.id,
-      taskId: agents.taskId,
-      runtimeId: agents.runtimeId,
-      executionGeneration: agents.executionGeneration,
-    })
-    .from(agents)
-    .where(eq(agents.id, agentId))
-    .limit(1);
+  const agent = await readReconcileAgent(db, effect.taskId, agentId);
   const [owner] = await db
     .select({
       task: tasks,
-      repoUrl: projects.repoUrl,
-      accountId: projects.accountId,
-      provider: projects.gitProvider,
-      forgeRepoId: projects.forgeRepoId,
       externalAdmission: externalEffectAdmissionSql(effect, "ListBranchCommits"),
     })
     .from(tasks)
     .innerJoin(projects, eq(projects.id, tasks.projectId))
     .where(eq(tasks.id, effect.taskId))
     .limit(1);
-  if (!owner?.repoUrl) {
+  if (
+    !owner ||
+    effect.target !== commitArtifactReconcileTarget(payload.branch, payload.observedHead)
+  )
+    return { outcome: "failed", error: "commit artifact reconcile owner is unavailable" };
+  const pinned = await readReconcileSelection(db, owner.task);
+  if (!pinned) {
     return { outcome: "failed", error: "commit artifact reconcile repository is unavailable" };
   }
+  const currentRepository = executionGitRepository(agent?.executionRepo ?? null);
+  const repository = payload.repository;
+  if (
+    !agent ||
+    !repository ||
+    !currentRepository ||
+    !sameVerifiedGitRepository(repository, currentRepository) ||
+    !matchesPinnedReconcileAgent(pinned, agent, payload.branch)
+  )
+    return { outcome: "failed", error: "commit artifact repository identity unavailable" };
+
+  const anchor = await observeRemoteAutomationAnchor(db, pinned.ref);
+  const baseBranch = pinned.baseBranch;
+  const observation = await latestJournaledBranchObservation(db, {
+    taskId: effect.taskId,
+    agentId,
+    branch: payload.branch,
+  });
+  if (
+    !payload.pinned ||
+    payload.pinned.executionGeneration !== agent.executionGeneration ||
+    payload.pinned.credentialKey !== credentialKeyForAnchor(anchor)
+  ) {
+    return refreshPinnedCommitReconcile(db, effect, payload, repository);
+  }
+  const observedHead = observation?.headSha;
+  if (!observedHead)
+    return { outcome: "failed", error: "commit artifact branch head is unavailable" };
+
   const defer = async (): Promise<EffectHandlerResult> => {
     const deferred = await db.transaction(async (tx) => {
       const lease = await lockActiveEffectLeaseForCommit(tx, {
@@ -781,45 +990,60 @@ async function handleCommitArtifactReconcileEffectInner(
   };
   await captureEffectExternalOperation("ListBranchCommits", owner.externalAdmission);
   await assertEffectExternalOperation("ListBranchCommits");
-  const resolution = await resolveRepoRuntimeTarget(db, owner.task, agent ?? null);
+  const admission = await prepareEffectExternalOperation("ListBranchCommits");
+  const resolution = await resolveRepoRuntimeTarget(db, owner.task, agent);
   if (resolution.outcome !== "available") {
     return defer();
   }
-  const baseBranch = await currentReconcileBaseBranch(db, effect.taskId);
+  if (resolution.target.runtimeId !== agent.runtimeId) return defer();
   const existing = await readBranchCommitArtifacts(db, {
     taskId: effect.taskId,
     agentId,
     branch: payload.branch,
   });
 
-  const repoUrl = owner.repoUrl;
   let reply: ListBranchCommitsResult;
   try {
-    reply = await runEffectExternalOperation("ListBranchCommits", null, async () => {
+    const listCommits = async () => {
       // The socket owner supplies the proof after this bridge invocation begins.
       witness.sendStarted = true;
+      const options = {
+        timeoutMs: LIST_BRANCH_COMMITS_TIMEOUT_MS,
+        nonWaiting: true as const,
+        pinnedRepository: pinned,
+        lockOwners: commitReconcileOwnerPolicy.bind({
+          id: effect.id,
+          leaseToken: effect.leaseToken ?? "",
+          pinned: {
+            taskId: effect.taskId,
+            agentId,
+            branch: payload.branch,
+            head: observedHead,
+            generation: agent.executionGeneration,
+            runtimeId: resolution.target.runtimeId,
+            baseBranch,
+            repository,
+            anchor,
+          },
+        }),
+      };
       const ack = await sendRepoRuntimeCommand(
         db,
         resolution.target,
         listBranchCommitsCommand({
           agentId: String(agentId),
-          repoUrl,
+          ...repository,
           branch: payload.branch,
-          ...(baseBranch === null ? {} : { baseBranch }),
+          baseBranch,
           knownShas: reconcileKnownShas(existing),
         }),
-        {
-          timeoutMs: LIST_BRANCH_COMMITS_TIMEOUT_MS,
-          nonWaiting: true,
-
-          lockOwners: commitReconcileOwnerPolicy.bind({
-            id: effect.id,
-            leaseToken: effect.leaseToken ?? "",
-          }),
-        },
+        options,
       );
       return listBranchCommitsResultSchema.parse(ack.result);
-    });
+    };
+    reply = await (admission
+      ? withExternalCause(admission, listCommits)
+      : runEffectExternalOperation("ListBranchCommits", null, listCommits));
   } catch (error) {
     if (error instanceof UnsentDispatchContentionError) {
       sanitizeEffectDiagnostic(error, { expectedContention: true });
@@ -827,6 +1051,12 @@ async function handleCommitArtifactReconcileEffectInner(
     }
     if (!witness.sendStarted && error instanceof Error && isLockContention(error)) throw error;
     if (error instanceof CommitReconcileLeaseLostError) return { outcome: "lost_lease" };
+    if (
+      error instanceof CommitReconcileChangedError ||
+      error instanceof ProjectRepositoryMismatchError ||
+      error instanceof TaskRepositoryUnavailable
+    )
+      return refreshPinnedCommitReconcile(db, effect, payload, repository);
     if (error instanceof RepoRuntimeTargetError) return defer();
     const external = await effectExternalFailure(
       error instanceof Error ? error : new Error("commit reconciliation failed"),
@@ -855,45 +1085,54 @@ async function handleCommitArtifactReconcileEffectInner(
   const listShas = new Set(reply.commits.map((commit) => commit.sha.toLowerCase()));
 
   const boundary = productionTaskEntityMutationBoundary(db);
-  const committed = await db.transaction((tx) =>
+  const apply = (tx: Tx) =>
     boundary.mutateInTransaction(
       tx,
       effect.taskId,
       async (ownerTx): Promise<TaskEntitySingleMutation<ReconcileOutcome>> => {
-        // The journal comparison and every write are in ONE transaction. Two
-        // reconciles can be in flight at once, and an older reply applying last
-        // would re-point rows onto commits the branch has since dropped. The
-        // runtime resolved the ref once and told us which sha it walked; if the
-        // journal has moved past it, this reply describes a branch that is gone
-        // and nothing is written.
         const journalHead = await latestJournaledBranchHead(ownerTx, {
           taskId: effect.taskId,
           agentId,
           branch: payload.branch,
         });
-        // The base gets the same fence. `amendGoalBase` writes the task row this
-        // transaction holds, so the base read here is the one any later reply
-        // would walk. A reply walked against another base excludes the wrong
-        // commits, and a rebase onto the new base can leave the head where it
-        // was, so the head fence alone would let it through.
         const currentBase = await currentReconcileBaseBranch(ownerTx, effect.taskId);
+        const currentAgent = await readReconcileAgent(ownerTx, effect.taskId, agentId, "share");
+        const applyRepository = executionGitRepository(currentAgent?.executionRepo ?? null);
+        const [applyTask] = await ownerTx
+          .select()
+          .from(tasks)
+          .where(eq(tasks.id, effect.taskId))
+          .limit(1);
+        const applySelection = applyTask && (await readReconcileSelection(ownerTx, applyTask));
+        const lease = await lockActiveEffectLeaseForCommit(ownerTx, {
+          id: effect.id,
+          leaseToken: effect.leaseToken ?? "",
+        });
+        if (lease.outcome === "lost_lease")
+          return { value: { outcome: "lost_lease", changed: false }, sources: [] };
+        if (
+          applyTask?.runtimeId !== owner.task.runtimeId ||
+          applySelection?.kind !== "pinned" ||
+          applySelection.ref.remoteId !== pinned.ref.remoteId ||
+          !sameCommitAuthority(
+            await observeRemoteAutomationAnchor(ownerTx, applySelection.ref),
+            anchor,
+          ) ||
+          !sameVerifiedGitRepository(pinned, applySelection) ||
+          !isDeepStrictEqual(pinned.taskWitness, applySelection.taskWitness) ||
+          !matchesPinnedReconcileAgent(applySelection, currentAgent, payload.branch) ||
+          !isDeepStrictEqual(currentAgent, agent)
+        )
+          throw new CommitReconcileChangedError("commit reconcile owner changed");
         const staleReason =
-          journalHead !== null && journalHead !== reply.resolvedHead.toLowerCase()
-            ? "the branch moved while its commits were being listed"
-            : currentBase !== baseBranch
-              ? "the base changed while its commits were being listed"
-              : null;
+          !applyRepository || !sameVerifiedGitRepository(repository, applyRepository)
+            ? "the repository changed while its commits were being listed"
+            : journalHead !== observedHead || journalHead !== reply.resolvedHead.toLowerCase()
+              ? "the branch moved while its commits were being listed"
+              : currentBase !== baseBranch
+                ? "the base changed while its commits were being listed"
+                : null;
         if (staleReason !== null) {
-          const lease = await lockActiveEffectLeaseForCommit(ownerTx, {
-            id: effect.id,
-            leaseToken: effect.leaseToken ?? "",
-          });
-          if (lease.outcome === "lost_lease") {
-            return {
-              value: { outcome: "lost_lease" as const, changed: false },
-              sources: [],
-            };
-          }
           const failed = await failEffect(ownerTx, {
             effect: lease.effect,
             leaseToken: effect.leaseToken ?? "",
@@ -916,16 +1155,6 @@ async function handleCommitArtifactReconcileEffectInner(
         // would undo the complete projection (a baseless pairing clears a
         // withdrawal the full walk made) under a success the receipt trusts.
         if (await newerCompleteReconcile(ownerTx, effect)) {
-          const lease = await lockActiveEffectLeaseForCommit(ownerTx, {
-            id: effect.id,
-            leaseToken: effect.leaseToken ?? "",
-          });
-          if (lease.outcome === "lost_lease") {
-            return {
-              value: { outcome: "lost_lease" as const, changed: false },
-              sources: [],
-            };
-          }
           const completed = await completeEffect(ownerTx, {
             id: effect.id,
             leaseToken: effect.leaseToken ?? "",
@@ -1112,23 +1341,12 @@ async function handleCommitArtifactReconcileEffectInner(
               changed = true;
             }
             // Fresh commit rows need a push even when their monitor signal arrives later.
-            if (agent) {
-              const [current] = await ownerTx
-                .select({ executionRepo: agents.executionRepo })
-                .from(agents)
-                .where(
-                  and(
-                    eq(agents.id, agentId),
-                    eq(agents.taskId, effect.taskId),
-                    eq(agents.runtimeId, resolution.target.runtimeId),
-                    eq(agents.executionGeneration, agent.executionGeneration),
-                  ),
-                )
-                .for("share")
-                .limit(1);
-              if (current && !executionRepoIsReadOnly(current)) {
-                await ownerTx.update(tasks).set({ dirty: true }).where(eq(tasks.id, effect.taskId));
-              }
+            if (
+              currentAgent?.runtimeId === resolution.target.runtimeId &&
+              currentAgent.executionGeneration === agent.executionGeneration &&
+              !executionRepoIsReadOnly(currentAgent)
+            ) {
+              await ownerTx.update(tasks).set({ dirty: true }).where(eq(tasks.id, effect.taskId));
             }
             await recordTaskCardUpsert(ownerTx, reservation.card);
           }
@@ -1163,16 +1381,6 @@ async function handleCommitArtifactReconcileEffectInner(
         const sources: TaskEntityDependencySource[] = changed
           ? ["artifacts", "artifacts.detail", "task_effects"]
           : ["task_effects"];
-        const lease = await lockActiveEffectLeaseForCommit(ownerTx, {
-          id: effect.id,
-          leaseToken: effect.leaseToken ?? "",
-        });
-        if (lease.outcome === "lost_lease") {
-          return {
-            value: { outcome: "lost_lease" as const, changed },
-            sources,
-          };
-        }
         const completed = await completeEffect(
           ownerTx,
           { id: effect.id, leaseToken: effect.leaseToken ?? "" },
@@ -1189,8 +1397,19 @@ async function handleCommitArtifactReconcileEffectInner(
           sources,
         };
       },
-    ),
-  );
+    );
+  const committed = await db
+    .transaction(async (tx) => {
+      await resolution.target.authority.assertHeld(tx);
+      await lockProjectRow(tx, owner.task.projectId, "share");
+      return apply(tx);
+    })
+    .catch((error: Error) => {
+      if (error instanceof SessionSupersededError || error instanceof CommitReconcileChangedError)
+        return null;
+      throw error;
+    });
+  if (committed === null) return refreshPinnedCommitReconcile(db, effect, payload, repository);
   const settlement = await boundary.settleForPublication(Promise.resolve(committed), [
     effect.taskId,
   ]);
@@ -1209,6 +1428,7 @@ async function handleCommitArtifactReconcileEffectInner(
     case "stale":
       return { outcome: "retry_scheduled" };
     default:
+      if (admission) await clearExternalFailureCause(db, admission);
       return { outcome: "settled" };
   }
 }
@@ -1217,10 +1437,48 @@ registerRuntimePolicyError(
   "CommitReconcileLeaseLostError",
   CommitReconcileLeaseLostError.prototype,
 );
+registerRuntimePolicyError("CommitReconcileChangedError", CommitReconcileChangedError.prototype);
 const commitReconcileOwnerPolicy = defineDispatchOwnerPolicy(
   "commit-reconcile-owner",
-  z.object({ id: z.string(), leaseToken: z.string() }),
+  z.object({
+    id: z.string(),
+    leaseToken: z.string(),
+    pinned: z
+      .strictObject({
+        taskId: z.string(),
+        agentId: z.number().int().positive(),
+        branch: z.string(),
+        head: z.string(),
+        generation: z.number().int().nonnegative(),
+        runtimeId: z.string(),
+        baseBranch: z.string(),
+        repository: verifiedGitRepositorySchema,
+        anchor: remoteAnchorSchema.nullable(),
+      })
+      .optional(),
+  }),
   async (tx, ref) => {
+    const { pinned } = ref;
+    if (pinned) {
+      const agent = await readReconcileAgent(tx, pinned.taskId, pinned.agentId, "nonwaiting");
+      const repository = executionGitRepository(agent?.executionRepo ?? null);
+      const [task] = await tx.select().from(tasks).where(eq(tasks.id, pinned.taskId)).limit(1);
+      const selected = task && (await readReconcileSelection(tx, task));
+      const journalHead = await latestJournaledBranchHead(tx, pinned);
+      if (
+        !agent ||
+        !repository ||
+        selected?.kind !== "pinned" ||
+        !matchesPinnedReconcileAgent(selected, agent, pinned.branch) ||
+        !sameVerifiedGitRepository(pinned.repository, repository) ||
+        agent.executionGeneration !== pinned.generation ||
+        agent.runtimeId !== pinned.runtimeId ||
+        selected.baseBranch !== pinned.baseBranch ||
+        journalHead !== pinned.head ||
+        !sameCommitAuthority(await observeRemoteAutomationAnchor(tx, selected.ref), pinned.anchor)
+      )
+        throw new CommitReconcileChangedError("commit reconcile owner changed before dispatch");
+    }
     const lease = await lockActiveEffectLeaseForCommit(tx as Tx, ref);
     if (lease.outcome === "lost_lease")
       throw new CommitReconcileLeaseLostError("commit reconcile lease lost");
@@ -1242,6 +1500,9 @@ export function handleCommitArtifactReconcileEffect(db: AppDb, effect: TaskEffec
         sanitizeEffectDiagnostic(error, { expectedContention: true });
         return { outcome: "contention_waiting" as const, site: error.site };
       }
+      if (error instanceof ExternalEffectLeaseLostError) return { outcome: "lost_lease" as const };
+      if (error instanceof ExternalAdmissionSupersededError)
+        return { outcome: "retryable" as const, error: "commit artifact admission changed" };
       const external = await effectExternalFailure(
         error instanceof Error ? error : new Error("commit reconciliation failed"),
         "ListBranchCommits",

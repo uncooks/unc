@@ -16,7 +16,7 @@ import {
   TemplateFieldEditor,
   type TemplateFieldEditorProps,
 } from "@/components/template-field-editor";
-import { ProjectSettingsRepository } from "@/components/project-settings-repository";
+import { BranchNameTemplateField } from "@/components/project-settings-repository";
 import { ProjectSettingsLinks } from "@/components/project-settings-links";
 import { ProjectSettingsRuleSections } from "@/components/project-settings-rules";
 import { GitlabInstanceSubview } from "@/components/settings/gitlab-instance-settings";
@@ -248,6 +248,7 @@ vi.mock("@/components/providers", () => {
         directory: { listAccountIntegrations: query },
       }),
       project: {
+        managerHome: { _def: () => ({ path: ["project", "managerHome"] }) },
         get: {
           _def: () => ({ path: ["project", "get"] }),
           useQuery: () => ({ data: queryClient.getQueryData(projectKey) }),
@@ -286,6 +287,30 @@ vi.mock("@/components/providers", () => {
           }),
         },
         removeLink: { useMutation: () => ({ mutateAsync: fake.remove }) },
+      },
+      projectRemotes: {
+        get: {
+          useQuery: () => ({
+            isPending: false,
+            data: {
+              version: "version",
+              defaultRemoteId: "remote",
+              remotes: [
+                {
+                  id: "remote",
+                  name: "origin",
+                  state: "attached",
+                  repoUrl: fake.repoUrl,
+                  defaultBranch: "main",
+                  gitProvider: "gitlab",
+                  isDefault: true,
+                  connection: null,
+                },
+              ],
+            },
+            refetch: vi.fn(),
+          }),
+        },
       },
       instanceAdmin: {
         privateForgeHosts: {
@@ -588,24 +613,8 @@ it("keeps the branch template draft on blur/refetch and rejection, previews live
       fake.branchNameTemplate = input.branchNameTemplate;
       return Promise.resolve();
     });
-  const root = harness.mount();
-  const rows = harness.mount();
   const field = harness.mount();
-  function render() {
-    const repository = must(
-      jsxNodes<Node>(root(() => ProjectSettingsRepository({ projectId }))).find(
-        ({ props }) => props.project?.id === projectId,
-      ),
-      "repository rows",
-    );
-    const branch = must(
-      jsxNodes<Node>(rows(() => callChild(repository))).find(
-        ({ type }) => typeof type === "function" && type.name === "BranchNameTemplateField",
-      ),
-      "branch template field",
-    );
-    return field(() => callChild(branch));
-  }
+  const render = () => field(() => BranchNameTemplateField({ project: serverProject() }));
   const editor = () =>
     must(
       jsxNodes<TemplateFieldEditorProps & { children?: ReactNode }>(render()).find(
@@ -703,49 +712,6 @@ it("keeps the branch template draft on blur/refetch and rejection, previews live
   expect(editor().value).toBe(newer);
   expect(preview()).toBe("new/123-add-login");
   expect(save().disabled).toBe(false);
-});
-
-it("keeps a refused same-origin repository URL as a dirty draft while the baseline stays saved", async () => {
-  const previous = "https://git.example.test/org/original";
-  const next = "https://git.example.test/org/renamed";
-  fake.repoUrl = previous;
-  queryClient.setQueryData(projectKey, serverProject());
-  observeProject();
-  const held = deferred<undefined>();
-  fake.updateRepo.mockReturnValueOnce(held.promise).mockImplementationOnce(() => {
-    fake.repoUrl = next;
-    return Promise.resolve();
-  });
-  const root = harness.mount();
-  const rows = harness.mount();
-  const repo = inlineView("project-repo-url", () => {
-    const child = must(
-      jsxNodes<Node>(root(() => ProjectSettingsRepository({ projectId }))).find(
-        ({ props }) => props.project?.id === projectId,
-      ),
-      "repository rows",
-    );
-    return rows(() => callChild(child));
-  });
-
-  repo.fill(next);
-  repo.submit();
-  expect(fake.updateRepo).toHaveBeenCalledExactlyOnceWith({ id: projectId, repoUrl: next });
-  repo.assertState(next, "saving", false);
-  expect(fake.subview).toBeNull();
-
-  held.reject(new Error("Repository URL was refused"));
-  await tick();
-  repo.blur();
-  repo.assertState(next, "error", true);
-  expect(fake.toast.error).toHaveBeenCalledExactlyOnceWith("Repository URL was refused");
-  expect(queryClient.getQueryData(projectKey)).toMatchObject({ repoUrl: previous });
-
-  repo.submit();
-  await tick();
-  expect(fake.updateRepo).toHaveBeenCalledTimes(2);
-  repo.assertState(next, "saved", false);
-  expect(queryClient.getQueryData(projectKey)).toMatchObject({ repoUrl: next });
 });
 
 function descriptionView() {

@@ -3,9 +3,8 @@ import { events, pendingAgentInputs, projects, taskStates, tasks, users } from "
 import { readCodeTargetRecoveryClosedOwner } from "@/server/engine/code-target-launch";
 import { getCoordinatorAgentForTask } from "@/server/engine/coordinator";
 import { formatUserChatInput } from "@/server/engine/messages";
-import { hasRepo, projectRepoSelection, requireRepo } from "@/server/engine/repo";
+import { resolveFollowupBase } from "@/server/engine/followup-base";
 import { maybeReopenCoordinatorForFollowup } from "@/server/engine/review";
-import { taskBaseBranch } from "@/server/engine/runtime-pinning";
 import { readTaskLifecycleState } from "@/server/engine/task-lifecycle-state";
 import { hasValidFollowupCycleOwner } from "@/server/engine/task-owner-state";
 import { formatUserWire } from "@/server/ids/wire";
@@ -26,7 +25,7 @@ export async function recoverSuccessfulFollowupInput(
   eventId: string,
 ): Promise<SuccessfulFollowupRepairResult> {
   const [snapshot] = await db
-    .select({ event: events, task: tasks, project: projectRepoSelection(), state: taskStates })
+    .select({ event: events, task: tasks, project: projects, state: taskStates })
     .from(events)
     .innerJoin(tasks, eq(tasks.id, events.taskId))
     .innerJoin(projects, eq(projects.id, tasks.projectId))
@@ -74,6 +73,7 @@ export async function recoverSuccessfulFollowupInput(
     .limit(1);
   if (!user) return "refused";
   const userText = formatUserChatInput(snapshot.event, formatUserWire(user.name));
+  const base = pending ? null : await resolveFollowupBase(db, snapshot.task, snapshot.project);
   const reopened = await maybeReopenCoordinatorForFollowup(
     db,
     snapshot.task,
@@ -82,19 +82,17 @@ export async function recoverSuccessfulFollowupInput(
     {
       userId: payload.userId,
       source: "user",
-      ...(pending
-        ? {}
-        : {
+      ...(base
+        ? {
             pendingUserChat: {
               id: notificationId,
               notificationId,
               triggeringEventId: snapshot.event.id,
               userText,
-              defaultBranch: hasRepo(snapshot.project)
-                ? taskBaseBranch(snapshot.task, requireRepo(snapshot.project))
-                : null,
+              ...base,
             },
-          }),
+          }
+        : {}),
     },
   );
   const outcome = reopened.outcome;

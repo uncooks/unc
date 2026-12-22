@@ -1,3 +1,4 @@
+import { expirePrompt } from "@/server/integrations/forge/prompt-expiry";
 import { sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import {
@@ -19,7 +20,6 @@ import {
   integrationStatusRefreshes,
   integrationUserNotices,
   pendingInputCancellations,
-  projectHookCleanups,
   projectHookReconciles,
   projectWebhookReconciles,
   prReconciles,
@@ -31,7 +31,7 @@ import {
   userNotifications,
   webhookDeliveries,
 } from "@/server/db/schema";
-import { expireProjectHookCleanup } from "@/server/git/hook-cleanup";
+import { legacyWebhookDeliverySql } from "@/server/git/webhook-deliveries";
 import {
   blockedExternalWorkExpiryPlanCases,
   expireBlockedExternalWork,
@@ -88,7 +88,7 @@ export const REMAINING_TASKLESS_EXPIRY_ENTRIES: readonly TasklessExpiryEntry[] =
     table: webhookDeliveries,
     keyColumns: [webhookDeliveries.id],
     createdColumn: webhookDeliveries.createdAt,
-    ownerFree: all,
+    ownerFree: legacyWebhookDeliverySql(),
     leaseColumns: [webhookDeliveries.leaseUntil, webhookDeliveries.recoveryClaimUntil],
   },
   {
@@ -103,7 +103,7 @@ export const REMAINING_TASKLESS_EXPIRY_ENTRIES: readonly TasklessExpiryEntry[] =
     createdColumn: forgeCiHeadStates.createdAt,
     ownerFree: all,
     leaseColumns: [forgeCiHeadStates.claimUntil],
-    handler: expireForgeCiHead,
+    handler: (tx, row, guards) => expireForgeCiHead(tx, row, guards, true),
   },
   {
     table: prReconciles,
@@ -114,19 +114,21 @@ export const REMAINING_TASKLESS_EXPIRY_ENTRIES: readonly TasklessExpiryEntry[] =
     leaseColumns: [prReconciles.claimUntil],
   },
   {
-    table: projectHookCleanups,
-    keyColumns: [projectHookCleanups.id],
-    createdColumn: projectHookCleanups.createdAt,
-    ownerFree: all,
-    leaseColumns: [projectHookCleanups.claimUntil, projectHookCleanups.providerDispatchLeaseUntil],
-    handler: expireProjectHookCleanup,
-  },
-  {
     table: projectHookReconciles,
     keyColumns: [projectHookReconciles.projectId],
     createdColumn: projectHookReconciles.createdAt,
-    ownerFree: all,
+    // Drive the age range rather than the partial unbound project key.
+    ownerFree: sql`(${projectHookReconciles.remoteId} IS NULL) IS TRUE`,
     leaseColumns: [projectHookReconciles.claimUntil],
+  },
+  {
+    table: projectHookReconciles,
+    planQualifier: "remote",
+    keyColumns: [projectHookReconciles.projectId, projectHookReconciles.remoteId],
+    createdColumn: projectHookReconciles.createdAt,
+    ownerFree: sql`${projectHookReconciles.remoteId} IS NOT NULL`,
+    discoveryPredicate: () => sql`${projectHookReconciles.dueAt} IS NULL
+      AND ${projectHookReconciles.claimToken} IS NULL AND ${projectHookReconciles.retryGaveUpAt} IS NULL`,
   },
   {
     table: projectWebhookReconciles,
@@ -212,6 +214,7 @@ export const REMAINING_TASKLESS_EXPIRY_ENTRIES: readonly TasklessExpiryEntry[] =
     table: forgeIdentityPrompts,
     keyColumns: [forgeIdentityPrompts.id],
     createdColumn: forgeIdentityPrompts.createdAt,
+    handler: expirePrompt,
     ownerFree: all,
   },
   {

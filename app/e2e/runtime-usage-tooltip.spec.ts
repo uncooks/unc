@@ -54,11 +54,10 @@ test("reports update an open tooltip without HTTP, and newer seeds survive same-
   await loginViaApi(page, seed);
   const cookies = await page.context().cookies();
   const client = createTrpcClient(origin, cookies.map((c) => `${c.name}=${c.value}`).join("; "));
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.projectRemotes.createForAccount.mutate({
     accountId: seed.organizationId,
     slug: `usage-${unique}`,
   });
-  if (!project) throw new Error("Missing project");
   const role = await client.role.create.mutate({
     projectId: project.id,
     name: "coordinator",

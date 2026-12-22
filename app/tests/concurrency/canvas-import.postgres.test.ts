@@ -506,6 +506,7 @@ describePostgres("Canvas import races", () => {
   it("retention skips an importing host and detaches its committed document on the next claim", async () => {
     const fixture = await seedHost();
     await arm(fixture, fixture.host.taskId, CANVAS_A, "1700000300.000001");
+    vi.mocked(connection.isRuntimeConnected).mockReturnValue(true);
     await archiveForRetention(fixture.host.taskId);
     const client = importClient({ [CANVAS_A]: humanCanvas(fixture, CANVAS_A) });
     const bindingGate = await gate({
@@ -549,6 +550,7 @@ describePostgres("Canvas import races", () => {
   it("retention that wins against a claimed import leaves no request, document, binding or notice", async () => {
     const fixture = await seedHost();
     await arm(fixture, fixture.host.taskId, CANVAS_A, "1700000310.000001");
+    vi.mocked(connection.isRuntimeConnected).mockReturnValue(true);
     await archiveForRetention(fixture.host.taskId);
     const client = importClient({ [CANVAS_A]: humanCanvas(fixture, CANVAS_A) });
     const [claim] = await claimCanvasImportRequests(first.db, { limit: 1 });

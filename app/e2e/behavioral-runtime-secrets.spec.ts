@@ -104,8 +104,10 @@ test("SEC-01: Git and environment credentials stay out of downloaded sessions", 
         ).build(),
       );
       await test.step("SEC-01-Connect-Repository", async () => {
+        provider.setMemberAccessLevel("1", 40);
         await fixture.boot({
           afterConnect: async (runtimeId) => {
+            await fixture.navigate();
             await attachRepositoryWithToken(
               page,
               fixture.seeded.projectId,
@@ -119,11 +121,14 @@ test("SEC-01: Git and environment credentials stay out of downloaded sessions", 
             });
             expect(
               stored.secrets.map((row) => ({ scope: row.scope, name: row.name, last4: row.last4 })),
-            ).toEqual([
-              { scope: "account", name: "mcp_bearer_token", last4: MCP_BEARER.slice(-4) },
-              { scope: "project", name: "git_token", last4: GIT_TOKEN.slice(-4) },
-              { scope: "runtime", name: ENV_NAME, last4: ENV_VALUE.slice(-4) },
-            ]);
+            ).toEqual(
+              expect.arrayContaining([
+                { scope: "account", name: "mcp_bearer_token", last4: MCP_BEARER.slice(-4) },
+                { scope: "account", name: "git_pat_token", last4: GIT_TOKEN.slice(-4) },
+                { scope: "runtime", name: ENV_NAME, last4: ENV_VALUE.slice(-4) },
+              ]),
+            );
+            expect(stored.secrets).toHaveLength(3);
             for (const row of stored.secrets) {
               expect(row.kid).toBeTruthy();
               const envelope = storedSealedEnvelope(row);
@@ -131,7 +136,7 @@ test("SEC-01: Git and environment credentials stay out of downloaded sessions", 
               expect(envelope.enc).toBeTruthy();
               expect(row.bindPurpose).toBeTruthy();
               expect(row.bindTarget).toBe(
-                row.scope === "project"
+                row.name === "git_pat_token"
                   ? new URL(provider.repoUrl).origin
                   : row.scope === "runtime"
                     ? ""

@@ -1,16 +1,21 @@
-import { seedGitlabBot } from "../helpers/fake-gitlab-bot";
+import { createHash } from "node:crypto";
+import {
+  configureForgeAutomationFixture,
+  forgeGithubComment,
+  ingestForgeFixture,
+} from "../helpers/forge-routing";
+import { seedProjectGitToken } from "../helpers/secrets";
 import { resetServerEnvCache } from "@/env/server";
 import * as authExtensions from "@/server/auth/extensions";
 import { ensureRegistration } from "@/server/unc-cloud/registration";
 import { UNC_CLOUD_PATHS } from "@/server/unc-cloud/protocol";
 import * as dueWorkModule from "@/server/scheduler/due-work";
 import { dialectOf } from "@/server/db/compiled-sql";
+import { deliveryClaimClass } from "@/server/integrations/routing/delivery-claim";
 import { runTasklessExpiry, type TasklessExpiryEntry } from "@/server/scheduler/taskless-expiry";
 import { EMAIL_OUTBOX_LEASE_MS } from "@/server/email/outbox";
 import { PENDING_INPUT_CANCELLATION_LEASE_MS } from "@/server/engine/pending-input-cancellations";
-import { HOOK_CLEANUP_CLAIM_MS } from "@/server/git/hook-cleanup";
 import { WEBHOOK_CLAIM_LEASE_MS } from "@/server/git/webhook-deliveries";
-import { WEBHOOK_RECOVERY_CLAIM_MS } from "@/server/git/webhook-delivery-recovery";
 import {
   PROVIDER_DISPATCH_MARGIN_MS,
   SLACK_PROVIDER_CALL_MAX_MS,
@@ -36,18 +41,16 @@ import {
   accountIntegrations,
   agents,
   artifacts,
+  emailOutbox,
   events,
-  externalFailureBlockedWork,
   externalFailureCauses,
-  forgeTagConfirmations,
   githubAppInstallationReconciles,
-  integrationInbox,
+  integrationInboxDeliveries,
   ownerNotificationIntents,
   pendingInputCancellations,
   canvasSyncRequests,
   pollGuardrailEpisodes,
   providerEventReceipts,
-  secrets,
   tasks,
   validationFindings,
   webhookDeliveries,
@@ -59,20 +62,11 @@ import {
   createTaskQuiescenceJob,
   drainTaskQuiescenceJobs,
 } from "@/server/engine/task-quiescence-job";
-import {
-  clearExternalFailureCauses,
-  externalCauseGate,
-  externalFailureReport,
-  recordExternalFailure,
-} from "@/server/external-failure";
-import { createExternalFailureUnblockSweepJob } from "@/server/external-failure/unblock-sweep";
-import { GitProviderError } from "@/server/git/errors";
-import {
-  forgeDueAdmission,
-  forgeDueCall,
-  gateForgeDueDemand,
-  runForgeDueUnit,
-} from "@/server/git/forge-retry";
+import { REMOTE_HOOK_LEASE_MS } from "@/server/git/remote-hook-jobs";
+import { remoteHookDispatch } from "@/server/git/remote-hook-dispatch";
+import { remoteHookFailureKey } from "@/server/git/remote-hook-failure";
+import { claimWebhookDelivery, finishWebhookDelivery } from "@/server/git/webhook-deliveries";
+import { forgeDueAdmission, forgeDueCall, runForgeDueUnit } from "@/server/git/forge-retry";
 import {
   claimDueRows,
   completeDueRow,
@@ -85,10 +79,6 @@ import {
 } from "@/server/scheduler/due-work";
 import {
   checkRuntimeSafety,
-  createCiDemandTransferJob,
-  createMergeabilityRecheckJob,
-  createPrReconcileJob,
-  createProjectWebhookReconcileJob,
   createUncCloudCapabilitiesJob,
   createProviderMergeBindingRepairJob,
   followupRepairColumns,
@@ -97,18 +87,13 @@ import {
   ownerMaterializeColumns,
   pollRetentionColumns,
   PENDING_PLAN_CASES,
-  prReconcileColumns,
   registerSchedulerDueWorkJobs,
   reviewNotifyColumns,
   runtimeSafetyColumns,
   taskConditionColumns,
   validationRepairColumns,
 } from "@/server/scheduler/due-work-jobs";
-import {
-  armMergeabilityRecheck,
-  armProviderMergeRepair,
-  armTaskQuiescence,
-} from "@/server/scheduler/due-work-producers";
+import { armProviderMergeRepair, armTaskQuiescence } from "@/server/scheduler/due-work-producers";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -129,7 +114,6 @@ import { createSqlStatementCounter } from "../helpers/sql-budget";
 import { seedValidationFinding, seedValidationRound } from "../helpers/validation-v2-schema";
 
 import {
-  forgeCiHeadStates,
   gitPushRequests,
   hardDeletionRequests,
   integrationLoopSeedDemands,
@@ -137,10 +121,10 @@ import {
   integrationOutbox,
   members,
   pendingAgentInputs,
-  prReconciles,
+  projectGitRemotes,
   projectHookCleanups,
   projectHookReconciles,
-  projectWebhookReconciles,
+  projectQuotaPolicyWork,
   projects,
   resultInputInvalidationIntents,
   runtimes,
@@ -158,18 +142,22 @@ import {
   claimResultInputInvalidationIntents,
   runClaimedResultInputInvalidationIntent,
 } from "@/server/engine/results/input-invalidation-intents";
-import { createProjectHookCleanupJob } from "@/server/git/github-app/project-cutover";
-import { createForgeCiHeadJob } from "@/server/integrations/forge/ci-settle";
 import {
   claimDueNotificationPushes,
   sendClaimedNotificationPush,
 } from "@/server/notifications/push-sender";
 import { hasRuntimeDueWork, isRuntimeQuiet, markRuntimeIdleIfQuiet } from "@/server/runtime/idle";
 import {
-  FORGE_CI_ELIGIBILITY_TTL_MS,
+  isRepositoryRuntimeWaitable,
   repositoryEffectNotHeldSql,
+  repositoryServingRuntimeSql,
   runtimeRepositoryDemandSql,
 } from "@/server/runtime/repository-reach";
+import {
+  REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+  REPOSITORY_BOUND_HOOKS_CAPABILITY,
+  REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+} from "@/server/runtime/protocol";
 import { claimEffects } from "@/server/task-state/effects/claim";
 import { runSocketFreeEffects } from "@/server/task-state/effects/dispatcher";
 import { sweepExpiredLeases } from "@/server/task-state/effects/recovery";
@@ -378,7 +366,18 @@ describe("B row-family leases", () => {
     unregister = registerSchedulerDueWorkJobs(db);
     previous();
     expect(registeredDueWorkJobs().filter((name) => !name.startsWith("slack-"))).toEqual([
-      "forge-ci-head-settle",
+      "forge-pinned-direct",
+      "forge-pinned-facts",
+      "forge-pinned-reservations",
+      "forge-pinned-tags",
+      "forge-pinned-ciWake",
+      "forge-pinned-ciLeaseWake",
+      "forge-pinned-ci",
+      "forge-pinned-ciLease",
+      "forge-pinned-parked",
+      "forge-pinned-delivery",
+      "forge-pinned-deliveryLease",
+      "forge-pinned-retention",
       "mcp-config-delivery",
       "mcp-oauth-refresh-replay",
       "account-key-reseal",
@@ -387,16 +386,19 @@ describe("B row-family leases", () => {
       "integration-schedule-tick",
       "integration-inbox-delivery",
       "integration-decision-group",
+      "staged-forge-inbox-delivery",
+      "integration-remote-forge-loop-seeds",
       "integration-loop-seeds",
       "integration-outbox-dispatch",
       "integration-channel-status-refresh",
       "integration-channel-rebind",
       "integration-outbox-reconcile",
+      "staged-forge-outbox-dispatch",
+      "staged-forge-outbox-reconcile",
       "integration-delivery-failures",
       "integration-mailbox-drain",
+      "staged-forge-mailbox",
       "file-storage-maintenance",
-      "ci-demand-transfer",
-      "pr-mergeability-recheck",
       "followup-recovery",
       "goalie-owner-intents",
       "obsolete-validation-round-repair",
@@ -421,16 +423,15 @@ describe("B row-family leases", () => {
       "task-quiescence",
       "fork-spawn-reissue",
       "fork-slot-admission",
-      "webhook-delivery-recovery",
-      "pr-reconcile",
-      "forge-tag-confirmation",
+      "remote-hook-journal",
+      "remote-app-permission-refresh",
       "github-app-installation-reconcile",
-      "github-app-cutover-consumer",
-      "project-hook-reconcile",
-      "project-hook-cleanup",
+      "webhook-delivery-recovery",
+      "remote-hook-change-consumer",
+      "remote-hook-reconcile",
+      "remote-hook-cleanup",
+      "remote-hook-cleanup-expiry",
       "hard-deletion-completion",
-      "gitlab-bot-change-consumer",
-      "project-webhook-reconcile",
       "result-input-invalidation",
       "git-push-deadline",
     ]);
@@ -551,9 +552,8 @@ it("keeps registered expiry-path leases under the 30-minute allowance", () => {
       dueWorkModule.DUE_WORK_LEASE_MS,
       EMAIL_OUTBOX_LEASE_MS,
       PENDING_INPUT_CANCELLATION_LEASE_MS,
-      HOOK_CLEANUP_CLAIM_MS,
+      REMOTE_HOOK_LEASE_MS,
       WEBHOOK_CLAIM_LEASE_MS,
-      WEBHOOK_RECOVERY_CLAIM_MS,
       SLACK_PROVIDER_CALL_MAX_MS + PROVIDER_DISPATCH_MARGIN_MS,
       BINDING_WORK_LEASE_MS,
       SYSTEM_STEP_DISPATCH_CLAIM_TTL_MS,
@@ -565,6 +565,52 @@ it("keeps registered expiry-path leases under the 30-minute allowance", () => {
 });
 
 describe("taskless expiry framework", () => {
+  it("expires settled installation receipts independently and leaves a live claim in place", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const now = new Date("2026-10-01T00:00:00Z");
+      const createdAt = new Date(now.getTime() - 24 * 3600_000);
+      const claim = (deliveryId: string) =>
+        claimWebhookDelivery(db, {
+          scope: "installation",
+          installationId: "42",
+          projectId: null,
+          deliveryId,
+          bodySha256: "a".repeat(64),
+          event: "push",
+          action: null,
+        });
+      const done = await claim("settled-app-delivery");
+      const live = await claim("live-app-delivery");
+      if (done.kind !== "claimed" || live.kind !== "claimed") throw new Error("Missing App claim");
+      expect(
+        await db.transaction((tx) => finishWebhookDelivery(tx, done.receiptId, done.claimToken)),
+      ).toBe(true);
+      await db
+        .update(webhookDeliveries)
+        .set({ createdAt })
+        .where(eq(webhookDeliveries.id, done.receiptId));
+      await db
+        .update(webhookDeliveries)
+        .set({ createdAt, leaseUntil: new Date(now.getTime() + 60_000) })
+        .where(eq(webhookDeliveries.id, live.receiptId));
+      const stop = registerSchedulerDueWorkJobs(db, { includePlanCatalog: true });
+      try {
+        expect(await runDueWorkJobBatch(db, "taskless-expiry", { now })).toMatchObject({
+          claimed: 1,
+          failed: 0,
+        });
+        expect(await db.select({ id: webhookDeliveries.id }).from(webhookDeliveries)).toEqual([
+          { id: live.receiptId },
+        ]);
+      } finally {
+        stop();
+      }
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("expires a canceled input with no claim or a lapsed claim, plus host-owned sync demand", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
@@ -609,7 +655,7 @@ describe("taskless expiry framework", () => {
     }
   });
 
-  it("records abandoned hooks after their dispatch lease, and marks expired seed targets dirty", async () => {
+  it("retains unbound hook evidence and marks expired seed demands dirty", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const fixture = await scaffoldTask(db, { withWorker: false });
@@ -641,24 +687,29 @@ describe("taskless expiry framework", () => {
       await db.insert(integrationLoopSeedDemands).values({ ...target, createdAt });
       expect(
         await runTasklessExpiry(db, {
-          tables: ["project_hook_cleanups", "integration_loop_seed_demands"],
+          tables: ["integration_loop_seed_demands"],
           now,
         }),
-      ).toMatchObject({ byTable: { project_hook_cleanups: 0, integration_loop_seed_demands: 1 } });
+      ).toMatchObject({ byTable: { integration_loop_seed_demands: 1 } });
       expect(await db.select().from(integrationLoopSeedStates)).toMatchObject([
         { schemaVersion: 0, catalogVersion: 0 },
       ]);
-      expect(
-        await runTasklessExpiry(db, {
-          tables: ["project_hook_cleanups"],
-          now: new Date(lease.getTime() + 1),
-        }),
-      ).toMatchObject({ deleted: 1 });
-      expect(await db.select().from(hardDeletionRequests)).toMatchObject([
-        {
-          abandonedHooks: [{ hookId: "old-hook", reason: "hook_cleanup_expired" }],
-        },
-      ]);
+      const stop = registerSchedulerDueWorkJobs(db);
+      try {
+        expect(
+          await runDueWorkJobBatch(db, "remote-hook-cleanup-expiry", {
+            now: new Date(lease.getTime() + 1),
+          }),
+        ).toMatchObject({ failed: 0 });
+        expect(await db.select().from(projectHookCleanups)).toMatchObject([
+          { id: "expired-hook", hookId: "old-hook", providerDispatchLeaseUntil: lease },
+        ]);
+        expect(await db.select().from(hardDeletionRequests)).toMatchObject([
+          { abandonedHooks: [] },
+        ]);
+      } finally {
+        stop();
+      }
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -725,20 +776,73 @@ describe("taskless expiry framework", () => {
 });
 
 describe("compiled due claims", () => {
+  it("skips the modifying staged Forge claim on an empty explicit batch", async () => {
+    unregister = registerSchedulerDueWorkJobs(db);
+    const query = vi.spyOn(deliveryClaimClass().prototype, "query");
+    try {
+      expect(await runDueWorkJobBatch(db, "staged-forge-inbox-delivery")).toMatchObject({
+        claimed: 0,
+      });
+      expect(query).not.toHaveBeenCalled();
+    } finally {
+      query.mockRestore();
+    }
+  });
   it("every registered job's generic claim runs through its compiled DueClaim", async () => {
+    // These explicit batches use an unlocked miss probe. Seed due work so the
+    // compiled claim guard still exercises their modifying statements.
+    const repository = { repoUrl: "https://github.com/acme/api", forgeRepoId: "7" };
+    const fixture = await scaffoldTask(db, { withWorker: false, repository });
+    const { projectId, accountId } = fixture;
+    await seedProjectGitToken(db, fixture);
+    await configureForgeAutomationFixture(db, fixture);
+    const payload = forgeGithubComment("fixture reply <!-- unc:scheduler -->");
+    expect(
+      await ingestForgeFixture(db, {
+        project: { id: projectId, accountId, ...repository, gitProvider: "github" },
+        route: "project",
+        event: "issue_comment",
+        payload,
+        deliveryId: ulid(),
+        payloadHash: createHash("sha256").update(JSON.stringify(payload)).digest("hex"),
+      }),
+    ).toMatchObject({ outcome: "done" });
+    const [delivery] = await db.select().from(integrationInboxDeliveries);
+    expect(delivery?.status).toBe("pending");
+    await db.insert(projectQuotaPolicyWork).values({ projectId, availableAt: new Date(0) });
+    await db.insert(emailOutbox).values({
+      id: ulid(),
+      tag: "compiled-claim",
+      toAddress: "scheduler@example.test",
+      subject: "Expired test email",
+      idempotencyKey: ulid(),
+      dueAt: new Date(0),
+      expiresAt: new Date(0),
+    });
     unregister = registerSchedulerDueWorkJobs(db, {
       includeRetention: true,
       includeBackgroundRefresh: true,
     });
     const query = vi.spyOn(dueWorkModule.DueClaim.prototype, "query");
+    const deliveryQuery = vi.spyOn(deliveryClaimClass().prototype, "query");
     const render = vi.spyOn(dialectOf(db), "sqlToQuery");
     const uncompiled: string[] = [];
     const claiming: string[] = [];
     try {
       for (const name of registeredDueWorkJobs()) {
         query.mockClear();
+        deliveryQuery.mockClear();
         render.mockClear();
-        await runDueWorkJobBatch(db, name).catch(() => undefined);
+        if (name === "staged-forge-inbox-delivery") {
+          expect(await runDueWorkJobBatch(db, name)).toMatchObject({
+            claimed: 1,
+            failed: 0,
+            errors: [],
+          });
+          expect(await db.select().from(integrationInboxDeliveries)).toMatchObject([
+            { id: delivery?.id, status: "settled" },
+          ]);
+        } else await runDueWorkJobBatch(db, name).catch(() => undefined);
         const claimed = render.mock.results.some(
           (result) =>
             typeof (result.value as { sql?: string } | undefined)?.sql === "string" &&
@@ -746,29 +850,32 @@ describe("compiled due claims", () => {
         );
         if (!claimed) continue;
         claiming.push(name);
-        if (query.mock.calls.length === 0) uncompiled.push(name);
+        const expected =
+          name === "integration-inbox-delivery" || name === "staged-forge-inbox-delivery"
+            ? deliveryQuery
+            : query;
+        if (expected.mock.calls.length === 0) uncompiled.push(name);
       }
     } finally {
       query.mockRestore();
+      deliveryQuery.mockRestore();
       render.mockRestore();
     }
     expect(claiming).toEqual(
       expect.arrayContaining([
         "email-outbox",
-        "forge-ci-head-settle",
         "mcp-config-delivery",
         "account-key-reseal",
         "project-quota-policy-publication",
         "integration-inbox-delivery",
+        "staged-forge-inbox-delivery",
         "integration-decision-group",
         "integration-mailbox-drain",
+        "staged-forge-mailbox",
         "task-quiescence",
         "fork-spawn-reissue",
         "fork-slot-admission",
-        "pr-reconcile",
-        "forge-tag-confirmation",
-        "project-hook-reconcile",
-        "project-hook-cleanup",
+        "github-app-installation-reconcile",
         "hard-deletion-completion",
       ]),
     );
@@ -1126,7 +1233,12 @@ describe("item 4 dispositions", () => {
       withWorker: false,
       taskNumber: 2,
     });
-    await updateTaskPolicy(db, goal.taskId, { kind: "goal", projectId: task.projectId });
+    await updateTaskPolicy(db, goal.taskId, {
+      kind: "goal",
+      projectId: task.projectId,
+      remoteId: task.remoteId,
+      baseBranch: task.baseBranch,
+    });
     await updateTaskPolicy(db, task.id, { goalTaskId: goal.taskId, relatedTaskId: goal.taskId });
     await db
       .update(agents)
@@ -1910,192 +2022,57 @@ describe("idle runtime predicates", () => {
 
 describe("repository reach claim gates", () => {
   type Served = Awaited<ReturnType<typeof scaffoldTask>>;
-  const sources: {
-    name: string;
-    job: () => { claim: (db: TestDb, options: { limit: number; now?: Date }) => Promise<object[]> };
-    seed: (f: Served) => Promise<void>;
-    stale: { table: string; due: string; claim: string };
-  }[] = [
-    {
-      name: "pr-reconcile",
-      stale: { table: "pr_reconciles", due: "due_at", claim: "" },
-      job: () => createPrReconcileJob(db),
-      seed: async (f) => {
-        await db.insert(prReconciles).values({
-          id: ulid(),
-          projectId: f.projectId,
-          taskId: f.taskId,
-          repoId: "7",
-          prNumber: 1,
-          dueAt: now,
-        });
+  async function seedBindingReceipt(f: Served) {
+    const id = ulid();
+    await db.insert(providerEventReceipts).values({
+      id,
+      projectId: f.projectId,
+      taskId: f.taskId,
+      provider: "github",
+      deliveryId: id,
+      payloadHash: "a".repeat(64),
+      eventKind: "pull_request_merged",
+      subjectKind: "pull_request",
+      providerSubjectId: "41",
+      providerSubjectNumber: 41,
+      eventPayload: {
+        providerPullRequestId: "41",
+        number: 41,
+        headBranch: "feature",
+        terminalHeadSha: "a".repeat(40),
+        mergeCommitSha: "b".repeat(40),
+        occurredAt: now.toISOString(),
       },
-    },
-    {
-      name: "pr-mergeability-recheck",
-      stale: { table: "artifacts", due: "mergeability_next_check_at", claim: "mergeability_" },
-      job: () => createMergeabilityRecheckJob(db),
-      seed: async (f) => {
-        await db.insert(artifacts).values({
-          seq: 2,
-          id: ulid(),
-          projectId: f.projectId,
-          taskId: f.taskId,
-          type: "pr",
-          title: "PR",
-          refData: {},
-          mergeabilityNextCheckAt: now,
-        });
-      },
-    },
-    {
-      name: "project-webhook-reconcile",
-      stale: { table: "project_webhook_reconciles", due: "due_at", claim: "" },
-      job: () => createProjectWebhookReconcileJob(db),
-      seed: async (f) => {
-        await db.insert(projectWebhookReconciles).values({ projectId: f.projectId, dueAt: now });
-      },
-    },
-    {
-      name: "forge-ci-head-settle",
-      stale: { table: "forge_ci_head_states", due: "due_at", claim: "" },
-      job: () => createForgeCiHeadJob(db),
-      seed: async (f) => {
-        await db.insert(forgeCiHeadStates).values({
-          accountId: f.accountId,
-          provider: "github",
-          host: "github.com",
-          forgeRepoId: "7",
-          headSha: "a".repeat(40),
-          authority: {
-            provider: "github",
-            accountId: f.accountId,
-            config: { via: "pat", projectId: f.projectId },
-            repository: {
-              host: "github.com",
-              id: "7",
-              fullPath: "o/r",
-              url: "https://github.com/o/r",
-            },
-            lifecycleRevision: null,
-            accessRevision: null,
-            secretId:
-              (await db.select().from(secrets).where(eq(secrets.scopeId, f.projectId)))[0]?.id ??
-              null,
-            secretUpdatedAt: null,
-          },
-          projectIds: [f.projectId],
-          dueAt: now,
-          // A recent eligibility check is what holds a head for a runtime.
-          eligibleCheckedAt: now,
-        });
-      },
-    },
-    {
-      name: "project-hook-cleanup",
-      stale: { table: "project_hook_cleanups", due: "due_at", claim: "" },
-      job: () => createProjectHookCleanupJob(db),
-      seed: async (f) => {
-        await db.insert(projectHookCleanups).values({
-          id: ulid(),
-          accountId: f.accountId,
-          projectId: f.projectId,
-          provider: "github",
-          repoUrl: "https://github.com/o/r",
-          hookId: "41",
-          dueAt: now,
-        });
-      },
-    },
-  ];
-  const retrySources: Pick<(typeof sources)[number], "name" | "stale" | "seed">[] = [
-    ...sources,
-    {
-      name: "provider-merge-binding-repair",
-      stale: { table: "provider_event_receipts", due: "repair_due_at", claim: "repair_" },
-      seed: async (f) => {
-        const id = ulid();
-        await db.insert(providerEventReceipts).values({
-          id,
-          projectId: f.projectId,
-          taskId: f.taskId,
-          provider: "github",
-          deliveryId: id,
-          payloadHash: "a".repeat(64),
-          eventKind: "pull_request_merged",
-          subjectKind: "pull_request",
-          providerSubjectId: "41",
-          providerSubjectNumber: 41,
-          eventPayload: {
-            providerPullRequestId: "41",
-            number: 41,
-            headBranch: "feature",
-            terminalHeadSha: "a".repeat(40),
-            mergeCommitSha: "b".repeat(40),
-            occurredAt: now.toISOString(),
-          },
-          repairDueAt: now,
-        });
-      },
-    },
-    {
-      name: "forge-tag-confirmation",
-      stale: { table: "forge_tag_confirmations", due: "due_at", claim: "" },
-      seed: async (f) => {
-        const actor = { providerUserId: "41", isBot: false, machine: false };
-        const [inbox] = await db
-          .insert(integrationInbox)
-          .values({
-            accountId: f.accountId,
-            provider: "github",
-            connectionKey: f.projectId,
-            occurrenceId: ulid(),
-            payloadHash: "a".repeat(64),
-            eventClass: "provider_state_fact",
-            eventType: "tag",
-            actor,
-            envelope: {
-              provider: "github",
-              type: "tag",
-              actor,
-              subject: { tag: "v1" },
-              receivedAt: now.toISOString(),
-            },
-            payload: { kind: "tag", tag: "v1", headSha: "a".repeat(40) },
-            accessTarget: { kind: "forge", frozen: {} },
-            receivedAt: now,
-          })
-          .returning();
-        if (!inbox) throw new Error("missing tag inbox");
-        await db.insert(forgeTagConfirmations).values({
-          id: ulid(),
-          inboxId: inbox.id,
-          accountId: f.accountId,
-          provider: "github",
-          authority: {
-            provider: "github",
-            accountId: f.accountId,
-            config: { via: "pat", projectId: f.projectId },
-            repository: {
-              host: "github.com",
-              id: "7",
-              fullPath: "o/r",
-              url: "https://github.com/o/r",
-            },
-            lifecycleRevision: null,
-            accessRevision: null,
-            secretId:
-              (await db.select().from(secrets).where(eq(secrets.scopeId, f.projectId)))[0]?.id ??
-              null,
-            secretUpdatedAt: null,
-          },
-          tag: "v1",
-          objectSha: "a".repeat(40),
-          dueAt: now,
-        });
-      },
-    },
-  ];
+      repairDueAt: now,
+    });
+
+    return id;
+  }
+
+  async function attachedRemote(f: Served) {
+    return must(
+      (
+        await db
+          .select()
+          .from(projectGitRemotes)
+          .where(eq(projectGitRemotes.projectId, f.projectId))
+      )[0],
+      "attached repository",
+    );
+  }
+
+  async function hookTarget(f: Served) {
+    const remote = await attachedRemote(f);
+    return {
+      accountId: f.accountId,
+      projectId: f.projectId,
+      remoteId: remote.id,
+      provider: remote.gitProvider,
+      forgeRepoId: must(remote.forgeRepoId, "repository identity"),
+      origin: remote.origin,
+      repoUrl: remote.repoUrl,
+    };
+  }
   const connect = (runtimeId: string) =>
     db
       .update(runtimes)
@@ -2121,291 +2098,72 @@ describe("repository reach claim gates", () => {
     return { f, runtimeId };
   }
 
-  const idScope = "repo:github:github.com:7";
-  const urlScope = "repo-url:github.com/o/r";
-  it.each([
-    ["pr_reconciles", "known ID", idScope, urlScope],
-    ["pr_reconciles", "URL only", urlScope, idScope],
-    ["project_hook_cleanups", "same repository", idScope, urlScope],
-    ["project_hook_cleanups", "replacement repository", urlScope, idScope],
-    ["project_hook_cleanups", "orphan", urlScope, idScope],
-  ] as const)(
-    "%s matches the exact %s scope for demand and admission",
-    async (table, mode, exact, unrelated) => {
-      const { f, runtimeId } = await servedTask();
-      const source = must(
-        retrySources.find((s) => s.stale.table === table),
-        "source",
-      );
-      await source.seed(f);
-      await db
-        .update(projects)
-        .set({
-          forgeRepoId: mode === "URL only" ? null : "7",
-          repoUrl:
-            mode === "replacement repository"
-              ? "https://github.com/o/new"
-              : "https://github.com/o/r",
-        })
-        .where(eq(projects.id, f.projectId));
-      if (mode === "orphan") await db.update(projectHookCleanups).set({ projectId: null });
-      const owner = must(
-        (await db.execute<{ id: string }>(sql`SELECT id FROM ${sql.raw(table)}`)).rows[0],
-        "owner",
-      );
-      const pat = must(
-        (await db.select().from(secrets).where(eq(secrets.scopeId, f.projectId)))[0],
-        "PAT",
-      );
-      const cause = ulid();
-      await db.insert(externalFailureCauses).values({
-        id: cause,
-        accountId: f.accountId,
-        system: "github",
-        scopeKey: unrelated,
-        workKind:
-          table === "pr_reconciles"
-            ? "forge_pr_read:getPullRequest"
-            : "forge_hook_cleanup:deleteWebhook",
-        credentialKey: mode === "orphan" ? "none" : `pat:${pat.id}`,
-        blockedAt: now,
-      });
-      const check = async (blocked: boolean) => {
-        expect(await demand(runtimeId)).toBe(!blocked);
-        expect(await forgeDueAdmission(db, table, owner.id, now)).toMatchObject({
-          blocked,
-          key: { scopeKey: exact },
-        });
-      };
-      await check(false);
-      await db
-        .update(externalFailureCauses)
-        .set({ scopeKey: exact })
-        .where(eq(externalFailureCauses.id, cause));
-      await check(true);
-    },
-  );
-
-  it.each([
-    ["pr_reconciles", "normal", "app"],
-    ["artifacts", "normal", "app"],
-    ["provider_event_receipts", "normal", "app"],
-    ["project_webhook_reconciles", "github", "pat"],
-    ["project_webhook_reconciles", "gitlab", "gitlab_bot"],
-    ["project_hook_cleanups", "ordinary", "pat"],
-    ["project_hook_cleanups", "forced without secret", "none"],
-    ["project_hook_cleanups", "deletion", "pat"],
-    ["project_hook_cleanups", "deletion without secret", "app"],
-    ["project_hook_cleanups", "orphan", "none"],
-    ["project_hook_reconciles", "restore", "pat"],
-  ] as const)("%s selects the %s credential for runtime demand", async (table, mode, choice) => {
+  it("uses the bound restore credential only after App coverage is withdrawn", async () => {
     const { f, runtimeId } = await servedTask();
-    const pat = must(
-      (await db.select().from(secrets).where(eq(secrets.scopeId, f.projectId)))[0],
-      "project PAT",
-    );
-    let integrationId: string;
-    if (mode === "gitlab") {
-      await db
-        .update(projects)
-        .set({ gitProvider: "gitlab", repoUrl: "https://gitlab.com/o/r" })
-        .where(eq(projects.id, f.projectId));
-      integrationId = await seedGitlabBot(db, {
-        accountId: f.accountId,
-        host: "gitlab.com",
-        memberships: [{ kind: "project", path: "o/r", projectId: "7", accessLevel: 40 }],
-      });
-    } else {
-      integrationId = ulid();
-      await db.insert(accountIntegrations).values({
-        id: integrationId,
-        accountId: f.accountId,
-        provider: "github_app",
-        externalId: "42",
-        displayName: "App",
-        config: {
-          targetLogin: "o",
-          targetType: "Organization",
-          repositorySelection: "selected",
-          suspendedAt: null,
-          boundByUserId: f.userId,
-          coverageSyncedAt: now.toISOString(),
+    const target = await hookTarget(f);
+    const integrationId = ulid();
+    const app = {
+      id: integrationId,
+      accountId: f.accountId,
+      provider: "github_app" as const,
+      externalId: "42",
+      displayName: "App",
+      accessMode: "all_projects" as const,
+      config: {
+        targetLogin: "o",
+        targetType: "Organization",
+        repositorySelection: "selected",
+        suspendedAt: null,
+        boundByUserId: f.userId,
+        coverageSyncedAt: now.toISOString(),
+        capabilities: {
+          events: ["push"],
+          permissions: { contents: "write", workflows: "write", metadata: "read" },
+          appPermissions: null,
+          checkedAt: new Date().toISOString(),
         },
-        coverage: [{ repoId: "7", key: "o/r", fullName: "o/r" }],
-      });
-    }
-    if (mode.includes("without secret")) await db.delete(secrets).where(eq(secrets.id, pat.id));
-    if (table === "project_hook_reconciles") {
-      await db
-        .update(projects)
-        .set({ webhookCutoverIntegrationId: integrationId })
-        .where(eq(projects.id, f.projectId));
-      await db
-        .insert(projectHookReconciles)
-        .values({ projectId: f.projectId, dueAt: now })
-        .onConflictDoUpdate({ target: projectHookReconciles.projectId, set: { dueAt: now } });
-      expect(await demand(runtimeId)).toBe(false); // The App still covers this project.
-      await db
-        .update(accountIntegrations)
-        .set({ coverage: [] })
-        .where(eq(accountIntegrations.id, integrationId));
-    } else {
-      await must(
-        retrySources.find((s) => s.stale.table === table),
-        "source",
-      ).seed(f);
-    }
-    if (mode.startsWith("deletion")) {
-      await db.insert(hardDeletionRequests).values({
-        id: f.projectId,
-        kind: "project",
-        projectId: f.projectId,
-        accountId: f.accountId,
-      });
-      await db.update(projectHookCleanups).set({ deletionRequestId: f.projectId });
-    }
-    if (mode === "orphan") await db.update(projectHookCleanups).set({ projectId: null });
-    const idColumn =
-      table === "project_webhook_reconciles" || table === "project_hook_reconciles"
-        ? "project_id"
-        : "id";
-    const owner = must(
-      (
-        await db.execute<{ id: string }>(
-          sql`SELECT ${sql.raw(idColumn)} AS id FROM ${sql.raw(table)}`,
-        )
-      ).rows[0],
-      "owner",
-    );
-    const key = must(await forgeDueAdmission(db, table, owner.id, now), "admission").key;
-    const expectedKey =
-      choice === "none"
-        ? "none"
-        : choice === "pat"
-          ? `pat:${pat.id}`
-          : `${choice}:${integrationId}`;
-    expect(key.credentialKey).toBe(expectedKey);
-    const cause = ulid();
+      },
+      coverage: [{ repoId: target.forgeRepoId, key: "o/r", fullName: "o/r" }],
+    } satisfies typeof accountIntegrations.$inferInsert;
+    await db.insert(accountIntegrations).values(app);
+    await db
+      .update(runtimes)
+      .set({ capabilities: [REPOSITORY_BOUND_HOOKS_CAPABILITY] })
+      .where(eq(runtimes.id, runtimeId));
+    await db
+      .update(projectGitRemotes)
+      .set({ webhookCutoverIntegrationId: integrationId })
+      .where(eq(projectGitRemotes.id, target.remoteId));
+    await db
+      .insert(projectHookReconciles)
+      .values({ projectId: f.projectId, remoteId: target.remoteId, dueAt: now })
+      .onConflictDoUpdate({ target: projectHookReconciles.remoteId, set: { dueAt: now } });
+    expect(await hasRuntimeDueWork(db, runtimeId, now)).toBe(false);
+
+    await db
+      .update(accountIntegrations)
+      .set({ coverage: [] })
+      .where(eq(accountIntegrations.id, integrationId));
+    expect(await hasRuntimeDueWork(db, runtimeId, now)).toBe(true);
+    expect(await isRuntimeQuiet(db, runtimeId, now)).toBe(false);
+    const { credentialWitness } = await remoteHookDispatch.prepare(db, target);
+    expect(credentialWitness.kind).toBe("git_pat");
+    const key = remoteHookFailureKey(target, credentialWitness, "registerWebhook");
+    const unrelated = ulid();
     await db.insert(externalFailureCauses).values({
       ...key,
-      id: cause,
+      id: unrelated,
       blockedAt: now,
-      credentialKey: choice === "pat" ? `app:${integrationId}` : `pat:${pat.id}`,
+      credentialKey: "another-registrar",
     });
-    const expectDecision = async (due: boolean) => {
-      // A blocked credential still has a ready source row: only the exact check rejects it.
-      expect(await demand(runtimeId, "candidate")).toBe(true);
-      expect(await demand(runtimeId)).toBe(due);
-      expect(await hasRuntimeDueWork(db, runtimeId, now)).toBe(due);
-      expect(await isRuntimeQuiet(db, runtimeId, now)).toBe(!due);
-    };
-    await expectDecision(true);
+    expect(await hasRuntimeDueWork(db, runtimeId, now)).toBe(true);
     await db
       .update(externalFailureCauses)
-      .set({ credentialKey: expectedKey })
-      .where(eq(externalFailureCauses.id, cause));
-    await expectDecision(false);
+      .set({ credentialKey: key.credentialKey })
+      .where(eq(externalFailureCauses.id, unrelated));
+    expect(await hasRuntimeDueWork(db, runtimeId, now)).toBe(false);
+    expect(await isRuntimeQuiet(db, runtimeId, now)).toBe(true);
   });
-
-  it.each([
-    { gate: "ready deletion registration", wake: true },
-    { gate: "expired deletion lease with future retry", retry: true, wake: false },
-    { gate: "blocked deletion request", blocked: true, wake: false },
-    { gate: "ordinary cleanup during project deletion", ordinary: true, wake: false },
-  ])("cleanup occupancy: $gate", async ({ ordinary, retry, blocked, wake }) => {
-    const { f, runtimeId } = await servedTask();
-    await db
-      .update(projects)
-      .set({ canvasDeletionStartedAt: now })
-      .where(eq(projects.id, f.projectId));
-    await db.insert(hardDeletionRequests).values({
-      id: f.projectId,
-      kind: "project",
-      accountId: f.accountId,
-      projectId: f.projectId,
-      blockedReason: blocked ? "failed" : null,
-    });
-    await db.insert(projectHookCleanups).values({
-      id: ulid(),
-      projectId: f.projectId,
-      accountId: f.accountId,
-      provider: "github",
-      repoUrl: "https://github.com/o/r",
-      hookId: "cleanup",
-      deletionRequestId: ordinary ? null : f.projectId,
-      registrationId: ordinary ? null : "pending-registration",
-      dueAt: ordinary ? now : null,
-      claimToken: retry ? "expired" : null,
-      claimUntil: retry ? new Date(now.getTime() - 1) : null,
-      retryNotBefore: retry ? new Date(now.getTime() + 1) : null,
-    });
-    expect(await hasRuntimeDueWork(db, runtimeId, now)).toBe(wake);
-    expect(await isRuntimeQuiet(db, runtimeId, now)).toBe(!wake);
-  });
-
-  it.each(
-    retrySources.flatMap((source) => [false, true].map((tombstone) => ({ ...source, tombstone }))),
-  )(
-    "$name admits only its reached operation with one healthy read and reuses nested wrappers (reset=$tombstone)",
-    async ({ seed, stale, tombstone }) => {
-      const { f } = await servedTask();
-      await seed(f);
-      const idColumn = stale.table === "project_webhook_reconciles" ? "project_id" : "id";
-      const id = must(
-        (
-          await db.execute<{ id: string }>(
-            sql`SELECT ${sql.raw(idColumn)}::text AS id FROM ${sql.raw(stale.table)} LIMIT 1`,
-          )
-        ).rows[0],
-        "due row",
-      ).id;
-      if (tombstone) {
-        const admission = must(await forgeDueAdmission(db, stale.table, id, now), "budget key");
-        await db.insert(externalFailureCauses).values({
-          id: ulid(),
-          ...admission.key,
-          episode: 2,
-          failureRevision: 3,
-          resetAt: new Date(now.getTime() - 60_000),
-        });
-      }
-      await db.execute(sql`UPDATE ${sql.raw(stale.table)} SET ${sql.raw(stale.claim + "claim_token")} = 'budget:lease',
-        ${sql.raw(stale.claim + "claim_until")} = ${new Date(now.getTime() + 60_000)} WHERE ${sql.raw(idColumn)} = ${id}`);
-      const counter = createSqlStatementCounter();
-      const restore = instrumentPgliteStatements(pglite, counter);
-      const provider = vi.fn(() => Promise.resolve(true));
-      try {
-        await runForgeDueUnit(
-          db,
-          stale.table,
-          id,
-          () =>
-            runForgeDueUnit(db, stale.table, id, async () => {
-              await forgeDueCall(() => forgeDueCall(provider));
-              return { next: null };
-            }),
-          now,
-          {
-            leaseToken: "budget:lease",
-            credentialFingerprint: "credential:1",
-          },
-        );
-        expect(provider).toHaveBeenCalledOnce();
-        expect(counter.counts()).toMatchObject({
-          statements: 1,
-          reads: 1,
-          writes: 0,
-          locks: 0,
-          transactions: 0,
-          commits: 0,
-          savepoints: 0,
-          releases: 0,
-        });
-      } finally {
-        restore();
-      }
-    },
-  );
 
   it.each(
     ["installation", "redelivery"].flatMap((family) =>
@@ -2435,20 +2193,27 @@ describe("repository reach claim gates", () => {
       });
       const table =
         family === "installation" ? "github_app_installation_reconciles" : "webhook_deliveries";
-      const id = family === "installation" ? installationId : ulid();
-      if (family === "installation")
+      let id = installationId;
+      if (family === "installation") {
         await db.insert(githubAppInstallationReconciles).values({ installationId, dueAt: now });
-      else
-        await db.insert(webhookDeliveries).values({
-          id,
+      } else {
+        const claim = await claimWebhookDelivery(db, {
           scope: "installation",
           installationId,
+          projectId: null,
           deliveryId: ulid(),
           bodySha256: "a".repeat(64),
           event: "push",
-          status: "failed",
-          nextAttemptAt: now,
+          action: null,
         });
+        if (claim.kind !== "claimed") throw new Error("Missing installation receipt");
+        expect(claim.binding).toMatchObject({ accountId: f.accountId, integrationId });
+        id = claim.receiptId;
+        await db
+          .update(webhookDeliveries)
+          .set({ status: "failed", claimToken: null, leaseUntil: null, nextAttemptAt: now })
+          .where(eq(webhookDeliveries.id, id));
+      }
       if (tombstone) {
         const admission = must(await forgeDueAdmission(db, table, id, now), "installation key");
         await db.insert(externalFailureCauses).values({
@@ -2467,7 +2232,7 @@ describe("repository reach claim gates", () => {
           table,
           id,
           async () => {
-            await forgeDueCall(() => Promise.resolve(true));
+            expect(await forgeDueCall(() => Promise.resolve(true))).toBe(true);
             expect(counter.counts()).toMatchObject({
               statements: 1,
               reads: 1,
@@ -2476,12 +2241,14 @@ describe("repository reach claim gates", () => {
               transactions: 0,
             });
             const operation = family === "installation" ? "listRepositories" : "redeliver";
-            await forgeDueCall(
-              () => forgeDueCall(() => Promise.resolve(true), undefined, undefined, operation),
-              undefined,
-              undefined,
-              operation,
-            );
+            expect(
+              await forgeDueCall(
+                () => forgeDueCall(() => Promise.resolve(true), undefined, undefined, operation),
+                undefined,
+                undefined,
+                operation,
+              ),
+            ).toBe(true);
             return { next: null };
           },
           now,
@@ -2501,114 +2268,13 @@ describe("repository reach claim gates", () => {
     },
   );
 
-  it("does no admission work for a DB-only run and re-admits a changed credential fingerprint", async () => {
+  it("arms binding repair without acquiring an external operation key", async () => {
     const { f } = await servedTask();
-    const id = ulid();
-    await db.insert(prReconciles).values({
-      id,
-      projectId: f.projectId,
-      taskId: f.taskId,
-      repoId: "7",
-      prNumber: 1,
-      dueAt: now,
-    });
-    const pat = must(
-      (await db.select().from(secrets).where(eq(secrets.scopeId, f.projectId)))[0],
-      "PAT",
-    );
-    const fallbackProject = {
-      ...must((await db.select().from(projects).where(eq(projects.id, f.projectId)))[0], "project"),
-      id: ulid(),
-      slug: `fallback-${ulid()}`,
-    };
-    await db.insert(projects).values(fallbackProject);
-    const fallback = { ...pat, id: ulid(), scopeId: fallbackProject.id };
-    await db.insert(secrets).values(fallback);
-    const fingerprint = (id: string, updatedAt: Date) =>
-      JSON.stringify(["pat", null, null, null, id, updatedAt.toISOString()]);
-    const counter = createSqlStatementCounter();
-    let restore = instrumentPgliteStatements(pglite, counter);
-    try {
-      expect(
-        await runForgeDueUnit(db, "pr_reconciles", id, () => Promise.resolve({ next: null })),
-      ).toEqual({ next: null });
-      expect(counter.counts().statements).toBe(0);
-      await runForgeDueUnit(db, "pr_reconciles", id, async () => {
-        const call = () => Promise.resolve(true);
-        await forgeDueCall(call, undefined, undefined, undefined, undefined, {
-          key: `pat:${pat.id}`,
-          fingerprint: fingerprint(pat.id, pat.updatedAt),
-        });
-        await forgeDueCall(call, undefined, undefined, undefined, undefined, {
-          key: `pat:${pat.id}`,
-          fingerprint: fingerprint(pat.id, pat.updatedAt),
-        });
-        // The rotation is fixture setup, excluded from the operation wire budget.
-        restore();
-        const revision = new Date(pat.updatedAt.getTime() + 1);
-        await db.update(secrets).set({ updatedAt: revision }).where(eq(secrets.id, pat.id));
-        restore = instrumentPgliteStatements(pglite, counter);
-        await forgeDueCall(call, undefined, undefined, undefined, undefined, {
-          key: `pat:${pat.id}`,
-          fingerprint: fingerprint(pat.id, revision),
-        });
-        await forgeDueCall(call, undefined, undefined, undefined, undefined, {
-          key: `pat:${fallback.id}`,
-          fingerprint: fingerprint(fallback.id, fallback.updatedAt),
-        });
-        return { next: null };
-      });
-      expect(counter.counts()).toMatchObject({
-        statements: 3,
-        reads: 3,
-        writes: 0,
-        locks: 0,
-        transactions: 0,
-        savepoints: 0,
-        releases: 0,
-      });
-    } finally {
-      restore();
-    }
-  });
-
-  it("folds mergeability and binding-repair producer observations into their baseline writes", async () => {
-    const { f } = await servedTask();
-    const artifactId = ulid();
-    await db.insert(artifacts).values({
-      seq: 3,
-      id: artifactId,
-      projectId: f.projectId,
-      taskId: f.taskId,
-      type: "pr",
-      title: "PR",
-      refData: {},
-    });
-    const source = must(
-      retrySources.find((source) => source.name === "provider-merge-binding-repair"),
-      "binding source",
-    );
-    await source.seed(f);
-    const receipt = must(
-      (await db.select({ id: providerEventReceipts.id }).from(providerEventReceipts))[0],
-      "receipt",
-    );
+    const receiptId = await seedBindingReceipt(f);
     const counter = createSqlStatementCounter();
     const restore = instrumentPgliteStatements(pglite, counter);
     try {
-      await armMergeabilityRecheck(db, artifactId, now, "a".repeat(40));
-      expect(counter.counts()).toMatchObject({
-        statements: 4,
-        reads: 1,
-        writes: 1,
-        locks: 1,
-        transactions: 1,
-        commits: 1,
-        savepoints: 0,
-        releases: 0,
-      });
-      counter.reset();
-      await armProviderMergeRepair(db, { receiptId: receipt.id }, { now });
+      await armProviderMergeRepair(db, { receiptId: receiptId }, { now });
       expect(counter.counts()).toMatchObject({
         statements: 4,
         reads: 1,
@@ -2622,406 +2288,6 @@ describe("repository reach claim gates", () => {
     } finally {
       restore();
     }
-  });
-
-  it.each(retrySources)(
-    "$name parks access failures before a sleeping runtime and fences re-arms",
-    async ({ seed, stale }) => {
-      const { f, runtimeId } = await servedTask();
-      await seed(f);
-      const idColumn = stale.table === "project_webhook_reconciles" ? "project_id" : "id";
-      const [owner] = (
-        await db.execute<{ id: string }>(
-          sql`SELECT ${sql.raw(idColumn)}::text AS id FROM ${sql.raw(stale.table)} LIMIT 1`,
-        )
-      ).rows;
-      const id = owner?.id;
-      if (!id) throw new Error("missing retry owner");
-      const admission = await forgeDueAdmission(db, stale.table, id, now);
-      if (!admission) throw new Error("missing cause admission");
-      const provider = vi.fn(() =>
-        Promise.reject(new GitProviderError("secret", 403, "forbidden")),
-      );
-      const outcome = await runForgeDueUnit(
-        db,
-        stale.table,
-        id,
-        async () => {
-          await forgeDueCall(provider);
-          return { next: null };
-        },
-        now,
-      );
-      if (!("retryable" in outcome) || !outcome.external) throw new Error("missing typed failure");
-      const persistedCause = must(
-        await recordExternalFailure(db, outcome.external, { now }),
-        "recorded cause",
-      );
-      expect(provider).toHaveBeenCalledOnce();
-      expect(await demand(runtimeId)).toBe(false);
-      const [cause] = await db
-        .select()
-        .from(externalFailureCauses)
-        .where(eq(externalFailureCauses.id, persistedCause.id));
-      expect(cause?.blockedAt).toEqual(now);
-      await db.execute(
-        sql`UPDATE ${sql.raw(stale.table)} SET ${sql.raw(stale.due)} = ${now}, ${sql.raw(stale.claim + "retry_first_failed_at")} = NULL, ${sql.raw(stale.claim + "retry_gave_up_at")} = NULL WHERE ${sql.raw(idColumn)} = ${id}`,
-      );
-      await db.transaction((tx) => gateForgeDueDemand(tx, stale.table, id));
-      const attempted = vi.fn(() => Promise.resolve({ next: null }));
-      expect(
-        await runForgeDueUnit(db, stale.table, id, () => forgeDueCall(attempted), now),
-      ).toHaveProperty("retryable", "external_cause_blocked");
-      expect(attempted).not.toHaveBeenCalled();
-      expect(await demand(runtimeId)).toBe(false);
-    },
-  );
-  it.each(retrySources)(
-    "$name inherits the cause deadline into re-armed rows",
-    async ({ seed, stale }) => {
-      const { f, runtimeId } = await servedTask();
-      await seed(f);
-      const idColumn = stale.table === "project_webhook_reconciles" ? "project_id" : "id";
-      const [row] = (
-        await db.execute<{ id: string }>(
-          sql`SELECT ${sql.raw(idColumn)}::text AS id FROM ${sql.raw(stale.table)} LIMIT 1`,
-        )
-      ).rows;
-      if (!row) throw new Error("missing retry owner");
-      const first = new Date(now.getTime() - 23 * 3600000);
-      const admission = await forgeDueAdmission(db, stale.table, row.id, first);
-      if (!admission) throw new Error("missing cause admission");
-      await recordExternalFailure(
-        db,
-        externalFailureReport(admission, new GitProviderError("", 503, "transient")),
-        { now: first },
-      );
-      await db.transaction((tx) => gateForgeDueDemand(tx, stale.table, row.id));
-      const [state] = (
-        await db.execute<{ first: string }>(
-          sql`SELECT ${sql.raw(stale.claim + "retry_first_failed_at")}::text AS first FROM ${sql.raw(stale.table)} WHERE ${sql.raw(idColumn)} = ${row.id}`,
-        )
-      ).rows;
-      expect(state && new Date(state.first)).toEqual(first);
-      const expired = new Date(first.getTime() + 86400000);
-      expect((await forgeDueAdmission(db, stale.table, row.id, expired))?.blocked).toBe(true);
-      expect(await demand(runtimeId)).toBe(false);
-    },
-  );
-  it.each(["pr_reconciles"] as const)(
-    "%s re-admits a credential-only change without crossing a scope or a blocked credential",
-    async (table) => {
-      for (const mode of ["fresh", "blocked", "scope-changed"] as const) {
-        const { f, runtimeId } = await servedTask();
-        const source = retrySources.find((source) => source.stale.table === table);
-        if (!source) throw new Error("missing source");
-        const secret = must(
-          (await db.select().from(secrets).where(eq(secrets.scopeId, f.projectId)))[0],
-          "PAT",
-        );
-        await db.delete(secrets).where(eq(secrets.id, secret.id));
-        await source.seed(f);
-        const [row] = (
-          await db.execute<{ id: string }>(
-            sql`SELECT id FROM ${sql.raw(table)} WHERE project_id = ${f.projectId}`,
-          )
-        ).rows;
-        if (!row) throw new Error("missing owner");
-        const admission = await forgeDueAdmission(db, table, row.id, now);
-        if (admission?.key.credentialKey !== "none") throw new Error("missing no-credential gate");
-        const persistedCause = must(
-          await recordExternalFailure(
-            db,
-            externalFailureReport(admission, new GitProviderError("", 403, "forbidden")),
-            { now },
-          ),
-          "recorded cause",
-        );
-        let nextCauseId: string | undefined;
-        if (mode === "blocked") {
-          const next = await externalCauseGate(
-            db,
-            { ...admission.key, credentialKey: `pat:${secret.id}` },
-            { now },
-          );
-          const nextCause = must(
-            await recordExternalFailure(
-              db,
-              externalFailureReport(next, new GitProviderError("", 403, "forbidden")),
-              { now },
-            ),
-            "recorded next cause",
-          );
-          nextCauseId = nextCause.id;
-        }
-        await db.insert(secrets).values(secret);
-        if (mode === "scope-changed")
-          await db
-            .update(projects)
-            .set({ repoUrl: "https://github.com/o/other" })
-            .where(eq(projects.id, f.projectId));
-        await clearExternalFailureCauses(
-          db,
-          { accountId: f.accountId, causeId: persistedCause.id },
-          "repository_saved",
-        );
-        const [after] = (
-          await db.execute<{ due: string | null; gave_up: string | null; first: string | null }>(
-            sql`SELECT due_at::text AS due, retry_gave_up_at::text AS gave_up, retry_first_failed_at::text AS first FROM ${sql.raw(table)} WHERE id = ${row.id}`,
-          )
-        ).rows;
-        expect(Boolean(after?.due)).toBe(mode === "fresh");
-        expect(Boolean(after?.gave_up)).toBe(mode !== "fresh");
-        if (mode === "fresh") expect(after?.first).toBeNull();
-        else expect(await demand(runtimeId)).toBe(false);
-        if (nextCauseId)
-          expect(
-            await db
-              .select()
-              .from(externalFailureBlockedWork)
-              .where(eq(externalFailureBlockedWork.causeId, nextCauseId)),
-          ).toMatchObject([{ workKind: table, workId: row.id }]);
-      }
-    },
-  );
-  it("resets a linked retry clock when an in-flight failure settles after Retry", async () => {
-    const { f } = await servedTask();
-    await must(sources[0], "PR source").seed(f);
-    const row = must(
-      (await db.select().from(prReconciles).where(eq(prReconciles.projectId, f.projectId)))[0],
-      "PR",
-    );
-    const admission = await forgeDueAdmission(db, "pr_reconciles", row.id);
-    if (!admission) throw new Error("missing admission");
-    const persistedCause = must(
-      await recordExternalFailure(
-        db,
-        externalFailureReport(admission, { errorClass: "forbidden" }),
-      ),
-      "recorded PR cause",
-    );
-    const first = new Date(Date.now() - 3600000);
-    await db
-      .update(prReconciles)
-      .set({
-        claimToken: "active",
-        claimUntil: new Date(Date.now() + 60000),
-        retryFirstFailedAt: first,
-      })
-      .where(eq(prReconciles.id, row.id));
-    await clearExternalFailureCauses(
-      db,
-      { accountId: f.accountId, causeId: persistedCause.id },
-      "manual_retry",
-    );
-    expect(
-      (await db.select().from(externalFailureBlockedWork))[0]?.unblockPendingAt,
-    ).toBeInstanceOf(Date);
-    await db
-      .update(prReconciles)
-      .set({
-        claimToken: null,
-        claimUntil: null,
-        dueAt: new Date(),
-        retryFirstFailedAt: first,
-        retryLastError: "external_failure",
-      })
-      .where(eq(prReconciles.id, row.id));
-    const sweep = createExternalFailureUnblockSweepJob(db);
-    for (const item of await sweep.claim(db, { limit: 10, now: new Date(Date.now() + 10000) })) {
-      const outcome = await sweep.run(item);
-      await sweep.complete(item, outcome);
-    }
-    expect(
-      (await db.select().from(prReconciles).where(eq(prReconciles.id, row.id)))[0],
-    ).toMatchObject({ retryFirstFailedAt: null, retryGaveUpAt: null, retryAttempts: 0 });
-    expect(await db.select().from(externalFailureBlockedWork)).toEqual([]);
-  });
-  it("transfers CI demand without holding or waking a runtime", async () => {
-    const { f, runtimeId } = await servedTask();
-    await db.insert(artifacts).values({
-      seq: 4,
-      id: ulid(),
-      projectId: f.projectId,
-      taskId: f.taskId,
-      type: "pr",
-      title: "PR",
-      refData: {},
-      ciNextCheckAt: now,
-    });
-    expect(await demand(runtimeId)).toBe(false);
-    expect(await createCiDemandTransferJob(db).claim(db, { limit: 1, now })).toHaveLength(1);
-  });
-  it("consumes typed failures and releases exhausted/blocked rows from runtime demand", async () => {
-    const { f, runtimeId } = await servedTask();
-    const id = ulid();
-    await db.insert(prReconciles).values({
-      id,
-      projectId: f.projectId,
-      taskId: f.taskId,
-      repoId: "7",
-      prNumber: 1,
-      dueAt: now,
-    });
-    const admission = await externalCauseGate(
-      db,
-      {
-        accountId: f.accountId,
-        system: "github",
-        scopeKey: "repo:github:github.com:7",
-        workKind: "forge_pr_read:getPullRequest",
-        credentialKey: "pat:fixture",
-      },
-      { now },
-    );
-    await connect(runtimeId);
-    const [claimed] = await claimDueRows(db, { ...prReconcileColumns, now, limit: 1 });
-    if (!claimed?.claimToken) throw new Error("expected claim");
-    await completeDueRow(db, {
-      ...prReconcileColumns,
-      id,
-      token: claimed.claimToken,
-      now,
-      outcome: {
-        retryable: "redacted",
-        external: externalFailureReport(admission, new GitProviderError("", 403, "forbidden")),
-      },
-    });
-    expect((await db.select().from(prReconciles).where(eq(prReconciles.id, id)))[0]).toMatchObject({
-      dueAt: null,
-      retryLastError: "external_cause_blocked",
-      retryGaveUpAt: now,
-    });
-    await db.update(runtimes).set({ status: "idle" }).where(eq(runtimes.id, runtimeId));
-    expect(await demand(runtimeId)).toBe(false);
-  });
-  it("clears every exact successful operation only after the original claim fence", async () => {
-    const { f, runtimeId } = await servedTask();
-    const rowId = ulid();
-    await db.insert(prReconciles).values({
-      id: rowId,
-      projectId: f.projectId,
-      taskId: f.taskId,
-      repoId: "7",
-      prNumber: 1,
-      dueAt: now,
-    });
-    const base = {
-      accountId: f.accountId,
-      system: "github" as const,
-      scopeKey: "repo:github:github.com:7",
-      workKind: "forge_pr_read:getPullRequest",
-    };
-    const successes = [];
-    for (const credentialKey of ["pat:first", "pat:second"]) {
-      const key = { ...base, credentialKey };
-      const admission = await externalCauseGate(db, key, { now });
-      await recordExternalFailure(
-        db,
-        externalFailureReport(admission, new GitProviderError("", 503, "transient")),
-        { now },
-      );
-      successes.push(await externalCauseGate(db, key, { now }));
-    }
-    await connect(runtimeId);
-    const claim = must(
-      (await claimDueRows(db, { ...prReconcileColumns, limit: 1, now }))[0],
-      "claim",
-    );
-    const outcome = { next: null, externalSuccesses: successes };
-    await completeDueRow(db, { ...prReconcileColumns, id: rowId, token: "stale", now, outcome });
-    expect(
-      (await db.select().from(externalFailureCauses)).filter((cause) => cause.firstFailedAt),
-    ).toHaveLength(2);
-    if (!claim.claimToken) throw new Error("missing claim");
-    await completeDueRow(db, {
-      ...prReconcileColumns,
-      id: rowId,
-      token: claim.claimToken,
-      now,
-      outcome,
-    });
-    expect(
-      (await db.select().from(externalFailureCauses)).filter((cause) => cause.firstFailedAt),
-    ).toEqual([]);
-  });
-  it("excludes an exhausted expired claim from wake demand and lets the DB claim settle it", async () => {
-    const { f, runtimeId } = await servedTask();
-    await db.insert(prReconciles).values({
-      id: ulid(),
-      projectId: f.projectId,
-      taskId: f.taskId,
-      repoId: "7",
-      prNumber: 1,
-      dueAt: null,
-      claimToken: "stale",
-      claimUntil: new Date(now.getTime() - 1),
-      retryFirstFailedAt: new Date(now.getTime() - 86400000),
-    });
-    expect(await demand(runtimeId)).toBe(false);
-    expect(await createPrReconcileJob(db).claim(db, { limit: 1, now })).toEqual([]);
-    expect((await db.select().from(prReconciles))[0]?.claimToken).toBeNull();
-  });
-  it.each(sources)(
-    "$name holds due work for a sleeping serving runtime and claims it after the handshake",
-    async ({ job, seed }) => {
-      const { f, runtimeId } = await servedTask();
-      await seed(f);
-      expect(await job().claim(db, { limit: 10, now })).toEqual([]);
-      expect(await demand(runtimeId)).toBe(true);
-      expect(await hasRuntimeDueWork(db, runtimeId, now)).toBe(true);
-      const outsider = await seedSchedulerRuntime(db, "repository-outsider", now);
-      await db.update(runtimes).set({ status: "idle" }).where(eq(runtimes.id, outsider.runtimeId));
-      expect(await demand(outsider.runtimeId)).toBe(false);
-      await connect(runtimeId);
-      expect(await job().claim(db, { limit: 10, now })).toHaveLength(1);
-    },
-  );
-
-  it.each(sources)(
-    "$name holds an expired claim for a sleeping serving runtime and recovers it after the handshake",
-    async ({ job, seed, stale }) => {
-      const { f, runtimeId } = await servedTask();
-      await seed(f);
-      await db.execute(
-        sql`UPDATE ${sql.raw(stale.table)} SET ${sql.raw(stale.due)} = NULL,
-          ${sql.raw(`${stale.claim}claim_token`)} = 'stale',
-          ${sql.raw(`${stale.claim}claim_until`)} = ${new Date(now.getTime() - 1000)}::timestamptz`,
-      );
-      expect(await job().claim(db, { limit: 10, now })).toEqual([]);
-      expect(await demand(runtimeId)).toBe(true);
-      expect(await hasRuntimeDueWork(db, runtimeId, now)).toBe(true);
-      await connect(runtimeId);
-      await job().claim(db, { limit: 10, now });
-      const stuck = await db.execute<{ count: number }>(
-        sql`SELECT count(*)::int AS count FROM ${sql.raw(stale.table)}
-          WHERE ${sql.raw(`${stale.claim}claim_token`)} = 'stale'`,
-      );
-      expect(stuck.rows[0]?.count).toBe(0);
-    },
-  );
-
-  it.each(sources)(
-    "$name keeps claiming when no serving runtime is placeable",
-    async ({ job, seed }) => {
-      const { f, runtimeId } = await servedTask();
-      await db.update(runtimes).set({ status: "disconnected" }).where(eq(runtimes.id, runtimeId));
-      await seed(f);
-      expect(await demand(runtimeId)).toBe(false);
-      expect(await job().claim(db, { limit: 10, now })).toHaveLength(1);
-    },
-  );
-
-  it("names the connected serving runtime over an asleep one", async () => {
-    const { f, runtimeId: asleep } = await servedTask();
-    const { runtimeId: connected } = await createTestRuntime(db, {
-      accountId: f.accountId,
-    });
-    await connect(connected);
-    await must(sources[0], "pr-reconcile source").seed(f);
-    expect(await demand(connected)).toBe(true);
-    expect(await demand(asleep)).toBe(false);
-    expect(await createPrReconcileJob(db).claim(db, { limit: 10, now })).toHaveLength(1);
   });
 
   const quiet = (runtimeId: string) => isRuntimeQuiet(db, runtimeId, now);
@@ -3046,40 +2312,52 @@ describe("repository reach claim gates", () => {
     expect(await quiet(outsider)).toBe(true);
   }
 
-  it.each(retrySources)(
-    "$name keeps every connected serving runtime awake while claimed",
-    async ({ seed, stale }) => {
-      const { f, servers, outsider } = await connectedServers();
-      await seed(f);
-      await db.execute(
-        sql`UPDATE ${sql.raw(stale.table)} SET ${sql.raw(stale.due)} = NULL,
-          ${sql.raw(`${stale.claim}claim_token`)} = 'live',
-          ${sql.raw(`${stale.claim}claim_until`)} = ${liveUntil}::timestamptz`,
-      );
-      await expectBusy(servers, outsider, true);
-      expect(
-        await db.transaction((tx) => markRuntimeIdleIfQuiet(tx, must(servers[0], "server"), now)),
-      ).toBe(false);
-      await db.execute(
-        sql`UPDATE ${sql.raw(stale.table)} SET ${sql.raw(`${stale.claim}claim_token`)} = NULL,
-          ${sql.raw(`${stale.claim}claim_until`)} = NULL`,
-      );
-      await expectBusy(servers, outsider, false);
-    },
-  );
-
-  it("a claimed project hook reconcile keeps its serving runtimes awake", async () => {
+  it("a claimed binding repair keeps serving runtimes awake without waking outsiders", async () => {
     const { f, servers, outsider } = await connectedServers();
-    // Project creation arms the row; a claim nulls its due time.
+    const id = await seedBindingReceipt(f);
+    await db
+      .update(providerEventReceipts)
+      .set({
+        repairDueAt: null,
+        repairClaimToken: "live",
+        repairClaimUntil: liveUntil,
+      })
+      .where(eq(providerEventReceipts.id, id));
+    await expectBusy(servers, outsider, true);
+    await db
+      .update(providerEventReceipts)
+      .set({
+        repairClaimToken: null,
+        repairClaimUntil: null,
+      })
+      .where(eq(providerEventReceipts.id, id));
+    await expectBusy(servers, outsider, false);
+  });
+
+  it("a bound hook claim keeps only capable serving runtimes awake", async () => {
+    const { f, servers, outsider } = await connectedServers();
+    const { remoteId } = await hookTarget(f);
+    for (const id of [...servers, outsider])
+      await db
+        .update(runtimes)
+        .set({ capabilities: [REPOSITORY_BOUND_HOOKS_CAPABILITY] })
+        .where(eq(runtimes.id, id));
     await db
       .insert(projectHookReconciles)
-      .values({ projectId: f.projectId, claimToken: "live", claimUntil: liveUntil })
+      .values({ projectId: f.projectId, remoteId, claimToken: "live", claimUntil: liveUntil })
       .onConflictDoUpdate({
-        target: projectHookReconciles.projectId,
+        target: projectHookReconciles.remoteId,
         set: { dueAt: null, claimToken: "live", claimUntil: liveUntil },
       });
-    await expectBusy(servers, outsider, true);
-    await db.update(projectHookReconciles).set({ claimToken: null, claimUntil: null });
+    for (const id of servers) {
+      expect(await quiet(id)).toBe(false);
+      expect(await db.transaction((tx) => markRuntimeIdleIfQuiet(tx, id, now))).toBe(false);
+    }
+    expect(await quiet(outsider)).toBe(true);
+    await db
+      .update(projectHookReconciles)
+      .set({ claimToken: null, claimUntil: null })
+      .where(eq(projectHookReconciles.remoteId, remoteId));
     await expectBusy(servers, outsider, false);
   });
 
@@ -3140,118 +2418,17 @@ describe("repository reach claim gates", () => {
     },
   );
 
-  it.each([
-    ["never checked", null],
-    ["checked before the TTL", new Date(now.getTime() - FORGE_CI_ELIGIBILITY_TTL_MS - 1000)],
-  ] as const)(
-    "forge-ci-head-settle claims a %s head in the app without waking a sleeping runtime",
-    async (_label, eligibleCheckedAt) => {
-      const { f, runtimeId } = await servedTask();
-      await must(
-        sources.find((source) => source.name === "forge-ci-head-settle"),
-        "forge source",
-      ).seed(f);
-      await db.update(forgeCiHeadStates).set({ eligibleCheckedAt });
-      expect(await demand(runtimeId)).toBe(false);
-      expect(await hasRuntimeDueWork(db, runtimeId, now)).toBe(false);
-      expect(await createForgeCiHeadJob(db).claim(db, { limit: 10, now })).toHaveLength(1);
-    },
-  );
-
   const closeTask = (taskId: string) =>
     db
       .update(taskStates)
       .set({ phase: "closed", outcome: "success", closureCause: "user", finishedAt: now })
       .where(eq(taskStates.taskId, taskId));
-  const source = (name: string) =>
-    must(
-      retrySources.find((candidate) => candidate.name === name),
-      name,
-    );
-  const ownedSources = [
-    {
-      name: "pr-mergeability-recheck",
-      due: sql`SELECT mergeability_next_check_at AS due, mergeability_claim_token AS token FROM artifacts`,
-      job: () => createMergeabilityRecheckJob(db),
-      link: () => Promise.resolve(),
-    },
-    {
-      name: "forge-ci-head-settle",
-      due: sql`SELECT due_at AS due, claim_token AS token FROM forge_ci_head_states`,
-      job: () => createForgeCiHeadJob(db),
-      link: async (f: Served) => {
-        await db.update(forgeCiHeadStates).set({
-          pendingAttempts: [{ attemptId: ulid(), taskId: f.taskId, projectId: f.projectId }],
-        });
-      },
-    },
-    {
-      name: "provider-merge-binding-repair",
-      due: sql`SELECT repair_due_at AS due, repair_claim_token AS token FROM provider_event_receipts`,
-      job: () => createProviderMergeBindingRepairJob(db),
-      // Its one repair episode is exhausted: the park would recheck daily.
-      link: async () => {
-        await db.update(providerEventReceipts).set({ repairRetryLastError: "retry_exhausted_24h" });
-      },
-    },
-  ];
-  it.each(ownedSources)(
-    "$name of a closed task is retired at claim without running and is never wake demand",
-    async ({ name, due, job, link }) => {
-      const { f, runtimeId } = await servedTask();
-      await source(name).seed(f);
-      await link(f);
-      expect(await demand(runtimeId)).toBe(true);
-      await closeTask(f.taskId);
-      expect(await demand(runtimeId)).toBe(false);
-      expect(await hasRuntimeDueWork(db, runtimeId, now)).toBe(false);
-      expect(await job().claim(db, { limit: 10, now })).toEqual([]);
-      expect((await db.execute<{ due: Date | null; token: string | null }>(due)).rows).toEqual([
-        { due: null, token: null },
-      ]);
-    },
-  );
-  it("retires a legacy unknown-inventory head with a closed pending link, not an ownerless webhook", async () => {
-    const { f } = await servedTask();
-    await source("forge-ci-head-settle").seed(f);
-    const [legacy] = await db
-      .update(forgeCiHeadStates)
-      .set({
-        inventoryStatus: "unknown",
-        pendingAttempts: [{ attemptId: ulid(), taskId: f.taskId, projectId: f.projectId }],
-      })
-      .returning();
-    if (!legacy) throw new Error("legacy head fixture missing");
-    const [ownerless] = await db
-      .insert(forgeCiHeadStates)
-      .values({
-        accountId: legacy.accountId,
-        provider: legacy.provider,
-        host: legacy.host,
-        forgeRepoId: legacy.forgeRepoId,
-        headSha: "b".repeat(40),
-        authority: legacy.authority,
-        projectIds: legacy.projectIds,
-        dueAt: now,
-        observationRevision: 1,
-      })
-      .returning();
-    await closeTask(f.taskId);
-    expect(await createForgeCiHeadJob(db).claim(db, { limit: 10, now })).toMatchObject([
-      { id: ownerless?.id, observationRevision: 1 },
-    ]);
-    const [retired] = await db
-      .select()
-      .from(forgeCiHeadStates)
-      .where(eq(forgeCiHeadStates.id, legacy.id));
-    expect(retired).toMatchObject({ dueAt: null, claimToken: null, inventoryStatus: "unknown" });
-  });
 
   it.each(["pending", "unmatched"] as const)(
     "a closed task's %s receipt gets one repair episode but no daily recheck",
     async (resolution) => {
       const { f, runtimeId } = await servedTask();
-      await source("provider-merge-binding-repair").seed(f);
+      await seedBindingReceipt(f);
       if (resolution !== "pending")
         await db.update(providerEventReceipts).set({ resolution, resolvedAt: now });
       await closeTask(f.taskId);
@@ -3313,6 +2490,85 @@ describe("repository reach claim gates", () => {
     await closeTask(f.taskId);
     expect(await held()).toBe(false);
     expect(await demand(runtimeId)).toBe(false);
+  });
+
+  it("holds bound provision for a capable host even when a branch-only peer is live", async () => {
+    const { f, runtimeId: sleeper } = await servedTask();
+    const target = await hookTarget(f);
+    const { runtimeId: incumbent } = await createTestRuntime(db, { accountId: f.accountId });
+    await connect(incumbent);
+    const partial = [REPOSITORY_BOUND_BRANCHES_CAPABILITY];
+    const capabilities = REPOSITORY_BOUND_PROVISION_CAPABILITIES;
+    await db.update(runtimes).set({ capabilities: partial }).where(eq(runtimes.id, incumbent));
+    await db
+      .update(runtimes)
+      .set({ capabilities: [...capabilities] })
+      .where(eq(runtimes.id, sleeper));
+    const state = must(
+      (await db.select().from(taskStates).where(eq(taskStates.taskId, f.taskId)))[0],
+      "task state",
+    );
+    const id = ulid();
+    await db.insert(taskEffects).values({
+      id,
+      taskId: f.taskId,
+      originCycle: state.cycle,
+      effectKind: "base_branch_provision",
+      target: "topic",
+      payload: {
+        projectId: f.projectId,
+        branch: "topic",
+        defaultBranch: "main",
+        repoUrl: target.repoUrl,
+        bound: {
+          remoteId: target.remoteId,
+          intentEventId: ulid(),
+          repositoryOwner: {
+            provider: "github",
+            forgeOrigin: "https://github.com",
+            repositoryId: target.forgeRepoId,
+          },
+        },
+      },
+      availableAt: now,
+    });
+    const claim = () =>
+      claimEffects(db, {
+        lane: "db",
+        effectIds: [id],
+        kinds: ["base_branch_provision"],
+        now,
+        limit: 1,
+      });
+    expect(await isRepositoryRuntimeWaitable(db, f.accountId, capabilities)).toBe(true);
+    expect(await demand(incumbent)).toBe(false);
+    expect(await demand(sleeper)).toBe(true);
+    expect(await hasRuntimeDueWork(db, sleeper, now)).toBe(true);
+    const [ranked] = (
+      await db.execute<{ id: string }>(
+        sql`SELECT ${repositoryServingRuntimeSql(sql`${f.accountId}`, sql`${incumbent}`, now, capabilities)} AS id`,
+      )
+    ).rows;
+    expect(ranked?.id).toBe(sleeper);
+    expect(await claim()).toEqual([]);
+
+    // Reconnecting without signing-rule reads is not progress.
+    await connect(sleeper);
+    await db.update(runtimes).set({ capabilities: partial }).where(eq(runtimes.id, sleeper));
+    expect(await isRepositoryRuntimeWaitable(db, f.accountId, capabilities)).toBe(false);
+    expect(await hasRuntimeDueWork(db, sleeper, now)).toBe(false);
+    expect(await claim()).toEqual([]);
+    expect((await db.select().from(taskEffects).where(eq(taskEffects.id, id)))[0]).toMatchObject({
+      attempts: 0,
+      retryFirstFailedAt: null,
+      state: "pending",
+    });
+
+    await db
+      .update(runtimes)
+      .set({ capabilities: [...capabilities] })
+      .where(eq(runtimes.id, sleeper));
+    expect(await claim()).toMatchObject([{ id, attempts: 1, state: "leased" }]);
   });
 });
 

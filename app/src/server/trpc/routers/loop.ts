@@ -1,3 +1,7 @@
+import {
+  forgeAuthorityKind,
+  forgeRemoteSubscriptionConfigSchema,
+} from "@/server/integrations/forge/contracts";
 import { publishLoopChanged } from "@/server/engine/user-signals";
 import {
   currentLoopInvalidReason,
@@ -5,7 +9,6 @@ import {
   unsupportedLoopProviderReader,
 } from "@/server/integrations/routing/loop-validity";
 import { senderLinkUnavailableLoopCopy } from "@/lib/sender-linking";
-import { currentForgeConnection } from "@/server/integrations/forge/automation";
 import {
   prepareLoopCreation,
   prepareLoopRevision,
@@ -38,6 +41,7 @@ import { jsonValueSchema } from "@/lib/json-value";
 import {
   integrationInbox,
   integrationInboxDeliveries,
+  projectGitRemotes,
   projectSubscriptions,
   projectLoopRevisions,
   projectLoops,
@@ -53,6 +57,7 @@ import {
   listIntegrationProviders,
   deriveDeclaredTriggerChannel,
   type AuthorityCheck,
+  type InboxDelivery,
 } from "@/server/integrations/routing/registry";
 import { planRouting, type RoutingPlan } from "@/server/integrations/routing/processor";
 import {
@@ -224,6 +229,42 @@ function encodeEventCursor(row: { sortAt: string; delivery: { id: string } } | u
     : null;
 }
 
+function forgeRefusalScope(accountId: string, projectId: string) {
+  // Admission freezes the refusal before settlement writes a delivery reason.
+  // A sibling subscription cannot confer visibility into another attachment.
+  const frozen = sql`${integrationInbox.accessTarget}->'frozen'`;
+  const anchor = sql`${frozen}->'authority'->'anchor'`;
+  const sourceRefusal = sql<boolean | null>`(${integrationInbox.provider} IN ('github', 'gitlab')
+    AND ${integrationInboxDeliveries.destinationProjectId} IS NULL
+    AND ${integrationInboxDeliveries.createProjectId} IS NULL
+    AND ${frozen}->>'mode' = 'remote_ingress'
+    AND ${frozen}->'routing'->>'createProjectId' IS NULL
+    AND ${frozen}->'routing'->'owner'->>'projectId' IS NULL
+    AND ${integrationInboxDeliveries.taskId} IS NULL
+    AND ${integrationInboxDeliveries.selectedLoopId} IS NULL
+    AND (${frozen}->'routing'->>'projectRefusal' = 'forge_automation_not_configured'
+      OR (${integrationInboxDeliveries.candidates} = '[]'::jsonb
+        AND ${integrationInboxDeliveries.reason} = 'forge_automation_not_configured')))`;
+  const localCopy = sql`${integrationInboxDeliveries.accountId} = ${accountId}
+    AND ${integrationInbox.accountId} = ${accountId}
+    AND ${frozen}->'authority'->>'accountId' = ${accountId}
+    AND ${anchor}->>'accountId' = ${accountId}
+    AND ${anchor}->>'projectId' = ${projectId}
+    AND ${anchor}->>'remoteId' <> ''`;
+  function visibleDelivery({
+    delivery,
+    sourceRefusal,
+  }: {
+    delivery: InboxDelivery;
+    sourceRefusal: boolean | null;
+  }) {
+    return sourceRefusal
+      ? { ...delivery, candidates: delivery.candidates.filter((c) => c.projectId === projectId) }
+      : delivery;
+  }
+  return { sourceRefusal, localCopy, visibleDelivery };
+}
+
 export const loopRouter = router({
   listProjectForgeEvents: protectedProcedure
     .input(
@@ -236,15 +277,20 @@ export const loopRouter = router({
     )
     .query(async ({ ctx, input }) => {
       const project = await authorize(ctx.db, ctx.session.user.id, input.projectId, false);
-      const current = await currentForgeConnection(ctx.db, project.id);
       // Selected mutations belong to their origin, not every project sharing its repo.
       const mutationProject = sql`coalesce(${integrationInboxDeliveries.destinationProjectId}, ${integrationInboxDeliveries.createProjectId})`;
+      const { sourceRefusal, localCopy, visibleDelivery } = forgeRefusalScope(
+        project.accountId,
+        project.id,
+      );
       const scope = sql`CASE WHEN ${integrationInbox.eventClass} = 'input_mutation' AND ${mutationProject} IS NOT NULL
         THEN ${mutationProject} = ${project.id}
-        ELSE (${integrationInboxDeliveries.createProjectId} = ${project.id} OR ${integrationInboxDeliveries.destinationProjectId} = ${project.id} OR ${integrationInboxDeliveries.candidates} @> ${JSON.stringify([{ projectId: project.id }])}::jsonb OR (${integrationInbox.provider} = ${current?.provider ?? ""} AND ${integrationInbox.connectionKey} = ${current?.connectionKey ?? ""} AND ${integrationInbox.accessTarget}->'frozen'->'repository'->>'host' = ${current?.host ?? ""} AND ${integrationInbox.accessTarget}->'frozen'->'repository'->>'id' = ${current?.repositoryId ?? ""})) END`;
+        WHEN ${sourceRefusal} THEN ${localCopy}
+        ELSE (${integrationInboxDeliveries.createProjectId} = ${project.id} OR ${integrationInboxDeliveries.destinationProjectId} = ${project.id} OR ${integrationInboxDeliveries.candidates} @> ${JSON.stringify([{ projectId: project.id }])}::jsonb) END`;
       const cursor = input.cursor;
       const rows = await ctx.db
         .select({
+          sourceRefusal,
           delivery: integrationInboxDeliveries,
           inbox: integrationInbox,
           sortAt: eventSortAt,
@@ -268,7 +314,7 @@ export const loopRouter = router({
       return {
         events: await projectLoopEvents(
           ctx.db,
-          rows.slice(0, 50).map((row) => row.delivery),
+          rows.slice(0, 50).map(visibleDelivery),
           new Map(rows.slice(0, 50).map((row) => [row.delivery.inboxId, row.inbox])),
         ),
         cursor: rows.length > 50 ? encodeEventCursor(rows[49]) : null,
@@ -292,10 +338,61 @@ export const loopRouter = router({
       );
     }),
   triggerCatalog: protectedProcedure
-    .input(z.strictObject({ projectId: z.string().min(1) }))
+    .input(z.strictObject({ projectId: z.string().min(1), loopId: z.uuid().optional() }))
     .query(async ({ ctx, input }) => {
       const project = await authorize(ctx.db, ctx.session.user.id, input.projectId, false);
-      return loopTriggerCatalog(project);
+      const catalogProject = {
+        id: project.id,
+        slug: project.slug,
+        repoUrl: null,
+        forgeRepoId: null,
+      };
+      if (!input.loopId) return loopTriggerCatalog(catalogProject);
+      const [subscription] = await ctx.db
+        .select({
+          provider: projectSubscriptions.provider,
+          config: projectSubscriptions.authorityConfig,
+        })
+        .from(projectSubscriptions)
+        .innerJoin(projectLoops, eq(projectLoops.id, projectSubscriptions.loopId))
+        .where(
+          and(
+            eq(projectLoops.id, input.loopId),
+            eq(projectLoops.projectId, project.id),
+            eq(projectLoops.accountId, project.accountId),
+            eq(projectSubscriptions.projectId, project.id),
+            eq(projectSubscriptions.accountId, project.accountId),
+            isNull(projectLoops.deletedAt),
+          ),
+        )
+        .limit(1);
+      const provider = subscription?.provider;
+      if (provider !== "github" && provider !== "gitlab") return loopTriggerCatalog(catalogProject);
+      const config = forgeRemoteSubscriptionConfigSchema.safeParse(subscription?.config).data;
+      if (!config) return loopTriggerCatalog(catalogProject);
+      const r = projectGitRemotes;
+      const candidates = await ctx.db
+        .select({ repoUrl: r.repoUrl, origin: r.origin, forgeRepoId: r.forgeRepoId })
+        .from(r)
+        .where(
+          and(
+            eq(r.accountId, project.accountId),
+            eq(r.projectId, project.id),
+            eq(r.state, "attached"),
+            eq(r.gitProvider, provider),
+            eq(r.forgeRepoId, config.repository.id),
+            isNull(r.repositoryConflictRevision),
+          ),
+        );
+      const matching = candidates.filter(
+        (row) => new URL(row.origin).host === config.repository.host,
+      );
+      const [remote] = matching;
+      return loopTriggerCatalog(
+        matching.length === 1 && remote
+          ? { ...catalogProject, repoUrl: remote.repoUrl, forgeRepoId: remote.forgeRepoId }
+          : catalogProject,
+      );
     }),
   listConnections: protectedProcedure
     .input(
@@ -586,6 +683,20 @@ export const loopRouter = router({
               projectId: head.projectId,
               subscriptionId: subscription.id,
               config: previewSubscription.authorityConfig,
+              ...(["github", "gitlab"].includes(subscription.provider)
+                ? {
+                    occurrence: loopPreviewRows(
+                      head,
+                      previewSubscription,
+                      input.payload,
+                      ctx.session.user.id,
+                      revision.id,
+                      input.sample,
+                      undefined,
+                      input.eventType,
+                    ).occurrence,
+                  }
+                : {}),
               actor: loopPreviewActor(subscription, input.sample),
               payload: input.payload,
             },
@@ -614,9 +725,13 @@ export const loopRouter = router({
             input.eventType,
             authority.actor,
           );
-          const snapshot = await selectCandidateSnapshot(tx, occurrence, {
-            accessTarget: authority.accessTarget,
-          });
+          const { forgeRoutingEvidenceSchema } =
+            await import("@/server/integrations/forge/remote-ingress-contracts");
+          const snapshot =
+            forgeRoutingEvidenceSchema.safeParse(authority.accessTarget?.frozen).data?.routing ??
+            (await selectCandidateSnapshot(tx, occurrence, {
+              accessTarget: authority.accessTarget,
+            }));
           delivery.createProjectId = snapshot.createProjectId;
           delivery.candidates = snapshot.candidates;
           if (snapshot.projectRefusal)
@@ -716,12 +831,26 @@ export const loopRouter = router({
         ? await ctx.db.transaction(async (tx) => {
             const authority = getAuthorityKind(subscription.authorityKind);
             if (!authority.listConnections) return null;
+            const forge = (["github", "gitlab"] as const).some(
+              (provider) => forgeAuthorityKind(provider) === subscription.authorityKind,
+            );
+            const pin = forge
+              ? forgeRemoteSubscriptionConfigSchema.safeParse(subscription.authorityConfig).data
+                  ?.repository
+              : undefined;
             const connection = (
               await authority.listConnections(tx, {
                 accountId: subscription.accountId,
                 projectId: head.projectId,
               })
-            ).find((option) => option.key === subscription.connectionKey);
+            ).find((option) => {
+              if (option.key !== subscription.connectionKey) return false;
+              if (!forge) return true;
+              const candidate = forgeRemoteSubscriptionConfigSchema.safeParse(
+                option.authorityConfig,
+              ).data?.repository;
+              return !!pin && candidate?.host === pin.host && candidate.id === pin.id;
+            });
             return connection
               ? Object.fromEntries(
                   Object.entries(
@@ -752,10 +881,15 @@ export const loopRouter = router({
         states.find((state) => state.state === "unknown") ??
         states[0] ??
         null;
+      const { sourceRefusal, localCopy, visibleDelivery } = forgeRefusalScope(
+        head.accountId,
+        head.projectId,
+      );
       const belongsToLoop = sql`(${integrationInboxDeliveries.eventsLoopId} = ${input.loopId}::uuid or ${integrationInboxDeliveries.selectedLoopId} = ${input.loopId}::uuid or ${integrationInboxDeliveries.candidates} @> ${JSON.stringify([{ loopId: input.loopId }])}::jsonb or ${integrationInboxDeliveries.candidates} @> ${JSON.stringify([{ templateId: input.loopId }])}::jsonb)`;
       const cursor = input.cursor;
       const rows = await ctx.db
         .select({
+          sourceRefusal,
           delivery: integrationInboxDeliveries,
           inbox: integrationInbox,
           sortAt: eventSortAt,
@@ -765,6 +899,7 @@ export const loopRouter = router({
         .where(
           and(
             belongsToLoop,
+            sql`CASE WHEN ${sourceRefusal} THEN ${localCopy} ELSE true END`,
             gte(integrationInboxDeliveries.admittedAt, sql`now() - interval '30 days'`),
             input.decision ? eq(integrationInboxDeliveries.decision, input.decision) : undefined,
             cursor
@@ -780,7 +915,7 @@ export const loopRouter = router({
         events: (
           await projectLoopEvents(
             ctx.db,
-            rows.slice(0, 50).map((row) => row.delivery),
+            rows.slice(0, 50).map(visibleDelivery),
             new Map(rows.slice(0, 50).map((row) => [row.delivery.inboxId, row.inbox])),
           )
         ).map((event, index) => {

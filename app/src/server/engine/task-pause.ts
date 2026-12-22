@@ -64,6 +64,8 @@ import { rearmStaleClaimsInTransaction } from "./delivery";
 import { GOALIE_RESUME_CONTINUE_NUDGE, RESUME_CONTINUE_NUDGE } from "./messages";
 import { insertTaskEventRowIfAbsent } from "./events";
 import { productionTaskEntityMutationBoundary } from "./user-signals";
+import { legacyParkedResume } from "./legacy-park";
+import { TaskRepositoryUnavailable } from "@/server/git/task-repository";
 
 export interface TaskExecutionCommandInput {
   taskId: string;
@@ -834,6 +836,11 @@ async function resumeLocked(tx: Tx, owners: LockedPauseOwners, input: TaskExecut
     commandId: input.commandId,
     invalidState: (message) => new TaskExecutionCommandError("invalid_state", message),
   });
+  const { repairRollover } = await import("./results/conversation-branch-rollover");
+  for (const id of owners.selectedIds) {
+    const task = owners.taskRows.find((row) => row.id === id);
+    if (task?.executionPolicy.retention === "conversation") await repairRollover(tx, id);
+  }
   await markChanged(tx, owners);
   // Retained input owns an ordinary dormant wake; clearing pause only makes
   // that demand eligible for the runtime's fresh admission pass.
@@ -1058,6 +1065,25 @@ export async function reconcileAdmittedTaskResumeOwner(
               const started =
                 agent.lastSpawnAt !== null || (await agentIncarnationStarted(tx, agent));
               const mode = started ? "continue" : owner.mode;
+              // The admitted owner still identifies the stopped predecessor here.
+              // Prepare its retained checkout before rotating the incarnation; the
+              // successor's mark/send checks consume the generation-bound proof.
+              let parked: Awaited<ReturnType<typeof legacyParkedResume>>;
+              if (mode === "continue" && task && !proof.id.startsWith("unsent:")) {
+                try {
+                  parked = await legacyParkedResume(tx, task, agent, owner.runtimeId, true);
+                } catch (error) {
+                  if (!(error instanceof TaskRepositoryUnavailable)) throw error;
+                  parked = null;
+                }
+              }
+              if (parked === null)
+                return {
+                  outcome: "waiting" as const,
+                  reason:
+                    "Parked checkout cannot start: its original repository or execution could not be verified.",
+                  effectIds: [],
+                };
               const successor = crypto.randomUUID();
               const successorGeneration =
                 mode === "continue" ? agent.executionGeneration + 1 : agent.executionGeneration;
@@ -1146,6 +1172,7 @@ export async function reconcileAdmittedTaskResumeOwner(
                   shutdownRequestedAt: null,
                   dreamingRequestedAt: null,
                   dreamingQueuedAt: null,
+                  ...(parked ? { executionRepo: parked } : {}),
                 })
                 .where(eq(agents.id, agent.id));
               if (successorGeneration !== owner.predecessorExecutionGeneration) {

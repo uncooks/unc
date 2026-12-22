@@ -105,7 +105,7 @@ fn base_branch_moved(res: &Reply) -> bool {
 async fn get_status(t: &Transport, number: u64) -> Result<Value> {
     status(&t.get(&format!("/pulls/{number}"), &[]).await?, false)
 }
-async fn resolve(t: &Transport, value: &str) -> Result<String> {
+async fn resolve(t: &Transport, value: &str, exact_branch: bool) -> Result<String> {
     if value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Ok(value.to_ascii_lowercase());
     }
@@ -121,6 +121,14 @@ async fn resolve(t: &Transport, value: &str) -> Result<String> {
         return Err(ProviderError::invalid(
             "reference does not point to a commit",
         ));
+    }
+    if exact_branch {
+        if string(&data, "ref")? != value {
+            return Err(ProviderError::invalid(
+                "provider returned a different source branch",
+            ));
+        }
+        return super::branch_source_commit(&data["object"], "sha");
     }
     string(&data["object"], "sha")
 }
@@ -154,9 +162,39 @@ fn gate_settlement(run: &Value) -> Value {
         _ => json!({"kind":"cleared","cleared":[name]}),
     }
 }
+pub(super) async fn check_branch(t: &Transport, branch: &str, bound: bool) -> Result<Value> {
+    let response = t
+        .request(
+            Method::GET,
+            &format!("/branches/{}", segment(branch)?),
+            &[],
+            None,
+            false,
+            None,
+            false,
+        )
+        .await?;
+    if super::branch_is_missing(&response, bound, "Branch not found") {
+        // Private repository access loss can also produce a 404.
+        if bound {
+            array(&t.get("/branches", &[("per_page", "1")]).await?)?;
+        }
+        return Ok(json!({"exists":false}));
+    }
+    response.check()?;
+    if bound {
+        super::verify_branch(response, branch, "sha")?;
+    }
+    Ok(json!({"exists":true}))
+}
+
 pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Value> {
     use ProviderOperation::*;
-    let bound = super::bind_operation(t, &op).await?;
+    let bound = if matches!(op, VerifyGitPatRepository { .. }) {
+        None
+    } else {
+        super::bind_operation(t, &op).await?
+    };
     let t = bound.as_ref().unwrap_or(t);
     match op {
         ResolveUser { login } => super::resolve_user(t, &login).await,
@@ -203,7 +241,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         | GitlabProjectLookup { .. } => Err(ProviderError::invalid(
             "GitLab host operation is not supported on GitHub",
         )),
-        CheckUserPushAccess { user_id, login } => {
+        CheckUserPushAccess { user_id, login, .. } => {
             let reply = t
                 .request(
                     Method::GET,
@@ -292,8 +330,75 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             .await?;
             Ok(Value::Null)
         }
-        BranchRules { branch } => branch_rules(t, &branch).await,
-        Probe => {
+        BranchRules {
+            branch,
+            expected_repository_id,
+            branch_policy_evidence,
+        } => {
+            branch_rules(
+                t,
+                &branch,
+                expected_repository_id.as_deref(),
+                branch_policy_evidence,
+                expected_repository_id.is_some()
+                    && t.result_features
+                        .contains(&crate::types::ProviderResultFeature::BranchRuleCredentials),
+            )
+            .await
+        }
+        VerifyGitPatRepository { bot: Some(_), .. } => Ok(super::pat::Denial::Unverified.value()),
+        VerifyGitPatRepository {
+            bot: None,
+            expected_repository_id,
+        } => {
+            let mut observed = None;
+            let result = super::pat::github(
+                t,
+                expected_repository_id.as_deref(),
+                super::pat::GITHUB_PUBLIC_PROOF_ENABLED,
+                &mut observed,
+            )
+            .await;
+            Ok(result.unwrap_or_else(|denial| super::pat::denied_value(denial, observed)))
+        }
+        Probe {
+            expected_repository_id: Some(expected),
+        } => {
+            use super::pat::{denied_value, verified_repository, Denial};
+            let reply = t
+                .request(Method::GET, "", &[], None, false, None, false)
+                .await?;
+            if reply.status.as_u16() != 200 {
+                reply.check()?;
+                return Ok(Denial::Unverified.value());
+            }
+            let data = reply.json()?;
+            let mut observed = None;
+            let (repo_id, repo_url) = match verified_repository(
+                t,
+                &data,
+                Some(&expected),
+                "html_url",
+                "full_name",
+                &mut observed,
+            ) {
+                Ok(route) => route,
+                Err(denial) => return Ok(denied_value(denial, observed)),
+            };
+            let Ok(default_branch) = string(&data, "default_branch") else {
+                return Ok(denied_value(Denial::Unverified, observed));
+            };
+            if data["archived"] != false || data["disabled"] != false {
+                return Ok(denied_value(Denial::Unverified, observed));
+            }
+            Ok(json!({
+                "gitProvider":"github", "defaultBranch":default_branch, "repoId":repo_id,
+                "repoUrl":repo_url
+            }))
+        }
+        Probe {
+            expected_repository_id: None,
+        } => {
             let data = t.get("", &[]).await?;
             Ok(
                 json!({"gitProvider":"github","defaultBranch":string(&data,"default_branch")?,"repoId":repository_id(&data)?}),
@@ -313,29 +418,15 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                 json!({"repoId":repo_id,"login":owner.as_ref().and_then(|v|v["login"].as_str()),"email":owner.as_ref().and_then(|v|v["email"].as_str())}),
             )
         }
-        CheckBranch { branch } => {
-            let response = t
-                .request(
-                    Method::GET,
-                    &format!("/branches/{}", segment(&branch)?),
-                    &[],
-                    None,
-                    false,
-                    None,
-                    false,
-                )
-                .await?;
-            if response.status.as_u16() == 404 {
-                return Ok(json!({"exists":false}));
-            }
-            response.check()?;
-            Ok(json!({"exists":true}))
-        }
+        CheckBranch { branch, .. } => check_branch(t, &branch, bound.is_some()).await,
+        CheckStartBranch { .. } => Err(ProviderError::invalid("use the Start branch dispatcher")),
         PushBranch {
             branch_name,
             base_sha_or_ref,
+            ..
         } => {
-            let sha = resolve(t, &base_sha_or_ref).await?;
+            let exact_branch = bound.is_some() && base_sha_or_ref.starts_with("refs/heads/");
+            let sha = resolve(t, &base_sha_or_ref, exact_branch).await?;
             t.json(
                 Method::POST,
                 "/git/refs",
@@ -353,36 +444,49 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             let data=t.json(Method::POST,"/hooks",&[],Some(json!({"config":{"url":webhook_url,"content_type":"json","secret":secret},"events":HOOK_EVENTS,"active":true}))).await?;
             Ok(json!({"id":id(&data,"id")?}))
         }
-        UpdateWebhookEvents { webhook_id, .. } => {
+        UpdateWebhookEvents {
+            webhook_id,
+            webhook_url,
+            ..
+        } => {
+            let path = format!("/hooks/{}", segment(&webhook_id)?);
+            if bound.is_some() {
+                super::assert_hook_callback(t, &path, &webhook_url).await?;
+            }
             t.json(
                 Method::PATCH,
-                &format!("/hooks/{}", segment(&webhook_id)?),
+                &path,
                 &[],
                 Some(json!({"add_events":HOOK_EVENTS})),
             )
             .await?;
             Ok(Value::Null)
         }
-        DeleteWebhook { webhook_id } => {
+        DeleteWebhook {
+            webhook_id, url, ..
+        } => {
+            let path = format!("/hooks/{}", segment(&webhook_id)?);
+            if bound.is_some() {
+                super::assert_hook_callback(t, &path, url.as_deref().unwrap_or_default()).await?;
+            }
             let res = t
-                .request(
-                    Method::DELETE,
-                    &format!("/hooks/{}", segment(&webhook_id)?),
-                    &[],
-                    None,
-                    false,
-                    None,
-                    false,
-                )
+                .request(Method::DELETE, &path, &[], None, false, None, false)
                 .await?;
             if res.status.as_u16() == 404 {
+                if bound.is_some() {
+                    return Err(res.error("ambiguous", "Hook deletion is unconfirmed".into()));
+                }
                 return Ok(json!({"notFound":true}));
             }
             res.check()?;
             Ok(Value::Null)
         }
-        ListRepoFiles { r#ref } => {
-            let sha = resolve(t, &r#ref).await?;
+        ListRepoFiles { r#ref, .. } => {
+            let sha = if bound.is_some() {
+                resolve(t, &format!("refs/heads/{}", r#ref), true).await?
+            } else {
+                resolve(t, &r#ref, false).await?
+            };
             let data = t
                 .get(
                     &format!("/git/trees/{}", segment(&sha)?),
@@ -437,17 +541,44 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             Err(ProviderError::invalid("provider pagination limit exceeded"))
         }
         CreatePullRequest {
+            expected_head_sha,
             expected_repository_id: _,
             head_branch,
             base_branch,
             title,
             body,
         } => {
+            if let Some(expected) = expected_head_sha.as_deref() {
+                let branch = t
+                    .get(&format!("/branches/{}", segment(&head_branch)?), &[])
+                    .await?;
+                if branch["name"] != head_branch || branch["commit"]["sha"] != expected {
+                    return Err(ProviderError::invalid("Pull request head changed"));
+                }
+            }
             let mut payload = json!({"head":head_branch,"base":base_branch,"title":title});
             if let Some(body) = body {
                 payload["body"] = json!(body);
             }
-            let data = t.json(Method::POST, "/pulls", &[], Some(payload)).await?;
+            let reply = t
+                .request(
+                    Method::POST,
+                    "/pulls",
+                    &[],
+                    Some(payload),
+                    false,
+                    None,
+                    false,
+                )
+                .await?;
+            if expected_head_sha.is_some()
+                && reply.status.as_u16() == 422
+                && !reply.truncated
+                && super::error_body::github_no_commits(&reply.bytes, &base_branch, &head_branch)
+            {
+                return Err(reply.error("create_refused", "Pull request has no commits".into()));
+            }
+            let data = reply.json()?;
             Ok(
                 json!({"id":id(&data,"id")?,"number":data["number"],"webUrl":string(&data,"html_url")?,"headSha":string(&data["head"],"sha")?,"sourceRepositoryId":id(&data["head"]["repo"],"id").ok(),"targetRepositoryId":id(&data["base"]["repo"],"id").ok()}),
             )
@@ -550,7 +681,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             sha,
             pull_request_number,
             ..
-        } => super::commit_checks::read(t, &sha, pull_request_number).await,
+        } => super::commit_checks::read(t, &sha, pull_request_number, false, None, None, &[]).await,
         ListCiJobArtifacts { id, .. } => super::artifacts::list(t, &id).await,
         UploadCiArtifacts {
             id,
@@ -739,7 +870,219 @@ async fn job_logs(t: &Transport, id: &str) -> Result<Option<Value>> {
     Ok(Some(logs::split(reply)))
 }
 
-async fn branch_rules(t: &Transport, branch: &str) -> Result<Value> {
+/// How long the classic branch-protection inventory may take. It runs on a
+/// clone capped to at most a third of what remains, so the operation's own
+/// reads keep the rest of the budget.
+pub(super) const BRANCH_POLICY_INVENTORY_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(4);
+
+const BRANCH_POLICY_INVENTORY_QUERY: &str = "query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){databaseId viewerCanAdminister branchProtectionRules(first:100,after:$after){totalCount pageInfo{hasNextPage endCursor} nodes{pattern requiresCommitSignatures}}}}";
+
+/// What the classic per-branch protection read says about signatures.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassicRead {
+    /// The branch is protected; `true` when the rule requires signatures.
+    Enabled(bool),
+    /// `404 Branch not protected`: the branch exists and no classic rule
+    /// covers it, if the token can read protection at all.
+    NotProtected,
+    /// Refused, missing branch, or no answer.
+    Unknown,
+}
+
+/// What the classic rules inventory says about one branch name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassicSigning {
+    /// A rule naming exactly this branch requires signatures.
+    Applies,
+    /// Every signing rule names another branch.
+    Unrelated,
+    /// A signing rule may cover the branch; only GitHub's matcher can tell.
+    Unknown,
+}
+
+/// A wildcard-free pattern applies to the one branch it names. A pattern
+/// equal only ignoring ASCII case, or any wildcard, needs GitHub's matcher.
+fn classic_rule_reach(pattern: &str, branch: &str) -> ClassicSigning {
+    if pattern.contains(['*', '?', '[', ']', '{', '}', '\\']) {
+        ClassicSigning::Unknown
+    } else if pattern == branch {
+        ClassicSigning::Applies
+    } else if pattern.eq_ignore_ascii_case(branch) {
+        ClassicSigning::Unknown
+    } else {
+        ClassicSigning::Unrelated
+    }
+}
+
+fn classify_classic_rules(rules: &[(String, bool)], branch: &str) -> ClassicSigning {
+    let reach = rules
+        .iter()
+        .filter(|(_, signing)| *signing)
+        .map(|(pattern, _)| classic_rule_reach(pattern, branch));
+    let mut result = ClassicSigning::Unrelated;
+    for reach in reach {
+        match reach {
+            ClassicSigning::Applies => return ClassicSigning::Applies,
+            ClassicSigning::Unknown => result = ClassicSigning::Unknown,
+            ClassicSigning::Unrelated => {}
+        }
+    }
+    result
+}
+
+/// Owner and name from the repository URL the transport was built for.
+fn repository_path(t: &Transport) -> Option<(String, String)> {
+    let path = t.repository_url.path().trim_matches('/');
+    let path = if path.to_ascii_lowercase().ends_with(".git") {
+        &path[..path.len() - 4]
+    } else {
+        path
+    };
+    let mut parts = path.split('/');
+    let owner = parts.next().filter(|p| !p.is_empty())?;
+    let name = parts.next().filter(|p| !p.is_empty())?;
+    Some((owner.to_owned(), name.to_owned()))
+}
+
+/// Every classic protection rule of the bound repository, read with a
+/// read-only GraphQL query. `None` when the answer is incomplete or refused:
+/// a non-200 reply, `errors`, a missing `databaseId`, more than `MAX_PAGES`
+/// pages, fewer nodes than `totalCount`, or (for an account token) no
+/// proof the viewer administers the repository. A 401 and an authenticated
+/// answer naming another repository fail the operation.
+async fn classic_rules_inventory(
+    t: &Transport,
+    expected: &str,
+    authority: crate::types::BranchPolicyAuthority,
+) -> Result<Option<Vec<(String, bool)>>> {
+    let Some((owner, name)) = repository_path(t) else {
+        return Ok(None);
+    };
+    let mut after = Value::Null;
+    let mut rules = Vec::new();
+    let mut total = None;
+    for _ in 0..MAX_PAGES {
+        let Ok(reply) = t
+            .graphql_read(json!({
+                "query": BRANCH_POLICY_INVENTORY_QUERY,
+                "variables": {"owner": owner, "name": name, "after": after},
+            }))
+            .await
+        else {
+            return Ok(None);
+        };
+        if reply.status.as_u16() == 401 {
+            reply.check()?;
+        }
+        if reply.status.as_u16() != 200 || reply.truncated {
+            return Ok(None);
+        }
+        let Ok(body) = serde_json::from_slice::<Value>(&reply.bytes) else {
+            return Ok(None);
+        };
+        if body.get("errors").is_some_and(|errors| !errors.is_null()) {
+            return Ok(None);
+        }
+        let repository = &body["data"]["repository"];
+        let Some(id) = repository["databaseId"].as_u64().filter(|id| *id > 0) else {
+            return Ok(None);
+        };
+        if id.to_string() != expected {
+            return Err(ProviderError::class(
+                "repository_identity_mismatch",
+                "repository identity does not match frozen authority",
+            ));
+        }
+        if authority == crate::types::BranchPolicyAuthority::Account
+            && repository["viewerCanAdminister"] != true
+        {
+            return Ok(None);
+        }
+        let page = &repository["branchProtectionRules"];
+        let Some(count) = page["totalCount"].as_u64() else {
+            return Ok(None);
+        };
+        if total.is_some_and(|total| total != count) {
+            return Ok(None);
+        }
+        total = Some(count);
+        let Some(nodes) = page["nodes"].as_array() else {
+            return Ok(None);
+        };
+        for node in nodes {
+            let (Some(pattern), Some(signing)) = (
+                node["pattern"].as_str(),
+                node["requiresCommitSignatures"].as_bool(),
+            ) else {
+                return Ok(None);
+            };
+            rules.push((pattern.to_owned(), signing));
+        }
+        match page["pageInfo"]["hasNextPage"].as_bool() {
+            Some(false) => {
+                return Ok((Some(rules.len() as u64) == total).then_some(rules));
+            }
+            Some(true) => match page["pageInfo"]["endCursor"].as_str() {
+                Some(cursor) if !cursor.is_empty() => after = json!(cursor),
+                _ => return Ok(None),
+            },
+            None => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// The per-branch classic read under the evidence flag: a 401 fails the
+/// operation; `404 Branch not protected` names an existing, unprotected
+/// branch.
+async fn classic_branch_read(t: &Transport, branch: &str) -> Result<ClassicRead> {
+    let Ok(reply) = t
+        .request(
+            Method::GET,
+            &format!("/branches/{branch}/protection/required_signatures"),
+            &[],
+            None,
+            false,
+            None,
+            false,
+        )
+        .await
+    else {
+        return Ok(ClassicRead::Unknown);
+    };
+    match reply.status.as_u16() {
+        401 => reply.check().map(|()| ClassicRead::Unknown),
+        200 => Ok(reply
+            .json()
+            .ok()
+            .and_then(|value| value["enabled"].as_bool())
+            .map_or(ClassicRead::Unknown, ClassicRead::Enabled)),
+        404 if super::branch_is_missing(&reply, true, "Branch not protected") => {
+            Ok(ClassicRead::NotProtected)
+        }
+        _ => Ok(ClassicRead::Unknown),
+    }
+}
+
+fn signing_verdict(rules: Option<bool>, classic: Option<bool>) -> Option<bool> {
+    if rules == Some(true) || classic == Some(true) {
+        Some(true)
+    } else if rules == Some(false) && classic == Some(false) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+pub(super) async fn branch_rules(
+    t: &Transport,
+    branch: &str,
+    expected: Option<&str>,
+    evidence: Option<crate::types::BranchPolicyAuthority>,
+    report_credential_rejection: bool,
+) -> Result<Value> {
+    let name = branch;
     let branch = segment(branch)?;
     let rules = async {
         for page in 1..=MAX_PAGES {
@@ -765,23 +1108,66 @@ async fn branch_rules(t: &Transport, branch: &str) -> Result<Value> {
             "branch rules pagination limit exceeded",
         ))
     }
-    .await
-    .ok();
-    // A denied classic-protection read cannot prove the absence of a signature rule.
-    let classic = t
-        .get(
-            &format!("/branches/{branch}/protection/required_signatures"),
-            &[],
-        )
-        .await
-        .ok()
-        .and_then(|v| v["enabled"].as_bool());
-    let required = if rules == Some(true) || classic == Some(true) {
-        Some(true)
-    } else if rules == Some(false) && classic == Some(false) {
-        Some(false)
-    } else {
-        None
+    .await;
+    let Some(authority) = evidence else {
+        // A denied classic-protection read cannot prove the absence of a signature rule.
+        let classic = t
+            .get(
+                &format!("/branches/{branch}/protection/required_signatures"),
+                &[],
+            )
+            .await;
+        // A credential refusal and a positive from the other endpoint are independent.
+        let rejected = rules.as_ref().is_err_and(|e| e.class == "unauthorized")
+            || classic.as_ref().is_err_and(|e| e.class == "unauthorized");
+        let classic = classic.ok().and_then(|v| v["enabled"].as_bool());
+        let mut reply = json!({"requiresSignedCommits":signing_verdict(rules.ok(), classic)});
+        if rejected && report_credential_rejection {
+            reply["credentialRejected"] = json!(true);
+        }
+        return Ok(reply);
     };
-    Ok(json!({"requiresSignedCommits":required}))
+    let rules = match rules {
+        Ok(rules) => Some(rules),
+        Err(error) if error.class == "unauthorized" => return Err(error),
+        Err(_) => None,
+    };
+    let classic = classic_branch_read(t, &branch).await?;
+    let required = signing_verdict(
+        rules,
+        match classic {
+            ClassicRead::Enabled(enabled) => Some(enabled),
+            _ => None,
+        },
+    );
+    use crate::types::BranchPolicyAuthority::Installation;
+    let decided = rules == Some(true)
+        || matches!(classic, ClassicRead::Enabled(_))
+        || (classic == ClassicRead::NotProtected && authority == Installation);
+    // The inventory proves an account token's Administration read for an
+    // unprotected branch, and decides a branch the per-branch read cannot.
+    let inventory = match (decided, expected) {
+        (false, Some(expected)) => match t.capped(BRANCH_POLICY_INVENTORY_TIMEOUT) {
+            Ok(capped) => classic_rules_inventory(&capped, expected, authority).await?,
+            Err(_) => None,
+        },
+        _ => None,
+    };
+    let classic_source = match classic {
+        ClassicRead::Enabled(enabled) => Some(enabled),
+        ClassicRead::NotProtected if authority == Installation => Some(false),
+        ClassicRead::NotProtected => inventory.is_some().then_some(false),
+        ClassicRead::Unknown => match inventory.map(|rules| classify_classic_rules(&rules, name)) {
+            Some(ClassicSigning::Applies) => Some(true),
+            Some(ClassicSigning::Unrelated) => Some(false),
+            Some(ClassicSigning::Unknown) | None => None,
+        },
+    };
+    // The operation's own deadline still bounds the answer.
+    t.remaining()?;
+    let mut value = json!({"requiresSignedCommits":required});
+    if let Some(policy) = signing_verdict(rules, classic_source) {
+        value["branchPolicy"] = json!({"requiresSignedCommits":policy});
+    }
+    Ok(value)
 }

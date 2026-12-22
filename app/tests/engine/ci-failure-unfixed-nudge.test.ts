@@ -1,21 +1,22 @@
-import { emptyWebhookCoreResult } from "@/server/integrations/forge/state-result";
 import { markRuntimeReady } from "@/server/runtime/connection";
 /**
  * `maybeFireCiFailureUnfixedNudge`: the reminder an idle coordinator gets when
  * its Result attempt is under review and the PR's settled CI is still red.
  *
  * Driven through the helper export, like `unsubmitted-result-nudge.test.ts`.
- * The GitLab case exercises the normalized transaction-only webhook cores.
+ * GitLab reminders require current MR-scoped settlement proof.
  */
 import { resetServerEnvCache } from "@/env/server";
-import { setTestDb } from "@/server/db/client";
 import {
   accountIntegrations,
   agents,
   artifacts,
   events,
   pendingAgentInputs,
-  projects,
+  forgeCiHeadStates,
+  projectGitRemotes,
+  resultAttemptPublications,
+  tasks,
   projectSubscriptions,
   projectLoops,
   resultAttempts,
@@ -23,7 +24,6 @@ import {
   runtimes,
   taskResults,
 } from "@/server/db/schema";
-import type { CheckRunDetails } from "@/server/git/provider-types";
 import type { RuntimeCommandBody } from "@/server/runtime/protocol";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { and, eq } from "drizzle-orm";
@@ -38,20 +38,9 @@ import { scaffoldTask } from "../helpers/fixtures";
 import { runSendBoundary } from "../helpers/runtime-command-mocks";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { TEST_CONNECTION_ID, TEST_EXECUTION_IDENTITY } from "../helpers/runtime-signal";
-import { ensureDeliverableReviewFixture } from "../helpers/task-review-state";
+import { ensureDeliverableReviewFixture, seedVerifiedCi } from "../helpers/task-review-state";
 
 const sent = vi.hoisted(() => ({ commands: [] as RuntimeCommandBody[], reject: false }));
-const checkDetails = vi.hoisted(() => ({ byId: {} as Record<string, CheckRunDetails> }));
-
-vi.mock("@/server/git/provider", async () => ({
-  ...(await vi.importActual<typeof import("@/server/git/provider")>("@/server/git/provider")),
-  createGitProviderForProject: vi.fn(() => ({
-    getCheckRunDetails: vi.fn((id: string) =>
-      Promise.resolve(checkDetails.byId[id] ?? { annotations: [] }),
-    ),
-  })),
-}));
-
 vi.mock("@/server/runtime/connection", async () => {
   const actual = await vi.importActual<typeof import("@/server/runtime/connection")>(
     "@/server/runtime/connection",
@@ -108,35 +97,38 @@ vi.mock("@/server/runtime/commands", async () => {
   };
 });
 
-import type { JsonObject } from "@/lib/json-value";
 import { maybeFireCiFailureUnfixedNudge } from "@/server/engine/ci-failure-unfixed-nudge";
 import { deliverOrQueueToAgent, dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
 import { planningNudgeDispatchFence } from "@/server/engine/planning-nudges";
-import { projectRepoSelection } from "@/server/engine/repo";
-import { normalizeProjectWebhook } from "@/server/git/project-webhook-dispatch";
-import { publishProjectWebhookResult } from "@/server/git/webhook-ingest";
-import * as ciState from "@/server/integrations/forge/artifact-state";
-import { connectForgeAutomation } from "@/server/integrations/forge/automation";
 import { forgeAutomationChoices } from "../helpers/forge-routing";
-import { deleteSecrets, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { seedProjectGitToken } from "../helpers/secrets";
 
-const HEAD = "f00dfacecafe";
+import {
+  connectRemoteForgeAutomation,
+  getRemoteForgeAutomationStatus,
+} from "@/server/integrations/forge/automation";
+import type { ArtifactRefData } from "@/server/db/json-types";
+
+const HEAD = "f00dfacecafe".padEnd(40, "0");
+const REPAIRED_HEAD = "beefcafe".padEnd(40, "0");
+const ID = "7";
+type Provider = "github" | "gitlab";
+const prUrl = (p: Provider) =>
+  `https://${p}.com/o/r${p === "github" ? "/pull/" : "/-/merge_requests/"}7`;
+const stamp = (p: Provider) => ({ provider: p, host: `${p}.com`, forgeRepoId: ID });
 let uploadsRoot = "";
 
 beforeEach(async () => {
   process.env.VITEST = "true";
   sent.commands.length = 0;
   sent.reject = false;
-  checkDetails.byId = {};
   uploadsRoot = await fs.mkdtemp(path.join(os.tmpdir(), "unc-ci-unfixed-"));
   process.env.UPLOADS_DIR = uploadsRoot;
   resetServerEnvCache();
 });
 
 afterEach(async () => {
-  setTestDb(null);
   delete process.env.UPLOADS_DIR;
   resetServerEnvCache();
   await fs.rm(uploadsRoot, { recursive: true, force: true });
@@ -208,34 +200,44 @@ async function settle(db: TestDb, s: Scaffold) {
 async function seedAttempt(
   db: TestDb,
   s: Scaffold,
-  state: "submitted" | "changes_requested",
-): Promise<void> {
-  const resultId = ulid();
+  {
+    provider = "github",
+    head = HEAD,
+    resultId: existing,
+  }: {
+    provider?: Provider;
+    head?: string;
+    resultId?: string;
+  } = {},
+): Promise<string> {
+  const resultId = existing ?? ulid();
   const attemptId = ulid();
-  await db.insert(taskResults).values({
-    id: resultId,
-    projectId: s.projectId,
-    taskId: s.taskId,
-    cycle: 1,
-    number: 1,
-    state: "open",
-  });
+  const primaryItemId = ulid();
+  if (!existing)
+    await db.insert(taskResults).values({
+      id: resultId,
+      projectId: s.projectId,
+      taskId: s.taskId,
+      cycle: 1,
+      number: 1,
+      state: "open",
+    });
   await db.insert(resultAttempts).values({
     id: attemptId,
     projectId: s.projectId,
     taskId: s.taskId,
     resultId,
     cycle: 1,
-    attemptNumber: 1,
+    attemptNumber: existing ? 2 : 1,
     coordinatorAgentId: s.coordinator.id,
     commandId: ulid(),
     summary: "done",
     requestHash: "0".repeat(64),
     validationRequired: false,
-    state,
+    state: "submitted",
   });
   await db.insert(resultItems).values({
-    id: ulid(),
+    id: primaryItemId,
     projectId: s.projectId,
     attemptId,
     position: 0,
@@ -245,28 +247,96 @@ async function seedAttempt(
     displayMetadata: {},
     snapshotSourceTaskId: s.taskId,
     snapshotBranch: "feature",
-    snapshotHeadSha: HEAD,
+    snapshotHeadSha: head,
+    snapshotProvider: provider,
+  });
+  await db.insert(resultAttemptPublications).values({
+    id: ulid(),
+    resultId,
+    attemptId,
+    primaryItemId,
+    projectId: s.projectId,
+    taskId: s.taskId,
+    provider,
+    providerPullRequestId: ID,
+    providerPullRequestNumber: 7,
+    providerPullRequestUrl: prUrl(provider),
+    baseBranch: "main",
+    headBranch: "feature",
+    submittedHeadSha: head,
+    publicationCommandId: ulid(),
   });
   await db
     .update(taskResults)
     .set({ currentAttemptId: attemptId })
     .where(eq(taskResults.id, resultId));
+  return resultId;
 }
 
-async function seedPr(db: TestDb, s: Scaffold, refData: Record<string, string>): Promise<string> {
+async function seedPr(db: TestDb, s: Scaffold, provider: Provider): Promise<string> {
   const id = ulid();
   await db.insert(artifacts).values({
     seq: 1,
     id,
+    projectId: s.projectId,
     taskId: s.taskId,
     agentId: s.coordinator.id,
     type: "pr",
     title: "PR 7",
-    refData,
+    refData: {},
     prNumber: 7,
-    prUrl: "https://example.test/pr/7",
+    prUrl: prUrl(provider),
   });
   return id;
+}
+
+async function setPrCi(
+  db: TestDb,
+  s: Scaffold,
+  prId: string,
+  provider: Provider,
+  data: ArtifactRefData,
+  gitlabStatus?: "pending" | "failed" | "passed",
+) {
+  const withIdentity: ArtifactRefData = {
+    providerId: ID,
+    headBranch: "feature",
+    repository: stamp(provider),
+    ...data,
+  };
+  const settled = await seedVerifiedCi(db, s.taskId, withIdentity);
+  if (typeof settled.headSha !== "string") throw new Error("Missing authoritative CI fixture head");
+  const [inventory] = await db
+    .select()
+    .from(forgeCiHeadStates)
+    .where(
+      and(
+        eq(forgeCiHeadStates.accountId, s.accountId),
+        eq(forgeCiHeadStates.headSha, settled.headSha),
+      ),
+    );
+  if (!inventory) throw new Error("Missing authoritative CI fixture");
+  const settledState = { ...settled };
+  Reflect.deleteProperty(settledState, "headSha");
+  await db
+    .update(artifacts)
+    .set({
+      refData: {
+        ...settledState,
+        // Preserve missing or stale display heads when testing attribution.
+        ...(withIdentity.headSha !== undefined && { headSha: withIdentity.headSha }),
+        ...(gitlabStatus && {
+          gitlabCiProof: {
+            head: inventory.id,
+            mr: 7,
+            requestId: ID,
+            revision: inventory.demandRevision,
+            status: gitlabStatus,
+          },
+        }),
+      },
+    })
+    .where(eq(artifacts.id, prId));
 }
 
 async function seedCheckEvent(db: TestDb, s: Scaffold, failed: string[], headSha = HEAD) {
@@ -280,41 +350,95 @@ async function seedCheckEvent(db: TestDb, s: Scaffold, failed: string[], headSha
   });
 }
 
-async function seedCiPolicy(db: TestDb, s: Scaffold, provider: "github" | "gitlab" = "github") {
-  await db
-    .update(projects)
-    .set({ forgeRepoId: "7", gitProvider: provider, repoUrl: `https://${provider}.com/o/r` })
-    .where(eq(projects.id, s.projectId));
-  await seedProjectGitToken(db, { accountId: s.accountId, projectId: s.projectId, plaintext: "t" });
-  const choices = await forgeAutomationChoices(db, s);
-  await connectForgeAutomation(
+async function seedCiPolicy(db: TestDb, s: Scaffold) {
+  const [task] = await db
+    .select({ remoteId: tasks.remoteId })
+    .from(tasks)
+    .where(eq(tasks.id, s.taskId));
+  if (!task?.remoteId) throw new Error("Missing pinned repository");
+  const remoteRef = { projectId: s.projectId, accountId: s.accountId, remoteId: task.remoteId };
+  const { status } = await getRemoteForgeAutomationStatus(db, remoteRef, s.userId);
+  if (!status.authorityVersion) throw new Error("Missing selected automation credential");
+  await connectRemoteForgeAutomation(
     db,
     {
-      projectId: s.projectId,
-      connectionKey: `pat:${s.projectId}`,
-      host: `${provider}.com`,
-      repositoryId: "7",
-      ...choices,
+      ...remoteRef,
+      expectedEpoch: status.epoch,
+      expectedAuthorityVersion: status.authorityVersion,
+      ...(await forgeAutomationChoices(db, s)),
     },
     s.userId,
   );
+  return remoteRef;
+}
+
+async function fixtureTask(db: TestDb, provider: Provider = "github", viaApp = false) {
+  const s = await scaffoldTask(db, {
+    withWorker: false,
+    coordinatorState: "idle",
+    repository: { repoUrl: `https://${provider}.com/o/r`, forgeRepoId: ID, defaultBranch: "main" },
+  });
+  if (!viaApp) {
+    await seedProjectGitToken(db, s);
+  } else {
+    await db.insert(accountIntegrations).values({
+      id: ulid(),
+      accountId: s.accountId,
+      provider: "github_app",
+      externalId: "4242",
+      displayName: "Acme",
+      accessMode: "all_projects",
+      config: {
+        targetLogin: "Acme",
+        targetType: "Organization",
+        repositorySelection: "selected",
+        suspendedAt: null,
+        boundByUserId: null,
+        coverageSyncedAt: new Date().toISOString(),
+        capabilities: {
+          events: null,
+          appPermissions: null,
+          permissions: {
+            metadata: "read",
+            contents: "write",
+            workflows: "write",
+            checks: "read",
+            statuses: "read",
+            pull_requests: "read",
+            actions: "read",
+          },
+          checkedAt: new Date(Date.now() - 1000).toISOString(),
+        },
+      },
+      coverage: [{ repoId: ID, fullName: "o/r", key: "o/r" }],
+    });
+  }
+  return s;
 }
 
 /** A task in review with a submitted attempt and settled red CI on `HEAD`. */
-async function reviewWithRedCi(db: TestDb) {
-  const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "idle" });
+async function reviewWithRedCi(db: TestDb, provider: Provider = "github", viaApp = false) {
+  const s = await fixtureTask(db, provider, viaApp);
   const coord = await idleCoordinator(db, s);
-  await seedCiPolicy(db, s);
+  const ref = await seedCiPolicy(db, s);
   await ensureDeliverableReviewFixture(db, s.taskId);
-  await seedAttempt(db, s, "submitted");
-  const prId = await seedPr(db, s, {
-    headSha: HEAD,
-    ci_test_app: "failure",
-    ci_test_app_err: "Tests failed",
-    ci_lint: "success",
-  });
+  const resultId = await seedAttempt(db, s, { provider });
+  const prId = await seedPr(db, s, provider);
+  await setPrCi(
+    db,
+    s,
+    prId,
+    provider,
+    {
+      headSha: HEAD,
+      ci_test_app: "failure",
+      ci_test_app_err: "Tests failed",
+      ci_lint: "success",
+    },
+    provider === "gitlab" ? "failed" : undefined,
+  );
   await seedCheckEvent(db, s, ["test-app"]);
-  return { s, coord, prId };
+  return { s, coord, prId, resultId, ref };
 }
 
 async function reminders(db: TestDb, taskId: string) {
@@ -357,41 +481,84 @@ describe("maybeFireCiFailureUnfixedNudge", () => {
     }
   });
 
+  it("ignores stale scalar failures and delivers only current scoped GitLab names", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { s, coord, prId } = await reviewWithRedCi(db, "gitlab");
+      const data = { headSha: HEAD, ci_test_app: "failure", ci_test_app_err: "obsolete" };
+      await setPrCi(
+        db,
+        s,
+        prId,
+        "gitlab",
+        {
+          ...data,
+          gitlabCiScope: { status: "success", failures: [] },
+        },
+        "passed",
+      );
+      expect(await maybeFireCiFailureUnfixedNudge(db, s.taskId, coord)).toBe(false);
+      expect(await reminders(db, s.taskId)).toHaveLength(0);
+      await setPrCi(
+        db,
+        s,
+        prId,
+        "gitlab",
+        {
+          ...data,
+          gitlabCiScope: {
+            status: "failure",
+            failures: [{ name: "current build", error: "current error" }],
+          },
+        },
+        "failed",
+      );
+      // One MR's proof remains current even while sibling scopes need reads.
+      await db
+        .update(forgeCiHeadStates)
+        .set({ coveredDemandRevision: 0 })
+        .where(eq(forgeCiHeadStates.accountId, s.accountId));
+      expect(await maybeFireCiFailureUnfixedNudge(db, s.taskId, coord)).toBe(true);
+      const text = textOf((await reminders(db, s.taskId))[0]);
+      expect(text).toContain("current build");
+      expect(text).toContain("current error");
+      expect(text).not.toMatch(/obsolete|test-app/);
+      expect(sent.commands).toContainEqual(expect.objectContaining({ type: "SendInput", text }));
+      const idle = await settle(db, s);
+      await setPrCi(
+        db,
+        s,
+        prId,
+        "gitlab",
+        {
+          ...data,
+          gitlabCiScope: {
+            status: "failure",
+            failures: [
+              { name: "current build", error: "current error" },
+              { name: "invalid-config", error: "invalid-config" },
+            ],
+          },
+        },
+        "failed",
+      );
+      expect(await maybeFireCiFailureUnfixedNudge(db, s.taskId, idle)).toBe(true);
+      expect(await maybeFireCiFailureUnfixedNudge(db, s.taskId, await settle(db, s))).toBe(false);
+      const mixed = await reminders(db, s.taskId);
+      expect(mixed).toHaveLength(2);
+      expect(
+        mixed
+          .map(textOf)
+          .filter((t) => t.includes("invalid-config") && t.includes("current build")),
+      ).toHaveLength(1);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
   it("reminds under a selected App coverage repository identity", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const { s, coord } = await reviewWithRedCi(db);
-      const integrationId = ulid();
-      await db.insert(accountIntegrations).values({
-        id: integrationId,
-        accountId: s.accountId,
-        provider: "github_app",
-        externalId: "4242",
-        displayName: "Acme",
-        accessMode: "all_projects",
-        config: {
-          targetLogin: "Acme",
-          targetType: "Organization",
-          repositorySelection: "selected",
-          suspendedAt: null,
-          boundByUserId: null,
-          coverageSyncedAt: new Date().toISOString(),
-        },
-        coverage: [{ repoId: "17", fullName: "o/r", key: "o/r" }],
-      });
-      await db.update(projects).set({ forgeRepoId: "17" }).where(eq(projects.id, s.projectId));
-      const choices = await forgeAutomationChoices(db, s);
-      await connectForgeAutomation(
-        db,
-        {
-          projectId: s.projectId,
-          connectionKey: `github_app:${integrationId}`,
-          host: "github.com",
-          repositoryId: "17",
-          ...choices,
-        },
-        s.userId,
-      );
+      const { s, coord } = await reviewWithRedCi(db, "github", true);
       expect(await maybeFireCiFailureUnfixedNudge(db, s.taskId, coord)).toBe(true);
       expect(await reminders(db, s.taskId)).toHaveLength(1);
     } finally {
@@ -402,12 +569,8 @@ describe("maybeFireCiFailureUnfixedNudge", () => {
   it("skips old-head CI while a repaired submitted head awaits publication", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const { s, coord, prId } = await reviewWithRedCi(db);
-      const repairedHead = "beefcafe";
-      await db
-        .update(resultItems)
-        .set({ snapshotHeadSha: repairedHead })
-        .where(eq(resultItems.snapshotSourceTaskId, s.taskId));
+      const { s, coord, prId, resultId } = await reviewWithRedCi(db);
+      await seedAttempt(db, s, { resultId, head: REPAIRED_HEAD });
 
       expect(await maybeFireCiFailureUnfixedNudge(db, s.taskId, coord)).toBe(false);
       expect(await reminders(db, s.taskId)).toHaveLength(0);
@@ -416,11 +579,8 @@ describe("maybeFireCiFailureUnfixedNudge", () => {
         await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, s.taskId)),
       ).toHaveLength(0);
 
-      await db
-        .update(artifacts)
-        .set({ refData: { headSha: repairedHead, ci_test_app: "failure" } })
-        .where(eq(artifacts.id, prId));
-      await seedCheckEvent(db, s, ["test-app"], repairedHead);
+      await setPrCi(db, s, prId, "github", { headSha: REPAIRED_HEAD, ci_test_app: "failure" });
+      await seedCheckEvent(db, s, ["test-app"], REPAIRED_HEAD);
       expect(await maybeFireCiFailureUnfixedNudge(db, s.taskId, coord)).toBe(true);
       expect(textOf((await reminders(db, s.taskId))[0])).toContain("on `beefcafe`");
     } finally {
@@ -431,27 +591,24 @@ describe("maybeFireCiFailureUnfixedNudge", () => {
   it("re-arms on a changed failing set and on a new head", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const { s, coord, prId } = await reviewWithRedCi(db);
-      await maybeFireCiFailureUnfixedNudge(db, s.taskId, coord);
+      const { s, coord, prId, resultId } = await reviewWithRedCi(db);
+      expect(await maybeFireCiFailureUnfixedNudge(db, s.taskId, coord)).toBe(true);
 
-      await db
-        .update(artifacts)
-        .set({
-          refData: { headSha: HEAD, ci_test_app: "failure", ci_lint: "failure" },
-        })
-        .where(eq(artifacts.id, prId));
+      await setPrCi(db, s, prId, "github", {
+        headSha: HEAD,
+        ci_test_app: "failure",
+        ci_lint: "failure",
+      });
       await seedCheckEvent(db, s, ["lint"]);
       expect(await maybeFireCiFailureUnfixedNudge(db, s.taskId, await settle(db, s))).toBe(true);
       expect(textOf((await reminders(db, s.taskId))[1])).toContain(": lint, test-app.");
 
-      await db
-        .update(artifacts)
-        .set({ refData: { headSha: "beef", ci_test_app: "failure", ci_lint: "failure" } })
-        .where(eq(artifacts.id, prId));
-      await db
-        .update(resultItems)
-        .set({ snapshotHeadSha: "beef" })
-        .where(eq(resultItems.snapshotSourceTaskId, s.taskId));
+      await setPrCi(db, s, prId, "github", {
+        headSha: REPAIRED_HEAD,
+        ci_test_app: "failure",
+        ci_lint: "failure",
+      });
+      await seedAttempt(db, s, { resultId, head: REPAIRED_HEAD });
       expect(await maybeFireCiFailureUnfixedNudge(db, s.taskId, await settle(db, s))).toBe(true);
       expect(await reminders(db, s.taskId)).toHaveLength(3);
     } finally {
@@ -464,7 +621,7 @@ describe("maybeFireCiFailureUnfixedNudge", () => {
     ["the CI subscription is disabled", "subscription_off"],
     ["the CI connection is no longer eligible", "connection_off"],
     ["the CI repository pin differs", "pin_changed"],
-    ["the project repository changes", "repository_changed"],
+    ["the attached repository is removed", "repository_changed"],
     ["the CI connection differs", "wrong_connection"],
     ["a check is still running", "running"],
     ["CI is green", "green"],
@@ -475,7 +632,7 @@ describe("maybeFireCiFailureUnfixedNudge", () => {
   ] as const)("stays quiet when %s", async (_label, variant) => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const { s, coord, prId } = await reviewWithRedCi(db);
+      const { s, coord, prId, ref } = await reviewWithRedCi(db);
       if (variant === "nudge_off") {
         await db
           .update(projectLoops)
@@ -487,37 +644,39 @@ describe("maybeFireCiFailureUnfixedNudge", () => {
           .set({ enabled: false })
           .where(eq(projectSubscriptions.projectId, s.projectId));
       } else if (variant === "connection_off") {
-        await db.transaction((tx) =>
-          deleteSecrets(tx, "project", s.projectId, [SECRET_NAMES.gitToken]),
-        );
+        await db.delete(accountIntegrations).where(eq(accountIntegrations.accountId, s.accountId));
       } else if (variant === "repository_changed") {
-        await db.update(projects).set({ forgeRepoId: "8" }).where(eq(projects.id, s.projectId));
+        await db
+          .update(projectGitRemotes)
+          .set({ state: "retiring", isDefault: false })
+          .where(eq(projectGitRemotes.id, ref.remoteId));
       } else if (variant === "pin_changed" || variant === "wrong_connection") {
+        const [subscription] = await db
+          .select()
+          .from(projectSubscriptions)
+          .where(eq(projectSubscriptions.projectId, s.projectId));
+        if (!subscription?.authorityConfig) throw new Error("Missing CI subscription");
         await db
           .update(projectSubscriptions)
           .set({
             authorityConfig: {
-              via: "pat",
-              projectId: variant === "wrong_connection" ? "another-project" : s.projectId,
-              repository: { host: "github.com", id: variant === "pin_changed" ? "8" : "7" },
+              ...subscription.authorityConfig,
+              ...(variant === "wrong_connection"
+                ? { via: "account_pat", integrationId: "another-integration" }
+                : { repository: { host: "github.com", id: "8" } }),
             },
           })
           .where(eq(projectSubscriptions.projectId, s.projectId));
       } else if (variant === "running") {
-        await db
-          .update(artifacts)
-          .set({ refData: { headSha: HEAD, ci_test_app: "failure", ci_deploy: "running" } })
-          .where(eq(artifacts.id, prId));
+        await setPrCi(db, s, prId, "github", {
+          headSha: HEAD,
+          ci_test_app: "failure",
+          ci_deploy: "running",
+        });
       } else if (variant === "green") {
-        await db
-          .update(artifacts)
-          .set({ refData: { headSha: HEAD, ci_test_app: "success" } })
-          .where(eq(artifacts.id, prId));
+        await setPrCi(db, s, prId, "github", { headSha: HEAD, ci_test_app: "success" });
       } else if (variant === "no_head") {
-        await db
-          .update(artifacts)
-          .set({ refData: { ci_test_app: "failure" } })
-          .where(eq(artifacts.id, prId));
+        await setPrCi(db, s, prId, "github", { ci_test_app: "failure" });
       } else if (variant === "goal_child") {
         await db
           .update(resultItems)
@@ -548,10 +707,14 @@ describe("maybeFireCiFailureUnfixedNudge", () => {
   it("leaves execute to the unsubmitted-Result reminder", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "idle" });
+      const s = await fixtureTask(db);
       const coord = await idleCoordinator(db, s);
-      await seedAttempt(db, s, "submitted");
-      await seedPr(db, s, { headSha: HEAD, ci_test_app: "failure" });
+      await seedCiPolicy(db, s);
+      await seedAttempt(db, s);
+      await setPrCi(db, s, await seedPr(db, s, "github"), "github", {
+        headSha: HEAD,
+        ci_test_app: "failure",
+      });
 
       expect(await maybeFireCiFailureUnfixedNudge(db, s.taskId, coord)).toBe(false);
       expect(await reminders(db, s.taskId)).toHaveLength(0);
@@ -560,71 +723,40 @@ describe("maybeFireCiFailureUnfixedNudge", () => {
     }
   });
 
-  it("fires after a GitLab pipeline whose downstream job was skipped behind a failure", async () => {
+  it("waits for the exact GitLab MR to settle, not for skipped downstream jobs", async () => {
     const { db, pglite } = await createTestDatabase();
-    setTestDb(db);
     try {
-      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "idle" });
-      await idleCoordinator(db, s);
-      await ensureDeliverableReviewFixture(db, s.taskId);
-      await seedAttempt(db, s, "submitted");
-      await seedCiPolicy(db, s, "gitlab");
-      const prId = await seedPr(db, s, { headSha: HEAD });
-      await db
-        .update(artifacts)
-        .set({
-          refData: {
-            headSha: HEAD,
-            repository: { provider: "gitlab", host: "gitlab.com", forgeRepoId: "7" },
+      const { s, coord, prId } = await reviewWithRedCi(db, "gitlab");
+      await setPrCi(
+        db,
+        s,
+        prId,
+        "gitlab",
+        {
+          headSha: HEAD,
+          gitlabCiScope: { status: "running", failures: [] },
+        },
+        "pending",
+      );
+      expect(await maybeFireCiFailureUnfixedNudge(db, s.taskId, coord)).toBe(false);
+      await setPrCi(
+        db,
+        s,
+        prId,
+        "gitlab",
+        {
+          headSha: HEAD,
+          gitlabCiScope: {
+            status: "failure",
+            failures: [{ name: "test-app", error: "error: boom" }],
           },
-        })
-        .where(eq(artifacts.id, prId));
-      checkDetails.byId = { "21": { annotations: [], logText: "error: boom" } };
-
-      const hook = async (status: string, builds: JsonObject[]) => {
-        const [project] = await db
-          .select(projectRepoSelection())
-          .from(projects)
-          .where(eq(projects.id, s.projectId));
-        if (!project?.repoUrl) throw new Error("project missing");
-        const normalized = normalizeProjectWebhook({
-          provider: "gitlab",
-          event: "Pipeline Hook",
-          payload: {
-            object_kind: "pipeline",
-            object_attributes: { id: 500, status, ref: "feature", sha: HEAD },
-            merge_request: { iid: 7 },
-            builds,
-          },
-        });
-        for (const core of normalized.cores) {
-          const result = await db.transaction((tx) =>
-            core.kind === "ci_completed"
-              ? ciState.handleCheckCompletedInTransaction(tx, project, core.payload)
-              : core.kind === "check_started"
-                ? ciState.handleCheckStartedInTransaction(tx, project, core.payload)
-                : core.kind === "check_cleared"
-                  ? ciState.handleCheckClearedInTransaction(tx, project, core.payload)
-                  : Promise.resolve(emptyWebhookCoreResult()),
-          );
-          await publishProjectWebhookResult(db, result);
-        }
-      };
-      await hook("running", [
-        { id: 21, name: "test-app", status: "running" },
-        { id: 22, name: "deploy", status: "created" },
-      ]);
-      await hook("failed", [
-        { id: 21, name: "test-app", status: "failed" },
-        { id: 22, name: "deploy", status: "skipped" },
-      ]);
-      const [pr] = await db.select().from(artifacts).where(eq(artifacts.id, prId));
-      expect(pr?.refData).toMatchObject({ ci_test_app: "failure" });
-      expect(pr?.refData).not.toHaveProperty("ci_deploy");
-
-      expect(sent.commands.some((c) => c.type === "SendInput")).toBe(false);
-      expect(await maybeFireCiFailureUnfixedNudge(db, s.taskId, await settle(db, s))).toBe(true);
-      expect(textOf((await reminders(db, s.taskId))[0])).toContain(": test-app.");
+        },
+        "failed",
+      );
+      expect(await maybeFireCiFailureUnfixedNudge(db, s.taskId, coord)).toBe(true);
+      const text = textOf((await reminders(db, s.taskId))[0]);
+      expect(text).toContain(": test-app.");
+      expect(text).not.toContain("deploy");
     } finally {
       await destroyTestDatabase(pglite);
     }

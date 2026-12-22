@@ -1,3 +1,5 @@
+import { checkMailReopen, validateParkedMail } from "./owed-input";
+import { isStagedForgeDelivery } from "./delivery-lane";
 import { ownerMachineUserId } from "./owner-principal";
 import { isAuthorizedAddress } from "./address";
 import { readWakeBotPrincipal } from "./wake-bots";
@@ -33,6 +35,13 @@ export async function validateIntegrationReopenEvidence(
   if (!delivery) throw new RoutingRetry("lost_lease");
   if (evidence.basis.kind === "rearmed_input") {
     const inbox = await loadEffectiveInbox(tx, delivery);
+    if (inbox && isStagedForgeDelivery(inbox)) {
+      const live = await lockRoutingDelivery(tx, { ...delivery, claimToken: evidence.claimToken });
+      const owner = await validateParkedMail(tx, taskId, live);
+      if (!(await checkMailReopen(tx, taskId, live, owner)).eligible)
+        throw new RoutingRefusal("task_terminal");
+      return;
+    }
     if (
       !inbox ||
       (inbox.eventClass !== "input_mutation" &&

@@ -1,3 +1,5 @@
+mod resume_peer;
+
 use std::path::Path;
 
 use async_trait::async_trait;
@@ -394,6 +396,132 @@ fn validate_owned_guardrail_settings(
         return Err(AdapterError::Other("Claude guardrail hook failed validation".into()).into());
     }
     Ok(())
+}
+
+pub const RESUME_HOOK_ARG: &str = "__unc-claude-resume";
+const RESUME_EVENT_LIMIT: u64 = 65536;
+
+/// Forward Claude's hook input with no dependency on a host interpreter.
+/// Wait for the receiver to close so it can check the live sender's ancestry.
+pub fn send_resume_event(socket: &Path) -> std::io::Result<()> {
+    use std::io::Read;
+    let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
+    let timeout = Some(std::time::Duration::from_secs(5));
+    stream.set_write_timeout(timeout)?;
+    stream.set_read_timeout(timeout)?;
+    // Include one excess byte so an oversized event can never become valid by truncation.
+    let mut input = std::io::stdin().lock().take(RESUME_EVENT_LIMIT + 1);
+    std::io::copy(&mut input, &mut stream)?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+    stream.read(&mut [0]).map(|_| ())
+}
+
+/// A single launch's SessionStart event, independent of user input and
+/// of transcript content that predates the child. Never change profile or
+/// permission settings to make the hook run.
+pub(crate) struct ResumeProbe {
+    listener: tokio::net::UnixListener,
+    _socket_dir: tempfile::TempDir,
+    _settings: tempfile::NamedTempFile,
+}
+
+impl ResumeProbe {
+    pub(crate) fn attach(
+        scratch: &Path,
+        args: &mut [String],
+        executable: &Path,
+    ) -> std::io::Result<Self> {
+        use std::io::{Error, Write};
+        let invalid = || Error::other("Claude resume settings unavailable");
+        let index = args
+            .iter()
+            .position(|s| s == "--settings")
+            .ok_or_else(invalid)?
+            + 1;
+        let arg = args.get_mut(index).ok_or_else(invalid)?;
+        let original = scratch.join(GUARDRAIL_SETTINGS_FILENAME);
+        if Path::new(arg) != original {
+            return Err(invalid());
+        }
+        let mut settings: serde_json::Value = serde_json::from_slice(&std::fs::read(original)?)?;
+        let hooks = settings["hooks"].as_object_mut().ok_or_else(invalid)?;
+        let entries = hooks
+            .entry("SessionStart")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or_else(invalid)?;
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("start");
+        let listener = tokio::net::UnixListener::bind(&socket)?;
+        if !executable.is_absolute() {
+            return Err(Error::other("Claude resume helper path must be absolute"));
+        }
+        let exe = shell_quote(executable.to_str().ok_or_else(invalid)?);
+        let socket = shell_quote(socket.to_str().ok_or_else(invalid)?);
+        #[cfg(not(test))]
+        let command = format!("{exe} {RESUME_HOOK_ARG} {socket}");
+        // The unit-test executable dispatches through libtest instead of main.
+        #[cfg(test)]
+        let command = format!(
+            "UNC_TEST_RESUME_SOCKET={socket} {exe} --exact adapter::claude::tests::resume_probe_ignores_matching_same_uid_peer_before_child_hook >/dev/null"
+        );
+        entries.push(
+            json!({"matcher":"resume","hooks":[{"type":"command","command":command,"timeout":5}]}),
+        );
+        let mut file = tempfile::Builder::new()
+            .suffix(".json")
+            .tempfile_in(scratch)?;
+        file.write_all(&serde_json::to_vec(&settings)?)?;
+        *arg = file.path().to_str().ok_or_else(invalid)?.to_owned();
+        Ok(Self {
+            listener,
+            _socket_dir: dir,
+            _settings: file,
+        })
+    }
+
+    pub(crate) async fn established(&self, child: u32, cwd: &Path, id: &str) -> bool {
+        use tokio::io::AsyncReadExt;
+        if child == 0 || !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return false;
+        }
+        let stream = loop {
+            let Ok((stream, _)) = self.listener.accept().await else {
+                return false;
+            };
+            let Some(peer) = resume_peer::peer_pid(&stream) else {
+                return false;
+            };
+            match crate::blocking::run_short_blocking(move || {
+                resume_peer::descends_from(peer, child)
+            })
+            .await
+            {
+                Ok(Some(true)) => break stream,
+                Ok(Some(false)) => continue,
+                Ok(None) | Err(_) => return false,
+            }
+        };
+        let mut bytes = Vec::new();
+        if stream
+            .take(RESUME_EVENT_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .is_err()
+            || bytes.len() as u64 > RESUME_EVENT_LIMIT
+        {
+            return false;
+        }
+        let Ok(event) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return false;
+        };
+        let transcript = super::claude_jsonl::jsonl_path_for(cwd, id);
+        event["hook_event_name"] == "SessionStart"
+            && event["source"] == "resume"
+            && event["session_id"] == id
+            && event["cwd"].as_str().map(Path::new) == Some(cwd)
+            && event["transcript_path"].as_str().map(Path::new) == Some(transcript.as_path())
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -3771,6 +3899,88 @@ mod tests {
     use std::io::Write;
     use std::process::{Command as ProcessCommand, Stdio};
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn resume_probe_ignores_matching_same_uid_peer_before_child_hook() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if let Some(socket) = std::env::var_os("UNC_TEST_RESUME_SOCKET") {
+            send_resume_event(Path::new(&socket)).unwrap();
+            return;
+        }
+        let _guard = crate::engine::claude_config_guard_for_test();
+        let scratch = tempdir().unwrap();
+        let cwd = scratch.path();
+        let settings = cwd.join(GUARDRAIL_SETTINGS_FILENAME);
+        std::fs::write(&settings, r#"{"hooks":{}}"#).unwrap();
+        let mut args = ["--settings".into(), settings.display().to_string()];
+        let probe = ResumeProbe::attach(cwd, &mut args, &std::env::current_exe().unwrap()).unwrap();
+        // Missing launch identity refuses without waiting for any connection.
+        assert!(!probe.established(0, cwd, "sess").await);
+        assert_eq!(resume_peer::descends_from(u32::MAX, 42), None);
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&args[1]).unwrap()).unwrap();
+        let command = config["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        let event = json!({
+            "hook_event_name":"SessionStart", "source":"resume", "session_id":"sess",
+            "cwd":cwd, "transcript_path":crate::adapter::claude_jsonl::jsonl_path_for(cwd, "sess")
+        })
+        .to_string();
+        // Hold the real hook behind stdin until the unrelated connection closes.
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .env("PATH", cwd)
+            .env_remove("UNC_HARNESS_NODE")
+            .args([
+                "-c",
+                r#"read -r line; printf %s "$line" | /bin/sh -c "$1"; exit $?"#,
+                "cli",
+                command,
+            ])
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        // A separate CLI under this same supervisor cannot speak for the launch.
+        let mut sibling = tokio::process::Command::new("cat")
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        assert_eq!(
+            resume_peer::descends_from(sibling.id().unwrap(), child.id().unwrap()),
+            Some(false)
+        );
+        drop(sibling.stdin.take());
+        assert!(sibling.wait().await.unwrap().success());
+        let mut foreign = tokio::net::UnixStream::connect(
+            probe.listener.local_addr().unwrap().as_pathname().unwrap(),
+        )
+        .await
+        .unwrap();
+        foreign.write_all(event.as_bytes()).await.unwrap();
+        foreign.shutdown().await.unwrap();
+        let ready = probe.established(child.id().unwrap(), cwd, "sess");
+        tokio::pin!(ready);
+        tokio::select! {
+            biased;
+            result = &mut ready => panic!("foreign event decided readiness: {result}"),
+            _ = foreign.read_u8() => {}
+        }
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{event}\n").as_bytes())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), ready)
+                .await
+                .expect("child hook did not establish the resume")
+        );
+        assert!(child.wait().await.unwrap().success());
+    }
 
     #[test]
     fn long_input_is_one_explicit_paste_without_enter() {

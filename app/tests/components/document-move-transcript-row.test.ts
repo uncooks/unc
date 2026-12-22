@@ -17,6 +17,15 @@ vi.mock("@/hooks/use-custom-link-interceptor", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/hooks/use-custom-link-interceptor")>()),
   useOpenCustomLink: () => ({ openCustomLink: vi.fn() }),
 }));
+const branchOpen = vi.hoisted(() => ({
+  calls: [] as { item: object | null; projectId: string }[],
+}));
+vi.mock("@/hooks/use-historical-branch-open", () => ({
+  useHistoricalBranchOpen: (item: object | null, projectId: string) => {
+    branchOpen.calls.push({ item, projectId });
+    return { open: item ? () => undefined : null, pending: false };
+  },
+}));
 import {
   ChatTranscriptEventRow,
   WITHDRAWN_COMMIT_TOOLTIP,
@@ -412,5 +421,104 @@ describe("external MCP call transcript row", () => {
     expect(html).not.toContain("aria-expanded");
     expect(html).not.toContain("error");
     expect(html).not.toContain("<pre");
+  });
+});
+
+describe("pushed branch transcript row", () => {
+  const stale = "https://github.com/acme/api/tree/fix/retry%2Bmetrics";
+  const wire = (payload: Record<string, string>) =>
+    uiEventWireSchema.parse({
+      id: "event-branch",
+      taskId: "task-db-id",
+      agentId: 7,
+      source: "system",
+      createdAt: "2026-11-20T13:49:07.000Z",
+      eventType: "ArtifactCreated",
+      payload: { type: "ArtifactCreated", artifactType: "branch-pushed", ...payload },
+    });
+  function render(ev: ChatTranscriptEvent, taskId?: string): string {
+    branchOpen.calls.length = 0;
+    return renderToStaticMarkup(
+      createElement(
+        UncLinkProvider,
+        null,
+        createElement(ChatTranscriptEventRow, {
+          ev,
+          projectId: "project-db-id",
+          ...(taskId ? { taskId } : {}),
+        }),
+      ),
+    );
+  }
+  const mapped = (payload: Record<string, string>) => {
+    const ev = mapUiEventWireToTranscriptEvent(wire(payload));
+    if (!ev) throw new Error("expected a transcript row");
+    return ev;
+  };
+
+  it("drops legacy commit URLs in both cached mapping and fallback rendering", () => {
+    const url = "https://github.com/acme/api-next/commit/abc";
+    const ev = mapped({ artifactType: "commit", title: "old commit", url });
+    expect(ev).not.toHaveProperty("url");
+    if (ev.kind !== "artifact") throw new Error("Missing artifact");
+    const html = render({ ...ev, url }, "task-db-id");
+    expect(html).toContain("old commit");
+    expect(html).not.toContain("href");
+    expect(html).not.toContain(url);
+  });
+
+  it("opens a cached v35 row through the resolver by its event, never its stored URL", () => {
+    const html = render(
+      mapped({ title: "fix/retry+metrics", url: stale, artifactId: "artifact-a" }),
+      "task-db-id",
+    );
+    expect(branchOpen.calls).toEqual([
+      { item: { taskId: "task-db-id", eventId: "event-branch" }, projectId: "project-db-id" },
+    ]);
+    expect(html).toContain("<button");
+    expect(html).toContain('data-testid="transcript-historical-branch"');
+    expect(html).toContain("is-outcome");
+    expect(html).toContain('<span class="font-mono text-12">fix/retry+metrics</span>');
+    expect(html).not.toContain("href");
+    expect(html).not.toContain(stale);
+  });
+
+  it("ignores a URL still on the row itself", () => {
+    const html = render(
+      {
+        id: "event-branch",
+        kind: "artifact",
+        artifactType: "branch-pushed",
+        artifactId: "artifact-a",
+        title: "fix/retry+metrics",
+        url: stale,
+        createdAt: "2026-11-20T13:49:07.000Z",
+        agentId: 7,
+      },
+      "task-db-id",
+    );
+    expect(html).toContain("<button");
+    expect(html).not.toContain("href");
+    expect(html).not.toContain(stale);
+  });
+
+  it.each([
+    [
+      "a legacy event without an artifact",
+      { title: "fix/retry+metrics", url: stale },
+      "task-db-id",
+    ],
+    [
+      "a row outside its owning task",
+      { title: "fix/retry+metrics", artifactId: "artifact-a" },
+      undefined,
+    ],
+  ])("keeps %s as readable text", (_label, payload, taskId) => {
+    const html = render(mapped(payload), taskId);
+    expect(branchOpen.calls).toEqual([]);
+    expect(html).not.toContain("<button");
+    expect(html).not.toContain("<a");
+    expect(html).not.toContain(stale);
+    expect(html).toContain("fix/retry+metrics");
   });
 });

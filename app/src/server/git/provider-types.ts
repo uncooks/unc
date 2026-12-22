@@ -219,7 +219,12 @@ export type GitProvider = Readonly<{
    * MR's verified head pipeline, GitHub each latest check run on the head.
    */
   getPullRequestChecks: (ref: PullRequestRef) => Promise<PullRequestChecks>;
-  readCommitChecks: (input: { sha: string; pullRequestNumber?: number }) => Promise<CommitChecks>;
+  readCommitChecks: (input: {
+    sha: string;
+    pullRequestNumber?: number;
+    expectedPullRequestId?: string;
+    retainedPipelineIds?: string[];
+  }) => Promise<CommitChecks>;
   getPullRequestTarget: (input: {
     number: number;
   }) => Promise<PullRequestStatus & { headRepository: { id: string; fullPath: string } | null }>;

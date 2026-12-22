@@ -144,6 +144,7 @@ async function append(id: number, payload: AgentLifecycleEventPayload) {
 async function seed(opts: ScaffoldOpts = {}) {
   const { runtimeId } = await createTestRuntime(db, { accountId: "test" });
   const fixture = await scaffoldTask(db, {
+    freezeGitExecution: true,
     coordinatorState: "unknown",
     workerState: "unknown",
     withRuntime: { coordinatorRuntimeId: runtimeId, workerRuntimeId: runtimeId },

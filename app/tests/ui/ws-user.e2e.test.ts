@@ -1,3 +1,7 @@
+import { eq } from "drizzle-orm";
+import { gitPatConfigSchema } from "@/server/db/json-types";
+import { seedTestGitPat } from "../helpers/secrets";
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { provisionTestAccountKeys, seedProjectGitToken } from "../helpers/secrets";
 import { resolvePublicOrigin } from "@/server/lib/public-origin";
@@ -10,7 +14,7 @@ import { signUpAndCreateOrganization } from "../helpers/fixtures";
 import { startUserWsTestServer } from "../helpers/user-ws-server";
 import { publishUserSignal } from "@/server/ui/user-hub";
 import { appendTaskEvent } from "@/server/engine/events";
-import { accounts, members, projects, users } from "@/server/db/schema";
+import { accountIntegrations, accounts, members, projects, users } from "@/server/db/schema";
 import type { UserSignal } from "@/lib/user-event-wire";
 import { parseUserSignalJson } from "@/lib/user-event-wire";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
@@ -221,8 +225,38 @@ describe("User WebSocket /ws/user", () => {
           id: projectId,
           accountId,
           slug: "git-notices",
-          gitTokenEmail: deleting ? null : "bot@example.com",
         });
+        if (!deleting) {
+          const remote = await attachFixtureRepository(
+            db,
+            { accountId, projectId },
+            {
+              repoUrl: "https://github.com/acme/notices",
+              forgeRepoId: "7",
+            },
+          );
+          const id = await seedTestGitPat(db, {
+            accountId,
+            gitProvider: remote.gitProvider,
+            origin: remote.origin,
+            projectIds: [projectId],
+            repositories: [remote],
+          });
+          const [row] = await db
+            .select()
+            .from(accountIntegrations)
+            .where(eq(accountIntegrations.id, id));
+          const config = gitPatConfigSchema.parse(row?.config);
+          await db
+            .update(accountIntegrations)
+            .set({
+              config: {
+                ...config,
+                owner: { ...config.owner, email: "bot@example.com" },
+              },
+            })
+            .where(eq(accountIntegrations.id, id));
+        }
         await db.insert(users).values({
           id: peerId,
           name: "git-notice-peer",
@@ -376,12 +410,14 @@ describe("User WebSocket /ws/user", () => {
         id: projectId,
         slug: "append-proj",
         accountId: organizationId,
-        repoUrl: "https://github.com/test/repo",
-        defaultBranch: "main",
-        gitProvider: "github" as const,
         createdAt: new Date(),
       });
       await provisionTestAccountKeys(db, organizationId);
+      await attachFixtureRepository(
+        db,
+        { accountId: organizationId, projectId },
+        { repoUrl: "https://github.com/test/repo", forgeRepoId: "123" },
+      );
       await seedProjectGitToken(db, {
         accountId: organizationId,
         projectId: projectId,
@@ -566,12 +602,14 @@ describe("User WebSocket /ws/user", () => {
         id: projectId,
         slug: "heads-proj",
         accountId: organizationId,
-        repoUrl: "https://github.com/test/repo",
-        defaultBranch: "main",
-        gitProvider: "github" as const,
         createdAt: new Date(),
       });
       await provisionTestAccountKeys(db, organizationId);
+      await attachFixtureRepository(
+        db,
+        { accountId: organizationId, projectId },
+        { repoUrl: "https://github.com/test/repo", forgeRepoId: "123" },
+      );
       await seedProjectGitToken(db, {
         accountId: organizationId,
         projectId: projectId,

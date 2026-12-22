@@ -165,6 +165,7 @@ export function loopPreviewRows(
   });
   const inbox = inboxRowFromOccurrence(occurrence, accessTarget);
   const delivery: InboxDelivery = {
+    machineKind: null,
     wakeBotEntityId: null,
     wakeBotSponsorUserId: null,
     id: crypto.randomUUID(),

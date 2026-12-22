@@ -1,20 +1,20 @@
+import {
+  checkFrozenForgeDestination,
+  frozenForgeDestination,
+  remoteRoutingEvidence,
+  forgeRoutingConversation,
+} from "./remote-routing";
 import { readWakeBotPrincipal } from "../routing/wake-bots";
 import { z } from "zod";
 import { getIntegrationProvider, narrowSenderResolution } from "../routing/registry";
 import type { InboxChannelDestinationInput, ChannelDestinationCheck } from "../routing/registry";
 import type { Tx } from "@/server/task-state/tx";
-import {
-  forgeChannelRevisions,
-  freezeForgeConnection,
-  revalidateForgeConnection,
-} from "./authority";
+import { forgeChannelRevisions } from "./authority";
 import {
   forgeAuthorityKind,
   forgeConnectionKey,
-  forgeCoordinatesSchema,
-  forgeFrozenAuthoritySchema,
+  forgeRemoteCoordinatesSchema,
   forgeLogicalCoordinatesSchema,
-  parseForgeConnectionKey,
 } from "./contracts";
 
 export const forgePublicCoordinatesSchema = forgeLogicalCoordinatesSchema.extend({
@@ -40,34 +40,28 @@ async function resolve(
   )
     return { refused: "destination_invalid" };
   const coordinates = parsed.data;
-  const config = parseForgeConnectionKey(provider, coordinates.connectionKey);
-  if (!config) return { refused: "destination_invalid" };
-  const frozenResult = forgeFrozenAuthoritySchema.safeParse(input.channel.destination.authority);
-  const authority = frozenResult.success
-    ? frozenResult.data
-    : await freezeForgeConnection(tx, {
-        accountId: input.accountId,
-        projectId: input.projectId,
-        provider,
-        config,
-        repository: {
-          host: coordinates.host,
-          id: coordinates.repoId,
-          fullPath: coordinates.repoPath,
-          url: `https://${coordinates.host}/${coordinates.repoPath}`,
-        },
-      });
+  const remote = remoteRoutingEvidence(input.inbox);
+  if (!remote) return { refused: "destination_access_revoked" };
+  const authority = frozenForgeDestination(remote, input.projectId);
   if (
     !authority ||
     authority.provider !== provider ||
     authority.accountId !== input.accountId ||
-    forgeConnectionKey(provider, authority.config) !== coordinates.connectionKey ||
     authority.repository.host !== coordinates.host ||
     authority.repository.id !== coordinates.repoId ||
-    authority.repository.fullPath !== coordinates.repoPath ||
-    !(await revalidateForgeConnection(tx, authority, input.projectId, lock))
+    authority.repository.fullPath !== coordinates.repoPath
   )
     return { refused: "destination_access_revoked" };
+  const connectionKey = forgeConnectionKey(provider, authority.config);
+  const exactTrigger =
+    input.channel.triggerOrigin &&
+    coordinates.connectionKey === input.inbox.connectionKey &&
+    forgeRoutingConversation(input.inbox, remote.authority) ===
+      `${coordinates.host}:${coordinates.repoId}:${coordinates.targetKind}:${String(coordinates.number)}`;
+  if (coordinates.connectionKey !== connectionKey && !exactTrigger)
+    return { refused: "destination_access_revoked" };
+  const access = await checkFrozenForgeDestination(tx, remote, input, lock);
+  if ("refused" in access) return access;
   // Confidential destinations are limited to the authenticated source conversation.
   let ownerUserId: string | null = null;
   if (coordinates.confidential) {
@@ -84,9 +78,9 @@ async function resolve(
       ownerUserId = narrowSenderResolution(
         await getIntegrationProvider(provider).resolveSender?.(tx, input.inbox),
       );
-    const source = forgeCoordinatesSchema.safeParse({
+    const source = forgeRemoteCoordinatesSchema.safeParse({
       ...coordinates,
-      authority: input.inbox.accessTarget.frozen,
+      authority: remote.authority,
     });
     if (
       !source.success ||
@@ -103,7 +97,12 @@ async function resolve(
       ? { privacy: "private" as const, ownerUserId: ownerUserId ?? "" }
       : { privacy: "public" as const, ownerUserId: null }),
     ...forgeChannelRevisions(authority),
-    coordinates: { ...coordinates, authority },
+    coordinates: {
+      ...coordinates,
+      connectionKey,
+      authority,
+      sourceAuthority: remote.authority,
+    },
   };
 }
 export function checkForgeDestination(tx: Tx, input: InboxChannelDestinationInput) {

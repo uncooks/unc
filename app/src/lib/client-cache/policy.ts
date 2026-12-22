@@ -24,6 +24,10 @@ const NON_PERSISTED_QUERY_PATHS = new Set<string>([
   "notifications.list",
   // Admin rows carry invitation redeem tokens; keep them out of IndexedDB.
   "invitation.list",
+  // Admin-only PAT detail and impact (owner, host, suffix, coverage, grants):
+  // a demoted admin must not reopen them from disk before authorization runs.
+  "accountGitPat.get",
+  "accountGitPat.previewImpact",
   // The query input is the unsent bug report draft.
   "uncover.search",
   // unc.sh content read with the viewer's own link; never kept past the session.
@@ -70,6 +74,8 @@ const NON_PERSISTED_QUERY_PATHS = new Set<string>([
   "memory.getBySeq",
   // Unpublished staged bodies: neither durable nor stable under one stage id.
   "memory.getStage",
+  "task.repositorySetup",
+  "project.checkBranchExists",
   "project.listRepoFiles",
   "upload.list",
 ]);
@@ -93,10 +99,15 @@ export function isNonPersistedQuery(queryKey: QueryKey): boolean {
   // `uncommitted` is whatever is on disk right now, `task` moves on every
   // commit, and the blob read asks for the literal rev `HEAD`. Persisted, those
   // paint a three-day-old worktree before revalidation can say otherwise.
+  //
+  // `projectRemotes.*`: repository setup reads gate
+  // writes on coverage and versions. A restored copy would
+  // paint Ready or a stale version before revalidation.
   if (
     path.startsWith("analytics.") ||
     path.startsWith("document.") ||
     path.startsWith("diff.") ||
+    path.startsWith("projectRemotes.") ||
     NON_PERSISTED_QUERY_PATHS.has(path) ||
     taskEntityEnvelopeKind(path) !== null
   )

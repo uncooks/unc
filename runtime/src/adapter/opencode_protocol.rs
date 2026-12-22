@@ -593,6 +593,10 @@ impl OpenCodeHttpProtocol {
                 return;
             }
         };
+        if !ctx.signal_tx.review_ready().await {
+            return;
+        }
+        ctx.live_facts.set_session(&session_id, None);
         if is_fresh {
             let _ = ctx
                 .signal_tx

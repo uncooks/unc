@@ -22,7 +22,11 @@ import {
 
 /** A no-CI review task whose dwell has elapsed: ready unless a round appears. */
 async function seedReadyReviewTask(db: AppDb) {
-  const seed = await scaffoldTask(db, { taskStatus: "running", coordinatorState: "idle" });
+  const seed = await scaffoldTask(db, {
+    repository: false,
+    taskStatus: "running",
+    coordinatorState: "idle",
+  });
   const result = await seedSubmittedResult(db, seed.taskId, "readiness race");
   const review = await ensureDeliverableReviewFixture(db, seed.taskId);
   if (!review.eligible) throw new Error("review fixture did not enter deliverable assessment");
@@ -57,6 +61,8 @@ describePostgres("review notification readiness vs Result validation admission",
     await blocker.query("BEGIN");
     let notify: Promise<boolean>;
     try {
+      // Gate the coverage prefix before the notifier's nonwaiting task lock.
+      await blocker.query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE", [f.accountId]);
       await blocker.query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE", [f.taskId]);
       if (openRound) {
         await blocker.query(
@@ -66,7 +72,7 @@ describePostgres("review notification readiness vs Result validation admission",
         );
       }
       notify = maybeNotifyTaskReview(notifier.db, f.taskId, new Date());
-      await env.waitUntilBlocked(notifier);
+      expect(await env.waitUntilBlocked(notifier, { operation: notify })).toContain(blocker.pid);
     } finally {
       await blocker.query("COMMIT");
     }

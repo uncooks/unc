@@ -1,5 +1,4 @@
 import { connectFakeRuntime, diffSnapshotFixture } from "./helpers/fake-runtime";
-import { sealForAccount } from "./helpers/sealed-secrets";
 import { test, expect, type Page } from "@playwright/test";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { createTrpcClient } from "./helpers/trpc-client";
@@ -73,10 +72,16 @@ const CHANGED_FILES = [
   },
 ];
 
-/** Open the commit drawer from its transcript row. */
-async function openCommitDrawer(page: Page): Promise<void> {
+/**
+ * Open the commit drawer from its transcript row. The transcript is windowed:
+ * scroll to its top until the row mounts.
+ */
+async function openCommitDrawer(
+  page: Page,
+  message = "feat: e2e commit under review",
+): Promise<void> {
   const viewport = page.locator('.chat-transcript-scroll [data-slot="scroll-area-viewport"]');
-  const commit = page.getByText("feat: e2e commit under review", { exact: false }).first();
+  const commit = page.getByText(message, { exact: false }).first();
   await expect
     .poll(async () => {
       await viewport.evaluate((element) => {
@@ -141,15 +146,17 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     const client = createTrpcClient(origin, cookieHeader);
     const unique = uniqueSuffix();
 
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.e2e.seedRepositoryProject.mutate({
       accountId: seed.organizationId,
       slug: `commitrev-test-${unique}`,
-      repoUrl: "https://github.com/torvalds/linux",
-      defaultBranch: "master",
-      gitProvider: "github",
-      gitToken: await sealForAccount(client, seed.organizationId, "test-placeholder-token"),
+      repo: {
+        repoUrl: "https://github.com/torvalds/linux",
+        defaultBranch: "master",
+        gitProvider: "github",
+        forgeRepoId: "1",
+        gitToken: "test-placeholder-token",
+      },
     });
-    if (!project) throw new Error("Failed to create project");
     projectId = project.id;
 
     const coordinator = await client.role.create.mutate({
@@ -435,14 +442,18 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     await expect(page.getByText("2 files ·", { exact: false })).toBeVisible();
     await expect(page.getByText("+13", { exact: false }).first()).toBeVisible();
 
-    // The identity lives in the drawer HEADER, once, and both halves link out.
-    await expect(page.getByTestId("commit-drawer-sha-link")).toHaveText(/7094b08/);
-    await expect(page.getByTestId("commit-drawer-branch-link")).toContainText(
+    // The identity lives in the drawer HEADER, once. The unpinned sha is text; the
+    // branch is history, so it reads as text rather than linking to whatever
+    // the project's current repository holds under that name today.
+    await expect(page.getByTestId("commit-drawer-sha-text")).toHaveText(/7094b08/);
+    await expect(page.getByTestId("commit-drawer-sha-link")).toHaveCount(0);
+    await expect(page.getByTestId("commit-drawer-branch")).toContainText(
       "unc/commit-review-454/coordinator",
     );
+    await expect(page.getByTestId("commit-drawer-branch-link")).toHaveCount(0);
     // The short sha is shown; the full one is what gets copied.
     await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
-    await page.getByTestId("commit-drawer-sha-link").hover();
+    await page.getByTestId("commit-drawer-sha-text").hover();
     await page.getByRole("button", { name: "Copy commit sha", exact: true }).click();
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(SHA);
     // The kind names the strip; the commit message is the title.
@@ -1818,12 +1829,12 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     const titleBox = await title.boundingBox();
     expect(titleBox).not.toBeNull();
     if (titleBox) expect(titleBox.width).toBeGreaterThan(100);
-    const branch = page.getByTestId("commit-drawer-branch-link").first();
+    const branch = page.getByTestId("commit-drawer-branch").first();
     await expect(branch).toBeVisible();
     const branchBox = await branch.boundingBox();
     expect(branchBox).not.toBeNull();
     if (branchBox) expect(branchBox.width).toBeGreaterThan(60);
-    await expect(page.getByTestId("commit-drawer-sha-link")).toBeVisible();
+    await expect(page.getByTestId("commit-drawer-sha-text")).toBeVisible();
 
     // The control cluster is inside the drawer rather than clipped off its left
     // edge: overlaid in the corner it ran ~360px wide against a 370px drawer,
@@ -1890,10 +1901,7 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     await gotoResolved(page, `${origin}/api/go/task/${taskId}`);
     await suppressToastPointerEvents(page);
 
-    await page.getByText("feat: e2e commit with a large file", { exact: false }).first().click();
-    await expect(page.getByRole("button", { name: "Expand drawer" })).toBeVisible({
-      timeout: 20_000,
-    });
+    await openCommitDrawer(page, "feat: e2e commit with a large file");
     await enterReview(page);
 
     const pane = page.getByTestId("diff-content-padding");
@@ -2168,12 +2176,12 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
 
     // The surviving sidebar row is the amended commit.
     await sidebarRow(newer).click();
-    await expect(page.getByTestId("commit-drawer-sha-link")).toHaveText(
+    await expect(page.getByTestId("commit-drawer-sha-text")).toHaveText(
       new RegExp(AMENDED_SHA.slice(0, 7)),
       { timeout: 20_000 },
     );
     await page.keyboard.press("Escape");
-    await expect(page.getByTestId("commit-drawer-sha-link")).toHaveCount(0);
+    await expect(page.getByTestId("commit-drawer-sha-text")).toHaveCount(0);
     // The withdrawn chat row still opens its commit, marked as withdrawn.
     await chatRow(older).click();
     await expect(page.getByTestId("commit-drawer-withdrawn")).toBeVisible({ timeout: 20_000 });
@@ -2301,5 +2309,83 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     expect(
       Math.abs((await x(longLabel)) - (await x(fileLabel("app/drizzle/migrations/_journal.json")))),
     ).toBeLessThanOrEqual(1);
+  });
+
+  // Last in the serial run: it moves the project's default repository.
+  test("after the project's default moves to a sibling, the commit drawer shows branch refs as text", async ({
+    page,
+  }) => {
+    const origin = projectBaseURL();
+    await loginViaApi(page, seed);
+    const cookies = await page.context().cookies();
+    const client = createTrpcClient(origin, cookies.map((c) => `${c.name}=${c.value}`).join("; "));
+    const sibling = { repoUrl: "https://github.com/acme/api-next", forgeRepoId: "202" };
+    // The task keeps its commits and its pin to A; the project now defaults
+    // to a sibling, and its current repository is that sibling.
+    await client.e2e.historicalBranchFixture.mutate({
+      kind: "pin",
+      projectId,
+      taskId,
+      repoUrl: "https://github.com/acme/api",
+      gitProvider: "github",
+      forgeRepoId: "101",
+    });
+    await client.e2e.historicalBranchFixture.mutate({
+      kind: "sibling-default",
+      projectId,
+      ...sibling,
+    });
+
+    await gotoResolved(page, `${origin}/api/go/task/${taskId}`);
+    await suppressToastPointerEvents(page);
+    await openCommitDrawer(page);
+    const content = page.locator('[data-slot="drawer-content"]');
+    await expect(page.getByTestId("commit-drawer-branch")).toContainText(
+      "unc/commit-review-454/coordinator",
+    );
+    await expect(page.getByTestId("commit-drawer-branch-link")).toHaveCount(0);
+    await expect(content.locator('a[href*="/tree/"]')).toHaveCount(0);
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+    await content.getByTestId("commit-drawer-branch").hover();
+    await content.getByRole("button", { name: "Copy branch name", exact: true }).click();
+    await expect
+      .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+      .toBe("unc/commit-review-454/coordinator");
+    // A pin without producing execution evidence cannot open any destination.
+    await expect(content.locator('a[href*="/commit/"]')).toHaveCount(0);
+    const sha = page.getByTestId("commit-drawer-sha-text");
+    await expect(sha).toHaveText(SHA.slice(0, 7));
+    await expect(page.getByTestId("commit-drawer-sha-link")).toHaveCount(0);
+    const calls: string[] = [];
+    page.on("request", (r) => {
+      if (r.url().includes("task.resolveHistoricalCommitLink")) calls.push(r.url());
+    });
+    const tabs = page.context().pages();
+    await sha.click();
+    await content.getByRole("button", { name: "Copy commit sha", exact: true }).click();
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(SHA);
+    expect(page.context().pages()).toEqual(tabs);
+    expect(calls).toEqual([]);
+
+    // Expanded to the task scope, the base ref is text too.
+    await enterReview(page);
+    await page.getByTestId("diff-scope-task").click();
+    await expect(page.getByTestId("diff-scope-task")).toHaveAttribute("aria-selected", "true");
+    // Base from the saved task snapshot, then the head; the unmarked "base"
+    // placeholder shown while the snapshot loads does not count.
+    await expect(content.getByTestId("commit-drawer-branch")).toHaveText([
+      "master",
+      "unc/commit-review-454/coordinator",
+    ]);
+    await expect(content.getByTestId("commit-drawer-branch-link")).toHaveCount(0);
+    await expect(content.locator('a[href*="/tree/"]')).toHaveCount(0);
+    expect(await content.innerHTML()).not.toContain("github.com/acme/api/tree");
+    expect(await content.innerHTML()).not.toContain("github.com/acme/api-next/tree");
+
+    // The separate scope drawer keeps its existing branch links.
+    await page.keyboard.press("Escape");
+    await expect(content).toHaveCount(0);
+    await page.getByTestId("sidebar-git-heading").click();
+    await expect(page.getByTestId("commit-drawer-branch-link").first()).toBeVisible();
   });
 });

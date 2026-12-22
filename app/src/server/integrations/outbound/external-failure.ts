@@ -1,11 +1,11 @@
 import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
 import type { EnqueueObservation } from "./external-predicates";
-export { outboxEnqueueObservationSql } from "./external-predicates";
 import {
   externalOutboxRetryError,
   externalOutboxRetryOperation,
   outboxOperationFirstFailedAt,
 } from "./external-retry";
+export { outboxEnqueueObservationSql } from "./external-predicates";
 /* eslint-disable @typescript-eslint/no-restricted-types -- the client proxy forwards heterogeneous typed provider method signatures without inspecting provider data. */
 import { registerExternalWorkKind } from "@/server/external-failure/registry";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -25,7 +25,7 @@ import type {
   OutboxOpHandler,
   ReconcileHandler,
 } from "../routing/registry";
-import { forgeCoordinatesSchema } from "../forge/contracts";
+import { forgePromptCoordinatesSchema } from "../forge/contracts";
 import {
   externalCauseGate,
   withExternalCause,
@@ -67,42 +67,27 @@ export function outboxExternalKey(row: OutboxRow, operation: string): ExternalCa
       workKind: `outgoing_webhook:${operation}`,
     };
   if (provider !== "github" && provider !== "gitlab") return null;
-  const parsed = forgeCoordinatesSchema.safeParse(row.destination.coordinates);
-  if (!parsed.success) return null;
-  const c = parsed.data;
-  const credentialKey =
-    c.authority.config.via === "pat"
-      ? c.authority.secretId
-        ? `pat:${c.authority.secretId}`
-        : null
-      : `${provider === "github" ? "app" : "gitlab_bot"}:${c.authority.config.integrationId}`;
-  return credentialKey
-    ? {
-        ...base,
-        system: provider,
-        scopeKey: `repo:${provider}:${c.host}:${c.repoId}`,
-        credentialKey,
-        workKind: `forge_outbox:${operation}`,
-      }
-    : null;
+  const prompt = forgePromptCoordinatesSchema.safeParse(row.destination.coordinates).data;
+  if (prompt && row.op === "identity_prompt")
+    return {
+      ...base,
+      system: provider,
+      scopeKey: `repo:${provider}:${prompt.host}:${prompt.repoId}`,
+      credentialKey: prompt.prompt.credentialKey,
+      workKind: `forge_outbox:${operation}`,
+    };
+  // Reply dispatch owns its repository admission under the exact send fence.
+  return null;
 }
+
 function outboxExternalOperations(row: OutboxRow, intent: "send" | "reconcile"): string[] {
   if (row.destination.provider === "outgoing_webhook") return ["POST"];
   if (row.destination.provider !== "slack") {
-    if (intent === "reconcile") return ["findCommentByMarker"];
-    return [
-      "getCommentTarget",
-      "getPostingIdentity",
-      row.op === "update"
-        ? "updateComment"
-        : row.op === "delete"
-          ? "deleteComment"
-          : row.op === "reaction"
-            ? "remove" in row.payload && row.payload.remove
-              ? "removeReaction"
-              : "addReaction"
-            : "postComment",
-    ];
+    if (intent === "reconcile")
+      return row.op === "identity_prompt" && row.destination.coordinates.prompt
+        ? ["getCommentTarget", "findCommentByMarker"]
+        : ["findCommentByMarker"];
+    return ["getCommentTarget", "getPostingIdentity", "postComment"];
   }
   if (intent === "send" && row.op === "upload")
     return ["files.getUploadURLExternal", "files.upload", "files.completeUploadExternal"];

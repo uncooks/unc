@@ -14,11 +14,16 @@ import { observeBehavioralNotifications } from "./helpers/behavioral-observer";
 import { idleReplies, PLAN_APPROVED } from "./helpers/behavioral-programs";
 import { openResultReview } from "./helpers/behavioral-review";
 import { releaseObservedCommit, required } from "./helpers/behavioral-result-cases";
-import { assertScriptedTurns } from "./helpers/behavioral-result-evidence";
+import { assertScriptedTurns, observeAgentCommit } from "./helpers/behavioral-result-evidence";
 import { behavioralScenario, withBehavioralRuntime } from "./helpers/behavioral-runtime";
 import { behavioralState } from "./helpers/behavioral-state";
 import { createGitLabWebhooks } from "./helpers/gitlab-webhooks";
+import { loginViaApi, skipEmptyWelcome } from "./helpers/login";
+import { E2E_INSTANCE_ADMIN_EMAIL, seedAuthUserAndOrg } from "./helpers/seed-auth-user";
+import { sealForAccount } from "./helpers/sealed-secrets";
+import { renderedTaskActionCredentials } from "./helpers/task-action";
 import { suppressToastPointerEvents } from "./helpers/toasts";
+import { createTrpcClient } from "./helpers/trpc-client";
 
 const PATH = "src/tray/publication-window.ts";
 const CHECK = "tray-tests";
@@ -176,14 +181,19 @@ test("PUB-01 Publication recovers and CI sends the Result back", async ({ page }
               }),
               "Conversation workflow",
             );
-            const { status } = await client.project.forgeAutomation.query({ projectId });
-            const authority = required(status, "Forge authority");
+            const accountId = fixture.seeded.user.accountId;
+            const project = { accountId, projectId };
+            const remoteId = required(
+              (await client.projectRemotes.get.query(project)).defaultRemoteId,
+              "Default attachment",
+            );
+            const ref = { ...project, remoteId };
+            const { status } = await client.projectRemotes.forgeAutomation.query(ref);
             // Machine follow-ups require explicit Connect for this repository destination.
-            await client.project.connectForgeAutomation.mutate({
-              projectId,
-              connectionKey: authority.connectionKey,
-              host: authority.host,
-              repositoryId: required(authority.repositoryId, "Repository ID"),
+            await client.projectRemotes.connectForgeAutomation.mutate({
+              ...ref,
+              expectedEpoch: status.epoch,
+              expectedAuthorityVersion: required(status.authorityVersion, "Forge authority"),
               runtimeId,
               implementWorkflowId: workflow.id,
               converseWorkflowId: conversation.id,
@@ -340,9 +350,8 @@ test("PUB-01 Publication recovers and CI sends the Result back", async ({ page }
             jobs: [{ id: 1001, name: CHECK, status: "failed" }],
           });
           const failed = await hooks.deliver(hooks.pipelineHook());
-          await expectCiStatus("CI / merge issues");
-          // The red badge can precede the CI verdict. Keep the preview turn
-          // working until the verdict moves the first Result out of review.
+          // While preview holds the coordinator the CI dot shows the handoff.
+          await expectCiStatus("Sending CI failure to the coordinator");
           await state.waitForPhase("execute");
           expect((await state.results()).currentResult?.attempts[0]?.state).toBe(
             "changes_requested",
@@ -352,6 +361,7 @@ test("PUB-01 Publication recovers and CI sends the Result back", async ({ page }
           const notice = await observer.waitForPrompt("coordinator", CI_FAILURE);
           expect(notice.promptText).toContain(`CI check "${CHECK}" failed.`);
           await fixture.waitForGate(repairReady);
+          await expectCiStatus("CI / merge issues");
           expect(await observer.prompts("coordinator", CI_FAILURE)).toHaveLength(1);
           await hooks.replay(failed);
           expect(await observer.prompts("coordinator", CI_FAILURE)).toHaveLength(1);
@@ -456,6 +466,384 @@ test("PUB-01 Publication recovers and CI sends the Result back", async ({ page }
           ...state.owner,
           hold: false,
         });
+      }
+    },
+  );
+});
+
+test("ordinary Start publishes and settles CI on the saved non-default repository", async ({
+  browser,
+  page,
+  request,
+}, info) => {
+  test.setTimeout(360_000);
+  const baseURL = required(info.project.use.baseURL, "baseURL");
+  if ((await createTrpcClient(baseURL, "").bootstrap.status.query()).isFirstRun) {
+    // This proof can run against a fresh server without running other browser journeys.
+    const admin = await seedAuthUserAndOrg(request, {
+      email: E2E_INSTANCE_ADMIN_EMAIL,
+      password: "pinned-start-instance-setup",
+      handle: "start-instance-admin",
+      organizationHandle: "start-instance-org",
+    });
+    const welcome = await browser.newPage({ baseURL });
+    try {
+      await loginViaApi(welcome, admin);
+      await welcome.goto("/onboarding");
+      await skipEmptyWelcome(welcome);
+    } finally {
+      await welcome.close();
+    }
+  }
+  await withBehavioralRuntime(
+    page,
+    info,
+    {
+      fakeGitLab: true,
+      extraFakeGitLab: 1,
+      runtimeWsProxy: true,
+      scenario: (unique, provider) => {
+        const scenario = behavioralScenario(unique, provider);
+        required(scenario.tasks[0], "Task").requirePlanApproval = false;
+        return scenario;
+      },
+    },
+    async (fixture) => {
+      const original = required(fixture.provider, "Original GitLab repository");
+      const sibling = required(fixture.extraProviders[0], "Sibling GitLab repository");
+      const { client, projectId, user } = fixture.seeded;
+      const owner = { accountId: user.accountId, projectId };
+      const state = behavioralState(fixture);
+      const observer = observeBehavioralNotifications(page, fixture);
+      const commitGate = fixture.gate("pinned-result-commit");
+      const summary = "Publish the serving window change on the original repository.";
+      const branch = fixture.branch("coordinator");
+      const reviewNotices = async () =>
+        (await observer.cards()).filter(
+          ({ taskId, category }) => taskId === fixture.task.id && category === "taskReview",
+        );
+      const creates = (provider: typeof original) =>
+        provider.requests.filter(
+          ({ method, path }) => method === "POST" && path.endsWith("/merge_requests"),
+        );
+
+      // Distinct main heads and live credentials make either attachment usable.
+      const originalBase = required(original.branchHead("main"), "Original main");
+      const siblingBase = await sibling.advanceMain({
+        path: "sibling-only.txt",
+        content: "This revision is not the task's base.\n",
+        message: "Give the sibling main its own head",
+      });
+      expect(siblingBase).not.toBe(originalBase);
+      const repository = required(
+        (await client.projectRemotes.get.query(owner)).remotes.find(
+          (row) => row.repoUrl === original.repoUrl,
+        ),
+        "Original attachment",
+      );
+      const alternative = await client.e2e.attachProjectRemote.mutate({
+        projectId,
+        name: "sibling",
+        repoUrl: sibling.repoUrl,
+        forgeRepoId: "1",
+        defaultBranch: "main",
+      });
+      await fixture.program(
+        "coordinator",
+        idleReplies(
+          script()
+            .turn(
+              submitsPlan("# Serving window\n\nImplement and publish the serving window change."),
+            )
+            .on(
+              PLAN_APPROVED,
+              editsFiles({ [PATH]: "export const servingWindow = 17;\n" }),
+              commits("Set a serving window", [PATH]),
+              awaitsRelease(commitGate, { timeoutMs: 120_000 }),
+              submitsResult({ command_id: "pinned-result", summary }),
+            ),
+        ).build(),
+      );
+
+      try {
+        // Sibling installation advances the project settings version checked
+        // on every manual hook dispatch. Finish the original before granting access.
+        await fixture.boot({
+          deferNavigation: true,
+          afterConnect: async () => {
+            await createGitLabWebhooks({ provider: original, baseURL }).ensureRegistered(
+              client,
+              projectId,
+            );
+          },
+        });
+        sibling.setMemberAccessLevel("1", 40);
+        await client.accountGitPat.create.mutate({
+          accountId: owner.accountId,
+          gitProvider: "gitlab",
+          repoUrls: [sibling.repoUrl],
+          access: { mode: "selected_projects", projectIds: [projectId] },
+          token: await sealForAccount(
+            client,
+            owner.accountId,
+            "loopback-fixture-token",
+            sibling.repoUrl,
+          ),
+        });
+        // The PAT change owns sibling registration. Observe its install commit
+        // without taking hookStatus's project locks during provider dispatch.
+        await expect
+          .poll(
+            async () => {
+              const { projects } = await client.e2e.inspectAppSecrets.query(owner);
+              return projects.some(
+                (row) =>
+                  row.id === projectId && row.remoteId === alternative.id && !!row.webhookSecret,
+              );
+            },
+            { timeout: 60_000, message: "Sibling hook installation" },
+          )
+          .toBe(true);
+        const status = await client.projectRemotes.hookStatus.query({
+          ...owner,
+          remoteId: alternative.id,
+        });
+        expect(status.isSet).toBe(true);
+        createGitLabWebhooks({ provider: sibling, baseURL }).captureRegistration(
+          projectId,
+          alternative.id,
+        );
+        const checkRegistrations = () => {
+          for (const provider of [original, sibling]) {
+            const count = provider.requests.filter(
+              ({ method, path }) => method === "POST" && path.endsWith("/hooks"),
+            ).length;
+            expect(count).toBe(1);
+          }
+        };
+        checkRegistrations();
+        const setup = () => client.task.repositorySetup.query(state.owner);
+        const initial = await setup();
+        await client.task.update.mutate({
+          ...state.owner,
+          remoteId: repository.id,
+          baseBranch: "main",
+          expectedCardChangeSeq: initial.cardChangeSeq,
+        });
+        await client.projectRemotes.setDefault.mutate({
+          ...owner,
+          remoteId: alternative.id,
+          version: (await client.projectRemotes.get.query(owner)).version,
+        });
+        await fixture.restartRuntime();
+        expect((await client.projectRemotes.get.query(owner)).defaultRemoteId).toBe(alternative.id);
+        expect(await setup()).toMatchObject({ remoteId: repository.id, baseBranch: "main" });
+
+        const wire = required(fixture.runtimeWsProxy, "Runtime wire audit");
+        wire.beginAudit();
+        const startWithSigning = async (requiredSigning: boolean | null) => {
+          original.setRequiredCommitSigning(requiredSigning);
+          const before = wire.audit.length;
+          const reads = original.requests.length;
+          const siblingReads = sibling.requests.length;
+          if (requiredSigning !== false) {
+            // Exercise the refusal before opening Task Setup, so editor
+            // advisory reads cannot mask the exact Start frame count.
+            const action = await renderedTaskActionCredentials(
+              client,
+              projectId,
+              fixture.task.id,
+              "start_task",
+            );
+            await expect(
+              client.task.startTask.mutate({
+                ...state.owner,
+                ...action,
+                expectedCardChangeSeq: (await setup()).cardChangeSeq,
+                runtimeId: fixture.runtimeId,
+                adapterType: "opencode",
+                model: "fake/scripted",
+              }),
+            ).rejects.toThrow('Branch "main" requires signed commits');
+            expect(await state.phase()).toBe("setup");
+          } else {
+            await fixture.navigate();
+            await fixture.go();
+            await expect
+              .poll(() =>
+                wire.audit
+                  .slice(before)
+                  .some(
+                    ({ direction, message }) =>
+                      direction === "command" && message.command?.type === "SpawnAgent",
+                  ),
+              )
+              .toBe(true);
+          }
+          const commands = wire.audit
+            .slice(before)
+            .filter(({ direction }) => direction === "command");
+          const providerCommands = commands
+            .filter(({ message }) => message.command?.type === "ProviderOp")
+            .map(({ message }) => {
+              const { command } = message;
+              if (
+                !command ||
+                !("op" in command) ||
+                !("repoUrl" in command) ||
+                !("provider" in command)
+              )
+                throw new Error("Missing provider command");
+              return {
+                commandId: message.commandId,
+                provider: command.provider,
+                repoUrl: command.repoUrl,
+                op: command.op,
+              };
+            });
+          // A real Go click opens Task Setup, whose current-pair advisory uses
+          // these two legacy operations. Every other provider frame is tested.
+          const startCommands = providerCommands.filter(
+            ({ repoUrl, op }) =>
+              !(
+                requiredSigning === false &&
+                repoUrl === original.repoUrl &&
+                op &&
+                typeof op === "object" &&
+                "type" in op &&
+                "branch" in op &&
+                op.branch === "main" &&
+                (op.type === "branch_rules" || op.type === "checkBranch")
+              ),
+          );
+          expect(
+            startCommands.map(({ provider, repoUrl, op }) => ({ provider, repoUrl, op })),
+          ).toEqual([
+            {
+              provider: "gitlab",
+              repoUrl: original.repoUrl,
+              op: { type: "checkStartBranch", branch: "main", expectedRepositoryId: "1" },
+            },
+          ]);
+          const { commandId } = required(startCommands[0], "Combined Start frame");
+          const acks = wire.audit
+            .slice(before)
+            .filter(
+              ({ direction, message }) =>
+                direction === "runtime" &&
+                message.kind === "commandAck" &&
+                message.commandId === commandId,
+            )
+            .map(({ message }) => ({ accepted: message.accepted, result: message.result }));
+          expect(acks).toEqual([
+            {
+              accepted: true,
+              result: {
+                ok: true,
+                value: {
+                  signing: { ok: true, value: { requiresSignedCommits: requiredSigning } },
+                  existence: { ok: true, value: { exists: true } },
+                },
+              },
+            },
+          ]);
+          expect(
+            commands.filter(({ message }) => message.command?.type === "SpawnAgent"),
+          ).toHaveLength(requiredSigning === false ? 1 : 0);
+          const branchReads = (requests: typeof original.requests) =>
+            requests.filter(
+              ({ method, path }) =>
+                method === "GET" && /\/(push_rule|repository\/branches\/main)$/.test(path),
+            );
+          expect(branchReads(original.requests.slice(reads))).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                path: expect.stringMatching(/\/push_rule$/),
+                status: requiredSigning === null ? 403 : 200,
+              }),
+              expect.objectContaining({
+                path: expect.stringMatching(/\/repository\/branches\/main$/),
+                status: 200,
+              }),
+            ]),
+          );
+          expect(branchReads(sibling.requests.slice(siblingReads))).toEqual([]);
+        };
+        await startWithSigning(true);
+        // An inconclusive reply still refuses: the first check's veto settled.
+        await startWithSigning(null);
+        await startWithSigning(false);
+        await fixture.waitForGate(commitGate);
+        const observed = await observeAgentCommit(fixture);
+        original.setPipeline({
+          sha: observed.sha,
+          id: 501,
+          status: "running",
+          jobs: [{ id: 5011, name: CHECK, status: "running" }],
+        });
+        await fixture.release(commitGate);
+        const publication = async () =>
+          (await state.results()).currentResult?.attempts[0]?.publication;
+        await expect.poll(publication, { timeout: 120_000 }).toMatchObject({
+          state: "designated",
+          designation: { submittedHeadSha: observed.sha, pullRequestNumber: 1 },
+        });
+        expect(original.branchHead(branch)).toBe(observed.sha);
+        expect(original.branchContainsCommit(branch, originalBase)).toBe(true);
+        expect(sibling.branchHead(branch)).toBeNull();
+        expect(creates(original)).toHaveLength(1);
+        expect(creates(sibling)).toEqual([]);
+
+        const ci = page
+          .getByTestId("pr-row")
+          .filter({ has: page.locator(`a[href="${original.repoUrl}/-/merge_requests/1"]`) })
+          .getByTestId("pr-ci-dot");
+        await expect(ci.getByRole("img", { name: "CI in progress", exact: true })).toBeVisible({
+          timeout: 90_000,
+        });
+        expect(await reviewNotices()).toEqual([]);
+        // Withhold the provider webhook. The registered workers must poll the
+        // exact publication and deliver the ready notification themselves.
+        original.setPipeline({
+          sha: observed.sha,
+          id: 501,
+          status: "success",
+          jobs: [{ id: 5011, name: CHECK, status: "success" }],
+        });
+        await expect(ci.getByRole("img", { name: "All checks passing", exact: true })).toBeVisible({
+          // A pending head's next safety read is due in two minutes; the
+          // scheduler and browser refresh need time to consume that read.
+          timeout: 160_000,
+        });
+        await expect.poll(reviewNotices, { timeout: 120_000 }).toHaveLength(1);
+        const notice = required((await reviewNotices())[0], "Persisted task review notice");
+        await openResultReview(page);
+        const result = page.getByRole("dialog", { name: "Result", exact: true });
+        await expect(result).toContainText(summary);
+        await expect(result).toContainText("Ready for review");
+        expect((await state.results()).currentResult?.attempts).toHaveLength(1);
+        expect(creates(original)).toHaveLength(1);
+        expect(creates(sibling)).toEqual([]);
+        checkRegistrations();
+        // Opening the Result acknowledges the notice. Across the scheduler
+        // delivery and browser acknowledgment, no second notice is published.
+        await expect.poll(reviewNotices).toEqual([]);
+        const delivered = observer.signals.flatMap((signal) =>
+          signal?.type === "notificationsChanged"
+            ? signal.cards.filter(
+                ({ taskId, category }) => taskId === fixture.task.id && category === "taskReview",
+              )
+            : [],
+        );
+        expect(new Set([notice.id, ...delivered.map(({ id }) => id)])).toEqual(
+          new Set([notice.id]),
+        );
+        expect(await publication()).toMatchObject({
+          state: "designated",
+          designation: { submittedHeadSha: observed.sha, pullRequestNumber: 1 },
+        });
+      } finally {
+        observer.dispose();
       }
     },
   );

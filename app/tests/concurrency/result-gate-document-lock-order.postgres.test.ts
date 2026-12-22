@@ -3,7 +3,7 @@ import { deadlockCount } from "../helpers/postgres-lock-probes";
 import { prepareNormalWorkProjectParticipants } from "@/server/db/normal-work-authority";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { runCanvasSyncDrainLane } from "../helpers/canvas-due-work";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import {
@@ -11,8 +11,15 @@ import {
   documentProposals,
   documents,
   resultAttempts,
+  tasks,
   taskEffects,
 } from "@/server/db/schema";
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import { assertMemberMergeAcceptanceGates } from "@/server/engine/results/acceptance-gates";
+import {
+  frozenResultInputBindingIds,
+  loadFrozenResultItems,
+} from "@/server/engine/results/invalidation";
 import {
   documentProposalMutationCommand,
   updateDocumentProposal,
@@ -190,6 +197,51 @@ describePostgres("Result gate vs Canvas document writers", () => {
     await holder.query("BEGIN");
     await holder.query("SELECT id FROM document_bindings WHERE id = $1 FOR UPDATE", [bindingId]);
   }
+
+  it("member admission rejects a binding attached after discovery before locking its input rows", async () => {
+    const fixture = await nativeProposalFixture("member-merge-discovery");
+    const submitted = await submitProposal(fixture.scaffold, fixture.proposalRef);
+    const [existing] = await seed.db
+      .select()
+      .from(documentBindings)
+      .where(eq(documentBindings.id, fixture.bindingId));
+    if (!existing) throw new Error("expected an attached Result input");
+    const lateBindingId = `result-gate-late-${ulid()}`;
+    try {
+      await gate.db.transaction(async (tx) => {
+        const frozenItems = await loadFrozenResultItems(tx, submitted.attemptId);
+        const bindingIds = new Set(await frozenResultInputBindingIds(tx, frozenItems));
+        expect(bindingIds).toEqual(new Set([fixture.bindingId]));
+        await tx
+          .select({ id: tasks.id })
+          .from(tasks)
+          .where(eq(tasks.id, fixture.scaffold.taskId))
+          .for(TASK_ROW_LOCK);
+        const [attempt] = await tx
+          .select()
+          .from(resultAttempts)
+          .where(eq(resultAttempts.id, submitted.attemptId))
+          .for(TASK_ROW_LOCK);
+        if (!attempt) throw new Error("submitted attempt is missing");
+        await writer.db.insert(documentBindings).values({
+          ...existing,
+          id: lateBindingId,
+          integrationEntityId: null,
+          currentObservationId: null,
+          state: "provisioning",
+          origin: "imported",
+        });
+        await holdBinding(lateBindingId);
+        await tx.execute(sql`SET LOCAL lock_timeout = '500ms'`);
+        await expect(
+          assertMemberMergeAcceptanceGates(tx, attempt, { frozenItems, bindingIds }),
+        ).rejects.toThrow("gained an input binding while its merge was being locked");
+      });
+    } finally {
+      await holder.query("ROLLBACK");
+    }
+    expect(await attemptState(submitted.attemptId)).toBe("submitted");
+  });
 
   it.each(["gate-first", "deletion-first"] as const)(
     "serializes proposal submission and Canvas document deletion when %s",

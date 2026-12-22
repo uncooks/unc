@@ -1,3 +1,7 @@
+import { scopedExecutionTarget } from "../helpers/fixtures";
+import { attachFixtureRepository } from "../helpers/fixtures";
+import { observeTestDatabase } from "../helpers/db";
+import { pinConvertedTask } from "../helpers/converted-task";
 import { readCoordinationText } from "../helpers/mcp-text";
 import { seedProjectGitToken } from "../helpers/secrets";
 import { formatTaskSessionClaimForTest } from "../helpers/session-claims";
@@ -93,10 +97,16 @@ async function scopeCoordinatorTo(
     id: projectId,
     accountId: s.accountId,
     slug,
-    repoUrl: "https://x/backend",
-    defaultBranch: "trunk",
-    gitProvider: "gitlab",
   });
+  await attachFixtureRepository(
+    db,
+    { accountId: s.accountId, projectId: projectId },
+    {
+      repoUrl: "https://gitlab.example.test/example/backend",
+      defaultBranch: "trunk",
+      forgeRepoId: "123",
+    },
+  );
   await seedProjectGitToken(db, { accountId: s.accountId, projectId: projectId, plaintext: "t" });
   await db.insert(projectLinks).values({
     id: ulid(),
@@ -107,14 +117,7 @@ async function scopeCoordinatorTo(
   await db
     .update(agents)
     .set({
-      executionRepo: {
-        kind: "git",
-        projectId,
-        repoUrl: "https://x/backend",
-        defaultBranch: "trunk",
-        gitProvider: "gitlab",
-        readOnly: true,
-      },
+      executionRepo: (await scopedExecutionTarget(db, projectId)).snapshot,
       executionProjectId: projectId,
     })
     .where(eq(agents.id, s.coordinator.id));
@@ -130,7 +133,7 @@ describe("get_project", () => {
 
       const payload = await getProject(await coordinatorToken(s));
 
-      expect(payload.repo_url).toBe("https://x/backend");
+      expect(payload.repo_url).toBe("https://gitlab.example.test/example/backend");
       expect(payload.default_branch).toBe("trunk");
       expect(payload.git_provider).toBe("gitlab");
       expect(payload.execution_project).toBe(backend.slug);
@@ -143,6 +146,26 @@ describe("get_project", () => {
     }
   });
 
+  it("reports the host pin instead of the new default without reading project Git fields", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const f = await scaffoldTask(db, { withWorker: false, coordinatorState: "idle" });
+      const { a } = await pinConvertedTask(db, f, "123");
+      const { queries } = observeTestDatabase(pglite);
+      expect(await getProject(await coordinatorToken(f))).toMatchObject({
+        repo_url: a.repoUrl,
+        default_branch: "main",
+        git_provider: "github",
+      });
+      expect(queries.length).toBeGreaterThan(0);
+      for (const q of queries)
+        expect(q.sql).not.toMatch(
+          /"projects"\."(?:repo_url|default_branch|git_provider|forge_repo_id|git_token_\w+|webhook_\w+)"/,
+        );
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
   it("reports the host project for an unscoped agent", async () => {
     const { db, pglite } = await createTestDatabase();
     try {

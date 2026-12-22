@@ -491,11 +491,32 @@ test.describe("DORM-08", () => {
             // set_task_progress(100) moves the goal to assess before the goalie's
             // submit_result lands, so the phase alone does not prove the Result.
             await state.waitForPhase("assess");
+            const branch = fixture.branch("coordinator");
             await expect
-              .poll(async () => (await state.results()).currentResult?.attempts.at(-1)?.state, {
+              .poll(async () => (await state.results()).currentResult?.attempts.at(-1), {
                 timeout: 40_000,
               })
-              .toBe("submitted");
+              .toMatchObject({
+                state: "submitted",
+                publication: {
+                  state: "designated",
+                  designation: {
+                    headBranch: branch,
+                    submittedHeadSha: goalMerged.sha,
+                    pullRequestNumber: expect.any(Number),
+                  },
+                },
+              });
+            // With a goal owner, designation requires its pinned push at this exact head.
+            const owners = await client.e2e.dispatchTaskEffects.mutate({
+              ...state.owner,
+              kinds: ["goal_reached_publish"],
+              observe: true,
+            });
+            expect(owners).toMatchObject([{ state: "succeeded" }]);
+            expect(required(fixture.provider, "Fake GitLab").branchHead(branch)).toBe(
+              goalMerged.sha,
+            );
             await runDormancyPass(fixture);
             await noGoalReview();
           });

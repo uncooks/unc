@@ -1,3 +1,5 @@
+import { fixtureCodePin } from "../helpers/fixtures";
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { makeGate, pauseFirstUpdate } from "../helpers/db-gate";
@@ -60,10 +62,12 @@ describe("session-goal", () => {
       id: projectId,
       slug: `proj-${accountId.slice(0, 6).toLowerCase()}`,
       accountId,
-      repoUrl: "https://x/y",
-      defaultBranch: "main",
-      gitProvider: "github",
     });
+    await attachFixtureRepository(
+      db,
+      { accountId: accountId, projectId: projectId },
+      { repoUrl: "https://github.com/x/y", defaultBranch: "main", forgeRepoId: "123" },
+    );
     await provisionTestAccountKeys(db, accountId);
     await seedProjectGitToken(db, { accountId: accountId, projectId: projectId, plaintext: "t" });
     await db.insert(roles).values({
@@ -95,6 +99,7 @@ describe("session-goal", () => {
   ) {
     const taskId = ulid();
     const task = withTaskExecutionPolicy({
+      ...(opts.goalTaskId ? await fixtureCodePin(db, opts.projectId) : {}),
       id: taskId,
       projectId: opts.projectId,
       number: opts.number,
@@ -305,10 +310,12 @@ describe("session-goal", () => {
           id: foreignProjectId,
           slug: `foreign-${foreignProjectId.slice(0, 6).toLowerCase()}`,
           accountId: localProject.accountId,
-          repoUrl: "https://x/foreign",
-          defaultBranch: "main",
-          gitProvider: "github",
         });
+        await attachFixtureRepository(
+          db,
+          { accountId: localProject.accountId, projectId: foreignProjectId },
+          { repoUrl: "https://github.com/x/foreign", defaultBranch: "main", forgeRepoId: "123" },
+        );
         await seedProjectGitToken(db, {
           accountId: localProject.accountId,
           projectId: foreignProjectId,
@@ -424,10 +431,12 @@ describe("session-goal", () => {
           id: targetId,
           slug: `target-${targetId.slice(0, 6).toLowerCase()}`,
           accountId: s.accountId,
-          repoUrl: "https://x/target",
-          defaultBranch: "main",
-          gitProvider: "github",
         });
+        await attachFixtureRepository(
+          db,
+          { accountId: s.accountId, projectId: targetId },
+          { repoUrl: "https://github.com/x/target", defaultBranch: "main", forgeRepoId: "123" },
+        );
         await seedProjectGitToken(db, {
           accountId: s.accountId,
           projectId: targetId,
@@ -451,7 +460,7 @@ describe("session-goal", () => {
             executionRepo: {
               kind: "git",
               projectId: targetId,
-              repoUrl: "https://x/target",
+              repoUrl: "https://github.com/x/target",
               defaultBranch: "main",
               gitProvider: "github",
               readOnly: true,
@@ -480,10 +489,12 @@ describe("session-goal", () => {
           id: otherProjectId,
           slug: `other-${otherProjectId.slice(0, 6).toLowerCase()}`,
           accountId: otherAccountId,
-          repoUrl: "https://x/other",
-          defaultBranch: "main",
-          gitProvider: "github",
         });
+        await attachFixtureRepository(
+          db,
+          { accountId: otherAccountId, projectId: otherProjectId },
+          { repoUrl: "https://github.com/x/other", defaultBranch: "main", forgeRepoId: "123" },
+        );
         await provisionTestAccountKeys(db, otherAccountId);
         await seedProjectGitToken(db, {
           accountId: otherAccountId,
@@ -587,10 +598,12 @@ describe("session-solo", () => {
       id: projectId,
       slug: `proj-${accountId.slice(0, 6).toLowerCase()}`,
       accountId,
-      repoUrl: "https://x/y",
-      defaultBranch: "main",
-      gitProvider: "github",
     });
+    await attachFixtureRepository(
+      db,
+      { accountId: accountId, projectId: projectId },
+      { repoUrl: "https://github.com/x/y", defaultBranch: "main", forgeRepoId: "123" },
+    );
     await provisionTestAccountKeys(db, accountId);
     await seedProjectGitToken(db, { accountId: accountId, projectId: projectId, plaintext: "t" });
     await db.insert(roles).values({
@@ -841,10 +854,12 @@ describe("session-wire-name", () => {
           id: projectId,
           slug: "proj1",
           accountId,
-          repoUrl: "https://x/y",
-          defaultBranch: "main",
-          gitProvider: "github",
         });
+        await attachFixtureRepository(
+          db,
+          { accountId: accountId, projectId: projectId },
+          { repoUrl: "https://github.com/x/y", defaultBranch: "main", forgeRepoId: "123" },
+        );
         await provisionTestAccountKeys(db, accountId);
         await seedProjectGitToken(db, {
           accountId: accountId,
@@ -961,10 +976,12 @@ describe("session-wire-name", () => {
           id: projectId,
           slug: "proj1",
           accountId,
-          repoUrl: "https://x/y",
-          defaultBranch: "main",
-          gitProvider: "github",
         });
+        await attachFixtureRepository(
+          db,
+          { accountId: accountId, projectId: projectId },
+          { repoUrl: "https://github.com/x/y", defaultBranch: "main", forgeRepoId: "123" },
+        );
         await provisionTestAccountKeys(db, accountId);
         await seedProjectGitToken(db, {
           accountId: accountId,
@@ -1066,10 +1083,12 @@ describe("session-wire-name", () => {
           id: projectId,
           slug: "proj1",
           accountId,
-          repoUrl: "https://x/y",
-          defaultBranch: "main",
-          gitProvider: "github",
         });
+        await attachFixtureRepository(
+          db,
+          { accountId: accountId, projectId: projectId },
+          { repoUrl: "https://github.com/x/y", defaultBranch: "main", forgeRepoId: "123" },
+        );
         await provisionTestAccountKeys(db, accountId);
         await seedProjectGitToken(db, {
           accountId: accountId,
@@ -1164,10 +1183,12 @@ describe("session-wire-name", () => {
           id: projectId,
           slug: "proj1",
           accountId,
-          repoUrl: "https://x/y",
-          defaultBranch: "main",
-          gitProvider: "github",
         });
+        await attachFixtureRepository(
+          db,
+          { accountId: accountId, projectId: projectId },
+          { repoUrl: "https://github.com/x/y", defaultBranch: "main", forgeRepoId: "123" },
+        );
         await provisionTestAccountKeys(db, accountId);
         await seedProjectGitToken(db, {
           accountId: accountId,
@@ -1299,10 +1320,12 @@ describe("session-wire-name", () => {
           id: projectId,
           slug: "proj1",
           accountId,
-          repoUrl: "https://x/y",
-          defaultBranch: "main",
-          gitProvider: "github",
         });
+        await attachFixtureRepository(
+          db,
+          { accountId: accountId, projectId: projectId },
+          { repoUrl: "https://github.com/x/y", defaultBranch: "main", forgeRepoId: "123" },
+        );
         await provisionTestAccountKeys(db, accountId);
         await seedProjectGitToken(db, {
           accountId: accountId,

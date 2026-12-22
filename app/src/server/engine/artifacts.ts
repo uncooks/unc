@@ -1,4 +1,4 @@
-import { demandArtifactCi } from "@/server/integrations/forge/ci-demand";
+import { beforeTagOwnerChange } from "@/server/integrations/forge/tag-owner";
 import { forgeSourceSchema } from "@/server/git/source-authority-schema";
 import { cancelStaleRepositoryValidation } from "@/server/engine/result-validation-lifecycle";
 import {
@@ -53,6 +53,7 @@ export async function insertArtifact(
   options?: {
     reservation?: ArtifactInsertReservation;
     deferCardPublication?: boolean;
+    stagedPr?: true;
     /**
      * Whether this row announces a NEW head for the worktree (default true).
      *
@@ -92,6 +93,7 @@ export async function insertArtifact(
         taskId: values.taskId,
       });
     }
+    if (values.type === "pr") await beforeTagOwnerChange(tx, [values.taskId]);
     const allocation = await allocateProjectArtifactSerial(tx, values.taskId);
     const [row] = await tx
       .insert(artifacts)
@@ -102,7 +104,6 @@ export async function insertArtifact(
       })
       .returning();
     if (!row) throw new McpToolError("artifact insert failed");
-    if (row.type === "pr") await demandArtifactCi(tx, row.id);
     const invalidatedFrozenResult = await invalidateChangedFrozenResultInputs(tx, {
       taskId: values.taskId,
       cardReservation: reservation.card,

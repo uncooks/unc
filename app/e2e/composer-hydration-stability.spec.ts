@@ -141,11 +141,10 @@ test.describe("Composer hydration stability", () => {
     client = createTrpcClient(origin, cookies.map((c) => `${c.name}=${c.value}`).join("; "));
 
     // Repo-less, so the task's deliverable is an answer and no git path runs.
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `hydration-${uniqueSuffix()}`,
     });
-    if (!project) throw new Error("Failed to create project");
     projectId = project.id;
 
     const coordinatorRole = await client.role.create.mutate({

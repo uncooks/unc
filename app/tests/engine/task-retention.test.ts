@@ -1,3 +1,5 @@
+import { fixtureCodePin } from "../helpers/fixtures";
+import { pinConvertedTask } from "../helpers/converted-task";
 import { must } from "../helpers/assert";
 import * as retentionComponents from "@/server/db/task-retention-components";
 import {
@@ -43,12 +45,10 @@ import { acceptResultAttempt } from "@/server/engine/results/review";
 import { resetServerEnvCache } from "@/env/server";
 import { reclaimStoredFiles, readUploadText } from "../helpers/upload-storage";
 import { writeUpload } from "@/server/storage/uploads";
-import { deleteSecrets, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { SLACK_DUE_WORK_LANES } from "@/server/integrations/slack/due-work";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
-import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { raiseTestNotification, notificationRow } from "../helpers/notifications";
 import * as cardNotifications from "@/server/notifications/notifications";
 import * as publishUserHub from "@/server/ui/user-hub";
@@ -59,7 +59,7 @@ import * as publishUserHub from "@/server/ui/user-hub";
  */
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { createWireframe as createNeutralElements, wireframeCopy } from "@/lib/wireframe/model";
 import {
   agents,
@@ -107,8 +107,9 @@ import { ensureTaskPlanCycleClaimTx } from "@/server/engine/plan-serial";
 import { seedValidationFinding, seedValidationRound } from "../helpers/validation-v2-schema";
 import { ulid } from "ulid";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
-import { buildMcpSession, scaffoldTask } from "../helpers/fixtures";
-import type { ScaffoldResult } from "../helpers/fixtures";
+import { buildMcpSession, scaffoldTask as baseScaffoldTask } from "../helpers/fixtures";
+import type { ScaffoldOpts, ScaffoldResult } from "../helpers/fixtures";
+import { FIXTURE_GIT_ROUTE } from "../helpers/verified-git-execution";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import type { TestDb } from "../helpers/db";
 import type { RuntimeCommandBody } from "@/server/runtime/protocol";
@@ -202,11 +203,16 @@ import { flushBackgroundWork } from "@/server/engine/background";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 import { drainDueJob, drainRetentionJobs } from "../helpers/drain-due-job";
-import { lifecycleEffectOriginKey } from "@/server/task-state/effects/arm";
+import {
+  armLifecycleEffects,
+  lifecycleEffectOriginKey,
+  preallocateEffectIntents,
+} from "@/server/task-state/effects/arm";
 import { armProviderMergeRepair } from "@/server/scheduler/due-work-producers";
 import { PROVIDER_RECEIPT_RECONCILE_REVIVED } from "@/server/engine/results/provider-merge-binding-repair";
 import {
   createProviderMergeBindingRepairJob,
+  dueWorkTime,
   registerSchedulerDueWorkJobs,
 } from "@/server/scheduler/due-work-jobs";
 import { registeredDueWorkJobs } from "@/server/scheduler/due-work";
@@ -216,6 +222,70 @@ import {
 } from "../helpers/document-fixtures";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+// Most retention cases exercise database data only. Their agents never
+// allocated a workspace; runtime reclaim cases seed exact execution separately.
+async function clearUnlaunchedWorkspace(db: TestDb, taskId: string): Promise<void> {
+  await db
+    .update(agents)
+    .set({ worktreePath: "" })
+    .where(
+      and(
+        eq(agents.taskId, taskId),
+        inArray(agents.worktreePath, ["/w1", "/w2"]),
+        isNull(agents.runtimeId),
+        isNull(agents.turnIncarnationId),
+        isNull(agents.sessionId),
+        isNull(agents.pid),
+      ),
+    );
+}
+
+async function scaffoldTask(db: TestDb, opts?: ScaffoldOpts): Promise<ScaffoldResult> {
+  const task = await baseScaffoldTask(db, opts);
+  await clearUnlaunchedWorkspace(db, task.taskId);
+  return task;
+}
+
+async function seedRetentionExecution(db: TestDb, s: ScaffoldResult, kind: "git" | "scratch") {
+  const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+  await connectTestRuntime(db, runtimeId);
+  const route = FIXTURE_GIT_ROUTE;
+  const rows = await db.select({ id: agents.id }).from(agents).where(eq(agents.taskId, s.taskId));
+  const executions = [];
+  for (const { id } of rows) {
+    const executionGeneration = 2;
+    const turnIncarnationId = crypto.randomUUID();
+    const worktreePath = `/repos/agents/${String(id)}/${kind === "git" ? "worktree" : "scratch"}`;
+    await db
+      .update(agents)
+      .set({
+        state: "unknown",
+        pid: null,
+        runtimeId,
+        executionGeneration,
+        turnIncarnationId,
+        worktreePath,
+        sessionId: `session-${String(id)}`,
+        executionProjectId: s.projectId,
+        executionRepo:
+          kind === "git"
+            ? {
+                kind,
+                projectId: s.projectId,
+                ...route,
+                effectiveRepoUrl: route.repoUrl,
+                gitProvider: route.verifiedOwner.provider,
+                defaultBranch: "main",
+                readOnly: false,
+              }
+            : { kind, projectId: s.projectId, readOnly: false },
+      })
+      .where(eq(agents.id, id));
+    executions.push({ id, executionGeneration, turnIncarnationId, worktreePath });
+  }
+  return { runtimeId, executions };
+}
 
 function revisionContentHash(title: string, body: string): string {
   return `sha256:${createHash("sha256").update(`${title}\n${body}`).digest("hex")}`;
@@ -269,6 +339,32 @@ function purgeSessionCalls(): { runtimeId: string; command: RuntimeCommandBody }
     .mocked(sendRuntimeCommand)
     .mock.calls.filter(([, command]) => command.type === "PurgeAgentSession")
     .map(([runtimeId, command]) => ({ runtimeId, command }));
+}
+
+function expectExactSessionPurges(
+  taskId: string,
+  { runtimeId, executions }: Awaited<ReturnType<typeof seedRetentionExecution>>,
+  kind: "git" | "scratch",
+): void {
+  const purges = purgeSessionCalls();
+  expect(purges).not.toHaveLength(0);
+  expect(purges).toHaveLength(executions.length);
+  expect(purges).toEqual(
+    expect.arrayContaining(
+      executions.map((owner) => ({
+        runtimeId,
+        command: {
+          type: "PurgeAgentSession",
+          taskId,
+          agentId: String(owner.id),
+          expectedExecutionGeneration: owner.executionGeneration,
+          expectedSpawnIncarnationId: owner.turnIncarnationId,
+          worktreePath: owner.worktreePath,
+          ...(kind === "git" ? FIXTURE_GIT_ROUTE : {}),
+        },
+      })),
+    ),
+  );
 }
 
 async function taskExists(db: TestDb, taskId: string): Promise<boolean> {
@@ -338,13 +434,8 @@ async function createTaskWireframe(db: TestDb, s: ScaffoldResult, sourceTaskId: 
  * park nulls `dormancyStartedAt`, which is why it cannot be the retention
  * anchor), and every agent stopped `unknown` on a connected runtime.
  */
-async function parkConversation(
-  db: TestDb,
-  s: ScaffoldResult,
-  parkedDaysAgo: number,
-): Promise<{ runtimeId: string; parkedAt: Date }> {
-  const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
-  await connectTestRuntime(db, runtimeId);
+async function parkConversation(db: TestDb, s: ScaffoldResult, parkedDaysAgo: number) {
+  const execution = await seedRetentionExecution(db, s, "scratch");
   const parkedAt = new Date(Date.now() - parkedDaysAgo * DAY_MS);
   const anchor = new Date(parkedAt.getTime() - 1);
   await updateTaskPolicy(db, s.taskId, {
@@ -354,16 +445,6 @@ async function parkConversation(
     dormantReleasedAt: null,
     dormancyStartedAt: anchor,
   });
-  await db
-    .update(agents)
-    .set({
-      state: "unknown",
-      pid: null,
-      runtimeId,
-      sessionId: "sess-abc",
-      worktreePath: "/repos/agents/1/scratch",
-    })
-    .where(eq(agents.taskId, s.taskId));
   const agentRows = await db.select().from(agents).where(eq(agents.taskId, s.taskId));
   const parked = await applyDormancyPark(db, {
     taskId: s.taskId,
@@ -377,7 +458,7 @@ async function parkConversation(
     .from(taskDormantEpisodeOwners)
     .where(eq(taskDormantEpisodeOwners.taskId, s.taskId));
   expect(episode?.dormantEventId).toBe(parked.lifecycleEventId);
-  return { runtimeId, parkedAt };
+  return { ...execution, parkedAt };
 }
 
 async function createProjectTask(
@@ -417,12 +498,7 @@ describe("drainRetentionJobs", () => {
     db = created.db;
     pglite = created.pglite;
     vi.mocked(sendRuntimeCommand).mockReset();
-    vi.mocked(sendRuntimeCommand).mockResolvedValue({
-      v: RUNTIME_PROTOCOL_VERSION,
-      kind: "commandAck",
-      commandId: "test",
-      accepted: true,
-    } as never);
+    vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
   });
 
   afterEach(async () => {
@@ -577,7 +653,7 @@ describe("drainRetentionJobs", () => {
     ] as const) {
       await db
         .update(projects)
-        .set({ taskDataRetentionDays: days, repoUrl: `https://example.com/${member.projectId}` })
+        .set({ taskDataRetentionDays: days })
         .where(eq(projects.id, member.projectId));
       await db
         .update(taskStates)
@@ -604,7 +680,7 @@ describe("drainRetentionJobs", () => {
     expect(await db.select().from(taskAttachments)).toEqual([]);
     expect(
       vi.mocked(cleanupTaskWorktrees).mock.calls.map(([, id, repoUrl]) => [id, repoUrl]),
-    ).toEqual(owners.map((member) => [member.taskId, `https://example.com/${member.projectId}`]));
+    ).toEqual(owners.map((member) => [member.taskId, null]));
   });
 
   it.each(["oldest-first", "newest-first"] as const)(
@@ -822,14 +898,8 @@ describe("drainRetentionJobs", () => {
   it("deletes an archived task past its project's retention window and reclaims runtime data first", async () => {
     // Default project retention is 30 days (DB default); archived 40 days ago.
     const s = await scaffoldTask(db, { taskStatus: "completed" });
-    const { runtimeId } = await createTestRuntime(db, {
-      accountId: s.accountId,
-    });
-    await connectTestRuntime(db, runtimeId);
-    await db
-      .update(agents)
-      .set({ runtimeId, turnIncarnationId: crypto.randomUUID() })
-      .where(eq(agents.taskId, s.taskId));
+    const execution = await seedRetentionExecution(db, s, "git");
+    await pinConvertedTask(db, s, FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId);
     await ageTask(db, s.taskId, 40);
 
     const summary = await drainRetentionJobs(db);
@@ -838,9 +908,26 @@ describe("drainRetentionJobs", () => {
     expect(await taskExists(db, s.taskId)).toBe(false);
     // Reclaim ran before the delete: a PurgeAgentSession was emitted for the
     // agents' owning connected runtime.
-    const purges = purgeSessionCalls();
-    expect(purges.length).toBeGreaterThanOrEqual(1);
-    expect(purges.every((p) => p.runtimeId === runtimeId)).toBe(true);
+    expectExactSessionPurges(s.taskId, execution, "git");
+  });
+
+  it("keeps an archived task with an unproven workspace and sends no cleanup", async () => {
+    const s = await scaffoldTask(db, { taskStatus: "completed", withWorker: false });
+    await pinConvertedTask(db, s, FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId);
+    await db
+      .update(agents)
+      .set({ executionRepo: null, executionProjectId: null })
+      .where(eq(agents.taskId, s.taskId));
+    const worktreePath = "/retention-unproven-workspace";
+    await db.update(agents).set({ worktreePath }).where(eq(agents.id, s.coordinator.id));
+    await ageTask(db, s.taskId, 40);
+
+    await expect(drainRetentionJobs(db)).rejects.toThrow("task-data-retention failed");
+    expect(await taskExists(db, s.taskId)).toBe(true);
+    expect(await db.select().from(agents).where(eq(agents.id, s.coordinator.id))).toMatchObject([
+      { runtimeId: null, worktreePath, turnIncarnationId: null },
+    ]);
+    expect(sendRuntimeCommand).not.toHaveBeenCalled();
   });
 
   it("bulk purge preserves provider units but reclaims document-cited uploads", async () => {
@@ -1422,7 +1509,16 @@ describe("drainRetentionJobs", () => {
     });
 
     async function orphanReceipt() {
-      const s = await scaffoldTask(db, { taskStatus: "running", withWorker: false });
+      const s = await scaffoldTask(db, {
+        taskStatus: "running",
+        withWorker: false,
+        repository: { repoUrl: "https://gitlab.example/o/r", forgeRepoId: "7" },
+      });
+      const { readTaskExecutionRepository } = await import("@/server/git/task-repository");
+      const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+      if (!task) throw new Error("Missing receipt task");
+      const repository = await readTaskExecutionRepository(db, task);
+      if (repository.kind !== "pinned") throw new Error("Missing receipt repository");
       const ingress = await db.transaction((tx) =>
         appendAndProjectTaskLifecycle(tx, {
           taskId: s.taskId,
@@ -1439,7 +1535,7 @@ describe("drainRetentionJobs", () => {
         id: receiptId,
         projectId: s.projectId,
         provider: "gitlab",
-        deliveryId: `orphan-${receiptId}`,
+        deliveryId: `provider-status:archive:${s.taskId}:${receiptId}`,
         payloadHash: "e".repeat(64),
         eventKind: "pull_request_merged",
         subjectKind: "pull_request",
@@ -1468,7 +1564,15 @@ describe("drainRetentionJobs", () => {
         lastError: "repository_evidence_unavailable",
         originCycle: 1,
         originKey: lifecycleEffectOriginKey(ingress.event.id),
-        payload: { mode: "receipt", receiptId },
+        payload: {
+          mode: "receipt",
+          receiptId,
+          pinnedArchive: {
+            remoteId: repository.ref.remoteId,
+            accountId: s.accountId,
+            repository: { repoUrl: repository.repoUrl, verifiedOwner: repository.verifiedOwner },
+          },
+        },
       });
       const readReceipt = async () =>
         (
@@ -1683,6 +1787,7 @@ describe("drainRetentionJobs", () => {
 
   it("deletes an expired collab parent and preserves its surviving child's review actor", async () => {
     const { parent, child, admission, linkId } = await scaffoldLinkedCollabChild(db);
+    await clearUnlaunchedWorkspace(db, parent.taskId);
     await updateTaskPolicy(db, child.taskId, { deliveryCode: "not_required", userManaged: false });
     await db.delete(projectLinks).where(eq(projectLinks.id, linkId));
     const submitted = await seedSubmittedResult(db, child.taskId, "Reviewable linked Result");
@@ -1729,6 +1834,7 @@ describe("drainRetentionJobs", () => {
 
   it("expires a collab parent and keeps its linked child's propagated document grant", async () => {
     const seeded = await seedCollabCitedChildGrant(db);
+    await clearUnlaunchedWorkspace(db, seeded.parent.taskId);
     await flushBackgroundWork();
     await claimTaskCloseTransition(db, seeded.parent.taskId, {
       status: "completed",
@@ -2473,17 +2579,28 @@ describe("drainRetentionJobs", () => {
       creationProvenance: "fixture",
     });
     vi.mocked(cleanupTaskWorktrees).mockClear();
+    const now = await dueWorkTime(db);
 
-    const summary = await drainRetentionJobs(db);
+    const summary = await drainRetentionJobs(db, now);
 
     expect(summary.tasksDeleted).toBe(1);
     expect(await taskExists(db, s.taskId)).toBe(false);
-    expect(cleanupTaskWorktrees).toHaveBeenCalledWith(
-      db,
-      s.taskId,
-      expect.any(String),
-      expect.any(Object),
-    );
+    const cleanupOptions = vi.mocked(cleanupTaskWorktrees).mock.calls[0]?.[3];
+    const beforeCleanup = cleanupOptions?.beforeCleanup;
+    const token = cleanupOptions?.retentionClaim?.token;
+    expect(beforeCleanup).toBeTypeOf("function");
+    expect(token).toMatch(/\S/);
+    // Permanent cleanup uses exact runtime owners.
+    expect(cleanupTaskWorktrees).toHaveBeenCalledExactlyOnceWith(db, s.taskId, null, {
+      deleteAllUploads: true,
+      purgeSessions: true,
+      beforeCleanup,
+      retentionClaim: {
+        ownerTaskId: s.taskId,
+        token,
+        clock: now,
+      },
+    });
     const [preserved] = await db
       .select()
       .from(documents)
@@ -2571,7 +2688,7 @@ describe("drainRetentionJobs", () => {
         roleId: owner.coordinatorRoleId,
         state: "unknown",
         agentConfig: { type: "claude", model: "opus" },
-        worktreePath: "/retention-proposal-task",
+        worktreePath: "",
         branchName: "retention-proposal-task",
         wireName: "coordinator",
         instanceIndex: 1,
@@ -2921,35 +3038,54 @@ describe("drainRetentionJobs", () => {
     // NOT emit PurgeAgentSession — else a resumed task loses its transcript —
     // while the permanent-delete path (purgeSessions:true) must emit it.
     const s = await scaffoldTask(db, { taskStatus: "completed" });
-    const { runtimeId } = await createTestRuntime(db, {
-      accountId: s.accountId,
-    });
-    await connectTestRuntime(db, runtimeId);
-    await db
-      .update(agents)
-      .set({ runtimeId, turnIncarnationId: crypto.randomUUID() })
-      .where(eq(agents.taskId, s.taskId));
-    const repoUrl = "https://github.com/o/r";
+    const execution = await seedRetentionExecution(db, s, "git");
+    const { repoUrl } = FIXTURE_GIT_ROUTE;
+    const [closed] = await db
+      .select()
+      .from(events)
+      .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "TaskCompleted")));
+    const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
+    if (!closed || !state) throw new Error("Missing terminal fixture");
+    // Freeze the original path before normal teardown clears the agent projection.
+    const intents = preallocateEffectIntents([
+      {
+        kind: "task_data_purge",
+        target: s.taskId,
+        payload: {
+          sessionOwners: execution.executions.map((owner) => ({
+            ...FIXTURE_GIT_ROUTE,
+            agentId: owner.id,
+            runtimeId: execution.runtimeId,
+            executionGeneration: owner.executionGeneration,
+            spawnIncarnationId: owner.turnIncarnationId,
+            worktreePath: owner.worktreePath,
+          })),
+        },
+      },
+    ]);
+    await db.transaction((tx) =>
+      armLifecycleEffects(
+        tx,
+        { taskId: s.taskId, lifecycleEventId: closed.id, originCycle: state.cycle },
+        intents,
+      ),
+    );
 
     // Normal teardown: no purge.
     await cleanupTaskWorktrees(db, s.taskId, repoUrl, {});
     expect(purgeSessionCalls()).toHaveLength(0);
+    const agentRows = await db.select().from(agents).where(eq(agents.taskId, s.taskId));
+    expect(agentRows.map((row) => row.worktreePath)).toEqual(execution.executions.map(() => ""));
 
     // Permanent-delete path: purge emitted for the owning connected runtime.
     await cleanupTaskWorktrees(db, s.taskId, repoUrl, { purgeSessions: true });
-    const purges = purgeSessionCalls();
-    expect(purges.length).toBeGreaterThanOrEqual(1);
-    expect(purges.every((p) => p.runtimeId === runtimeId)).toBe(true);
+    expectExactSessionPurges(s.taskId, execution, "git");
   });
 
   /** A finite task in released review has no archive anchor and stays retained. */
   it("never touches a FINITE task in released review, however old the release marker", async () => {
     const s = await scaffoldTask(db, { taskStatus: "review" });
-    const { runtimeId } = await createTestRuntime(db, {
-      accountId: s.accountId,
-    });
-    await connectTestRuntime(db, runtimeId);
-    await db.update(agents).set({ runtimeId }).where(eq(agents.taskId, s.taskId));
+    await seedRetentionExecution(db, s, "git");
     // A year in released review, with no `finishedAt` — `finishedAtFor('review')`
     // correctly returns null, which is the whole reason the parked-conversation
     // gap existed.
@@ -3043,7 +3179,7 @@ describe("drainRetentionJobs — resting conversations", () => {
     await citeUploadInHistoricalRevision(db, s, citedUploadId);
     // 100 days > DEFAULT_CONVERSATION_RETENTION_DAYS (90); the project sets no
     // override, so the default is what applies.
-    const { runtimeId } = await parkConversation(db, s, 100);
+    const execution = await parkConversation(db, s, 100);
     const { binding } = await seedSlackIntegration(db, s);
     const context = await loadSlackBindingContext(db, {
       bindingId: binding.id,
@@ -3071,8 +3207,7 @@ describe("drainRetentionJobs — resting conversations", () => {
 
     // Runtime data reclaimed: transcripts purged, upload dirs cleaned, and the
     // agents' worktree refs blanked by cleanupTaskWorktrees.
-    expect(purgeSessionCalls().every((p) => p.runtimeId === runtimeId)).toBe(true);
-    expect(purgeSessionCalls().length).toBeGreaterThanOrEqual(1);
+    expectExactSessionPurges(s.taskId, execution, "scratch");
     const agentRows = await db.select().from(agents).where(eq(agents.taskId, s.taskId));
     expect(agentRows.every((a) => a.worktreePath === "")).toBe(true);
     // The resume key goes with the purged transcript — a later wake must start a
@@ -3206,7 +3341,10 @@ describe("drainRetentionJobs — resting conversations", () => {
       taskNumber: 2,
       taskSlug: "task-2",
     });
-    await db.update(tasks).set({ projectId: s.projectId }).where(eq(tasks.id, archived.taskId));
+    await db
+      .update(tasks)
+      .set({ projectId: s.projectId, ...(await fixtureCodePin(db, s.projectId)) })
+      .where(eq(tasks.id, archived.taskId));
     await ageTask(db, archived.taskId, 400);
 
     const summary = await drainRetentionJobs(db);
@@ -3233,25 +3371,15 @@ describe("drainRetentionJobs — resting conversations", () => {
     expect(await readTaskStatus(db, (await taskRow(db, noMarker.taskId))?.id)).toBe("review");
   });
 
-  /**
-   * The shape a conversation ACTUALLY has in production: a repo-less
-   * superproject (`repoUrl` NULL, agents in the runtime's scratch workspace).
-   * `repoUrl` is what the reap threads into `cleanupTaskWorktrees`, and NULL
-   * changes both runtime commands — `RemoveWorktree` becomes a path-only unlink
-   * instead of a repo-scoped prune, and `PurgeAgentSession` selects the
-   * scratch-workspace transcript layout rather than the worktree one. Every
-   * other test here inherits the fixture's repo-backed project, so without this
-   * the reclaim half is only pinned in a shape that will never occur.
-   */
+  // Scratch cleanup uses the frozen execution path and never needs a Git route.
   it("reaps on a REPO-LESS project, addressing the runtime commands without a repo", async () => {
-    const s = await scaffoldTask(db, { taskStatus: "running", withWorker: false });
+    const s = await scaffoldTask(db, {
+      taskStatus: "running",
+      withWorker: false,
+      repository: false,
+    });
     const memoryId = await addSharedMemory(db, s);
-    await parkConversation(db, s, 100);
-    await db
-      .update(projects)
-      .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
-      .where(eq(projects.id, s.projectId));
-    await deleteSecrets(db, "project", s.projectId, [SECRET_NAMES.gitToken]);
+    const execution = await parkConversation(db, s, 100);
 
     const summary = await drainRetentionJobs(db);
     await runEffectSweep(db, {
@@ -3264,12 +3392,11 @@ describe("drainRetentionJobs — resting conversations", () => {
     expect((await db.select().from(memories).where(eq(memories.id, memoryId)))[0]?.id).toBe(
       memoryId,
     );
-    const purges = purgeSessionCalls();
-    expect(purges.length).toBeGreaterThanOrEqual(1);
     // No repo on either reclaim command — the runtime reads that as "scratch
     // workspace", which is exactly where a repo-less agent's cwd and transcript are.
-    expect(purges.every((p) => !("repoUrl" in p.command) || !p.command.repoUrl)).toBe(true);
+    expectExactSessionPurges(s.taskId, execution, "scratch");
     const removals = commandCalls("RemoveWorktree");
+    expect(removals).toHaveLength(execution.executions.length);
     expect(removals.every((r) => !("repoUrl" in r.command) || !r.command.repoUrl)).toBe(true);
   });
 
@@ -3392,11 +3519,12 @@ describe("retention job registration gates", () => {
     "fork-spawn-reissue",
     "fork-slot-admission",
     "routed-task-auto-start",
-    "github-app-cutover-consumer",
-    "pr-reconcile",
-    "project-hook-cleanup",
+    "remote-hook-change-consumer",
+    "forge-pinned-delivery",
+    "forge-pinned-retention",
+    "remote-hook-cleanup",
     "hard-deletion-completion",
-    "project-hook-reconcile",
+    "remote-hook-reconcile",
     "mcp-config-delivery",
     "mcp-oauth-refresh-replay",
     "followup-recovery",
@@ -3419,12 +3547,12 @@ describe("retention job registration gates", () => {
     "web-push",
     "webhook-delivery-recovery",
     "github-app-installation-reconcile",
-    "gitlab-bot-change-consumer",
-    "project-webhook-reconcile",
+    "remote-hook-cleanup-expiry",
+    "forge-pinned-direct",
     "result-input-invalidation",
     "git-push-deadline",
-    "forge-ci-head-settle",
-    "forge-tag-confirmation",
+    "forge-pinned-ci",
+    "forge-pinned-tags",
     "integration-channel-rebind",
     "integration-channel-status-refresh",
     "integration-decision-group",
@@ -3524,8 +3652,20 @@ describe("retention job registration gates", () => {
     }
     expect([...names].sort()).toEqual(
       [
-        "ci-demand-transfer",
-        "pr-mergeability-recheck",
+        "forge-pinned-ciLease",
+        "forge-pinned-ciLeaseWake",
+        "forge-pinned-ciWake",
+        "forge-pinned-deliveryLease",
+        "forge-pinned-facts",
+        "forge-pinned-parked",
+        "forge-pinned-reservations",
+        "integration-remote-forge-loop-seeds",
+        "remote-app-permission-refresh",
+        "remote-hook-journal",
+        "staged-forge-inbox-delivery",
+        "staged-forge-mailbox",
+        "staged-forge-outbox-dispatch",
+        "staged-forge-outbox-reconcile",
         "file-storage-maintenance",
         ...existingNames,
         ...(enabled ? retentionNames : []),

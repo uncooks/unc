@@ -20,6 +20,7 @@ import {
   registerDueWorkJob,
   registerDueWorkPassJob,
   registeredDueWorkJobs,
+  runDueWorkJobBatch,
   startDueWorkRunner,
   type DueRowKey,
   type DueWorkClaimPass,
@@ -28,13 +29,11 @@ import {
 } from "@/server/scheduler/due-work";
 import {
   agents,
-  artifacts,
   runtimes,
   events,
   tasks,
   documentSyncDrains,
   schedulerWakeups,
-  forgeCiHeadStates,
   forkSpawnAttempts,
   memoryGraphWork,
   ownerNotificationIntents,
@@ -49,6 +48,7 @@ import {
   wakeDueWorkJobs,
 } from "@/server/scheduler/due-work-poke";
 import { eq, sql } from "drizzle-orm";
+import { idleClaimProbe, readIdleCandidate } from "@/server/scheduler/idle-claim-probe";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { must } from "../helpers/assert";
 import { scaffoldTask } from "../helpers/fixtures";
@@ -86,20 +86,14 @@ import type { Query, SQL } from "drizzle-orm";
 import { compiledSqlStats, dialectOf } from "@/server/db/compiled-sql";
 import { registerDueExternalPolicy } from "@/server/scheduler/due-external-policy";
 import {
-  ciReconcileColumns,
   createEmailOutboxJob,
-  prReconcileColumns,
+  providerMergeRepairColumns,
   registerSchedulerDueWorkJobs,
 } from "@/server/scheduler/due-work-jobs";
 import { emailOutboxColumns } from "@/server/email/outbox";
 import { emailExternalObservation, emailExternalSuppressed } from "@/server/email/failure-policy";
 import { resetServerEnvCache, serverEnv } from "@/env/server";
 import {
-  createProjectHookCleanupJob,
-  projectHookCleanupColumns,
-} from "@/server/git/github-app/project-cutover";
-import {
-  ordinaryHookCleanupPredicateSql,
   repositoryReachAccounts,
   repositoryRuntimeNotHeldSql,
 } from "@/server/runtime/repository-reach";
@@ -129,6 +123,47 @@ describe("due-work", () => {
   const register = (job: DueWorkJob<number>) => unregister.push(registerDueWorkJob(job));
 
   describe("generic due rows", () => {
+    it("rechecks a positive standalone batch probe and does not lease retry-delayed work", async () => {
+      const observed = observeTestDatabase(pglite);
+      const columns = defineDueClaim({ ...safetyColumns, name: "test-explicit-readiness" });
+      const handled: string[] = [];
+      unregister.push(
+        registerDueWorkJob({
+          name: "test-explicit-readiness",
+          pollMs: 1000,
+          concurrency: 1,
+          probeExplicitBatch: true,
+          planCases: () => columns.planCases(),
+          claim: (connection, options) => claimDueRows(connection, columns, options),
+          run: (row) => {
+            handled.push(row.id);
+            return Promise.resolve({ next: null });
+          },
+          complete: () => Promise.resolve(),
+        }),
+      );
+      await db
+        .update(runtimes)
+        .set({ safetyCheckAt: at(-1), safetyRetryNotBefore: at(1) })
+        .where(eq(runtimes.id, "a"));
+      observed.queries.length = 0;
+      const poll = (now: Date) =>
+        runDueWorkJobBatch(observed.db, "test-explicit-readiness", { now });
+      expect(await poll(NOW)).toEqual({ claimed: 0, failed: 0, errors: [] });
+      expect(observed.queries.map(({ sql: query }) => query)).toEqual([
+        expect.stringContaining("AS due_candidate LIMIT 1"),
+      ]);
+      observed.queries.length = 0;
+      expect(await poll(at(1))).toEqual({ claimed: 1, failed: 0, errors: [] });
+      const statements = observed.queries.map(({ sql: query }) => query);
+      expect(statements[0]).toContain("AS due_candidate LIMIT 1");
+      expect(
+        statements.findIndex((query) => query.includes("SET LOCAL jit = off")),
+      ).toBeGreaterThan(0);
+      expect(statements.some((query) => query.includes("SKIP LOCKED"))).toBe(true);
+      expect(handled).toEqual(["a"]);
+    });
+
     it("orders by due/id, applies extra predicates and limits, and decodes claim dates", async () => {
       await db.update(runtimes).set({ safetyCheckAt: at(-1000) });
       await db
@@ -396,11 +431,16 @@ describe("due-work", () => {
       externalSuppressed: (_now: Date | SQL | undefined, backend: string) =>
         emailExternalSuppressed(backend),
     };
-    const prPredicate = (now?: Date | SQL) =>
-      repositoryRuntimeNotHeldSql(repositoryReachAccounts.prReconcile, now);
+    const repairPredicate = (now?: Date | SQL) =>
+      repositoryRuntimeNotHeldSql(repositoryReachAccounts.providerEventReceipt, now);
     const cases = [
       { name: "plain", columns: safetyColumns, claim: {}, predicate: undefined },
-      { name: "owners-closed", columns: ciReconcileColumns, claim: {}, predicate: undefined },
+      {
+        name: "owners-closed",
+        columns: providerMergeRepairColumns,
+        claim: {},
+        predicate: undefined,
+      },
       {
         name: "static predicate",
         columns: safetyColumns,
@@ -409,9 +449,9 @@ describe("due-work", () => {
       },
       {
         name: "slow branch with predicate function",
-        columns: prReconcileColumns,
-        claim: { extraPredicate: (now: Date | SQL | undefined) => prPredicate(now) },
-        predicate: prPredicate,
+        columns: providerMergeRepairColumns,
+        claim: { extraPredicate: (now: Date | SQL | undefined) => repairPredicate(now) },
+        predicate: repairPredicate,
       },
       {
         name: "email variant",
@@ -449,52 +489,29 @@ describe("due-work", () => {
       );
     });
 
-    it("keeps the claim instant distinct from the external policy's poll clock", () => {
+    it("keeps the claim instant distinct from repository eligibility's poll clock", () => {
       const pollNow = at(-60_000);
       const claim = defineDueClaim({
-        ...prReconcileColumns,
+        ...providerMergeRepairColumns,
         name: "distinct policy clock",
-        extraPredicate: prPredicate,
+        extraPredicate: repairPredicate,
       });
       const actual = normalize(
         dialectOf(db).sqlToQuery(claim.query(db, { limit: 2, now: pollNow, at: NOW })),
       );
       const reference = (now: Date) =>
         genericReference(
-          { ...prReconcileColumns, limit: 2, extraPredicate: prPredicate(now) },
+          { ...providerMergeRepairColumns, limit: 2, extraPredicate: repairPredicate(now) },
           now,
           NOW,
         );
       expect(actual).toEqual(reference(pollNow));
       expect(actual).not.toEqual(reference(NOW));
-      expect(actual.sql).toContain('"pr_reconciles"."retry_not_before"');
-      expect(actual.sql).toContain('"pr_reconciles"."retry_gave_up_at" IS NULL');
-      expect(actual.sql).toContain('"pr_reconciles"."claim_until" <');
-      expect(actual.sql).toContain('"external_failure_causes"."blocked_at" IS NOT NULL');
-      expect(actual.sql).toContain(
-        '"external_failure_causes"."first_failed_at" + interval \'24 hours\'',
-      );
-      expect(actual.sql).toContain('"external_failure_causes"."failure_count" > 0');
-    });
-
-    it.each([undefined, NOW])("hook cleanup binds the claim instant (now %s)", async (now) => {
-      const job = createProjectHookCleanupJob(db);
-      const [executed] = await executedClaims(() => job.claim(db, { limit: 2, now }));
-      const at = claimInstant(executed);
-      expect(normalize(must(executed, "executed claim"))).toEqual(
-        normalize(
-          dialectOf(db).sqlToQuery(
-            claimDueRowsQuery({
-              ...projectHookCleanupColumns,
-              limit: 2,
-              now: at,
-              leaseMs: 180_000,
-              extraPredicate: sql`${ordinaryHookCleanupPredicateSql()}
-              AND ${repositoryRuntimeNotHeldSql(repositoryReachAccounts.projectHookCleanup, at)}`,
-            }),
-          ),
-        ),
-      );
+      expect(actual.sql).toContain('"provider_event_receipts"."repair_retry_not_before"');
+      expect(actual.sql).toContain('"provider_event_receipts"."repair_retry_gave_up_at" IS NULL');
+      expect(actual.sql).toContain('"provider_event_receipts"."repair_claim_until" <');
+      expect(actual.params).toContainEqual(pollNow);
+      expect(actual.params).toContainEqual(NOW);
     });
 
     it("validates limit and lease at every entry, warm or cold", async () => {
@@ -604,10 +621,7 @@ describe("due-work", () => {
       events.followupRepairAt,
       userNotifications.conditionCheckAt,
       ownerNotificationIntents.materializeAt,
-      artifacts.mergeabilityNextCheckAt,
-      artifacts.ciNextCheckAt,
       providerEventReceipts.repairDueAt,
-      forgeCiHeadStates.dueAt,
       memoryGraphWork.availableAt,
     ]) {
       const registered = new Set(registeredDueWorkJobs());
@@ -660,6 +674,260 @@ describe("due-work", () => {
       });
       return { starts, runner: startDueWorkRunner(db, { onError: vi.fn() }) };
     }
+
+    function sharedTurnJobs(
+      names: readonly string[] = ["mcp-config-delivery", "git-push-deadline"],
+    ) {
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      const epoch = Date.now();
+      const bundled: { at: number; names: string[] }[] = [];
+      const started: { at: number; name: string; probe: boolean }[] = [];
+      const locked: string[] = [];
+      const readAlone = vi.fn<(name: string) => Promise<boolean>>().mockResolvedValue(false);
+      const beforeResult = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+      const hits = new Set<string>();
+      const hints = new Map<string, number>();
+      const onError = vi.fn<(name: string, error: Error) => void>();
+      const schedulerDb = new Proxy(db, {
+        get(target, key, receiver) {
+          if (key !== "execute")
+            return Reflect.get(target, key, receiver) as TestDb[keyof TestDb] | undefined;
+          return async (query: SQL) => {
+            const { params } = dialectOf(target).sqlToQuery(query);
+            bundled.push({
+              at: Date.now() - epoch,
+              names: params.filter((_value, index) => index % 2 === 0).map(String),
+            });
+            await beforeResult();
+            return {
+              rows: params.flatMap((job, index) =>
+                index % 2 === 0
+                  ? [{ idle_probe_job: job, present: params[index + 1] === true }]
+                  : [],
+              ),
+            };
+          };
+        },
+      });
+      for (const name of names) {
+        unregister.push(
+          registerDueWorkPassJob({
+            name,
+            planCases: () => [],
+            concurrency: 1,
+            pollMs: 1000,
+            claim: async (connection) => {
+              const probe = idleClaimProbe(connection);
+              started.push({ at: Date.now() - epoch, name, probe });
+              if (
+                probe &&
+                !(await readIdleCandidate(
+                  connection,
+                  sql`SELECT 1 WHERE ${hits.has(name)}::boolean`,
+                  () => readAlone(name),
+                ))
+              )
+                return { worked: false, nextDueInMs: hints.get(name) };
+              locked.push(name);
+              return { worked: hits.has(name) };
+            },
+          }),
+        );
+      }
+      const runner = startDueWorkRunner(schedulerDb, { onError });
+      return {
+        names,
+        started,
+        locked,
+        bundled,
+        readAlone,
+        beforeResult,
+        hits,
+        hints,
+        onError,
+        runner,
+      };
+    }
+
+    it("runs every quiet co-due callback and never reads for a later deadline", async () => {
+      const t = sharedTurnJobs([
+        "project-quota-policy-publication",
+        "followup-recovery",
+        "goalie-owner-intents",
+        "obsolete-validation-round-repair",
+        "review-ready-notification",
+        "task-notification-conditions",
+        "notification-subject-conditions",
+        "runtime-safety-check",
+        "null-runtime-stranded-repair",
+        "email-outbox",
+        "mcp-config-delivery",
+        "task-quiescence",
+        "fork-spawn-reissue",
+        "fork-slot-admission",
+        "git-push-deadline",
+        "result-input-invalidation",
+      ]);
+      const late = must(t.names.at(-1), "job to stagger");
+      try {
+        await vi.advanceTimersByTimeAsync(23_500);
+        for (const name of t.names)
+          expect(
+            t.started.filter((p) => p.name === name).map((p) => [p.at, p.probe]),
+            name,
+          ).toEqual([
+            [0, false],
+            [1000, false],
+            [3000, true],
+            [7000, true],
+            [15_000, true],
+            [23_000, true],
+          ]);
+        expect(t.bundled).toEqual(
+          [3000, 7000, 15_000, 23_000].map((at) => ({ at, names: t.names })),
+        );
+
+        wakeDueWorkJobs([late]);
+        await vi.advanceTimersByTimeAsync(2500);
+        expect(t.started.slice(-2)).toEqual([
+          { at: 24_000, name: late, probe: false },
+          { at: 26_000, name: late, probe: true },
+        ]);
+        expect(t.readAlone.mock.calls).toEqual([[late]]);
+        expect(t.bundled).toHaveLength(4);
+        await vi.advanceTimersByTimeAsync(21_000);
+        expect(
+          t.started
+            .filter((p) => p.name === late)
+            .slice(-5)
+            .map((p) => p.at),
+        ).toEqual([26_000, 30_000, 31_000, 39_000, 47_000]);
+        expect(t.bundled.slice(-3)).toEqual(
+          [31_000, 39_000, 47_000].map((at) => ({ at, names: t.names })),
+        );
+        expect(t.readAlone.mock.calls).toEqual([[late], [late]]);
+
+        await vi.advanceTimersByTimeAsync(500);
+        t.hits.add(late);
+        pokeDueWorkJob(late);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(t.started.at(-1)).toEqual({ at: 47_500, name: late, probe: false });
+        expect(t.locked.at(-1)).toBe(late);
+      } finally {
+        await t.runner.stop();
+      }
+    });
+
+    it("realigns after a timer fires one millisecond late", async () => {
+      const t = sharedTurnJobs();
+      const late = must(t.names.at(-1), "job to stagger");
+      try {
+        await vi.advanceTimersByTimeAsync(23_500);
+        wakeDueWorkJobs([late]);
+        await vi.advanceTimersByTimeAsync(6000);
+        // The outstanding +30s timeout is delivered late; deadlines armed
+        // after that delivery still use the broker's absolute grid.
+        vi.setSystemTime(Date.now() + 1);
+        await vi.advanceTimersByTimeAsync(25_500);
+        expect(
+          t.started.filter((poll) => poll.name === late && poll.at > 23_500).map((poll) => poll.at),
+        ).toEqual([24_000, 26_000, 30_001, 35_000, 39_000, 47_000, 55_000]);
+        expect(t.bundled.slice(-3)).toEqual(
+          [39_000, 47_000, 55_000].map((at) => ({ at, names: t.names })),
+        );
+        expect(t.onError).not.toHaveBeenCalled();
+      } finally {
+        await t.runner.stop();
+      }
+    });
+
+    it.each(["hint", "failure"] as const)(
+      "does not realign a capped poll after a %s",
+      async (mode) => {
+        const t = sharedTurnJobs();
+        const late = must(t.names.at(-1), "job to stagger");
+        try {
+          await vi.advanceTimersByTimeAsync(23_500);
+          wakeDueWorkJobs([late]);
+          await vi.advanceTimersByTimeAsync(6000);
+          if (mode === "hint") t.hints.set(late, 3500);
+          else t.readAlone.mockRejectedValueOnce(new Error("probe failed"));
+          await vi.advanceTimersByTimeAsync(4500);
+          expect(
+            t.started
+              .filter((poll) => poll.name === late && poll.at > 23_500)
+              .map((poll) => poll.at),
+          ).toEqual([24_000, 26_000, 30_000, mode === "hint" ? 33_500 : 34_000]);
+          expect(t.onError).toHaveBeenCalledTimes(mode === "hint" ? 0 : 1);
+        } finally {
+          await t.runner.stop();
+        }
+      },
+    );
+
+    it("sends only the positive arm to its claim", async () => {
+      const t = sharedTurnJobs();
+      const [a] = t.names;
+      try {
+        await vi.advanceTimersByTimeAsync(1000);
+        t.locked.length = 0;
+        t.hits.add(must(a, "first job"));
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(t.bundled).toEqual([{ at: 3000, names: t.names }]);
+        expect(t.locked).toEqual([a]);
+      } finally {
+        await t.runner.stop();
+      }
+    });
+
+    it("falls back independently on a failed turn", async () => {
+      const t = sharedTurnJobs();
+      const [a, b] = t.names;
+      const failure = new Error("one standalone probe unavailable");
+      try {
+        await vi.advanceTimersByTimeAsync(1000);
+        t.locked.length = 0;
+        t.beforeResult.mockRejectedValueOnce(new Error("bundle unavailable"));
+        t.readAlone.mockRejectedValueOnce(failure).mockResolvedValueOnce(true);
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(t.readAlone.mock.calls).toEqual([[a], [b]]);
+        expect(t.onError).toHaveBeenCalledExactlyOnceWith(a, failure);
+        expect(t.locked).toEqual([b]);
+      } finally {
+        await t.runner.stop();
+      }
+    });
+
+    it.each(["wake", "abort"] as const)("fences a grouped verdict across %s", async (interrupt) => {
+      const t = sharedTurnJobs();
+      const [a, b] = t.names;
+      const gate = barrier();
+      const entered = barrier();
+      t.beforeResult.mockImplementationOnce(async () => {
+        entered.release();
+        await gate.wait;
+      });
+      try {
+        await vi.advanceTimersByTimeAsync(1000);
+        if (interrupt === "abort") t.hits.add(must(b, "second job"));
+        t.locked.length = 0;
+        await vi.advanceTimersByTimeAsync(2000);
+        await entered.wait;
+        if (interrupt === "wake") {
+          wakeDueWorkJobs([must(a, "first job")]);
+        } else {
+          await vi.advanceTimersByTimeAsync(DUE_WORK_CLAIM_WATCHDOG_MS);
+          expect(t.onError.mock.calls.map(([name]) => name)).toEqual(t.names);
+        }
+
+        gate.release();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(t.locked).toEqual(interrupt === "wake" ? [a] : []);
+      } finally {
+        gate.release();
+        await t.runner.stop();
+      }
+    });
 
     it("backs off only successive scheduled empty claims and caps at eight seconds", async () => {
       vi.useFakeTimers();

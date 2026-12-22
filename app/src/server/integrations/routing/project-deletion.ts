@@ -85,11 +85,13 @@ export async function preDeleteProjectRoutingData(
   const deliveries = await tx
     .select({
       delivery: integrationInboxDeliveries,
+      retired: sql<boolean>`coalesce(${inArray(sql`${integrationInbox.accessTarget}#>>'{frozen,authority,anchor,projectId}'`, ids)} and ${integrationInbox.accessTarget}#>>'{frozen,mode}'='remote_ingress' and ${integrationInboxDeliveries.taskId} is null and ${integrationInboxDeliveries.status}='settled',false)`,
       taskProjectId: tasks.projectId,
       selectedProjectId: projectLoops.projectId,
       selectedRevisionProjectId: projectLoopRevisions.projectId,
     })
     .from(integrationInboxDeliveries)
+    .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
     .leftJoin(tasks, eq(tasks.id, integrationInboxDeliveries.taskId))
     .leftJoin(projectLoops, eq(projectLoops.id, integrationInboxDeliveries.selectedLoopId))
     .leftJoin(
@@ -98,6 +100,7 @@ export async function preDeleteProjectRoutingData(
     )
     .where(
       or(
+        inArray(sql`${integrationInbox.accessTarget}#>>'{frozen,authority,anchor,projectId}'`, ids),
         inArray(integrationInboxDeliveries.destinationProjectId, ids),
         inArray(integrationInboxDeliveries.createProjectId, ids),
         inArray(tasks.projectId, ids),
@@ -113,6 +116,7 @@ export async function preDeleteProjectRoutingData(
   const survivors = [];
   for (const {
     delivery,
+    retired,
     taskProjectId,
     selectedProjectId,
     selectedRevisionProjectId,
@@ -132,6 +136,7 @@ export async function preDeleteProjectRoutingData(
       (delivery.selectedSubscriptionId !== null &&
         subscriptionIds.includes(delivery.selectedSubscriptionId));
     if (
+      retired ||
       (owner !== null && projectSet.has(owner)) ||
       (owner === null && selectedHere) ||
       (owner === null && delivery.status !== "settled" && candidates.length === 0)

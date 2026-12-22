@@ -1,3 +1,6 @@
+import { attachFixtureRepository, type TestRepository } from "../helpers/fixtures";
+import { pinConvertedTask } from "../helpers/converted-task";
+import { members } from "@/server/db/schema";
 import { storeTestBlob } from "../helpers/upload-storage";
 import * as artifactEngine from "@/server/engine/artifacts";
 import { MemoryFileStorage } from "@/server/storage/testing";
@@ -147,7 +150,7 @@ const CAPTURES: Capture[] = [
 ];
 
 /** Authed user + org, a runtime, and a task whose project lives under that org. */
-async function setupAuthedTask(db: TestDb) {
+async function setupAuthedTask(db: TestDb, repository?: TestRepository) {
   const auth = await getAuth();
   const unique = ulid().slice(0, 10).toLowerCase();
   const { headers, organizationId, userId } = await signUpAndCreateOrganization({
@@ -167,6 +170,7 @@ async function setupAuthedTask(db: TestDb) {
     taskSlug: `artifact-file-${unique}`,
     withRuntime: { coordinatorRuntimeId: runtimeId },
     coordinatorState: "idle",
+    repository,
   });
   await db
     .update(agents)
@@ -196,12 +200,23 @@ describe("file artifact flow: AgentArtifact signal → artifact-file route", () 
     process.env.UPLOADS_DIR = uploadsDir;
     resetServerEnvCache();
     try {
-      const { headers, runtimeId, agentId, taskId, projectId } = await setupAuthedTask(db);
+      const { headers, runtimeId, agentId, taskId, projectId, accountId } = await setupAuthedTask(
+        db,
+        { repoUrl: "https://github.com/o/r", forgeRepoId: "7" },
+      );
+      const docs = await attachFixtureRepository(
+        db,
+        { accountId, projectId },
+        {
+          name: "docs",
+          repoUrl: "https://github.com/acme/docs",
+          forgeRepoId: "127",
+        },
+      );
       await db
-        .update(projects)
-        .set({ repoUrl: "https://github.com/acme/docs", defaultBranch: "main" })
-        .where(eq(projects.id, projectId));
-      await db.update(tasks).set({ baseBranch: "release" }).where(eq(tasks.id, taskId));
+        .update(tasks)
+        .set({ remoteId: docs.id, baseBranch: "release" })
+        .where(eq(tasks.id, taskId));
       const bytes = Buffer.from("# Docs\n<script>alert(1)</script>\n");
       await handleRuntimeSignal(
         {
@@ -237,7 +252,7 @@ describe("file artifact flow: AgentArtifact signal → artifact-file route", () 
         seq: row.seq,
         taskId,
         repoUrl: "https://github.com/acme/docs",
-        defaultBranch: "main",
+        defaultBranch: "release",
       };
       expect(await owner.project.artifactViewer({ artifactId: row.id })).toEqual(expectedMetadata);
       const target = await owner.project.resolveUncRef({
@@ -265,6 +280,22 @@ describe("file artifact flow: AgentArtifact signal → artifact-file route", () 
         await appRouter.createCaller(outsiderCtx).project.artifactViewer({ artifactId: row.id }),
       ).toBeNull();
       expect((await getRoute(row.id, outsider.headers)).status).toBe(404);
+      const { a } = await pinConvertedTask(db, { accountId, projectId, taskId });
+      expect(await owner.project.artifactViewer({ artifactId: row.id })).toMatchObject({
+        repoUrl: a.repoUrl,
+        defaultBranch: "main",
+      });
+      await db.insert(members).values({
+        id: ulid(),
+        organizationId: accountId,
+        userId: outsider.userId,
+        role: "member",
+        createdAt: new Date(),
+      });
+      await db.update(tasks).set({ kind: "manager" }).where(eq(tasks.id, taskId));
+      expect(
+        await appRouter.createCaller(outsiderCtx).project.artifactViewer({ artifactId: row.id }),
+      ).toMatchObject({ repoUrl: null, defaultBranch: null });
     } finally {
       await fsp.rm(uploadsDir, { recursive: true, force: true });
       delete process.env.UPLOADS_DIR;

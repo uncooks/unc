@@ -582,6 +582,10 @@ export function createFakeGithubProvider(input: {
           if (!identity) throw new FakeGithubAuthError(404, "user missing");
           return { userId: identity[1], login: identity[0] };
         }
+        case "verifyGitPatRepository":
+          return { denied: "unverified" };
+        case "checkStartBranch":
+          throw new Error("Pinned Start requires an explicit runtime result fixture");
         case "listForgeItems":
         case "readForgeItem":
         case "getPostingIdentity":

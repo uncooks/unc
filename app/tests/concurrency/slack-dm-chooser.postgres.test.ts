@@ -2025,6 +2025,41 @@ describePostgres("core DM decision protocol", () => {
     },
   );
 
+  it("resumes past a page of keyless exhausted rows to settle a real chooser root", async () => {
+    const f = await fixture();
+    try {
+      const { first, root } = await readyGroup(f);
+      await seed.db
+        .update(integrationInboxDeliveries)
+        .set({ decisionRetryGaveUpAt: new Date(), decisionDueAt: null })
+        .where(eq(integrationInboxDeliveries.id, root.id));
+      await seed.query(
+        `WITH copies AS (
+          INSERT INTO integration_inbox(id,account_id,provider,connection_key,occurrence_id,
+            payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
+          SELECT lpad(n::text,32,'0')::uuid,account_id,provider,connection_key,'no-key-'||n,
+            payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at
+          FROM integration_inbox CROSS JOIN generate_series(1,16) n WHERE id=$1
+          RETURNING id,account_id
+        )
+        INSERT INTO integration_inbox_deliveries(id,inbox_id,account_id,status,decision_retry_gave_up_at)
+        SELECT id,id,account_id,'settled',now() FROM copies`,
+        [root.inboxId],
+      );
+      const job = createDecisionGroupJob(left.db);
+      await job.claim(left.db, { limit: 1 });
+      expect((await row(root.id)).decisionRetryGaveUpAt).not.toBeNull();
+      await job.claim(left.db, { limit: 1 });
+      expect((await row(first.id)).reason).toBe("decision_retry_exhausted");
+      expect((await row(root.id)).decisionRetryGaveUpAt).toBeNull();
+    } finally {
+      await seed.query(
+        "DELETE FROM integration_inbox WHERE id IN (SELECT lpad(n::text,32,'0')::uuid FROM generate_series(1,16) n) AND occurrence_id LIKE 'no-key-%'",
+      );
+      f.dispose();
+    }
+  });
+
   it("terminal activation failure keeps an ordered suffix reserved across restart", async () => {
     const f = await fixture();
     try {

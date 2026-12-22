@@ -11,6 +11,7 @@ import {
   type Locator,
   type Page,
 } from "@playwright/test";
+import { installSignalGate, publishUserSignal } from "./helpers/remote-fixtures";
 import { captureBackgroundErrors } from "./helpers/background-errors";
 import { fillMilkdown } from "./helpers/editor";
 import {
@@ -21,7 +22,6 @@ import {
 import { loginViaApi } from "./helpers/login";
 import { gotoResolved } from "./helpers/nav";
 import { readInvitationToken, seedAuthUserAndOrg } from "./helpers/seed-auth-user";
-import { sealForAccount } from "./helpers/sealed-secrets";
 import { openProjectSettings } from "./helpers/sidebar";
 import { suppressToastPointerEvents } from "./helpers/toasts";
 import { createTrpcClient } from "./helpers/trpc-client";
@@ -54,19 +54,18 @@ async function setup(
   });
   await loginViaApi(page, user);
   const client = await authenticatedClient(page);
-  const project = await client.project.createForAccount.mutate({
-    accountId: user.organizationId,
-    slug: "loops-" + id,
-    ...(options.repo
-      ? {
+  const projectInput = { accountId: user.organizationId, slug: "loops-" + id };
+  const project = options.repo
+    ? await client.e2e.seedRepositoryProject.mutate({
+        ...projectInput,
+        repo: {
           repoUrl: "https://github.com/torvalds/linux",
           defaultBranch: "master",
-          gitProvider: "github" as const,
-          gitToken: await sealForAccount(client, user.organizationId, "test-placeholder-token"),
-        }
-      : {}),
-  });
-  if (!project) throw new Error("Project missing");
+          gitProvider: "github",
+          forgeRepoId: "1",
+        },
+      })
+    : await client.projectRemotes.createForAccount.mutate(projectInput);
   const role = await client.role.create.mutate({
     projectId: project.id,
     name: "Coordinator",
@@ -436,6 +435,209 @@ test.describe("Loops settings", () => {
     await expect(selectPopup).toHaveCount(0);
   });
 
+  async function checkedSchedule(page: Page, request: APIRequestContext) {
+    const gate = await installSignalGate(page);
+    const f = await setup(page, request, { repo: true });
+    runtime = f.runtime;
+    const preview = Promise.withResolvers<undefined>();
+    const allowPreview = Promise.withResolvers<undefined>();
+    let saves = 0;
+    function hold(exists: boolean) {
+      const arrived = Promise.withResolvers<undefined>();
+      const release = Promise.withResolvers<undefined>();
+      const verdict = { exists, arrived, release };
+      pending = verdict;
+      return verdict;
+    }
+    let pending: ReturnType<typeof hold> | undefined;
+    await page.route("**/api/trpc/**", async (route) => {
+      const url = new URL(route.request().url());
+      const names = decodeURIComponent(url.pathname.split("/api/trpc/")[1] ?? "").split(",");
+      if (names.includes("loop.create") || names.includes("loop.publish")) saves++;
+      if (
+        names.includes("loop.previewSchedule") &&
+        !url.searchParams.get("input")?.includes('"from"')
+      ) {
+        const response = await route.fetch();
+        preview.resolve(undefined);
+        await allowPreview.promise;
+        return route.fulfill({ response });
+      }
+      const index = names.indexOf("project.checkBranchExists");
+      if (index === -1) return route.continue();
+      expect(names.filter((name) => name === "project.checkBranchExists")).toHaveLength(1);
+      const check = pending;
+      const exists = check?.exists ?? true;
+      if (check) {
+        check.arrived.resolve(undefined);
+        await check.release.promise;
+      }
+      const result = { result: { data: superjson.serialize({ exists }) } };
+      if (!url.searchParams.has("batch")) return route.fulfill({ json: result });
+      // Keep all co-batched metadata real; only the provider branch verdict is controlled.
+      const response = await route.fetch();
+      const batch = z.array(z.unknown()).parse(await response.json());
+      expect(batch).toHaveLength(names.length);
+      batch[index] = result;
+      await route.fulfill({ json: batch });
+    });
+    await page.getByTestId("loops-create").click();
+    await page.getByTestId("loop-name").fill("Checked schedule");
+    await chooseOption(page.getByTestId("loop-provider"), "schedule");
+    await page.getByTestId("loop-schedule-cron").fill("15 8 * * MON");
+    await page.getByTestId("loop-schedule-timezone").fill("Europe/London");
+    await fillMilkdown(page.getByTestId("loop-title"), "Weekly report");
+    await execution(page, f);
+    await page.getByTestId("loop-product-code").click();
+    const save = page.getByTestId("loop-save");
+    const branch = page.getByTestId("loop-base-branch");
+    const first = page.waitForResponse((r) => r.url().includes("project.checkBranchExists"));
+    await branch.fill("release");
+    await first;
+    await expect(save).toBeEnabled();
+    const switchDefault = (repoUrl: string, forgeRepoId: string) =>
+      f.client.e2e.historicalBranchFixture.mutate({
+        kind: "sibling-default",
+        projectId: f.project.id,
+        repoUrl,
+        forgeRepoId,
+      });
+    return {
+      f,
+      gate,
+      save,
+      branch,
+      hold,
+      switchDefault,
+      preview,
+      allowPreview,
+      saves: () => saves,
+    };
+  }
+
+  test("a held default branch check cannot authorize a Loop on the replacement repository", async ({
+    page,
+    request,
+  }) => {
+    const { f, gate, save, branch, hold, switchDefault, preview, allowPreview, saves } =
+      await checkedSchedule(page, request);
+    await save.click();
+    await preview.promise;
+    await gate.hold(f.project.id);
+    const replacement = hold(false);
+    try {
+      await switchDefault("https://github.com/other/demo", "782");
+      await gate.received("projectChanged");
+      await replacement.arrived.promise;
+      await expect(save).toBeDisabled();
+      await expect(branch).toHaveValue("release");
+      await page.getByTestId("loop-name").fill("Edited schedule");
+      allowPreview.resolve(undefined);
+      await expect(page.getByText("Check the base branch and save again.").first()).toBeVisible();
+      expect(saves()).toBe(0);
+    } finally {
+      allowPreview.resolve(undefined);
+      replacement.release.resolve(undefined);
+      await gate.release();
+    }
+    const missing = page.getByText("Base branch does not exist");
+    await expect(missing).toBeVisible();
+    await expect(save).toBeDisabled();
+    const restored = hold(true);
+    try {
+      await switchDefault("https://github.com/third/demo", "783");
+      await restored.arrived.promise;
+      await expect(save).toBeDisabled();
+      await expect(page.getByText("Checking base branch…")).toBeVisible();
+      await expect(missing).toHaveCount(0);
+    } finally {
+      restored.release.resolve(undefined);
+    }
+    await expect(save).toBeEnabled();
+    await expect(missing).toHaveCount(0);
+    await expect(branch).toHaveValue("release");
+    await expect(page.getByTestId("loop-name")).toHaveValue("Edited schedule");
+    await save.click();
+    await expect(page.getByTestId("loop-editor")).toBeHidden();
+    expect(saves()).toBe(1);
+    expect(await f.client.loop.list.query({ projectId: f.project.id })).toContainEqual(
+      expect.objectContaining({ name: "Edited schedule" }),
+    );
+  });
+
+  for (const timing of ["before", "after"]) {
+    test(`disabled warm branch check cannot authorize a Loop when A replies ${timing} flush`, async ({
+      page,
+      request,
+    }) => {
+      const { f, gate, save, branch, hold, switchDefault, preview, allowPreview, saves } =
+        await checkedSchedule(page, request);
+      const projectId = f.project.id;
+      const signal = () => publishUserSignal(page, { kind: "projectChanged", projectId });
+      const flush = () => page.waitForRequest((r) => r.url().includes("project.list"));
+      const a = hold(true);
+      try {
+        // Drain the first signal's batch while its positive refresh is held.
+        const firstFlush = flush();
+        await signal();
+        await Promise.all([a.arrived.promise, firstFlush]);
+        await expect(save).toBeDisabled();
+        await page.getByTestId("loop-product-other").click();
+        await expect(branch).toBeHidden();
+        await page.getByTestId("loop-name").fill("Retained schedule");
+        await gate.hold(projectId);
+        await switchDefault("https://github.com/other/demo", "782");
+        await gate.received("projectChanged");
+        if (timing === "after") {
+          const secondFlush = flush();
+          await gate.release();
+          await secondFlush;
+        }
+        const old = page.waitForResponse((r) => r.url().includes("project.checkBranchExists"));
+        a.release.resolve(undefined);
+        await (await old).finished();
+        const b = hold(false);
+        try {
+          await page.getByTestId("loop-product-code").click();
+          await expect(branch).toHaveValue("release");
+          await expect(page.getByText("Checking base branch…")).toBeVisible();
+          await b.arrived.promise;
+          await expect(save).toBeDisabled();
+          expect(saves()).toBe(0);
+        } finally {
+          b.release.resolve(undefined);
+        }
+        await expect(page.getByText("Base branch does not exist")).toBeVisible();
+        await expect(save).toBeDisabled();
+        const retry = hold(true);
+        try {
+          await signal();
+          await retry.arrived.promise;
+          await expect(save).toBeDisabled();
+          expect(saves()).toBe(0);
+        } finally {
+          retry.release.resolve(undefined);
+        }
+        await expect(save).toBeEnabled();
+        await expect(branch).toHaveValue("release");
+        await expect(page.getByTestId("loop-name")).toHaveValue("Retained schedule");
+        await save.click();
+        await preview.promise;
+        expect(saves()).toBe(0);
+        allowPreview.resolve(undefined);
+        await expect(page.getByTestId("loop-editor")).toBeHidden();
+        expect(saves()).toBe(1);
+        expect(await f.client.loop.list.query({ projectId })).toContainEqual(
+          expect.objectContaining({ name: "Retained schedule" }),
+        );
+      } finally {
+        a.release.resolve(undefined);
+        allowPreview.resolve(undefined);
+        await gate.release();
+      }
+    });
+  }
+
   test("Require plan approval is offered for Code loops and for conversation Other loops", async ({
     page,
     request,
@@ -545,7 +747,7 @@ test.describe("Loops settings", () => {
       const configure = notice.getByTestId("forge-automation-configure");
       const change = notice.getByTestId("forge-automation-change");
       await expect(notice).toHaveCount(0);
-      await f.client.e2e.seedForgeConnection.mutate({
+      const forge = await f.client.e2e.seedForgeConnection.mutate({
         projectId: f.project.id,
         workflowId: f.workflow.id,
         runtimeId: f.runtime.runtimeId,
@@ -761,7 +963,13 @@ test.describe("Loops settings", () => {
       await expect(form).toHaveCount(0);
       await expect(page.getByTestId("forge-automation-notice")).toHaveCount(0);
       expect(
-        (await f.client.project.forgeAutomation.query({ projectId: f.project.id })).status,
+        (
+          await f.client.projectRemotes.forgeAutomation.query({
+            accountId: f.user.organizationId,
+            projectId: f.project.id,
+            remoteId: forge.remoteId,
+          })
+        ).status,
       ).toMatchObject({ state: "configured", choices: { implementWorkflowId: replacement.id } });
       const repaired = await f.client.loop.list.query({ projectId: f.project.id });
       for (const loop of repaired) {
@@ -813,22 +1021,36 @@ test.describe("Loops settings", () => {
           (loop) => loop.revision?.runAsUserId === f.self.id && !loop.invalidReason,
         ),
       ).toBe(true);
-      await f.client.project.update.mutate({
-        id: f.project.id,
+      const owner = { accountId: f.user.organizationId, projectId: f.project.id };
+      const sibling = await f.client.e2e.attachProjectRemote.mutate({
+        projectId: f.project.id,
+        name: "sibling",
         repoUrl: "https://github.com/acme/changed",
+        defaultBranch: "main",
+        forgeRepoId: "8",
       });
-      await expect(page.getByTestId("forge-automation-notice")).toContainText(
-        "Repository changed — configure automation for the new repository",
-      );
-      // The replacement stays unconfigurable until its repository ID can be resolved.
-      await expect(configure).toBeDisabled();
-      await expect(page.getByTestId("loop-invalid").first()).toContainText("Repository changed");
-      await settingsTab(page, "General", "general");
-      await expect(page.getByTestId("forge-automation-row")).toContainText(
-        "Repository changed — configure automation for the new repository",
-      );
+      await f.client.projectRemotes.setDefault.mutate({
+        ...owner,
+        remoteId: sibling.id,
+        version: (await f.client.projectRemotes.get.query(owner)).version,
+      });
+      expect(
+        (
+          await f.client.projectRemotes.forgeAutomation.query({
+            ...owner,
+            remoteId: forge.remoteId,
+          })
+        ).status,
+      ).toMatchObject({ state: "configured", choices: { implementWorkflowId: replacement.id } });
+      expect(
+        (
+          await f.client.projectRemotes.forgeAutomation.query({
+            ...owner,
+            remoteId: sibling.id,
+          })
+        ).status,
+      ).toMatchObject({ state: "unconfigured", ready: false });
       await expect(page.getByRole("button", { name: "Reconnect", exact: true })).toHaveCount(0);
-      await screenshot(page, `forge-repository-changed-${String(width)}`);
 
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(
         true,

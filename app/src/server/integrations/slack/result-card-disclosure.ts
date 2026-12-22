@@ -137,7 +137,9 @@ export function isRevocableDisclosureDestination(
   return (
     outbound?.revocable === true &&
     outbound.postable &&
-    outbound.supportedOps.includes("result_card")
+    outbound.supportedOps.includes("result_card") &&
+    outbound.supportedOps.includes("delete") &&
+    !!outbound.handlers.delete
   );
 }
 

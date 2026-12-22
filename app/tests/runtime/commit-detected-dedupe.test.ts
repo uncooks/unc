@@ -234,6 +234,7 @@ describe("CommitDetected → commit artifact dedupe", () => {
       .where(eq(runtimes.id, runtimeId));
     const { taskId, projectId, coordinatorAgentId, workerAgentId } =
       await seedWorkflowWithTwoAgents(db, {
+        freezeGitExecution: true,
         workerRuntimeId: runtimeId,
         coordinatorRuntimeId: runtimeId,
       });
@@ -317,7 +318,18 @@ describe("CommitDetected → commit artifact dedupe", () => {
       .select()
       .from(validations)
       .where(eq(validations.roundId, oldRound?.id ?? ""));
-    if (!oldRound || !oldPass?.assignmentTodoId) throw new Error("active validation missing");
+    if (!oldRound || !oldPass?.assignmentTodoId || !oldPass.validatorAgentId)
+      throw new Error("active validation missing");
+    const [validator] = await db
+      .select()
+      .from(agents)
+      .where(eq(agents.id, oldPass.validatorAgentId));
+    if (!validator) throw new Error("assigned validator missing");
+    expect(validator.executionRepo).toMatchObject({
+      kind: "git",
+      projectId,
+      verifiedOwner: { provider: "github", repositoryId: "123" },
+    });
     await db.insert(pendingAgentInputs).values({
       id: "unrelated-result-input",
       taskId,
@@ -363,8 +375,8 @@ describe("CommitDetected → commit artifact dedupe", () => {
         validationId: oldPass.id,
         todoId: oldPass.assignmentTodoId,
         summary: "Late validator completion",
-        senderAgentId: workerAgentId,
-        senderWire: "worker",
+        senderAgentId: validator.id,
+        senderWire: validator.wireName,
         commandId: "late-completion-after-result-move",
       }),
     ).rejects.toThrow(/already cancelled|no longer open/);

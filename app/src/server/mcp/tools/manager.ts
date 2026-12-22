@@ -1,3 +1,5 @@
+import { projectRepositoryMetadata } from "@/server/git/project-repository-metadata";
+import { taskRepositoryMode } from "@/server/git/task-repository";
 import { mcpTaskVisibleSql } from "@/lib/manager-task-mcp-visibility";
 import { preferredValidationEffort } from "@/server/engine/preferred-validation-effort";
 import { assertGeneralWorkflow } from "@/server/engine/workflow-kind";
@@ -13,7 +15,6 @@ import {
   withoutUntrustedNotice,
 } from "@/server/engine/messages/untrusted-input";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
-import { projectRepoSelection } from "@/server/engine/repo";
 import { aggregateAvailableAdapters } from "@/lib/available-adapters";
 import { listAccountRuntimeCatalogs } from "@/server/runtime/account-catalog";
 import { listEligibleRuntimeCatalogs } from "@/server/engine/runtime-resolution";
@@ -74,11 +75,6 @@ import {
   publishRoleChanged,
   publishWorkflowChanged,
 } from "@/server/engine/user-signals";
-import {
-  codeDeliverableNotReady,
-  defaultTaskDeliverable,
-  supportsTaskDeliverable,
-} from "@/server/engine/repo";
 import { taskCreationPolicy } from "@/lib/task-policy";
 import { associateWireframeReferencesInTransaction } from "@/server/engine/wireframe-ref-ingress";
 import {
@@ -92,6 +88,7 @@ import { allocateProjectOwnedSerial, lockProjectInsertFence } from "@/server/eng
 import { InvalidRoleScopeError, validateRoleScope } from "@/server/engine/role-scope";
 import {
   createTaskWithLifecycle,
+  withInferredProductReplay,
   DuplicateCreateClaim,
   recoverTaskCreateClaim,
 } from "@/server/task-state/create";
@@ -262,27 +259,27 @@ export function registerManagerTools(
     { description: "Project and repository summary (no secrets)", inputSchema: {} },
     async () =>
       runTool("get_project", {}, async () => {
-        // Same owning-project rule as the coordinator's copy: repo facts
-        // describe the checkout the agent is standing in. For a manager the two
-        // can never differ — the manager role cannot be scoped (`role.update`
-        // and `update_role` both refuse it) — so this shares the expression
-        // rather than carving out a special case that would rot if that ever
-        // changed.
+        // The Manager describes project defaults, not a task's checkout.
         const ownerProjectId = session.scopeProjectId ?? session.projectId;
         const rows = await db
-          .select(projectRepoSelection())
+          .select({ slug: projects.slug, description: projects.description })
           .from(projects)
-          .where(eq(projects.id, ownerProjectId))
+          .where(and(eq(projects.id, ownerProjectId), eq(projects.accountId, session.accountId)))
           .limit(1);
         const p = rows[0];
-        if (!p) throw new McpToolError("project not found");
+        const repo = (
+          await projectRepositoryMetadata(db, [ownerProjectId], {
+            accountId: session.accountId,
+          })
+        ).get(ownerProjectId);
+        if (!p || !repo) throw new McpToolError("project not found");
         const scoped = ownerProjectId !== session.projectId;
         return {
           id: session.projectWire,
           slug: session.projectSlug,
-          repo_url: p.repoUrl,
-          default_branch: p.defaultBranch,
-          git_provider: p.gitProvider,
+          repo_url: repo.summary.repoUrl,
+          default_branch: repo.summary.defaultBranch,
+          git_provider: repo.summary.gitProvider,
           description: p.description,
           ...(scoped ? { execution_project: p.slug, read_only: true } : {}),
         };
@@ -400,7 +397,7 @@ export function registerManagerTools(
     async (input) =>
       runTool("list_roles", input, async () => {
         const proj = await db
-          .select(projectRepoSelection())
+          .select()
           .from(projects)
           .where(eq(projects.id, session.projectId))
           .limit(1);
@@ -594,7 +591,7 @@ export function registerManagerTools(
             .limit(1);
           if (!initial) throw new McpToolError(`role "${input.name}" not found`);
           const [project] = await tx
-            .select(projectRepoSelection())
+            .select()
             .from(projects)
             .where(eq(projects.id, session.projectId))
             .limit(1);
@@ -663,7 +660,7 @@ export function registerManagerTools(
         return db.transaction(async (tx) => {
           const existing = await resolveActiveRoleByName(tx, session.projectId, name);
           const [project] = await tx
-            .select(projectRepoSelection())
+            .select()
             .from(projects)
             .where(eq(projects.id, session.projectId))
             .limit(1);
@@ -1236,7 +1233,7 @@ export function registerManagerTools(
         async (db) => {
           const wf = await resolveActiveWorkflowByName(db, session.projectId, input.workflow);
           const projectRows = await db
-            .select(projectRepoSelection())
+            .select()
             .from(projects)
             .where(eq(projects.id, session.projectId))
             .limit(1);
@@ -1270,17 +1267,15 @@ export function registerManagerTools(
                 lockedWorkflow,
                 (message) => new McpToolError(message),
               );
+              const mode = await taskRepositoryMode(tx, session.projectId);
               const deliverable =
                 kind === "goal"
                   ? "code"
                   : kind === "collab"
                     ? "answer"
-                    : defaultTaskDeliverable(project);
-              const notReady = await codeDeliverableNotReady(tx, project, deliverable);
-              if (notReady) throw new McpToolError(notReady.message);
-              if (!supportsTaskDeliverable(project, deliverable)) {
-                throw new McpToolError("Goal tasks require a project with a repository");
-              }
+                    : mode === "attached"
+                      ? "code"
+                      : "answer";
               const num = await allocateProjectOwnedSerial(tx, session.projectId, "task");
               newNumber = num;
               const creationPolicy = taskCreationPolicy({
@@ -1295,7 +1290,7 @@ export function registerManagerTools(
                 currentEffort: "off",
                 workflowId: lockedWorkflow.id,
               });
-              createRequest = {
+              createRequest = withInferredProductReplay({
                 task: withTaskExecutionPolicy({
                   id: proposedId,
                   projectId: session.projectId,
@@ -1315,7 +1310,7 @@ export function registerManagerTools(
                 commandId,
                 ingress: "mcp_agent",
                 receipt: { scope: "task", scopeId: session.taskId },
-              };
+              });
               taskId = await createTaskWithLifecycle(tx, createRequest);
               await associateWireframeReferencesInTransaction(tx, {
                 kind: "author_controlled_wireframe_text",
@@ -1406,7 +1401,6 @@ export function registerManagerTools(
             content,
             requireSetup: true,
             requireBrief: true,
-            projectSupportsDeliverable: () => true,
           },
           {
             beforeCommit: async (tx) => {
@@ -1495,7 +1489,6 @@ export function registerManagerTools(
             content: input.content,
             brief: input.brief,
             requireSetup: true,
-            projectSupportsDeliverable: () => true,
           },
           {
             beforeCommit: async (tx) => {

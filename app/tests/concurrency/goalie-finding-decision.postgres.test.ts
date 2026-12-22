@@ -19,7 +19,7 @@ import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { formatValidationFindingRef } from "@/lib/unc-ref";
-import { taskStates, validations } from "@/server/db/schema";
+import { agents, taskStates, validations } from "@/server/db/schema";
 import { mcpSubmitPlan } from "@/server/engine/plan";
 import { allocateTaskOwnedProjectSerial } from "@/server/engine/serials";
 import { settleRoundIfTerminal } from "@/server/engine/validation-rounds";
@@ -35,6 +35,7 @@ import { registerValidatorTools } from "@/server/mcp/tools/validator";
 import {
   buildMcpSession,
   createValidatorTopology,
+  fixtureExecution,
   makeWorkerValidator,
   scaffoldTask,
 } from "../helpers/fixtures";
@@ -334,7 +335,10 @@ describePostgres("goalie finding decision against the child coordinator", () => 
       .set({ phase: "execute" })
       .where(eq(taskStates.taskId, goal.taskId));
     await updateTaskPolicy(seeder.db, goal.taskId, { kind: "goal" });
-    const topology = await createValidatorTopology(seeder.db, goal, { count: 1 });
+    const topology = await createValidatorTopology(seeder.db, goal, {
+      freezeExecution: true,
+      count: 1,
+    });
     const reviewer = topology.validators[0]?.agent;
     if (!reviewer) throw new Error("goal reviewer missing");
     const child = await scaffoldTask(seeder.db, {
@@ -354,6 +358,10 @@ describePostgres("goalie finding decision against the child coordinator", () => 
       validationEffort: "light",
     });
     child.projectId = goal.projectId;
+    await seeder.db
+      .update(agents)
+      .set(await fixtureExecution(seeder.db, child.taskId))
+      .where(eq(agents.taskId, child.taskId));
     await makeWorkerValidator(seeder.db, child.workerRoleId);
     await mcpSubmitPlan(
       seeder.db,

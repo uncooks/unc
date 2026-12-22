@@ -1,3 +1,4 @@
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { maybeNotifyGoalieOfResultAttempt } from "@/server/engine/results/review";
 import { seedVerifiedCi } from "../helpers/task-review-state";
 import { updateTaskPolicy } from "../helpers/fixtures";
@@ -8,7 +9,6 @@ import {
   agents,
   events,
   pendingAgentInputs,
-  projects,
   taskEffects,
   tasks,
   userNotifications,
@@ -35,6 +35,10 @@ import { REVIEW_RELEASE_GRACE_MS } from "@/server/task-state/review-release-grac
 import { createTestRuntime, seedWorkflowWithTwoAgents } from "../helpers/runtime-fixtures";
 import { ensureDeliverableReviewFixture } from "../helpers/task-review-state";
 import { seedSubmittedResult } from "../helpers/result-fixtures";
+import { lockedCiTask } from "@/server/integrations/forge/ci-pinned-owners";
+import { requestsFor } from "@/server/integrations/forge/request-fence";
+import { armRequest, pollRequest } from "@/server/integrations/forge/request-work";
+import { RuntimeGitProvider } from "@/server/git/provider";
 
 describe("goal-notify", () => {
   /** Goal progress and human questions commit pending notifications with delayed push delivery. */
@@ -216,16 +220,9 @@ describe("review-notify", () => {
     agentId: number,
     refData: Record<string, string>,
   ): Promise<void> {
-    await db.insert(artifacts).values({
-      seq: 1,
-      id: ulid(),
-      taskId,
-      agentId,
-      type: "pr",
-      title: "PR",
-      prNumber: 1,
-      refData: await seedVerifiedCi(db, taskId, refData),
-      createdAt: NOW,
+    await insertNumberedPr(db, taskId, agentId, 1, {
+      headSha: HEAD,
+      ...refData,
     });
   }
 
@@ -278,6 +275,7 @@ describe("review-notify", () => {
       .update(taskStates)
       .set({ phaseChangedAt: reviewEnteredAt })
       .where(eq(taskStates.taskId, seed.taskId));
+    if (reviewEnteredAt < NOW) await insertPrArtifact(db, seed.taskId, seed.coordinatorAgentId, {});
     return { ...seed, ...result };
   }
 
@@ -289,6 +287,7 @@ describe("review-notify", () => {
         accountId: s.accountId,
         userId: s.userId,
         withWorker: false,
+        repository: false,
         taskNumber: 2,
         taskSlug: "review-goal",
       });
@@ -379,7 +378,7 @@ describe("review-notify", () => {
       projectId: s.projectId,
       attemptId: s.attemptId,
       position: 0,
-      registeredType: "goal_child_snapshot",
+      registeredType: "repository_snapshot",
       role: "primary",
       title: "b1",
       displayMetadata: { branch: "b1", headSha: HEAD },
@@ -397,7 +396,7 @@ describe("review-notify", () => {
       attemptId: s.attemptId,
       primaryItemId: itemId,
       provider: "github",
-      providerPullRequestId: `provider-${String(opts.prNumber)}`,
+      providerPullRequestId: String(opts.prNumber + 100),
       providerPullRequestNumber: opts.prNumber,
       providerPullRequestUrl: `https://github.com/o/r/pull/${String(opts.prNumber)}`,
       baseBranch: "main",
@@ -408,6 +407,44 @@ describe("review-notify", () => {
     });
   }
 
+  async function settleRequest(
+    db: TestDb,
+    taskId: string,
+    artifactId: string,
+    sha: string,
+  ): Promise<void> {
+    const request = await db.transaction(async (tx) => {
+      const owner = await lockedCiTask(tx, taskId, sha);
+      const request =
+        owner && requestsFor(owner, sha, "main").find((r) => r.artifactId === artifactId);
+      if (!request) throw new Error("Missing exact fixture request");
+      const id = await armRequest(tx, request, true);
+      if (!id) throw new Error("Missing fixture request poll");
+      return { id, request };
+    });
+    const { request: r } = request;
+    const read = vi.spyOn(RuntimeGitProvider.prototype, "getPullRequestStatus").mockResolvedValue({
+      id: r.requestId,
+      number: r.number,
+      state: "open",
+      webUrl: r.url,
+      headSha: r.sha,
+      headBranch: r.branch,
+      targetBranch: r.base,
+      mergeable: true,
+      mergeabilityState: "settled",
+      sourceRepositoryId: r.repoId,
+      targetRepositoryId: r.repoId,
+      mergedAt: null,
+      mergeCommitSha: null,
+    });
+    try {
+      expect(await pollRequest(db, request.id)).toBe(true);
+    } finally {
+      read.mockRestore();
+    }
+  }
+
   async function insertNumberedPr(
     db: TestDb,
     taskId: string,
@@ -415,18 +452,35 @@ describe("review-notify", () => {
     prNumber: number,
     refData: (typeof artifacts.$inferInsert)["refData"],
     createdAt = NOW,
-  ): Promise<void> {
+    settle = true,
+  ): Promise<string> {
+    const id = ulid();
+    const [task] = await db
+      .select({ projectId: tasks.projectId })
+      .from(tasks)
+      .where(eq(tasks.id, taskId));
+    if (!task) throw new Error("Missing fixture task");
+    const sample = await seedVerifiedCi(db, taskId, {
+      ...refData,
+      providerId: String(prNumber + 100),
+      headBranch: "b1",
+      providerTargetBranch: "main",
+    });
     await db.insert(artifacts).values({
-      seq: 2,
-      id: ulid(),
+      ...(await allocateProjectArtifactSerial(db, taskId)),
+      id,
       taskId,
       agentId,
       type: "pr",
       title: `PR ${String(prNumber)}`,
       prNumber,
-      refData: await seedVerifiedCi(db, taskId, refData),
+      prUrl: `https://github.com/o/r/pull/${String(prNumber)}`,
+      refData: sample,
       createdAt,
     });
+    if (settle && typeof sample.headSha === "string")
+      await settleRequest(db, taskId, id, sample.headSha);
+    return id;
   }
 
   const DWELL_AGO = new Date(NOW.getTime() - REVIEW_RELEASE_GRACE_MS - 1_000);
@@ -456,6 +510,7 @@ describe("review-notify", () => {
           new Date(NOW.getTime() - REVIEW_RELEASE_GRACE_MS - 1_000),
         );
 
+        await insertPrArtifact(db, s.taskId, s.coordinatorAgentId, {});
         const notified = await maybeNotifyTaskReview(db, s.taskId, NOW);
 
         expect(notified).toBe(true);
@@ -835,41 +890,26 @@ describe("review-notify", () => {
     });
 
     it.each(["CI green", "no CI"] as const)(
-      "preserves %s Result readiness after inbox state application",
+      "waits for exact %s inventory and live request proof before notifying",
       async (mode) => {
         const { db, pglite } = await createTestDatabase();
         try {
           const s = await setupResultReviewTask(db, DWELL_AGO);
           await insertDesignation(db, s, { prNumber: 7, createdAt: NOW });
-          await insertNumberedPr(db, s.taskId, s.coordinatorAgentId, 7, {
-            repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
-            headSha: HEAD,
-            ...(mode === "CI green" ? { ci_tests: "running" } : {}),
-          });
-          await db
-            .update(projects)
-            .set({ repoUrl: "https://github.com/o/r", gitProvider: "github", forgeRepoId: "7" })
-            .where(eq(projects.id, s.projectId));
-          const { seedProjectGitToken } = await import("../helpers/secrets");
-          await seedProjectGitToken(db, { projectId: s.projectId, accountId: s.accountId });
-          const { ingestAndDrainForgeFacts } = await import("../helpers/forge-routing");
-          const { githubWebhookPayload } = await import("../helpers/fake-forge-webhooks");
-          const [project] = await db.select().from(projects).where(eq(projects.id, s.projectId));
-          if (!project?.repoUrl) throw new Error("Review repository missing");
-          await ingestAndDrainForgeFacts(db, {
-            project: { ...project, repoUrl: project.repoUrl, gitProvider: "github" },
-            route: "project",
-            event: mode === "CI green" ? "check_run" : "pull_request",
-            deliveryId: `review-readiness-${mode}`,
-            payloadHash: "a".repeat(64),
-            payload: githubWebhookPayload(mode === "CI green" ? "check_run" : "pull_request", {
-              fullName: "o/r",
+          const id = await insertNumberedPr(
+            db,
+            s.taskId,
+            s.coordinatorAgentId,
+            7,
+            {
               headSha: HEAD,
-              prNumber: 7,
-              status: "completed",
-              conclusion: "success",
-            }),
-          });
+              ...(mode === "CI green" ? { ci_tests: "success" } : {}),
+            },
+            NOW,
+            false,
+          );
+          await expectNotNotified(db, s);
+          await settleRequest(db, s.taskId, id, HEAD);
           if (mode === "no CI") {
             expect(
               await maybeNotifyTaskReview(
@@ -885,10 +925,6 @@ describe("review-notify", () => {
                 .where(eq(userNotifications.taskId, s.taskId)),
             ).toEqual([]);
           }
-          await seedVerifiedCi(db, s.taskId, {
-            headSha: HEAD,
-            ...(mode === "CI green" ? { ci_tests: "success" } : {}),
-          });
           const readyAt =
             mode === "no CI" ? new Date(NOW.getTime() + REVIEW_RELEASE_GRACE_MS) : NOW;
           await maybeNotifyTaskReview(db, s.taskId, readyAt);
@@ -922,24 +958,37 @@ describe("review-notify", () => {
       try {
         const s = await setupResultReviewTask(db, DWELL_AGO);
         await insertDesignation(db, s, { prNumber: 7, createdAt: DWELL_AGO });
-        await insertNumberedPr(db, s.taskId, s.coordinatorAgentId, 7, { ci_build: "success" });
-        await expectNotNotified(db, s);
-
-        await db
-          .update(artifacts)
-          .set({ refData: { headSha: "cd".repeat(20), ci_build: "success" } })
-          .where(eq(artifacts.taskId, s.taskId));
+        const id = await insertNumberedPr(
+          db,
+          s.taskId,
+          s.coordinatorAgentId,
+          7,
+          {
+            ci_build: "success",
+          },
+          NOW,
+          false,
+        );
+        const [before] = await db.select().from(artifacts).where(eq(artifacts.id, id));
+        if (!before) throw new Error("Missing designated request artifact");
         await expectNotNotified(db, s);
 
         await db
           .update(artifacts)
           .set({
-            refData: await seedVerifiedCi(db, s.taskId, {
-              headSha: HEAD.toUpperCase(),
-              ci_build: "success",
-            }),
+            refData: { ...before.refData, headSha: "cd".repeat(20) },
           })
-          .where(eq(artifacts.taskId, s.taskId));
+          .where(eq(artifacts.id, id));
+        await expectNotNotified(db, s);
+
+        await db
+          .update(artifacts)
+          .set({
+            refData: { ...before.refData, headSha: HEAD.toUpperCase() },
+          })
+          .where(eq(artifacts.id, id));
+        await seedVerifiedCi(db, s.taskId, { headSha: HEAD, ci_build: "success" });
+        await settleRequest(db, s.taskId, id, HEAD);
         expect(await maybeNotifyTaskReview(db, s.taskId, NOW)).toBe(true);
       } finally {
         await destroyTestDatabase(pglite);
@@ -965,16 +1014,8 @@ describe("review-notify", () => {
         });
         await expectNotNotified(db, s);
 
-        await db
-          .update(artifacts)
-          .set({
-            refData: await seedVerifiedCi(db, s.taskId, { headSha: HEAD, ci_build: "success" }),
-          })
-          .where(eq(artifacts.prNumber, 7));
-        await db
-          .update(artifacts)
-          .set({ refData: { headSha: "cd".repeat(20), ci_build: "running" } })
-          .where(eq(artifacts.prNumber, 9));
+        await seedVerifiedCi(db, s.taskId, { headSha: HEAD, ci_build: "success" });
+        await seedVerifiedCi(db, s.taskId, { headSha: "cd".repeat(20), ci_build: "running" });
         expect(await maybeNotifyTaskReview(db, s.taskId, NOW)).toBe(true);
       } finally {
         await destroyTestDatabase(pglite);
@@ -983,23 +1024,47 @@ describe("review-notify", () => {
   });
 });
 
-it("preserves repo-less green readiness and the empty-inventory grace", async () => {
+it("keeps the repo-less review grace but requires covered inventory for a pinned code task", async () => {
   const { db, pglite } = await createTestDatabase();
   try {
-    const task = await scaffoldTask(db, { withWorker: false });
-    await db.update(projects).set({ repoUrl: null }).where(eq(projects.id, task.projectId));
-    const { readAuthoritativeCiReadiness } =
+    const scratch = await scaffoldTask(db, { withWorker: false, repository: false });
+    const code = await scaffoldTask(db, { withWorker: false });
+    const { readRemoteAuthoritativeCiReadiness: ready } =
       await import("@/server/integrations/forge/ci-readiness");
     const now = new Date();
-    expect(
-      await readAuthoritativeCiReadiness(db, task.taskId, { ci_test: "success" }, now, now),
-    ).toBe(true);
-    expect(await readAuthoritativeCiReadiness(db, task.taskId, {}, now, now)).toBe(false);
     const afterGrace = new Date(now.getTime() + REVIEW_RELEASE_GRACE_MS);
-    expect(await readAuthoritativeCiReadiness(db, task.taskId, {}, now, afterGrace)).toBe(true);
+
+    expect(await ready(db, scratch.taskId, { ci_test: "success" }, now, now)).toBe(true);
+    expect(await ready(db, scratch.taskId, {}, now, now)).toBe(false);
+    expect(await ready(db, scratch.taskId, {}, now, afterGrace)).toBe(true);
+    expect(await ready(db, scratch.taskId, { ci_test: "failure" }, now, afterGrace)).toBe(false);
+
+    const refData = {
+      headSha: "a".repeat(40),
+      ci_test: "success",
+      repository: { provider: "github", host: "github.com", forgeRepoId: "123" },
+    };
+    expect(await ready(db, code.taskId, refData, now, afterGrace)).toBe(false);
+    const sampled = await seedVerifiedCi(db, code.taskId, refData);
+    expect(await ready(db, code.taskId, sampled, now, now)).toBe(true);
     expect(
-      await readAuthoritativeCiReadiness(db, task.taskId, { ci_test: "failure" }, now, afterGrace),
+      await ready(
+        db,
+        code.taskId,
+        {
+          ...sampled,
+          repository: { ...refData.repository, forgeRepoId: "999" },
+        },
+        now,
+        afterGrace,
+      ),
     ).toBe(false);
+
+    await db
+      .update(tasks)
+      .set({ remoteId: null, baseBranch: null })
+      .where(eq(tasks.id, code.taskId));
+    expect(await ready(db, code.taskId, sampled, now, afterGrace)).toBe(false);
   } finally {
     await destroyTestDatabase(pglite);
   }

@@ -1,6 +1,22 @@
-import { updateTaskPolicy } from "../helpers/fixtures";
+import * as remoteGit from "@/server/git/remote-credentials";
+import {
+  insertProjectRemote,
+  defaultProjectRemote,
+  setDefaultProjectRemote,
+  retireProjectRemote,
+} from "@/server/git/project-remotes";
+import { taskCodeTargetSchema } from "@/server/db/json-types";
+import { GitProviderError } from "@/server/git/errors";
+import { repositoryCoordinates } from "@/server/git/repo-url";
+import { getRepoBlobUrl } from "@/lib/repo-blob-url";
+import {
+  attachFixtureRepository,
+  DEFAULT_FIXTURE_REPOSITORY,
+  updateTaskPolicy,
+} from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { seedProjectGitToken } from "../helpers/secrets";
+import { seedPinnedGithubCredential } from "../helpers/verified-git-execution";
 /**
  * `task.setTaskKind`: the setup view's identity write (regular, goal, collab;
  * workflow and product together).
@@ -10,11 +26,19 @@ import { seedProjectGitToken } from "../helpers/secrets";
  *    that kind.
  *  - Ownership-checked (rejects a task in another account's project / missing).
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { getAuth } from "@/server/auth/auth";
-import { projects, roles, tasks, workflowRoles, workflows } from "@/server/db/schema";
+import {
+  agents,
+  members,
+  projects,
+  roles,
+  tasks,
+  workflowRoles,
+  workflows,
+} from "@/server/db/schema";
 import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
 import { must } from "../helpers/assert";
@@ -33,6 +57,8 @@ async function scaffoldProjectWithWorkflows(
     collabCount?: number;
     /** Seed a git token; without one the repository connection is not ready. */
     connected?: boolean;
+    /** The repository editor seeds its own attachments. */
+    attachRepository?: boolean;
   },
 ): Promise<{
   projectId: string;
@@ -45,16 +71,12 @@ async function scaffoldProjectWithWorkflows(
     id: projectId,
     slug: `p-${projectId.slice(-8).toLowerCase()}`,
     accountId: opts.accountId,
-    repoUrl: "https://github.com/o/r",
-    defaultBranch: "main",
-    gitProvider: "github",
   });
-  if (opts.connected !== false)
-    await seedProjectGitToken(db, {
-      accountId: opts.accountId,
-      projectId,
-      plaintext: "t",
-    });
+  if (opts.attachRepository !== false) {
+    const owner = { accountId: opts.accountId, projectId };
+    await attachFixtureRepository(db, owner, DEFAULT_FIXTURE_REPOSITORY);
+    if (opts.connected !== false) await seedProjectGitToken(db, { ...owner, plaintext: "t" });
+  }
   const coordRoleId = ulid();
   await db.insert(roles).values({
     id: coordRoleId,
@@ -126,6 +148,19 @@ async function insertTask(
   },
 ): Promise<string> {
   const id = ulid();
+  const project = must(
+    (
+      await db
+        .select({ accountId: projects.accountId })
+        .from(projects)
+        .where(eq(projects.id, opts.projectId))
+    )[0],
+    "project",
+  );
+  const remote =
+    opts.kind === "collab"
+      ? null
+      : await defaultProjectRemote(db, { ...project, projectId: opts.projectId });
   const task = withTaskExecutionPolicy({
     id,
     projectId: opts.projectId,
@@ -140,7 +175,8 @@ async function insertTask(
     createdBy: opts.userId,
     goalTaskId: opts.goalTaskId ?? null,
     integrationOriginChannelKey: opts.integrationOriginChannelKey ?? null,
-    baseBranch: opts.baseBranch ?? null,
+    remoteId: remote?.id ?? null,
+    baseBranch: remote ? (opts.baseBranch ?? remote.defaultBranch) : null,
     deliveryCode: opts.kind === "collab" ? "not_required" : "required",
     resultRequirement: opts.kind === "collab" ? "optional" : "required",
   }) satisfies typeof tasks.$inferInsert;
@@ -173,6 +209,16 @@ async function setup(email: string, handle: string) {
   return { headers, organizationId, userId };
 }
 
+type Caller = ReturnType<typeof appRouter.createCaller>;
+
+async function setKind(caller: Caller, input: Parameters<Caller["task"]["setTaskKind"]>[0]) {
+  const { cardChangeSeq } = await caller.task.repositorySetup({
+    projectId: input.projectId,
+    taskId: input.taskId,
+  });
+  return caller.task.setTaskKind({ expectedCardChangeSeq: cardChangeSeq, ...input });
+}
+
 const CHILD_CFG = { type: "claude" as const, model: "opus" };
 
 describe("task.setTaskKind", () => {
@@ -198,7 +244,8 @@ describe("task.setTaskKind", () => {
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
 
-      const updated = await caller.task.setTaskKind({ projectId, taskId, kind: "goal" });
+      const updated = await setKind(caller, { projectId, taskId, kind: "goal" });
+      expect(updated).not.toHaveProperty("remoteId");
       expect(updated.kind).toBe("goal");
       // First goal workflow by (position asc) is goalWorkflowIds[0].
       expect(updated.workflowId).toBe(goalWorkflowIds[0]);
@@ -232,7 +279,7 @@ describe("task.setTaskKind", () => {
 
       // A regular workflow cannot back a goal.
       await expect(
-        caller.task.setTaskKind({
+        setKind(caller, {
           projectId,
           taskId,
           kind: "goal",
@@ -241,7 +288,7 @@ describe("task.setTaskKind", () => {
       ).rejects.toMatchObject({ code: "BAD_REQUEST" });
       // Another project's goal workflow is refused too.
       await expect(
-        caller.task.setTaskKind({
+        setKind(caller, {
           projectId,
           taskId,
           kind: "goal",
@@ -251,7 +298,7 @@ describe("task.setTaskKind", () => {
       expect((await loadTask(db, taskId)).kind).toBe("regular");
 
       const second = must(goalWorkflowIds[1], "second goal wf");
-      const updated = await caller.task.setTaskKind({
+      const updated = await setKind(caller, {
         projectId,
         taskId,
         kind: "goal",
@@ -291,7 +338,7 @@ describe("task.setTaskKind", () => {
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
 
-      const updated = await caller.task.setTaskKind({ projectId, taskId, kind: "regular" });
+      const updated = await setKind(caller, { projectId, taskId, kind: "regular" });
       expect(updated.kind).toBe("regular");
       expect(updated.workflowId).toBe(regularWorkflowIds[0]);
       // goal↔regular keeps the child policy; only collab transitions reset it.
@@ -329,7 +376,7 @@ describe("task.setTaskKind", () => {
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
 
-      const updated = await caller.task.setTaskKind({ projectId, taskId, kind: "regular" });
+      const updated = await setKind(caller, { projectId, taskId, kind: "regular" });
       expect(updated.kind).toBe("regular");
       expect(updated.workflowId).toBe(standard);
     } finally {
@@ -364,9 +411,9 @@ describe("task.setTaskKind", () => {
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
 
-      await expect(
-        caller.task.setTaskKind({ projectId, taskId, kind: "goal" }),
-      ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+      await expect(setKind(caller, { projectId, taskId, kind: "goal" })).rejects.toMatchObject({
+        code: "BAD_REQUEST",
+      });
 
       const row = await loadTask(db, taskId);
       expect(row.kind).toBe("regular");
@@ -397,7 +444,7 @@ describe("task.setTaskKind", () => {
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
 
-      const updated = await caller.task.setTaskKind({ projectId, taskId, kind: "goal" });
+      const updated = await setKind(caller, { projectId, taskId, kind: "goal" });
       expect(updated.kind).toBe("goal");
       expect(updated.workflowId).toBeNull();
 
@@ -431,9 +478,9 @@ describe("task.setTaskKind", () => {
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
 
-      await expect(
-        caller.task.setTaskKind({ projectId, taskId, kind: "goal" }),
-      ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+      await expect(setKind(caller, { projectId, taskId, kind: "goal" })).rejects.toMatchObject({
+        code: "BAD_REQUEST",
+      });
 
       // Unchanged.
       const row = await loadTask(db, taskId);
@@ -464,7 +511,7 @@ describe("task.setTaskKind", () => {
       const ctx = await createTRPCContext(headers);
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
-      await caller.task.setTaskKind({
+      await setKind(caller, {
         projectId,
         taskId,
         kind: "collab",
@@ -476,7 +523,7 @@ describe("task.setTaskKind", () => {
         planApproval: true,
       });
 
-      await caller.task.setTaskKind({
+      await setKind(caller, {
         projectId,
         taskId,
         kind: "collab",
@@ -527,7 +574,7 @@ describe("task.setTaskKind", () => {
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
 
-      await caller.task.setTaskKind({ projectId, taskId, kind: "collab", workflowId: collabWf });
+      await setKind(caller, { projectId, taskId, kind: "collab", workflowId: collabWf });
       let row = await loadTask(db, taskId);
       // Entering collab starts a clean child policy; plain role keys stay.
       expect(row).toMatchObject({
@@ -557,7 +604,7 @@ describe("task.setTaskKind", () => {
       });
 
       // Chat → Goal in one write: the explicit Code product converts it.
-      await caller.task.setTaskKind({
+      await setKind(caller, {
         projectId,
         taskId,
         kind: "goal",
@@ -579,10 +626,10 @@ describe("task.setTaskKind", () => {
         planApproval: true,
       });
 
-      await caller.task.setTaskKind({ projectId, taskId, kind: "collab", workflowId: collabWf });
+      await setKind(caller, { projectId, taskId, kind: "collab", workflowId: collabWf });
       expect((await loadTask(db, taskId)).kind).toBe("collab");
 
-      await caller.task.setTaskKind({
+      await setKind(caller, {
         projectId,
         taskId,
         kind: "regular",
@@ -600,7 +647,7 @@ describe("task.setTaskKind", () => {
       expect(row.executionPolicy.retention).toBe("standard");
 
       // A same-kind product change goes through the same write.
-      await caller.task.setTaskKind({
+      await setKind(caller, {
         projectId,
         taskId,
         kind: "regular",
@@ -636,11 +683,11 @@ describe("task.setTaskKind", () => {
       const caller = appRouter.createCaller(ctx);
       const before = await loadTask(db, taskId);
 
+      await expect(setKind(caller, { projectId, taskId, kind: "collab" })).rejects.toMatchObject({
+        code: "BAD_REQUEST",
+      });
       await expect(
-        caller.task.setTaskKind({ projectId, taskId, kind: "collab" }),
-      ).rejects.toMatchObject({ code: "BAD_REQUEST" });
-      await expect(
-        caller.task.setTaskKind({
+        setKind(caller, {
           projectId,
           taskId,
           kind: "collab",
@@ -649,7 +696,7 @@ describe("task.setTaskKind", () => {
         }),
       ).rejects.toMatchObject({ code: "BAD_REQUEST" });
       await expect(
-        caller.task.setTaskKind({
+        setKind(caller, {
           projectId,
           taskId,
           kind: "goal",
@@ -658,7 +705,7 @@ describe("task.setTaskKind", () => {
         }),
       ).rejects.toMatchObject({ code: "BAD_REQUEST" });
       await expect(
-        caller.task.setTaskKind({ projectId, taskId, kind: "collab", workflowId: regularWf }),
+        setKind(caller, { projectId, taskId, kind: "collab", workflowId: regularWf }),
       ).rejects.toMatchObject({ code: "BAD_REQUEST" });
       expect(await loadTask(db, taskId)).toEqual(before);
 
@@ -683,7 +730,7 @@ describe("task.setTaskKind", () => {
       });
       for (const id of [child, provider]) {
         await expect(
-          caller.task.setTaskKind({ projectId, taskId: id, kind: "collab", workflowId: collabWf }),
+          setKind(caller, { projectId, taskId: id, kind: "collab", workflowId: collabWf }),
         ).rejects.toMatchObject({ code: "BAD_REQUEST" });
         expect((await loadTask(db, id)).kind).toBe("regular");
       }
@@ -718,7 +765,7 @@ describe("task.setTaskKind", () => {
         kind: "collab",
       });
       await expect(
-        caller.task.setTaskKind({
+        setKind(caller, {
           projectId,
           taskId: chat,
           kind: "goal",
@@ -732,7 +779,7 @@ describe("task.setTaskKind", () => {
         deliveryCode: "not_required",
       });
       // Other is reachable without a connection.
-      await caller.task.setTaskKind({
+      await setKind(caller, {
         projectId,
         taskId: chat,
         kind: "regular",
@@ -743,7 +790,7 @@ describe("task.setTaskKind", () => {
 
       // An existing Code draft may still change workflow.
       const code = await insertTask(db, { projectId, userId, workflowId: regularWf });
-      await caller.task.setTaskKind({
+      await setKind(caller, {
         projectId,
         taskId: code,
         kind: "goal",
@@ -799,6 +846,347 @@ describe("task.setTaskKind", () => {
       const row = await loadTask(db, taskId);
       expect(row.kind).toBe("regular");
     } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
+
+async function editorFixture(db: TestDb) {
+  const {
+    headers,
+    organizationId: accountId,
+    userId,
+  } = await setup("editor@example.com", "editor");
+  const { projectId, regularWorkflowIds } = await scaffoldProjectWithWorkflows(db, {
+    accountId,
+    connected: false,
+    attachRepository: false,
+  });
+  const owner = { accountId, projectId };
+  const attach = (name: string, forgeRepoId: string) =>
+    db.transaction((tx) =>
+      insertProjectRemote(tx, {
+        ...owner,
+        name,
+        forgeRepoId,
+        state: "attached",
+        origin: "https://github.com",
+        repoUrl: `https://github.com/org/${name}`,
+        gitProvider: "github",
+        defaultBranch: "main",
+      }),
+    );
+  const a = await attach("origin", "17");
+  const taskId = await insertTask(db, {
+    projectId,
+    userId,
+    workflowId: must(regularWorkflowIds[0], "workflow"),
+  });
+  const ctx = await createTRPCContext(headers);
+  ctx.db = db;
+  const caller = appRouter.createCaller(ctx);
+  const input = { projectId, taskId };
+  const read = () => caller.task.repositorySetup(input);
+  const rules = vi.fn().mockResolvedValue({ requiresSignedCommits: null });
+  const check = vi.fn().mockResolvedValue({ exists: true });
+  const provider = vi.spyOn(remoteGit, "createRemoteProvider").mockImplementation((_, ref) =>
+    Promise.resolve({
+      branchRules: rules,
+      checkBranch: check,
+      listFiles: ({ ref: branch }: { ref: string }) =>
+        Promise.resolve({
+          truncated: false,
+          files: [
+            { path: `${ref.remoteId === a.id ? "one" : "two"}/${branch}/readme.md`, type: "blob" },
+          ],
+        }),
+    } as never),
+  );
+  return { owner, a, attach, input, caller, read, provider, rules, check };
+}
+
+describe("task repository editor", () => {
+  it("isolates saved and draft trees and branch checks across changes of remote, default and Type", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { owner, a, attach, input, caller, read, provider, rules, check } =
+        await editorFixture(db);
+      const { projectId, taskId } = input;
+      const initial = await read();
+      expect(initial.remotes).toEqual([
+        {
+          id: a.id,
+          name: "origin",
+          isDefault: true,
+          defaultBranch: "main",
+          ready: false,
+          problem: "No eligible credential. Check repository coverage in Integrations.",
+          webUrl: "https://github.com/org/origin",
+        },
+      ]);
+      expect(
+        await caller.project.checkBranchExists({ projectId, branch: " release/next " }),
+      ).toMatchObject({ baseBranch: "release/next", remoteId: a.id, exists: true });
+      expect(rules).toHaveBeenCalledWith("release/next");
+      expect(check).toHaveBeenCalledWith("release/next");
+      check.mockClear();
+      const b = await attach("another", "18");
+      expect((await read()).remotes.find((r) => r.id === b.id)?.webUrl).toBe(
+        "https://github.com/org/another",
+      );
+      const scope = { taskId, expectedCardChangeSeq: initial.cardChangeSeq, remoteId: a.id };
+      const draft = { deliverable: "code" as const, remoteId: b.id };
+      const preview = { ...scope, remoteId: b.id, draft };
+      const files = async (s: typeof scope & { draft?: typeof draft }) =>
+        (await caller.project.listRepoFiles({ projectId, scope: s, ref: "main" })).files.filter(
+          (f) => f.path.includes("readme"),
+        );
+      expect(await files(scope)).toEqual([{ path: "one/main/readme.md", type: "blob" }]);
+      expect(await files(preview)).toEqual([{ path: "two/main/readme.md", type: "blob" }]);
+      expect(await files(scope)).toEqual([{ path: "one/main/readme.md", type: "blob" }]);
+      await expect(
+        caller.project.listRepoFiles({ projectId, scope, ref: "elsewhere" }),
+      ).rejects.toMatchObject({ code: "CONFLICT" });
+      await expect(files({ ...scope, remoteId: b.id })).rejects.toMatchObject({ code: "CONFLICT" });
+      const branch = "release/next";
+      const pasted = " release/next ";
+      const pending = { ...preview, draft: { ...draft, baseBranch: pasted } };
+      expect(
+        await caller.project.listRepoFiles({ projectId, scope: pending, ref: pasted }),
+      ).toMatchObject({
+        baseBranch: branch,
+        files: [{ path: "two/release/next/readme.md" }],
+      });
+      const blank = { ...preview, draft: { ...draft, baseBranch: "   " } };
+      expect(
+        await caller.project.listRepoFiles({ projectId, scope: blank, ref: "main" }),
+      ).toMatchObject({ baseBranch: "main" });
+      await expect(
+        caller.project.listRepoFiles({ projectId, scope: blank, ref: "   " }),
+      ).rejects.toMatchObject({ code: "CONFLICT" });
+      const lookup = () =>
+        caller.project.checkBranchExists({ projectId, branch: pasted, scope: pending });
+      // A scoped check refuses on a refused rules read; only the loop editor's
+      // unscoped check treats it as advisory.
+      rules.mockRejectedValueOnce(new GitProviderError("no administration permission", 403));
+      await expect(lookup()).rejects.toThrow("no administration permission");
+      expect(check).not.toHaveBeenCalled();
+      rules.mockResolvedValueOnce({ requiresSignedCommits: null });
+      check.mockResolvedValueOnce({ exists: false });
+      expect(await lookup()).toMatchObject({
+        exists: false,
+        remoteId: b.id,
+        baseBranch: branch,
+        requiresSignedCommits: null,
+      });
+      expect(provider).toHaveBeenLastCalledWith(db, { ...owner, remoteId: b.id });
+      expect(check).toHaveBeenLastCalledWith(branch);
+      rules.mockResolvedValueOnce({ requiresSignedCommits: true });
+      await expect(lookup()).rejects.toThrow(/signed commits/i);
+      expect(check).toHaveBeenCalledTimes(1);
+      check.mockRejectedValueOnce(new GitProviderError("denied", 403));
+      await expect(lookup()).rejects.toThrow("denied");
+      const save = {
+        ...input,
+        expectedCardChangeSeq: scope.expectedCardChangeSeq,
+        remoteId: b.id,
+        baseBranch: pasted,
+      };
+      await expect(caller.task.update(save)).rejects.toMatchObject({
+        code: "PRECONDITION_FAILED",
+      });
+      await seedPinnedGithubCredential(db, owner.accountId, [b]);
+      await caller.task.update(save);
+      const saved = await read();
+      expect(saved).toMatchObject({ remoteId: b.id, baseBranch: branch });
+      await expect(caller.task.update(save)).rejects.toMatchObject({ code: "CONFLICT" });
+      await expect(lookup()).rejects.toMatchObject({ code: "CONFLICT" });
+      await db.transaction((tx) => setDefaultProjectRemote(tx, b));
+      expect((await read()).remotes.find((r) => r.isDefault)?.id).toBe(b.id);
+      await db.transaction((tx) => setDefaultProjectRemote(tx, a));
+      expect((await read()).cardChangeSeq).toBe(saved.cardChangeSeq);
+      const current = { taskId, expectedCardChangeSeq: saved.cardChangeSeq, remoteId: b.id };
+      expect(await caller.project.listRepoFiles({ projectId, scope: current })).toMatchObject({
+        files: [{ path: "two/release/next/readme.md" }],
+      });
+      expect(
+        await caller.project.listRepoFiles({
+          projectId,
+          scope: { ...current, remoteId: null, draft: { deliverable: "answer" } },
+        }),
+      ).toEqual({ files: [] });
+      await caller.task.update({
+        ...input,
+        expectedCardChangeSeq: saved.cardChangeSeq,
+        deliverable: "answer",
+      });
+      const scratch = await read();
+      expect(scratch.remoteId).toBeNull();
+      expect(scratch.identity).toMatchObject({ kind: "regular", deliveryCode: "not_required" });
+      expect(await files({ ...preview, expectedCardChangeSeq: scratch.cardChangeSeq })).toEqual([
+        { path: "two/main/readme.md", type: "blob" },
+      ]);
+      await caller.task.setTaskKind({
+        ...input,
+        ...draft,
+        kind: "regular",
+        expectedCardChangeSeq: scratch.cardChangeSeq,
+      });
+      const pinned = await read();
+      expect(pinned.remoteId).toBe(b.id);
+      expect(pinned.identity).toMatchObject({ kind: "regular", deliveryCode: "required" });
+      await db.transaction((tx) => retireProjectRemote(tx, b, "retiring"));
+      expect((await read()).remotes).toEqual(initial.remotes);
+      await expect(
+        files({ ...current, expectedCardChangeSeq: pinned.cardChangeSeq }),
+      ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+      await db.transaction((tx) => retireProjectRemote(tx, b, "retired"));
+      await expect(
+        files({ ...current, expectedCardChangeSeq: pinned.cardChangeSeq }),
+      ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+      await db.transaction((tx) => retireProjectRemote(tx, a, "retiring"));
+      expect(await caller.project.listRepoFiles({ projectId })).toEqual({ files: [] });
+    } finally {
+      vi.restoreAllMocks();
+      await destroyTestDatabase(pglite);
+    }
+  });
+  it("projects each remote's browser address from its verified HTTPS endpoint", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { owner, read } = await editorFixture(db);
+      const lab = await db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          ...owner,
+          ...repositoryCoordinates("http://gl.example:80/group/sub/project.git"),
+          name: "lab",
+          forgeRepoId: "19",
+          state: "attached",
+          defaultBranch: "main",
+        }),
+      );
+      const webUrl = (await read()).remotes.find((r) => r.id === lab.id)?.webUrl;
+      expect(webUrl).toBe("https://gl.example:80/group/sub/project");
+      expect(getRepoBlobUrl({ repoUrl: webUrl, ref: "release/next", path: "src/a b.ts" })).toBe(
+        "https://gl.example:80/group/sub/project/-/blob/release%2Fnext/src/a%20b.ts",
+      );
+    } finally {
+      vi.restoreAllMocks();
+      await destroyTestDatabase(pglite);
+    }
+  });
+  it("enforces owner, project, PR and local base restrictions before provider access", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { owner, a, attach, input, caller, read, provider } = await editorFixture(db);
+      const { projectId, taskId } = input;
+      const other = await setup("viewer@example.com", "viewer");
+      const ctx = await createTRPCContext(other.headers);
+      ctx.db = db;
+      const viewer = appRouter.createCaller(ctx);
+      await expect(viewer.project.listRepoFiles({ projectId })).rejects.toMatchObject({
+        code: "NOT_FOUND",
+      });
+      await db.insert(members).values({
+        id: ulid(),
+        userId: other.userId,
+        organizationId: owner.accountId,
+        role: "member",
+        createdAt: new Date(),
+      });
+      const b = await attach("other", "22");
+      const update = (patch: Partial<typeof tasks.$inferInsert>) =>
+        db.update(tasks).set(patch).where(eq(tasks.id, taskId));
+      await update({ kind: "manager", remoteId: null, baseBranch: null });
+      const manager = await read();
+      const scope = { taskId, expectedCardChangeSeq: manager.cardChangeSeq, remoteId: a.id };
+      expect(manager).toMatchObject({ fixed: true, remoteId: a.id });
+      await expect(viewer.task.repositorySetup(input)).rejects.toMatchObject({ code: "NOT_FOUND" });
+      await expect(viewer.project.listRepoFiles({ projectId, scope })).rejects.toMatchObject({
+        code: "NOT_FOUND",
+      });
+      expect(provider).not.toHaveBeenCalled();
+      expect(await caller.project.listRepoFiles({ projectId, scope })).toMatchObject({
+        remoteId: a.id,
+      });
+      const foreign = await scaffoldProjectWithWorkflows(db, { accountId: other.organizationId });
+      await expect(
+        caller.project.listRepoFiles({ projectId: foreign.projectId }),
+      ).rejects.toMatchObject({ code: "NOT_FOUND" });
+      await expect(
+        viewer.project.listRepoFiles({ projectId: foreign.projectId, scope }),
+      ).rejects.toMatchObject({ code: "NOT_FOUND" });
+      await update({
+        kind: "regular",
+        remoteId: a.id,
+        baseBranch: "goal/local",
+        autoStartRequestedAt: new Date(),
+      });
+      const rejectDraft = async () => {
+        const expectedCardChangeSeq = (await read()).cardChangeSeq;
+        const draft = { remoteId: b.id, deliverable: "code" as const };
+        await expect(
+          caller.project.listRepoFiles({
+            projectId,
+            scope: { taskId, expectedCardChangeSeq, remoteId: b.id, draft },
+          }),
+        ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+        await expect(
+          caller.task.update({ ...input, expectedCardChangeSeq, remoteId: b.id }),
+        ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+      };
+      await rejectDraft();
+      await update({ autoStartRequestedAt: null });
+      const [role] = await db.select().from(roles).where(eq(roles.projectId, projectId));
+      await db.insert(agents).values({
+        taskId,
+        roleId: must(role, "role").id,
+        state: "unknown",
+        agentConfig: { type: "claude", model: "opus" },
+        worktreePath: "/work",
+        branchName: "local",
+        wireName: "coordinator",
+        instanceIndex: 1,
+      });
+      await rejectDraft();
+      await db.delete(agents).where(eq(agents.taskId, taskId));
+      const goalTaskId = await insertTask(db, {
+        projectId,
+        userId: other.userId,
+        workflowId: null,
+        kind: "goal",
+      });
+      await update({ goalTaskId });
+      expect(await read()).toMatchObject({ fixed: true, local: true, baseBranch: "goal/local" });
+      expect(await caller.project.listRepoFiles({ projectId, scope })).toEqual({ files: [] });
+      await rejectDraft();
+      expect(provider).toHaveBeenCalledTimes(1);
+      await updateTaskPolicy(db, taskId, {
+        deliveryCode: "not_required",
+        resultRequirement: "optional",
+      });
+      await update({
+        goalTaskId: null,
+        remoteId: a.id,
+        baseBranch: "release/pr",
+        codeTarget: taskCodeTargetSchema.parse({
+          kind: "trigger_pr_head",
+          repository: { provider: "github", repoUrl: a.repoUrl, forgeRepoId: a.forgeRepoId },
+          branch: "feature",
+          baseBranch: "release/pr",
+          initialHeadSha: "a".repeat(40),
+        }),
+      });
+      await rejectDraft();
+      const pr = await read();
+      expect(
+        await caller.project.listRepoFiles({
+          projectId,
+          scope: { ...scope, expectedCardChangeSeq: pr.cardChangeSeq },
+        }),
+      ).toMatchObject({ remoteId: a.id, baseBranch: "release/pr" });
+    } finally {
+      vi.restoreAllMocks();
       await destroyTestDatabase(pglite);
     }
   });

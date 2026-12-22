@@ -17,7 +17,8 @@ import {
   pendingAgentInputs,
   artifacts,
   events,
-  projects,
+  projectGitRemotes,
+  resultAttemptPublications,
   resultAttempts,
   resultItems,
   runtimes,
@@ -27,12 +28,12 @@ import {
 import { maybeFireCiFailureUnfixedNudge } from "@/server/engine/ci-failure-unfixed-nudge";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import {
-  connectForgeAutomation,
-  getForgeAutomationStatus,
+  connectRemoteForgeAutomation,
+  getRemoteForgeAutomationStatus,
 } from "@/server/integrations/forge/automation";
 import { forgeAutomationChoices } from "../helpers/forge-routing";
-import { seedProjectGitToken } from "../helpers/secrets";
-import { scaffoldTask } from "../helpers/fixtures";
+import { seedProjectGitToken, seedTestGitPat } from "../helpers/secrets";
+import { attachFixtureRepository, scaffoldTask } from "../helpers/fixtures";
 import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import {
@@ -40,7 +41,7 @@ import {
   TEST_SPAWN_INCARNATION_ID,
   TEST_STREAM_EPOCH,
 } from "../helpers/runtime-signal";
-import { ensureDeliverableReviewFixture } from "../helpers/task-review-state";
+import { ensureDeliverableReviewFixture, seedVerifiedCi } from "../helpers/task-review-state";
 import {
   createPostgresTestEnv,
   describePostgres,
@@ -52,11 +53,52 @@ import type { AppDb } from "@/server/db/client";
 vi.mock("@/server/runtime/connection", { spy: true });
 vi.mock("@/server/runtime/commands", { spy: true });
 
+const HEAD = "a".repeat(40);
+const PR_URL = "https://github.com/o/r/pull/7";
+interface Ref {
+  projectId: string;
+  accountId: string;
+  remoteId: string;
+}
+
+async function activate(
+  db: AppDb,
+  ref: Ref,
+  userId: string,
+  choices: Awaited<ReturnType<typeof forgeAutomationChoices>>,
+) {
+  const { status } = await getRemoteForgeAutomationStatus(db, ref, userId);
+  if (!status.authorityVersion) throw new Error("Missing exact automation authority");
+  await connectRemoteForgeAutomation(
+    db,
+    {
+      ...ref,
+      ...choices,
+      expectedEpoch: status.epoch,
+      expectedAuthorityVersion: status.authorityVersion,
+    },
+    userId,
+  );
+}
+
 /** An idle coordinator whose submitted attempt is under review with red CI. */
 async function seedReviewWithRedCi(db: AppDb, separateRunAs = false) {
-  const fixture = await scaffoldTask(db, { withWorker: false, coordinatorState: "idle" });
-  await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, fixture.projectId));
-  await seedProjectGitToken(db, { accountId: fixture.accountId, projectId: fixture.projectId });
+  const fixture = await scaffoldTask(db, {
+    withWorker: false,
+    coordinatorState: "idle",
+    repository: { repoUrl: "https://github.com/o/r", forgeRepoId: "7", defaultBranch: "main" },
+  });
+  const [task] = await db
+    .select({ remoteId: tasks.remoteId })
+    .from(tasks)
+    .where(eq(tasks.id, fixture.taskId));
+  if (!task?.remoteId) throw new Error("Missing repository");
+  const ref = {
+    accountId: fixture.accountId,
+    projectId: fixture.projectId,
+    remoteId: task.remoteId,
+  };
+  await seedProjectGitToken(db, ref);
   const choices = await forgeAutomationChoices(db, fixture);
   const runAsMemberId = ulid();
   if (separateRunAs) {
@@ -74,28 +116,18 @@ async function seedReviewWithRedCi(db: AppDb, separateRunAs = false) {
       createdAt: new Date(),
     });
   }
-  const [repository] = await db.select().from(projects).where(eq(projects.id, fixture.projectId));
-  if (!repository?.repoUrl) throw new Error("Missing repository");
-  await connectForgeAutomation(
-    db,
-    {
-      projectId: fixture.projectId,
-      connectionKey: `pat:${fixture.projectId}`,
-      host: new URL(repository.repoUrl).host,
-      repositoryId: "7",
-      ...choices,
-    },
-    fixture.userId,
-  );
+  await activate(db, ref, fixture.userId, choices);
   const runtime = await createTestRuntime(db, { accountId: fixture.accountId });
   await db
     .update(runtimes)
     .set({
       status: "connected",
       activeConnectionId: TEST_CONNECTION_ID,
-      activeConnectionSeq: 0,
+      activeConnectionSeq: 1,
+      connectionLeaseAt: new Date(),
     })
     .where(eq(runtimes.id, runtime.runtimeId));
+  connection.markRuntimeReady(runtime.runtimeId, TEST_CONNECTION_ID, 1);
   await setRuntimeStateStream(db, runtime.runtimeId, { epoch: TEST_STREAM_EPOCH });
   await db.update(tasks).set({ runtimeId: runtime.runtimeId }).where(eq(tasks.id, fixture.taskId));
   await db
@@ -118,6 +150,7 @@ async function seedReviewWithRedCi(db: AppDb, separateRunAs = false) {
   await ensureDeliverableReviewFixture(db, fixture.taskId);
   const resultId = ulid();
   const attemptId = ulid();
+  const primaryItemId = ulid();
   await db.insert(taskResults).values({
     id: resultId,
     projectId: fixture.projectId,
@@ -141,7 +174,7 @@ async function seedReviewWithRedCi(db: AppDb, separateRunAs = false) {
     state: "submitted",
   });
   await db.insert(resultItems).values({
-    id: ulid(),
+    id: primaryItemId,
     projectId: fixture.projectId,
     attemptId,
     position: 0,
@@ -151,26 +184,64 @@ async function seedReviewWithRedCi(db: AppDb, separateRunAs = false) {
     displayMetadata: {},
     snapshotSourceTaskId: fixture.taskId,
     snapshotBranch: "feature",
-    snapshotHeadSha: "f00d",
+    snapshotHeadSha: HEAD,
+    snapshotProvider: "github",
   });
   await db
     .update(taskResults)
     .set({ currentAttemptId: attemptId })
     .where(eq(taskResults.id, resultId));
+  await db.insert(resultAttemptPublications).values({
+    id: ulid(),
+    resultId,
+    attemptId,
+    primaryItemId,
+    projectId: fixture.projectId,
+    taskId: fixture.taskId,
+    provider: "github",
+    providerPullRequestId: "501",
+    providerPullRequestNumber: 7,
+    providerPullRequestUrl: PR_URL,
+    baseBranch: "main",
+    headBranch: "feature",
+    submittedHeadSha: HEAD,
+    publicationCommandId: ulid(),
+  });
   await db.insert(artifacts).values({
     seq: 1,
     id: ulid(),
     taskId: fixture.taskId,
+    projectId: fixture.projectId,
     agentId: fixture.coordinator.id,
     type: "pr",
     title: "PR 7",
-    refData: { headSha: "f00d", ci_test_app: "failure" },
+    refData: await seedVerifiedCi(db, fixture.taskId, {
+      headSha: HEAD,
+      headBranch: "feature",
+      providerId: "501",
+      providerTargetBranch: "main",
+      ci_test_app: "failure",
+    }),
     prNumber: 7,
-    prUrl: "https://example.test/pr/7",
+    prUrl: PR_URL,
+  });
+  await db.insert(events).values({
+    id: ulid(),
+    taskId: fixture.taskId,
+    agentId: fixture.coordinator.id,
+    eventType: "WebhookCheckCompleted",
+    source: "system",
+    payload: {
+      type: "WebhookCheckCompleted",
+      prNumber: 7,
+      headSha: HEAD,
+      succeeded: [],
+      failed: ["test-app"],
+    },
   });
   const [coordinator] = await db.select().from(agents).where(eq(agents.id, fixture.coordinator.id));
   if (!coordinator) throw new Error("missing coordinator");
-  return { ...fixture, coordinator, choices, runAsMemberId, repository };
+  return { ...fixture, coordinator, choices, runAsMemberId, ref };
 }
 
 beforeEach(() => {
@@ -199,30 +270,33 @@ describePostgres("unfixed-CI reminder receipt", () => {
 
   it("rejects a retained CI seed when activation belongs to another repository", async () => {
     const f = await seedReviewWithRedCi(seeder.db);
-    await seeder.db
-      .update(projects)
-      .set({ repoUrl: "https://github.com/acme/second", forgeRepoId: "8" })
-      .where(eq(projects.id, f.projectId));
-    await seedProjectGitToken(seeder.db, { accountId: f.accountId, projectId: f.projectId });
-    await connectForgeAutomation(
-      seeder.db,
-      {
-        projectId: f.projectId,
-        connectionKey: `pat:${f.projectId}`,
-        host: "github.com",
-        repositoryId: "8",
-        ...f.choices,
-      },
-      f.userId,
-    );
-    await seeder.db
-      .update(projects)
-      .set({ repoUrl: f.repository.repoUrl, forgeRepoId: "7" })
-      .where(eq(projects.id, f.projectId));
-    await seedProjectGitToken(seeder.db, { accountId: f.accountId, projectId: f.projectId });
-    expect(await getForgeAutomationStatus(seeder.db, f.projectId)).toMatchObject({
-      state: "stale",
+    const sibling = await attachFixtureRepository(seeder.db, f.ref, {
+      name: "sibling",
+      repoUrl: "https://github.com/acme/second",
+      forgeRepoId: "8",
     });
+    const siblingRef = { ...f.ref, remoteId: sibling.id };
+    await seedTestGitPat(seeder.db, {
+      accountId: f.accountId,
+      gitProvider: sibling.gitProvider,
+      origin: sibling.origin,
+      plaintext: "fixture-sibling-pat",
+      projectIds: [f.projectId],
+      repositories: [sibling],
+    });
+    await activate(seeder.db, siblingRef, f.userId, f.choices);
+    const [setup] = await seeder.db
+      .select({ choices: projectGitRemotes.forgeAutomation })
+      .from(projectGitRemotes)
+      .where(eq(projectGitRemotes.id, sibling.id));
+    if (!setup?.choices) throw new Error("Missing sibling activation");
+    await seeder.db
+      .update(projectGitRemotes)
+      .set({ forgeAutomation: setup.choices })
+      .where(eq(projectGitRemotes.id, f.ref.remoteId));
+    expect((await getRemoteForgeAutomationStatus(seeder.db, f.ref, f.userId)).status.state).toBe(
+      "suspended",
+    );
     vi.mocked(sendRuntimeCommand).mockClear();
     expect(await maybeFireCiFailureUnfixedNudge(first.db, f.taskId, f.coordinator)).toBe(false);
     expect(
@@ -234,26 +308,18 @@ describePostgres("unfixed-CI reminder receipt", () => {
     expect(
       vi.mocked(sendRuntimeCommand).mock.calls.filter((c) => c[1].type === "SendInput"),
     ).toEqual([]);
-    await connectForgeAutomation(
-      seeder.db,
-      {
-        projectId: f.projectId,
-        connectionKey: `pat:${f.projectId}`,
-        host: "github.com",
-        repositoryId: "7",
-        ...f.choices,
-      },
-      f.userId,
-    );
+    await activate(seeder.db, f.ref, f.userId, f.choices);
     expect(await maybeFireCiFailureUnfixedNudge(first.db, f.taskId, f.coordinator)).toBe(true);
   });
 
   it("rejects a departed live CI Run-as even when the task creator is eligible", async () => {
     const f = await seedReviewWithRedCi(seeder.db, true);
     await seeder.db.delete(members).where(eq(members.id, f.runAsMemberId));
-    expect(await getForgeAutomationStatus(seeder.db, f.projectId)).toMatchObject({
-      state: "invalid",
-    });
+    expect((await getRemoteForgeAutomationStatus(seeder.db, f.ref, f.userId)).status).toMatchObject(
+      {
+        state: "invalid",
+      },
+    );
     expect(await seeder.db.select().from(members).where(eq(members.userId, f.userId))).toHaveLength(
       1,
     );

@@ -13,6 +13,7 @@ import {
   accountSubdomainsRollback,
   accountSubdomainsScenario,
 } from "./account-subdomains";
+import { remoteScenario, cutoverCase } from "./remote-scenarios";
 
 /**
  * Single source of truth for "which server does this e2e run own?".
@@ -417,7 +418,10 @@ export function serverKey(appRoot: string = resolveAppRoot()): string {
     : accountSubdomainsScenario()
       ? "#account-subdomains"
       : "";
-  return `${appRoot}#${e2eDbMode()}#${slackOriginScenario()}${tenant}${realGit}`;
+  const scenario = remoteScenario();
+  const variant = scenario === "cutover" ? `#${cutoverCase()}` : "";
+  const remote = scenario === null ? "" : `#remote-${scenario}${variant}`;
+  return `${appRoot}#${e2eDbMode()}#${slackOriginScenario()}${tenant}${remote}${realGit}`;
 }
 
 /** Stable CA storage for the server identified by `key`. */

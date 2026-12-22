@@ -3,8 +3,14 @@ import { z } from "zod";
 import { jsonValueSchema, type JsonValue } from "@/lib/json-value";
 import { forgeOAuthEndpoints } from "@/server/auth/forge-oauth-endpoints";
 import type { GithubAppCoverageEntry } from "@/server/db/json-types";
-import { publicFetch } from "@/server/network/public-fetch";
-import { getForgeTokenMinter, type ForgeTokenMinter } from "../forge-token-minter";
+import { publicFetch, fencedSend, type SendFence } from "@/server/network/public-fetch";
+import {
+  fencedGithubAppFetch,
+  getForgeTokenMinter,
+  type ForgeTokenMinter,
+} from "../forge-token-minter";
+import { repositoryCoordinates } from "../repo-url";
+import type { RepositoryObservation } from "@/server/runtime/protocol";
 import { GithubAppApiError, githubAppFetchOptions, parseNextLink, type FetchImpl } from "./client";
 
 /** The only permission a repository-list token carries. */
@@ -34,8 +40,25 @@ export class GithubOperationFailedError extends Error {
   }
 }
 
+export class GithubPartialRepositoryListError extends GithubOperationFailedError {
+  readonly #repositoryObservations: readonly RepositoryObservation[];
+
+  constructor(
+    failure: GithubOperationFailedError,
+    repositoryObservations: readonly RepositoryObservation[],
+  ) {
+    super(failure.operation, failure.reason, failure.status);
+    this.#repositoryObservations = repositoryObservations;
+  }
+
+  get repositoryObservations() {
+    return this.#repositoryObservations;
+  }
+}
+
 export interface GithubInstallationsDeps {
   minter?: ForgeTokenMinter;
+  fence?: SendFence;
   /** User- and installation-token requests. Defaults to `publicFetch` with forge limits. */
   fetch?: FetchImpl;
   apiOrigin?: string;
@@ -64,6 +87,7 @@ async function paginate<T>(input: {
   deps: GithubInstallationsDeps;
   signal: AbortSignal;
   onUnauthorized?: () => Error;
+  observePage?: (page: readonly T[]) => void;
 }): Promise<T[]> {
   const origin = apiOrigin(input.deps);
   const fetchImpl = input.deps.fetch ?? defaultFetch;
@@ -74,7 +98,8 @@ async function paginate<T>(input: {
     let response: Response;
     let text: string;
     try {
-      response = await fetchImpl(url, {
+      const endpoint: string = url;
+      const init: RequestInit = {
         method: "GET",
         headers: {
           accept: "application/vnd.github+json",
@@ -83,7 +108,12 @@ async function paginate<T>(input: {
         },
         signal: input.signal,
         redirect: "error",
-      });
+      };
+      const { fence } = input.deps;
+      if (!fence) response = await fetchImpl(endpoint, init);
+      else if (input.deps.fetch)
+        response = await fencedSend(fence, () => fetchImpl(endpoint, init));
+      else response = await fencedGithubAppFetch(endpoint, init, fence);
       text = await response.text();
     } catch {
       throw new GithubOperationFailedError(
@@ -96,7 +126,9 @@ async function paginate<T>(input: {
       throw new GithubOperationFailedError(input.operation, "http", response.status);
     }
     try {
-      items.push(...input.parsePage(jsonValueSchema.parse(JSON.parse(text))));
+      const page = input.parsePage(jsonValueSchema.parse(JSON.parse(text)));
+      items.push(...page);
+      input.observePage?.(page);
     } catch {
       throw new GithubOperationFailedError(input.operation, "invalid_response");
     }
@@ -153,7 +185,11 @@ export async function listUserInstallationIds(
 export async function getGithubInstallation(installationId: number, deps: GithubInstallationsDeps) {
   const signal = deps.signal ?? githubOperationSignal();
   try {
-    return await (deps.minter ?? getForgeTokenMinter()).getInstallation(installationId, signal);
+    return await (deps.minter ?? getForgeTokenMinter()).getInstallation(
+      installationId,
+      signal,
+      deps.fence,
+    );
   } catch (error) {
     if (error instanceof GithubAppApiError) {
       throw new GithubOperationFailedError("installation lookup", "http", error.status);
@@ -175,13 +211,27 @@ const repositoriesPageSchema = z.object({
   ),
 });
 
+function exactRepositoryObservation(repo: { id: number; full_name: string }) {
+  // A full name is a slug, not an arbitrary URL or a clone spelling.
+  if (!Number.isSafeInteger(repo.id) || !/^[\w.-]+\/[\w.-]+$/.test(repo.full_name)) return null;
+  try {
+    const url = `https://github.com/${repo.full_name}`;
+    const checked = repositoryCoordinates(url);
+    if (checked.repoUrl !== url) return null;
+    return { gitProvider: "github", repoUrl: url, repoId: String(repo.id) } as const;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The installation's complete repository list. This is the only place a token
  * for repository listing is minted, and it carries `COVERAGE_TOKEN_PERMISSIONS` only.
  */
 async function listInstallationRepositoryObjects(
   installationId: number,
-  deps: GithubInstallationsDeps = {},
+  deps: GithubInstallationsDeps,
+  observations: RepositoryObservation[],
 ) {
   const signal = deps.signal ?? githubOperationSignal();
   let token: string;
@@ -189,7 +239,10 @@ async function listInstallationRepositoryObjects(
     token = (
       await (deps.minter ?? getForgeTokenMinter()).mintInstallationToken(
         installationId,
-        { permissions: COVERAGE_TOKEN_PERMISSIONS },
+        {
+          permissions: COVERAGE_TOKEN_PERMISSIONS,
+          ...(deps.fence ? { mintFence: deps.fence, fresh: true } : {}),
+        },
         signal,
       )
     ).token;
@@ -200,15 +253,35 @@ async function listInstallationRepositoryObjects(
       error instanceof GithubAppApiError ? error.status : null,
     );
   }
-  const repositories = await paginate({
-    operation: "installation repositories",
-    token,
-    firstPath: "/installation/repositories?per_page=100",
-    parsePage: (json) => repositoriesPageSchema.parse(json).repositories,
-    deps,
-    signal,
-  });
-  return repositories;
+  try {
+    return await paginate({
+      operation: "installation repositories",
+      token,
+      firstPath: "/installation/repositories?per_page=100",
+      parsePage: (json) => {
+        return repositoriesPageSchema.parse(json).repositories;
+      },
+      observePage: (page) => {
+        for (const repo of page) {
+          const observation = exactRepositoryObservation(repo);
+          if (observation) observations.push(observation);
+        }
+      },
+      deps,
+      signal,
+    });
+  } catch (error) {
+    if (!observations.length) throw error;
+    throw new GithubPartialRepositoryListError(
+      error instanceof GithubOperationFailedError
+        ? error
+        : new GithubOperationFailedError(
+            "installation repositories",
+            signal.aborted ? "deadline" : "request_failed",
+          ),
+      observations,
+    );
+  }
 }
 
 /** Deduplicated by repoId and sorted by fullName. */
@@ -227,9 +300,10 @@ export function normalizeCoverage(
 export async function listInstallationRepositories(
   installationId: number,
   deps: GithubInstallationsDeps = {},
+  observations: RepositoryObservation[] = [],
 ): Promise<GithubAppCoverageEntry[]> {
   return normalizeCoverage(
-    (await listInstallationRepositoryObjects(installationId, deps)).map((repo) => ({
+    (await listInstallationRepositoryObjects(installationId, deps, observations)).map((repo) => ({
       repoId: String(repo.id),
       fullName: repo.full_name,
     })),

@@ -1,8 +1,9 @@
-import { createPrivateKey } from "node:crypto";
+import { createHash, createPrivateKey } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { decryptGithubAppSecret } from "@/server/app-secrets";
 import { githubAppSettingSchema, type GithubAppSettingValue } from "@/server/db/json-types";
 import { instanceSettings } from "@/server/db/schema";
+import type { Tx } from "@/server/task-state/tx";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 
 /**
@@ -95,13 +96,48 @@ export function assertGithubAppEnv(): void {
   readGithubAppEnv();
 }
 
-export async function readStoredGithubApp(db: AppDbOrTx): Promise<GithubAppSettingValue | null> {
-  const [row] = await db
+export async function readStoredGithubApp(
+  db: AppDbOrTx,
+  lock = false,
+): Promise<GithubAppSettingValue | null> {
+  const query = db
     .select({ value: instanceSettings.value })
     .from(instanceSettings)
     .where(eq(instanceSettings.key, "github_app"))
     .limit(1);
+  const [row] = await (lock ? query.for("share") : query);
   return row ? githubAppSettingSchema.parse(row.value) : null;
+}
+
+const issuerGeneration = (identity: readonly [GithubAppCredentials["source"], number, string]) =>
+  createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+
+/** In-memory identity of the installation-token issuer; never expose or store it. */
+async function githubAppCredentialGeneration(
+  db: AppDbOrTx,
+  lock: boolean,
+  options: { noWait?: true } = {},
+) {
+  const env = readGithubAppEnv();
+  if (env) return issuerGeneration(["env", env.appId, env.privateKey]);
+  const query = db
+    .select({ value: instanceSettings.value })
+    .from(instanceSettings)
+    .where(eq(instanceSettings.key, "github_app"))
+    .limit(1);
+  const [row] = await (lock
+    ? query.for("share", options.noWait ? { noWait: true } : undefined)
+    : query);
+  const app = row ? githubAppSettingSchema.parse(row.value) : null;
+  return app ? issuerGeneration(["db", app.appId, app.privateKeyCiphertext]) : null;
+}
+
+export function readGithubAppCredentialGeneration(db: AppDbOrTx) {
+  return githubAppCredentialGeneration(db, false);
+}
+
+export function lockGithubAppCredentialGeneration(tx: Tx, options: { noWait?: true } = {}) {
+  return githubAppCredentialGeneration(tx, true, options);
 }
 
 /** Env override wins over the stored App. Null when neither exists. */
@@ -111,7 +147,24 @@ export async function loadGithubAppCredentials(
   const fromEnv = readGithubAppEnv();
   if (fromEnv) return fromEnv;
   const stored = await readStoredGithubApp(db);
-  if (!stored) return null;
+  return stored ? storedCredentials(stored) : null;
+}
+
+// Read the token issuer generation and webhook key from a single snapshot.
+// Neither the key nor its issuer witness leaves the request.
+export async function readWebhookSigner(db: AppDbOrTx, lock = false) {
+  const env = readGithubAppEnv();
+  if (env) return { ...env, generation: issuerGeneration(["env", env.appId, env.privateKey]) };
+  const stored = await readStoredGithubApp(db, lock);
+  return (
+    stored && {
+      ...storedCredentials(stored),
+      generation: issuerGeneration(["db", stored.appId, stored.privateKeyCiphertext]),
+    }
+  );
+}
+
+function storedCredentials(stored: GithubAppSettingValue): GithubAppCredentials {
   return {
     source: "db",
     appId: stored.appId,

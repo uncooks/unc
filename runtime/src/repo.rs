@@ -1,9 +1,26 @@
 //! Bare-clone management for git repositories.
 //!
-//! Each repo URL is normalised to a folder name (e.g. `github.com-owner-repo.git`)
-//! inside the runtime's `--repos-dir`. Clones are created lazily on first
-//! `SpawnAgent` and reused on subsequent spawns. A per-URL mutex serialises
-//! clone/fetch/push operations to avoid races.
+//! Repository stores use an opaque physical bucket bound to a verified forge
+//! owner. Transport uses the exact verified URL, not the bucket's spelling.
+
+mod endpoint;
+mod ssh_host_pins;
+mod store;
+
+pub use ssh_host_pins::SshHostPins;
+
+pub use endpoint::{effective_git_endpoint, RepoBinding, RepoOwner};
+
+/// Identity of a KEEP entry; it does not authorize network access or writes.
+pub(crate) fn prune_endpoint_key(url: &str) -> std::io::Result<String> {
+    endpoint::endpoint_key(&effective_git_endpoint(url)?)
+}
+
+pub(crate) use store::assigned_tip;
+pub use store::{
+    LegacyPreflightResult, PartialUnlinkProof, RepoLayout, RepoStore, ResolvedRepo,
+    StoreOwnerMarker,
+};
 
 use crate::safe_remove::PassPinnedRoots;
 use crate::timing::{DeadlineCommand, LOCAL_GIT_TIMEOUT};
@@ -245,32 +262,6 @@ pub fn repo_identity(url: &str) -> String {
     s
 }
 
-/// Strip credentials from a repo URL, returning a clean `https://` URL.
-///
-/// Used to persist a token-free URL in the bare clone config so that
-/// worktrees (which inherit the config) cannot push directly.
-/// Local paths (no `://` scheme) are returned as-is.
-fn clean_url(repo_url: &str) -> String {
-    // Local paths should not be mangled.
-    if !repo_url.contains("://") {
-        return repo_url.to_string();
-    }
-
-    let mut url = repo_url.to_string();
-
-    // Strip scheme.
-    if let Some(idx) = url.find("://") {
-        url = url[idx + 3..].to_string();
-    }
-
-    // Strip userinfo (e.g. `x-access-token:tok@`).
-    if let Some(idx) = url.find('@') {
-        url = url[idx + 1..].to_string();
-    }
-
-    format!("https://{url}")
-}
-
 // ---------------------------------------------------------------------------
 // Clone / fetch / push
 // ---------------------------------------------------------------------------
@@ -290,12 +281,6 @@ fn git_config_get(repo_path: &Path, key: &str) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-/// The `remote.origin.url` a bare clone records, `None` when it has none or
-/// git cannot read it.
-pub(crate) fn bare_origin_url(bare_path: &Path) -> Option<String> {
-    git_config_get(bare_path, "remote.origin.url")
 }
 
 /// Write `key` only when it does not already hold `value`.
@@ -384,7 +369,8 @@ fn relocate_core_bare(bare_path: &Path) -> Result<(), WorktreeCliError> {
 /// Reset `remote.origin.url` to a credential-free URL and ensure the
 /// fetch refspec is the bare-clone form we rely on. Idempotent.
 fn normalize_bare_config(bare_path: &Path, repo_url: &str) -> Result<(), WorktreeCliError> {
-    let clean = clean_url(repo_url);
+    let clean = effective_git_endpoint(repo_url)
+        .map_err(|_| WorktreeCliError::CommandFailed("invalid Git repository endpoint".into()))?;
     if git_config_get(bare_path, "remote.origin.url").as_deref() != Some(clean.as_str()) {
         run_git_capturing(
             "git remote set-url (normalize)",
@@ -430,6 +416,21 @@ fn normalize_bare_config(bare_path: &Path, repo_url: &str) -> Result<(), Worktre
     Ok(())
 }
 
+/// Configure a fresh private clone with no child writer that can outlive
+/// the process holding its allocation flock.
+fn configure_staged_clone(path: &Path, endpoint: &str) -> Result<(), git2::Error> {
+    let mut shared = git2::Config::open(&path.join("config"))?;
+    let is_bare = shared.get_bool("core.bare")?;
+    let mut worktree = git2::Config::open(&path.join("config.worktree"))?;
+    worktree.set_bool("core.bare", is_bare)?;
+    shared.set_str("remote.origin.url", endpoint)?;
+    shared.set_str("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")?;
+    shared.set_bool("extensions.worktreeConfig", true)?;
+    shared.set_str("core.fsync", GIT_FSYNC_COMPONENTS)?;
+    shared.set_bool("core.logAllRefUpdates", true)?;
+    shared.remove("core.bare")
+}
+
 /// `core.fsync` for runtime bare clones: refs, every object and the index.
 pub(crate) const GIT_FSYNC_COMPONENTS: &str = "committed,index";
 
@@ -467,15 +468,7 @@ pub fn ensure_bare_clone_with_retry(
     auth_scheme: Option<crate::types::GitAuthScheme>,
     policy: git_transport::RetryPolicy,
 ) -> Result<PathBuf, WorktreeCliError> {
-    ensure_bare_clone_at(
-        repos_dir,
-        None,
-        repo_url,
-        git_token,
-        auth_scheme,
-        policy,
-        None,
-    )
+    ensure_bare_clone_at(repos_dir, None, repo_url, git_token, auth_scheme, policy)
 }
 
 fn ensure_bare_clone_at(
@@ -485,7 +478,6 @@ fn ensure_bare_clone_at(
     git_token: &str,
     auth_scheme: Option<crate::types::GitAuthScheme>,
     policy: git_transport::RetryPolicy,
-    preparation: Option<&Preparation>,
 ) -> Result<PathBuf, WorktreeCliError> {
     std::fs::create_dir_all(repos_dir)
         .map_err(|e| WorktreeCliError::CommandFailed(format!("create repos dir: {e}")))?;
@@ -556,15 +548,11 @@ fn ensure_bare_clone_at(
     }
 
     let credential = git_transport::Credential::from_token(git_token, auth_scheme);
-    let operation = preparation.map(|p| p.operation(SpawnProgressPhase::Cloning));
-    let clone_result = git_transport::clone_bare_controlled(
-        &bare_path,
-        &remote_url(repo_url, git_token),
-        &credential,
-        policy,
-        operation.as_ref().map(|(control, _)| control),
-    )
-    .result;
+    let endpoint = effective_git_endpoint(repo_url)
+        .map_err(|_| WorktreeCliError::CommandFailed("invalid Git repository endpoint".into()))?;
+    let clone_result =
+        git_transport::clone_bare_controlled(&bare_path, &endpoint, &credential, policy, None)
+            .result;
     if let Err(e) = clone_result {
         // Clean up partial directory so next attempt can retry the clone.
         if let Some(name) = bare_path.file_name() {
@@ -587,8 +575,7 @@ fn ensure_bare_clone_at(
     //   * bare clones default to a `+refs/heads/*:refs/heads/*` fetch refspec,
     //     so `origin/<branch>` refs don't exist and worktree creation cannot
     //     use `origin/<branch>` as a start point;
-    //   * the persisted remote URL is the credential-free `clean_url` form
-    //     every pre-existing clone is normalised to.
+    //   * the persisted remote URL is the credential-free effective endpoint.
     normalize_bare_config(&bare_path, repo_url)?;
 
     Ok(bare_path)
@@ -610,164 +597,23 @@ pub fn ensure_bare_clone_pinned(
         git_token,
         auth_scheme,
         policy,
-        None,
     )
 }
 
-/// Prepare a clone using the same path authority as the command's admitted root.
-pub fn ensure_bare_clone_observed(
-    repos_dir: &Path,
-    pinned: Option<&crate::safe_remove::PinnedRoot>,
-    repo_url: &str,
-    git_token: &str,
-    auth_scheme: Option<crate::types::GitAuthScheme>,
-    policy: git_transport::RetryPolicy,
-    preparation: &Preparation,
-) -> Result<PathBuf, WorktreeCliError> {
-    let descriptor = pinned.map(|root| root.descriptor_path());
-    ensure_bare_clone_at(
-        descriptor.as_deref().unwrap_or(repos_dir),
-        pinned,
-        repo_url,
-        git_token,
-        auth_scheme,
-        policy,
-        Some(preparation),
-    )
-}
-
-pub fn fetch_bare_repo_observed(
-    bare_path: &Path,
-    repo_url: &str,
-    git_token: &str,
-    auth_scheme: Option<crate::types::GitAuthScheme>,
-    policy: git_transport::RetryPolicy,
-    preparation: &Preparation,
-) -> Result<(), WorktreeCliError> {
-    let (control, _guard) = preparation.operation(SpawnProgressPhase::Fetching);
-    git_transport::fetch_controlled(
-        bare_path,
-        &remote_url(repo_url, git_token),
-        &git_transport::Credential::from_token(git_token, auth_scheme),
-        policy,
-        Some(&control),
-    )
-    .result
-}
-
-/// Prove the requested creation commit is fetchable from this target remote.
-pub fn fetch_start_point_observed(
-    bare_path: &Path,
-    repo_url: &str,
-    git_token: &str,
-    auth_scheme: Option<crate::types::GitAuthScheme>,
-    sha: &str,
-    preparation: &Preparation,
-) -> Result<String, WorktreeCliError> {
-    let (control, _guard) = preparation.operation(SpawnProgressPhase::Fetching);
-    git_transport::fetch_start_point_controlled(
-        bare_path,
-        &remote_url(repo_url, git_token),
-        &git_transport::Credential::from_token(git_token, auth_scheme),
-        sha,
-        git_transport::SPAWN_NETWORK_RETRY,
-        Some(&control),
-    )
-}
-
-/// The URL a network operation uses: credential-free, and with the `.git`
-/// suffix forges expect when a token authenticates it. Local paths pass
-/// through unchanged.
-fn remote_url(repo_url: &str, git_token: &str) -> String {
-    if !repo_url.contains("://") {
-        return repo_url.to_string();
-    }
-    let mut url = clean_url(repo_url);
-    if !git_token.is_empty() && !url.ends_with(".git") {
-        url.push_str(".git");
-    }
-    url
-}
-
-/// Fetch latest refs from origin into `refs/remotes/origin/*`, pruning
-/// deleted branches. The token stays in runtime memory: see
-/// [`git_transport`]. Retries transient network failures; auth and
-/// certificate errors return immediately.
-pub fn fetch_bare_repo(
+#[cfg(test)]
+pub(crate) fn fetch_bare_repo(
     bare_path: &Path,
     repo_url: &str,
     git_token: &str,
     auth_scheme: Option<crate::types::GitAuthScheme>,
     policy: git_transport::RetryPolicy,
 ) -> Result<(), WorktreeCliError> {
-    if git_token.is_empty() {
-        tracing::warn!(
-            repo_url,
-            "git_token is empty — fetch will use unauthenticated URL"
-        );
-    }
     git_transport::fetch(
         bare_path,
-        &remote_url(repo_url, git_token),
+        &effective_git_endpoint(repo_url).map_err(|_| {
+            WorktreeCliError::CommandFailed("invalid Git repository endpoint".into())
+        })?,
         &git_transport::Credential::from_token(git_token, auth_scheme),
-        policy,
-    )
-    .result
-}
-
-pub(crate) fn fetch_bare_with_warnings(
-    bare_path: &Path,
-    url: &str,
-    token: &str,
-    auth: Option<crate::types::GitAuthScheme>,
-    branch: Option<&str>,
-    deadline: Option<git_transport::FetchDeadline>,
-) -> Result<Vec<git_transport::FetchWarning>, WorktreeCliError> {
-    git_transport::fetch_with_warnings(
-        bare_path,
-        &remote_url(url, token),
-        &git_transport::Credential::from_token(token, auth),
-        branch,
-        git_transport::NETWORK_RETRY,
-        deadline,
-    )
-    .result
-}
-
-/// Authenticated deadline-bound fetch, retaining full-fetch behavior when no branch is selected.
-pub fn fetch_bare_bounded(
-    bare_path: &Path,
-    repo_url: &str,
-    git_token: &str,
-    auth_scheme: Option<crate::types::GitAuthScheme>,
-    branch: Option<&str>,
-    deadline: git_transport::FetchDeadline,
-) -> Result<(), WorktreeCliError> {
-    git_transport::fetch_bounded(
-        bare_path,
-        &remote_url(repo_url, git_token),
-        &git_transport::Credential::from_token(git_token, auth_scheme),
-        branch,
-        git_transport::NETWORK_RETRY,
-        deadline,
-    )
-    .result
-}
-
-/// Fetch one remote branch into its origin-tracking ref without tags or local-ref maintenance.
-pub fn fetch_bare_branch(
-    bare_path: &Path,
-    repo_url: &str,
-    git_token: &str,
-    auth_scheme: Option<crate::types::GitAuthScheme>,
-    branch: &str,
-    policy: git_transport::RetryPolicy,
-) -> Result<(), WorktreeCliError> {
-    git_transport::fetch_branch(
-        bare_path,
-        &remote_url(repo_url, git_token),
-        &git_transport::Credential::from_token(git_token, auth_scheme),
-        branch,
         policy,
     )
     .result
@@ -782,42 +628,162 @@ pub struct PushTarget {
     credential: git_transport::Credential,
 }
 
+/// A Git target authorized by the immutable repository binding.
+pub type RepoTransport = PushTarget;
+
+/// A synchronous check executed under the caller's workspace claim and store
+/// lock before every task-scoped SSH Git attempt.
+pub type VerifyPushStore = Arc<dyn Fn() -> Result<(), WorktreeCliError> + Send + Sync>;
+
+/// One bounded control-plane decision, called under the admitted checkout and store lock.
+#[doc(hidden)]
+pub type SshPushPermission<'a> =
+    dyn Fn(Duration) -> Result<(), WorktreeCliError> + Send + Sync + 'a;
+
 impl PushTarget {
-    /// A token push to the project's https (or local/public) remote.
-    pub fn token(
+    pub(crate) fn is_pinned_ssh(&self) -> bool {
+        self.credential.is_pinned_ssh()
+    }
+
+    pub fn from_binding(
+        binding: &RepoBinding,
+        token: &str,
+        auth: Option<crate::types::GitAuthScheme>,
+        probe: Option<&crate::types::RepoProbeCredential>,
+        ca: Option<&Path>,
+    ) -> Result<Self, WorktreeCliError> {
+        Ok(Self {
+            url: binding.endpoint().to_owned(),
+            credential: git_transport::Credential::for_repository(binding, token, auth, probe, ca)?,
+        })
+    }
+
+    pub fn ssh_verified(
+        binding: &RepoBinding,
+        key: &str,
+        pins: &SshHostPins,
+        verify_store: VerifyPushStore,
+    ) -> Result<Self, WorktreeCliError> {
+        let url = https_to_ssh_url(binding.endpoint())?;
+        Self::ssh_pinned_url(&url, key, pins, verify_store)
+    }
+
+    /// The non-wire integration harness can supply an ephemeral loopback SSH port.
+    #[doc(hidden)]
+    pub fn ssh_pinned_url(
+        url: &str,
+        key: &str,
+        pins: &SshHostPins,
+        verify_store: VerifyPushStore,
+    ) -> Result<Self, WorktreeCliError> {
+        Ok(Self {
+            url: url.to_owned(),
+            credential: git_transport::Credential::ssh_pinned(url, key, pins, verify_store)?,
+        })
+    }
+
+    pub fn clone_into(
+        &self,
+        staged: &crate::safe_remove::PinnedRoot,
+        policy: git_transport::RetryPolicy,
+        preparation: Option<&Preparation>,
+    ) -> Result<(), WorktreeCliError> {
+        let path = staged.descriptor_path();
+        let operation = preparation.map(|p| p.operation(SpawnProgressPhase::Cloning));
+        git_transport::clone_bare_controlled(
+            &path,
+            &self.url,
+            &self.credential,
+            policy,
+            operation.as_ref().map(|(control, _)| control),
+        )
+        .result?;
+        configure_staged_clone(&path, &self.url)
+            .map_err(|error| WorktreeCliError::CommandFailed(format!("staged Git config: {error}")))
+    }
+
+    pub fn fetch_observed(
+        &self,
+        bare_path: &Path,
+        policy: git_transport::RetryPolicy,
+        preparation: &Preparation,
+    ) -> Result<(), WorktreeCliError> {
+        let (control, _guard) = preparation.operation(SpawnProgressPhase::Fetching);
+        git_transport::fetch_controlled(
+            bare_path,
+            &self.url,
+            &self.credential,
+            policy,
+            Some(&control),
+        )
+        .result
+    }
+
+    pub fn fetch_start_point_observed(
+        &self,
+        bare_path: &Path,
+        sha: &str,
+        preparation: &Preparation,
+    ) -> Result<String, WorktreeCliError> {
+        let (control, _guard) = preparation.operation(SpawnProgressPhase::Fetching);
+        git_transport::fetch_start_point_controlled(
+            bare_path,
+            &self.url,
+            &self.credential,
+            sha,
+            git_transport::SPAWN_NETWORK_RETRY,
+            Some(&control),
+        )
+    }
+
+    pub fn ensure_request_head(
+        &self,
+        bare: &Path,
+        provider: crate::types::GitProviderKind,
+        number: u64,
+        sha: &str,
+        deadline: Option<git_transport::FetchDeadline>,
+    ) -> Result<(), WorktreeCliError> {
+        git_transport::ensure_request_head(
+            bare,
+            &self.url,
+            &self.credential,
+            provider,
+            number,
+            sha,
+            deadline,
+        )
+    }
+
+    pub fn fetch(
+        &self,
+        bare_path: &Path,
+        branch: Option<&str>,
+        deadline: Option<git_transport::FetchDeadline>,
+    ) -> Result<Vec<git_transport::FetchWarning>, WorktreeCliError> {
+        git_transport::fetch_with_warnings(
+            bare_path,
+            &self.url,
+            &self.credential,
+            branch,
+            git_transport::NETWORK_RETRY,
+            deadline,
+        )
+        .result
+    }
+}
+
+impl PushTarget {
+    /// Unbound transport fixture. Production callers pass a verified binding.
+    #[cfg(test)]
+    pub(crate) fn token(
         repo_url: &str,
         git_token: &str,
         auth_scheme: Option<crate::types::GitAuthScheme>,
     ) -> Self {
         Self {
-            url: remote_url(repo_url, git_token),
+            url: effective_git_endpoint(repo_url).expect("fixture endpoint"),
             credential: git_transport::Credential::from_token(git_token, auth_scheme),
-        }
-    }
-
-    /// Keep the credential-free URL fixed while replacing a push token.
-    pub fn with_token(
-        &self,
-        token: &str,
-        auth_scheme: Option<crate::types::GitAuthScheme>,
-    ) -> Self {
-        Self {
-            url: self.url.clone(),
-            credential: git_transport::Credential::from_token(token, auth_scheme),
-        }
-    }
-
-    /// An SSH push with a user-supplied private key held in memory, to the
-    /// `git@host:path.git` form of the project's https URL.
-    pub fn ssh(repo_url: &str, ssh_private_key: &str) -> Result<Self, WorktreeCliError> {
-        Ok(Self::ssh_url(&https_to_ssh_url(repo_url)?, ssh_private_key))
-    }
-
-    /// An SSH push to an explicit `ssh://` or scp-style URL.
-    pub fn ssh_url(ssh_url: &str, ssh_private_key: &str) -> Self {
-        Self {
-            url: ssh_url.to_string(),
-            credential: git_transport::Credential::SshKey(ssh_private_key.into()),
         }
     }
 }
@@ -825,9 +791,10 @@ impl PushTarget {
 /// Push `refs/heads/<branch>` to origin with a lease.
 ///
 /// A best-effort pre-fetch (wildcard refspec + prune) brings tracking refs in
-/// sync first. Unpinned, the lease is `refs/remotes/origin/<branch>`: the push
-/// fails if the remote moved since. An absent tracking ref (branch new, or
-/// deleted remotely, e.g. delete-on-merge) lets the push recreate it. Pinned,
+/// sync first for HTTPS/local; SSH requires [`push_branch_with_permission`]
+/// and uses only a non-mutating ref advertisement.
+/// Unpinned, the lease is the observed branch head. An absent SSH branch must
+/// stay absent up to negotiation so a concurrent creation is not overwritten. Pinned,
 /// the push sends exactly the commit a pre-push hook checked and leases on the
 /// remote value the hook was given. Only that one ref can change on the forge.
 /// With `merge_check_base`, the pre-fetch must succeed, the head must merge
@@ -842,7 +809,31 @@ pub fn push_branch(
     already_landed_proof_sha: Option<&str>,
     merge_check_base: Option<&str>,
 ) -> Result<String, WorktreeCliError> {
-    git_transport::push_branch(
+    push_branch_with_permission(
+        bare_path,
+        target,
+        branch,
+        pin,
+        expected_remote_head_sha,
+        already_landed_proof_sha,
+        merge_check_base,
+        None,
+    )
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn push_branch_with_permission(
+    bare_path: &Path,
+    target: &PushTarget,
+    branch: &str,
+    pin: Option<git_transport::PushPin>,
+    expected_remote_head_sha: Option<&str>,
+    already_landed_proof_sha: Option<&str>,
+    merge_check_base: Option<&str>,
+    permission: Option<&SshPushPermission<'_>>,
+) -> Result<String, WorktreeCliError> {
+    git_transport::push_branch_with_permission(
         bare_path,
         &target.url,
         &target.credential,
@@ -852,6 +843,7 @@ pub fn push_branch(
         already_landed_proof_sha,
         merge_check_base,
         git_transport::NETWORK_RETRY,
+        permission,
     )
     .result
 }
@@ -902,7 +894,7 @@ pub fn remote_branch_head(
 // The SSH private key supplied by the user (via the right-sidebar dialog) is
 // NEVER written to disk and never leaves this process: libgit2 authenticates
 // with it from memory (no ssh-agent, no socket, no ssh config). See
-// [`PushTarget::ssh`].
+// [`PushTarget::ssh_verified`].
 //
 // SECURITY: the key must NEVER appear in logs or be persisted. Match the
 // existing redaction on `Command::GitPushSsh::to_log`.
@@ -911,44 +903,32 @@ pub fn remote_branch_head(
 /// `git@HOST:PATH.git`. Returns an error for non-HTTPS URLs or URLs with an
 /// explicit port (scp form does not support ports).
 pub(crate) fn https_to_ssh_url(repo_url: &str) -> Result<String, WorktreeCliError> {
-    let lower = repo_url.to_ascii_lowercase();
-    if !lower.starts_with("https://") {
-        return Err(WorktreeCliError::CommandFailed(format!(
-            "SSH push requires an https:// repo URL, got: {repo_url}"
-        )));
-    }
-    // "https://" is 8 ASCII bytes — safe to slice on bytes.
-    let after_scheme = &repo_url[8..];
-    let no_userinfo = match after_scheme.find('@') {
-        Some(idx) => &after_scheme[idx + 1..],
-        None => after_scheme,
+    let invalid = || {
+        WorktreeCliError::CommandFailed("verified Git endpoint has no supported SSH mapping".into())
     };
-    let slash_idx = no_userinfo.find('/').ok_or_else(|| {
-        WorktreeCliError::CommandFailed(format!("repo URL has no path: {repo_url}"))
-    })?;
-    let host = &no_userinfo[..slash_idx];
-    if host.contains(':') {
-        return Err(WorktreeCliError::CommandFailed(format!(
-            "SSH push does not support explicit ports in the URL: {repo_url}"
-        )));
+    if !repo_url
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        return Err(invalid());
     }
-    if host.is_empty() {
-        return Err(WorktreeCliError::CommandFailed(format!(
-            "repo URL has empty host: {repo_url}"
-        )));
+    let tokenless = effective_git_endpoint(repo_url).map_err(|_| invalid())?;
+    let parsed = url::Url::parse(&tokenless).map_err(|_| invalid())?;
+    let host = parsed.host_str().ok_or_else(invalid)?;
+    let path = parsed.path().trim_matches('/');
+    // The scp form is a provider-relative path, not shell syntax or an
+    // ambiguous percent-encoded name. A custom HTTPS port does not name SSH.
+    if parsed.port().is_some()
+        || host.contains(':')
+        || path.split('/').count() < 2
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'@'))
+    {
+        return Err(invalid());
     }
-    let mut path = no_userinfo[slash_idx + 1..]
-        .trim_end_matches('/')
-        .to_string();
-    if path.is_empty() {
-        return Err(WorktreeCliError::CommandFailed(format!(
-            "repo URL has empty path: {repo_url}"
-        )));
-    }
-    if !path.ends_with(".git") {
-        path.push_str(".git");
-    }
-    Ok(format!("git@{host}:{path}"))
+    let suffix = if path.ends_with(".git") { "" } else { ".git" };
+    Ok(format!("git@{host}:{path}{suffix}"))
 }
 
 /// Absolutise `repos_dir`, so a relative `--repos-dir` still yields paths that
@@ -1206,11 +1186,39 @@ impl RepoLockMap {
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
+        let bucket = Self::key(repo_url);
+        self.run_with_bucket_lock(bucket, f)
+    }
+
+    /// The bucket is the resolved on-disk leaf, not a Git URL.
+    #[track_caller]
+    pub(crate) fn with_bucket_lock_blocking<'a, F, T>(
+        &'a self,
+        bucket: &str,
+        f: F,
+    ) -> impl std::future::Future<Output = T> + 'a
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        self.run_with_bucket_lock(bucket.to_owned(), f)
+    }
+
+    #[track_caller]
+    fn run_with_bucket_lock<F, T>(
+        &self,
+        bucket: String,
+        f: F,
+    ) -> impl std::future::Future<Output = T> + '_
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
         let caller = std::panic::Location::caller();
         async move {
             let lock = {
                 let mut map = self.inner.lock().await;
-                map.entry(Self::key(repo_url))
+                map.entry(bucket)
                     .or_insert_with(|| Arc::new(Mutex::new(())))
                     .clone()
             };
@@ -1278,9 +1286,48 @@ impl RepoLockMap {
         F: FnOnce() -> Result<T, WorktreeCliError> + Send + 'static,
         T: Send + 'static,
     {
+        self.with_idle_bucket_lock_blocking(&Self::key(repo_url), deadline, f)
+            .await
+    }
+
+    pub(crate) fn try_acquire_bucket_now(
+        &self,
+        bucket: &str,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let mut map = self.inner.try_lock().ok()?;
+        map.entry(bucket.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+            .try_lock_owned()
+            .ok()
+    }
+
+    pub(crate) async fn try_acquire_bucket(
+        &self,
+        bucket: &str,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         let lock = {
             let mut map = self.inner.lock().await;
-            map.entry(Self::key(repo_url))
+            map.entry(bucket.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        lock.try_lock_owned().ok()
+    }
+
+    pub(crate) async fn with_idle_bucket_lock_blocking<F, T>(
+        &self,
+        bucket: &str,
+        deadline: git_transport::FetchDeadline,
+        f: F,
+    ) -> Result<T, WorktreeCliError>
+    where
+        F: FnOnce() -> Result<T, WorktreeCliError> + Send + 'static,
+        T: Send + 'static,
+    {
+        let lock = {
+            let mut map = self.inner.lock().await;
+            map.entry(bucket.to_owned())
                 .or_insert_with(|| Arc::new(Mutex::new(())))
                 .clone()
         };
@@ -1353,8 +1400,7 @@ struct CloneSpawns {
     fence: Arc<tokio::sync::RwLock<()>>,
 }
 
-/// Destination branches of running and recent spawns, per bare clone (keyed
-/// by [`normalize_repo_name`]).
+/// Destination branches of running and recent spawns, per physical store bucket.
 ///
 /// A spawn registers its branch before it waits for the repo lock and keeps
 /// the registration through its git phase. The prune deletion phase reads
@@ -1463,6 +1509,8 @@ pub struct PruneBudget {
     #[cfg(test)]
     before_deletion: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
+    during_proof: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
     deletion_admitted: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -1474,6 +1522,8 @@ impl PruneBudget {
             forced: Arc::new(tokio::sync::watch::channel(false).0),
             #[cfg(test)]
             before_deletion: None,
+            #[cfg(test)]
+            during_proof: None,
             #[cfg(test)]
             deletion_admitted: None,
         }
@@ -1490,6 +1540,34 @@ impl PruneBudget {
 
     pub fn spent(&self) -> bool {
         self.remaining().is_zero()
+    }
+
+    pub(super) fn check(&self) -> std::io::Result<()> {
+        self.read_time().map(|_| ())
+    }
+
+    pub(super) fn read_time(&self) -> std::io::Result<Duration> {
+        let remaining = self.remaining();
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "branch prune budget expired",
+            ));
+        }
+        Ok(remaining.min(LOCAL_GIT_TIMEOUT))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn during_proof(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.during_proof = Some(Arc::new(hook));
+        self
+    }
+
+    fn entering_proof(&self) {
+        #[cfg(test)]
+        if let Some(hook) = &self.during_proof {
+            hook();
+        }
     }
 
     /// Resolves at the deadline.
@@ -1585,13 +1663,19 @@ struct ListedRef {
     symref: String,
 }
 
+#[derive(Clone, Copy)]
+enum PruneGitDeadline<'a> {
+    BeforeDeletion(&'a PruneBudget),
+    Admitted(Duration),
+}
+
 /// A git child of the prune worker, with hooks and replace refs disabled and
 /// `bare` named as the git dir, so git never discovers an enclosing repo.
 fn prune_git(
     bare: &Path,
     args: &[&str],
     input: Option<&[u8]>,
-    timeout: Duration,
+    deadline: PruneGitDeadline<'_>,
 ) -> std::io::Result<std::process::Output> {
     use std::io::{Seek, Write};
     use std::process::Stdio;
@@ -1617,17 +1701,12 @@ fn prune_git(
             cmd.stdin(Stdio::null());
         }
     }
-    crate::timing::run_with_deadline(cmd.pass_pinned_roots(), timeout)
-}
-
-/// Bound for a read-only child: the budget's remainder, at most
-/// [`LOCAL_GIT_TIMEOUT`].
-fn read_bound(budget: &PruneBudget) -> Result<Duration, PruneSkip> {
-    let remaining = budget.remaining();
-    if remaining.is_zero() {
-        return Err(PruneSkip::Budget);
-    }
-    Ok(remaining.min(LOCAL_GIT_TIMEOUT))
+    cmd.pass_pinned_roots();
+    let timeout = match deadline {
+        PruneGitDeadline::BeforeDeletion(budget) => budget.read_time()?,
+        PruneGitDeadline::Admitted(timeout) => timeout,
+    };
+    crate::timing::run_with_deadline(&mut cmd, timeout)
 }
 
 /// A read-only child that failed skips the clone, attributed to the budget
@@ -1645,9 +1724,9 @@ fn git_stdout(
     bare: &Path,
     args: &[&str],
     input: Option<&[u8]>,
-    timeout: Duration,
+    deadline: PruneGitDeadline<'_>,
 ) -> Result<Vec<u8>, String> {
-    let out = prune_git(bare, args, input, timeout).map_err(|e| e.to_string())?;
+    let out = prune_git(bare, args, input, deadline).map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(format!("{}: {}", out.status, stderr_tail(&out.stderr)));
     }
@@ -1659,7 +1738,7 @@ fn stdout_lines(out: &[u8]) -> impl Iterator<Item = &[u8]> {
         .filter(|line| !line.is_empty())
 }
 
-fn list_refs(bare: &Path, timeout: Duration) -> Result<Vec<ListedRef>, String> {
+fn list_refs(bare: &Path, budget: &PruneBudget) -> Result<Vec<ListedRef>, String> {
     let out = git_stdout(
         bare,
         &[
@@ -1667,7 +1746,7 @@ fn list_refs(bare: &Path, timeout: Duration) -> Result<Vec<ListedRef>, String> {
             "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)",
         ],
         None,
-        timeout,
+        PruneGitDeadline::BeforeDeletion(budget),
     )?;
     stdout_lines(&out)
         .map(|line| {
@@ -1692,7 +1771,7 @@ fn present_heads(bare: &Path, timeout: Duration) -> Result<HashSet<String>, Stri
         bare,
         &["for-each-ref", "--format=%(refname)", "refs/heads/"],
         None,
-        timeout,
+        PruneGitDeadline::Admitted(timeout),
     )?;
     Ok(stdout_lines(&out)
         .filter_map(|name| std::str::from_utf8(name).ok())
@@ -1763,12 +1842,57 @@ fn checkout_is_gone(dir: &Path) -> bool {
     backlink.parent().is_some_and(absent)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum BranchUse {
+    Attach,
+    Write,
+}
+
+/// A rebase or bisect can hold a branch even with a detached HEAD.
+/// A queued rebase update prevents a ref write, but not attachment.
+pub(crate) fn operation_branch_holds(
+    dir: &Path,
+    usage: BranchUse,
+) -> Result<HashSet<String>, String> {
+    let mut holds = HashSet::new();
+    for state in ["rebase-merge/head-name", "rebase-apply/head-name"] {
+        if let Some(name) = read_state_file(&dir.join(state))? {
+            if let Some(branch) = name.trim().strip_prefix("refs/heads/") {
+                holds.insert(branch.to_owned());
+            }
+        }
+    }
+    if let Some(start) = read_state_file(&dir.join("BISECT_START"))? {
+        let start = start.trim();
+        if !start.is_empty() {
+            holds.insert(
+                start
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(start)
+                    .to_owned(),
+            );
+        }
+    }
+    if usage == BranchUse::Write {
+        if let Some(updates) = read_state_file(&dir.join("rebase-merge/update-refs"))? {
+            holds.extend(
+                updates
+                    .lines()
+                    .filter_map(|line| line.trim().strip_prefix("refs/heads/"))
+                    .map(str::to_owned),
+            );
+        }
+    }
+    Ok(holds)
+}
+
 /// Branches the bare `HEAD` and every worktree registration hold: a
 /// registration's `HEAD`, the branch a rebase or bisect will return to, and
 /// the branches a rebase updates. A stale registration (see
 /// [`checkout_is_gone`]) holds nothing. Anything unreadable is an error, so the caller leaves
 /// the clone alone.
-fn read_branch_holds(bare: &Path) -> Result<HashSet<String>, String> {
+fn read_branch_holds(bare: &Path, budget: &PruneBudget) -> Result<HashSet<String>, String> {
+    budget.check().map_err(|e| e.to_string())?;
     let mut holds = HashSet::new();
     hold_head(&bare.join("HEAD"), &mut holds)?;
     let registrations = match std::fs::read_dir(bare.join("worktrees")) {
@@ -1777,6 +1901,7 @@ fn read_branch_holds(bare: &Path) -> Result<HashSet<String>, String> {
         Err(e) => return Err(format!("worktree registrations: {e}")),
     };
     for entry in registrations {
+        budget.check().map_err(|e| e.to_string())?;
         let dir = entry
             .map_err(|e| format!("worktree registrations: {e}"))?
             .path();
@@ -1789,32 +1914,7 @@ fn read_branch_holds(bare: &Path) -> Result<HashSet<String>, String> {
             continue;
         }
         hold_head(&dir.join("HEAD"), &mut holds)?;
-        for state in ["rebase-merge/head-name", "rebase-apply/head-name"] {
-            if let Some(name) = read_state_file(&dir.join(state))? {
-                if let Some(branch) = name.trim().strip_prefix("refs/heads/") {
-                    holds.insert(branch.to_owned());
-                }
-            }
-        }
-        if let Some(updates) = read_state_file(&dir.join("rebase-merge/update-refs"))? {
-            holds.extend(
-                updates
-                    .lines()
-                    .filter_map(|line| line.trim().strip_prefix("refs/heads/"))
-                    .map(str::to_owned),
-            );
-        }
-        if let Some(start) = read_state_file(&dir.join("BISECT_START"))? {
-            let start = start.trim();
-            if !start.is_empty() {
-                holds.insert(
-                    start
-                        .strip_prefix("refs/heads/")
-                        .unwrap_or(start)
-                        .to_owned(),
-                );
-            }
-        }
+        holds.extend(operation_branch_holds(&dir, BranchUse::Write)?);
     }
     Ok(holds)
 }
@@ -1854,6 +1954,35 @@ fn default_tracking_oid(bare: &Path, refs: &[ListedRef]) -> Result<String, Prune
     }
 }
 
+pub(crate) fn prune_verified_branches_chunk(
+    stores: &RepoStore,
+    bucket: &str,
+    keep: &HashMap<String, HashSet<String>>,
+    spawned: &SpawnedBranches,
+    excluded_names: &HashSet<String>,
+    budget: &PruneBudget,
+    chunk: usize,
+) -> Result<PruneChunk, PruneSkip> {
+    let proof = stores
+        .prove_prune_store(bucket, budget)
+        .map_err(|e| read_failed(budget, "Git store proof", e))?;
+    let bare = proof.resolved.bare().descriptor_path();
+    let empty = HashSet::new();
+    let keep = keep
+        .get(&proof.resolved.marker().endpoint_key)
+        .unwrap_or(&empty);
+    prune_branches_chunk_at(
+        &bare,
+        bucket,
+        keep,
+        spawned,
+        excluded_names,
+        budget,
+        chunk,
+        || stores.check_prune_store(&proof),
+    )
+}
+
 /// Delete up to `chunk` merged local branches of one bare clone. Runs in a
 /// blocking worker while the caller holds the clone's repo lock.
 ///
@@ -1868,7 +1997,8 @@ fn default_tracking_oid(bare: &Path, refs: &[ListedRef]) -> Result<String, Prune
 /// remains, checked last with the fence held, and then runs under its own
 /// [`LOCAL_GIT_TIMEOUT`]; a chunk whose budget ran out before that deletes
 /// nothing and returns [`PruneSkip::Budget`].
-pub fn prune_branches_chunk(
+#[cfg(test)]
+fn prune_branches_chunk(
     bare: &Path,
     keep: &HashSet<String>,
     spawned: &SpawnedBranches,
@@ -1887,13 +2017,39 @@ pub fn prune_branches_chunk(
             bare.display()
         )));
     };
+    prune_branches_chunk_at(
+        bare,
+        clone,
+        keep,
+        spawned,
+        excluded_names,
+        budget,
+        chunk,
+        || Ok(()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prune_branches_chunk_at(
+    bare: &Path,
+    clone: &str,
+    keep: &HashSet<String>,
+    spawned: &SpawnedBranches,
+    excluded_names: &HashSet<String>,
+    budget: &PruneBudget,
+    chunk: usize,
+    revalidate: impl FnOnce() -> std::io::Result<()>,
+) -> Result<PruneChunk, PruneSkip> {
+    if budget.spent() {
+        return Err(PruneSkip::Budget);
+    }
     // Reftable keeps `HEAD` files as placeholders; the hold rules read files.
     if std::fs::symlink_metadata(bare.join("reftable")).is_ok() {
         return Err(PruneSkip::Rule("reftable ref storage".into()));
     }
-    let mut holds = read_branch_holds(bare).map_err(PruneSkip::Rule)?;
-    let refs =
-        list_refs(bare, read_bound(budget)?).map_err(|e| read_failed(budget, "for-each-ref", e))?;
+    let mut holds =
+        read_branch_holds(bare, budget).map_err(|e| read_failed(budget, "branch holds", e))?;
+    let refs = list_refs(bare, budget).map_err(|e| read_failed(budget, "for-each-ref", e))?;
     let default_oid = default_tracking_oid(bare, &refs)?;
     holds.extend(
         refs.iter()
@@ -1935,7 +2091,7 @@ pub fn prune_branches_chunk(
             bare,
             &["rev-list", "--stdin"],
             Some(input.as_bytes()),
-            read_bound(budget)?,
+            PruneGitDeadline::BeforeDeletion(budget),
         )
         .map_err(|e| read_failed(budget, "rev-list", e))?,
     )
@@ -1956,9 +2112,13 @@ pub fn prune_branches_chunk(
     }
     budget.entering_deletion();
     let fence = spawned.fence(clone);
-    let _fence = fence.blocking_write();
+    // A concurrent registration must not force a wait past the deadline.
+    let _fence = fence
+        .try_write()
+        .map_err(|e| read_failed(budget, "spawn registration in progress", e))?;
     let recent = spawned.excluded(clone, Instant::now());
-    let holds = read_branch_holds(bare).map_err(PruneSkip::Rule)?;
+    let holds =
+        read_branch_holds(bare, budget).map_err(|e| read_failed(budget, "branch holds", e))?;
     let (doomed, spared): (Vec<_>, Vec<_>) = merged
         .into_iter()
         .partition(|(name, _)| !recent.contains(name) && !holds.contains(name));
@@ -1972,8 +2132,8 @@ pub fn prune_branches_chunk(
         .iter()
         .map(|(name, oid)| format!("delete refs/heads/{name} {oid}\n"))
         .collect();
-    // Waiting for the fence and re-reading the holds can outlast the budget;
-    // a deletion starts only inside it. Returning drops the fence.
+    revalidate().map_err(|e| read_failed(budget, "Git store changed before prune", e))?;
+    // A deletion starts only inside its budget, even after the final reads.
     if budget.spent() {
         return Err(PruneSkip::Budget);
     }
@@ -1984,7 +2144,7 @@ pub fn prune_branches_chunk(
         bare,
         &["update-ref", "--no-deref", "--stdin"],
         Some(input.as_bytes()),
-        LOCAL_GIT_TIMEOUT,
+        PruneGitDeadline::Admitted(LOCAL_GIT_TIMEOUT),
     ) {
         Ok(out) if out.status.success() => {}
         Ok(out) => tracing::warn!(
@@ -2551,39 +2711,6 @@ mod tests {
     }
 
     #[test]
-    fn remote_url_is_credential_free_with_git_suffix_for_tokens() {
-        assert_eq!(
-            remote_url("https://old-user:old-tok@github.com/owner/repo", "tok"),
-            "https://github.com/owner/repo.git"
-        );
-        assert_eq!(
-            remote_url("https://github.com/owner/repo.git", "tok"),
-            "https://github.com/owner/repo.git"
-        );
-        assert_eq!(
-            remote_url("https://github.com/owner/repo", ""),
-            "https://github.com/owner/repo"
-        );
-        assert_eq!(remote_url("/srv/repo.git", "tok"), "/srv/repo.git");
-    }
-
-    #[test]
-    fn clean_url_strips_token() {
-        assert_eq!(
-            clean_url("https://x-access-token:tok@github.com/owner/repo.git"),
-            "https://github.com/owner/repo.git"
-        );
-    }
-
-    #[test]
-    fn clean_url_passthrough() {
-        assert_eq!(
-            clean_url("https://github.com/owner/repo"),
-            "https://github.com/owner/repo"
-        );
-    }
-
-    #[test]
     fn worktree_dir_for_layout() {
         let p = worktree_dir_for(Path::new("/repos"), "https://github.com/owner/repo", "42");
         assert_eq!(
@@ -2826,6 +2953,18 @@ mod tests {
         assert_eq!(
             https_to_ssh_url("https://x-access-token:tok@github.com/owner/repo").unwrap(),
             "git@github.com:owner/repo.git"
+        );
+    }
+
+    #[test]
+    fn https_to_ssh_url_preserves_at_in_repository_path() {
+        assert_eq!(
+            https_to_ssh_url("https://forge.example/team/@repo").unwrap(),
+            "git@forge.example:team/@repo.git"
+        );
+        assert_eq!(
+            crate::kbs::envelope::ssh_origin("https://forge.example/team/@repo").unwrap(),
+            "ssh://forge.example"
         );
     }
 

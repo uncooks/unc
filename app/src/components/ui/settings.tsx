@@ -4,7 +4,7 @@ import * as React from "react";
 import { ChevronLeft, ChevronRight, ChevronUp, Plus } from "lucide-react";
 
 import { cn } from "@/lib/utils";
-import { DialogClose, DialogContent, DialogFooter } from "@/components/ui/dialog";
+import { DialogContent } from "@/components/ui/dialog";
 import { Skeleton, SkeletonStatus } from "@/components/ui/skeleton";
 import { Check } from "lucide-react";
 import { PendingIcon } from "@/components/ui/pending-icon";
@@ -384,6 +384,7 @@ export function SettingsFormActions({
   onCancel,
   pending,
   disabled,
+  cancelDisabled,
   cancelLabel = "Cancel",
   submitTestId,
   className,
@@ -393,6 +394,8 @@ export function SettingsFormActions({
   onCancel: () => void;
   pending?: boolean;
   disabled?: boolean;
+  /** For a write that is already on its way: leaving no longer cancels it. */
+  cancelDisabled?: boolean;
   cancelLabel?: string;
   submitTestId?: string;
   className?: string;
@@ -404,7 +407,12 @@ export function SettingsFormActions({
     >
       <div className="flex flex-row flex-wrap gap-4">{children}</div>
       <div className="flex flex-row flex-wrap gap-4">
-        <button type="button" className="btn btn-ghost" onClick={onCancel}>
+        <button
+          type="button"
+          className="btn btn-ghost"
+          onClick={onCancel}
+          disabled={cancelDisabled === true}
+        >
           {cancelLabel}
         </button>
         <button
@@ -923,50 +931,6 @@ export function DialogField({
 }
 
 /**
- * Dialog footer: neutral Cancel + the dialog's single filled-primary confirm.
- * `onCancel` is optional — without it Cancel is a `DialogClose`, which is the
- * right thing whenever closing needs no extra cleanup.
- */
-export function SettingsDialogActions({
-  submitLabel,
-  pending,
-  disabled,
-  onCancel,
-  cancelLabel = "Cancel",
-  submitTestId,
-}: {
-  submitLabel: React.ReactNode;
-  pending?: boolean;
-  disabled?: boolean;
-  onCancel?: () => void;
-  cancelLabel?: string;
-  submitTestId?: string;
-}) {
-  return (
-    <DialogFooter>
-      {onCancel ? (
-        <button type="button" className="btn btn-ghost" onClick={onCancel}>
-          {cancelLabel}
-        </button>
-      ) : (
-        <DialogClose className="btn btn-ghost" type="button">
-          {cancelLabel}
-        </DialogClose>
-      )}
-      <button
-        type="submit"
-        className="btn btn-primary"
-        disabled={pending === true || disabled === true}
-        data-testid={submitTestId}
-      >
-        <PendingIcon pending={pending === true} icon={Check} />
-        {submitLabel}
-      </button>
-    </DialogFooter>
-  );
-}
-
-/**
  * A full-width attention notice inside settings: a stale confirmation, a
  * connection problem. `role="alert"` announces it when it appears; a standing
  * notice that is always on the page passes `role="note"` so it is neither
@@ -976,15 +940,18 @@ export function SettingsAttentionCallout({
   children,
   className,
   role = "alert",
+  ref,
   "data-testid": testId,
 }: {
   children: React.ReactNode;
   className?: string;
   role?: "alert" | "note";
+  ref?: React.Ref<HTMLSpanElement>;
   "data-testid"?: string;
 }) {
   return (
     <span
+      ref={ref}
       className={cn(
         "block rounded-8 bg-[var(--tone-attention-soft)] p-3 text-[var(--tone-attention)]",
         className,

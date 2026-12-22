@@ -1,5 +1,7 @@
+import { unresolvedRemoteSendSql } from "@/server/integrations/outbound/forge-lane";
 /* oxlint-disable unc/no-owner-write-outside-task-boundary */
-import { sql, type SQL } from "drizzle-orm";
+import { pinnedWritePendingSql } from "@/server/engine/results/pinned-pr-key";
+import { inArray, sql, type SQL } from "drizzle-orm";
 import {
   integrationOutbox,
   providerEventReceipts,
@@ -30,12 +32,12 @@ export type RetentionBlocker = "provider_receipt_work_pending" | "integration_ou
 /**
  * Outbox work that is still live: a send in flight, a live dispatch lease, or
  * an unconfirmed row whose reconcile is scheduled or claimed. An unconfirmed
- * row without either (reconcile spent or unsupported, dismissed, or parked on
+ * scalar row without either (reconcile spent or unsupported, dismissed, or parked on
  * an external cause) has no owner that would settle it, so it expires with its
  * task instead of pinning the group forever.
  */
 export const outboxBlocksSql = (): SQL => sql`(
-  ${integrationOutbox.status} = 'sending'
+  ${unresolvedRemoteSendSql} OR ${integrationOutbox.status} = 'sending'
   OR ${integrationOutbox.providerDispatchLeaseUntil} > clock_timestamp()
   OR (
     ${integrationOutbox.status} = 'unconfirmed'
@@ -43,6 +45,31 @@ export const outboxBlocksSql = (): SQL => sql`(
     AND (${integrationOutbox.reconcileDueAt} IS NOT NULL OR ${integrationOutbox.reconcileClaimToken} IS NOT NULL)
   )
 )`;
+
+const idList = (taskIds: string[]) =>
+  sql.join(
+    taskIds.map((id) => sql`${id}`),
+    sql`, `,
+  );
+
+/** A reporting timeout is not a terminal push receipt, including SSH. */
+const unresolvedDispatchSql = sql`(send_attempts>0 and failure_cause='runtime_no_report'
+ and not exists(select from git_push_requests proof
+ where git_push_requests.credential_fence ? 'checkout'
+ and proof.id=git_push_requests.credential_fence->>'recoveredByPushId'
+ and proof.task_id=git_push_requests.task_id and proof.project_id=git_push_requests.project_id
+ and proof.origin in ('manual','ssh') and proof.state='succeeded' and proof.head_sha is not null))`;
+
+/** Link changes keep active pushes waiting; the flag can survive a terminal receipt. */
+export const pendingRepositoryPushSql = sql`(state not in ('succeeded','failed') or ${unresolvedDispatchSql})`;
+
+export function pendingTaskRequestSql(taskIds: string[]) {
+  return sql`(exists(select from git_push_requests where task_id in (${idList(taskIds)}) and ${unresolvedDispatchSql}) or exists(select from forge_self_operations op where op.task_id in (${idList(taskIds)}) and ${pinnedWritePendingSql()})
+    or exists(select from pending_agent_inputs p where p.task_id in (${idList(taskIds)})
+      and (p.dispatch_guard->>'kind'='forge_assignment' or p.dispatch_guard->>'staged'='true'))
+    or exists(select from task_input_mailbox m where m.task_id in (${idList(taskIds)})
+      and m.drained_at is null and m.presentation->'obligation' is not null))`;
+}
 
 /**
  * Revalidate one operation at READ COMMITTED. The lock order is initiating
@@ -54,7 +81,14 @@ export const outboxBlocksSql = (): SQL => sql`(
  */
 export async function renewThroughCleanupGate(
   tx: Tx,
-  input: { ownerId: string; memberId: string; token: string; leaseMs: number; now?: Date },
+  input: {
+    ownerId: string;
+    memberId: string;
+    taskIds: string[];
+    token: string;
+    leaseMs: number;
+    now?: Date;
+  },
 ): Promise<boolean> {
   const { ownerId, memberId, token } = input;
   const at = timestampAt(input.now);
@@ -101,6 +135,11 @@ export async function renewThroughCleanupGate(
         AND t.task_data_retention_claim_until > fence.checked_at
         AND w.owner_id = ${ownerId} AND w.token = ${token}
         AND NOT w.dirty AND w.expires_at > fence.checked_at
+        AND NOT ${pendingTaskRequestSql(input.taskIds)}
+        AND NOT EXISTS (
+          SELECT 1 FROM ${integrationOutbox}
+          WHERE ${inArray(integrationOutbox.taskId, input.taskIds)} AND ${unresolvedRemoteSendSql}
+        )
       RETURNING t.id
     )
     SELECT renewed.id, tasks.task_data_retention_claim_until > fence.checked_at AS live

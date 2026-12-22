@@ -8,7 +8,7 @@ import { projects, roles, workflowRoles, workflows } from "@/server/db/schema";
 import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
-import { signUpAndCreateOrganization } from "../helpers/fixtures";
+import { attachFixtureRepository, signUpAndCreateOrganization } from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { actionCredentials } from "../helpers/action-envelope";
@@ -46,6 +46,11 @@ async function seedTask(
     slug: `p-${projectId.slice(-10).toLowerCase()}`,
     accountId: opts.accountId,
   });
+  await attachFixtureRepository(
+    db,
+    { projectId, accountId: opts.accountId },
+    { repoUrl: "https://github.com/o/r", forgeRepoId: "123" },
+  );
   await db.insert(roles).values({
     id: coordRoleId,
     projectId,

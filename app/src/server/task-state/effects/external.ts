@@ -1,5 +1,8 @@
+import { baseBranchProvisionPayloadSchema } from "@/lib/task-state/first-start-provision";
 import { emitEffectFailureNotice } from "@/server/engine/chat-failure-events";
 import type { JsonValue } from "@/lib/json-value";
+import { pinnedPrCauseCoordinates } from "@/server/engine/results/pinned-pr-key";
+import { observeRemoteAutomationAnchor } from "@/server/git/remote-connection";
 import { withProviderSendBinder } from "@/server/git/provider-send-binder";
 import { resolvedCredentialIdentity } from "@/server/git/credential-identity";
 import type { TaskEffectKind } from "@/lib/task-state/effects";
@@ -59,8 +62,10 @@ import { armDeadEffectRepair } from "./lease";
 import { externalEffectRetryOperation } from "./external-retry";
 
 import {
+  recoveryLinkSql,
   externalEffectKinds as kinds,
   externalEffectKeysSql,
+  externalRecoveryKeysSql,
   externalEffectRecordedKeySql,
 } from "./external-selection";
 /** The captured effect lease, unlike a valid pending-unblock owner, is no longer current. */
@@ -84,6 +89,12 @@ const scope = new AsyncLocalStorage<{
   cache: ExternalAttemptCache;
 }>();
 
+function isBoundBaseProvision(effect: TaskEffectRow) {
+  if (effect.effectKind !== "base_branch_provision") return false;
+  const parsed = baseBranchProvisionPayloadSchema.safeParse(effect.payload);
+  return parsed.success && parsed.data.bound !== undefined;
+}
+
 /** Opt-in scope: ordinary provider callers retain their credential/runtime selection order. */
 export function withExternalEffect<T>(db: AppDb, effect: TaskEffectRow, run: () => T): T {
   ensureExternalEffectsRegistered();
@@ -94,7 +105,7 @@ export function withExternalEffect<T>(db: AppDb, effect: TaskEffectRow, run: () 
         {
           nonWaiting: true,
           tracks: externalEffectTracksOperation,
-          prepare: assertEffectExternalOperation,
+          prepare: isBoundBaseProvision(effect) ? undefined : assertEffectExternalOperation,
           run: ({ operation, credential, fresh }, send) =>
             runEffectExternalOperation(operation, credential, send, { fresh }),
         },
@@ -103,7 +114,44 @@ export function withExternalEffect<T>(db: AppDb, effect: TaskEffectRow, run: () 
   );
 }
 
-async function ownerKeys(db: AppDbOrTx, effect: TaskEffectRow): Promise<ExternalCauseKey[]> {
+/** Resolve coverage without issuing a credential. A still-enabled integration
+ * need not be the winner for this attachment. */
+export async function currentPinnedPublisher(
+  db: AppDbOrTx,
+  effect: Pick<TaskEffectRow, "taskId" | "effectKind">,
+) {
+  if (!["result_publish", "result_member_merge", "pr_close"].includes(effect.effectKind))
+    return null;
+  const [owner] = await db
+    .select({
+      accountId: projects.accountId,
+      projectId: tasks.projectId,
+      remoteId: tasks.remoteId,
+    })
+    .from(tasks)
+    .innerJoin(projects, eq(projects.id, tasks.projectId))
+    .where(eq(tasks.id, effect.taskId));
+  if (!owner?.remoteId) return null;
+  const anchor = await observeRemoteAutomationAnchor(
+    db,
+    { ...owner, remoteId: owner.remoteId },
+    "publication",
+  );
+  return (
+    anchor && {
+      ...pinnedPrCauseCoordinates(anchor),
+      integrationId: anchor.integrationId,
+      remoteId: owner.remoteId,
+    }
+  );
+}
+
+type Publisher = Awaited<ReturnType<typeof currentPinnedPublisher>>;
+async function ownerKeys(
+  db: AppDbOrTx,
+  effect: TaskEffectRow,
+  publisher: Publisher = null,
+): Promise<ExternalCauseKey[]> {
   if (!kinds[effect.effectKind]) return [];
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Pure SELECT projection from the dependency-free credential SQL leaf.
   const result = await db.execute<{
@@ -112,7 +160,11 @@ async function ownerKeys(db: AppDbOrTx, effect: TaskEffectRow): Promise<External
     scope_key: string;
     work_kind: string;
     credential_key: string;
-  }>(externalEffectKeysSql(sql`${effect.id}`));
+  }>(
+    publisher
+      ? externalRecoveryKeysSql(sql`${effect.id}`, publisher)
+      : externalEffectKeysSql(sql`${effect.id}`),
+  );
   return result.rows.map((row) => ({
     accountId: row.account_id,
     system: row.system,
@@ -122,8 +174,13 @@ async function ownerKeys(db: AppDbOrTx, effect: TaskEffectRow): Promise<External
   }));
 }
 
-async function gateEffect(db: AppDbOrTx, effect: TaskEffectRow, now: Date) {
-  const keys = await ownerKeys(db, effect);
+async function gateEffect(
+  db: AppDbOrTx,
+  effect: TaskEffectRow,
+  now: Date,
+  publisher: Publisher = null,
+) {
+  const keys = await ownerKeys(db, effect, publisher);
   if (!keys.length) return null;
   const failedOperation = externalEffectRetryOperation(effect.retryLastError);
   const [owner] = await db
@@ -134,6 +191,7 @@ async function gateEffect(db: AppDbOrTx, effect: TaskEffectRow, now: Date) {
   for (const key of keys) {
     const admission = await externalCauseGate(db, key, {
       now,
+      scopedOwnerLink: key.credentialKey.startsWith("pinned-pr:"),
       firstFailedAt:
         failedOperation === key.workKind && effect.retryFirstFailedAt
           ? sql<Date | null>`CASE WHEN NOT EXISTS (SELECT 1 FROM external_failure_causes WHERE ${externalCauseKeyPredicate(key)}) THEN ${effect.retryFirstFailedAt}::timestamptz END`
@@ -162,9 +220,11 @@ export async function prepareExpiredExternalEffectAdmission(
   tx: AppDbOrTx,
   effect: TaskEffectRow,
   now: Date,
+  selected?: Publisher,
 ): Promise<ExternalAdmission | null> {
   if (!kinds[effect.effectKind]) return null;
   ensureExternalEffectsRegistered();
+  const publisher = selected === undefined ? await currentPinnedPublisher(tx, effect) : selected;
   const links = await tx
     .select({ cause: externalFailureCauses })
     .from(externalFailureBlockedWork)
@@ -176,9 +236,22 @@ export async function prepareExpiredExternalEffectAdmission(
       and(
         eq(externalFailureBlockedWork.workKind, "task_effects"),
         eq(externalFailureBlockedWork.workId, effect.id),
+        ["result_publish", "result_member_merge", "pr_close"].includes(effect.effectKind)
+          ? recoveryLinkSql(
+              sql`${effect.id}`,
+              sql`${externalFailureBlockedWork.causeId}`,
+              publisher,
+            )
+          : undefined,
       ),
     )
     .orderBy(externalFailureCauses.id);
+  const pinned =
+    links.length > 0 &&
+    ["result_publish", "result_member_merge", "pr_close"].includes(effect.effectKind) &&
+    !!(
+      await tx.select({ remoteId: tasks.remoteId }).from(tasks).where(eq(tasks.id, effect.taskId))
+    )[0]?.remoteId;
   for (const { cause } of links) {
     const { accountId, system, scopeKey, workKind, credentialKey } = cause;
     const admission = await externalCauseGate(
@@ -193,10 +266,13 @@ export async function prepareExpiredExternalEffectAdmission(
       {
         now,
         owner: { workKind: "task_effects", workId: effect.id, taskId: effect.taskId },
+        scopedOwnerLink: pinned,
       },
     );
     if (admission.blocked) return admission;
   }
+  if (publisher && effect.effectKind === "result_publish")
+    return gateEffect(tx, effect, now, publisher);
   return prepareExternalEffectAdmission(tx, effect, now);
 }
 
@@ -211,13 +287,17 @@ export async function runEffectExternalOperation<T>(
   if (!current) return run();
   const kind = kinds[current.effect.effectKind];
   if (!kind || !externalWorkRegistration(kind).operations.includes(operation)) return run();
-  const admission = await prepareEffectExternalOperation(
-    operation,
+  const key =
     credential && (credential.userFence || credential.authority)
       ? credentialKeyFor(credential)
-      : undefined,
-    credential ?? undefined,
-    options,
+      : undefined;
+  const boundProvision = isBoundBaseProvision(current.effect);
+  if (boundProvision && key === undefined) throw new ExternalAdmissionSupersededError("credential");
+  const admission = await prepareEffectExternalOperation(
+    operation,
+    key,
+    boundProvision ? undefined : (credential ?? undefined),
+    boundProvision ? { ...options, recordedKey: true } : options,
   );
   if (!admission) return run();
   if (admission.blocked) throw new ExternalCauseBlockedError(admission);
@@ -307,7 +387,6 @@ async function lockObservedAttempt(
   effect: TaskEffectRow,
   admission: ExternalAdmission,
   operation: string,
-  liveSelection = false,
 ): Promise<void> {
   await lockAttemptOwner(tx, effect);
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Pure failure-only SELECT after locking the complete owner prefix.
@@ -318,15 +397,7 @@ async function lockObservedAttempt(
     work_kind: string;
     credential_key: string;
     credential_fingerprint: JsonValue;
-  }>(
-    externalEffectKeysSql(
-      sql`${effect.id}`,
-      operation,
-      admission.key.credentialKey,
-      false,
-      liveSelection ? false : undefined,
-    ),
-  );
+  }>(externalEffectKeysSql(sql`${effect.id}`, operation, admission.key.credentialKey));
   const row = selected.rows[0];
   if (
     selected.rows.length !== 1 ||
@@ -352,6 +423,7 @@ export async function prepareEffectExternalOperation(
     fingerprint?: string;
     recordedKey?: boolean;
     selected?: boolean;
+    pinnedPushId?: string;
   } = {},
 ): Promise<ExternalAdmission | null> {
   const owner = scope.getStore();
@@ -378,7 +450,9 @@ export async function prepareEffectExternalOperation(
       },
       () => Promise.resolve(captured),
     );
-  const recorded = options.recordedKey === true && credentialKey !== undefined;
+  const recorded =
+    (options.pinnedPushId !== undefined || options.recordedKey === true) &&
+    credentialKey !== undefined;
   const selected = options.selected === true;
   const selectionKey = JSON.stringify([operation, credentialKey, fingerprint, recorded, selected]);
   const pending = options.fresh ? undefined : owner.pending.get(selectionKey);
@@ -387,12 +461,16 @@ export async function prepareEffectExternalOperation(
     owner.db,
     {
       sql: recorded
-        ? externalEffectRecordedKeySql(sql`${owner.effect.id}`, operation, credentialKey)
-        : selected
-          ? externalEffectKeysSql(sql`${owner.effect.id}`, operation, credentialKey, false, false)
-          : externalEffectKeysSql(sql`${owner.effect.id}`, operation, credentialKey),
+        ? externalEffectRecordedKeySql(
+            sql`${owner.effect.id}`,
+            operation,
+            credentialKey,
+            options.pinnedPushId ? { id: options.pinnedPushId, fingerprint } : undefined,
+          )
+        : externalEffectKeysSql(sql`${owner.effect.id}`, operation, credentialKey),
     },
     {
+      scopedOwnerLink: options.pinnedPushId !== undefined,
       owner: { workKind: "task_effects", workId: owner.effect.id, taskId: owner.effect.taskId },
       projectId: sql<string>`external_key.project_id`,
       selectedIntegrationId: sql<string | null>`external_key.integration_id`,
@@ -414,7 +492,7 @@ export async function prepareEffectExternalOperation(
         lockOwner: (tx, admission) =>
           recorded
             ? lockAttemptOwner(tx, owner.effect)
-            : lockObservedAttempt(tx, owner.effect, admission, operation, selected),
+            : lockObservedAttempt(tx, owner.effect, admission, operation),
       },
     },
   )
@@ -452,11 +530,13 @@ export async function prepareEffectExternalOperation(
 export async function prepareRecordedEffectExternalOperation(
   operation: string,
   identity: CredentialIdentity | null | undefined,
+  pinnedPushId?: string,
 ): Promise<ExternalAdmission | null> {
   if (!identity) return null;
   try {
     return await prepareEffectExternalOperation(operation, identity.key, undefined, {
       fingerprint: identity.fingerprint,
+      pinnedPushId,
       fresh: true,
       selected: true,
     });
@@ -543,6 +623,7 @@ export async function effectExternalFailure(
   error: object,
   operation?: string,
   credential?: string | CredentialIdentity | null,
+  pinnedPushId?: string,
 ): Promise<ExternalFailureReport | undefined> {
   const credentialKey = typeof credential === "string" ? credential : credential?.key;
   // A recorded identity or `null` never reuses a send-time admission or its attempt report.
@@ -588,10 +669,11 @@ export async function effectExternalFailure(
   }
   const kind = kinds[owner.effect.effectKind];
   const reachedOperation = operation ?? (kind && externalWorkRegistration(kind).operations[0]);
-  if (!reachedOperation || credential === null) return undefined;
+  if (!reachedOperation || credential === null || isBoundBaseProvision(owner.effect))
+    return undefined;
   const admission =
     typeof credential === "object"
-      ? await prepareRecordedEffectExternalOperation(reachedOperation, credential)
+      ? await prepareRecordedEffectExternalOperation(reachedOperation, credential, pinnedPushId)
       : await prepareEffectExternalOperation(reachedOperation, credentialKey);
   if (!admission) return undefined;
   const report = externalFailureReport(admission, current);
@@ -602,7 +684,11 @@ export async function effectExternalFailure(
 export function externalEffectTracksOperation(operation: string): boolean {
   const current = scope.getStore();
   const kind = current && kinds[current.effect.effectKind];
-  return !!kind && externalWorkRegistration(kind).operations.includes(operation);
+  return (
+    !!kind &&
+    externalWorkRegistration(kind).operations.includes(operation) &&
+    (operation !== "branch_rules" || isBoundBaseProvision(current.effect))
+  );
 }
 
 async function lockEffectOwners(tx: AppDbOrTx, links: readonly BlockedExternalWork[]) {

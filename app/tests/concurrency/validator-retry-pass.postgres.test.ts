@@ -190,6 +190,7 @@ describePostgres("a validator pass across a provider retry under real contention
     const db = signaller.db;
     const suffix = crypto.randomUUID().slice(0, 8);
     const s = await scaffoldTask(db, {
+      freezeGitExecution: true,
       withWorker: true,
       taskStatus: "running",
       taskSlug: `validator-retry-${suffix}`,

@@ -5,6 +5,7 @@ import { currentRuntimeConnectionMock } from "../helpers/runtime-connection-mock
 import * as connection from "@/server/runtime/connection";
 import * as commands from "@/server/runtime/commands";
 import { checkedSpyOn } from "../helpers/runtime-command-mocks";
+import { TEST_EXECUTION_IDENTITY } from "../helpers/runtime-signal";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
 /**
  * Guards: an auto push whose start the runtime rejects lands one
@@ -15,7 +16,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { agents, events, gitPushRequests, projects, runtimes, tasks } from "@/server/db/schema";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
-import { scaffoldTask } from "../helpers/fixtures";
+import { scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 
 vi.mock("@/server/runtime/connection", { spy: true });
@@ -47,7 +48,6 @@ async function attachConnectedRuntime(
   if (!taskRow) throw new Error("no task");
   const [project] = await db.select().from(projects).where(eq(projects.id, taskRow.projectId));
   if (!project) throw new Error("no project");
-  await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, project.id));
   const { runtimeId } = await createTestRuntime(db, {
     accountId: project.accountId,
     name: "rt",
@@ -55,14 +55,20 @@ async function attachConnectedRuntime(
   await db.update(runtimes).set({ status: "connected" }).where(eq(runtimes.id, runtimeId));
   await connectTestRuntime(db, runtimeId);
   // Pin the coordinator to that runtime.
-  await db.update(agents).set({ runtimeId }).where(eq(agents.taskId, taskId));
+  await db
+    .update(agents)
+    .set({
+      runtimeId,
+      turnIncarnationId: TEST_EXECUTION_IDENTITY.spawnIncarnationId,
+    })
+    .where(eq(agents.taskId, taskId));
 }
 
 describe("pushCoordinatorIfDirty failure events", () => {
   it("emits SystemPushFailed when the runtime ack is rejected (non-benign)", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { coordinatorState: "idle", withWorker: false });
+      const s = await scaffoldVerifiedGitTask(db, { coordinatorState: "idle", withWorker: false });
       await db.update(tasks).set({ dirty: true }).where(eq(tasks.id, s.taskId));
       await attachConnectedRuntime(db, s.taskId);
 
@@ -107,7 +113,7 @@ describe("pushCoordinatorIfDirty failure events", () => {
   it("does NOT emit when the failure reason is benign (runtime-disconnected)", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { coordinatorState: "idle", withWorker: false });
+      const s = await scaffoldVerifiedGitTask(db, { coordinatorState: "idle", withWorker: false });
       await db.update(tasks).set({ dirty: true }).where(eq(tasks.id, s.taskId));
       await attachConnectedRuntime(db, s.taskId);
 

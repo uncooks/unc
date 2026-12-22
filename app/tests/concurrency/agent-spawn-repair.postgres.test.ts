@@ -1,3 +1,6 @@
+import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import { RuntimeGitProvider } from "@/server/git/provider";
+import { fixtureGitProbe, seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
 import { AUTO_START_MAX } from "@/server/engine/auto-start-budget";
 import {
   observeShortLockTimeout,
@@ -20,7 +23,7 @@ import {
   currentPublicationBatch,
   publishInPublicationBatch,
 } from "@/server/replica/publication-batch";
-import { requestHardDeletion, deleteOrAcceptHardDeletion } from "@/server/engine/hard-deletion";
+import { requestHardDeletion } from "@/server/engine/hard-deletion";
 import { executeSpawnWorker } from "@/server/engine/lifecycle";
 import { tryAutoRespawn } from "@/server/engine/lifecycle";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
@@ -34,11 +37,12 @@ import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
  * (`task_effects_live_agent_spawn_request_uidx`) is exercised here.
  */
 /* eslint-disable @typescript-eslint/no-restricted-types -- transaction proxies narrow their opaque callback results */
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
-import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import type { AppDb } from "@/server/db/client";
 import {
+  projectGitRemotes,
   agents,
   pendingAgentInputs,
   runtimes,
@@ -68,7 +72,11 @@ import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { claimEffects } from "@/server/task-state/effects/claim";
 import { sweepExpiredLeases } from "@/server/task-state/effects/recovery";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
-import { runSendBoundary } from "../helpers/runtime-command-mocks";
+import {
+  acceptRuntimeCommand,
+  checkedSpyOn,
+  runSendBoundary,
+} from "../helpers/runtime-command-mocks";
 import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
 import {
   barrier,
@@ -78,24 +86,23 @@ import {
   type PostgresTestEnv,
 } from "../helpers/postgres";
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
-  isRuntimeConnected: vi.fn(() => true),
-  runtimeHasCapability: vi.fn(() => true),
-  authorityForRuntime: vi.fn((runtimeId: string) =>
-    sessionAuthority(runtimeId, "spawn-repair-connection", 1),
-  ),
-}));
+import {
+  authorityForRuntime,
+  isRuntimeConnected,
+  runtimeHasCapability,
+} from "@/server/runtime/connection";
+vi.mock("@/server/runtime/connection", { spy: true });
 
-vi.mock("@/server/runtime/commands", async () => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  const actual = await vi.importActual<typeof import("@/server/runtime/commands")>(
-    "@/server/runtime/commands",
-  );
-  return { ...actual, sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand) };
-});
+import * as commands from "@/server/runtime/commands";
+vi.mock("@/server/runtime/commands", { spy: true });
 
+import { prepareParkSiblings } from "@/server/engine/legacy-park";
+import { parkOrdinary, queuedWake } from "../helpers/parked-execution";
+import { seedPinnedGithubCredential } from "../helpers/verified-git-execution";
+import { insertProjectRemote } from "@/server/git/project-remotes";
+import { readTaskExecutionRepository } from "@/server/git/task-repository";
+import { fullGitShaSchema } from "@/server/db/json-types";
+import { updateTaskPolicy } from "../helpers/fixtures";
 function gateFinalLaunchCas(
   db: AppDb,
   gates: {
@@ -185,6 +192,18 @@ describePostgres("agent spawn claim uniqueness", () => {
   }, 180_000);
 
   beforeEach(async () => {
+    checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(acceptRuntimeCommand);
+    vi.mocked(isRuntimeConnected).mockReturnValue(true);
+    vi.mocked(runtimeHasCapability).mockReturnValue(true);
+    vi.mocked(authorityForRuntime).mockImplementation((runtimeId) =>
+      sessionAuthority(runtimeId, "spawn-repair-connection", 1),
+    );
+    const probe = vi
+      .spyOn(RuntimeGitProvider.prototype, "probe")
+      .mockImplementation(fixtureGitProbe);
+    onTestFinished(() => {
+      probe.mockRestore();
+    });
     await flushBackgroundWork();
   });
 
@@ -193,14 +212,18 @@ describePostgres("agent spawn claim uniqueness", () => {
     await env.destroy();
   });
 
-  async function fixture(): Promise<ScaffoldResult> {
+  async function fixture({
+    repository = true,
+  }: { repository?: boolean } = {}): Promise<ScaffoldResult> {
     taskNumber += 1;
     const task = await scaffoldTask(first.db, {
+      ...(repository ? {} : { repository: false }),
       withWorker: true,
       workerState: "unknown",
       taskNumber,
       taskSlug: `agent-spawn-repair-${String(taskNumber)}`,
     });
+    if (repository) await seedVerifiedGitTaskAgents(first.db, task);
     await first.db.insert(runtimes).values({
       id: `spawn-repair-runtime-${String(taskNumber)}`,
       accountId: task.accountId,
@@ -228,6 +251,115 @@ describePostgres("agent spawn claim uniqueness", () => {
     return task;
   }
 
+  it("reads a sibling park consistently when the sibling commits its wake before history replay", async () => {
+    const f = await fixture({ repository: false });
+    const runtimeId = "spawn-repair-runtime-" + String(taskNumber);
+    const other = await scaffoldTask(first.db, {
+      repository: false,
+      accountId: f.accountId,
+      userId: f.userId,
+      taskNumber: ++taskNumber,
+      taskSlug: "sibling-" + String(taskNumber),
+    });
+    const repoUrl = "https://github.com/o/r";
+    const sha = fullGitShaSchema.parse("a".repeat(40));
+    async function pin(t: ScaffoldResult) {
+      const remote = await first.db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          accountId: t.accountId,
+          projectId: t.projectId,
+          defaultBranch: "main",
+          state: "attached",
+          gitProvider: "github",
+          origin: "https://github.com",
+          name: "park",
+          repoUrl,
+          forgeRepoId: "123",
+        }),
+      );
+      const [task] = await updateTaskPolicy(first.db, t.taskId, {
+        runtimeId,
+        remoteId: remote.id,
+        baseBranch: "main",
+        deliveryCode: "required",
+        codeTarget: {
+          kind: "trigger_pr_head",
+          branch: "feature",
+          baseBranch: "main",
+          initialHeadSha: sha,
+          repository: { forgeRepoId: "123", repoUrl, provider: "github" },
+        },
+        codeTargetRemoteHeadSha: sha,
+        codeTargetEpoch: 1,
+      });
+      if (!task) throw new Error("Missing task");
+      return { remote, task };
+    }
+    const a = await pin(f);
+    const b = await pin(other);
+    await seedPinnedGithubCredential(first.db, f.accountId, [a.remote]);
+    const own = await readTaskExecutionRepository(first.db, a.task);
+    if (own.kind !== "pinned") throw new Error("Not pinned");
+    const bucket = "/repos/worktrees/github.com-o-r/";
+    const id = other.coordinator.id;
+    const old = await parkOrdinary(
+      first.db,
+      other.taskId,
+      id,
+      runtimeId,
+      "feature",
+      bucket,
+      {
+        kind: "git",
+        projectId: other.projectId,
+        repoUrl,
+        gitProvider: "github",
+        defaultBranch: "main",
+        readOnly: false,
+      },
+      "wake",
+    );
+    const connection = await import("@/server/git/remote-connection");
+    const original = connection.observeRemoteAutomationAnchor;
+    const advance = vi
+      .spyOn(connection, "observeRemoteAutomationAnchor")
+      .mockImplementationOnce(async (...args) => {
+        await queuedWake(second.db, other.taskId, id);
+        return original(...args);
+      });
+    onTestFinished(() => {
+      advance.mockRestore();
+    });
+    const prepare = () =>
+      prepareParkSiblings(
+        first.db,
+        f.coordinator.id,
+        {
+          worktreePath: bucket + f.coordinator.id,
+          frozenRepoUrl: repoUrl,
+          runtimeId,
+          executionGeneration: 0,
+          spawnIncarnationId: crypto.randomUUID(),
+          publishedHeads: [],
+        },
+        own,
+      );
+    const siblings = await prepare();
+    expect(advance).toHaveBeenCalled();
+    expect(siblings).toMatchObject([
+      { agentId: String(id), spawnIncarnationId: old, headSha: "e".repeat(40) },
+    ]);
+    expect((await first.db.select().from(agents).where(eq(agents.id, id)))[0]).toMatchObject({
+      executionGeneration: 1,
+      executionRepo: { legacyPark: { spawnIncarnationId: old } },
+    });
+    await second.db.update(agents).set({ workspaceCleanedAt: new Date() }).where(eq(agents.id, id));
+    await second.db
+      .update(projectGitRemotes)
+      .set({ state: "retired", isDefault: false })
+      .where(eq(projectGitRemotes.id, b.remote.id));
+    expect(await prepare()).toEqual([]);
+  });
   async function leasedRequest(task: ScaffoldResult) {
     const agentId = task.worker?.id ?? 0;
     await first.db.insert(pendingAgentInputs).values({
@@ -354,10 +486,53 @@ describePostgres("agent spawn claim uniqueness", () => {
     }
   });
 
+  async function sendFixture(scope: "account" | "project") {
+    const task = await fixture();
+    if (scope === "account")
+      await first.query("UPDATE members SET role='owner' WHERE id=$1", [task.membershipId]);
+    return task;
+  }
+  async function workerGit(task: ScaffoldResult, agentId: number) {
+    const { resolveStoredAgentExecutionTarget, buildExecutionSpawnGitConfig } =
+      await import("@/server/engine/agent-execution-repo");
+    const [agent] = await first.db.select().from(agents).where(eq(agents.id, agentId));
+    if (!agent) throw new Error("missing spawn worker");
+    const spawnIncarnationId = crypto.randomUUID();
+    await first.db
+      .update(agents)
+      .set({
+        turnIncarnationId: spawnIncarnationId,
+        runtimeId: `spawn-repair-runtime-${taskNumber}`,
+      })
+      .where(eq(agents.id, agentId));
+    const gitConfig = await buildExecutionSpawnGitConfig(
+      first.db,
+      await resolveStoredAgentExecutionTarget(first.db, agent),
+      {
+        worktree: (repo) => ({
+          type: "Branch",
+          parentBranch: repo.defaultBranch,
+          branch: agent.branchName,
+        }),
+        user: undefined,
+        actor: { userId: task.userId },
+        wireName: agent.wireName,
+      },
+    );
+    return { spawnIncarnationId, gitConfig };
+  }
   for (const scope of ["account", "project"] as const) {
     for (const mode of ["generic", "durable"] as const) {
       it(`${scope} deletion admitted before ${mode} send refuses prompt publication and completes`, async () => {
-        const task = await fixture();
+        const task = await sendFixture(scope);
+        // Both scaffold worktrees require an exact cleanup owner even when launch loses the fence.
+        await first.db
+          .update(agents)
+          .set({
+            runtimeId: `spawn-repair-runtime-${taskNumber}`,
+            turnIncarnationId: sql`gen_random_uuid()::text`,
+          })
+          .where(eq(agents.taskId, task.taskId));
         const deletion = {
           target:
             scope === "account"
@@ -401,6 +576,7 @@ describePostgres("agent spawn claim uniqueness", () => {
         const dispatch = childId
           ? dispatchRuntimeSpawnEffectById(first.db, childId)
           : executeSpawnWorker({
+              ...(await workerGit(task, agentId)),
               db: first.db,
               coordinatorRuntimeId: `spawn-repair-runtime-${taskNumber}`,
               workerAgentId: agentId,
@@ -449,7 +625,7 @@ describePostgres("agent spawn claim uniqueness", () => {
           );
           expect(active).toEqual([{ count: 0 }]);
         }
-        expect(await deleteOrAcceptHardDeletion(second.db, deletion)).toEqual({
+        expect(await createRepositoryDeletion(second.db).remove(deletion)).toEqual({
           status: "deleted",
         });
         expect(
@@ -458,7 +634,7 @@ describePostgres("agent spawn claim uniqueness", () => {
       });
 
       it(`${mode} send retains ${scope} deletion authority until its transaction commits`, async () => {
-        const task = await fixture();
+        const task = await sendFixture(scope);
         const agentId = task.worker?.id ?? 0;
         let childId: string | undefined;
         if (mode === "durable") {
@@ -508,6 +684,7 @@ describePostgres("agent spawn claim uniqueness", () => {
         const dispatch = childId
           ? dispatchRuntimeSpawnEffectById(heldDb, childId)
           : executeSpawnWorker({
+              ...(await workerGit(task, agentId)),
               db: heldDb,
               coordinatorRuntimeId: `spawn-repair-runtime-${taskNumber}`,
               workerAgentId: agentId,

@@ -110,7 +110,9 @@ const operations: ProviderOperation[] = [
   { type: "request_reviewers", expectedRepositoryId: "7", number: 1, userId: "42", login: "actor" },
   { type: "probe" },
   { type: "validateCredentials", defaultBranch: "main" },
+  { type: "verifyGitPatRepository" },
   { type: "checkBranch", branch: "main" },
+  { type: "checkStartBranch", branch: "main", expectedRepositoryId: "7" },
   { type: "pushBranch", branchName: "topic", baseShaOrRef: "main" },
   { type: "registerWebhook", webhookUrl: "https://control.example/hook", secret: "app-secret" },
   {
@@ -186,6 +188,7 @@ const builders = {
     value: { gitProvider: command.provider, defaultBranch: "main" },
   }),
   validateCredentials: () => ({ ok: true, value: { login: null, email: null } }),
+  verifyGitPatRepository: () => ({ ok: true, value: { denied: "unverified" } }),
   checkBranch: (command) => ({ ok: true, value: { exists: command.op.branch === "main" } }),
   pushBranch: (command) => ({
     ok: true,
@@ -239,6 +242,13 @@ const builders = {
   }),
   checkUserPushAccess: () => ({ ok: true, value: { allowed: true } }),
   branch_rules: () => ({ ok: true, value: { requiresSignedCommits: null } }),
+  checkStartBranch: () => ({
+    ok: true,
+    value: {
+      signing: { ok: true, value: { requiresSignedCommits: null } },
+      existence: { ok: true, value: { exists: true } },
+    },
+  }),
   request_reviewers: () => ({ ok: true, value: null }),
 } satisfies Required<FakeProviderOpResults>;
 function provider(op: ProviderOperation): Extract<RuntimeCommandBody, { type: "ProviderOp" }> {

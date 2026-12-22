@@ -1,3 +1,4 @@
+import { settleTransportReceipt } from "@/server/engine/input-transport";
 import { LifecycleCorruptionError } from "@/server/lifecycle/reducer";
 import type { AgentResourceUsage } from "@/lib/agent-resource-usage";
 import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
@@ -41,6 +42,7 @@ import {
   recordPrePushHookStarted,
   prepareGitPushCredentialRenewal,
   sendGitPushCredentialRenewal,
+  sendGitPushSshPermission,
   runOwnerEffects,
   settleGitPush,
 } from "@/server/engine/git-push-requests";
@@ -149,7 +151,6 @@ import { ulid } from "ulid";
 import { insertArtifact, reserveArtifactInsert } from "@/server/engine/artifacts";
 import {
   armCommitArtifactReconcile,
-  reconcileBaseBranch,
   previousAssignedBranchHead,
 } from "@/server/task-state/effects/commit-artifact-reconcile";
 import { lockProjectArtifactSerial } from "@/server/artifacts/project-serial";
@@ -524,6 +525,7 @@ export const RUNTIME_SIGNAL_AUTHORITY_CLASSIFICATION = {
   PrePushHookStarted: "fenced",
   GitPushFinished: "fenced",
   GitPushCredentialRenewalRequested: "fenced",
+  GitPushSshPermissionRequested: "fenced",
   RepoFetchDue: "fenced",
 } as const satisfies Record<RuntimeSignal["type"], RuntimeSignalAuthorityClassification>;
 
@@ -2584,6 +2586,7 @@ async function discoverRuntimeSignalOwnerTask(
   kind: TaskKind;
   goalTaskId: string | null;
   parentTaskId: string | null;
+  replacementSourceAttemptId: string | null;
 } | null> {
   if (signalOwnerLockClass(signal) === "none" || !("agentId" in signal)) return null;
   const agentId = Number.parseInt(signal.agentId, 10);
@@ -2600,6 +2603,7 @@ async function discoverRuntimeSignalOwnerTask(
       kind: tasks.kind,
       goalTaskId: tasks.goalTaskId,
       parentTaskId: tasks.parentTaskId,
+      replacementSourceAttemptId: tasks.replacementSourceAttemptId,
       state: agents.state,
     })
     .from(agents)
@@ -2733,6 +2737,11 @@ async function lockRuntimeSignalOwners(
       ? await goalChildReplacementStartFailureModule.lockReplacementStartFailureParentRows(
           tx,
           discovered.taskId,
+          // Only fresh receipt discovery can supply parent evidence. Socket
+          // hints and pre-authority canvas discovery need a separate read.
+          signal.type === "AgentStateChanged" && "replacementSourceAttemptId" in discovered
+            ? discovered
+            : undefined,
         )
       : null;
 
@@ -3219,6 +3228,35 @@ export async function handleRuntimeSignal(
   );
 }
 
+/** An authenticated terminal body, not the command/transport receipt, settles a push. */
+function settleGitPushFinished(
+  tx: AppDbOrTx,
+  runtimeId: string,
+  signal: Extract<RuntimeSignal, { type: "GitPushFinished" }>,
+  receiptReplay?: true,
+) {
+  // If both are present the error wins: there is no vouched-for landed head.
+  const outcome =
+    signal.error === undefined && signal.headSha !== undefined
+      ? { state: "succeeded" as const, headSha: signal.headSha }
+      : {
+          state: "failed" as const,
+          error: signal.error ?? "push reported no result",
+          attemptedHeadSha: signal.attemptedHeadSha,
+          errorClass: signal.mergeConflict ? ("conflict" as const) : (signal.errorClass ?? null),
+        };
+  return settleGitPush(
+    getDb(),
+    {
+      pushId: signal.pushId,
+      runtimeId,
+      authenticatedReport: { branch: signal.branch, receiptReplay },
+      outcome,
+    },
+    tx,
+  );
+}
+
 async function handleRuntimeSignalReceipt(
   signal: RuntimeSignal,
   ctx: RuntimeSignalContext,
@@ -3271,6 +3309,32 @@ async function handleRuntimeSignalReceipt(
     if (drained !== true || !ctx.isSessionAuthoritative()) return "none";
     markRuntimeDraining(runtimeId, authority.connectionId);
     console.info(`[runtime-ws] Runtime ${runtimeId} is draining; dispatch paused`);
+    return "none";
+  }
+  if (signal.type === "RepoFetchDue") {
+    // Hints have no durable receipt. Admit the exact process, then leave
+    // credential resolution and the socket wait off the signal lane.
+    const agentId = Number(signal.agentId);
+    if (!Number.isSafeInteger(agentId)) return "none";
+    const live = await withRuntimeFencedFrameRetry(() =>
+      authority.runFenced(db, async (tx) => {
+        const [agent] = await tx
+          .select({ id: agents.id })
+          .from(agents)
+          .where(
+            and(
+              eq(agents.id, agentId),
+              eq(agents.runtimeId, runtimeId),
+              eq(agents.executionGeneration, signal.executionGeneration),
+              eq(agents.turnIncarnationId, signal.spawnIncarnationId),
+              isNotNull(agents.pid),
+            ),
+          )
+          .limit(1);
+        return agent;
+      }),
+    );
+    if (live) runInBackground("repo-fetch-due", () => handleRepoFetchDue(db, authority, signal));
     return "none";
   }
   if (signal.type === "SpawnProgress") {
@@ -3407,7 +3471,21 @@ async function handleRuntimeSignalReceipt(
                 ctx.signalId,
                 receiptIdentity,
               );
-              if (admission.kind !== "claimed") return admission.kind;
+              if (admission.kind !== "claimed") {
+                if (admission.kind === "replayed" && signal.type === "GitPushFinished") {
+                  // The exact receipt digest was checked above. A previous app
+                  // could acknowledge this terminal body without settling a
+                  // reservation whose deadline already passed.
+                  const { ownerEffectId } = await settleGitPushFinished(
+                    tx,
+                    runtimeId,
+                    signal,
+                    true,
+                  );
+                  if (ownerEffectId) defer(() => runOwnerEffects(db, [ownerEffectId]));
+                }
+                return admission.kind;
+              }
               const ownerLocks = await lockRuntimeSignalOwners(
                 tx,
                 signal,
@@ -3825,6 +3903,10 @@ async function confirmCodeTargetCheckoutInTransaction(
     !task?.codeTarget ||
     frozen.epoch !== task.codeTargetEpoch ||
     frozen.branch !== task.codeTarget.branch ||
+    (frozen.repositoryProvider !== undefined &&
+      frozen.repositoryProvider !== task.codeTarget.repository.provider) ||
+    (frozen.expectedRepositoryId !== undefined &&
+      frozen.expectedRepositoryId !== task.codeTarget.repository.forgeRepoId) ||
     frozen.repositoryUrl !== task.codeTarget.repository.repoUrl
   )
     return false;
@@ -4437,7 +4519,6 @@ async function handleRuntimeSignalCore(
         if (
           reason !== "sequence_superseded" ||
           signal.type !== "AgentSpawned" ||
-          signal.checkedOutHeadSha === undefined ||
           signal.spawnIncarnationId === undefined
         )
           return;
@@ -4461,14 +4542,48 @@ async function handleRuntimeSignalCore(
         const boundary = productionTaskEntityMutationBoundary(getDb());
         const committed = await runSignalFenced(db, (writer) =>
           boundary.mutateInTransaction(writer as Tx, owner.taskId, async (ownerTx) => {
-            const changed = await confirmCodeTargetCheckoutInTransaction(
-              ownerTx,
-              owner.taskId,
-              runtimeId,
-              signal,
-              false,
-            );
-            return { value: undefined, sources: changed ? ["tasks"] : [] };
+            // The reconnect snapshot can project the successor before its
+            // queued install receipt. Settle only this exact handoff.
+            const generation = signal.executionGeneration ?? 0;
+            const installed =
+              signal.worktreePath && signal.spawnIncarnationId
+                ? await ownerTx
+                    .update(agents)
+                    .set({ executionRepo: sql`${agents.executionRepo} - 'legacyPark'` })
+                    .where(
+                      and(
+                        eq(agents.taskId, owner.taskId),
+                        eq(agents.id, agentId),
+                        eq(agents.runtimeId, runtimeId),
+                        eq(agents.executionGeneration, generation),
+                        eq(agents.turnIncarnationId, signal.spawnIncarnationId),
+                        eq(agents.worktreePath, signal.worktreePath),
+                        sql`${agents.executionRepo}->'legacyPark'->>'runtimeId'=${runtimeId}`,
+                        sql`${agents.executionRepo}->'legacyPark'->>'worktreePath'=${signal.worktreePath}`,
+                        sql`coalesce(${agents.executionRepo}->'legacyPark'->>'wakeGeneration',${agents.executionRepo}->'legacyPark'->>'executionGeneration')=${String(generation)}`,
+                      ),
+                    )
+                    .returning({ id: agents.id })
+                : [];
+            const changed =
+              signal.checkedOutHeadSha !== undefined &&
+              (await confirmCodeTargetCheckoutInTransaction(
+                ownerTx,
+                owner.taskId,
+                runtimeId,
+                signal,
+                false,
+              ));
+            return {
+              value: undefined,
+              sources: installed.length
+                ? changed
+                  ? ["agents", "tasks"]
+                  : ["agents"]
+                : changed
+                  ? ["tasks"]
+                  : [],
+            };
           }),
         );
         if (committed)
@@ -4476,6 +4591,31 @@ async function handleRuntimeSignalCore(
             await boundary.settle(Promise.resolve(committed), [owner.taskId]);
           });
       };
+      // A stream barrier supersedes lifecycle state, not the verdict of an
+      // earlier attempt which no longer appears in the snapshot.
+      if (
+        receiptTx &&
+        runtimeId &&
+        (!streamObsoleteReason || streamObsoleteReason === "sequence_superseded") &&
+        (signal.type === "AgentStateChanged" || signal.type === "InputDeliveryDropped") &&
+        signal.spawnIncarnationId
+      ) {
+        const ids =
+          signal.type === "InputDeliveryDropped"
+            ? signal.deliveryAttemptIds
+            : signal.startedDeliveryId
+              ? [signal.startedDeliveryId]
+              : [];
+        for (const attemptId of ids)
+          await settleTransportReceipt(receiptTx, {
+            attemptId,
+            agentId: Number(signal.agentId),
+            runtimeId,
+            executionGeneration: signal.executionGeneration ?? 0,
+            incarnation: signal.spawnIncarnationId,
+            verdict: signal.type === "InputDeliveryDropped" ? "dropped" : "started",
+          });
+      }
       if (streamObsoleteReason) {
         await confirmSupersededTargetCheckout(streamObsoleteReason);
         await journalObsoleteRuntimeAgentFact(streamObsoleteReason);
@@ -4733,8 +4873,9 @@ async function handleRuntimeSignalCore(
           await runRuntimeEffect(() => publishForRuntime(getDb(), runtimeId));
           break;
         }
+        case "RepoFetchDue":
         case "SpawnProgress":
-          // Ephemeral progress is admitted and relayed by the receipt-free entry path.
+          // Ephemeral telemetry is admitted and relayed by the receipt-free entry path.
           break;
         case "AgentSpawned": {
           const agentId = Number.parseInt(signal.agentId, 10);
@@ -4758,6 +4899,26 @@ async function handleRuntimeSignalCore(
               (signal.spawnIncarnationId === undefined ||
                 current.turnIncarnationId === signal.spawnIncarnationId)
             ) {
+              const parked =
+                current.executionRepo?.kind === "git" && current.executionRepo.legacyPark
+                  ? current.executionRepo
+                  : null;
+              const installed = parked ? { ...parked } : null;
+              if (installed?.legacyPark) {
+                const park = installed.legacyPark;
+                if (
+                  !signal.spawnIncarnationId ||
+                  park.runtimeId !== runtimeId ||
+                  (park.wakeGeneration ?? park.executionGeneration) !== generation ||
+                  park.worktreePath !== signal.worktreePath ||
+                  current.worktreePath !== park.worktreePath
+                ) {
+                  dropAtExecutionFence("execution_generation_mismatch", agentId);
+                  await journalObsoleteRuntimeAgentFact("execution_generation_mismatch");
+                  return;
+                }
+                delete installed.legacyPark;
+              }
               const processIdentity = runtimeLifecyclePayloadIdentity({
                 agentId,
                 runtimeId,
@@ -4826,8 +4987,10 @@ async function handleRuntimeSignalCore(
                             turnIncarnationId: current.turnIncarnationId,
                             turnEpoch: current.turnEpoch,
                             lastSpawnAt: current.lastSpawnAt,
+                            ...(parked ? { executionRepo: parked } : {}),
                           },
                           changes: {
+                            ...(installed ? { executionRepo: installed } : {}),
                             runtimeId: current.runtimeId,
                             executionGeneration: current.executionGeneration,
                             pid: signal.pid,
@@ -5560,6 +5723,29 @@ async function handleRuntimeSignalCore(
           }
           break;
         }
+        case "GitPushSshPermissionRequested": {
+          const authority = ctx.sessionAuthority;
+          if (
+            !receiptTx ||
+            !deferRuntimeEffect ||
+            authority?.runtimeId !== runtimeId ||
+            authority.connectionId !== ctx.connectionId
+          )
+            break;
+          const input = {
+            runtimeId,
+            connectionId: authority.connectionId,
+            activeConnectionSeq: authority.activeConnectionSeq,
+            pushId: signal.pushId,
+            permissionId: signal.permissionId,
+          };
+          // Do not reply before the authenticated receipt commits, including on replay.
+          await runRuntimeEffect(
+            () => sendGitPushSshPermission(getDb(), input),
+            () => undefined,
+          );
+          break;
+        }
         case "GitPushCredentialRenewalRequested": {
           const input = { runtimeId, pushId: signal.pushId, renewalId: signal.renewalId };
           if (await prepareGitPushCredentialRenewal(db, input))
@@ -5569,39 +5755,8 @@ async function handleRuntimeSignalCore(
             );
           break;
         }
-        case "RepoFetchDue": {
-          // A fetch hint never holds the signal lane for the fetch's ACK.
-          await runRuntimeEffect(
-            () => {
-              runInBackground("repo-fetch-due", () =>
-                handleRepoFetchDue(getDb(), runtimeId, signal),
-              );
-              return Promise.resolve();
-            },
-            () => undefined,
-          );
-          break;
-        }
         case "GitPushFinished": {
-          // A runtime that reports both a head and an error pushed nothing it
-          // vouches for: the error wins.
-          const outcome =
-            signal.error === undefined && signal.headSha !== undefined
-              ? { state: "succeeded" as const, headSha: signal.headSha }
-              : {
-                  state: "failed" as const,
-                  error: signal.error ?? "push reported no result",
-                  attemptedHeadSha: signal.attemptedHeadSha,
-                  // An unclassified failure is never retried.
-                  errorClass: signal.mergeConflict
-                    ? ("conflict" as const)
-                    : (signal.errorClass ?? null),
-                };
-          const settled = await settleGitPush(
-            getDb(),
-            { pushId: signal.pushId, runtimeId, outcome },
-            db,
-          );
+          const settled = await settleGitPushFinished(db, runtimeId, signal);
           const ownerEffectId = settled.ownerEffectId;
           if (ownerEffectId !== null) {
             await runRuntimeEffect(() => runOwnerEffects(getDb(), [ownerEffectId]));
@@ -8035,18 +8190,15 @@ async function handleRuntimeSignalCore(
                   {
                     taskId: signalOwnerLocks.rows.task.id,
                     baseBranch: signalOwnerLocks.rows.task.baseBranch,
-                    defaultBranch: signalOwnerLocks.rows.project.defaultBranch,
                   },
                 ]
               : await db
                   .select({
                     taskId: agents.taskId,
                     baseBranch: tasks.baseBranch,
-                    defaultBranch: projects.defaultBranch,
                   })
                   .from(agents)
                   .innerJoin(tasks, eq(tasks.id, agents.taskId))
-                  .innerJoin(projects, eq(projects.id, tasks.projectId))
                   .where(
                     and(
                       eq(agents.id, wcAgentId),
@@ -8239,7 +8391,7 @@ async function handleRuntimeSignalCore(
                           taskId: wcTid,
                           agentId: wcAgentId,
                           branch: assignedBranch,
-                          baseBranch: reconcileBaseBranch(wcAgent),
+                          baseBranch: wcAgent.baseBranch,
                           observedHead: assignedHead,
                           previousHead: priorAssignedHead,
                           lifecycleEventId: lifecycle.event.id,
@@ -8366,26 +8518,10 @@ async function handleRuntimeSignalCore(
                   "CommitDetected is missing exact process lifecycle identity",
                 );
               }
-              // Look up project to construct the commit URL
-              const projectRows = await db
-                .select({
-                  projectId: tasks.projectId,
-                  repoUrl: projects.repoUrl,
-                  gitProvider: projects.gitProvider,
-                })
-                .from(agents)
-                .innerJoin(tasks, eq(agents.taskId, tasks.id))
-                .innerJoin(projects, eq(tasks.projectId, projects.id))
-                .where(eq(agents.id, commitAgentId))
-                .limit(1);
-              const proj = projectRows[0];
-              let commitUrl: string | undefined;
-              if (proj?.repoUrl) {
-                const base = proj.repoUrl.replace(/\.git$/i, "").replace(/\/$/, "");
-                const sep = proj.gitProvider === "gitlab" ? "/-" : "";
-                commitUrl = `${base}${sep}/commit/${signal.sha}`;
-              }
-
+              const [proj] = await db
+                .select({ projectId: tasks.projectId })
+                .from(tasks)
+                .where(eq(tasks.id, tid));
               const commitArtifactId = ulid();
               const resultInvalidationPostcommit: import("@/server/engine/results/invalidation").FrozenResultInvalidationPostcommitCollector =
                 [];
@@ -8518,7 +8654,6 @@ async function handleRuntimeSignalCore(
                     title: signal.message,
                     subtitle: signal.branch,
                     artifactId: commitArtifactId,
-                    ...(commitUrl ? { url: commitUrl } : {}),
                   },
                 });
                 return { kind: "inserted", event, lifecycle, invalidation } as const;
@@ -9667,6 +9802,16 @@ async function closeRuntimeSessionSteps(
     );
   }
 
+  if (ownerConflict && options.retainOnOwnerConflict) return "incomplete";
+  return releaseRuntimeLease(db, runtimeId, authority, signal);
+}
+
+async function releaseRuntimeLease(
+  db: AppDb,
+  runtimeId: string,
+  authority?: SessionAuthority,
+  signal?: AbortSignal,
+): Promise<RuntimeSessionCloseResult> {
   // Clear durable authority only after every effect that needs to prove it.
   // Do NOT clear connectedAt on disconnect. Its semantics are "first-or-most-recent
   // connection timestamp", not "live-connection timestamp". The handshake gate in
@@ -9689,7 +9834,7 @@ async function closeRuntimeSessionSteps(
         ),
       )
       .returning();
-  if (ownerConflict && options.retainOnOwnerConflict) return "incomplete";
+
   const disconnectedRows = await db
     .transaction(async (tx) => {
       await lockRuntimeAuthorityGates(tx, [runtimeId], "update");

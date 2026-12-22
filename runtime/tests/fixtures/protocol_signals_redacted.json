@@ -38,7 +38,7 @@
       "version": "0.1.0"
     },
     "signalId": "123e4567-e89b-12d3-a456-426614174000",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -62,7 +62,7 @@
       "type": "ActiveAgents"
     },
     "signalId": "123e4567-e89b-12d3-a456-426614174001",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -81,7 +81,7 @@
       "worktreePath": "/tmp/unc/worktrees/example/1"
     },
     "signalId": "123e4567-e89b-12d3-a456-426614174002",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -98,7 +98,7 @@
       "type": "SpawnFailed"
     },
     "signalId": "123e4567-e89b-12d3-a456-426614174003",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -110,7 +110,7 @@
       "type": "ForkContextCaptured"
     },
     "signalId": "123e4567-e89b-12d3-a456-426614174004",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -123,7 +123,7 @@
       "type": "ForkContextFailed"
     },
     "signalId": "123e4567-e89b-12d3-a456-426614174005",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -144,7 +144,7 @@
       "type": "AgentStateChanged"
     },
     "signalId": "123e4567-e89b-12d3-a456-426614174006",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -161,7 +161,7 @@
       "type": "InputSent"
     },
     "signalId": "123e4567-e89b-12d3-a456-426614174007",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -179,7 +179,7 @@
       "type": "AgentExited"
     },
     "signalId": "123e4567-e89b-12d3-a456-426614174008",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -194,7 +194,7 @@
       "type": "AgentInactivityObserved"
     },
     "signalId": "123e4567-e89b-12d3-a456-426614174009",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -210,7 +210,7 @@
       "type": "ContextLength"
     },
     "signalId": "123e4567-e89b-12d3-a456-42661417400a",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -232,7 +232,7 @@
       }
     },
     "signalId": "123e4567-e89b-12d3-a456-42661417400b",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -263,7 +263,7 @@
       }
     },
     "signalId": "123e4567-e89b-12d3-a456-42661417400c",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -278,7 +278,7 @@
       "type": "AgentResponseDelta"
     },
     "signalId": "123e4567-e89b-12d3-a456-42661417400d",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -306,7 +306,7 @@
       "uncommittedOnly": true
     },
     "signalId": "123e4567-e89b-12d3-a456-42661417400e",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -333,7 +333,7 @@
       "type": "CommitDetected"
     },
     "signalId": "123e4567-e89b-12d3-a456-42661417400f",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -350,7 +350,7 @@
       "type": "BranchStatus"
     },
     "signalId": "123e4567-e89b-12d3-a456-426614174010",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -364,7 +364,7 @@
       "url": "https://example.com/auth"
     },
     "signalId": "123e4567-e89b-12d3-a456-426614174011",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -375,7 +375,7 @@
       "type": "AuthComplete"
     },
     "signalId": "123e4567-e89b-12d3-a456-426614174012",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -387,7 +387,7 @@
       "type": "AuthFailed"
     },
     "signalId": "123e4567-e89b-12d3-a456-426614174013",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -402,7 +402,7 @@
       "type": "SessionStarted"
     },
     "signalId": "123e4567-e89b-12d3-a456-426614174014",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -416,7 +416,7 @@
       "type": "SessionResumable"
     },
     "signalId": "123e4567-e89b-42d3-a456-426614174099",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -429,7 +429,7 @@
       "type": "PtyOutput"
     },
     "signalId": "123e4567-e89b-12d3-a456-426614174015",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -452,7 +452,7 @@
       "type": "FeedbackRequested"
     },
     "signalId": "123e4567-e89b-12d3-a456-426614174016",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -470,7 +470,7 @@
       }
     },
     "signalId": "123e4567-e89b-12d3-a456-426614174017",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -486,7 +486,7 @@
       "type": "ClaudeUsageReport"
     },
     "signalId": "123e4567-e89b-12d3-a456-426614174018",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -502,7 +502,7 @@
       "type": "CodexUsageReport"
     },
     "signalId": "123e4567-e89b-12d3-a456-426614174019",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -517,7 +517,7 @@
       "url": "http://127.0.0.1:3000"
     },
     "signalId": "123e4567-e89b-12d3-a456-42661417401a",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -531,7 +531,7 @@
       "type": "DevServerStopped"
     },
     "signalId": "123e4567-e89b-12d3-a456-42661417401b",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -547,7 +547,7 @@
       "type": "DevServerFailed"
     },
     "signalId": "123e4567-e89b-12d3-a456-42661417401c",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -565,7 +565,7 @@
       "type": "AgentArtifact"
     },
     "signalId": "123e4567-e89b-12d3-a456-42661417401d",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -585,7 +585,7 @@
       "type": "PlaywrightSessionsChanged"
     },
     "signalId": "123e4567-e89b-12d3-a456-42661417401e",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -600,7 +600,7 @@
       "type": "WireframePresented"
     },
     "signalId": "123e4567-e89b-12d3-a456-42661417401f",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -614,7 +614,7 @@
       "type": "InputDeliveryDropped"
     },
     "signalId": "123e4567-e89b-12d3-a456-426614174000",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -627,7 +627,7 @@
       "type": "PrePushHookStarted"
     },
     "signalId": "123e4567-e89b-12d3-a456-426614174020",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -665,7 +665,7 @@
       "type": "AdapterCatalogUpdated"
     },
     "signalId": "00000000-0000-4000-8000-00000000ca7a",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -677,7 +677,7 @@
       "type": "RepoFetchDue"
     },
     "signalId": "00000000-0000-4000-8000-00000000f37c",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -692,7 +692,7 @@
       "type": "AgentArtifactFailed"
     },
     "signalId": "00000000-0000-4000-8000-00000000fa11",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -706,7 +706,7 @@
       "type": "SpawnProgress"
     },
     "signalId": "00000000-0000-4000-8000-00000000f38c",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -715,7 +715,7 @@
       "type": "RuntimeDraining"
     },
     "signalId": "00000000-0000-4000-8000-00000000d7a1",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -735,7 +735,7 @@
       "type": "RuntimeOperationFailed"
     },
     "signalId": "00000000-0000-4000-8000-00000000fa12",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -755,7 +755,7 @@
       "type": "RuntimeOperationFailed"
     },
     "signalId": "00000000-0000-4000-8000-00000000fa14",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -766,7 +766,7 @@
       "type": "ToolchainsInstallStarted"
     },
     "signalId": "e15b845f-9477-4b3c-9e5c-0b382cdd9441",
-    "v": 35
+    "v": 36
   },
   {
     "emittedAt": 1798905600000,
@@ -787,7 +787,19 @@
       ]
     },
     "signalId": "a0c74bd2-3242-466a-b479-c52d708225ca",
-    "v": 35
+    "v": 36
+  },
+  {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "permissionId": "00000000-0000-4000-8000-00000000c006",
+      "pushId": "push-ssh-permission",
+      "type": "GitPushSshPermissionRequested"
+    },
+    "signalId": "00000000-0000-4000-8000-00000000fa18",
+    "v": 36
   },
   {
     "kind": "signal",
@@ -799,7 +811,7 @@
       "type": "GitPushFinished"
     },
     "signalId": "00000000-0000-4000-8000-00000000c005",
-    "v": 35
+    "v": 36
   },
   {
     "kind": "signal",
@@ -809,7 +821,7 @@
       "type": "GitPushCredentialRenewalRequested"
     },
     "signalId": "00000000-0000-4000-8000-00000000c003",
-    "v": 35
+    "v": 36
   },
   {
     "kind": "signal",
@@ -829,7 +841,7 @@
       "type": "ExternalMcpCall"
     },
     "signalId": "00000000-0000-4000-8000-00000000c001",
-    "v": 35
+    "v": 36
   },
   {
     "kind": "signal",
@@ -844,7 +856,7 @@
       "type": "McpCredentialsStale"
     },
     "signalId": "00000000-0000-4000-8000-00000000c002",
-    "v": 35
+    "v": 36
   },
   {
     "kind": "signal",
@@ -864,6 +876,6 @@
       "type": "McpStdioExited"
     },
     "signalId": "00000000-0000-4000-8000-00000000c006",
-    "v": 35
+    "v": 36
   }
 ]

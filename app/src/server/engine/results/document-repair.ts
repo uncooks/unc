@@ -245,16 +245,15 @@ export async function recordResultDocumentRepairOpened(
   return { eventId: existing.id, taskId: existing.taskId, payload: parsed.data };
 }
 
-export async function loadRecordedResultDocumentRepair(
-  db: Db,
-  input: {
-    taskId: string;
-    attemptId: string;
-    applicationEffectId?: string;
-    applicationGeneration?: number;
-  },
-): Promise<RecordedResultDocumentRepair | null> {
-  const [row] = await db
+interface RecordedRepairOwner {
+  taskId: string;
+  attemptId: string;
+  applicationEffectId?: string;
+  applicationGeneration?: number;
+}
+
+function recordedResultDocumentRepairRow(db: Db, input: RecordedRepairOwner) {
+  return db
     .select({ id: events.id, taskId: events.taskId, payload: events.payload })
     .from(events)
     .where(
@@ -269,10 +268,49 @@ export async function loadRecordedResultDocumentRepair(
     )
     .orderBy(desc(events.createdAt), desc(events.id))
     .limit(1);
+}
+
+function parseRecordedResultDocumentRepair(
+  row: Pick<typeof events.$inferSelect, "id" | "taskId" | "payload"> | null | undefined,
+): RecordedResultDocumentRepair | null {
   const parsed = repairPayloadSchema.safeParse(row?.payload);
   return row && parsed.success
     ? { eventId: row.id, taskId: row.taskId, payload: parsed.data }
     : null;
+}
+
+export async function loadRecordedResultDocumentRepair(
+  db: Db,
+  input: RecordedRepairOwner,
+): Promise<RecordedResultDocumentRepair | null> {
+  const [row] = await recordedResultDocumentRepairRow(db, input);
+  return parseRecordedResultDocumentRepair(row);
+}
+
+/** Independent, nullable hints at dispatch admission; later settlement re-reads both authorities. */
+export async function loadResultDocumentApplicationAdmission(
+  db: Db,
+  input: RecordedRepairOwner & { resultId: string },
+) {
+  const result = db
+    .select({ id: taskResults.id, state: taskResults.state })
+    .from(taskResults)
+    .where(and(eq(taskResults.id, input.resultId), eq(taskResults.taskId, input.taskId)))
+    .limit(1)
+    .as("application_result");
+  const repair = recordedResultDocumentRepairRow(db, input).as("application_repair");
+  const [row] = await db
+    .select({
+      result: { id: result.id, state: result.state },
+      repair: { id: repair.id, taskId: repair.taskId, payload: repair.payload },
+    })
+    .from(sql`(SELECT 1) AS application_admission`)
+    .leftJoinLateral(result, sql`true`)
+    .leftJoinLateral(repair, sql`true`);
+  return {
+    resultOwner: row?.result,
+    recordedRepair: parseRecordedResultDocumentRepair(row?.repair),
+  };
 }
 
 function repairReceipt(
@@ -542,22 +580,26 @@ export async function repairOwnsUnresolvedProposal(
     : false;
 }
 
-/** Validate a replacement attempt's private carried-repository marker. */
-export async function loadPostmergeResultDocumentRepairForAttempt(
-  db: Db,
-  input: { taskId: string; attemptId: string },
-): Promise<PostmergeResultDocumentRepairContext | null> {
-  const [item] = await db
+export function primaryRepositoryRepairReceipt(db: Db, attemptId: string) {
+  return db
     .select({ receipt: resultItems.snapshotProviderReceipt })
     .from(resultItems)
     .where(
       and(
-        eq(resultItems.attemptId, input.attemptId),
+        eq(resultItems.attemptId, attemptId),
         eq(resultItems.registeredType, "repository_snapshot"),
         eq(resultItems.role, "primary"),
       ),
     )
     .limit(1);
+}
+
+/** Validate a replacement attempt's private carried-repository marker. */
+export async function loadPostmergeResultDocumentRepairForAttempt(
+  db: Db,
+  input: { taskId: string; attemptId: string },
+): Promise<PostmergeResultDocumentRepairContext | null> {
+  const [item] = await primaryRepositoryRepairReceipt(db, input.attemptId);
   return loadPostmergeResultDocumentRepairForReceipt(db, {
     taskId: input.taskId,
     receipt: item?.receipt,

@@ -1,15 +1,20 @@
+import { beforeTagOwnerChange } from "@/server/integrations/forge/tag-owner";
+import { legacyParkSchema } from "@/server/git/verified-repository-owner";
 import { forgeItemIntentSchema, forgeProviderSchema } from "@/server/integrations/forge/contracts";
 import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { TaskOwnerMutationConflictError } from "./owner-mutation-conflict-error";
-export { TaskOwnerMutationConflictError } from "./owner-mutation-conflict-error";
 import { forgeSourceSchema } from "@/server/git/source-authority-schema";
+import {
+  effectiveGitRepoUrlSchema,
+  repositoryOwnerMatchesEndpoint,
+  verifiedRepositoryOwnerSchema,
+} from "@/server/git/verified-repository-owner";
 import { taskExecutionPolicySchema } from "@/lib/task-policy";
 import {
   clearedSpawnReservationValues,
   endedSpawnReservationValues,
 } from "@/server/engine/spawn-reservation";
 import { strandedRepairEpisodeValues } from "@/server/scheduler/stranded-retry";
-import { demandArtifactCi } from "@/server/integrations/forge/ci-demand";
 import { markChannelStatusDirty } from "@/server/integrations/outbound/status-snapshot";
 import { OwnerContext, insertAgentOwner } from "./owner-context";
 import {
@@ -58,6 +63,7 @@ import {
   type InertInputValue,
   type RuntimeInputValue,
 } from "@/server/task-state/inert-input";
+export { TaskOwnerMutationConflictError } from "./owner-mutation-conflict-error";
 
 const nonblankIdSchema = z
   .string()
@@ -212,8 +218,23 @@ const executionRepoSchema = z.discriminatedUnion("kind", [
       defaultBranch: z.string().min(1),
       gitProvider: z.enum(["github", "gitlab"]),
       readOnly: z.boolean(),
+      effectiveRepoUrl: effectiveGitRepoUrlSchema.optional(),
+      legacyPark: legacyParkSchema.optional(),
+      verifiedOwner: verifiedRepositoryOwnerSchema.optional(),
     })
-    .strict(),
+    .strict()
+    .refine(({ repoUrl, effectiveRepoUrl, verifiedOwner, gitProvider, legacyPark, readOnly }) => {
+      if (legacyPark && (readOnly || !verifiedOwner || legacyPark.frozenRepoUrl !== repoUrl))
+        return false;
+      // Historical intents can have neither field. A partial or contradictory
+      // binding never qualifies as historical evidence.
+      if (effectiveRepoUrl === undefined || verifiedOwner === undefined)
+        return effectiveRepoUrl === undefined && verifiedOwner === undefined;
+      return (
+        verifiedOwner.provider === gitProvider &&
+        repositoryOwnerMatchesEndpoint({ repoUrl: effectiveRepoUrl, verifiedOwner })
+      );
+    }, "Expected a matching effective repository URL and owner"),
   z
     .object({ kind: z.literal("scratch"), projectId: nonblankIdSchema, readOnly: z.boolean() })
     .strict(),
@@ -1188,6 +1209,8 @@ export async function applyTaskOwnerMutations(
     let updated: readonly object[];
     switch (mutation.ownerKind) {
       case "task":
+        if (["remoteId", "codeTarget", "codeTargetEpoch"].some((k) => k in mutation.changes))
+          await beforeTagOwnerChange(tx, [task.id]);
         updated = await tx
           .update(tasks)
           .set(mutation.changes)
@@ -1297,9 +1320,18 @@ export async function applyTaskOwnerMutations(
         break;
       case "artifact": {
         const [previousArtifact] = await tx
-          .select({ refData: artifacts.refData })
+          .select({ type: artifacts.type, refData: artifacts.refData, prUrl: artifacts.prUrl })
           .from(artifacts)
           .where(eq(artifacts.id, mutation.ownerId));
+        const { refData, prUrl } = mutation.changes;
+        if (
+          previousArtifact?.type === "pr" &&
+          ((prUrl !== undefined && prUrl !== previousArtifact.prUrl) ||
+            (refData &&
+              (refData.headSha !== previousArtifact.refData.headSha ||
+                refData.headBranch !== previousArtifact.refData.headBranch)))
+        )
+          await beforeTagOwnerChange(tx, [task.id]);
         updated = await tx
           .update(artifacts)
           .set({
@@ -1313,12 +1345,6 @@ export async function applyTaskOwnerMutations(
             ),
           )
           .returning();
-        if (
-          updated.length &&
-          mutation.changes.refData?.headSha !== undefined &&
-          mutation.changes.refData.headSha !== previousArtifact?.refData.headSha
-        )
-          await demandArtifactCi(tx, mutation.ownerId);
         break;
       }
       case "user_question_create": {
@@ -1350,6 +1376,7 @@ export async function applyTaskOwnerMutations(
         break;
       }
       case "artifact_create": {
+        await beforeTagOwnerChange(tx, [task.id]);
         const allocation = await allocateProjectArtifactSerial(tx, task.id);
         updated = await tx
           .insert(artifacts)
@@ -1367,7 +1394,6 @@ export async function applyTaskOwnerMutations(
           })
           .onConflictDoNothing()
           .returning();
-        if (updated.length) await demandArtifactCi(tx, mutation.ownerId);
         break;
       }
       case "runtime_input_settle":

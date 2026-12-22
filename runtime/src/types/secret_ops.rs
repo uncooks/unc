@@ -5,11 +5,32 @@ use serde::{Deserialize, Serialize};
 
 use crate::kbs::SecretString;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum GitProviderKind {
     Github,
     Gitlab,
+}
+
+/// Verified forge identity of the repository, independent of the selected Git URL.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VerifiedRepoOwner {
+    pub provider: GitProviderKind,
+    pub forge_origin: String,
+    pub repository_id: String,
+}
+
+/// Retention decisions are keyed by both the URL and the verified repository
+/// identity until the runtime resolves them against its physical stores.
+pub type RepoRetentionPolicies =
+    std::collections::BTreeMap<(String, VerifiedRepoOwner), Option<u32>>;
+
+/// A read credential used only to probe the immutable repository ID.
+#[derive(Clone)]
+pub struct RepoProbeCredential {
+    pub git_token: SecretString,
+    pub auth_scheme: GitAuthScheme,
 }
 
 /// Authentication selected by the control plane for one forge credential.
@@ -91,12 +112,31 @@ pub enum ForgeReaction {
 pub enum ProviderResultFeature {
     MissingCommit,
     ComponentDetail,
+    BranchRuleCredentials,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PullRequestUpdateState {
     Closed,
+}
+
+/// Whose GitHub Administration read backs branch-policy evidence: an App
+/// installation token minted with it, or an account token that must prove it
+/// per repository.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum BranchPolicyAuthority {
+    Installation,
+    Account,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum StartBranchCredentialMode {
+    SigningOnly,
+    ExistenceOnly,
+    Split,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,6 +157,8 @@ pub enum ProviderOperation {
         app_slug: Option<String>,
     },
     ListForgeItems {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recovery_branch: Option<String>,
         expected_repository_id: String,
         target_kind: ForgeCommentKind,
         state: ForgeItemListState,
@@ -198,25 +240,89 @@ pub enum ProviderOperation {
         login: String,
     },
     CheckUserPushAccess {
+        #[serde(
+            default,
+            deserialize_with = "present_repository_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_repository_id: Option<String>,
         user_id: String,
         login: String,
     },
     #[serde(rename = "branch_rules")]
     BranchRules {
+        #[serde(
+            default,
+            deserialize_with = "present_repository_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_repository_id: Option<String>,
         branch: String,
+        #[serde(
+            default,
+            deserialize_with = "present_branch_policy_authority",
+            skip_serializing_if = "Option::is_none"
+        )]
+        branch_policy_evidence: Option<BranchPolicyAuthority>,
     },
-    Probe,
+    Probe {
+        #[serde(
+            default,
+            deserialize_with = "present_repository_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_repository_id: Option<String>,
+    },
     ValidateCredentials {
         default_branch: String,
     },
+    VerifyGitPatRepository {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot: Option<ExpectedBotGrant>,
+        #[serde(
+            default,
+            deserialize_with = "present_repository_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_repository_id: Option<String>,
+    },
     CheckBranch {
+        #[serde(
+            default,
+            deserialize_with = "present_repository_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_repository_id: Option<String>,
         branch: String,
     },
+    CheckStartBranch {
+        #[serde(deserialize_with = "required_repository_id")]
+        expected_repository_id: String,
+        branch: String,
+        #[serde(
+            default,
+            deserialize_with = "present_start_branch_credential_mode",
+            skip_serializing_if = "Option::is_none"
+        )]
+        credential_mode: Option<StartBranchCredentialMode>,
+    },
     PushBranch {
+        #[serde(
+            default,
+            deserialize_with = "present_repository_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_repository_id: Option<String>,
         branch_name: String,
         base_sha_or_ref: String,
     },
     RegisterWebhook {
+        #[serde(
+            default,
+            deserialize_with = "present_repository_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_repository_id: Option<String>,
         webhook_url: String,
         secret: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -227,10 +333,22 @@ pub enum ProviderOperation {
         registration_id: Option<String>,
     },
     FindWebhookRegistration {
+        #[serde(
+            default,
+            deserialize_with = "present_repository_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_repository_id: Option<String>,
         registration_id: String,
         webhook_url: String,
     },
     UpdateWebhookEvents {
+        #[serde(
+            default,
+            deserialize_with = "present_repository_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_repository_id: Option<String>,
         webhook_id: String,
         webhook_url: String,
         secret: String,
@@ -238,9 +356,23 @@ pub enum ProviderOperation {
         disabled: Option<bool>,
     },
     DeleteWebhook {
+        #[serde(
+            default,
+            deserialize_with = "present_repository_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_repository_id: Option<String>,
         webhook_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
     },
     ListRepoFiles {
+        #[serde(
+            default,
+            deserialize_with = "present_repository_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_repository_id: Option<String>,
         r#ref: String,
     },
     FindPullRequests {
@@ -249,6 +381,8 @@ pub enum ProviderOperation {
         base_branch: String,
     },
     CreatePullRequest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_head_sha: Option<String>,
         expected_repository_id: String,
         head_branch: String,
         base_branch: String,
@@ -268,6 +402,8 @@ pub enum ProviderOperation {
         number: u64,
     },
     MergePullRequest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_repository_id: Option<String>,
         number: u64,
         expected_head_sha: String,
         /// The branch the merge was authorized into. The adapter refuses to
@@ -290,6 +426,16 @@ pub enum ProviderOperation {
         user_id: String,
     },
     ReadCommitChecks {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        separate_pipelines: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prove_tag_exclusions: Option<bool>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        retained_pipeline_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verify_empty_commit: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_pull_request_id: Option<String>,
         expected_repository_id: String,
         sha: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -320,6 +466,8 @@ pub enum ProviderOperation {
     GitlabBotIdentity,
     /// Host-scoped: the bot's direct group and project memberships.
     GitlabBotCoverage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_evidence: Option<bool>,
         user_id: String,
     },
     /// Host-scoped: Developer+ projects inside `coverage`, filtered before paginating.
@@ -334,7 +482,64 @@ pub enum ProviderOperation {
     },
 }
 
+pub(crate) fn valid_git_pat_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 20
+        && !id.starts_with('0')
+        && id.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn present_repository_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    required_repository_id(deserializer).map(Some)
+}
+
+fn required_repository_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    let id = String::deserialize(deserializer)?;
+    if !valid_git_pat_id(&id) {
+        return Err(serde::de::Error::custom("invalid expected repository id"));
+    }
+    Ok(id)
+}
+
+fn present_start_branch_credential_mode<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<StartBranchCredentialMode>, D::Error> {
+    StartBranchCredentialMode::deserialize(deserializer).map(Some)
+}
+
+fn present_branch_policy_authority<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BranchPolicyAuthority>, D::Error> {
+    BranchPolicyAuthority::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExpectedBotGrant {
+    pub user_id: String,
+    pub kind: GitlabNamespaceKind,
+    pub path: String,
+}
+
 impl ProviderOperation {
+    pub(crate) fn valid_existence_token(
+        &self,
+        provider: GitProviderKind,
+        has_existence_token: bool,
+    ) -> bool {
+        match self {
+            Self::CheckStartBranch {
+                credential_mode: Some(StartBranchCredentialMode::Split),
+                ..
+            } => provider == GitProviderKind::Github && has_existence_token,
+            _ => !has_existence_token,
+        }
+    }
+
     /// Host operations run against a bare origin and root API paths only.
     pub fn is_host_op(&self) -> bool {
         matches!(
@@ -521,6 +726,31 @@ pub enum McpCredentialsStaleReason {
 mod tests {
     use super::ProviderOperation;
     use serde_json::json;
+
+    #[test]
+    fn bound_hook_repository_id_is_validated_when_present() {
+        for legacy in [
+            json!({"type":"registerWebhook","webhookUrl":"https://control.example/hook","secret":"test"}),
+            json!({"type":"findWebhookRegistration","webhookUrl":"https://control.example/hook","registrationId":"attempt"}),
+            json!({"type":"updateWebhookEvents","webhookUrl":"https://control.example/hook","webhookId":"17","secret":"test"}),
+            json!({"type":"deleteWebhook","webhookId":"17"}),
+        ] {
+            let op = serde_json::from_value::<ProviderOperation>(legacy.clone()).unwrap();
+            assert_eq!(serde_json::to_value(op).unwrap(), legacy);
+            for bad in [
+                json!(null),
+                json!(7),
+                json!(""),
+                json!("0"),
+                json!("01"),
+                json!("123456789012345678901"),
+            ] {
+                let mut wire = legacy.clone();
+                wire["expectedRepositoryId"] = bad;
+                assert!(serde_json::from_value::<ProviderOperation>(wire).is_err());
+            }
+        }
+    }
 
     #[test]
     fn removed_review_read_operations_are_rejected() {

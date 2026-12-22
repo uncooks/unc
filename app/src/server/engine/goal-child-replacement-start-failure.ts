@@ -70,16 +70,27 @@ export interface ReplacementStartFailureParentLocks {
 export async function lockReplacementStartFailureParentRows(
   tx: AppDbOrTx,
   taskId: string,
+  freshOwner?: {
+    taskId: string;
+    goalTaskId: string | null;
+    parentTaskId: string | null;
+    replacementSourceAttemptId: string | null;
+  },
 ): Promise<ReplacementStartFailureParentLocks> {
-  const [discovered] = await tx
-    .select({
-      goalTaskId: tasks.goalTaskId,
-      parentTaskId: tasks.parentTaskId,
-      replacementSourceAttemptId: tasks.replacementSourceAttemptId,
-    })
-    .from(tasks)
-    .where(eq(tasks.id, taskId))
-    .limit(1);
+  const discovered =
+    freshOwner?.taskId === taskId
+      ? freshOwner
+      : (
+          await tx
+            .select({
+              goalTaskId: tasks.goalTaskId,
+              parentTaskId: tasks.parentTaskId,
+              replacementSourceAttemptId: tasks.replacementSourceAttemptId,
+            })
+            .from(tasks)
+            .where(eq(tasks.id, taskId))
+            .limit(1)
+        )[0];
   if (
     discovered?.goalTaskId === null ||
     discovered?.goalTaskId === undefined ||

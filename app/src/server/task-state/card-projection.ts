@@ -1,8 +1,8 @@
 import { taskEntityJsonSchema, taskEntitySchema, type TaskEntity } from "@/lib/task-state/entity";
 import {
   completeTaskEntityRecomputeSelect,
-  decodeReviewChecks,
-  type EntityReviewChecks,
+  decodeEntityCi,
+  type EntityCi,
 } from "@/server/task-state/entity-recompute";
 import { InvalidTaskStateProjectionError } from "@/server/task-state/query";
 
@@ -53,7 +53,7 @@ export const compositeTaskEntitySelect = {
   codeTargetPushRefused: taskEntitySelect.entityCodeTargetPushRefused,
   openUserQuestion: taskEntitySelect.entityOpenUserQuestion,
   findingDecisionNeeded: taskEntitySelect.entityFindingDecisionNeeded,
-  ciRunning: taskEntitySelect.entityCiRunning,
+  ci: taskEntitySelect.entityCi,
   hasAmbiguousRuntimeInputEffect: taskEntitySelect.entityHasAmbiguousRuntimeInputEffect,
   planValidationRunning: taskEntitySelect.entityPlanValidationRunning,
   codeValidationRunning: taskEntitySelect.entityCodeValidationRunning,
@@ -62,18 +62,16 @@ export const compositeTaskEntitySelect = {
   reviewTargetId: taskEntitySelect.entityReviewTargetId,
   agentInputPending: taskEntitySelect.entityAgentInputPending,
   resultValidationOwed: taskEntitySelect.entityResultValidationOwed,
-  reviewChecks: taskEntitySelect.entityReviewChecks,
-  ciOutcomeHandoff: taskEntitySelect.entityCiOutcomeHandoff,
   version: taskEntitySelect.entityVersion,
   updatedAt: taskEntitySelect.entityUpdatedAt,
 } as const;
 
 export function materializeSelectedTaskEntity<
-  T extends { id: string; cycle: number | null; reviewChecks: EntityReviewChecks },
->(row: T): Omit<T, "reviewChecks"> & TaskEntity {
+  T extends { id: string; cycle: number | null; ci: EntityCi },
+>(row: T): Omit<T, "ci"> & TaskEntity {
   if (row.cycle === null) throw new InvalidTaskStateProjectionError(row.id);
-  const { reviewChecks, ...rest } = row;
-  const entity = taskEntitySchema.parse({ ...rest, ...decodeReviewChecks(reviewChecks) });
+  const { ci, ...rest } = row;
+  const entity = taskEntitySchema.parse({ ...rest, ...decodeEntityCi(ci) });
   return { ...rest, ...entity };
 }
 

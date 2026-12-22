@@ -1,3 +1,5 @@
+import { replaceVerifiedPatSlot } from "@/server/git/pat-lifecycle";
+import { seedTestGitPat } from "../helpers/secrets";
 import { lockAccountKeyGenerations } from "@/server/kbs/account-custody";
 import {
   externalCauseGate,
@@ -75,11 +77,25 @@ describe("secrets-store", () => {
   it.each(["pat", "gitlab_bot"] as const)(
     "fences and clears %s failures atomically on token replacement",
     async (kind) => {
-      const secretIdentity =
+      const bot = { scope: "account" as const, scopeId: "bot", name: SECRET_NAMES.gitlabBotToken };
+      const origin = "https://github.com";
+      const patId =
         kind === "pat"
-          ? identity
-          : { scope: "account" as const, scopeId: "bot", name: SECRET_NAMES.gitlabBotToken };
-      await seedSecret(db, { ...secretIdentity, accountId: "owner", plaintext });
+          ? await seedTestGitPat(db, {
+              accountId: "owner",
+              gitProvider: "github",
+              origin,
+              repositories: [],
+              plaintext,
+            })
+          : null;
+      const replace = async (value: string) => {
+        if (patId) {
+          const token = await sealTestSecret(db, "owner", value, gitTokenBinding(origin));
+          await db.transaction((tx) => replaceVerifiedPatSlot(tx, "owner", patId, token));
+        } else await seedSecret(db, { ...bot, accountId: "owner", plaintext: value });
+      };
+      await replace(plaintext);
       const [secret] = await db.select().from(secrets);
       if (!secret) throw new Error("secret missing");
       const credentialKey = kind === "pat" ? `pat:${secret.id}` : "gitlab_bot:bot";
@@ -99,11 +115,7 @@ describe("secrets-store", () => {
         db,
         externalFailureReport(admission, new GitProviderError("", 403, "forbidden")),
       );
-      await seedSecret(db, {
-        ...secretIdentity,
-        accountId: "owner",
-        plaintext: "replacement-token",
-      });
+      await replace("replacement-token");
       expect((await db.select().from(externalFailureCauses))[0]).toMatchObject({
         blockedAt: null,
         firstFailedAt: null,
@@ -137,6 +149,16 @@ describe("secrets-store", () => {
       expect(projection[0]?.updatedAt).toBeInstanceOf(Date);
       expect(await openTestSecret(db, "owner", sealed.envelope)).toBe(plaintext);
       await expect(openTestSecret(db, "other", sealed.envelope)).rejects.toThrow("belong");
+    });
+
+    it("keeps runtime env names independent from account PAT slots", async () => {
+      const slot = {
+        scope: "runtime" as const,
+        scopeId: "runtime",
+        name: SECRET_NAMES.gitPatToken,
+      };
+      const value = await seedSecret(db, { ...slot, accountId: "owner", plaintext });
+      expect(await getEnvelope(db, slot)).toEqual(value.envelope);
     });
 
     it("binds an account gitlab_bot_token as a git token and refuses an MCP binding", async () => {

@@ -252,6 +252,7 @@ export async function createSlackCoreHarness(
   db: AppDb,
   options: {
     fake?: FakeSlackOptions;
+    existing?: { scaffold: ScaffoldResult; runtimeId: string };
     mapped?: boolean;
     workspaceId?: string;
   } = {},
@@ -286,14 +287,18 @@ export async function createSlackCoreHarness(
   setSlackRoutingClientFactory(() => client);
   try {
     registerSlackRoutingProvider();
-    const scaffold = await scaffoldTask(db, { withWorker: false });
-    const { runtimeId } = await createTestRuntime(db, {
-      accountId: scaffold.accountId,
-      availableAdapters: [
-        { id: "claude", name: "Claude", models: [{ efforts: [], id: "sonnet" }] },
-      ],
-    });
-    await connectTestRuntime(db, runtimeId);
+    const scaffold =
+      options.existing?.scaffold ??
+      (await scaffoldTask(db, { withWorker: false, withoutCheckout: true }));
+    const { runtimeId } =
+      options.existing ??
+      (await createTestRuntime(db, {
+        accountId: scaffold.accountId,
+        availableAdapters: [
+          { id: "claude", name: "Claude", models: [{ efforts: [], id: "sonnet" }] },
+        ],
+      }));
+    if (!options.existing) await connectTestRuntime(db, runtimeId);
     const installation = await seedSlackAccountIntegration(db, scaffold, {
       externalWorkspaceId: workspaceId,
       appId: SLACK_CORE.appId,

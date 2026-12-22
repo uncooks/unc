@@ -1,4 +1,8 @@
-import { bindCleanupCloseReceipt, cleanupWitnessMatches } from "./pr-cleanup";
+import { TRPCError } from "@trpc/server";
+import { lockProjectCoverage, lockRemoteCoverage } from "@/server/git/remote-connection";
+import { taskRepositoryIdentity, readTaskExecutionRepository } from "@/server/git/task-repository";
+import { isDeepStrictEqual } from "node:util";
+import { bindCleanupCloseReceipt } from "./pr-cleanup";
 import { NORMAL_RUNTIME_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
 import { readLifecycleOwnerIds } from "@/server/engine/task-owner-state";
 import {
@@ -10,13 +14,16 @@ import { armLifecycleEffects, preallocateEffectIntents } from "@/server/task-sta
 import { exactHeadPublicationForReceipt } from "./provider-merge-reconciliation";
 
 import { acquireGoalChildEntry } from "@/server/engine/goal-child-entry";
-import { resolveProjectRepositoryId } from "@/server/git/connection";
-import { projectRepoSelection } from "@/server/engine/repo";
+import { lockProjectRow } from "@/server/engine/project-row-lock";
+import { type PinnedExecutionRepository } from "@/server/git/task-repository";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { withTerminalLeaseNotificationTransaction } from "@/server/notifications/notifications";
-import { armProviderMergeRepair } from "@/server/scheduler/due-work-producers";
+import {
+  armProviderMergeRepair,
+  bindMemberMergeRepairReceipt,
+} from "@/server/scheduler/due-work-producers";
 import { createHash } from "node:crypto";
-import { and, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { z } from "zod";
 import {
@@ -26,13 +33,9 @@ import {
 } from "@/lib/provider-event-receipts";
 import type { AppDb } from "@/server/db/client";
 import {
-  agents,
   codeOwnershipRecords,
-  projects,
-  artifacts,
   events,
   providerEventReceipts,
-  forgeSelfOperations,
   resultAttemptPublications,
   resultAttempts,
   resultMemberMergeCommands,
@@ -43,7 +46,6 @@ import {
   type GitProvider,
 } from "@/server/db/schema";
 import { fullGitShaSchema } from "@/server/db/json-types";
-import { canonicalRepoUrl } from "@/server/git/repo-url";
 import { McpToolError } from "@/server/engine/delivery";
 import { publishInsertedTaskEvent } from "@/server/engine/events";
 import {
@@ -76,67 +78,6 @@ export interface ProviderTerminalRepository {
   forgeRepoId: string;
 }
 
-interface RepositorySnapshot {
-  repoUrl: string | null;
-  forgeRepoId: string | null;
-  gitProvider: GitProvider | null;
-}
-
-/** Freeze the immutable provider identity under the project write fence before provider I/O. */
-export async function freezeProviderTerminalRepository(
-  tx: Tx,
-  projectId: string,
-  expected?: RepositorySnapshot,
-): Promise<ProviderTerminalRepository | null> {
-  const [project] = await tx
-    .select(projectRepoSelection())
-    .from(projects)
-    .where(eq(projects.id, projectId))
-    .for("no key update")
-    .limit(1);
-  if (
-    !project ||
-    (expected &&
-      (project.repoUrl !== expected.repoUrl ||
-        project.forgeRepoId !== expected.forgeRepoId ||
-        project.gitProvider !== expected.gitProvider))
-  )
-    throw new McpToolError("provider terminal repository changed; retry");
-  const forgeRepoId = await resolveProjectRepositoryId(tx, project);
-  return project.repoUrl && forgeRepoId
-    ? { host: new URL(canonicalRepoUrl(project.repoUrl)).host, forgeRepoId }
-    : null;
-}
-
-/** Acquire before receipts/tasks; a missing frozen identity never creates ownership evidence. */
-export async function revalidateProviderTerminalRepository(
-  tx: Tx,
-  input: {
-    projectId: string;
-    provider: GitProvider;
-    repository?: ProviderTerminalRepository | null;
-  },
-): Promise<{ accountId: string; repository: ProviderTerminalRepository | null }> {
-  const [project] = await tx
-    .select(projectRepoSelection())
-    .from(projects)
-    .where(eq(projects.id, input.projectId))
-    .for("no key update")
-    .limit(1);
-  if (!project || project.gitProvider !== input.provider)
-    throw new McpToolError("provider terminal repository changed; retry");
-  const repository = input.repository ?? null;
-  const forgeRepoId = await resolveProjectRepositoryId(tx, project);
-  if (
-    repository &&
-    (!project.repoUrl ||
-      forgeRepoId !== repository.forgeRepoId ||
-      new URL(canonicalRepoUrl(project.repoUrl)).host !== repository.host)
-  )
-    throw new McpToolError("provider terminal repository changed; retry");
-  return { accountId: project.accountId, repository };
-}
-
 export interface ProviderTerminalIngressInput {
   participantUserId?: string;
   projectId: string;
@@ -150,6 +91,89 @@ export interface ProviderTerminalIngressInput {
   exactTaskId?: string;
   /** Journal-only reconciliation authorizes matching cleanup receipts, never a new lifecycle owner. */
   cleanupOnly?: boolean;
+}
+
+interface ProviderTerminalIngressOptions {
+  /** Recheck a caller's frozen status-read evidence under the resolved task lock. */
+  assertLockedTask?: (tx: Tx, task: typeof tasks.$inferSelect | undefined) => Promise<void>;
+  pollTaskPin?: {
+    poll: NonNullable<
+      import("@/server/git/pinned-archive-provenance").PinnedArchiveProvenance["poll"]
+    >;
+    repository: PinnedExecutionRepository;
+    request: NonNullable<
+      import("@/server/git/pinned-archive-provenance").PinnedArchiveProvenance["request"]
+    >;
+    memberCommandId?: never;
+    afterClose?: never;
+    assertRequestEvidence: (tx: Tx, task: typeof tasks.$inferSelect) => Promise<void>;
+  };
+  archiveTaskPin?: {
+    afterClose?: (tx: Tx) => Promise<void>;
+    memberCommandId?: string;
+    request?: import("@/server/git/pinned-archive-provenance").PinnedArchiveProvenance["request"];
+    repository: PinnedExecutionRepository;
+    assertRequestEvidence: (
+      tx: Tx,
+      task: typeof tasks.$inferSelect,
+      taskLock: ProviderTerminalTaskLock,
+    ) => Promise<void>;
+  };
+}
+
+/** Hold the host project before receipts and task owners, without using its scalar route. */
+async function lockPinnedArchiveProject(
+  tx: Tx,
+  input: ProviderTerminalIngressInput,
+  pin: PinnedExecutionRepository,
+  memberCommandId?: string,
+  pollId?: string,
+) {
+  const { exactTaskId, repository } = input;
+  if (
+    !exactTaskId ||
+    exactTaskId !== pin.taskWitness?.id ||
+    (!pollId && !memberCommandId && !input.participantUserId) ||
+    (input.eventKind !== "pull_request_merged" && !pollId) ||
+    input.cleanupOnly ||
+    (pollId
+      ? input.deliveryId !== pollId || !pollId.startsWith("provider-status:poll:")
+      : memberCommandId
+        ? input.deliveryId !== providerStatusDeliveryId(memberCommandId)
+        : !input.deliveryId.startsWith(`provider-status:archive:${exactTaskId}:`)) ||
+    input.projectId !== pin.ref.projectId ||
+    input.provider !== pin.verifiedOwner.provider ||
+    repository?.forgeRepoId !== pin.verifiedOwner.repositoryId ||
+    repository.host !== new URL(pin.verifiedOwner.forgeOrigin).host
+  )
+    throw new McpToolError("provider terminal archive repository changed; retry");
+  if (pollId) await lockProjectCoverage(tx, pin.ref.accountId, [pin.ref.projectId]);
+  else await lockRemoteCoverage(tx, pin.ref.accountId);
+  const project = await lockProjectRow(tx, input.projectId, "no key update");
+  if (!project || project.accountId !== pin.ref.accountId)
+    throw new McpToolError("provider terminal archive project changed; retry");
+  return { accountId: project.accountId, projectId: input.projectId, repository };
+}
+
+const providerTerminalTaskLock = Symbol("ProviderTerminalTaskLock");
+export interface ProviderTerminalTaskLock {
+  readonly [providerTerminalTaskLock]: true;
+  holds(tx: Tx, taskId: string): boolean;
+}
+
+async function lockTerminalTask(tx: Tx, taskId: string) {
+  const [task] = await tx
+    .select()
+    .from(tasks)
+    .where(eq(tasks.id, taskId))
+    .for(TASK_ROW_LOCK)
+    .limit(1);
+  if (!task) return null;
+  const taskLock: ProviderTerminalTaskLock = {
+    [providerTerminalTaskLock]: true,
+    holds: (ownerTx, id) => tx === ownerTx && taskId === id,
+  };
+  return { task, taskLock };
 }
 
 export interface ProviderTerminalIngressResult {
@@ -194,89 +218,6 @@ function samePayload(
   );
 }
 
-function findSingleTask(rows: readonly { taskId: string }[]): string | null {
-  const ids = [...new Set(rows.map((row) => row.taskId))];
-  return ids.length === 1 ? (ids[0] ?? null) : null;
-}
-
-async function resolveTaskForReceipt(
-  tx: Tx,
-  input: ProviderTerminalIngressInput,
-  payload: ProviderEventPayload,
-): Promise<{ taskId: string | null; conflicted: boolean; parentTaskId: string | null }> {
-  if (input.exactTaskId) {
-    const [task] = await tx
-      .select({ taskId: tasks.id, parentTaskId: tasks.parentTaskId })
-      .from(tasks)
-      .where(and(eq(tasks.id, input.exactTaskId), eq(tasks.projectId, input.projectId)))
-      .limit(1);
-    return {
-      taskId: task?.taskId ?? null,
-      parentTaskId: task?.parentTaskId ?? null,
-      conflicted: false,
-    };
-  }
-
-  const publicationOwners = await tx
-    .selectDistinct({ taskId: resultAttemptPublications.taskId, parentTaskId: tasks.parentTaskId })
-    .from(resultAttemptPublications)
-    .innerJoin(tasks, eq(tasks.id, resultAttemptPublications.taskId))
-    .where(
-      and(
-        eq(resultAttemptPublications.projectId, input.projectId),
-        eq(resultAttemptPublications.provider, input.provider),
-        eq(resultAttemptPublications.providerPullRequestId, payload.providerPullRequestId),
-      ),
-    )
-    .limit(2);
-  if (publicationOwners.length > 1) return { taskId: null, parentTaskId: null, conflicted: true };
-  const publicationTaskId = findSingleTask(publicationOwners);
-  if (publicationTaskId)
-    return {
-      taskId: publicationTaskId,
-      parentTaskId: publicationOwners[0]?.parentTaskId ?? null,
-      conflicted: false,
-    };
-
-  const artifactOwners = await tx
-    .selectDistinct({ taskId: artifacts.taskId, parentTaskId: tasks.parentTaskId })
-    .from(artifacts)
-    .innerJoin(tasks, eq(tasks.id, artifacts.taskId))
-    .where(
-      and(
-        eq(tasks.projectId, input.projectId),
-        eq(artifacts.type, "pr"),
-        eq(artifacts.prNumber, payload.number),
-        sql`(${artifacts.refData}->>'providerId' IS NULL OR ${artifacts.refData}->>'providerId' = ${payload.providerPullRequestId})`,
-      ),
-    )
-    .limit(2);
-  if (artifactOwners.length > 1) return { taskId: null, parentTaskId: null, conflicted: true };
-  const artifactTaskId = findSingleTask(artifactOwners);
-  if (artifactTaskId)
-    return {
-      taskId: artifactTaskId,
-      parentTaskId: artifactOwners[0]?.parentTaskId ?? null,
-      conflicted: false,
-    };
-
-  if (input.eventKind !== "pull_request_merged") {
-    return { taskId: null, parentTaskId: null, conflicted: false };
-  }
-  const branchOwners = await tx
-    .selectDistinct({ taskId: agents.taskId, parentTaskId: tasks.parentTaskId })
-    .from(agents)
-    .innerJoin(tasks, eq(tasks.id, agents.taskId))
-    .where(and(eq(tasks.projectId, input.projectId), eq(agents.branchName, payload.headBranch)))
-    .limit(2);
-  if (branchOwners.length > 1) return { taskId: null, parentTaskId: null, conflicted: true };
-  return {
-    taskId: findSingleTask(branchOwners),
-    parentTaskId: branchOwners[0]?.parentTaskId ?? null,
-    conflicted: false,
-  };
-}
-
 /**
  * Whether the task already took this exact merge through another receipt.
  *
@@ -293,15 +234,16 @@ async function repeatedMergeReceipt(
   payload: ProviderEventPayload,
   taskId: string,
   receiptId: string,
+  explicitArchive: boolean,
 ) {
   if (input.eventKind !== "pull_request_merged") return null;
   const [earlier] = await tx
     .select({
       ingressLifecycleEventId: providerEventReceipts.ingressLifecycleEventId,
-      ingressEventType: sql<string | null>`(SELECT payload->>'type' FROM events
-        WHERE id = "provider_event_receipts"."ingress_lifecycle_event_id")`,
+      ingressEventType: events.eventType,
     })
     .from(providerEventReceipts)
+    .innerJoin(events, eq(events.id, providerEventReceipts.ingressLifecycleEventId))
     .where(
       and(
         eq(providerEventReceipts.projectId, input.projectId),
@@ -310,7 +252,8 @@ async function repeatedMergeReceipt(
         eq(providerEventReceipts.eventKind, "pull_request_merged"),
         eq(providerEventReceipts.taskId, taskId),
         ne(providerEventReceipts.id, receiptId),
-        isNotNull(providerEventReceipts.ingressLifecycleEventId),
+        // A conversation checkpoint deduplicates observations, not an explicit close.
+        explicitArchive ? eq(events.eventType, "TaskCompleted") : undefined,
         sql`${providerEventReceipts.eventPayload}->>'headBranch' = ${payload.headBranch}`,
         sql`${providerEventReceipts.eventPayload}->>'terminalHeadSha' = ${payload.terminalHeadSha}`,
         sql`${providerEventReceipts.eventPayload}->>'mergeCommitSha' IS NOT DISTINCT FROM ${payload.mergeCommitSha ?? null}`,
@@ -370,6 +313,7 @@ async function cancelValidationForMemberMerge(
   input: {
     receipt: typeof providerEventReceipts.$inferSelect;
     payload: ProviderEventPayload;
+    taskLock?: ProviderTerminalTaskLock;
   },
 ): Promise<MemberMergeValidationCancellation | null> {
   const { receipt, payload } = input;
@@ -378,37 +322,58 @@ async function cancelValidationForMemberMerge(
 
   const sameHead = (left: string, right: string) => left.toLowerCase() === right.toLowerCase();
   const prove = async (lock: boolean) => {
-    const publication = await exactHeadPublicationForReceipt(tx, receipt);
+    const publication = await exactHeadPublicationForReceipt(tx, receipt, {
+      projectIntentEvidence: input.taskLock?.holds(tx, taskId) === true,
+    });
     if (!publication || publication.taskId !== taskId) return null;
-    const commandQuery = tx
-      .select()
-      .from(resultMemberMergeCommands)
-      .where(
-        and(
-          eq(resultMemberMergeCommands.resultPublicationId, publication.id),
-          inArray(resultMemberMergeCommands.state, ["pending", "reconciling"]),
-        ),
-      )
-      .limit(1);
-    const [command] = lock ? await commandQuery.for("update") : await commandQuery;
-    const publicationQuery = tx
-      .select()
-      .from(resultAttemptPublications)
-      .where(eq(resultAttemptPublications.id, publication.id))
-      .limit(1);
-    const [lockedPublication] = lock ? await publicationQuery.for("update") : [publication];
-    const attemptQuery = tx
-      .select()
-      .from(resultAttempts)
-      .where(eq(resultAttempts.id, publication.attemptId))
-      .limit(1);
-    const [attempt] = lock ? await attemptQuery.for("update") : await attemptQuery;
-    const resultQuery = tx
-      .select()
-      .from(taskResults)
-      .where(eq(taskResults.id, publication.resultId))
-      .limit(1);
-    const [result] = lock ? await resultQuery.for("update") : await resultQuery;
+    const commandPredicate = and(
+      eq(resultMemberMergeCommands.resultPublicationId, publication.id),
+      inArray(resultMemberMergeCommands.state, ["pending", "reconciling"]),
+    );
+    const loadOwners = async () => {
+      if (!lock) {
+        const [hint] = await tx
+          .select({
+            command: resultMemberMergeCommands,
+            attempt: resultAttempts,
+            result: taskResults,
+          })
+          .from(resultMemberMergeCommands)
+          .innerJoin(resultAttempts, eq(resultAttempts.id, publication.attemptId))
+          .innerJoin(taskResults, eq(taskResults.id, publication.resultId))
+          .where(commandPredicate)
+          .limit(1);
+        return hint && { ...hint, lockedPublication: publication };
+      }
+      const [command] = await tx
+        .select()
+        .from(resultMemberMergeCommands)
+        .where(commandPredicate)
+        .limit(1)
+        .for("update");
+      const [lockedPublication] = await tx
+        .select()
+        .from(resultAttemptPublications)
+        .where(eq(resultAttemptPublications.id, publication.id))
+        .limit(1)
+        .for("update");
+      const [attempt] = await tx
+        .select()
+        .from(resultAttempts)
+        .where(eq(resultAttempts.id, publication.attemptId))
+        .limit(1)
+        .for("update");
+      const [result] = await tx
+        .select()
+        .from(taskResults)
+        .where(eq(taskResults.id, publication.resultId))
+        .limit(1)
+        .for("update");
+      return { command, lockedPublication, attempt, result };
+    };
+    const owners = await loadOwners();
+    if (!owners) return null;
+    const { command, lockedPublication, attempt, result } = owners;
     if (
       !command ||
       !lockedPublication ||
@@ -442,13 +407,17 @@ async function cancelValidationForMemberMerge(
   }
   // The ingress transaction already holds the receipt row, which orders after
   // the validators, so it must not wait on them.
-  const prelock = await prelockValidationCancellationOwners(tx, request, { noWait: true });
-  await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, taskId)).for(TASK_ROW_LOCK);
+  const prelock = await prelockValidationCancellationOwners(tx, request, {
+    noWait: true,
+    terminalTaskLock: input.taskLock,
+  });
+  if (!input.taskLock?.holds(tx, taskId))
+    await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, taskId)).for(TASK_ROW_LOCK);
   const proven = await prove(true);
   if (proven?.attemptId !== hinted.attemptId || proven.commandId !== hinted.commandId) {
     return null;
   }
-  const locked = await discoverAndLockValidationCancellation(tx, request, prelock);
+  const locked = await discoverAndLockValidationCancellation(tx, request, prelock, input.taskLock);
   if (locked.round.status !== "running") return null;
   await applyLockedValidationCancellation(tx, locked);
   return {
@@ -460,8 +429,20 @@ async function cancelValidationForMemberMerge(
 export async function ingestInTransaction(
   tx: Tx,
   input: ProviderTerminalIngressInput,
+  options?: ProviderTerminalIngressOptions,
 ): Promise<ProviderTerminalIngressResult> {
-  const identity = await revalidateProviderTerminalRepository(tx, input);
+  const poll = options?.pollTaskPin?.poll;
+  const archive = options?.pollTaskPin ?? options?.archiveTaskPin;
+  if (!archive || !input.exactTaskId)
+    throw new McpToolError("provider terminal receipt requires pinned repository evidence");
+  const taskId = input.exactTaskId;
+  const identity = await lockPinnedArchiveProject(
+    tx,
+    input,
+    archive.repository,
+    archive.memberCommandId,
+    poll?.deliveryId,
+  );
   const payload = parseProviderEventPayload(input.eventKind, input.eventPayload);
   const deliveryId = deliveryIdSchema.parse(input.deliveryId);
   const payloadHash = payloadHashSchema.parse(input.payloadHash);
@@ -531,11 +512,13 @@ export async function ingestInTransaction(
     };
   }
 
-  await armProviderMergeRepair(tx, { receiptId: id });
-  let resolved = await resolveTaskForReceipt(tx, input, payload);
-  let cleanupOnly = input.cleanupOnly === true;
+  const [resolved] = await tx
+    .select({ taskId: tasks.id, parentTaskId: tasks.parentTaskId })
+    .from(tasks)
+    .where(and(eq(tasks.id, taskId), eq(tasks.projectId, input.projectId)));
+  if (!resolved) throw new McpToolError("provider terminal archive task changed; retry");
   const closeEvidence =
-    input.eventKind === "pull_request_closed" && identity.repository
+    input.eventKind === "pull_request_closed"
       ? {
           projectId: input.projectId,
           provider: input.provider,
@@ -546,47 +529,6 @@ export async function ingestInTransaction(
           occurredAt: new Date(payload.occurredAt),
         }
       : null;
-  if (!resolved.taskId && !resolved.conflicted && closeEvidence) {
-    const rows = await tx
-      .select({ ledger: forgeSelfOperations, parentTaskId: tasks.parentTaskId })
-      .from(forgeSelfOperations)
-      .innerJoin(tasks, eq(tasks.id, forgeSelfOperations.taskId))
-      .where(
-        and(
-          eq(tasks.projectId, input.projectId),
-          eq(forgeSelfOperations.kind, "pr_close"),
-          eq(forgeSelfOperations.target, String(payload.number)),
-        ),
-      );
-    const matching = rows.filter(({ ledger }) => cleanupWitnessMatches(ledger, closeEvidence));
-    const owners = [...new Set(matching.map(({ ledger }) => ledger.taskId))];
-    if (owners.length === 1 && owners[0]) {
-      resolved = {
-        taskId: owners[0],
-        parentTaskId: matching[0]?.parentTaskId ?? null,
-        conflicted: false,
-      };
-      cleanupOnly = true;
-    }
-  }
-  if (!resolved.taskId) {
-    const resolution = resolved.conflicted ? "conflicted" : "unmatched";
-    await tx
-      .update(providerEventReceipts)
-      .set({ resolution, resolvedAt: new Date() })
-      .where(eq(providerEventReceipts.id, id));
-    return {
-      receiptId: id,
-      taskId: null,
-      ingressLifecycleEventId: null,
-      effectId: null,
-      claimedEffect: null,
-      replayed: false,
-      applied: false,
-      resolution,
-    };
-  }
-
   if (
     input.eventKind === "pull_request_closed" &&
     (await hasActiveResultSettlement(tx, resolved.taskId))
@@ -609,7 +551,37 @@ export async function ingestInTransaction(
 
   await acquireGoalChildEntry(tx, resolved.taskId, resolved.parentTaskId);
 
-  const duplicate = await repeatedMergeReceipt(tx, input, payload, resolved.taskId, id);
+  const terminalOwner = await lockTerminalTask(tx, resolved.taskId);
+  const archiveTask = terminalOwner?.task;
+  {
+    if (!terminalOwner || !archiveTask || archiveTask.projectId !== input.projectId)
+      throw new McpToolError("provider terminal archive task changed; retry");
+    if (
+      !isDeepStrictEqual(
+        taskRepositoryIdentity(
+          await readTaskExecutionRepository(tx, archiveTask, {
+            id: identity.projectId,
+            accountId: identity.accountId,
+          }),
+        ),
+        taskRepositoryIdentity(archive.repository),
+      )
+    )
+      throw new TRPCError({
+        code: "CONFLICT",
+        message: "Task repository changed; reload and retry",
+      });
+    await archive.assertRequestEvidence(tx, archiveTask, terminalOwner.taskLock);
+  }
+
+  const duplicate = await repeatedMergeReceipt(
+    tx,
+    input,
+    payload,
+    resolved.taskId,
+    id,
+    !archive.memberCommandId && !poll,
+  );
   if (duplicate) {
     const ingressLifecycleEventId =
       duplicate.ingressEventType === "TaskRepositoryMergeObserved"
@@ -636,12 +608,8 @@ export async function ingestInTransaction(
       resolution: "ignored",
     };
   }
-  const [task] = await tx
-    .select()
-    .from(tasks)
-    .where(eq(tasks.id, resolved.taskId))
-    .for(TASK_ROW_LOCK)
-    .limit(1);
+  const task = archiveTask;
+  await options?.assertLockedTask?.(tx, task);
   if (closeEvidence && (await bindCleanupCloseReceipt(tx, resolved.taskId, closeEvidence))) {
     await tx
       .update(providerEventReceipts)
@@ -662,7 +630,7 @@ export async function ingestInTransaction(
       resolution: "ignored",
     };
   }
-  if (cleanupOnly) {
+  if (input.cleanupOnly) {
     await tx
       .update(providerEventReceipts)
       .set({ resolution: "unmatched", resolvedAt: new Date() })
@@ -678,9 +646,23 @@ export async function ingestInTransaction(
       resolution: "unmatched",
     };
   }
+  const pinnedArchive = {
+    ...(poll ? { poll } : {}),
+    ...(archive.memberCommandId ? { memberCommandId: archive.memberCommandId } : {}),
+    ...(archive.request ? { request: archive.request } : {}),
+    remoteId: archive.repository.ref.remoteId,
+    accountId: archive.repository.ref.accountId,
+    repository: {
+      repoUrl: archive.repository.repoUrl,
+      verifiedOwner: archive.repository.verifiedOwner,
+    },
+  };
+
+  // Only explicit Archive overrides the optional conversation checkpoint.
   if (
+    (archive.memberCommandId || poll) &&
     input.eventKind === "pull_request_merged" &&
-    task?.executionPolicy.retention === "conversation" &&
+    task.executionPolicy.retention === "conversation" &&
     task.resultRequirement === "optional" &&
     task.deliveryCode === "required" &&
     !task.codeTarget
@@ -733,7 +715,11 @@ export async function ingestInTransaction(
       };
     }
     const intents = preallocateEffectIntents([
-      { kind: "provider_merge_reconcile", target: id, payload: { mode: "receipt", receiptId: id } },
+      {
+        kind: "provider_merge_reconcile",
+        target: id,
+        payload: { mode: "receipt", receiptId: id, pinnedArchive },
+      },
     ]);
     const [reconcileIntent] = intents;
     if (!reconcileIntent) throw new Error("provider reconcile intent is missing");
@@ -789,20 +775,35 @@ export async function ingestInTransaction(
       ? await cancelValidationForMemberMerge(tx, {
           receipt: { ...receiptRow, taskId: resolved.taskId },
           payload,
+          taskLock: archive.memberCommandId ? terminalOwner.taskLock : undefined,
         })
       : null;
-
+  const memberStatus = archive.memberCommandId !== undefined && !archive.afterClose;
+  const applied: { eventId?: string; effectId?: string } = {};
   const terminalIdentity = {
     heldTask: task,
     participantUserId: input.participantUserId,
     commandId: commandId(id),
     ingress: "git_webhook" as const,
     eagerDevNotification: false,
+    memberMerge: memberStatus
+      ? {
+          receiptId: id,
+          applied: (eventId: string, effectId: string) => {
+            applied.eventId = eventId;
+            applied.effectId = effectId;
+          },
+        }
+      : undefined,
     effects: [
       {
         kind: "provider_merge_reconcile" as const,
         target: id,
-        payload: { mode: "receipt" as const, receiptId: id },
+        payload: {
+          mode: "receipt" as const,
+          receiptId: id,
+          pinnedArchive,
+        },
       },
     ],
   };
@@ -821,40 +822,60 @@ export async function ingestInTransaction(
           providerOccurredAt: new Date(payload.occurredAt),
         });
   if (!closed) throw new McpToolError("provider terminal lifecycle owner could not be claimed");
-  const [terminalEvent] = await tx
-    .select({ id: events.id })
-    .from(events)
-    .where(and(eq(events.taskId, resolved.taskId), eq(events.dedupeKey, lifecycleDedupeKey(id))))
-    .limit(1);
-  if (!terminalEvent) throw new Error("provider terminal lifecycle event is missing");
-  const [effect] = await tx
-    .select({ id: taskEffects.id })
-    .from(taskEffects)
-    .where(
-      and(
-        eq(taskEffects.taskId, resolved.taskId),
-        eq(taskEffects.effectKind, "provider_merge_reconcile"),
-        eq(taskEffects.target, id),
-      ),
-    )
-    .limit(1);
-  await tx
-    .update(providerEventReceipts)
-    .set({
+  await archive.afterClose?.(tx);
+  const eventId =
+    applied.eventId ??
+    (
+      await tx
+        .select({ id: events.id })
+        .from(events)
+        .where(
+          and(eq(events.taskId, resolved.taskId), eq(events.dedupeKey, lifecycleDedupeKey(id))),
+        )
+        .limit(1)
+    )[0]?.id;
+  if (!eventId) throw new Error("provider terminal lifecycle event is missing");
+  const effectId =
+    applied.effectId ??
+    (
+      await tx
+        .select({ id: taskEffects.id })
+        .from(taskEffects)
+        .where(
+          and(
+            eq(taskEffects.taskId, resolved.taskId),
+            eq(taskEffects.effectKind, "provider_merge_reconcile"),
+            eq(taskEffects.target, id),
+          ),
+        )
+        .limit(1)
+    )[0]?.id;
+  if (memberStatus) {
+    await bindMemberMergeRepairReceipt(tx, {
+      receiptId: id,
       taskId: resolved.taskId,
-      ingressLifecycleSubjectKind: "task",
-      ingressLifecycleEventId: terminalEvent.id,
-      ...(!effect ? { resolution: "ignored" as const, resolvedAt: new Date() } : {}),
-    })
-    .where(eq(providerEventReceipts.id, id));
-  await armProviderMergeRepair(tx, { receiptId: id });
+      eventId,
+      ignored: !effectId,
+    });
+  } else {
+    await tx
+      .update(providerEventReceipts)
+      .set({
+        taskId: resolved.taskId,
+        ingressLifecycleSubjectKind: "task",
+        ingressLifecycleEventId: eventId,
+        ...(!effectId ? { resolution: "ignored" as const, resolvedAt: new Date() } : {}),
+      })
+      .where(eq(providerEventReceipts.id, id));
+    await armProviderMergeRepair(tx, { receiptId: id });
+  }
   const memberCancellation = memberValidationCancellation ? { memberValidationCancellation } : {};
-  if (!effect) {
+  if (!effectId) {
     return {
       ...memberCancellation,
       receiptId: id,
       taskId: resolved.taskId,
-      ingressLifecycleEventId: terminalEvent.id,
+      ingressLifecycleEventId: eventId,
       effectId: null,
       claimedEffect: null,
       replayed: false,
@@ -863,7 +884,7 @@ export async function ingestInTransaction(
     };
   }
   const mergeSha = fullGitShaSchema.safeParse(payload.mergeCommitSha?.toLowerCase());
-  if (input.eventKind === "pull_request_merged" && mergeSha.success && identity.repository) {
+  if (input.eventKind === "pull_request_merged" && mergeSha.success) {
     await tx
       .insert(codeOwnershipRecords)
       .values({
@@ -882,9 +903,13 @@ export async function ingestInTransaction(
     ...memberCancellation,
     receiptId: id,
     taskId: resolved.taskId,
-    ingressLifecycleEventId: terminalEvent.id,
-    effectId: effect.id,
-    claimedEffect: await leaseArmedEffectInTransaction(tx, effect.id),
+    ingressLifecycleEventId: eventId,
+    effectId,
+    claimedEffect: await leaseArmedEffectInTransaction(
+      tx,
+      effectId,
+      memberStatus ? "provider_merge_reconcile" : undefined,
+    ),
     replayed: false,
     applied: true,
     resolution: "pending",
@@ -894,10 +919,11 @@ export async function ingestInTransaction(
 export async function ingestProviderTerminalEvent(
   db: AppDb,
   input: ProviderTerminalIngressInput,
+  options?: ProviderTerminalIngressOptions,
 ): Promise<ProviderTerminalIngressResult> {
   let collected = false as boolean;
   const result = await withTerminalLeaseNotificationTransaction(db, async (tx) => {
-    const ingested = await ingestInTransaction(tx, input);
+    const ingested = await ingestInTransaction(tx, input, options);
     // Inside a collected root commit the ingest publishes in that commit's group.
     collected = collectPostcommitPublication(
       tx,

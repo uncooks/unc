@@ -27,6 +27,7 @@ import {
 } from "@/server/db/schema";
 
 export interface HardDeleteScope {
+  afterCanvasLocks?: (tx: Tx) => Promise<void>;
   taskIds: readonly string[];
   projectIds: readonly string[];
   /** Preparation-only owners from the authorized root; never part of deletion scope. */
@@ -82,6 +83,7 @@ async function completeScope(tx: Tx, scope: HardDeleteScope): Promise<HardDelete
       projectIds,
       accountIds,
       authorityTaskIds: scope.authorityTaskIds,
+      afterCanvasLocks: scope.afterCanvasLocks,
       authorityProjectIds: scope.authorityProjectIds,
     };
   const actual = await tx
@@ -108,6 +110,7 @@ async function completeScope(tx: Tx, scope: HardDeleteScope): Promise<HardDelete
     projectIds,
     accountIds,
     authorityTaskIds: scope.authorityTaskIds,
+    afterCanvasLocks: scope.afterCanvasLocks,
     authorityProjectIds: scope.authorityProjectIds,
   };
 }

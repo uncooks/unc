@@ -1,3 +1,4 @@
+import { prelockChannelReply } from "@/server/integrations/forge/reply-authority";
 import { forgeItemsQuerySchema } from "@/server/git/forge-schemas";
 import { hasManagerAuthority } from "@/lib/manager-authority";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -317,6 +318,8 @@ export function registerChannelTools(
               }
             }
             return toolDb.transaction(async (tx) => {
+              // A root writer has no enclosing runtime mutation fence to retain the reply authority.
+              if ("$client" in toolDb) await prelockChannelReply(tx, session, input.channel);
               await assertTaskChannelSession(tx, session);
               await tx.select().from(tasks).where(eq(tasks.id, session.taskId)).for(TASK_ROW_LOCK);
               const [channel] = await tx
@@ -432,6 +435,7 @@ export function registerChannelTools(
               );
             });
           }),
+        { beforeTaskLock: (tx) => prelockChannelReply(tx, session, input.channel) },
       ),
   );
 }

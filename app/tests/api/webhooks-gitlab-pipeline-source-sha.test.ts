@@ -1,4 +1,3 @@
-import { encryptAppSecret } from "@/server/app-secrets";
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-assignment */
 /**
  * Route-level regression for the CI supersede guard on GitLab **merged-results
@@ -13,21 +12,20 @@ import { encryptAppSecret } from "@/server/app-secrets";
  * `source_sha` (the source branch head) when present.
  */
 import { describe, expect, it, beforeEach, vi } from "vitest";
-import { asc, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
+import { createHmac } from "node:crypto";
 import { ulid } from "ulid";
 import {
   artifacts,
-  projects,
   webhookDeliveries,
   integrationInbox,
   integrationInboxDeliveries,
-  integrationReceipts,
 } from "@/server/db/schema";
-import { POST } from "@/app/api/webhooks/[projectId]/route";
+import { POST } from "@/app/api/webhooks/[projectId]/[remoteId]/route";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
-import { drainForgeStateFacts } from "../helpers/forge-routing";
-import { getDb } from "@/server/db/client";
-import { scaffoldTask } from "../helpers/fixtures";
+import { scaffoldTask, seedFixtureRemoteHook } from "../helpers/fixtures";
+import { seedProjectGitToken } from "../helpers/secrets";
+import { defaultProjectRemote } from "@/server/git/project-remotes";
 
 vi.mock("@/server/engine/user-signals", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/server/engine/user-signals")>()),
@@ -39,45 +37,51 @@ beforeEach(() => {
 });
 
 async function postPipelineHook(
-  projectId: string,
+  installed: { projectId: string; remoteId: string; url: string },
   secret: string,
   body: any,
   event = "Pipeline Hook",
   extraHeaders: Record<string, string> = {},
 ) {
-  const req = new Request(`http://localhost/api/webhooks/${projectId}`, {
+  const raw = JSON.stringify({ project: { id: 7, web_url: "https://gitlab.com/o/r" }, ...body });
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const id = extraHeaders["webhook-id"] ?? "pipeline-source";
+  const auth: Record<string, string> = secret.startsWith("whsec_")
+    ? {
+        "webhook-id": id,
+        "webhook-timestamp": timestamp,
+        "webhook-signature": `v1,${createHmac("sha256", Buffer.from(secret.slice(6), "base64"))
+          .update(`${id}.${timestamp}.${raw}`)
+          .digest("base64")}`,
+      }
+    : { "x-gitlab-token": secret };
+  const req = new Request(installed.url, {
     method: "POST",
     headers: {
       "x-gitlab-event": event,
-      "x-gitlab-token": secret,
       "content-type": "application/json",
       ...extraHeaders,
+      ...auth,
     },
-    body: JSON.stringify({ project: { id: 7 }, ...body }),
+    body: raw,
   });
-  const response = await POST(req, { params: Promise.resolve({ projectId }) });
-  await drainForgeStateFacts(getDb());
+  const response = await POST(req, { params: Promise.resolve(installed) });
   return response;
 }
 
 describe("GitLab merged-results pipeline supersede guard keys on source_sha", () => {
-  it("applies the pipeline's builds when source_sha matches the recorded head (sha is the merge-result commit)", async () => {
+  it("stages the pipeline for source_sha, not the merge-result commit", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false });
+      const s = await scaffoldTask(db, {
+        withWorker: false,
+        repository: { repoUrl: "https://gitlab.com/o/r", forgeRepoId: "7" },
+      });
+      const remote = await defaultProjectRemote(db, s);
+      if (!remote) throw new Error("Missing GitLab attachment");
       const secret = "gl-secret";
-      await db
-        .update(projects)
-        .set({
-          gitProvider: "gitlab",
-          forgeRepoId: "7",
-          repoUrl: "https://gitlab.com/o/r",
-          webhookSecret: encryptAppSecret(
-            { table: "projects", column: "webhook_secret_ciphertext", rowId: s.projectId },
-            secret,
-          ),
-        })
-        .where(eq(projects.id, s.projectId));
+      const installed = await seedFixtureRemoteHook(db, { ...s, remoteId: remote.id }, secret);
+      await seedProjectGitToken(db, s);
 
       const prNumber = 77;
       const artifactId = ulid();
@@ -86,11 +90,12 @@ describe("GitLab merged-results pipeline supersede guard keys on source_sha", ()
         seq: 1,
         id: artifactId,
         taskId: s.taskId,
+        projectId: s.projectId,
         agentId: s.coordinator.id,
         type: "pr",
         title: "PR",
         refData: {
-          headSha: "SRCsha",
+          headSha: "a".repeat(40),
           headBranch: "feat/x",
           repository: { provider: "gitlab", host: "gitlab.com", forgeRepoId: "7" },
         } as any,
@@ -99,25 +104,33 @@ describe("GitLab merged-results pipeline supersede guard keys on source_sha", ()
         createdAt: new Date(),
       });
 
-      const res = await postPipelineHook(s.projectId, secret, {
+      const res = await postPipelineHook(installed, secret, {
         object_attributes: {
           id: 9001,
           status: "success",
           ref: "feat/x",
-          sha: "MERGEresultsha", // ephemeral merge-result commit — must NOT be used
-          source_sha: "SRCsha", // source branch tip — must be used
+          sha: "b".repeat(40), // ephemeral merge-result commit — must NOT be used
+          source_sha: "a".repeat(40), // source branch tip — must be used
         },
         merge_request: { iid: prNumber },
         builds: [{ id: 1, name: "test", status: "success" }],
       });
       expect(res.status).toBe(200);
 
-      const row = (
-        await db.select().from(artifacts).where(eq(artifacts.id, artifactId)).limit(1)
-      )[0];
-      const refData = row?.refData as any;
-      // Recorded because source_sha (not the merge-result sha) matched the head.
-      expect(refData.ci_test).toBe("success");
+      const [fact] = await db.select().from(integrationInbox);
+      expect(fact).toMatchObject({
+        eventType: "gitlab.ci.state",
+        payload: {
+          ci: {
+            headSha: "a".repeat(40),
+            sourceSha: "a".repeat(40),
+            pipelineSha: "b".repeat(40),
+            mergeRequestIid: prNumber,
+          },
+        },
+      });
+      const [artifact] = await db.select().from(artifacts).where(eq(artifacts.id, artifactId));
+      expect(artifact?.refData).not.toHaveProperty("ci_test");
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -127,30 +140,26 @@ describe("GitLab merged-results pipeline supersede guard keys on source_sha", ()
   it("processes chained Pipeline and Job hooks sharing an event UUID with distinct webhook-id values", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false });
-      const secret = "gl-secret";
-      await db
-        .update(projects)
-        .set({
-          gitProvider: "gitlab",
-          forgeRepoId: "7",
-          repoUrl: "https://gitlab.com/o/r",
-          webhookSecret: encryptAppSecret(
-            { table: "projects", column: "webhook_secret_ciphertext", rowId: s.projectId },
-            secret,
-          ),
-        })
-        .where(eq(projects.id, s.projectId));
+      const s = await scaffoldTask(db, {
+        withWorker: false,
+        repository: { repoUrl: "https://gitlab.com/o/r", forgeRepoId: "7" },
+      });
+      const remote = await defaultProjectRemote(db, s);
+      if (!remote) throw new Error("Missing GitLab attachment");
+      const secret = "whsec_" + Buffer.alloc(32, 7).toString("base64");
+      const installed = await seedFixtureRemoteHook(db, { ...s, remoteId: remote.id }, secret);
+      await seedProjectGitToken(db, s);
       const artifactId = ulid();
       await db.insert(artifacts).values({
         seq: 2,
         id: artifactId,
         taskId: s.taskId,
+        projectId: s.projectId,
         agentId: s.coordinator.id,
         type: "pr",
         title: "PR",
         refData: {
-          headSha: "SRCsha",
+          headSha: "a".repeat(40),
           headBranch: "feat/x",
           repository: { provider: "gitlab", host: "gitlab.com", forgeRepoId: "7" },
         } as any,
@@ -160,15 +169,15 @@ describe("GitLab merged-results pipeline supersede guard keys on source_sha", ()
       });
 
       const pipeline = await postPipelineHook(
-        s.projectId,
+        installed,
         secret,
         {
           object_attributes: {
             id: 9002,
             status: "running",
             ref: "refs/merge-requests/78/merge",
-            sha: "MERGEresultsha",
-            source_sha: "SRCsha",
+            sha: "b".repeat(40),
+            source_sha: "a".repeat(40),
           },
           merge_request: { iid: 78 },
           builds: [
@@ -181,12 +190,12 @@ describe("GitLab merged-results pipeline supersede guard keys on source_sha", ()
       );
       expect(pipeline.status).toBe(200);
       const res = await postPipelineHook(
-        s.projectId,
+        installed,
         secret,
         {
           object_kind: "build",
           ref: "refs/merge-requests/78/merge",
-          sha: "MERGEresultsha",
+          sha: "b".repeat(40),
           pipeline_id: 9002,
           build_id: 2,
           build_name: "test",
@@ -198,35 +207,18 @@ describe("GitLab merged-results pipeline supersede guard keys on source_sha", ()
       );
       expect(res.status).toBe(200);
 
-      const row = (
-        await db.select().from(artifacts).where(eq(artifacts.id, artifactId)).limit(1)
-      )[0];
-      const refData = row?.refData as any;
-      expect(refData.ciRun.pipelineId).toBe(9002);
-      expect(refData.ciRun.jobs.test).toEqual({
-        id: 2,
-        name: "test",
-        status: "running",
-        startedAt: "2026-10-18T08:00:00Z",
-      });
-      expect(refData.ci_test).toBe("running");
-      expect(await db.select().from(webhookDeliveries)).toEqual([]);
-      const facts = await db
-        .select()
-        .from(integrationReceipts)
-        .where(eq(integrationReceipts.eventClass, "provider_state_fact"))
-        .orderBy(asc(integrationReceipts.occurrenceId));
-      expect(facts).toMatchObject(
-        ["Job Hook", "Pipeline Hook"].map((event) => ({
-          accountId: s.accountId,
-          provider: "gitlab",
-          connectionKey: `pat:${s.projectId}`,
-          occurrenceId: expect.stringContaining(`"core:${event}"`) as string,
-          decision: "action",
-          reason: "state_fact_recorded",
-        })),
-      );
-      expect(await db.select().from(integrationInbox)).toEqual([]);
+      const facts = await db.select().from(integrationInbox);
+      expect(facts).toHaveLength(2);
+      expect(facts.every((fact) => fact.eventType === "gitlab.ci.state")).toBe(true);
+      const receipts = await db.select().from(webhookDeliveries);
+      expect(receipts).toHaveLength(2);
+      expect(receipts[0]?.deliveryId).not.toBe(receipts[1]?.deliveryId);
+      expect(receipts.every((r) => r.deliveryId.startsWith("gitlab-local:"))).toBe(true);
+      expect(
+        receipts.every(
+          (r) => r.scope === "remote" && r.remoteId === installed.remoteId && r.status === "done",
+        ),
+      ).toBe(true);
       expect(await db.select().from(integrationInboxDeliveries)).toEqual([]);
     } finally {
       await destroyTestDatabase(pglite);

@@ -1,3 +1,4 @@
+import { fixtureExecution } from "../helpers/fixtures";
 import type { AppDb } from "@/server/db/client";
 import { ensureTaskPlanCycleClaimTx } from "@/server/engine/plan-serial";
 import { flushBackgroundWork } from "@/server/engine/background";
@@ -30,7 +31,6 @@ import {
   events,
   pendingAgentInputs,
   plans,
-  projects,
   taskFollowupCycleOwners,
   taskStates,
   tasks,
@@ -291,14 +291,16 @@ describePostgres("quiescence nudge receipts under contention", () => {
     });
   });
 
-  it("refuses the preview nudge when preview is disabled while the review notification waits on the task lock", async () => {
-    const f = await seedDreamReview(seed.db);
+  it("defers a locked review notification and reevaluates preview after the owner commits", async () => {
+    const f = await seedDreamReview(seed.db, {
+      beforeResult: async ({ taskId }) => {
+        await seed.db
+          .update(tasks)
+          .set({ deliveryCode: "not_required", remoteId: null, baseBranch: null })
+          .where(eq(tasks.id, taskId));
+      },
+    });
     await seed.db.update(tasks).set({ runDevServer: true }).where(eq(tasks.id, f.taskId));
-    // Local CI status needs no provider inventory on a repository-less project.
-    await seed.db
-      .update(projects)
-      .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
-      .where(eq(projects.id, f.projectId));
     const state = await resolveTaskState(seed.db, f.taskId);
     if (!state) throw new Error("missing review state");
     const now = new Date(state.phaseChangedAt.getTime() + REVIEW_RELEASE_GRACE_MS + 1);
@@ -312,20 +314,16 @@ describePostgres("quiescence nudge receipts under contention", () => {
       await tx.update(tasks).set({ runDevServer: false }).where(eq(tasks.id, f.taskId));
     });
     const disableDrained = Promise.allSettled([disabling]);
-    let notifying: Promise<boolean> | undefined;
-    let notifyDrained: Promise<PromiseSettledResult<boolean>[]> | undefined;
     try {
       await gate.entered;
-      notifying = maybeNotifyTaskReview(first.db, f.taskId, now);
-      notifyDrained = Promise.allSettled([notifying]);
-      expect(await env.waitUntilBlocked(first, { operation: notifying })).toContain(second.pid);
+      await expect(maybeNotifyTaskReview(first.db, f.taskId, now)).resolves.toBe(false);
+      await env.assertNotBlocked(first);
     } finally {
       gate.release();
       await disableDrained;
-      await notifyDrained;
     }
     await disabling;
-    expect(await notifying).toBe(true);
+    await expect(maybeNotifyTaskReview(first.db, f.taskId, now)).resolves.toBe(true);
     expect(
       await seed.db
         .select({ id: events.id })
@@ -344,6 +342,10 @@ describePostgres("quiescence nudge receipts under contention", () => {
   it("the final auto-push owner refuses pause without spending dirty work; resume reevaluates it", async () => {
     const f = await seedDreamReview(seed.db);
     await updateTaskPolicy(seed.db, f.taskId, { kind: "goal", requirePlanApproval: false });
+    await seed.db
+      .update(agents)
+      .set(await fixtureExecution(seed.db, f.taskId))
+      .where(eq(agents.id, f.coordinator.id));
     await seed.db.update(tasks).set({ dirty: true }).where(eq(tasks.id, f.taskId));
     const gate = gateBeforeCommit(second);
     const pause = pauseTaskExecution(gate.db, {

@@ -1,3 +1,4 @@
+import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import {
@@ -40,7 +41,6 @@ import { collectResultItems } from "@/server/engine/results/items";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import { loadResultAttemptView } from "@/server/engine/results/view";
 import { acceptResultAttempt, requestResultChanges } from "@/server/engine/results/review";
-import { deleteProjectRows } from "@/server/engine/hard-deletion";
 import type { ResultPolicy } from "@/server/engine/results/types";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { buildMcpSession, scaffoldTask } from "../helpers/fixtures";
@@ -1062,6 +1062,7 @@ describe("Result document proposal items", () => {
       userId: target.userId,
       taskNumber: 2402,
       taskSlug: "carry-source",
+      withoutCheckout: true,
       withWorker: false,
     });
     await updateTaskPolicy(db, target.taskId, {
@@ -1120,7 +1121,12 @@ describe("Result document proposal items", () => {
       feedback: "Revise the code.",
       commandId: "changes",
     });
-    await deleteProjectRows(db, { accountId: source.accountId, projectId: source.projectId });
+    await createRepositoryDeletion(db).remove({
+      target: { kind: "project", accountId: source.accountId, projectId: source.projectId },
+      actorUserId: source.userId,
+      forceAbandonSlackCanvases: false,
+      forceAbandonSlackTokens: false,
+    });
     const baseRef = parseDocumentTaskRefSource(base.resultRef);
     if (baseRef?.kind !== "documentRevision") throw new Error("document fixture ref missing");
     const documentRef = formatDocumentRef(source.projectSlug, baseRef.documentSequence);

@@ -32,6 +32,8 @@ const retainedOwners = new Set([
   "integration_oauth_tokens",
   "pr_reconciles",
   "provider_event_receipts",
+  "project_hook_reconciles",
+  "remote_hook_cleanups",
   "task_effects",
   "user_notifications",
 ]);
@@ -51,6 +53,18 @@ export async function expireBlockedExternalWork(
 ): Promise<boolean> {
   const [causeId, workKind, workId] = candidate.keys;
   if (!causeId || !workKind || !workId) return false;
+  if (workKind === "forge_ci_head_states") {
+    const [sample] = await causeById(tx, causeId);
+    if (!sample || !(await tryLockExternalCauseMutation(tx, sample.accountId))) return false;
+    const [cause] = await tx
+      .select()
+      .from(causes)
+      .where(eq(causes.id, causeId))
+      .for("update", { skipLocked: true });
+    if (!cause || cause.accountId !== sample.accountId || !(await guards.lock())) return false;
+    const { protectPinnedLink } = await import("@/server/integrations/forge/ci-pinned-links");
+    return !(await protectPinnedLink(tx, workId, cause)) && guards.delete();
+  }
   // Other leaf work expires independently: taskless routing deliveries follow
   // their inbox, and taskless outbox operations expire directly.
   if (!retainedOwners.has(workKind)) return (await guards.lock()) && guards.delete();

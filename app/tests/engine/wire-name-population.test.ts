@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { seedAccount, seedProjectGitToken } from "../helpers/secrets";
 import { describe, expect, it, beforeEach } from "vitest";
@@ -51,10 +52,12 @@ describe("wire_name population at agent insert", () => {
         id: projectId,
         slug: "proj",
         accountId,
-        repoUrl: "https://x/y",
-        defaultBranch: "main",
-        gitProvider: "github",
       });
+      await attachFixtureRepository(
+        db,
+        { accountId: accountId, projectId: projectId },
+        { repoUrl: "https://github.com/x/y", defaultBranch: "main", forgeRepoId: "123" },
+      );
       await seedProjectGitToken(db, { accountId: accountId, projectId: projectId, plaintext: "t" });
 
       const coordRoleId = ulid();
@@ -163,10 +166,12 @@ describe("wire_name population at agent insert", () => {
         id: projectId,
         slug: "proj",
         accountId,
-        repoUrl: "https://x/y",
-        defaultBranch: "main",
-        gitProvider: "github",
       });
+      await attachFixtureRepository(
+        db,
+        { accountId: accountId, projectId: projectId },
+        { repoUrl: "https://github.com/x/y", defaultBranch: "main", forgeRepoId: "123" },
+      );
       await seedProjectGitToken(db, { accountId: accountId, projectId: projectId, plaintext: "t" });
 
       const coordRoleId = ulid();
@@ -258,10 +263,12 @@ describe("wire_name population at agent insert", () => {
         id: projectId,
         slug: "proj",
         accountId,
-        repoUrl: "https://x/y",
-        defaultBranch: "main",
-        gitProvider: "github",
       });
+      await attachFixtureRepository(
+        db,
+        { accountId: accountId, projectId: projectId },
+        { repoUrl: "https://github.com/x/y", defaultBranch: "main", forgeRepoId: "123" },
+      );
       await seedProjectGitToken(db, { accountId: accountId, projectId: projectId, plaintext: "t" });
 
       const coordRoleId = ulid();

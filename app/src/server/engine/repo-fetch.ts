@@ -1,8 +1,7 @@
-import { eq } from "drizzle-orm";
-import { agents, projects } from "@/server/db/schema";
+import type { ExecutionFetchCredential } from "@/server/git/remote-credentials";
+import type { PinnedExecutionRepository } from "@/server/git/task-repository";
 import { DEFAULT_COMMAND_TIMEOUT_MS } from "@/server/runtime/connection";
-import { credentialRepoIdentity } from "@/server/engine/credential-expiry";
-import { resolveGitCredential, type ResolvedGitCredential } from "@/server/git/credentials";
+import type { VerifiedGitRepository } from "@/server/git/verified-repository-owner";
 /**
  * `FetchRepo` for one task's repository host. Every task-scoped fetch goes
  * through here, so whatever a fetch can change on the app side happens after
@@ -14,95 +13,58 @@ import {
   type RepoRuntimeDispatchOptions,
   type RepoRuntimeTarget,
 } from "@/server/engine/repo-runtime";
-import { attributedCredentialExpired } from "@/server/engine/credential-expiry";
-import { derivedWireCommandId } from "@/server/runtime/derived-command-id";
-import { CommandAckRejectedError, fetchRepoCommand } from "@/server/runtime/commands";
+import { fetchRepoCommand } from "@/server/runtime/commands";
 import { rearmPartialCommitArtifactReconciles } from "@/server/task-state/effects/commit-artifact-reconcile";
 
 /**
- * Send `FetchRepo` and, once the runtime acknowledges it, re-arm the task's
- * commit artifact reconciles that may hold a baseless answer: the fetch can
- * restore a base ref that was missing. A re-arm failure is logged and never
- * fails the fetch.
+ * A selected task fetch uses only its selected remote's credential. The
+ * command reads the frozen checkout URL (including a supported alias), while
+ * the dispatch fence rechecks the credential winner and pinned owner.
  */
-export async function sendTaskFetchRepo(
+export async function sendPinnedTaskFetchRepo(
   db: AppDb,
   target: RepoRuntimeTarget,
   input: {
     agentId: string;
-    repoUrl: string;
-    credential: ResolvedGitCredential;
+    selected: PinnedExecutionRepository;
+    repository: VerifiedGitRepository;
+    credential: ExecutionFetchCredential;
+    requestHead?: { number: number; sha: string };
     branch?: string;
-    deadlineMs?: number;
+    deferReconcile?: boolean;
   },
-  options: RepoRuntimeDispatchOptions = {},
+  options: Pick<RepoRuntimeDispatchOptions, "lockOwners" | "timeoutMs" | "nonWaiting">,
 ) {
-  const deadline = Date.now() + (options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS);
-  let credential = input.credential;
-  let ack;
-  for (let attempt = 0; ; attempt += 1) {
-    if (attempt > 0 && Date.now() >= Math.min(deadline, input.deadlineMs ?? deadline))
-      throw new Error("FetchRepo reissue deadline elapsed");
-    try {
-      ack = await sendRepoRuntimeCommand(
-        db,
-        target,
-        fetchRepoCommand(input.agentId, input.repoUrl, credential, input.branch, input.deadlineMs),
-        {
-          ...options,
-          timeoutMs: Math.max(1, deadline - Date.now()),
-          ...(attempt === 0 ? {} : { commandId: derivedWireCommandId(crypto.randomUUID()) }),
-          coverageFence: credential.coverageFence,
-        },
-      );
-      break;
-    } catch (error) {
-      if (
-        attempt !== 0 ||
-        !(error instanceof CommandAckRejectedError) ||
-        error.errorClass !== "auth_rejected" ||
-        !attributedCredentialExpired(
-          [{ repoUrl: input.repoUrl, expiresAt: credential.expiresAt?.toISOString() ?? null }],
-          input.repoUrl,
-        ) ||
-        Date.now() >= Math.min(deadline, input.deadlineMs ?? deadline)
-      )
-        throw error;
-      const agentId = Number(input.agentId);
-      const [agent] =
-        Number.isSafeInteger(agentId) && agentId > 0
-          ? await db
-              .select({ projectId: agents.executionProjectId })
-              .from(agents)
-              .where(eq(agents.id, agentId))
-              .limit(1)
-          : [];
-      const projectId = agent?.projectId ?? target.projectId;
-      const [project] = await db
-        .select({ repoUrl: projects.repoUrl })
-        .from(projects)
-        .where(eq(projects.id, projectId))
-        .limit(1);
-      if (
-        !project?.repoUrl ||
-        credentialRepoIdentity(project.repoUrl) !== credentialRepoIdentity(input.repoUrl)
-      )
-        throw error;
-      credential = await resolveGitCredential(db, {
-        projectId,
-        op: "fetch",
-        actor: null,
-        fresh: true,
-      });
-    }
-  }
+  const { credential } = input;
+  const ack = await sendRepoRuntimeCommand(
+    db,
+    target,
+    {
+      ...fetchRepoCommand(input.agentId, input.repository, credential, input.branch),
+      ...(input.requestHead
+        ? {
+            requestHead: input.requestHead,
+            deadlineMs: Date.now() + (options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS),
+          }
+        : {}),
+    },
+    {
+      ...options,
+      pinnedRepository: input.selected,
+      executionFetchCredential: credential,
+    },
+  );
+  if (!input.deferReconcile) await rearmFetchedTaskReconciles(db, target.taskId);
+  return ack;
+}
+
+async function rearmFetchedTaskReconciles(db: AppDb, taskId: string): Promise<void> {
   try {
-    await rearmPartialCommitArtifactReconciles(db, target.taskId);
+    await rearmPartialCommitArtifactReconciles(db, taskId);
   } catch (error) {
     console.warn(
-      `[repo-fetch] re-arming commit artifact reconciles for task ${target.taskId} failed:`,
+      `[repo-fetch] re-arming commit artifact reconciles for task ${taskId} failed:`,
       error,
     );
   }
-  return ack;
 }

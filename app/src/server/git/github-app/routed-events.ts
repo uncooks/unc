@@ -1,0 +1,17 @@
+export const GITHUB_APP_ROUTED_EVENTS: ReadonlySet<string> = new Set([
+  "pull_request",
+  "issue_comment",
+  "check_run",
+  "workflow_job",
+  "push",
+  "pull_request_review",
+  "pull_request_review_comment",
+  "issues",
+  "release",
+  "create",
+  "deployment",
+  "deployment_status",
+  "status",
+  "check_suite",
+  "workflow_run",
+]);

@@ -1,5 +1,6 @@
+import { exactTuple } from "./staged-repair";
 import type { LockedLifecycleTaskPrefix } from "@/server/lifecycle/owner-locks";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { integrationInboxDeliveries, tasks, agents, pendingAgentInputs } from "@/server/db/schema";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
@@ -15,6 +16,7 @@ async function sourceDelivery(
   db: AppDbOrTx,
   row: OrderedInput,
   firstStartInbox?: { id: string | null },
+  stagedExhaustion = false,
 ) {
   let id = row.integrationDeliveryId;
   if (!id && row.notificationId?.startsWith("first-start-assignment:")) {
@@ -29,13 +31,21 @@ async function sourceDelivery(
   const [delivery] = await db
     .select()
     .from(integrationInboxDeliveries)
-    .where(eq(integrationInboxDeliveries.id, id));
+    .where(
+      stagedExhaustion
+        ? exactTuple(sql`integration_inbox_deliveries`, id)
+        : eq(integrationInboxDeliveries.id, id),
+    );
   if (delivery?.decisionSequence) return delivery;
   if (!delivery?.canonicalDeliveryId) return null;
   const [canonical] = await db
     .select()
     .from(integrationInboxDeliveries)
-    .where(eq(integrationInboxDeliveries.id, delivery.canonicalDeliveryId));
+    .where(
+      stagedExhaustion
+        ? exactTuple(sql`integration_inbox_deliveries`, delivery.canonicalDeliveryId)
+        : eq(integrationInboxDeliveries.id, delivery.canonicalDeliveryId),
+    );
   // Only the exact replacement owns the sequence; appended corrections do not.
   return canonical?.decisionSequence &&
     row.id !== undefined &&
@@ -53,6 +63,7 @@ export async function decisionRuntimeInputReady(
     prefix: LockedLifecycleTaskPrefix;
     task: Pick<typeof tasks.$inferSelect, "id" | "inboxDeliveryId">;
   },
+  advisoryInbox?: { id: string | null },
 ): Promise<boolean> {
   if (
     owner &&
@@ -64,7 +75,7 @@ export async function decisionRuntimeInputReady(
   const delivery = await sourceDelivery(
     db,
     row,
-    owner ? { id: owner.task.inboxDeliveryId } : undefined,
+    owner ? { id: owner.task.inboxDeliveryId } : advisoryInbox,
   );
   if (!delivery?.decisionSequence) return true;
   const [root] = await db
@@ -97,8 +108,12 @@ export async function lockDecisionRuntimeOwner(tx: Tx, row: OrderedInput): Promi
 }
 
 /** Caller holds the owner task. This path never acquires a decision gate. */
-export async function settleDecisionRuntimeInput(tx: Tx, row: OrderedInput): Promise<void> {
-  const delivery = await sourceDelivery(tx, row);
+export async function settleDecisionRuntimeInput(
+  tx: Tx,
+  row: OrderedInput,
+  stagedExhaustion = false,
+): Promise<void> {
+  const delivery = await sourceDelivery(tx, row, undefined, stagedExhaustion);
   if (!delivery) return;
   await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, row.taskId)).for(TASK_ROW_LOCK);
   const rootId = delivery.decisionGroupId ?? delivery.id;

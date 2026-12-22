@@ -5,7 +5,7 @@ import {
 } from "@/server/task-state/effects/arm";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { RawData } from "ws";
@@ -67,6 +67,7 @@ import {
   barrier,
   gateBeforeCommit,
   createPostgresTestEnv,
+  runPostgresCleanup,
   describePostgres,
   type PostgresSession,
   type PostgresTestEnv,
@@ -166,6 +167,23 @@ async function connectRuntime(
 
 describePostgres("pending input conditional claims", () => {
   let env: PostgresTestEnv;
+  // Only the database is shared. Each race owns all of its actors through teardown.
+  const actors: PostgresSession[] = [];
+  async function caseSession(name: string) {
+    const actor = await env.session(name);
+    actors.push(actor);
+    return actor;
+  }
+
+  afterEach(async () => {
+    await runPostgresCleanup([
+      flushBackgroundWork,
+      () => {
+        setTestDb(null);
+      },
+      ...actors.splice(0).map((actor) => () => actor.end()),
+    ]);
+  });
 
   beforeAll(async () => {
     env = await createPostgresTestEnv({ label: "pending_input_claim", schema: { kind: "app" } });
@@ -183,9 +201,9 @@ describePostgres("pending input conditional claims", () => {
   });
 
   it("serializes enqueue against terminal success and cancellation but admits failed tasks", async () => {
-    const seeder = await env.session("enqueue terminal seeder");
-    const closer = await env.session("enqueue terminal closer");
-    const producer = await env.session("enqueue terminal producer");
+    const seeder = await caseSession("enqueue terminal seeder");
+    const closer = await caseSession("enqueue terminal closer");
+    const producer = await caseSession("enqueue terminal producer");
 
     for (const [index, outcome] of (["success", "abandoned"] as const).entries()) {
       const scaffold = await scaffoldTask(seeder.db, {
@@ -254,7 +272,7 @@ describePostgres("pending input conditional claims", () => {
   it.each(["interrupt", "ordinary"] as const)(
     "does not let a claimed %s row block the later row",
     async (claimedKind) => {
-      const seeder = await env.session(`claimed ${claimedKind} seeder`);
+      const seeder = await caseSession(`claimed ${claimedKind} seeder`);
       setTestDb(seeder.db);
       const { port, close } = await startRuntimeWsTestServer();
       const sockets: WebSocket[] = [];
@@ -354,10 +372,10 @@ describePostgres("pending input conditional claims", () => {
   );
 
   it("lets exactly one of two independent dispatch owners claim and send the row", async () => {
-    const seeder = await env.session("pending claim seeder");
-    const holder = await env.session("pending claim holder");
-    const first = await env.session("pending claim first owner");
-    const second = await env.session("pending claim second owner");
+    const seeder = await caseSession("pending claim seeder");
+    const holder = await caseSession("pending claim holder");
+    const first = await caseSession("pending claim first owner");
+    const second = await caseSession("pending claim second owner");
     const scaffold = await scaffoldTask(seeder.db, { taskStatus: "running" });
     const rowId = ulid();
     const incarnationId = crypto.randomUUID();
@@ -407,7 +425,7 @@ describePostgres("pending input conditional claims", () => {
   });
 
   it("moves a claimed row to the replacement incarnation without a stale wire send", async () => {
-    const seeder = await env.session("takeover claim seeder");
+    const seeder = await caseSession("takeover claim seeder");
     setTestDb(seeder.db);
     const { port, close } = await startRuntimeWsTestServer();
     const sockets: WebSocket[] = [];
@@ -518,7 +536,7 @@ describePostgres("pending input conditional claims", () => {
     setup: "running" | "review" | "dormant" = "running",
   ): Promise<void> {
     const dormant = setup === "dormant";
-    const seeder = await env.session(`${label} seeder`);
+    const seeder = await caseSession(`${label} seeder`);
     setTestDb(seeder.db);
     const { port, close } = await startRuntimeWsTestServer();
     const sockets: WebSocket[] = [];
@@ -612,8 +630,8 @@ describePostgres("pending input conditional claims", () => {
     await withLiveAgents("lane producers", undefined, async ({ runtime, agentIds, taskId }) => {
       const passes = trackPasses();
       const [agentId] = agentIds;
-      const producerA = await env.session("lane producer a");
-      const producerB = await env.session("lane producer b");
+      const producerA = await caseSession("lane producer a");
+      const producerB = await caseSession("lane producer b");
       const produce = (producer: typeof producerA, payload: string) =>
         producer.db.transaction(async (tx) => {
           await tx.insert(pendingAgentInputs).values({
@@ -655,20 +673,23 @@ describePostgres("pending input conditional claims", () => {
           await resume.reached;
         };
         const first = requestPendingInputDrain(db, agentId, { kind: "ensure" });
-        await atExit.reached;
-        // The second input commits and requests a drain while the first pass is exiting.
-        await db.transaction(async (tx) => {
-          await tx.insert(pendingAgentInputs).values({
-            id: ulid(),
-            taskId,
-            targetAgentId: agentId,
-            kind: "review_notice",
-            payload: "second",
+        try {
+          await atExit.reached;
+          // The second input commits and requests a drain while the first pass is exiting.
+          await db.transaction(async (tx) => {
+            await tx.insert(pendingAgentInputs).values({
+              id: ulid(),
+              taskId,
+              targetAgentId: agentId,
+              kind: "review_notice",
+              payload: "second",
+            });
+            deferPendingInputDrain(agentId);
           });
-          deferPendingInputDrain(agentId);
-        });
-        resume.release();
-        await expect(first).resolves.toBe("sent");
+        } finally {
+          resume.release();
+          await expect(first).resolves.toBe("sent");
+        }
         await waitFor(() => (sentTexts(runtime).length === 2 ? true : null), {
           message: "the second input was never sent",
         });
@@ -889,7 +910,7 @@ describePostgres("pending input conditional claims", () => {
       async ({ db, runtime, agentIds, insertRow }) => {
         const [agentId] = agentIds;
         const rowId = await insertRow(agentId, "admitted against a moved owner");
-        const writer = await env.session("fence stale snapshot writer");
+        const writer = await caseSession("fence stale snapshot writer");
         const attempts: string[] = [];
         const outcome = await dispatchPendingInputsForAgent(db, agentId, {
           onClaimCommitted: async (claim) => {
@@ -946,8 +967,8 @@ describePostgres("pending input conditional claims", () => {
           payload: "preview instruction",
           dispatchGuard: { kind: "nudge", nudgeKind: "run_dev_server_nudge" },
         });
-        const sender = await env.session("preview off sender");
-        const writer = await env.session("preview off writer");
+        const sender = await caseSession("preview off sender");
+        const writer = await caseSession("preview off writer");
         const claims: string[] = [];
         await dispatchPendingInputsForAgent(sender.db, coordinatorId, {
           onClaimCommitted: async (claim) => {
@@ -969,6 +990,53 @@ describePostgres("pending input conditional claims", () => {
     );
   });
 
+  // The sender can already be parked when the marker read or pause setup fails.
+  async function pauseAtFence<T>(
+    sender: PostgresSession,
+    writer: PostgresSession,
+    start: (park: () => Promise<void>) => Promise<T>,
+    checkMarker: () => Promise<void>,
+    input: { taskId: string; userId: string },
+  ) {
+    const marker = barrier();
+    const fence = barrier();
+    const operation = start(async () => {
+      marker.release();
+      await fence.wait;
+    });
+    const settled = Promise.allSettled([operation]);
+    try {
+      await Promise.race([
+        marker.wait,
+        operation.then(() => {
+          throw new Error("input handler finished without dispatch marker");
+        }),
+      ]);
+      await checkMarker();
+      const gate = gateBeforeCommit(writer);
+      const pause = pauseTaskExecution(gate.db, { ...input, commandId: ulid() });
+      const pauseSettled = Promise.allSettled([pause]);
+      try {
+        await Promise.race([
+          gate.entered,
+          pause.then(() => {
+            throw new Error("pause finished without reaching the commit gate");
+          }),
+        ]);
+        fence.release();
+        await env.waitUntilBlocked(sender, { operation });
+      } finally {
+        gate.release();
+        await pauseSettled;
+      }
+      expect((await pauseSettled)[0].status).toBe("fulfilled");
+    } finally {
+      fence.release();
+      await settled;
+    }
+    return (await settled)[0];
+  }
+
   for (const scope of ["recipient", "independent source"] as const)
     it(`pause of ${scope} after pending claim wins the final socket fence`, async () => {
       await withLiveAgents(
@@ -988,39 +1056,22 @@ describePostgres("pending input conditional claims", () => {
               .update(pendingAgentInputs)
               .set({ taskId: source.taskId })
               .where(eq(pendingAgentInputs.id, rowId));
-          const sender = await env.session(`paused ${scope} sender`);
-          const writer = await env.session(`paused ${scope} writer`);
-          const claimed = barrier();
-          const finalFence = barrier();
-          const dispatch = dispatchPendingInputsForAgent(sender.db, agentId, {
-            onClaimCommitted: async () => {
-              claimed.release();
-              await finalFence.wait;
+          const sender = await caseSession(`paused ${scope} sender`);
+          const writer = await caseSession(`paused ${scope} writer`);
+          const result = await pauseAtFence(
+            sender,
+            writer,
+            (park) => dispatchPendingInputsForAgent(sender.db, agentId, { onClaimCommitted: park }),
+            async () => {
+              expect(
+                (
+                  await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.id, rowId))
+                )[0]?.deliveryAttemptId,
+              ).not.toBeNull();
             },
-          });
-          const dispatchSettled = Promise.allSettled([dispatch]);
-          await claimed.wait;
-          expect(
-            (await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.id, rowId)))[0]
-              ?.deliveryAttemptId,
-          ).not.toBeNull();
-          const gate = gateBeforeCommit(writer);
-          const pause = pauseTaskExecution(gate.db, {
-            taskId: source.taskId,
-            userId: source.userId,
-            commandId: ulid(),
-          });
-          const pauseSettled = Promise.allSettled([pause]);
-          await gate.entered;
-          finalFence.release();
-          try {
-            await env.waitUntilBlocked(sender, { operation: dispatch });
-          } finally {
-            gate.release();
-            await Promise.all([pauseSettled, dispatchSettled]);
-          }
-          expect((await pauseSettled)[0].status).toBe("fulfilled");
-          expect((await dispatchSettled)[0]).toMatchObject({ status: "fulfilled", value: "queue" });
+            { taskId: source.taskId, userId: source.userId },
+          );
+          expect(result).toMatchObject({ status: "fulfilled", value: "queue" });
           await flushBackgroundWork();
           await socketCheckpoint(runtime.ws);
           expect(sentTexts(runtime)).not.toContain("original retained input");
@@ -1081,45 +1132,25 @@ describePostgres("pending input conditional claims", () => {
         );
         if (!effect) throw new Error("durable input absent");
         const id = effect.id;
-        const sender = await env.session("marked input sender");
-        const writer = await env.session("marked input pause");
-        const marked = barrier();
-        const finalFence = barrier();
-        const send = runEffectSweep(sender.db, {
-          effectIds: [id],
-          localSessions: localReadySessions(),
-          afterRuntimeDispatchMarked: async () => {
-            marked.release();
-            await finalFence.wait;
+        const sender = await caseSession("marked input sender");
+        const writer = await caseSession("marked input pause");
+        const result = await pauseAtFence(
+          sender,
+          writer,
+          (park) =>
+            runEffectSweep(sender.db, {
+              effectIds: [id],
+              localSessions: localReadySessions(),
+              afterRuntimeDispatchMarked: park,
+            }),
+          async () => {
+            expect(
+              (await db.select().from(taskEffects).where(eq(taskEffects.id, id)))[0]?.dispatchedAt,
+            ).not.toBeNull();
           },
-        });
-        const sendSettled = Promise.allSettled([send]);
-        await Promise.race([
-          marked.wait,
-          send.then(() => {
-            throw new Error("input handler finished without dispatch marker");
-          }),
-        ]);
-        expect(
-          (await db.select().from(taskEffects).where(eq(taskEffects.id, id)))[0]?.dispatchedAt,
-        ).not.toBeNull();
-        const gate = gateBeforeCommit(writer);
-        const pause = pauseTaskExecution(gate.db, {
-          taskId,
-          userId: task.createdBy,
-          commandId: ulid(),
-        });
-        const pauseSettled = Promise.allSettled([pause]);
-        await gate.entered;
-        finalFence.release();
-        try {
-          await env.waitUntilBlocked(sender, { operation: send });
-        } finally {
-          gate.release();
-          await Promise.all([pauseSettled, sendSettled]);
-        }
-        expect((await pauseSettled)[0].status).toBe("fulfilled");
-        expect((await sendSettled)[0]).toMatchObject({
+          { taskId, userId: task.createdBy },
+        );
+        expect(result).toMatchObject({
           status: "fulfilled",
           value: { claimed: 1, failed: 0, completed: 0 },
         });
@@ -1205,7 +1236,7 @@ describePostgres("pending input conditional claims", () => {
         expect(before.state).toBe("ambiguous");
         expect(before.dispatchedAt).toBeInstanceOf(Date);
         expect(runtime.sendInputAttempts).toHaveLength(1);
-        const pauser = await env.session("sent input pause");
+        const pauser = await caseSession("sent input pause");
         await pauseTaskExecution(pauser.db, { taskId, userId: task.createdBy, commandId: ulid() });
         await runEffectSweep(pauser.db, {
           effectIds: [effect.id],
@@ -1233,7 +1264,7 @@ describePostgres("pending input conditional claims", () => {
         const rowId = await insertRow(agentId, "ownerless original");
         const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId));
         if (!task) throw new Error("task absent");
-        const writer = await env.session("ownerless repair pause");
+        const writer = await caseSession("ownerless repair pause");
         await pauseTaskExecution(writer.db, { taskId, userId: task.createdBy, commandId: ulid() });
         const [a] = await db.select().from(agents).where(eq(agents.id, agentId));
         if (!a) throw new Error("agent absent");
@@ -1284,7 +1315,7 @@ describePostgres("pending input conditional claims", () => {
         expect(
           (await db.select().from(taskStates).where(eq(taskStates.taskId, taskId)))[0],
         ).toMatchObject({ phase: "assess", assessMode: "dormant" });
-        const writer = await env.session("dormant paused wake");
+        const writer = await caseSession("dormant paused wake");
         await pauseTaskExecution(writer.db, { taskId, userId: task.createdBy, commandId: ulid() });
         const before = (await db.select().from(agents).where(eq(agents.id, agentId)))[0];
         if (!before) throw new Error("agent absent");
@@ -1382,34 +1413,42 @@ describePostgres("pending input conditional claims", () => {
           await resumeExit.reached;
         };
         const busy = requestPendingInputDrain(db, agentId, { kind: "dispatch" });
-        await atExit.reached;
-        await expect(requestPendingInputDrain(db, agentId, { kind: "dispatch" })).resolves.toBe(
-          "queue",
-        );
+        let delivery: ReturnType<typeof deliverOrQueueToAgent> | undefined;
         let settled = false;
-        const delivery = deliverOrQueueToAgent(db, {
-          kind: "review_notice",
-          taskId,
-          targetAgentId: agentId,
-          payload: "own reserved row",
-          interruptAfterInput: false,
-          reservedNotificationId: "reserved-owner:own",
-          reservation: ownReservation,
-          throwOnDirectFailure: true,
-        }).finally(() => {
-          settled = true;
-        });
-        resumeExit.release();
-        await expect(busy).resolves.toBe("queue");
-        // The owner's direct job parks at the earlier owner's row; it never
-        // yields to its own row, and the coalesced unowned pass sends nothing.
-        await waitFor(() => (parkedDrainJobsForTests(agentId) === 1 ? true : null));
-        expect(passes.filter((kind) => kind === "direct").length).toBeGreaterThanOrEqual(2);
-        expect(settled).toBe(false);
-        await socketCheckpoint(runtime.ws);
-        expect(sentTexts(runtime)).toEqual([]);
-
-        releasePendingInputReservation(earlierReservation);
+        try {
+          try {
+            await atExit.reached;
+            await expect(requestPendingInputDrain(db, agentId, { kind: "dispatch" })).resolves.toBe(
+              "queue",
+            );
+            delivery = deliverOrQueueToAgent(db, {
+              kind: "review_notice",
+              taskId,
+              targetAgentId: agentId,
+              payload: "own reserved row",
+              interruptAfterInput: false,
+              reservedNotificationId: "reserved-owner:own",
+              reservation: ownReservation,
+              throwOnDirectFailure: true,
+            }).finally(() => {
+              settled = true;
+            });
+          } finally {
+            resumeExit.release();
+            await expect(busy).resolves.toBe("queue");
+          }
+          // The owner's direct job parks at the earlier owner's row; it never
+          // yields to its own row, and the coalesced unowned pass sends nothing.
+          await waitFor(() => (parkedDrainJobsForTests(agentId) === 1 ? true : null));
+          expect(passes.filter((kind) => kind === "direct").length).toBeGreaterThanOrEqual(2);
+          expect(settled).toBe(false);
+          await socketCheckpoint(runtime.ws);
+          expect(sentTexts(runtime)).toEqual([]);
+        } finally {
+          releasePendingInputReservation(earlierReservation);
+          if (delivery) await delivery;
+          else releasePendingInputReservation(ownReservation);
+        }
         await expect(delivery).resolves.toEqual({ outcome: "sent" });
         await flushBackgroundWork();
         await socketCheckpoint(runtime.ws);
@@ -1744,7 +1783,7 @@ describePostgres("pending input conditional claims", () => {
           const childTaskId = await cancelledGoalChild(db, taskId);
           const userCancel = await currentCloseNotice(db, childTaskId);
           const stale = await admitWithoutWake(db, userCancel);
-          const writer = await env.session("superseding provider close");
+          const writer = await caseSession("superseding provider close");
           const attempts: string[] = [];
           await dispatchPendingInputsForAgent(db, goalieId, {
             onClaimCommitted: async (claim) => {

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
 import {
   mcpOAuthRefreshResultSchema,
   rewrapAccountSecretsCommandSchema,
@@ -9,6 +10,11 @@ import {
   providerOperationSchema,
   providerOpErrorSchema,
   providerOpResultSchemas,
+  providerOperationCapability,
+  REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+  REPOSITORY_EDITOR_READS_CAPABILITY,
+  REPOSITORY_BOUND_HOOKS_CAPABILITY,
+  HOOK_CALLBACK_MISMATCH,
   RUNTIME_PROTOCOL_VERSION,
   RUNTIME_SIGNAL_EXECUTION_IDENTITY,
   RUNTIME_SIGNAL_PROJECTION_STREAM,
@@ -20,6 +26,7 @@ import {
   type ProviderOpResult,
 } from "@/server/runtime/protocol";
 import { TEST_SEALED_ENVELOPE } from "../fixtures/sealed-envelope";
+import { GITHUB_APP_OPERATION_PERMISSIONS } from "@/server/git/github-app/operation-permissions";
 import { spawnAgentCommand, CommandAckRejectedError } from "@/server/runtime/commands";
 
 const sha = "a".repeat(40);
@@ -183,7 +190,25 @@ const samples = {
     { type: "validateCredentials", defaultBranch: "main" },
     { login: null, email: null },
   ],
+  verifyGitPatRepository: [
+    { type: "verifyGitPatRepository", expectedRepositoryId: "7" },
+    {
+      gitProvider: "github",
+      repoId: "7",
+      repoUrl: "https://github.com/o/r",
+      owner: { userId: "42", login: "octocat", email: null },
+      expiresAt: null,
+      membershipExpiresAt: null,
+    },
+  ],
   checkBranch: [{ type: "checkBranch", branch: "main" }, { exists: true }],
+  checkStartBranch: [
+    { type: "checkStartBranch", branch: "main", expectedRepositoryId: "7" },
+    {
+      signing: { ok: true, value: { requiresSignedCommits: true, credentialRejected: true } },
+      existence: { ok: true, value: { exists: false } },
+    },
+  ],
   pushBranch: [
     { type: "pushBranch", branchName: "topic", baseShaOrRef: "main" },
     { branchName: "topic", tipSha: sha },
@@ -374,6 +399,12 @@ function providerCommand(op: ProviderOperation) {
   } as const;
 }
 
+const gitHubOwner = {
+  provider: "github",
+  forgeOrigin: "https://github.com",
+  repositoryId: "42",
+} as const;
+
 describe("secret-consuming runtime operation schemas", () => {
   it("decodes v31 failure diagnostics and FetchRepo warnings without dropping typed facts", () => {
     const error = {
@@ -427,6 +458,184 @@ describe("secret-consuming runtime operation schemas", () => {
         providerOpResultSchemas[op.type].safeParse({ ok: true, value, unexpected: true }).success,
       ).toBe(false);
     }
+  });
+
+  it("requires exact PAT verification discriminants and sealed operation inputs", () => {
+    const [op, value] = samples.verifyGitPatRepository;
+    const result = providerOpResultSchemas.verifyGitPatRepository;
+    expect(providerOperationSchema.parse({ type: op.type })).toEqual({ type: op.type });
+    const command = providerCommand(op);
+    expect(
+      runtimeCommandBodySchema.safeParse({ ...command, repoUrl: "http://github.com/o/r" }).success,
+    ).toBe(false);
+    expect(
+      runtimeCommandBodySchema.safeParse({
+        ...command,
+        provider: "gitlab",
+        repoUrl: "https://gitlab.example/o/r",
+        authScheme: "gitlab_oauth",
+      }).success,
+    ).toBe(false);
+    for (const id of [null, 7, "0", "7".repeat(21)])
+      expect(providerOperationSchema.safeParse({ ...op, expectedRepositoryId: id }).success).toBe(
+        false,
+      );
+    for (const denied of [
+      "credential_rejected",
+      "repository_identity_mismatch",
+      "write_denied",
+      "public_write_unverified",
+      "unverified",
+      "transient",
+    ]) {
+      expect(result.parse({ ok: true, value: { denied } })).toEqual({
+        ok: true,
+        value: { denied },
+      });
+      expect(result.safeParse({ ok: true, value: { denied, ...value } }).success).toBe(false);
+    }
+    for (const invalid of [
+      { denied: "forbidden" },
+      { ...value, repoId: 7 },
+      { ...value, owner: { ...value.owner, userId: "0" } },
+      { ...value, owner: { ...value.owner, token: "unexpected" } },
+      { ...value, expiresAt: "2026-12-17" },
+      { ...value, expiresAt: undefined },
+    ]) {
+      expect(result.safeParse({ ok: true, value: invalid }).success).toBe(false);
+    }
+  });
+
+  it("requires a nullable UTC membership deadline separate from PAT expiry", () => {
+    const [, github] = samples.verifyGitPatRepository;
+    const result = providerOpResultSchemas.verifyGitPatRepository;
+    const gitlab = {
+      ...github,
+      gitProvider: "gitlab",
+      repoUrl: "https://gitlab.example/o/r",
+      expiresAt: "2030-01-01T00:00:00Z",
+      membershipExpiresAt: "2029-12-01T00:00:00Z",
+    };
+    expect(result.parse({ ok: true, value: gitlab })).toEqual({ ok: true, value: gitlab });
+    expect(
+      result.safeParse({ ok: true, value: { ...gitlab, membershipExpiresAt: null } }).success,
+    ).toBe(true);
+    for (const membershipExpiresAt of [undefined, "2029-12-01", "2029-12-01T00:00:00+00:00", 0]) {
+      expect(
+        result.safeParse({ ok: true, value: { ...gitlab, membershipExpiresAt } }).success,
+      ).toBe(false);
+    }
+    expect(
+      result.safeParse({
+        ok: true,
+        value: { ...github, membershipExpiresAt: gitlab.membershipExpiresAt },
+      }).success,
+    ).toBe(false);
+  });
+
+  it("requires repository identity and a UTC deadline for a membership expiry denial", () => {
+    const result = providerOpResultSchemas.verifyGitPatRepository;
+    const value = {
+      denied: "membership_expired",
+      repoId: "17",
+      membershipExpiresAt: "2020-12-01T00:00:00Z",
+    };
+    expect(result.parse({ ok: true, value })).toEqual({ ok: true, value });
+    for (const invalid of [
+      { denied: value.denied },
+      { ...value, repoId: undefined },
+      { ...value, repoId: "0" },
+      { ...value, membershipExpiresAt: undefined },
+      { ...value, membershipExpiresAt: null },
+      { ...value, membershipExpiresAt: "2020-12-01" },
+      { ...value, membershipExpiresAt: "2020-12-01T00:00:00+00:00" },
+      { ...value, diagnostic: "unexpected" },
+      { ...value, denied: "write_denied" },
+    ])
+      expect(result.safeParse({ ok: true, value: invalid }).success).toBe(false);
+  });
+
+  it("preserves exact repository observations on PAT denials without granting write access", () => {
+    const schema = providerOpResultSchemas.verifyGitPatRepository;
+    const repositoryObservation = {
+      gitProvider: "gitlab",
+      repoId: "18",
+      repoUrl: "https://gitlab.example:8443/Team/Nested/Repo",
+    };
+    for (const denial of [
+      { denied: "write_denied" },
+      { denied: "repository_identity_mismatch" },
+      { denied: "transient" },
+      { denied: "membership_expired", repoId: "18", membershipExpiresAt: "2020-12-01T00:00:00Z" },
+    ]) {
+      const value = { ...denial, repositoryObservation };
+      expect(schema.parse({ ok: true, value })).toEqual({ ok: true, value });
+    }
+    for (const malformed of [
+      { ...repositoryObservation, token: "unexpected" },
+      { ...repositoryObservation, gitProvider: "other" },
+      { ...repositoryObservation, repoId: "0" },
+      { ...repositoryObservation, repoUrl: "é".repeat(2049) },
+      { ...repositoryObservation, repoUrl: undefined },
+    ]) {
+      expect(
+        schema.safeParse({
+          ok: true,
+          value: { denied: "repository_identity_mismatch", repositoryObservation: malformed },
+        }).success,
+      ).toBe(false);
+    }
+  });
+
+  it("distinguishes an attested probe, a denied probe and a bare provider error", () => {
+    const schema = providerOpResultSchemas.probe;
+    const route = { gitProvider: "github", repoUrl: "https://github.com/Owner/Repo", repoId: "18" };
+    const allowed = { ...route, repoId: "17", defaultBranch: "main" };
+    const denied = { denied: "repository_identity_mismatch", repositoryObservation: route };
+    for (const value of [allowed, denied, { denied: "transient" }, { denied: "unverified" }])
+      expect(schema.parse({ ok: true, value })).toEqual({ ok: true, value });
+    expect(schema.safeParse({ ok: true, value: { ...allowed, repoId: null } }).success).toBe(false);
+    expect(schema.safeParse({ ok: true, value: { ...allowed, ...denied } }).success).toBe(false);
+    expect(
+      schema.safeParse({
+        ok: false,
+        error: {
+          class: "repository_identity_mismatch",
+          message: "Repository identity mismatch",
+          repositoryObservation: route,
+        },
+      }).success,
+    ).toBe(false);
+  });
+
+  it("keeps denied bot inventories separate from complete coverage", () => {
+    const schema = providerOpResultSchemas.gitlabBotCoverage;
+    const observation = {
+      gitProvider: "gitlab",
+      repoId: "18",
+      repoUrl: "https://gitlab.example/Team/Repo",
+    };
+    const repositoryObservations = [observation];
+    const allowed = { ...samples.gitlabBotCoverage[1], repositoryObservations };
+    const denied = { denied: "transient", repositoryObservations };
+    for (const value of [allowed, denied, { ...denied, denied: "unverified" }])
+      expect(schema.parse({ ok: true, value })).toEqual({ ok: true, value });
+    for (const value of [
+      { ...denied, memberships: [] },
+      { ...denied, writeEvidence: { canPush: true, tokenExpiresAt: null } },
+      { ...denied, repositoryObservations: [] },
+      { ...denied, repositoryObservations: undefined },
+      { ...denied, repositoryObservations: [{ ...observation, gitProvider: "github" }] },
+      { ...denied, repositoryObservations: Array.from({ length: 10_001 }, () => observation) },
+      {
+        ...denied,
+        repositoryObservations: Array.from({ length: 1050 }, () => ({
+          ...observation,
+          repoUrl: observation.repoUrl.padEnd(4096, "a"),
+        })),
+      },
+    ])
+      expect(schema.safeParse({ ok: true, value }).success).toBe(false);
   });
 
   it("requires an immutable repository id for publication operations", () => {
@@ -549,6 +758,157 @@ describe("secret-consuming runtime operation schemas", () => {
     expect(runtimeCommandBodySchema.safeParse({ ...command, deadlineMs: -1 }).success).toBe(false);
   });
 
+  it("allows an extra sealed credential only for a split GitHub Start check", () => {
+    const command = providerCommand(samples.checkStartBranch[0]);
+    const split = { ...command, op: { ...samples.checkStartBranch[0], credentialMode: "split" } };
+    const pair = { ...split, existenceToken: TEST_SEALED_ENVELOPE };
+    expect(runtimeCommandBodySchema.parse(pair)).toEqual(pair);
+    for (const invalid of [
+      split,
+      { ...pair, provider: "gitlab", authScheme: "gitlab_private_token" },
+      { ...pair, op: samples.checkStartBranch[0] },
+      { ...pair, op: { ...split.op, credentialMode: "signingOnly" } },
+      { ...command, op: { ...samples.checkStartBranch[0], expectedRepositoryId: undefined } },
+      { ...command, op: { ...samples.checkStartBranch[0], branch: "bad branch" } },
+    ])
+      expect(runtimeCommandBodySchema.safeParse(invalid).success).toBe(false);
+  });
+
+  it.each([
+    [samples.mergePullRequest[0], "pinned-merge-v1"],
+    [samples.checkBranch[0], REPOSITORY_BOUND_BRANCHES_CAPABILITY],
+    [samples.pushBranch[0], REPOSITORY_BOUND_BRANCHES_CAPABILITY],
+    [samples.listRepoFiles[0], REPOSITORY_EDITOR_READS_CAPABILITY],
+  ] as const)(
+    "keeps %j legacy omission distinct from an explicit repository ID",
+    (op, capability) => {
+      const command = providerCommand(op);
+      expect(runtimeCommandBodySchema.parse(command)).toEqual(command);
+      expect(providerOperationCapability(op)).toBeUndefined();
+
+      const bound = { ...op, expectedRepositoryId: "12345678901234567890" };
+      expect(runtimeCommandBodySchema.parse({ ...command, op: bound })).toEqual({
+        ...command,
+        op: bound,
+      });
+      expect(providerOperationCapability(bound)).toBe(capability);
+
+      for (const id of [null, 1, "", "0", "01", "-1", "1\n", "1".repeat(21)]) {
+        expect(
+          runtimeCommandBodySchema.safeParse({
+            ...command,
+            op: { ...op, expectedRepositoryId: id },
+          }).success,
+        ).toBe(false);
+      }
+    },
+  );
+
+  it("accepts every GitHub branch-policy fixture output and its exact installation permissions", () => {
+    const policy = JSON.parse(
+      readFileSync(
+        new URL("../../../runtime/tests/fixtures/github_branch_policy.json", import.meta.url),
+        "utf8",
+      ),
+    ) as {
+      tokens: Record<string, { installation?: ProviderOperationType; permissions?: object }>;
+      cases: {
+        name: string;
+        branch: string;
+        checkBranch: { exists: boolean };
+        runs: {
+          evidence: "installation" | "account" | null;
+          value?: { requiresSignedCommits: boolean | null; branchPolicy?: object };
+          error?: string;
+        }[];
+      }[];
+    };
+    const installations = Object.values(policy.tokens).filter((token) => token.installation);
+    expect(installations.length).toBeGreaterThan(0);
+    for (const token of installations)
+      expect(token.permissions).toEqual(
+        GITHUB_APP_OPERATION_PERMISSIONS[
+          token.installation as keyof typeof GITHUB_APP_OPERATION_PERMISSIONS
+        ],
+      );
+    for (const policyCase of policy.cases) {
+      expect(
+        providerOpResultSchemas.checkBranch.parse({ ok: true, value: policyCase.checkBranch }),
+      ).toEqual({ ok: true, value: policyCase.checkBranch });
+      for (const run of policyCase.runs) {
+        const op = {
+          type: "branch_rules",
+          branch: policyCase.branch,
+          expectedRepositoryId: "18",
+          ...(run.evidence ? { branchPolicyEvidence: run.evidence } : {}),
+        };
+        expect(providerOperationSchema.parse(op)).toEqual(op);
+        if (run.error === undefined)
+          expect(
+            providerOpResultSchemas.branch_rules.parse({ ok: true, value: run.value }),
+          ).toEqual({ ok: true, value: run.value });
+        else
+          expect(
+            providerOpErrorSchema.parse({ class: run.error, message: "Provider operation failed" }),
+          ).toMatchObject({ class: run.error });
+        // The unflagged answer never carries the evidence.
+        if (!run.evidence && run.value) expect(run.value).not.toHaveProperty("branchPolicy");
+      }
+    }
+    expect(
+      providerOpResultSchemas.branch_rules.safeParse({
+        ok: true,
+        value: { requiresSignedCommits: null, branchPolicy: { requiresSignedCommits: null } },
+      }).success,
+    ).toBe(false);
+    expect(
+      providerOperationSchema.safeParse({
+        type: "branch_rules",
+        branch: "main",
+        branchPolicyEvidence: "bot",
+      }).success,
+    ).toBe(false);
+  });
+
+  it("allows only a bounded exact request-head fetch", () => {
+    const requestHead = { number: 3, sha: "a".repeat(40) };
+    const command = {
+      type: "FetchRepo",
+      agentId: "1",
+      repoUrl: "https://github.com/o/r",
+      verifiedOwner: gitHubOwner,
+      gitToken: null,
+      authScheme: null,
+      deadlineMs: 1000,
+      requestHead,
+    };
+    expect(runtimeCommandBodySchema.parse(command)).toEqual(command);
+    for (const override of [
+      { branch: "main" },
+      { deadlineMs: undefined },
+      { requestHead: { ...requestHead, number: 0 } },
+      { requestHead: { ...requestHead, sha: "a".repeat(39) } },
+      { requestHead: { ...requestHead, ref: "other" } },
+    ])
+      expect(runtimeCommandBodySchema.safeParse({ ...command, ...override }).success).toBe(false);
+  });
+
+  it("admits a full-length literal branch ref only with an immutable repository ID", () => {
+    const source = `refs/heads/${"a".repeat(256)}`;
+    const op = { ...samples.pushBranch[0], baseShaOrRef: source };
+    expect(providerOperationSchema.safeParse(op).success).toBe(false);
+    expect(providerOperationSchema.safeParse({ ...op, expectedRepositoryId: "7" }).success).toBe(
+      true,
+    );
+    expect(
+      providerOperationSchema.safeParse({
+        ...op,
+        expectedRepositoryId: "7",
+        baseShaOrRef: "b".repeat(267),
+      }).success,
+    ).toBe(false);
+  });
+
   it("validates OAuth refresh envelopes and bounded result classes", () => {
     const accessToken = {
       ...TEST_SEALED_ENVELOPE,
@@ -651,6 +1011,7 @@ describe("secret-consuming runtime operation schemas", () => {
           gitConfig: {
             authScheme: token == null ? null : "github_token",
             repoUrl: "https://github.com/o/r",
+            verifiedOwner: gitHubOwner,
             gitToken: token,
             worktree: { type: "Detached", parentBranch: "main" },
           },
@@ -659,6 +1020,7 @@ describe("secret-consuming runtime operation schemas", () => {
               authScheme: token == null ? null : "github_token",
               dirName: "linked",
               repoUrl: "https://github.com/o/linked",
+              verifiedOwner: { ...gitHubOwner, repositoryId: "43" },
               defaultBranch: "main",
               gitToken: token,
             },
@@ -682,6 +1044,7 @@ describe("secret-consuming runtime operation schemas", () => {
             type,
             agentId: "1",
             repoUrl: "https://github.com/o/r",
+            verifiedOwner: gitHubOwner,
             gitToken: token,
             authScheme: token == null ? null : "github_token",
             ...fields,
@@ -725,7 +1088,7 @@ describe("secret-consuming runtime operation schemas", () => {
       expect(RUNTIME_SIGNAL_EXECUTION_IDENTITY[type]).toBe("process");
       expect(RUNTIME_SIGNAL_PROJECTION_STREAM[type]).toBe("signal_id_only");
     }
-    expect(RUNTIME_PROTOCOL_VERSION).toBe(35);
+    expect(RUNTIME_PROTOCOL_VERSION).toBe(36);
   });
 });
 
@@ -863,7 +1226,65 @@ describe("credential failure and fork capture protocol", () => {
   });
 });
 
-describe("webhook deletion protocol", () => {
+describe("repository-bound webhook protocol", () => {
+  const url = "https://unc.example.test/api/webhooks/project/remote";
+
+  it.each([
+    samples.registerWebhook[0],
+    samples.findWebhookRegistration[0],
+    samples.updateWebhookEvents[0],
+    samples.deleteWebhook[0],
+  ])("validates the repository ID and gates only the bound $type", (legacy) => {
+    const op = {
+      ...legacy,
+      expectedRepositoryId: "12345678901234567890",
+      ...(legacy.type === "deleteWebhook" ? { url } : {}),
+    };
+    expect(providerOperationSchema.parse(op)).toEqual(op);
+    expect(providerOperationCapability(providerOperationSchema.parse(op))).toBe(
+      REPOSITORY_BOUND_HOOKS_CAPABILITY,
+    );
+    expect(providerOperationSchema.parse(legacy)).toEqual(legacy);
+    expect(providerOperationCapability(legacy)).toBeUndefined();
+    for (const id of ["", "0", "01", "-1", "1/path", "1\n", "1".repeat(21), 1, null])
+      expect(providerOperationSchema.safeParse({ ...op, expectedRepositoryId: id }).success).toBe(
+        false,
+      );
+  });
+
+  it("requires the frozen callback for bound deletes", () => {
+    for (const callback of [undefined, null, "", "not a URL"])
+      expect(
+        runtimeCommandBodySchema.safeParse({
+          type: "ProviderOp",
+          provider: "github",
+          repoUrl: "https://github.com/o/r",
+          token: TEST_SEALED_ENVELOPE,
+          authScheme: "github_token",
+          deadlineMs: 10000,
+          op: {
+            ...samples.deleteWebhook[0],
+            expectedRepositoryId: "7",
+            url: callback,
+          },
+        }).success,
+      ).toBe(false);
+  });
+
+  it("preserves stable manual outcomes and distinguishes pre-mutation timeouts", () => {
+    for (const error of [
+      { class: "invalid", message: HOOK_CALLBACK_MISMATCH, unsent: true },
+      { class: "invalid", message: HOOK_CALLBACK_MISMATCH },
+      { class: "deadline", message: "Repository binding deadline elapsed", unsent: true },
+      { class: "ambiguous", message: "Hook mutation outcome is unconfirmed" },
+    ]) {
+      const result = { ok: false, error };
+      expect(providerOpResultSchemas.registerWebhook.parse(result)).toEqual(result);
+      expect(providerOpResultSchemas.updateWebhookEvents.parse(result)).toEqual(result);
+      expect(providerOpResultSchemas.deleteWebhook.parse(result)).toEqual(result);
+    }
+  });
+
   it("accepts legacy null and the provider's missing-hook marker", () => {
     for (const value of [null, {}, { notFound: true }, { notFound: false }])
       expect(providerOpResultSchemas.deleteWebhook.parse({ ok: true, value })).toEqual({

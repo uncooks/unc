@@ -1,3 +1,4 @@
+import { visibleIntegrationProvider } from "@/server/integrations/visible-provider";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { e2eFixturesEnabled } from "@/lib/e2e-mode";
 import "../outbound/external-failure";
@@ -1963,6 +1964,7 @@ type RedactedIntegrationRow = Awaited<ReturnType<typeof joinRedactedIntegrationS
 
 function redactIntegrationRow(row: RedactedIntegrationRow, boundByNames: Map<string, string>) {
   const { config, externalId, coverage, provider, gitlabBotTokenLast4, ...publicRow } = row;
+  if (provider === "git_pat") throw new Error("Unsupported integration provider");
   const gitlabBot =
     provider === "gitlab_bot"
       ? gitlabBotPublicFields({ config, tokenLast4: gitlabBotTokenLast4 })
@@ -2014,7 +2016,7 @@ async function boundByNamesFor(db: DbReader, rows: readonly RedactedIntegrationR
 
 export async function listRedactedAccountIntegrationProjections(db: DbReader, accountId: string) {
   const rows = await joinRedactedIntegrationStorage(db)
-    .where(eq(accountIntegrations.accountId, accountId))
+    .where(and(visibleIntegrationProvider(), eq(accountIntegrations.accountId, accountId)))
     .orderBy(asc(accountIntegrations.createdAt), asc(accountIntegrations.id));
   const counts = await db
     .select({
@@ -2043,7 +2045,7 @@ export async function getRedactedAccountIntegrationProjection(
   accountIntegrationId: string,
 ) {
   const [row] = await joinRedactedIntegrationStorage(db)
-    .where(eq(accountIntegrations.id, accountIntegrationId))
+    .where(and(visibleIntegrationProvider(), eq(accountIntegrations.id, accountIntegrationId)))
     .limit(1);
   if (!row) return null;
   return {
@@ -2278,6 +2280,7 @@ export async function listRedactedProjectIntegrationProjections(
     .where(
       and(
         eq(accountIntegrations.accountId, args.accountId),
+        visibleIntegrationProvider(),
         notInArray(accountIntegrations.provider, ["gitlab_instance"]),
         or(
           notInArray(accountIntegrations.provider, ["github_app", "gitlab_bot"]),
@@ -2295,7 +2298,7 @@ export async function listRedactedProjectIntegrationProjections(
     .orderBy(asc(accountIntegrations.createdAt), asc(accountIntegrations.id));
   return rows.filter(
     (row): row is typeof row & { provider: "slack" | "mcp" | "github_app" | "gitlab_bot" } =>
-      row.provider !== "gitlab_instance",
+      row.provider !== "gitlab_instance" && row.provider !== "git_pat",
   );
 }
 

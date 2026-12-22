@@ -1,3 +1,10 @@
+import { checkRetainedAccess } from "@/server/git/remote-connection";
+import {
+  ForgeStartDenied,
+  lockForgeStart,
+  prepareForgeStart,
+  retireForgeStart,
+} from "@/server/integrations/forge/start-authority";
 import { hasFirstStartRecoverySuccessor } from "@/server/task-state/effects/first-start-provision-recovery";
 import { firstStartProvisionEffectIdSchema } from "@/lib/task-state/first-start-provision";
 import { TRPCError } from "@trpc/server";
@@ -24,6 +31,7 @@ import {
   members,
   pendingAgentInputs,
   projects,
+  projectGitRemotes,
   resultAttempts,
   resultItems,
   roles,
@@ -73,12 +81,25 @@ import { COORDINATOR_WIRE_NAME } from "@/lib/task-status-agent";
 import type { EventRow } from "@/server/engine/pending-input-insert";
 import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
 import { preCreateWorkflowAgents } from "@/server/engine/plan";
-import { hasRepo, isForgeBrowsable, projectRepoSelection, requireRepo } from "@/server/engine/repo";
+
 import { resolveResultPolicy } from "@/server/engine/results/policy";
 import {
+  checkPinnedFirstStartBranch,
   isRuntimeEligibleForTask,
   runtimeTaskEligibilitySql,
 } from "@/server/engine/runtime-pinning";
+import {
+  taskRepositoryFromRemote,
+  assertPinnedRepositoryConnection,
+  taskRepositoryIdentity,
+  assertPinnedRepositoryReady,
+  pinnedRepositoryMatchesSnapshot,
+  readPinnedRepositoryReadiness,
+  readTaskExecutionRepository,
+  repositoryFactsSelection,
+  TaskRepositoryUnavailable,
+} from "@/server/git/task-repository";
+import { readSelectedBaseProvisionIntent } from "@/server/task-state/goal-base-provision-intent";
 import { recordHumanTaskAction } from "@/server/engine/task-participants";
 import { purgeDetachedTaskUploads } from "@/server/engine/upload-detach";
 import { publishCommittedTaskMutationWithoutPreImage } from "@/server/engine/user-signals";
@@ -139,6 +160,7 @@ import type { TaskStateProposal } from "@/server/task-state/transition-input";
 import type { Tx } from "@/server/task-state/tx";
 import { and, asc, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
+import { isDeepStrictEqual } from "node:util";
 import { ulid } from "ulid";
 import { z } from "zod";
 
@@ -148,6 +170,8 @@ export const firstStartActionEnvelopeSchema = z
   })
   .loose();
 export interface FirstStartActionEnvelope {
+  /** Only task.startTask sets this. Null denotes a cursorless browser command. */
+  editorCardChangeSeq?: number | null;
   commandId: string;
 }
 
@@ -448,6 +472,8 @@ async function resolveReplacementFirstStartSource(
     );
   }
 
+  if (sourceTask.remoteId !== input.replacementTask.remoteId) throw new TaskRepositoryUnavailable();
+
   const snapshots = await tx
     .select({
       position: resultItems.position,
@@ -493,6 +519,16 @@ async function resolveReplacementFirstStartSource(
   };
 }
 
+type AssignmentOwner = typeof tasks.$inferSelect;
+class MissingForgeAssignment extends Error {
+  constructor(
+    readonly owner: AssignmentOwner,
+    readonly incarnation: string,
+  ) {
+    super("Forge assignment requires reauthorization");
+  }
+}
+
 async function ensureInitialAssignmentPendingRow(
   tx: Tx,
   input: {
@@ -503,7 +539,9 @@ async function ensureInitialAssignmentPendingRow(
     notificationId: string;
     payload: string;
     documentManifest?: readonly FrozenDocumentManifestEntry[];
+    provenance?: (typeof tasks.$inferSelect)["integrationProvenance"];
     adoptStored?: boolean;
+    authorizeRebuild?: (owner: AssignmentOwner) => boolean;
   },
 ): Promise<{
   payload: string;
@@ -511,6 +549,53 @@ async function ensureInitialAssignmentPendingRow(
   systemInput: EventRow | undefined;
   pending: boolean;
 }> {
+  const key = input.provenance?.forgeStart;
+  let assignment = input.provenance?.forgeAssignment;
+  let rebuildOwner: AssignmentOwner | undefined;
+  if (key) {
+    if (input.adoptStored) {
+      const [owner] = await tx
+        .select()
+        .from(tasks)
+        .where(eq(tasks.id, input.taskId))
+        .for(TASK_ROW_LOCK);
+      rebuildOwner = owner;
+      assignment = owner?.integrationProvenance?.forgeAssignment;
+      if (
+        !owner ||
+        !assignment ||
+        assignment.refused ||
+        owner.integrationProvenance?.forgeStart?.deliveryId !== key.deliveryId ||
+        assignment.notificationId !== input.notificationId ||
+        assignment.agentId !== input.agentId ||
+        assignment.executionGeneration !== input.executionGeneration
+      )
+        throw new ForgeStartDenied();
+      input = {
+        ...input,
+        payload: assignment.payload,
+        documentManifest: assignment.documentManifest,
+        adoptStored: false,
+      };
+    } else {
+      if (!input.documentManifest || assignment) throw new ForgeStartDenied();
+      assignment = {
+        pendingId: crypto.randomUUID(),
+        notificationId: input.notificationId,
+        agentId: input.agentId,
+        executionGeneration: input.executionGeneration,
+        payload: input.payload,
+        documentManifest: input.documentManifest,
+      };
+      await tx
+        .update(tasks)
+        .set({
+          autoStartRequestedAt: null,
+          integrationProvenance: { ...input.provenance, forgeAssignment: assignment },
+        })
+        .where(eq(tasks.id, input.taskId));
+    }
+  }
   assertPendingAgentInputPayload(input.payload);
   const [existing] = await tx
     .select()
@@ -519,6 +604,12 @@ async function ensureInitialAssignmentPendingRow(
     .limit(1);
   if (existing) {
     if (
+      (key &&
+        (existing.id !== assignment?.pendingId ||
+          existing.kind !== "task_assignment" ||
+          existing.dispatchGuard?.kind !== "forge_assignment" ||
+          existing.dispatchGuard.deliveryId !== key.deliveryId ||
+          existing.dispatchGuard.executionGeneration !== input.executionGeneration)) ||
       existing.taskId !== input.taskId ||
       existing.targetAgentId !== input.agentId ||
       existing.notificationId !== input.notificationId ||
@@ -558,13 +649,24 @@ async function ensureInitialAssignmentPendingRow(
       pending: false,
     };
   }
+  if (rebuildOwner && !input.authorizeRebuild?.(rebuildOwner))
+    throw new MissingForgeAssignment(rebuildOwner, input.spawnIncarnationId);
   if (input.documentManifest === undefined) {
     throw new Error("New first-start assignment requires a frozen document manifest");
   }
   const queued = await insertPendingAgentInput(
     tx,
     {
-      id: crypto.randomUUID(),
+      id: assignment?.pendingId ?? crypto.randomUUID(),
+      ...(key
+        ? {
+            dispatchGuard: {
+              kind: "forge_assignment" as const,
+              deliveryId: key.deliveryId,
+              executionGeneration: input.executionGeneration,
+            },
+          }
+        : {}),
       taskId: input.taskId,
       targetAgentId: input.agentId,
       payload: input.payload,
@@ -574,8 +676,9 @@ async function ensureInitialAssignmentPendingRow(
       documentManifest: input.documentManifest,
     },
     { emit: { kind: "task_assignment" } },
-    { ignoreConflict: true, owners: OwnerContext.bound(tx) },
+    { ignoreConflict: !key, owners: OwnerContext.bound(tx) },
   );
+  if (key && !queued.row) throw new ForgeStartDenied();
   return {
     payload: queued.row?.payload ?? input.payload,
     notificationId: queued.row?.notificationId ?? input.notificationId,
@@ -588,7 +691,7 @@ function firstStartDedupeKey(commandId: string): string {
   return `task-first-start:${commandId}`;
 }
 
-async function readCommittedFirstStart(
+async function replayFirstStart(
   db: AppDb,
   input: {
     task: typeof tasks.$inferSelect;
@@ -612,10 +715,11 @@ async function readCommittedFirstStart(
     effectiveLaunch: EffectiveFirstStartLaunchSpec;
     goalStartWitness: GoalStartWitness;
   },
+  prepared?: Awaited<ReturnType<typeof prepareForgeStart>>,
 ): Promise<CommittedFirstStart | null> {
   if (!input.candidateExists) return null;
-
   return db.transaction(async (tx) => {
+    const verify = prepared && (await lockForgeStart(tx, input.task.id, prepared.key, prepared));
     const [recorded] = await tx
       .select()
       .from(events)
@@ -725,6 +829,8 @@ async function readCommittedFirstStart(
           pending: false,
         }
       : await ensureInitialAssignmentPendingRow(tx, {
+          provenance: currentTask?.integrationProvenance,
+          authorizeRebuild: verify ?? undefined,
           taskId: input.task.id,
           agentId,
           executionGeneration: effect.executionGeneration,
@@ -756,6 +862,63 @@ async function readCommittedFirstStart(
       },
     };
   });
+}
+
+/** Probe replay without provider I/O. Only a missing, unconsumed assignment
+ * needs another pass with the authority prefix locked before the task. */
+async function readCommittedFirstStart(db: AppDb, input: Parameters<typeof replayFirstStart>[1]) {
+  try {
+    return await replayFirstStart(db, input);
+  } catch (missing) {
+    if (!(missing instanceof MissingForgeAssignment)) throw missing;
+    const owner = missing.owner;
+    const key = owner.integrationProvenance?.forgeStart;
+    const assignment = owner.integrationProvenance?.forgeAssignment;
+    if (!key || !assignment) throw missing;
+    try {
+      const prepared = await prepareForgeStart(db, owner);
+      return await replayFirstStart(db, input, prepared);
+    } catch (error) {
+      if (!(error instanceof ForgeStartDenied || error instanceof MissingForgeAssignment))
+        throw error;
+      const { failForgeAssignment } = await import("@/server/engine/pending-input-outbox");
+      await failForgeAssignment(db, owner.id, assignment.pendingId, async (tx, { task, state }) => {
+        if (
+          task.initialAssignmentHandedOffAt ||
+          state.phase === "closed" ||
+          !isDeepStrictEqual(task.integrationProvenance?.forgeStart, key) ||
+          !isDeepStrictEqual(task.integrationProvenance?.forgeAssignment, assignment)
+        )
+          return false;
+        const [agent] = await tx.select().from(agents).where(eq(agents.id, assignment.agentId));
+        if (
+          agent?.taskId !== task.id ||
+          agent.turnIncarnationId !== missing.incarnation ||
+          agent.executionGeneration !== assignment.executionGeneration
+        )
+          return false;
+        const [pending] = await tx
+          .select({ id: pendingAgentInputs.id })
+          .from(pendingAgentInputs)
+          .where(
+            sql`${pendingAgentInputs.id}=${assignment.pendingId} or ${pendingAgentInputs.notificationId}=${assignment.notificationId}`,
+          )
+          .limit(1);
+        if (pending) return false;
+        await tx
+          .update(tasks)
+          .set({
+            integrationProvenance: {
+              ...task.integrationProvenance,
+              forgeAssignment: { ...assignment, refused: true },
+            },
+          })
+          .where(eq(tasks.id, task.id));
+        return true;
+      });
+      throw new ForgeStartDenied();
+    }
+  }
 }
 
 /**
@@ -807,7 +970,10 @@ async function runFirstStartPostlude(
     if (sweep.claimed > 1) {
       throw new Error("First-start exact spawn sweep claimed more than its committed effect");
     }
-    await assertRuntimeSpawnRecoveryOwnership(db, input.committed.spawnAttempt);
+    const owner = await assertRuntimeSpawnRecoveryOwnership(db, input.committed.spawnAttempt);
+    // The replacement launch owns recovery. Its process evidence drains the
+    // single assignment row already committed for this agent.
+    if (owner === "credential_reissue") return;
 
     if (input.committed.assignmentPending) {
       await deliverOrQueueToAgent(db, {
@@ -835,7 +1001,12 @@ async function runFirstStartPostlude(
 export function executeCanonicalFirstStart(
   ...args: Parameters<typeof executeCanonicalFirstStartInOutboxBoundary>
 ): ReturnType<typeof executeCanonicalFirstStartInOutboxBoundary> {
-  return withOutboxRetryBoundary(() => executeCanonicalFirstStartInOutboxBoundary(...args));
+  return withOutboxRetryBoundary(() => executeCanonicalFirstStartInOutboxBoundary(...args)).catch(
+    async (error: Error) => {
+      if (error instanceof ForgeStartDenied) await retireForgeStart(args[0], args[1].task);
+      throw error;
+    },
+  );
 }
 
 class FirstStartLegacySnapshotRequired extends Error {}
@@ -903,7 +1074,9 @@ async function prepareFirstStart(
         cycle: taskStates.cycle,
       },
       memoryRepairOnly: terminalMemoryRepairOnlySql(db, input.task.id),
-      project: projectRepoSelection(),
+      project: projects,
+      repositoryFacts: repositoryFactsSelection(),
+      savedRemote: projectGitRemotes,
       runtime: runtimes,
       runtimeEligible: runtimeTaskEligibilitySql(),
       recordedAgent: agents,
@@ -912,6 +1085,14 @@ async function prepareFirstStart(
     })
     .from(tasks)
     .innerJoin(projects, eq(projects.id, tasks.projectId))
+    .leftJoin(
+      projectGitRemotes,
+      and(
+        eq(projectGitRemotes.accountId, projects.accountId),
+        eq(projectGitRemotes.projectId, projects.id),
+        input.task.remoteId === null ? sql`false` : eq(projectGitRemotes.id, input.task.remoteId),
+      ),
+    )
     .leftJoin(taskStates, eq(taskStates.taskId, tasks.id))
     .leftJoin(workflows, eq(workflows.id, tasks.workflowId))
     .leftJoin(roles, eq(roles.id, workflows.coordinatorRoleId))
@@ -963,6 +1144,13 @@ async function prepareFirstStart(
   }
   const project = preparation?.project;
   if (project === undefined) throw new Error("First-start project is missing");
+  // Receipt replay compares recorded inputs. Live repository authority is
+  // required for new admission and again by every dispatch of a pending receipt.
+  const taskRepository = recordedLaunchOwner
+    ? null
+    : project.id === input.task.projectId && input.task.remoteId && preparation?.savedRemote
+      ? taskRepositoryFromRemote(input.task, preparation.savedRemote)
+      : await readTaskExecutionRepository(db, input.task, project, preparation?.repositoryFacts);
   const managerAuthority = hasManagerAuthority({
     source: "runtime",
     role: "coordinator",
@@ -992,15 +1180,6 @@ async function prepareFirstStart(
     preparation?.task.integrationOriginChannelKey ?? null,
     preparation?.promptChannelRows ?? [],
   );
-  let assignmentPayload = buildTaskAssignment({
-    ...input.task,
-    ref: taskRef,
-    channelSection: renderChannelSection(
-      promptChannels.descriptions,
-      canBrowseForge && isForgeBrowsable(project),
-    ),
-    resultContract,
-  });
   const assignmentNotificationId = `first-start-assignment:${input.task.id}:${action.commandId}`;
   // A replay must use the immutable launch snapshot owned by the committed
   // first-start effect/agent. Building the prompt again after the winning
@@ -1033,26 +1212,44 @@ async function prepareFirstStart(
     throw new FirstStartLegacySnapshotRequired();
   }
   const executionTarget = await resolveCodeTargetExecutionTarget(input.task, async () =>
-    recordedLaunchOwner
-      ? await resolveStoredAgentExecutionTarget(db, recordedLaunchOwner.agent)
-      : input.existingAgent
-        ? await resolveStoredAgentExecutionTarget(db, input.existingAgent)
-        : preparation?.coordinatorRole?.id === input.coordinatorRoleId &&
-            preparation.coordinatorRole.scopeProjectId === null
-          ? resolvePreparedNewAgentExecutionTarget({
-              project,
-              scopeProjectId: null,
-              linkId: null,
-              deliveryCode: input.task.codeTarget ? "required" : input.task.deliveryCode,
-            })
-          : await resolveNewAgentExecutionTarget(
-              db,
-              input.task.projectId,
-              input.coordinatorRoleId,
-              input.task.codeTarget ? "required" : input.task.deliveryCode,
-            ),
+    recordedLaunchOwner?.agent.executionRepo
+      ? // Receipt replay compares retained inputs. It cannot grant dispatch authority.
+        { snapshot: recordedLaunchOwner.agent.executionRepo, project }
+      : recordedLaunchOwner
+        ? await resolveStoredAgentExecutionTarget(db, recordedLaunchOwner.agent)
+        : input.existingAgent
+          ? await resolveStoredAgentExecutionTarget(db, input.existingAgent)
+          : preparation?.coordinatorRole?.id === input.coordinatorRoleId &&
+              preparation.coordinatorRole.scopeProjectId === null
+            ? resolvePreparedNewAgentExecutionTarget({
+                project,
+                scopeProjectId: null,
+                linkId: null,
+                deliveryCode: input.task.codeTarget ? "required" : input.task.deliveryCode,
+                ...(taskRepository ? { selection: taskRepository } : {}),
+              })
+            : await resolveNewAgentExecutionTarget(
+                db,
+                input.task.projectId,
+                input.coordinatorRoleId,
+                input.task.codeTarget ? "required" : input.task.deliveryCode,
+                input.task,
+              ),
   );
-  assertCodeTargetRepository(input.task, executionTarget);
+  if (!recordedLaunchOwner) assertCodeTargetRepository(input.task, executionTarget);
+  const firstStartForgeAvailable =
+    canBrowseForge &&
+    (recordedLaunchOwner
+      ? input.task.remoteId !== null && executionTarget.snapshot.kind === "git"
+      : executionTarget.pinnedRepository !== undefined &&
+        (await readPinnedRepositoryReadiness(db, executionTarget.pinnedRepository))?.ready ===
+          true);
+  let assignmentPayload = buildTaskAssignment({
+    ...input.task,
+    ref: taskRef,
+    channelSection: renderChannelSection(promptChannels.descriptions, firstStartForgeAvailable),
+    resultContract,
+  });
   const codeTargetLaunch = recordedPayload?.success
     ? recordedPayload.data.codeTargetLaunch
     : freezeCodeTargetLaunch(input.task);
@@ -1086,7 +1283,15 @@ async function prepareFirstStart(
       : [];
   const firstStartLinkedRepos =
     managerAuthority && executionTarget.snapshot.kind === "scratch"
-      ? linkedRepos.map((repo) => ({ ...repo, expiresAt: repo.expiresAt?.toISOString() ?? null }))
+      ? linkedRepos.map((repo) => {
+          const retained = durableLinkedRepoSchema.parse({
+            ...repo,
+            expiresAt: repo.expiresAt?.toISOString() ?? null,
+          });
+          // Runtime envelopes can carry optional undefined fields. A durable
+          // effect must contain only the JSON form of this validated data.
+          return durableLinkedRepoSchema.parse(JSON.parse(JSON.stringify(retained)));
+        })
       : undefined;
   const initialPrompt =
     recordedLaunchOwner?.agent.promptSnapshot ??
@@ -1173,11 +1378,17 @@ async function prepareFirstStart(
       .where(eq(pendingAgentInputs.notificationId, assignmentNotificationId))
       .limit(1);
     const [recordedTask] = await db
-      .select({ handedOffAt: tasks.initialAssignmentHandedOffAt })
+      .select({
+        handedOffAt: tasks.initialAssignmentHandedOffAt,
+        provenance: tasks.integrationProvenance,
+      })
       .from(tasks)
       .where(eq(tasks.id, input.task.id))
       .limit(1);
+    if (recordedTask?.provenance?.forgeAssignment?.refused) throw new ForgeStartDenied();
     if (recordedAssignment) assignmentPayload = recordedAssignment.payload;
+    else if (recordedTask?.provenance?.forgeAssignment)
+      assignmentPayload = recordedTask.provenance.forgeAssignment.payload;
     assignmentMissingAfterConsumption =
       recordedAssignment === undefined &&
       recordedTask !== undefined &&
@@ -1191,8 +1402,9 @@ async function prepareFirstStart(
     candidateExists:
       input.task.replacementSourceAttemptId === null && preparation.hasReplayCandidate,
     currentGoalStartWitness,
-    canBrowseForge,
+    firstStartForgeAvailable,
     project,
+    taskRepository,
     assignmentPayload,
     assignmentNotificationId,
     executionTarget,
@@ -1217,21 +1429,53 @@ async function executeCanonicalFirstStartInOutboxBoundary(
 ): Promise<{ agentId: number; spawned: true; replayed: boolean }> {
   // The legacy backfill is a writer, not an advisory read.
   const prepare = async (reader: AppDb, allowLegacyBackfill = false) => {
-    return prepareFirstStart(reader, input, allowLegacyBackfill);
+    const prepared = await prepareFirstStart(reader, input, allowLegacyBackfill);
+    const { taskRepository, currentGoalStartWitness } = prepared;
+    const boundProvision =
+      taskRepository?.kind === "pinned" &&
+      input.task.codeTarget === null &&
+      input.task.goalTaskId === null &&
+      input.task.startPointRequestSha === null &&
+      input.task.replacementSourceAttemptId === null
+        ? await readSelectedBaseProvisionIntent(reader, input.task, taskRepository)
+        : null;
+    if (taskRepository?.kind === "pinned") {
+      // A grant admits an exact prerequisite, not a write. The prerequisite
+      // checks signing and confirms absence before it can create anything.
+      // Inherited local branches and exact SHAs are checked by checkout, not
+      // a forge lookup of a possibly unrelated branch with the same name.
+      if (
+        !boundProvision &&
+        currentGoalStartWitness.goalTaskId === null &&
+        input.task.startPointRequestSha === null &&
+        input.task.replacementSourceAttemptId === null
+      ) {
+        const { readSelectedStartBranch } = await import("@/server/git/remote-credentials");
+        const selected = await readSelectedStartBranch(reader, taskRepository);
+        assertPinnedRepositoryConnection(taskRepository, selected.connection);
+        return {
+          prepared,
+          boundProvision,
+          branchCheck: { ...taskRepository, prepareProvider: () => selected.provider(db) },
+        };
+      }
+      await assertPinnedRepositoryReady(reader, taskRepository);
+    }
+    return { prepared, boundProvision, branchCheck: null };
   };
-  const prepared = await withReadConnection(db, (reader) => prepare(reader)).catch(
-    (error: Error) => {
-      if (!(error instanceof FirstStartLegacySnapshotRequired)) throw error;
-      return prepare(db, true);
-    },
-  );
-  await input.hooks?.afterPromptPreparation?.();
+  const { prepared, boundProvision, branchCheck } = await withReadConnection(db, (reader) =>
+    prepare(reader),
+  ).catch((error: Error) => {
+    if (!(error instanceof FirstStartLegacySnapshotRequired)) throw error;
+    return prepare(db, true);
+  });
   const {
     action,
     firstStartLinkedRepos,
     currentGoalStartWitness,
-    canBrowseForge,
+    firstStartForgeAvailable,
     project,
+    taskRepository,
     assignmentNotificationId,
     executionTarget,
     codeTargetLaunch,
@@ -1244,8 +1488,34 @@ async function executeCanonicalFirstStartInOutboxBoundary(
     resultContract,
     launchRuntime,
   } = prepared;
+  if (branchCheck) {
+    try {
+      const checked = await checkPinnedFirstStartBranch(db, branchCheck, input.runtimeId);
+      if (!checked.exists) throw new Error(`Branch "${branchCheck.baseBranch}" does not exist`);
+    } catch (error) {
+      throw new TRPCError({
+        code: "PRECONDITION_FAILED",
+        message: error instanceof Error ? error.message : "Repository branch could not be checked",
+        cause: error,
+      });
+    }
+  }
+  await input.hooks?.afterPromptPreparation?.();
   let { assignmentPayload, firstStartParentBranch, firstStartExpectedParentSha, effectiveLaunch } =
     prepared;
+  const legacyExecutionProjection = effectiveLaunch.runtimeProtocolVersion <= 35;
+  const snapshot = executionTarget.snapshot;
+  const hashedExecutionRepo =
+    legacyExecutionProjection && snapshot.kind === "git"
+      ? {
+          kind: snapshot.kind,
+          projectId: snapshot.projectId,
+          repoUrl: snapshot.repoUrl,
+          defaultBranch: snapshot.defaultBranch,
+          gitProvider: snapshot.gitProvider,
+          readOnly: snapshot.readOnly,
+        }
+      : snapshot;
   const hashStartConfiguration = (launchTask: typeof tasks.$inferSelect) =>
     canonicalSha256({
       action,
@@ -1256,6 +1526,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
               dirName: repo.dirName,
               repoUrl: repo.repoUrl,
               credentialProjectId: repo.credentialProjectId ?? null,
+              ...(legacyExecutionProjection ? {} : { verifiedOwner: repo.verifiedOwner ?? null }),
             })),
           }),
       ingress: input.ingress,
@@ -1267,7 +1538,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
       branchName,
       initialPrompt,
       promptFingerprint,
-      executionRepo: executionTarget.snapshot,
+      executionRepo: hashedExecutionRepo,
       codeTarget: launchTask.codeTarget,
       ...(launchTask.startPointRequestSha
         ? { startPointRequestSha: launchTask.startPointRequestSha }
@@ -1314,6 +1585,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
     return runFirstStartPostlude(db, { task: input.task, committed: replay });
   }
   // Prepared inputs are stable; transaction-derived packet/config changes belong to one attempt.
+  const forge = await prepareForgeStart(db, prepared.promptTask);
   const admissionState = {
     assignmentPayload,
     firstStartParentBranch,
@@ -1330,6 +1602,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
         effectiveLaunch,
         startConfigurationHash,
       } = admissionState);
+      const verifyForge = forge ? await lockForgeStart(tx, input.task.id, forge.key, forge) : null;
       // Lock the host before the member, and both before any task owner. A
       // concurrent replay still completes its already-authorized receipt.
       const actorUserId = input.actorUserId ?? input.participantUserId;
@@ -1360,25 +1633,31 @@ async function executeCanonicalFirstStartInOutboxBoundary(
           actorEligible = membership !== undefined;
         }
       }
+      if (taskRepository !== null && taskRepository.kind !== "scratch") {
+        const [lockedProject] = await tx
+          .select({ id: projects.id })
+          .from(projects)
+          .where(and(eq(projects.id, project.id), eq(projects.accountId, project.accountId)))
+          .for("share")
+          .limit(1);
+        if (!lockedProject) throw new TaskRepositoryUnavailable();
+      }
       const owners = OwnerContext.open(tx);
       await assertLockedGoalStartWitness(tx, input.task, currentGoalStartWitness);
       if (input.requireRoutedStartDemand === true && input.task.goalTaskId === null)
         await assertLockedRoutedParentExecuting(tx, input.task.parentTaskId);
       const task = await lockTaskOwnerRow(tx, owners, input.task.id, "no_key_update");
       if (!task) throw new Error("Task first-start owner is missing");
+      if (
+        (task.integrationProvenance?.forgeStart || forge) &&
+        (!verifyForge?.(task) || task.runtimeId !== input.runtimeId)
+      )
+        throw new ForgeStartDenied();
 
-      assertCodeTargetRepository(task, executionTarget, codeTargetLaunch);
-      if (task.codeTarget) {
-        await assertCodeTargetExecutionBinding(
-          tx,
-          task,
-          executionTarget.snapshot,
-          codeTargetLaunch,
-        );
-      }
       if (
         JSON.stringify(canonicalJson(task.codeTarget)) !==
-        JSON.stringify(canonicalJson(input.task.codeTarget))
+          JSON.stringify(canonicalJson(input.task.codeTarget)) ||
+        (task.codeTarget !== null && task.codeTargetEpoch !== input.task.codeTargetEpoch)
       )
         throw new Error("Code target changed before first start");
       // The prompt names the plan stage (or its absence) from the unlocked
@@ -1442,10 +1721,25 @@ async function executeCanonicalFirstStartInOutboxBoundary(
               )
               .limit(1)
           )[0];
-      const writerChannels = await loadTaskChannelInventory(tx, task.id);
+      // After the owner waits, read legacy repository facts and the assignment
+      // channel section from the same statement snapshot. Pinned launches
+      // still resolve the selected remote independently.
+      const [writer] =
+        !recorded && task.remoteId === null
+          ? await tx
+              .select({
+                repository: repositoryFactsSelection(),
+                channels: taskPromptChannelRowsSql(sql`${task.id}`),
+              })
+              .from(projects)
+              .where(eq(projects.id, task.projectId))
+          : [];
+      const writerChannels = writer
+        ? taskPromptChannelsFromRows(task.id, task.integrationOriginChannelKey, writer.channels)
+        : await loadTaskChannelInventory(tx, task.id);
       const channelSection = renderChannelSection(
         writerChannels.descriptions,
-        canBrowseForge && isForgeBrowsable(project),
+        firstStartForgeAvailable,
       );
       const currentAssignmentPayload = buildTaskAssignment({
         ...task,
@@ -1551,6 +1845,8 @@ async function executeCanonicalFirstStartInOutboxBoundary(
               pending: false,
             }
           : await ensureInitialAssignmentPendingRow(tx, {
+              provenance: task.integrationProvenance,
+              authorizeRebuild: verifyForge ?? undefined,
               taskId: task.id,
               agentId,
               executionGeneration: effect.executionGeneration,
@@ -1593,6 +1889,106 @@ async function executeCanonicalFirstStartInOutboxBoundary(
           `Task ${task.id} no longer has routed start demand`,
         );
 
+      // Only fresh starts need a live editor witness. The same command
+      // can replay its committed result after the cursor advances.
+      const cursor = input.action.editorCardChangeSeq;
+      if (
+        cursor !== undefined &&
+        (cursor === null
+          ? task.kind !== "manager" && (task.remoteId !== null || writer?.repository.hasRemotes)
+          : cursor !== task.cardChangeSeq)
+      )
+        throw new TRPCError({
+          code: "CONFLICT",
+          message: "Task settings changed. Review them before starting.",
+        });
+      if (
+        task.remoteId !== input.task.remoteId ||
+        task.kind !== input.task.kind ||
+        task.deliveryCode !== input.task.deliveryCode ||
+        task.baseBranch !== input.task.baseBranch
+      ) {
+        throw new TRPCError({
+          code: "CONFLICT",
+          message: "Task repository or product changed before first start",
+        });
+      }
+      if (taskRepository === null) throw new TaskRepositoryUnavailable();
+      const lockedRepository = await readTaskExecutionRepository(
+        tx,
+        task,
+        undefined,
+        writer?.repository,
+      );
+      if (
+        !isDeepStrictEqual(
+          taskRepositoryIdentity(lockedRepository),
+          taskRepositoryIdentity(taskRepository),
+        )
+      )
+        throw new TRPCError({
+          code: "CONFLICT",
+          message: "Task repository changed; reload and retry",
+        });
+      if (task.codeTarget) {
+        await assertCodeTargetExecutionBinding(
+          tx,
+          task,
+          executionTarget.snapshot,
+          codeTargetLaunch,
+        );
+      }
+      if (lockedRepository.kind === "pinned") {
+        await assertPinnedRepositoryReady(tx, lockedRepository);
+        if (replacementSource !== null) {
+          const [source] = await tx
+            .select({ snapshot: agents.executionRepo })
+            .from(agents)
+            .where(
+              and(
+                eq(agents.taskId, replacementSource.sourceTaskId),
+                eq(agents.wireName, COORDINATOR_WIRE_NAME),
+              ),
+            )
+            .limit(1);
+          if (
+            !source?.snapshot ||
+            source.snapshot.readOnly ||
+            !pinnedRepositoryMatchesSnapshot(lockedRepository, source.snapshot)
+          )
+            throw new TaskRepositoryUnavailable();
+        }
+        if (boundProvision) {
+          const current = await readSelectedBaseProvisionIntent(tx, task, lockedRepository);
+          if (!isDeepStrictEqual(current, boundProvision))
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: "Goal base confirmation changed; retry",
+            });
+        }
+        if (currentGoalStartWitness.goalTaskId !== null) {
+          const [source] = await tx
+            .select({ snapshot: agents.executionRepo, remoteId: tasks.remoteId })
+            .from(tasks)
+            .innerJoin(
+              agents,
+              and(
+                eq(agents.taskId, tasks.id),
+                eq(agents.id, currentGoalStartWitness.coordinatorAgentId),
+              ),
+            )
+            .where(eq(tasks.id, currentGoalStartWitness.goalTaskId))
+            .limit(1);
+          if (
+            !source?.snapshot ||
+            source.snapshot.readOnly ||
+            source.remoteId !== lockedRepository.ref.remoteId ||
+            lockedRepository.baseBranch !== currentGoalStartWitness.coordinatorBranchName ||
+            !pinnedRepositoryMatchesSnapshot(lockedRepository, source.snapshot)
+          )
+            throw new TaskRepositoryUnavailable();
+        }
+      }
       assignmentPayload =
         replacementSource === null
           ? task.replacementSourceAttemptId !== null && persistedReplacementFirstAssignment(task)
@@ -1696,25 +2092,15 @@ async function executeCanonicalFirstStartInOutboxBoundary(
       ];
 
       const phase = startsPlanless(task) ? "execute" : "plan";
-      const provisionIntent =
-        task.codeTarget === null &&
-        task.baseBranch &&
-        task.goalTaskId === null &&
-        firstStartParentBranch === undefined &&
-        hasRepo(project)
-          ? preallocateEffectIntents([
-              {
-                kind: "base_branch_provision",
-                target: task.baseBranch,
-                payload: {
-                  projectId: project.id,
-                  branch: task.baseBranch,
-                  defaultBranch: requireRepo(project).defaultBranch,
-                  repoUrl: requireRepo(project).repoUrl,
-                },
-              },
-            ])[0]
-          : undefined;
+      const provisionIntent = boundProvision
+        ? preallocateEffectIntents([
+            {
+              kind: "base_branch_provision",
+              target: boundProvision.branch,
+              payload: boundProvision,
+            },
+          ])[0]
+        : undefined;
       const effectIntents = [
         ...(provisionIntent ? [provisionIntent] : []),
         ...preallocateEffectIntents([
@@ -1916,6 +2302,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
       });
       assignmentPayload = frozenAssignment.payload;
       const assignment = await ensureInitialAssignmentPendingRow(tx, {
+        provenance: task.integrationProvenance,
         taskId: task.id,
         agentId,
         executionGeneration: input.existingAgent?.executionGeneration ?? 0,
@@ -1927,6 +2314,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
       await preCreateWorkflowAgents(tx as AppDb & Tx, task.id, tx, lockedTaskPrefix, {
         task,
         workflow: workerWorkflow,
+        repository: lockedRepository,
       });
       await armTaskInputMailbox(tx, task.id);
       await markChannelStatusDirty(tx, task.id);
@@ -1950,6 +2338,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
             transition,
           }),
       );
+      await checkRetainedAccess(tx);
       return {
         publicationCollected,
         agentId,

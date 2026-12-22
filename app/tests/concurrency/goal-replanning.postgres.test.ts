@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import * as connection from "@/server/runtime/connection";
 import * as commands from "@/server/runtime/commands";
 import { checkedSpyOn, acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
@@ -55,6 +56,7 @@ describePostgres("goal replanning admission", () => {
 
   async function fixture(seed: PostgresSession) {
     const s = await scaffoldTask(seed.db, {
+      freezeGitExecution: true,
       taskStatus: "planning",
       coordinatorState: "idle",
       requirePlanApproval: true,
@@ -73,13 +75,18 @@ describePostgres("goal replanning admission", () => {
     });
     await seed.db.update(runtimes).set({ status: "connected" }).where(eq(runtimes.id, runtimeId));
     await connectTestRuntime(seed.db, runtimeId, { localReady: false });
-    await seed.db.update(agents).set({ runtimeId }).where(eq(agents.id, s.coordinator.id));
+    await seed.db
+      .update(agents)
+      .set({ runtimeId, branchName: "goal-branch" })
+      .where(eq(agents.id, s.coordinator.id));
     await releaseApprovedPlan(seed.db, { taskId: s.taskId });
     const childId = ulid();
     await createTaskWithLifecycle(seed.db, {
       task: withTaskExecutionPolicy({
         id: childId,
         projectId: s.projectId,
+        ...(await fixtureCodePin(seed.db, s.projectId)),
+        baseBranch: "goal-branch",
         number: 1001,
         slug: "pending-child",
         title: "Child",
@@ -89,7 +96,7 @@ describePostgres("goal replanning admission", () => {
         goalTaskId: s.taskId,
         parentTaskId: s.taskId,
         relatedTaskId: s.taskId,
-        deliveryCode: "not_required",
+        deliveryCode: "required",
         resultRequirement: "required",
       }),
       commandId: ulid(),

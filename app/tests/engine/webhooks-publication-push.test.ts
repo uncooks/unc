@@ -1,4 +1,4 @@
-import { projectRepoSelection } from "@/server/engine/repo";
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 /**
  * Webhook handlers that key off a coordinator-owned `branch-pushed` artifact.
  *
@@ -7,46 +7,23 @@ import { projectRepoSelection } from "@/server/engine/repo";
  * push-triggered pipeline back to the task's PR, one to decide whether the
  * coordinator has pushed since it was last told about a conflict.
  */
-import { artifacts, events, projects } from "@/server/db/schema";
-import type { GitProvider, OpenMergeRequest } from "@/server/git/provider-types";
+import { agents, artifacts, events, projects, tasks } from "@/server/db/schema";
+import { readTaskRepositoryIdentity } from "@/server/git/task-repository";
+import { lockedCiEvidence } from "@/server/integrations/forge/ci-pinned-owners";
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
 
-const stubProvider: Partial<GitProvider> & {
-  listOpenMergeRequests: (input: { targetBranch: string }) => Promise<OpenMergeRequest[]>;
-} = {
-  listOpenMergeRequests: vi.fn(() => Promise.resolve([] as OpenMergeRequest[])),
-};
-
-vi.mock("@/server/git/provider", () => ({
-  prepareForgeRuntimeProvider: vi.fn(),
-  createGitProviderForProject: vi.fn(() => stubProvider),
-}));
-
 import { recordBranchPushArtifact } from "@/server/engine/push";
-import { handleCheckStarted, handleMergeConflictEvent } from "../helpers/forge-state";
-
-beforeEach(() => {
-  process.env.VITEST = "true";
-  vi.mocked(stubProvider.listOpenMergeRequests).mockReset();
-  vi.mocked(stubProvider.listOpenMergeRequests).mockResolvedValue([]);
-});
+import { handleMergeConflictEvent } from "../helpers/forge-state";
+import { seedProjectGitToken } from "../helpers/secrets";
+import { must } from "../helpers/assert";
 
 const BRANCH = "unc/publication-push";
-
-async function projectRow(db: TestDb, projectId: string) {
-  await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, projectId));
-  const [row] = await db
-    .select(projectRepoSelection())
-    .from(projects)
-    .where(eq(projects.id, projectId))
-    .limit(1);
-  if (!row) throw new Error("project missing");
-  return row;
-}
+const REPOSITORY = { repoUrl: "https://github.com/o/r", forgeRepoId: "7" };
+const HEAD = "c".repeat(40);
 
 /** The push publication performs, recorded exactly as publication records it. */
 async function recordPublicationPush(
@@ -56,8 +33,18 @@ async function recordPublicationPush(
 ) {
   await recordBranchPushArtifact(db, {
     taskId: s.taskId,
-    project: await projectRow(db, s.projectId),
-    repository: { provider: "github", repoUrl: "https://github.com/o/r", forgeRepoId: "7" },
+    project: { id: s.projectId },
+    repository: { provider: "github", ...REPOSITORY },
+    stillOwned: async (tx) => {
+      const [task] = await tx.select().from(tasks).where(eq(tasks.id, s.taskId)).for("share");
+      const [project] = await tx.select().from(projects).where(eq(projects.id, s.projectId));
+      if (!task || !project) return false;
+      const pin = await readTaskRepositoryIdentity(tx, task, project);
+      return (
+        pin.repoUrl === REPOSITORY.repoUrl &&
+        pin.verifiedOwner.repositoryId === REPOSITORY.forgeRepoId
+      );
+    },
     agentId: s.coordinator.id,
     branch: BRANCH,
     headSha: sha,
@@ -66,18 +53,20 @@ async function recordPublicationPush(
 }
 
 async function seedPr(db: TestDb, s: Awaited<ReturnType<typeof scaffoldTask>>, prNumber: number) {
-  await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
   const id = ulid();
   await db.insert(artifacts).values({
-    seq: 1,
+    seq: (await allocateProjectArtifactSerial(db, s.taskId)).seq,
     id,
     taskId: s.taskId,
+    projectId: s.projectId,
     agentId: s.coordinator.id,
     type: "pr",
     title: `PR ${String(prNumber)}`,
     refData: {
       headBranch: BRANCH,
-      headSha: "c".repeat(40),
+      headSha: HEAD,
+      providerId: String(prNumber),
+      providerTargetBranch: "main",
       repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
     },
     prNumber,
@@ -90,18 +79,21 @@ describe("webhooks against a publication push", () => {
   it("resolves a push-triggered pipeline to the task through the recorded push", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false });
+      const s = await scaffoldTask(db, { withWorker: false, repository: REPOSITORY });
+      await db.update(agents).set({ branchName: BRANCH }).where(eq(agents.id, s.coordinator.id));
+      await seedProjectGitToken(db, s);
       const prArtifactId = await seedPr(db, s, 812);
-      await recordPublicationPush(db, s, "c".repeat(40));
+      const evidence = () => db.transaction((tx) => lockedCiEvidence(tx, s.taskId, HEAD));
+      const before = must((await evidence())?.owner, "pinned PR CI owner");
+      expect(before.branches).toEqual([]);
 
-      await handleCheckStarted(await projectRow(db, s.projectId), {
-        branchRef: BRANCH,
-        running: ["build"],
-        headSha: "c".repeat(40),
-      });
+      await recordPublicationPush(db, s, HEAD);
 
-      const [pr] = await db.select().from(artifacts).where(eq(artifacts.id, prArtifactId));
-      expect(pr?.refData).toMatchObject({ ci_build: "running" });
+      const owner = must((await evidence())?.owner, "pinned publication CI owner");
+      expect(owner.prs.map((pr) => pr.id)).toEqual([prArtifactId]);
+      expect(owner.branches).toMatchObject([
+        { taskId: s.taskId, agentId: s.coordinator.id, refData: { branch: BRANCH, sha: HEAD } },
+      ]);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -110,9 +102,9 @@ describe("webhooks against a publication push", () => {
   it("reports a second conflict once publication has pushed since the first", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false });
+      const s = await scaffoldTask(db, { withWorker: false, repository: REPOSITORY });
       const artifactId = await seedPr(db, s, 813);
-      const project = await projectRow(db, s.projectId);
+      const project = { id: s.projectId };
       const conflict = { evidence: "git" as const, prNumber: 813, targetBranch: "main" };
 
       await handleMergeConflictEvent(project, conflict);

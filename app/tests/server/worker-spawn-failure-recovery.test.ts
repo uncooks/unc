@@ -1,27 +1,22 @@
+import { RuntimeGitProvider } from "@/server/git/provider";
+import { fixtureGitProbe, seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
 import { setRuntimeStateStream } from "../helpers/runtime-fixtures";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import {
   agents,
   events,
   pendingAgentInputs,
-  projects,
+  accountIntegrations,
   runtimes,
-  secrets,
   taskEffects,
   tasks,
   todos,
 } from "@/server/db/schema";
-import { NO_CREDENTIAL_MESSAGE } from "@/lib/connection-label";
-import { projectRepoSelection, supportsTaskDeliverable } from "@/server/engine/repo";
+import { NO_CREDENTIAL_PROBLEM } from "@/lib/connection-label";
+import { defaultProjectRemote } from "@/server/git/project-remotes";
+import { readRemoteCredentialConnection } from "@/server/git/remote-connection";
 import { taskRouter } from "@/server/trpc/routers/task";
-import {
-  coverRepository,
-  installFakeCoverage,
-  revokeFakeCoverage,
-  seedFakeIntegration,
-  uninstallFakeCoverage,
-} from "../helpers/fake-coverage";
 import { authorityForRuntime, markRuntimeReady } from "@/server/runtime/connection";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { sessionAuthority } from "@/server/runtime/session-authority";
@@ -89,6 +84,11 @@ async function connectedWorkerTask() {
     workerState: "unknown",
     coordinatorState: "idle",
   });
+  await seedVerifiedGitTaskAgents(db, s);
+  const probe = vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(fixtureGitProbe);
+  onTestFinished(() => {
+    probe.mockRestore();
+  });
   if (!s.worker) throw new Error("Worker missing");
   const workerId = s.worker.id;
   const { runtimeId } = await createTestRuntime(db, {
@@ -145,6 +145,20 @@ async function failedWorker(errorClass: "permanent" | null = "permanent") {
   await handleRuntimeSignal(signal, context);
   return { ...s, workerId, runtimeId, assignment, signal, context };
 }
+
+it("refuses an unknown historical Git execution without granting a current identity", async () => {
+  const s = await scaffoldTask(db, { withWorker: true, workerState: "unknown" });
+  if (!s.worker) throw new Error("Worker missing");
+  const { resolveStoredAgentExecutionTarget } =
+    await import("@/server/engine/agent-execution-repo");
+  const worker = await agent(s.worker.id);
+  expect(worker.executionRepo).toBeNull();
+  await expect(resolveStoredAgentExecutionTarget(db, worker)).rejects.toThrow(
+    "Historical Git execution has no frozen repository identity",
+  );
+  expect((await agent(worker.id)).executionRepo).toBeNull();
+  expect(workerSpawns(worker.id)).toHaveLength(0);
+});
 
 describe("terminal worker spawn failure", () => {
   it("retains the assignment through automatic sweeps and launches once on Start", async () => {
@@ -298,27 +312,31 @@ describe("terminal worker spawn failure", () => {
 });
 
 describe("a code project that lost its connection", () => {
-  afterEach(() => {
-    uninstallFakeCoverage();
-  });
-
   it("fails the spawn with the problem copy, waits for the user, and refuses code tasks", async () => {
-    await installFakeCoverage(db);
     const s = await connectedWorkerTask();
-    const integrationId = await seedFakeIntegration(db, { accountId: s.accountId });
-    await coverRepository(db, {
-      integrationId,
-      accountId: s.accountId,
-      repoUrl: "https://github.com/o/r",
-    });
-    await db.delete(secrets).where(eq(secrets.scopeId, s.projectId));
-    const [covered] = await db
-      .select(projectRepoSelection())
-      .from(projects)
-      .where(eq(projects.id, s.projectId));
-    expect(covered?.connectionReady).toBe(true);
-    await revokeFakeCoverage(db, { integrationId });
+    const owner = { accountId: s.accountId, projectId: s.projectId };
+    const remote = await defaultProjectRemote(db, owner);
+    if (!remote) throw new Error("Missing attached repository");
+    const ref = { ...owner, remoteId: remote.id };
+    const covered = await readRemoteCredentialConnection(db, ref);
+    expect(covered).toMatchObject({ ready: true, kind: "pat" });
+    if (!covered?.integrationId) throw new Error("Missing selected credential");
+    await db
+      .update(accountIntegrations)
+      .set({ disabledAt: new Date(), disabledReason: "revoked" })
+      .where(
+        and(
+          eq(accountIntegrations.id, covered.integrationId),
+          eq(accountIntegrations.accountId, s.accountId),
+        ),
+      );
 
+    const revoked = await readRemoteCredentialConnection(db, ref);
+    expect(revoked).toMatchObject({ ready: false });
+    const [problem] = revoked?.problems ?? [];
+    expect(problem?.code).toBe(NO_CREDENTIAL_PROBLEM);
+    if (!problem) throw new Error("Missing coverage problem");
+    const refusal = problem.message;
     await mcpAssign(db, buildMcpSession(s, "coordinator"), {
       agent_id: "worker",
       content: "Work on the repository",
@@ -329,7 +347,7 @@ describe("a code project that lost its connection", () => {
     expect(failed).toMatchObject({
       state: "errored",
       errorType: "repo_not_ready",
-      lastErrorMessage: NO_CREDENTIAL_MESSAGE,
+      lastErrorMessage: refusal,
       retryNotBefore: null,
     });
     expect(failed.executionRepo).toMatchObject({ kind: "git", repoUrl: "https://github.com/o/r" });
@@ -350,7 +368,7 @@ describe("a code project that lost its connection", () => {
         state: {
           newState: "errored",
           errorType: "repo_not_ready",
-          errorMessage: NO_CREDENTIAL_MESSAGE,
+          errorMessage: refusal,
         },
       }),
     );
@@ -364,13 +382,6 @@ describe("a code project that lost its connection", () => {
     await resetCounterForUserAction(db, s.workerId);
     expect((await agent(s.workerId)).errorType).toBeNull();
 
-    const [project] = await db
-      .select(projectRepoSelection())
-      .from(projects)
-      .where(eq(projects.id, s.projectId));
-    if (!project) throw new Error("Project missing");
-    expect(supportsTaskDeliverable(project, "code")).toBe(false);
-    expect(supportsTaskDeliverable(project, "answer")).toBe(true);
     const caller = taskRouter.createCaller({
       db,
       session: { user: { id: s.userId }, session: {} },
@@ -383,6 +394,9 @@ describe("a code project that lost its connection", () => {
         content: "Change the code",
         deliverable: "code",
       }),
-    ).rejects.toMatchObject({ code: "PRECONDITION_FAILED", message: NO_CREDENTIAL_MESSAGE });
+    ).rejects.toMatchObject({
+      code: "PRECONDITION_FAILED",
+      message: "The selected repository connection is not ready",
+    });
   });
 });

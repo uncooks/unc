@@ -236,6 +236,7 @@ describe("task entity dependency inversion", () => {
       "results",
       "validation",
       "validationTargets",
+      "rollover",
       "documents",
       "joinableRoles",
     ]);
@@ -279,6 +280,7 @@ describe("task entity dependency inversion", () => {
     ["artifacts.detail", ["artifacts", "validation"]],
     ["provider_event_receipts", ["artifacts"]],
     ["agents.goal_execution", []],
+    ["task_effects.rollover", ["rollover"]],
     ["tasks.goal_policy", ["taskMeta"]],
     ["task_channels", ["results", "taskMeta"]],
     ["account_integration_entities.channel_name", ["taskMeta"]],
@@ -330,6 +332,10 @@ describe("task entity dependency inversion", () => {
       "task_channels",
       "account_integration_entities.channel_name",
       "project_webhook_destinations.name",
+    ]);
+    expect(TASK_ENTITY_LAZY_SLICE_DEPENDENCIES.rollover).toEqual([
+      "task_effects.rollover",
+      "reducer",
     ]);
     expect(TASK_ENTITY_LAZY_SLICE_DEPENDENCIES.runtime).toEqual(["tasks"]);
     expect(TASK_ENTITY_LAZY_SLICE_DEPENDENCIES.goal).toEqual([]);

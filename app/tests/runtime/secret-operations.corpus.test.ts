@@ -19,9 +19,13 @@ import {
   providerOpErrorSchema,
   providerOpResultSchemas,
   providerOperationSchema,
+  providerOperationCapability,
+  REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+  REPOSITORY_EDITOR_READS_CAPABILITY,
   runtimeSignalSchema,
   RUNTIME_PROTOCOL_VERSION,
   RUNTIME_SIGNAL_EXECUTION_IDENTITY,
+  type RepositoryObservation,
 } from "@/server/runtime/protocol";
 import { RUNTIME_SIGNAL_AUTHORITY_CLASSIFICATION } from "@/server/runtime/signals";
 
@@ -42,7 +46,10 @@ const cases = z
   .array(z.object({ name: z.string(), message: z.unknown(), acks: z.array(z.unknown()).min(1) }))
   .parse(fixture("protocol_secret_operations"));
 const key = z
-  .object({ account: z.object({ privateKey: z.string() }) })
+  .object({
+    account: z.object({ privateKey: z.string() }),
+    envelopes: z.array(z.object({ name: z.string(), plaintext: z.string() })),
+  })
   .parse(fixture("sealed_secret_vectors"));
 
 type Json = z.infer<ReturnType<typeof z.json>>;
@@ -67,18 +74,64 @@ function legacyEnvelopes(value: Json): Json {
   return value;
 }
 
-async function checkEnvelope(envelope: SealedEnvelope, expected: SecretBinding): Promise<void> {
+async function checkEnvelope(
+  envelope: SealedEnvelope,
+  expected: SecretBinding,
+  expectedPlaintext?: string,
+): Promise<void> {
   expect(envelope.v).toBe(2);
   expect(envelope.bind).toEqual(expected);
   const privateKey = decodeBase64Url(key.account.privateKey);
   try {
-    expect(await openSealedSecret(privateKey, envelope)).not.toBe("");
+    const plaintext = await openSealedSecret(privateKey, envelope);
+    if (expectedPlaintext === undefined) expect(plaintext).not.toBe("");
+    else expect(plaintext).toBe(expectedPlaintext);
   } finally {
     privateKey.fill(0);
   }
 }
 
 describe("shared secret-operation protocol corpus", () => {
+  it.each([
+    ["gitlab-oauth-push", "GitPush"],
+    ["renew-gitlab-oauth-credential", "RenewGitPushCredential"],
+  ] as const)("opens a separate GitLab project probe token for %s", async (name, type) => {
+    const entry = cases.find((candidate) => candidate.name === name);
+    if (!entry) throw new Error(`Missing fixture ${name}`);
+    const message = controlPlaneToRuntimeMessageSchema.parse(entry.message);
+    const { command } = message;
+    if (command.type !== type || !command.gitToken || !command.probeCredential)
+      throw new Error("Missing GitLab write or project probe credential");
+    const probe = command.probeCredential;
+    expect(command.authScheme).toBe("gitlab_oauth");
+    expect(command.verifiedOwner.provider).toBe("gitlab");
+    expect(probe.authScheme).toBe("gitlab_private_token");
+
+    const write = key.envelopes.find((vector) => vector.name === "gitlab-user-write");
+    const read = key.envelopes.find((vector) => vector.name === "gitlab-project-probe");
+    if (!write || !read) throw new Error("Missing synthetic GitLab credential vectors");
+    expect(write.plaintext).not.toBe(read.plaintext);
+    const binding = gitTokenBinding(command.repoUrl);
+    await checkEnvelope(command.gitToken, binding, write.plaintext);
+    await checkEnvelope(probe.gitToken, binding, read.plaintext);
+
+    expect(
+      controlPlaneToRuntimeMessageSchema.safeParse({
+        ...message,
+        command: { ...command, probeCredential: undefined },
+      }).success,
+    ).toBe(false);
+    expect(
+      controlPlaneToRuntimeMessageSchema.safeParse({
+        ...message,
+        command: {
+          ...command,
+          probeCredential: { ...probe, gitToken: legacyEnvelopes(z.json().parse(probe.gitToken)) },
+        },
+      }).success,
+    ).toBe(false);
+  });
+
   it("keeps user lookup host-scoped and validates immutable identity results", () => {
     expect(
       providerOperationSchema.parse({ type: "resolveUser", login: "dependabot[bot]" }),
@@ -103,9 +156,10 @@ describe("shared secret-operation protocol corpus", () => {
     }
   });
 
-  it("covers every provider op exactly once with success and business-error ACKs", () => {
+  it("covers each provider op and both PAT forges with success and business-error ACKs", () => {
     expect(new Set(cases.map((entry) => entry.name)).size).toBe(cases.length);
     const operations: string[] = [];
+    const patProviders: string[] = [];
     const errorClasses = new Set<string>();
     const authSchemes = new Set<string>();
     let rejectedAcks = 0;
@@ -114,9 +168,30 @@ describe("shared secret-operation protocol corpus", () => {
       expect(message.v).toBe(RUNTIME_PROTOCOL_VERSION);
       const command = message.command;
       if (command.type !== "ProviderOp") continue;
-      operations.push(command.op.type);
+      if (command.op.type === "checkBranch" || command.op.type === "pushBranch") {
+        expect(command.op.expectedRepositoryId).toMatch(/^[1-9][0-9]{0,19}$/);
+        expect(providerOperationCapability(command.op)).toBe(REPOSITORY_BOUND_BRANCHES_CAPABILITY);
+      }
+      if (command.op.type === "listRepoFiles") {
+        expect(command.op.expectedRepositoryId).toBe("17");
+        expect(providerOperationCapability(command.op)).toBe(REPOSITORY_EDITOR_READS_CAPABILITY);
+      }
+      const verifiesPat = command.op.type === "verifyGitPatRepository";
+      if (command.op.type === "verifyGitPatRepository") {
+        patProviders.push(command.provider);
+        expect(command.authScheme).toBe(
+          command.provider === "github" ? "github_token" : "gitlab_private_token",
+        );
+        if (command.provider === "github") expect(command.op.expectedRepositoryId).toBeUndefined();
+        else expect(command.op.expectedRepositoryId).toMatch(/^[1-9][0-9]{0,19}$/);
+      } else {
+        operations.push(command.op.type);
+      }
       authSchemes.add(command.authScheme);
       const outcomes = new Set<boolean>();
+      const denials = new Set<string>();
+      let verified = 0;
+      let membershipExpiryDenials = 0;
       for (const raw of entry.acks) {
         const ack = commandAckSchema.parse(raw);
         expect(ack.commandId).toBe(message.commandId);
@@ -131,19 +206,181 @@ describe("shared secret-operation protocol corpus", () => {
         expect(result).toEqual(ack.result);
         outcomes.add(result.ok);
         if (!result.ok) errorClasses.add(result.error.class);
+        if (verifiesPat) {
+          const proof = providerOpResultSchemas.verifyGitPatRepository.parse(ack.result);
+          if (!proof.ok) continue;
+          if ("denied" in proof.value) {
+            if (proof.value.denied === "membership_expired") {
+              expect(proof.value).toMatchObject({
+                denied: "membership_expired",
+                repoId: "17",
+                membershipExpiresAt: "2020-12-01T00:00:00Z",
+              });
+              membershipExpiryDenials++;
+            } else denials.add(proof.value.denied);
+          } else {
+            expect(proof.value.gitProvider).toBe(command.provider);
+            if (command.provider === "github") expect(proof.value.membershipExpiresAt).toBeNull();
+            else {
+              expect(proof.value.expiresAt).toBe("2030-01-01T00:00:00Z");
+              expect(proof.value.membershipExpiresAt).toBe("2029-12-01T00:00:00Z");
+            }
+            verified++;
+          }
+        }
       }
       expect(outcomes, entry.name).toEqual(new Set([true, false]));
+      if (verifiesPat) {
+        expect(verified).toBe(1);
+        expect(membershipExpiryDenials).toBe(command.provider === "gitlab" ? 1 : 0);
+        expect([...denials].sort()).toEqual([
+          "credential_rejected",
+          "public_write_unverified",
+          "repository_identity_mismatch",
+          "transient",
+          "unverified",
+          "write_denied",
+        ]);
+      }
     }
     expect(operations.sort()).toEqual(
-      providerOperationSchema.options.map((op) => op.shape.type.value).sort(),
+      providerOperationSchema.options
+        .map((op) => op.shape.type.value)
+        .filter((op) => op !== "verifyGitPatRepository")
+        .sort(),
     );
     expect([...errorClasses].sort()).toEqual([...providerOpErrorSchema.shape.class.options].sort());
+    expect(patProviders.sort()).toEqual(["github", "gitlab"]);
     expect(rejectedAcks).toBe(1);
     expect([...authSchemes].sort()).toEqual([
       "github_token",
       "gitlab_oauth",
       "gitlab_private_token",
     ]);
+  });
+
+  it("binds hook IDs and cleanup callbacks and preserves certified no-send results", () => {
+    function hookCase(
+      type: "registerWebhook" | "findWebhookRegistration" | "updateWebhookEvents" | "deleteWebhook",
+    ) {
+      const entry = cases.find((candidate) => candidate.name === `provider-${type}`);
+      if (!entry) throw new Error(`Missing fixture for ${type}`);
+      const { command } = controlPlaneToRuntimeMessageSchema.parse(entry.message);
+      if (command.type !== "ProviderOp" || command.op.type !== type)
+        throw new Error(`Expected ProviderOp ${type}`);
+      const results = entry.acks.map((raw) => {
+        const ack = commandAckSchema.parse(raw);
+        expect(ack.accepted).toBe(true);
+        return providerOpResultSchemas[type].parse(ack.result);
+      });
+      return { op: command.op, results };
+    }
+
+    const callback = "https://control.example/webhook";
+    const registration = {
+      expectedRepositoryId: "8",
+      registrationId: "00000000-0000-4000-8000-000000000001",
+      webhookUrl: callback,
+    };
+    const register = hookCase("registerWebhook");
+    const find = hookCase("findWebhookRegistration");
+    const update = hookCase("updateWebhookEvents");
+    const remove = hookCase("deleteWebhook");
+    expect(register.op).toMatchObject({ ...registration, deferActivation: true });
+    expect(find.op).toMatchObject(registration);
+    expect(update.op).toMatchObject({
+      expectedRepositoryId: registration.expectedRepositoryId,
+      webhookId: "17",
+      webhookUrl: callback,
+      disabled: true,
+    });
+    expect(remove.op).toEqual({
+      type: "deleteWebhook",
+      expectedRepositoryId: registration.expectedRepositoryId,
+      webhookId: "17",
+      url: callback,
+    });
+    expect(register.results).toContainEqual({
+      ok: true,
+      value: { id: "17", pendingActivation: true, signed: true },
+    });
+    expect(find.results).toContainEqual({ ok: true, value: { id: "17" } });
+    expect(register.results).toContainEqual({
+      ok: false,
+      error: {
+        class: "deadline",
+        message: "provider operation deadline exceeded",
+        unsent: true,
+      },
+    });
+    expect(remove.results).toContainEqual({
+      ok: false,
+      error: { class: "invalid", message: "HOOK_CALLBACK_MISMATCH", unsent: true },
+    });
+    expect(remove.results).toContainEqual({
+      ok: false,
+      error: { class: "transient", httpStatus: 503, message: "Provider operation failed" },
+    });
+  });
+
+  it("preserves authenticated repository coordinates independently of coverage", () => {
+    function providerAcks(
+      name: string,
+      type: "probe" | "gitlabBotCoverage" | "verifyGitPatRepository",
+    ) {
+      const entry = cases.find((candidate) => candidate.name === name);
+      if (!entry) throw new Error(`Missing fixture ${name}`);
+      return entry.acks.flatMap((raw) => {
+        const ack = commandAckSchema.parse(raw);
+        if (!ack.accepted) return [];
+        const result = providerOpResultSchemas[type].parse(ack.result);
+        return result.ok ? [result.value] : [];
+      });
+    }
+
+    const githubRoute: RepositoryObservation = {
+      gitProvider: "github",
+      repoId: "18",
+      repoUrl: "https://github.com/owner/repo",
+    };
+    expect(providerAcks("provider-probe", "probe")).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ ...githubRoute, repoId: "17" }),
+        { denied: "repository_identity_mismatch", repositoryObservation: githubRoute },
+      ]),
+    );
+    expect(
+      providerAcks("provider-verifyGitPatRepository-github", "verifyGitPatRepository"),
+    ).toContainEqual({ denied: "write_denied", repositoryObservation: githubRoute });
+    const gitlabRoute: RepositoryObservation = {
+      gitProvider: "gitlab",
+      repoId: "18",
+      repoUrl: "https://gitlab.example/team/repo",
+    };
+    expect(
+      providerAcks("provider-verifyGitPatRepository-gitlab", "verifyGitPatRepository"),
+    ).toEqual(
+      expect.arrayContaining([
+        { denied: "repository_identity_mismatch", repositoryObservation: gitlabRoute },
+        expect.objectContaining({
+          denied: "membership_expired",
+          repositoryObservation: { ...gitlabRoute, repoId: "17" },
+        }),
+      ]),
+    );
+    const bot = providerAcks("provider-gitlabBotCoverage", "gitlabBotCoverage");
+    const directProjects: RepositoryObservation[] = [
+      { gitProvider: "gitlab", repoId: "91", repoUrl: "https://gitlab.example/Team/Platform" },
+    ];
+    const botCoverage = bot.find(
+      (value) => "memberships" in value && Array.isArray(value.memberships),
+    );
+    expect(
+      botCoverage && "repositoryObservations" in botCoverage
+        ? botCoverage.repositoryObservations
+        : undefined,
+    ).toEqual(directProjects);
+    expect(bot).toContainEqual({ denied: "transient", repositoryObservations: directProjects });
   });
 
   it.each(cases)("preserves commands and each operation-specific ACK: $name", async (entry) => {
@@ -175,6 +412,13 @@ describe("shared secret-operation protocol corpus", () => {
     } else if (command.type === "GetGitPushStatus") {
       expect(command.agentId).toBe("1");
       expect(Object.keys(command).sort()).toEqual(["agentId", "pushId", "type"]);
+    } else if (command.type === "SetGitPushSshPermission") {
+      expect(command).toEqual({
+        type: "SetGitPushSshPermission",
+        pushId: "push-ssh-permission",
+        permissionId: "00000000-0000-4000-8000-00000000c006",
+        allowed: true,
+      });
     } else if (command.type === "RefuseGitPushCredentialRenewal")
       expect(Object.keys(command).sort()).toEqual(["pushId", "renewalId", "repoUrl", "type"]);
     else if (command.type === "McpOAuthRefresh")
@@ -229,6 +473,13 @@ describe("shared secret-operation protocol corpus", () => {
         expect(gitPushStatusResultSchema.parse(ack.result)).toEqual({
           pushId: command.pushId,
           running: false,
+        });
+      else if (command.type === "SetGitPushSshPermission")
+        expect(ack).toEqual({
+          kind: "commandAck",
+          v: RUNTIME_PROTOCOL_VERSION,
+          commandId: message.commandId,
+          accepted: true,
         });
       else if (command.type === "McpOAuthRefresh") {
         const result = mcpOAuthRefreshResultSchema.parse(ack.result);

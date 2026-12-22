@@ -1,5 +1,6 @@
 pub mod monitor;
 
+use crate::repo::{operation_branch_holds, BranchUse};
 use crate::safe_remove::PassPinnedRoots;
 use crate::timing::{
     DeadlineCommand, LOCAL_GIT_TIMEOUT, REVIEW_CHECKOUT_TIMEOUT, WORKTREE_MUTATION_TIMEOUT,
@@ -107,6 +108,33 @@ pub fn worktree_add_detached(
         reclaim_worktree(bare_repo, worktree_path)?;
     }
 
+    add_detached_to_absent_path(bare_repo, worktree_path, remote_ref)
+}
+
+/// Unlike replacement helpers, this path never unlinks an occupied destination.
+pub(crate) fn add_detached_to_absent_path(
+    bare_repo: &Path,
+    worktree_path: &Path,
+    remote_ref: &str,
+) -> Result<(), WorktreeCliError> {
+    match worktree_path.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => {
+            return Err(WorktreeCliError::CommandFailed(
+                "detached checkout destination is occupied".into(),
+            ))
+        }
+    }
+    add_detached_in_empty_dir(bare_repo, worktree_path, remote_ref)
+}
+
+/// The caller owns an empty destination. Never reclaim it by name.
+pub(crate) fn add_detached_in_empty_dir(
+    bare_repo: &Path,
+    worktree_path: &Path,
+    remote_ref: &str,
+) -> Result<(), WorktreeCliError> {
     let status = crate::sandbox::git_worktree_command(worktree_path)
         .arg("-C")
         .arg(bare_repo)
@@ -293,19 +321,33 @@ pub fn require_branch_available(
         if same_path {
             continue;
         }
-        let checkout = git2::Repository::open_from_worktree(&tree)
-            .map_err(|e| fail(format!("cannot inspect {}: {e}", registered.display())))?;
-        let head = checkout
-            .find_reference("HEAD")
-            .map_err(|e| fail(e.to_string()))?;
-        if head.symbolic_target().map_err(|e| fail(e.to_string()))?
-            == Some(format!("refs/heads/{branch}").as_str())
-        {
-            return Err(fail(format!(
-                "branch '{branch}' is checked out at {}",
-                registered.display()
-            )));
-        }
+        require_sibling_available(&tree, branch, BranchUse::Attach)?;
+    }
+    Ok(())
+}
+
+fn require_sibling_available(
+    tree: &git2::Worktree,
+    branch: &str,
+    usage: BranchUse,
+) -> Result<(), WorktreeCliError> {
+    let fail = WorktreeCliError::RemoteBranchInUse;
+    let registered = tree.path();
+    let checkout = git2::Repository::open_from_worktree(tree)
+        .map_err(|e| fail(format!("cannot inspect {}: {e}", registered.display())))?;
+    let head = checkout
+        .find_reference("HEAD")
+        .map_err(|e| fail(e.to_string()))?;
+    if head.symbolic_target().map_err(|e| fail(e.to_string()))?
+        == Some(format!("refs/heads/{branch}").as_str())
+        || operation_branch_holds(checkout.path(), usage)
+            .map_err(fail)?
+            .contains(branch)
+    {
+        return Err(fail(format!(
+            "branch '{branch}' is checked out at {}",
+            registered.display()
+        )));
     }
     Ok(())
 }
@@ -472,7 +514,7 @@ pub fn checkout_remote_branch(
             Err(e) => return Err(resolve_error(e)),
         }
         let reference = repo.find_reference(&reference).map_err(resolve_error)?;
-        add_branch_worktree(&repo, worktree_path, &reference)?;
+        add_branch_worktree(&repo, worktree_path, &reference, None)?;
     }
     let checked = git2::Repository::open(worktree_path)
         .and_then(|checkout| {
@@ -506,6 +548,7 @@ fn add_branch_worktree(
     repo: &git2::Repository,
     path: &Path,
     reference: &git2::Reference<'_>,
+    pinned_destination: Option<&Path>,
 ) -> Result<(), WorktreeCliError> {
     let branch_ref = reference
         .name()
@@ -520,7 +563,15 @@ fn add_branch_worktree(
         .id();
     // Detached creation avoids Git's short-name/DWIM rules (including a branch named HEAD).
     // Git also canonicalizes the persistent linkage while accessing pinned root descriptors.
-    worktree_add_detached(repo.path(), path, &head.to_string())?;
+    // Check branch availability at the published name, not the descriptor
+    // link. Only the held destination may receive the actual Git writes.
+    let path = if let Some(destination) = pinned_destination {
+        add_detached_in_empty_dir(repo.path(), destination, &head.to_string())?;
+        destination
+    } else {
+        worktree_add_detached(repo.path(), path, &head.to_string())?;
+        path
+    };
     let status = crate::sandbox::git_worktree_command(path)
         .arg("-C")
         .arg(path)
@@ -611,7 +662,7 @@ pub fn worktree_add_exact_start_branch(
         Err(_) => return Err(mismatch()),
     };
     require_branch_available(bare_repo, worktree_path, branch)?;
-    add_branch_worktree(&repo, worktree_path, &reference)?;
+    add_branch_worktree(&repo, worktree_path, &reference, None)?;
     let checkout = git2::Repository::open(worktree_path).map_err(|_| mismatch())?;
     let head = checkout
         .head()
@@ -652,18 +703,165 @@ pub fn worktree_add_branch_with_eviction_policy(
         evict_branch_worktree(bare_repo, branch)?;
     }
 
-    // Check if branch already exists.
-    let branch_exists = branch_ref_exists(bare_repo, branch);
+    add_branch_at_destination(
+        bare_repo,
+        worktree_path,
+        branch,
+        start_point,
+        resume || local_start_point,
+        refuse_eviction,
+        None,
+    )
+}
 
-    if refuse_eviction && (resume || local_start_point) && branch_exists {
+pub(crate) struct CrossMountStart {
+    pub commit: String,
+    attach_existing: bool,
+}
+
+/// A separate-mount checkout cannot safely roll back its public directory.
+/// Check deterministic Git refusals before acquisition, without creating refs.
+#[cfg(target_os = "linux")]
+pub(crate) fn preflight_cross_mount(
+    bare: &Path,
+    path: &Path,
+    start: &str,
+    branch: Option<(&str, bool)>,
+) -> crate::types::Result<CrossMountStart> {
+    use crate::types::RuntimeError;
+    let repo = git2::Repository::open_bare(bare)?;
+    let mut existing = None;
+    if let Some((branch, preserve)) = branch {
+        let full = format!("refs/heads/{branch}");
+        if !crate::wire::valid_branch_name(branch) {
+            return Err(RuntimeError::Worktree(format!(
+                "invalid branch name: {branch}"
+            )));
+        }
+        match repo.find_reference(&full) {
+            Ok(reference) if preserve => existing = Some(reference.peel_to_commit()?),
+            Ok(_) => {}
+            Err(e) if e.code() == git2::ErrorCode::NotFound => {
+                // Both loose and packed references can block a nested branch.
+                for reference in repo.references_glob("refs/heads/*")? {
+                    let reference = reference?;
+                    let name = reference.name_bytes();
+                    if name
+                        .strip_prefix(full.as_bytes())
+                        .is_some_and(|s| s.starts_with(b"/"))
+                        || full
+                            .as_bytes()
+                            .strip_prefix(name)
+                            .is_some_and(|s| s.starts_with(b"/"))
+                    {
+                        return Err(RuntimeError::Worktree(format!(
+                            "branch namespace conflict: {branch}"
+                        )));
+                    }
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+        if existing.is_none() && (branch.starts_with('-') || branch == "HEAD") {
+            return Err(RuntimeError::Worktree(format!(
+                "invalid branch for git worktree add: {branch}"
+            )));
+        }
+    }
+    let attach_existing = existing.is_some();
+    for name in repo.worktrees()?.iter() {
+        let name =
+            name?.ok_or_else(|| RuntimeError::Worktree("invalid Git registration name".into()))?;
+        let tree = repo.find_worktree(name)?;
+        if tree.path() == path {
+            return Err(RuntimeError::Worktree(
+                "checkout path is already registered".into(),
+            ));
+        }
+        if let Some((branch, _)) = branch {
+            let usage = if attach_existing {
+                BranchUse::Attach
+            } else {
+                BranchUse::Write
+            };
+            require_sibling_available(&tree, branch, usage)?;
+        }
+    }
+
+    let commit = if let Some(head) = existing {
+        head
+    } else if let Some(parent) = start.strip_prefix("origin/") {
+        // Never let DWIM fall back to a tag or local branch after a remote rename.
+        repo.find_reference(&format!("refs/remotes/origin/{parent}"))?
+            .peel_to_commit()?
+    } else {
+        repo.find_commit(git2::Oid::from_str(start)?)?
+    };
+    commit.tree()?;
+    Ok(CrossMountStart {
+        commit: commit.id().to_string(),
+        attach_existing,
+    })
+}
+
+/// Add without reclaiming a pinned destination or evicting any sibling.
+pub(crate) fn add_branch_at_destination(
+    bare_repo: &Path,
+    worktree_path: &Path,
+    branch: &str,
+    start_point: &str,
+    preserve: bool,
+    refuse_eviction: bool,
+    pinned: Option<(&Path, Option<CrossMountStart>)>,
+) -> Result<(), WorktreeCliError> {
+    let (pinned_destination, selected) = match pinned {
+        Some((path, start)) => (Some(path), start),
+        None => (None, None),
+    };
+    if pinned_destination.is_some() {
+        require_branch_available(bare_repo, worktree_path, branch)?;
+    }
+    let start_point = selected.as_ref().map_or(start_point, |s| s.commit.as_str());
+    let branch_exists = preserve && branch_ref_exists(bare_repo, branch);
+    if selected
+        .as_ref()
+        .is_some_and(|s| s.attach_existing != branch_exists)
+    {
+        return Err(WorktreeCliError::CommandFailed(format!(
+            "branch {branch} changed during checkout"
+        )));
+    }
+
+    if refuse_eviction && branch_exists {
         let repo = git2::Repository::open_bare(bare_repo)
             .map_err(|error| WorktreeCliError::CommandFailed(error.to_string()))?;
         let reference = repo
             .find_reference(&format!("refs/heads/{branch}"))
             .map_err(|error| WorktreeCliError::CommandFailed(error.to_string()))?;
-        return add_branch_worktree(&repo, worktree_path, &reference);
+        if let Some(start) = selected.as_ref() {
+            let actual = reference
+                .peel_to_commit()
+                .map_err(|error| WorktreeCliError::CommandFailed(error.to_string()))?;
+            if actual.id().to_string() != start.commit {
+                return Err(WorktreeCliError::CommandFailed(format!(
+                    "branch {branch} changed during checkout"
+                )));
+            }
+        }
+        add_branch_worktree(&repo, worktree_path, &reference, pinned_destination)?;
+        if let Some(start) = selected.as_ref() {
+            // Attaching symbolic HEAD must not silently switch commits if
+            // the preserved branch moves during the detached checkout.
+            if resolve_local_branch_commit(bare_repo, branch)?.as_ref() != Some(&start.commit) {
+                return Err(WorktreeCliError::CommandFailed(format!(
+                    "branch {branch} changed during checkout"
+                )));
+            }
+        }
+        return Ok(());
     }
-    let status = if (resume || local_start_point) && branch_exists {
+    let worktree_path = pinned_destination.unwrap_or(worktree_path);
+    let status = if branch_exists {
         // Resume, or a local-start-point create reusing an already-existing
         // branch: checkout existing branch in place, preserving commits.
         crate::sandbox::git_worktree_command(worktree_path)
@@ -675,11 +873,16 @@ pub fn worktree_add_branch_with_eviction_policy(
             .pass_pinned_roots()
             .redacted_status()?
     } else {
-        // Fresh: create or reset branch to start_point.
+        // Never reset a preserved branch that appeared after selection.
+        let flag = if selected.is_some() && preserve {
+            "-b"
+        } else {
+            "-B"
+        };
         crate::sandbox::git_worktree_command(worktree_path)
             .arg("-C")
             .arg(bare_repo)
-            .args(["worktree", "add", "-B", branch])
+            .args(["worktree", "add", flag, branch])
             .arg(worktree_path)
             .arg(start_point)
             .pass_pinned_roots()
@@ -970,6 +1173,65 @@ pub fn list_worktrees_with_agents(
     )
 }
 
+/// A query for an unallocated repository is empty, never an unfiltered scan.
+pub(crate) fn list_worktrees_for_store(
+    store: &crate::repo::RepoStore,
+    worktrees: &crate::safe_remove::PinnedRoot,
+    agents: &crate::safe_remove::PinnedRoot,
+    binding: Option<&crate::repo::RepoBinding>,
+    include_sizes: bool,
+    page_size: usize,
+    cursor: Option<&str>,
+) -> Result<WorktreeListing, String> {
+    let resolved = match binding {
+        Some(binding) => match store.lookup_inventory(binding).map_err(|e| e.to_string())? {
+            Some(repo) => Some(repo),
+            None if cursor.is_none() => return Ok(WorktreeListing::default()),
+            None => return Err("ListWorktrees cursor has no resolved repository".into()),
+        },
+        None => None,
+    };
+    let scope = resolved.as_ref().map(|repo| {
+        let marker = repo.marker();
+        format!(
+            "{}:{:?}:{:?}",
+            repo.bucket(),
+            marker.volume_identity,
+            marker.bare_identity
+        )
+    });
+    let mut listing = list_inventory(
+        &worktrees.descriptor_path(),
+        Some(&agents.descriptor_path()),
+        resolved.as_ref().map(|repo| repo.bucket()),
+        scope.as_deref(),
+        include_sizes,
+        page_size,
+        cursor,
+        &mut dir_size_bytes,
+    )?;
+    for entry in &mut listing.entries {
+        let root = if Path::new(&entry.path).starts_with(agents.descriptor_path()) {
+            agents
+        } else {
+            worktrees
+        };
+        entry.path = restore_inventory_path(&entry.path, root)?;
+    }
+    Ok(listing)
+}
+
+fn restore_inventory_path(
+    path: &str,
+    root: &crate::safe_remove::PinnedRoot,
+) -> Result<String, String> {
+    let descriptor = root.descriptor_path();
+    let relative = Path::new(path)
+        .strip_prefix(&descriptor)
+        .map_err(|_| "ListWorktrees path left its descriptor".to_owned())?;
+    Ok(root.path().join(relative).to_string_lossy().into_owned())
+}
+
 fn list_worktrees_with_agents_and_sizer(
     worktrees_root: &Path,
     agents_root: Option<&Path>,
@@ -979,8 +1241,30 @@ fn list_worktrees_with_agents_and_sizer(
     cursor: Option<&str>,
     size: &mut impl FnMut(&Path) -> u64,
 ) -> Result<WorktreeListing, String> {
+    list_inventory(
+        worktrees_root,
+        agents_root,
+        repo_filter,
+        repo_filter,
+        include_sizes,
+        page_size,
+        cursor,
+        size,
+    )
+}
+
+fn list_inventory(
+    worktrees_root: &Path,
+    agents_root: Option<&Path>,
+    repo_filter: Option<&str>,
+    cursor_scope: Option<&str>,
+    include_sizes: bool,
+    page_size: usize,
+    cursor: Option<&str>,
+    size: &mut impl FnMut(&Path) -> u64,
+) -> Result<WorktreeListing, String> {
     let after = cursor
-        .map(|value| decode_worktree_cursor(value, repo_filter, include_sizes))
+        .map(|value| decode_worktree_cursor(value, cursor_scope, include_sizes))
         .transpose()?;
     // Retain only the smallest page_size + 1 keys greater than the cursor.
     // BinaryHeap is a max-heap, so the largest retained key is replaced when
@@ -1073,7 +1357,7 @@ fn list_worktrees_with_agents_and_sizer(
     let next_cursor = has_more.then(|| {
         encode_worktree_cursor(
             &candidates.last().expect("nonempty page").0,
-            repo_filter,
+            cursor_scope,
             include_sizes,
         )
     });
@@ -1592,6 +1876,14 @@ pub fn review_head_matches(worktree_path: &Path, sha: &str) -> bool {
 /// edits. The commit must already be in the shared bare clone; nothing is
 /// fetched. Ignored files (installed dependencies, build output) survive.
 pub fn checkout_review_commit(worktree_path: &Path, sha: &str) -> Result<(), WorktreeCliError> {
+    checkout_review(worktree_path, sha, false)
+}
+
+pub(crate) fn resume_review(worktree_path: &Path, sha: &str) -> Result<(), WorktreeCliError> {
+    checkout_review(worktree_path, sha, true)
+}
+
+fn checkout_review(worktree_path: &Path, sha: &str, retain: bool) -> Result<(), WorktreeCliError> {
     let fail = |detail: String| WorktreeCliError::ReviewCheckoutFailed(detail);
     let target = format!("{sha}^{{commit}}");
     let resolved = crate::sandbox::git_worktree_command(worktree_path)
@@ -1601,15 +1893,41 @@ pub fn checkout_review_commit(worktree_path: &Path, sha: &str) -> Result<(), Wor
         .pass_pinned_roots()
         .deadline_output(REVIEW_CHECKOUT_TIMEOUT)
         .map_err(|error| fail(format!("cannot resolve {sha}: {error}")))?;
-    if !resolved.status.success() {
+    if !resolved.status.success()
+        || !String::from_utf8_lossy(&resolved.stdout)
+            .trim()
+            .eq_ignore_ascii_case(sha)
+    {
         return Err(fail(format!(
             "commit {sha} is not present in the runtime bare clone"
         )));
     }
-    let checkout = crate::sandbox::git_worktree_command(worktree_path)
-        .arg("-C")
-        .arg(worktree_path)
-        .args(["checkout", "--quiet", "--force", "--detach", sha])
+    let mut command = crate::sandbox::git_worktree_command(worktree_path);
+    command.arg("-C").arg(worktree_path);
+    if retain {
+        let repo = git2::Repository::open(worktree_path).map_err(|e| fail(e.to_string()))?;
+        if repo.state() != git2::RepositoryState::Clean
+            || repo
+                .path()
+                .join("sequencer")
+                .try_exists()
+                .map_err(|e| fail(e.to_string()))?
+        {
+            return Err(fail("unfinished Git operation in retained review".into()));
+        }
+        command.args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "checkout",
+            "--quiet",
+            "--no-overwrite-ignore",
+            "--detach",
+            sha,
+        ]);
+    } else {
+        command.args(["checkout", "--quiet", "--force", "--detach", sha]);
+    }
+    let checkout = command
         .pass_pinned_roots()
         .deadline_output(REVIEW_CHECKOUT_TIMEOUT)
         .map_err(|error| fail(format!("git checkout {sha}: {error}")))?;
@@ -1976,6 +2294,38 @@ mod tests {
         assert!(review_head_matches(&wt, &reviewed));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cross_mount_preflight_checks_exact_source_and_branch_conflicts() {
+        let root = init_repo();
+        let bare = root.path().join(".git");
+        let repo = git2::Repository::open_bare(&bare).unwrap();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        let path = root.path().join("checkout");
+        let select = |start, branch| preflight_cross_mount(&bare, &path, start, branch);
+        repo.branch("origin/missing", &head, false).unwrap();
+        assert!(select("origin/missing", None).is_err());
+        let sha = head.id().to_string();
+        repo.branch("scope/nested", &head, false).unwrap();
+        for invalid in [
+            "scope",
+            "scope/nested/child",
+            "HEAD",
+            "-invalid",
+            "bad..name",
+        ] {
+            assert!(select(&sha, Some((invalid, false))).is_err(), "{invalid}");
+        }
+        let preserved = select("origin/missing", Some(("scope/nested", true))).unwrap();
+        assert!(preserved.attach_existing);
+        assert_eq!(preserved.commit, sha);
+        assert!(!path.try_exists().unwrap());
+        add_detached_to_absent_path(&bare, &path, &sha).unwrap();
+        fs::rename(&path, root.path().join("moved")).unwrap();
+        assert!(select(&sha, None).is_err());
+        assert!(!path.try_exists().unwrap());
+    }
+
     #[test]
     fn local_start_point_reuses_existing_branch_without_reset() {
         let bare = init_repo();
@@ -2019,6 +2369,29 @@ mod tests {
             wt.as_path().join("goal.txt").exists(),
             "local_start_point must not -B-reset an existing branch"
         );
+
+        #[cfg(target_os = "linux")]
+        for separate in [false, true] {
+            worktree_remove(bare.path(), &wt).unwrap();
+            let git = bare.path().join(".git");
+            let selected = separate.then(|| {
+                preflight_cross_mount(&git, &wt, "origin/missing", Some(("goal-branch", true)))
+                    .unwrap()
+            });
+            let pin = crate::safe_remove::PinnedRoot::admit(&wt, true).unwrap();
+            add_branch_at_destination(
+                &git,
+                &wt,
+                "goal-branch",
+                "HEAD",
+                true,
+                true,
+                Some((&pin.descriptor_path(), selected)),
+            )
+            .unwrap();
+            assert!(worktree_is_healthy_on_branch(&wt, "goal-branch"));
+            assert!(wt.join("goal.txt").exists());
+        }
     }
 
     #[test]

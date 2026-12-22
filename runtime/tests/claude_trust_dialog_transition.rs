@@ -174,6 +174,7 @@ async fn only_one_enter_crosses_the_trust_boundary() {
         proxy_claim,
         unc_runtime::docker::DockerClaim::none(),
         tokio::sync::mpsc::unbounded_channel().1,
+        std::sync::Arc::new(unc_runtime::engine::agent_supervisor::LiveSessionFacts::default()),
     ));
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
@@ -348,6 +349,7 @@ impl GatedStartupPeer {
             proxy_claim,
             unc_runtime::docker::DockerClaim::none(),
             mpsc::unbounded_channel().1,
+            std::sync::Arc::new(unc_runtime::engine::agent_supervisor::LiveSessionFacts::default()),
         ));
         Self {
             _dir: dir,

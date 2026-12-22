@@ -1,3 +1,4 @@
+import { lockPatSlot, patSecretTimestamp } from "@/server/git/pat-storage";
 import { armAccountKeyReseal } from "./account-key-reseal-demand";
 import { lockAccountKeyGenerations } from "./account-custody";
 import { SECRET_NAMES } from "./secret-names";
@@ -66,10 +67,17 @@ export async function putSealedSecret(
         ? "Secret key must be active or retiring and belong to the account"
         : "Secret key must be active and belong to the account",
     });
+  const isPat = input.scope !== "runtime" && input.name === SECRET_NAMES.gitPatToken;
+  if (
+    isPat &&
+    (input.scope !== "account" ||
+      !(await lockPatSlot(tx, input.accountId, input.scopeId, envelope.bind)))
+  )
+    throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid account PAT slot or binding" });
   const purpose: SecretBinding["purpose"] =
     input.scope === "runtime"
       ? "runtime-env"
-      : input.scope === "project" || input.name === SECRET_NAMES.gitlabBotToken
+      : isPat || input.scope === "project" || input.name === SECRET_NAMES.gitlabBotToken
         ? "git-token"
         : input.name.startsWith(SECRET_NAMES.mcpEnvPrefix)
           ? "mcp-env"
@@ -141,14 +149,10 @@ export async function putSealedSecret(
     });
   if (options.allowRetiringKey && key.status === "retiring")
     await armAccountKeyReseal(tx, input.accountId);
-  if (
-    (input.scope === "project" && input.name === SECRET_NAMES.gitToken) ||
-    (input.scope === "account" && input.name === SECRET_NAMES.gitlabBotToken)
-  ) {
+  if (input.scope === "account" && input.name === SECRET_NAMES.gitlabBotToken) {
     const { bumpCredentialEpoch, clearExternalFailureCauses } =
       await import("@/server/external-failure/cause");
-    const credentialKey =
-      input.scope === "project" ? `pat:${written.id}` : `gitlab_bot:${input.scopeId}`;
+    const credentialKey = `gitlab_bot:${input.scopeId}`;
     await bumpCredentialEpoch(tx, input.accountId, credentialKey);
     await clearExternalFailureCauses(
       tx,
@@ -156,20 +160,21 @@ export async function putSealedSecret(
       "credential_replaced",
     );
   }
-  if (input.scope === "project" && input.name === SECRET_NAMES.gitToken) {
-    const { armProjectHookReconcile } = await import("@/server/git/github-app/project-hook-demand");
-    await armProjectHookReconcile(tx, [input.scopeId]);
-  }
 }
 
 export async function getEnvelopeWithIdentity(
   db: AppDbOrTx,
   identity: SecretIdentity,
+  options?: { exactTimestamp: true },
 ): Promise<{ envelope: SealedEnvelope; secretId: string; secretUpdatedAt: string } | null> {
   const [row] = await db
     .select({
       secretId: secrets.id,
-      updatedAt: secrets.updatedAt,
+      updatedAt:
+        options?.exactTimestamp ||
+        (identity.scope === "account" && identity.name === SECRET_NAMES.gitPatToken)
+          ? patSecretTimestamp()
+          : secrets.updatedAt,
       kid: secrets.kid,
       bindPurpose: secrets.bindPurpose,
       bindTarget: secrets.bindTarget,
@@ -195,7 +200,12 @@ export async function getEnvelopeWithIdentity(
     ct,
     bind: { purpose: row.bindPurpose, target: row.bindTarget, label: row.bindLabel },
   });
-  return { envelope, secretId: row.secretId, secretUpdatedAt: row.updatedAt.toISOString() };
+  return {
+    envelope,
+    secretId: row.secretId,
+    secretUpdatedAt:
+      typeof row.updatedAt === "string" ? row.updatedAt : row.updatedAt.toISOString(),
+  };
 }
 
 export async function getEnvelope(
@@ -203,21 +213,6 @@ export async function getEnvelope(
   identity: SecretIdentity,
 ): Promise<SealedEnvelope | null> {
   return (await getEnvelopeWithIdentity(db, identity))?.envelope ?? null;
-}
-
-export async function projectHasGitToken(db: AppDbOrTx, projectId: string): Promise<boolean> {
-  const [token] = await db
-    .select({ name: secrets.name })
-    .from(secrets)
-    .where(
-      and(
-        eq(secrets.scope, "project"),
-        eq(secrets.scopeId, projectId),
-        eq(secrets.name, SECRET_NAMES.gitToken),
-      ),
-    )
-    .limit(1);
-  return Boolean(token);
 }
 
 export function listProjection(
@@ -359,10 +354,6 @@ export async function deleteSecrets(
         names ? inArray(secrets.name, names) : undefined,
       ),
     );
-  if (scope === "project" && (!names || names.includes(SECRET_NAMES.gitToken))) {
-    const { armProjectHookReconcile } = await import("@/server/git/github-app/project-hook-demand");
-    await armProjectHookReconcile(tx, [scopeId]);
-  }
 }
 
 /** A correlated EXISTS whose owning id expression belongs to the outer query. */

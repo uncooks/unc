@@ -106,7 +106,7 @@ import {
 import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
 import { logStateDecision } from "@/server/logging/state-decisions";
 import { buildFrozenResultValidationContent } from "@/server/engine/results/validation-content";
-import { projectRepoSelection } from "@/server/engine/repo";
+import { readTaskBinding } from "@/server/git/task-repository-metadata";
 import { resolveResultPolicySubject } from "@/server/engine/results/policy";
 import { refuseManualResultValidationWhileDeferred } from "@/server/engine/results/deferred-round-state";
 import {
@@ -847,13 +847,10 @@ async function resultSubjectRequiresRepository(
   db: AppDb,
   task: typeof tasks.$inferSelect,
 ): Promise<boolean> {
-  const [project] = await db
-    .select(projectRepoSelection())
-    .from(projects)
-    .where(eq(projects.id, task.projectId))
-    .limit(1);
-  if (!project) throw new McpToolError("project not found");
-  const { primaryKind } = resolveResultPolicySubject(task, project);
+  const binding = await readTaskBinding(db, task);
+  const { primaryKind } = resolveResultPolicySubject(task);
+  if (binding.kind === "unbound" && primaryKind !== "itemless")
+    throw new McpToolError("Result repository unavailable");
   return primaryKind === "repository" || primaryKind === "goal_child";
 }
 
@@ -907,6 +904,7 @@ export async function requestValidation(
   }
   if (task.kind === "manager") throw new McpToolError("A Manager task has no validation");
 
+  const needsRepository = kind === "result" && (await resultSubjectRequiresRepository(db, task));
   const renderedRequest = input.renderedRequest;
   const stableCommandId = input.commandId ?? ulid();
   const renderedTarget = renderedRequest?.target;
@@ -1045,7 +1043,7 @@ export async function requestValidation(
   if (!coordinator) throw new McpToolError("no coordinator for this task");
   if (
     kind === "result" &&
-    (await resultSubjectRequiresRepository(db, task)) &&
+    needsRepository &&
     !codeValidationTopologyIsEligible({
       coordinator,
       validatorTopology: validatorResolution.topology,

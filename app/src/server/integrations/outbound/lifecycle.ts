@@ -1,3 +1,4 @@
+import { remoteCoordinates } from "./forge-lane";
 import type { NoticeRef } from "./notice-kinds";
 import { enqueueOutboxOp, enqueueLifecycleOutboxOp, OUTBOX_TEXT_LIMIT } from "./enqueue";
 import type { loadTaskChannelInventory } from "@/server/engine/messages/channels";
@@ -66,7 +67,13 @@ export async function armChannelTerminalResult(
           ne(taskChannels.status, "closed"),
         ),
       );
-    if (origin && channelOutboundSpec(origin)?.supportedOps.includes("post")) {
+    if (
+      origin &&
+      origin.provider !== "github" &&
+      origin.provider !== "gitlab" &&
+      !remoteCoordinates(origin.coordinates) &&
+      channelOutboundSpec(origin)?.supportedOps.includes("post")
+    ) {
       await enqueueOutboxOp(tx, {
         subject: { taskId: task.id, channelId: origin.id },
         op: "post",

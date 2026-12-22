@@ -14,6 +14,7 @@ import {
   projectSubscriptions,
   projectLoops,
   projects,
+  projectGitRemotes,
 } from "@/server/db/schema";
 import {
   NormalWorkPreparationChangedError,
@@ -30,11 +31,20 @@ import {
 } from "@/server/db/account-deletion-authority";
 import { withDbRetry, waitForDbRetryBackoff } from "@/server/db/retry";
 import { isEligibleUncUser } from "./eligibility";
-import { parseForgeConnectionKey } from "../forge/contracts";
-import { freezeForgeConnection, revalidateForgeConnection } from "../forge/authority";
-import { parseGitLabRepoUrl } from "@/server/git/repo-url";
-import { projectRepoSelection } from "@/server/engine/repo";
-import { resolveProjectRepositoryId } from "@/server/git/connection";
+import {
+  forgeConnectionKey,
+  forgeRemoteSubscriptionConfigSchema,
+  type ForgeRemoteAuthority,
+} from "../forge/contracts";
+import {
+  forgeRemoteRef,
+  lockForgeRemoteTargets,
+  matchesForgeRemoteSubscription,
+  prepareForgeRemoteAuthority,
+  revalidateForgeRemoteAuthority,
+} from "../forge/remote-authority";
+import { prepareForgeLoopPublication } from "../forge/remote-publication";
+import { assertRemoteCoverageHeld, lockProjectCoverage } from "@/server/git/remote-connection";
 import {
   lockCheckedSlackBindingSettingsProjection,
   readSlackRoutingMetadataPolicy,
@@ -216,6 +226,42 @@ async function prepareMetadataAuthority(
   input: MetadataAuthority,
   recheck?: () => Promise<void>,
 ) {
+  if (input.provider === "github" || input.provider === "gitlab") {
+    const config = forgeRemoteSubscriptionConfigSchema.safeParse(input.config).data;
+    if (!config)
+      throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid repository configuration" });
+    await lockProjectCoverage(tx, input.accountId, [input.projectId]);
+    const r = projectGitRemotes;
+    const refs = await tx
+      .select({ accountId: r.accountId, projectId: r.projectId, remoteId: r.id, origin: r.origin })
+      .from(r)
+      .where(
+        and(
+          eq(r.accountId, input.accountId),
+          eq(r.projectId, input.projectId),
+          eq(r.gitProvider, input.provider),
+          eq(r.forgeRepoId, config.repository.id),
+          eq(r.state, "attached"),
+        ),
+      );
+    const matching = refs.filter((ref) => new URL(ref.origin).host === config.repository.host);
+    const [ref] = matching;
+    const frozen = matching.length === 1 && ref && (await prepareForgeRemoteAuthority(tx, ref));
+    if (!frozen || !matchesForgeRemoteSubscription(frozen, config))
+      throw new TRPCError({
+        code: "BAD_REQUEST",
+        message: "Forge connection is no longer available for this repository",
+      });
+    await prepareNormalWorkProjectParticipants(tx, [input.projectId], [input.accountId], "nowait");
+    if (recheck) recheckNormalWorkProjectParticipants(tx, recheck);
+    await withNormalWorkProviderPrefix(tx, () =>
+      lockMetadataPrincipal(tx, input.accountId, input.projectId, input.runAsUserId),
+    );
+    await prepareForgeLoopPublication(tx, frozen);
+    await acquireMetadataAuthority(tx, input);
+    recordMetadataAuthority(tx, input);
+    return;
+  }
   const slackConnection =
     input.provider === "slack" && typeof input.config.connectionId === "string"
       ? { accountId: input.accountId, provider: "slack", connectionKey: input.config.connectionId }
@@ -331,7 +377,7 @@ export async function prepareLoopRevision(
  */
 export async function prepareLoopSeed(
   tx: Tx,
-  target: SeedTarget,
+  target: SeedTarget & { remoteAuthority?: ForgeRemoteAuthority },
   options: Readonly<{
     projectRowLock?: NormalProjectRowLock;
     /** Run-as members of existing loops this root republishes. */
@@ -339,6 +385,42 @@ export async function prepareLoopSeed(
   }> = {},
 ): Promise<void> {
   const provider = target.connection.provider;
+  const remote = target.remoteAuthority;
+  if (remote) {
+    const ref = forgeRemoteRef(remote);
+    if (
+      provider !== remote.provider ||
+      target.projectId !== ref.projectId ||
+      target.connection.accountId !== ref.accountId ||
+      target.connection.connectionKey !== forgeConnectionKey(remote.provider, remote.config)
+    )
+      throw new NormalWorkPreparationChangedError();
+    assertRemoteCoverageHeld(tx, ref.accountId);
+    await prepareNormalWorkProjectParticipants(
+      tx,
+      [ref.projectId],
+      [ref.accountId],
+      "nowait",
+      options.projectRowLock,
+    );
+    const principals = [...new Set([discoverSeedPrincipal(target), ...(options.principals ?? [])])];
+    await withNormalWorkProviderPrefix(tx, async () => {
+      for (const userId of principals.sort())
+        await lockMetadataPrincipal(tx, ref.accountId, ref.projectId, userId);
+    });
+    await lockForgeRemoteTargets(tx, [ref], { write: options.projectRowLock === "no key update" });
+    if (!(await revalidateForgeRemoteAuthority(tx, remote, { activation: "epoch" })))
+      throw new NormalWorkPreparationChangedError();
+    recordMetadataAuthority(tx, {
+      projectId: ref.projectId,
+      provider,
+      config: {
+        ...remote.config,
+        repository: { host: remote.repository.host, id: remote.repository.id },
+      },
+    });
+    return;
+  }
   if (provider === "slack") {
     const source = await readSlackSeedOwners(tx, target.connection, target.projectId);
     await prepareMetadataAuthority(tx, {
@@ -352,70 +434,7 @@ export async function prepareLoopSeed(
     });
     return;
   }
-  const principal = discoverSeedPrincipal(target);
-  const [project] = await tx
-    .select(projectRepoSelection())
-    .from(projects)
-    .where(eq(projects.id, target.projectId))
-    .limit(1);
-  await prepareNormalWorkProjectParticipants(
-    tx,
-    [target.projectId],
-    [target.connection.accountId],
-    options.projectRowLock === "no key update" ? "wait" : "nowait",
-    options.projectRowLock,
-  );
-  recheckNormalWorkProjectParticipants(tx, async () => {
-    const [current] = await tx
-      .select(projectRepoSelection())
-      .from(projects)
-      .where(eq(projects.id, target.projectId))
-      .limit(1);
-    if (!isDeepStrictEqual(project, current) || principal !== discoverSeedPrincipal(target))
-      throw new NormalWorkPreparationChangedError();
-  });
-  await withNormalWorkProviderPrefix(tx, async () => {
-    if (provider !== "github" && provider !== "gitlab") {
-      await lockMetadataPrincipal(tx, target.connection.accountId, target.projectId, principal);
-      return;
-    }
-    const config = parseForgeConnectionKey(provider, target.connection.connectionKey);
-    if (!config || !project?.repoUrl) return;
-    const repositoryId = await resolveProjectRepositoryId(tx, project);
-    if (!repositoryId) return;
-    const frozen = await freezeForgeConnection(tx, {
-      accountId: target.connection.accountId,
-      projectId: target.projectId,
-      provider,
-      config,
-      repository: {
-        host: new URL(project.repoUrl).host,
-        id: repositoryId,
-        fullPath: parseGitLabRepoUrl(project.repoUrl).projectPath,
-        url: project.repoUrl,
-      },
-    });
-    if (!frozen || !(await revalidateForgeConnection(tx, frozen, target.projectId))) return;
-    const event = loopEventTypes(provider)[0];
-    if (!event) throw new Error("Unknown event type");
-    await acquireMetadataAuthority(tx, {
-      accountId: target.connection.accountId,
-      projectId: target.projectId,
-      subscriptionId: randomUUID(),
-      provider,
-      authorityKind: event.authorityKind,
-      config: { ...config, repository: { host: frozen.repository.host, id: frozen.repository.id } },
-    });
-    await lockMetadataPrincipal(tx, target.connection.accountId, target.projectId, principal);
-    for (const userId of [...new Set(options.principals)].sort())
-      if (userId !== principal)
-        await lockMetadataPrincipal(tx, target.connection.accountId, target.projectId, userId);
-    recordMetadataAuthority(tx, {
-      projectId: target.projectId,
-      provider,
-      config: { ...config, repository: { host: frozen.repository.host, id: frozen.repository.id } },
-    });
-  });
+  if (provider === "github" || provider === "gitlab") throw new NormalWorkPreparationChangedError();
 }
 
 /** Directory grants may create a binding; reserve its exact identity before the project batch. */
@@ -496,19 +515,11 @@ export async function prepareConnectionDefault(
   const event = loopEventTypes(connection.provider)[0];
   if (!event) throw new Error("Unknown event type");
   let config: JsonObject = {};
-  if (connection.provider === "github" || connection.provider === "gitlab") {
-    const options = await getAuthorityKind(event.authorityKind).listConnections?.(tx, {
-      accountId: connection.accountId,
-      projectId,
+  if (connection.provider === "github" || connection.provider === "gitlab")
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: "Choose the default project from the repository’s Forge settings",
     });
-    const selected = options?.find((option) => option.key === connection.connectionKey);
-    if (!selected)
-      throw new TRPCError({
-        code: "BAD_REQUEST",
-        message: `${connection.provider} connection ${connection.connectionKey} is no longer available to project ${projectId}`,
-      });
-    config = selected.authorityConfig;
-  }
   if (event.authorityKind === "installation") config = { connectionId: connection.connectionKey };
   await prepareMetadataAuthority(tx, {
     accountId: connection.accountId,

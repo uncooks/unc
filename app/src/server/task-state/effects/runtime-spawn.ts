@@ -1,3 +1,21 @@
+import { lockForgeStart, ForgeStartDenied } from "@/server/integrations/forge/start-authority";
+import { checkRetainedAccess } from "@/server/git/remote-connection";
+import { assertParkDispatch, preparePendingPark } from "@/server/engine/legacy-park";
+import { RetiredParkSiblingError } from "@/server/runtime/command-errors";
+import { lockExecutionCredentialCoverage } from "@/server/git/remote-credentials";
+import {
+  spawnCoverageSchema,
+  spawnRepoExpiriesSchema,
+  spawnRepoOwnerSchema,
+} from "@/server/task-state/spawn-dispatch-contract";
+import {
+  assertParkedSpawn,
+  durableExpiries,
+  assertSpawnRepositoryCredentials,
+  hasBoundMainCredential,
+  isBoundLinkedCredential,
+  spawnCredentialAccounts,
+} from "@/server/engine/spawn-repository-credentials";
 import {
   FIRST_START_PROVISION_FAILURE,
   FIRST_START_PROVISION_UNVERIFIED,
@@ -33,9 +51,15 @@ import { CommandAckRejectedError } from "@/server/runtime/commands";
 import { NORMAL_RUNTIME_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
 import { settleTaskResumeStartFailure } from "@/server/runtime/task-pause";
 import { TaskExecutionPausedBeforeDispatchError } from "@/server/runtime/command-errors";
-import { readTaskExecutionPaused } from "@/server/task-state/pause-policy";
+import {
+  readTaskExecutionPaused,
+  taskExecutionUnpausedSql,
+} from "@/server/task-state/pause-policy";
 import { agentPromptSnapshotFingerprintSchema } from "@/lib/agent-rules";
-import { AccountDeletionStartedError } from "@/server/db/account-deletion-authority";
+import {
+  AccountDeletionStartedError,
+  admitLockedAccountNotDeleting,
+} from "@/server/db/account-deletion-authority";
 import type { AppDb } from "@/server/db/client";
 import { codeTargetLaunchSchema } from "@/server/db/json-types";
 import {
@@ -55,12 +79,14 @@ import {
   projects,
   runtimes,
   spawnCredentialWitnesses,
+  taskAgentResumeOwners,
   taskEffects,
   taskStates,
   tasks,
 } from "@/server/db/schema";
 import { dbNow } from "@/server/db/sql-clock";
 import {
+  assertSpawnGitExecution,
   failSpawnExecutionGeneration,
   insertSpawnFailureMarkerEvent,
   spawnFailureMarkerFields,
@@ -74,11 +100,10 @@ import {
   type PreparedAgentLaunch,
 } from "@/server/engine/agent-launch";
 import { assertCodeTargetExecutionBinding } from "@/server/engine/code-target-launch";
+import { attributedCredentialExpired } from "@/server/engine/credential-expiry";
 import { recordDreamWakeNoSend } from "@/server/engine/dream-wake";
-import {
-  assertDurableSpawnRepositories,
-  dispatchDurableSpawnLaunch,
-} from "@/server/engine/durable-spawn";
+import { dispatchDurableSpawnLaunch } from "@/server/engine/durable-spawn";
+import {} from "@/server/engine/linked-repos";
 import { replacementStartFailureReason } from "@/server/engine/goal-child-replacement-start-failure";
 import { respawnAgent } from "@/server/engine/lifecycle";
 import { settleLostRuntimeCommands } from "@/server/engine/lost-runtime-commands";
@@ -116,7 +141,7 @@ import {
   localReadySessions,
 } from "@/server/runtime/connection";
 import { derivedWireCommandId } from "@/server/runtime/derived-command-id";
-import { defineDispatchPolicy, spawnCoverageSchema } from "@/server/runtime/dispatch-policy";
+import { defineDispatchPolicy } from "@/server/runtime/dispatch-policy";
 import {
   isRuntimeAsleep,
   isRuntimeConnectedDb,
@@ -146,6 +171,7 @@ import { RuntimeCapacityExhaustedError } from "@/server/task-state/runtime-capac
 import { TaskTerminalLeaseBusyError } from "@/server/task-state/terminal-lease";
 import type { Tx } from "@/server/task-state/tx";
 import { and, eq, getColumns, inArray, like, sql, type SQL } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
 import { claimEffects, effectOwnedLocallySql, type TaskEffectRow } from "./claim";
 import {
@@ -167,6 +193,7 @@ import {
 import {
   readTaskResumeBoundLaunch,
   recheckEffectExecution,
+  recheckRuntimeSpawnBeforeDispatch,
   runtimeEffectExecutionPaused,
   validateFirstStartRuntimeSpawnOwner,
 } from "./pre-execution";
@@ -529,40 +556,45 @@ async function compensateProvenFailure(
   );
 }
 
-async function assertLockedFirstStartSpawnOwner(
+async function readLockedFirstStartSpawnOwners(
   tx: Tx,
   input: {
     effect: TaskEffectRow;
-    attempt: RuntimeSpawnAttempt;
-    task: typeof tasks.$inferSelect;
-    state: typeof taskStates.$inferSelect;
-    allowedClaimStatuses?: readonly ("handoff" | "consumed")[];
+    taskId: string;
   },
-): Promise<void> {
+) {
   const lifecycleOriginId = input.effect.originKey.startsWith("lifecycle:")
     ? input.effect.originKey.slice("lifecycle:".length)
     : null;
-  const [origin] =
-    lifecycleOriginId === null
-      ? []
-      : await tx
-          .select({ id: events.id, eventType: events.eventType, payload: events.payload })
-          .from(events)
-          .where(
-            and(
-              eq(events.id, lifecycleOriginId),
-              eq(events.taskId, input.attempt.taskId),
-              eq(events.lifecycleSubjectKind, "task"),
-            ),
+  const agentId = Number(input.effect.agentId);
+  const [owners] = await tx
+    .select({
+      resume: { id: taskAgentResumeOwners.id },
+      origin: { id: events.id, eventType: events.eventType, payload: events.payload },
+    })
+    .from(sql`(SELECT 1) AS locked_first_start`)
+    .leftJoin(
+      taskAgentResumeOwners,
+      Number.isSafeInteger(agentId) && String(agentId) === input.effect.agentId
+        ? and(
+            eq(taskAgentResumeOwners.agentId, agentId),
+            eq(taskAgentResumeOwners.launchEffectId, input.effect.id),
+            eq(taskAgentResumeOwners.state, "launching"),
           )
-          .limit(1);
-  const failure = validateFirstStartRuntimeSpawnOwner(input.effect, {
-    task: input.task,
-    state: input.state,
-    origin,
-  });
-  if (failure !== null) throw new FirstStartSpawnOwnerStaleError(failure.field);
-  return;
+        : sql`false`,
+    )
+    .leftJoin(
+      events,
+      lifecycleOriginId === null
+        ? sql`false`
+        : and(
+            eq(events.id, lifecycleOriginId),
+            eq(events.taskId, input.taskId),
+            eq(events.lifecycleSubjectKind, "task"),
+          ),
+    )
+    .limit(1);
+  return owners;
 }
 
 /**
@@ -575,9 +607,10 @@ async function assertLockedFirstStartSpawnOwner(
 async function readFirstStartProvision(
   db: AppDb,
   effect: TaskEffectRow,
-): Promise<{ provision: TaskEffectRow | undefined } | null> {
+): Promise<{ paused: true } | { provision: TaskEffectRow | undefined } | null> {
   const payload = payloadSchema.parse(effect.payload);
   const recovery = payload.firstStartRecovery;
+  if (recovery && (await runtimeEffectExecutionPaused(db, effect))) return { paused: true };
   if (recovery?.provisionEffectId === null) return { provision: undefined };
   if (recovery) {
     const [provision] = await db
@@ -609,8 +642,16 @@ async function readFirstStartProvision(
   const lifecycleOriginId = effect.originKey.startsWith("lifecycle:")
     ? effect.originKey.slice("lifecycle:".length)
     : "";
+  const agentId = Number(effect.agentId ?? effect.target.split(":")[0]);
   const [own] = await db
-    .select({ provision: taskEffects, taskStartOriginId: events.id })
+    .select({
+      provision: taskEffects,
+      taskStartOriginId: events.id,
+      unpaused: taskExecutionUnpausedSql({
+        taskId: sql`${effect.taskId}`,
+        ...(Number.isSafeInteger(agentId) && agentId > 0 ? { agentId: sql`${agentId}` } : {}),
+      }),
+    })
     .from(tasks)
     .leftJoin(taskEffects, provisionAt(effect.originKey))
     .leftJoin(
@@ -623,6 +664,8 @@ async function readFirstStartProvision(
     )
     .where(eq(tasks.id, effect.taskId))
     .limit(1);
+  if (own?.unpaused === false || (!own && (await runtimeEffectExecutionPaused(db, effect))))
+    return { paused: true };
   if (own?.provision || own?.taskStartOriginId != null) return result(own.provision ?? undefined);
   const owner = await readTaskResumeBoundLaunch(db, effect);
   if (!owner || effect.agentId === null) return result(undefined);
@@ -715,8 +758,15 @@ export async function handleRuntimeSpawnEffect(
   effect: TaskEffectRow,
   context?: EffectHandlerContext,
 ): Promise<EffectHandlerResult> {
-  if (await runtimeEffectExecutionPaused(db, effect)) return pausedRuntimeStartResult(effect);
-  const attempt = runtimeSpawnAttemptFromEffect(effect);
+  let attempt;
+  try {
+    attempt = runtimeSpawnAttemptFromEffect(effect);
+  } catch (error) {
+    if (await runtimeEffectExecutionPaused(db, effect)) return pausedRuntimeStartResult(effect);
+    throw error;
+  }
+  if (!attempt.firstStart && (await runtimeEffectExecutionPaused(db, effect)))
+    return pausedRuntimeStartResult(effect);
   if (attempt.firstStart) {
     // One read checkout resolves the provision and, for a Resume launch, its original origin.
     const lookup = await withReadConnection(db, (reader) =>
@@ -724,6 +774,7 @@ export async function handleRuntimeSpawnEffect(
     );
     if (lookup === null)
       return refuseFirstStartPrerequisite(db, effect, attempt, LOST_ORIGINAL_FIRST_START);
+    if ("paused" in lookup) return pausedRuntimeStartResult(effect);
     const provision = lookup.provision;
     if (provision && provision.state !== "succeeded") {
       if (provision.state === "dead" || provision.state === "ambiguous")
@@ -835,13 +886,17 @@ async function lockRuntimeStartDispatchOwners(
     now?: Date;
     allowCompatibleSessionAdvance?: boolean;
   },
-): Promise<{ effect: TaskEffectRow; autoStartChargedAt?: SQL }> {
+): Promise<{
+  effect: TaskEffectRow;
+  autoStartChargedAt?: SQL;
+  assertBoundCredentials: () => Promise<void>;
+}> {
   return withLockSite("runtime start dispatch owners", async () => {
-    await input.authority.assertHeld(tx);
     const [scope] = await tx
       .select({
         projectId: tasks.projectId,
         goalTaskId: tasks.goalTaskId,
+        provenance: tasks.integrationProvenance,
         accountId: projects.accountId,
       })
       .from(tasks)
@@ -849,7 +904,27 @@ async function lockRuntimeStartDispatchOwners(
       .where(eq(tasks.id, input.attempt.taskId))
       .limit(1);
     if (!scope) throw new SessionSupersededError("Task disappeared before spawn dispatch");
-    await lockNormalWorkAccounts(tx, { accountIds: [scope.accountId] });
+    const expiries = input.launch.repoExpiries ?? [];
+    const requireCurrentLinkedSlug =
+      input.launch.requireCurrentLinkedSlug ?? input.attempt.firstStart === true;
+    const route = input.attempt.firstStart ? scope.provenance?.forgeStart : undefined;
+    const credentials = spawnCredentialAccounts(expiries);
+    const credentialAccount = await lockExecutionCredentialCoverage(
+      tx,
+      scope.accountId,
+      credentials,
+      async () => {
+        await input.authority.assertHeld(tx);
+      },
+      route ? credentials.map((c) => c.anchor.projectId) : undefined,
+      expiries.length === 1 && expiries[0]?.remote?.witness.anchor.kind === "pat"
+        ? { batchSpawnCredentialLocks: true }
+        : undefined,
+    );
+    const verifyRoute = route && (await lockForgeStart(tx, input.attempt.taskId, route));
+    if (route && !verifyRoute) throw new ForgeStartDenied();
+    if (credentialAccount && !route) admitLockedAccountNotDeleting(tx, credentialAccount);
+    else await lockNormalWorkAccounts(tx, { accountIds: [scope.accountId] });
     await assertCoverageFences(tx, input.launch.coverageFences ?? []);
     // assertHeld above retains the authority gate; capacity still gets its own fresh row lock.
     const [runtimeOwner] = await tx
@@ -883,11 +958,24 @@ async function lockRuntimeStartDispatchOwners(
     )
       throw new SessionSupersededError("Runtime is no longer reachable by the task project");
     // Runtime capacity precedes project readers, including queued project writers.
-    await lockNormalWorkProjects(tx, [scope.projectId]);
-    // Credential integrations and project precede task/agent owners.
-    if (input.attempt.launch || input.attempt.firstStartLinkedRepos !== undefined) {
-      await assertDurableSpawnRepositories(tx, input.attempt);
-    }
+    await lockNormalWorkProjects(
+      tx,
+      [
+        scope.projectId,
+        ...expiries.flatMap(({ remote }) => (remote ? [remote.witness.anchor.projectId] : [])),
+      ],
+      "share",
+      { retainIdentity: true },
+    );
+    if (input.launch.gitRepoOwner && !hasBoundMainCredential(expiries))
+      throw new SessionSupersededError("Spawn repository requires bound credential evidence");
+    const legacyLinked = (input.launch.linkedRepoOwners ?? []).filter(
+      (repo) => !isBoundLinkedCredential(expiries, repo),
+    );
+    if (legacyLinked.length)
+      throw new SessionSupersededError(
+        "Linked spawn repository requires bound credential evidence",
+      );
     if (input.attempt.goalStartWitness !== undefined) {
       await assertLockedGoalStartWitness(tx, scope, input.attempt.goalStartWitness);
     }
@@ -941,6 +1029,18 @@ async function lockRuntimeStartDispatchOwners(
       .limit(1);
     if (agent === undefined)
       throw new SessionSupersededError("Spawn owner changed before dispatch");
+    assertParkedSpawn(agent, expiries);
+    await assertParkDispatch(
+      tx,
+      task,
+      agent.id,
+      agent.wireName,
+      expiries.find((e) => e.legacyPark)?.legacyPark,
+      input.attempt.codeTargetLaunch ?? input.attempt.launch?.codeTargetLaunch,
+      input.phase,
+    );
+    if (input.launch.gitRepoOwner)
+      assertSpawnGitExecution(input.launch.gitRepoOwner, agent.executionRepo);
     if (input.attempt.restartBudget !== "manual_reset" && isSpawnFailureFence(agent.errorType))
       throw new RuntimeSpawnFencedError();
     if (await readTaskExecutionPaused(tx, { taskId: agent.taskId, agentId: agent.id }))
@@ -990,20 +1090,24 @@ async function lockRuntimeStartDispatchOwners(
         throw new SessionSupersededError("Prepared session changed before dispatch");
       }
     }
-    const resumeOwner = await readTaskResumeBoundLaunch(tx, input.effect);
+    const firstStartOwners =
+      input.attempt.firstStart === true && !readFirstStartRecovery(currentEffect.payload)
+        ? await readLockedFirstStartSpawnOwners(tx, {
+            effect: input.effect,
+            taskId: input.attempt.taskId,
+          })
+        : undefined;
+    const resumeOwner = firstStartOwners
+      ? firstStartOwners.resume
+      : await readTaskResumeBoundLaunch(tx, input.effect);
     // The launching Resume owner fences the first-start successor.
-    if (
-      input.attempt.firstStart === true &&
-      !resumeOwner &&
-      !readFirstStartRecovery(currentEffect.payload)
-    ) {
-      await assertLockedFirstStartSpawnOwner(tx, {
-        effect: input.effect,
-        attempt: input.attempt,
+    if (firstStartOwners && !resumeOwner) {
+      const failure = validateFirstStartRuntimeSpawnOwner(input.effect, {
         task,
         state,
-        allowedClaimStatuses: ["handoff"],
+        origin: firstStartOwners.origin ?? undefined,
       });
+      if (failure !== null) throw new FirstStartSpawnOwnerStaleError(failure.field);
     } else {
       const ownerFence = await recheckEffectExecution(
         tx,
@@ -1015,6 +1119,23 @@ async function lockRuntimeStartDispatchOwners(
         throw new FirstStartSpawnOwnerStaleError(ownerFence.field);
       }
     }
+    const assertBoundCredentials = async () => {
+      await assertSpawnRepositoryCredentials(
+        tx,
+        task,
+        agent.executionRepo,
+        expiries,
+        input.launch.linkedRepoOwners,
+        requireCurrentLinkedSlug,
+      );
+      if (input.attempt.firstStart && (route || task.integrationProvenance?.forgeStart)) {
+        if (!verifyRoute?.(task)) throw new ForgeStartDenied();
+        await checkRetainedAccess(
+          tx,
+          credentials.map((c) => c.anchor),
+        );
+      }
+    };
     const committedLaunch = input.attempt.effectiveLaunch;
     if (committedLaunch !== undefined) {
       if (committedLaunch.runtimeId !== runtime.id)
@@ -1046,29 +1167,35 @@ async function lockRuntimeStartDispatchOwners(
           }
         : { kind: "unreserved" },
     });
-    // A fresh incarnation consumes process-scoped shutdown and crash-continuation
-    // flags. Reconnect reserves its Continue with the durable spawn owner.
-    await tx
-      .update(agents)
-      .set({ shutdownRequestedAt: null, resumeNudgePending: false })
-      .where(
-        and(
-          eq(agents.id, agent.id),
-          eq(agents.runtimeId, input.attempt.runtimeId),
-          eq(agents.executionGeneration, input.attempt.executionGeneration),
-          eq(agents.turnIncarnationId, input.attempt.spawnIncarnationId),
-        ),
-      );
+    // Both changes target the same locked incarnation and roll back together.
+    // A fresh incarnation consumes shutdown and crash-continuation flags.
+    const resetFlags = { shutdownRequestedAt: null, resumeNudgePending: false };
+    const charge =
+      input.attempt.restartBudget === "charge" && currentEffect.autoStartChargedAt === null;
+    if (!charge && (agent.shutdownRequestedAt !== null || agent.resumeNudgePending))
+      await tx
+        .update(agents)
+        .set(resetFlags)
+        .where(
+          and(
+            eq(agents.id, agent.id),
+            eq(agents.runtimeId, input.attempt.runtimeId),
+            eq(agents.executionGeneration, input.attempt.executionGeneration),
+            eq(agents.turnIncarnationId, input.attempt.spawnIncarnationId),
+          ),
+        );
     if (input.attempt.restartBudget === "charge") {
       if (currentEffect.state !== "leased" || currentEffect.leaseToken !== input.leaseToken)
         throw new RuntimeSpawnLeaseLostError();
       // Both fences check the locked record: a human reset between the marker
       // and the socket write clears the debit for this attempt.
-      if (currentEffect.autoStartChargedAt !== null) return { effect: currentEffect };
+      if (currentEffect.autoStartChargedAt !== null)
+        return { effect: currentEffect, assertBoundCredentials };
       const clock = input.now ? sql`${input.now}::timestamptz` : dbNow();
       const [charged] = await tx
         .update(agents)
         .set({
+          ...resetFlags,
           autoStartCount: sql`${agents.autoStartCount} + 1`,
         })
         .where(
@@ -1083,7 +1210,8 @@ async function lockRuntimeStartDispatchOwners(
         )
         .returning({ id: agents.id });
       if (charged === undefined) throw new RuntimeSpawnBudgetExhaustedError(agent.autoStartCount);
-      if (input.phase === "mark") return { effect: currentEffect, autoStartChargedAt: clock };
+      if (input.phase === "mark")
+        return { effect: currentEffect, autoStartChargedAt: clock, assertBoundCredentials };
       // The final fence is already marked; persist any debit after a reset before sending.
       await tx
         .update(taskEffects)
@@ -1098,8 +1226,43 @@ async function lockRuntimeStartDispatchOwners(
         .where(eq(agents.id, agent.id));
       await clearAutoStartCharges(tx, agent);
     }
-    return { effect: currentEffect };
+    return { effect: currentEffect, assertBoundCredentials };
   });
+}
+
+async function assertExactBoundWitness(
+  tx: Tx,
+  {
+    attempt,
+    effect,
+    launch,
+  }: { attempt: RuntimeSpawnAttempt; effect: TaskEffectRow; launch: RuntimeStartLaunch },
+) {
+  if (!launch.repoExpiries?.some(({ remote }) => remote !== undefined)) return;
+  const [original] = await tx
+    .select({ commandId: spawnCredentialWitnesses.commandId })
+    .from(spawnCredentialWitnesses)
+    .where(
+      and(
+        eq(spawnCredentialWitnesses.commandId, attempt.commandId),
+        eq(
+          spawnCredentialWitnesses.rootCommandId,
+          attempt.credentialReissueRoot ?? attempt.commandId,
+        ),
+        eq(spawnCredentialWitnesses.reissued, attempt.credentialReissueRoot !== undefined),
+        eq(spawnCredentialWitnesses.kind, effect.effectKind === "runtime_wake" ? "wake" : "start"),
+        eq(spawnCredentialWitnesses.effectId, attempt.effectId),
+        eq(spawnCredentialWitnesses.taskId, attempt.taskId),
+        eq(spawnCredentialWitnesses.agentId, attempt.agentId),
+        eq(spawnCredentialWitnesses.runtimeId, attempt.runtimeId),
+        eq(spawnCredentialWitnesses.generation, attempt.executionGeneration),
+        eq(spawnCredentialWitnesses.incarnation, attempt.spawnIncarnationId),
+        sql`${spawnCredentialWitnesses.repoExpiries} = ${JSON.stringify(durableExpiries(launch.repoExpiries))}::jsonb`,
+      ),
+    )
+    .for("share");
+  if (!original)
+    throw new SessionSupersededError("Spawn credential witness changed for this command");
 }
 
 async function dispatchRuntimeStartFenced(
@@ -1126,7 +1289,7 @@ async function dispatchRuntimeStartFenced(
           ...input,
           phase: "mark",
         });
-        await tx
+        const [insertedWitness] = await tx
           .insert(spawnCredentialWitnesses)
           .values({
             commandId: input.attempt.commandId,
@@ -1138,10 +1301,13 @@ async function dispatchRuntimeStartFenced(
             generation: input.attempt.executionGeneration,
             incarnation: input.attempt.spawnIncarnationId,
             kind: input.effect.effectKind === "runtime_wake" ? "wake" : "start",
-            repoExpiries: input.launch.repoExpiries ?? [],
+            repoExpiries: durableExpiries(input.launch.repoExpiries ?? []),
             reissued: input.attempt.credentialReissueRoot !== undefined,
           })
-          .onConflictDoNothing();
+          .onConflictDoNothing()
+          .returning();
+        if (insertedWitness?.effectId !== input.attempt.effectId)
+          await assertExactBoundWitness(tx, input);
         if (
           (
             await lockActiveEffectLeaseForCommit(
@@ -1155,6 +1321,7 @@ async function dispatchRuntimeStartFenced(
           ).outcome !== "applied"
         )
           throw new RuntimeSpawnLeaseLostError();
+        await lock.assertBoundCredentials();
         const mutation = await markDispatched(
           tx,
           { id: input.effect.id, leaseToken: input.leaseToken },
@@ -1194,6 +1361,8 @@ async function dispatchRuntimeStartFenced(
               ).outcome !== "applied"
             )
               throw new RuntimeSpawnLeaseLostError();
+            await assertExactBoundWitness(tx, input);
+            await lock.assertBoundCredentials();
             send?.();
           });
           break;
@@ -1221,9 +1390,10 @@ const runtimeStartLaunchSchema = z.object({
   sessionProvisional: z.boolean(),
   fingerprint: agentPromptSnapshotFingerprintSchema,
   coverageFences: spawnCoverageSchema.optional(),
-  repoExpiries: z
-    .array(z.object({ repoUrl: z.string(), expiresAt: z.string().nullable() }))
-    .optional(),
+  gitRepoOwner: spawnRepoOwnerSchema.optional(),
+  linkedRepoOwners: z.array(spawnRepoOwnerSchema).max(64).optional(),
+  requireCurrentLinkedSlug: z.boolean().optional(),
+  repoExpiries: spawnRepoExpiriesSchema.optional(),
 });
 type RuntimeStartLaunch = Pick<
   PreparedAgentLaunch,
@@ -1232,6 +1402,9 @@ type RuntimeStartLaunch = Pick<
   | "sessionProvisional"
   | "fingerprint"
   | "coverageFences"
+  | "gitRepoOwner"
+  | "linkedRepoOwners"
+  | "requireCurrentLinkedSlug"
   | "repoExpiries"
 >;
 const runtimeStartPlacementPolicy = defineDispatchPolicy(
@@ -1327,10 +1500,11 @@ async function settleRefusedRuntimeStart(
    */
   refusal?: {
     marker: SpawnFailureMarker;
+    parked?: true;
     catalogRefusedBeforeSend?: true;
     firstStartPrerequisiteRefusal?: FirstStartPrerequisiteRefusal;
   },
-): Promise<boolean> {
+): Promise<boolean | "prepared" | "uncertain"> {
   if (!effect.leaseToken) return false;
   const leaseToken = effect.leaseToken;
   const boundary = productionTaskEntityMutationBoundary(db);
@@ -1339,99 +1513,125 @@ async function settleRefusedRuntimeStart(
     db.transaction(async (tx) => {
       await lockRuntimeCapacity(tx, attempt.runtimeId);
       const [task] = await tx
-        .select({ id: tasks.id })
+        .select()
         .from(tasks)
         .where(eq(tasks.id, attempt.taskId))
         .for(TASK_ROW_LOCK);
       if (!task) return { value: false, installs: [] };
-      return boundary.mutateInTransaction(tx, attempt.taskId, async (ownerTx) => {
-        await ownerTx
-          .select()
-          .from(taskStates)
-          .where(eq(taskStates.taskId, attempt.taskId))
-          .for("update");
-        const [agent] = await ownerTx
-          .select()
-          .from(agents)
-          .where(and(eq(agents.id, attempt.agentId), eq(agents.taskId, attempt.taskId)))
-          .for("update");
-        const locked = await lockActiveEffectLeaseForCommit(ownerTx, { id: effect.id, leaseToken });
-        if (
-          locked.outcome !== "applied" ||
-          locked.effect.taskId !== attempt.taskId ||
-          locked.effect.runtimeId !== attempt.runtimeId ||
-          locked.effect.agentId !== String(attempt.agentId) ||
-          locked.effect.executionGeneration !== attempt.executionGeneration ||
-          locked.effect.spawnIncarnationId !== attempt.spawnIncarnationId ||
-          locked.effect.effectKind !== effect.effectKind ||
-          locked.effect.originKey !== effect.originKey ||
-          locked.effect.originCycle !== effect.originCycle ||
-          JSON.stringify(locked.effect.payload) !== JSON.stringify(effect.payload)
-        ) {
-          return { value: false, sources: [] };
-        }
-        const exactUnsent =
-          agent?.runtimeId === attempt.runtimeId &&
-          agent.executionGeneration === attempt.executionGeneration &&
-          agent.turnIncarnationId === attempt.spawnIncarnationId &&
-          agent.pid === null &&
-          agent.runtimeSpawnAcceptedIncarnationId !== attempt.spawnIncarnationId;
-        if (
-          refusal?.firstStartPrerequisiteRefusal &&
-          (!exactUnsent ||
-            locked.effect.dispatchedAt !== null ||
-            locked.effect.dispatchConnectionSeq !== null ||
-            locked.effect.dispatchInstanceId !== null ||
-            locked.effect.attemptState === "dispatched")
-        )
-          return { value: false, sources: [] };
-        const marker = refusal?.marker ?? null;
-        if (exactUnsent && (!marker || !isRetiredAgent(agent))) {
+      return boundary.mutateInTransaction<boolean | "prepared" | "uncertain">(
+        tx,
+        attempt.taskId,
+        async (ownerTx) => {
           await ownerTx
-            .update(agents)
-            .set({
-              state: marker ? "errored" : "unknown",
-              runningSince: null,
-              stoppedAt: dbNow(),
-              ...(marker ? spawnFailureMarkerFields(marker) : {}),
-              ...(marker && locked.effect.autoStartChargedAt !== null
-                ? { autoStartCount: sql`greatest(0, ${agents.autoStartCount} - 1)` }
-                : {}),
-              ...endedSpawnReservationValues(attempt.spawnIncarnationId),
-            })
-            .where(eq(agents.id, attempt.agentId));
-          if (marker) {
-            await ownerTx
-              .update(taskEffects)
-              .set({
-                autoStartChargedAt: null,
-                ...(attempt.firstStart === true && refusal?.catalogRefusedBeforeSend
-                  ? { result: { catalogRefusedBeforeSend: true } }
-                  : refusal?.firstStartPrerequisiteRefusal
-                    ? {
-                        result: {
-                          firstStartPrerequisiteRefusal: refusal.firstStartPrerequisiteRefusal,
-                        },
-                      }
-                    : {}),
-              })
-              .where(eq(taskEffects.id, locked.effect.id));
-            markerEvent = await insertSpawnFailureMarkerEvent(ownerTx, agent, marker);
+            .select()
+            .from(taskStates)
+            .where(eq(taskStates.taskId, attempt.taskId))
+            .for("update");
+          const [agent] = await ownerTx
+            .select()
+            .from(agents)
+            .where(and(eq(agents.id, attempt.agentId), eq(agents.taskId, attempt.taskId)))
+            .for("update");
+          const locked = await lockActiveEffectLeaseForCommit(ownerTx, {
+            id: effect.id,
+            leaseToken,
+          });
+          if (
+            locked.outcome !== "applied" ||
+            locked.effect.taskId !== attempt.taskId ||
+            locked.effect.runtimeId !== attempt.runtimeId ||
+            locked.effect.agentId !== String(attempt.agentId) ||
+            locked.effect.executionGeneration !== attempt.executionGeneration ||
+            locked.effect.spawnIncarnationId !== attempt.spawnIncarnationId ||
+            locked.effect.effectKind !== effect.effectKind ||
+            locked.effect.originKey !== effect.originKey ||
+            locked.effect.originCycle !== effect.originCycle ||
+            JSON.stringify(locked.effect.payload) !== JSON.stringify(effect.payload)
+          ) {
+            return { value: false, sources: [] };
           }
-        }
-        // A newer/live reservation is not evidence that this older incarnation consumed its inputs.
-        if (exactUnsent || agent?.turnIncarnationId !== attempt.spawnIncarnationId) {
-          await unclaimPendingInputsForIncarnation(
-            ownerTx,
-            attempt.agentId,
-            attempt.spawnIncarnationId,
-          );
-        }
-        const killed = await killEffect(ownerTx, { id: effect.id, leaseToken }, error);
-        if (killed.outcome !== "applied") throw new RuntimeSpawnLeaseLostError();
-        if (refusal) await requestRuntimeSlotWake(ownerTx, attempt.runtimeId);
-        return { value: true, sources: ["agents", "task_effects", "pending_agent_inputs"] };
-      });
+          const exactUnsent =
+            agent?.runtimeId === attempt.runtimeId &&
+            agent.executionGeneration === attempt.executionGeneration &&
+            agent.turnIncarnationId === attempt.spawnIncarnationId &&
+            agent.pid === null &&
+            agent.runtimeSpawnAcceptedIncarnationId !== attempt.spawnIncarnationId;
+          if (
+            refusal?.firstStartPrerequisiteRefusal &&
+            (!exactUnsent ||
+              locked.effect.dispatchedAt !== null ||
+              locked.effect.dispatchConnectionSeq !== null ||
+              locked.effect.dispatchInstanceId !== null ||
+              locked.effect.attemptState === "dispatched")
+          )
+            return { value: false, sources: [] };
+          if (refusal?.parked) {
+            if (!exactUnsent || isRetiredAgent(agent)) return { value: false, sources: [] };
+            const result = await preparePendingPark(
+              ownerTx,
+              task,
+              agent,
+              locked.effect,
+              attempt.commandId,
+              attempt.codeTargetLaunch ?? attempt.launch?.codeTargetLaunch,
+            );
+            if (result !== "missing")
+              return {
+                value: result === "lost" ? false : result,
+                sources: result === "prepared" ? ["agents"] : [],
+              };
+          }
+          const marker = refusal?.marker ?? null;
+          if (exactUnsent && (!marker || !isRetiredAgent(agent))) {
+            await ownerTx
+              .update(agents)
+              .set({
+                state: marker ? "errored" : "unknown",
+                runningSince: null,
+                stoppedAt: dbNow(),
+                ...(marker ? spawnFailureMarkerFields(marker) : {}),
+                ...(marker && locked.effect.autoStartChargedAt !== null
+                  ? { autoStartCount: sql`greatest(0, ${agents.autoStartCount} - 1)` }
+                  : {}),
+                ...endedSpawnReservationValues(attempt.spawnIncarnationId),
+              })
+              .where(eq(agents.id, attempt.agentId));
+            if (marker) {
+              await ownerTx
+                .update(taskEffects)
+                .set({
+                  autoStartChargedAt: null,
+                  ...(attempt.firstStart === true && refusal?.catalogRefusedBeforeSend
+                    ? { result: { catalogRefusedBeforeSend: true } }
+                    : refusal?.firstStartPrerequisiteRefusal
+                      ? {
+                          result: {
+                            firstStartPrerequisiteRefusal: refusal.firstStartPrerequisiteRefusal,
+                          },
+                        }
+                      : {}),
+                })
+                .where(eq(taskEffects.id, locked.effect.id));
+              markerEvent = await insertSpawnFailureMarkerEvent(ownerTx, agent, marker);
+            }
+          }
+          // A newer/live reservation is not evidence that this older incarnation consumed its inputs.
+          if (
+            !refusal?.parked &&
+            (exactUnsent || agent?.turnIncarnationId !== attempt.spawnIncarnationId)
+          ) {
+            await unclaimPendingInputsForIncarnation(
+              ownerTx,
+              attempt.agentId,
+              attempt.spawnIncarnationId,
+            );
+          }
+          const killed = await killEffect(ownerTx, { id: effect.id, leaseToken }, error);
+          if (killed.outcome !== "applied") throw new RuntimeSpawnLeaseLostError();
+          if (refusal) await requestRuntimeSlotWake(ownerTx, attempt.runtimeId);
+          return { value: true, sources: ["agents", "task_effects", "pending_agent_inputs"] };
+        },
+      );
     }),
     [attempt.taskId],
   );
@@ -1450,13 +1650,29 @@ async function handleRuntimeStartAttempt(
 ): Promise<EffectHandlerResult> {
   try {
     let settlementEffect = effect;
+    const projectPause =
+      effect.taskId === attempt.taskId && effect.agentId === String(attempt.agentId);
     const [preflight] = await db
       .select({
         task: tasks,
         accountId: projects.accountId,
         connected: runtimeConnectedSql(now),
         eligible: runtimeTaskEligibilitySql(),
-        processEvidence: { pid: agents.pid, state: agents.state },
+        ...(projectPause
+          ? {
+              unpaused: taskExecutionUnpausedSql({
+                taskId: sql`${attempt.taskId}`,
+                agentId: sql`${attempt.agentId}`,
+              }),
+            }
+          : {}),
+        processEvidence: {
+          id: agents.id,
+          pid: agents.pid,
+          state: agents.state,
+          repo: agents.executionRepo,
+          path: agents.worktreePath,
+        },
       })
       .from(runtimes)
       .leftJoin(tasks, eq(tasks.id, attempt.taskId))
@@ -1483,91 +1699,116 @@ async function handleRuntimeStartAttempt(
       });
       return settled ? { outcome: "already_settled" } : { outcome: "lost_lease" };
     }
-    if (await runtimeEffectExecutionPaused(db, effect)) return pausedRuntimeStartResult(effect);
-    const preparationRefusal = await withReadConnection(
-      db,
-      async (db): Promise<EffectHandlerResult | undefined> => {
-        if (attempt.codeTargetLaunch?.mode === "adopt") {
-          const [push] = await db
-            .select({ id: gitPushRequests.id })
-            .from(gitPushRequests)
-            .where(
-              and(
-                eq(gitPushRequests.taskId, attempt.taskId),
-                inArray(gitPushRequests.state, ["dispatching", "awaiting_result", "running"]),
-              ),
-            )
-            .limit(1);
-          const [cleanup] = await db
-            .select({ id: taskEffects.id })
-            .from(taskEffects)
-            .where(
-              and(
-                eq(taskEffects.taskId, attempt.taskId),
-                eq(taskEffects.effectKind, "worktree_cleanup"),
-                eq(taskEffects.target, String(attempt.agentId)),
-                inArray(taskEffects.state, ["pending", "leased", "ambiguous"]),
-              ),
-            )
-            .limit(1);
-          if (push || cleanup)
-            return {
-              outcome: "waiting",
-              reason: "Code target reopen waits for push and worktree cleanup",
-            };
-        }
-        if (!preflight?.connected) {
+    if (
+      preflight?.unpaused === false ||
+      (preflight?.unpaused === undefined && (await runtimeEffectExecutionPaused(db, effect)))
+    )
+      return pausedRuntimeStartResult(effect);
+    const resolvePreparationRefusal = async (
+      db: AppDb,
+    ): Promise<EffectHandlerResult | undefined> => {
+      if (attempt.codeTargetLaunch?.mode === "adopt") {
+        const [push] = await db
+          .select({ id: gitPushRequests.id })
+          .from(gitPushRequests)
+          .where(
+            and(
+              eq(gitPushRequests.taskId, attempt.taskId),
+              inArray(gitPushRequests.state, ["dispatching", "awaiting_result", "running"]),
+            ),
+          )
+          .limit(1);
+        const [cleanup] = await db
+          .select({ id: taskEffects.id })
+          .from(taskEffects)
+          .where(
+            and(
+              eq(taskEffects.taskId, attempt.taskId),
+              eq(taskEffects.effectKind, "worktree_cleanup"),
+              eq(taskEffects.target, String(attempt.agentId)),
+              inArray(taskEffects.state, ["pending", "leased", "ambiguous"]),
+            ),
+          )
+          .limit(1);
+        if (push || cleanup)
           return {
             outcome: "waiting",
-            reason: `Runtime offline before spawn dispatch: ${attempt.runtimeId}`,
+            reason: "Code target reopen waits for push and worktree cleanup",
           };
-        }
-        const task =
-          preflight.task === null
-            ? undefined
-            : { ...preflight.task, accountId: preflight.accountId ?? undefined };
-        if (attempt.goalStartWitness !== undefined) {
-          if (task === undefined) {
-            return {
-              outcome: "compensated",
-              error: "First-start task owner is missing",
-            };
-          }
-          try {
-            const current = await resolveGoalStartWitness(db, task);
-            if (JSON.stringify(current) !== JSON.stringify(attempt.goalStartWitness)) {
-              return {
-                outcome: "compensated",
-                error: "Goal child owner changed before spawn dispatch",
-              };
-            }
-          } catch {
-            return {
-              outcome: "compensated",
-              error: "Goal child owner is no longer authorized",
-            };
-          }
-        }
-        if (task === undefined || !preflight.eligible) {
-          if (attempt.recoveryRequestId !== undefined) {
-            return {
-              outcome: "compensated",
-              error:
-                task === undefined
-                  ? "Recovery task disappeared before spawn dispatch"
-                  : "Recovery runtime is no longer reachable by the task project",
-            };
-          }
+      }
+      if (!preflight?.connected) {
+        return {
+          outcome: "waiting",
+          reason: `Runtime offline before spawn dispatch: ${attempt.runtimeId}`,
+        };
+      }
+      const task =
+        preflight.task === null
+          ? undefined
+          : { ...preflight.task, accountId: preflight.accountId ?? undefined };
+      if (attempt.goalStartWitness !== undefined) {
+        if (task === undefined) {
           return {
-            outcome: "retryable",
-            error:
-              "Runtime placement denied: a dedicated runtime must be assigned to the task creator",
+            outcome: "compensated",
+            error: "First-start task owner is missing",
           };
         }
-        return undefined;
-      },
-    );
+        try {
+          const current = await resolveGoalStartWitness(db, task);
+          if (JSON.stringify(current) !== JSON.stringify(attempt.goalStartWitness)) {
+            return {
+              outcome: "compensated",
+              error: "Goal child owner changed before spawn dispatch",
+            };
+          }
+        } catch {
+          return {
+            outcome: "compensated",
+            error: "Goal child owner is no longer authorized",
+          };
+        }
+      }
+      if (task === undefined || !preflight.eligible) {
+        if (attempt.recoveryRequestId !== undefined) {
+          return {
+            outcome: "compensated",
+            error:
+              task === undefined
+                ? "Recovery task disappeared before spawn dispatch"
+                : "Recovery runtime is no longer reachable by the task project",
+          };
+        }
+        return {
+          outcome: "retryable",
+          error:
+            "Runtime placement denied: a dedicated runtime must be assigned to the task creator",
+        };
+      }
+      return undefined;
+    };
+    const preparationRefusal =
+      attempt.codeTargetLaunch?.mode === "adopt" ||
+      (attempt.goalStartWitness !== undefined && preflight?.task?.goalTaskId != null)
+        ? await withReadConnection(db, resolvePreparationRefusal)
+        : await resolvePreparationRefusal(db);
     if (preparationRefusal) return preparationRefusal;
+    if (
+      processEvidence?.path &&
+      processEvidence.repo?.kind === "git" &&
+      !processEvidence.repo.readOnly &&
+      !processEvidence.repo.verifiedOwner
+    ) {
+      const message =
+        "Parked checkout cannot start: its original repository or execution could not be verified";
+      const result = await settleRefusedRuntimeStart(db, effect, attempt, message, {
+        parked: true,
+        marker: { errorType: "spawn_failed", message },
+      });
+      if (result === "uncertain")
+        return { outcome: "waiting", reason: "Waiting for exact parked execution receipt" };
+      if (result !== "prepared")
+        return result ? { outcome: "already_settled" } : { outcome: "lost_lease" };
+    }
     let authority;
     try {
       authority = authorityForRuntime(attempt.runtimeId);
@@ -1610,6 +1851,7 @@ async function handleRuntimeStartAttempt(
 
     try {
       let sessionReprepare = false;
+      let prepared: RuntimeStartLaunch | undefined;
       for (;;) {
         try {
           const dispatchOptions: NonNullable<Parameters<typeof respawnAgent>[2]> = {
@@ -1644,12 +1886,14 @@ async function handleRuntimeStartAttempt(
               { db, authority },
               { runtimeId: attempt.runtimeId, taskId: attempt.taskId },
             ),
-            spawnDispatchPolicyForLaunch: (launch) =>
-              runtimeStartPolicy.descriptor({
+            spawnDispatchPolicyForLaunch: (launch) => {
+              prepared = launch;
+              return runtimeStartPolicy.descriptor({
                 ...effectDispatchWitness(effect),
                 launch: runtimeStartLaunchSchema.parse(launch),
                 now,
-              }),
+              });
+            },
             spawnDispatchFenceForLaunch: async (dispatch, launch) => {
               settlementEffect = await dispatchRuntimeStartFenced(
                 db,
@@ -1711,7 +1955,44 @@ async function handleRuntimeStartAttempt(
             },
           };
         } catch (error) {
-          if (
+          if (error instanceof RetiredParkSiblingError && prepared) {
+            const marked = settlementEffect;
+            const launch = prepared;
+            // Only a delivered pre-send refusal can release this exact mark.
+            // A lost relay response leaves the stamp intact for reconciliation.
+            const reset = await db.transaction(async (tx) => {
+              const lock = await lockActiveEffectLeaseForCommit(tx, {
+                id: effect.id,
+                leaseToken,
+                attemptState: "dispatched",
+              });
+              if (
+                lock.outcome !== "applied" ||
+                !marked.dispatchedAt ||
+                lock.effect.dispatchedAt?.getTime() !== marked.dispatchedAt.getTime() ||
+                lock.effect.dispatchConnectionSeq !== marked.dispatchConnectionSeq ||
+                lock.effect.dispatchInstanceId !== marked.dispatchInstanceId ||
+                lock.effect.spawnIncarnationId !== attempt.spawnIncarnationId
+              )
+                return;
+              await assertExactBoundWitness(tx, { effect: marked, attempt, launch });
+              const [row] = await tx
+                .update(taskEffects)
+                .set({
+                  attemptState: "claimed",
+                  dispatchedAt: null,
+                  dispatchConnectionSeq: null,
+                  dispatchInstanceId: null,
+                  updatedAt: dbNow(),
+                })
+                .where(and(eq(taskEffects.id, marked.id), eq(taskEffects.leaseToken, leaseToken)))
+                .returning();
+              return row;
+            });
+            if (!reset) return { outcome: "lost_lease" };
+            recordEffectSnapshot?.(reset);
+            settlementEffect = reset;
+          } else if (
             typeof error !== "object" ||
             error === null ||
             !isAgentLaunchSessionSnapshotChangedError(error)
@@ -2039,17 +2320,100 @@ export type RuntimeSpawnDispatchOutcome =
   | "stale"
   | "handed_off";
 
+/** A consumed witness and its lifecycle edge authorize exactly one incarnation change. */
+async function ownsFirstStartCredentialReissue(
+  db: AppDb,
+  effect: TaskEffectRow,
+  original: RuntimeSpawnAttempt,
+  replacement: RuntimeSpawnAttempt,
+): Promise<boolean> {
+  if (
+    original.firstStart !== true ||
+    original.credentialReissueRoot !== undefined ||
+    original.spawnIncarnationId === replacement.spawnIncarnationId ||
+    replacement.credentialReissueRoot !== original.commandId ||
+    replacement.restartBudget !== "charge"
+  )
+    return false;
+  const { requestId, transientRetries } = payloadSchema.parse(effect.payload);
+  if (
+    runtimeSpawnCommandId(requestId, transientRetries, original.spawnIncarnationId) !==
+    original.commandId
+  )
+    return false;
+
+  const failed = alias(events, "credential_reissue_failure");
+  const [proof] = await db
+    .select({ repoExpiries: spawnCredentialWitnesses.repoExpiries })
+    .from(spawnCredentialWitnesses)
+    .innerJoin(
+      agents,
+      and(
+        eq(agents.id, spawnCredentialWitnesses.agentId),
+        eq(agents.taskId, original.taskId),
+        eq(agents.runtimeId, original.runtimeId),
+        eq(agents.executionGeneration, original.executionGeneration),
+        eq(agents.turnIncarnationId, replacement.spawnIncarnationId),
+      ),
+    )
+    .innerJoin(
+      taskStates,
+      and(eq(taskStates.taskId, agents.taskId), eq(taskStates.cycle, original.originCycle)),
+    )
+    .innerJoin(
+      events,
+      and(
+        eq(events.lifecycleTaskId, agents.taskId),
+        eq(events.lifecycleAgentId, agents.id),
+        eq(events.eventType, "AgentLifecycleSpawnRequested"),
+        eq(events.source, "system"),
+        like(events.dedupeKey, "runtime-signal:%:credential-reissue"),
+        sql`${events.payload}->>'spawnIncarnationId' = ${replacement.spawnIncarnationId}`,
+      ),
+    )
+    .innerJoin(
+      failed,
+      and(
+        eq(failed.id, events.previousLifecycleEventId),
+        eq(failed.lifecycleTaskId, events.lifecycleTaskId),
+        eq(failed.lifecycleAgentId, events.lifecycleAgentId),
+        eq(failed.eventType, "AgentLifecycleSpawnFailed"),
+        sql`${failed.payload}->>'spawnIncarnationId' = ${original.spawnIncarnationId}`,
+      ),
+    )
+    .where(
+      and(
+        eq(spawnCredentialWitnesses.commandId, original.commandId),
+        eq(spawnCredentialWitnesses.rootCommandId, original.commandId),
+        eq(spawnCredentialWitnesses.kind, "start"),
+        eq(spawnCredentialWitnesses.effectId, original.effectId),
+        eq(spawnCredentialWitnesses.taskId, original.taskId),
+        eq(spawnCredentialWitnesses.agentId, original.agentId),
+        eq(spawnCredentialWitnesses.runtimeId, original.runtimeId),
+        eq(spawnCredentialWitnesses.generation, original.executionGeneration),
+        eq(spawnCredentialWitnesses.incarnation, original.spawnIncarnationId),
+        eq(spawnCredentialWitnesses.reissued, true),
+      ),
+    )
+    .limit(1);
+  return (
+    proof !== undefined &&
+    attributedCredentialExpired(proof.repoExpiries, replacement.credentialReissueRepo)
+  );
+}
+
 /**
  * Prove that the exact logical spawn remains durably owned after an inline
  * dispatch attempt. Pending work belongs to the recovery sweeper, a live lease
  * belongs to its current dispatcher (and is recoverable after expiry), and an
- * ambiguous attempt belongs to runtime-evidence settlement. A dead or
- * identity-changed row cannot support a successful first-start response.
+ * ambiguous attempt belongs to runtime-evidence settlement. A proven
+ * credential reissue hands off recovery and assignment delivery to its
+ * successor. A dead owner still reports its actual failure.
  */
 export async function assertRuntimeSpawnRecoveryOwnership(
   db: AppDb,
   attempt: RuntimeSpawnAttempt,
-): Promise<void> {
+): Promise<"exact" | "credential_reissue"> {
   const [effect] = await db
     .select()
     .from(taskEffects)
@@ -2066,10 +2430,6 @@ export async function assertRuntimeSpawnRecoveryOwnership(
     persisted.agentId !== attempt.agentId ||
     persisted.runtimeId !== attempt.runtimeId ||
     persisted.executionGeneration !== attempt.executionGeneration ||
-    persisted.spawnIncarnationId !== attempt.spawnIncarnationId ||
-    persisted.commandId !== attempt.commandId ||
-    persisted.credentialReissueRoot !== attempt.credentialReissueRoot ||
-    persisted.credentialReissueRepo !== attempt.credentialReissueRepo ||
     JSON.stringify(persisted.launch) !== JSON.stringify(attempt.launch) ||
     JSON.stringify(persisted.codeTargetLaunch) !== JSON.stringify(attempt.codeTargetLaunch) ||
     persisted.originCycle !== attempt.originCycle ||
@@ -2079,13 +2439,22 @@ export async function assertRuntimeSpawnRecoveryOwnership(
       JSON.stringify(attempt.firstStartLinkedRepos) ||
     persisted.firstStartParentBranch !== attempt.firstStartParentBranch ||
     persisted.firstStartExpectedParentSha !== attempt.firstStartExpectedParentSha ||
-    persisted.restartBudget !== attempt.restartBudget ||
     persisted.recoveryRequestId !== attempt.recoveryRequestId ||
+    JSON.stringify(persisted.goalStartWitness) !== JSON.stringify(attempt.goalStartWitness) ||
     JSON.stringify(persisted.continueInput) !== JSON.stringify(attempt.continueInput) ||
     JSON.stringify(persisted.effectiveLaunch) !== JSON.stringify(attempt.effectiveLaunch) ||
     persisted.schedulerClaimId !== attempt.schedulerClaimId ||
     JSON.stringify(persisted.schedulerClaim) !== JSON.stringify(attempt.schedulerClaim)
   ) {
+    throw new Error("Runtime spawn effect identity changed before ownership was established");
+  }
+  const exact =
+    persisted.spawnIncarnationId === attempt.spawnIncarnationId &&
+    persisted.commandId === attempt.commandId &&
+    persisted.credentialReissueRoot === attempt.credentialReissueRoot &&
+    persisted.credentialReissueRepo === attempt.credentialReissueRepo &&
+    persisted.restartBudget === attempt.restartBudget;
+  if (!exact && !(await ownsFirstStartCredentialReissue(db, effect, attempt, persisted))) {
     throw new Error("Runtime spawn effect identity changed before ownership was established");
   }
 
@@ -2106,6 +2475,7 @@ export async function assertRuntimeSpawnRecoveryOwnership(
       effect.lastError ?? "Runtime spawn effect became ambiguous before exact dispatch",
     );
   }
+  return exact ? "exact" : "credential_reissue";
 }
 
 /** Claim and dispatch one already-committed auto-resume effect by exact id. */
@@ -2131,7 +2501,8 @@ export async function dispatchArmedRuntimeSpawn(
   const leaseToken = claimed.leaseToken;
   const witness = createSendWitness();
   try {
-    if (await runtimeEffectExecutionPaused(db, claimed)) {
+    const fence = await recheckRuntimeSpawnBeforeDispatch(db, claimed);
+    if (fence.outcome === "paused") {
       const result = pausedRuntimeStartResult(claimed);
       if (result.outcome === "ambiguous") {
         const mutation = await markAmbiguous(db, { id: claimed.id, leaseToken }, result.detail);
@@ -2149,7 +2520,6 @@ export async function dispatchArmedRuntimeSpawn(
       return "retryable";
     }
 
-    const fence = await recheckEffectExecution(db, claimed);
     if (fence.outcome === "rejected") {
       const error = `runtime_spawn ${fence.field} fence rejected the armed effect`;
       if (attempt.recoveryRequestId !== undefined) {
