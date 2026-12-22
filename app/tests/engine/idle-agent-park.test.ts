@@ -687,15 +687,38 @@ describe("idle process rest stop identity", () => {
           sessionAuthority: sessionAuthority(s.runtimeId, `test:${s.runtimeId}`, 1),
         }),
       );
+    const clearTaskDueWork = () =>
+      db
+        .update(tasks)
+        .set({ conditionCheckDueAt: null, reviewNotifyDueAt: null })
+        .where(eq(tasks.id, s.taskId));
+    const taskDueWork = async () =>
+      (
+        await db
+          .select({
+            conditionCheckDueAt: tasks.conditionCheckDueAt,
+            reviewNotifyDueAt: tasks.reviewNotifyDueAt,
+          })
+          .from(tasks)
+          .where(eq(tasks.id, s.taskId))
+      )[0];
+    await clearTaskDueWork();
     await lateExit(crypto.randomUUID(), crypto.randomUUID(), 1);
+    expect(await taskDueWork()).toEqual({ conditionCheckDueAt: null, reviewNotifyDueAt: null });
     expect((await effects(s.taskId)).find((e) => e.id === oldStop)?.state).toBe("ambiguous");
     const signalId = crypto.randomUUID();
     await lateExit(signalId, old.turnIncarnationId, 2);
     const settled = (await effects(s.taskId)).find((e) => e.id === oldStop);
     expect(settled).toMatchObject({ state: "succeeded", ambiguousAt: null, ambiguityDetail: null });
+    expect(await taskDueWork()).toEqual({
+      conditionCheckDueAt: expect.any(Date),
+      reviewNotifyDueAt: expect.any(Date),
+    });
+    await clearTaskDueWork();
     await lateExit(signalId, old.turnIncarnationId, 2);
     await lateExit(crypto.randomUUID(), old.turnIncarnationId, 3);
     expect((await effects(s.taskId)).find((e) => e.id === oldStop)).toEqual(settled);
+    expect(await taskDueWork()).toEqual({ conditionCheckDueAt: null, reviewNotifyDueAt: null });
     expect(await row(old.id)).toMatchObject({
       turnIncarnationId: next.spawnIncarnationId,
       executionGeneration: old.executionGeneration,

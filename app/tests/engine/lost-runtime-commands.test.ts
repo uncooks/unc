@@ -209,6 +209,21 @@ async function commandFixture() {
 describe("recorded runtime stop exit backstop", () => {
   it("settles only the exact stop without another continuation", async () => {
     const s = await commandFixture();
+    const clearTaskDueWork = () =>
+      db
+        .update(tasks)
+        .set({ conditionCheckDueAt: null, reviewNotifyDueAt: null })
+        .where(eq(tasks.id, s.taskId));
+    const taskDueWork = async () =>
+      (
+        await db
+          .select({
+            conditionCheckDueAt: tasks.conditionCheckDueAt,
+            reviewNotifyDueAt: tasks.reviewNotifyDueAt,
+          })
+          .from(tasks)
+          .where(eq(tasks.id, s.taskId))
+      )[0];
     const [plain, ...untouched] = await Promise.all([
       s.insertCommand("runtime_stop"),
       s.insertCommand("runtime_stop", { spawnIncarnationId: crypto.randomUUID() }),
@@ -227,6 +242,9 @@ describe("recorded runtime stop exit backstop", () => {
       ),
       s.insertCommand("runtime_stop", { payload: { reason: "idle_ttl" } }),
     ]);
+    await clearTaskDueWork();
+    expect(await settleLostRuntimeCommands(db, { effectId: plain.id, limit: 1 })).toBe(0);
+    expect(await taskDueWork()).toEqual({ conditionCheckDueAt: null, reviewNotifyDueAt: null });
     const before = await agentRow(s.coordinator.id);
     await db.transaction((tx) =>
       appendAndProjectAgentLifecycle(tx, {
@@ -248,7 +266,12 @@ describe("recorded runtime stop exit backstop", () => {
         },
       }),
     );
+    expect(await taskDueWork()).toEqual({ conditionCheckDueAt: null, reviewNotifyDueAt: null });
     expect(await settleLostRuntimeCommands(db, { limit: 20 })).toBe(1);
+    expect(await taskDueWork()).toEqual({
+      conditionCheckDueAt: expect.any(Date),
+      reviewNotifyDueAt: expect.any(Date),
+    });
     expect(await effectRow(plain.id)).toMatchObject({
       state: "succeeded",
       attemptState: "acked",

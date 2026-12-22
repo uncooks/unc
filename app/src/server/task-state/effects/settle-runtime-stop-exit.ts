@@ -2,6 +2,7 @@ import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { agents, type events, taskEffects } from "@/server/db/schema";
 import { invalidationProgress } from "@/server/engine/agent-execution-repo";
 import { lockLifecycleTaskPrefix } from "@/server/lifecycle/owner-locks";
+import { armTaskDueWork } from "@/server/scheduler/due-work-producers";
 import { requestDispatch } from "@/server/scheduler/wakeups";
 import type { Tx } from "@/server/task-state/tx";
 import type { TaskEffectRow } from "./claim";
@@ -21,7 +22,11 @@ export async function rearmInvalidationStop(tx: Tx, effect: TaskEffectRow) {
 }
 
 /** Caller holds the task, task state and agent; the effect is read under lock. */
-export async function settleLockedStopFromExit(tx: Tx, effect: TaskEffectRow, exitId?: string) {
+export async function settleLockedStopFromExit(
+  tx: Tx,
+  effect: TaskEffectRow,
+  exitId?: string,
+): Promise<"settled" | "stamped" | false> {
   if (
     effect.effectKind !== "runtime_stop" ||
     effect.attemptState !== "dispatched" ||
@@ -55,8 +60,10 @@ export async function settleLockedStopFromExit(tx: Tx, effect: TaskEffectRow, ex
       });
       if (!pending) return false;
     } else {
-      // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Runtime receipt locks the task, agent and exact effect; progress does not change task presentation.
+      // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Journal proof stamps only continuation progress under the task, agent and effect locks.
       await tx.update(taskEffects).set({ result }).where(eq(taskEffects.id, effect.id));
+      await requestDispatch(tx, effect.runtimeId);
+      return "stamped";
     }
   } else {
     // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Journal proof consumes only the exact stop under the task, agent and effect locks.
@@ -69,7 +76,7 @@ export async function settleLockedStopFromExit(tx: Tx, effect: TaskEffectRow, ex
       .where(eq(taskEffects.id, effect.id));
   }
   await requestDispatch(tx, effect.runtimeId);
-  return true;
+  return "settled";
 }
 
 /** Consume the recorded journal fact inside its runtime receipt transaction. */
@@ -111,5 +118,9 @@ export async function settleRuntimeStopsFromExit(
     )
     .orderBy(asc(taskEffects.id))
     .for("update");
-  for (const effect of effects) await settleLockedStopFromExit(tx, effect, event.id);
+  let settled = false;
+  for (const effect of effects) {
+    if ((await settleLockedStopFromExit(tx, effect, event.id)) === "settled") settled = true;
+  }
+  if (settled) await armTaskDueWork(tx, event.taskId, { skipIfArmed: true });
 }
