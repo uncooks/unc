@@ -636,7 +636,8 @@ describePostgres("product SQL budgets", () => {
     expect(sqlCounts(teardown.queries)).toMatchObject({
       // Exact Exited pause-owner prefix, fresh terminal-owner settlement and repair rechecks.
       // The ordinary exit's loss decision reads are in the same receipt transaction.
-      statements: 124 + extra,
+      // Lazy-only publication does not issue the task due-work lock/update pair.
+      statements: 122 + extra,
       transactions: 10,
       rollbacks: 0,
     });
@@ -2851,7 +2852,8 @@ describePostgres("product SQL budgets", () => {
         // The close retires the task's ambiguous runtime inputs: +1 statement.
         // Direct Accept binds under the exact task lock and projects the round per discovery.
         // Pinned request retirement reuses the close lock and stamps settlement in the UPDATE.
-        statements: 1161,
+        // Four lazy-only publications skip their due-work lock/update pairs.
+        statements: 1153,
         transactions: 97,
         savepoints: 19,
         releases: 19,
@@ -2901,7 +2903,8 @@ describePostgres("product SQL budgets", () => {
         // Exact prior-exit, retirement-witness and pass-capture reads: +3 in teardown.
         // The close retires the task's ambiguous runtime inputs: +1 statement.
         // Direct Accept binds under its exact task lock in either stop order.
-        statements: order === "ack-first" ? 1161 : 1165,
+        // Lazy-only publications omit four due-work pairs for ACK-first and three for exit-first.
+        statements: order === "ack-first" ? 1153 : 1159,
         transactions: 97,
         savepoints: 19,
         releases: 19,
@@ -3002,7 +3005,8 @@ describePostgres("product SQL budgets", () => {
         const cold = run === "cold";
         expect(sqlCounts(due.queries, due.checkouts)).toMatchObject({
           // Direct cancellation retires the round's unleased obsolete-repair demand.
-          statements: merging ? 539 : 328,
+          // Merge settlement publishes a lazy slice without arming due work.
+          statements: merging ? 537 : 328,
           transactions: merging ? 56 : 39,
           checkouts: merging ? 130 : 101,
           savepoints: merging ? 5 : 4,
@@ -3130,7 +3134,8 @@ describePostgres("product SQL budgets", () => {
           // The close retires the task's ambiguous runtime inputs: +1 statement.
           // The merge's memory graph refresh scans the project for short chunks
           // in its own statement: +1 statement and checkout.
-          statements: merging ? (cold ? 1341 : 1334) : cold ? 874 : 867,
+          // Lazy-only publications omit four due-work pairs for merge and two for plain accept.
+          statements: merging ? (cold ? 1333 : 1326) : cold ? 870 : 863,
           transactions: merging ? (cold ? 110 : 109) : cold ? 74 : 73,
           checkouts: merging ? (cold ? 336 : 334) : cold ? 244 : 242,
           savepoints: merging ? 12 : 11,
