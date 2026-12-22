@@ -600,6 +600,76 @@ async function setConnectionDefaultProject(...args: Parameters<typeof setDefault
   return setDefaultProject(...args);
 }
 
+async function expectUnstartedOutboxReleases(id: string, staged: boolean) {
+  const dispatch = staged
+    ? createStagedForgeOutboxDispatchJob(db)
+    : createIntegrationOutboxDispatchJob(db);
+  const scope = eq(integrationOutbox.id, id);
+  const first = required((await dispatch.claim(db, { limit: 1 }))[0]);
+  expect(first.id).toBe(id);
+  const release = required(dispatch.release?.(first)[0]);
+  const notBefore = new Date(Date.now() + 60_000);
+  await db
+    .update(integrationOutbox)
+    .set({ claimExpiresAt: new Date(0), dueAt: notBefore })
+    .where(scope);
+  if (staged) {
+    await db.update(integrationOutbox).set({ status: "unconfirmed", dueAt: null }).where(scope);
+    const ambiguous = await row(id);
+    expect(ambiguous.claimToken).toBe(first.claimToken);
+    await db.transaction(release);
+    expect(await row(id)).toEqual(ambiguous);
+    await db.update(integrationOutbox).set({ status: "pending", dueAt: notBefore }).where(scope);
+  }
+  await db.transaction(release);
+  expect(await row(id)).toMatchObject({
+    dueAt: notBefore,
+    claimToken: null,
+    claimExpiresAt: null,
+    attempts: first.attempts,
+  });
+  const second = required((await dispatch.claim(db, { limit: 1, now: notBefore }))[0]);
+  expect(second.claimToken).not.toBe(first.claimToken);
+  const replacement = await row(id);
+  await db.transaction(release);
+  expect(await row(id)).toEqual(replacement);
+
+  await db
+    .update(integrationOutbox)
+    .set({
+      status: "unconfirmed",
+      claimToken: null,
+      claimExpiresAt: null,
+      reconcileDueAt: new Date(0),
+      reconcileAttempts: 2,
+    })
+    .where(scope);
+  const reconcile = staged
+    ? createStagedForgeOutboxReconcileJob(db, id)
+    : createIntegrationOutboxReconcileJob(db, id);
+  const initialReconcile = required((await reconcile.claim(db, { limit: 1 }))[0]);
+  expect(initialReconcile.reconcileAttempts).toBe(3);
+  const releaseReconcile = required(reconcile.release?.(initialReconcile)[0]);
+  await db
+    .update(integrationOutbox)
+    .set({ reconcileClaimExpiresAt: new Date(0) })
+    .where(scope);
+  await db.transaction(releaseReconcile);
+  const released = await row(id);
+  expect(released.reconcileDueAt).toBeInstanceOf(Date);
+  expect(released).toMatchObject({
+    status: "unconfirmed",
+    reconcileClaimToken: null,
+    reconcileClaimExpiresAt: null,
+    reconcileAttempts: 2,
+  });
+  const nextReconcile = required((await reconcile.claim(db, { limit: 1 }))[0]);
+  expect(nextReconcile.reconcileClaimToken).not.toBe(initialReconcile.reconcileClaimToken);
+  const reconcileReplacement = await row(id);
+  await db.transaction(releaseReconcile);
+  expect(await row(id)).toEqual(reconcileReplacement);
+}
+
 describe("transactional integration outbox", () => {
   it("claims reconciliation for one explicit operation without leasing another due operation", async () => {
     const first = await post("first scoped post");
@@ -620,6 +690,10 @@ describe("transactional integration outbox", () => {
 
   beforeEach(() => setupOutboundFixture());
   afterEach(cleanupOutboundFixture);
+  it("returns expired outbox dispatch and reconcile leases without charging an attempt", async () => {
+    await expectUnstartedOutboxReleases((await post()).id, false);
+  });
+
   it("enqueues without I/O, idempotently, and rolls back with its caller", async () => {
     const first = await post("first", "same");
     expect((await post("second", "same")).id).toBe(first.id);
@@ -5281,6 +5355,11 @@ describe("forge receipt-bearing outbound handlers", () => {
       });
     });
   }
+
+  it("returns staged dispatch and reconcile leases but leaves a staged unconfirmed send alone", async () => {
+    await exactWorkerFixture();
+    await expectUnstartedOutboxReleases((await queueReply()).id, true);
+  });
 
   async function stagedDispatch(now?: Date) {
     const job = createStagedForgeOutboxDispatchJob(db);

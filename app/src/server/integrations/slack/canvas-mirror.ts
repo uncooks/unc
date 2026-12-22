@@ -1,3 +1,5 @@
+import type { DueWorkClaimOptions } from "@/server/scheduler/due-work";
+import { asError } from "@/server/tracing";
 import {
   withSlackExternalClient,
   settleReleasedSlackBlock,
@@ -71,7 +73,7 @@ import {
   allocateSystemOp,
   attachBindingEntity,
   claimBindingWork,
-  claimDueBindingWork,
+  claimDueBindingWorkWithDocument,
   bindingWorkCandidatesQuery,
   leaseBindingWorkCandidateQuery,
   confirmSystemOp,
@@ -6144,27 +6146,31 @@ export function leaseCanvasBindingWorkCandidateQuery(db: AppDb, id: string) {
 
 export async function claimCanvasBindingWork(
   db: AppDb,
-  options: { limit: number; now?: Date },
+  options: DueWorkClaimOptions,
+  signal?: AbortSignal,
 ): Promise<BindingWorkRow[]> {
   const rows: BindingWorkRow[] = [];
   const handledDocuments: string[] = [];
-  while (rows.length < options.limit) {
-    const work = await claimDueBindingWork(
-      db,
-      canvasBindingWorkClaimInput(
-        options.now ?? new Date(),
-        rows.map((row) => row.id),
-        handledDocuments,
-      ),
-    );
-    if (!work) break;
-    rows.push(work);
-    const [owner] = await db
-      .select({ documentId: documentBindings.documentId })
-      .from(documentBindings)
-      .where(eq(documentBindings.id, work.bindingId))
-      .limit(1);
-    if (owner?.documentId) handledDocuments.push(owner.documentId);
+  try {
+    while (rows.length < options.limit) {
+      signal?.throwIfAborted();
+      const claim = await claimDueBindingWorkWithDocument(
+        db,
+        canvasBindingWorkClaimInput(
+          options.now ?? new Date(),
+          rows.map((row) => row.id),
+          handledDocuments,
+        ),
+      );
+      if (!claim) break;
+      rows.push(claim.work);
+      if (claim.documentId) handledDocuments.push(claim.documentId);
+    }
+  } catch (error) {
+    if (rows.length === 0) throw error;
+    const failure = asError(error);
+    if (options.onPartialError) options.onPartialError(failure);
+    else console.error("[due-work] slack-canvas-binding-work:", failure);
   }
   return rows;
 }
