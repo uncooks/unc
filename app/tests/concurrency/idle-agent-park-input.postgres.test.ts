@@ -1168,6 +1168,92 @@ describePostgres("idle process park and input commit-order fences", () => {
     },
   );
 
+  it.each(["exit_first", "park_first"] as const)(
+    "settles the old ambiguous stop without affecting a new park, %s",
+    async (order) => {
+      const s = await seed();
+      const oldPark = await park(s);
+      vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+        await runSendBoundary(args, () => {
+          wire(args[1]);
+        });
+        throw new CommandAckLostError({
+          runtimeId: args[0],
+          commandId: args[4] ?? "test",
+          commandType: "StopAgent",
+          dispatchedAt: new Date(),
+          message: "lost stop ACK",
+        });
+      });
+      await runEffectSweep(parker.db, { effectIds: oldPark.effectIds });
+      const oldId = oldPark.effectIds[0];
+      expect((await effectRows(s)).find((effect) => effect.id === oldId)?.state).toBe("ambiguous");
+
+      const replacement = crypto.randomUUID();
+      await actor.db
+        .update(agents)
+        .set({
+          executionGeneration: 1,
+          turnIncarnationId: replacement,
+          runtimeObservedSpawnIncarnationId: replacement,
+          pid: 999,
+          intentionalStopAt: null,
+          stopReason: null,
+        })
+        .where(eq(agents.id, s.id));
+      const inputs = await inputRows(s);
+      const gate = await holdTask(s);
+      let exiting: ReturnType<typeof signal> | undefined;
+      let parking: ReturnType<typeof park> | undefined;
+      const startExit = async () => {
+        exiting = signal(s, "exit", undefined, true);
+        void Promise.allSettled([exiting]);
+        expect(await env.waitUntilBlocked(actor, { operation: exiting })).not.toHaveLength(0);
+      };
+      const startPark = async () => {
+        parking = park(s);
+        void Promise.allSettled([parking]);
+        expect(await env.waitUntilBlocked(parker, { operation: parking })).not.toHaveLength(0);
+      };
+      try {
+        if (order === "exit_first") {
+          await startExit();
+          await startPark();
+        } else {
+          await startPark();
+          await startExit();
+        }
+        await env.waitUntilBlockedBy([actor, parker], holder);
+      } finally {
+        gate.release();
+        await Promise.allSettled([gate.done, exiting, parking]);
+      }
+      await exiting;
+      const newPark = await parking;
+      expect(newPark?.parkedAgentIds).toEqual([s.id]);
+      expect(newPark?.effectIds).toHaveLength(1);
+      expect(await row(s.id)).toMatchObject({
+        executionGeneration: 1,
+        turnIncarnationId: replacement,
+        pid: 999,
+        state: "idle",
+        stopReason: "idle_ttl",
+      });
+      expect(await inputRows(s)).toEqual(inputs);
+      expect((await effectRows(s)).find((effect) => effect.id === oldId)).toMatchObject({
+        state: "succeeded",
+        last_error: null,
+      });
+      await runEffectSweep(parker.db, { effectIds: newPark?.effectIds });
+      expect(commands("StopAgent")).toHaveLength(2);
+      expect(commands("StopAgent")[1]).toMatchObject({
+        expectedExecutionGeneration: 1,
+        expectedSpawnIncarnationId: replacement,
+      });
+      expect(commands("SpawnAgent")).toEqual([]);
+    },
+  );
+
   it("stop dispatched then Working consumes input then exit: one free resume nudge without replay", async () => {
     const s = await seed();
     await deliver(s, "already consumed assignment");
