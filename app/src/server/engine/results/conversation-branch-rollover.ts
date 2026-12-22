@@ -48,6 +48,7 @@ import { conversationBranchRolloverPayloadSchema } from "./conversation-branch-r
 import type { TaskEffectRow } from "@/server/task-state/effects/claim";
 import type { EffectHandlerResult } from "@/server/task-state/effects/routing";
 import { allocateAgentBranchNames } from "@/server/engine/branch-names";
+import { armManualAgentReplacement } from "@/server/engine/manual-agent-replacement";
 
 // Matches the runtime's bounded SpawnAgent startup window.
 export const CONVERSATION_REPLACEMENT_TIMEOUT_MS = 5 * 60_000;
@@ -614,8 +615,6 @@ export async function handleConversationBranchRollover(
               if (agent.stopReason?.startsWith("manual_replacement:")) return;
               // Time does not prove absence. The exact retirement barrier owns
               // recovery before a new incarnation may start on this fresh branch.
-              const { armManualAgentReplacement } =
-                await import("@/server/engine/manual-agent-replacement");
               await armManualAgentReplacement(
                 db,
                 ownerTx,

@@ -7,6 +7,7 @@ import { deferPublication } from "@/server/task-state/effects/deferred-dispatch"
 import type { Tx } from "@/server/task-state/tx";
 import { effectiveGitRepoUrl, repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
 import { canonicalVerifiedForgeOrigin } from "./verified-repository-owner";
+import { publishProjectChanged } from "@/server/engine/user-signals";
 
 interface Route {
   gitProvider: GitProvider;
@@ -153,7 +154,6 @@ export async function recordRepositoryObservationsInTransaction(
   // Refresh only after the conflict revisions are visible to readers.
   for (const projectId of new Set(conflicts.map((row) => row.projectId))) {
     deferPublication("repository conflict " + projectId, async (db) => {
-      const { publishProjectChanged } = await import("@/server/engine/user-signals");
       await publishProjectChanged(db, projectId, true);
     });
   }

@@ -34,6 +34,8 @@ import {
 } from "./agent-execution-repo";
 import { hasPossibleWorkspace } from "./worktree-cleanup";
 import type { Claim } from "./remote-deletion";
+import { preserveRetiredOriginals } from "../integrations/routing/mutation-origin";
+import { drainMachine, machineSettled } from "../integrations/forge/machine-deletion";
 
 async function linkedOwners(tx: Tx, ids: string[]) {
   if (!ids.length) return [];
@@ -315,11 +317,9 @@ async function cancelInputs(tx: Tx, ids: string[]) {
 export async function claimRepositoryWork(tx: Tx, claim: Claim) {
   const ids = await projectsForDeletion(tx, claim);
   if (claim.target.kind === "project") {
-    const { preserveRetiredOriginals } = await import("../integrations/routing/mutation-origin");
     await preserveRetiredOriginals(tx, claim.target.accountId, claim.target.projectId);
   }
   await cancelInputs(tx, ids);
-  const { drainMachine } = await import("../integrations/forge/machine-deletion");
   await drainMachine(tx, claim.target.accountId, ids);
   await cancelIntake(tx, claim);
   return linkedOwners(tx, ids);
@@ -355,7 +355,6 @@ export async function repositoryWorkSettled(tx: Tx, { target }: Claim) {
   where d.account_id=${target.accountId} and i.provider in ('github','gitlab') and d.status<>'settled'
   and ${target.kind === "account" ? sql`true` : sql`(coalesce(d.destination_project_id,i.access_target#>>'{frozen,routing,owner,projectId}',d.create_project_id)=${target.projectId} or i.access_target#>>'{frozen,authority,anchor,projectId}'=${target.projectId})`} limit 1`);
   if (unsupported.rows.length) return false;
-  const { machineSettled } = await import("../integrations/forge/machine-deletion");
   if (!(await machineSettled(tx, target.accountId, ids))) return false;
   if (target.kind === "project") {
     await tx.execute(

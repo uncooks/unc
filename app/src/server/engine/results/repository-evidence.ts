@@ -14,6 +14,7 @@ import { isRuntimeAbsentError } from "@/server/git/runtime-required";
 import { inspectGitMergeCommand } from "@/server/runtime/commands";
 import { gitMergeLineageResultSchema } from "@/server/runtime/protocol";
 import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";
+import { preserveEffectExternalFailure } from "@/server/task-state/effects/external";
 
 export const PROVIDER_STATUS_UNAVAILABLE = "provider_status_unavailable";
 export const REPOSITORY_EVIDENCE_UNAVAILABLE = "repository_evidence_unavailable";
@@ -106,8 +107,6 @@ async function repositoryEvidenceBoundary<T>(
       forgeDetail: error instanceof GitProviderError ? forgeFailureDetail(error) : undefined,
     });
     if (error instanceof Error) {
-      const { preserveEffectExternalFailure } =
-        await import("@/server/task-state/effects/external");
       await preserveEffectExternalFailure(
         error,
         wrapped,

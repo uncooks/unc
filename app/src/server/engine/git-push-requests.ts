@@ -204,6 +204,7 @@ import { insertChatFailureEvent } from "@/server/engine/chat-failure-events";
 import { externalFailureFromError } from "@/server/external-failure";
 import { ExternalAdmissionSupersededError } from "@/server/external-failure/types";
 import { EffectLeaseLostError } from "@/server/task-state/effects/handler-fence";
+import { admitEvidence, retirePinnedRequests } from "@/server/integrations/forge/ci-demand";
 export type GitPushRequestRow = typeof gitPushRequests.$inferSelect;
 export function pinnedFence(row: Pick<GitPushRequestRow, "credentialFence">) {
   const f = row.credentialFence;
@@ -2931,8 +2932,6 @@ export async function settleGitPush(
           currentTask?.remoteId &&
           (currentPinned || currentSsh)
         ) {
-          const { admitEvidence, retirePinnedRequests } =
-            await import("@/server/integrations/forge/ci-demand");
           await admitEvidence(ownerTx, {
             taskId: terminal.taskId,
             pushId: terminal.id,

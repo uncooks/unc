@@ -83,6 +83,7 @@ import {
   staticStartPatCandidate,
   withStartPatFence,
   type RemoteAnchor,
+  originalReplySelection,
 } from "./remote-connection";
 import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
 import { accountKeys } from "@/server/db/schema";
@@ -153,6 +154,11 @@ import {
   type providerOpErrorSchema,
 } from "@/server/runtime/protocol";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
+import { checkDeletionReplyFrame } from "@/server/integrations/forge/deletion-replies";
+import { checkReplyFrame } from "@/server/integrations/forge/reply-fence";
+import { assertConfidentialForgeChannel } from "@/server/integrations/forge/channel-read-authority";
+import { releasePinnedAttempt } from "@/server/engine/results/pr-operation-ledger";
+import { assertSelectedBaseProvisionRecipe } from "@/server/task-state/goal-base-provision-intent";
 
 /** Budget of one GitHub branch-policy evidence read, inventory included. */
 export const BRANCH_POLICY_EVIDENCE_BUDGET_MS = 8_000;
@@ -2090,11 +2096,8 @@ const remoteDispatchPolicy = defineDispatchPolicy(
               )
                 throw new CoverageChangedError();
               if (deletion) {
-                const { checkDeletionReplyFrame } =
-                  await import("@/server/integrations/forge/deletion-replies");
                 await checkDeletionReplyFrame(tx, anchor, op, lease.owner, deletion, callBudgetMs);
               } else {
-                const { checkReplyFrame } = await import("@/server/integrations/forge/reply-fence");
                 await checkReplyFrame(
                   tx,
                   anchor,
@@ -2134,9 +2137,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
               );
             if (setupActor?.branchEdit)
               await lockBranchTarget(tx, anchor, setupActor.branchEdit.version, true);
-            const selection = deletion
-              ? await (await import("./remote-connection")).originalReplySelection(tx, anchor)
-              : null;
+            const selection = deletion ? await originalReplySelection(tx, anchor) : null;
             const now =
               selection?.nowMs ??
               (finishStaticPat
@@ -2191,8 +2192,6 @@ const remoteDispatchPolicy = defineDispatchPolicy(
             }
             if (scoped) await checkRetainedAccess(tx, [anchor]);
             if (confidentialChannel) {
-              const { assertConfidentialForgeChannel } =
-                await import("@/server/integrations/forge/channel-read-authority");
               await assertConfidentialForgeChannel(tx, anchor, confidentialChannel);
             }
             if (setupActor?.branchEdit && now >= setupActor.branchEdit.deadline)
@@ -2214,7 +2213,6 @@ const remoteDispatchPolicy = defineDispatchPolicy(
 );
 
 async function releasePossible(db: AppDb, id: string) {
-  const { releasePinnedAttempt } = await import("@/server/engine/results/pr-operation-ledger");
   await db.transaction((tx) => releasePinnedAttempt(tx, id, "possible"));
 }
 
@@ -2379,8 +2377,6 @@ const remoteProvisionDispatchPolicy = defineDispatchPolicy(
     )
       throw new CoverageChangedError();
     const effectId = lease.owner.id;
-    const { assertSelectedBaseProvisionRecipe } =
-      await import("@/server/task-state/goal-base-provision-intent");
     return withUnsentDispatchContentionRetry(
       "base branch provision dispatch",
       (send) =>

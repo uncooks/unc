@@ -47,6 +47,9 @@ import {
   type PatProof,
   type PatVerificationFailure,
 } from "./pat-verification";
+import { bumpCredentialEpoch, clearExternalFailureCauses } from "@/server/external-failure/cause";
+import { withDbRetry } from "@/server/db/retry";
+import { integrationAccessChanged } from "@/server/integrations/forge/machine-access";
 
 interface PatActor {
   accountId: string;
@@ -428,8 +431,6 @@ export async function replaceVerifiedPatSlot(
   token: SealedSecretInput,
 ) {
   const slot = await writePatToken(tx, accountId, integrationId, token);
-  const { bumpCredentialEpoch, clearExternalFailureCauses } =
-    await import("@/server/external-failure/cause");
   const credentialKey = "pat:" + slot.id;
   await bumpCredentialEpoch(tx, accountId, credentialKey);
   await clearExternalFailureCauses(tx, { accountId, credentialKey }, "credential_replaced");
@@ -829,10 +830,7 @@ async function verifyStoredPat(db: AppDb, input: StoredPatInput, change: StoredC
       });
       return null;
     });
-  const failure =
-    change.kind === "replace"
-      ? await (await import("@/server/db/retry")).withDbRetry(save)
-      : await save();
+  const failure = change.kind === "replace" ? await withDbRetry(save) : await save();
   if (failure) throw refused(failure);
   return { integrationId: target.integrationId };
 }
@@ -912,8 +910,6 @@ export async function removeGitPat(db: AppDb, input: StoredPatInput) {
     await tx.delete(integrations).where(integrationOwner(accountId, integrationId));
     // The change cursor cannot resolve a deleted PAT slot from the integration ID.
     if (slot) {
-      const { integrationAccessChanged } =
-        await import("@/server/integrations/forge/machine-access");
       await integrationAccessChanged(tx, accountId, [integrationId], slot.id);
     }
     await emitIntegrationChange(tx, {

@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { agents, forgeSelfOperations } from "@/server/db/schema";
+import { agents, forgeSelfOperations, artifacts } from "@/server/db/schema";
 import { linkedRequestNumber } from "./linked-request";
 import { pinnedKey } from "./pinned-pr-key";
 import { repositoryLineageProbeOrigin } from "./repository-lineage-probe";
@@ -413,7 +413,6 @@ async function checkArchiveRequest(db: AppDb | Tx, receipt: Receipt, pin: Pinned
   if (!task || task.remoteId !== pin.remoteId || task.projectId !== receipt.projectId)
     throw new PinnedArchivePendingError("Task request changed");
   if (pin.poll?.artifactId) {
-    const { artifacts } = await import("@/server/db/schema");
     const [artifact] = await db
       .select()
       .from(artifacts)

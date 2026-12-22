@@ -26,6 +26,16 @@ import {
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
 import type { TaskEffectRow } from "@/server/task-state/effects/claim";
+import { readProviderMergeIngress } from "@/server/engine/results/provider-merge-checkpoint";
+import {
+  resultBindingRepairOriginKey,
+  candidatePublications,
+} from "@/server/engine/results/provider-merge-reconciliation";
+import { repositoryLineageProbeOrigin } from "@/server/engine/results/repository-lineage-probe";
+import {
+  newerCompleteReconcile,
+  pinnedReconcileFailureBase,
+} from "@/server/task-state/effects/commit-artifact-reconcile";
 
 type ForgeStage = Exclude<ChatFailureNotice["stage"], "push_pr" | "goal_push_start">;
 
@@ -81,8 +91,6 @@ async function readReceiptOwner(tx: AppDbOrTx, effect: TaskEffectRow) {
   const pending = await readPendingReceipt(tx, effect.taskId, payload.receiptId);
   if (pending?.receipt.ingressLifecycleSubjectKind !== "task") return null;
   const { receipt } = pending;
-  const { readProviderMergeIngress } =
-    await import("@/server/engine/results/provider-merge-checkpoint");
   if (receipt.eventKind === "pull_request_merged" && !(await readProviderMergeIngress(tx, receipt)))
     return null;
   if (payload.mode === "receipt") {
@@ -93,8 +101,6 @@ async function readReceiptOwner(tx: AppDbOrTx, effect: TaskEffectRow) {
       return null;
     return { taskId: effect.taskId, agentId: null };
   }
-  const { resultBindingRepairOriginKey } =
-    await import("@/server/engine/results/provider-merge-reconciliation");
   if (effect.originKey !== resultBindingRepairOriginKey(receipt.id)) return null;
   const [owner] = await tx
     .select({ agentId: resultAttempts.coordinatorAgentId })
@@ -219,8 +225,6 @@ export const forgeChatFailureOwner: ChatFailureStageOwner = async (tx, effect, n
       const { data: payload } =
         EFFECT_INTENT_SPECS.repository_lineage_probe.payloadSchema.safeParse(effect.payload);
       if (!payload) return null;
-      const { repositoryLineageProbeOrigin } =
-        await import("@/server/engine/results/repository-lineage-probe");
       if (
         effect.originKey !==
           repositoryLineageProbeOrigin(
@@ -254,8 +258,6 @@ export const forgeChatFailureOwner: ChatFailureStageOwner = async (tx, effect, n
         )
         .limit(1);
       if (!parent || !(await readReceiptOwner(tx, parent))) return null;
-      const { candidatePublications } =
-        await import("@/server/engine/results/provider-merge-reconciliation");
       const candidates = await candidatePublications(tx, receipt);
       if (
         candidates.length < 2 ||
@@ -296,8 +298,6 @@ export const forgeChatFailureOwner: ChatFailureStageOwner = async (tx, effect, n
         )
         .limit(1);
       if (!owner) return null;
-      const { newerCompleteReconcile, pinnedReconcileFailureBase } =
-        await import("@/server/task-state/effects/commit-artifact-reconcile");
       const currentBase = await pinnedReconcileFailureBase(tx, owner.task, payload);
       if (currentBase === null) return null;
       if (

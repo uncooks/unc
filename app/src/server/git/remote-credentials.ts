@@ -88,6 +88,8 @@ import {
   type PreparedRemoteHookAdmin,
   type RemoteHookCredentialWitness,
 } from "./remote-hook-contracts";
+import { checkDeletionReplyFrame } from "@/server/integrations/forge/deletion-replies";
+import { repairRepositoryRollovers } from "../engine/results/conversation-branch-rollover";
 
 export function remoteHookWitness(anchor: RemoteAnchor) {
   if (!anchor.slot || anchor.kind === "github_app" || anchor.purpose !== "webhook_admin")
@@ -266,8 +268,6 @@ function provider(
               deletionOwned: true,
               nonWaiting: true,
             });
-            const { checkDeletionReplyFrame } =
-              await import("@/server/integrations/forge/deletion-replies");
             await checkDeletionReplyFrame(tx, anchor, null, lease.owner, deletion, 1);
             send();
           })
@@ -1291,8 +1291,6 @@ async function reverify(
       .update(projectGitRemotes)
       .set({ repositoryConflictRevision: null })
       .where(and(ownership, eq(projectGitRemotes.repositoryConflictRevision, revision)));
-    const { repairRepositoryRollovers } =
-      await import("../engine/results/conversation-branch-rollover");
     await repairRepositoryRollovers(db, tx, { remoteId });
   });
 }

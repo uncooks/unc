@@ -18,6 +18,7 @@ import {
   hasExternalWorkHook,
   isRetiredExternalWorkKind,
 } from "./registry";
+import { protectPinnedLink } from "@/server/integrations/forge/ci-pinned-links";
 
 // Handle durable rows and conditionally retained ones whose admission may
 // omit the link's task ID even when the owner has a task.
@@ -62,7 +63,6 @@ export async function expireBlockedExternalWork(
       .where(eq(causes.id, causeId))
       .for("update", { skipLocked: true });
     if (!cause || cause.accountId !== sample.accountId || !(await guards.lock())) return false;
-    const { protectPinnedLink } = await import("@/server/integrations/forge/ci-pinned-links");
     return !(await protectPinnedLink(tx, workId, cause)) && guards.delete();
   }
   // Other leaf work expires independently: taskless routing deliveries follow

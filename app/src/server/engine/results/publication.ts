@@ -147,6 +147,7 @@ import {
   hasCoordinatorCommitEvidence,
 } from "./coordinator-commit-evidence";
 import { withResultNoticeBatch } from "@/server/integrations/outbound/result-notices";
+import { admitEvidence, retirePinnedRequests } from "@/server/integrations/forge/ci-demand";
 
 const RESULT_PUSH_LEASE_SECONDS = 150;
 type ResultPublishPayload = ReturnType<
@@ -964,8 +965,6 @@ async function settlePublicationSuccess(
       });
       if (completed.outcome === "lost_lease") throw new PublicationLeaseLostError();
       {
-        const { admitEvidence, retirePinnedRequests } =
-          await import("@/server/integrations/forge/ci-demand");
         await retirePinnedRequests(tx, payload.taskId);
         if (
           !(await admitEvidence(tx, {
@@ -1729,7 +1728,7 @@ async function exactDesignation(
       pub.providerPullRequestNumber ===
       (await linkedRequestNumber(db, task, { ...repo, provider: repo.gitProvider }))
     );
-  const { forgeSelfOperations: op } = await import("@/server/db/schema");
+  const op = forgeSelfOperations;
   const [operation] = await db
     .select({ id: op.id })
     .from(op)

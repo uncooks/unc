@@ -92,6 +92,7 @@ import {
   type RecordedResultDocumentRepair,
 } from "./document-repair";
 import { associateWireframeReferencesInTransaction } from "@/server/engine/wireframe-ref-ingress";
+import { admitEvidence, retirePinnedRequests } from "@/server/integrations/forge/ci-demand";
 
 export interface CommitResultSubmissionInput {
   taskId: string;
@@ -997,8 +998,6 @@ export async function commitResultSubmission(
                     .where(eq(tasks.id, input.taskId));
                 }
                 if (repository && task.remoteId) {
-                  const { admitEvidence, retirePinnedRequests } =
-                    await import("@/server/integrations/forge/ci-demand");
                   await retirePinnedRequests(rawTx, input.taskId);
                   await admitEvidence(rawTx, {
                     taskId: input.taskId,

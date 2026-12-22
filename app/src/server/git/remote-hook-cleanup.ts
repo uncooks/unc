@@ -59,6 +59,9 @@ import {
   settleRemoteHookFailure,
 } from "./remote-hook-failure";
 import { isRuntimeAbsentError } from "./runtime-required";
+import { armRemoteHookReconcile } from "./remote-hook-jobs";
+import { remoteHookWitness } from "./remote-credentials";
+import { publishProjectChanged } from "@/server/engine/user-signals";
 
 export type RemoteHookCleanupRow = typeof cleanups.$inferSelect;
 type Remote = typeof remotes.$inferSelect;
@@ -1465,7 +1468,6 @@ export function createRemoteHookCleanup(deps: {
             (!current.installedGeneration || cleared) &&
             (current.provider !== "github" || !(await remoteHasAppDelivery(tx, ref)))
           ) {
-            const { armRemoteHookReconcile } = await import("./remote-hook-jobs");
             await armRemoteHookReconcile(tx, ref);
           }
         }
@@ -1828,7 +1830,6 @@ export async function recoverHookAttempt(tx: Tx, remote: Remote, attemptId?: str
     await retireAttempt(tx, ref, attempt);
     if (remote.state === "attached") {
       // A new generation survives completion of the pass retiring the reservation.
-      const { armRemoteHookReconcile } = await import("./remote-hook-jobs");
       await armRemoteHookReconcile(tx, ref);
     }
     return "unsent" as const;
@@ -1841,7 +1842,6 @@ export async function recoverHookAttempt(tx: Tx, remote: Remote, attemptId?: str
     remote.projectId,
     false,
   );
-  const { remoteHookWitness } = await import("./remote-credentials");
   const witness = selection && remoteHookWitness(selection.anchor);
   if (!isDeepStrictEqual(witness, frozen.credentialWitness)) return false;
   await recordRemoteHookCleanupTarget(tx, frozen);
@@ -1933,7 +1933,6 @@ export async function recoverHookJournals(db: AppDb, limit: number) {
         return recoverHookAttempt(tx, owner.remote, ref.attemptId);
       });
       if (changed) {
-        const { publishProjectChanged } = await import("@/server/engine/user-signals");
         await publishProjectChanged(db, ref.projectId);
         if (--remaining <= 0) break;
       }
