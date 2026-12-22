@@ -3287,43 +3287,40 @@ function isThenExportSelection(member) {
   );
 }
 
+function clientLoaderMatcher(context, program) {
+  if (program.body[0]?.directive !== "use client") return () => false;
+  let bindingOf;
+  return (node) => {
+    if (node.source.type !== "Literal" || typeof node.source.value !== "string") return false;
+    let result = node;
+    if (node.parent?.object === node && isThenExportSelection(node.parent)) {
+      result = node.parent.parent;
+    }
+    const loader = result.parent;
+    if (loader?.type !== "ArrowFunctionExpression" || loader.body !== result) return false;
+    const call = loader.parent;
+    if (
+      call?.type !== "CallExpression" ||
+      call.optional ||
+      call.arguments[0] !== loader ||
+      call.callee.type !== "Identifier"
+    ) {
+      return false;
+    }
+    bindingOf ??= identifierBindings(context.sourceCode.scopeManager);
+    return isLazyComponentBinding(bindingOf(call.callee), context.filename);
+  };
+}
+
 const noRuntimeDynamicImport = {
   meta: {
     docs: { description: "Use static imports outside client lazyComponent loaders" },
   },
   create(context) {
-    let isClientModule = false;
-    let bindingOf;
-    function isClientLoader(node) {
-      if (
-        !isClientModule ||
-        node.source.type !== "Literal" ||
-        typeof node.source.value !== "string"
-      ) {
-        return false;
-      }
-      let result = node;
-      if (node.parent?.object === node && isThenExportSelection(node.parent)) {
-        result = node.parent.parent;
-      }
-      const loader = result.parent;
-      if (loader?.type !== "ArrowFunctionExpression" || loader.body !== result) return false;
-      const call = loader.parent;
-      if (
-        call?.type !== "CallExpression" ||
-        call.optional ||
-        call.arguments[0] !== loader ||
-        call.callee.type !== "Identifier"
-      ) {
-        return false;
-      }
-      bindingOf ??= identifierBindings(context.sourceCode.scopeManager);
-      return isLazyComponentBinding(bindingOf(call.callee), context.filename);
-    }
-
+    let isClientLoader;
     return {
       Program(program) {
-        isClientModule = program.body[0]?.directive === "use client";
+        isClientLoader = clientLoaderMatcher(context, program);
       },
       ImportExpression(node) {
         if (isClientLoader(node)) return;
@@ -3333,6 +3330,61 @@ const noRuntimeDynamicImport = {
             "Use a static import. Break module evaluation cycles by moving shared values into a leaf module. " +
             "If the import must stay lazy, put `// oxlint-disable-next-line unc/no-runtime-dynamic-import -- <reason>` above it.",
         });
+      },
+    };
+  },
+};
+
+const DIRECTIVE = /^\s*(?:oxlint|eslint)-(disable-next-line|disable-line|disable|enable)(?=\s|$)/u;
+const IMPORT_RULE_NAME = "no-runtime-dynamic-import";
+
+const dynamicImportExemption = {
+  meta: {
+    docs: { description: "Require a reason and line scope for dynamic import exemptions" },
+  },
+  create(context) {
+    const blanketNextLine = [];
+    let isClientLoader;
+    const report = (comment) =>
+      context.report({
+        loc: comment.loc,
+        message:
+          "Exempt an import with `// oxlint-disable-next-line unc/no-runtime-dynamic-import -- <reason>` " +
+          "or the equivalent same-line directive. Name the rule and give a non-empty reason.",
+      });
+
+    return {
+      Program(program) {
+        for (const comment of context.sourceCode.getAllComments()) {
+          const directive = DIRECTIVE.exec(comment.value);
+          if (!directive) continue;
+          const [label, kind] = directive;
+          const body = comment.value.slice(label.length);
+          // Oxlint can suppress a diagnostic even if the separator has no surrounding spaces.
+          const separator = body.indexOf("--");
+          const names = (separator < 0 ? body : body.slice(0, separator))
+            .split(/[\s,]+/u)
+            .filter(Boolean);
+          if (names.includes(`unc/${IMPORT_RULE_NAME}`) || names.includes(IMPORT_RULE_NAME)) {
+            const hasReason =
+              separator > 0 &&
+              body.slice(separator - 1).startsWith(" -- ") &&
+              body.slice(separator + 3).trim().length > 0;
+            const lineScoped =
+              kind === "disable-next-line" ||
+              (kind === "disable-line" && comment.loc.start.line === comment.loc.end.line);
+            if (!lineScoped || !hasReason) report(comment);
+          } else if (kind === "disable-next-line" && names.length === 0) {
+            // A blanket next-line disable does not suppress diagnostics on its own comment.
+            blanketNextLine.push(comment);
+          }
+        }
+        if (blanketNextLine.length > 0) isClientLoader = clientLoaderMatcher(context, program);
+      },
+      ImportExpression(node) {
+        if (blanketNextLine.length === 0 || isClientLoader(node)) return;
+        for (const comment of blanketNextLine) report(comment);
+        blanketNextLine.length = 0;
       },
     };
   },
@@ -3350,6 +3402,7 @@ const withVisitorKeys = (rule) => ({
 const rules = {
   "no-internal-refs-in-comments": noInternalRefsInComments,
   "no-runtime-dynamic-import": noRuntimeDynamicImport,
+  "dynamic-import-exemption": dynamicImportExemption,
   "no-unrestored-test-ddl": noUnrestoredTestDdl,
   "no-single-connection-query-concurrency": noSingleConnectionQueryConcurrency,
   "no-swallowed-tx-catch": noSwallowedTxCatch,

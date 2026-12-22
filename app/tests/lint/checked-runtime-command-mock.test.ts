@@ -106,7 +106,7 @@ interface OxlintJsonReport {
 }
 
 /** `--format json`: the human renderer changes shape with the terminal. */
-function runOxlint(rule: string, fixtures: Record<string, string>): OxlintJsonReport {
+function runOxlint(rules: string[], fixtures: Record<string, string>): OxlintJsonReport {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "unc-lint-fixtures-"));
   try {
     for (const [name, source] of Object.entries(fixtures)) {
@@ -118,7 +118,7 @@ function runOxlint(rule: string, fixtures: Record<string, string>): OxlintJsonRe
         plugins: [],
         categories: { correctness: "off" },
         jsPlugins: [{ name: "unc", specifier: path.join(APP_ROOT, "lint/unc-plugin.mjs") }],
-        rules: { [`unc/${rule}`]: "error" },
+        rules: Object.fromEntries(rules.map((rule) => [`unc/${rule}`, "error"])),
       }),
     );
     const args = ["--config", path.join(dir, ".oxlintrc.json"), "--format", "json", dir];
@@ -150,19 +150,21 @@ function reportedSites(report: OxlintJsonReport, rule: string): string[] {
     .sort((a, b) => a.localeCompare(b));
 }
 
-function markedSites(fixtures: Record<string, string>): string[] {
+function markedSites(fixtures: Record<string, string>, marker = MARKER, offset = 0): string[] {
   return Object.entries(fixtures)
     .flatMap(([name, source]) =>
       source
         .split("\n")
-        .flatMap((line, index) => (line.includes(MARKER) ? [`${name}:${String(index + 1)}`] : [])),
+        .flatMap((line, index) =>
+          line.includes(marker) ? [`${name}:${String(index + 1 + offset)}`] : [],
+        ),
     )
     .sort((a, b) => a.localeCompare(b));
 }
 
 describe("unc/checked-runtime-command-mock", () => {
   const rule = "checked-runtime-command-mock";
-  const report = runOxlint(rule, FIXTURES);
+  const report = runOxlint([rule], FIXTURES);
   const reported = reportedSites(report, rule);
   const expected = markedSites(FIXTURES);
 
@@ -182,8 +184,12 @@ describe("unc/checked-runtime-command-mock", () => {
 
 describe("unc/no-runtime-dynamic-import", () => {
   const rule = "no-runtime-dynamic-import";
+  const exemptionRule = "dynamic-import-exemption";
+  const exemptionAbove = "// EXPECT EXEMPTION DIAGNOSTIC BELOW";
+  const importLine = 'export const load = () => import("./renderer");';
+  const target = `unc/${rule}`;
   const helper = 'import { lazyComponent } from "@/components/lazy-component";';
-  const fixtures = {
+  const fixtures: Record<string, string> = {
     "static-import.ts": 'import { component } from "./component";',
     "type-import.ts": 'type Component = import("./component").Component;',
     "runtime-import.ts": `export const component = import("./component"); ${MARKER}`,
@@ -240,15 +246,77 @@ export const Component = lazyComponent(
 ${helper}
 export const Component = lazyComponent(() => import("./component").then((m) => wrap(m))); ${MARKER}
 `,
-    "exempt.ts": `
-// oxlint-disable-next-line unc/no-runtime-dynamic-import -- Open the renderer only when it is needed.
-export const load = () => import("./renderer");
+    "multi-rule-disable.ts": `
+${exemptionAbove}
+// oxlint-disable-next-line eslint/no-console, ${target}
+${importLine}
+`,
+    "unrelated-directive.ts": `
+// eslint-disable-next-line eslint/no-console -- Consider ${target} separately.
+${importLine} ${MARKER}
+`,
+    "blanket-no-import.ts": `
+// oxlint-disable-next-line
+type Renderer = import("./renderer").Renderer;
+`,
+    "blanket-client-loader.tsx": `
+"use client";
+${helper}
+// oxlint-disable-next-line
+export const Component = lazyComponent(() => import("./component").then((m) => m.Component));
 `,
   };
 
-  it("reports all and only the unexempted runtime imports", () => {
-    const report = runOxlint(rule, fixtures);
+  for (const prefix of ["oxlint", "eslint"]) {
+    fixtures[`${prefix}-no-reason.ts`] = `
+${exemptionAbove}
+// ${prefix}-disable-next-line ${target}
+${importLine}
+`;
+    fixtures[`${prefix}-blank-reason.ts`] = `
+${exemptionAbove}
+/* ${prefix}-disable-next-line ${target} --   */
+${importLine}
+`;
+    fixtures[`${prefix}-missing-delimiter-space.ts`] = `
+${exemptionAbove}
+// ${prefix}-disable-next-line ${target} --Not spaced.
+${importLine}
+`;
+    fixtures[`${prefix}-same-line-no-reason.ts`] = `
+${exemptionAbove}
+${importLine} // ${prefix}-disable-line ${target}
+`;
+    fixtures[`${prefix}-block-disable.ts`] = `
+const marker = true;
+${exemptionAbove}
+/* ${prefix}-disable ${target} -- Load the dev-only parser. */
+${importLine}
+export const loadOther = () => import("./other");
+${exemptionAbove}
+/* ${prefix}-enable ${target} */
+`;
+    fixtures[`${prefix}-file-disable.ts`] = `
+${exemptionAbove}
+/* ${prefix}-disable ${target} -- Load the dev-only parser. */
+${importLine}
+`;
+    fixtures[`${prefix}-blanket-next-line.ts`] = `
+${exemptionAbove}
+// ${prefix}-disable-next-line
+${importLine}
+`;
+    fixtures[`${prefix}-exempt.ts`] = `
+// ${prefix}-disable-next-line ${target} -- Open the renderer only when needed.
+${importLine}
+export const loadOther = () => import("./other"); // ${prefix}-disable-line ${target} -- Ditto.
+`;
+  }
+
+  it("reports only unexempted runtime imports and invalid exemption directives", () => {
+    const report = runOxlint([rule, exemptionRule], fixtures);
     expect(report.number_of_files).toBe(Object.keys(fixtures).length);
     expect(reportedSites(report, rule)).toEqual(markedSites(fixtures));
+    expect(reportedSites(report, exemptionRule)).toEqual(markedSites(fixtures, exemptionAbove, 1));
   });
 });

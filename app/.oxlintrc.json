@@ -218,6 +218,7 @@
     ],
     "unc/no-internal-refs-in-comments": "error",
     "unc/no-runtime-dynamic-import": "error",
+    "unc/dynamic-import-exemption": "error",
     "unc/no-unrestored-test-ddl": "error",
     "unc/no-single-connection-query-concurrency": "error",
     "unc/no-untruncated-sql-now": "error"
@@ -226,7 +227,8 @@
     {
       "files": ["tests/**", "e2e/**"],
       "rules": {
-        "unc/no-runtime-dynamic-import": "off"
+        "unc/no-runtime-dynamic-import": "off",
+        "unc/dynamic-import-exemption": "off"
       }
     },
     {

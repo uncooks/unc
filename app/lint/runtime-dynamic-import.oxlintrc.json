@@ -6,6 +6,7 @@
   },
   "jsPlugins": [{ "name": "unc", "specifier": "./unc-plugin.mjs" }],
   "rules": {
-    "unc/no-runtime-dynamic-import": "error"
+    "unc/no-runtime-dynamic-import": "error",
+    "unc/dynamic-import-exemption": "error"
   }
 }
