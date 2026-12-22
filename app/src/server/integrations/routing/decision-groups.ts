@@ -60,6 +60,7 @@ import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import {
   claimDueRows,
   completeDueRow,
+  releaseDueRow,
   defineDueClaim,
   type DueWorkJob,
 } from "@/server/scheduler/due-work";
@@ -1179,10 +1180,11 @@ export function createDecisionGroupJob(db: AppDb): DueWorkJob<InboxDelivery> {
     pollMs: 1000,
     concurrency: 4,
     drainBacklog: true,
-    claim: async (owner, { limit, now }) => {
-      await settleExhaustedDecisionGroups(owner);
-      return claimDueRows(owner, claim, { limit, now });
+    claim: async (owner, options, signal) => {
+      await settleExhaustedDecisionGroups(owner, signal);
+      return claimDueRows(owner, claim, { ...options, signal });
     },
+    release: (row) => releaseDueRow(columns, row.id, row.decisionClaimToken),
     run: async (row) => {
       try {
         await withInboundDecisionGroup(row, () => drainClaimedDecisionGroup(db, row));
@@ -1293,12 +1295,11 @@ function exhaustedDecisionGroupCandidates(db: AppDb, after?: string) {
 }
 
 /** Exhausted leases become visible skips/fresh-routing demand, never an abandoned reservation. */
-async function settleExhaustedDecisionGroups(db: AppDb): Promise<void> {
+async function settleExhaustedDecisionGroups(db: AppDb, signal?: AbortSignal): Promise<void> {
   const rows = await exhaustedDecisionGroupCandidates(db, decisionCursors.get(db));
-  const last = rows.at(-1);
-  if (last && rows.length === decisionPageSize) decisionCursors.set(db, last.id);
-  else decisionCursors.delete(db);
   for (const row of rows) {
+    if (signal?.aborted) return;
+    decisionCursors.set(db, row.id);
     if (!row.scalar || !row.decisionKey) continue;
     const key = row.decisionKey;
     const claimed = await db.transaction(async (tx) => {
@@ -1345,4 +1346,5 @@ async function settleExhaustedDecisionGroups(db: AppDb): Promise<void> {
       outcome: { next: live?.decisionDueAt ?? null },
     });
   }
+  if (!signal?.aborted && rows.length < decisionPageSize) decisionCursors.delete(db);
 }

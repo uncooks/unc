@@ -1,3 +1,5 @@
+import { AsyncResource } from "node:async_hooks";
+import { context, ROOT_CONTEXT } from "@opentelemetry/api";
 import { withSpan } from "@/server/tracing";
 import { runWithTickWatchdog } from "@/server/lib/tick-watchdog";
 import { e2eFixturesEnabled } from "@/lib/e2e-mode";
@@ -9,6 +11,7 @@ import { localReadySessions, type LocalReadySession } from "@/server/runtime/con
 import type { RuntimePassDeps } from "./types";
 import { runRuntimeServicePass } from "./runtime-service-pass";
 import { runRuntimePass } from "./runtime-pass";
+import { claimGate, reportClaimError } from "./claim-gate";
 import {
   claimDueWakeups,
   completeWakeup,
@@ -55,7 +58,16 @@ export function startSchedulerWorker(
   if (!Number.isSafeInteger(slots) || slots < 1)
     throw new RangeError("scheduler slots must be positive");
   let stopped = false;
-  let polling: Promise<void> | null = null;
+  let polling: Promise<void> | undefined;
+  const polls = new Set<Promise<void>>();
+  const gate = claimGate(db, "scheduler-wakeup-poll");
+  const runnerScope = new AsyncResource("scheduler-worker");
+  const report = (error: Error) => {
+    reportClaimError((cause) => {
+      if (options.onError) options.onError(cause, "poll");
+      else console.error("[scheduler] poll:", cause);
+    }, error);
+  };
   const now = options.now ?? options.deps?.now;
   const clock = () => (now ? { now: now() } : {});
   const run = async (wakeup: ClaimedWakeup, signal: AbortSignal) => {
@@ -126,32 +138,63 @@ export function startSchedulerWorker(
       clearInterval(renew);
     }
   };
+  const free = (lane: "normal" | "service") =>
+    (lane === "normal" ? slots : SCHEDULER_SERVICE_PASS_SLOTS) -
+    [...active.keys()].filter((key) => key.endsWith(`:${lane}`)).length;
   const poll = (): Promise<void> => {
-    if (stopped) return Promise.resolve();
-    if (polling) return polling;
-    const thisPoll = runWithTickWatchdog(
-      { name: "scheduler claim poll", deadlineMs: SCHEDULER_POLL_WATCHDOG_MS },
-      async (signal) => {
+    if (stopped || (free("normal") <= 0 && free("service") <= 0)) return Promise.resolve();
+    const claim = gate.start(
+      {
+        label: "scheduler claim poll",
+        deadlineMs: SCHEDULER_POLL_WATCHDOG_MS,
+        onError: report,
+      },
+      async (signal, release) => {
+        const interrupted = () => signal.aborted;
         const sessions = (options.localSessions ?? localReadySessions)();
         for (const lane of ["normal", "service"] as const) {
-          const used = [...active.keys()].filter((key) => key.endsWith(`:${lane}`)).length;
-          const free = (lane === "normal" ? slots : SCHEDULER_SERVICE_PASS_SLOTS) - used;
-          if (free <= 0) continue;
-          const claimed = await withSpan("scheduler.wakeup.claim", { lane }, () =>
-            claimDueWakeups(db, {
-              lane,
-              excludeActive: new Set(active.keys()),
-              localSessions: sessions,
-              limit: free,
-              ...clock(),
-            }),
-          );
-          if (signal.aborted) return;
+          if (stopped || interrupted()) return;
+          const limit = free(lane);
+          if (limit <= 0) continue;
+          let claimed: ClaimedWakeup[];
+          try {
+            claimed = await withSpan("scheduler.wakeup.claim", { lane }, () =>
+              claimDueWakeups(db, {
+                lane,
+                excludeActive: new Set(active.keys()),
+                localSessions: sessions,
+                limit,
+                signal,
+                ...clock(),
+              }),
+            );
+          } catch (error) {
+            if (signal.aborted && error === signal.reason) return;
+            if (interrupted()) {
+              report(error instanceof Error ? error : new Error(String(error)));
+              return;
+            }
+            throw error;
+          }
+          if (interrupted()) {
+            release(() =>
+              claimed.map((wakeup) => async (tx) => {
+                await completeWakeup(tx, wakeup.runtimeId, wakeup.leaseToken, {
+                  lane,
+                  nextDueAt: null,
+                  failed: false,
+                  interrupted: true,
+                  ...clock(),
+                });
+              }),
+            );
+            return;
+          }
           for (const wakeup of claimed) {
             const key = `${wakeup.runtimeId}:${wakeup.lane}`;
             const pass = runWithTickWatchdog(
               {
-                name: `scheduler pass ${wakeup.runtimeId}:${wakeup.lane}`,
+                name: `scheduler pass ${key}`,
                 deadlineMs: SCHEDULER_PASS_WATCHDOG_MS,
               },
               (passSignal) =>
@@ -161,33 +204,50 @@ export function startSchedulerWorker(
                 options.onError?.(error, wakeup.runtimeId);
               })
               .finally(() => {
-                if (active.get(key) === pass) active.delete(key);
+                if (active.get(key) === pass) {
+                  active.delete(key);
+                  gate.slotFreed();
+                }
               });
             active.set(key, pass);
           }
         }
       },
-    ).finally(() => {
-      if (polling === thisPoll) polling = null;
+    );
+    if (!claim) return polling ?? Promise.resolve();
+    const thisPoll = claim.finally(() => {
+      polls.delete(thisPoll);
+      if (polling === thisPoll) polling = undefined;
     });
+    polls.add(thisPoll);
     polling = thisPoll;
     return thisPoll;
   };
+  const detach = gate.attach({
+    onError: report,
+    followUp: () => {
+      runnerScope.runInAsyncScope(() => {
+        context.with(ROOT_CONTEXT, () => {
+          void poll().catch(report);
+        });
+      });
+    },
+  });
   const timer = setInterval(() => {
-    void poll().catch((error: Error) => {
-      options.onError?.(error, "poll");
-    });
+    void poll().catch(report);
   }, options.pollMs ?? SCHEDULER_POLL_MS);
   timer.unref();
-  void poll().catch((error: Error) => {
-    options.onError?.(error, "poll");
-  });
+  void poll().catch(report);
   return {
     poll,
     async stop() {
-      stopped = true;
-      clearInterval(timer);
-      await polling;
+      if (!stopped) {
+        stopped = true;
+        clearInterval(timer);
+        detach();
+        runnerScope.emitDestroy();
+      }
+      await Promise.allSettled([...polls]);
       await Promise.all([...active.values()]);
     },
   };

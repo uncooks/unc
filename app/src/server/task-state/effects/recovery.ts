@@ -21,6 +21,7 @@ import { prepareExpiredExternalEffectAdmission, settleExternalEffectDomain } fro
 import { sweepRetainedResultDocumentApplications } from "@/server/engine/results/document-application-owner";
 
 export interface SweepExpiredLeasesOptions {
+  signal?: AbortSignal;
   limit?: number;
   now?: Date;
   reconciliationProvider?: RuntimeOwnerReconciliationProvider;
@@ -62,6 +63,7 @@ export async function sweepExpiredLeases(
 
   const expiryFilter = expiredEffectLeaseSql(options.now);
   const effects = await expiredEffectCandidatesQuery(db, limit, options.now);
+  options.signal?.throwIfAborted();
   const mutations = await settleEffectOwnerMutations(db, effects, async (tx, candidate) => {
     if (candidate.leaseToken === null) return { outcome: "lost_lease" as const };
     const [state] = await tx
@@ -191,9 +193,11 @@ export async function recoverExpiredEffectLeases(
       return null;
     }
   };
+  options.signal?.throwIfAborted();
   const retained = await isolated("retained_document_applications", async () => {
     return sweepRetainedResultDocumentApplications(db, options);
   });
+  options.signal?.throwIfAborted();
   const expired = await isolated("expired_leases", () =>
     sweepExpiredLeases(db, { reconciliationProvider: reconcileRuntimeEffectOwner, ...options }),
   );

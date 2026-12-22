@@ -1,4 +1,3 @@
-import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { e2eFixturesEnabled } from "@/lib/e2e-mode";
 import type { AppDb } from "@/server/db/client";
@@ -7,6 +6,7 @@ import {
   claimDueRows,
   defineDueClaim,
   completeDueRow,
+  releaseDueRow,
   registerDueWorkJob,
   executeDueWorkItem,
   type DueWorkJob,
@@ -156,7 +156,6 @@ export function canvasBindingWorkJob(
             nextAttemptAt: await dueWorkTime(tx),
           },
         );
-        wakeDueWorkJobs(["slack-canvas-binding-work"]);
       },
     ],
     run: async (row) => {
@@ -174,8 +173,9 @@ export function canvasSyncDrainJob(db: AppDb): DueWorkJob<typeof documentSyncDra
     name: "slack-canvas-sync-drain",
     pollMs: 1000,
     concurrency: 20,
-    claim: (database, options) =>
-      claimDueRows(database, claim, { ...options, leaseMs: CANVAS_JOB_LEASE_MS }),
+    claim: (database, options, signal) =>
+      claimDueRows(database, claim, { ...options, signal, leaseMs: CANVAS_JOB_LEASE_MS }),
+    release: (row) => releaseDueRow(canvasSyncDrainColumns, row.documentId, row.claimToken),
     run: async (row) => {
       await canvasLeaseAttempt(db, canvasSyncDrainColumns, row.documentId, row.claimToken ?? "")();
       await drainClaimedCanvasSyncRequests(db, row.documentId, row.claimToken ?? "");

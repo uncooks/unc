@@ -1,4 +1,3 @@
-import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import type { Tx } from "@/server/task-state/tx";
 import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import type { DueWorkJob } from "@/server/scheduler/due-work";
@@ -467,7 +466,6 @@ async function releaseUnstartedWebhookRecovery(tx: Tx, row: WebhookRecoveryRow):
         eq(webhookDeliveries.recoveryClaimToken, row.recoveryClaimToken),
       ),
     );
-  wakeDueWorkJobs(["webhook-delivery-recovery"]);
 }
 
 /** Due-work job: poll 30 s, one batch at a time. */

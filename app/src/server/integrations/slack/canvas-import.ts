@@ -1,4 +1,3 @@
-import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import { classifyExternalFailure, externalBlockedWorkSql } from "@/server/external-failure";
 import {
@@ -1191,7 +1190,6 @@ export async function releaseUnstartedCanvasImport(
         eq(canvasImportRequests.state, "pending"),
       ),
     );
-  wakeDueWorkJobs(["slack-canvas-import"]);
 }
 
 export interface CanvasImportDeps {

@@ -12,7 +12,8 @@ import {
 import { AsyncResource } from "node:async_hooks";
 import { context, ROOT_CONTEXT } from "@opentelemetry/api";
 import { runWithTickWatchdog } from "@/server/lib/tick-watchdog";
-import { registerDueWorkColumn, registerDueWorkPoll } from "./due-work-poke";
+import { registerDueWorkColumn, registerDueWorkPoll, wakeDueWorkJobs } from "./due-work-poke";
+import { claimGate, reportClaimError } from "./claim-gate";
 import { externalMutationTransaction } from "@/server/external-failure/mutation-fence";
 import {
   dueExternalClaimStateSql,
@@ -145,6 +146,7 @@ export interface ClaimDueRowsOptions<T extends PgTable, K extends DueRowKey<T> =
   leaseMs?: number;
   extraPredicate?: SQL;
   lockedOwnersChecked?: true;
+  signal?: AbortSignal;
 }
 
 const clockSql = (now?: Date): SQL => (now ? sql`${now}::timestamptz` : dbNow());
@@ -519,12 +521,10 @@ export interface DueClaimDefinition<
   clockBinding?: "poll" | "claim";
 }
 
-export interface DueClaimPollOptions {
+export interface DueClaimPollOptions extends DueWorkClaimOptions {
   signal?: AbortSignal;
   /** A job can coalesce unleased, recheckable settlement batches across polls. */
   handleSettlements?: (settle: (root: AppDb) => Promise<void>, hasLeases: boolean) => Promise<void>;
-  limit: number;
-  now?: Date;
   leaseMs?: number;
 }
 
@@ -696,6 +696,7 @@ export async function claimDueRows<T extends PgTable, K extends DueRowKey<T>>(
 ): Promise<DueRow<T, K>[]> {
   if (source instanceof DueClaim) {
     if (!poll) throw new TypeError("due claim poll options missing");
+    poll.signal?.throwIfAborted();
     assertClaimInputs(poll.limit, poll.leaseMs);
     if (await source.idleMiss(db, poll.now)) return [];
     return claimRows(
@@ -705,15 +706,25 @@ export async function claimDueRows<T extends PgTable, K extends DueRowKey<T>>(
       (tx, at) => source.query(tx, { ...poll, at }),
       poll.handleSettlements,
       poll.signal,
+      poll.onPartialError,
     );
   }
+  source.signal?.throwIfAborted();
   assertClaimInputs(source.limit, source.leaseMs);
   if (
     idleClaimProbe(db) &&
     !(await hasDueRowCandidate(db, dueRowCandidateQuery(source, source.now)))
   )
     return [];
-  return claimRows(db, source, source.now, (_tx, at) => claimDueRowsQuery(source, at));
+  return claimRows(
+    db,
+    source,
+    source.now,
+    (_tx, at) => claimDueRowsQuery(source, at),
+    undefined,
+    source.signal,
+    source.onPartialError,
+  );
 }
 
 /** Property key of `column` in `table`. */
@@ -776,7 +787,9 @@ async function claimRows<T extends PgTable, K extends DueRowKey<T>>(
   statement: (tx: AppDbOrTx, at: Date) => SQL,
   handleSettlements?: DueClaimPollOptions["handleSettlements"],
   signal?: AbortSignal,
+  onPartialError?: DueWorkClaimOptions["onPartialError"],
 ): Promise<DueRow<T, K>[]> {
+  signal?.throwIfAborted();
   const settlement = settlementOf(options);
   const claimedBatch = await withoutJit(db, async (tx) => {
     const at = await dueWorkTime(tx, now);
@@ -876,11 +889,25 @@ async function claimRows<T extends PgTable, K extends DueRowKey<T>>(
   // No lease is assigned to filtered candidates; their owner-prefix settler rechecks current state.
   if (settlement && claimedBatch.settlements.length) {
     const settle = async (owner: AppDbOrTx) => {
-      for (const row of claimedBatch.settlements)
+      for (const row of claimedBatch.settlements) {
+        if (signal?.aborted) return;
         await settlement(owner, row, { now: claimedBatch.at });
+      }
     };
-    if (handleSettlements) await handleSettlements(settle, claimedBatch.runnable.length > 0);
-    else await settle(db);
+    try {
+      if (handleSettlements) await handleSettlements(settle, claimedBatch.runnable.length > 0);
+      else await settle(db);
+      // oxlint-disable-next-line unc/no-swallowed-tx-catch -- Only return partial rows when the root claim transaction has committed.
+    } catch (error) {
+      if (!("$client" in db) || !claimedBatch.runnable.length) throw error;
+      reportClaimError(
+        onPartialError ??
+          ((cause) => {
+            console.error("[due-work] partial claim:", cause);
+          }),
+        error instanceof Error ? error : new Error(String(error)),
+      );
+    }
   }
   return claimedBatch.runnable;
 }
@@ -1174,6 +1201,28 @@ export interface PlanCase {
 
 export type LateRelease = (tx: Tx) => Promise<void>;
 
+/** Return a claim that never ran, even if its lease expired with the token unchanged. */
+export function releaseDueRow<T extends PgTable, K extends DueRowKey<T>>(
+  columns: DueRowColumns<T, K>,
+  id: string | number,
+  token: string | null,
+  now?: Date,
+): LateRelease[] {
+  if (!token) throw new Error("due-work late release token missing");
+  return [
+    async (tx) => {
+      const at = await dueWorkTime(tx, now);
+      await completeDueRow(tx, {
+        ...columns,
+        id,
+        token,
+        now: at,
+        outcome: { next: at, preserveRetry: true },
+      });
+    },
+  ];
+}
+
 export interface DueWorkJob<T> {
   name: string;
   pollMs: number;
@@ -1182,7 +1231,6 @@ export interface DueWorkJob<T> {
   drainBacklog?: boolean;
   /** Reset a poll's local budget on the interval, not on backlog refills. */
   onScheduledPoll?: () => void;
-  claimUsesWatchdog?: boolean;
   /** Explicit batches may use a fresh standalone negative witness before taking locks. */
   probeExplicitBatch?: true;
   claim: (db: AppDb, options: DueWorkClaimOptions, signal?: AbortSignal) => Promise<T[]>;
@@ -1208,13 +1256,18 @@ export interface DueWorkPassJob extends Omit<
   DueWorkJob<never>,
   "claim" | "release" | "run" | "complete" | "runWatchdogMs"
 > {
-  claim: (db: AppDb, options: { limit: number; now?: Date }) => Promise<DueWorkClaimPass>;
+  claim: (
+    db: AppDb,
+    options: DueWorkClaimOptions,
+    signal?: AbortSignal,
+  ) => Promise<DueWorkClaimPass>;
 }
 
 export interface DueWorkBatchResult {
   claimed: number;
   failed: number;
   errors: Error[];
+  gated?: true;
 }
 
 interface RegisteredJob {
@@ -1230,6 +1283,7 @@ interface RunningJob {
   drain: () => Promise<void>;
 }
 export interface DueWorkRunnerOptions {
+  lateReleaseLockMs?: number;
   now?: () => Date;
   onError?: (jobName: string, error: Error) => void;
   onRetry?: (jobName: string, error: Error) => void;
@@ -1237,13 +1291,14 @@ export interface DueWorkRunnerOptions {
 
 const jobs = new Map<string, RegisteredJob>();
 
-type ClaimTrigger = "scheduled" | "startup" | "refill" | "poke" | "batch";
+type ClaimTrigger = "scheduled" | "startup" | "refill" | "poke" | "batch" | "follow-up";
 
 interface ClaimedDueWork<T> {
   items: T[];
   worked: boolean;
   nextDueInMs?: number;
   candidateMiss: boolean;
+  errors: Error[];
 }
 
 function claimDueWork<T>(
@@ -1267,11 +1322,14 @@ function claimDueWork<T>(
         : trigger === "batch" && job.probeExplicitBatch
           ? { database: db, explicitBatch: true }
           : undefined;
+    const errors: Error[] = [];
     const result = await idleProbeScope.run(scope, async () => {
       try {
-        return await ("claimUsesWatchdog" in job && job.claimUsesWatchdog
-          ? job.claim(db, options, signal)
-          : job.claim(db, options));
+        return await job.claim(
+          db,
+          { ...options, onPartialError: (error) => errors.push(error) },
+          signal,
+        );
       } finally {
         if (scope) {
           delete scope.database;
@@ -1279,12 +1337,14 @@ function claimDueWork<T>(
         }
       }
     });
+    if (errors[0] && (!Array.isArray(result) || !result.length)) throw errors[0];
     if (Array.isArray(result)) {
       span.setAttribute("claimed", result.length);
       return {
         items: result,
         worked: result.length > 0,
         candidateMiss: scope?.candidateMiss === true,
+        errors,
       };
     }
     span.setAttribute("claimed", 0);
@@ -1293,8 +1353,38 @@ function claimDueWork<T>(
       items: [],
       worked: result.worked,
       nextDueInMs: result.nextDueInMs,
+      errors,
       candidateMiss: scope?.candidateMiss === true,
     };
+  });
+}
+
+function dueWorkReport(jobName: string, handler?: DueWorkRunnerOptions["onError"]) {
+  return (error: Error) => {
+    reportClaimError((cause) => {
+      if (handler) handler(jobName, cause);
+      else console.error(`[due-work] ${jobName}:`, cause);
+    }, error);
+  };
+}
+
+function releaseDueWork<T>(
+  job: DueWorkJob<T> | DueWorkPassJob,
+  items: T[],
+  report: (error: Error) => void,
+): LateRelease[] {
+  const releaseItem = "run" in job ? job.release : undefined;
+  if (!releaseItem) return [];
+  return items.flatMap((item) => {
+    try {
+      return releaseItem(item).map((release): LateRelease => async (tx) => {
+        await release(tx);
+        wakeDueWorkJobs([job.name]);
+      });
+    } catch (error) {
+      report(error instanceof Error ? error : new Error(String(error)));
+      return [];
+    }
   });
 }
 
@@ -1318,10 +1408,21 @@ function registerJob<T>(job: DueWorkJob<T> | DueWorkPassJob): () => void {
   ) {
     throw new RangeError("invalid due-work job limits");
   }
+  const active = new Set<RunningJob>();
   const registered: RegisteredJob = {
     name: job.name,
     planCases: job.planCases,
-    start: (db, options, broker) => startJob(db, job, options, broker),
+    start: (db, options, broker) => {
+      const running = startJob(db, job, options, broker);
+      active.add(running);
+      return {
+        ...running,
+        stop: () => {
+          running.stop();
+          active.delete(running);
+        },
+      };
+    },
     idleClaim: async (db, now, turn) =>
       (
         await claimDueWork(
@@ -1336,29 +1437,54 @@ function registerJob<T>(job: DueWorkJob<T> | DueWorkPassJob): () => void {
         )
       ).worked,
     batch: async (db, options) => {
-      const { items } = await runWithTickWatchdog(
-        { name: `due-work claim ${job.name}`, deadlineMs: DUE_WORK_CLAIM_WATCHDOG_MS },
-        (signal) =>
-          claimDueWork(
+      const gate = claimGate(db, job.name);
+      const releaseOptions = gate.releaseOptions({ onError: dueWorkReport(job.name) });
+      const claim = gate.start(
+        {
+          ...releaseOptions,
+          label: `due-work claim ${job.name}`,
+          deadlineMs: DUE_WORK_CLAIM_WATCHDOG_MS,
+          batch: true,
+        },
+        async (signal, release) => {
+          const result = await claimDueWork(
             db,
             job,
             { limit: options.limit ?? job.concurrency, now: options.now },
             "batch",
             signal,
-          ),
+          );
+          if (signal.aborted) {
+            release(
+              () => releaseDueWork(job, result.items, releaseOptions.onError),
+              () => {
+                for (const error of result.errors) releaseOptions.onError(error);
+              },
+            );
+          }
+          return result;
+        },
       );
-      const errors: Error[] = [];
+      if (!claim) return { claimed: 0, failed: 0, errors: [], gated: true };
+      const { items, errors } = await claim;
+      let failed = 0;
       if ("run" in job)
         for (const item of items) {
           const outcome = await executeDueWorkItem(job, item);
-          if ("retryable" in outcome) errors.push(outcome.error ?? new Error(outcome.retryable));
+          if ("retryable" in outcome) {
+            failed++;
+            errors.push(outcome.error ?? new Error(outcome.retryable));
+          }
         }
-      return { claimed: items.length, failed: errors.length, errors };
+      return { claimed: items.length, failed, errors };
     },
   };
   jobs.set(job.name, registered);
   return () => {
-    if (jobs.get(job.name) === registered) jobs.delete(job.name);
+    if (jobs.get(job.name) !== registered) return;
+    jobs.delete(job.name);
+    for (const runner of active) runner.stop();
+    active.clear();
   };
 }
 
@@ -1496,7 +1622,11 @@ function startJob<T>(
   broker?: DueTimerBroker,
 ): RunningJob {
   const inFlight = new Set<Promise<void>>();
-  const timerScope = broker ? undefined : new AsyncResource("due-work-timer");
+  const runnerScope = new AsyncResource("due-work-runner");
+  const gate = claimGate(db, job.name);
+  const claims = new Set<Promise<void>>();
+  const report = dueWorkReport(job.name, options.onError);
+  const releaseOptions = { onError: report, lockMs: options.lateReleaseLockMs };
   const pollCap = Math.max(job.pollMs, DUE_WORK_IDLE_POLL_CAP_MS);
   let claiming: Promise<void> | null = null;
   let stopped = false;
@@ -1512,7 +1642,7 @@ function startJob<T>(
   let nextDueAt: number | undefined;
   let timer: { cancel: () => void; at: number } | undefined;
 
-  const canClaim = () => !stopped && claiming === null && inFlight.size < job.concurrency;
+  const hasSlots = () => !stopped && inFlight.size < job.concurrency;
 
   const armTimer = () => {
     if (stopped || scheduledClaim) return;
@@ -1529,10 +1659,10 @@ function startJob<T>(
         : Math.min(idleAt, Math.max(lastScheduledStart + job.pollMs, nextDueAt));
     if (timer && timer.at <= at) return;
     timer?.cancel();
-    if (timerScope) {
+    if (!broker) {
       // A producer can shorten this timeout from a transaction, provider lease or span.
       // Its async context must not become the scheduled worker's authority.
-      const handle = timerScope.runInAsyncScope(() =>
+      const handle = runnerScope.runInAsyncScope(() =>
         context.with(ROOT_CONTEXT, () =>
           setTimeout(
             () => {
@@ -1549,7 +1679,7 @@ function startJob<T>(
         },
         at,
       };
-    } else if (broker) {
+    } else {
       timer = { cancel: broker.schedule(at, scheduledPoll), at };
     }
   };
@@ -1562,34 +1692,53 @@ function startJob<T>(
     armTimer();
   };
   const refill = () => {
-    if (job.drainBacklog && backlogMayRemain && canClaim()) void poll("refill");
-  };
-  const report = (error: Error): void => {
-    if (options.onError) options.onError(job.name, error);
-    else console.error(`[due-work] ${job.name}:`, error);
+    if (job.drainBacklog && backlogMayRemain) void poll("refill");
   };
   const poll = (trigger: ClaimTrigger, turn?: IdleProbeTurn): Promise<void> => {
-    if (!canClaim()) return claiming ?? Promise.resolve();
+    if (!hasSlots()) return Promise.resolve();
     const generation = wakeGeneration;
-    const thisClaim = runWithTickWatchdog(
-      { name: `due-work claim ${job.name}`, deadlineMs: DUE_WORK_CLAIM_WATCHDOG_MS },
-      async (signal) => {
-        const limit = job.concurrency - inFlight.size;
+    const limit = job.concurrency - inFlight.size;
+    const claim = gate.start(
+      {
+        ...releaseOptions,
+        label: `due-work claim ${job.name}`,
+        deadlineMs: DUE_WORK_CLAIM_WATCHDOG_MS,
+      },
+      async (signal, release) => {
         // The claim reads its clock after this sample, so a hint anchored here never arms late.
         const claimStartedAt = Date.now();
         const hadDueHint = nextDueAt !== undefined;
-        const { items, worked, nextDueInMs, candidateMiss } = await claimDueWork(
-          db,
-          job,
-          { limit, now: options.now?.() },
-          trigger,
-          signal,
-          idleStreak,
-          previousEmpty,
-          turn,
-          () => generation === wakeGeneration,
-        );
-        if (signal.aborted) return;
+        let result: ClaimedDueWork<T>;
+        try {
+          result = await claimDueWork(
+            db,
+            job,
+            { limit, now: options.now?.() },
+            trigger,
+            signal,
+            idleStreak,
+            previousEmpty,
+            turn,
+            () => !stopped && !signal.aborted && generation === wakeGeneration,
+          );
+        } catch (error) {
+          if (signal.aborted) {
+            if (error !== signal.reason)
+              report(error instanceof Error ? error : new Error(String(error)));
+            return;
+          }
+          throw error;
+        }
+        const { items, worked, nextDueInMs, candidateMiss, errors } = result;
+        if (signal.aborted) {
+          release(
+            () => releaseDueWork(job, items, report),
+            () => {
+              for (const error of errors) report(error);
+            },
+          );
+          return;
+        }
         nextDueAt = nextDueInMs === undefined ? undefined : claimStartedAt + nextDueInMs;
         if (worked) resume();
         else if (trigger === "scheduled" && generation === wakeGeneration) {
@@ -1599,34 +1748,33 @@ function startJob<T>(
             candidateMiss && !hadDueHint && nextDueInMs === undefined && inFlight.size === 0;
         }
         armTimer();
-        backlogMayRemain = items.length === limit;
-        if (!("run" in job)) return;
-        for (const item of items) {
-          const work = (async () => {
-            await executeDueWorkItem(job, item, (error) => {
-              if (options.onRetry) options.onRetry(job.name, error);
-              else console.warn(`[due-work] ${job.name}:`, error);
+        backlogMayRemain = !errors.length && items.length === limit;
+        if ("run" in job) {
+          for (const item of items) {
+            const work = (async () => {
+              await executeDueWorkItem(job, item, (error) => {
+                if (options.onRetry) options.onRetry(job.name, error);
+                else console.warn(`[due-work] ${job.name}:`, error);
+              });
+            })().catch(report);
+            inFlight.add(work);
+            void work.finally(() => {
+              inFlight.delete(work);
+              gate.slotFreed();
+              refill();
             });
-          })().catch((error: Error) => {
-            report(error);
-          });
-          inFlight.add(work);
-          void work.finally(() => {
-            inFlight.delete(work);
-            refill();
-          });
+          }
         }
+        for (const error of errors) report(error);
       },
-    )
-      .catch((error: Error) => {
-        backlogMayRemain = false;
-        alignQuiet = false;
-        report(error);
-      })
-      .finally(() => {
-        if (claiming === thisClaim) claiming = null;
-        refill();
-      });
+    );
+    if (!claim) return trigger === "poke" ? (claiming ?? Promise.resolve()) : Promise.resolve();
+    backlogMayRemain = false;
+    const thisClaim = claim.then(refill, report).finally(() => {
+      claims.delete(thisClaim);
+      if (claiming === thisClaim) claiming = null;
+    });
+    claims.add(thisClaim);
     claiming = thisClaim;
     return thisClaim;
   };
@@ -1647,9 +1795,18 @@ function startJob<T>(
       report(error as Error);
       return;
     }
-    if (canClaim()) void poll("scheduled", turn).finally(finish);
-    else finish();
+    void poll("scheduled", turn).finally(finish);
   }
+  const detach = gate.attach({
+    ...releaseOptions,
+    followUp: () => {
+      runnerScope.runInAsyncScope(() => {
+        context.with(ROOT_CONTEXT, () => {
+          void poll("follow-up");
+        });
+      });
+    },
+  });
   const stopPoking = registerDueWorkPoll(job.name, () => poll("poke"), resume);
   armTimer();
   void poll("startup");
@@ -1659,12 +1816,13 @@ function startJob<T>(
       if (stopped) return;
       stopped = true;
       stopPoking();
+      detach();
       timer?.cancel();
       timer = undefined;
-      timerScope?.emitDestroy();
+      runnerScope.emitDestroy();
     },
     drain: async () => {
-      await claiming;
+      await Promise.all([...claims]);
       await Promise.all([...inFlight]);
     },
   };

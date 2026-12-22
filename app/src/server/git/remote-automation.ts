@@ -40,8 +40,8 @@ const journal: DueWorkPassJob = {
       build: (db) => remoteHookJournalEndQuery(db).getSQL(),
     },
   ],
-  async claim(db, { limit }) {
-    return { worked: await recoverHookJournals(db, limit) };
+  async claim(db, { limit }, signal) {
+    return { worked: await recoverHookJournals(db, limit, signal) };
   },
 };
 function permissionRefreshSql(limit: number, lock = true) {
@@ -67,9 +67,10 @@ const permissions: DueWorkPassJob = {
       build: () => permissionRefreshSql(1),
     },
   ],
-  async claim(db, { limit }) {
+  async claim(db, { limit }, signal) {
     if (idleClaimProbe(db) && !(await db.execute(permissionRefreshSql(1, false))).rows.length)
       return { worked: false };
+    signal?.throwIfAborted();
     return db.transaction(async (tx) => {
       const rows = await tx.execute<{ id: string }>(permissionRefreshSql(limit));
       for (const row of rows.rows)

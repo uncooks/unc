@@ -116,6 +116,7 @@ import type { Tx } from "@/server/task-state/tx";
 import {
   claimDueRows,
   completeDueRow,
+  releaseDueRow,
   registeredDueWorkJobs,
   registerDueWorkJob,
   runDueWorkJobBatch,
@@ -1336,9 +1337,8 @@ function createRoutingDeliveryJob(
     pollMs: INTEGRATION_DELIVERY_POLL_MS,
     concurrency: 4,
     drainBacklog: true,
-    claimUsesWatchdog: lane === "staged-forge",
     probeExplicitBatch: lane === "staged-forge" ? true : undefined,
-    claim: (owner, { limit, now }, signal) =>
+    claim: (owner, { limit, now, onPartialError }, signal) =>
       routingWorkerBoundary(async () => {
         if (lane === "staged-forge") {
           await expireStagedIdentities(db, limit, signal);
@@ -1363,10 +1363,14 @@ function createRoutingDeliveryJob(
         const claimed = await claimDueRows(owner, source, {
           limit,
           now,
-          signal: lane === "staged-forge" ? signal : undefined,
+          signal,
+          onPartialError: () => {
+            const error = new Error("integration_routing_failed");
+            if (onPartialError) onPartialError(error);
+            else console.error("[due-work] partial routing claim:", error);
+          },
           handleSettlements: (settle, hasLeases) => settleSuppressed(owner, hasLeases, settle),
         });
-        if (lane === "staged-forge") signal?.throwIfAborted();
         // Expired-lease completion can exhaust the retry budget. Never make
         // committed leases wait for the sweep's separate watchdog or publication.
         await sweep(owner, claimed.length > 0, (root) =>
@@ -1384,6 +1388,10 @@ function createRoutingDeliveryJob(
         );
         return claimed;
       }),
+    release: (row) =>
+      releaseDueRow(integrationDeliveryColumns, row.id, row.claimToken).map(
+        (release) => (tx) => routingWorkerBoundary(() => release(tx)),
+      ),
     run: (row) => routingWorkerBoundary(() => runIntegrationDeliveryAttempt(db, row, lane)),
     complete: (row, outcome) =>
       routingWorkerBoundary(async () => {

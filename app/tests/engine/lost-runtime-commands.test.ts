@@ -52,7 +52,10 @@ import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-m
 import { createTestRuntime, setRuntimeStateStream } from "../helpers/runtime-fixtures";
 import { TEST_STREAM_EPOCH, testSignalContext, testSignalId } from "../helpers/runtime-signal";
 
-const faults = vi.hoisted(() => ({ failPendingInsert: false }));
+const faults = vi.hoisted(() => ({
+  failPendingInsert: false,
+  afterPendingInsert: undefined as (() => void) | undefined,
+}));
 
 vi.mock("@/server/runtime/connection", { spy: true });
 vi.mock("@/server/runtime/commands", { spy: true });
@@ -67,6 +70,7 @@ vi.mock("@/server/engine/pending-input-insert", async (original) => {
       .spyOn(actual, "insertPendingAgentInput")
       .mockImplementation((...args: Parameters<typeof actual.insertPendingAgentInput>) => {
         if (faults.failPendingInsert) throw new Error("injected pending input failure");
+        faults.afterPendingInsert?.();
         return insertPendingAgentInput(...args);
       }),
   };
@@ -88,6 +92,7 @@ beforeEach(async () => {
 
   ({ db, pglite } = await createTestDatabase());
   faults.failPendingInsert = false;
+  faults.afterPendingInsert = undefined;
   vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
   vi.mocked(authorityForRuntime).mockImplementation((id) => sessionAuthority(id, `test:${id}`, 1));
 });
@@ -1094,6 +1099,35 @@ describe("durable backstop", () => {
       .where(eq(runtimes.id, s.runtimeId));
     expect(await settleLostRuntimeCommands(db, { limit: 10 })).toBe(1);
     expect((await effectRow(s.spawn.id)).state).toBe("pending");
+  });
+
+  it("resumes just after the last processed command when a backstop page is aborted", async () => {
+    const s = await commandFixture();
+    const first = await s.insertCommand("runtime_input", {
+      processAbsentAtSeq: 2,
+      processAbsentInstanceId: INSTANCE_B,
+    });
+    const second = await s.insertCommand("runtime_stop", {
+      processAbsentAtSeq: 2,
+      processAbsentInstanceId: INSTANCE_B,
+    });
+    const cursor: LostRuntimeCommandCursor = { afterId: null };
+    const controller = new AbortController();
+    faults.afterPendingInsert = () => {
+      controller.abort(new Error("stop after first command"));
+    };
+    await expect(
+      settleLostRuntimeCommands(db, {
+        limit: 2,
+        cursor,
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow("stop after first command");
+    expect(cursor.afterId).toBe(first.id);
+    expect((await effectRow(first.id)).state).toBe("dead");
+    expect((await effectRow(second.id)).state).toBe("ambiguous");
+    expect(await settleLostRuntimeCommands(db, { limit: 2, cursor })).toBe(1);
+    expect((await effectRow(second.id)).state).toBe("dead");
   });
 
   it("the backstop cursor moves past a command that keeps failing", async () => {

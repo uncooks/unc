@@ -259,7 +259,11 @@ function affectedByChanges(ids: readonly string[]): SQL {
 
 const changeCursor = new WeakMap<AppDb, number>();
 /** @public Replacement cursor: install only when both scalar change consumers are stopped. */
-export async function consumeRemoteHookChanges(db: AppDb, limit: number): Promise<number> {
+export async function consumeRemoteHookChanges(
+  db: AppDb,
+  limit: number,
+  signal?: AbortSignal,
+): Promise<number> {
   const next = async (after: number) =>
     db
       .select({
@@ -290,6 +294,7 @@ export async function consumeRemoteHookChanges(db: AppDb, limit: number): Promis
     else groups.set(key, [row]);
   }
   for (const group of groups.values()) {
+    signal?.throwIfAborted();
     try {
       count += await consumeAccountChanges(
         db,
@@ -398,9 +403,9 @@ export function createRemoteHookChangeConsumerJob(): DueWorkPassJob {
         build: (db) => pendingHookChangeQuery(db).getSQL(),
       },
     ],
-    async claim(db, { limit }) {
+    async claim(db, { limit }, signal) {
       const [pending] = await pendingHookChangeQuery(db);
-      return { worked: !!pending && (await consumeRemoteHookChanges(db, limit)) > 0 };
+      return { worked: !!pending && (await consumeRemoteHookChanges(db, limit, signal)) > 0 };
     },
   };
 }
@@ -1051,7 +1056,6 @@ async function releaseUnstartedHookReconcile(tx: Tx, { row }: ClaimItem<Reconcil
       dueAt: sql`coalesce(least(${reconciles.dueAt}, ${dbNow()}), ${dbNow()})`,
     })
     .where(and(eq(reconciles.remoteId, row.remoteId), eq(reconciles.claimToken, row.claimToken)));
-  wakeDueWorkJobs([jobs[1]]);
 }
 
 /** @public Installed only by the post-cutover scheduler. */
@@ -1142,7 +1146,6 @@ async function releaseUnstartedHookCleanup(tx: Tx, { row }: ClaimItem<Cleanup>):
         sql`${cleanups.retryLastError} IS DISTINCT FROM 'deletion_dispatch_unknown'`,
       ),
     );
-  wakeDueWorkJobs([jobs[2]]);
 }
 
 /** @public Installed only by the post-cutover scheduler. */
@@ -1332,8 +1335,12 @@ export function createRemoteHookCleanupExpiryJob(): DueWorkPassJob {
     pollMs: 60_000,
     concurrency: 1,
     planCases: () => tasklessExpiryPlanCases(remoteHookCleanupExpiry, "remote-hook-cleanup-expiry"),
-    async claim(db, { now }) {
-      const result = await runTasklessExpiry(db, { tables: [remoteHookCleanupExpiry], now });
+    async claim(db, { now }, signal) {
+      const result = await runTasklessExpiry(db, {
+        tables: [remoteHookCleanupExpiry],
+        now,
+        signal,
+      });
       return { worked: result.deleted > 0 };
     },
   };

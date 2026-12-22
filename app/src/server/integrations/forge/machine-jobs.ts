@@ -60,7 +60,6 @@ function laneJob(lane: Lane, run: (item: Candidate) => Promise<boolean>) {
     name: name(lane),
     concurrency: 4,
     pollMs: 2000,
-    claimUsesWatchdog: true,
     planCases: () => [{ key: `${name(lane)}:discover`, build: () => discover(lane) }],
     async claim(db, { limit }, signal) {
       const hint = first(hints),
