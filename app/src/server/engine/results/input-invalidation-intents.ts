@@ -1,3 +1,4 @@
+import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { idleClaimProbe, readIdleCandidate } from "@/server/scheduler/idle-claim-probe";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import {
@@ -497,6 +498,24 @@ export async function claimResultInputInvalidationIntents(
     intent,
     now: options.now,
   }));
+}
+
+export async function releaseUnstartedResultInputInvalidation(
+  tx: Tx,
+  { intent }: ClaimedResultInputInvalidation,
+): Promise<void> {
+  if (!intent.claimToken) return;
+  await tx
+    .update(resultInputInvalidationIntents)
+    .set({ claimToken: null, claimUntil: null })
+    .where(
+      and(
+        eq(resultInputInvalidationIntents.id, intent.id),
+        eq(resultInputInvalidationIntents.claimToken, intent.claimToken),
+        isNull(resultInputInvalidationIntents.consumedAt),
+      ),
+    );
+  wakeDueWorkJobs(["result-input-invalidation"]);
 }
 
 export async function runClaimedResultInputInvalidationIntent(
