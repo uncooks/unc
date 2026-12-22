@@ -1,3 +1,6 @@
+import type { ForgeOperationOptions } from "@/server/git/provider-types";
+import * as memberPublicationFence from "@/server/engine/results/pinned-publication-fence";
+import { settleReservedMemberMerge } from "../helpers/member-merge";
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { pinnedKey } from "@/server/engine/results/pinned-pr-key";
 import { defaultProjectRemote } from "@/server/git/project-remotes";
@@ -19,7 +22,11 @@ import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
 import { childStatusEffects, updateTaskPolicy } from "../helpers/fixtures";
 import { resultMemoryRepairHooks } from "@/server/engine/results/memory-application";
 import * as memoryMaterialization from "@/server/engine/memory/conflict-materialization";
-import { effectRetryClock } from "../helpers/effect-retry-clock";
+import {
+  effectLeaseRemainingMs,
+  effectRetryClock,
+  shortenEffectLease,
+} from "../helpers/effect-retry-clock";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
@@ -2324,6 +2331,138 @@ describe("browser Result review ingress", () => {
       await destroyTestDatabase(pglite);
     }
   });
+
+  it.each(["live", "revoked"] as const)(
+    "leases member merge status and mutation separately: %s",
+    async (mode) => {
+      const { db, pglite } = await createTestDatabase();
+      const prepare = memberPublicationFence.preparePinnedFence;
+      const spy = vi.spyOn(memberPublicationFence, "preparePinnedFence");
+      try {
+        const { seeded, attempt, publicationId } = await seedRepositoryCodeResult(db, 2197);
+        if (!publicationId) throw new Error("Exact publication fixture missing");
+        const readEffect = async () => {
+          const [effect] = await db
+            .select()
+            .from(taskEffects)
+            .where(
+              and(
+                eq(taskEffects.taskId, seeded.taskId),
+                eq(taskEffects.effectKind, "result_member_merge"),
+              ),
+            );
+          if (!effect) throw new Error("Missing merge effect");
+          return effect;
+        };
+        let atStatusBoundary = false;
+        spy.mockImplementation(async (...args) => {
+          const prepared = await prepare(...args);
+          const owner = prepared.owner;
+          if ("producer" in owner && owner.producer.kind === "member") {
+            const effect = await readEffect();
+            atStatusBoundary = true;
+            if (mode === "revoked") {
+              await db
+                .update(taskEffects)
+                .set({ leaseToken: ulid() })
+                .where(eq(taskEffects.id, effect.id));
+            } else await shortenEffectLease(db, effect.id);
+          }
+          return prepared;
+        });
+
+        const open = {
+          id: "91",
+          number: 91,
+          state: "open" as const,
+          webUrl: "https://github.com/o/r/pull/91",
+          sourceRepositoryId: "123",
+          targetRepositoryId: "123",
+          targetBranch: "main",
+          mergeable: true,
+          headBranch: "repository-result-2197",
+          headSha: "c".repeat(40),
+          mergeCommitSha: null,
+        };
+        const readCommand = async () =>
+          (
+            await db
+              .select()
+              .from(resultMemberMergeCommands)
+              .where(eq(resultMemberMergeCommands.taskId, seeded.taskId))
+          )[0];
+        const checkProviderLease = async (args: Pick<ForgeOperationOptions, "dispatchLease">) => {
+          const effect = await readEffect();
+          if (!args.dispatchLease) throw new Error("Missing provider attempt lease");
+          expect(args.dispatchLease.owner.kind).toBe("member_merge");
+          // The wire's timeout includes 5s beyond the provider call deadline.
+          expect(effect.leaseExpiresAt?.getTime()).toBeGreaterThan(
+            Date.parse(args.dispatchLease.deadlineAt) + 7_000,
+          );
+          expect(await effectLeaseRemainingMs(db, effect.id)).toBeGreaterThan(27_000);
+        };
+        const getPullRequestStatus = vi.fn(
+          async (args: Pick<ForgeOperationOptions, "dispatchLease">) => {
+            await checkProviderLease(args);
+            const command = await readCommand();
+            expect(command?.claimToken).toBeTruthy();
+            expect(command).toMatchObject({
+              providerMutationState: "not_started",
+              providerMutationDispatchedAt: null,
+            });
+            return open;
+          },
+        );
+        const mergePullRequest = vi.fn(
+          async (args: Pick<ForgeOperationOptions, "dispatchLease">) => {
+            await checkProviderLease(args);
+            expect(await readCommand()).toMatchObject({ providerMutationState: "dispatched" });
+            return { ...open, state: "merged" as const, mergeCommitSha: "d".repeat(40) };
+          },
+        );
+        vi.mocked(pinnedProvider).mockReturnValue({
+          getPullRequestStatus,
+          mergePullRequest,
+        } as never);
+
+        const settled = settleReservedMemberMerge(
+          db,
+          {
+            projectId: seeded.projectId,
+            taskId: seeded.taskId,
+            resultId: attempt.resultId,
+            attemptId: attempt.attemptId,
+            actorUserId: seeded.userId,
+            commandId: "member-merge-ack-lease",
+            resultPublicationId: publicationId,
+          },
+          {
+            afterCommandClaimed: async () => shortenEffectLease(db, (await readEffect()).id),
+          },
+        );
+        if (mode === "live") {
+          await expect(settled).resolves.toMatchObject({ mergeSha: "d".repeat(40) });
+          expect(getPullRequestStatus).toHaveBeenCalledOnce();
+          expect(mergePullRequest).toHaveBeenCalledOnce();
+        } else {
+          await expect(settled).rejects.toThrow();
+          expect(getPullRequestStatus).not.toHaveBeenCalled();
+          expect(mergePullRequest).not.toHaveBeenCalled();
+          expect(await readCommand()).toMatchObject({
+            claimToken: null,
+            claimExpiresAt: null,
+            providerDispatchLeaseUntil: null,
+            providerMutationState: "not_started",
+          });
+        }
+        expect(atStatusBoundary).toBe(true);
+      } finally {
+        spy.mockRestore();
+        vi.mocked(pinnedProvider).mockReset();
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 
   it("accepts and merges the exact published head through browser tRPC", async () => {
     const { db, pglite } = await createTestDatabase();
@@ -5741,7 +5880,20 @@ it("transfers a multi-head notice before continuing partial manager and public c
     );
     const { acceptRuntimeCommand } = await import("../helpers/runtime-command-mocks");
     vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+      const [materializer] = await db
+        .select()
+        .from(taskEffects)
+        .where(
+          and(
+            eq(taskEffects.effectKind, "memory_conflict_materialize"),
+            eq(taskEffects.taskId, f.taskId),
+            eq(taskEffects.state, "leased"),
+          ),
+        );
+      if (!materializer || !args[6]) throw new Error("Missing materialization fence");
+      await shortenEffectLease(db, materializer.id);
       const ack = await acceptRuntimeCommand(...args);
+      expect(await effectLeaseRemainingMs(db, materializer.id)).toBeGreaterThan(32_000);
       const command = args[1];
       if (command.type !== "WriteAgentFiles") throw new Error("Expected public conflict files");
       expect(JSON.stringify(command.files)).not.toContain("Authorized repaired knowledge");

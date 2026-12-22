@@ -1,3 +1,4 @@
+import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import { classifyExternalFailure, externalBlockedWorkSql } from "@/server/external-failure";
 import {
@@ -1173,6 +1174,24 @@ export async function claimCanvasImportRequests(
     if (ids.length === 0) return [];
     return tx.select().from(canvasImportRequests).where(inArray(canvasImportRequests.id, ids));
   });
+}
+
+export async function releaseUnstartedCanvasImport(
+  tx: Tx,
+  claim: CanvasImportRequestRow,
+): Promise<void> {
+  if (!claim.leaseToken) return;
+  await tx
+    .update(canvasImportRequests)
+    .set({ leaseToken: null, leaseExpiresAt: null })
+    .where(
+      and(
+        eq(canvasImportRequests.id, claim.id),
+        eq(canvasImportRequests.leaseToken, claim.leaseToken),
+        eq(canvasImportRequests.state, "pending"),
+      ),
+    );
+  wakeDueWorkJobs(["slack-canvas-import"]);
 }
 
 export interface CanvasImportDeps {

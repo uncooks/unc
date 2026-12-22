@@ -2479,7 +2479,7 @@ describe("delivery-owned agent spawn claim", () => {
     }
   });
 
-  it("does not compensate when PID evidence belongs to a different incarnation", async () => {
+  it("settles an unsent child without compensating the replacement incarnation", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldNeverSpawnedWorker(db);
@@ -2511,15 +2511,110 @@ describe("delivery-owned agent spawn claim", () => {
           leaseToken,
           error: "stale dispatcher lost",
         }),
-      ).resolves.toBe("lost_lease");
-      const [untouched] = await db.select().from(taskEffects).where(eq(taskEffects.id, child.id));
-      expect(untouched).toMatchObject({ state: "leased", leaseToken });
+      ).resolves.toBe("applied");
+      const [settled] = await db.select().from(taskEffects).where(eq(taskEffects.id, child.id));
+      expect(settled).toMatchObject({ state: "dead", leaseToken: null });
       const [agent] = await db.select().from(agents).where(eq(agents.id, workerId));
       expect(agent).toMatchObject({ pid: 712, state: "unknown" });
+      expect(await claims(db, s.taskId)).toHaveLength(1);
     } finally {
       await destroyTestDatabase(pglite);
     }
   });
+
+  it.each(["generation", "closed task", "looping", "competing lease", "dispatched"] as const)(
+    "settles only an owned, unsent child with a moved owner: %s",
+    async (scenario) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const s = await scaffoldNeverSpawnedWorker(db);
+        const workerId = s.worker?.id ?? 0;
+        await db.update(runtimes).set({ connectionLeaseAt: new Date(0) });
+        vi.mocked(isRuntimeConnected).mockReturnValue(false);
+        await deliverAssignment(db, s, "recover a superseded child");
+        await db.update(runtimes).set({ connectionLeaseAt: new Date() });
+        vi.mocked(isRuntimeConnected).mockReturnValue(true);
+        await makeClaimsAvailable(db, s.taskId);
+        await sweepClaims(db);
+        const [child] = await spawnChildren(db, s.taskId);
+        if (!child?.spawnIncarnationId) throw new Error("missing runtime_spawn child");
+
+        if (scenario === "looping") {
+          await db.update(taskEffects).set({ attempts: 80 }).where(eq(taskEffects.id, child.id));
+        }
+        const [replacement] = await db
+          .update(agents)
+          .set({ executionGeneration: sql`${agents.executionGeneration} + 1`, autoStartCount: 2 })
+          .where(eq(agents.id, workerId))
+          .returning();
+        if (scenario === "closed task") {
+          await db
+            .update(taskStates)
+            .set({
+              phase: "closed",
+              assessMode: "none",
+              outcome: "abandoned",
+              closureCause: "user",
+              finishedAt: new Date(),
+            })
+            .where(eq(taskStates.taskId, s.taskId));
+        }
+        await db
+          .update(pendingAgentInputs)
+          .set({
+            dispatchClaimedAt: new Date(),
+            deliveryAttemptId: ulid(),
+            sentSpawnIncarnationId: child.spawnIncarnationId,
+          })
+          .where(eq(pendingAgentInputs.targetAgentId, workerId));
+
+        const [leased] = await claimEffects(db, {
+          kinds: ["runtime_spawn"],
+          effectIds: [child.id],
+          limit: 1,
+        });
+        if (!leased) throw new Error("missing leased child");
+        const competingLease = ulid();
+        if (scenario === "competing lease") {
+          await db
+            .update(taskEffects)
+            .set({ leaseToken: competingLease })
+            .where(eq(taskEffects.id, child.id));
+        }
+        if (scenario === "dispatched") {
+          await db
+            .update(taskEffects)
+            .set({ attemptState: "dispatched", dispatchedAt: new Date() })
+            .where(eq(taskEffects.id, child.id));
+        }
+
+        const lost = scenario === "competing lease" || scenario === "dispatched";
+        expect(await runEffectSweep(db, { claimedEffects: [leased] })).toMatchObject({
+          claimed: 1,
+          failed: lost ? 0 : 1,
+          lostLease: lost ? 1 : 0,
+        });
+        const [settled] = await spawnChildren(db, s.taskId);
+        expect(settled).toMatchObject({
+          state: lost ? "leased" : "dead",
+          leaseToken:
+            scenario === "competing lease" ? competingLease : lost ? leased.leaseToken : null,
+          attempts: scenario === "looping" ? 81 : 1,
+        });
+        const [current] = await db.select().from(agents).where(eq(agents.id, workerId));
+        expect(current).toEqual(replacement);
+        const [input] = await db
+          .select()
+          .from(pendingAgentInputs)
+          .where(eq(pendingAgentInputs.targetAgentId, workerId));
+        expect(input?.sentSpawnIncarnationId).toBe(lost ? child.spawnIncarnationId : null);
+        expect(await claims(db, s.taskId)).toHaveLength(1);
+        expect(sendRuntimeCommand).not.toHaveBeenCalled();
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 
   it("applies manual_reset only when the manual request mints its own child", async () => {
     const { db, pglite } = await createTestDatabase();

@@ -6,7 +6,11 @@ import { defaultProjectRemote } from "@/server/git/project-remotes";
 import { readTaskExecutionRepository } from "@/server/git/task-repository";
 import { prepareExecutionFetchCredential } from "@/server/git/remote-credentials";
 import { seedTestGitPat } from "../helpers/secrets";
-import { effectRetryClock } from "../helpers/effect-retry-clock";
+import {
+  effectLeaseRemainingMs,
+  effectRetryClock,
+  shortenEffectLease,
+} from "../helpers/effect-retry-clock";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
 /**
  * A rebased branch's commit artifacts become a view of the commits it carries.
@@ -679,6 +683,12 @@ describe("commit artifact reconcile", () => {
       worktreeChanged(ctx.coordinatorAgentId, ctx.incarnation, sha("2")),
       fakeCtx(ctx.runtimeId),
     );
+    const [walk] = await effectRows(ctx.db, ctx.taskId);
+    if (!walk) throw new Error("Missing branch walk");
+    beforeRepoDispatch = () => shortenEffectLease(ctx.db, walk.id);
+    beforeReply = async () => {
+      expect(await effectLeaseRemainingMs(ctx.db, walk.id)).toBeGreaterThan(32_000);
+    };
     expect(await runReconciles(ctx.db)).toEqual(["settled"]);
 
     expect(await rows(ctx.db, ctx.taskId)).toEqual([

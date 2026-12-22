@@ -26,7 +26,11 @@ import {
   stageProposalsAtGoalInTransaction,
 } from "@/server/engine/goal-document-staging";
 import { mergeabilityEpisode, withMergeabilityHead } from "@/server/engine/mergeability-state";
-import { effectRetryClock } from "../helpers/effect-retry-clock";
+import {
+  effectLeaseRemainingMs,
+  effectRetryClock,
+  shortenEffectLease,
+} from "../helpers/effect-retry-clock";
 import { FIXTURE_GIT_ROUTE, seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
@@ -4999,6 +5003,31 @@ describe("provider receipt Result reconciliation", () => {
         })
         .where(eq(agents.id, f.seeded.coordinator.id));
       await applyProviderPrTerminal(f.project, terminal(f, "merged", terminalHeadSha));
+      const mock = vi.mocked(sendRuntimeCommand);
+      const send = mock.getMockImplementation();
+      if (!send) throw new Error("Missing lineage command mock");
+      const remaining: number[] = [];
+      const fetchLeaseMs: number[] = [];
+      mock.mockImplementation(async (...args) => {
+        const type = args[1].type;
+        if (type !== "InspectGitMerge" && type !== "FetchRepo") return send(...args);
+        const [probe] = await db
+          .select()
+          .from(taskEffects)
+          .where(
+            and(
+              eq(taskEffects.taskId, f.seeded.taskId),
+              eq(taskEffects.effectKind, "repository_lineage_probe"),
+              eq(taskEffects.state, "leased"),
+            ),
+          );
+        if (!probe) throw new Error("Missing leased lineage probe");
+        if (type === "InspectGitMerge") await shortenEffectLease(db, probe.id);
+        const ack = await send(...args);
+        const measurements = type === "InspectGitMerge" ? remaining : fetchLeaseMs;
+        measurements.push(await effectLeaseRemainingMs(db, probe.id));
+        return ack;
+      });
       await finishLineage(db, f.seeded.taskId);
       expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command.type)).toEqual([
         "FetchRepo",
@@ -5006,6 +5035,10 @@ describe("provider receipt Result reconciliation", () => {
         "FetchRepo",
         "InspectGitMerge",
       ]);
+      expect(fetchLeaseMs).toHaveLength(2);
+      for (const ms of fetchLeaseMs) expect(ms).toBeGreaterThan(32_000);
+      expect(remaining).toHaveLength(2);
+      for (const ms of remaining) expect(ms).toBeGreaterThan(12_000);
       const [receipt] = await db
         .select()
         .from(providerEventReceipts)

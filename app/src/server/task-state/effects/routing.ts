@@ -110,7 +110,7 @@ import {
   parseGoalQuestionNotice,
   reportGoalQuestionNotice,
 } from "@/server/engine/goal-question-notice";
-import { lockActiveEffectLeaseForCommit, markDispatched } from "./lease";
+import { lockEffectLeaseForSend, lockActiveEffectLeaseForCommit, markDispatched } from "./lease";
 import { defineDispatchPolicy } from "@/server/runtime/dispatch-policy";
 import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";
 import {
@@ -1074,24 +1074,12 @@ async function runRuntimeInputPolicy(
           const sent = await authority.runFenced(db, async (tx) => {
             const lockedTx = tx as Tx;
             await lockAndRecheckOwner(lockedTx);
-            const [owned] = await lockedTx
-              .select({ id: taskEffects.id })
-              .from(taskEffects)
-              .where(
-                and(
-                  eq(taskEffects.id, effect.id),
-                  eq(taskEffects.state, "leased"),
-                  eq(taskEffects.leaseToken, leaseToken),
-                  eq(taskEffects.attemptState, "dispatched"),
-                ),
-              )
-              .for("update")
-              .limit(1);
-            if (
-              owned === undefined ||
-              (await lockActiveEffectLeaseForCommit(lockedTx, { id: effect.id, leaseToken }))
-                .outcome !== "applied"
-            )
+            const lease = await lockEffectLeaseForSend(lockedTx, {
+              id: effect.id,
+              leaseToken,
+              attemptState: "dispatched",
+            });
+            if (lease.outcome !== "applied")
               throw new CommandNotDispatchedError("runtime_input lease lost before send");
             send?.();
             return true;

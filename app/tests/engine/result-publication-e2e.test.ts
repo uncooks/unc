@@ -169,7 +169,11 @@ import type { WebSocket } from "ws";
 import { must } from "../helpers/assert";
 import { installTestCodeTarget } from "../helpers/code-target";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
-import { effectRetryClock } from "../helpers/effect-retry-clock";
+import {
+  effectLeaseRemainingMs,
+  effectRetryClock,
+  shortenEffectLease,
+} from "../helpers/effect-retry-clock";
 import {
   buildMcpSession,
   createValidatorTopology,
@@ -187,6 +191,7 @@ import {
 import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { rollbackBeforeCommit } from "../helpers/rollback-before-commit";
 import {
+  acceptRuntimeCommand,
   expectFrozenPush,
   wireEnvelopeOf,
   runSendBoundary,
@@ -1260,6 +1265,52 @@ describe("exact Result publication outbox", () => {
       }
     },
   );
+
+  it("extends a publication lease again for ProviderOp after its pinned GitPush", async () => {
+    const { db, pglite, seeded, headSha } = await fixture(2472);
+    try {
+      await attachRuntime(db, seeded);
+      await submit(db, seeded, "publication-ack-lease");
+      const publication = await effect(db, seeded.taskId);
+      const provider = providerForHead(headSha);
+      const pushed: number[] = [];
+      const providerMargins: number[] = [];
+      mockRuntime(async (...args) => {
+        if (args[1].type !== "GitPush") return acceptRuntimeCommand(...args);
+        const fence = args[6];
+        if (!fence || !args[1].pinned) throw new Error("Missing pinned publication push fence");
+        await shortenEffectLease(db, publication.id);
+        const observed: Parameters<typeof acceptPushAt>[0] = [...args];
+        observed[6] = async (send) => {
+          await fence(send);
+          pushed.push(await effectLeaseRemainingMs(db, publication.id));
+        };
+        const ack = await acceptPushAt(observed, headSha);
+        // Model the push consuming its lease before the provider has a chance to acquire its own.
+        await shortenEffectLease(db, publication.id);
+        return ack;
+      });
+      const runtimeMock = vi.mocked(sendRuntimeCommand);
+      const send = runtimeMock.getMockImplementation();
+      if (!send) throw new Error("Missing publication command mock");
+      runtimeMock.mockImplementation(async (...args) => {
+        const ack = await send(...args);
+        const [, command, timeoutMs] = args;
+        if (command.type === "ProviderOp" && command.pinnedPublication && timeoutMs !== undefined) {
+          providerMargins.push((await effectLeaseRemainingMs(db, publication.id)) - timeoutMs);
+        }
+        return ack;
+      });
+      await expect(runPublication(db, seeded.taskId)).resolves.toEqual({ outcome: "settled" });
+      expect(pushed).toHaveLength(1);
+      expect(pushed[0]).toBeGreaterThan(32_000);
+      expect(provider.findPullRequests).toHaveBeenCalledOnce();
+      expect(providerMargins.length).toBeGreaterThan(0);
+      for (const margin of providerMargins) expect(margin).toBeGreaterThan(2_000);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
 
   it("defers a raw publication provider-fence timeout before any provider operation", async () => {
     const { db, pglite, seeded, headSha } = await fixture(2472);

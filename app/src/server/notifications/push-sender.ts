@@ -1,3 +1,4 @@
+import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import { BlockedDestinationError } from "@/server/network/public-fetch";
 import { pendingNotificationDeadlineSql } from "@/server/db/effective-due";
@@ -312,6 +313,23 @@ export async function claimDueNotificationPushes(
     }
     return claims;
   });
+}
+
+export async function releaseUnstartedNotificationPush(
+  tx: Tx,
+  claim: NotificationPushClaim,
+): Promise<void> {
+  await tx
+    .update(userNotifications)
+    .set({
+      pushClaimToken: null,
+      pushClaimedUntil: null,
+      pushAttempts: sql`greatest(0, ${userNotifications.pushAttempts} - 1)`,
+    })
+    .where(
+      and(eq(userNotifications.id, claim.id), eq(userNotifications.pushClaimToken, claim.token)),
+    );
+  wakeDueWorkJobs(["web-push"]);
 }
 
 async function readOwned(
