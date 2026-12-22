@@ -637,7 +637,8 @@ describePostgres("product SQL budgets", () => {
       // Exact Exited pause-owner prefix, fresh terminal-owner settlement and repair rechecks.
       // The ordinary exit's loss decision reads are in the same receipt transaction.
       // Lazy-only publication does not issue the task due-work lock/update pair.
-      statements: 122 + extra,
+      // The exact-exit receipt scans once for stops it can settle.
+      statements: 123 + extra,
       transactions: 10,
       rollbacks: 0,
     });
@@ -873,6 +874,14 @@ describePostgres("product SQL budgets", () => {
     expect(actorLockExtra).toBe(2);
     const extra = guardrailCounts(all.queries, overhead).statements;
     const spawnOwner = all.queries.filter((q) => q.label === "effect:runtime_spawn");
+    expect(
+      spawnOwner.filter(
+        (q) =>
+          q.sql.startsWith('update "task_effects" set "lease_expires_at" = greatest(') &&
+          q.sql.includes("clock_timestamp()"),
+      ),
+      "SpawnAgent extends the effect lease once at the send fence",
+    ).toHaveLength(1);
     const firstDelivery = all.queries.filter((q) => q.label === FIRST_START_DELIVERY);
     const policyCuts = (queries: readonly SqlQuery[]) => {
       const policy = queries.filter(
@@ -949,7 +958,7 @@ describePostgres("product SQL budgets", () => {
     // Privacy owns one pre-tx checkout; legacy retirement owns one pre-claim checkout.
     const ownedPhasePins = [
       ["pre-tx", 107, 3, 7],
-      ["effect:runtime_spawn", 110, 7, 26],
+      ["effect:runtime_spawn", 111, 7, 26],
       ["delivery:first start spawn and assignment", 44, 5, 17],
       ["delivery:first start integration mailbox wake", 6, 1, 2],
       ["delivery:first start detached upload purge", 4, 1, 2],
@@ -968,7 +977,7 @@ describePostgres("product SQL budgets", () => {
       must(phases["delivery:first start spawn and assignment"], "spawn sweep"),
     ];
     expect(spawnPhases.reduce((n, p) => n + p.statements, 0)).toBeLessThanOrEqual(
-      126 +
+      127 +
         phaseExtra("effect:runtime_spawn") +
         phaseExtra("delivery:first start spawn and assignment"),
     );
@@ -1006,7 +1015,7 @@ describePostgres("product SQL budgets", () => {
       checkouts: owned.checkouts + 25,
     };
     expect(standalone.statements, "standalone fixed receipt 100/8/25").toBeLessThanOrEqual(
-      348 + ownedExtra + actorLockExtra,
+      349 + ownedExtra + actorLockExtra,
     );
     expect(standalone.transactions).toBeLessThanOrEqual(21);
     expect(standalone.checkouts).toBeLessThanOrEqual(79);
@@ -1019,7 +1028,7 @@ describePostgres("product SQL budgets", () => {
     // claim; checking first costs it one no-op drain preflight (`select agents`).
     // +2 statements: transaction-local JIT disable at runtime-lock admission.
     expect(integratedWarm.statements, "integrated warm first-start").toBeLessThanOrEqual(
-      281 + extra + actorLockExtra + redRearmExtra,
+      282 + extra + actorLockExtra + redRearmExtra,
     );
     expect(integratedWarm.checkouts, "integrated warm first-start").toBeLessThanOrEqual(66);
     console.info(
@@ -2854,7 +2863,8 @@ describePostgres("product SQL budgets", () => {
         // Direct Accept binds under the exact task lock and projects the round per discovery.
         // Pinned request retirement reuses the close lock and stamps settlement in the UPDATE.
         // Four lazy-only publications skip their due-work lock/update pairs.
-        statements: 1153,
+        // The coordinator exit scans once for exact stop candidates.
+        statements: 1154,
         transactions: 97,
         savepoints: 19,
         releases: 19,
@@ -2905,7 +2915,8 @@ describePostgres("product SQL budgets", () => {
         // The close retires the task's ambiguous runtime inputs: +1 statement.
         // Direct Accept binds under its exact task lock in either stop order.
         // Lazy-only publications omit four due-work pairs for ACK-first and three for exit-first.
-        statements: order === "ack-first" ? 1153 : 1159,
+        // Both exit orders scan once for exact stop candidates.
+        statements: order === "ack-first" ? 1154 : 1160,
         transactions: 97,
         savepoints: 19,
         releases: 19,
@@ -3136,7 +3147,8 @@ describePostgres("product SQL budgets", () => {
           // The merge's memory graph refresh scans the project for short chunks
           // in its own statement: +1 statement and checkout.
           // Lazy-only publications omit four due-work pairs for merge and two for plain accept.
-          statements: merging ? (cold ? 1333 : 1326) : cold ? 870 : 863,
+          // One exit stop scan in either flow; merge also fences both provider sends.
+          statements: merging ? (cold ? 1337 : 1330) : cold ? 871 : 864,
           transactions: merging ? (cold ? 110 : 109) : cold ? 74 : 73,
           checkouts: merging ? (cold ? 336 : 334) : cold ? 244 : 242,
           savepoints: merging ? 12 : 11,
