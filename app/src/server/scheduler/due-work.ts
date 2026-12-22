@@ -134,12 +134,14 @@ export function mergeDueDemandSql(
     THEN NULL::timestamptz ELSE greatest(least(${due}, ${demand}), ${notBefore}) END`;
 }
 
-export interface ClaimDueRowsOptions<
-  T extends PgTable,
-  K extends DueRowKey<T> = DueRowKey<T>,
-> extends DueRowColumns<T, K> {
+export interface DueWorkClaimOptions {
   limit: number;
   now?: Date;
+  onPartialError?: (error: Error) => void;
+}
+
+export interface ClaimDueRowsOptions<T extends PgTable, K extends DueRowKey<T> = DueRowKey<T>>
+  extends DueRowColumns<T, K>, DueWorkClaimOptions {
   leaseMs?: number;
   extraPredicate?: SQL;
   lockedOwnersChecked?: true;
@@ -1170,6 +1172,8 @@ export interface PlanCase {
   orderedWorklistIndex?: string;
 }
 
+export type LateRelease = (tx: Tx) => Promise<void>;
+
 export interface DueWorkJob<T> {
   name: string;
   pollMs: number;
@@ -1181,7 +1185,8 @@ export interface DueWorkJob<T> {
   claimUsesWatchdog?: boolean;
   /** Explicit batches may use a fresh standalone negative witness before taking locks. */
   probeExplicitBatch?: true;
-  claim: (db: AppDb, options: { limit: number; now?: Date }, signal?: AbortSignal) => Promise<T[]>;
+  claim: (db: AppDb, options: DueWorkClaimOptions, signal?: AbortSignal) => Promise<T[]>;
+  release?: (item: T) => LateRelease[];
   runWatchdogMs?: number;
   run: (item: T, signal?: AbortSignal) => Promise<DueWorkOutcome>;
   complete: (item: T, outcome: DueWorkOutcome) => Promise<void>;
@@ -1201,7 +1206,7 @@ export interface DueWorkClaimPass {
 /** A job whose bounded work happens inside its claim; it returns no items to run. */
 export interface DueWorkPassJob extends Omit<
   DueWorkJob<never>,
-  "claim" | "run" | "complete" | "runWatchdogMs"
+  "claim" | "release" | "run" | "complete" | "runWatchdogMs"
 > {
   claim: (db: AppDb, options: { limit: number; now?: Date }) => Promise<DueWorkClaimPass>;
 }
