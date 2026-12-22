@@ -344,10 +344,14 @@ const backstopCursor: LostRuntimeCommandCursor = { afterId: null };
  * poll inspected and wraps at the end, so a command that keeps failing cannot
  * hold every poll.
  */
-export async function settleLostRuntimeCommandsBackstop(db: AppDb): Promise<number> {
+export async function settleLostRuntimeCommandsBackstop(
+  db: AppDb,
+  signal?: AbortSignal,
+): Promise<number> {
   return settleLostRuntimeCommands(db, {
     limit: LOST_RUNTIME_COMMANDS_PER_POLL,
     cursor: backstopCursor,
+    signal,
   });
 }
 
@@ -460,17 +464,14 @@ export async function settleLostRuntimeCommands(
     limit: number;
     excludedTaskIds?: ReadonlySet<string>;
     cursor?: LostRuntimeCommandCursor;
+    signal?: AbortSignal;
   },
 ): Promise<number> {
   const afterId = options.cursor?.afterId ?? null;
   const candidates = await lostRuntimeCommandCandidatesQuery(db, options, afterId);
-  if (options.cursor) {
-    const last = candidates.at(-1);
-    options.cursor.afterId =
-      candidates.length < options.limit || last === undefined ? null : last.id;
-  }
   let settled = 0;
   for (const effect of candidates) {
+    options.signal?.throwIfAborted();
     try {
       if ((await settleLostRuntimeCommand(db, effect)) === "settled") settled += 1;
     } catch (error) {
@@ -479,7 +480,10 @@ export async function settleLostRuntimeCommands(
         error,
       );
     }
+    if (options.cursor) options.cursor.afterId = effect.id;
   }
+  options.signal?.throwIfAborted();
+  if (options.cursor && candidates.length < options.limit) options.cursor.afterId = null;
   return settled;
 }
 

@@ -45,11 +45,10 @@ const settled = () =>
   });
 
 describe("scheduler worker polling", () => {
-  it("drops a late claim and keeps a newer poll guarded", async () => {
+  it("keeps both lanes gated until the returned lane's late lease is released", async () => {
     vi.useFakeTimers();
-    vi.spyOn(console, "error").mockImplementation(() => undefined);
     const old = barrier();
-    const newer = barrier();
+    const released = barrier();
     await requestDispatch(db, "a", { now: NOW });
     const [wake] = await wakeupModule.claimDueWakeups(db, {
       lane: "normal",
@@ -59,15 +58,17 @@ describe("scheduler worker polling", () => {
       now: NOW,
     });
     if (!wake) throw new Error("expected wakeup");
+    const complete = wakeupModule.completeWakeup;
+    vi.spyOn(wakeupModule, "completeWakeup").mockImplementation(async (...args) => {
+      const result = await complete(...args);
+      released.release();
+      return result;
+    });
     const claim = vi
       .spyOn(wakeupModule, "claimDueWakeups")
       .mockImplementationOnce(async () => {
         await old.wait;
         return [wake];
-      })
-      .mockImplementationOnce(async () => {
-        await newer.wait;
-        return [];
       })
       .mockResolvedValue([]);
     const runPass = vi.fn().mockResolvedValue({ nextDueAt: null });
@@ -79,20 +80,20 @@ describe("scheduler worker polling", () => {
     });
     try {
       await vi.advanceTimersByTimeAsync(SCHEDULER_POLL_WATCHDOG_MS);
-      const next = worker.poll();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(claim).toHaveBeenCalledTimes(2);
+      await worker.poll();
+      expect(claim).toHaveBeenCalledTimes(1);
       old.release();
-      await vi.advanceTimersByTimeAsync(0);
+      await released.wait;
+      expect((await load())[0]).toMatchObject({ leaseToken: null, attempts: 0 });
+      await worker.stop();
       expect(runPass).not.toHaveBeenCalled();
-      void worker.poll();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(claim).toHaveBeenCalledTimes(2);
-      newer.release();
-      await next;
+      expect(claim.mock.calls.map(([, options]) => options.lane)).toEqual([
+        "normal",
+        "normal",
+        "service",
+      ]);
     } finally {
       old.release();
-      newer.release();
       await worker.stop();
     }
   });

@@ -402,7 +402,7 @@ export function createIntegrationLoopSeedJob(
       mode === "remote-forge" ? "integration-remote-forge-loop-seeds" : "integration-loop-seeds",
     pollMs: 1000,
     concurrency: 1,
-    claim: async (_connection, options) => {
+    claim: async (_connection, options, claimSignal) => {
       const now = options.now?.getTime() ?? Date.now();
       if (running) return { worked: false };
       if (now < nextSweep && seenGeneration === requests.generation)
@@ -415,7 +415,8 @@ export function createIntegrationLoopSeedJob(
       try {
         await runWithTickWatchdog(
           { name: "routing loop seed sweep", deadlineMs: BACKGROUND_SWEEP_WATCHDOG_MS },
-          async (signal) => {
+          async (deadline) => {
+            const signal = claimSignal ? AbortSignal.any([claimSignal, deadline]) : deadline;
             const nextProgress = { ...progress, pending: progress.pending?.slice() };
             const swept = await reconcileIntegrationLoopSeeds(db, {
               progress: nextProgress,

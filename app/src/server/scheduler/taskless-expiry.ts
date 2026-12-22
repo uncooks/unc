@@ -328,7 +328,7 @@ function expiryPoll(tables: readonly TasklessExpiryEntry[]) {
   let cursor = 0;
   let resetOnClaim = false;
   const pages = new Map<TasklessExpiryEntry, Page>();
-  const claim = async (db: AppDb, now?: Date): Promise<ExpiryItem[]> => {
+  const claim = async (db: AppDb, now?: Date, signal?: AbortSignal): Promise<ExpiryItem[]> => {
     if (resetOnClaim) {
       // Replenish the per-table budget without restarting behind pinned rows.
       for (const page of pages.values()) {
@@ -339,6 +339,7 @@ function expiryPoll(tables: readonly TasklessExpiryEntry[]) {
       resetOnClaim = false;
     }
     for (let offset = 0; offset < tables.length; offset++) {
+      signal?.throwIfAborted();
       const index = (cursor + offset) % tables.length;
       const table = tables[index];
       if (!table) continue;
@@ -351,6 +352,7 @@ function expiryPoll(tables: readonly TasklessExpiryEntry[]) {
       const { rows } = await db.execute<{ ready: boolean; overdue_seconds: number | null }>(
         probeSql(table, expiryClock(now), page),
       );
+      signal?.throwIfAborted();
       const probe = rows[0];
       if (probe?.overdue_seconds != null)
         console.warn("taskless_expiry_overdue", {
@@ -404,9 +406,9 @@ export function createTasklessExpiryJob(
     drainBacklog: true,
     onScheduledPoll: poll.startPoll,
     planCases: () => tables.flatMap((entry) => tasklessExpiryPlanCases(entry)),
-    claim: (connection, { now }) =>
+    claim: (connection, { now }, signal) =>
       includePlanCatalog || process.uptime() * 1000 >= TASKLESS_EXPIRY_START_DELAY_MS
-        ? poll.claim(connection, now)
+        ? poll.claim(connection, now, signal)
         : Promise.resolve([]),
     run: async (item, signal) => {
       const deleted = await expirePage(db, item, signal);
@@ -423,7 +425,11 @@ export function createTasklessExpiryJob(
 /** Run one bounded poll with an explicit clock, without rollout/env gates. */
 export async function runTasklessExpiry(
   db: AppDb,
-  options: { tables?: readonly (TasklessExpiryEntry | string)[]; now?: Date } = {},
+  options: {
+    tables?: readonly (TasklessExpiryEntry | string)[];
+    now?: Date;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<{ deleted: number; byTable: Record<string, number> }> {
   const tables =
     options.tables?.flatMap((entry) => {
@@ -440,9 +446,9 @@ export async function runTasklessExpiry(
   const poll = expiryPoll(tables);
   let deleted = 0;
   for (;;) {
-    const [item] = await poll.claim(db, options.now);
+    const [item] = await poll.claim(db, options.now, options.signal);
     if (!item) return { deleted, byTable };
-    const count = await expirePage(db, item);
+    const count = await expirePage(db, item, options.signal);
     deleted += count;
     const name = getTableName(item.table.table);
     byTable[name] = (byTable[name] ?? 0) + count;

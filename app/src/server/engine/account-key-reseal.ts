@@ -14,6 +14,7 @@ import {
   claimDueRows,
   defineDueClaim,
   completeDueRow,
+  releaseDueRow,
   renewDueRowLease,
   type DueWorkJob,
   type DueWorkOutcome,
@@ -209,7 +210,8 @@ export function createAccountKeyResealJob(db: AppDb): DueWorkJob<ResealClaim> {
     name: "account-key-reseal",
     pollMs: 5000,
     concurrency: 2,
-    claim: (database, options) => claimDueRows(database, claim, options),
+    claim: (database, options, signal) => claimDueRows(database, claim, { ...options, signal }),
+    release: (row) => releaseDueRow(accountKeyResealColumns, row.id, row.resealClaimToken),
     run: (claim) => runReseal(db, claim),
     complete: async (claim, outcome) => {
       if (!claim.resealClaimToken) return;

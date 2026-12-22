@@ -105,7 +105,12 @@ import { HookTeardownPending } from "@/server/git/errors";
 import type { RemoteHookHardDeletion } from "@/server/git/remote-hook-cleanup";
 import type { Tx } from "@/server/task-state/tx";
 import type { DueWorkJob, DueWorkOutcome } from "@/server/scheduler/due-work";
-import { claimDueRows, defineDueClaim } from "@/server/scheduler/due-work";
+import {
+  claimDueRows,
+  defineDueClaim,
+  releaseDueRow,
+  type DueWorkClaimOptions,
+} from "@/server/scheduler/due-work";
 
 class AccountRuntimeInventoryChanged extends Error {
   readonly code = "40001";
@@ -556,15 +561,18 @@ export function createHardDeletionCompletionJob(
     concurrency: 2,
     claim: async (
       connection,
-      { limit, now, target }: { limit: number; now?: Date; target?: HardDeletionTarget },
+      { target, ...options }: DueWorkClaimOptions & { target?: HardDeletionTarget },
+      signal?: AbortSignal,
     ) =>
       (
         await claimDueRows(connection, target ? defineClaim(target) : claim, {
-          limit,
-          now,
+          ...options,
+          signal,
           leaseMs: COMPLETION_LEASE_MS,
         })
-      ).map((row) => ({ row, now })),
+      ).map((row) => ({ row, now: options.now })),
+    release: ({ row, now }) =>
+      releaseDueRow(hardDeletionRequestColumns, row.id, row.claimToken, now),
     run: ({ row }) => completeHardDeletionRequest(db, row, bind(row)),
     async complete() {
       // The authorized request owner settles the claim in its pipeline.

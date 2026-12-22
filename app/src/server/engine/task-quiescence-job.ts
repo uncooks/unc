@@ -14,6 +14,7 @@ import {
   claimDueRows,
   defineDueClaim,
   completeDueRow,
+  releaseDueRow,
   executeDueWorkItem,
   renewDueRowLease,
   type DueRow,
@@ -72,11 +73,13 @@ export function createTaskQuiescenceJob(
     pollMs: 1000,
     concurrency: 4,
     drainBacklog: true,
-    claim: async (connection, { limit, now }) =>
-      (await claimDueRows(connection, claim, { limit, now, leaseMs })).map((row) => ({
+    claim: async (connection, options, signal) =>
+      (await claimDueRows(connection, claim, { ...options, signal, leaseMs })).map((row) => ({
         row,
-        now,
+        now: options.now,
       })),
+    release: ({ row, now }) =>
+      releaseDueRow(quiescenceColumns, row.id, row.quiescenceClaimToken, now),
     run: async ({ row, now }, signal = new AbortController().signal) => {
       signal.throwIfAborted();
       const token = row.quiescenceClaimToken;

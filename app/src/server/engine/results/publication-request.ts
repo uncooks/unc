@@ -158,15 +158,15 @@ let releasedPublicationCursor: string | null = null;
  */
 export async function repairReleasedResultPublications(
   db: AppDb,
-  options: { limit?: number } = {},
+  options: { limit?: number; signal?: AbortSignal } = {},
 ): Promise<number> {
   const limit = options.limit ?? 50;
   if (!Number.isInteger(limit) || limit <= 0)
     throw new RangeError("invalid publication repair limit");
   const page = await releasedPublicationCandidatesQuery(db, limit, releasedPublicationCursor);
-  releasedPublicationCursor = page.length < limit ? null : (page.at(-1)?.id ?? null);
   let armed = 0;
   for (const candidate of page) {
+    options.signal?.throwIfAborted();
     const boundary = productionTaskEntityMutationBoundary(db);
     const requested = await boundary.settle(
       db.transaction((tx) =>
@@ -177,8 +177,11 @@ export async function repairReleasedResultPublications(
       ),
       [candidate.taskId],
     );
+    releasedPublicationCursor = candidate.id;
     if (requested) armed += 1;
   }
+  options.signal?.throwIfAborted();
+  if (page.length < limit) releasedPublicationCursor = null;
   return armed;
 }
 

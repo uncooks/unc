@@ -37,6 +37,7 @@ import {
 import {
   claimDueRows,
   completeDueRow,
+  releaseDueRow,
   defineDueClaim,
   type DueWorkJob,
 } from "@/server/scheduler/due-work";
@@ -449,7 +450,8 @@ export function createMcpConfigDeliveryJob(db: AppDb): DueWorkJob<Delivery> {
     name: "mcp-config-delivery",
     pollMs: 1000,
     concurrency: 4,
-    claim: (connection, options) => claimDueRows(connection, claim, options),
+    claim: (connection, options, signal) => claimDueRows(connection, claim, { ...options, signal }),
+    release: (row) => releaseDueRow(mcpConfigDeliveryColumns, row.agentId, row.claimToken),
     run: async (delivery) => {
       await deliverMcpConfig(db, delivery);
       return { next: null };

@@ -5,6 +5,7 @@ import {
   claimDueRows,
   defineDueClaim,
   completeDueRow,
+  releaseDueRow,
   registerDueWorkJob,
   executeDueWorkItem,
   type DueWorkJob,
@@ -152,8 +153,9 @@ export function canvasSyncDrainJob(db: AppDb): DueWorkJob<typeof documentSyncDra
     name: "slack-canvas-sync-drain",
     pollMs: 1000,
     concurrency: 20,
-    claim: (database, options) =>
-      claimDueRows(database, claim, { ...options, leaseMs: CANVAS_JOB_LEASE_MS }),
+    claim: (database, options, signal) =>
+      claimDueRows(database, claim, { ...options, signal, leaseMs: CANVAS_JOB_LEASE_MS }),
+    release: (row) => releaseDueRow(canvasSyncDrainColumns, row.documentId, row.claimToken),
     run: async (row) => {
       await canvasLeaseAttempt(db, canvasSyncDrainColumns, row.documentId, row.claimToken ?? "")();
       await drainClaimedCanvasSyncRequests(db, row.documentId, row.claimToken ?? "");

@@ -176,6 +176,7 @@ export async function claimDueWakeups(
     lane?: SchedulerWakeupLane;
     excludeActive?: ReadonlySet<string>;
     localSessions: readonly LocalReadySession[];
+    signal?: AbortSignal;
     limit: number;
     now?: Date;
   },
@@ -184,6 +185,7 @@ export async function claimDueWakeups(
   const schedulerWakeups = wakeupTable(lane);
   if (!Number.isInteger(options.limit) || options.limit <= 0)
     throw new RangeError("invalid wakeup claim limit");
+  options.signal?.throwIfAborted();
   if (options.localSessions.length === 0) return [];
   const now = clockSql(options.now);
   const matches = options.localSessions
@@ -223,7 +225,9 @@ export async function claimDueWakeups(
       .limit(1);
     if (!candidate.length) return [];
 
+    options.signal?.throwIfAborted();
     return connection.transaction(async (tx) => {
+      options.signal?.throwIfAborted();
       const rows = await tx
         .select({
           wakeup: schedulerWakeups,
@@ -238,6 +242,7 @@ export async function claimDueWakeups(
         .for("update", { of: schedulerWakeups, skipLocked: true });
       const claimed: ClaimedWakeup[] = [];
       for (const row of rows) {
+        options.signal?.throwIfAborted();
         const at = row.at;
         const connectionId = row.runtime.activeConnectionId;
         const seq = row.runtime.activeConnectionSeq;
@@ -377,7 +382,7 @@ export async function assertWakeupLease(
 }
 
 export async function completeWakeup(
-  db: AppDb,
+  db: AppDbOrTx,
   runtimeId: string,
   token: string,
   options: {
@@ -398,7 +403,7 @@ export async function completeWakeup(
   const lane = options.lane ?? "normal";
   const schedulerWakeups = wakeupTable(lane);
   const now = clockSql(options.now);
-  return db.transaction(async (tx) => {
+  const complete = async (tx: AppDbOrTx) => {
     const [row] = await tx
       .select()
       .from(schedulerWakeups)
@@ -468,5 +473,6 @@ export async function completeWakeup(
         and(eq(schedulerWakeups.runtimeId, runtimeId), eq(schedulerWakeups.leaseToken, token)),
       );
     return true;
-  });
+  };
+  return "$client" in db ? db.transaction(complete) : complete(db);
 }

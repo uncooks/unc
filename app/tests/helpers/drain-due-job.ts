@@ -25,6 +25,7 @@ export async function drainDueJob(
     const at = await dueWorkTime(db, now);
     for (let batch = 0; batch < (options.maxBatches ?? 1000); batch++) {
       const next = await runDueWorkJobBatch(db, jobName, { now: at, limit: options.limit });
+      if (next.gated) throw new Error(`due-work job claim is gated: ${jobName}`);
       result.claimed += next.claimed;
       result.failed += next.failed;
       result.errors.push(...next.errors);

@@ -150,6 +150,7 @@ import {
   dueWorkOutcome,
   registerDueWorkJob,
   registerDueWorkPassJob,
+  releaseDueRow,
   type DueClaimDefinition,
 } from "./due-work";
 import {
@@ -318,10 +319,12 @@ function rowJob<T extends PgTable, K extends DueRowKey<T> = DueRowKey<T>>(
     concurrency: options.concurrency ?? 4,
     drainBacklog: options.drainBacklog,
     probeExplicitBatch: options.probeExplicitBatch,
-    claim: async (connection, { limit, now }) =>
-      (await claimDueRows(connection, claim, { limit, now, leaseMs: options.leaseMs })).map(
-        (row) => ({ row, now }),
-      ),
+    claim: async (connection, claimOptions, signal) =>
+      (
+        await claimDueRows(connection, claim, { ...claimOptions, signal, leaseMs: options.leaseMs })
+      ).map((row) => ({ row, now: claimOptions.now })),
+    release: ({ row, now }) =>
+      releaseDueRow(options.columns, options.id(row), options.token(row), now),
     run: async ({ row, now }) => dueWorkOutcome(await options.run(row, options.clock?.() ?? now)),
     complete: async ({ row, now }, outcome) => {
       const token = options.token(row);
@@ -464,11 +467,15 @@ export function createTelemetryHeartbeatJob(db: AppDb, options: TelemetryRunOpti
   });
   return {
     ...job,
-    claim: async (connection: AppDb, claimOptions: Parameters<typeof job.claim>[1]) => {
+    claim: async (
+      connection: AppDb,
+      claimOptions: Parameters<typeof job.claim>[1],
+      signal?: AbortSignal,
+    ) => {
       if (!telemetryEnvState(options.env ?? currentTelemetryEnv()).enabled) return [];
       const now = options.now ?? claimOptions.now;
       await seedTelemetryHeartbeat(db, now);
-      return job.claim(connection, { ...claimOptions, now });
+      return job.claim(connection, { ...claimOptions, now }, signal);
     },
   };
 }
@@ -621,18 +628,20 @@ export function createMemoryGraphRefreshJob(db: AppDb, deps: MemoryGraphRefreshD
       },
     ],
     claim: async (...args: Parameters<typeof job.claim>) => {
-      const [connection, options] = args;
+      const [connection, options, signal] = args;
+      signal?.throwIfAborted();
       await recoverMemoryGraphWork(connection, options.now);
       if (await claim.idleMiss(connection, options.now)) return [];
 
       return connection.transaction(async (tx) => {
         const rows = await claimDueRows(tx, claim, {
-          limit: options.limit,
-          now: options.now,
+          ...options,
+          signal,
           leaseMs: 300000,
         });
         const items = [];
         for (const row of rows) {
+          signal?.throwIfAborted();
           items.push({
             row,
             now: options.now,
@@ -1243,8 +1252,8 @@ export function registerSchedulerDueWorkJobs(
       name: "released-result-publication-repair",
       pollMs: 60_000,
       concurrency: 1,
-      claim: async (connection) => {
-        await modules.releasedPublications.repairReleasedResultPublications(connection);
+      claim: async (connection, _options, signal) => {
+        await modules.releasedPublications.repairReleasedResultPublications(connection, { signal });
         return [];
       },
       run: () => Promise.resolve({ next: null }),
@@ -1269,8 +1278,11 @@ export function registerSchedulerDueWorkJobs(
       pollMs: 1000,
       concurrency: 4,
       // The DB-only claim helper settles recovery.
-      claim: async (connection, options) => {
-        const recovered = await modules.recovery.recoverExpiredEffectLeases(connection, options);
+      claim: async (connection, options, signal) => {
+        const recovered = await modules.recovery.recoverExpiredEffectLeases(connection, {
+          ...options,
+          signal,
+        });
         return { worked: recovered.inspected > 0 };
       },
     }),
@@ -1365,13 +1377,14 @@ export function registerSchedulerDueWorkJobs(
       name: "stranded-spawn-failed-reconcile",
       pollMs: 60_000,
       concurrency: 1,
-      claim: async (connection, options) => {
+      claim: async (connection, options, signal) => {
+        signal?.throwIfAborted();
         await modules.spawnRepair.reconcileStrandedSpawnFailedEffects(connection, {
           limit: options.limit,
         });
         // Durable backstop for commands whose loss proof landed while the
         // snapshot postcommit or the dispatcher hook did not finish.
-        await modules.lostRuntimeCommands.settleLostRuntimeCommandsBackstop(connection);
+        await modules.lostRuntimeCommands.settleLostRuntimeCommandsBackstop(connection, signal);
         return [];
       },
       run: () => Promise.resolve({ next: null }),

@@ -1865,7 +1865,7 @@ export function remoteHookJournalEndQuery(db: AppDb) {
     .limit(1);
 }
 
-export async function recoverHookJournals(db: AppDb, limit: number) {
+export async function recoverHookJournals(db: AppDb, limit: number, signal?: AbortSignal) {
   if (limit <= 0) return false;
   const stamp = sql<string>`${registrations.createdAt}::text`;
   // A blocked registrar is not runnable. Keep paging past other ineligible
@@ -1892,6 +1892,7 @@ export async function recoverHookJournals(db: AppDb, limit: number) {
   const pageSize = Math.max(limit, 32);
   let remaining = limit;
   while (remaining > 0) {
+    signal?.throwIfAborted();
     const rows = await db
       .select({
         stamp,
@@ -1921,6 +1922,7 @@ export async function recoverHookJournals(db: AppDb, limit: number) {
       .orderBy(registrations.createdAt, registrations.id)
       .limit(pageSize);
     for (const ref of rows) {
+      signal?.throwIfAborted();
       const changed = await db.transaction(async (tx) => {
         await lockRemoteCoverage(tx, ref.accountId);
         const owner = await lockRemote(tx, ref);

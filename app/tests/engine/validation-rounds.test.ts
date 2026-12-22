@@ -2043,31 +2043,57 @@ describe("validation rounds", () => {
       }
     });
 
-    it("walks past ineligible candidates instead of rescanning them first", async () => {
-      const blocked = await releasedRepositoryResult({ deferred: true, taskNumber: 31 });
-      try {
-        await blocked.db
-          .update(resultAttempts)
-          .set({ validationStanding: "unavailable" })
-          .where(eq(resultAttempts.id, blocked.submitted.attemptId));
-        const eligible = await releasedRepositoryResult({ database: blocked, taskNumber: 32 });
-        publicationArming.disabled = true;
+    it.each(["full page", "aborted page"])(
+      "walks past ineligible candidates on a %s",
+      async (page) => {
+        const blocked = await releasedRepositoryResult({ deferred: true, taskNumber: 31 });
         try {
-          await eligible.cancel();
+          await blocked.db
+            .update(resultAttempts)
+            .set({ validationStanding: "unavailable" })
+            .where(eq(resultAttempts.id, blocked.submitted.attemptId));
+          const eligible = await releasedRepositoryResult({ database: blocked, taskNumber: 32 });
+          publicationArming.disabled = true;
+          try {
+            await eligible.cancel();
+          } finally {
+            publicationArming.disabled = false;
+          }
+          expect(blocked.submitted.attemptId < eligible.submitted.attemptId).toBe(true);
+          if (page === "full page") {
+            await expect(repairReleasedResultPublications(blocked.db, { limit: 1 })).resolves.toBe(
+              0,
+            );
+          } else {
+            const controller = new AbortController();
+            const interrupted = new Proxy(blocked.db, {
+              get(target, key, receiver) {
+                if (key === "transaction")
+                  return async (...args: Parameters<typeof target.transaction>) => {
+                    const value = await target.transaction(...args);
+                    controller.abort(new Error("stop after first candidate"));
+                    return value;
+                  };
+                return Reflect.get(target, key, receiver) as object;
+              },
+            });
+            await expect(
+              repairReleasedResultPublications(interrupted, {
+                limit: 2,
+                signal: controller.signal,
+              }),
+            ).rejects.toThrow("stop after first candidate");
+            expect((await eligible.publication()).requested).toHaveLength(0);
+          }
+          await expect(repairReleasedResultPublications(blocked.db, { limit: 1 })).resolves.toBe(1);
+          expect((await eligible.publication()).requested).toHaveLength(1);
+          // The cursor wraps once a page comes back short.
+          await expect(repairReleasedResultPublications(blocked.db)).resolves.toBe(0);
         } finally {
-          publicationArming.disabled = false;
+          await destroyTestDatabase(blocked.pglite);
         }
-        expect(blocked.submitted.attemptId < eligible.submitted.attemptId).toBe(true);
-        // A one-row page holds only the blocked candidate; the next page reaches past it.
-        await expect(repairReleasedResultPublications(blocked.db, { limit: 1 })).resolves.toBe(0);
-        await expect(repairReleasedResultPublications(blocked.db, { limit: 1 })).resolves.toBe(1);
-        expect((await eligible.publication()).requested).toHaveLength(1);
-        // The cursor wraps once a page comes back short.
-        await expect(repairReleasedResultPublications(blocked.db)).resolves.toBe(0);
-      } finally {
-        await destroyTestDatabase(blocked.pglite);
-      }
-    });
+      },
+    );
 
     it("reconciles a released attempt that never requested publication, once", async () => {
       const f = await releasedRepositoryResult();

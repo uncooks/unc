@@ -1,3 +1,4 @@
+import { createHardDeletionCompletionJob } from "@/server/engine/hard-deletion";
 import { createHash } from "node:crypto";
 import {
   configureForgeAutomationFixture,
@@ -81,6 +82,7 @@ import {
   checkRuntimeSafety,
   createUncCloudCapabilitiesJob,
   createProviderMergeBindingRepairJob,
+  createTaskNotificationConditionsJob,
   followupRepairColumns,
   notificationConditionColumns,
   nullRuntimeRepairColumns,
@@ -299,6 +301,53 @@ async function metadata(columns: DueRowColumns, id: string | number) {
   );
   return result.rows[0];
 }
+
+it("forwards the claim abort signal through a shared row job", async () => {
+  const fixture = await scaffoldTask(db, { withWorker: false });
+  await writeDeadline(taskConditionColumns, fixture.taskId, now);
+  const controller = new AbortController();
+  const reason = new Error("cancel row claim");
+  controller.abort(reason);
+  const job = createTaskNotificationConditionsJob(db);
+  await expect(job.claim(db, { limit: 1, now }, controller.signal)).rejects.toBe(reason);
+  expect((await metadata(taskConditionColumns, fixture.taskId))?.token).toBeNull();
+});
+
+it("returns a shared claim when the scheduled job's completion is owned by its handler", async () => {
+  const fixture = await scaffoldTask(db, { withWorker: false });
+  await db.insert(hardDeletionRequests).values({
+    id: fixture.projectId,
+    projectId: fixture.projectId,
+    accountId: fixture.accountId,
+    kind: "project",
+    dueAt: now,
+    retryAttempts: 6,
+  });
+  const job = createHardDeletionCompletionJob(db, () => {
+    throw new Error("late release must not run the deletion handler");
+  });
+  const item = must((await job.claim(db, { limit: 1, now }))[0], "deletion claim");
+  await job.complete();
+  const read = () =>
+    db.select().from(hardDeletionRequests).where(eq(hardDeletionRequests.id, fixture.projectId));
+  expect((await read())[0]?.claimToken).toBe(item.row.claimToken);
+  const expired = new Date(now.getTime() - 1);
+  await db
+    .update(hardDeletionRequests)
+    .set({ claimUntil: expired })
+    .where(eq(hardDeletionRequests.id, fixture.projectId));
+  await db.transaction(async (tx) => {
+    for (const release of job.release(item)) await release(tx);
+  });
+  expect((await read())[0]).toMatchObject({
+    dueAt: now,
+    claimToken: null,
+    claimUntil: null,
+    retryAttempts: 6,
+  });
+  const next = must((await job.claim(db, { limit: 1, now }))[0], "returned claim");
+  expect(next.row.claimToken).not.toBe(item.row.claimToken);
+});
 
 describe("B row-family leases", () => {
   beforeEach(seedRowFamilies);
