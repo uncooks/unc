@@ -1,3 +1,4 @@
+import { WIREFRAME_RATIONALE_MAX } from "@/server/engine/wireframe-rationale-limit";
 import { TRPCError } from "@trpc/server";
 import { assertTrpcMarkdownDiagrams, commentBodyFields } from "@/server/trpc/markdown-diagrams";
 import { z } from "zod";
@@ -13,7 +14,6 @@ import {
   listUnattachedWireframes,
   listWireframeRevisions,
   reviseWireframe,
-  WIREFRAME_RATIONALE_MAX,
   WireframeConflictError,
   WireframeNotFoundError,
   WireframeValidationError,

@@ -1,3 +1,6 @@
+import * as runtimeConnection from "@/server/runtime/connection";
+import * as runtimeCommands from "@/server/runtime/commands";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { storeTestBlob } from "../helpers/upload-storage";
 import { seedTaskOwners } from "../helpers/fixtures";
@@ -6,7 +9,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { agents, events, pendingAgentInputs, runtimes, tasks, uploads } from "@/server/db/schema";
-import { CommandNotDispatchedError } from "@/server/runtime/connection";
+import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
@@ -15,40 +18,11 @@ import { createTestRuntime } from "../helpers/runtime-fixtures";
 // input is sent with the ref left as text and a short note. Only transient
 // attach failures keep the row for the next drain.
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
-  isRuntimeConnected: vi.fn(() => true),
-  runtimeHasCapability: vi.fn(() => true),
-  authorityForRuntime: vi.fn(() => null),
-}));
-
-vi.mock("@/server/runtime/commands", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(
-      async (...args: Parameters<typeof acceptRuntimeCommand>) => {
-        const ack = await acceptRuntimeCommand(...args);
-        const command = args[1];
-        return command.type === "AttachUploads"
-          ? {
-              ...ack,
-              result: {
-                files: command.files.map((file) => ({
-                  uploadId: file.uploadId,
-                  path: `/mirror/${String(command.taskNumber)}/${file.uploadId}/${file.filename}`,
-                })),
-              },
-            }
-          : ack;
-      },
-    ),
-  };
-});
-
 import { sendRuntimeCommand } from "@/server/runtime/commands";
+
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 
 const INCARNATION = "00000000-0000-4000-8000-000000000077";
 const MISSING_ID = "550e8400-e29b-41d4-a716-446655440001";
@@ -56,6 +30,26 @@ const FOREIGN_ID = "550e8400-e29b-41d4-a716-446655440002";
 const SIBLING_ID = "550e8400-e29b-41d4-a716-446655440003";
 
 beforeEach(() => {
+  vi.mocked(runtimeConnection.isRuntimeConnected).mockReturnValue(true);
+  vi.mocked(runtimeConnection.runtimeHasCapability).mockReturnValue(true);
+  vi.mocked(runtimeConnection.authorityForRuntime).mockReturnValue(null);
+  runtimeCommand
+    .mockReset()
+    .mockImplementation(async (...args: Parameters<typeof acceptRuntimeCommand>) => {
+      const ack = await acceptRuntimeCommand(...args);
+      const command = args[1];
+      return command.type === "AttachUploads"
+        ? {
+            ...ack,
+            result: {
+              files: command.files.map((file) => ({
+                uploadId: file.uploadId,
+                path: `/mirror/${String(command.taskNumber)}/${file.uploadId}/${file.filename}`,
+              })),
+            },
+          }
+        : ack;
+    });
   vi.clearAllMocks();
 });
 

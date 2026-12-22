@@ -34,6 +34,7 @@ async function fetchEmbedModel(input: string | URL, init?: RequestInit): Promise
 }
 
 async function loadExtractor(cfg: EmbedConfig): Promise<FeatureExtractionPipeline> {
+  // oxlint-disable-next-line unc/no-runtime-dynamic-import -- Load native ONNX only when embedding runs, not during the build.
   const { env, pipeline } = await import("@huggingface/transformers");
   // Transformers.js does not read HF_HOME automatically — it uses `env.cacheDir`.
   // Derive a stable cache location from HF_HOME when set so a Docker volume can

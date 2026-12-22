@@ -12,8 +12,11 @@ import {
 import { WORKTREE_SWEEP_INTERVAL_MS } from "@/server/engine/worktree-sweep";
 import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
 import { PRUNE_BRANCHES_ACK_TIMEOUT_MS, sendRuntimeCommand } from "@/server/runtime/commands";
+import * as runtimeCommands from "@/server/runtime/commands";
 import { CommandAckTimeoutError } from "@/server/runtime/command-errors";
 import {
+  authorityForRuntime,
+  isRuntimeConnected,
   markRuntimeReady,
   resetRuntimeConnectionsForTests,
   runtimeHasCapability,
@@ -27,7 +30,7 @@ import { recoverExpiredEffectLeases } from "@/server/task-state/effects/recovery
 import { EFFECT_HANDLERS } from "@/server/task-state/effects/routing";
 import { eq } from "drizzle-orm";
 import { ulid } from "ulid";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createTestDatabase,
   destroyTestDatabase,
@@ -35,36 +38,29 @@ import {
   type LoggedQuery,
 } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
-import { runSendBoundary } from "../helpers/runtime-command-mocks";
+import { checkedSpyOn, runSendBoundary } from "../helpers/runtime-command-mocks";
 import { NOW, seedSchedulerRuntime } from "../helpers/scheduler-foundation";
 
-vi.mock("@/server/runtime/connection", async (original) => {
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(
-    await original<typeof import("@/server/runtime/connection")>(),
-    {
-      authorityForRuntime: vi.fn((id: string) => sessionAuthority(id, `${id}-connection`, 1)),
-    },
-  );
-});
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 
-vi.mock("@/server/runtime/commands", async (original) => {
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  return {
-    ...(await original<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(
-      async (...args: Parameters<typeof sendRuntimeCommand>) => {
-        await runSendBoundary(args);
-        return {
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck" as const,
-          commandId: "worktree-clock-test",
-          accepted: true,
-          result: { entries: [], unparsed: [], nextCursor: null },
-        };
-      },
-    ),
-  };
+beforeEach(() => {
+  vi.mocked(authorityForRuntime).mockImplementation((id) =>
+    sessionAuthority(id, `${id}-connection`, 1),
+  );
+  vi.mocked(isRuntimeConnected).mockReturnValue(true);
+  vi.mocked(runtimeHasCapability).mockReturnValue(false);
+  runtimeCommand.mockReset().mockImplementation(async (...args) => {
+    await runSendBoundary(args);
+    return {
+      v: RUNTIME_PROTOCOL_VERSION,
+      kind: "commandAck",
+      commandId: "worktree-clock-test",
+      accepted: true,
+      result: { entries: [], unparsed: [], nextCursor: null },
+    };
+  });
 });
 
 afterEach(() => {

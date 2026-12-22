@@ -38,13 +38,16 @@ import {
   LifecycleProjectionMismatchError,
 } from "@/server/lifecycle/projector";
 import { deliverOrQueueToAgent } from "@/server/engine/delivery";
+import * as runtimeCommands from "@/server/runtime/commands";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import {
   authorityForRuntime,
-  CommandAckLostError,
+  isRuntimeConnected,
   markRuntimeReady,
   resetRuntimeConnectionsForTests,
+  runtimeHasCapability,
 } from "@/server/runtime/connection";
+import { CommandAckLostError } from "@/server/runtime/command-errors";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { collectCommitEffects } from "@/server/task-state/effects/deferred-dispatch";
@@ -52,7 +55,11 @@ import { flushCommitEffects } from "@/server/engine/spawn-repair";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { scaffoldTask, buildMcpSession, type ScaffoldOpts } from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
-import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
+import {
+  acceptRuntimeCommand,
+  checkedSpyOn,
+  runSendBoundary,
+} from "../helpers/runtime-command-mocks";
 import {
   testSignalContext,
   identifiedRuntimeSignal,
@@ -75,23 +82,8 @@ import { releaseTodosForRetiredAgent } from "@/server/engine/agent-retire";
 import { findDormancyCandidates } from "@/server/engine/dormancy";
 import { REVIEW_PREVIEW_IDLE_CAP_MS } from "@/server/engine/review-preview-hold";
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => {
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(
-    await importOriginal<typeof import("@/server/runtime/connection")>(),
-    {
-      runtimeHasCapability: vi.fn(() => true),
-    },
-  );
-});
-vi.mock("@/server/runtime/commands", async (importOriginal) => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  return {
-    ...(await importOriginal<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
-  };
-});
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
 
 // Spy on the actual export so cached cyclic imports observe the same fault-injection seam.
 vi.mock("@/server/engine/document-manifest", async (importOriginal) => {
@@ -105,8 +97,13 @@ vi.mock("@/server/engine/document-manifest", async (importOriginal) => {
 let sharedAdmissionFixture: Awaited<ReturnType<typeof seed>> | undefined;
 let db: TestDb;
 let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
+
 beforeEach(async () => {
   resetRuntimeConnectionsForTests();
+  vi.mocked(authorityForRuntime).mockImplementation((id) => sessionAuthority(id, `test:${id}`, 1));
+  vi.mocked(isRuntimeConnected).mockReturnValue(true);
+  vi.mocked(runtimeHasCapability).mockReturnValue(true);
   if (!sharedAdmissionFixture) {
     ({ db, pglite } = await createTestDatabase());
   } else {
@@ -116,7 +113,7 @@ beforeEach(async () => {
       1,
     );
   }
-  vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
+  runtimeCommand.mockReset().mockImplementation(acceptRuntimeCommand);
 });
 afterEach(async () => {
   await flushBackgroundWork();
@@ -164,7 +161,6 @@ async function seed(opts: ScaffoldOpts = {}) {
   await setRuntimeStateStream(db, runtimeId, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
   markRuntimeReady(runtimeId, `test:${runtimeId}`, 1);
   await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, fixture.taskId));
-  vi.mocked(authorityForRuntime).mockImplementation((id) => sessionAuthority(id, `test:${id}`, 1));
   const now = new Date();
   const idleSince = new Date(now.getTime() - 121_000);
   for (const agent of [fixture.coordinator, fixture.worker].filter((a) => a !== undefined)) {

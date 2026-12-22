@@ -983,7 +983,8 @@ describePostgres("project remote storage", () => {
       });
       const { createRemoteHookReconcileJob, createRemoteHookCleanupJob } =
         await import("@/server/git/remote-hook-jobs");
-      const { registration, cleanup } = await import("@/server/git/remote-lifecycle");
+      const { remoteLifecycle } = await import("@/server/git/remote-lifecycle");
+      const { registration, cleanup } = remoteLifecycle();
       const restarted = await env.session("hook restart");
       const job = createRemoteHookReconcileJob(restarted.db, { registration, cleanup });
       const live = must((await job.claim(restarted.db, { limit: 1 }))[0], "converted demand");
@@ -1165,7 +1166,8 @@ describePostgres("project remote storage", () => {
         demandGeneration: 9,
       });
       const { createRemoteHookReconcileJob } = await import("@/server/git/remote-hook-jobs");
-      const { cleanup } = await import("@/server/git/remote-lifecycle");
+      const { remoteLifecycle } = await import("@/server/git/remote-lifecycle");
+      const { cleanup } = remoteLifecycle();
       const register = vi.fn(() => Promise.resolve("registered" as const));
       const work = createRemoteHookReconcileJob(db, {
         registration: { register, status: vi.fn() },

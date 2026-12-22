@@ -1,3 +1,4 @@
+import { requestSchema, type RequestProof } from "./request-schema";
 import { isRuntimeAbsentError } from "@/server/git/runtime-required";
 import { effectiveDueAtSql } from "@/server/db/effective-due";
 import { isDeepStrictEqual } from "node:util";
@@ -57,13 +58,10 @@ import {
   pinnedSource,
 } from "./ci-pinned-owners";
 import { insertMachineWork, MACHINE_MODE, REQUEST_KEY } from "./machine-inbox";
-import {
-  assertRequest,
-  requestRuntimeReady,
-  requestSchema,
-  requestsFor,
-  type RequestProof,
-} from "./request-fence";
+import { assertRequest, requestRuntimeReady, requestsFor } from "./request-fence";
+import { demandPinnedCi, mergeCiHeadDemand } from "./ci-demand";
+import { revokeLinkedCi } from "./machine-receipts";
+import { lockPinnedCiProjection } from "./ci-handoff";
 
 // A selection can cross ranges before it runs. Recheck both clocks, including
 // at the write that retires a selected obsolete request without claiming it.
@@ -541,7 +539,6 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
         if (!successorId) throw new CoverageChangedError();
         if (scheduled) {
           if (!isDeepStrictEqual(moved.pin, owner.pin)) throw new CoverageChangedError();
-          const { demandPinnedCi } = await import("./ci-demand");
           if (!(await demandPinnedCi(tx, { taskId: r.taskId, artifactId: artifact.id, sha })))
             throw new CoverageChangedError();
         } else successor = { id: successorId, request: next };
@@ -646,7 +643,6 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
       const patch = { status: state, observedAt: now.toISOString() };
       let access = sql`jsonb_set(${inbox.accessTarget},'{frozen}',(${inbox.accessTarget}->'frozen')||${JSON.stringify(patch)}::jsonb)`;
       if (movedLinked) {
-        const { revokeLinkedCi } = await import("./machine-receipts");
         const proof = await revokeLinkedCi(tx, owner.pin.accountId, source, r);
         if (proof)
           access = sql`jsonb_set(${access},'{frozen,gitlabCiProof}',${JSON.stringify(proof)}::jsonb)`;
@@ -661,8 +657,6 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
         .where(eq(inbox.id, row.inbox.id));
       if (current.owner.displaced && !advanced && !retargeted && status.state === "open") {
         // The returning request needs a new exact read; matching the head is not a CI verdict.
-        const { mergeCiHeadDemand } = await import("./ci-demand");
-        const { lockPinnedCiProjection } = await import("./ci-handoff");
         const publish = await lockPinnedCiProjection(tx, [
           { ...source, accountId: owner.pin.accountId, headSha: r.sha },
         ]);
@@ -747,7 +741,6 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
     if (result.terminal)
       await publishProviderTerminalResult(db, result.terminal.input, result.terminal.applied);
     if (!scheduled && advanced && r.artifactId && !owner.linked) {
-      const { demandPinnedCi } = await import("./ci-demand");
       const next = result.successor;
       bindClaim(async (tx) => {
         if (!next) throw new RetiredOwner();

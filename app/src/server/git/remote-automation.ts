@@ -1,9 +1,4 @@
-import { remoteHookDelivery } from "./remote-hook-delivery";
 import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
-import { accountDeletionProcedure } from "@/server/trpc/routers/account";
-import { projectDeletionProcedure } from "@/server/trpc/routers/project";
-import { router } from "@/server/trpc/init";
-import type { HardDeletionInput } from "@/server/engine/hard-deletion";
 import { projects } from "@/server/db/schema";
 import { eq, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
@@ -21,10 +16,9 @@ import { createGithubAppInstallationReconcileJob } from "@/server/scheduler/due-
 import type { DueWorkPassJob } from "@/server/scheduler/due-work";
 import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
-import { createProjectRemotesRouter } from "@/server/trpc/routers/project-remotes";
 import { bumpInstallationReconcile } from "./github-app/reconcile-pending";
 
-import { cleanup, registration } from "./remote-lifecycle";
+import { remoteLifecycle } from "./remote-lifecycle";
 import { remoteHookDemand } from "./remote-hook-runtime";
 import { recoverHookJournals, remoteHookJournalEndQuery } from "./remote-hook-cleanup";
 import {
@@ -93,21 +87,11 @@ export function createRemoteAutomation<W, P>(db: AppDb, owner?: RemoteDeletionOw
 }
 function composeAutomation<W, P>(db: AppDb, owner: RemoteDeletionOwner<W, P>) {
   const deletion = createRemoteDeletion(db, owner);
-  const removeTenant = (connection: AppDb, input: HardDeletionInput) => {
-    if (connection !== db) throw new Error("Deletion database mismatch");
-    return deletion.remove(input);
-  };
-  const procedures = {
-    project: router({ deleteForAccount: projectDeletionProcedure(removeTenant) }),
-    account: router({ delete: accountDeletionProcedure(removeTenant) }),
-  };
+  const { cleanup, registration } = remoteLifecycle();
   const reconcile = createRemoteHookReconcileJob(db, { cleanup, registration });
   const remove = createRemoteHookCleanupJob(db, cleanup.worker);
   return {
-    router: createProjectRemotesRouter(
-      async (tx, ref) => (await remoteHookDelivery.hasPending(tx, ref)) || owner.pending(tx, ref),
-    ),
-    deletion: { ...deletion, procedures },
+    deletion,
     registration,
     cleanup,
     idle: repositoryIdle,

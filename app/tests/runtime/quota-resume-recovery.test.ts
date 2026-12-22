@@ -44,7 +44,13 @@ import {
   validations,
   runtimes,
 } from "@/server/db/schema";
-import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
+import {
+  authorityForRuntime,
+  isRuntimeConnected,
+  resetRuntimeConnectionsForTests,
+} from "@/server/runtime/connection";
+import * as runtimeCommands from "@/server/runtime/commands";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { type RuntimeSignal } from "@/server/runtime/protocol";
 import type { RuntimeSignalContext } from "@/server/runtime/connection";
 import { taskCreationPolicy } from "@/lib/task-policy";
@@ -60,31 +66,9 @@ function legacyIdentifiedRuntimeSignal(signal: object): RuntimeSignal {
   return identified;
 }
 
-vi.mock("@/server/runtime/commands", async (importOriginal) => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
-    sendInputCommand: vi.fn<typeof actual.sendInputCommand>(actual.sendInputCommand),
-    interruptAgentCommand: vi.fn(),
-    queryClaudeUsageCommand: vi.fn((cwd: string) => ({ type: "QueryClaudeUsage", cwd })),
-  };
-});
-
-vi.mock("@/server/runtime/connection", async () => {
-  const actual = await vi.importActual<typeof import("@/server/runtime/connection")>(
-    "@/server/runtime/connection",
-  );
-  return {
-    ...actual,
-    isRuntimeConnected: vi.fn(() => true),
-    authorityForRuntime: vi.fn(
-      (runtimeId: string) => testSignalContext({ runtimeId }).sessionAuthority,
-    ),
-  };
-});
+vi.mock("@/server/runtime/commands", { spy: true });
+vi.mock("@/server/runtime/connection", { spy: true });
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 
 // The AgentStateChanged handler fires a fire-and-forget Claude usage probe
 // (maybeProbeClaudeUsage) that issues a couple of DB reads after the handler
@@ -104,6 +88,12 @@ function fakeCtx(runtimeId: string): RuntimeSignalContext {
 beforeEach(() => {
   resetRuntimeConnectionsForTests();
   vi.clearAllMocks();
+  vi.mocked(isRuntimeConnected).mockReturnValue(true);
+  vi.mocked(authorityForRuntime).mockImplementation(
+    (runtimeId) => testSignalContext({ runtimeId }).sessionAuthority,
+  );
+  vi.mocked(runtimeCommands.interruptAgentCommand).mockReturnValue(undefined as never);
+  runtimeCommand.mockReset().mockImplementation(acceptRuntimeCommand);
 });
 
 describe("tryAutoRespawn live-process guard", () => {

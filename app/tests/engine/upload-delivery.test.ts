@@ -45,58 +45,15 @@ vi.mock("@/server/ui/user-hub", async (importOriginal) => ({
 
 // ——— Mocks ———
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
-  isRuntimeConnected: vi.fn(() => false),
-}));
-
-vi.mock("@/server/runtime/commands", async (importOriginal) => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  return {
-    ...(await importOriginal<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(
-      async (...args: Parameters<typeof acceptRuntimeCommand>) => {
-        const ack = await acceptRuntimeCommand(...args);
-        const command = args[1];
-        if (command.type === "WriteAgentFiles")
-          return {
-            ...ack,
-            result: {
-              files: command.files.map((file) => ({
-                relativePath: file.relativePath,
-                path: `/repos/agents/${command.agentId}/${file.relativePath}`,
-              })),
-            },
-          };
-        return command.type === "AttachUploads"
-          ? {
-              ...ack,
-              result: {
-                files: command.files.map((file) => ({
-                  uploadId: file.uploadId,
-                  path: `/repos/agents/${command.agentId}/${command.projectSlug}/upload/${String(command.taskNumber)}/${file.uploadId}/${file.filename}`,
-                })),
-              },
-            }
-          : ack;
-      },
-    ),
-    attachUploadsCommand: vi.fn(
-      (opts: {
-        agentId: string;
-        projectSlug: string;
-        taskNumber: number;
-        files: { uploadId: string; filename: string; url: string; sizeBytes: number }[];
-      }) => ({ type: "AttachUploads", ...opts }),
-    ),
-  };
-});
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
 
 vi.mock("@/server/engine/delivery", { spy: true });
 
 import { isRuntimeConnected } from "@/server/runtime/connection";
 import { sendRuntimeCommand, attachUploadsCommand } from "@/server/runtime/commands";
+import * as runtimeCommands from "@/server/runtime/commands";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { deliverOrQueueToAgent } from "@/server/engine/delivery";
 
 // ——— Setup ———
@@ -107,8 +64,36 @@ beforeAll(() => {
   process.env.UNC_PUBLIC_URL = "http://127.0.0.1:3000";
 });
 
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
+
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(isRuntimeConnected).mockReturnValue(false);
+  runtimeCommand.mockReset().mockImplementation(async (...args) => {
+    const ack = await acceptRuntimeCommand(...args);
+    const command = args[1];
+    if (command.type === "WriteAgentFiles")
+      return {
+        ...ack,
+        result: {
+          files: command.files.map((file) => ({
+            relativePath: file.relativePath,
+            path: `/repos/agents/${command.agentId}/${file.relativePath}`,
+          })),
+        },
+      };
+    return command.type === "AttachUploads"
+      ? {
+          ...ack,
+          result: {
+            files: command.files.map((file) => ({
+              uploadId: file.uploadId,
+              path: `/repos/agents/${command.agentId}/${command.projectSlug}/upload/${String(command.taskNumber)}/${file.uploadId}/${file.filename}`,
+            })),
+          },
+        }
+      : ack;
+  });
   vi.mocked(deliverOrQueueToAgent).mockResolvedValue({ outcome: "sent" });
 });
 

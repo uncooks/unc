@@ -1,3 +1,4 @@
+import { defaultDormancyDeps } from "@/server/engine/dormancy";
 import { fixtureCodePin } from "../helpers/fixtures";
 import { drainPendingInputsForRuntime, deliverOrQueueToAgent } from "@/server/engine/delivery";
 import { IDLE_AGENT_PROCESS_TTL_MS } from "@/server/engine/idle-agent-rest";
@@ -7,7 +8,7 @@ import { readSchedulerLongIdleWorkersCandidates } from "@/server/scheduler/tick"
 import { updateTaskPolicy, scaffoldTask } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import {
@@ -24,10 +25,15 @@ import {
   tasks,
   todos,
 } from "@/server/db/schema";
-import { authorityForRuntime } from "@/server/runtime/connection";
+import {
+  authorityForRuntime,
+  isRuntimeConnected,
+  runtimeHasCapability,
+} from "@/server/runtime/connection";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { RuntimeCloseAbortedError } from "@/server/runtime/close-aborted-error";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
+import * as runtimeCommands from "@/server/runtime/commands";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { runEffectSweep as runEffectStage } from "@/server/task-state/effects/dispatcher";
 import {
@@ -62,7 +68,11 @@ import {
   recoverForkBatch,
   failDeferredForkBatch,
 } from "@/server/engine/plan";
-import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
+import {
+  acceptRuntimeCommand,
+  checkedSpyOn,
+  runSendBoundary,
+} from "../helpers/runtime-command-mocks";
 import {
   createTestDatabase,
   destroyTestDatabase,
@@ -94,29 +104,18 @@ import {
 } from "@/server/runtime/fork-context-waiter";
 import { activeAgentsSignal } from "../helpers/runtime-signal";
 
-vi.mock("@/server/runtime/connection", async (original) => {
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(
-    await original<typeof import("@/server/runtime/connection")>(),
-    { runtimeHasCapability: vi.fn(() => true) },
-  );
-});
-
-vi.mock("@/server/runtime/commands", async (original) => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  return {
-    ...(await original<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
-  };
-});
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 
 describe("idle-agent-dream-wake", () => {
   let db: TestDb;
   let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
   beforeEach(async () => {
     ({ db, pglite } = await createTestDatabase());
-    vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
+    runtimeCommand.mockReset().mockImplementation(acceptRuntimeCommand);
+    vi.mocked(isRuntimeConnected).mockReturnValue(true);
+    vi.mocked(runtimeHasCapability).mockReturnValue(true);
     vi.mocked(authorityForRuntime).mockImplementation((id) =>
       sessionAuthority(id, `test:${id}`, 1),
     );
@@ -974,6 +973,15 @@ describe("idle-agent-dream-wake", () => {
   });
 
   describe("durable dormancy dream wake", () => {
+    beforeEach(() => {
+      // Route the default dependency through the runtime spy that this test configures.
+      const realLiveness = defaultDormancyDeps.isRuntimeConnected;
+      defaultDormancyDeps.isRuntimeConnected = isRuntimeConnected;
+      onTestFinished(() => {
+        defaultDormancyDeps.isRuntimeConnected = realLiveness;
+      });
+    });
+
     async function dormantFixture() {
       const s = await seedIdleDreamTask(db);
       if (!s.worker) throw new Error("missing worker");

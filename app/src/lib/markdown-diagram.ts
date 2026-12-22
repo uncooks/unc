@@ -23,6 +23,7 @@ let nextId = 0;
 const FONT_SIZE = 13;
 
 function loadMermaid(): Promise<Mermaid> {
+  // oxlint-disable-next-line unc/no-runtime-dynamic-import -- Load the large browser renderer only when a diagram is present.
   mermaidPromise ??= import("mermaid").then((mod) => {
     const mermaid = mod.default;
     const fontFamily = getComputedStyle(document.documentElement)

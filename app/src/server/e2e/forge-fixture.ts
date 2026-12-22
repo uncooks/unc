@@ -6,7 +6,8 @@ import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
 import { credentialAccountTokenRef } from "@/server/app-secrets/credential-accounts";
 import { lockedCiTask } from "@/server/integrations/forge/ci-pinned-owners";
 import { armOwnedRequest } from "@/server/integrations/forge/request-work";
-import { requestsFor, type RequestProof } from "@/server/integrations/forge/request-fence";
+import { requestsFor } from "@/server/integrations/forge/request-fence";
+import type { RequestProof } from "@/server/integrations/forge/request-schema";
 import { FORGE_STAGED_FACT_CONNECTION_KEY } from "@/server/integrations/forge/staged-fact-namespace";
 import { prepareFixtureRepository } from "./repository-fixture";
 import {
@@ -114,6 +115,7 @@ import { protectedProcedure } from "@/server/trpc/init";
 import { assertAdminOfAccount, getProjectForUser } from "@/server/trpc/access";
 import { forgeIdentityProviderId } from "@/server/git/forge-identity";
 import { assertForgeE2eGate, registerForgeE2eOrigin } from "./forge-network";
+import { holdForgeMailForE2e } from "@/server/integrations/routing/owed-input";
 
 export const FORGE_E2E_SECRET = "e2e-forge-webhook-secret-not-a-credential";
 const projectInput = z.strictObject({ projectId: z.string().min(1) });
@@ -696,7 +698,6 @@ export const forgeE2eProcedures = {
         if (!changed.length) throw Error("Missing open claim");
         return;
       }
-      const { holdForgeMailForE2e } = await import("@/server/integrations/routing/owed-input");
       holdForgeMailForE2e(task.id, input.action === "hold");
       if (input.action === "release") {
         await ctx.db

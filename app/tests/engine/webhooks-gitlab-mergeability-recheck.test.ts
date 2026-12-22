@@ -17,6 +17,7 @@ import {
 } from "@/server/db/schema";
 import { mergeabilityEpisode } from "@/server/engine/mergeability-state";
 import type { PullRequestStatus } from "@/server/git/provider-types";
+import { pinnedCiProvider } from "@/server/git/remote-credentials";
 import { applyMergeabilityStatusInTransaction } from "@/server/integrations/forge/artifact-state";
 import { admitEvidence } from "@/server/integrations/forge/ci-demand";
 import { createForgeMachine } from "@/server/integrations/forge/machine";
@@ -28,13 +29,8 @@ import { scaffoldTask } from "../helpers/fixtures";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { seedProjectGitToken } from "../helpers/secrets";
 
-const getPullRequestStatus = vi.hoisted(() =>
-  vi.fn<(input: { number: number }) => Promise<PullRequestStatus>>(),
-);
-vi.mock("@/server/git/remote-credentials", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/git/remote-credentials")>()),
-  pinnedCiProvider: vi.fn(() => ({ getPullRequestStatus })),
-}));
+vi.mock("@/server/git/remote-credentials", { spy: true });
+const getPullRequestStatus = vi.fn<(input: { number: number }) => Promise<PullRequestStatus>>();
 
 const A = "a".repeat(40);
 const B = "b".repeat(40);
@@ -51,6 +47,9 @@ const prUrlFor = (provider: Provider, repoUrl = repoUrlFor(provider)) =>
 
 beforeEach(() => {
   getPullRequestStatus.mockReset();
+  vi.mocked(pinnedCiProvider)
+    .mockReset()
+    .mockResolvedValue({ getPullRequestStatus } as never);
 });
 
 async function fixture(db: TestDb, provider: Provider = "gitlab") {

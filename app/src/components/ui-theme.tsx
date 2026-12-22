@@ -17,7 +17,7 @@ import { trpcVanillaClient } from "@/lib/trpc";
 import { DEFAULT_UI_THEME, isUiThemeName, type UiDarkMode, type UiThemeName } from "@/lib/ui-theme";
 import { VERBOSITY_CHANNEL, applyChatVerboseAttribute } from "@/components/chat-verbose";
 import { clearAllTaskJournals } from "@/lib/client-db/db";
-import { resetTaskEventCache } from "@/hooks/use-task-ui-events";
+import { resetTaskEventCache } from "@/lib/task-event-cache";
 
 function readDomTheme(): UiThemeName {
   if (typeof document === "undefined") return DEFAULT_UI_THEME;

@@ -8,7 +8,8 @@ import type { AppDb } from "@/server/db/client";
 
 import { mergeCiHeadDemand } from "./ci-demand";
 import { ciReaderAuthority, lockedCiOwners, type PinnedOwner } from "./ci-pinned-owners";
-import { requestSchema, requestsFor } from "./request-fence";
+import { requestsFor } from "./request-fence";
+import { requestSchema } from "./request-schema";
 import { armRequest } from "./request-work";
 import { and, eq, isNull, or, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";

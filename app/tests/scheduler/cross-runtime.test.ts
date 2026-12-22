@@ -1,3 +1,5 @@
+import * as runtimeConnection from "@/server/runtime/connection";
+import * as runtimeCommands from "@/server/runtime/commands";
 import { agents, runtimes, taskEffects, tasks } from "@/server/db/schema";
 import { armDreamWakeInTransaction } from "@/server/engine/dream-wake";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
@@ -14,46 +16,36 @@ import {
   restDreamAgents,
   seedIdleDreamTask,
 } from "../helpers/idle-dream-wake";
-import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { NOW } from "../helpers/scheduler-foundation";
 
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
+
 const localSockets = new Map<string, SessionAuthority>();
-vi.mock("@/server/runtime/connection", async (original) => {
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return {
-    ...currentRuntimeConnectionMock(
-      await original<typeof import("@/server/runtime/connection")>(),
-      {
-        authorityForRuntime: (id) => localSockets.get(id) ?? null,
-        isRuntimeConnected: (id) => localSockets.has(id),
-      },
-    ),
-    localReadySessions: () =>
-      [...localSockets.values()].map(({ runtimeId, connectionId, activeConnectionSeq }) => ({
-        runtimeId,
-        connectionId,
-        activeConnectionSeq,
-      })),
-  };
-});
-vi.mock("@/server/runtime/commands", async (original) => {
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  return {
-    ...(await original<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(),
-  };
-});
 
 let db: TestDb;
 let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
 beforeEach(async () => {
+  vi.mocked(runtimeConnection.authorityForRuntime).mockImplementation(
+    (id) => localSockets.get(id) ?? null,
+  );
+  vi.mocked(runtimeConnection.isRuntimeConnected).mockImplementation((id) => localSockets.has(id));
+  vi.mocked(runtimeConnection.runtimeHasCapability).mockReturnValue(false);
+  vi.mocked(runtimeConnection.localReadySessions).mockImplementation(() =>
+    [...localSockets.values()].map(({ runtimeId, connectionId, activeConnectionSeq }) => ({
+      runtimeId,
+      connectionId,
+      activeConnectionSeq,
+    })),
+  );
+  runtimeCommand.mockReset().mockImplementation(acceptRuntimeCommand);
   ({ db, pglite } = await createTestDatabase());
   localSockets.clear();
   vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
   vi.setSystemTime(NOW);
-  vi.mocked(sendRuntimeCommand).mockReset();
-  vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
 });
 afterEach(async () => {
   localSockets.clear();

@@ -2,6 +2,7 @@ import { coordinatorWakeEvidenceSql } from "@/server/engine/spawn-request-eligib
 import { sql } from "drizzle-orm";
 import type { TaskEffectRow } from "./claim";
 import type { Tx } from "@/server/task-state/tx";
+import { purgeHandedOff } from "@/server/engine/worktree-cleanup";
 
 /** Successful effect settlement clears the complete retry episode. */
 export const effectRetryReset = {
@@ -15,7 +16,6 @@ export const effectRetryReset = {
 /** Check only under the task and effect locks, including recovery of abandoned leases. */
 export async function dependencyOwnsRetry(tx: Tx, effect: TaskEffectRow) {
   if (effect.effectKind === "agent_session_purge") {
-    const { purgeHandedOff } = await import("@/server/engine/worktree-cleanup");
     return purgeHandedOff(tx, effect);
   }
   if (

@@ -1,3 +1,4 @@
+import { WIREFRAME_RATIONALE_MAX } from "@/server/engine/wireframe-rationale-limit";
 import { runtimeUnavailableMessage } from "@/server/runtime/presence";
 import { ulid } from "ulid";
 import * as z from "zod";
@@ -9,7 +10,6 @@ import { materializeWireframeBundleToRuntime } from "@/server/engine/wireframe-b
 import {
   associateWireframeWithTask,
   findAgentWireframeCommandRevision,
-  WIREFRAME_RATIONALE_MAX,
   WireframeValidationError,
   WireframeConflictError,
   WireframeNotFoundError,

@@ -1,6 +1,6 @@
 import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
 import { sql, type SQL } from "drizzle-orm";
-import type { RequestProof } from "./request-fence";
+import type { RequestProof } from "./request-schema";
 import type { CiHandoffHead } from "./ci-handoff";
 
 // SQL twin of hashTaskStatePayload for the flat, scalar RequestProof.

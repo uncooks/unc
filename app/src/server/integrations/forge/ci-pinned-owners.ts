@@ -34,6 +34,7 @@ import { parentFirstTaskOrder, taskNotClosedSql } from "@/server/task-state/task
 import type { Tx } from "@/server/task-state/tx";
 import { liveCiAttemptSql, submittedHeadAttempts } from "./ci-attempt-liveness";
 import type { ForgeFrozenAuthority } from "./contracts";
+import { exactDesignationCurrent } from "@/server/engine/results/publication";
 
 type Head = Pick<
   typeof forgeCiHeadStates.$inferSelect,
@@ -191,7 +192,6 @@ async function attemptEvidence(
   )
     return null;
   if (task.codeTarget) {
-    const { exactDesignationCurrent } = await import("@/server/engine/results/publication");
     if (
       task.codeTargetRemoteHeadSha?.toLowerCase() !== sha ||
       task.codeTarget.branch !== publication.headBranch ||

@@ -25,25 +25,34 @@ export async function residualHookCustody(tx: Tx, ids: readonly string[], before
   return pending.rows.length > 0;
 }
 
-export const cleanup = createRemoteHookCleanup({
-  dispatch: remoteHookDispatch,
-  admission: {
-    async hasPending(tx, ref) {
-      return (
-        (await remoteHookDelivery.hasPending(tx, ref)) ||
-        (await hasPendingForgeRepositoryFacts(tx, ref))
-      );
+let lifecycle: ReturnType<typeof createRemoteLifecycle> | undefined;
+
+export function remoteLifecycle() {
+  return (lifecycle ??= createRemoteLifecycle());
+}
+
+function createRemoteLifecycle() {
+  const cleanup = createRemoteHookCleanup({
+    dispatch: remoteHookDispatch,
+    admission: {
+      async hasPending(tx, ref) {
+        return (
+          (await remoteHookDelivery.hasPending(tx, ref)) ||
+          (await hasPendingForgeRepositoryFacts(tx, ref))
+        );
+      },
+      async cancelForDeletion(tx, ref) {
+        await cancelStagedForgeRepositoryFactsForDeletion(tx, {
+          ...ref,
+          claimToken: ref.deletionClaim,
+        });
+        await remoteHookDelivery.cancelForDeletion(tx, ref);
+      },
     },
-    async cancelForDeletion(tx, ref) {
-      await cancelStagedForgeRepositoryFactsForDeletion(tx, {
-        ...ref,
-        claimToken: ref.deletionClaim,
-      });
-      await remoteHookDelivery.cancelForDeletion(tx, ref);
-    },
-  },
-});
-export const registration = createRemoteHookRegistration(remoteHookDispatch, cleanup);
+  });
+  const registration = createRemoteHookRegistration(remoteHookDispatch, cleanup);
+  return { cleanup, registration };
+}
 
 export async function pendingRemoteDependencies(
   tx: Tx,

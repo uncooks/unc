@@ -31,10 +31,12 @@ import {
 import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
 import { armAgentSpawnRepairInTransaction } from "@/server/engine/spawn-repair";
 import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
+import * as runtimeCommands from "@/server/runtime/commands";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
+import { CommandAckLostError } from "@/server/runtime/command-errors";
+import * as runtimeConnection from "@/server/runtime/connection";
 import {
   authorityForRuntime,
-  CommandAckLostError,
   markRuntimeReady,
   resetRuntimeConnectionsForTests,
 } from "@/server/runtime/connection";
@@ -68,7 +70,8 @@ import {
   type PostgresSession,
   type PostgresTestEnv,
 } from "../helpers/postgres";
-import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
+import { checkedSpyOn, runSendBoundary } from "../helpers/runtime-command-mocks";
+import { currentRuntimeConnectionMock } from "../helpers/runtime-connection-mocks";
 import { createTestRuntime, setRuntimeStateStream } from "../helpers/runtime-fixtures";
 import {
   identifiedRuntimeSignal,
@@ -76,24 +79,9 @@ import {
   testSignalContext,
 } from "../helpers/runtime-signal";
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => {
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(
-    await importOriginal<typeof import("@/server/runtime/connection")>(),
-    {
-      runtimeHasCapability: vi.fn(() => true),
-    },
-  );
-});
-vi.mock("@/server/runtime/commands", async (importOriginal) => {
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  return {
-    ...(await importOriginal<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(
-      (...args: Parameters<typeof sendRuntimeCommand>) => acceptRuntimeCommand(...args),
-    ),
-  };
-});
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 
 describePostgres("idle process park and input commit-order fences", () => {
   let env: PostgresTestEnv;
@@ -114,8 +102,11 @@ describePostgres("idle process park and input commit-order fences", () => {
     resetRuntimeConnectionsForTests();
     await actor.db.update(agents).set({ state: "unknown", pid: null, runtimeIdleSince: null });
     wire.mockClear();
-    vi.mocked(sendRuntimeCommand).mockClear();
-    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+    const runtimeFixture = currentRuntimeConnectionMock(runtimeConnection);
+    vi.mocked(authorityForRuntime).mockImplementation(runtimeFixture.authorityForRuntime);
+    vi.mocked(runtimeConnection.isRuntimeConnected).mockReturnValue(true);
+    vi.mocked(runtimeConnection.runtimeHasCapability).mockReturnValue(true);
+    runtimeCommand.mockReset().mockImplementation(async (...args) => {
       await runSendBoundary(args, () => {
         wire(args[1]);
       });

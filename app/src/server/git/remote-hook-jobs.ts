@@ -1,3 +1,4 @@
+import { freeOfInstalledPointer } from "./remote-hook-cleanup-sql";
 import { changedRemotes } from "@/server/integrations/change-events";
 import { boundWait, busy } from "./forge-recovery";
 import { hookEndpoint } from "./legacy-authority";
@@ -44,7 +45,6 @@ import {
   recoverHookAttempt,
   cancelRestoredRemoteHookCleanup,
   expireRemoteHookCleanup,
-  freeOfInstalledPointer,
   type RemoteHookCleanupWorker,
 } from "./remote-hook-cleanup";
 import { CoverageChangedError } from "./coverage-changed-error";
@@ -63,6 +63,11 @@ import {
   remoteHookFailureScope,
   settleRemoteHookFailure,
 } from "./remote-hook-failure";
+import {
+  integrationAccessChanged,
+  grantAccessChanged,
+} from "@/server/integrations/forge/machine-access";
+import { repairRepositoryRollovers } from "../engine/results/conversation-branch-rollover";
 
 type Remote = typeof remotes.$inferSelect;
 type Reconcile = typeof reconciles.$inferSelect & { remoteId: string };
@@ -333,8 +338,6 @@ async function consumeAccountChanges(db: AppDb, eventIds: number[]) {
         const integrationIds = rows
           .filter((event) => event.accountId === id)
           .map((event) => event.integrationId);
-        const { integrationAccessChanged, grantAccessChanged } =
-          await import("@/server/integrations/forge/machine-access");
         if (remoteIds) {
           await grantAccessChanged(tx, id, remoteIds);
           if (remoteIds.length) {
@@ -347,8 +350,6 @@ async function consumeAccountChanges(db: AppDb, eventIds: number[]) {
         }
       }
     }
-    const { repairRepositoryRollovers } =
-      await import("../engine/results/conversation-branch-rollover");
     await repairRepositoryRollovers(
       db,
       tx,

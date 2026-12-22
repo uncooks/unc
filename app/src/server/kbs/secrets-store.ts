@@ -16,6 +16,7 @@ import {
   type SealedSecretInput,
   type SecretBinding,
 } from "@/lib/sealed-secret";
+import { bumpCredentialEpoch, clearExternalFailureCauses } from "@/server/external-failure/cause";
 
 export interface SecretIdentity {
   scope: SecretScope;
@@ -150,8 +151,6 @@ export async function putSealedSecret(
   if (options.allowRetiringKey && key.status === "retiring")
     await armAccountKeyReseal(tx, input.accountId);
   if (input.scope === "account" && input.name === SECRET_NAMES.gitlabBotToken) {
-    const { bumpCredentialEpoch, clearExternalFailureCauses } =
-      await import("@/server/external-failure/cause");
     const credentialKey = `gitlab_bot:${input.scopeId}`;
     await bumpCredentialEpoch(tx, input.accountId, credentialKey);
     await clearExternalFailureCauses(

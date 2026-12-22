@@ -207,6 +207,7 @@ import {
   preallocateEffectIntents,
   stableTaskEffectOriginKey,
 } from "./arm";
+import { getRepositoryRoot } from "@/server/trpc/repository-root";
 
 export type EffectHandlerResult =
   | { outcome: "succeeded"; externalSuccess?: ExternalSuccess }
@@ -1991,7 +1992,6 @@ export const EFFECT_HANDLERS = {
     context ? purgeAgentSessionsEffect(context.db, effect) : notImplemented(effect),
   repository_mergeability_probe: async (effect: TaskEffectRow, context?: { db: AppDb }) => {
     if (!context) return notImplemented(effect);
-    const { getRepositoryRoot } = await import("@/server/trpc/repository-root");
     return getRepositoryRoot(context.db).machine.probe(effect);
   },
   repository_lineage_probe: (effect: TaskEffectRow, context?: { db: AppDb }) =>

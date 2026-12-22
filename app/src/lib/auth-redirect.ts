@@ -1,3 +1,4 @@
+import { authClient } from "@/lib/auth-client";
 import type { TRPCLink } from "@trpc/client";
 import type { AnyRouter } from "@trpc/server";
 import { observable } from "@trpc/server/observable";
@@ -102,15 +103,14 @@ export function authLossLink<TRouter extends AnyRouter>(): TRPCLink<TRouter> {
 export function probeSessionLoss(): Promise<boolean> {
   probe ??= (async () => {
     try {
-      const { authClient } = await import("@/lib/auth-client");
       const { data, error } = await authClient.getSession();
       if (!error && !data) reportAuthLoss();
     } catch {
       /* see above */
-    } finally {
-      probe = null;
     }
-  })();
+  })().finally(() => {
+    probe = null;
+  });
   return probe.then(() => !fired);
 }
 

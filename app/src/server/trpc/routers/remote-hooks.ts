@@ -6,7 +6,7 @@ import {
   publishNoticesToConnectedMembers,
   publishProjectChanged,
 } from "@/server/engine/user-signals";
-import { registration } from "@/server/git/remote-lifecycle";
+import { remoteLifecycle } from "@/server/git/remote-lifecycle";
 import { recoverHookAttempt } from "@/server/git/remote-hook-cleanup";
 import {
   registrationState,
@@ -15,7 +15,7 @@ import {
 import { lockRemoteCoverage, type RemoteRef } from "@/server/git/remote-connection";
 import { lockRemoteSettings, stale } from "@/server/git/remote-settings-lock";
 import { lockRemoteActor, canRecover } from "@/server/git/setup-actor";
-import { remoteForgeAutomationRefInput as ref } from "@/server/integrations/forge/automation";
+import { remoteForgeAutomationRefInput as ref } from "@/server/integrations/forge/automation-input";
 import { isRuntimeAbsentError } from "@/server/git/runtime-required";
 
 const write = ref.extend({ version: z.string().length(64) });
@@ -34,7 +34,7 @@ export const hookProcedures = {
     ctx.db.transaction(
       async (tx) => {
         const { admin, row, version } = await authorize(tx, input, ctx.session.user.id);
-        const status = await registration.status(tx, input);
+        const status = await remoteLifecycle().registration.status(tx, input);
         const state = await registrationState(tx, input);
         return {
           version,
@@ -73,7 +73,7 @@ export const hookProcedures = {
     }
     try {
       return {
-        outcome: await registration.register(
+        outcome: await remoteLifecycle().registration.register(
           ctx.db,
           ref.parse({
             accountId: input.accountId,

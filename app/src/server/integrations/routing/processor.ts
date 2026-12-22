@@ -162,6 +162,8 @@ import {
   routingDeliveryLaneSql,
   type RoutingDeliveryLane,
 } from "./delivery-lane";
+import { holdForgeInput } from "./pending-root";
+import { dueWorkTime } from "@/server/scheduler/due-work-time";
 
 export interface RoutingPlan {
   heldClaim?: import("./owner-delivery").OwnerRoutingProfile["claim"];
@@ -586,7 +588,6 @@ async function dispatch(db: AppDb, context: RoutingStageContext): Promise<void> 
     throw new RoutingRefusal("unsupported_class");
   }
   if (isStagedForgeDelivery(inbox) && (type.decisionGroup || type.needsDecision)) {
-    const { holdForgeInput } = await import("./pending-root");
     await db.transaction(async (tx) =>
       holdForgeInput(tx, await lockRoutingDelivery(tx, delivery), "decision_unavailable"),
     );
@@ -788,7 +789,6 @@ async function processClaimedIntegrationDeliveryInternal(
           delivery.status === "awaiting_decision" ||
           delivery.decisionActivation
         ) {
-          const { holdForgeInput } = await import("./pending-root");
           await db.transaction(async (tx) =>
             holdForgeInput(
               tx,
@@ -1163,7 +1163,6 @@ async function runIntegrationDeliveryAttempt(
       error instanceof RoutingDeferred &&
       (error.reason === "scalar_predecessor" || error.reason === "mailbox_predecessor")
     ) {
-      const { dueWorkTime } = await import("@/server/scheduler/due-work-time");
       return {
         next: new Date((await dueWorkTime(db)).getTime() + 30_000),
         preserveRetry: true,

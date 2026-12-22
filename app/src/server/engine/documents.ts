@@ -1,3 +1,4 @@
+import { DOCUMENT_RATIONALE_MAX } from "@/server/engine/document-rationale-limit";
 import {
   activeDocumentTaskAttachmentSql,
   activeObservationAttachmentSql,
@@ -184,7 +185,6 @@ const LIST_LIMIT = 50;
 const MAX_SEQ_ATTEMPTS = 5;
 /** A task owner recheck should only fail when a concurrent move won first. */
 const MAX_OWNER_LOCK_ATTEMPTS = 2;
-export const DOCUMENT_RATIONALE_MAX = 2_000;
 
 export function requireLiveDocument(row: DocumentRow): LiveDocumentRow {
   if (

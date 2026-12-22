@@ -4,7 +4,7 @@ import { runWithForgeOAuthContext } from "@/server/auth/forge-oauth-context";
 import { toNextJsHandler } from "better-auth/next-js";
 import { withRollbackCookieCleanup } from "@/server/auth/rollback-cookies";
 import { getAuth } from "@/server/auth/auth";
-import { gateRequestSession } from "@/server/auth/access-gate";
+import { gateRequestSession } from "@/server/auth/access-gate-http";
 import { ensureE2ePgliteBeforeDb } from "@/server/db/e2e-pglite";
 import { INTERNAL_SERVER_ERROR_MESSAGE, publicHttpResponse } from "@/server/public-error";
 

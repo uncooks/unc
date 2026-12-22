@@ -20,6 +20,7 @@ import {
 } from "@/server/engine/pr-artifact-repository";
 import { gitHubCheckRunSettlement } from "@/server/git/ci-settlement";
 import type { CommitChecks, PullRequestStatus } from "@/server/git/provider-types";
+import { pinnedCiProvider } from "@/server/git/remote-credentials";
 import { sameForgeSource } from "@/server/git/source-authority";
 import { admitEvidence } from "@/server/integrations/forge/ci-demand";
 import { createForgeMachine } from "@/server/integrations/forge/machine";
@@ -34,26 +35,10 @@ import { seedSubmittedResult } from "../helpers/result-fixtures";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { ensureDeliverableReviewFixture } from "../helpers/task-review-state";
 
-const { readCommitChecks, getPullRequestStatus } = vi.hoisted(() => ({
-  readCommitChecks: vi.fn<(input: { sha: string }) => Promise<CommitChecks>>(),
-  getPullRequestStatus: vi.fn<(input: { number: number }) => Promise<PullRequestStatus>>(),
-}));
-vi.mock("@/server/git/remote-credentials", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/git/remote-credentials")>()),
-  pinnedCiProvider: vi.fn(() => ({
-    readCommitChecks,
-    getPullRequestStatus,
-    getCheckRunDetails: vi.fn(() => Promise.resolve({ annotations: [] })),
-    listCiJobArtifacts: vi.fn(() =>
-      Promise.resolve({
-        scope: "check:42",
-        artifacts: [],
-        totalCount: 0,
-        truncated: false,
-      }),
-    ),
-  })),
-}));
+vi.mock("@/server/git/remote-credentials", { spy: true });
+
+const readCommitChecks = vi.fn<(input: { sha: string }) => Promise<CommitChecks>>();
+const getPullRequestStatus = vi.fn<(input: { number: number }) => Promise<PullRequestStatus>>();
 
 const HEAD = "a".repeat(40);
 const repository = { provider: "github" as const, host: "github.com", forgeRepoId: "123" };
@@ -63,6 +48,24 @@ const branch = "feature";
 beforeEach(() => {
   readCommitChecks.mockReset();
   getPullRequestStatus.mockReset();
+  const provider = {
+    readCommitChecks,
+    getPullRequestStatus,
+    getCheckRunDetails: () => Promise.resolve({ annotations: [] }),
+    listCiJobArtifacts: () =>
+      Promise.resolve({
+        scope: "check:42",
+        artifacts: [],
+        totalCount: 0,
+        truncated: false,
+      }),
+  } satisfies Pick<
+    Awaited<ReturnType<typeof pinnedCiProvider>>,
+    "readCommitChecks" | "getPullRequestStatus" | "getCheckRunDetails" | "listCiJobArtifacts"
+  >;
+  vi.mocked(pinnedCiProvider)
+    .mockReset()
+    .mockResolvedValue(provider as never);
 });
 
 type InventoryItem = Extract<CommitChecks, { status: "ok" }>["items"][number];
@@ -339,6 +342,7 @@ describe("Pinned CI reconciliation without a webhook", () => {
           return inventory({ id: 180, name: "Build", conclusion: "success" });
         });
         await f.run();
+        expect(readCommitChecks).toHaveBeenCalledOnce();
         expect(await f.read()).not.toHaveProperty("ci_build");
         expect(await f.completedEvents()).toHaveLength(0);
       } finally {

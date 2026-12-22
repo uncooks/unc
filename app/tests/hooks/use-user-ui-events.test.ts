@@ -49,11 +49,10 @@ import {
 } from "@/lib/task-slice-invalidation-coalescer";
 import {
   REPLAY_COMPLETE_FALLBACK_MS,
-  rememberTaskEvents,
-  resetTaskEventCache,
   useTaskUiEvents,
   type TaskVisitReplay,
 } from "@/hooks/use-task-ui-events";
+import { rememberTaskEvents, resetTaskEventCache } from "@/lib/task-event-cache";
 import {
   UI_REPLAY_COMPLETE,
   UI_WIRE_CAPABILITY_PARAMS,

@@ -12,6 +12,7 @@ import { embed, resetExtractor } from "./embed";
  * package-local `.cache`). Valid once `embed` has run at least once.
  */
 async function embedModelCacheDir(cfg: EmbedConfig = embeddingConfig.embed): Promise<string> {
+  // oxlint-disable-next-line unc/no-runtime-dynamic-import -- The package loads native ONNX at evaluation; defer it until model cache access.
   const { env } = await import("@huggingface/transformers");
   // `null` only where no file system is available, which Node never is.
   if (env.cacheDir === null) throw new Error("Transformers.js has no file-system cache dir");

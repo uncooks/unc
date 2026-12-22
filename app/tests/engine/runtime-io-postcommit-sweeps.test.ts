@@ -1,3 +1,6 @@
+import { currentRuntimeConnectionMock } from "../helpers/runtime-connection-mocks";
+import * as runtimeConnection from "@/server/runtime/connection";
+import * as runtimeCommands from "@/server/runtime/commands";
 import { updateTaskPolicy } from "../helpers/fixtures";
 /* eslint-disable @typescript-eslint/no-restricted-types -- production mutation callbacks pass their transaction handle as AppDb. */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -25,38 +28,28 @@ import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { buildMcpSession, scaffoldTask } from "../helpers/fixtures";
 import { createTestRuntime, connectTestRuntime } from "../helpers/runtime-fixtures";
-import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 
-vi.mock("@/server/runtime/connection", async (original) => {
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(
-    await original<typeof import("@/server/runtime/connection")>(),
-  );
-});
-vi.mock("@/server/runtime/commands", async (original) => {
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  return {
-    ...(await original<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(),
-  };
-});
-vi.mock("@/server/task-state/effects/dispatcher", async (original) => {
-  const actual = await original<typeof import("@/server/task-state/effects/dispatcher")>();
-  vi.spyOn(actual, "runEffectSweep");
-  return actual;
-});
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
+vi.mock("@/server/task-state/effects/dispatcher", { spy: true });
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 
 let database: Awaited<ReturnType<typeof createTestDatabase>>;
 beforeEach(async () => {
+  const runtimeFixture = currentRuntimeConnectionMock(runtimeConnection);
+  vi.mocked(runtimeConnection.isRuntimeConnected).mockReturnValue(true);
+  vi.mocked(runtimeConnection.runtimeHasCapability).mockReturnValue(false);
+  vi.mocked(runtimeConnection.authorityForRuntime).mockImplementation(
+    runtimeFixture.authorityForRuntime,
+  );
   database = await createTestDatabase();
   vi.mocked(runEffectSweep).mockClear();
   vi.stubEnv("WORKTREE_SWEEP_DISABLED", "true");
-  vi.mocked(sendRuntimeCommand)
-    .mockReset()
-    .mockImplementation(async (...args) => {
-      assertRuntimeIoOutsideTransaction(args[1].type);
-      return acceptRuntimeCommand(...args);
-    });
+  runtimeCommand.mockReset().mockImplementation(async (...args) => {
+    assertRuntimeIoOutsideTransaction(args[1].type);
+    return acceptRuntimeCommand(...args);
+  });
 });
 afterEach(async () => {
   vi.unstubAllEnvs();

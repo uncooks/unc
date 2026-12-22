@@ -1,3 +1,7 @@
+import {
+  connectRemoteForgeAutomationInput,
+  disconnectRemoteForgeAutomationInput,
+} from "./automation-input";
 import { runtimeActorEligibleSql } from "@/server/runtime/ownership";
 import { runtimePresentation, type RuntimeChoice } from "@/lib/runtime-choice";
 import {
@@ -6,12 +10,10 @@ import {
 } from "@/server/engine/runtime-pinning";
 import { and, asc, eq, isNull, sql } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
-import { z } from "zod";
+import type { z } from "zod";
 import { randomUUID } from "node:crypto";
 import {
   sameForgeAutomationChoices,
-  forgeAutomationChoicesSchema,
-  storedForgeAutomationChoicesSchema,
   forgeAutomationSchema,
   type ForgeAutomation,
   type ForgeAutomationFieldErrors,
@@ -58,6 +60,9 @@ import {
   revalidateForgeRemoteAuthority,
 } from "./remote-authority";
 import { withForgeRemotePublication } from "./remote-publication";
+import { readForgeRepositoryDefaultProject } from "../routing/forge-defaults";
+import { discoverDestinations } from "./remote-ingress";
+import { accessChanged } from "./machine-access";
 
 function refuse(message: string): never {
   throw new TRPCError({ code: "BAD_REQUEST", message });
@@ -199,20 +204,6 @@ export interface ForgeAutomationRuntimeOptions {
   runtimes: RuntimeChoice[];
 }
 
-export const remoteForgeAutomationRefInput = z.strictObject({
-  accountId: z.string().min(1).max(1024),
-  projectId: z.string().min(1).max(1024),
-  remoteId: z.string().min(1).max(1024),
-});
-export const disconnectRemoteForgeAutomationInput = remoteForgeAutomationRefInput.extend({
-  expectedEpoch: z.string().min(1).max(1024),
-});
-export const connectRemoteForgeAutomationInput = disconnectRemoteForgeAutomationInput.extend({
-  ...forgeAutomationChoicesSchema.shape,
-  expectedAuthorityVersion: z.string().regex(/^[a-f0-9]{64}$/),
-  expectedChoices: storedForgeAutomationChoicesSchema.optional(),
-});
-
 export function remoteForgeAuthorityVersion(frozen: ForgeRemoteAuthority): string {
   return digest([frozen.anchor, frozen.config, frozen.activationEpoch]);
 }
@@ -244,7 +235,6 @@ export function getRemoteForgeAutomationStatus(db: AppDb, ref: RemoteRef, actorU
         const applicable = frozen !== null && isForgeRemoteActivated(row, frozen);
         let routingDefault: { savedProjectId: string | null; eligible: boolean } | null = null;
         if (frozen) {
-          const { readForgeRepositoryDefaultProject } = await import("../routing/forge-defaults");
           const savedProjectId = await readForgeRepositoryDefaultProject(
             tx,
             {
@@ -254,7 +244,6 @@ export function getRemoteForgeAutomationStatus(db: AppDb, ref: RemoteRef, actorU
             },
             { origin: row.origin, id: frozen.repository.id },
           );
-          const { discoverDestinations } = await import("./remote-ingress");
           routingDefault = {
             savedProjectId,
             eligible:
@@ -407,7 +396,6 @@ export function connectRemoteForgeAutomation(
           .where(exactAutomationRemote(ref, input.expectedEpoch))
           .returning({ id: projectGitRemotes.id });
         if (!updated) remoteForgeChanged();
-        const { accessChanged } = await import("./machine-access");
         await accessChanged(tx, {
           ...ref,
           provider: frozen.provider,

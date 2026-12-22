@@ -187,8 +187,6 @@ export function discoverSinkConsumers(sources: readonly ProductionSource[]): Map
 
 /** Pass-through consumers, test fixtures, and non-catalogue MCP response families. */
 export const EXCLUDED_SINK_SOURCES: Readonly<Record<string, string>> = {
-  "server/engine/input-transport.ts":
-    "The dynamic import of delivery only clears a pending input dispatch claim. Transport settles already-rendered input and authors no messages.",
   "server/engine/bridge-input.ts":
     "Queue adapter for caller-composed ask_child question/answer payloads; no prose construction.",
   "server/engine/collab-child-tools.ts":

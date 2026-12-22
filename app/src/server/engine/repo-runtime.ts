@@ -492,7 +492,6 @@ registerRuntimePolicyError(
   "ProjectRepositoryMismatchError",
   ProjectRepositoryMismatchError.prototype,
 );
-export const PASSIVE_FETCH_OWNER = "repo-fetch-owner";
 
 const repoDispatchPolicy = defineDispatchPolicy(
   "repo-runtime",

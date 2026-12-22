@@ -3,7 +3,7 @@ import {
   resetRuntimeConnectionsForTests,
 } from "@/server/runtime/connection";
 import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
-import { getRepositoryRoot } from "@/server/trpc/repository-root";
+import { appRouter } from "@/server/trpc/router";
 import type { PullRequestStatus } from "@/server/git/schemas";
 import { pinnedKey, prMarker } from "@/server/engine/results/pinned-pr-key";
 import { submitResult } from "@/server/engine/results/service";
@@ -199,7 +199,7 @@ describePostgres("provider dispatch leases and hard deletion", () => {
       };
     });
     const now = new Date();
-    const caller = getRepositoryRoot(worker.db).router.createCaller({
+    const caller = appRouter.createCaller({
       db: worker.db,
       session: {
         session: {

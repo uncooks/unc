@@ -12,6 +12,12 @@ import {
 import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
 import type { Tx } from "@/server/task-state/tx";
 import { publishUserSignal } from "@/server/ui/user-hub";
+import {
+  collectNotificationPublicationKeys,
+  notificationPublicationKeys,
+  publishNotificationSnapshots,
+  raiseNotification,
+} from "@/server/notifications/notifications";
 
 export interface HumanTaskAction {
   taskId: string;
@@ -87,14 +93,6 @@ export async function recordHumanTaskAction(tx: Tx, input: HumanTaskAction): Pro
       ),
     );
   if (recipients.length === 0) return;
-  // Result decision producers call this helper; load their notification graph
-  // only for a mention, outside eager module initialization.
-  const {
-    collectNotificationPublicationKeys,
-    notificationPublicationKeys,
-    publishNotificationSnapshots,
-    raiseNotification,
-  } = await import("@/server/notifications/notifications");
   const [author] = await tx
     .select({ name: users.name })
     .from(users)

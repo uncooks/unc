@@ -29,6 +29,7 @@ import { lockIngressBinding, type InstallationBinding } from "./installation-bin
 import { bumpInstallationReconcile } from "./reconcile-pending";
 import { GITHUB_APP_ROUTED_EVENTS } from "./routed-events";
 import type { RemoteHookInstallationEnvelope } from "../remote-hook-contracts";
+import { getRepositoryRoot } from "@/server/trpc/repository-root";
 
 export type VerifiedGithubAppInstallationDelivery = RemoteHookInstallationEnvelope & {
   deliveryId: string;
@@ -159,10 +160,7 @@ export async function handleGithubAppWebhook(
       const routed = verified && GITHUB_APP_ROUTED_EVENTS.has(event);
       const receiveInstallation =
         deps.receiveInstallation ??
-        (routed
-          ? (await import("@/server/trpc/repository-root")).getRepositoryRoot(deps.db).machine
-              .installation
-          : undefined);
+        (routed ? getRepositoryRoot(deps.db).machine.installation : undefined);
       const admit = () =>
         deps.db.transaction(async (tx) => {
           const id = incoming.installationId;

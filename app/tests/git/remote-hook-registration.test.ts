@@ -59,16 +59,7 @@ import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { sealTestSecret, seedAccount } from "../helpers/secrets";
 import { must as assertPresent } from "../helpers/assert";
 
-vi.mock("@/server/git/remote-connection", async (actual) => {
-  const connection = await actual<typeof import("@/server/git/remote-connection")>();
-  return {
-    ...connection,
-    currentRemoteSelection: vi.fn(),
-    remoteConnections: vi.fn(),
-    remoteHasAppDelivery: vi.fn(connection.remoteHasAppDelivery),
-    requireRemoteSelection: vi.fn(connection.requireRemoteSelection),
-  };
-});
+vi.mock("@/server/git/remote-connection", { spy: true });
 
 function must<T>(value: T | null | undefined): T {
   return assertPresent(value, "Missing hook fixture evidence");
@@ -216,9 +207,15 @@ describe("remote hook registration", () => {
 
   beforeEach(async () => {
     ({ db, pglite } = await createTestDatabase());
+    const connection = await vi.importActual<typeof import("@/server/git/remote-connection")>(
+      "@/server/git/remote-connection",
+    );
     vi.stubEnv("UNC_PUBLIC_URL", BASE_URL);
     vi.mocked(remoteConnections).mockResolvedValue([null]);
     vi.mocked(remoteHasAppDelivery).mockReset();
+    vi.mocked(requireRemoteSelection)
+      .mockReset()
+      .mockImplementation(connection.requireRemoteSelection);
     send.mockReset();
     prepared.clear();
     await seedAccount(db, { id: ACCOUNT, slug: ACCOUNT });

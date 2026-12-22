@@ -45,39 +45,17 @@ import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 
 // ——— Mocks ———
 
-vi.mock("@/server/runtime/connection", async () => {
-  const actual = await vi.importActual<typeof import("@/server/runtime/connection")>(
-    "@/server/runtime/connection",
-  );
-  return {
-    ...actual,
-    isRuntimeConnected: vi.fn(() => true),
-    runtimeHasCapability: vi.fn(() => true),
-    authorityForRuntime: vi.fn((runtimeId: string) => ({
-      runtimeId,
-      connectionId: "00000000-0000-4000-8000-000000000002",
-      activeConnectionSeq: 1,
-      assertHeld: () => Promise.resolve(),
-      runFenced: <T>(db: never, fn: (tx: never) => Promise<T>) => fn(db),
-    })),
-  };
-});
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
 
-vi.mock("@/server/runtime/commands", async () => {
-  const actual = await vi.importActual<typeof import("@/server/runtime/commands")>(
-    "@/server/runtime/commands",
-  );
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
-    attachUploadsCommand: vi.fn(actual.attachUploadsCommand),
-  };
-});
-
-import { isRuntimeConnected } from "@/server/runtime/connection";
+import {
+  authorityForRuntime,
+  isRuntimeConnected,
+  runtimeHasCapability,
+} from "@/server/runtime/connection";
 import { attachUploadsCommand, sendRuntimeCommand } from "@/server/runtime/commands";
+import * as runtimeCommands from "@/server/runtime/commands";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
 
 // ——— Setup ———
@@ -88,9 +66,20 @@ beforeAll(() => {
   process.env.UNC_PUBLIC_URL = "http://127.0.0.1:3000";
 });
 
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
+
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(isRuntimeConnected).mockReturnValue(true);
+  vi.mocked(runtimeHasCapability).mockReturnValue(true);
+  vi.mocked(authorityForRuntime).mockImplementation((runtimeId) => ({
+    runtimeId,
+    connectionId: "00000000-0000-4000-8000-000000000002",
+    activeConnectionSeq: 1,
+    assertHeld: () => Promise.resolve(),
+    runFenced: (db, fn) => fn(db),
+  }));
+  runtimeCommand.mockReset().mockImplementation(acceptRuntimeCommand);
   vi.spyOn(RuntimeGitProvider.prototype, "checkStartBranch").mockResolvedValue({
     signing: { ok: true, value: { requiresSignedCommits: false } },
     existence: { ok: true, value: { exists: true } },

@@ -1,3 +1,4 @@
+import type { RequestFence } from "@/server/integrations/forge/request-schema";
 import { withDbRetry } from "@/server/db/retry";
 import type { PinnedCall } from "@/server/engine/results/pinned-publication-fence";
 import { lockBranchTarget } from "./remote-settings-lock";
@@ -46,7 +47,7 @@ import { resolveLinkedUserPushCredential } from "./linked-user";
 import { narrowsPatMembership } from "./pat-verification";
 import { lockHistoricalRead, type HistoricalRead } from "./historical-read";
 import { RuntimeGitProvider } from "./provider";
-import type { ConfidentialForgeChannel } from "@/server/integrations/forge/channel-read-authority";
+import type { ConfidentialForgeChannel } from "@/server/integrations/forge/channel-read-schema";
 import type { ForgeOperationOptions } from "./provider-types";
 import {
   lockProjectCoverage,
@@ -87,6 +88,8 @@ import {
   type PreparedRemoteHookAdmin,
   type RemoteHookCredentialWitness,
 } from "./remote-hook-contracts";
+import { checkDeletionReplyFrame } from "@/server/integrations/forge/deletion-replies";
+import { repairRepositoryRollovers } from "../engine/results/conversation-branch-rollover";
 
 export function remoteHookWitness(anchor: RemoteAnchor) {
   if (!anchor.slot || anchor.kind === "github_app" || anchor.purpose !== "webhook_admin")
@@ -216,9 +219,7 @@ async function issue(
 export async function pinnedCiProvider(
   db: AppDb,
   anchor: RemoteAnchor,
-  fence:
-    | import("@/server/integrations/forge/ci-pinned-fence").CiReadFence
-    | import("@/server/integrations/forge/request-fence").RequestFence,
+  fence: import("@/server/integrations/forge/ci-pinned-fence").CiReadFence | RequestFence,
   onRequestResponse?: () => void,
 ) {
   await currentRemoteSelection(db, anchor);
@@ -246,9 +247,7 @@ function provider(
     | {
         kind: "ci";
         onRequestResponse?: () => void;
-        fence:
-          | import("@/server/integrations/forge/ci-pinned-fence").CiReadFence
-          | import("@/server/integrations/forge/request-fence").RequestFence;
+        fence: import("@/server/integrations/forge/ci-pinned-fence").CiReadFence | RequestFence;
       }
     | { kind: "execution"; taskId?: string; recipe?: BaseBranchProvisionPayload }
     | { kind: "setup"; actor?: SetupActor; historicalRead?: HistoricalRead },
@@ -269,8 +268,6 @@ function provider(
               deletionOwned: true,
               nonWaiting: true,
             });
-            const { checkDeletionReplyFrame } =
-              await import("@/server/integrations/forge/deletion-replies");
             await checkDeletionReplyFrame(tx, anchor, null, lease.owner, deletion, 1);
             send();
           })
@@ -1294,8 +1291,6 @@ async function reverify(
       .update(projectGitRemotes)
       .set({ repositoryConflictRevision: null })
       .where(and(ownership, eq(projectGitRemotes.repositoryConflictRevision, revision)));
-    const { repairRepositoryRollovers } =
-      await import("../engine/results/conversation-branch-rollover");
     await repairRepositoryRollovers(db, tx, { remoteId });
   });
 }

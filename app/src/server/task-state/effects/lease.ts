@@ -48,6 +48,10 @@ import {
   type EffectAmbiguityDetailInput,
   type EffectDiagnostic,
 } from "./sanitize";
+import { repairDeadMemberMergeInTransaction } from "@/server/engine/results/member-merge";
+import { recoverResultDocumentApplication } from "@/server/engine/results/document-application-owner";
+import { releaseDeadTaskResumeLaunchInTransaction } from "@/server/engine/task-pause-terminal";
+import { settleExternalEffectDomain } from "./external";
 
 type EffectMutationDb = AppDb | Tx;
 
@@ -432,13 +436,9 @@ export async function armDeadEffectRepair(
   now?: Date,
 ): Promise<void> {
   if (effect.effectKind === "result_member_merge") {
-    const { repairDeadMemberMergeInTransaction } =
-      await import("@/server/engine/results/member-merge");
     const [current] = await db.select().from(taskEffects).where(eq(taskEffects.id, effect.id));
     if (current) await repairDeadMemberMergeInTransaction(db, current, now);
   } else if (effect.effectKind === "result_document_apply") {
-    const { recoverResultDocumentApplication } =
-      await import("@/server/engine/results/document-application-owner");
     if ("$client" in db)
       throw new Error("Document application death requires the task settlement transaction");
     await recoverResultDocumentApplication(db, effect, await dueWorkTime(db, now));
@@ -449,8 +449,6 @@ export async function armDeadEffectRepair(
   else if (effect.effectKind === "runtime_spawn" || effect.effectKind === "runtime_wake") {
     if ("$client" in db)
       throw new Error("Runtime start death requires the task settlement transaction");
-    const { releaseDeadTaskResumeLaunchInTransaction } =
-      await import("@/server/engine/task-pause-terminal");
     await releaseDeadTaskResumeLaunchInTransaction(db, effect);
   }
 }
@@ -757,7 +755,6 @@ export async function failEffect(
         })
       : null;
   if (externalCause?.blockedAt && current.effectKind === "result_member_merge") {
-    const { settleExternalEffectDomain } = await import("./external");
     await settleExternalEffectDomain(db, current, {
       causeId: externalCause.id,
       episode: externalCause.episode,

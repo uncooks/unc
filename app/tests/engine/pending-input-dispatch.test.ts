@@ -52,7 +52,13 @@ import {
   CommandAckLostError,
   CommandAckTimeoutError,
   CommandNotDispatchedError,
+} from "@/server/runtime/command-errors";
+import {
+  authorityForRuntime,
+  isRuntimeConnected,
+  localRuntimeSessionAuthorities,
 } from "@/server/runtime/connection";
+import * as runtimeCommands from "@/server/runtime/commands";
 import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/commands";
 import { SessionSupersededError, sessionAuthority } from "@/server/runtime/session-authority";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
@@ -80,18 +86,18 @@ import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
 import { requestPlanValidationLifecycle } from "@/server/engine/plan-validation";
 import { requestResultValidationLifecycle } from "@/server/engine/result-validation-lifecycle";
-import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
+import {
+  acceptRuntimeCommand,
+  checkedSpyOn,
+  runSendBoundary,
+} from "../helpers/runtime-command-mocks";
 import { LOCK_TIMEOUT_POLICY_ATTEMPTS, useFakeContentionClock } from "../helpers/contention-clock";
 import { contentionRetryClock } from "@/server/db/retry";
 import { decisionRuntimeInputReady } from "@/server/integrations/routing/decision-runtime-order";
 
 let currentAuthority: ReturnType<typeof sessionAuthority> | null = null;
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
-  authorityForRuntime: vi.fn(() => currentAuthority),
-  isRuntimeConnected: vi.fn(() => true),
-}));
+vi.mock("@/server/runtime/connection", { spy: true });
 
 vi.mock("@/server/integrations/routing/decision-runtime-order", async (importOriginal) => {
   const actual =
@@ -99,18 +105,15 @@ vi.mock("@/server/integrations/routing/decision-runtime-order", async (importOri
   return { ...actual, decisionRuntimeInputReady: vi.fn(actual.decisionRuntimeInputReady) };
 });
 
-vi.mock("@/server/runtime/commands", async () => {
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  const actual = await vi.importActual<typeof import("@/server/runtime/commands")>(
-    "@/server/runtime/commands",
-  );
-  return { ...actual, sendRuntimeCommand: checkedRuntimeCommandMock() };
-});
+vi.mock("@/server/runtime/commands", { spy: true });
+
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 
 beforeEach(() => {
   currentAuthority = null;
-  vi.mocked(sendRuntimeCommand).mockReset();
-  vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
+  vi.mocked(authorityForRuntime).mockImplementation(() => currentAuthority);
+  vi.mocked(isRuntimeConnected).mockReturnValue(true);
+  runtimeCommand.mockReset().mockImplementation(acceptRuntimeCommand);
 });
 
 async function seed(db: TestDb) {
@@ -256,7 +259,9 @@ async function withInputTransport(
     .where(eq(runtimes.id, runtimeId));
   const server = await startRuntimeWsTestServer({
     afterAdmissionProof: () => {
-      currentAuthority = connection.authorityForRuntime(runtimeId);
+      currentAuthority =
+        localRuntimeSessionAuthorities().find((session) => session.runtimeId === runtimeId)
+          ?.authority ?? null;
       return Promise.resolve();
     },
   });

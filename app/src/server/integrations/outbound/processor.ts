@@ -126,6 +126,7 @@ import { OutboxError, outboxWorkerBoundary } from "./errors";
 import { assertJsonbSafe } from "../routing/jsonb-safe";
 import type { JsonValue } from "@/lib/json-value";
 import { retireOutboxOperation } from "./retired-operations";
+import { acceptLateReply } from "../forge/deletion-replies";
 
 const LEASE_MS = 60_000;
 const IO_TIMEOUT_MS = 45_000;
@@ -1296,7 +1297,6 @@ async function settleDispatchTransaction(
 ) {
   await db.transaction(async (tx) => {
     if (evidence) {
-      const { acceptLateReply } = await import("../forge/deletion-replies");
       if (await acceptLateReply(tx, op, outcome)) return;
     }
     const retracted = "not_sent" in outcome && (await promptRetracted(tx, op));

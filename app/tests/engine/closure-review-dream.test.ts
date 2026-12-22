@@ -26,7 +26,9 @@ import {
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { resultAssessmentSafetyMessage } from "@/server/engine/messages/results";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
-import { authorityForRuntime } from "@/server/runtime/connection";
+import { authorityForRuntime, isRuntimeConnected } from "@/server/runtime/connection";
+import * as runtimeCommands from "@/server/runtime/commands";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { handleRuntimeSignal } from "@/server/runtime/signals";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
@@ -39,26 +41,13 @@ import {
   testSignalContext,
 } from "../helpers/runtime-signal";
 
-vi.mock("@/server/runtime/connection", async (original) => {
-  const actual = await original<typeof import("@/server/runtime/connection")>();
-  return {
-    ...actual,
-    isRuntimeConnected: vi.fn(() => true),
-    authorityForRuntime: vi.fn(actual.authorityForRuntime),
-  };
-});
-vi.mock("@/server/runtime/commands", async (original) => {
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  return {
-    ...(await original<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(
-      (await import("../helpers/runtime-command-mocks")).acceptRuntimeCommand,
-    ),
-  };
-});
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 
 beforeEach(() => {
-  vi.mocked(sendRuntimeCommand).mockClear();
+  vi.mocked(isRuntimeConnected).mockReturnValue(true);
+  runtimeCommand.mockReset().mockImplementation(acceptRuntimeCommand);
 });
 afterEach(() => {
   vi.restoreAllMocks();

@@ -69,15 +69,7 @@ const runtimeMocks = await vi.hoisted(async () => {
   };
 });
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/runtime/connection")>();
-  return {
-    ...actual,
-    authorityForRuntime: vi
-      .spyOn(actual, "authorityForRuntime")
-      .mockImplementation(() => runtimeMocks.authority),
-  };
-});
+vi.mock("@/server/runtime/connection", { spy: true });
 
 vi.mock("@/server/runtime/commands", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
@@ -121,13 +113,15 @@ import {
   runtimeWakeAttemptFromEffect,
 } from "@/server/task-state/effects/runtime-spawn";
 import {
-  CommandAckLostError,
+  authorityForRuntime,
+  isRuntimeConnected,
   markRuntimeReady,
   registerStubRuntimeSocket,
   resetRuntimeConnectionsForTests,
+  runtimeHasCapability,
 } from "@/server/runtime/connection";
 import { CommandAckRejectedError, type sendRuntimeCommand } from "@/server/runtime/commands";
-import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
+import { CommandAckLostError, CommandNotDispatchedError } from "@/server/runtime/command-errors";
 import { SessionSupersededError, sessionAuthority } from "@/server/runtime/session-authority";
 import { WakeupLeaseLostError } from "@/server/scheduler/wakeup-lease-lost-error";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
@@ -162,6 +156,9 @@ afterAll(async () => {
 beforeEach(() => {
   resetRuntimeConnectionsForTests();
   runtimeMocks.authority = null;
+  vi.mocked(authorityForRuntime)
+    .mockReset()
+    .mockImplementation(() => runtimeMocks.authority);
   runtimeMocks.sendRuntimeCommand.mockReset();
   runtimeMocks.respawnAgent.mockReset();
   vi.mocked(respawnAgent).mockImplementation((db, agentId, opts) =>
@@ -1369,8 +1366,7 @@ describe("runtime process effect dispatch", () => {
             },
           }),
         );
-      const connection = await import("@/server/runtime/connection");
-      const connected = vi.spyOn(connection, "isRuntimeConnected").mockReturnValue(true);
+      const connected = vi.mocked(isRuntimeConnected).mockReturnValue(true);
       const review = await import("@/server/engine/review");
       const quiescence = vi.spyOn(review, "handleTaskQuiescence");
       let dispatched = false;
@@ -1541,15 +1537,10 @@ describe("runtime process effect dispatch", () => {
       const authority = runtimeMocks.authority;
       if ((!passId && mode !== "workspace") || !authority || !effect.spawnIncarnationId)
         throw new Error("missing recycle recovery fixture");
-      const connection = await import("@/server/runtime/connection");
       const capability =
-        mode === "workspace"
-          ? vi.spyOn(connection, "runtimeHasCapability").mockReturnValue(true)
-          : null;
+        mode === "workspace" ? vi.mocked(runtimeHasCapability).mockReturnValue(true) : null;
       const connected =
-        mode === "workspace"
-          ? vi.spyOn(connection, "isRuntimeConnected").mockReturnValue(true)
-          : null;
+        mode === "workspace" ? vi.mocked(isRuntimeConnected).mockReturnValue(true) : null;
       if (mode === "workspace") {
         await db.update(tasks).set({ kind: "goal" }).where(eq(tasks.id, scaffold.taskId));
         await db

@@ -23,32 +23,14 @@ import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 
-vi.mock("@/server/runtime/connection", async (original) => {
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(
-    await original<typeof import("@/server/runtime/connection")>(),
-    {
-      authorityForRuntime: vi.fn((id: string) => sessionAuthority(id, `${id}-connection`, 1)),
-    },
-  );
-});
-vi.mock("@/server/runtime/commands", async (original) => {
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  const { acceptRuntimeCommandWithProcessEvidence } =
-    await import("../helpers/runtime-command-lifecycle");
-  return {
-    ...(await original<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(
-      async (...args: Parameters<typeof sendRuntimeCommand>) => {
-        const ack = await acceptRuntimeCommandWithProcessEvidence(db, ...args);
-        if (args[1].type === "InterruptAgent") return { ...ack, result: { status: "applied" } };
-        return args[1].type === "ListWorktrees"
-          ? { ...ack, result: { entries: [], unparsed: [], nextCursor: null } }
-          : ack;
-      },
-    ),
-  };
-});
+import * as runtimeConnection from "@/server/runtime/connection";
+import * as runtimeCommands from "@/server/runtime/commands";
+import { checkedSpyOn } from "../helpers/runtime-command-mocks";
+import { acceptRuntimeCommandWithProcessEvidence } from "../helpers/runtime-command-lifecycle";
+
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 
 // Delivery remains queued so this test measures the persisted nudge cooldown.
 vi.mock("@/server/engine/delivery", async (original) => ({
@@ -63,7 +45,18 @@ let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
 beforeEach(async () => {
   ({ db, pglite } = await createTestDatabase());
   vi.stubEnv("WORKTREE_SWEEP_DISABLED", "true");
-  vi.mocked(sendRuntimeCommand).mockClear();
+  vi.mocked(runtimeConnection.authorityForRuntime).mockImplementation((id) =>
+    sessionAuthority(id, `${id}-connection`, 1),
+  );
+  vi.mocked(runtimeConnection.isRuntimeConnected).mockReturnValue(true);
+  vi.mocked(runtimeConnection.runtimeHasCapability).mockReturnValue(false);
+  runtimeCommand.mockReset().mockImplementation(async (...args) => {
+    const ack = await acceptRuntimeCommandWithProcessEvidence(db, ...args);
+    if (args[1].type === "InterruptAgent") return { ...ack, result: { status: "applied" } };
+    return args[1].type === "ListWorktrees"
+      ? { ...ack, result: { entries: [], unparsed: [], nextCursor: null } }
+      : ack;
+  });
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
 });
 afterEach(async () => {

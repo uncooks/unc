@@ -31,6 +31,7 @@ import {
   forgePermissionWitnessSchema,
 } from "./sender";
 import type { ForgeRoutingClientFactory } from "./client";
+import { retainedTagOwner } from "./tag-delivery";
 
 export const FORGE_OWNER_RESOLVER = "task_code";
 export const forgeCommandCatalogSchema: PayloadSchema = {
@@ -217,8 +218,7 @@ export async function resolveRetainedForgeOwner(
   const evidence = forgeRoutingEvidenceSchema.safeParse(inbox.accessTarget.frozen).data;
   if ("mode" in frozen && !evidence) return { refused: "destination_access_revoked" };
   if (evidence?.routing.ownerRefusal) return { refused: evidence.routing.ownerRefusal };
-  if (evidence?.routing.tagProof)
-    return (await import("./tag-delivery")).retainedTagOwner(tx, evidence, headSha);
+  if (evidence?.routing.tagProof) return retainedTagOwner(tx, evidence, headSha);
   const liveHead =
     value.kind === "pr" || value.kind === "push" ? value.livePullRequestHead : undefined;
   const expectedPushOwner = evidence ? liveHead?.owner : undefined;

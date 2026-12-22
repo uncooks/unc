@@ -1,0 +1,1 @@
+export const DOCUMENT_RATIONALE_MAX = 2_000;

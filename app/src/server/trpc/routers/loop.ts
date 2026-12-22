@@ -88,6 +88,7 @@ import {
   projectProviderValue,
 } from "@/server/integrations/routing/channel-projection";
 import type { ChannelSpec } from "@/server/db/json-types";
+import { forgeRoutingEvidenceSchema } from "@/server/integrations/forge/remote-ingress-contracts";
 
 const loopIdInput = z.strictObject({ loopId: z.uuid() });
 async function authorize(db: AppDb, userId: string, projectId: string, write: boolean) {
@@ -725,8 +726,6 @@ export const loopRouter = router({
             input.eventType,
             authority.actor,
           );
-          const { forgeRoutingEvidenceSchema } =
-            await import("@/server/integrations/forge/remote-ingress-contracts");
           const snapshot =
             forgeRoutingEvidenceSchema.safeParse(authority.accessTarget?.frozen).data?.routing ??
             (await selectCandidateSnapshot(tx, occurrence, {

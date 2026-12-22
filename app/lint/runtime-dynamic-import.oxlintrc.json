@@ -1,0 +1,12 @@
+{
+  "$schema": "../node_modules/oxlint/configuration_schema.json",
+  "plugins": [],
+  "categories": {
+    "correctness": "off"
+  },
+  "jsPlugins": [{ "name": "unc", "specifier": "./unc-plugin.mjs" }],
+  "rules": {
+    "unc/no-runtime-dynamic-import": "error",
+    "unc/dynamic-import-exemption": "error"
+  }
+}

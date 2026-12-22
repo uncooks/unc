@@ -68,6 +68,15 @@ import {
   externalRecoveryKeysSql,
   externalEffectRecordedKeySql,
 } from "./external-selection";
+import {
+  hasCurrentResultPublicationOwner,
+  recordBlockedResultPublication,
+} from "@/server/engine/results/publication";
+import {
+  recordBlockedMemberMerge,
+  reviveMemberMergeForReconciliation,
+} from "@/server/engine/results/member-merge";
+import { recoverResultDocumentApplication } from "@/server/engine/results/document-application-owner";
 /** The captured effect lease, unlike a valid pending-unblock owner, is no longer current. */
 export class ExternalEffectLeaseLostError extends ExternalAdmissionSupersededError {
   constructor(readonly effectId: string) {
@@ -590,8 +599,6 @@ async function canReplay(
       return false;
   }
   if (forUnblock && effect.effectKind === "result_publish") {
-    const { hasCurrentResultPublicationOwner } =
-      await import("@/server/engine/results/publication");
     if (!(await hasCurrentResultPublicationOwner(tx, effect))) return false;
   }
   return true;
@@ -825,12 +832,10 @@ export async function settleExternalEffectDomain(
   admission: Pick<ExternalAdmission, "causeId" | "episode"> & { attemptReason?: string },
 ): Promise<void> {
   if (effect.effectKind === "result_member_merge") {
-    const { recordBlockedMemberMerge } = await import("@/server/engine/results/member-merge");
     await recordBlockedMemberMerge(tx, effect, admission.attemptReason);
     return;
   }
   if (effect.effectKind !== "result_publish") return;
-  const { recordBlockedResultPublication } = await import("@/server/engine/results/publication");
   await recordBlockedResultPublication(
     tx,
     effect,
@@ -847,13 +852,9 @@ export const externalEffectHooks = {
     for (const link of locked) {
       const [effect] = await tx.select().from(taskEffects).where(eq(taskEffects.id, link.workId));
       if (effect?.effectKind === "result_member_merge") {
-        const { reviveMemberMergeForReconciliation } =
-          await import("@/server/engine/results/member-merge");
         if (await reviveMemberMergeForReconciliation(tx, effect, await dueWorkTime(tx))) continue;
       }
       if (effect?.effectKind === "result_document_apply" && effect.state === "dead") {
-        const { recoverResultDocumentApplication } =
-          await import("@/server/engine/results/document-application-owner");
         if ("$client" in tx)
           throw new Error("Document application unblock requires an owner transaction");
         await recoverResultDocumentApplication(tx, effect, await dueWorkTime(tx));

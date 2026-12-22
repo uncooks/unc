@@ -379,6 +379,17 @@ import { and, asc, count, desc, eq, inArray, isNotNull, isNull, lte, or, sql } f
 import crypto from "node:crypto";
 import { ulid } from "ulid";
 import { z } from "zod";
+import { projectRemotesRouter } from "./project-remotes";
+import {
+  getRemoteForgeAutomationStatus,
+  connectRemoteForgeAutomation,
+} from "@/server/integrations/forge/automation";
+import {
+  claimGitPushDeadlines,
+  runClaimedGitPushDeadline,
+} from "@/server/engine/git-push-requests";
+import { getRepositoryRoot } from "../repository-root";
+import { claimRemoteHookCleanups } from "@/server/git/remote-hook-jobs";
 
 async function setFixtureResultPolicy(
   db: AppDb,
@@ -1162,7 +1173,6 @@ export const e2eRouter = router({
     .query(async ({ ctx, input }) => {
       assertBehavioralE2eGate();
       await assertAdminOfAccount(ctx.db, ctx.session.user.id, input.accountId);
-      const { projectRemotesRouter } = await import("./project-remotes");
       return (await projectRemotesRouter.createCaller(ctx).get(input)).version;
     }),
 
@@ -1178,7 +1188,6 @@ export const e2eRouter = router({
     .mutation(async ({ ctx, input }) => {
       assertBehavioralE2eGate();
       await assertAdminOfAccount(ctx.db, ctx.session.user.id, input.accountId);
-      const { projectRemotesRouter } = await import("./project-remotes");
       await projectRemotesRouter.createCaller(ctx).setDefault(input);
       return { remoteId: input.remoteId };
     }),
@@ -1405,8 +1414,6 @@ export const e2eRouter = router({
         defaultBranch: "main",
       });
       const ref = { accountId: project.accountId, projectId: project.id, remoteId: remote.id };
-      const { getRemoteForgeAutomationStatus, connectRemoteForgeAutomation } =
-        await import("@/server/integrations/forge/automation");
       const { status } = await getRemoteForgeAutomationStatus(ctx.db, ref, ctx.session.user.id);
       if (!status.epoch || !status.authorityVersion) throw new Error("Missing Forge authority");
       await connectRemoteForgeAutomation(
@@ -2246,8 +2253,6 @@ export const e2eRouter = router({
       const [row] = await ctx.db.select().from(push).where(scope);
       if (!row) throw new TRPCError({ code: "NOT_FOUND" });
       // Advance the clock only for this reservation, never for other tests' live pushes.
-      const { claimGitPushDeadlines, runClaimedGitPushDeadline } =
-        await import("@/server/engine/git-push-requests");
       if (input.heldRefund) {
         // Replay the claim reserved by setValidationPushWindow, even if the
         // socket fence has already invalidated it. The refund is still blocked.
@@ -8852,9 +8857,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         if (!released.length) fixtureBadRequest("Expected retired registration");
         return;
       }
-      const { getRepositoryRoot } = await import("../repository-root");
       const job = getRepositoryRoot(ctx.db).automation.jobs.cleanup;
-      const { claimRemoteHookCleanups } = await import("@/server/git/remote-hook-jobs");
       const [item] = await claimRemoteHookCleanups(ctx.db, { limit: 1, target: input });
       if (!item) fixtureBadRequest("Expected retiring hook");
       await job.complete(item, await job.run(item));
@@ -8895,8 +8898,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         if (existing.accountId !== input.accountId)
           throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
       }
-      const job = (await import("../repository-root")).getRepositoryRoot(ctx.db).automation.jobs
-        .deletion;
+      const job = getRepositoryRoot(ctx.db).automation.jobs.deletion;
       const [item] = await job.claim(ctx.db, {
         limit: 1,
         target: accountDeletion

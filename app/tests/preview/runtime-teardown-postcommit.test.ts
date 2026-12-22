@@ -1,3 +1,4 @@
+import * as runtimeConnection from "@/server/runtime/connection";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { EventEmitter } from "node:events";
@@ -16,12 +17,10 @@ import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { TEST_SPAWN_INCARNATION_ID, testSignalContext } from "../helpers/runtime-signal";
 import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
 
-vi.mock("@/server/runtime/connection", async (original) => ({
-  ...(await original<typeof import("@/server/runtime/connection")>()),
-  isRuntimeConnected: vi.fn(() => true),
-}));
 vi.mock("@/server/runtime/commands", { spy: true });
 import { checkedRuntimeCommandMock } from "../helpers/runtime-command-mocks";
+
+vi.mock("@/server/runtime/connection", { spy: true });
 class TunnelSocket extends EventEmitter {
   readyState = 1;
   close() {
@@ -39,6 +38,7 @@ class TunnelSocket extends EventEmitter {
 }
 const tunnelSocket = () => new TunnelSocket() as never as WebSocket;
 beforeEach(() => {
+  vi.mocked(runtimeConnection.isRuntimeConnected).mockReturnValue(true);
   resetTunnelRegistryForTests();
   vi.mocked(sendRuntimeCommand).mockReset();
   vi.mocked(sendRuntimeCommand).mockImplementation(checkedRuntimeCommandMock(acceptRuntimeCommand));

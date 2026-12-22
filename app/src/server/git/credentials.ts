@@ -21,6 +21,7 @@ import {
 } from "./verified-repository-owner";
 import { forgeWireIdSchema } from "./forge-schemas";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
+import { RuntimeGitProvider } from "./provider";
 
 export type GitCredentialOp =
   | "fetch"
@@ -136,7 +137,6 @@ export async function verifyGitTransportOwner(
   assertGitTransportProvider(repoUrl, input.provider);
   const forgeOrigin = canonicalVerifiedForgeOrigin(repoUrl, input.provider);
   if (!forgeOrigin) throw new RepositoryIdLookupUnavailableError();
-  const { RuntimeGitProvider } = await import("./provider");
   const proof = await new RuntimeGitProvider(
     db,
     {

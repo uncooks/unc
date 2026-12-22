@@ -52,6 +52,9 @@ import {
   providerMergeReceiptSelection,
   providerReviewHasExactBinding,
 } from "./provider-merge-checkpoint";
+import { exactLockedMemberDesignation, hasCurrentResultPublicationOwner } from "./publication";
+import { gitPushOwnerMatches, gitPushActor } from "../git-push-requests";
+import { sharedOwner } from "./pr-cleanup";
 
 const lease = z.strictObject({ id: z.string(), leaseToken: z.string() });
 const source = z.strictObject({
@@ -360,7 +363,6 @@ async function fencePinnedOwner(
           : c.state !== "reconciling" && c.providerMutationState === "not_started")
       )
         return refuse();
-      const { exactLockedMemberDesignation } = await import("./publication");
       if (state.phase !== "closed") {
         if (!(await exactLockedMemberDesignation(tx, task, pub))) return refuse();
       } else if (
@@ -495,7 +497,6 @@ async function fencePinnedOwner(
     push.forgeRepoId !== anchor.forgeRepoId
   )
     return refuse();
-  const { gitPushOwnerMatches, gitPushActor } = await import("../git-push-requests");
   const converted =
     o.producer.kind === "push" &&
     (push.origin === "auto" || push.origin === "manual") &&
@@ -523,7 +524,6 @@ async function fencePinnedOwner(
   } else {
     if (effect?.effectKind !== "result_publish" || task.goalTaskId) return refuse();
     if (push.credentialFence && "checkout" in push.credentialFence) {
-      const { hasCurrentResultPublicationOwner } = await import("./publication");
       if (!(await hasCurrentResultPublicationOwner(tx, effect, "wait"))) return refuse();
       if (
         mode === "inspect" &&
@@ -885,7 +885,6 @@ export async function validatePinnedCall(
         ev.request.url !== request.url
       )
         return refuse();
-      const { sharedOwner } = await import("./pr-cleanup");
       if (
         await sharedOwner(
           tx,

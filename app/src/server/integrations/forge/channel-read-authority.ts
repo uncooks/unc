@@ -1,6 +1,6 @@
+import type { ConfidentialForgeChannel } from "./channel-read-schema";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq } from "drizzle-orm";
-import { z } from "zod";
 import { taskChannels, tasks } from "@/server/db/schema";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import type { RemoteAnchor } from "@/server/git/remote-connection";
@@ -8,14 +8,6 @@ import type { Tx } from "@/server/task-state/tx";
 import type { ChannelReadInput } from "../routing/registry";
 import { forgeChannelRevisions } from "./authority";
 import { forgeConnectionKey, forgeRemoteCoordinatesSchema } from "./contracts";
-
-export const confidentialForgeChannelSchema = z.strictObject({
-  channelId: z.uuid(),
-  taskId: z.string(),
-  targetKind: z.enum(["issue", "pr"]),
-  number: z.number().int().positive(),
-});
-export type ConfidentialForgeChannel = z.infer<typeof confidentialForgeChannelSchema>;
 
 export function forgeChannelReadCoordinates(input: ChannelReadInput) {
   const parsed = forgeRemoteCoordinatesSchema.safeParse(input.channel.coordinates);

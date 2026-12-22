@@ -113,6 +113,7 @@ import {
   type RoutingAuthorityFence,
 } from "./access-fence";
 import { withUntrustedNotice } from "@/server/engine/messages/untrusted-input";
+import { settleTagDelivery } from "../forge/tag-delivery";
 
 export interface OwnerRoutingProfile {
   task: RoutingTask;
@@ -375,10 +376,7 @@ export async function commitRoutingOwnerInput(
   if (headOwner && ("refused" in headOwner || headOwner.taskId !== profile.task.id))
     throw new RoutingRefusal("refused" in headOwner ? headOwner.refused : "owner_changed");
   const live = await lockRoutingDelivery(tx, context.delivery);
-  if (context.inbox.actor.machine)
-    await (
-      await import("../forge/tag-delivery")
-    ).settleTagDelivery(tx, context.inbox, context.delivery);
+  if (context.inbox.actor.machine) await settleTagDelivery(tx, context.inbox, context.delivery);
   const sourceAuthorization = await authorizeRoutingOwnerChannel(
     tx,
     context,

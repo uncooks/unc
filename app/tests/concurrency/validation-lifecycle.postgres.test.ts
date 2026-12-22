@@ -1,3 +1,6 @@
+import { currentRuntimeConnectionMock } from "../helpers/runtime-connection-mocks";
+import * as runtimeConnection from "@/server/runtime/connection";
+import * as runtimeCommands from "@/server/runtime/commands";
 /**
  * Real PostgreSQL proofs for validation-round admission and settlement. Each
  * contender owns a backend. `waitUntilBlocked` pins every claimed lock wait,
@@ -67,26 +70,19 @@ import {
   type PostgresSession,
   type PostgresTestEnv,
 } from "../helpers/postgres";
-import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
+import {
+  acceptRuntimeCommand,
+  checkedSpyOn,
+  runSendBoundary,
+} from "../helpers/runtime-command-mocks";
 import { waitFor } from "../helpers/assert";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/runtime/connection")>();
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(actual, {
-    runtimeSocketOnAnotherReplica: vi.fn(() => false),
-  });
-});
-
-vi.mock("@/server/runtime/commands", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
-  const { acceptRuntimeCommand: accept, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  return { ...actual, sendRuntimeCommand: checkedRuntimeCommandMock(accept) };
-});
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 
 interface PlanRoundFixture {
   scaffold: ScaffoldResult;
@@ -118,8 +114,13 @@ describePostgres("validation rounds under real concurrency", () => {
   });
 
   beforeEach(() => {
-    vi.mocked(sendRuntimeCommand).mockReset();
-    vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
+    vi.mocked(runtimeConnection.isRuntimeConnected).mockReturnValue(true);
+    runtimeCommand.mockReset().mockImplementation(acceptRuntimeCommand);
+    const runtimeFixture = currentRuntimeConnectionMock(runtimeConnection);
+    vi.mocked(runtimeConnection.authorityForRuntime).mockImplementation(
+      runtimeFixture.authorityForRuntime,
+    );
+    vi.mocked(runtimeConnection.runtimeHasCapability).mockReturnValue(false);
     vi.mocked(runtimeSocketOnAnotherReplica).mockReturnValue(false);
     resetDrainLanesForTests();
   });

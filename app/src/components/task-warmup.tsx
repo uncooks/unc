@@ -8,7 +8,7 @@ import { useTaskEntityCache } from "@/contexts/task-entity-cache";
 import { useRouteEntities } from "@/contexts/route-entities";
 import { useJournalHeads } from "@/contexts/user-ui-events";
 import { isRealtimeShutdown } from "@/contexts/realtime-shutdown";
-import { hasTaskEventCache } from "@/hooks/use-task-ui-events";
+import { hasTaskEventCache } from "@/lib/task-event-cache";
 import { CACHE_BUSTER, type TaskDetailQueryPath } from "@/lib/client-cache/policy";
 import { TaskWarmupController } from "@/lib/client-cache/warmup";
 import { whenStartupPruneSettled } from "@/lib/client-db/deferred-prune";

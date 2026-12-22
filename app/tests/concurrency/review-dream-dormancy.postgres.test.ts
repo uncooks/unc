@@ -1,3 +1,6 @@
+import * as runtimeConnection from "@/server/runtime/connection";
+import * as runtimeCommands from "@/server/runtime/commands";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { fixtureCodePin } from "../helpers/fixtures";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
@@ -50,6 +53,10 @@ import {
   type PostgresSession,
 } from "../helpers/postgres";
 
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
+
 const hook = vi.hoisted(() => ({ pauseNext: undefined as (() => Promise<void>) | undefined }));
 vi.mock("@/server/engine/memory/dream-metrics", async (original) => {
   const actual = await original<typeof import("@/server/engine/memory/dream-metrics")>();
@@ -62,26 +69,6 @@ vi.mock("@/server/engine/memory/dream-metrics", async (original) => {
       await pause?.();
       return result;
     },
-  };
-});
-vi.mock("@/server/runtime/connection", async (original) => ({
-  ...(await original<typeof import("@/server/runtime/connection")>()),
-  isRuntimeConnected: vi.fn(() => true),
-  runtimeHasCapability: vi.fn(() => true),
-  authorityForRuntime: vi.fn((id: string) => sessionAuthority(id, TEST_CONNECTION_ID, 0)),
-}));
-vi.mock("@/server/runtime/commands", async (original) => {
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  return {
-    ...(await original<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(
-      async (
-        ...args: Parameters<typeof import("@/server/runtime/commands").sendRuntimeCommand>
-      ) => {
-        const { acceptRuntimeCommand } = await import("../helpers/runtime-command-mocks");
-        return acceptRuntimeCommand(...args);
-      },
-    ),
   };
 });
 
@@ -112,8 +99,13 @@ describePostgres("review and dormancy dream claims", () => {
     await env.destroy();
   });
   beforeEach(() => {
+    vi.mocked(runtimeConnection.isRuntimeConnected).mockReturnValue(true);
+    vi.mocked(runtimeConnection.runtimeHasCapability).mockReturnValue(true);
+    vi.mocked(runtimeConnection.authorityForRuntime).mockImplementation((id) =>
+      sessionAuthority(id, TEST_CONNECTION_ID, 0),
+    );
+    runtimeCommand.mockReset().mockImplementation(acceptRuntimeCommand);
     setTestDb(seeder.db);
-    vi.mocked(sendRuntimeCommand).mockClear();
     hook.pauseNext = undefined;
   });
 

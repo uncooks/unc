@@ -11,6 +11,7 @@ import type { DispatchPolicy } from "@/server/runtime/dispatch-policy-schema";
 import type { RuntimeCommandBody } from "@/server/runtime/protocol";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { RepoRuntimeTarget } from "./repo-runtime";
+import { lockGoalChildResultReviewAuthority } from "./results/review";
 
 export const GOAL_CHILD_LINEAGE_OWNER = "goal-child-lineage-owner";
 
@@ -82,7 +83,6 @@ export const goalChildLineageDispatchOwner = defineDispatchOwnerPolicy(
   GOAL_CHILD_LINEAGE_OWNER,
   ownerSchema,
   async (tx, { review, freeze, goalBranch, headSha }) => {
-    const { lockGoalChildResultReviewAuthority } = await import("./results/review");
     const goalie = await lockGoalChildResultReviewAuthority(tx, review);
     const [writer] = await tx
       .select()

@@ -52,29 +52,16 @@ import {
   type PostgresTestEnv,
 } from "../helpers/postgres";
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/runtime/connection")>();
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(actual, { runtimeHasCapability: vi.fn(() => true) });
-});
-
-vi.mock("@/server/runtime/commands", async () => {
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  const actual = await vi.importActual<typeof import("@/server/runtime/commands")>(
-    "@/server/runtime/commands",
-  );
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(
-      async (...args: Parameters<typeof actual.sendRuntimeCommand>) => {
-        const { acceptRuntimeCommand } = await import("../helpers/runtime-command-mocks");
-        return acceptRuntimeCommand(...args);
-      },
-    ),
-  };
-});
-
+import * as runtimeConnection from "@/server/runtime/connection";
+import * as runtimeCommands from "@/server/runtime/commands";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
+import { currentRuntimeConnectionMock } from "../helpers/runtime-connection-mocks";
+
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
+const runtimeFixture = currentRuntimeConnectionMock(runtimeConnection);
+const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 
 async function toggleRunDevServer(
   db: AppDb,
@@ -111,7 +98,12 @@ describePostgres("quiescence nudge receipts under contention", () => {
   });
 
   beforeEach(() => {
-    vi.mocked(sendRuntimeCommand).mockClear();
+    vi.mocked(runtimeConnection.authorityForRuntime).mockImplementation(
+      runtimeFixture.authorityForRuntime,
+    );
+    vi.mocked(runtimeConnection.isRuntimeConnected).mockReturnValue(true);
+    vi.mocked(runtimeConnection.runtimeHasCapability).mockReturnValue(true);
+    runtimeCommand.mockReset().mockImplementation(acceptRuntimeCommand);
     firstQueries.length = 0;
   });
 

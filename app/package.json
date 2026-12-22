@@ -15,7 +15,7 @@
     "dev:pglite": "node scripts/build-server.mjs --dev && E2E_DB=pglite DEV_SEED=1 EMAIL_BACKEND=log EMAIL_FROM=unc@localhost HOSTNAME=127.0.0.1 BETTER_AUTH_SECRET=dev-pglite-only-secret-change-me-please MCP_SESSION_JWT_SECRET=dev-pglite-only-mcp-secret-change-me APP_SECRETS_KEYRING=dev:0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d LOCAL_KBS_MASTER_KEY=0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e exec node --enable-source-maps build/custom-server-dev/server.cjs",
     "build": "next build && node scripts/check-server-workers.mjs && node scripts/build-server.mjs",
     "start": "NODE_ENV=production exec node --enable-source-maps .next/unc-server/server.cjs",
-    "check": "oxlint --type-aware --type-check src; src=$?; oxlint --type-aware --type-check --ignore-pattern 'src/**' .; rest=$?; [ $src -eq 0 ] && [ $rest -eq 0 ] && pnpm check:docs && pnpm knip; code=$?; echo \"check exit code: $code\"; exit $code",
+    "check": "oxlint --type-aware --type-check src; src=$?; oxlint --type-aware --type-check --ignore-pattern 'src/**' .; rest=$?; find scripts -type f -name '*.mjs' -exec oxlint --config lint/runtime-dynamic-import.oxlintrc.json {} +; scripts=$?; [ $src -eq 0 ] && [ $rest -eq 0 ] && [ $scripts -eq 0 ] && pnpm check:docs && pnpm knip; code=$?; echo \"check exit code: $code\"; exit $code",
     "lint": "pnpm check",
     "typecheck": "pnpm check",
     "typecheck:tsc": "tsc --noEmit",

@@ -103,6 +103,7 @@ import {
   reservePendingInputCancellation,
   reservePendingInputCancellations,
 } from "./pending-input-cancellations";
+import { claimTaskCloseTransition } from "./close-transition";
 
 export interface PendingInputExecutionIdentity {
   agentId: number;
@@ -1915,7 +1916,6 @@ export async function failForgeAssignment(
   pendingId: string,
   precondition?: import("@/server/task-state/terminal-writers").TerminalPrecondition,
 ) {
-  const { claimTaskCloseTransition } = await import("./close-transition");
   await claimTaskCloseTransition(db, taskId, {
     precondition,
     status: "failed",

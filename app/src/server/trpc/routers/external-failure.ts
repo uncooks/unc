@@ -16,6 +16,7 @@ import { protectedProcedure, requireActiveOrganizationId, router } from "../init
 import { assertAdminOfAccount, assertMemberOfAccount, getProjectForUser } from "../access";
 import { clearExternalFailureCauses } from "@/server/external-failure/cause";
 import { externalFailureGroups, publicExternalFailure } from "@/server/external-failure/surfacing";
+import { pinnedProjectCauses } from "@/server/integrations/forge/ci-pinned-links";
 
 export const externalFailureRouter = router({
   listForProject: protectedProcedure
@@ -53,8 +54,6 @@ export const externalFailureRouter = router({
       // and the public read. Both queries must see the same linked cause.
       const failures = await ctx.db.transaction(
         async (tx) => {
-          const { pinnedProjectCauses } =
-            await import("@/server/integrations/forge/ci-pinned-links");
           return summaries(tx, await pinnedProjectCauses(tx, project.accountId, input.projectId));
         },
         { isolationLevel: "repeatable read", accessMode: "read only" },

@@ -77,9 +77,12 @@ export function PtyTerminalDialog({
 
     void (async () => {
       const [{ Terminal }, { FitAddon }] = await Promise.all([
+        // oxlint-disable-next-line unc/no-runtime-dynamic-import -- Load xterm in the browser only when the terminal opens.
         import("@xterm/xterm"),
+        // oxlint-disable-next-line unc/no-runtime-dynamic-import -- Load the browser-only xterm addon when the terminal opens.
         import("@xterm/addon-fit"),
       ]);
+      // oxlint-disable-next-line unc/no-runtime-dynamic-import -- Fetch terminal styles only when the terminal opens.
       await import("@xterm/xterm/css/xterm.css");
 
       if (disposed) return; // eslint-disable-line @typescript-eslint/no-unnecessary-condition -- async race

@@ -18,6 +18,7 @@ import { reconcileRuntimeEffectOwner } from "./routing";
 import { settleEffectOwnerMutations } from "./settlement";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { prepareExpiredExternalEffectAdmission, settleExternalEffectDomain } from "./external";
+import { sweepRetainedResultDocumentApplications } from "@/server/engine/results/document-application-owner";
 
 export interface SweepExpiredLeasesOptions {
   limit?: number;
@@ -191,8 +192,6 @@ export async function recoverExpiredEffectLeases(
     }
   };
   const retained = await isolated("retained_document_applications", async () => {
-    const { sweepRetainedResultDocumentApplications } =
-      await import("@/server/engine/results/document-application-owner");
     return sweepRetainedResultDocumentApplications(db, options);
   });
   const expired = await isolated("expired_leases", () =>

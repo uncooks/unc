@@ -19,6 +19,7 @@ import {
 import { deferredResultRoundOwed } from "@/server/engine/results/deferred-round-state";
 import { readRemoteAuthoritativeCiReadiness } from "@/server/integrations/forge/ci-readiness";
 import type { Tx } from "@/server/task-state/tx";
+import { requestReady } from "@/server/integrations/forge/request-work";
 
 type PreviewTask = Pick<
   typeof tasks.$inferSelect,
@@ -107,7 +108,6 @@ export async function readPinnedReviewReadiness(
     refData: { providerId: d.providerPullRequestId },
   };
   if (!attempt.pr || input.requireRequest) {
-    const { requestReady } = await import("@/server/integrations/forge/request-work");
     const request = requestsFor(owner, sha, d.baseBranch).find((r) => r.designationId === d.id);
     if (!request || !(await requestReady(tx, request))) return false;
   }
@@ -189,7 +189,6 @@ export async function machineReviewReady(
   const request = requestsFor(owner, pr.refData.headSha, task.baseBranch).find(
     (r) => r.artifactId === pr.id,
   );
-  const { requestReady } = await import("@/server/integrations/forge/request-work");
   return (
     !!request &&
     (await requestReady(tx, request)) &&

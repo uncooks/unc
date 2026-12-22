@@ -114,6 +114,7 @@ import {
 } from "@/server/trpc/access";
 import { resolveProjectRoute, resolveTaskRoute } from "@/server/routing/resolve";
 import { protectedProcedure, router } from "@/server/trpc/init";
+import { getRepositoryRoot } from "../repository-root";
 import {
   publishNoticesToConnectedMembers,
   publishProjectChanged,
@@ -1153,7 +1154,6 @@ export const projectRouter = router({
 
   /** Delete a project in a specific org — used by /orgs/[slug] Projects tab. Admin or owner required. */
   deleteForAccount: projectDeletionProcedure(async (db, input): Promise<HardDeletionResult> => {
-    const { getRepositoryRoot } = await import("../repository-root");
     return getRepositoryRoot(db).automation.deletion.remove(input);
   }),
 
