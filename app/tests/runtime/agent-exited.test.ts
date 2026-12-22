@@ -157,6 +157,56 @@ beforeEach(() => {
 });
 
 describe("AgentExited handler: coordinator-exited cascade", () => {
+  it("settles the exact ambiguous plain stop when its runtime exit commits", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { runtimeId } = await createTestRuntime(db, { accountId: crypto.randomUUID() });
+      const { taskId, workerAgentId } = await seedIdentifiedWorkflowWithTwoAgents(db, {
+        workerRuntimeId: runtimeId,
+        coordinatorRuntimeId: runtimeId,
+      });
+      const id = ulid();
+      await db.insert(taskEffects).values({
+        id,
+        taskId,
+        effectKind: "runtime_stop",
+        target: String(workerAgentId),
+        agentId: String(workerAgentId),
+        runtimeId,
+        executionGeneration: 0,
+        spawnIncarnationId: TEST_EXECUTION_IDENTITY.spawnIncarnationId,
+        originCycle: 0,
+        payload: { reason: "user stop" },
+        state: "ambiguous",
+        attemptState: "dispatched",
+        dispatchedAt: new Date(),
+        ambiguousAt: new Date(),
+      });
+      const { handleRuntimeSignal } = await import("@/server/runtime/signals");
+      await handleRuntimeSignal(
+        identifiedRuntimeSignal({
+          type: "AgentExited",
+          agentId: String(workerAgentId),
+          ...TEST_EXECUTION_IDENTITY,
+          exitCode: 0,
+          signal: null,
+          exitReason: "stopped",
+        }),
+        await fakeCtx(db, runtimeId, 72),
+      );
+      const [effect] = await db.select().from(taskEffects).where(eq(taskEffects.id, id));
+      expect(effect).toMatchObject({
+        state: "succeeded",
+        attemptState: "acked",
+        ambiguousAt: null,
+        ambiguityDetail: null,
+      });
+      expect(sendRuntimeCommand).not.toHaveBeenCalled();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("recovers one lost input through one spawn owner", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
@@ -565,7 +615,8 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
         vi.mocked(authorityForRuntime).mockReturnValue(session);
         const sent: Parameters<typeof sendRuntimeCommand>[1][] = [];
         vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
-          if (args[6]?.policy?.kind !== "runtime-stop") throw new Error("Missing stop policy");
+          if (args[6]?.policy?.kind !== "invalidation-runtime-stop")
+            throw new Error("Missing stop policy");
           const before = sent.length;
           await runSendBoundary(args, () => {
             sent.push(args[1]);
@@ -634,7 +685,7 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
           return;
         }
         expect(sent).toMatchObject([stop]);
-        expect(effect).toMatchObject({ state: "pending", attempts: 1 });
+        expect(effect).toMatchObject({ state: "dead", attempts: 1, retryAttempts: 0 });
         const [replacement] = await db
           .select()
           .from(agents)

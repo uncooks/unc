@@ -1,3 +1,4 @@
+import { invalidationStopShouldResume } from "./stop-journal";
 import { verifiedGitRepositorySchema } from "@/server/git/verified-repository-owner";
 import { handlePrCloseEffect } from "@/server/engine/results/pr-cleanup";
 import type { ChatFailureNotice, StoredFailureNotice } from "@/server/engine/chat-failure-events";
@@ -122,10 +123,7 @@ import type { SessionAuthority } from "@/server/runtime/session-authority";
 import { RuntimeCapacityExhaustedError } from "@/server/task-state/runtime-capacity-error";
 import { reportPublicFailure, reportRuntimeDispatchFailure } from "@/server/public-error";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
-import {
-  invalidationProgress,
-  type SpawnFailureMarker,
-} from "@/server/engine/agent-execution-repo";
+import type { SpawnFailureMarker } from "@/server/engine/agent-execution-repo";
 import { decryptPushAuth } from "@/server/app-secrets";
 import { wireCommandId } from "@/server/runtime/command-id";
 import {
@@ -1931,11 +1929,7 @@ export const reconcileRuntimeEffectOwner: RuntimeOwnerReconciliationProvider = a
     owner.turnIncarnationId === effect.spawnIncarnationId &&
     owner.errorType === "execution_repo_invalidated"
   ) {
-    const [current] = await db
-      .select({ result: taskEffects.result })
-      .from(taskEffects)
-      .where(eq(taskEffects.id, effect.id));
-    return current && invalidationProgress(current)?.stopAccepted
+    return (await invalidationStopShouldResume(db, effect.id))
       ? { status: "confirmed_continuation", expected, observed, checkedAgainstPersistedOwner: true }
       : { status: "unavailable" };
   }

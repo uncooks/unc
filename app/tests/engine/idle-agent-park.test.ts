@@ -620,6 +620,122 @@ describe("idle process rest stop identity", () => {
     });
   });
 
+  it("settles a superseded idle stop once and admits the next park", async () => {
+    const s = await seed({ withWorker: false });
+    const old = await row(s.coordinator.id);
+    if (!old.turnIncarnationId) throw new Error("Missing execution");
+    const first = await sweep(s.now);
+    const [oldStop] = first.effectIds;
+    if (!oldStop) throw new Error("Missing park effect");
+    runtimeCommand.mockImplementationOnce(async (...args) => {
+      await runSendBoundary(args);
+      throw new CommandAckLostError({
+        runtimeId: s.runtimeId,
+        commandId: String(args[4]),
+        commandType: "StopAgent",
+        dispatchedAt: new Date(),
+        message: "lost stop ACK",
+      });
+    });
+    await runEffectSweep(db, { effectIds: [oldStop] });
+    expect((await effects(s.taskId)).find((e) => e.id === oldStop)?.state).toBe("ambiguous");
+
+    const next = {
+      agentId: old.id,
+      runtimeId: s.runtimeId,
+      executionGeneration: old.executionGeneration,
+      spawnIncarnationId: crypto.randomUUID(),
+    };
+    await append(old.id, {
+      type: "AgentLifecycleSpawnRequested",
+      ...next,
+      replacesStoppedIncarnationId: old.turnIncarnationId,
+    });
+    await append(old.id, { type: "AgentLifecycleSpawned", ...next, pid: 987, turnEpoch: 0 });
+    await append(old.id, {
+      type: "AgentLifecycleStateChanged",
+      ...next,
+      state: "idle",
+      turnEpoch: 0,
+      runtimeObservedAt: s.idleSince.toISOString(),
+    });
+    await db
+      .update(agents)
+      .set({ intentionalStopAt: null, stopReason: null })
+      .where(eq(agents.id, old.id));
+    const replacement = await row(old.id);
+    expect(replacement.turnIncarnationId).toBe(next.spawnIncarnationId);
+    expect((await sweep(s.now)).effectIds).toEqual([]);
+
+    const { handleRuntimeSignal } = await import("@/server/runtime/signals");
+    const lateExit = async (id: string, incarnation: string, stateSequence: number) =>
+      handleRuntimeSignal(
+        identifiedRuntimeSignal({
+          stateSequence,
+          type: "AgentExited",
+          agentId: String(old.id),
+          executionGeneration: old.executionGeneration,
+          spawnIncarnationId: incarnation,
+          exitCode: 0,
+          signal: null,
+          exitReason: "stopped",
+        }),
+        testSignalContext({
+          runtimeId: s.runtimeId,
+          signalId: id,
+          connectionId: `test:${s.runtimeId}`,
+          sessionAuthority: sessionAuthority(s.runtimeId, `test:${s.runtimeId}`, 1),
+        }),
+      );
+    const clearTaskDueWork = () =>
+      db
+        .update(tasks)
+        .set({ conditionCheckDueAt: null, reviewNotifyDueAt: null })
+        .where(eq(tasks.id, s.taskId));
+    const taskDueWork = async () =>
+      (
+        await db
+          .select({
+            conditionCheckDueAt: tasks.conditionCheckDueAt,
+            reviewNotifyDueAt: tasks.reviewNotifyDueAt,
+          })
+          .from(tasks)
+          .where(eq(tasks.id, s.taskId))
+      )[0];
+    await clearTaskDueWork();
+    await lateExit(crypto.randomUUID(), crypto.randomUUID(), 1);
+    expect(await taskDueWork()).toEqual({ conditionCheckDueAt: null, reviewNotifyDueAt: null });
+    expect((await effects(s.taskId)).find((e) => e.id === oldStop)?.state).toBe("ambiguous");
+    const signalId = crypto.randomUUID();
+    await lateExit(signalId, old.turnIncarnationId, 2);
+    const settled = (await effects(s.taskId)).find((e) => e.id === oldStop);
+    expect(settled).toMatchObject({ state: "succeeded", ambiguousAt: null, ambiguityDetail: null });
+    const armed = await taskDueWork();
+    expect(armed?.conditionCheckDueAt).toBeInstanceOf(Date);
+    expect(armed?.reviewNotifyDueAt).toBeInstanceOf(Date);
+    await clearTaskDueWork();
+    await lateExit(signalId, old.turnIncarnationId, 2);
+    await lateExit(crypto.randomUUID(), old.turnIncarnationId, 3);
+    expect((await effects(s.taskId)).find((e) => e.id === oldStop)).toEqual(settled);
+    expect(await taskDueWork()).toEqual({ conditionCheckDueAt: null, reviewNotifyDueAt: null });
+    expect(await row(old.id)).toMatchObject({
+      turnIncarnationId: next.spawnIncarnationId,
+      executionGeneration: old.executionGeneration,
+      pid: replacement.pid,
+      state: replacement.state,
+    });
+
+    runtimeCommand.mockClear();
+    const later = await sweep(s.now);
+    expect(later.effectIds).toHaveLength(1);
+    await runEffectSweep(db, { effectIds: later.effectIds });
+    expect(runtimeCommand).toHaveBeenCalledTimes(1);
+    expect(runtimeCommand.mock.calls[0]?.[1]).toMatchObject({
+      type: "StopAgent",
+      expectedSpawnIncarnationId: next.spawnIncarnationId,
+    });
+  });
+
   it("hands a dispatched stop off to one start owner when input arrives", async () => {
     const s = await seed({ withWorker: false });
     const agent = await row(s.coordinator.id);
