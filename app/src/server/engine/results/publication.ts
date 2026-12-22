@@ -107,6 +107,7 @@ import type { PullRequestStatus } from "@/server/git/provider-types";
 import { loadCurrentPushId } from "@/server/task-state/effects/current-push";
 import { RepoRuntimeTargetError, resolveRepoRuntimeTarget } from "@/server/engine/repo-runtime";
 import {
+  GIT_PUSH_START_ACK_TIMEOUT_MS,
   deferUntilGitPushSettles,
   driveGitPush,
   insertGitPushRequest,
@@ -135,6 +136,7 @@ import {
   failEffect,
   killEffect,
   lockActiveEffectLeaseForCommit,
+  lockEffectLeaseForSend,
   renewLease,
 } from "@/server/task-state/effects/lease";
 import { sanitizeEffectDiagnostic } from "@/server/task-state/effects/sanitize";
@@ -2228,7 +2230,11 @@ const publicationOwnerPolicy = defineDispatchOwnerPolicy(
     payload: EFFECT_INTENT_SPECS.result_publish.payloadSchema,
   }),
   async (tx, { id, leaseToken, payload }) => {
-    const lease = await lockActiveEffectLeaseForCommit(tx as Tx, { id, leaseToken });
+    const lease = await lockEffectLeaseForSend(
+      tx as Tx,
+      { id, leaseToken },
+      { ackTimeoutMs: GIT_PUSH_START_ACK_TIMEOUT_MS },
+    );
     if (lease.outcome === "lost_lease") throw new PublicationLeaseLostError();
     await requireDispatchOwner(tx, lease.effect, payload);
   },

@@ -1,3 +1,4 @@
+import { DEFAULT_COMMAND_TIMEOUT_MS } from "@/server/runtime/command-timeouts";
 import { isLegacyFirstStartProvisionWait } from "./runtime-retry";
 import {
   emitEffectFailureNotice,
@@ -139,6 +140,35 @@ export async function lockActiveEffectLeaseForCommit(
   return effectLeaseAt(effect, clockRows[0]?.now ?? undefined);
 }
 
+const EFFECT_ACK_LEASE_MARGIN_MS = 10_000;
+
+/**
+ * Hold a proved lease past the ACK deadline of the command about to be sent.
+ * Omit ackTimeoutMs only for a send that uses the default command timeout.
+ */
+export async function lockEffectLeaseForSend(
+  tx: Tx,
+  ref: EffectCommitRef,
+  options: {
+    ackTimeoutMs?: number;
+    /** Must be read FOR UPDATE in this transaction, with no intervening lease/attempt mutation. */
+    heldEffect?: TaskEffectRow;
+  } = {},
+): Promise<LeaseMutationResult> {
+  const locked = await lockActiveEffectLeaseForCommit(tx, ref, options.heldEffect);
+  if (locked.outcome === "lost_lease") return locked;
+
+  const ttlMs = (options.ackTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS) + EFFECT_ACK_LEASE_MARGIN_MS;
+  const rows = await tx
+    .update(taskEffects)
+    .set({
+      leaseExpiresAt: sql`greatest(${taskEffects.leaseExpiresAt}, date_trunc('milliseconds', clock_timestamp() + (${ttlMs} * interval '1 millisecond')))`,
+    })
+    .where(leasedFence(ref))
+    .returning();
+  return mutationResult(rows);
+}
+
 export type RuntimeOwnerReconciliation =
   | { status: "unavailable" }
   | {
@@ -229,7 +259,7 @@ export async function renewLease(
   const rows = await db
     .update(taskEffects)
     .set({
-      leaseExpiresAt: dbNowPlus(sql`(${ttlSeconds} * interval '1 second')`),
+      leaseExpiresAt: sql`greatest(${taskEffects.leaseExpiresAt}, ${dbNowPlus(sql`(${ttlSeconds} * interval '1 second')`)})`,
       updatedAt: dbNow(),
     })
     .where(leasedFence(ref))

@@ -1,3 +1,4 @@
+import { DEFAULT_COMMAND_TIMEOUT_MS } from "@/server/runtime/command-timeouts";
 import { attachFixtureRepository } from "../helpers/fixtures";
 import { reclaimStoredFiles, storeTestBlob, storedBlobExists } from "../helpers/upload-storage";
 import { resetServerEnvCache } from "@/env/server";
@@ -23,7 +24,11 @@ import { ulid } from "ulid";
 import { CommandAckLostError, resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
 import { armLifecycleEffects, preallocateEffectIntents } from "@/server/task-state/effects/arm";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
-import { effectRetryClock } from "../helpers/effect-retry-clock";
+import {
+  effectLeaseRemainingMs,
+  effectRetryClock,
+  shortenEffectLease,
+} from "../helpers/effect-retry-clock";
 import { FIXTURE_GIT_ROUTE, seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 
 vi.mock("@/server/runtime/commands", async (importOriginal) => {
@@ -140,13 +145,27 @@ it.each([false, true])(
         pid: 4242,
         worktreePath: "/w1",
       });
+      if (verified) {
+        await db
+          .update(taskEffects)
+          .set({
+            payload: sql`${taskEffects.payload} || '{"purgeSessions":true}'::jsonb`,
+          })
+          .where(eq(taskEffects.id, effect.id));
+      }
       const session = await connectTestRuntime(db, runtimeId);
       const writes: SendArgs[] = [];
-      vi.mocked(sendRuntimeCommand).mockImplementation((...args) =>
-        observeFencedWrite(args, "worktree-stop", () => {
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        // Model a slow preparation, and a StopAgent ACK that consumed the first extension.
+        await shortenEffectLease(db, effect.id);
+        const ack = await observeFencedWrite(args, "worktree-stop", () => {
           writes.push(args);
-        }),
-      );
+        });
+        expect(await effectLeaseRemainingMs(db, effect.id)).toBeGreaterThan(
+          (args[2] ?? DEFAULT_COMMAND_TIMEOUT_MS) + 2_000,
+        );
+        return ack;
+      });
       await runEffectSweep(db, {
         lane: "runtime",
         runtimeId,
@@ -172,7 +191,7 @@ it.each([false, true])(
         });
       }
       const commands = writes.map(([, command]) => command);
-      expect(commands).toHaveLength(verified ? 2 : 1);
+      expect(commands).toHaveLength(verified ? 3 : 1);
       expect(commands[0]).toMatchObject({
         type: "StopAgent",
         agentId: String(agentId),
@@ -183,6 +202,13 @@ it.each([false, true])(
         expect(commands[1]).toMatchObject({
           type: "RemoveWorktree",
           expectedAgentId: String(agentId),
+          worktreePath: "/w1",
+          ...identity,
+          ...FIXTURE_GIT_ROUTE,
+        });
+        expect(commands[2]).toMatchObject({
+          type: "PurgeAgentSession",
+          agentId: String(agentId),
           worktreePath: "/w1",
           ...identity,
           ...FIXTURE_GIT_ROUTE,
@@ -607,9 +633,13 @@ describe("permanent session retirement", () => {
         id: string;
       }[] = [];
       vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        await shortenEffectLease(db, child.id);
         const ack = await observeFencedWrite(args, "session-purge", (id) => {
           writes.push({ command: args[1], id });
         });
+        expect(await effectLeaseRemainingMs(db, child.id)).toBeGreaterThan(
+          (args[2] ?? DEFAULT_COMMAND_TIMEOUT_MS) + 2_000,
+        );
         if (writes.length === 1)
           throw new CommandAckRejectedError(
             ack.commandId,

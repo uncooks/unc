@@ -1,3 +1,4 @@
+import { PROVIDER_COMMAND_ACK_SLACK_MS } from "@/server/runtime/command-timeouts";
 import { requestFenceSchema, type RequestFence } from "@/server/integrations/forge/request-schema";
 import { rejectInstallationEnvelope } from "./github-app/installation-token-cache";
 import { isDeepStrictEqual } from "node:util";
@@ -642,7 +643,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         const ack = await sendRuntimeCommand(
           runtime.id,
           command,
-          deadlineMs + 5_000,
+          deadlineMs + PROVIDER_COMMAND_ACK_SLACK_MS,
           authority,
           undefined,
           undefined,

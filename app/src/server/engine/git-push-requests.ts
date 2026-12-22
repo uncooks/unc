@@ -177,6 +177,7 @@ import {
   completeEffect,
   deferEffectWithoutAttempt,
   lockActiveEffectLeaseForCommit,
+  lockEffectLeaseForSend,
 } from "@/server/task-state/effects/lease";
 import type { EffectHandlerResult } from "@/server/task-state/effects/routing";
 import { landingHoldForE2e } from "./results/publication-e2e-hold";
@@ -4842,8 +4843,15 @@ async function lockGitPushStartOwner(
     pinnedFence(locked) &&
     leaseToken &&
     locked.ownerEffectId &&
-    (await lockActiveEffectLeaseForCommit(tx, { id: locked.ownerEffectId, leaseToken })).outcome ===
-      "lost_lease"
+    (
+      await lockEffectLeaseForSend(
+        tx,
+        { id: locked.ownerEffectId, leaseToken },
+        {
+          ackTimeoutMs: GIT_PUSH_START_ACK_TIMEOUT_MS,
+        },
+      )
+    ).outcome === "lost_lease"
   )
     throw new GitPushFenceError("Push lease lost");
   if (locked.origin === "ssh") {

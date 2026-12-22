@@ -39,7 +39,10 @@ import {
   stableTaskEffectOriginKey,
 } from "@/server/task-state/effects/arm";
 import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
-import { lockActiveEffectLeaseForCommit } from "@/server/task-state/effects/lease";
+import {
+  lockActiveEffectLeaseForCommit,
+  lockEffectLeaseForSend,
+} from "@/server/task-state/effects/lease";
 import type { TaskEffectRow } from "@/server/task-state/effects/claim";
 import type { EffectHandlerResult } from "@/server/task-state/effects/routing";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -276,10 +279,11 @@ async function lockWitness(tx: Tx, args: Witness) {
     agent.executionGeneration !== args.executionGeneration
   )
     throw new CommandNotDispatchedError("memory conflict recipient incarnation changed");
-  if (
-    (await lockActiveEffectLeaseForCommit(tx, { id: args.effectId, leaseToken: args.leaseToken }))
-      .outcome !== "applied"
-  )
+  const lease = await lockActiveEffectLeaseForCommit(tx, {
+    id: args.effectId,
+    leaseToken: args.leaseToken,
+  });
+  if (lease.outcome !== "applied")
     throw new CommandNotDispatchedError("memory conflict materialization lease expired");
   const heads =
     args.batchHeads.length === 0
@@ -345,14 +349,28 @@ async function lockWitness(tx: Tx, args: Witness) {
     !same(row.materialization.heads, args.heads)
   )
     throw new CommandNotDispatchedError("memory conflict notice changed");
-  return { agent, row, materialization: row.materialization };
+  return { agent, row, materialization: row.materialization, effect: lease.effect };
 }
+async function lockWitnessForSend(tx: Tx, args: Witness) {
+  const held = await lockWitness(tx, args);
+  if (
+    (
+      await lockEffectLeaseForSend(
+        tx,
+        { id: args.effectId, leaseToken: args.leaseToken },
+        { heldEffect: held.effect },
+      )
+    ).outcome !== "applied"
+  )
+    throw new CommandNotDispatchedError("memory conflict materialization lease expired");
+}
+
 const materializationDispatchPolicy = defineDispatchPolicy(
   "memory-conflict-files",
   witnessSchema,
   async ({ db, authority }, args, dispatch) => {
     const sent = await authority.runFenced(db, async (writer) => {
-      await lockWitness(writer as Tx, args);
+      await lockWitnessForSend(writer as Tx, args);
       dispatch?.();
       return true;
     });
@@ -778,7 +796,7 @@ export async function handleMemoryConflictMaterialize(
       const fence = Object.assign(
         async (dispatch: () => void) => {
           await db.transaction(async (tx) => {
-            await lockWitness(tx, args);
+            await lockWitnessForSend(tx, args);
             dispatch();
           });
         },
@@ -793,7 +811,7 @@ export async function handleMemoryConflictMaterialize(
           expectedSpawnIncarnationId: agent.turnIncarnationId,
           files: batch.files,
         }),
-        30_000,
+        undefined,
         undefined,
         wireCommandId(
           effect.id,

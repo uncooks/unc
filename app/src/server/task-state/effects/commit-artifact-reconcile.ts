@@ -118,6 +118,7 @@ import {
   deferEffectWithoutAttempt,
   failEffect,
   lockActiveEffectLeaseForCommit,
+  lockEffectLeaseForSend,
 } from "./lease";
 import type { EffectHandlerResult } from "./routing";
 
@@ -1479,7 +1480,9 @@ const commitReconcileOwnerPolicy = defineDispatchOwnerPolicy(
       )
         throw new CommitReconcileChangedError("commit reconcile owner changed before dispatch");
     }
-    const lease = await lockActiveEffectLeaseForCommit(tx as Tx, ref);
+    const lease = await lockEffectLeaseForSend(tx as Tx, ref, {
+      ackTimeoutMs: LIST_BRANCH_COMMITS_TIMEOUT_MS,
+    });
     if (lease.outcome === "lost_lease")
       throw new CommitReconcileLeaseLostError("commit reconcile lease lost");
   },

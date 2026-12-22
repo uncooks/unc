@@ -1,3 +1,5 @@
+import { ulid } from "ulid";
+import { claimEffects } from "@/server/task-state/effects/claim";
 import { sshKeyBinding } from "@/lib/sealed-secret";
 import { pinnedRepository } from "@/server/git/task-repository";
 import { isDeepStrictEqual } from "node:util";
@@ -58,7 +60,11 @@ import {
   seedTestUserCredentialFence,
   seedTestGitPat,
 } from "../helpers/secrets";
-import { effectRetryClock } from "../helpers/effect-retry-clock";
+import {
+  effectLeaseRemainingMs,
+  effectRetryClock,
+  shortenEffectLease,
+} from "../helpers/effect-retry-clock";
 import { getDb } from "@/server/db/client";
 import { flushBackgroundWork } from "@/server/engine/background";
 /**
@@ -411,6 +417,64 @@ function webRepoSpelling(url: string): string {
 }
 
 describe("git push requests", () => {
+  it.each(["live", "revoked"] as const)(
+    "fences a pinned GitPush with a %s effect lease",
+    async (owner) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const fixture = await setup(db);
+        const started = await startCoordinatorPush(db, {
+          taskId: fixture.taskId,
+          origin: "manual",
+        });
+        if (!started.started) throw new Error(started.reason);
+        const row = await onlyRow(db);
+        if (!row.ownerEffectId) throw new Error("Missing durable push effect");
+        const [claimed] = await claimEffects(db, { effectIds: [row.ownerEffectId], limit: 1 });
+        if (!claimed) throw new Error("Missing claimed push effect");
+
+        const wire = vi.fn();
+        const ackMargins: number[] = [];
+        let prepared = false;
+        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+          if (args[1].type !== "GitPush") return acceptRuntimeCommand(...args);
+          if (!args[1].pinned || !args[6] || args[2] === undefined)
+            throw new Error("Missing pinned push data");
+          const timeoutMs = args[2];
+          if (owner === "revoked") {
+            await db
+              .update(taskEffects)
+              .set({ leaseToken: ulid() })
+              .where(eq(taskEffects.id, claimed.id));
+          } else await shortenEffectLease(db, claimed.id);
+          prepared = true;
+          await runSendBoundary(args, wire);
+          ackMargins.push((await effectLeaseRemainingMs(db, claimed.id)) - timeoutMs);
+          return {
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId: row.id,
+            accepted: true,
+            result: { pushId: row.id, started: true },
+          };
+        });
+        await driveGitPush(db, started.pushId, {
+          credential: { kind: "token" },
+          leaseToken: claimed.leaseToken,
+        });
+        expect(prepared).toBe(true);
+        expect(wire).toHaveBeenCalledTimes(owner === "live" ? 1 : 0);
+        if (owner === "live") {
+          expect(ackMargins).toHaveLength(1);
+          expect(ackMargins[0]).toBeGreaterThan(2_000);
+          expect(await onlyRow(db)).toMatchObject({ state: "running" });
+        }
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
   it.each(["live", "unlink before send", "auth rejection", "lost ACK then unlink"] as const)(
     "fences a linked GitLab writer and its independent exact probe (%s)",
     async (mode) => {

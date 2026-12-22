@@ -1,3 +1,4 @@
+import { PROVIDER_COMMAND_ACK_SLACK_MS } from "@/server/runtime/command-timeouts";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { and, eq } from "drizzle-orm";
@@ -9,7 +10,7 @@ import {
   prepareProviderDispatchAccount,
 } from "@/server/db/provider-dispatch-lease";
 import type { Tx } from "@/server/task-state/tx";
-import { lockActiveEffectLeaseForCommit, type EffectLeaseRef } from "./lease";
+import { lockEffectLeaseForSend, type EffectLeaseRef } from "./lease";
 
 interface ProviderEffectScope {
   db: AppDb;
@@ -61,7 +62,13 @@ export async function leaseEffectProviderAttempt(
       .from(tasks)
       .where(eq(tasks.id, owner.taskId))
       .for(TASK_ROW_LOCK);
-    if ((await lockActiveEffectLeaseForCommit(tx, ref)).outcome !== "applied")
+    if (
+      (
+        await lockEffectLeaseForSend(tx, ref, {
+          ackTimeoutMs: maxCallMs + PROVIDER_COMMAND_ACK_SLACK_MS,
+        })
+      ).outcome !== "applied"
+    )
       throw new Error("Provider effect lease lost");
     return beginProviderDispatchLease(
       tx,

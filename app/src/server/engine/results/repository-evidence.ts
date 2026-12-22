@@ -19,6 +19,7 @@ import { preserveEffectExternalFailure } from "@/server/task-state/effects/exter
 export const PROVIDER_STATUS_UNAVAILABLE = "provider_status_unavailable";
 export const REPOSITORY_EVIDENCE_UNAVAILABLE = "repository_evidence_unavailable";
 export const REPOSITORY_EVIDENCE_TIMEOUT_MS = 20_000;
+export const INSPECT_MERGE_TIMEOUT_MS = 5_000;
 
 export class RepositoryEvidenceStageAbortedError extends Error {
   constructor() {
@@ -137,6 +138,7 @@ export async function inspectRepositoryMergeLineage(input: {
   expectedRuntimeId?: string;
   nonWaiting?: RepoRuntimeDispatchOptions["nonWaiting"];
   lockOwners?: RepoRuntimeDispatchOptions["lockOwners"];
+  lockInspectOwners?: RepoRuntimeDispatchOptions["lockOwners"];
 }): Promise<ReturnType<typeof gitMergeLineageResultSchema.parse>> {
   const resolution = await resolveRepoRuntimeTarget(input.db, input.task, input.agent);
   if (
@@ -197,12 +199,12 @@ export async function inspectRepositoryMergeLineage(input: {
           mergeSha: input.mergeSha,
         }),
         {
-          timeoutMs: 5_000,
+          timeoutMs: INSPECT_MERGE_TIMEOUT_MS,
           pinnedRepository: input.selected,
           executionFetchCredential: input.credential,
           nonWaiting: input.nonWaiting,
 
-          lockOwners: input.lockOwners,
+          lockOwners: input.lockInspectOwners ?? input.lockOwners,
         },
       );
       return gitMergeLineageResultSchema.parse(ack.result);
