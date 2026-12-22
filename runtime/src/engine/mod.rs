@@ -14573,7 +14573,9 @@ async fn perform_spawn_inner(
                             )?;
                         }
                     }
-                    if legacy.is_none() {
+                    // Building a transport validates the credential, which other
+                    // starts leave to the clone phase.
+                    if legacy.is_none() && stores.needs_claim(&selection.layout)? {
                         let transport = repo::RepoTransport::from_binding(
                             &selection.binding,
                             &token,

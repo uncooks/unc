@@ -1222,10 +1222,21 @@ impl RepoStore {
         ))
     }
 
+    /// Whether an existing store has no owner marker, so work without a parked
+    /// checkout has to claim it. An absent or marked store needs no claim.
+    pub(crate) fn needs_claim(&self, layout: &RepoLayout) -> io::Result<bool> {
+        let bucket = layout.bucket();
+        Ok(!bucket.starts_with(KEY_PREFIX)
+            && self.owner_marker(bucket)?.is_none()
+            && self
+                .root
+                .directory_identity(&layout.bare_relative())?
+                .is_some())
+    }
+
     /// Claim an existing unmarked store for work that has no parked checkout to
-    /// attest it, keeping its paths, checkouts and branches. An absent or marked
-    /// store needs no claim. The caller holds the physical bucket guard; the
-    /// clone runs outside the volume lock.
+    /// attest it, keeping its paths, checkouts and branches. The caller holds
+    /// the physical bucket guard; the clone runs outside the volume lock.
     pub(crate) fn adopt_unmarked(
         &self,
         layout: &RepoLayout,
@@ -1237,14 +1248,7 @@ impl RepoStore {
             WorktreeCliError::CommandFailed(format!("Git store admission: {error}"))
         };
         let bucket = layout.bucket();
-        if bucket.starts_with(KEY_PREFIX)
-            || self.owner_marker(bucket).map_err(refused)?.is_some()
-            || self
-                .root
-                .directory_identity(&layout.bare_relative())
-                .map_err(refused)?
-                .is_none()
-        {
+        if !self.needs_claim(layout).map_err(refused)? {
             return Ok(());
         }
         let resolve = || -> io::Result<_> {
