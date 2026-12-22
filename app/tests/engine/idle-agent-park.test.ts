@@ -710,10 +710,9 @@ describe("idle process rest stop identity", () => {
     await lateExit(signalId, old.turnIncarnationId, 2);
     const settled = (await effects(s.taskId)).find((e) => e.id === oldStop);
     expect(settled).toMatchObject({ state: "succeeded", ambiguousAt: null, ambiguityDetail: null });
-    expect(await taskDueWork()).toEqual({
-      conditionCheckDueAt: expect.any(Date),
-      reviewNotifyDueAt: expect.any(Date),
-    });
+    const armed = await taskDueWork();
+    expect(armed?.conditionCheckDueAt).toBeInstanceOf(Date);
+    expect(armed?.reviewNotifyDueAt).toBeInstanceOf(Date);
     await clearTaskDueWork();
     await lateExit(signalId, old.turnIncarnationId, 2);
     await lateExit(crypto.randomUUID(), old.turnIncarnationId, 3);

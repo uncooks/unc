@@ -268,10 +268,9 @@ describe("recorded runtime stop exit backstop", () => {
     );
     expect(await taskDueWork()).toEqual({ conditionCheckDueAt: null, reviewNotifyDueAt: null });
     expect(await settleLostRuntimeCommands(db, { limit: 20 })).toBe(1);
-    expect(await taskDueWork()).toEqual({
-      conditionCheckDueAt: expect.any(Date),
-      reviewNotifyDueAt: expect.any(Date),
-    });
+    const armed = await taskDueWork();
+    expect(armed?.conditionCheckDueAt).toBeInstanceOf(Date);
+    expect(armed?.reviewNotifyDueAt).toBeInstanceOf(Date);
     expect(await effectRow(plain.id)).toMatchObject({
       state: "succeeded",
       attemptState: "acked",
