@@ -27,7 +27,7 @@ import {
 import { createSqlStatementCounter } from "../helpers/sql-budget";
 import { instrumentPgliteStatements } from "../helpers/db";
 import { hasRuntimeDueWork } from "@/server/runtime/idle";
-import { events, tasks } from "@/server/db/schema";
+import { agents, events, tasks } from "@/server/db/schema";
 import {
   prepareExternalEffectAdmission,
   recordExternalFailure,
@@ -89,7 +89,9 @@ describe("task-state-effect-retry-exhaustion", () => {
     await destroyTestDatabase(pglite);
   });
 
-  async function seed(kind: "worktree_cleanup" | "runtime_input" = "worktree_cleanup") {
+  async function seed(
+    kind: "worktree_cleanup" | "runtime_input" | "commit_artifact_reconcile" = "worktree_cleanup",
+  ) {
     const f = await scaffoldTask(db, { withWorker: false });
     const state = must(
       (await db.select().from(taskStates).where(eq(taskStates.taskId, f.taskId)))[0],
@@ -171,6 +173,52 @@ describe("task-state-effect-retry-exhaustion", () => {
     const next = await claim(id, at(5001));
     expect(next.attempts).toBe(1);
     expect(next.retryAttempts).toBe(3);
+  });
+
+  it("re-arms commit walk contention without task demand or a card publication", async () => {
+    const id = await seed("commit_artifact_reconcile");
+    const claimed = await claim(id);
+    await db
+      .update(tasks)
+      .set({ reviewNotifyDueAt: null, conditionCheckDueAt: null })
+      .where(eq(tasks.id, claimed.taskId));
+    await db
+      .update(agents)
+      .set({ strandedRepairAt: null })
+      .where(eq(agents.taskId, claimed.taskId));
+    async function readOwner() {
+      const [task] = await db
+        .select({
+          cardChangeSeq: tasks.cardChangeSeq,
+          reviewNotifyDueAt: tasks.reviewNotifyDueAt,
+          conditionCheckDueAt: tasks.conditionCheckDueAt,
+        })
+        .from(tasks)
+        .where(eq(tasks.id, claimed.taskId));
+      const [agent] = await db
+        .select({
+          strandedRepairAt: agents.strandedRepairAt,
+        })
+        .from(agents)
+        .where(eq(agents.taskId, claimed.taskId));
+      return { task, agent };
+    }
+    const before = await readOwner();
+    expect(before).toMatchObject({
+      task: { reviewNotifyDueAt: null, conditionCheckDueAt: null },
+      agent: { strandedRepairAt: null },
+    });
+    expect(
+      await deferEffectForContention(db, claimed, {
+        now: NOW,
+        site: "commit walk busy",
+        random: () => 0,
+      }),
+    ).toMatchObject({
+      outcome: "applied",
+      effect: { state: "pending", attempts: 0, availableAt: at(1000), leaseToken: null },
+    });
+    expect(await readOwner()).toEqual(before);
   });
 
   it("keeps a failed restore CAS and expired lease from refunding or clearing evidence", async () => {

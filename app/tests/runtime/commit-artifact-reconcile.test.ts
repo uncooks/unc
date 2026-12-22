@@ -1709,6 +1709,38 @@ describe("commit artifact reconcile arming", () => {
   });
 });
 
+type ReconcileFixture = Awaited<ReturnType<typeof seed>>;
+
+async function observeReconcileHead(ctx: ReconcileFixture, head: string) {
+  const { handleRuntimeSignal } = await import("@/server/runtime/signals");
+  await handleRuntimeSignal(
+    worktreeChanged(ctx.coordinatorAgentId, ctx.incarnation, head),
+    fakeCtx(ctx.runtimeId),
+  );
+}
+
+async function claimReconcile(db: TestDb, effectId?: string, now?: Date) {
+  const [effect] = await claimEffects(db, {
+    limit: 1,
+    kinds: ["commit_artifact_reconcile"],
+    ...(effectId && { effectIds: [effectId] }),
+    now: now ?? (await effectRetryClock(db, { kinds: ["commit_artifact_reconcile"] })),
+  });
+  if (!effect) throw new Error("expected a branch walk");
+  return effect;
+}
+
+const supersededNote = "superseded by a newer branch walk";
+
+function replyAt(head: string): ListBranchCommitsResult {
+  return {
+    resolvedHead: head,
+    commits: [{ sha: head, message: "first", key: "patch-a" }],
+    known: [],
+    baseless: false,
+  };
+}
+
 describe("commit artifact reconcile ordering", () => {
   it("writes nothing when the reply describes a head the journal has moved past", async () => {
     const ctx = await seed();
@@ -1719,117 +1751,152 @@ describe("commit artifact reconcile ordering", () => {
       message: "first",
       alignKey: "patch-a",
     });
-    const { handleRuntimeSignal } = await import("@/server/runtime/signals");
-    // Armed at K, but the branch reached L before the reply came back.
-    await handleRuntimeSignal(
-      worktreeChanged(ctx.coordinatorAgentId, ctx.incarnation, sha("1")),
-      fakeCtx(ctx.runtimeId),
-    );
-    await handleRuntimeSignal(
-      worktreeChanged(ctx.coordinatorAgentId, ctx.incarnation, sha("2")),
-      fakeCtx(ctx.runtimeId),
-    );
-    reply = {
-      resolvedHead: sha("1"),
-      commits: [{ sha: sha("1"), message: "first", key: "patch-a" }],
-      known: [],
-      baseless: false,
-    };
+    await observeReconcileHead(ctx, sha("1"));
+    reply = replyAt(sha("1"));
+    beforeReply = () => observeReconcileHead(ctx, sha("2"));
 
-    const outcomes = await runReconciles(ctx.db);
-    // Both obligations carry the same stale answer; neither may write it.
-    expect(new Set(outcomes)).toEqual(new Set(["retry_scheduled"]));
+    expect(await runReconciles(ctx.db)).toEqual(["retry_scheduled"]);
+    expect(sentCommands).toEqual([expect.objectContaining({ type: "ListBranchCommits" })]);
     expect(await rows(ctx.db, ctx.taskId)).toEqual([
       expect.objectContaining({ id: a, sha: sha("a") }),
     ]);
   });
 
-  it("succeeds against a head that moved after the arming, since the reply names it", async () => {
+  it("supersedes a previously leased walk on its next claim", async () => {
     const ctx = await seed();
-    await addCommit(ctx.db, {
-      ...ctx,
-      agentId: ctx.coordinatorAgentId,
-      sha: sha("a"),
-      message: "first",
-      alignKey: "patch-a",
-    });
-    const { handleRuntimeSignal } = await import("@/server/runtime/signals");
-    await handleRuntimeSignal(
-      worktreeChanged(ctx.coordinatorAgentId, ctx.incarnation, sha("1")),
-      fakeCtx(ctx.runtimeId),
-    );
-    await handleRuntimeSignal(
-      worktreeChanged(ctx.coordinatorAgentId, ctx.incarnation, sha("2")),
-      fakeCtx(ctx.runtimeId),
-    );
-    // The request asks what the branch holds NOW, so the answer is K's.
-    reply = {
-      resolvedHead: sha("2"),
-      commits: [{ sha: sha("2"), message: "first", key: "patch-a" }],
-      known: [],
-      baseless: false,
-    };
+    await observeReconcileHead(ctx, sha("1"));
+    const older = await claimReconcile(ctx.db);
+    await observeReconcileHead(ctx, sha("2"));
 
-    expect(await runReconciles(ctx.db)).toEqual(["settled", "settled"]);
-    expect(await rows(ctx.db, ctx.taskId)).toEqual([
-      expect.objectContaining({ sha: sha("2"), retired: false }),
+    const { deferEffectForContention } = await import("@/server/task-state/effects/lease");
+    const deferred = await deferEffectForContention(ctx.db, older, { site: "test busy" });
+    if (deferred.outcome !== "applied") throw new Error("expected the busy walk to re-arm");
+    expect(deferred.effect.state).toBe("pending");
+
+    const retried = await claimReconcile(ctx.db, older.id, deferred.effect.availableAt);
+    expect(await EFFECT_HANDLERS.commit_artifact_reconcile(retried, { db: ctx.db })).toEqual({
+      outcome: "completed_in_handler",
+    });
+    expect(sentCommands).toEqual([]);
+    expect(await effectRows(ctx.db, ctx.taskId)).toEqual([
+      expect.objectContaining({ id: older.id, state: "succeeded", lastError: supersededNote }),
+      expect.objectContaining({ target: `${BRANCH}@${sha("2")}`, state: "pending" }),
     ]);
   });
-});
 
-describe("commit artifact reconcile under a concurrent sibling", () => {
-  it("inserts a new commit once when two effects resolve to the same head", async () => {
+  it("sends one command for three queued walks without another head move", async () => {
     const ctx = await seed();
-    const a = await addCommit(ctx.db, {
-      ...ctx,
-      agentId: ctx.coordinatorAgentId,
-      sha: sha("a"),
-      message: "first",
-      alignKey: "patch-a",
-    });
-    const { handleRuntimeSignal } = await import("@/server/runtime/signals");
-    // H then J arms two obligations. Both ask the runtime what the branch
-    // holds now, and both are told J.
-    await handleRuntimeSignal(
-      worktreeChanged(ctx.coordinatorAgentId, ctx.incarnation, sha("1")),
-      fakeCtx(ctx.runtimeId),
-    );
-    await handleRuntimeSignal(
-      worktreeChanged(ctx.coordinatorAgentId, ctx.incarnation, sha("2")),
-      fakeCtx(ctx.runtimeId),
-    );
-    reply = {
-      resolvedHead: sha("2"),
-      commits: [
-        { sha: sha("2"), message: "first", key: "patch-a" },
-        { sha: sha("3"), message: "second", key: "patch-b" },
-      ],
-      known: [],
-      baseless: false,
-    };
+    for (const head of [sha("1"), sha("2"), sha("3")]) await observeReconcileHead(ctx, head);
+    const queued = await effectRows(ctx.db, ctx.taskId);
+    expect(queued).toHaveLength(3);
+    expect(queued.every((row) => row.state === "pending")).toBe(true);
+    reply = replyAt(sha("3"));
 
-    const claimed = await claimEffects(ctx.db, {
-      limit: 10,
-      kinds: ["commit_artifact_reconcile"],
-    });
-    expect(claimed).toHaveLength(2);
-    const [first, second] = claimed;
-    if (!first || !second) throw new Error("expected both obligations");
-    // The second handler runs start to finish while the first is still out at
-    // the runtime, so the first one's pre-image predates the insert.
-    beforeReply = async () => {
-      const inner = await EFFECT_HANDLERS.commit_artifact_reconcile(second, { db: ctx.db });
-      expect(inner.outcome).toBe("settled");
-    };
-    const outer = await EFFECT_HANDLERS.commit_artifact_reconcile(first, { db: ctx.db });
-    expect(outer.outcome).toBe("settled");
-    // Re-reading under the task lock is what makes the first one pair with the
-    // row the second inserted instead of inserting its own copy.
-    expect(await rows(ctx.db, ctx.taskId)).toEqual([
-      expect.objectContaining({ id: a, sha: sha("2"), retired: false }),
-      expect.objectContaining({ sha: sha("3"), retired: false }),
+    expect(await runReconciles(ctx.db)).toEqual([
+      "completed_in_handler",
+      "completed_in_handler",
+      "settled",
+    ]);
+    expect(sentCommands).toEqual([expect.objectContaining({ type: "ListBranchCommits" })]);
+    expect(await effectRows(ctx.db, ctx.taskId)).toMatchObject([
+      { state: "succeeded", lastError: supersededNote },
+      { state: "succeeded", lastError: supersededNote },
+      { state: "succeeded", lastError: null, target: `${BRANCH}@${sha("3")}` },
     ]);
   });
+
+  it.each(["pending", "succeeded"] as const)(
+    "prefers the current head even if the older head's %s walk sorts later",
+    async (state) => {
+      const ctx = await seed();
+      await observeReconcileHead(ctx, sha("1"));
+      await observeReconcileHead(ctx, sha("2"));
+      const [old, current] = await effectRows(ctx.db, ctx.taskId);
+      if (!old || !current) throw new Error("expected both walks");
+      await ctx.db
+        .update(taskEffects)
+        .set({ createdAt: new Date("2099-01-01"), state })
+        .where(eq(taskEffects.id, old.id));
+      reply = replyAt(sha("2"));
+
+      const claimed = await claimReconcile(ctx.db, current.id);
+      expect(await EFFECT_HANDLERS.commit_artifact_reconcile(claimed, { db: ctx.db })).toEqual({
+        outcome: "settled",
+      });
+      if (state === "pending")
+        expect(await runReconciles(ctx.db)).toEqual(["completed_in_handler"]);
+      expect(sentCommands).toEqual([expect.objectContaining({ type: "ListBranchCommits" })]);
+      const rows = await effectRows(ctx.db, ctx.taskId);
+      expect(rows.find(({ id }) => id === current.id)).toMatchObject({
+        state: "succeeded",
+        target: `${BRANCH}@${sha("2")}`,
+        lastError: null,
+      });
+    },
+  );
+
+  it("does not retire a walk because a different non-current head finished", async () => {
+    const ctx = await seed();
+    await observeReconcileHead(ctx, sha("1"));
+    await observeReconcileHead(ctx, sha("2"));
+    const [older, newer] = await effectRows(ctx.db, ctx.taskId);
+    if (!older || !newer) throw new Error("expected both walks");
+    await ctx.db
+      .update(taskEffects)
+      .set({ state: "succeeded" })
+      .where(eq(taskEffects.id, newer.id));
+    await observeReconcileHead(ctx, sha("3"));
+    const newest = (await effectRows(ctx.db, ctx.taskId)).at(-1);
+    if (!newest) throw new Error("missing the current target");
+    await ctx.db.update(taskEffects).set({ state: "dead" }).where(eq(taskEffects.id, newest.id));
+    reply = replyAt(sha("3"));
+
+    expect(await runReconciles(ctx.db)).toEqual(["settled"]);
+    expect(sentCommands).toEqual([expect.objectContaining({ type: "ListBranchCommits" })]);
+    expect((await effectRows(ctx.db, ctx.taskId))[0]).toMatchObject({
+      id: older.id,
+      state: "succeeded",
+      lastError: null,
+    });
+  });
+
+  it.each(["before head read", "before send", "before refresh"] as const)(
+    "rechecks for a newer walk armed %s",
+    async (stage) => {
+      const ctx = await seed();
+      await observeReconcileHead(ctx, sha("1"));
+      if (stage === "before refresh")
+        await ctx.db
+          .update(taskEffects)
+          .set({ payload: sql`${taskEffects.payload} - 'pinned'` })
+          .where(eq(taskEffects.taskId, ctx.taskId));
+      const older = await claimReconcile(ctx.db);
+      const armNewer = () => observeReconcileHead(ctx, sha("2"));
+      if (stage === "before send") {
+        beforeRepoDispatch = armNewer;
+      } else {
+        const original = ctx.db.transaction.bind(ctx.db);
+        vi.spyOn(ctx.db, "transaction").mockImplementationOnce(async (fn, config) => {
+          const value = await original(fn, config);
+          // The early check has committed without finding a newer walk.
+          expect(value).toBeNull();
+          await armNewer();
+          return value;
+        });
+      }
+      reply = replyAt(sha("2"));
+      expect(await EFFECT_HANDLERS.commit_artifact_reconcile(older, { db: ctx.db })).toEqual({
+        outcome: "completed_in_handler",
+      });
+      expect(sentCommands).toEqual([]);
+      expect(await effectRows(ctx.db, ctx.taskId)).toMatchObject([
+        { id: older.id, state: "succeeded", lastError: supersededNote },
+        { state: "pending", target: `${BRANCH}@${sha("2")}` },
+      ]);
+      expect(await runReconciles(ctx.db)).toEqual(["settled"]);
+      expect(sentCommands).toEqual([expect.objectContaining({ type: "ListBranchCommits" })]);
+    },
+  );
 });
 
 describe("commit artifact reconcile across a replaced runtime stream", () => {
@@ -1875,19 +1942,17 @@ describe("commit artifact reconcile across a replaced runtime stream", () => {
       known: [],
       baseless: false,
     };
-    expect(await runReconciles(ctx.db)).toEqual(["settled", "settled"]);
+    expect(await runReconciles(ctx.db)).toEqual(["completed_in_handler", "settled"]);
     expect(await rows(ctx.db, ctx.taskId)).toEqual([
       expect.objectContaining({ id: a, sha: sha("2"), retired: false }),
     ]);
   });
 
-  it("does not let a row predating the sequence counter win the journal read", async () => {
+  it("ignores an obsolete head even when it is the newest journal row", async () => {
     const ctx = await seed();
     const { latestJournaledBranchHead } =
       await import("@/server/task-state/effects/commit-artifact-reconcile");
     const base = Date.now();
-    // PostgreSQL sorts NULL first under DESC, so a payload without the counter
-    // used to outrank every row that has one.
     await ctx.db.insert(events).values([
       {
         id: ulid(),
@@ -1911,6 +1976,19 @@ describe("commit artifact reconcile across a replaced runtime stream", () => {
           stateSequence: 1,
         },
         createdAt: new Date(base + 1000),
+      },
+      {
+        id: ulid(),
+        taskId: ctx.taskId,
+        agentId: ctx.coordinatorAgentId,
+        eventType: "WorktreeChanged",
+        source: "runtime",
+        payload: {
+          assignedBranch: BRANCH,
+          assignedBranchHead: sha("3"),
+          streamObsoleteReason: "stale_incarnation",
+        },
+        createdAt: new Date(base + 2000),
       },
     ] as never);
     expect(
@@ -2742,6 +2820,59 @@ describe("commit artifact reconcile after a base change at a standing head", () 
     expect(await runReconciles(ctx.db)).toEqual(["settled"]);
     // The pending row reads the base when it runs.
     expect(sentBases()).toEqual(["release"]);
+  });
+
+  it.each([false, true])(
+    "can amend a stable head behind an older leased walk (old walk retired first=%s)",
+    async (retireOld) => {
+      const ctx = await seedWithTwoCommits();
+      await updateTaskPolicy(ctx.db, ctx.taskId, { kind: "goal" });
+      await observeHead(ctx);
+      const older = await claimReconcile(ctx.db);
+      await fetch(ctx);
+      reply = fullReply;
+      expect(await runReconciles(ctx.db)).toEqual(["settled"]);
+      expect(sentBases()).toEqual(["main"]);
+      if (retireOld) {
+        expect(await EFFECT_HANDLERS.commit_artifact_reconcile(older, { db: ctx.db })).toEqual({
+          outcome: "completed_in_handler",
+        });
+        expect(sentBases()).toEqual(["main"]);
+      }
+
+      await gitCaller(ctx).amendGoalBase({
+        projectId: ctx.projectId,
+        taskId: ctx.taskId,
+        baseBranch: "release",
+      });
+      const armed = await effectRows(ctx.db, ctx.taskId);
+      expect(armed).toHaveLength(3);
+      expect(armed[2]).toMatchObject({ state: "pending", target: older.target });
+      expect(await runReconciles(ctx.db)).toEqual(["settled"]);
+      expect(sentBases()).toEqual(["main", "release"]);
+    },
+  );
+
+  it("re-arms the unmoved head when its newest walk died beside a retired one", async () => {
+    const ctx = await seedWithTwoCommits();
+    await observeHead(ctx);
+    const older = await claimReconcile(ctx.db);
+    await fetch(ctx);
+    expect(await EFFECT_HANDLERS.commit_artifact_reconcile(older, { db: ctx.db })).toEqual({
+      outcome: "completed_in_handler",
+    });
+    const [retired, newest] = await effectRows(ctx.db, ctx.taskId);
+    expect(retired).toMatchObject({ state: "succeeded", lastError: supersededNote });
+    if (!newest) throw new Error("expected the newer walk");
+    await ctx.db.update(taskEffects).set({ state: "dead" }).where(eq(taskEffects.id, newest.id));
+
+    await observeHead(ctx);
+    expect(await effectRows(ctx.db, ctx.taskId)).toMatchObject([
+      { state: "succeeded", lastError: supersededNote },
+      { state: "dead" },
+      { state: "pending", target: older.target },
+    ]);
+    expect(sentBases()).toEqual([]);
   });
 
   it("re-runs a partial settle after a fetch, once, and settles it clean", async () => {
