@@ -124,6 +124,7 @@ import { deliverIntegrationFollowUp } from "./followup";
 import { composeIntegrationInputPayload } from "./mailbox";
 import { formatForAgent, render } from "./template-language/render";
 import { withUntrustedNotice } from "@/server/engine/messages/untrusted-input";
+import { retainMailAdmission, lockReplacementSlot } from "./owed-input";
 
 type Subject = typeof integrationSubjects.$inferSelect;
 const provisionalMutationSchema = z.strictObject({
@@ -904,7 +905,6 @@ export async function handoffOriginalSubject(
     sourceChannelId: channel?.id ?? null,
   };
   if (prepared && input.mailboxId && input.revisionId) {
-    const { retainMailAdmission } = await import("./owed-input");
     await retainMailAdmission(
       tx,
       { ...input, mailboxId: input.mailboxId, revisionId: input.revisionId },
@@ -1831,10 +1831,10 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
     if (!sourceAuthorization) throw new RoutingRetry("subject_changed");
     const message =
       !inbox.isDelete || correctionRequired ? await mutationMessage(correctionRequired) : undefined;
-    const mail = remote && message ? await import("./owed-input") : undefined;
+    const retainMail = remote !== undefined && message !== undefined;
     const replacementSlot =
-      mail && slot.canonicalDeliveryId && removed && pending
-        ? await mail.lockReplacementSlot(tx, owner.id, pending.dispatchGuard)
+      retainMail && slot.canonicalDeliveryId && removed && pending
+        ? await lockReplacementSlot(tx, owner.id, pending.dispatchGuard)
         : undefined;
     if (message !== undefined) {
       if (remote) context.latestFailureOwner = owner.id;
@@ -1868,12 +1868,12 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
         },
       });
     }
-    if (mail && input?.mailboxId && slot.canonicalDeliveryId) {
+    if (retainMail && input?.mailboxId && slot.canonicalDeliveryId) {
       const basis = subjectRoutingBasis(slot);
       if (!basis?.revisionId) throw new RoutingRefusal("owner_unauthorized");
       if (correctionSource && (!originalUserId || originalUserId !== basis.originalUserId))
         throw new RoutingRefusal("context_only");
-      input.mailboxId = await mail.retainMailAdmission(
+      input.mailboxId = await retainMailAdmission(
         tx,
         {
           taskId: owner.id,

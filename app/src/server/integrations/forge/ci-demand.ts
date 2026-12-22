@@ -36,6 +36,9 @@ import { forgeCiPayloadSchema, type ForgeFrozenAuthority } from "./contracts";
 import { filterLiveCiAttempts } from "./ci-attempt-liveness";
 import { ciOutcomeOccurrenceId, pinnedEpisodeStart } from "./ci-outcome-occurrence";
 import { artifactHeadShaSql } from "@/server/scheduler/due-owner-liveness";
+import { exactDesignationCurrent } from "@/server/engine/results/publication";
+import { requestsFor } from "./request-fence";
+import { armOwnedRequest, armRequest, retireSupersededRequests } from "./request-work";
 
 export const CI_PENDING_ATTEMPTS_MAX = 128;
 export interface ForgeCiDemand {
@@ -361,15 +364,12 @@ async function writeDemand(
         .where(eq(resultAttempts.id, attempt.link.attemptId));
       if (!row || row.standing === "failed") return false;
     }
-    const { exactDesignationCurrent } = await import("@/server/engine/results/publication");
     if (!attempt.designation || !(await exactDesignationCurrent(tx, attempt.designation))) {
       if (input.attemptId) return false;
       attempt = null;
     }
   }
   if (producer) {
-    const { requestsFor } = await import("./request-fence");
-    const { armOwnedRequest } = await import("./request-work");
     const [task] = await tx
       .select({ base: tasks.baseBranch })
       .from(tasks)
@@ -382,8 +382,6 @@ async function writeDemand(
         throw Error("Missing live publication request");
     }
   } else if (owner.linked && owner.pin.provider === "gitlab" && attempt?.designation) {
-    const { requestsFor } = await import("./request-fence");
-    const { armRequest } = await import("./request-work");
     const designation = attempt.designation;
     const req = requestsFor(owner, input.sha, designation.baseBranch).find(
       (q) => q.designationId === designation.id,
@@ -466,7 +464,6 @@ export async function retirePinnedRequests(
   taskId: string,
   taskPrefix?: import("@/server/lifecycle/owner-locks").LockedLifecycleTaskPrefix,
 ) {
-  const { retireSupersededRequests } = await import("./request-work");
   await retireSupersededRequests(tx, taskId, undefined, taskPrefix);
 }
 

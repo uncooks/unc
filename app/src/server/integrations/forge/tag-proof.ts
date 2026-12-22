@@ -36,6 +36,7 @@ import { DAY, tagStageSchema, tagAccess, finishTag, type TagStage } from "./tag-
 import { tagObservations, tagEvidence, checkedTag } from "./tag-stage";
 import type { ForgeRoutingClientFactory } from "./client";
 import { type TagPayload } from "./tag-identity";
+import { tagProofNotHeldSql } from "@/server/runtime/repository-reach";
 
 async function supports(db: Tx, s: TagStage, p: TagPayload, lock = false) {
   if (p.kind !== "release" || p.headSha) return [];
@@ -270,7 +271,6 @@ export function tagJob(
   factory: ForgeRoutingClientFactory = createForgeRoutingRuntimeClient,
 ) {
   async function claim(id: string) {
-    const { tagProofNotHeldSql } = await import("@/server/runtime/repository-reach");
     return machineTransaction(db, async (tx) => {
       if (restarting()) {
         const [sample] = await tx

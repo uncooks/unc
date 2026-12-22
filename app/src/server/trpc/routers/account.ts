@@ -41,6 +41,7 @@ import {
 } from "@/server/trpc/access";
 import { protectedProcedure, requireActiveOrganizationId, router } from "@/server/trpc/init";
 import { previewSlackAccountTeardown } from "@/server/integrations/slack/teardown";
+import { getRepositoryRoot } from "../repository-root";
 
 export function accountDeletionProcedure(
   remove: (db: AppDb, input: HardDeletionInput) => Promise<HardDeletionResult>,
@@ -482,7 +483,6 @@ export const accountRouter = router({
 
   /** Delete an organization. Owner-only. Removes account runtimes before cascading delete. */
   delete: accountDeletionProcedure(async (db, input): Promise<HardDeletionResult> => {
-    const { getRepositoryRoot } = await import("../repository-root");
     return getRepositoryRoot(db).automation.deletion.remove(input);
   }),
 

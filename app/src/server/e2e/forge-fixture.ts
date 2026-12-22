@@ -115,6 +115,7 @@ import { protectedProcedure } from "@/server/trpc/init";
 import { assertAdminOfAccount, getProjectForUser } from "@/server/trpc/access";
 import { forgeIdentityProviderId } from "@/server/git/forge-identity";
 import { assertForgeE2eGate, registerForgeE2eOrigin } from "./forge-network";
+import { holdForgeMailForE2e } from "@/server/integrations/routing/owed-input";
 
 export const FORGE_E2E_SECRET = "e2e-forge-webhook-secret-not-a-credential";
 const projectInput = z.strictObject({ projectId: z.string().min(1) });
@@ -697,7 +698,6 @@ export const forgeE2eProcedures = {
         if (!changed.length) throw Error("Missing open claim");
         return;
       }
-      const { holdForgeMailForE2e } = await import("@/server/integrations/routing/owed-input");
       holdForgeMailForE2e(task.id, input.action === "hold");
       if (input.action === "release") {
         await ctx.db

@@ -108,6 +108,7 @@ import {
   type PreAuthFrameKind,
   type RuntimeWsAdmissionLimits,
 } from "@/server/runtime/ws-admission";
+import { drainTaskTelemetryPublications } from "@/server/engine/task-telemetry-publication";
 
 /** Admission logs contain error diagnostics without query parameters or attestation material. */
 export function logAdmissionError(
@@ -1015,8 +1016,6 @@ function wireRuntimeClient(
   drainSocketWork.set(ws, drain);
   deps.observeSocketWork?.(ws, async () => {
     await drain();
-    const { drainTaskTelemetryPublications } =
-      await import("@/server/engine/task-telemetry-publication");
     await drainTaskTelemetryPublications();
   });
   // Durable and best-effort telemetry share arrival order but have separate

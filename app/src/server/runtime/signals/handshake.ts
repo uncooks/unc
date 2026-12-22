@@ -60,6 +60,9 @@ import {
   allocateRuntimeConnectionSeq,
   runtimeTakeoverAllowed,
 } from "@/server/runtime/connection-lease";
+import { placeableAccount } from "@/server/integrations/forge/machine-access";
+import { getScheduledForgeJobs } from "@/server/scheduler/repository-jobs";
+import { getRepositoryRoot } from "@/server/trpc/repository-root";
 
 /**
  * adapter id → model id → set of that model's supported reasoning-effort
@@ -525,7 +528,6 @@ export async function handleAdmissionProof(
       throw new AdmissionFailedError();
     await persistRuntimeStoreReport(tx, signal.runtimeId, accountId, signal.store);
     await armAccountKeyReseal(tx, accountId);
-    const { placeableAccount } = await import("@/server/integrations/forge/machine-access");
     await placeableAccount(tx, accountId);
     return {
       accountId,
@@ -589,7 +591,6 @@ export async function handleAdmissionProof(
     );
     return;
   }
-  const { getScheduledForgeJobs } = await import("@/server/scheduler/repository-jobs");
   getScheduledForgeJobs(db).reconnect(takeover.accountId);
   await publishForRuntime(db, signal.runtimeId);
 }
@@ -667,7 +668,6 @@ export async function markReconciledRuntimeReady(
     if (readiness.marked) {
       void sendConfigureToolchains(authority.runtimeId, authority, { db });
       try {
-        const { getRepositoryRoot } = await import("@/server/trpc/repository-root");
         await getRepositoryRoot(db).automation.reconnect(authority.runtimeId);
       } catch (error) {
         console.warn("[runtime-ws] Repository reconnect wake failed", error);

@@ -17,6 +17,7 @@ import { lockRoutingDelivery, RoutingDeferred, RoutingRefusal, RoutingRetry } fr
 import { CodeOwnershipObservationChanged } from "./code-ownership";
 
 import { integrationActorSchema } from "./actor-schema";
+import { prepareTagDelivery } from "../forge/tag-delivery";
 
 const projectionSchema = z.strictObject({
   envelope: z.strictObject({
@@ -105,7 +106,7 @@ export async function prepareOccurrence(
   };
   if (
     (inbox.eventType.endsWith(".tag") || inbox.eventType.endsWith(".release")) &&
-    (await (await import("../forge/tag-delivery")).prepareTagDelivery(db, inbox, delivery))
+    (await prepareTagDelivery(db, inbox, delivery))
   )
     return validate(inbox);
   if (delivery.preparedOccurrence) return validate(effectiveInbox(inbox, delivery));

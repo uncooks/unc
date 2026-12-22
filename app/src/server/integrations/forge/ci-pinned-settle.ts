@@ -64,6 +64,7 @@ import {
 } from "./ci-settle";
 import { forgeCiPayloadSchema } from "./contracts";
 import { emptyWebhookCoreResult } from "./state-result";
+import { registerHeldRequest } from "./request-work";
 
 type Inventory = Extract<CommitChecks, { status: "ok" }>;
 type Logs = Awaited<ReturnType<typeof prepareFailureLogs>>;
@@ -974,7 +975,6 @@ export async function settlePinnedCi(
               .where(eq(integrationInbox.id, q.id));
         }
         if (initial) {
-          const { registerHeldRequest } = await import("./request-work");
           for (const owner of current.structural) {
             const d = owner.attempt?.designation;
             if (

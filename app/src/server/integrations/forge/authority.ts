@@ -34,6 +34,7 @@ import { forgeRoutingEvidenceSchema } from "./remote-ingress-contracts";
 import { checkForgeRemotePublication } from "./remote-publication";
 import { remoteProjection, snapshotForgeRemote } from "./remote-authority";
 import { verifyForgeSendEvidence } from "./send-evidence";
+import { previewRemoteRouting } from "./remote-ingress";
 
 async function authorizeForgeSend(
   tx: Tx,
@@ -290,7 +291,6 @@ export function createForgeRepositoryAuthority(provider: ForgeProvider): Authori
     },
     async testMatchAuthority(tx, input) {
       if (!input.occurrence) return { refused: "invalid_sample_repository" };
-      const { previewRemoteRouting } = await import("./remote-ingress");
       const remote = await previewRemoteRouting(tx, input.projectId, input.occurrence);
       if (!remote) return { refused: "invalid_sample_repository" };
       if ("refused" in remote) return { refused: remote.refused };

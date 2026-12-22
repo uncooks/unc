@@ -45,6 +45,10 @@ import { lockDecisionGroup } from "./decision-lock";
 import { assertDecisionGroupLease, lockDecisionMembers } from "./decision-group-state";
 import { lockRoutingDelivery, settleRoutingDelivery } from "./settlement";
 import type { InboundFailureObservation } from "./external-failure-sql";
+import {
+  SlackExternalAdmissionSuperseded,
+  slackInstallationBlockedSql,
+} from "../slack/external-work";
 
 const trusted = new WeakSet<ExternalFailureReport>();
 export const routingExternalReport = (
@@ -164,8 +168,6 @@ function wrapInboundClient<T extends object>(
       const causeKey = key(property);
       if (!causeKey) return (...args: unknown[]): unknown => Reflect.apply(value, target, args);
       return async (...args: unknown[]) => {
-        const { SlackExternalAdmissionSuperseded, slackInstallationBlockedSql } =
-          await import("../slack/external-work");
         const context = active.getStore();
         const owner = context?.row;
         const retryOwner =

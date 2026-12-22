@@ -163,6 +163,8 @@ import { alias } from "drizzle-orm/pg-core";
 import { isDeepStrictEqual } from "node:util";
 import { ulid } from "ulid";
 import { z } from "zod";
+import { failForgeAssignment } from "@/server/engine/pending-input-outbox";
+import { readSelectedStartBranch } from "@/server/git/remote-credentials";
 
 export const firstStartActionEnvelopeSchema = z
   .object({
@@ -881,7 +883,6 @@ async function readCommittedFirstStart(db: AppDb, input: Parameters<typeof repla
     } catch (error) {
       if (!(error instanceof ForgeStartDenied || error instanceof MissingForgeAssignment))
         throw error;
-      const { failForgeAssignment } = await import("@/server/engine/pending-input-outbox");
       await failForgeAssignment(db, owner.id, assignment.pendingId, async (tx, { task, state }) => {
         if (
           task.initialAssignmentHandedOffAt ||
@@ -1450,7 +1451,6 @@ async function executeCanonicalFirstStartInOutboxBoundary(
         input.task.startPointRequestSha === null &&
         input.task.replacementSourceAttemptId === null
       ) {
-        const { readSelectedStartBranch } = await import("@/server/git/remote-credentials");
         const selected = await readSelectedStartBranch(reader, taskRepository);
         assertPinnedRepositoryConnection(taskRepository, selected.connection);
         return {

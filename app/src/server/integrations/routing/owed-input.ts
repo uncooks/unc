@@ -17,6 +17,8 @@ import {
   type ForgeMailObligation,
   type ForgeTargetAdoption,
   taskFollowupCycleOwners as cycles,
+  gitPushRequests,
+  artifacts,
 } from "@/server/db/schema";
 import { dbNow } from "@/server/db/sql-clock";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
@@ -34,6 +36,10 @@ import {
 import { prepareRoutingWitness, authorizeRoutingActor, withEffectiveActor } from "./eligibility";
 import { subjectRoutingBasis } from "./subject-basis";
 import { routingCloseEligibility } from "./lifecycle-eligibility";
+import { linkDeliveryAttachments } from "./attachments";
+import { applyPriorVerdict } from "@/server/engine/input-transport";
+import { resolveRetainedForgeOwner } from "../forge/routing-types";
+import { forgePayloadSchema } from "../forge/contracts";
 
 const registry = globalThis as typeof globalThis & { __uncForgeMailHold?: Set<string> };
 export function holdForgeMailForE2e(taskId: string, hold: boolean) {
@@ -172,7 +178,6 @@ export async function retainMailAdmission(
         retryGaveUpAt: null,
       })
       .where(eq(mail.id, previous.id));
-    const { linkDeliveryAttachments } = await import("./attachments");
     await linkDeliveryAttachments(tx, entry.deliveryId, { mailboxEntryId: previous.id });
     return previous.id;
   }
@@ -297,7 +302,6 @@ export async function deferUnresolvedScalarPrefix(tx: Tx, taskId: string) {
     )
     .for("update");
   if (proven.length) {
-    const { applyPriorVerdict } = await import("@/server/engine/input-transport");
     for (const row of proven) await applyPriorVerdict(tx, row, true);
   }
   if (await hasUnresolvedScalarPrefix(tx, taskId)) throw new RoutingDeferred("scalar_predecessor");
@@ -483,9 +487,12 @@ export async function checkMailOwner(
   if (revision.config.action === "follow_up") {
     const type = getIntegrationProvider(source.provider).eventTypes[source.eventType];
     const resolved = basis.targetProof
-      ? await (
-          await import("../forge/routing-types")
-        ).resolveRetainedForgeOwner(tx, source, revision.config.ownerResolver, basis.targetProof)
+      ? await resolveRetainedForgeOwner(
+          tx,
+          source,
+          revision.config.ownerResolver,
+          basis.targetProof,
+        )
       : await type?.resolveFollowUpOwner?.(tx, source, revision.config.ownerResolver);
     if (!resolved || "refused" in resolved || resolved.taskId !== taskId)
       throw new RoutingRefusal("owner_changed");
@@ -589,7 +596,6 @@ async function correctionTarget(
   if (!prior) return;
   if (prior.originalId !== basis.originalId || prior.taskId !== entry.taskId)
     throw new RoutingRefusal("owner_changed");
-  const { resolveRetainedForgeOwner } = await import("../forge/routing-types");
   const live = await resolveRetainedForgeOwner(tx, source, undefined);
   if (live && "taskId" in live && live.taskId === entry.taskId) return;
   if ((await reopenEvent(tx, entry.taskId, basis.cycle)) !== prior.eventId)
@@ -678,8 +684,6 @@ async function mailTargetIssuer(
   head: string,
   eventId: string,
 ) {
-  const { gitPushRequests, artifacts } = await import("@/server/db/schema");
-  const { forgePayloadSchema } = await import("../forge/contracts");
   const [task] = await tx.select().from(tasks).where(eq(tasks.id, taskId));
   if (!task?.codeTarget || !task.remoteId || task.codeTargetEpoch !== currentEpoch) return;
   const [push] = await tx
@@ -730,7 +734,6 @@ async function mailTargetIssuer(
       return;
     if (prior ? prior.pushId !== push.id || prior.epoch !== pushEpoch : pushEpoch !== currentEpoch)
       return;
-    const { resolveRetainedForgeOwner } = await import("../forge/routing-types");
     const resolved = await resolveRetainedForgeOwner(tx, source, undefined, prior);
     if (!resolved || !("taskId" in resolved) || resolved.taskId !== taskId) return;
     return {

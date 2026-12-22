@@ -10,13 +10,13 @@ import type { AppDb } from "@/server/db/client";
 import type { IntegrationChangeKind } from "@/server/db/json-types";
 import { integrationChangeEvents, type IntegrationProvider } from "@/server/db/schema";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
+import { publishUserSignal } from "@/server/ui/user-hub";
 
 type Tx = Parameters<Parameters<AppDb["transaction"]>[0]>[0];
 
 /** The PAT id is already public to account members through the token list. */
 export function deferRepositoryCoverageChanged(accountId: string, patId?: string) {
   deferPublication("repository coverage", async (db) => {
-    const { publishUserSignal } = await import("@/server/ui/user-hub");
     await publishUserSignal(db, accountId, {
       type: "repositoryCoverageChanged",
       accountId,

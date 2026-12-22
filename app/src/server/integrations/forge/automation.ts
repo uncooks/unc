@@ -60,6 +60,9 @@ import {
   revalidateForgeRemoteAuthority,
 } from "./remote-authority";
 import { withForgeRemotePublication } from "./remote-publication";
+import { readForgeRepositoryDefaultProject } from "../routing/forge-defaults";
+import { discoverDestinations } from "./remote-ingress";
+import { accessChanged } from "./machine-access";
 
 function refuse(message: string): never {
   throw new TRPCError({ code: "BAD_REQUEST", message });
@@ -232,7 +235,6 @@ export function getRemoteForgeAutomationStatus(db: AppDb, ref: RemoteRef, actorU
         const applicable = frozen !== null && isForgeRemoteActivated(row, frozen);
         let routingDefault: { savedProjectId: string | null; eligible: boolean } | null = null;
         if (frozen) {
-          const { readForgeRepositoryDefaultProject } = await import("../routing/forge-defaults");
           const savedProjectId = await readForgeRepositoryDefaultProject(
             tx,
             {
@@ -242,7 +244,6 @@ export function getRemoteForgeAutomationStatus(db: AppDb, ref: RemoteRef, actorU
             },
             { origin: row.origin, id: frozen.repository.id },
           );
-          const { discoverDestinations } = await import("./remote-ingress");
           routingDefault = {
             savedProjectId,
             eligible:
@@ -395,7 +396,6 @@ export function connectRemoteForgeAutomation(
           .where(exactAutomationRemote(ref, input.expectedEpoch))
           .returning({ id: projectGitRemotes.id });
         if (!updated) remoteForgeChanged();
-        const { accessChanged } = await import("./machine-access");
         await accessChanged(tx, {
           ...ref,
           provider: frozen.provider,
