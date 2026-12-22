@@ -1,4 +1,3 @@
-import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import { BlockedDestinationError } from "@/server/network/public-fetch";
 import { pendingNotificationDeadlineSql } from "@/server/db/effective-due";
@@ -329,7 +328,6 @@ export async function releaseUnstartedNotificationPush(
     .where(
       and(eq(userNotifications.id, claim.id), eq(userNotifications.pushClaimToken, claim.token)),
     );
-  wakeDueWorkJobs(["web-push"]);
 }
 
 async function readOwned(

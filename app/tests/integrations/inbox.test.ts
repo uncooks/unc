@@ -56,7 +56,7 @@ import {
   RUNTIME_MATERIALIZATION_KEY,
 } from "@/server/mcp/runtime-materialization";
 import { formatTaskSessionClaimForTest } from "../helpers/session-claims";
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { isNull, and, asc, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import type { AppDb } from "@/server/db/client";
@@ -121,7 +121,7 @@ import {
 } from "@/server/integrations/routing/registry";
 import { ensureRoutingProviders } from "@/server/integrations/routing/providers";
 import { installationAuthority } from "@/server/integrations/routing/authority/installation";
-import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
+import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { scaffoldTask, updateTaskPolicy, type ScaffoldResult } from "../helpers/fixtures";
 import { scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
 import { installTestCodeTarget } from "../helpers/code-target";
@@ -157,7 +157,7 @@ vi.mock("@/server/engine/delivery", async (original) => ({
   ensurePendingInputsDrainableForTask: vi.fn(),
 }));
 
-let db: AppDb;
+let db: TestDb;
 let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
 let s: ScaffoldResult;
 let routingRuntimeId: string;
@@ -222,11 +222,15 @@ async function delivery(id: string | null) {
   return row;
 }
 
-function abortAfterNextTransaction(connection: AppDb, controller: AbortController): AppDb {
+function interruptNextTransaction(connection: TestDb, controller?: AbortController) {
+  let first = true;
   return new Proxy(connection, {
     get(target, key, receiver) {
       if (key === "transaction")
-        return async (...args: Parameters<AppDb["transaction"]>) => {
+        return async (...args: Parameters<TestDb["transaction"]>) => {
+          if (!first) return target.transaction(...args);
+          first = false;
+          if (!controller) throw new Error("first candidate failed");
           const result = await target.transaction(...args);
           controller.abort(new Error("stop after first row"));
           return result;
@@ -1158,6 +1162,7 @@ describe("leased delivery arbitration", () => {
     const first = barrier();
     const hold = barrier();
     const followUp = barrier();
+    const trailing = barrier();
     const job = createIntegrationDeliveryJob(db);
     const claim = vi
       .fn(job.claim)
@@ -1167,9 +1172,16 @@ describe("leased delivery arbitration", () => {
         await hold.wait;
         return rows;
       })
-      .mockImplementation(async (...args) => {
+      .mockImplementationOnce(async (...args) => {
+        wakeIntegrationRouting(db);
+        wakeIntegrationRouting(db);
         const rows = await job.claim(...args);
         followUp.release();
+        return rows;
+      })
+      .mockImplementation(async (...args) => {
+        const rows = await job.claim(...args);
+        trailing.release();
         return rows;
       });
     const stop = routingScheduler.registerDueWorkJob({ ...job, claim });
@@ -1181,8 +1193,9 @@ describe("leased delivery arbitration", () => {
       expect(claim).toHaveBeenCalledTimes(1);
       hold.release();
       await followUp.wait;
+      await trailing.wait;
       await runner.stop();
-      expect(claim).toHaveBeenCalledTimes(2);
+      expect(claim).toHaveBeenCalledTimes(3);
       expect(await delivery(admitted.deliveryId)).toMatchObject({
         status: "settled",
         decision: "created",
@@ -1258,45 +1271,55 @@ describe("durable retry budget", () => {
       )[0],
     ).toMatchObject({ decision: "refused", reason: "dead_letter" });
   });
-  it("resumes the exhausted decision page after a mid-page abort", async () => {
-    const inputs = [];
-    for (let index = 0; index < 16; index++) inputs.push(await admit(occurrence()));
-    const sorted = inputs.map((input) => input.deliveryId ?? "").sort();
-    const retryGaveUpAt = new Date();
-    for (const [index, id] of sorted.entries()) {
-      await db
-        .update(integrationInboxDeliveries)
-        .set({
-          decisionRetryGaveUpAt: retryGaveUpAt,
-          ...(index >= 2
-            ? {}
-            : {
-                status: "awaiting_decision" as const,
-                decisionKey: `aborted-page-${id}`,
-                decisionGeneration: 1,
-                decisionSequence: 1,
-                decisionState: initialDecisionGroup(DEFAULT_DECISION_GROUP_POLICY),
-              }),
-        })
-        .where(eq(integrationInboxDeliveries.id, id));
-    }
-    const controller = new AbortController();
-    const interruptedDb = abortAfterNextTransaction(db, controller);
-    const job = createDecisionGroupJob(interruptedDb);
-    await expect(job.claim(interruptedDb, { limit: 1 }, controller.signal)).rejects.toThrow(
-      "stop after first row",
-    );
-    expect(await delivery(sorted[0] ?? null)).toMatchObject({
-      decisionClaimToken: null,
-      decisionState: { phase: "failed" },
-    });
-    expect((await delivery(sorted[1] ?? null))?.decisionRetryGaveUpAt).not.toBeNull();
-    await expect(job.claim(interruptedDb, { limit: 1 })).resolves.toEqual([]);
-    expect(await delivery(sorted[1] ?? null)).toMatchObject({
-      decisionClaimToken: null,
-      decisionState: { phase: "failed" },
-    });
-  });
+  it.each(["abort", "failure"])(
+    "resumes the exhausted decision page after a mid-page %s",
+    async (mode) => {
+      const inputs = [];
+      for (let index = 0; index < 16; index++) inputs.push(await admit(occurrence()));
+      const sorted = inputs.map((input) => input.deliveryId ?? "").sort();
+      const retryGaveUpAt = new Date();
+      for (const [index, id] of sorted.entries()) {
+        await db
+          .update(integrationInboxDeliveries)
+          .set({
+            decisionRetryGaveUpAt: retryGaveUpAt,
+            ...(index >= 2
+              ? {}
+              : {
+                  status: "awaiting_decision" as const,
+                  decisionKey: `aborted-page-${id}`,
+                  decisionGeneration: 1,
+                  decisionSequence: 1,
+                  decisionState: {
+                    ...initialDecisionGroup(DEFAULT_DECISION_GROUP_POLICY),
+                    nextSequence: 2,
+                  },
+                }),
+          })
+          .where(eq(integrationInboxDeliveries.id, id));
+      }
+      const controller = mode === "abort" ? new AbortController() : undefined;
+      const interruptedDb = interruptNextTransaction(db, controller);
+      const job = createDecisionGroupJob(interruptedDb);
+      await expect(job.claim(interruptedDb, { limit: 1 }, controller?.signal)).rejects.toThrow(
+        mode === "abort" ? "stop after first row" : "first candidate failed",
+      );
+      if (mode === "abort") {
+        expect(await delivery(sorted[0] ?? null)).toMatchObject({
+          decisionClaimToken: null,
+          decisionState: { phase: "failed" },
+        });
+      } else {
+        expect((await delivery(sorted[0] ?? null))?.decisionRetryGaveUpAt).not.toBeNull();
+      }
+      expect((await delivery(sorted[1] ?? null))?.decisionRetryGaveUpAt).not.toBeNull();
+      await expect(job.claim(interruptedDb, { limit: 1 })).resolves.toEqual([]);
+      expect(await delivery(sorted[1] ?? null)).toMatchObject({
+        decisionClaimToken: null,
+        decisionState: { phase: "failed" },
+      });
+    },
+  );
 
   it("sweeps exhausted deliveries at most once per poll interval across claims and wake batches", async () => {
     let clock = 0;
@@ -2148,26 +2171,29 @@ describe("integration mailbox and payload retention", () => {
     }
   });
 
-  it("resumes the exhausted mailbox page after a mid-page abort", async () => {
-    const retryGaveUpAt = new Date();
-    await db.insert(taskInputMailbox).values(
-      Array.from({ length: 32 }, () => ({
-        taskId: s.taskId,
-        deliveryId: randomUUID(),
-        payload: "orphaned exhausted input",
-        sender: { userId: s.userId },
-        retryGaveUpAt,
-      })),
-    );
-    const unopened = () => db.$count(taskInputMailbox, isNull(taskInputMailbox.drainedAt));
-    const controller = new AbortController();
-    const interruptedDb = abortAfterNextTransaction(db, controller);
-    const job = createIntegrationMailboxJob(interruptedDb);
-    await expect(job.claim(interruptedDb, { limit: 1 }, controller.signal)).rejects.toThrow();
-    expect(await unopened()).toBe(31);
-    await expect(job.claim(interruptedDb, { limit: 1 })).resolves.toEqual([]);
-    expect(await unopened()).toBe(0);
-  });
+  it.each(["abort", "failure"])(
+    "resumes the exhausted mailbox page after a mid-page %s",
+    async (mode) => {
+      const retryGaveUpAt = new Date();
+      await db.insert(taskInputMailbox).values(
+        Array.from({ length: 32 }, () => ({
+          taskId: s.taskId,
+          deliveryId: randomUUID(),
+          payload: "orphaned exhausted input",
+          sender: { userId: s.userId },
+          retryGaveUpAt,
+        })),
+      );
+      const unopened = () => db.$count(taskInputMailbox, isNull(taskInputMailbox.drainedAt));
+      const controller = mode === "abort" ? new AbortController() : undefined;
+      const interruptedDb = interruptNextTransaction(db, controller);
+      const job = createIntegrationMailboxJob(interruptedDb);
+      await expect(job.claim(interruptedDb, { limit: 1 }, controller?.signal)).rejects.toThrow();
+      expect(await unopened()).toBe(mode === "abort" ? 31 : 32);
+      await expect(job.claim(interruptedDb, { limit: 1 })).resolves.toEqual([]);
+      expect(await unopened()).toBe(mode === "abort" ? 0 : 1);
+    },
+  );
 
   it("requires a delivery authority for every mailbox entry", async () => {
     await expect(

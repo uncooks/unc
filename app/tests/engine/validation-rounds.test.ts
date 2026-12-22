@@ -2043,8 +2043,8 @@ describe("validation rounds", () => {
       }
     });
 
-    it.each(["full page", "aborted page"])(
-      "walks past ineligible candidates on a %s",
+    it.each(["full page", "aborted page", "failed candidate"])(
+      "walks past ineligible candidates (%s)",
       async (page) => {
         const blocked = await releasedRepositoryResult({ deferred: true, taskNumber: 31 });
         try {
@@ -2070,6 +2070,7 @@ describe("validation rounds", () => {
               get(target, key, receiver) {
                 if (key === "transaction")
                   return async (...args: Parameters<typeof target.transaction>) => {
+                    if (page === "failed candidate") throw new Error("first candidate failed");
                     const value = await target.transaction(...args);
                     controller.abort(new Error("stop after first candidate"));
                     return value;
@@ -2082,7 +2083,9 @@ describe("validation rounds", () => {
                 limit: 2,
                 signal: controller.signal,
               }),
-            ).rejects.toThrow("stop after first candidate");
+            ).rejects.toThrow(
+              page === "failed candidate" ? "first candidate failed" : "stop after first candidate",
+            );
             expect((await eligible.publication()).requested).toHaveLength(0);
           }
           await expect(repairReleasedResultPublications(blocked.db, { limit: 1 })).resolves.toBe(1);

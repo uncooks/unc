@@ -1,4 +1,3 @@
-import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { idleClaimProbe, readIdleCandidate } from "@/server/scheduler/idle-claim-probe";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import {
@@ -515,7 +514,6 @@ export async function releaseUnstartedResultInputInvalidation(
         isNull(resultInputInvalidationIntents.consumedAt),
       ),
     );
-  wakeDueWorkJobs(["result-input-invalidation"]);
 }
 
 export async function runClaimedResultInputInvalidationIntent(

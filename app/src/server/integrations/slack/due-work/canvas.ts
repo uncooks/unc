@@ -1,4 +1,3 @@
-import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { e2eFixturesEnabled } from "@/lib/e2e-mode";
 import type { AppDb } from "@/server/db/client";
@@ -157,7 +156,6 @@ export function canvasBindingWorkJob(
             nextAttemptAt: await dueWorkTime(tx),
           },
         );
-        wakeDueWorkJobs(["slack-canvas-binding-work"]);
       },
     ],
     run: async (row) => {

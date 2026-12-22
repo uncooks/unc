@@ -242,7 +242,11 @@ class ClaimGate {
     if (this.claims.size === 0) return true;
     if (this.claims.size > 1) return false;
     const [claim] = this.claims;
-    return !!claim && !claim.releasing && Date.now() - claim.startedAt >= DETACHED_CLAIM_HOLD_MS;
+    return (
+      !!claim &&
+      !claim.releasing &&
+      (claim.holdElapsed || Date.now() - claim.startedAt >= DETACHED_CLAIM_HOLD_MS)
+    );
   }
 
   private armHold(claim: Claim): void {

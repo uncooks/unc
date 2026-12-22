@@ -1056,7 +1056,6 @@ async function releaseUnstartedHookReconcile(tx: Tx, { row }: ClaimItem<Reconcil
       dueAt: sql`coalesce(least(${reconciles.dueAt}, ${dbNow()}), ${dbNow()})`,
     })
     .where(and(eq(reconciles.remoteId, row.remoteId), eq(reconciles.claimToken, row.claimToken)));
-  wakeDueWorkJobs([jobs[1]]);
 }
 
 /** @public Installed only by the post-cutover scheduler. */
@@ -1147,7 +1146,6 @@ async function releaseUnstartedHookCleanup(tx: Tx, { row }: ClaimItem<Cleanup>):
         sql`${cleanups.retryLastError} IS DISTINCT FROM 'deletion_dispatch_unknown'`,
       ),
     );
-  wakeDueWorkJobs([jobs[2]]);
 }
 
 /** @public Installed only by the post-cutover scheduler. */

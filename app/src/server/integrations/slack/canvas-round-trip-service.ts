@@ -1,4 +1,3 @@
-import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import type { Tx } from "@/server/task-state/tx";
 import { dbNow } from "@/server/db/sql-clock";
 import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
@@ -1144,7 +1143,6 @@ export async function releaseUnstartedCanvasPull(
         eq(documentBindings.state, "live"),
       ),
     );
-  wakeDueWorkJobs(["slack-canvas-pull"]);
 }
 
 /** Claim a bounded batch under the shared manual/scheduled pull lease. */

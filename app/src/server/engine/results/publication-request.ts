@@ -168,17 +168,20 @@ export async function repairReleasedResultPublications(
   for (const candidate of page) {
     options.signal?.throwIfAborted();
     const boundary = productionTaskEntityMutationBoundary(db);
-    const requested = await boundary.settle(
-      db.transaction((tx) =>
-        boundary.mutateInTransaction(tx, candidate.taskId, async (ownerTx) => {
-          const value = await armReleasedPublication(ownerTx, candidate);
-          return { value, sources: value ? ["result_attempts" as const] : [] };
-        }),
-      ),
-      [candidate.taskId],
-    );
-    releasedPublicationCursor = candidate.id;
-    if (requested) armed += 1;
+    try {
+      const requested = await boundary.settle(
+        db.transaction((tx) =>
+          boundary.mutateInTransaction(tx, candidate.taskId, async (ownerTx) => {
+            const value = await armReleasedPublication(ownerTx, candidate);
+            return { value, sources: value ? ["result_attempts" as const] : [] };
+          }),
+        ),
+        [candidate.taskId],
+      );
+      if (requested) armed += 1;
+    } finally {
+      releasedPublicationCursor = candidate.id;
+    }
   }
   options.signal?.throwIfAborted();
   if (page.length < limit) releasedPublicationCursor = null;

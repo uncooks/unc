@@ -1337,7 +1337,10 @@ describe("due-work", () => {
           pokeDueWorkJob(gateName);
           expect(claimJob).toHaveBeenCalledTimes(2);
           expect(
-            onError.mock.calls.filter(([, error]) => error.message.includes("detached claim hold")),
+            onError.mock.calls.filter(
+              ([, error]) =>
+                error instanceof Error && error.message.includes("detached claim hold"),
+            ),
           ).toHaveLength(2);
           (order === "older" ? old : newer).release();
           await vi.advanceTimersByTimeAsync(0);
@@ -1354,6 +1357,31 @@ describe("due-work", () => {
       },
     );
 
+    it("honors the hold timer when the wall clock moved backward", async () => {
+      vi.useFakeTimers();
+      const epoch = Date.now();
+      const late = barrier();
+      const claimJob = vi
+        .fn()
+        .mockImplementationOnce(async () => {
+          await late.wait;
+          return [];
+        })
+        .mockResolvedValue([]);
+      register(gatedJob({ claim: claimJob }));
+      const runner = startDueWorkRunner(db, { onError: vi.fn() });
+      try {
+        await vi.advanceTimersByTimeAsync(watchdog);
+        pokeDueWorkJob(gateName);
+        vi.setSystemTime(epoch);
+        await vi.advanceTimersByTimeAsync(hold - watchdog);
+        expect(claimJob).toHaveBeenCalledTimes(2);
+      } finally {
+        late.release();
+        await runner.stop();
+      }
+    });
+
     it("does not start a follow-up when no request was refused", async () => {
       vi.useFakeTimers();
       const late = barrier();
@@ -1368,6 +1396,29 @@ describe("due-work", () => {
         late.release();
         await vi.advanceTimersByTimeAsync(0);
         expect(claimJob).toHaveBeenCalledTimes(1);
+      } finally {
+        late.release();
+        await runner.stop();
+      }
+    });
+
+    it("reconciles a replacement at hold expiry with only scheduled refusals", async () => {
+      vi.useFakeTimers();
+      const late = barrier();
+      const claimJob = vi
+        .fn()
+        .mockImplementationOnce(async () => {
+          await late.wait;
+          return [];
+        })
+        .mockResolvedValue([]);
+      register(gatedJob({ claim: claimJob, pollMs: watchdog * 2 }));
+      const runner = startDueWorkRunner(db, { onError: vi.fn() });
+      try {
+        await vi.advanceTimersByTimeAsync(hold - 1);
+        expect(claimJob).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(claimJob).toHaveBeenCalledTimes(2);
       } finally {
         late.release();
         await runner.stop();
@@ -1742,9 +1793,9 @@ describe("due-work", () => {
           await first.wait;
           return [1, 2, 3];
         })
-        .mockImplementation(async () => {
+        .mockImplementation(() => {
           followed.release();
-          return [];
+          return Promise.resolve([]);
         });
       const job = gatedJob({
         claim: claimJob,
@@ -1855,7 +1906,9 @@ describe("due-work", () => {
         await vi.advanceTimersByTimeAsync(LATE_RELEASE_PHASE_MS);
         expect(starts).toHaveBeenCalledTimes(4);
         expect(
-          log.mock.calls.filter(([, error]) => error.message.includes("late release")),
+          log.mock.calls.filter(
+            ([, error]) => error instanceof Error && error.message.includes("late release"),
+          ),
         ).toHaveLength(4);
         expect(await runDueWorkJobBatch(handle, "release-stall-b")).toEqual({
           claimed: 0,
@@ -1923,7 +1976,9 @@ describe("due-work", () => {
           errors: [],
         });
         expect(
-          log.mock.calls.filter(([, error]) => error.message.includes("late release")),
+          log.mock.calls.filter(
+            ([, error]) => error instanceof Error && error.message.includes("late release"),
+          ),
         ).toHaveLength(3);
       } finally {
         for (const slot of slots) slot.release();
@@ -1971,7 +2026,13 @@ describe("due-work", () => {
     it("runs a late release outside the batch caller's commit collector and wakes the job", async () => {
       vi.useFakeTimers();
       const wake = barrier();
-      const stop = registerDueWorkPoll(gateName, () => Promise.resolve(), wake.release);
+      const stop = registerDueWorkPoll(
+        gateName,
+        () => Promise.resolve(),
+        () => {
+          wake.release();
+        },
+      );
       try {
         const scope = await collectCommitEffects("scope", async () => {
           const batch = delayedBatch(db, gateName, 1, () => Promise.resolve());
@@ -2072,7 +2133,7 @@ describe("due-work", () => {
         await vi.advanceTimersByTimeAsync(2000);
         expect(slowClaim).toHaveBeenCalledExactlyOnceWith(
           db,
-          { limit: 1, now: NOW, onPartialError: expect.any(Function) },
+          { limit: 1, now: NOW, onPartialError: expect.any(Function) as (error: Error) => void },
           expect.any(AbortSignal),
         );
         expect(fastClaim).toHaveBeenCalledTimes(5);
@@ -2230,7 +2291,11 @@ describe("due-work", () => {
         await runner.stop();
         expect(claiming).toHaveBeenCalledWith(
           db,
-          { limit: 1, now: undefined, onPartialError: expect.any(Function) },
+          {
+            limit: 1,
+            now: undefined,
+            onPartialError: expect.any(Function) as (error: Error) => void,
+          },
           expect.any(AbortSignal),
         );
         expect(complete).toHaveBeenCalledExactlyOnceWith(1, {

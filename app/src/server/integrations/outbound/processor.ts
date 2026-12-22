@@ -1822,7 +1822,7 @@ export function createIntegrationOutboxDispatchJob(db: AppDb): DueWorkJob<Outbox
 export function createStagedForgeOutboxDispatchJob(db: AppDb) {
   return dispatchJob(db, true);
 }
-async function releaseUnstartedOutboxDispatch(tx: Tx, op: OutboxRow, name: string): Promise<void> {
+async function releaseUnstartedOutboxDispatch(tx: Tx, op: OutboxRow): Promise<void> {
   if (!op.claimToken) return;
   await tx
     .update(integrationOutbox)
@@ -1838,7 +1838,6 @@ async function releaseUnstartedOutboxDispatch(tx: Tx, op: OutboxRow, name: strin
         eq(integrationOutbox.status, "pending"),
       ),
     );
-  wakeDueWorkJobs([name]);
 }
 
 function dispatchJob(db: AppDb, staged: boolean): DueWorkJob<OutboxRow> {
@@ -1865,7 +1864,7 @@ function dispatchJob(db: AppDb, staged: boolean): DueWorkJob<OutboxRow> {
     pollMs: 1000,
     concurrency: 32,
     claim: (connection, options) => claimDispatch(connection, staged, options),
-    release: (op) => [(tx) => releaseUnstartedOutboxDispatch(tx, op, name)],
+    release: (op) => [(tx) => releaseUnstartedOutboxDispatch(tx, op)],
     run: (claimed) =>
       outboxWorkerBoundary(async () => {
         if (stagedOperation(claimed) !== staged) return { next: null };
@@ -2455,7 +2454,7 @@ export function createIntegrationOutboxReconcileJob(db: AppDb, opId?: string) {
 export function createStagedForgeOutboxReconcileJob(db: AppDb, opId?: string) {
   return reconcileJob(db, true, opId);
 }
-async function releaseUnstartedOutboxReconcile(tx: Tx, op: OutboxRow, name: string): Promise<void> {
+async function releaseUnstartedOutboxReconcile(tx: Tx, op: OutboxRow): Promise<void> {
   if (!op.reconcileClaimToken) return;
   await tx
     .update(integrationOutbox)
@@ -2472,7 +2471,6 @@ async function releaseUnstartedOutboxReconcile(tx: Tx, op: OutboxRow, name: stri
         eq(integrationOutbox.status, "unconfirmed"),
       ),
     );
-  wakeDueWorkJobs([name]);
 }
 
 function reconcileJob(db: AppDb, staged: boolean, opId?: string): DueWorkJob<OutboxRow> {
@@ -2517,7 +2515,7 @@ function reconcileJob(db: AppDb, staged: boolean, opId?: string): DueWorkJob<Out
     pollMs: 1000,
     concurrency: 16,
     claim: (connection, options) => claimReconcile(connection, staged, { ...options, opId }),
-    release: (op) => [(tx) => releaseUnstartedOutboxReconcile(tx, op, name)],
+    release: (op) => [(tx) => releaseUnstartedOutboxReconcile(tx, op)],
     run: (op) =>
       outboxWorkerBoundary(async () => {
         if (stagedOperation(op) !== staged) return { next: null };
