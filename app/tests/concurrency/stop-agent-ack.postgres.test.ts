@@ -8,15 +8,16 @@ import {
 import { runSendBoundary } from "../helpers/runtime-command-mocks";
 import { taskEffects } from "@/server/db/schema";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import type { JsonValue } from "@/lib/json-value";
 import { setTestDb } from "@/server/db/client";
-import { agents, projects, todos } from "@/server/db/schema";
+import { agents, events, projects, runtimes, todos } from "@/server/db/schema";
 import { registerMcpTools } from "@/server/mcp/register-tools";
 import {
   assertSessionConnectionFree,
+  gateBeforeCommit,
   barrier,
   createPostgresTestEnv,
   describePostgres,
@@ -24,7 +25,29 @@ import {
   type PostgresSession,
 } from "../helpers/postgres";
 import { scaffoldTask, buildMcpSession } from "../helpers/fixtures";
-import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import {
+  connectTestRuntime,
+  createTestRuntime,
+  setRuntimeStateStream,
+} from "../helpers/runtime-fixtures";
+
+import { invalidationProgress } from "@/server/engine/agent-execution-repo";
+import { settleLostRuntimeCommands } from "@/server/engine/lost-runtime-commands";
+import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
+import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
+import { CommandAckLostError } from "@/server/runtime/command-errors";
+import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
+import { sessionAuthority } from "@/server/runtime/session-authority";
+import { handleRuntimeSignal } from "@/server/runtime/signals";
+import { reconcileActiveAgents } from "@/server/task-state/seams/runtime-reconciliation";
+import type { AppDb } from "@/server/db/client";
+import {
+  activeAgentsSignal,
+  identifiedRuntimeSignal,
+  TEST_STREAM_EPOCH,
+  testSignalContext,
+} from "../helpers/runtime-signal";
+import { must } from "../helpers/assert";
 
 import * as runtimeConnection from "@/server/runtime/connection";
 import * as runtimeCommands from "@/server/runtime/commands";
@@ -315,4 +338,540 @@ describePostgres("stop_agent commits before runtime ACK", () => {
       }
     },
   );
+});
+
+describePostgres("invalidation StopAgent proof under concurrent exit and reconnect", () => {
+  let env: PostgresTestEnv;
+  let actor: PostgresSession;
+  let observer: PostgresSession;
+  let holder: PostgresSession;
+
+  beforeAll(async () => {
+    env = await createPostgresTestEnv({
+      label: "invalidation-stop-proof",
+      schema: { kind: "app" },
+    });
+    actor = await env.session("invalidation dispatcher and backstop");
+    observer = await env.session("invalidation runtime evidence");
+    holder = await env.session("invalidation lock holder");
+    setTestDb(observer.db);
+  }, 180_000);
+
+  afterAll(async () => {
+    setTestDb(null);
+    await env.destroy();
+  });
+
+  async function fixture() {
+    const s = await scaffoldTask(holder.db, {
+      coordinatorState: "working",
+      workerState: "working",
+    });
+    const worker = must(s.worker, "missing worker");
+    const { runtimeId } = await createTestRuntime(holder.db, { accountId: s.accountId });
+    const authority = sessionAuthority(runtimeId, crypto.randomUUID(), 1);
+    await connectTestRuntime(holder.db, runtimeId, { session: authority });
+    await setRuntimeStateStream(holder.db, runtimeId, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
+    vi.mocked(runtimeConnection.isRuntimeConnected).mockReturnValue(true);
+    vi.mocked(runtimeConnection.runtimeHasCapability).mockReturnValue(false);
+    vi.mocked(runtimeConnection.authorityForRuntime).mockReturnValue(authority);
+    const incarnation = crypto.randomUUID();
+    const path = "/worktrees/invalidated";
+    await holder.db
+      .update(agents)
+      .set({
+        runtimeId,
+        state: "errored",
+        pid: null,
+        errorType: "execution_repo_invalidated",
+        stopReason: "execution_repo_invalidated",
+        executionGeneration: 1,
+        turnIncarnationId: incarnation,
+        worktreePath: path,
+        sessionId: "retained-session",
+      })
+      .where(eq(agents.id, worker.id));
+    const id = ulid();
+    const effect = must(
+      (
+        await holder.db
+          .insert(taskEffects)
+          .values({
+            id,
+            taskId: s.taskId,
+            effectKind: "runtime_stop",
+            target: String(worker.id),
+            agentId: String(worker.id),
+            runtimeId,
+            executionGeneration: 0,
+            spawnIncarnationId: incarnation,
+            originCycle: 1,
+            payload: {
+              reason: "execution_repo_invalidated",
+              executionInvalidationCleanup: {
+                supersedingExecutionGeneration: 1,
+                worktreePath: path,
+                repoUrl: null,
+                purgeSession: true,
+              },
+            },
+          })
+          .returning()
+      )[0],
+      "missing invalidation stop",
+    );
+    const read = async () =>
+      must(
+        (await holder.db.select().from(taskEffects).where(eq(taskEffects.id, id)))[0],
+        "missing stop",
+      );
+    const owner = async () =>
+      must(
+        (await holder.db.select().from(agents).where(eq(agents.id, worker.id)))[0],
+        "missing invalidated agent",
+      );
+    const sweep = (now?: Date) => runEffectSweep(actor.db, { effectIds: [id], now });
+    const retry = async () => sweep(await contentionRetryTime(holder, id));
+    const snapshot = (db: AppDb = observer.db, session = authority) =>
+      reconcileActiveAgents(db, {
+        runtimeId,
+        authority: session,
+        signal: activeAgentsSignal(
+          [
+            {
+              agentId: String(worker.id),
+              state: "working",
+              pid: 4242,
+              turnEpoch: 0,
+              executionGeneration: 1,
+              spawnIncarnationId: incarnation,
+            },
+          ],
+          session.connectionId,
+        ),
+        // The pathless snapshot contributes listing evidence, not another cleanup worker.
+        refireExecutionInvalidationFence: () => Promise.resolve(),
+      });
+    const listing = async () =>
+      must(
+        (
+          await holder.db
+            .select()
+            .from(events)
+            .where(
+              and(
+                eq(events.taskId, s.taskId),
+                eq(events.lifecycleAgentId, worker.id),
+                eq(events.eventType, "AgentLifecycleReconciled"),
+              ),
+            )
+            .orderBy(desc(events.id))
+            .limit(1)
+        )[0],
+        "snapshot did not journal the process listing",
+      );
+    const exit = () =>
+      handleRuntimeSignal(
+        identifiedRuntimeSignal({
+          type: "AgentExited",
+          agentId: String(worker.id),
+          executionGeneration: 1,
+          spawnIncarnationId: incarnation,
+          exitCode: 0,
+          signal: null,
+          exitReason: "stopped",
+        }),
+        testSignalContext({
+          runtimeId,
+          connectionId: authority.connectionId,
+          sessionAuthority: authority,
+          signalId: crypto.randomUUID(),
+          deferReceiptEffects: true,
+        }),
+      );
+    const legacyExit = async () => {
+      const current = await owner();
+      return observer.db.transaction((tx) =>
+        appendAndProjectAgentLifecycle(tx, {
+          taskId: s.taskId,
+          agentId: worker.id,
+          dedupeKey: ulid(),
+          source: "runtime",
+          previousLifecycleEventId: current.lastLifecycleEventId,
+          preclassifiedObsoleteReason: "execution_repository_invalidated",
+          payload: {
+            type: "AgentLifecycleExited",
+            agentId: worker.id,
+            runtimeId,
+            executionGeneration: 1,
+            spawnIncarnationId: incarnation,
+            exitCode: 0,
+            signal: null,
+            reason: "stopped",
+          },
+        }),
+      );
+    };
+    return {
+      ...s,
+      worker,
+      runtimeId,
+      authority,
+      incarnation,
+      path,
+      effect,
+      read,
+      owner,
+      sweep,
+      retry,
+      snapshot,
+      listing,
+      exit,
+      legacyExit,
+    };
+  }
+
+  type WireArgs = Parameters<typeof sendRuntimeCommand>;
+
+  function transport({
+    before,
+    after,
+  }: {
+    before?: (args: WireArgs) => Promise<void>;
+    after?: (args: WireArgs) => void | Promise<void>;
+  } = {}) {
+    const sent: { type: WireArgs[1]["type"]; id: string | undefined; command: WireArgs[1] }[] = [];
+    runtimeCommand.mockReset().mockImplementation(async (...args) => {
+      await before?.(args);
+      await runSendBoundary(args, () => {
+        sent.push({ type: args[1].type, id: args[4], command: args[1] });
+      });
+      await after?.(args);
+      return {
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck",
+        commandId: args[4] ?? "test",
+        accepted: true,
+      };
+    });
+    return { sent, types: () => sent.map(({ type }) => type) };
+  }
+
+  function loseStopAck(args: WireArgs) {
+    throw new CommandAckLostError({
+      runtimeId: args[0],
+      commandId: args[4] ?? "test",
+      commandType: "StopAgent",
+      dispatchedAt: new Date(),
+      message: "lost invalidation stop ACK",
+    });
+  }
+
+  function reach<T>(entered: Promise<void>, sweep: Promise<T>) {
+    return Promise.race([
+      entered,
+      sweep.then(() => {
+        throw new Error("stop sweep settled before reaching its gate");
+      }),
+    ]);
+  }
+
+  type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+  async function verifyFreshStop(
+    f: Fixture,
+    wire: ReturnType<typeof transport>,
+    listingId: string,
+  ) {
+    const count = wire.sent.length;
+    expect(await f.retry()).toMatchObject({ claimed: 1, completed: 1 });
+    expect(wire.types().slice(count)).toEqual(["StopAgent", "RemoveWorktree", "PurgeAgentSession"]);
+    expect(wire.sent[count]?.id).not.toBe(wire.sent[0]?.id);
+    expect(wire.sent[count]?.id).toContain(listingId);
+    expect(wire.sent[count]?.command).toMatchObject({
+      expectedExecutionGeneration: 1,
+      expectedSpawnIncarnationId: f.incarnation,
+    });
+    expect((await f.read()).state).toBe("succeeded");
+    expect(await f.owner()).toMatchObject({ worktreePath: "", sessionId: null });
+  }
+
+  it.each(["exit_first", "ack_first"] as const)(
+    "preserves the newest exact exit proof while racing the live ACK, %s",
+    async (order) => {
+      const f = await fixture();
+      const dispatched = barrier();
+      const ack = barrier();
+      const wire = transport({
+        after: async ([, command]) => {
+          if (command.type === "StopAgent") {
+            dispatched.release();
+            await ack.wait;
+          }
+        },
+      });
+      const stopping = f.sweep();
+      const drained = Promise.allSettled([stopping]);
+      let exiting: ReturnType<typeof f.exit> | undefined;
+      try {
+        await reach(dispatched.wait, stopping);
+        expect(await f.snapshot()).toMatchObject({ accepted: true });
+        const listing = await f.listing();
+        await holder.query("BEGIN");
+        await holder.query("SELECT id FROM task_effects WHERE id = $1 FOR UPDATE", [f.effect.id]);
+        const startExit = async () => {
+          exiting = f.exit();
+          void Promise.allSettled([exiting]);
+          expect(await env.waitUntilBlocked(observer, { operation: exiting })).not.toHaveLength(0);
+        };
+        const releaseAck = async () => {
+          ack.release();
+          expect(await env.waitUntilBlocked(actor, { operation: stopping })).not.toHaveLength(0);
+        };
+        if (order === "exit_first") {
+          await startExit();
+          await releaseAck();
+        } else {
+          await releaseAck();
+          await startExit();
+        }
+        await env.waitUntilBlockedBy([actor, observer], holder);
+        await holder.query("COMMIT");
+        await exiting;
+        await stopping;
+        expect(wire.types()).toEqual(["StopAgent"]);
+        expect(await f.read()).toMatchObject({
+          state: "pending",
+          result: { invalidation: { stopAccepted: true, stopListingId: listing.id } },
+        });
+        expect(await f.retry()).toMatchObject({ claimed: 1, completed: 1 });
+        expect(wire.types()).toEqual(["StopAgent", "RemoveWorktree", "PurgeAgentSession"]);
+        expect((await f.read()).state).toBe("succeeded");
+      } finally {
+        await holder.query("ROLLBACK");
+        ack.release();
+        await drained;
+        await Promise.allSettled([exiting]);
+      }
+    },
+  );
+
+  it.each(["before RemoveWorktree", "before settlement"] as const)(
+    "requires a fresh StopAgent when a snapshot commits %s",
+    async (when) => {
+      const f = await fixture();
+      const reached = barrier();
+      const proceed = barrier();
+      let gated = false;
+      const gate = async () => {
+        if (gated) return;
+        gated = true;
+        reached.release();
+        await proceed.wait;
+      };
+      const wire = transport({
+        before: async ([, command]) => {
+          if (when === "before RemoveWorktree" && command.type === "RemoveWorktree") await gate();
+        },
+        after: async ([, command]) => {
+          if (when === "before settlement" && command.type === "PurgeAgentSession") await gate();
+        },
+      });
+      const stopping = f.sweep();
+      const drained = Promise.allSettled([stopping]);
+      try {
+        await reach(reached.wait, stopping);
+        expect(await f.read()).toMatchObject({
+          state: "leased",
+          result: { invalidation: { stopAccepted: true, stopListingId: null } },
+        });
+        expect(await f.snapshot()).toMatchObject({ accepted: true });
+        const listing = await f.listing();
+        proceed.release();
+        await stopping;
+        expect(wire.types()).toEqual(
+          when === "before RemoveWorktree"
+            ? ["StopAgent"]
+            : ["StopAgent", "RemoveWorktree", "PurgeAgentSession"],
+        );
+        expect((await f.read()).state).toBe("pending");
+        expect(await f.owner()).toMatchObject({
+          worktreePath: f.path,
+          sessionId: "retained-session",
+        });
+        await verifyFreshStop(f, wire, listing.id);
+        if (when === "before settlement") {
+          expect(wire.sent[4]).toEqual(wire.sent[1]);
+          expect(wire.sent[5]).toEqual(wire.sent[2]);
+        }
+      } finally {
+        proceed.release();
+        await drained;
+      }
+    },
+  );
+
+  it("does not stamp an ACK after a newer connection commits its snapshot", async () => {
+    const f = await fixture();
+    const dispatched = barrier();
+    const ack = barrier();
+    const wire = transport({
+      after: async ([, command]) => {
+        if (command.type === "StopAgent" && wire.sent.length === 1) {
+          dispatched.release();
+          await ack.wait;
+        }
+      },
+    });
+    const stopping = f.sweep();
+    const drained = Promise.allSettled([stopping]);
+    const snapshotCommit = gateBeforeCommit(observer);
+    let snapshot: ReturnType<typeof f.snapshot> | undefined;
+    try {
+      await reach(dispatched.wait, stopping);
+      const next = sessionAuthority(f.runtimeId, crypto.randomUUID(), 2);
+      await holder.db.transaction(async (tx) => {
+        await lockRuntimeAuthorityGates(tx, [f.runtimeId], "update");
+        await tx
+          .update(runtimes)
+          .set({
+            activeConnectionId: next.connectionId,
+            activeConnectionSeq: next.activeConnectionSeq,
+          })
+          .where(eq(runtimes.id, f.runtimeId));
+      });
+      snapshot = f.snapshot(snapshotCommit.db, next);
+      void Promise.allSettled([snapshot]);
+      await reach(snapshotCommit.entered, snapshot);
+      expect(invalidationProgress(await f.read())?.stopAccepted).toBeUndefined();
+      snapshotCommit.release();
+      expect(await snapshot).toMatchObject({ accepted: true });
+      const listing = await f.listing();
+      ack.release();
+      await stopping;
+      expect(wire.types()).toEqual(["StopAgent"]);
+      expect((await f.read()).state).toBe("pending");
+      expect(invalidationProgress(await f.read())?.stopAccepted).toBeUndefined();
+      expect(invalidationProgress(await f.read())?.stopListingId).toBeUndefined();
+      runtimeConnection.markRuntimeReady(f.runtimeId, next.connectionId, next.activeConnectionSeq);
+      vi.mocked(runtimeConnection.authorityForRuntime).mockReturnValue(next);
+      await verifyFreshStop(f, wire, listing.id);
+    } finally {
+      snapshotCommit.release();
+      ack.release();
+      await Promise.allSettled([snapshot, drained]);
+    }
+  });
+
+  it.each(["snapshot_first", "backstop_first"] as const)(
+    "binds an unstamped ambiguous stop to journal evidence at the backstop lock, %s",
+    async (order) => {
+      const f = await fixture();
+      const wire = transport({
+        after: (args) => {
+          if (args[1].type === "StopAgent" && wire.sent.length === 1) loseStopAck(args);
+        },
+      });
+      expect(await f.sweep()).toMatchObject({ claimed: 1, ambiguous: 1 });
+      const { event: exit } = await f.legacyExit();
+      expect(invalidationProgress(await f.read())?.stopAccepted).toBeUndefined();
+      await holder.query("BEGIN");
+      await holder.query("SELECT id FROM tasks WHERE id = $1 FOR NO KEY UPDATE", [f.taskId]);
+      let recovering: ReturnType<typeof settleLostRuntimeCommands> | undefined;
+      let snapshot: ReturnType<typeof f.snapshot> | undefined;
+      const startBackstop = async () => {
+        recovering = settleLostRuntimeCommands(actor.db, { effectId: f.effect.id, limit: 1 });
+        void Promise.allSettled([recovering]);
+        expect(await env.waitUntilBlocked(actor, { operation: recovering })).not.toHaveLength(0);
+      };
+      const startSnapshot = async () => {
+        snapshot = f.snapshot();
+        void Promise.allSettled([snapshot]);
+        expect(await env.waitUntilBlocked(observer, { operation: snapshot })).not.toHaveLength(0);
+      };
+      try {
+        if (order === "snapshot_first") {
+          await startSnapshot();
+          await startBackstop();
+        } else {
+          await startBackstop();
+          await startSnapshot();
+        }
+        await env.waitUntilBlockedBy([actor, observer], holder);
+        expect((await f.read()).state).toBe("ambiguous");
+        await holder.query("COMMIT");
+        expect(await recovering).toBe(1);
+        expect(await snapshot).toMatchObject({ accepted: true });
+        const listing = await f.listing();
+        expect(listing.id > exit.id).toBe(true);
+        const row = await f.read();
+        expect(row.state).toBe("pending");
+        expect(invalidationProgress(row)?.stopAccepted).toBe(
+          order === "backstop_first" ? true : undefined,
+        );
+        expect(invalidationProgress(row)?.stopListingId).toBe(
+          order === "backstop_first" ? null : undefined,
+        );
+        await verifyFreshStop(f, wire, listing.id);
+      } finally {
+        await holder.query("ROLLBACK");
+        await Promise.allSettled([recovering, snapshot]);
+      }
+    },
+  );
+
+  it("rejects cleanup when a snapshot waited behind the StopAgent dispatch and lists the process", async () => {
+    const f = await fixture();
+    const dispatchGate = 7948271;
+    await holder.query(`CREATE FUNCTION hold_invalidation_send() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.id = '${f.effect.id}' AND NEW.attempt_state = 'dispatched'
+           AND OLD.attempt_state IS DISTINCT FROM NEW.attempt_state THEN
+          PERFORM pg_advisory_xact_lock(${dispatchGate});
+        END IF;
+        RETURN NEW;
+      END $$`);
+    await holder.query(`CREATE TRIGGER hold_invalidation_send BEFORE UPDATE ON task_effects
+      FOR EACH ROW EXECUTE FUNCTION hold_invalidation_send()`);
+    const ack = barrier();
+    const dispatched = barrier();
+    const wire = transport({
+      after: async ([, command]) => {
+        if (command.type === "StopAgent" && wire.sent.length === 1) {
+          dispatched.release();
+          await ack.wait;
+        }
+      },
+    });
+    let stopping: ReturnType<typeof f.sweep> | undefined;
+    let snapshot: ReturnType<typeof f.snapshot> | undefined;
+    try {
+      await holder.query("BEGIN");
+      await holder.query("SELECT pg_advisory_xact_lock($1)", [dispatchGate]);
+      stopping = f.sweep();
+      void Promise.allSettled([stopping]);
+      expect(await env.waitUntilBlocked(actor, { operation: stopping })).toContain(holder.pid);
+      snapshot = f.snapshot();
+      void Promise.allSettled([snapshot]);
+      expect(await env.waitUntilBlocked(observer, { operation: snapshot })).toContain(actor.pid);
+      expect(wire.types()).toEqual([]);
+      expect((await f.read()).dispatchedAt).toBeNull();
+      await holder.query("COMMIT");
+      await reach(dispatched.wait, stopping);
+      expect(await snapshot).toMatchObject({ accepted: true });
+      const listing = await f.listing();
+      expect(invalidationProgress(await f.read())?.dispatchedListingId).toBeNull();
+      ack.release();
+      await stopping;
+      expect(wire.types()).toEqual(["StopAgent"]);
+      expect((await f.read()).state).toBe("pending");
+      await verifyFreshStop(f, wire, listing.id);
+    } finally {
+      await holder.query("ROLLBACK");
+      ack.release();
+      await Promise.allSettled([snapshot, stopping]);
+      await holder.query("DROP TRIGGER hold_invalidation_send ON task_effects");
+      await holder.query("DROP FUNCTION hold_invalidation_send()");
+    }
+  });
 });
