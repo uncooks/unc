@@ -1412,7 +1412,7 @@ describe("due-work", () => {
           return [];
         })
         .mockResolvedValue([]);
-      register(gatedJob({ claim: claimJob, pollMs: watchdog * 2 }));
+      register(gatedJob({ claim: claimJob, pollMs: watchdog * 2 + 1000 }));
       const runner = startDueWorkRunner(db, { onError: vi.fn() });
       try {
         await vi.advanceTimersByTimeAsync(hold - 1);
