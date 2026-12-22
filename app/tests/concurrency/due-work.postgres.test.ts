@@ -1,12 +1,16 @@
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { eq, inArray, sql } from "drizzle-orm";
-import { runtimes } from "@/server/db/schema";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { appRelations, runtimes, tasks, userNotifications } from "@/server/db/schema";
 import {
+  DUE_WORK_CLAIM_WATCHDOG_MS,
   claimDueRows,
   completeDueRow,
   defineDueClaim,
   registerDueWorkJob,
+  releaseDueRow,
   runDueWorkJobBatch,
+  type DueWorkJob,
   startDueWorkRunner,
 } from "@/server/scheduler/due-work";
 import { runTasklessExpiry, type TasklessExpiryEntry } from "@/server/scheduler/taskless-expiry";
@@ -15,10 +19,26 @@ import {
   createPostgresTestEnv,
   describePostgres,
   instrumentPostgresPool,
+  pgErrorInfo,
   settleState,
   type PostgresSession,
   type PostgresTestEnv,
 } from "../helpers/postgres";
+import type { AppDb } from "@/server/db/client";
+import * as dueWorkModule from "@/server/scheduler/due-work";
+import {
+  createTaskNotificationConditionsJob,
+  registerSchedulerDueWorkJobs,
+} from "@/server/scheduler/due-work-jobs";
+import type { NotificationPushClaim } from "@/server/notifications/push-sender";
+import { must } from "../helpers/assert";
+import { scaffoldTask } from "../helpers/fixtures";
+import {
+  addNotificationSubscription,
+  makeNotificationDue,
+  notificationRow,
+  raiseTestNotification,
+} from "../helpers/notifications";
 import { NOW, at, safetyColumns, seedSchedulerRuntime } from "../helpers/scheduler-foundation";
 
 describePostgres("generic due work under PostgreSQL overlap", () => {
@@ -239,6 +259,8 @@ describePostgres("generic due work under PostgreSQL overlap", () => {
     const first = await env.session("runner-first");
     const second = await env.session("runner-second");
     const release = barrier();
+    const firstClaimed = barrier();
+    const returnFirstClaim = barrier();
     const claimedIds: string[] = [];
     const completions = vi.fn();
     const remove = registerDueWorkJob({
@@ -246,7 +268,14 @@ describePostgres("generic due work under PostgreSQL overlap", () => {
       name: "postgres-concurrent-runners",
       pollMs: 60_000,
       concurrency: 3,
-      claim: (db, options) => claimDueRows(db, { ...safetyColumns, ...options }),
+      claim: async (db, options) => {
+        const rows = await claimDueRows(db, { ...safetyColumns, ...options });
+        if (db === first.db) {
+          firstClaimed.release();
+          await returnFirstClaim.wait;
+        }
+        return rows;
+      },
       run: async (row) => {
         claimedIds.push(row.id);
         await release.wait;
@@ -265,9 +294,13 @@ describePostgres("generic due work under PostgreSQL overlap", () => {
       },
     });
     const runnerA = startDueWorkRunner(first.db, { now: () => NOW });
+    await firstClaimed.wait;
     const runnerB = startDueWorkRunner(second.db, { now: () => NOW });
     try {
-      await Promise.all([runnerA.poll(), runnerB.poll()]);
+      await runnerB.poll();
+      expect(claimedIds).toHaveLength(3);
+      returnFirstClaim.release();
+      await runnerA.poll();
       expect(claimedIds).toHaveLength(6);
       expect(new Set(claimedIds)).toEqual(new Set(ids));
       expect(completions).not.toHaveBeenCalled();
@@ -283,12 +316,279 @@ describePostgres("generic due work under PostgreSQL overlap", () => {
         true,
       );
     } finally {
+      returnFirstClaim.release();
       release.release();
       await Promise.all([runnerA.stop(), runnerB.stop()]);
       remove();
     }
     expect(completions).toHaveBeenCalledTimes(6);
     expect(completions.mock.calls.every((call) => call[1] === true)).toBe(true);
+  });
+
+  async function checkLateClaim<T>(
+    db: AppDb,
+    job: Omit<DueWorkJob<T>, "run" | "complete">,
+    whileClaimIsHeld: (items: T[]) => Promise<void>,
+    afterRelease: (items: T[], errors: Error[]) => Promise<void>,
+    limit = 1,
+  ) {
+    const committed = barrier();
+    const mayReturn = barrier();
+    const run = vi.fn<DueWorkJob<T>["run"]>().mockResolvedValue({ next: null });
+    const errors: Error[] = [];
+    let followUp = false;
+    let items: T[] = [];
+    const remove = registerDueWorkJob({
+      ...job,
+      pollMs: 120_000,
+      concurrency: limit,
+      claim: async (connection, options, signal) => {
+        if (items.length) {
+          followUp = true;
+          return [];
+        }
+        try {
+          items = await job.claim(connection, { ...options, limit }, signal);
+        } finally {
+          committed.release();
+        }
+        await mayReturn.wait;
+        return items;
+      },
+      run,
+      complete: vi.fn<DueWorkJob<T>["complete"]>().mockResolvedValue(undefined),
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const runner = startDueWorkRunner(db, {
+      now: () => NOW,
+      lateReleaseLockMs: 50,
+      onError: (_name, error) => errors.push(error),
+    });
+    try {
+      await committed.wait;
+      expect(items).toHaveLength(limit);
+      await vi.advanceTimersByTimeAsync(DUE_WORK_CLAIM_WATCHDOG_MS);
+      expect(errors).toEqual([expect.objectContaining({ name: "TickWatchdogExpiredError" })]);
+      await whileClaimIsHeld(items);
+      expect(await runDueWorkJobBatch(db, job.name, { now: NOW })).toMatchObject({ gated: true });
+      mayReturn.release();
+      // The refused batch schedules a follow-up only after the release phase retires.
+      await vi.waitFor(
+        () => {
+          expect(followUp).toBe(true);
+        },
+        { timeout: 5000 },
+      );
+      expect(run).not.toHaveBeenCalled();
+      await afterRelease(items, errors);
+    } finally {
+      mayReturn.release();
+      await runner.stop();
+      remove();
+      vi.useRealTimers();
+    }
+  }
+
+  it.each(["unchanged token", "replacement token"] as const)(
+    "fences a committed late claim release (%s)",
+    async (ownership) => {
+      const replaced = ownership === "replacement token";
+      const id = await fresh();
+      const worker = await env.session("late claim");
+      const replacement = await env.session("replacement claim");
+      const readRetry = () =>
+        env.readCommitted(
+          "SELECT safety_retry_attempts, safety_retry_not_before, safety_retry_last_error FROM runtimes WHERE id = $1",
+          [id],
+        );
+      await seed.db
+        .update(runtimes)
+        .set({
+          safetyRetryAttempts: 2,
+          safetyRetryLastError: "earlier failure",
+          safetyRetryNotBefore: at(-500),
+        })
+        .where(eq(runtimes.id, id));
+      const retryBefore = await readRetry();
+      let replacementState: Awaited<ReturnType<typeof read>> = [];
+      await checkLateClaim(
+        worker.db,
+        {
+          name: "postgres-late-safety-check",
+          pollMs: 120_000,
+          concurrency: 1,
+          planCases: () => [],
+          claim: (connection, options) =>
+            claimDueRows(connection, { ...safetyColumns, ...options }),
+          release: (row) => releaseDueRow(safetyColumns, row.id, row.claimToken, NOW),
+        },
+        async ([item]) => {
+          expect(item?.id).toBe(id);
+          expect((await read(id))[0]).toMatchObject({
+            safety_check_at: null,
+            claim_token: item?.claimToken,
+            claim_until: at(60_000),
+          });
+          if (replaced) {
+            expect(
+              await claimDueRows(replacement.db, { ...safetyColumns, limit: 1, now: at(60_001) }),
+            ).toEqual([]);
+            const [retry] = await env.readCommitted<{ safety_retry_not_before: Date }>(
+              "SELECT safety_retry_not_before FROM runtimes WHERE id = $1",
+              [id],
+            );
+            const [reclaimed] = await claimDueRows(replacement.db, {
+              ...safetyColumns,
+              limit: 1,
+              now: must(retry, "retry gate").safety_retry_not_before,
+            });
+            expect(reclaimed?.id).toBe(id);
+            expect(reclaimed?.claimToken).not.toBe(item?.claimToken);
+            replacementState = await read(id);
+          } else {
+            // The late release is still allowed after this lease expires.
+            await replacement.db
+              .update(runtimes)
+              .set({ claimUntil: at(-1) })
+              .where(eq(runtimes.id, id));
+          }
+        },
+        async () => {
+          if (replaced) {
+            expect(await read(id)).toEqual(replacementState);
+          } else {
+            expect(await read(id)).toEqual([
+              { safety_check_at: NOW, claim_token: null, claim_until: null },
+            ]);
+            expect(await readRetry()).toEqual(retryBefore);
+            expect(
+              (await claimDueRows(replacement.db, { ...safetyColumns, limit: 1, now: NOW }))[0]?.id,
+            ).toBe(id);
+          }
+        },
+      );
+    },
+  );
+
+  async function checkHeldReleases<T>(
+    db: AppDb,
+    job: DueWorkJob<T>,
+    table: typeof tasks | typeof userNotifications,
+    identify: (item: T) => { id: string; token: string | null },
+    readClaim: (
+      id: string,
+    ) => Promise<{ token: string | null; until: Date | null; attempts: number }>,
+    claimedAttempts: number,
+  ) {
+    const holder = await env.session(`${job.name} lock holder`);
+    await holder.query("BEGIN");
+    try {
+      await checkLateClaim(
+        db,
+        job,
+        async (items) => {
+          const claims = items.map(identify);
+          for (const { id, token } of claims) {
+            expect(token).not.toBeNull();
+            expect(await readClaim(id)).toMatchObject({ token, attempts: claimedAttempts });
+          }
+          await holder.db
+            .select({ id: table.id })
+            .from(table)
+            .where(
+              inArray(
+                table.id,
+                claims.slice(0, 4).map(({ id }) => id),
+              ),
+            )
+            .for("update");
+        },
+        async (items, errors) => {
+          const claims = items.map(identify);
+          const fifth = must(claims[4], "fifth claim");
+          expect(await readClaim(fifth.id)).toEqual({
+            token: null,
+            until: null,
+            attempts: claimedAttempts === 0 ? 0 : claimedAttempts - 1,
+          });
+          for (const { id, token } of claims.slice(0, 4)) {
+            expect(await readClaim(id)).toMatchObject({ token, attempts: claimedAttempts });
+          }
+          expect(errors.slice(1).map((error) => pgErrorInfo(error).code)).toEqual(
+            Array.from({ length: 4 }, () => "55P03"),
+          );
+        },
+        5,
+      );
+    } finally {
+      await holder.query("ROLLBACK");
+      await holder.end();
+    }
+  }
+
+  it("releases the fifth task condition claim while the four timed-out task rows stay locked", async () => {
+    const ids: string[] = [];
+    for (let n = 0; n < 5; n++) {
+      ids.push((await scaffoldTask(seed.db, { withWorker: false, taskStatus: "created" })).taskId);
+    }
+    await seed.db.update(tasks).set({ conditionCheckDueAt: null });
+    await seed.db.update(tasks).set({ conditionCheckDueAt: NOW }).where(inArray(tasks.id, ids));
+    const db = drizzle({ client: env.pool(5), relations: appRelations });
+    await checkHeldReleases(
+      db,
+      createTaskNotificationConditionsJob(db),
+      tasks,
+      ({ row }) => ({ id: row.id, token: row.conditionCheckClaimToken }),
+      async (id) =>
+        must(
+          (
+            await env.readCommitted<{
+              token: string | null;
+              until: Date | null;
+              attempts: number;
+            }>(
+              `SELECT condition_check_claim_token AS token, condition_check_claim_until AS until,
+                condition_check_retry_attempts AS attempts FROM tasks WHERE id = $1`,
+              [id],
+            )
+          )[0],
+          "task claim",
+        ),
+      0,
+    );
+    await seed.db.update(tasks).set({ conditionCheckDueAt: null }).where(inArray(tasks.id, ids));
+  });
+
+  it("releases the fifth web push claim while the four timed-out notification rows stay locked", async () => {
+    for (let n = 0; n < 5; n++) {
+      const f = await scaffoldTask(seed.db, { withWorker: false, taskStatus: "created" });
+      await addNotificationSubscription(seed.db, f.userId, `due-race-device-${String(n)}`);
+      const notification = await raiseTestNotification(seed.db, f);
+      await makeNotificationDue(seed.db, notification.id);
+    }
+    const db = drizzle({ client: env.pool(5), relations: appRelations });
+    const register = vi.spyOn(dueWorkModule, "registerDueWorkJob");
+    const dispose = registerSchedulerDueWorkJobs(db);
+    const job = must(
+      register.mock.calls.find(([entry]) => entry.name === "web-push")?.[0],
+      "push job",
+    );
+    register.mockRestore();
+    dispose();
+    await checkHeldReleases(
+      db,
+      job as DueWorkJob<NotificationPushClaim>,
+      userNotifications,
+      ({ id, token }) => ({ id, token }),
+      async (id) => {
+        const { pushClaimToken, pushClaimedUntil, pushAttempts } = await notificationRow(
+          seed.db,
+          id,
+        );
+        return { token: pushClaimToken, until: pushClaimedUntil, attempts: pushAttempts };
+      },
+      1,
+    );
   });
 
   it("recovers an expired NULL-due claim and makes the old completion a no-op", async () => {
