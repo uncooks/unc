@@ -1,3 +1,4 @@
+import { DOCUMENT_RATIONALE_MAX } from "@/server/engine/document-rationale-limit";
 import { TRPCError } from "@trpc/server";
 import { assertTrpcMarkdownDiagrams, commentBodyFields } from "@/server/trpc/markdown-diagrams";
 import { and, asc, count, desc, eq, inArray, isNotNull, lt, or, sql } from "drizzle-orm";
@@ -59,7 +60,6 @@ import { isMcpToolError } from "@/server/engine/delivery";
 import {
   createDocumentAsHuman,
   deleteDocumentAsHuman,
-  DOCUMENT_RATIONALE_MAX,
   documentUnpinnedSql,
   getExactDocumentRevision,
   loadDocumentAuthorityProjections,

@@ -1,3 +1,4 @@
+import { runtimePlanCases } from "./runtime-plan-cases";
 import type { Tx } from "@/server/task-state/tx";
 import {
   dispatchIdleProbeTurn,
@@ -1358,20 +1359,6 @@ function registerJob<T>(job: DueWorkJob<T> | DueWorkPassJob): () => void {
 
 export function registeredDueWorkJobs(): string[] {
   return [...jobs.keys()];
-}
-
-const runtimePlanCases: PlanCase[] = [];
-
-/**
- * Runtime-pass probes share the independent-job plan catalog.
- * @public
- */
-export function registerRuntimePlanCase(
-  key: string,
-  build: PlanCase["build"],
-  selectiveOn: PlanCase["selectiveOn"] = [],
-): void {
-  runtimePlanCases.push({ key, build, selectiveOn });
 }
 
 export function registeredDueWorkPlanCases(): PlanCase[] {

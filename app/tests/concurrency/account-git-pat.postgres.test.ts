@@ -1,3 +1,4 @@
+import { repositoryDeletionProcedures } from "../helpers/repository-procedures";
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { Pool, type PoolClient, type QueryConfig, type QueryResult } from "pg";
@@ -3842,10 +3843,9 @@ describePostgres("account Git PAT authority races", () => {
           settleTransportReceipt(tx, { ...attempt, verdict: "started" }),
         );
       await noWorkspace(a.taskId);
-      const { createRemoteAutomation } = await import("@/server/git/remote-automation");
       const remove = () =>
-        createRemoteAutomation(a.db)
-          .deletion.procedures.project.createCaller(callerContext(a.db, actorUserId))
+        repositoryDeletionProcedures(a.db)
+          .project.createCaller(callerContext(a.db, actorUserId))
           .deleteForAccount({ accountId, id: a.projectId });
       const uncertain = mode === "started";
       expect((await remove()).status).toBe(uncertain ? "deleting" : "deleted");

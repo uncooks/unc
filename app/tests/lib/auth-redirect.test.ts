@@ -1,3 +1,8 @@
+import {
+  readTaskEventCache,
+  rememberTaskEvents,
+  type TaskEventCacheEntry,
+} from "@/lib/task-event-cache";
 import { createTRPCClient, httpBatchLink, TRPCClientError } from "@trpc/client";
 import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
 import superjson from "superjson";
@@ -11,6 +16,7 @@ import {
   isUnauthorizedError,
   loginHref,
   onLivePolicyClose,
+  probeSessionLoss,
   reportAuthLoss,
   resetAuthRedirectForTests,
 } from "@/lib/auth-redirect";
@@ -212,6 +218,19 @@ describe("websocket policy close", () => {
     });
     expect(navigate).not.toHaveBeenCalled();
   });
+
+  it("can retry after a session probe throws before returning a promise", async () => {
+    const navigate = vi.fn();
+    armAuthRedirect(navigate);
+    getSession.mockImplementationOnce(() => {
+      throw new Error("session probe failed");
+    });
+    await expect(probeSessionLoss()).resolves.toBe(true);
+
+    getSession.mockResolvedValueOnce({ data: null, error: null });
+    await expect(probeSessionLoss()).resolves.toBe(false);
+    expect(navigate).toHaveBeenCalledOnce();
+  });
 });
 
 describe("tRPC auth loss through the real server formatter", () => {
@@ -272,13 +291,22 @@ describe("tRPC auth loss through the real server formatter", () => {
 });
 
 describe("sign-in completion", () => {
-  it("refreshes the shared session store after activating the organization", async () => {
+  it("clears the task event cache before activating the organization and refreshing the session", async () => {
     const order: string[] = [];
-    clearAllClientCache.mockImplementation(() => {
+    const taskId = "task-1";
+    const entry = {
+      events: [],
+      resumeAfter: null,
+      verbosity: "concise",
+    } satisfies TaskEventCacheEntry;
+    rememberTaskEvents(taskId, entry);
+    clearAllClientCache.mockImplementation(async () => {
+      await Promise.resolve();
+      expect(readTaskEventCache(taskId)).toBe(entry);
       order.push("cache");
-      return Promise.resolve();
     });
     ensureDefaultActiveOrganization.mockImplementation(() => {
+      expect(readTaskEventCache(taskId)).toBeUndefined();
       order.push("activate");
       return Promise.resolve();
     });
@@ -288,6 +316,7 @@ describe("sign-in completion", () => {
 
     await completeSignIn(new QueryClient(), "user-1");
 
+    expect(readTaskEventCache(taskId)).toBeUndefined();
     expect(order).toEqual(["cache", "activate", "$sessionSignal"]);
   });
 });

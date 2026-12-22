@@ -1,3 +1,7 @@
+import {
+  connectRemoteForgeAutomationInput,
+  disconnectRemoteForgeAutomationInput,
+} from "./automation-input";
 import { runtimeActorEligibleSql } from "@/server/runtime/ownership";
 import { runtimePresentation, type RuntimeChoice } from "@/lib/runtime-choice";
 import {
@@ -6,12 +10,10 @@ import {
 } from "@/server/engine/runtime-pinning";
 import { and, asc, eq, isNull, sql } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
-import { z } from "zod";
+import type { z } from "zod";
 import { randomUUID } from "node:crypto";
 import {
   sameForgeAutomationChoices,
-  forgeAutomationChoicesSchema,
-  storedForgeAutomationChoicesSchema,
   forgeAutomationSchema,
   type ForgeAutomation,
   type ForgeAutomationFieldErrors,
@@ -198,20 +200,6 @@ export async function forgeAutomationOptions(
 export interface ForgeAutomationRuntimeOptions {
   runtimes: RuntimeChoice[];
 }
-
-export const remoteForgeAutomationRefInput = z.strictObject({
-  accountId: z.string().min(1).max(1024),
-  projectId: z.string().min(1).max(1024),
-  remoteId: z.string().min(1).max(1024),
-});
-export const disconnectRemoteForgeAutomationInput = remoteForgeAutomationRefInput.extend({
-  expectedEpoch: z.string().min(1).max(1024),
-});
-export const connectRemoteForgeAutomationInput = disconnectRemoteForgeAutomationInput.extend({
-  ...forgeAutomationChoicesSchema.shape,
-  expectedAuthorityVersion: z.string().regex(/^[a-f0-9]{64}$/),
-  expectedChoices: storedForgeAutomationChoicesSchema.optional(),
-});
 
 export function remoteForgeAuthorityVersion(frozen: ForgeRemoteAuthority): string {
   return digest([frozen.anchor, frozen.config, frozen.activationEpoch]);

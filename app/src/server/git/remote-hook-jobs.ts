@@ -1,3 +1,4 @@
+import { freeOfInstalledPointer } from "./remote-hook-cleanup-sql";
 import { changedRemotes } from "@/server/integrations/change-events";
 import { boundWait, busy } from "./forge-recovery";
 import { hookEndpoint } from "./legacy-authority";
@@ -44,7 +45,6 @@ import {
   recoverHookAttempt,
   cancelRestoredRemoteHookCleanup,
   expireRemoteHookCleanup,
-  freeOfInstalledPointer,
   type RemoteHookCleanupWorker,
 } from "./remote-hook-cleanup";
 import { CoverageChangedError } from "./coverage-changed-error";

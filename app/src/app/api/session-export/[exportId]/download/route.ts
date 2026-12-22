@@ -1,7 +1,7 @@
 import { publicHttpResponse } from "@/server/public-error";
 import { Readable, addAbortSignal } from "node:stream";
 import { getAuth } from "@/server/auth/auth";
-import { gateSessionHttp } from "@/server/auth/access-gate";
+import { gateSessionHttp } from "@/server/auth/access-gate-http";
 import { getDb } from "@/server/db/client";
 import { ensureE2ePgliteBeforeDb } from "@/server/db/e2e-pglite";
 import { isValidExportId } from "@/server/engine/session-export";

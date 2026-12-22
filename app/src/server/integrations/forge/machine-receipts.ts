@@ -552,7 +552,7 @@ export async function revokeLinkedCi(
   tx: Tx,
   accountId: string,
   source: { host: string },
-  r: import("./request-fence").RequestProof,
+  r: import("./request-schema").RequestProof,
 ) {
   const identity = {
     accountId,

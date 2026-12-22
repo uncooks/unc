@@ -1,3 +1,4 @@
+import { PASSIVE_FETCH_OWNER } from "@/server/engine/repo-runtime-contract";
 import { z } from "zod";
 import { defineDispatchOwnerPolicy } from "@/server/runtime/dispatch-policy";
 import { eq } from "drizzle-orm";
@@ -18,11 +19,7 @@ import {
 } from "@/server/git/verified-repository-owner";
 import { EXECUTION_REPO_INVALIDATED } from "@/server/engine/agent-execution-repo";
 import { fetchRepoCommand } from "@/server/runtime/commands";
-import {
-  PASSIVE_FETCH_OWNER,
-  resolveRepoRuntimeTarget,
-  sendRepoRuntimeCommand,
-} from "@/server/engine/repo-runtime";
+import { resolveRepoRuntimeTarget, sendRepoRuntimeCommand } from "@/server/engine/repo-runtime";
 import { withRepoFetchThrottle } from "@/server/engine/repo-fetch-throttle";
 
 const FETCH_INTERVAL_MS = 55_000;

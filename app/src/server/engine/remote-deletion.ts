@@ -5,7 +5,7 @@ import type { AppDb } from "@/server/db/client";
 import { hardDeletionRequests as requests, projects } from "@/server/db/schema";
 import { lockRemoteCoverage, type RemoteRef } from "@/server/git/remote-connection";
 import {
-  cleanup,
+  remoteLifecycle,
   pendingRemoteDependencies,
   residualHookCustody,
 } from "@/server/git/remote-lifecycle";
@@ -151,13 +151,13 @@ export function createRemoteDeletion<Work, Proof>(
           })
         )
           return { settled: false, notBefore: null };
-        return cleanup.teardownForDeletion(db, input);
+        return remoteLifecycle().cleanup.teardownForDeletion(db, input);
       },
       async settledForDeletion(tx, ids) {
         if (target.kind === "project") await checkProject(tx, target);
         if (
           (await residualHookCustody(tx, ids)) ||
-          !(await cleanup.settledForDeletion(tx, ids)) ||
+          !(await remoteLifecycle().cleanup.settledForDeletion(tx, ids)) ||
           (await pendingRemoteDependencies(tx, target.accountId, ids, (tx, ref) =>
             owner.pending(tx, ref),
           )) ||

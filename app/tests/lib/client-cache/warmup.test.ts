@@ -23,7 +23,7 @@ import {
   UI_WIRE_CAPABILITY_PARAMS,
   type UiEventWire,
 } from "@/lib/ui-event-wire";
-import { hasTaskEventCache, rememberTaskEvents } from "@/hooks/use-task-ui-events";
+import { hasTaskEventCache, rememberTaskEvents } from "@/lib/task-event-cache";
 import {
   taskEntityFixture as entity,
   taskEntityPreset,

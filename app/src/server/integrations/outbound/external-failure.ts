@@ -225,11 +225,11 @@ export async function retryExternalOutboxFailures(tx: AppDbOrTx, row: OutboxRow)
       );
   }
 }
-export const admitExternalOutbox = async (
+export async function admitExternalOutbox(
   db: AppDbOrTx,
   row: OutboxRow,
   context: Parameters<NonNullable<ChannelOutboundSpec["externalAdmission"]>>[2],
-): Promise<ExternalAdmission | null> => {
+): Promise<ExternalAdmission | null> {
   const attempt = attemptFor(row);
   attempt.now = context.now;
   attempt.intent = context.intent;
@@ -240,7 +240,7 @@ export const admitExternalOutbox = async (
   const workKind = externalOutboxRetryOperation(operation);
   if (!workKind || !context.firstFailedAt) return null;
   return outboxOperationAdmission(db, row, workKind.slice(workKind.indexOf(":") + 1));
-};
+}
 /** Persist the shared clock/block before a fresh idempotency key can create runtime demand. */
 export async function admitExternalOutboxEnqueue<
   T extends OutboxRow & { externalObservation?: EnqueueObservation },

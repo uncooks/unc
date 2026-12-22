@@ -52,53 +52,15 @@ import { browserServerReachability } from "@/lib/server-reachability";
 import { clientCacheGeneration, isClientCacheGeneration } from "@/lib/client-cache/generation";
 import { registerSyncSource } from "@/lib/sync-status";
 import { handlePolicyClose } from "@/lib/auth-redirect";
+import { readTaskEventCache, rememberTaskEvents } from "@/lib/task-event-cache";
 
 // ---------------------------------------------------------------------------
-// Module-level per-task event cache (survives task switches within a session)
+// Task catch-up notifications
 // ---------------------------------------------------------------------------
-
-export interface TaskEventCacheEntry {
-  events: UiEventWire[];
-  /** Certified resume cursor R (see `TaskMetaRow.resumeAfter`); the resume
-   *  point only without IndexedDB, where this entry is the visit's history. */
-  resumeAfter: string | null;
-  /** The mode these events were received under. This cache bypasses IndexedDB
-   *  synchronously, so without it a toggle would restore the previous mode's
-   *  events straight past the journal check. */
-  verbosity: JournalVerbosity;
-}
 
 const catchUpListeners = new Set<(taskId: string, events: UiEventWire[]) => void>();
 export function mergeTaskCatchUpEvents(taskId: string, events: UiEventWire[]): void {
   for (const listener of catchUpListeners) listener(taskId, events);
-}
-
-/** LRU-ish cache: when full, evict the oldest inserted entry. */
-const taskEventCache = new Map<string, TaskEventCacheEntry>();
-const CACHE_MAX_TASKS = 10;
-
-/** Records `taskId`'s received events for a fast restore on the next mount. */
-export function rememberTaskEvents(taskId: string, entry: TaskEventCacheEntry): void {
-  if (taskEventCache.size >= CACHE_MAX_TASKS && !taskEventCache.has(taskId)) {
-    const firstKey = taskEventCache.keys().next().value;
-    if (firstKey !== undefined) taskEventCache.delete(firstKey);
-  }
-  taskEventCache.set(taskId, entry);
-}
-
-/** Drops every task's cached events. Call on auth transitions (sign-out,
- * sign-in, invite sign-up) alongside `clearAllClientCache()` — a different
- * user on the same machine must never see the previous user's in-memory
- * cached chat events. */
-export function resetTaskEventCache(): void {
-  taskEventCache.clear();
-}
-
-/** True when this tab holds `taskId`'s `/ws/ui` events in memory under
- *  `verbosity`. An entry from the other mode does not count: the hook treats
- *  it as a miss. */
-export function hasTaskEventCache(taskId: string, verbosity: JournalVerbosity): boolean {
-  return taskEventCache.get(taskId)?.verbosity === verbosity;
 }
 
 /** Callback for non-persisted PtyOutput messages (base64 raw bytes). */
@@ -348,7 +310,7 @@ export function useTaskUiEvents(
     const advanceResume = (next: string) => {
       if (!active) return;
       resumeRef.current = next;
-      const memo = taskEventCache.get(taskId);
+      const memo = readTaskEventCache(taskId);
       if (memo?.verbosity === verbosity) memo.resumeAfter = next;
     };
     const noteReceived = (id: string | null) => {
@@ -633,7 +595,7 @@ export function useTaskUiEvents(
     // Restore cached events for this task, or start fresh. A cache entry from
     // the other verbosity is a MISS, not a restore — its events are the wrong
     // shape and its cursor is a cursor into the wrong stream.
-    const memo = taskEventCache.get(taskId);
+    const memo = readTaskEventCache(taskId);
     const cached = memo?.verbosity === verbosity ? memo : undefined;
     queueMicrotask(() => {
       setEvents(cached?.events ?? []);

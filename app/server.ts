@@ -7,6 +7,7 @@ import "@/server/load-env";
 import "next/dist/server/node-environment-baseline";
 // Before any import below loads `pg`: tracing patches it on first require.
 import "@/server/tracing/boot";
+import { register } from "@/instrumentation";
 import http from "node:http";
 import { replicaTransport } from "@/server/replica";
 import { startRuntimeReplicas } from "@/server/replica/runtime-start";
@@ -129,7 +130,6 @@ async function warmUpDevRoutes(boundPort: number): Promise<void> {
 // first; `registerNode()` makes Next's later call a no-op (see src/instrumentation.ts).
 void (async () => {
   try {
-    const { register } = await import("@/instrumentation");
     await register();
     await replicaTransport().start();
     await app.prepare();

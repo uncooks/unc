@@ -13,7 +13,7 @@ import { exchangeAuthorization } from "@modelcontextprotocol/sdk/client/auth.js"
 import { NextResponse } from "next/server";
 import { and, eq, sql } from "drizzle-orm";
 import { getAuth } from "@/server/auth/auth";
-import { gateSessionHttp } from "@/server/auth/access-gate";
+import { gateSessionHttp } from "@/server/auth/access-gate-http";
 import { authExtensionAccessGate } from "@/server/auth/extensions";
 import { getDb } from "@/server/db/client";
 import {

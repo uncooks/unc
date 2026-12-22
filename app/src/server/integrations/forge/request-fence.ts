@@ -1,9 +1,9 @@
+import { requestSchema, type RequestFence } from "./request-schema";
 import { runtimeLeaseDeadlineSql, runtimeSessionLiveSql } from "@/server/runtime/connection-lease";
 import { PINNED_GITLAB_CI } from "@/server/runtime/protocol";
 import { isDeepStrictEqual } from "node:util";
 import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
 import { and, eq, sql, type SQL } from "drizzle-orm";
-import { z } from "zod";
 import {
   integrationInbox as inbox,
   integrationInboxDeliveries as work,
@@ -28,28 +28,6 @@ export function requestRuntimeReady(account: SQL, provider: SQL) {
     and ${runtimeSessionLiveSql({ alias: "poll_rt", now: sql`statement_timestamp()` })}
     and (${provider}<>'gitlab' or poll_rt.capabilities @> array[${required}]::text[]) order by poll_rt.account_id limit 1) is true`;
 }
-
-export const requestSchema = z.strictObject({
-  taskId: z.string(),
-  remoteId: z.string(),
-  projectId: z.string(),
-  repoId: z.string(),
-  sha: z.string().regex(/^[a-f0-9]{40}$/),
-  number: z.number().int().positive(),
-  requestId: z.string().min(1),
-  url: z.url(),
-  branch: z.string().min(1),
-  base: z.string().min(1),
-  artifactId: z.string().nullable(),
-  designationId: z.string().nullable(),
-});
-export type RequestProof = z.infer<typeof requestSchema>;
-export const requestFenceSchema = z.strictObject({
-  request: requestSchema,
-  deliveryId: z.uuid(),
-  token: z.string(),
-});
-export type RequestFence = z.infer<typeof requestFenceSchema>;
 
 export function requestsFor(owner: StructuralCiOwner, sha: string, base: string | null) {
   const { pin, taskId } = owner;

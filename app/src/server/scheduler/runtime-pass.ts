@@ -41,7 +41,7 @@ import { reconcileRuntimeEffectOwner } from "@/server/task-state/effects/routing
 import { probeBeforeRuntimeSlotWake } from "@/server/task-state/runtime-slot-wake";
 import { withSpan } from "@/server/tracing";
 import { sql, type SQL } from "drizzle-orm";
-import { registerRuntimePlanCase } from "./due-work";
+import { registerRuntimePlanCase } from "./runtime-plan-cases";
 import { runtimeAdmissionHooks, withSchedulerAdmission } from "./admission";
 import {
   probeRuntimeMaintenance,

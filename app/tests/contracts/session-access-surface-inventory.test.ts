@@ -174,7 +174,7 @@ const readers: Record<string, string[]> = {
   "src/app/not-found.tsx": ["getSessionCached"],
   "src/app/onboarding/page.tsx": ["useSession"],
   "src/lib/auth-redirect.ts": ["getSession"],
-  "src/server/auth/access-gate.ts": ["getSession"],
+  "src/server/auth/access-gate-http.ts": ["getSession"],
   "src/server/auth/auth.ts": ["getSessionFromCtx", "getSessionFromCtx", "getSessionFromCtx"],
   "src/server/auth/instance-admin-page.ts": ["getSessionCached"],
   "src/server/auth/session.ts": ["getSession", "readSessionSnapshot"],
@@ -204,7 +204,7 @@ const localReaderGuards: Record<string, string> = {
       .map((file) => [file, "gateSessionHttp"]),
   ),
   "src/server/engine/diff-snapshots/http.ts": "gateSessionHttp",
-  "src/server/auth/access-gate.ts": "gateSessionAccess",
+  "src/server/auth/access-gate-http.ts": "gateSessionAccess",
   "src/server/ui/connection.ts": "gateSessionAccess",
   "src/server/ui/user-connection.ts": "gateSessionAccess",
   "src/server/preview/viewer-connection.ts": "gateSessionAccess",
@@ -213,13 +213,14 @@ const localReaderGuards: Record<string, string> = {
 const guards: Record<string, string[]> = {
   ...Object.fromEntries(
     Object.entries(localReaderGuards)
-      .filter(([file]) => file !== "src/server/auth/access-gate.ts")
+      .filter(([file]) => file !== "src/server/auth/access-gate-http.ts")
       .map(([file, guard]) => [
         file,
         readers[file]?.filter((name) => name === "getSession").map(() => guard) ?? [],
       ]),
   ),
-  "src/server/auth/access-gate.ts": ["decideAccess", "gateSessionAccess", "gateSessionAccess"],
+  "src/server/auth/access-gate.ts": ["decideAccess"],
+  "src/server/auth/access-gate-http.ts": ["gateSessionAccess", "gateSessionAccess"],
   // Verified auth targets (including requests without a browser session)
   // delegate to the same access decision through allowAuthOperation.
   "src/server/auth/auth-operation.ts": ["decideAccess"],

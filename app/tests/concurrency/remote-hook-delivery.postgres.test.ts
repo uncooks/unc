@@ -1,3 +1,4 @@
+import { repositoryDeletionProcedures } from "../helpers/repository-procedures";
 import { hasRuntimeDueWork } from "@/server/runtime/idle";
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { directoryRouter } from "@/server/trpc/routers/directory";
@@ -2044,8 +2045,8 @@ describePostgres("remote webhook transport", () => {
       await detachHook("r" + id);
       await first.query("update integration_outbox set provider_dispatch_lease_until=null");
       const remove = () =>
-        createRemoteAutomation(first.db)
-          .deletion.procedures.project.createCaller(browserContext())
+        repositoryDeletionProcedures(first.db)
+          .project.createCaller(browserContext())
           .deleteForAccount({ accountId, id });
 
       if (mode === "takeover") {
@@ -2057,8 +2058,8 @@ describePostgres("remote webhook transport", () => {
         expect(await remove()).toEqual({ status: "deleting" });
         for (const remoteId of ["rb", "rc"]) await detachHook(remoteId);
         const take = () =>
-          createRemoteAutomation(first.db)
-            .deletion.procedures.account.createCaller(browserContext())
+          repositoryDeletionProcedures(first.db)
+            .account.createCaller(browserContext())
             .delete({ accountId });
         expect(await take()).toEqual({ status: "deleting" });
         await first.query(
@@ -2160,9 +2161,7 @@ describePostgres("remote webhook transport", () => {
       expect((await h.send(872, "create", h.c, undefined, "independent")).status).toBe(200);
       expect((await deliveries()).map((d) => d.createProjectId).sort()).toEqual(["b", "c"]);
       await detachHook("rb");
-      const remove = createRemoteAutomation(first.db).deletion.procedures.project.createCaller(
-        browserContext(),
-      );
+      const remove = repositoryDeletionProcedures(first.db).project.createCaller(browserContext());
       expect(await remove.deleteForAccount({ accountId, id: "b" })).toEqual({ status: "deleted" });
       await h.link();
       await processPending(second.db);
@@ -2220,7 +2219,7 @@ describePostgres("remote webhook transport", () => {
       );
       if (field === "destination") {
         await detachHook("ra");
-        const remove = createRemoteAutomation(first.db).deletion.procedures.project.createCaller(
+        const remove = repositoryDeletionProcedures(first.db).project.createCaller(
           browserContext(),
         );
         expect(await remove.deleteForAccount({ accountId, id: "a" })).toEqual({
@@ -2248,9 +2247,7 @@ describePostgres("remote webhook transport", () => {
       const reconcile = () =>
         first.query("select * from github_app_installation_reconciles order by installation_id");
       const demand = await reconcile();
-      const remove = createRemoteAutomation(first.db).deletion.procedures.project.createCaller(
-        browserContext(),
-      );
+      const remove = repositoryDeletionProcedures(first.db).project.createCaller(browserContext());
       expect(await remove.deleteForAccount({ accountId, id: "a" })).toEqual({
         status: "deleted",
       });
@@ -7215,9 +7212,9 @@ describePostgres("remote webhook transport", () => {
               "update integration_outbox set claim_expires_at=now()-interval '1 minute'",
             );
             expect(await remove()).toEqual({ status: "deleting" });
-            const caller = createRemoteAutomation(
-              first.db,
-            ).deletion.procedures.account.createCaller(browserContext());
+            const caller = repositoryDeletionProcedures(first.db).account.createCaller(
+              browserContext(),
+            );
             expect(await caller.delete({ accountId })).toMatchObject({ status: "deleting" });
           } finally {
             const busy = await env.session("reply recipient");
@@ -7370,7 +7367,7 @@ describePostgres("remote webhook transport", () => {
           markerResult = "found";
           const frames = operations.length;
           expect(await remove()).toEqual({ status: "deleting" });
-          const account = createRemoteAutomation(first.db).deletion.procedures.account.createCaller(
+          const account = repositoryDeletionProcedures(first.db).account.createCaller(
             browserContext(),
           );
           expect(await account.delete({ accountId })).toEqual({ status: "deleting" });
@@ -9852,11 +9849,9 @@ describePostgres("remote webhook transport", () => {
         })
         .where(eq(agents.id, host.coordinator.id))
         .returning();
-      const project = createRemoteAutomation(first.db).deletion.procedures.project.createCaller(
-        browserContext(),
-      );
+      const project = repositoryDeletionProcedures(first.db).project.createCaller(browserContext());
       const remove = () => project.deleteForAccount({ accountId, id });
-      const account = createRemoteAutomation(second.db).deletion.procedures.account.createCaller({
+      const account = repositoryDeletionProcedures(second.db).account.createCaller({
         ...browserContext(),
         db: second.db,
       });

@@ -1,3 +1,4 @@
+import { requestSchema, type RequestProof } from "./request-schema";
 import { isRuntimeAbsentError } from "@/server/git/runtime-required";
 import { effectiveDueAtSql } from "@/server/db/effective-due";
 import { isDeepStrictEqual } from "node:util";
@@ -57,13 +58,7 @@ import {
   pinnedSource,
 } from "./ci-pinned-owners";
 import { insertMachineWork, MACHINE_MODE, REQUEST_KEY } from "./machine-inbox";
-import {
-  assertRequest,
-  requestRuntimeReady,
-  requestSchema,
-  requestsFor,
-  type RequestProof,
-} from "./request-fence";
+import { assertRequest, requestRuntimeReady, requestsFor } from "./request-fence";
 
 // A selection can cross ranges before it runs. Recheck both clocks, including
 // at the write that retires a selected obsolete request without claiming it.

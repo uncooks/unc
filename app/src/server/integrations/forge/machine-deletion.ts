@@ -21,7 +21,7 @@ import {
   validQueue,
   machineGuard,
 } from "./machine-progress";
-import { requestSchema } from "./request-fence";
+import { requestSchema } from "./request-schema";
 import { tagEvidenceNeededSql, tagStages } from "./tag-stage";
 import { FORGE_STAGED_FACT_CONNECTION_KEY } from "./staged-fact-namespace";
 
