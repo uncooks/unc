@@ -259,6 +259,12 @@ ${importLine} ${MARKER}
 // oxlint-disable-next-line
 type Renderer = import("./renderer").Renderer;
 `,
+    "blanket-unrelated.ts": `
+// oxlint-disable-next-line
+console.log("An unrelated line");
+// oxlint-disable-next-line ${target} -- Load the renderer only when needed.
+${importLine}
+`,
     "blanket-client-loader.tsx": `
 "use client";
 ${helper}
@@ -306,12 +312,41 @@ ${exemptionAbove}
 // ${prefix}-disable-next-line
 ${importLine}
 `;
+    fixtures[`${prefix}-multiline-blanket.ts`] = `
+${exemptionAbove}
+/* ${prefix}-disable-next-line
+*/ ${importLine}
+`;
+    fixtures[`${prefix}-multiline-named.ts`] = `
+${exemptionAbove}
+/* ${prefix}-disable-next-line ${target} -- Load the renderer
+   only when needed. */
+${importLine}
+`;
+    const twoImports =
+      'export const load = () => Promise.all([import("./renderer"), import("./other")]);';
+    fixtures[`${prefix}-two-next-line.ts`] = `
+${exemptionAbove}
+// ${prefix}-disable-next-line ${target} -- Load the renderer only when needed.
+${twoImports}
+`;
+    fixtures[`${prefix}-two-same-line.ts`] = `
+${exemptionAbove}
+${twoImports} // ${prefix}-disable-line ${target} -- Load the renderer only when needed.
+`;
     fixtures[`${prefix}-exempt.ts`] = `
 // ${prefix}-disable-next-line ${target} -- Open the renderer only when needed.
 ${importLine}
 export const loadOther = () => import("./other"); // ${prefix}-disable-line ${target} -- Ditto.
 `;
   }
+
+  fixtures["loader-plus-exempt.tsx"] = `
+"use client";
+${helper}
+// oxlint-disable-next-line ${target} -- Boot the dev-only parser when requested.
+export const Component = lazyComponent(() => import("./component")); ${importLine}
+`;
 
   it("reports only unexempted runtime imports and invalid exemption directives", () => {
     const report = runOxlint([rule, exemptionRule], fixtures);

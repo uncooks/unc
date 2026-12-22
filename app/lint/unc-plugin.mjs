@@ -3343,22 +3343,35 @@ const dynamicImportExemption = {
     docs: { description: "Require a reason and line scope for dynamic import exemptions" },
   },
   create(context) {
-    const blanketNextLine = [];
+    const importsByLine = new Map();
     let isClientLoader;
     const report = (comment) =>
       context.report({
         loc: comment.loc,
         message:
           "Exempt an import with `// oxlint-disable-next-line unc/no-runtime-dynamic-import -- <reason>` " +
-          "or the equivalent same-line directive. Name the rule and give a non-empty reason.",
+          "or the equivalent same-line directive. Use a one-line comment with the rule name and a non-empty reason, one import per exemption.",
       });
 
     return {
       Program(program) {
+        isClientLoader = clientLoaderMatcher(context, program);
+      },
+      ImportExpression(node) {
+        if (isClientLoader(node)) return;
+        const line = node.loc.start.line;
+        importsByLine.set(line, (importsByLine.get(line) ?? 0) + 1);
+      },
+      "Program:exit"() {
         for (const comment of context.sourceCode.getAllComments()) {
           const directive = DIRECTIVE.exec(comment.value);
           if (!directive) continue;
           const [label, kind] = directive;
+          const nextLine = kind === "disable-next-line";
+          const { start, end } = comment.loc;
+          const multiline = start.line !== end.line;
+          const coveredLine = nextLine ? end.line + 1 : start.line;
+          const coveredImports = importsByLine.get(coveredLine) ?? 0;
           const body = comment.value.slice(label.length);
           // Oxlint can suppress a diagnostic even if the separator has no surrounding spaces.
           const separator = body.indexOf("--");
@@ -3370,21 +3383,19 @@ const dynamicImportExemption = {
               separator > 0 &&
               body.slice(separator - 1).startsWith(" -- ") &&
               body.slice(separator + 3).trim().length > 0;
-            const lineScoped =
-              kind === "disable-next-line" ||
-              (kind === "disable-line" && comment.loc.start.line === comment.loc.end.line);
-            if (!lineScoped || !hasReason) report(comment);
-          } else if (kind === "disable-next-line" && names.length === 0) {
-            // A blanket next-line disable does not suppress diagnostics on its own comment.
-            blanketNextLine.push(comment);
+            if (
+              multiline ||
+              (!nextLine && kind !== "disable-line") ||
+              !hasReason ||
+              coveredImports > 1
+            ) {
+              report(comment);
+            }
+          } else if (nextLine && names.length === 0) {
+            // For a multiline block, oxlint also suppresses imports after the closing */.
+            if (coveredImports > 0 || (multiline && importsByLine.has(end.line))) report(comment);
           }
         }
-        if (blanketNextLine.length > 0) isClientLoader = clientLoaderMatcher(context, program);
-      },
-      ImportExpression(node) {
-        if (blanketNextLine.length === 0 || isClientLoader(node)) return;
-        for (const comment of blanketNextLine) report(comment);
-        blanketNextLine.length = 0;
       },
     };
   },
