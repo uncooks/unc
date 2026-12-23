@@ -1129,7 +1129,7 @@ describe("durable backstop", () => {
     cursor: LostRuntimeCommandCursor,
   ) {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const completed = Promise.withResolvers<unknown>();
+    const completed = Promise.withResolvers<number | Error>();
     const watchdog = runWithTickWatchdog(
       { name: "lost command claim", deadlineMs: DUE_WORK_CLAIM_WATCHDOG_MS },
       async (signal) => {
@@ -1137,7 +1137,7 @@ describe("durable backstop", () => {
         void work.then(completed.resolve, completed.resolve);
         return work;
       },
-    ).catch((error: unknown) => error);
+    ).catch((error: Error) => error);
     try {
       const boundary = await Promise.race([
         reached.wait.then(() => "reached"),
