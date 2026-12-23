@@ -1006,17 +1006,9 @@ export async function lockStartPatCoverage(
 
   return async () => {
     const { rows: owners } = await proveStartPatLock(async () =>
-      tx.execute<{ project: TupleVersion; remote: TupleVersion }>(sql`
-        WITH start_pat_project_owner AS MATERIALIZED (
-          SELECT p.id,${tupleVersion("p")} AS version FROM projects p
-          WHERE p.account_id=${accountId} AND p.id=${projectId} FOR SHARE NOWAIT
-        ), start_pat_remote_owner AS MATERIALIZED (
-          SELECT ${tupleVersion("r")} AS version FROM project_git_remotes r
-          WHERE r.project_id=(SELECT id FROM start_pat_project_owner) AND r.account_id=${accountId}
-            AND r.id=${remoteId} FOR SHARE NOWAIT
-        )
-        SELECT (SELECT version FROM start_pat_project_owner) project, version remote
-        FROM start_pat_remote_owner`),
+      tx.execute<{ project: TupleVersion }>(sql`
+        SELECT ${tupleVersion("p")} AS project FROM projects p
+        WHERE p.account_id=${accountId} AND p.id=${projectId} FOR SHARE NOWAIT`),
     );
     const owner = owners[0];
     if (!owner) throw new StartPatBatchUnproved();
@@ -1036,7 +1028,6 @@ export async function lockStartPatCoverage(
       !isDeepStrictEqual(versions.secret, held.secret) ||
       !isDeepStrictEqual(versions.key, held.key) ||
       !isDeepStrictEqual(versions.project, owner.project) ||
-      !isDeepStrictEqual(versions.remote, owner.remote) ||
       (versions.mode === "selected_projects" && !isDeepStrictEqual(versions.grant, held.grant))
     )
       throw new StartPatBatchUnproved();
@@ -1063,6 +1054,47 @@ async function lockCredentialRows(tx: Tx, accountId: string) {
   await tx.execute(sql`SELECT id FROM account_keys WHERE account_id=${accountId} FOR SHARE NOWAIT`);
 }
 
+/**
+ * One statement for the credential owners a spawn needs. Each stage completes
+ * before the next acquires, including empty inventories. The held access gates
+ * or account UPDATE exclude inserts. This acquires owners only: spawn
+ * separately reads the current key and credential winner.
+ */
+async function lockSpawnCredentialRows(
+  tx: Tx,
+  accountId: string,
+  projectIds: readonly string[] | null,
+) {
+  const grants = projectIds
+    ? sql`SELECT p.id FROM locked_integrations i
+        CROSS JOIN jsonb_array_elements_text(${JSON.stringify(projectIds)}::jsonb) p(id)
+        CROSS JOIN LATERAL (${selectedGrantSql(sql`i.id`, sql`p.id`, true)}) g
+        WHERE i.access_mode='selected_projects'
+          AND (SELECT count(*) FROM locked_integrations) >= 0`
+    : sql`SELECT g.project_id FROM account_integration_projects g
+        JOIN locked_integrations i ON i.id=g.account_integration_id
+        WHERE (SELECT count(*) FROM locked_integrations) >= 0
+        FOR SHARE OF g NOWAIT`;
+  await tx.execute(sql`
+    WITH locked_integrations AS MATERIALIZED (
+      SELECT id,access_mode FROM account_integrations WHERE account_id=${accountId}
+        AND provider IN ('github_app','gitlab_bot','git_pat') ORDER BY id
+        ${projectIds ? sql`FOR KEY SHARE` : sql`FOR UPDATE`} NOWAIT
+    ), locked_grants AS MATERIALIZED (
+      ${grants}
+    ), locked_secrets AS MATERIALIZED (
+      SELECT id FROM secrets WHERE account_id=${accountId} AND scope='account'
+        AND name IN (${SECRET_NAMES.gitPatToken},${SECRET_NAMES.gitlabBotToken})
+        AND (SELECT count(*) FROM locked_grants) >= 0 FOR SHARE NOWAIT
+    ), locked_keys AS MATERIALIZED (
+      SELECT id FROM account_keys WHERE account_id=${accountId}
+        AND (SELECT count(*) FROM locked_secrets) >= 0 FOR SHARE NOWAIT
+    )
+    SELECT (SELECT count(*) FROM locked_integrations), (SELECT count(*) FROM locked_grants),
+      (SELECT count(*) FROM locked_secrets), (SELECT count(*) FROM locked_keys)
+  `);
+}
+
 // Definition writers lock the integration FOR UPDATE. Single Selected changes
 // take NO KEY UPDATE plus the exclusive project key, so revision comparisons
 // belong after owner waits, never in the cached lock proof.
@@ -1082,6 +1114,14 @@ export async function lockProjectCoverage(
   if (!options.deletionOwned) assertAccountNotDeleting(account);
   await options.sessionGate?.();
   if (hasRemoteCoverageHeld(tx, accountId)) return account;
+  if (!scope && options.batchSpawnCredentialLocks) {
+    const ids = [...new Set(projectIds)].sort();
+    await lockGitCoverageRead(tx, accountId, ids, { account: true });
+    await lockSpawnCredentialRows(tx, accountId, ids);
+    scopes.set(accountId, { account, projects: new Set(ids), revisions: new Map() });
+    projectCoverage.set(tx, scopes);
+    return account;
+  }
   if (!scope) {
     await lockGitCoverageRead(tx, accountId);
     await tx.execute(sql`SELECT id FROM account_integrations WHERE account_id=${accountId}
@@ -1156,30 +1196,7 @@ export async function lockRemoteCoverage(tx: Tx, accountId: string, options: Cov
   if (!options.deletionOwned) assertAccountNotDeleting(account);
   await options.sessionGate?.();
   if (options.batchSpawnCredentialLocks) {
-    // The account UPDATE lock excludes inserts into the integration/secret/key
-    // inventory; integration UPDATE excludes new grants. Each stage completes
-    // before acquiring the next, including empty inventories. This acquires
-    // owners only: spawn separately reads the current key and credential winner.
-    await tx.execute(sql`
-      WITH locked_integrations AS MATERIALIZED (
-        SELECT id FROM account_integrations WHERE account_id=${accountId}
-          AND provider IN ('github_app','gitlab_bot','git_pat') ORDER BY id FOR UPDATE NOWAIT
-      ), locked_grants AS MATERIALIZED (
-        SELECT g.project_id FROM account_integration_projects g
-        JOIN locked_integrations i ON i.id=g.account_integration_id
-        WHERE (SELECT count(*) FROM locked_integrations) >= 0
-        FOR SHARE OF g NOWAIT
-      ), locked_secrets AS MATERIALIZED (
-        SELECT id FROM secrets WHERE account_id=${accountId} AND scope='account'
-          AND name IN (${SECRET_NAMES.gitPatToken},${SECRET_NAMES.gitlabBotToken})
-          AND (SELECT count(*) FROM locked_grants) >= 0 FOR SHARE NOWAIT
-      ), locked_keys AS MATERIALIZED (
-        SELECT id FROM account_keys WHERE account_id=${accountId}
-          AND (SELECT count(*) FROM locked_secrets) >= 0 FOR SHARE NOWAIT
-      )
-      SELECT (SELECT count(*) FROM locked_integrations), (SELECT count(*) FROM locked_grants),
-        (SELECT count(*) FROM locked_secrets), (SELECT count(*) FROM locked_keys)
-    `);
+    await lockSpawnCredentialRows(tx, accountId, null);
   } else {
     await tx.execute(sql`SELECT id FROM account_integrations WHERE account_id=${accountId}
  AND provider IN ('github_app','gitlab_bot','git_pat') ORDER BY id FOR UPDATE NOWAIT`);
@@ -1193,12 +1210,23 @@ export async function lockRemoteCoverage(tx: Tx, accountId: string, options: Cov
   return account;
 }
 
-async function lockRemoteFenceProject(
+/**
+ * Every change to a remote's identity, state, default branch or automation holds
+ * its project row, so this lock fences a remote that is read afterwards.
+ */
+export async function lockRemoteFenceProject(
   tx: Tx,
-  accountId: string,
-  projectId: string,
-  mode: "read" | "attach",
+  { accountId, projectId }: Pick<RemoteAnchor, "accountId" | "projectId">,
+  mode: "read" | "attach" = "read",
+  options?: { useHeldNormalProject?: true },
 ) {
+  if (
+    projectId === null ||
+    (mode === "read" &&
+      options?.useHeldNormalProject &&
+      normalWorkProjectAccount(tx, projectId) === accountId)
+  )
+    return;
   // Match insertProjectRemote up front: a later SHARE → UPDATE upgrade can wait past expiry.
   const lock = mode === "attach" ? sql`FOR UPDATE` : sql`FOR SHARE`;
   await tx.execute(
@@ -1206,22 +1234,15 @@ async function lockRemoteFenceProject(
   );
 }
 
-/** Take owner locks before rechecking read or attachment authority. */
+/** Also exclude the writers that change only the remote row: hook state and the conflict marker. */
 export async function lockRemoteFenceTarget(
   tx: Tx,
-  { accountId, projectId, remoteId }: Pick<RemoteAnchor, "accountId" | "projectId" | "remoteId">,
+  target: Pick<RemoteAnchor, "accountId" | "projectId" | "remoteId">,
   mode: "read" | "attach" = "read",
   options?: { useHeldNormalProject?: true },
 ) {
-  if (
-    projectId !== null &&
-    !(
-      mode === "read" &&
-      options?.useHeldNormalProject &&
-      normalWorkProjectAccount(tx, projectId) === accountId
-    )
-  )
-    await lockRemoteFenceProject(tx, accountId, projectId, mode);
+  const { accountId, projectId, remoteId } = target;
+  await lockRemoteFenceProject(tx, target, mode, options);
   if (remoteId !== null)
     await tx.execute(
       sql`SELECT id FROM project_git_remotes WHERE account_id=${accountId} AND project_id=${projectId} AND id=${remoteId} FOR SHARE NOWAIT`,
@@ -1234,8 +1255,7 @@ export async function lockMemberPublicationRemote(
   target: { accountId: string; projectId: string; remoteId: string },
 ) {
   const { accountId, projectId, remoteId } = target;
-  if (normalWorkProjectAccount(tx, projectId) !== accountId)
-    await lockRemoteFenceProject(tx, accountId, projectId, "read");
+  await lockRemoteFenceProject(tx, target, "read", { useHeldNormalProject: true });
   const [remote] = await tx
     .select()
     .from(projectGitRemotes)
@@ -1262,9 +1282,11 @@ export async function finishRemoteFence(
     useHeldNormalProject?: true;
   },
 ) {
-  await lockRemoteFenceTarget(tx, anchor, mode, options);
   const expectedRecoveryVersion = options?.expectedRecoveryVersion;
-  if (expectedRecoveryVersion !== undefined) {
+  if (expectedRecoveryVersion === undefined) {
+    await lockRemoteFenceProject(tx, anchor, mode, options);
+  } else {
+    await lockRemoteFenceTarget(tx, anchor, mode, options);
     if (!anchor.projectId || !anchor.remoteId) throw new CoverageChangedError();
     const remote = await readProjectRemote(tx, {
       accountId: anchor.accountId,

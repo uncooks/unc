@@ -771,7 +771,14 @@ export interface IntegrationProvider {
   permissionWitness?(db: AppDb, occurrence: NormalizedOccurrence): Promise<JsonValue | null>;
   revalidatePermission?(
     tx: Tx,
-    input: { inbox: InboxOccurrence; projectId: string; userId: string; witness: JsonValue },
+    input: {
+      inbox: InboxOccurrence;
+      projectId: string;
+      userId: string;
+      witness: JsonValue;
+      /** Starting the created task: never lock a source row that inbound deliveries hold. */
+      starting?: boolean;
+    },
   ): Promise<AuthorityCheck>;
   deriveTriggerChannel?(inbox: InboxOccurrence): ChannelSpec | null;
   statusTarget?(inbox: InboxOccurrence): { messageId: string; addressed: boolean } | null;

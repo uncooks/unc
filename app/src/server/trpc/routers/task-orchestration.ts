@@ -70,6 +70,7 @@ import { acquireGoalChildEntry } from "@/server/engine/goal-child-entry";
 import { withReadConnection } from "@/server/db/read-connection";
 import { requestGoalPlanValidation } from "@/server/engine/goal-plan-validation";
 import { closeConversationAsMember } from "@/server/engine/conversation-close";
+import { LockContentionBusyError } from "@/server/db/lock-contention-busy";
 import { withTaskTerminalLeaseRetry } from "@/server/db/retry";
 import {
   prepareResultDocumentPublicationChoices,
@@ -5541,6 +5542,7 @@ export const taskOrchestrationRouter = router({
             goalStartWitness,
           });
         } catch (err) {
+          if (err instanceof LockContentionBusyError) throw err;
           if (
             err instanceof TRPCError &&
             (err.code === "FORBIDDEN" ||
@@ -5746,6 +5748,7 @@ export const taskOrchestrationRouter = router({
             });
             return result;
           } catch (err) {
+            if (err instanceof LockContentionBusyError) throw err;
             if (
               err instanceof TRPCError &&
               (err.code === "FORBIDDEN" ||

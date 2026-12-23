@@ -124,16 +124,17 @@ export async function checkFrozenForgeDestination(
   tx: Tx,
   evidence: ForgeRoutingEvidence,
   { projectId, subscriptionId }: { projectId: string; subscriptionId?: string },
-  lock = false,
+  lock: boolean | "project" = false,
 ): Promise<AuthorityCheck> {
   const destination = frozenForgeDestination(evidence, projectId);
   if (!destination) return { refused: "destination_access_revoked" };
   if (lock) {
     try {
-      await lockForgeRemoteTargets(tx, [
-        forgeRemoteRef(evidence.authority),
-        forgeRemoteRef(destination),
-      ]);
+      await lockForgeRemoteTargets(
+        tx,
+        [forgeRemoteRef(evidence.authority), forgeRemoteRef(destination)],
+        { projectOnly: lock === "project" },
+      );
     } catch (error) {
       if (!(error instanceof CoverageChangedError)) throw error;
       return { refused: "destination_access_revoked" };

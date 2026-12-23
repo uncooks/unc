@@ -601,6 +601,22 @@ describe("remote hook registration", () => {
       webhookId: "live",
       webhookBotDenied: null,
     });
+    // Until the retry delay has passed, a later delivery neither prepares nor sends an upgrade.
+    const prepare = vi.spyOn(dispatch, "prepare");
+    const sends = send.mock.calls.length;
+    const later = { ...delivery, deliveryId: "later" };
+    await registration.upgrade(db, later);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledTimes(sends);
+    await db
+      .update(projectWebhookRegistrations)
+      .set({ failedAt: sql`clock_timestamp() - interval '61 minutes'` })
+      .where(eq(projectWebhookRegistrations.purpose, "update"));
+    send.mockResolvedValueOnce(null);
+    await registration.upgrade(db, later);
+    expect(prepare).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledTimes(sends + 1);
+    expect(await installed(first)).toMatchObject({ webhookEventsVersion: WEBHOOK_EVENTS_VERSION });
     expect(
       send.mock.calls.every(([call]) => call.fence.credentialWitness.kind === "gitlab_bot"),
     ).toBe(true);

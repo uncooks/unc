@@ -534,10 +534,15 @@ describePostgres("lost runtime commands", () => {
     }
   }
 
-  it.each(["before markDispatched", "after markDispatched"] as const)(
-    "retries first-start lock contention %s without a terminal failure",
-    async (phase) => {
-      await withHarness(`first start contention ${phase}`, async (db, port, idle) => {
+  it.each([
+    ["runtimes", "before markDispatched"],
+    ["runtimes", "after markDispatched"],
+    ["accounts", "before markDispatched"],
+    ["accounts", "after markDispatched"],
+  ] as const)(
+    "retries first-start contention on %s %s without a terminal failure",
+    async (table, phase) => {
+      await withHarness(`first start contention ${table} ${phase}`, async (db, port, idle) => {
         const s = await seedFirstStart(db);
         const peer = await startProcess(port, db, s, {
           pinnedFirstStart: true,
@@ -563,12 +568,18 @@ describePostgres("lost runtime commands", () => {
         const holder = await env.session("contended first-start holder");
         const auditSession = await env.session("first-start audit");
         const audit = await installAgentErrorAudit(auditSession, s.taskId, s.coordinator.id);
-        const observed = await observeShortLockTimeout(worker.db.$client);
+        // Without a session limit, only the spawn's own cap can end its account wait.
+        const observed = await observeShortLockTimeout(
+          worker.db.$client,
+          table === "accounts" ? "0" : undefined,
+        );
         const baseline = await contentionAccounting(auditSession, spawn.id, s.coordinator.id);
         let holding = false;
         const hold = async () => {
           await holder.query("BEGIN");
-          await holder.query("SELECT id FROM runtimes WHERE id=$1 FOR UPDATE", [s.runtimeId]);
+          await holder.query(`SELECT id FROM ${table} WHERE id=$1 FOR UPDATE`, [
+            table === "runtimes" ? s.runtimeId : s.accountId,
+          ]);
           holding = true;
         };
         // Intercept only the committed mark, not its transaction or the actual send.
@@ -598,7 +609,7 @@ describePostgres("lost runtime commands", () => {
           sweep = runEffectSweep(dispatchedDb, { effectIds: [spawn.id] });
           const drained = Promise.allSettled([sweep]);
           if (phase === "before markDispatched") {
-            // Hold the runtime row after the branch check left the socket but before
+            // Hold the row after the branch check left the socket but before
             // the start can mark dispatch. This targets the start's lock,
             // rather than the independent provider dispatch fence.
             const probe = await waitFor(() =>
@@ -620,7 +631,7 @@ describePostgres("lost runtime commands", () => {
           await env.waitUntilBlocked(worker, { operation: sweep });
           expect(await sweep).toMatchObject({ claimed: 1, failed: 0, ambiguous: 0 });
           await drained;
-          expect(observed.timeouts().some((query) => query.sql.includes("runtimes"))).toBe(true);
+          expect(observed.timeouts().some((query) => query.sql.includes(table))).toBe(true);
           const pending = await effectRow(db, spawn.id);
           expect(pending).toMatchObject({
             state: "pending",

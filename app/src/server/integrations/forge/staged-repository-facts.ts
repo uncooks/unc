@@ -221,7 +221,14 @@ export async function stageForgeRepositoryFact(
   });
   const occurrenceId = rowKey(frozen.semanticKey);
   const payloadHash = contentHash(key);
-  if (reservation && payload.kind === "state") {
+  const machine = payload.kind === "state" ? reservation : undefined;
+  const terminalPipelineId =
+    machine && payload.kind === "state" && payload.ci?.terminal ? machine.pipelineId : undefined;
+  /** Join the row another copy of this fact stored, under its lock. Null when there is none. */
+  const joinExisting = async (
+    copy: NonNullable<typeof machine>,
+  ): Promise<"admitted" | "duplicate" | null> => {
+    const { phase } = copy;
     const [existing] = await tx
       .select()
       .from(inbox)
@@ -233,48 +240,44 @@ export async function stageForgeRepositoryFact(
         ),
       )
       .for("update", restarting() ? { noWait: true } : {});
-    const { phase } = reservation;
-    const terminalPipelineId = payload.ci?.terminal ? reservation.pipelineId : undefined;
-    if (existing) {
-      const first = frozenSchema.parse(existing.accessTarget.frozen);
-      const m = first.machine;
-      if (
-        existing.payloadHash !== payloadHash ||
-        !m ||
-        (phase === "consume" && !m.copies.includes(reservation.binding) && m.state !== "admitted")
-      )
-        throw Error("Unproved machine occurrence");
-      if (m.state === "admitted" || first.completion) return "duplicate";
-      if (m.gitlabMr && !isDeepStrictEqual(m.gitlabMr, reservation.gitlabMr))
-        throw Error("Signed MR evidence changed");
-      if (m.terminalPipelineId && m.terminalPipelineId !== terminalPipelineId)
-        throw Error("Signed pipeline changed");
-      m.terminalPipelineId = terminalPipelineId;
-      if (phase !== "reserve") {
-        m.state = "admitted";
-      } else {
-        m.state = "reserved";
-        if (!m.copies.includes(reservation.binding)) m.copies.push(reservation.binding);
-      }
-      await tx
-        .update(inbox)
-        .set({ accessTarget: { ...existing.accessTarget, frozen: first } })
-        .where(eq(inbox.id, existing.id));
-      return phase !== "reserve" ? "admitted" : "duplicate";
+    if (!existing) return null;
+    const first = frozenSchema.parse(existing.accessTarget.frozen);
+    const m = first.machine;
+    if (
+      existing.payloadHash !== payloadHash ||
+      !m ||
+      (phase === "consume" && !m.copies.includes(copy.binding) && m.state !== "admitted")
+    )
+      throw Error("Unproved machine occurrence");
+    if (m.state === "admitted" || first.completion) return "duplicate";
+    if (m.gitlabMr && !isDeepStrictEqual(m.gitlabMr, copy.gitlabMr))
+      throw Error("Signed MR evidence changed");
+    if (m.terminalPipelineId && m.terminalPipelineId !== terminalPipelineId)
+      throw Error("Signed pipeline changed");
+    m.terminalPipelineId = terminalPipelineId;
+    if (phase !== "reserve") {
+      m.state = "admitted";
+    } else {
+      m.state = "reserved";
+      if (!m.copies.includes(copy.binding)) m.copies.push(copy.binding);
     }
+    await tx
+      .update(inbox)
+      .set({ accessTarget: { ...existing.accessTarget, frozen: first } })
+      .where(eq(inbox.id, existing.id));
+    return phase !== "reserve" ? "admitted" : "duplicate";
+  };
+  if (machine && payload.kind === "state") {
+    const joined = await joinExisting(machine);
+    if (joined) return joined;
+    const { phase } = machine;
     if (phase === "consume") throw Error("Machine reservation missing");
     frozen.machine = {
       terminalPipelineId,
       state: phase === "admit" ? "admitted" : "reserved",
-      copies: phase === "admit" ? [] : [reservation.binding],
-      gitlabMr: reservation.gitlabMr,
-      recipients: await freezeRecipients(
-        tx,
-        target,
-        payload,
-        reservation.pipelineId,
-        reservation.gitlabMr,
-      ),
+      copies: phase === "admit" ? [] : [machine.binding],
+      gitlabMr: machine.gitlabMr,
+      recipients: await freezeRecipients(tx, target, payload, machine.pipelineId, machine.gitlabMr),
     };
   }
   const [inserted] = await tx
@@ -298,6 +301,9 @@ export async function stageForgeRepositoryFact(
     })
     .returning();
   if (inserted) return "admitted";
+  // A concurrent copy committed first. A machine fact still has to record this copy on it.
+  const joined = machine && (await joinExisting(machine));
+  if (joined) return joined;
   const [row] = await tx
     .select({ payloadHash: inbox.payloadHash })
     .from(inbox)

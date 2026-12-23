@@ -37,8 +37,8 @@ import { seedSlackIntegration, seedSlackTaskChannel } from "../helpers/slack";
 import { loadSlackBindingContext } from "@/server/integrations/slack/access";
 import { actionCredentials } from "../helpers/action-envelope";
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
-import { and, eq } from "drizzle-orm";
-import { describe, expect, it, vi, beforeEach } from "vitest";
+import { and, DrizzleQueryError, eq } from "drizzle-orm";
+import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
 import {
   accountIntegrations,
   agents,
@@ -76,6 +76,8 @@ import { GithubAppApiError } from "@/server/git/github-app/client";
 import { CommandAckLostError } from "@/server/runtime/command-errors";
 import * as branchCredentials from "@/server/git/e2e-branch-operations";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
+import { LOCK_TIMEOUT_POLICY_ATTEMPTS, useFakeContentionClock } from "../helpers/contention-clock";
+import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { commitSetupTaskEdit } from "@/server/task-state/setup-owner-mutation";
@@ -1562,12 +1564,67 @@ describe("first-start durable admission", () => {
   });
 });
 
+type StartProcedure = "startTask" | "spawnCoordinator";
+
+/** Prepare one browser start of the fixture's task through its public procedure. */
+async function browserStart(
+  db: Parameters<typeof scaffoldTask>[0],
+  { s, input }: Awaited<ReturnType<typeof fixture>>,
+  procedure: StartProcedure,
+) {
+  if (procedure === "startTask") {
+    await db
+      .update(agents)
+      .set({ lastLifecycleEventId: null })
+      .where(eq(agents.id, s.coordinator.id));
+    await db.delete(events).where(eq(events.lifecycleAgentId, s.coordinator.id));
+    await db.delete(agents).where(eq(agents.id, s.coordinator.id));
+  }
+  const now = new Date();
+  const caller = taskOrchestrationRouter.createCaller({
+    db,
+    session: {
+      session: {
+        id: "target-test",
+        userId: s.userId,
+        token: "target-test",
+        expiresAt: now,
+        createdAt: now,
+        updatedAt: now,
+        activeOrganizationId: s.accountId,
+      },
+      user: {
+        id: s.userId,
+        name: "test",
+        email: "test@test.local",
+        emailVerified: true,
+        image: null,
+        createdAt: now,
+        updatedAt: now,
+      },
+    },
+  });
+  const command = {
+    projectId: s.projectId,
+    taskId: s.taskId,
+    adapterType: "claude" as const,
+    model: "opus",
+    runtimeId: input.runtimeId,
+    ...(procedure === "startTask"
+      ? { expectedCardChangeSeq: input.task.cardChangeSeq ?? undefined }
+      : {}),
+    ...(await actionCredentials(db, s.taskId, "start_task")),
+  };
+  return () =>
+    procedure === "startTask" ? caller.startTask(command) : caller.spawnCoordinator(command);
+}
+
 it.each(["startTask", "spawnCoordinator"] as const)(
   "browser %s refuses a mismatched target before lifecycle writes",
   async (procedure) => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const { s, input } = await fixture(db);
+      const f = await fixture(db);
       await db
         .update(tasks)
         .set({
@@ -1585,54 +1642,10 @@ it.each(["startTask", "spawnCoordinator"] as const)(
           },
           codeTargetEpoch: 1,
         })
-        .where(eq(tasks.id, s.taskId));
-      if (procedure === "startTask") {
-        await db
-          .update(agents)
-          .set({ lastLifecycleEventId: null })
-          .where(eq(agents.id, s.coordinator.id));
-        await db.delete(events).where(eq(events.lifecycleAgentId, s.coordinator.id));
-        await db.delete(agents).where(eq(agents.id, s.coordinator.id));
-      }
-      const now = new Date();
-      const caller = taskOrchestrationRouter.createCaller({
-        db,
-        session: {
-          session: {
-            id: "target-test",
-            userId: s.userId,
-            token: "target-test",
-            expiresAt: now,
-            createdAt: now,
-            updatedAt: now,
-            activeOrganizationId: s.accountId,
-          },
-          user: {
-            id: s.userId,
-            name: "test",
-            email: "test@test.local",
-            emailVerified: true,
-            image: null,
-            createdAt: now,
-            updatedAt: now,
-          },
-        },
-      });
-      const command = {
-        projectId: s.projectId,
-        taskId: s.taskId,
-        adapterType: "claude" as const,
-        model: "opus",
-        runtimeId: input.runtimeId,
-        ...(procedure === "startTask"
-          ? { expectedCardChangeSeq: input.task.cardChangeSeq ?? undefined }
-          : {}),
-        ...(await actionCredentials(db, s.taskId, "start_task")),
-      };
+        .where(eq(tasks.id, f.s.taskId));
+      const start = await browserStart(db, f, procedure);
       const before = await db.select().from(events);
-      await expect(
-        procedure === "startTask" ? caller.startTask(command) : caller.spawnCoordinator(command),
-      ).rejects.toMatchObject({
+      await expect(start()).rejects.toMatchObject({
         code: "PRECONDITION_FAILED",
         message: "Task repository or base branch is unavailable",
       });
@@ -1645,6 +1658,102 @@ it.each(["startTask", "spawnCoordinator"] as const)(
     }
   },
 );
+
+const LEAKY_SQL = 'select "id" from "project_git_remotes" where "id" = $1 for share';
+
+/** The error shape production receives: a driver error wrapped with its statement and values. */
+function databaseError(code: string) {
+  return new DrizzleQueryError(
+    LEAKY_SQL,
+    ["private-value"],
+    Object.assign(new Error("driver failure"), { code }),
+  );
+}
+
+describe.each(["startTask", "spawnCoordinator"] as const)("browser %s errors", (procedure) => {
+  let db: Parameters<typeof scaffoldTask>[0];
+  let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
+  let clock: ReturnType<typeof useFakeContentionClock>;
+  let start: Awaited<ReturnType<typeof browserStart>>;
+  let startedNothing: () => Promise<void>;
+  const checkBranch = vi.mocked(checkPinnedFirstStartBranch);
+
+  beforeEach(async () => {
+    ({ db, pglite } = await createTestDatabase());
+    const f = await fixture(db);
+    await updateTaskPolicy(db, f.s.taskId, { baseBranch: "main", kind: "regular" });
+    start = await browserStart(db, f, procedure);
+    const before = await db.select().from(events);
+    startedNothing = async () => {
+      expect(await db.select().from(events)).toEqual(before);
+      expect(await db.select().from(taskEffects)).toEqual([]);
+      expect(await db.select().from(pendingAgentInputs)).toEqual([]);
+      expect(respawnAgent).not.toHaveBeenCalled();
+    };
+    clock = useFakeContentionClock();
+  });
+
+  afterEach(async () => {
+    clock.restore();
+    vi.restoreAllMocks();
+    await destroyTestDatabase(pglite);
+  });
+
+  it("asks to try again when the branch check stays busy", async () => {
+    checkBranch.mockImplementation(() =>
+      Promise.reject(new UnsentDispatchContentionError("branch signing rule", "55P03")),
+    );
+    await expect(start()).rejects.toMatchObject({ code: "CONFLICT", message: "busy, try again" });
+    expect(checkBranch).toHaveBeenCalledTimes(LOCK_TIMEOUT_POLICY_ATTEMPTS);
+    await startedNothing();
+
+    // The same browser command starts the task once the lock is free.
+    checkBranch.mockResolvedValue({ exists: true });
+    await start();
+    expect(await db.$count(taskEffects, eq(taskEffects.effectKind, "runtime_spawn"))).toBe(1);
+  });
+
+  it("retries a branch check that was busy once", async () => {
+    checkBranch.mockRejectedValueOnce(databaseError("55P03"));
+    await start();
+    expect(checkBranch).toHaveBeenCalledTimes(2);
+    expect(await db.$count(taskEffects, eq(taskEffects.effectKind, "runtime_spawn"))).toBe(1);
+  });
+
+  it("asks to try again when admission stays busy", async () => {
+    const transaction = vi.spyOn(db, "transaction");
+    checkBranch.mockImplementation(() => {
+      transaction.mockImplementation(() => Promise.reject(databaseError("55P03")));
+      return Promise.resolve({ exists: true });
+    });
+    await expect(start()).rejects.toMatchObject({ code: "CONFLICT", message: "busy, try again" });
+    transaction.mockRestore();
+    await startedNothing();
+  });
+
+  it("hides the statement of any other database error", async () => {
+    checkBranch.mockRejectedValue(databaseError("42P01"));
+    const refused = await start().then(
+      () => null,
+      (error: Error) => error,
+    );
+    expect(refused).toMatchObject({
+      code: "PRECONDITION_FAILED",
+      message: "Repository branch could not be checked",
+    });
+    expect(checkBranch).toHaveBeenCalledOnce();
+    await startedNothing();
+  });
+
+  it("still names a missing branch", async () => {
+    checkBranch.mockResolvedValue({ exists: false });
+    await expect(start()).rejects.toMatchObject({
+      code: "PRECONDITION_FAILED",
+      message: 'Branch "main" does not exist',
+    });
+    await startedNothing();
+  });
+});
 
 type TestDb = Parameters<typeof scaffoldTask>[0];
 
