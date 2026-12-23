@@ -59,7 +59,8 @@ function runtimeResumeReservedSql(agent: SQL): SQL<boolean> {
         resume.successor_execution_generation=${agent}.execution_generation
         AND resume.successor_spawn_incarnation_id IS NOT DISTINCT FROM ${agent}.turn_incarnation_id
       ELSE resume.predecessor_execution_generation=${agent}.execution_generation
-        AND resume.predecessor_spawn_incarnation_id IS NOT DISTINCT FROM ${agent}.turn_incarnation_id END)`;
+        AND resume.predecessor_spawn_incarnation_id IS NOT DISTINCT FROM ${agent}.turn_incarnation_id END
+    OFFSET 0)`;
 }
 
 /** Retained exact stops carry physical ambiguity until authoritative stop settlement. */
@@ -71,27 +72,31 @@ function runtimePauseStopPendingSql(agent: SQL): SQL<boolean> {
       AND retained_stop.spawn_incarnation_id IS NOT NULL
       AND retained_stop.payload->'taskPause'->>'pauseEventId' IS NOT NULL
       AND (retained_stop.payload->'taskPause'->>'resumeOwnerId' IS NOT NULL
-        OR retained_stop.payload->'taskPause'->>'cancelledForkRootAttemptId' IS NOT NULL))`;
+        OR retained_stop.payload->'taskPause'->>'cancelledForkRootAttemptId' IS NOT NULL)
+    OFFSET 0)`;
 }
 
-/** State-independent physical occupancy, including unconfirmed predecessor processes. */
+/**
+ * State-independent physical occupancy, including unconfirmed predecessor processes.
+ * OFFSET 0 keeps each probe on its index; unfenced, each is also planned as a hashed subplan.
+ */
 export function runtimeCommittedAgentSql(agent: SQL, _now: Date | SQL): SQL<boolean> {
   return sql<boolean>`(${runtimeResumeReservedSql(agent)} OR ${runtimePauseStopPendingSql(agent)} OR ${agent}.pid IS NOT NULL OR ${agent}.process_unconfirmed_at IS NOT NULL
     OR ${runtimeForkSourceReservedSql(sql`${agent}.id`)}
     OR EXISTS (SELECT 1 FROM fork_spawn_attempts committed_fork WHERE committed_fork.agent_id=${agent}.id
       AND committed_fork.task_id=${agent}.task_id AND committed_fork.runtime_id=${agent}.runtime_id
       AND committed_fork.generation=${agent}.execution_generation AND committed_fork.incarnation=${agent}.turn_incarnation_id
-      AND committed_fork.state='dispatching')
+      AND committed_fork.state='dispatching' OFFSET 0)
     OR EXISTS (SELECT 1 FROM task_effects committed WHERE committed.agent_id = ${agent}.id::text
       AND committed.task_id = ${agent}.task_id AND committed.runtime_id = ${agent}.runtime_id
       AND committed.execution_generation = ${agent}.execution_generation
       AND committed.spawn_incarnation_id IS NOT DISTINCT FROM ${agent}.turn_incarnation_id
       AND committed.effect_kind IN ('runtime_spawn','runtime_wake')
       AND committed.state IN ('pending','leased','ambiguous')
-      AND (committed.dispatched_at IS NOT NULL OR committed.state = 'ambiguous'))
+      AND (committed.dispatched_at IS NOT NULL OR committed.state = 'ambiguous') OFFSET 0)
     OR (${agent}.state IN ('idle','working','dreaming') AND NOT EXISTS (
       SELECT 1 FROM task_effects unsent JOIN task_states unsent_state ON unsent_state.task_id=unsent.task_id
-      WHERE ${runtimeUnsentStartOwnerSql({ effect: sql`unsent`, agent, state: sql`unsent_state` })})))`;
+      WHERE ${runtimeUnsentStartOwnerSql({ effect: sql`unsent`, agent, state: sql`unsent_state` })} OFFSET 0)))`;
 }
 
 /**
