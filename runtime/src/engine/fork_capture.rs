@@ -78,7 +78,14 @@ impl ForkCapture {
 struct Store {
     root: PinnedRoot,
     repos: PinnedRoot,
-    _lock: std::fs::File,
+    lock: std::fs::File,
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        // A forked child can still hold this file description before exec.
+        let _ = FileExt::unlock(&self.lock);
+    }
 }
 
 impl Store {
@@ -97,12 +104,9 @@ impl Store {
             return Err(invalid());
         }
         lock.try_lock_exclusive()?;
-        root.child(Path::new("entries"), true)?;
-        Ok(Self {
-            root,
-            repos,
-            _lock: lock,
-        })
+        let store = Self { root, repos, lock };
+        store.root.child(Path::new("entries"), true)?;
+        Ok(store)
     }
 
     fn filename(id: uuid::Uuid) -> std::path::PathBuf {
@@ -581,6 +585,31 @@ async fn sweep(
 pub(super) mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn fork_capture_store_drop_unlocks_with_an_inherited_descriptor() {
+        let root = tempfile::tempdir().unwrap();
+        let pinned = PinnedRoot::admit(root.path(), false).unwrap();
+        let store = Store::open(pinned.clone()).unwrap();
+        // A duplicate shares the flock just like a child descriptor before exec.
+        let inherited = store.lock.try_clone().unwrap();
+        drop(store);
+
+        let _reopened = Store::open(pinned).expect("dropping the owner releases the flock");
+        drop(inherited);
+    }
+
+    #[test]
+    fn fork_capture_store_refuses_a_second_live_owner() {
+        let root = tempfile::tempdir().unwrap();
+        let pinned = PinnedRoot::admit(root.path(), false).unwrap();
+        let first = Store::open(pinned.clone()).unwrap();
+        assert!(matches!(
+            Store::open(pinned),
+            Err(RuntimeError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        drop(first);
+    }
 
     pub(crate) fn fixture_store(
         stores: &repo::RepoStore,
