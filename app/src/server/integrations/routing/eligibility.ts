@@ -181,9 +181,12 @@ export async function authorizeRoutingActor(
 export async function prepareRoutingWitness(
   db: AppDb,
   inbox: InboxOccurrence,
+  options: { starting?: boolean } = {},
 ): Promise<JsonValue | null> {
   const provider = getIntegrationProvider(inbox.provider);
+  // A start rechecks only write permission, so evidence for private channels would go unused.
   if (
+    !options.starting &&
     !inbox.actor.machine &&
     Object.values(provider.channelKinds ?? {}).some((kind) => kind.privateAccess)
   ) {
@@ -216,7 +219,7 @@ export async function prepareRoutingWitness(
     ...(inbox.explicitTarget ? { explicitTarget: inbox.explicitTarget } : {}),
     ...(inbox.attachments ? { attachments: inbox.attachments } : {}),
   };
-  return provider.permissionWitness(db, occurrence);
+  return provider.permissionWitness(db, occurrence, options);
 }
 
 /** Only the occurrence's authorized member, never a machine run-as or chooser, owns its prose. */

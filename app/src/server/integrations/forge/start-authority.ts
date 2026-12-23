@@ -62,7 +62,8 @@ function retainedEdit(inbox: InboxOccurrence, key: Start) {
 
 /**
  * The task owns the winner, including on manual Start with no scheduler demand.
- * `contention` retries the lock transaction; without it the caller repeats its own work.
+ * `contention` retries the lock transaction and the permission check; without it the
+ * caller repeats its own work.
  */
 export async function prepareForgeStart(
   db: AppDb,
@@ -71,18 +72,28 @@ export async function prepareForgeStart(
 ) {
   const key = task.integrationProvenance?.forgeStart;
   if (!key) return null;
-  const lock = () => db.transaction((tx) => lockForgeStart(tx, task.id, key));
-  const check = await (contention
-    ? withDbRetry(lock, { extraRetryableCodes: new Set(["55P03"]), ...contention })
-    : lock());
+  const settle = <T>(run: () => Promise<T>) =>
+    contention
+      ? withDbRetry(run, {
+          extraRetryableCodes: new Set(["55P03"]),
+          retryUnsentContention: true,
+          ...contention,
+        })
+      : run();
+  const check = await settle(() => db.transaction((tx) => lockForgeStart(tx, task.id, key)));
   if (!check?.(task)) throw new ForgeStartDenied();
   const source = await origin(db, key.deliveryId);
   if (!source || !remoteRoutingEvidence(source.inbox)) throw new ForgeStartDenied();
   const edit = retainedEdit(source.inbox, key);
-  const [witness, editWitness] = await Promise.all([
-    prepareRoutingWitness(db, source.inbox),
-    edit ? prepareRoutingWitness(db, edit) : null,
-  ]).catch((error: Error) => {
+  // The permission check only reads from the provider, so all of it can run again. Its lock
+  // waits are limited only when this function repeats it.
+  const options = { starting: contention !== undefined };
+  const [witness, editWitness] = await settle(() =>
+    Promise.all([
+      prepareRoutingWitness(db, source.inbox, options),
+      edit ? prepareRoutingWitness(db, edit, options) : null,
+    ]),
+  ).catch((error: Error) => {
     if (error instanceof RoutingRefusal) throw new ForgeStartDenied();
     throw error;
   });

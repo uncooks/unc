@@ -28,5 +28,5 @@ export interface ForgeRoutingClient {
 export type ForgeRoutingClientFactory = (
   db: AppDb,
   frozen: ForgeRoutingAuthority,
-  options?: { projectId?: string; signal?: AbortSignal },
+  options?: { projectId?: string; signal?: AbortSignal; startRead?: true },
 ) => Promise<ForgeRoutingClient>;

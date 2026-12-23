@@ -9707,10 +9707,11 @@ describePostgres("remote webhook transport", () => {
     });
 
     /** A task created from issue 65, with its scheduled start still queued. */
-    async function issueTask() {
+    async function issueTask(credential: "app" | "pat" = "app") {
       signingPermission = true;
       const row = await remote("a", "ra", "shared");
-      await installApp(["a"]);
+      if (credential === "app") await installApp(["a"]);
+      else await installPat(row);
       const execution = await offlineExecution();
       const binding = await activate(row, "comment.created", { runtimeId: execution.runtimeId });
       expect(
@@ -9865,6 +9866,93 @@ describePostgres("remote webhook transport", () => {
         expect(await startRoutedTask(first.db, task.id)).toBe("started");
         await flushBackgroundWork();
         expect(launches).toHaveLength(1);
+      },
+    );
+
+    it.each(["user", "scheduled"] as const)(
+      "%s start limits its wait for the account while it checks its author's permission",
+      async (ingress) => {
+        const { task, reload, starts } = await issueTask();
+        const eligibility = await import("@/server/integrations/routing/eligibility");
+        const prepare = eligibility.prepareRoutingWitness;
+        const checks = vi.spyOn(eligibility, "prepareRoutingWitness");
+        checks.mockImplementationOnce(async (...args) => {
+          await second.query("select id from accounts where id=$1 for update", [accountId]);
+          return prepare(...args);
+        });
+        const permissionReads = () =>
+          operations.filter(({ op }) => op.type === "getCollaboratorPermission").length;
+        const before = permissionReads();
+        await second.query("begin");
+        const trace = instrumentPostgresPool(first.db.$client);
+        trace.start();
+        try {
+          if (ingress === "user") {
+            // The account stays held until the start checks again by itself.
+            checks.mockImplementationOnce(async (...args) => {
+              expect(permissionReads()).toBe(before);
+              await second.query("rollback");
+              return prepare(...args);
+            });
+            await starts.user();
+          } else {
+            expect(await startRoutedTask(first.db, task.id)).toBe("waiting");
+            expect(permissionReads()).toBe(before);
+            expect(await reload()).toEqual({ phase: "setup", queued: true, effects: [] });
+            await second.query("rollback");
+            await starts.scheduled();
+          }
+          expect(trace.queries.filter(({ errorCode }) => errorCode === "55P03")).toHaveLength(1);
+        } finally {
+          trace.restore();
+          await second.query("rollback");
+        }
+        await flushBackgroundWork();
+        expect(permissionReads()).toBeGreaterThan(before);
+        expect(launches).toHaveLength(1);
+      },
+    );
+
+    it.each(["App", "PAT", "private issue", "closing"] as const)(
+      "limits every lock wait of a scheduled start before it commits: %s",
+      async (kind) => {
+        if (kind === "private issue") visibility = "private";
+        const { task, runtimeId: executionId } = await issueTask(kind === "PAT" ? "pat" : "app");
+        if (kind === "closing")
+          await first.db
+            .update(runtimes)
+            .set({ availableAdapters: [] })
+            .where(eq(runtimes.id, executionId));
+        const trace = instrumentPostgresPool(first.db.$client);
+        trace.start();
+        try {
+          expect(await startRoutedTask(first.db, task.id)).toBe(
+            kind === "closing" ? "failed" : "started",
+          );
+        } finally {
+          trace.restore();
+        }
+        const { queries } = trace;
+        const event = queries.find(({ sql }) => sql.startsWith('insert into "events"'));
+        const commit = queries.findIndex(
+          ({ kind, transaction }) => kind === "commit" && transaction === event?.transaction,
+        );
+        expect(commit).toBeGreaterThan(0);
+        const limited = new Set<number | null>();
+        const unlimited = queries.slice(0, commit).filter(({ sql, transaction }) => {
+          if (sql.includes("lock_timeout")) limited.add(transaction);
+          const waits =
+            /\bfor (update|no key update|share|key share)\b|^\s*(update|insert|delete)\b|pg_advisory_xact_lock/i;
+          return (
+            waits.test(sql) &&
+            !/nowait|skip locked/i.test(sql) &&
+            (transaction === null || !limited.has(transaction))
+          );
+        });
+        expect(unlimited.map(({ sql }) => sql)).toEqual([]);
+        // The check above means nothing unless the start did take locks under a limit.
+        expect(limited.size).toBeGreaterThan(kind === "closing" ? 1 : 2);
+        await flushBackgroundWork();
       },
     );
 

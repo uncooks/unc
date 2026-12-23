@@ -242,7 +242,9 @@ function provider(
         kind: "forge";
         branchIndependent?: true;
         confidentialChannel?: ConfidentialForgeChannel;
-        readOptions: Pick<ForgeOperationOptions, "deadlineAt" | "signal"> | undefined;
+        readOptions:
+          | (Pick<ForgeOperationOptions, "deadlineAt" | "signal"> & { startRead?: true })
+          | undefined;
       }
     | {
         kind: "ci";
@@ -414,6 +416,7 @@ export async function createRemoteProvider(
   options?: Pick<ForgeOperationOptions, "deadlineAt" | "signal"> & {
     branchIndependent?: true;
     confidentialChannel?: ConfidentialForgeChannel;
+    startRead?: true;
   },
 ): Promise<
   Pick<

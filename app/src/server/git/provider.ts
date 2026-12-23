@@ -198,6 +198,8 @@ interface DeadlineOptions {
   resultFeatures?: ("missing_commit" | "component_detail")[];
   /** Read-only reconciliation cannot borrow an effect lease for provider mutation. */
   readOnly?: boolean;
+  /** A task start repeats the read itself, so its dispatch gives up a busy lock after 2 s. */
+  startRead?: true;
   /** Historical links fall back to text instead of waiting for dispatch admission. */
   historicalRead?: HistoricalRead;
   /** Internal existing-journal lease; provenance is revalidated beside the actual socket. */
@@ -611,6 +613,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
                     ciRead: this.snapshot.ciRead,
                     confidentialChannel: this.snapshot.confidentialChannel,
                     restartRead: restarting() ? true : undefined,
+                    startRead: options.startRead,
                     ...(forgeCapability || startBranch
                       ? { forgeCommandDigest: remoteCommandDigest(command) }
                       : {}),
@@ -1931,6 +1934,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     deadlineAt: z.number(),
     nonWaiting: z.literal(true).optional(),
     restartRead: z.literal(true).optional(),
+    startRead: z.literal(true).optional(),
     forgeCommandDigest: z
       .string()
       .regex(/^[a-f0-9]{64}$/)
@@ -1957,6 +1961,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
       deadlineAt,
       nonWaiting,
       restartRead,
+      startRead,
       forgeCommandDigest,
     },
     dispatch,
@@ -2009,7 +2014,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
         withLockSite("remote provider dispatch", () =>
           withStartPatFence(db, anchor, staticStart, async (tx, staticPat) => {
             if (restartRead) await boundWait(tx);
-            else if (startBranch) await limitLockWaits(tx);
+            else if (startBranch || startRead) await limitLockWaits(tx);
             const scoped =
               !deletion && !setupActor && !historicalRead && anchor.remoteId
                 ? anchor.projectId
@@ -2209,7 +2214,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
       dispatch,
       historicalRead && credentialOp(op) === "provider_read" && !restartRead
         ? "nowait_read"
-        : historicalRead || restartRead || startBranch
+        : historicalRead || restartRead || startBranch || startRead
           ? true
           : nonWaiting,
     );
