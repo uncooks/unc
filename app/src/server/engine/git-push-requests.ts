@@ -3057,13 +3057,14 @@ export function gitPushDeadlineCandidatesQuery(
 
 export async function claimGitPushDeadlines(
   db: AppDb,
-  options: { limit: number; now?: Date; pushId?: string },
+  options: { limit: number; now?: Date; pushId?: string; signal?: AbortSignal },
 ): Promise<ClaimedGitPushDeadline[]> {
   if (idleClaimProbe(db)) {
     const candidate = gitPushDeadlineCandidatesQuery(db, { ...options, limit: 1 }, false);
     if (!(await readIdleCandidate(db, candidate, async () => (await candidate).length > 0)))
       return [];
   }
+  options.signal?.throwIfAborted();
   return db.transaction(async (tx) => {
     const rows = await gitPushDeadlineCandidatesQuery(tx, options);
     const claims: ClaimedGitPushDeadline[] = [];

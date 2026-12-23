@@ -225,13 +225,14 @@ export function notificationPushCandidatesQuery(
 /** Notification locks only. A committed lease survives process death. */
 export async function claimDueNotificationPushes(
   db: AppDb,
-  options: { limit?: number; now?: Date } = {},
+  options: { limit?: number; now?: Date; signal?: AbortSignal } = {},
 ): Promise<NotificationPushClaim[]> {
   if (
     idleClaimProbe(db) &&
     !(await notificationPushCandidatesQuery(db, options.now ?? dbNow(), 1, false)).length
   )
     return [];
+  options.signal?.throwIfAborted();
   return db.transaction(async (tx) => {
     const now = await dueWorkTime(tx, options.now);
     const rows = await notificationPushCandidatesQuery(tx, now, options.limit ?? 10);

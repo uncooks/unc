@@ -13,6 +13,8 @@ import {
   tasks,
 } from "@/server/db/schema";
 import { flushBackgroundWork } from "@/server/engine/background";
+import { runWithTickWatchdog, TickWatchdogExpiredError } from "@/server/lib/tick-watchdog";
+import { DUE_WORK_CLAIM_WATCHDOG_MS } from "@/server/scheduler/due-work";
 import { insertTaskEventRow } from "@/server/engine/events";
 import { resolveCoordinatorStartConfig } from "@/server/engine/coordinator-start-config";
 import {
@@ -49,13 +51,14 @@ import { ulid } from "ulid";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
+import { barrier } from "../helpers/postgres";
 import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { createTestRuntime, setRuntimeStateStream } from "../helpers/runtime-fixtures";
 import { TEST_STREAM_EPOCH, testSignalContext, testSignalId } from "../helpers/runtime-signal";
 
 const faults = vi.hoisted(() => ({
   failPendingInsert: false,
-  afterPendingInsert: undefined as (() => void) | undefined,
+  beforePendingInsert: undefined as (() => Promise<void>) | undefined,
 }));
 
 vi.mock("@/server/runtime/connection", { spy: true });
@@ -69,9 +72,9 @@ vi.mock("@/server/engine/pending-input-insert", async (original) => {
     ...actual,
     insertPendingAgentInput: vi
       .spyOn(actual, "insertPendingAgentInput")
-      .mockImplementation((...args: Parameters<typeof actual.insertPendingAgentInput>) => {
+      .mockImplementation(async (...args: Parameters<typeof actual.insertPendingAgentInput>) => {
         if (faults.failPendingInsert) throw new Error("injected pending input failure");
-        faults.afterPendingInsert?.();
+        if (faults.beforePendingInsert) await faults.beforePendingInsert();
         return insertPendingAgentInput(...args);
       }),
   };
@@ -93,7 +96,7 @@ beforeEach(async () => {
 
   ({ db, pglite } = await createTestDatabase());
   faults.failPendingInsert = false;
-  faults.afterPendingInsert = undefined;
+  faults.beforePendingInsert = undefined;
   vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
   vi.mocked(authorityForRuntime).mockImplementation((id) => sessionAuthority(id, `test:${id}`, 1));
 });
@@ -1201,22 +1204,41 @@ describe("durable backstop", () => {
       processAbsentInstanceId: INSTANCE_B,
     });
     const cursor: LostRuntimeCommandCursor = { afterId: null };
-    const controller = new AbortController();
-    faults.afterPendingInsert = () => {
-      controller.abort(new Error("stop after first command"));
+    const entered = barrier();
+    const hold = barrier();
+    const settled = barrier();
+    faults.beforePendingInsert = async () => {
+      entered.release();
+      await hold.wait;
     };
-    await expect(
-      settleLostRuntimeCommands(db, {
-        limit: 2,
-        cursor,
-        signal: controller.signal,
-      }),
-    ).rejects.toThrow("stop after first command");
-    expect(cursor.afterId).toBe(first.id);
-    expect((await effectRow(first.id)).state).toBe("dead");
-    expect((await effectRow(second.id)).state).toBe("ambiguous");
-    expect(await settleLostRuntimeCommands(db, { limit: 2, cursor })).toBe(1);
-    expect((await effectRow(second.id)).state).toBe("dead");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const pass = runWithTickWatchdog(
+      { name: "lost command claim", deadlineMs: DUE_WORK_CLAIM_WATCHDOG_MS },
+      async (signal) => {
+        try {
+          return await settleLostRuntimeCommands(db, { limit: 2, cursor, signal });
+        } finally {
+          settled.release();
+        }
+      },
+    ).catch((error: Error) => error);
+    try {
+      await entered.wait;
+      await vi.advanceTimersByTimeAsync(DUE_WORK_CLAIM_WATCHDOG_MS);
+      expect(await pass).toBeInstanceOf(TickWatchdogExpiredError);
+      hold.release();
+      await settled.wait;
+      expect((await effectRow(first.id)).state).toBe("dead");
+      expect((await effectRow(second.id)).state).toBe("ambiguous");
+      expect(cursor.afterId).toBe(first.id);
+      expect(await settleLostRuntimeCommands(db, { limit: 2, cursor })).toBe(1);
+      expect((await effectRow(second.id)).state).toBe("dead");
+    } finally {
+      hold.release();
+      await settled.wait;
+      faults.beforePendingInsert = undefined;
+      vi.useRealTimers();
+    }
   });
 
   it("the backstop cursor moves past a command that keeps failing", async () => {

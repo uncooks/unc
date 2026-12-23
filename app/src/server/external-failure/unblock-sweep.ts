@@ -53,12 +53,13 @@ export function createExternalFailureUnblockSweepJob(db: AppDb): DueWorkJob<Bloc
     name: "external-failure-unblock-sweep",
     pollMs: 1000,
     concurrency: 8,
-    claim: async (connection, options) => {
+    claim: async (connection, options, signal) => {
       if (
         idleClaimProbe(connection) &&
         !(await unblockCandidatesQuery(connection, options.now ?? dbNow(), 1, false)).length
       )
         return [];
+      signal?.throwIfAborted();
       return connection.transaction(async (tx) => {
         const now = await dueWorkTime(tx, options.now);
         const selected = await unblockCandidatesQuery(tx, now, Math.min(options.limit, 100));

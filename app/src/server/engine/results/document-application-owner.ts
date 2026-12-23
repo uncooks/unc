@@ -563,13 +563,15 @@ export function retainedDocumentApplicationCandidatesQuery(db: AppDb, now: Date,
 
 export async function sweepRetainedResultDocumentApplications(
   db: AppDb,
-  options: { limit?: number; now?: Date } = {},
+  options: { limit?: number; now?: Date; signal?: AbortSignal } = {},
 ): Promise<{ inspected: number; rearmed: number }> {
   const limit = options.limit ?? 100;
   if (!Number.isInteger(limit) || limit <= 0)
     throw new RangeError("expired effect sweep limit must be a positive integer");
   const now = await dueWorkTime(db, options.now);
+  options.signal?.throwIfAborted();
   const candidates = await retainedDocumentApplicationCandidatesQuery(db, now, limit);
+  options.signal?.throwIfAborted();
   const resultIds = new Map(candidates.map(({ effect, resultId }) => [effect.id, resultId]));
   const mutations = await settleEffectOwnerMutations(
     db,

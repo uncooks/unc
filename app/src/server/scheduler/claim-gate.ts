@@ -46,7 +46,6 @@ class LateReleaseQueue {
   private running = 0;
   private stalled = 0;
   private failedStarts = 0;
-  private lastJob?: string;
 
   constructor(private readonly db: AppDb) {}
 
@@ -88,14 +87,13 @@ class LateReleaseQueue {
 
   private pump(): void {
     while (this.running < LATE_RELEASE_CONCURRENCY && this.waiting.size) {
-      const names = [...this.waiting.keys()];
-      const name = names[(names.indexOf(this.lastJob ?? "") + 1) % names.length];
-      if (name === undefined) return;
-      const entries = this.waiting.get(name);
-      const entry = entries?.shift();
-      if (!entry || !entries) throw new Error("Missing queued late release");
-      if (!entries.length) this.waiting.delete(name);
-      this.lastJob = name;
+      const next = this.waiting.entries().next().value;
+      if (!next) return;
+      const [name, entries] = next;
+      const entry = entries.shift();
+      if (!entry) throw new Error("Missing queued late release");
+      this.waiting.delete(name);
+      if (entries.length) this.waiting.set(name, entries);
       this.running++;
       void releaseScope.runInAsyncScope(() => context.with(ROOT_CONTEXT, () => this.run(entry)));
     }

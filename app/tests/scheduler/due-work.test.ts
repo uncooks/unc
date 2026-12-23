@@ -1942,6 +1942,56 @@ describe("due-work", () => {
       }
     });
 
+    it("keeps the rotation position when a job's queue drains", async () => {
+      vi.useFakeTimers();
+      const tx = noOpReleaseTransaction();
+      const handle = proxyReleaseTransactions((work) => work(tx));
+      const slots = Array.from({ length: 4 }, () => barrier());
+      const next = barrier();
+      const order: string[] = [];
+      const occupying = delayedBatch(
+        handle,
+        "release-drained-occupying",
+        4,
+        (item) => must(slots[item], "occupied slot").wait,
+      );
+      const a = delayedBatch(handle, "release-drained-a", 3, () => {
+        order.push("a");
+        return next.wait;
+      });
+      const b = delayedBatch(handle, "release-drained-b", 1, () => {
+        order.push("b");
+        return next.wait;
+      });
+      const c = delayedBatch(handle, "release-drained-c", 1, () => {
+        order.push("c");
+        return next.wait;
+      });
+      try {
+        await vi.advanceTimersByTimeAsync(watchdog);
+        occupying.finish.release();
+        await vi.advanceTimersByTimeAsync(0);
+        for (const batch of [a, b, c]) {
+          batch.finish.release();
+          await vi.advanceTimersByTimeAsync(0);
+        }
+        slots[0]?.release();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(order).toEqual(["a"]);
+        slots[1]?.release();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(order).toEqual(["a", "b"]);
+        slots[2]?.release();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(order).toEqual(["a", "b", "c"]);
+      } finally {
+        for (const slot of slots) slot.release();
+        next.release();
+        for (const batch of [occupying, a, b, c]) batch.finish.release();
+        await vi.advanceTimersByTimeAsync(0);
+      }
+    });
+
     it("takes the next job in rotation and gives up waiting after the absolute phase deadline", async () => {
       vi.useFakeTimers();
       const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -1950,27 +2000,30 @@ describe("due-work", () => {
       const handle = proxyReleaseTransactions(starts);
       const slots = Array.from({ length: 4 }, () => barrier());
       const slow = barrier();
-      const a = delayedBatch(
+      const occupying = delayedBatch(
         handle,
-        "release-rotation-a",
-        5,
-        (item) => slots[item]?.wait ?? Promise.resolve(),
+        "release-rotation-occupying",
+        4,
+        (item) => must(slots[item], "occupied slot").wait,
       );
+      const a = delayedBatch(handle, "release-rotation-a", 2, () => Promise.resolve());
       const b = delayedBatch(handle, "release-rotation-b", 1, () => slow.wait);
       const c = delayedBatch(handle, "release-rotation-c", 1, () => Promise.resolve());
       try {
         await vi.advanceTimersByTimeAsync(watchdog);
-        a.finish.release();
+        occupying.finish.release();
         await vi.advanceTimersByTimeAsync(0);
-        b.finish.release();
-        c.finish.release();
+        for (const batch of [a, b, c]) {
+          batch.finish.release();
+          await vi.advanceTimersByTimeAsync(0);
+        }
         await vi.advanceTimersByTimeAsync(1000);
         slots[0]?.release();
         await vi.advanceTimersByTimeAsync(0);
-        expect(starts).toHaveBeenCalledTimes(5);
+        expect(starts).toHaveBeenCalledTimes(6);
         // Three stalled slots and one slow slot. The waiting phases must still end.
         await vi.advanceTimersByTimeAsync(LATE_RELEASE_PHASE_MS - 1000);
-        expect(starts).toHaveBeenCalledTimes(5);
+        expect(starts).toHaveBeenCalledTimes(6);
         expect(await runDueWorkJobBatch(handle, "release-rotation-c")).toEqual({
           claimed: 0,
           failed: 0,
@@ -1984,9 +2037,7 @@ describe("due-work", () => {
       } finally {
         for (const slot of slots) slot.release();
         slow.release();
-        a.finish.release();
-        b.finish.release();
-        c.finish.release();
+        for (const batch of [occupying, a, b, c]) batch.finish.release();
         await vi.advanceTimersByTimeAsync(0);
         log.mockRestore();
       }

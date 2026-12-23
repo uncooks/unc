@@ -1,4 +1,5 @@
 import { barrier } from "../helpers/postgres";
+import { TickWatchdogExpiredError } from "@/server/lib/tick-watchdog";
 import { createDecisionGroupJob } from "@/server/integrations/routing/decision-groups";
 import {
   DEFAULT_DECISION_GROUP_POLICY,
@@ -2194,6 +2195,81 @@ describe("integration mailbox and payload retention", () => {
       expect(await unopened()).toBe(mode === "abort" ? 0 : 1);
     },
   );
+
+  it("resumes exhausted mailbox work after a busy row outlives the claim watchdog", async () => {
+    const retryGaveUpAt = new Date();
+    await db.insert(taskInputMailbox).values(
+      Array.from({ length: 33 }, () => ({
+        taskId: s.taskId,
+        deliveryId: randomUUID(),
+        payload: "orphaned exhausted input",
+        sender: { userId: s.userId },
+        retryGaveUpAt,
+      })),
+    );
+    const unopened = () =>
+      db
+        .select({ id: taskInputMailbox.id })
+        .from(taskInputMailbox)
+        .where(isNull(taskInputMailbox.drainedAt))
+        .orderBy(asc(taskInputMailbox.sequence));
+    const [first] = await unopened();
+    const entered = barrier();
+    const hold = barrier();
+    const settled = barrier();
+    let firstTransaction = true;
+    const owner = new Proxy(db, {
+      get(target, key, receiver) {
+        if (key === "transaction")
+          return (...args: Parameters<TestDb["transaction"]>) => {
+            if (!firstTransaction) return target.transaction(...args);
+            firstTransaction = false;
+            return target.transaction(async (tx) => {
+              await args[0](tx);
+              entered.release();
+              await hold.wait;
+              // The first row remains eligible after this transaction rolls back.
+              throw Object.assign(new Error("first row busy"), { code: "55P03" });
+            });
+          };
+        return Reflect.get(target, key, receiver) as object;
+      },
+    });
+    const job = createIntegrationMailboxJob(owner);
+    const stop = routingScheduler.registerDueWorkJob({
+      ...job,
+      async claim(...args) {
+        try {
+          return await job.claim(...args);
+        } finally {
+          settled.release();
+        }
+      },
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const expired = routingScheduler
+      .runDueWorkJobBatch(owner, job.name)
+      .catch((error: Error) => error);
+    try {
+      await entered.wait;
+      await vi.advanceTimersByTimeAsync(routingScheduler.DUE_WORK_CLAIM_WATCHDOG_MS);
+      expect(await expired).toBeInstanceOf(TickWatchdogExpiredError);
+      hold.release();
+      await settled.wait;
+      expect(await unopened()).toHaveLength(33);
+      expect(await routingScheduler.runDueWorkJobBatch(owner, job.name)).toMatchObject({
+        claimed: 0,
+        errors: [],
+      });
+      // One full page starting at the second row, with the busy first row left for wraparound.
+      expect(await unopened()).toEqual([first]);
+    } finally {
+      hold.release();
+      await settled.wait;
+      stop();
+      vi.useRealTimers();
+    }
+  });
 
   it("requires a delivery authority for every mailbox entry", async () => {
     await expect(

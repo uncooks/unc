@@ -438,7 +438,7 @@ export function createStorageMaintenanceJob(db: AppDb) {
     ...job,
     planCases: () => [...job.planCases(), ...storageMaintenancePlanCases()],
     claim: async (...args: Parameters<typeof job.claim>) => {
-      await seedStorageMaintenance(db);
+      await seedStorageMaintenance(db, args[2]);
       return job.claim(...args);
     },
   };
@@ -474,7 +474,7 @@ export function createTelemetryHeartbeatJob(db: AppDb, options: TelemetryRunOpti
     ) => {
       if (!telemetryEnvState(options.env ?? currentTelemetryEnv()).enabled) return [];
       const now = options.now ?? claimOptions.now;
-      await seedTelemetryHeartbeat(db, now);
+      await seedTelemetryHeartbeat(db, now, signal);
       return job.claim(connection, { ...claimOptions, now }, signal);
     },
   };
@@ -508,7 +508,7 @@ export function createUncCloudCapabilitiesJob(
     ...job,
     claim: async (...args: Parameters<typeof job.claim>) => {
       if (!uncCloudCapabilitiesJobEnabled()) return [];
-      await seedUncCloudSync(db);
+      await seedUncCloudSync(db, args[2]);
       return job.claim(...args);
     },
   };
@@ -630,8 +630,10 @@ export function createMemoryGraphRefreshJob(db: AppDb, deps: MemoryGraphRefreshD
     claim: async (...args: Parameters<typeof job.claim>) => {
       const [connection, options, signal] = args;
       signal?.throwIfAborted();
-      await recoverMemoryGraphWork(connection, options.now);
+      await recoverMemoryGraphWork(connection, options.now, signal);
+      signal?.throwIfAborted();
       if (await claim.idleMiss(connection, options.now)) return [];
+      signal?.throwIfAborted();
 
       return connection.transaction(async (tx) => {
         const rows = await claimDueRows(tx, claim, {
@@ -990,12 +992,15 @@ export function registerSchedulerDueWorkJobs(
           name: "released-document-cleanup",
           pollMs: 60_000,
           concurrency: 1,
-          claim: async (connection) => {
+          claim: async (connection, _options, signal) => {
+            signal?.throwIfAborted();
             await connection.transaction(async (tx) => {
               await reapTaskRetentionProofRows(tx, { limit: RETENTION_PROOF_REAP_BATCH });
             });
+            signal?.throwIfAborted();
             await sweepExpiredTaskRetentionWitnesses(connection);
-            await sweepReleasedDocuments(connection);
+            signal?.throwIfAborted();
+            await sweepReleasedDocuments(connection, signal);
             return [];
           },
           run: () => Promise.resolve({ next: null }),
@@ -1179,10 +1184,10 @@ export function registerSchedulerDueWorkJobs(
       name: "socket-free-effects",
       pollMs: 1000,
       concurrency: 4,
-      claim: async (connection, options) =>
-        (await modules.effectClaims.claimEffects(connection, { ...options, lane: "db" })).map(
-          (effect) => ({ effect, now: options.now }),
-        ),
+      claim: async (connection, options, signal) =>
+        (
+          await modules.effectClaims.claimEffects(connection, { ...options, lane: "db", signal })
+        ).map((effect) => ({ effect, now: options.now })),
       release: ({ effect }) => [(tx) => modules.effectClaims.releaseUnsentEffectClaim(tx, effect)],
       run: async ({ effect, now }) => {
         await modules.effects.runSocketFreeEffects(db, { claimedEffects: [effect], now });
@@ -1203,8 +1208,8 @@ export function registerSchedulerDueWorkJobs(
       name: "closed-task-pending-input-orphans",
       pollMs: 60_000,
       concurrency: 1,
-      claim: async (connection) => {
-        await modules.inputOutbox.purgeClosedTaskPendingInputOrphans(connection);
+      claim: async (connection, _options, signal) => {
+        await modules.inputOutbox.purgeClosedTaskPendingInputOrphans(connection, { signal });
         return [];
       },
       run: () => Promise.resolve({ next: null }),
@@ -1224,8 +1229,8 @@ export function registerSchedulerDueWorkJobs(
       name: "recycle-wedged-cleanup-repair",
       pollMs: 60_000,
       concurrency: 1,
-      claim: async (connection) => {
-        await modules.recycleWedgedCleanups.repairRecycleWedgedCleanups(connection);
+      claim: async (connection, _options, signal) => {
+        await modules.recycleWedgedCleanups.repairRecycleWedgedCleanups(connection, { signal });
         return [];
       },
       run: () => Promise.resolve({ next: null }),
@@ -1382,7 +1387,9 @@ export function registerSchedulerDueWorkJobs(
         signal?.throwIfAborted();
         await modules.spawnRepair.reconcileStrandedSpawnFailedEffects(connection, {
           limit: options.limit,
+          signal,
         });
+        signal?.throwIfAborted();
         // Durable backstop for commands whose loss proof landed while the
         // snapshot postcommit or the dispatcher hook did not finish.
         await modules.lostRuntimeCommands.settleLostRuntimeCommandsBackstop(connection, signal);
@@ -1416,8 +1423,14 @@ export function registerSchedulerDueWorkJobs(
       name: "routed-task-auto-start",
       pollMs: 15_000,
       concurrency: 1,
-      claim: async (connection) => {
-        const batch = await startRoutedTaskBatch(connection, routedStartCursor, 100);
+      claim: async (connection, _options, signal) => {
+        const batch = await startRoutedTaskBatch(
+          connection,
+          routedStartCursor,
+          100,
+          undefined,
+          signal,
+        );
         routedStartCursor = batch.cursor;
         return [];
       },
@@ -1443,8 +1456,8 @@ export function registerSchedulerDueWorkJobs(
       name: "web-push",
       pollMs: 1000,
       concurrency: 10,
-      claim: async (connection, options) =>
-        modules.push.claimDueNotificationPushes(connection, options),
+      claim: async (connection, options, signal) =>
+        modules.push.claimDueNotificationPushes(connection, { ...options, signal }),
       release: (claim) => [(tx) => modules.push.releaseUnstartedNotificationPush(tx, claim)],
       run: async (claim) => {
         await modules.push.sendClaimedNotificationPush(db, claim, { now: claim.now });
@@ -1498,8 +1511,11 @@ export function registerSchedulerDueWorkJobs(
       name: "result-input-invalidation",
       pollMs: 1000,
       concurrency: 4,
-      claim: async (connection, options) =>
-        modules.invalidation.claimResultInputInvalidationIntents(connection, options),
+      claim: async (connection, options, signal) =>
+        modules.invalidation.claimResultInputInvalidationIntents(connection, {
+          ...options,
+          signal,
+        }),
       release: (row) => [
         (tx) => modules.invalidation.releaseUnstartedResultInputInvalidation(tx, row),
       ],
@@ -1534,8 +1550,8 @@ export function registerSchedulerDueWorkJobs(
       probeExplicitBatch: true,
       pollMs: 1000,
       concurrency: 4,
-      claim: async (connection, options) =>
-        modules.gitPush.claimGitPushDeadlines(connection, options),
+      claim: async (connection, options, signal) =>
+        modules.gitPush.claimGitPushDeadlines(connection, { ...options, signal }),
       release: (row) => [(tx) => modules.gitPush.releaseUnstartedGitPushDeadline(tx, row)],
       run: async (row) => {
         await modules.gitPush.runClaimedGitPushDeadline(db, row);

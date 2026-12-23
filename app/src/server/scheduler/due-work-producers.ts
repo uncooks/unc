@@ -740,9 +740,16 @@ export function recoverMemoryGraphWorkSql(): SQL {
 }
 
 /** Dirty rows include late commits with lower sequence versions. */
-export async function recoverMemoryGraphWork(db: AppDbOrTx, now?: Date): Promise<void> {
+export async function recoverMemoryGraphWork(
+  db: AppDbOrTx,
+  now?: Date,
+  signal?: AbortSignal,
+): Promise<void> {
   const projectsToArm = await db.execute<{ project_id: string }>(recoverMemoryGraphWorkSql());
-  for (const row of projectsToArm.rows) await armMemoryGraphWork(db, row.project_id, { now });
+  for (const row of projectsToArm.rows) {
+    signal?.throwIfAborted();
+    await armMemoryGraphWork(db, row.project_id, { now });
+  }
 }
 
 /** Durable repair marks the project corpus; ordinary writers record exact memory IDs. */

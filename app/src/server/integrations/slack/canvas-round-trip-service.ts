@@ -1149,10 +1149,12 @@ export async function releaseUnstartedCanvasPull(
 export async function claimEditableCanvasPulls(
   db: AppDb,
   options: { limit: number; now?: Date },
+  signal?: AbortSignal,
 ): Promise<ClaimedCanvasPull[]> {
   const at = options.now ?? new Date();
   if (idleClaimProbe(db) && !(await editableCanvasPullCandidatesQuery(db, at, 1, false)).length)
     return [];
+  signal?.throwIfAborted();
   const token = ulid();
   const rows = await db.transaction(async (tx) => {
     const candidates = await editableCanvasPullCandidatesQuery(tx, at, options.limit);

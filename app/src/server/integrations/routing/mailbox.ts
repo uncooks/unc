@@ -1277,6 +1277,7 @@ async function claimMailbox(
 ) {
   signal?.throwIfAborted();
   await reconcileExhaustedMailbox(db, lane, signal);
+  signal?.throwIfAborted();
   if (lane === "staged-forge") await armStagedMail(db, signal);
   signal?.throwIfAborted();
   if ("taskId" in source)

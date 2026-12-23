@@ -4421,13 +4421,17 @@ export function orphanedTaskDocumentCandidatesQuery(db: AppDb | Tx) {
  * retention deletes one, without a changelog. A document pinned again by the
  * time it is locked is kept for a later pass. Returns how many it deleted.
  */
-export async function sweepReleasedDocuments(db: AppDb): Promise<number> {
+export async function sweepReleasedDocuments(db: AppDb, signal?: AbortSignal): Promise<number> {
+  signal?.throwIfAborted();
+  const released = await releasedDocumentCandidatesQuery(db);
+  signal?.throwIfAborted();
   const candidates = [
-    ...(await releasedDocumentCandidatesQuery(db)).map((row) => ({ ...row, orphan: false })),
+    ...released.map((row) => ({ ...row, orphan: false })),
     ...(await orphanedTaskDocumentCandidatesQuery(db)).map((row) => ({ ...row, orphan: true })),
   ];
   const deleted: { id: string; projectId: string }[] = [];
   for (const candidate of candidates) {
+    if (signal?.aborted) break;
     const eligible = candidate.orphan
       ? orphanedTaskDocumentSql()
       : eq(documents.retentionState, "released");

@@ -59,13 +59,15 @@ export function recycleWedgedCleanupCandidatesQuery(db: AppDb, limit: number) {
  */
 export async function repairRecycleWedgedCleanups(
   db: AppDb,
-  options: { limit?: number } = {},
+  options: { limit?: number; signal?: AbortSignal } = {},
 ): Promise<number> {
   const limit = options.limit ?? 50;
   if (!Number.isInteger(limit) || limit <= 0) throw new RangeError("invalid cleanup repair limit");
+  options.signal?.throwIfAborted();
   const candidates = await recycleWedgedCleanupCandidatesQuery(db, limit);
   let rearmed = 0;
   for (const candidate of candidates) {
+    options.signal?.throwIfAborted();
     const agentId = Number(candidate.target);
     if (!Number.isSafeInteger(agentId)) continue;
     const repaired = await db.transaction(async (tx) => {

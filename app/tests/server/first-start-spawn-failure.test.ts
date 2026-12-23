@@ -21,6 +21,9 @@ import {
   tasks,
 } from "@/server/db/schema";
 import { flushBackgroundWork } from "@/server/engine/background";
+import { TickWatchdogExpiredError } from "@/server/lib/tick-watchdog";
+import { DUE_WORK_CLAIM_WATCHDOG_MS, runDueWorkJobBatch } from "@/server/scheduler/due-work";
+import { registerSchedulerDueWorkJobs } from "@/server/scheduler/due-work-jobs";
 import { spawnCoordinatorAndDeliverTask } from "@/server/engine/scheduled-dispatch";
 import * as remoteCredentials from "@/server/git/remote-credentials";
 import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
@@ -48,6 +51,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { installTestCodeTarget } from "../helpers/code-target";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
+import { barrier } from "../helpers/postgres";
 import {
   checkedSpyOn,
   acceptRuntimeCommand,
@@ -898,6 +902,63 @@ describe("durable routed first starts", () => {
       expect(await marker(s.taskId)).toBeNull();
     } finally {
       unavailable.mockRestore();
+    }
+  });
+  it("resumes routed starts after a task outlives the claim watchdog", async () => {
+    const first = await pendingRoute();
+    const second = await pendingRoute();
+    await db
+      .update(tasks)
+      .set({ autoStartRequestedAt: new Date(Date.now() - 40_000) })
+      .where(eq(tasks.id, first.taskId));
+    const config = await import("@/server/engine/coordinator-start-config");
+    const routed = await import("@/server/engine/routed-task-start");
+    const entered = barrier();
+    const hold = barrier();
+    const settled = barrier();
+    const resolveConfig = config.resolveCoordinatorStartConfig;
+    const resolve = vi
+      .spyOn(config, "resolveCoordinatorStartConfig")
+      .mockImplementationOnce(async (...args) => {
+        entered.release();
+        await hold.wait;
+        return resolveConfig(...args);
+      });
+    const startBatch = routed.startRoutedTaskBatch;
+    const batch = vi
+      .spyOn(routed, "startRoutedTaskBatch")
+      .mockImplementationOnce(async (...args) => {
+        try {
+          return await startBatch(...args);
+        } finally {
+          settled.release();
+        }
+      });
+    const stop = registerSchedulerDueWorkJobs(db);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const expired = runDueWorkJobBatch(db, "routed-task-auto-start").catch((error: Error) => error);
+    try {
+      await entered.wait;
+      await vi.advanceTimersByTimeAsync(DUE_WORK_CLAIM_WATCHDOG_MS);
+      expect(await expired).toBeInstanceOf(TickWatchdogExpiredError);
+      hold.release();
+      await settled.wait;
+      expect(await marker(first.taskId)).not.toBeNull();
+      expect(resolve.mock.calls.map(([, task]) => task.id)).toEqual([first.taskId]);
+      expect(await runDueWorkJobBatch(db, "routed-task-auto-start")).toMatchObject({
+        claimed: 0,
+        errors: [],
+      });
+      expect(resolve.mock.calls.map(([, task]) => task.id)).toEqual([first.taskId, second.taskId]);
+      expect(await marker(first.taskId)).not.toBeNull();
+      expect(await marker(second.taskId)).toBeNull();
+    } finally {
+      hold.release();
+      await settled.wait;
+      stop();
+      batch.mockRestore();
+      resolve.mockRestore();
+      vi.useRealTimers();
     }
   });
   it("retains disconnected demand and starts it through the wrapping sweep after reconnect", async () => {

@@ -61,8 +61,9 @@ export function setExportMaintenanceHook(hook: ExportMaintenanceHook | null): vo
  * millisecond-truncated transaction start, so a microsecond stamp from the
  * same millisecond would not be due for any replica.
  */
-export async function seedStorageMaintenance(db: AppDbOrTx): Promise<void> {
-  await resetChangedStorageFailures(db);
+export async function seedStorageMaintenance(db: AppDbOrTx, signal?: AbortSignal): Promise<void> {
+  await resetChangedStorageFailures(db, signal);
+  signal?.throwIfAborted();
   await db
     .insert(storageMaintenance)
     .values({ id: STORAGE_MAINTENANCE_ID, dueAt: dbNow() })

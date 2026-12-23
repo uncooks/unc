@@ -1351,6 +1351,7 @@ function createRoutingDeliveryJob(
               const [probe] = (
                 await root.execute<{ ready: boolean }>(stagedDeliveryCandidates(horizon))
               ).rows;
+              signal?.throwIfAborted();
               // Keep the free-key worklist independent of the delivery clocks.
               if (
                 probe?.ready === false &&
@@ -1369,8 +1370,11 @@ function createRoutingDeliveryJob(
             if (onPartialError) onPartialError(error);
             else console.error("[due-work] partial routing claim:", error);
           },
-          handleSettlements: (settle, hasLeases) => settleSuppressed(owner, hasLeases, settle),
+          handleSettlements: async (settle, hasLeases) => {
+            if (!signal?.aborted) await settleSuppressed(owner, hasLeases, settle);
+          },
         });
+        if (signal?.aborted) return claimed;
         // Expired-lease completion can exhaust the retry budget. Never make
         // committed leases wait for the sweep's separate watchdog or publication.
         await sweep(owner, claimed.length > 0, (root) =>
@@ -1380,7 +1384,7 @@ function createRoutingDeliveryJob(
               settleRoutingLaneExhaustion(
                 root,
                 lane,
-                deadline,
+                signal ? AbortSignal.any([signal, deadline]) : deadline,
                 EXHAUSTED_SWEEP_PAGE_SIZE,
                 emptyPage,
               ),
@@ -1608,20 +1612,36 @@ async function settleRoutingLaneExhaustion(
       !explicitBatchClaimProbe(db) &&
       !(await db.execute(exhaustedRoutingProbe(after))).rows.length)
   ) {
+    signal?.throwIfAborted();
     if (after) cursors.set(db, {});
     return;
   }
+  signal?.throwIfAborted();
   const candidates = await withoutJit(db, (tx) => exhaustedRoutingDeliveryCandidates(tx, page));
-  const last = candidates.at(-1);
-  if (candidates.length < pageSize || !last) {
-    if (after) cursors.set(db, {});
-  } else cursors.set(db, { after: { id: last.inspectedId, claimUntil: last.inspectedClaimUntil } });
+  signal?.throwIfAborted();
   const seen = new Set<string>();
-  for (const { inspectedId, row, retryGaveUpAtExact, lane: owner } of candidates) {
-    if (seen.has(inspectedId)) continue;
-    seen.add(inspectedId);
-    if (!row?.id || owner !== lane) continue;
-    await settleExhaustedRoutingDelivery(db, { row, retryGaveUpAtExact }, lane, { signal });
+  let last: ExhaustionCursor | undefined;
+  try {
+    for (const {
+      inspectedId,
+      inspectedClaimUntil,
+      row,
+      retryGaveUpAtExact,
+      lane: owner,
+    } of candidates) {
+      signal?.throwIfAborted();
+      last = { id: inspectedId, claimUntil: inspectedClaimUntil };
+      if (seen.has(inspectedId)) continue;
+      seen.add(inspectedId);
+      if (!row?.id || owner !== lane) continue;
+      await settleExhaustedRoutingDelivery(db, { row, retryGaveUpAtExact }, lane, { signal });
+    }
+    if (!signal?.aborted && candidates.length < pageSize) {
+      if (after) cursors.set(db, {});
+      last = undefined;
+    }
+  } finally {
+    if (last) cursors.set(db, { after: last });
   }
 }
 

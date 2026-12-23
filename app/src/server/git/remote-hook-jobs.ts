@@ -283,6 +283,7 @@ export async function consumeRemoteHookChanges(
       .limit(limit);
   const cursor = changeCursor.get(db) ?? 0;
   let page = await next(cursor);
+  signal?.throwIfAborted();
   if (!page.length && cursor) page = await next(0);
   let count = 0;
   // Scoped edits retry independently even when one account owns the entire page.
@@ -293,20 +294,30 @@ export async function consumeRemoteHookChanges(
     if (group) group.push(row);
     else groups.set(key, [row]);
   }
-  for (const group of groups.values()) {
-    signal?.throwIfAborted();
-    try {
-      count += await consumeAccountChanges(
-        db,
-        group.map((e) => e.id),
-      );
-    } catch (error) {
-      if (!busy(error)) throw error;
+  const attempted = new Set<number>();
+  try {
+    for (const group of groups.values()) {
+      signal?.throwIfAborted();
+      const ids = group.map((e) => e.id);
+      try {
+        count += await consumeAccountChanges(db, ids);
+      } catch (error) {
+        if (!busy(error)) throw error;
+      }
+      for (const id of ids) attempted.add(id);
     }
-    if (count >= limit) break;
+    return count;
+  } finally {
+    // Groups can interleave by ID. Advance only through the attempted prefix,
+    // including busy groups; wrapping will revisit any still unconsumed.
+    let last: number | undefined;
+    for (const row of page) {
+      if (!attempted.has(row.id)) break;
+      last = row.id;
+    }
+    if (last !== undefined) changeCursor.set(db, last);
+    else if (!page.length) changeCursor.set(db, 0);
   }
-  changeCursor.set(db, page.at(-1)?.id ?? 0);
-  return count;
 }
 
 async function consumeAccountChanges(db: AppDb, eventIds: number[]) {
@@ -405,6 +416,7 @@ export function createRemoteHookChangeConsumerJob(): DueWorkPassJob {
     ],
     async claim(db, { limit }, signal) {
       const [pending] = await pendingHookChangeQuery(db);
+      signal?.throwIfAborted();
       return { worked: !!pending && (await consumeRemoteHookChanges(db, limit, signal)) > 0 };
     },
   };
@@ -457,12 +469,13 @@ function remoteHookReconcileCandidates(limit: number, at: Date | SQL, lock = tru
   ORDER BY work.original_due, work.id LIMIT ${limit}`;
 }
 
-async function claimReconciles(db: AppDb, limit: number, now?: Date) {
+async function claimReconciles(db: AppDb, limit: number, now?: Date, signal?: AbortSignal) {
   if (
     idleClaimProbe(db) &&
     !(await db.execute(remoteHookReconcileCandidates(1, now ?? dbNow(), false))).rows.length
   )
     return [];
+  signal?.throwIfAborted();
   return db.transaction(async (tx) => {
     const at = await dueWorkTime(tx, now);
     const { rows } = await tx.execute<{ id: string; expired: boolean }>(
@@ -547,6 +560,7 @@ function remoteHookCleanupCandidates(
 export async function claimRemoteHookCleanups(
   db: AppDb,
   { limit, now, target }: { limit: number; now?: Date; target?: RemoteRef },
+  signal?: AbortSignal,
 ) {
   // An idle miss is read-only. A hit grants no authority; claim against fresh
   // eligibility under the row lock, including interrupted dispatch recovery.
@@ -555,6 +569,7 @@ export async function claimRemoteHookCleanups(
     !(await db.execute(remoteHookCleanupCandidates(1, now ?? dbNow(), target, false))).rows.length
   )
     return [];
+  signal?.throwIfAborted();
   return withoutJit(db, async (tx) => {
     const at = await dueWorkTime(tx, now);
     const { rows } = await tx.execute<{ id: string; interrupted: boolean; expired: boolean }>(
@@ -1079,7 +1094,7 @@ export function createRemoteHookReconcileJob(
         build: () => remoteHookReconcileCandidates(1, new Date(), false),
       },
     ],
-    claim: (connection, { limit, now }) => claimReconciles(connection, limit, now),
+    claim: (connection, { limit, now }, signal) => claimReconciles(connection, limit, now, signal),
     release: (item) => [(tx) => releaseUnstartedHookReconcile(tx, item)],
     run: (item) => runReconcile(db, item, dependencies.registration, dependencies.cleanup),
     complete: (item, outcome) => completeReconcile(db, item, outcome),

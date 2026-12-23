@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq, isNull } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import {
@@ -312,6 +312,53 @@ describe("remote hook jobs", () => {
       dueAt: null,
       retryGaveUpAt: aged,
     });
+  });
+
+  it("revisits a busy hook change group on wrap without skipping interleaved events", async () => {
+    const { db } = instance;
+    const event = {
+      accountId: owner.accountId,
+      integrationId: "removed",
+      provider: "github_app" as const,
+      lifecycleRevision: 2,
+    };
+    const [first, second, third] = await db
+      .insert(integrationChangeEvents)
+      .values([
+        { ...event, kind: "removed" },
+        { ...event, kind: "access_changed:v1:[]" },
+        { ...event, kind: "removed" },
+      ])
+      .returning({ id: integrationChangeEvents.id });
+    const pending = () =>
+      db
+        .select({ id: integrationChangeEvents.id })
+        .from(integrationChangeEvents)
+        .where(isNull(integrationChangeEvents.consumedAt))
+        .orderBy(asc(integrationChangeEvents.id));
+
+    const controller = new AbortController();
+    const tx = vi.spyOn(db, "transaction").mockImplementationOnce(() => {
+      controller.abort(new Error("stop between change groups"));
+      return Promise.reject(Object.assign(new Error("group busy"), { code: "55P03" }));
+    });
+    try {
+      await expect(consumeRemoteHookChanges(db, 3, controller.signal)).rejects.toThrow(
+        "stop between change groups",
+      );
+      expect(tx).toHaveBeenCalledTimes(1);
+      expect(await pending()).toEqual([first, second, third]);
+
+      // The unhandled scoped change is between two rows in the busy account group.
+      expect(await consumeRemoteHookChanges(db, 1)).toBe(1);
+      expect(await pending()).toEqual([first, third]);
+      expect(await consumeRemoteHookChanges(db, 1)).toBe(1);
+      expect(await pending()).toEqual([first]);
+      expect(await consumeRemoteHookChanges(db, 1)).toBe(1);
+      expect(await pending()).toEqual([]);
+    } finally {
+      tx.mockRestore();
+    }
   });
 
   it("isolates eligibility loss and default changes; a superseded claim cannot register", async () => {
