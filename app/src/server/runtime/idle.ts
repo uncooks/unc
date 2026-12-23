@@ -151,7 +151,7 @@ const QUOTED_OR_INDENT = /('[^']*'|"[^"]*")|\n[ \t]+/g;
 
 // Only drop indentation outside quotes from static poll fragments at compile time.
 // Keep newlines as token separators and leave shared builders and binds intact.
-// A fragment with an unpaired quote, a dollar sign or a comment is left whole.
+// A fragment with an unpaired quote, or an unquoted dollar sign or comment marker, is left whole.
 function compactPoll(query: SQL): SQL {
   return new SQL(
     query.queryChunks.map((part) => {
