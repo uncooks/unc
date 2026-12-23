@@ -325,11 +325,16 @@ export async function proveTaskRetentionComponent(
     SELECT retention_member.id AS holder, neighbor.id AS source, NULL::text AS attachment
     FROM members retention_member CROSS JOIN LATERAL (${legacyNeighbors}) neighbor
     UNION ALL
-    SELECT a.task_id, a.retention_source_task_id, a.id
-    FROM members retention_member JOIN task_attachments a ON a.retention_source_task_id = retention_member.id
-    WHERE a.account_id = ${input.accountId} AND ${active}
-      AND ${projectAccessSql(sql.raw("a.task_project_id"))}
-      AND ${projectAccessSql(sql.raw("a.source_project_id"))}
+    SELECT inbound.task_id, inbound.retention_source_task_id, inbound.id
+    FROM members retention_member CROSS JOIN LATERAL (
+      SELECT a.task_id, a.retention_source_task_id, a.id
+      FROM task_attachments a
+      WHERE a.retention_source_task_id = retention_member.id
+        AND a.account_id = ${input.accountId} AND ${active}
+        AND ${projectAccessSql(sql.raw("a.task_project_id"))}
+        AND ${projectAccessSql(sql.raw("a.source_project_id"))}
+      OFFSET 0
+    ) inbound
     UNION ALL
     -- A self edge is also a witness that this member exists in the account.
     SELECT id, id, NULL::text FROM members
