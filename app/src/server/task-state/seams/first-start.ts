@@ -9,7 +9,16 @@ import { hasFirstStartRecoverySuccessor } from "@/server/task-state/effects/firs
 import { firstStartProvisionEffectIdSchema } from "@/lib/task-state/first-start-provision";
 import { TRPCError } from "@trpc/server";
 import { runtimeTaskEligibleSql } from "@/server/runtime/ownership";
-import { withDbRetry, LOCK_TIMEOUT_CONTENTION_RETRY } from "@/server/db/retry";
+import { dbErrorLogText } from "@/server/db/error";
+import { LockContentionBusyError } from "@/server/db/lock-contention-busy";
+import {
+  retryWhileBusy,
+  withDbRetry,
+  LOCK_TIMEOUT_CONTENTION_RETRY,
+  SHARED_CONTENTION_RETRY,
+} from "@/server/db/retry";
+import { limitLockWaits } from "@/server/runtime/authority-gate";
+import { isLockContention } from "@/server/task-state/effects/lock-contention";
 import { promptSnapshotFingerprint } from "@/lib/agent-rules";
 import type { JsonValue } from "@/lib/json-value";
 import { hasManagerAuthority } from "@/lib/manager-authority";
@@ -693,6 +702,25 @@ function firstStartDedupeKey(commandId: string): string {
   return `task-first-start:${commandId}`;
 }
 
+/** A user waits longer for a busy lock; a scheduled start keeps its queued request instead. */
+function startContention(ingress: "browser" | "scheduler") {
+  return ingress === "browser" ? LOCK_TIMEOUT_CONTENTION_RETRY : SHARED_CONTENTION_RETRY;
+}
+
+/** Repeat one DB-only step after rollback. Inside a caller's transaction the caller owns the retry. */
+function retryStartContention<T>(
+  db: AppDb,
+  ingress: "browser" | "scheduler",
+  run: () => Promise<T>,
+): Promise<T> {
+  return "$client" in db
+    ? withDbRetry(run, {
+        extraRetryableCodes: new Set(["55P03"]),
+        ...startContention(ingress),
+      })
+    : run();
+}
+
 async function replayFirstStart(
   db: AppDb,
   input: {
@@ -720,7 +748,7 @@ async function replayFirstStart(
   prepared?: Awaited<ReturnType<typeof prepareForgeStart>>,
 ): Promise<CommittedFirstStart | null> {
   if (!input.candidateExists) return null;
-  return db.transaction(async (tx) => {
+  const replay = async (tx: Tx): Promise<CommittedFirstStart | null> => {
     const verify = prepared && (await lockForgeStart(tx, input.task.id, prepared.key, prepared));
     const [recorded] = await tx
       .select()
@@ -863,7 +891,8 @@ async function replayFirstStart(
         replayed: true,
       },
     };
-  });
+  };
+  return retryStartContention(db, input.ingress, () => db.transaction(replay));
 }
 
 /** Probe replay without provider I/O. Only a missing, unconsumed assignment
@@ -878,7 +907,7 @@ async function readCommittedFirstStart(db: AppDb, input: Parameters<typeof repla
     const assignment = owner.integrationProvenance?.forgeAssignment;
     if (!key || !assignment) throw missing;
     try {
-      const prepared = await prepareForgeStart(db, owner);
+      const prepared = await prepareForgeStart(db, owner, startContention(input.ingress));
       return await replayFirstStart(db, input, prepared);
     } catch (error) {
       if (!(error instanceof ForgeStartDenied || error instanceof MissingForgeAssignment))
@@ -1490,14 +1519,24 @@ async function executeCanonicalFirstStartInOutboxBoundary(
   } = prepared;
   if (branchCheck) {
     try {
-      const checked = await checkPinnedFirstStartBranch(db, branchCheck, input.runtimeId);
+      // The check only reads from the provider, so all of it can run again.
+      const checked = await retryWhileBusy(
+        () => checkPinnedFirstStartBranch(db, branchCheck, input.runtimeId),
+        {
+          ...startContention(input.ingress),
+          isBusy: (error) => error instanceof Error && isLockContention(error),
+        },
+      );
       if (!checked.exists) throw new Error(`Branch "${branchCheck.baseBranch}" does not exist`);
     } catch (error) {
-      throw new TRPCError({
-        code: "PRECONDITION_FAILED",
-        message: error instanceof Error ? error.message : "Repository branch could not be checked",
-        cause: error,
-      });
+      if (error instanceof Error && isLockContention(error))
+        throw new LockContentionBusyError({ cause: error });
+      // A database error message quotes the statement and its values.
+      const message =
+        error instanceof Error && dbErrorLogText(error) === undefined
+          ? error.message
+          : "Repository branch could not be checked";
+      throw new TRPCError({ code: "PRECONDITION_FAILED", message, cause: error });
     }
   }
   await input.hooks?.afterPromptPreparation?.();
@@ -1585,7 +1624,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
     return runFirstStartPostlude(db, { task: input.task, committed: replay });
   }
   // Prepared inputs are stable; transaction-derived packet/config changes belong to one attempt.
-  const forge = await prepareForgeStart(db, prepared.promptTask);
+  const forge = await prepareForgeStart(db, prepared.promptTask, startContention(input.ingress));
   const admissionState = {
     assignmentPayload,
     firstStartParentBranch,
@@ -1595,6 +1634,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
   };
   const admit = () =>
     db.transaction(async (tx) => {
+      await limitLockWaits(tx);
       ({
         assignmentPayload,
         firstStartParentBranch,
@@ -2352,13 +2392,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
         progressArmed,
       };
     });
-  const committed =
-    "$client" in db
-      ? await withDbRetry(admit, {
-          extraRetryableCodes: new Set(["55P03"]),
-          ...LOCK_TIMEOUT_CONTENTION_RETRY,
-        })
-      : await admit();
+  const committed = await retryStartContention(db, input.ingress, admit);
   if (!committed.transition.replayed)
     input.onCommittedFirstStart?.({
       eventId: committed.transition.eventId,

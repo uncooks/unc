@@ -596,13 +596,23 @@ describePostgres("product SQL budgets", () => {
     const overhead = new Set(
       all.filter((q) => /SELECT set_config\('lock_timeout',\s*CASE/.test(q.sql)),
     );
-    expect(overhead.size, "one lock cap per authority gate acquisition").toBe(
-      all.filter(
-        (q) =>
-          q.sql.includes('from "runtime_authority_gates"') &&
-          /\bfor (?:share|update)\b/i.test(q.sql),
-      ).length,
+    const gates = all.filter(
+      (q) =>
+        q.sql.includes('from "runtime_authority_gates"') && /\bfor (?:share|update)\b/i.test(q.sql),
     );
+    const gateCaps = new Set(
+      gates.map((gate) =>
+        all.findLast(
+          (q) =>
+            overhead.has(q) && q.transaction === gate.transaction && q.issuedAt < gate.issuedAt,
+        ),
+      ),
+    );
+    expect(gateCaps.has(undefined), "each authority gate has a lock cap").toBe(false);
+    expect(gateCaps.size, "one lock cap per authority gate acquisition").toBe(gates.length);
+    // A first start caps the waits of its own transactions too, each of them once.
+    const startCaps = [...overhead].filter((q) => !gateCaps.has(q)).map((q) => q.transaction);
+    expect(new Set(startCaps).size, "one start lock cap per transaction").toBe(startCaps.length);
     return overhead;
   }
 
@@ -753,7 +763,8 @@ describePostgres("product SQL budgets", () => {
       "approve-plan": 2,
       "answer-question": 2,
       // The spawned agent's MCP delivery adds one reachability-fenced transaction.
-      "start-task": 11,
+      // Admission, the spawn mark and the spawn send each cap their own lock waits.
+      "start-task": 14,
       "ask-agent": 2,
       assign: 2,
     };
@@ -4340,7 +4351,7 @@ describePostgres("product SQL budgets", () => {
     const send = socketTx(pre, probe);
     expect(completed(reserve.commit)).toBeLessThan(send.begin.issuedAt);
     expect(send.gates).toHaveLength(1);
-    expect(guardrailQueries(send.queries).size).toBe(1);
+    expect(guardrailQueries(send.queries).size).toBe(2);
     one(
       send.queries,
       /from "tasks" where .*"tasks"\."id".*"project_id".*"remote_id".*"base_branch".*"runtime_id".*for share nowait/,
@@ -4355,10 +4366,16 @@ describePostgres("product SQL budgets", () => {
       const locks = one(queries, /^WITH start_pat_competitors AS MATERIALIZED/, "credential locks");
       const target = one(
         queries,
-        /^\s*WITH start_pat_project_owner AS MATERIALIZED/,
-        "target locks",
+        /^\s*SELECT .* AS project FROM projects p\s[\s\S]*FOR SHARE NOWAIT$/,
+        "target lock",
       );
-      expect(target.sql).toMatch(/FROM project_git_remotes r[\s\S]*FOR SHARE NOWAIT/);
+      expect(
+        queries.filter(
+          (q) =>
+            q.sql.includes("project_git_remotes") && /\bfor (?:share|update|no key)/i.test(q.sql),
+        ),
+        "no lock on the Git remote",
+      ).toEqual([]);
       const fresh = must(coverage(queries)[0], "fresh locked authority");
       expect(fresh.sql).toContain('"disjointGitDefinitions"');
       expect(fresh.sql).toContain('"gitDefinitions"');
@@ -4566,7 +4583,7 @@ describePostgres("product SQL budgets", () => {
     // Keep reporting settlement/replay and the ordinary Start ceiling even if
     // the separately charged pre-admission work fails its original gate.
     expect.soft(probeCost, `${m.run}: pre-admission branch-check SQL budget`).toMatchObject({
-      statements: 29,
+      statements: 31,
       transactions: 2,
       commits: 2,
       checkouts: 5,

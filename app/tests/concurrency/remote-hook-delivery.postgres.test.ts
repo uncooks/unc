@@ -59,6 +59,7 @@ import { createHash, createHmac, randomUUID } from "node:crypto";
 import { and, eq, like, ne, sql } from "drizzle-orm";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import { taskCreationPolicy, withTaskExecutionPolicy } from "@/lib/task-policy";
+import { SHARED_CONTENTION_RETRY } from "@/server/db/retry";
 import { ulid } from "ulid";
 import type { JsonObject } from "@/lib/json-value";
 import { encryptAppSecret } from "@/server/app-secrets";
@@ -103,6 +104,7 @@ import { ensureRoutingProviders } from "@/server/integrations/routing/providers"
 import { RoutingDeferred } from "@/server/integrations/routing/settlement-errors";
 import type { Tx } from "@/server/task-state/tx";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
+import { commitSetupTaskEdit } from "@/server/task-state/setup-owner-mutation";
 import * as routed from "@/server/engine/routed-task-start";
 import { taskRouter } from "@/server/trpc/routers/task";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
@@ -131,6 +133,7 @@ import { authorityForRuntime, markRuntimeReady } from "@/server/runtime/connecti
 import {
   PINNED_GITLAB_CI,
   PINNED_START_BRANCH_CHECK_CAPABILITY,
+  REPOSITORY_BOUND_HOOKS_CAPABILITY,
   type ControlPlaneToRuntimeMessage,
   controlPlaneToRuntimeMessageSchema,
   RUNTIME_PROTOCOL_VERSION,
@@ -155,6 +158,7 @@ import {
   projects,
   projectGitRemotes,
   projectLoops,
+  projectWebhookRegistrations,
   roles,
   taskChannels,
   taskEffects,
@@ -173,7 +177,10 @@ import {
   recoverRemoteHookDeliveries,
   remoteHookDelivery,
 } from "@/server/git/remote-hook-delivery";
+import { createRemoteProvider } from "@/server/git/remote-credentials";
+import { useFakeContentionClock } from "../helpers/contention-clock";
 import { digest, legacyOriginId } from "@/server/git/legacy-authority";
+import { remoteLifecycle } from "@/server/git/remote-lifecycle";
 import type {
   RemoteHookConsumer,
   RemoteHookRetryEnvelope,
@@ -513,11 +520,16 @@ describePostgres("remote webhook transport", () => {
     let pausePost: ((ack: () => void) => void) | undefined;
     let acknowledgePost = false;
     let visibility: "public" | "private" | "disconnect" = "public";
+    let missingBranch: string | undefined;
+    let upgrade: Parameters<typeof receiveRemoteWebhook>[2]["upgrade"];
     let nextComment: number | undefined;
     let markerResult: "found" | "wrong" | "incomplete" | "ambiguous";
     let socketClosed: Promise<void>;
     let disconnectRuntime: () => Promise<void>;
-    let reconnect: (host?: Awaited<ReturnType<typeof createTestRuntime>>) => Promise<void>;
+    let reconnect: (
+      host?: Awaited<ReturnType<typeof createTestRuntime>>,
+      capabilities?: string[],
+    ) => Promise<void>;
     let operations: { repoUrl: string; op: ProviderOperation }[];
 
     beforeEach(async () => {
@@ -531,6 +543,10 @@ describePostgres("remote webhook transport", () => {
       pauseIdentity = undefined;
       acknowledgePost = false;
       visibility = "public";
+      missingBranch = undefined;
+      upgrade = () => {
+        throw new Error("Fixture webhook already has current events");
+      };
       nextComment = undefined;
       markerResult = "found";
       runtimeCommands = [];
@@ -583,7 +599,7 @@ describePostgres("remote webhook transport", () => {
         },
       });
       closeRuntime = server.close;
-      reconnect = async (host = runtime) => {
+      reconnect = async (host = runtime, capabilities = []) => {
         closed = Promise.withResolvers<undefined>();
         socketClosed = closed.promise;
         const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/runtime`);
@@ -700,7 +716,7 @@ describePostgres("remote webhook transport", () => {
                         : op.type === "branch_rules"
                           ? { requiresSignedCommits: false }
                           : op.type === "checkBranch"
-                            ? { exists: true }
+                            ? { exists: op.branch !== missingBranch }
                             : op.type === "verifyGitPatRepository"
                               ? {
                                   gitProvider:
@@ -754,7 +770,9 @@ describePostgres("remote webhook transport", () => {
                                               ? null
                                               : { ok: true, value: { exists: true } },
                                         }
-                                      : null;
+                                      : op.type === "pushBranch"
+                                        ? { branchName: op.branchName, tipSha: headSha }
+                                        : null;
           const ack = () => {
             if (op.type === "postComment" && refusePost) {
               ws.send(
@@ -774,12 +792,13 @@ describePostgres("remote webhook transport", () => {
                 kind: "commandAck",
                 commandId,
                 accepted: true,
-                result: value
-                  ? { ok: true, value }
-                  : {
-                      ok: false,
-                      error: { class: "invalid", message: "unexpected fixture operation" },
-                    },
+                result:
+                  value || op.type === "updateWebhookEvents"
+                    ? { ok: true, value }
+                    : {
+                        ok: false,
+                        error: { class: "invalid", message: "unexpected fixture operation" },
+                      },
               }),
             );
           };
@@ -808,6 +827,7 @@ describePostgres("remote webhook transport", () => {
                 "settings-branch-proof-v1",
                 ...PINNED_GITLAB_CI,
                 PINNED_START_BRANCH_CHECK_CAPABILITY,
+                ...capabilities,
               ],
             }),
           ),
@@ -1802,9 +1822,7 @@ describePostgres("remote webhook transport", () => {
           db,
           delivery: remoteHookDelivery,
           consumer,
-          upgrade: () => {
-            throw new Error("Fixture webhook already has current events");
-          },
+          upgrade: (...args) => upgrade(...args),
         },
       );
     }
@@ -9095,7 +9113,7 @@ describePostgres("remote webhook transport", () => {
       await activate(b);
       const bind = must(consumer.firstBind, "bind");
       const held = barrier();
-      const refused = barrier();
+      const bound = barrier();
       let attempts = 0;
       const hold = async () => {
         await second.query("begin");
@@ -9104,18 +9122,11 @@ describePostgres("remote webhook transport", () => {
       consumer.firstBind = async (tx, d) => {
         if (d.input.target.projectId === "b") {
           held.release();
-          await refused.wait;
+          await bound.wait;
           return bind(tx, d);
         }
         attempts++;
-        try {
-          const result = await bind(tx, d);
-          return result;
-        } catch (e) {
-          refused.release();
-          await other;
-          throw e;
-        }
+        return bind(tx, d);
       };
 
       if (mode === "exhaust") await hold();
@@ -9133,12 +9144,14 @@ describePostgres("remote webhook transport", () => {
       try {
         const res = await signedDirect(a, "bound", comment(42, 100, "@unc a implement"));
         expect(res.status).toBe(other ? 200 : 500);
-        if (other) expect((await other).status).toBe(200);
+        // Deliveries share each destination, so an overlapping one costs no retry.
+        if (other) expect(attempts).toBe(1);
+        else expect(attempts).toBeGreaterThan(1);
       } finally {
-        refused.release();
+        bound.release();
         if (!other) await second.query("rollback");
       }
-      expect(attempts).toBeGreaterThan(1);
+      if (other) expect((await other).status).toBe(200);
       expect(await first.db.$count(webhookDeliveries)).toBe(other ? 2 : 0);
     });
     it.each([100, 10000])("hosted human ownership %i", { timeout: 120000 }, async (size) => {
@@ -9511,7 +9524,655 @@ describePostgres("remote webhook transport", () => {
       expect(await first.db.$count(taskInputMailbox)).toBe(0);
     });
 
-    it.each(["revoke", "busy"])("hosted blocked Start %s", async (mode) => {
+    /**
+     * Keep one signed delivery inside the production consumer, with every lock it took:
+     * while it records its receipt ("bind", which owns the conversation) or consumes it.
+     */
+    async function holdDelivery(
+      row: Remote,
+      id: string,
+      payload: JsonObject,
+      session: PostgresSession,
+      phase: "bind" | "consume" = "consume",
+      event = "issue_comment",
+    ) {
+      const production = consumer;
+      const bind = must(production.firstBind, "production bind");
+      const entered = barrier();
+      const release = barrier();
+      const hold = async (current: typeof phase, deliveryId: string) => {
+        if (current !== phase || deliveryId !== id) return;
+        entered.release();
+        await release.wait;
+      };
+      consumer = Object.assign(
+        async (...args: Parameters<typeof production>) => {
+          const outcome = await production(...args);
+          await hold("consume", args[1].input.deliveryId);
+          return outcome;
+        },
+        {
+          installation: production.installation,
+          firstBind: async (...args: Parameters<typeof bind>) => {
+            const bound = await bind(...args);
+            await hold("bind", args[1].input.deliveryId);
+            return bound;
+          },
+        },
+      );
+      const response = signedDirect(row, id, payload, event, session.db);
+      await Promise.race([
+        entered.wait,
+        response.then(({ status }) => {
+          throw new Error(`Delivery ended before it was held: ${String(status)}`);
+        }),
+      ]);
+      return {
+        finish: async () => {
+          release.release();
+          return (await response).status;
+        },
+      };
+    }
+
+    async function setupTask(
+      binding: Awaited<ReturnType<typeof activate>>,
+      kind: "regular" | "goal" = "regular",
+    ) {
+      const taskId = randomUUID();
+      await first.db.transaction((tx) =>
+        createTaskWithLifecycle(tx, {
+          task: withTaskExecutionPolicy({
+            id: taskId,
+            projectId: binding.target.projectId,
+            number: 900,
+            slug: "ordinary-start",
+            title: "Ordinary start",
+            content: "Started by a member",
+            kind,
+            workflowId: binding.workflowId,
+            runtimeId,
+            remoteId: binding.target.remoteId,
+            baseBranch: `trunk-${binding.target.projectId}`,
+            createdBy: userId,
+            ...taskCreationPolicy({ product: "code" }),
+          }),
+          commandId: `fixture:start:${taskId}`,
+          ingress: "browser",
+          receipt: { scope: "project", scopeId: binding.target.projectId },
+        }),
+      );
+      return taskId;
+    }
+
+    const startEffects = (taskId: string) =>
+      first.db
+        .select()
+        .from(taskEffects)
+        .where(eq(taskEffects.taskId, taskId))
+        .orderBy(taskEffects.createdAt);
+
+    it.each(["pat", "app", "new base branch"] as const)(
+      "starts a task through dispatch while a delivery holds its repository: %s",
+      async (kind) => {
+        signingPermission = true;
+        const row = await remote("a", "ra", "shared");
+        if (kind === "app") await installApp(["a"]);
+        else await installPat(row);
+        const binding = await activate(row);
+        const goal = kind === "new base branch";
+        if (goal)
+          await first.db
+            .update(workflows)
+            .set({ isGoalWorkflow: true })
+            .where(eq(workflows.id, binding.workflowId));
+        const taskId = await setupTask(binding, goal ? "goal" : "regular");
+        if (goal) {
+          missingBranch = "goal/delivery";
+          const edit = { projectId: "a", taskId };
+          const seq = async () =>
+            must(
+              (await first.db.select().from(tasks).where(eq(tasks.id, taskId)))[0]?.cardChangeSeq,
+              "saved card",
+            );
+          await commitSetupTaskEdit(first.db, {
+            ...edit,
+            baseBranch: missingBranch,
+            expectedCardChangeSeq: await seq(),
+          });
+          await commitSetupTaskEdit(first.db, edit, {
+            goalBaseProvision: {
+              actor: { userId },
+              request: {
+                kind: "create_if_missing",
+                expectedCardChangeSeq: await seq(),
+                branch: missingBranch,
+                repositoryOwner: { provider: "github", forgeOrigin: origin, repositoryId: repoId },
+                sourceRef: "trunk-a",
+              },
+            },
+          });
+        }
+        launches = [];
+        operations = [];
+        const held = await holdDelivery(row, "held", comment(70, 700, "@unc a implement"), second);
+        try {
+          const { start } = await browserStart("a", taskId);
+          await start();
+          await flushBackgroundWork();
+          expect(launches, JSON.stringify(await startEffects(taskId))).toHaveLength(1);
+          expect(operations.filter(({ op }) => op.type === "pushBranch")).toHaveLength(
+            goal ? 1 : 0,
+          );
+        } finally {
+          expect(await held.finish()).toBe(200);
+        }
+      },
+    );
+
+    it("reads a repository while a delivery holds it", async () => {
+      const row = await remote("a", "ra", "shared");
+      await installPat(row);
+      await activate(row);
+      const { accountId, projectId, remoteId } = row.target;
+      const held = await holdDelivery(row, "held", comment(70, 700, "@unc a implement"), second);
+      try {
+        const provider = await createRemoteProvider(first.db, { accountId, projectId, remoteId });
+        await expect(provider.checkBranch("trunk-a")).resolves.toEqual({ exists: true });
+      } finally {
+        expect(await held.finish()).toBe(200);
+      }
+    });
+
+    it("saves automation settings only once the remote row is free", async () => {
+      const row = await remote("a", "ra", "shared");
+      await installPat(row);
+      await activate(row);
+      const { accountId, projectId, remoteId } = row.target;
+      const clock = useFakeContentionClock();
+      await second.query("begin");
+      // The remote lock of a delivery, without its project lock.
+      await second.query("select id from project_git_remotes where id=$1 for share", [remoteId]);
+      clock.sleep.mockImplementationOnce(async () => {
+        await second.query("rollback");
+      });
+      try {
+        expect(await disconnect({ accountId, projectId, remoteId })).toMatchObject({
+          disconnected: true,
+        });
+        expect(clock.sleep).toHaveBeenCalledOnce();
+      } finally {
+        clock.restore();
+        await second.query("rollback");
+      }
+    });
+
+    /** A task created from issue 65, with its scheduled start still queued. */
+    async function issueTask() {
+      signingPermission = true;
+      const row = await remote("a", "ra", "shared");
+      await installApp(["a"]);
+      const execution = await offlineExecution();
+      const binding = await activate(row, "comment.created", { runtimeId: execution.runtimeId });
+      expect(
+        (await signedDirect(row, "create", comment(65, 356, "@unc a implement owner"))).status,
+      ).toBe(200);
+      await processPending();
+      const task = await assertCreated(binding);
+      expect(task.integrationProvenance?.forgeStart).toBeDefined();
+      await releaseExecution(execution, task.id);
+      launches = [];
+      const reload = async () => {
+        const [live] = await first.db.select().from(tasks).where(eq(tasks.id, task.id));
+        const [state] = await first.db
+          .select()
+          .from(taskStates)
+          .where(eq(taskStates.taskId, task.id));
+        return {
+          phase: state?.phase,
+          queued: live?.autoStartRequestedAt !== null,
+          effects: (await startEffects(task.id)).map((e) => e.effectKind),
+        };
+      };
+      const starts = {
+        user: async () => {
+          await (await browserStart("a", task.id, execution.runtimeId)).start();
+        },
+        scheduled: async () => {
+          expect(await startRoutedTask(first.db, task.id)).toBe("started");
+        },
+      };
+      return { row, task, reload, starts };
+    }
+
+    it.each([
+      ["user", "another"],
+      ["user", "its own"],
+      ["scheduled", "another"],
+      ["scheduled", "its own"],
+    ] as const)(
+      "%s start of an issue task while a delivery holds %s conversation",
+      async (ingress, conversation) => {
+        const { row, task, reload, starts } = await issueTask();
+        const own = conversation === "its own";
+        const held = await holdDelivery(
+          row,
+          "held",
+          comment(own ? 65 : 70, 700, "@unc a implement more"),
+          second,
+          "bind",
+        );
+        let status: Promise<number> | undefined;
+        try {
+          const started = starts[ingress]();
+          if (own) {
+            expect(await env.waitUntilBlocked(first, { operation: started })).toContain(second.pid);
+            status = held.finish();
+          }
+          await started;
+          await flushBackgroundWork();
+          expect(launches).toHaveLength(1);
+        } finally {
+          status ??= held.finish();
+          expect(await status).toBe(200);
+        }
+        expect(await reload()).toMatchObject({ phase: "plan", effects: ["runtime_spawn"] });
+        expect(must(launches, "launches")[0]?.command.taskId).toBe(task.id);
+      },
+    );
+
+    it.each(["before the pass", "after its first check", "before the final commit"] as const)(
+      "keeps a scheduled start queued when a delivery takes its conversation %s",
+      async (when) => {
+        const { row, task, reload } = await issueTask();
+        const hold = () =>
+          holdDelivery(row, "held", comment(65, 700, "@unc a implement more"), second, "bind");
+        let held: Awaited<ReturnType<typeof hold>> | undefined;
+        if (when === "after its first check") {
+          const scheduled = await import("@/server/engine/scheduled-dispatch");
+          const read = scheduled.readScheduledDispatchConfigurations;
+          vi.spyOn(scheduled, "readScheduledDispatchConfigurations").mockImplementationOnce(
+            async (...args) => {
+              held = await hold();
+              return read(...args);
+            },
+          );
+        }
+        if (when === "before the final commit") {
+          const authority = await import("@/server/integrations/forge/start-authority");
+          const prepare = authority.prepareForgeStart;
+          vi.spyOn(authority, "prepareForgeStart").mockImplementationOnce(async (...args) => {
+            const prepared = await prepare(...args);
+            held = await hold();
+            return prepared;
+          });
+        }
+        if (when === "before the pass") held = await hold();
+        const clock = useFakeContentionClock();
+        await first.query("set lock_timeout='50ms'");
+        try {
+          expect(await startRoutedTask(first.db, task.id)).toBe("waiting");
+          // Only a user's start may keep retrying past the shared two seconds.
+          expect(clock.elapsed()).toBeLessThanOrEqual(SHARED_CONTENTION_RETRY.budgetMs);
+          expect(clock.sleep.mock.calls.length > 0).toBe(when !== "before the pass");
+          expect(await reload()).toEqual({ phase: "setup", queued: true, effects: [] });
+          expect(launches).toEqual([]);
+        } finally {
+          clock.restore();
+          await first.query("reset lock_timeout");
+          expect(await must(held, "held delivery").finish()).toBe(200);
+        }
+        expect(await startRoutedTask(first.db, task.id)).toBe("started");
+        await flushBackgroundWork();
+        expect(launches).toHaveLength(1);
+      },
+    );
+
+    const lockStatements = (queries: readonly { sql: string }[]) =>
+      queries
+        .map((q) => q.sql)
+        .filter((text) =>
+          /\bfor (?:no key update|key share|update|share)\b|pg_(?:try_)?advisory_xact_lock/i.test(
+            text,
+          ),
+        );
+    const remoteLocks = (locks: readonly string[]) =>
+      locks.filter((text) => text.includes("project_git_remotes"));
+
+    const oldEvents = (row: Remote) =>
+      first.db
+        .update(projectGitRemotes)
+        .set({ webhookEventsVersion: WEBHOOK_EVENTS_VERSION - 1 })
+        .where(eq(projectGitRemotes.id, row.target.remoteId));
+    const eventsVersion = async (row: Remote) =>
+      (
+        await first.db
+          .select({ version: projectGitRemotes.webhookEventsVersion })
+          .from(projectGitRemotes)
+          .where(eq(projectGitRemotes.id, row.target.remoteId))
+      )[0]?.version;
+    const upgradesSent = () => operations.filter(({ op }) => op.type === "updateWebhookEvents");
+
+    it.each([
+      { hook: "current", attached: ["a"] },
+      { hook: "current", attached: ["a", "b"] },
+      { hook: "already attempted", attached: ["a"] },
+      { hook: "outdated", attached: ["a"] },
+    ])(
+      "serves a burst while one delivery is held: $hook hook, projects $attached",
+      async ({ hook, attached }) => {
+        const rows = [];
+        for (const id of attached) rows.push(await remote(id, `r${id}`, "shared"));
+        const row = must(rows[0], "hooked repository");
+        await installPat(row, attached);
+        for (const attachment of rows) await activate(attachment);
+        const send = (n: number, db: PostgresSession["db"]) =>
+          signedDirect(
+            row,
+            `burst-${String(n)}`,
+            comment(100 + n, 1000 + n, "@unc a implement"),
+            "issue_comment",
+            db,
+          );
+        const attempts = () => first.db.$count(projectWebhookRegistrations);
+        if (hook !== "current") await oldEvents(row);
+        if (hook === "already attempted") {
+          // No connected runtime can change hooks, so this attempt fails before its send.
+          upgrade = (...args) => remoteLifecycle().registration.upgrade(...args);
+          expect((await send(0, first.db)).status).toBe(200);
+          expect(await attempts()).toBe(1);
+        }
+        if (hook === "outdated") {
+          await disconnectRuntime();
+          await reconnect(undefined, [REPOSITORY_BOUND_HOOKS_CAPABILITY]);
+        }
+
+        const sessions = await Promise.all(
+          Array.from({ length: 8 }, (_, n) => env.session(`burst-${String(n)}`, { eager: true })),
+        );
+        const traces = sessions.map(({ db }) => instrumentPostgresPool(db.$client));
+        const [lone, ...others] = sessions;
+        const [loneTrace, ...otherTraces] = traces;
+        must(loneTrace, "lone trace").start();
+        expect((await send(1, must(lone, "lone session").db)).status).toBe(200);
+        const expected = lockStatements(must(loneTrace, "lone trace").queries);
+
+        const held = await holdDelivery(
+          row,
+          "held",
+          comment(99, 999, "@unc a implement"),
+          must(lone, "holding session"),
+        );
+        if (hook === "outdated")
+          upgrade = (...args) => remoteLifecycle().registration.upgrade(...args);
+        try {
+          for (const session of others) {
+            await session.query("set transaction_timeout='2s'");
+            await session.query("set lock_timeout='100ms'");
+          }
+          for (const trace of otherTraces) trace.start();
+          const responses = await Promise.all(others.map(({ db }, n) => send(10 + n, db)));
+          for (const trace of otherTraces) trace.stop();
+          expect(responses.map(({ status }) => status)).toEqual(others.map(() => 200));
+        } finally {
+          expect(await held.finish()).toBe(200);
+        }
+
+        if (hook === "outdated") {
+          expect(await attempts()).toBe(0);
+          expect(upgradesSent()).toEqual([]);
+          for (const n of [20, 21]) expect((await send(n, first.db)).status).toBe(200);
+          expect(upgradesSent()).toHaveLength(1);
+          expect(await eventsVersion(row)).toBe(WEBHOOK_EVENTS_VERSION);
+          return;
+        }
+        for (const { queries } of otherTraces) {
+          const locks = lockStatements(queries);
+          expect(locks).toHaveLength(expected.length);
+          expect(remoteLocks(locks)).toHaveLength(3);
+          for (const text of remoteLocks(locks)) expect(text).toMatch(/\bfor share\b/i);
+        }
+        expect(await attempts()).toBe(hook === "current" ? 0 : 1);
+      },
+    );
+
+    const UPGRADE_TRANSACTIONS = [
+      "reservation",
+      "preparation",
+      "lease",
+      "consume",
+      "send",
+      "settlement",
+    ] as const;
+
+    /** Stop a delivery's real events upgrade before it commits one of its transactions. */
+    async function holdUpgrade(
+      row: Remote,
+      session: PostgresSession,
+      at: (typeof UPGRADE_TRANSACTIONS)[number],
+    ) {
+      const entered = barrier();
+      const release = barrier();
+      let transactions = 0;
+      const db = new Proxy(session.db, {
+        get(source, property, receiver): AppDb[keyof AppDb] {
+          if (property !== "transaction")
+            return Reflect.get(source, property, receiver) as AppDb[keyof AppDb];
+          return <T>(body: (tx: never) => Promise<T>): Promise<T> =>
+            source.transaction(async (tx) => {
+              const current = UPGRADE_TRANSACTIONS[transactions++];
+              const result = await body(tx as never);
+              if (current === at) {
+                entered.release();
+                await release.wait;
+              }
+              return result;
+            });
+        },
+      }) as AppDb;
+      const { registration } = remoteLifecycle();
+      upgrade = (_, input) => registration.upgrade(db, input);
+      const response = signedDirect(
+        row,
+        "upgrading",
+        comment(70, 700, "@unc a implement"),
+        "issue_comment",
+        session.db,
+      );
+      await Promise.race([
+        entered.wait,
+        response.then(({ status }) => {
+          throw new Error(`Upgrade ended before its ${at}: ${String(status)}`);
+        }),
+      ]);
+      return {
+        finish: async () => {
+          release.release();
+          expect((await response).status).toBe(200);
+          expect(transactions).toBe(UPGRADE_TRANSACTIONS.length);
+          expect(await eventsVersion(row)).toBe(WEBHOOK_EVENTS_VERSION);
+          expect(upgradesSent()).toHaveLength(1);
+        },
+      };
+    }
+
+    it.each(
+      UPGRADE_TRANSACTIONS.flatMap((at) => [
+        { at, credential: "pat" },
+        { at, credential: "app" },
+      ]),
+    )(
+      "starts a task with its $credential while a hook upgrade holds its $at",
+      async ({ at, credential }) => {
+        signingPermission = true;
+        const hooked = await remote("a", "ra", "shared");
+        await installPat(hooked);
+        const binding = await activate(hooked);
+        await oldEvents(hooked);
+        let target = binding;
+        if (credential === "app") {
+          const other = await remote("b", "rb", "unrelated", "github", "101");
+          await installApp(["b"]);
+          await first.db
+            .update(accountIntegrations)
+            .set({ coverage: [{ fullName: "org/unrelated", key: "org/unrelated", repoId: "101" }] })
+            .where(eq(accountIntegrations.id, "installation"));
+          target = await activate(other);
+        }
+        const taskId = await setupTask(target);
+        await reconnect(await createTestRuntime(first.db, { accountId }), [
+          REPOSITORY_BOUND_HOOKS_CAPABILITY,
+        ]);
+        launches = [];
+        const held = await holdUpgrade(hooked, second, at);
+        try {
+          const { start } = await browserStart(target.target.projectId, taskId);
+          await start();
+          await flushBackgroundWork();
+          expect(launches, JSON.stringify(await startEffects(taskId))).toHaveLength(1);
+        } finally {
+          await held.finish();
+        }
+      },
+    );
+
+    it.each(["consume", "send"] as const)(
+      "keeps a spawn pending while a hook upgrade holds its %s on the same runtime",
+      async (at) => {
+        signingPermission = true;
+        const row = await remote("a", "ra", "shared");
+        await installPat(row);
+        const binding = await activate(row);
+        await oldEvents(row);
+        const taskId = await setupTask(binding);
+        await disconnectRuntime();
+        await reconnect(undefined, [REPOSITORY_BOUND_HOOKS_CAPABILITY]);
+        launches = [];
+        const { start } = await browserStart("a", taskId);
+        const held = await holdUpgrade(row, second, at);
+        try {
+          await start();
+          expect(launches).toEqual([]);
+          expect((await startEffects(taskId)).map((e) => [e.effectKind, e.state])).toEqual([
+            ["runtime_spawn", "pending"],
+          ]);
+        } finally {
+          await held.finish();
+        }
+        await flushBackgroundWork();
+        expect(launches, JSON.stringify(await startEffects(taskId))).toHaveLength(1);
+      },
+    );
+
+    it("records and admits concurrent copies of one delivery once", async () => {
+      const row = await remote("a", "ra", "shared");
+      await installPat(row);
+      await activate(row);
+      const payload = comment(70, 700, "@unc a implement");
+      const held = await holdDelivery(row, "copied", payload, second, "bind");
+      const copy = signedDirect(row, "copied", payload);
+      let status: Promise<number> | undefined;
+      try {
+        expect(await env.waitUntilBlocked(first, { operation: copy })).toContain(second.pid);
+      } finally {
+        status = held.finish();
+      }
+      expect(await status).toBe(200);
+      // The copy sees either the live claim or the finished receipt, never a free one.
+      expect([200, 202]).toContain((await copy).status);
+      expect(await (await signedDirect(row, "copied", payload)).json()).toEqual({
+        status: "duplicate",
+      });
+      expect(await first.db.$count(webhookDeliveries)).toBe(1);
+      expect(await first.db.$count(integrationInbox)).toBe(1);
+    });
+
+    it.each([
+      { phase: "bind", copies: 2 },
+      { phase: "consume", copies: 1 },
+    ] as const)(
+      "stores one machine fact from two deliveries when the second meets the first in its $phase",
+      async ({ phase, copies }) => {
+        const row = await remote("a", "ra", "shared");
+        await installApp(["a"]);
+        await activate(row);
+        consumer = createForgeRemoteIngress({
+          stageVerified: (_, d) => Promise.resolve(d.binding),
+        });
+        const { githubWebhookPayload } = await import("../helpers/fake-forge-webhooks");
+        const payload = {
+          ...githubWebhookPayload("check_run", { headSha }),
+          repository: itemRepo,
+          sender: actor,
+        };
+        const held = await holdDelivery(row, "one", payload, second, phase, "check_run");
+        const other = signedDirect(row, "two", payload, "check_run");
+        let status: Promise<number> | undefined;
+        try {
+          expect(await env.waitUntilBlocked(first, { operation: other })).toContain(second.pid);
+        } finally {
+          status = held.finish();
+        }
+        expect([await status, (await other).status]).toEqual([200, 200]);
+        const facts = await first.query<{ state: string; copies: string[] }>(
+          "select access_target#>>'{frozen,machine,state}' state, access_target#>'{frozen,machine,copies}' copies from integration_inbox where connection_key='forge_staged_fact:v1'",
+        );
+        expect(facts).toMatchObject([{ state: "admitted" }]);
+        expect(facts[0]?.copies).toHaveLength(copies);
+      },
+    );
+
+    it.each([
+      {
+        change: "its lease expired",
+        sql: "update webhook_deliveries set lease_until=now()-interval '1 second'",
+        status: 202,
+      },
+      {
+        change: "its claim was replaced",
+        sql: "update webhook_deliveries set claim_token=gen_random_uuid()::text",
+        status: 202,
+      },
+      {
+        change: "its repository was detached",
+        sql: "update project_git_remotes set state='retiring',is_default=false",
+        status: 404,
+      },
+      {
+        change: "its project was deleted",
+        sql: "update projects set canvas_deletion_started_at=now()",
+        status: 202,
+      },
+      {
+        change: "its credential lost the project",
+        sql: "delete from account_integration_projects",
+        status: 404,
+      },
+    ])("admits nothing when $change after the receipt", async ({ sql: change, status }) => {
+      const row = await remote("a", "ra", "shared");
+      await installPat(row);
+      await activate(row);
+      let transactions = 0;
+      const db = new Proxy(second.db, {
+        get(source, property, receiver): AppDb[keyof AppDb] {
+          if (property !== "transaction")
+            return Reflect.get(source, property, receiver) as AppDb[keyof AppDb];
+          return async <T>(body: (tx: never) => Promise<T>): Promise<T> => {
+            // The first transaction records the receipt, the second one consumes it.
+            if (++transactions === 2) await first.query(change);
+            return source.transaction((tx) => body(tx as never));
+          };
+        },
+      });
+      const payload = comment(70, 700, "@unc a implement");
+      const response = await signedDirect(row, "changed", payload, "issue_comment", db);
+      expect(response.status).toBe(status);
+      expect(transactions).toBe(2);
+      expect(await first.db.$count(webhookDeliveries)).toBe(1);
+      expect(await first.db.$count(integrationInbox)).toBe(0);
+    });
+
+    it.each(["revoke", "busy", "conversation"])("hosted blocked Start %s", async (mode) => {
       const source = await remote("a", "ra", "shared");
       const dest = await remote("b", "rb", "shared");
       await remote("c", "rc", "unrelated", "github", "101");
@@ -9539,19 +10200,29 @@ describePostgres("remote webhook transport", () => {
 
           if (mode === "busy") {
             await second.query("begin");
-            await second.query("select id from project_git_remotes where id='ra' for update");
+            await second.query("select id from projects where id='a' for update");
+          }
+          if (mode === "conversation") {
+            const payload = comment(65, 700, "@unc b implement more");
+            held = await holdDelivery(source, "held", payload, second, "bind");
+            await first.query("set lock_timeout='50ms'");
           }
           return claim(db, id, input);
         });
+      let held: Awaited<ReturnType<typeof holdDelivery>> | undefined;
       const effects = await first.db.$count(taskEffects);
       try {
         expect(await startRoutedTask(first.db, task.id)).toBe(
-          mode === "busy" ? "waiting" : "skipped",
+          mode === "revoke" ? "skipped" : "waiting",
         );
         expect(spy).toHaveBeenCalledOnce();
       } finally {
         spy.mockRestore();
         if (mode === "busy") await second.query("rollback");
+        if (held) {
+          await first.query("reset lock_timeout");
+          expect(await held.finish()).toBe(200);
+        }
       }
 
       const [live] = await first.db.select().from(tasks).where(eq(tasks.id, task.id));

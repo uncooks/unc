@@ -1,5 +1,11 @@
 import { withDbRetry } from "@/server/db/retry";
-import { busy, recoverRow, restarting, recordReplayFailure } from "@/server/git/forge-recovery";
+import {
+  busy,
+  lockForgeIdentity,
+  recoverRow,
+  restarting,
+  recordReplayFailure,
+} from "@/server/git/forge-recovery";
 import { asError } from "@/server/tracing";
 import { directTransportId } from "@/server/integrations/forge/tag-identity";
 import { randomUUID } from "node:crypto";
@@ -73,7 +79,11 @@ async function receiptClock(db: AppDb | Tx, at?: Date) {
   return new Date(row.at);
 }
 
-async function lockRemoteOwner(tx: Tx, ref: RemoteRef) {
+/**
+ * Deliveries share the remote: each one only needs its hook, target and state to hold still.
+ * Settings and deletion use "no key update", which excludes deliveries, not foreign-key checks.
+ */
+async function lockRemoteOwner(tx: Tx, ref: RemoteRef, mode: "share" | "no key update") {
   const [project] = await tx
     .select({ deletion: projects.canvasDeletionStartedAt })
     .from(projects)
@@ -84,7 +94,7 @@ async function lockRemoteOwner(tx: Tx, ref: RemoteRef) {
     .select()
     .from(projectGitRemotes)
     .where(owner(ref))
-    .for("update", restarting() ? { noWait: true } : undefined);
+    .for(mode, restarting() ? { noWait: true } : undefined);
   return remote ? { remote, projectDeleting: project.deletion !== null } : null;
 }
 
@@ -260,9 +270,11 @@ async function claimDirect(
   const liveAccount = await lockLiveRemoteCoverage(tx, target.accountId, target.projectId);
   // Deletion cancels journal ownership explicitly; no new work takes its place.
   if (!liveAccount) return { outcome: "rejected" };
-  const locked = await lockRemoteOwner(tx, target);
+  const locked = await lockRemoteOwner(tx, target, "share");
   if (!locked || locked.projectDeleting) return { outcome: "rejected" };
   const key = directTransportId(input);
+  // Copies of one delivery take turns here, so only the first one binds and inserts.
+  await lockForgeIdentity(tx, `remote-delivery:${target.remoteId}:${key}`);
   const [existing] = await tx
     .select()
     .from(receipts)
@@ -355,7 +367,7 @@ async function admitDirect(
     ))
   )
     return "in_progress";
-  const owner = await lockRemoteOwner(tx, claimedInput.target);
+  const owner = await lockRemoteOwner(tx, claimedInput.target, "share");
   if (!owner || owner.projectDeleting) return "in_progress";
   const now = await receiptClock(tx, at);
   const row = await lockClaim(tx, claim, at);
@@ -409,7 +421,7 @@ async function runDirect(
         ))
       )
         return;
-      const owner = await lockRemoteOwner(tx, claimedInput.target);
+      const owner = await lockRemoteOwner(tx, claimedInput.target, "share");
       if (owner?.remote.state === "attached" && !owner.projectDeleting) await fail(tx, claim, at);
     });
     throw error;
@@ -555,7 +567,7 @@ export async function expireRemoteHookDeliveries(
 
 /** The settings/deletion caller retains its remote owner lock through its state transition. */
 export async function hasPending(tx: Tx, ref: RemoteRef) {
-  if (!(await lockRemoteOwner(tx, ref))) return false;
+  if (!(await lockRemoteOwner(tx, ref, "no key update"))) return false;
   const [direct] = await tx
     .select({ id: receipts.id })
     .from(receipts)
@@ -612,7 +624,7 @@ export async function cancelDestinationRoutes(tx: Tx, accountId: string, project
 
 /** Call with account deletion authority already held, before the owning project cascades. */
 export async function cancelForDeletion(tx: Tx, ref: RemoteRef) {
-  const owner = await lockRemoteOwner(tx, ref);
+  const owner = await lockRemoteOwner(tx, ref, "no key update");
   if (!owner) return;
   const [account] = await tx
     .select({ deletion: accounts.deletionStartedAt })
@@ -621,8 +633,9 @@ export async function cancelForDeletion(tx: Tx, ref: RemoteRef) {
   if (!owner.projectDeleting && !account?.deletion)
     throw new Error("Remote delivery cancellation requires deletion authority");
   const now = await receiptClock(tx);
-  // Admission and replay both hold the same remote row. Clearing the claim changes
-  // its authority before any old owner can run or re-enqueue a failed admission.
+  // Admission and replay share the remote row that this transaction holds exclusively.
+  // Clearing the claim changes its authority before any old owner can run or re-enqueue
+  // a failed admission.
   const direct = await tx
     .select({ id: receipts.id })
     .from(receipts)

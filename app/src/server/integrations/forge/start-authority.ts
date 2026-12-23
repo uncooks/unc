@@ -3,6 +3,8 @@ import { RoutingRefusal } from "../routing/settlement-errors";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
+import { withDbRetry, type ContentionRetryOptions } from "@/server/db/retry";
+import { limitLockWaits } from "@/server/runtime/authority-gate";
 import { tasks, integrationInboxDeliveries, projectLoopRevisions } from "@/server/db/schema";
 import type { InboxOccurrence } from "../routing/registry";
 import type { Tx } from "@/server/task-state/tx";
@@ -58,11 +60,21 @@ function retainedEdit(inbox: InboxOccurrence, key: Start) {
   );
 }
 
-/** The task owns the winner, including on manual Start with no scheduler demand. */
-export async function prepareForgeStart(db: AppDb, task: Task) {
+/**
+ * The task owns the winner, including on manual Start with no scheduler demand.
+ * `contention` retries the lock transaction; without it the caller repeats its own work.
+ */
+export async function prepareForgeStart(
+  db: AppDb,
+  task: Task,
+  contention?: ContentionRetryOptions,
+) {
   const key = task.integrationProvenance?.forgeStart;
   if (!key) return null;
-  const check = await db.transaction((tx) => lockForgeStart(tx, task.id, key));
+  const lock = () => db.transaction((tx) => lockForgeStart(tx, task.id, key));
+  const check = await (contention
+    ? withDbRetry(lock, { extraRetryableCodes: new Set(["55P03"]), ...contention })
+    : lock());
   if (!check?.(task)) throw new ForgeStartDenied();
   const source = await origin(db, key.deliveryId);
   if (!source || !remoteRoutingEvidence(source.inbox)) throw new ForgeStartDenied();
@@ -83,6 +95,7 @@ export async function lockForgeStart(
   key: Start,
   prepared?: Awaited<ReturnType<typeof prepareForgeStart>>,
 ) {
+  await limitLockWaits(tx);
   const source = await origin(tx, key.deliveryId);
   if (!source) return null;
   const { inbox, delivery } = source;
@@ -116,11 +129,11 @@ export async function lockForgeStart(
     const edited = remoteRoutingEvidence(edit);
     if (!edited) return null;
     await lockRemoteRouting(tx, edit);
-    if ("refused" in (await checkFrozenForgeDestination(tx, edited, { projectId }, true)))
+    if ("refused" in (await checkFrozenForgeDestination(tx, edited, { projectId }, "project")))
       return null;
   }
   if (
-    "refused" in (await checkFrozenForgeDestination(tx, evidence, candidate, true)) ||
+    "refused" in (await checkFrozenForgeDestination(tx, evidence, candidate, "project")) ||
     "refused" in (await checkFrozenForgeCandidateRoute(tx, inbox, candidate, true))
   )
     return null;

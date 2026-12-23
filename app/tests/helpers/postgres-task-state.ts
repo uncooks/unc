@@ -425,15 +425,15 @@ export async function makeAvailable(session: PostgresSession, effectId: string):
 }
 
 /** Apply the same short server-side wait to present and replacement backends. */
-export async function observeShortLockTimeout(pool: Pool) {
+export async function observeShortLockTimeout(pool: Pool, limit = "250ms") {
   const startup = pool.options.options;
   const initial =
     (await pool.query<{ value: string }>("SELECT current_setting('lock_timeout') AS value")).rows[0]
       ?.value ?? "0";
-  pool.options.options = `${startup ?? ""} -c lock_timeout=250ms`.trim();
+  pool.options.options = `${startup ?? ""} -c lock_timeout=${limit}`.trim();
   const observation = instrumentPostgresPool(pool);
   observation.start();
-  await pool.query("SET lock_timeout = '250ms'");
+  await pool.query("SELECT set_config('lock_timeout', $1, false)", [limit]);
   return {
     timeouts: () => observation.queries.filter((query) => query.errorCode === "55P03"),
     async restore() {
