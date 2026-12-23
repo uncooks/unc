@@ -185,7 +185,7 @@ interface FixtureSqlOwnership {
 }
 
 export interface ObservedPostgresQuery {
-  /** Opt-in bindings for EXPLAIN of fixture-only statements. */
+  /** Opt-in bindings for fixture query attribution or EXPLAIN. */
   parameters?: QueryParam[];
   /** Opt-in scalar ownership only; never database row bodies. */
   fixtureOwnership?: FixtureSqlOwnership;
@@ -394,10 +394,16 @@ export function instrumentPostgresPool(
                             typeof value === "string" ||
                             typeof value === "number" ||
                             typeof value === "boolean" ||
-                            value instanceof Date
+                            value instanceof Date ||
+                            (Array.isArray(value) &&
+                              value.every(
+                                (item: unknown): item is string => typeof item === "string",
+                              ))
                           )
                             return value;
-                          throw new Error("EXPLAIN capture requires scalar fixture bindings");
+                          throw new Error(
+                            "fixture binding capture requires scalars or text arrays",
+                          );
                         },
                       ),
                     }
@@ -598,7 +604,7 @@ export function pgErrorInfo(err: Error): PgErrorInfo {
 export type SettleState = "pending" | "fulfilled" | "rejected";
 
 /** Values this harness ever binds into a parameterized statement. */
-export type QueryParam = string | number | boolean | Date | null;
+export type QueryParam = string | number | boolean | Date | readonly string[] | null;
 
 /**
  * Observe whether a promise has settled, without awaiting it.
