@@ -1917,9 +1917,11 @@ export async function failForgeAssignment(
   taskId: string,
   pendingId: string,
   precondition?: import("@/server/task-state/terminal-writers").TerminalPrecondition,
+  signal?: AbortSignal,
 ) {
   await claimTaskCloseTransition(db, taskId, {
     precondition,
+    signal,
     status: "failed",
     cause: "runtime",
     ingress: "scheduler",

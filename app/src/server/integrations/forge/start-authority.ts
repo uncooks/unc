@@ -59,14 +59,16 @@ function retainedEdit(inbox: InboxOccurrence, key: Start) {
 }
 
 /** The task owns the winner, including on manual Start with no scheduler demand. */
-export async function prepareForgeStart(db: AppDb, task: Task) {
+export async function prepareForgeStart(db: AppDb, task: Task, signal?: AbortSignal) {
   const key = task.integrationProvenance?.forgeStart;
   if (!key) return null;
+  signal?.throwIfAborted();
   const check = await db.transaction((tx) => lockForgeStart(tx, task.id, key));
   if (!check?.(task)) throw new ForgeStartDenied();
   const source = await origin(db, key.deliveryId);
   if (!source || !remoteRoutingEvidence(source.inbox)) throw new ForgeStartDenied();
   const edit = retainedEdit(source.inbox, key);
+  signal?.throwIfAborted();
   const [witness, editWitness] = await Promise.all([
     prepareRoutingWitness(db, source.inbox),
     edit ? prepareRoutingWitness(db, edit) : null,
@@ -74,6 +76,7 @@ export async function prepareForgeStart(db: AppDb, task: Task) {
     if (error instanceof RoutingRefusal) throw new ForgeStartDenied();
     throw error;
   });
+  signal?.throwIfAborted();
   return { key, source, witness, editWitness };
 }
 
@@ -183,7 +186,8 @@ export async function lockForgeStart(
 }
 
 /** Refusal must survive the rollback of the canonical admission transaction. */
-export async function retireForgeStart(db: AppDb, task: Task) {
+export async function retireForgeStart(db: AppDb, task: Task, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   if (!task.autoStartRequestedAt || !task.integrationProvenance?.forgeStart) return;
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Internal routed demand only.
   await db
