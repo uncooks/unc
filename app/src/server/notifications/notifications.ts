@@ -480,8 +480,9 @@ export function notificationPublicationKeys(tx: Tx): NotificationPublicationKey[
 export function withTerminalLeaseNotificationTransaction<T>(
   db: AppDb,
   run: (tx: Tx) => Promise<T>,
+  options?: { retryLockContention?: true },
 ): Promise<T> {
-  return settleNotificationTransaction(db, run, true);
+  return settleNotificationTransaction(db, run, true, options);
 }
 
 /** Root transaction adapter. Publication is deferred again when this is a savepoint in a fence. */
@@ -498,6 +499,7 @@ async function settleNotificationTransaction<T>(
   db: AppDb,
   run: (tx: Tx) => Promise<T>,
   retryTerminalLease: boolean,
+  options?: { retryLockContention?: true },
 ): Promise<T> {
   return withOutboxRetryBoundary(async () => {
     let keys: NotificationPublicationKey[] = [];
@@ -526,7 +528,7 @@ async function settleNotificationTransaction<T>(
       }
     };
     const value = retryTerminalLease
-      ? await withTaskTerminalLeaseRetry(db, transact)
+      ? await withTaskTerminalLeaseRetry(db, transact, options)
       : await transact();
     if (!collected) await publishNotificationSnapshots(db, keys);
     return value;

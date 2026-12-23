@@ -239,7 +239,16 @@ import {
   requestResultChangesAsMember,
 } from "@/server/engine/results/member-decision";
 import { retryResultPublication } from "@/server/engine/results/publication";
-import { retryWhileBusy, withDbRetry, withLifecyclePolicyRetry } from "@/server/db/retry";
+import {
+  LOCK_TIMEOUT_CONTENTION_RETRY,
+  retryWhileBusy,
+  withDbRetry,
+  withLifecyclePolicyRetry,
+} from "@/server/db/retry";
+import { describeDbError } from "@/server/db/error";
+import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
+import { LockContentionBusyError } from "@/server/db/lock-contention-busy";
+import { ExternalCauseBusyError } from "@/server/external-failure/mutation-busy";
 import { resolveGoalStartWitness } from "@/server/task-state/goal-start-witness";
 import { requestValidation, wakeDormantValidationTarget } from "@/server/engine/validation";
 import {
@@ -701,6 +710,16 @@ async function readArchiveMergeCompletion(
   return row?.task;
 }
 
+function isArchiveBusy(error: Error): boolean {
+  return (
+    !(error instanceof GitProviderError) &&
+    (error instanceof UnsentDispatchContentionError ||
+      error instanceof LockContentionBusyError ||
+      error instanceof ExternalCauseBusyError ||
+      describeDbError(error)?.code === "55P03")
+  );
+}
+
 /** Read status from the verified original repository. */
 async function readArchivePullRequestMerge(
   db: AppDb,
@@ -739,21 +758,26 @@ async function readArchivePullRequestMerge(
       const branches = reference.kind === "journal" ? reference.ev : reference;
       const operationId = reference.kind === "journal" ? reference.operationId : null;
       if (!actor?.userId) throw archiveRepositoryChanged();
-      fence = await preparePinnedFence(db, {
-        terminal: true,
-        taskId: task.id,
-        projectId: project.id,
-        cycle,
-        headBranch: branches.headBranch,
-        baseBranch: branches.baseBranch,
-        producer: {
-          kind: "archive",
-          actor: actor.userId,
-          effect: null,
-          journalId: operationId,
-          number,
-        },
-      });
+      const actorId = actor.userId;
+      fence = await retryWhileBusy(
+        () =>
+          preparePinnedFence(db, {
+            terminal: true,
+            taskId: task.id,
+            projectId: project.id,
+            cycle,
+            headBranch: branches.headBranch,
+            baseBranch: branches.baseBranch,
+            producer: {
+              kind: "archive",
+              actor: actorId,
+              effect: null,
+              journalId: operationId,
+              number,
+            },
+          }),
+        { isBusy: (error) => describeDbError(error)?.code === "55P03" },
+      );
       if (
         fence.anchor.remoteId !== selected.ref.remoteId ||
         fence.anchor.forgeRepoId !== repository.forgeRepoId
@@ -793,9 +817,17 @@ async function readArchivePullRequestMerge(
         effectiveGitRepoUrl(provider.repository.repoUrl) !== repoUrl
       )
         throw archiveRepositoryChanged();
-      status = await provider.getPullRequestStatus({ number });
+      const requestNumber = number;
+      status = await retryWhileBusy(
+        () => provider.getPullRequestStatus({ number: requestNumber }),
+        {
+          ...LOCK_TIMEOUT_CONTENTION_RETRY,
+          isBusy: (error) => error instanceof UnsentDispatchContentionError,
+        },
+      );
     }
   } catch (error) {
+    if (error instanceof Error && isArchiveBusy(error)) throw error;
     const completed =
       actor &&
       (await readArchiveMergeCompletion(db, {
@@ -2381,13 +2413,13 @@ export const taskOrchestrationRouter = router({
       // is asked live; an unreadable status refuses the archive rather than
       // guessing. A setup-only cancel has no pull request and never takes
       // this path: its guard lives on the abandon close below.
-      const journal =
-        expectedPhase === undefined && task.remoteId ? await archiveJournal(ctx.db, task.id) : [];
-      const reference =
-        expectedPhase === undefined
-          ? await readArchivePullRequestReference(ctx.db, task, project.accountId, journal)
-          : null;
       try {
+        const journal =
+          expectedPhase === undefined && task.remoteId ? await archiveJournal(ctx.db, task.id) : [];
+        const reference =
+          expectedPhase === undefined
+            ? await readArchivePullRequestReference(ctx.db, task, project.accountId, journal)
+            : null;
         const archive = reference
           ? await readArchivePullRequestMerge(
               ctx.db,
@@ -2451,6 +2483,7 @@ export const taskOrchestrationRouter = router({
             },
             {
               archiveTaskPin: {
+                retryLockContention: true,
                 repository: selected,
                 assertRequestEvidence,
                 // Explicit Archive holds the revalidated task, branch and journal locks
@@ -2505,6 +2538,7 @@ export const taskOrchestrationRouter = router({
 
         try {
           await runGuardedTerminalCommand(ctx.db, {
+            retryLockContention: expectedPhase === undefined ? true : undefined,
             participantUserId: ctx.session.user.id,
             beforeTaskLock: async (tx) => {
               if (task.remoteId && expectedPhase === undefined) {
@@ -2564,19 +2598,24 @@ export const taskOrchestrationRouter = router({
           throw error;
         }
       } catch (error) {
-        if (!(error instanceof TaskCompletedByMergeError)) throw error;
-        const completed = await readArchiveMergeCompletion(ctx.db, {
+        const busy = expectedPhase === undefined && error instanceof Error && isArchiveBusy(error);
+        if (!busy && !(error instanceof TaskCompletedByMergeError)) throw error;
+        const completion = readArchiveMergeCompletion(ctx.db, {
           taskId: input.id,
           projectId: input.projectId,
           userId: ctx.session.user.id,
           cycle: state.cycle,
         });
-        if (!completed)
-          throw new TRPCError({
-            code: "CONFLICT",
-            message: `${input.action.kind} is no longer offered: task changed since it was read`,
-          });
-        return { ...taskMutationResponse(completed), outcome: "success" as const };
+        const completed = busy ? await completion.catch(() => undefined) : await completion;
+        if (completed) return { ...taskMutationResponse(completed), outcome: "success" as const };
+        if (busy) {
+          if (error instanceof LockContentionBusyError) throw error;
+          throw new LockContentionBusyError({ cause: error });
+        }
+        throw new TRPCError({
+          code: "CONFLICT",
+          message: `${input.action.kind} is no longer offered: task changed since it was read`,
+        });
       }
       // The close commits durable per-owner cleanup; runtime ACKs belong to the sweep.
       const [updated] = await ctx.db

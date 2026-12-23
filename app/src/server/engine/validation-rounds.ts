@@ -1128,6 +1128,7 @@ export async function prelockValidationCancellationOwners(
     if (noWait && describeDbError(error)?.code === LOCK_NOT_AVAILABLE) {
       throw new ValidationCancellationConflictError(
         `Another update holds the owners of validation round ${request.roundId}; retry`,
+        { cause: error },
       );
     }
     throw error;

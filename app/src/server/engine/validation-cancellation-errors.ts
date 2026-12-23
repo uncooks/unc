@@ -1,7 +1,7 @@
 /** The validation/review lock prefix changed and its transaction must roll back. */
 export class ValidationCancellationConflictError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "ValidationCancellationConflictError";
   }
 }

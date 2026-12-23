@@ -212,13 +212,21 @@ export async function withLifecyclePolicyRetry<T>(db: object, run: () => Promise
 export async function withTaskTerminalLeaseRetry<T>(
   db: object,
   run: () => Promise<T>,
-  options: ContentionRetryOptions = {},
+  options: ContentionRetryOptions & { retryLockContention?: true } = {},
 ): Promise<T> {
   if (!("$client" in db)) return run();
-  return withOutboxRetryBoundary(() =>
-    retryWhileBusy(() => withBrowserCommandAttempt(run), {
-      ...options,
-      isBusy: (error) => error instanceof TaskTerminalLeaseBusyError,
-    }),
-  );
+  const isBusy = (error: object) =>
+    error instanceof TaskTerminalLeaseBusyError ||
+    (options.retryLockContention === true &&
+      (error instanceof LifecyclePolicyBusyError ||
+        describeDbError(error)?.code === LOCK_NOT_AVAILABLE));
+  return withOutboxRetryBoundary(async () => {
+    try {
+      return await retryWhileBusy(() => withBrowserCommandAttempt(run), { ...options, isBusy });
+    } catch (error) {
+      if (options.retryLockContention && error instanceof Error && isBusy(error))
+        throw new LockContentionBusyError({ cause: error });
+      throw error;
+    }
+  });
 }

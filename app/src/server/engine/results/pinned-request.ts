@@ -8,7 +8,8 @@ import {
 import { pinnedProvider } from "@/server/git/remote-credentials";
 import { pullRequestBelongsToRepository } from "@/server/git/repo-url";
 import type { AppDb } from "@/server/db/client";
-import { withDbRetry } from "@/server/db/retry";
+import { LOCK_TIMEOUT_CONTENTION_RETRY, retryWhileBusy, withDbRetry } from "@/server/db/retry";
+import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import { withUnsentDispatchContention } from "@/server/task-state/effects/lock-contention";
 import type { PullRequestStatus, CreatePullRequestResult } from "@/server/git/schemas";
 import {
@@ -74,13 +75,21 @@ export async function pinnedAction<T>(
         : {}),
     },
   );
+  const archive = f.owner.producer.kind === "archive";
+  const invoke = () => run(pinnedProvider(db, a, { ...call, owner: f.owner }));
   try {
     const result = await withExternalCause(admission, () =>
-      run(pinnedProvider(db, a, { ...call, owner: f.owner })),
+      archive
+        ? retryWhileBusy(invoke, {
+            ...LOCK_TIMEOUT_CONTENTION_RETRY,
+            isBusy: (error) => error instanceof UnsentDispatchContentionError,
+          })
+        : invoke(),
     );
     if (admission.observedFailure) await clearExternalFailureCause(db, admission);
     return result;
   } catch (error) {
+    if (archive && error instanceof UnsentDispatchContentionError) throw error;
     if (error instanceof PinnedGoalOwnerRefusal) {
       // Only the socket's promotion winner can certify a possible send as
       // unsent. The caller may retire its own unpromoted reservation.

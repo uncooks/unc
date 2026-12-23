@@ -110,6 +110,7 @@ interface ProviderTerminalIngressOptions {
   };
   archiveTaskPin?: {
     afterClose?: (tx: Tx) => Promise<void>;
+    retryLockContention?: true;
     memberCommandId?: string;
     request?: import("@/server/git/pinned-archive-provenance").PinnedArchiveProvenance["request"];
     repository: PinnedExecutionRepository;
@@ -922,16 +923,20 @@ export async function ingestProviderTerminalEvent(
   options?: ProviderTerminalIngressOptions,
 ): Promise<ProviderTerminalIngressResult> {
   let collected = false as boolean;
-  const result = await withTerminalLeaseNotificationTransaction(db, async (tx) => {
-    const ingested = await ingestInTransaction(tx, input, options);
-    // Inside a collected root commit the ingest publishes in that commit's group.
-    collected = collectPostcommitPublication(
-      tx,
-      `task-entity:${ingested.taskId ?? "none"}:zz-publish:provider-terminal:${ingested.receiptId}`,
-      (root) => publishProviderTerminalChanges(root, input, ingested),
-    );
-    return ingested;
-  });
+  const result = await withTerminalLeaseNotificationTransaction(
+    db,
+    async (tx) => {
+      const ingested = await ingestInTransaction(tx, input, options);
+      // Inside a collected root commit the ingest publishes in that commit's group.
+      collected = collectPostcommitPublication(
+        tx,
+        `task-entity:${ingested.taskId ?? "none"}:zz-publish:provider-terminal:${ingested.receiptId}`,
+        (root) => publishProviderTerminalChanges(root, input, ingested),
+      );
+      return ingested;
+    },
+    { retryLockContention: options?.archiveTaskPin?.retryLockContention },
+  );
   if (!collected) await publishProviderTerminalChanges(db, input, result);
   await runProviderTerminalFollowups(db, result);
   return result;
