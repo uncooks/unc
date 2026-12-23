@@ -20195,7 +20195,6 @@ esac
             expected_execution_generation: Some(generation),
             expected_spawn_incarnation_id: Some(incarnation),
         };
-        // An exact RemoveWorktree replay does not require another StopAgent.
         let _ = engine
             .handle_command_with_id(remove(), Some("remove-after-exit"))
             .await
