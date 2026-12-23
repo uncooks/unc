@@ -1903,6 +1903,11 @@ describe("runtime command dispatch", () => {
       const foreignExecute = vi.fn(() => Promise.resolve());
       foreign.defineDispatchPolicy(PINNED_PR_POLICY, z.custom(foreignValidate), foreignExecute);
 
+      // The registry must carry the refusal: the fence closure fails differently.
+      const closure = vi.fn(() => Promise.reject(new Error("fence closure invoked")));
+      const fence = Object.assign(closure, {
+        policy: policy.descriptor({ digest: hashTaskStatePayload(command) }),
+      });
       await expect(
         sendCommandWithAckLocal(
           runtimeId,
@@ -1911,9 +1916,10 @@ describe("runtime command dispatch", () => {
           [],
           authority,
           undefined,
-          policy.fence({ db, authority, command }, { digest: hashTaskStatePayload(command) }),
+          fence,
         ),
       ).rejects.toBe(refusal);
+      expect(closure).not.toHaveBeenCalled();
       expect(execute).toHaveBeenCalledOnce();
       expect(foreignValidate).not.toHaveBeenCalled();
       expect(foreignExecute).not.toHaveBeenCalled();
