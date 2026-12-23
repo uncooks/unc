@@ -24130,7 +24130,7 @@ esac
             return;
         }
         let fixture = SupersedeFixture::new("replacement-blocked").await;
-        let (old, _) = fixture.retire(2, true).await;
+        let (old, _) = fixture.retire_with_session(2, true).await;
         let locked = fixture.worktree.join("locked");
         std::fs::create_dir_all(&locked).unwrap();
         std::fs::write(locked.join("file"), b"old").unwrap();
