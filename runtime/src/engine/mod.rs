@@ -20409,7 +20409,7 @@ esac
             expected_execution_generation: Some(generation),
             expected_spawn_incarnation_id: Some(incarnation),
         };
-        // A lost ACK leaves the completed receipt, not another StopAgent obligation.
+        // An exact RemoveWorktree replay does not require another StopAgent.
         let _ = engine
             .handle_command_with_id(remove(), Some("remove-after-exit"))
             .await
