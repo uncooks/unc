@@ -17,6 +17,7 @@ import { lockRemoteSettings, stale } from "@/server/git/remote-settings-lock";
 import { lockRemoteActor, canRecover } from "@/server/git/setup-actor";
 import { remoteForgeAutomationRefInput as ref } from "@/server/integrations/forge/automation-input";
 import { isRuntimeAbsentError } from "@/server/git/runtime-required";
+import { withDbRetry } from "@/server/db/retry";
 
 const write = ref.extend({ version: z.string().length(64) });
 async function authorize(tx: Tx, input: RemoteRef & { version?: string }, userId: string) {
@@ -60,11 +61,16 @@ export const hookProcedures = {
   ),
   registerHook: protectedProcedure.input(write).mutation(async ({ ctx, input }) => {
     const userId = ctx.session.user.id;
-    const { memberId, version, row, recovered } = await ctx.db.transaction(async (tx) => {
-      await lockRemoteCoverage(tx, input.accountId);
-      const actor = await authorize(tx, input, userId);
-      if (actor.row.state !== "attached" || actor.row.repositoryConflictRevision !== null) stale();
-      return { ...actor, recovered: await recoverHookAttempt(tx, actor.row) };
+    const checkSettings = () =>
+      ctx.db.transaction(async (tx) => {
+        await lockRemoteCoverage(tx, input.accountId);
+        const actor = await authorize(tx, input, userId);
+        if (actor.row.state !== "attached" || actor.row.repositoryConflictRevision !== null)
+          stale();
+        return { ...actor, recovered: await recoverHookAttempt(tx, actor.row) };
+      });
+    const { memberId, version, row, recovered } = await withDbRetry(checkSettings, {
+      extraRetryableCodes: new Set(["55P03"]),
     });
     if (recovered) {
       await publishNoticesToConnectedMembers(ctx.db, input.accountId);
