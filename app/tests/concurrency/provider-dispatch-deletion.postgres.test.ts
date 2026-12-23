@@ -21,6 +21,7 @@ import {
   forgeSelfOperations,
   providerEventReceipts,
   events,
+  pendingAgentInputs,
   externalFailureCauses,
   taskStates,
 } from "@/server/db/schema";
@@ -69,7 +70,8 @@ import {
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { abandonActionCredentials, taskActionsContext } from "../helpers/action-envelope";
 import { CommandAckLostError } from "@/server/runtime/command-errors";
-import { LOCK_TIMEOUT_CONTENTION_RETRY } from "@/server/db/retry";
+import { LOCK_TIMEOUT_CONTENTION_RETRY, SHARED_CONTENTION_RETRY } from "@/server/db/retry";
+import { PENDING_INPUT_SEND_LEASE_MS } from "@/server/task-state/terminal-lease";
 import { lockExternalCauseMutation } from "@/server/external-failure/mutation-fence";
 
 vi.mock("@/server/runtime/commands", async (original) => {
@@ -178,7 +180,7 @@ describePostgres("provider dispatch leases and hard deletion", () => {
   }
 
   async function archiveFixture(
-    reference: "journal" | "artifact" | "recovery" = "journal",
+    reference: "journal" | "artifact" | "recovery" | "none" = "journal",
     state: "open" | "merged" = "merged",
   ) {
     const s = await fixture();
@@ -215,7 +217,7 @@ describePostgres("provider dispatch leases and hard deletion", () => {
         prNumber: status.number,
         prUrl: status.webUrl,
       });
-    } else
+    } else if (reference !== "none")
       await seed.db.insert(forgeSelfOperations).values({
         id,
         accountId: s.accountId,
@@ -441,6 +443,76 @@ describePostgres("provider dispatch leases and hard deletion", () => {
       clock.restore();
     }
   });
+
+  it.each(["abandon", "merge", "exhausted"] as const)(
+    "waits out a pending-input send lease during Archive (%s)",
+    async (scenario) => {
+      const merged = scenario !== "abandon";
+      const s = await archiveFixture(merged ? "journal" : "none");
+      const leaseId = ulid();
+      await seed.db.insert(pendingAgentInputs).values({
+        id: leaseId,
+        taskId: s.taskId,
+        targetAgentId: s.coordinator.id,
+        kind: "review_notice",
+        payload: "Integration input in flight",
+        integrationDeliveryId: crypto.randomUUID(),
+        dispatchClaimedAt: sql`date_trunc('milliseconds', now())`,
+        deliveryAttemptId: ulid(),
+        sentSpawnIncarnationId: ulid(),
+      });
+      const inputLease = () =>
+        seed.db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.id, leaseId));
+      const before = await s.snapshot();
+      const lease = await inputLease();
+      const sent = stubArchiveStatus(s);
+      const clock = useFakeContentionClock();
+      const advance = clock.sleep.getMockImplementation();
+      if (!advance) throw new Error("Missing fake clock");
+      let released = false;
+      clock.sleep.mockImplementation(async (ms) => {
+        await advance(ms);
+        if (
+          released ||
+          scenario === "exhausted" ||
+          clock.elapsed() <= SHARED_CONTENTION_RETRY.budgetMs
+        )
+          return;
+        expect(await s.snapshot()).toEqual(before);
+        await seed.db
+          .update(pendingAgentInputs)
+          .set({ dispatchClaimedAt: null, deliveryAttemptId: null, sentSpawnIncarnationId: null })
+          .where(eq(pendingAgentInputs.id, leaseId));
+        released = true;
+      });
+      try {
+        if (scenario === "exhausted") {
+          await expect(s.archive()).rejects.toMatchObject({
+            code: "CONFLICT",
+            message: "busy, try again",
+          });
+          expect(clock.elapsed()).toBe(PENDING_INPUT_SEND_LEASE_MS + 2_000);
+          expect(await s.snapshot()).toEqual(before);
+          expect(await inputLease()).toEqual(lease);
+        } else {
+          const outcome = merged ? "success" : "abandoned";
+          await expect(s.archive()).resolves.toMatchObject({ outcome });
+          expect(released).toBe(true);
+          expect(clock.elapsed()).toBeGreaterThan(SHARED_CONTENTION_RETRY.budgetMs);
+          const closed = await s.snapshot();
+          expect(closed.state).toMatchObject([{ phase: "closed", outcome }]);
+          const eventType = merged ? "TaskCompleted" : "TaskCancelled";
+          expect(closed.events.filter((row) => row.eventType === eventType)).toHaveLength(1);
+          expect(closed.receipts).toHaveLength(merged ? 1 : 0);
+          await expect(s.archive()).resolves.toMatchObject({ outcome });
+          expect(await s.snapshot()).toEqual(closed);
+        }
+        expect(sent).toEqual(merged ? ["getPullRequest"] : []);
+      } finally {
+        clock.restore();
+      }
+    },
+  );
 
   it.each([
     ["journal runtime gate", "runtime_authority_gates", "runtime_id", "runtime", "dispatch"],

@@ -26,11 +26,8 @@ import {
 } from "@/server/task-state/owner-mutations";
 import type { Tx } from "@/server/task-state/tx";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
-import {
-  PENDING_INPUT_SEND_LEASE_MS,
-  TaskTerminalLeaseBusyError,
-} from "@/server/task-state/terminal-lease";
-import { retryWhileBusy, type ContentionRetryOptions } from "@/server/db/retry";
+import { TaskTerminalLeaseBusyError } from "@/server/task-state/terminal-lease";
+import { retryWhileBusy, TERMINAL_SEND_LEASE_CONTENTION_RETRY } from "@/server/db/retry";
 import type { TaskStatusChangeReason } from "@/server/db/json-types";
 import { lockCanvasTaskInTransaction } from "@/server/integrations/slack/canvas-lock";
 import { requestCanvasSyncForTasks } from "@/server/integrations/slack/canvas-sync-requests";
@@ -200,16 +197,6 @@ export async function claimTaskCloseTransition(
 ) {
   return closeTaskWithLifecycleAttempt(db, taskId, input, 0);
 }
-
-/**
- * A root terminal command waits out a live pending-input send lease: the budget
- * outlasts the lease window. Exhaustion rethrows `TaskTerminalLeaseBusyError`.
- */
-const TERMINAL_SEND_LEASE_CONTENTION_RETRY = {
-  budgetMs: PENDING_INPUT_SEND_LEASE_MS + 2_000,
-  baseDelayMs: 25,
-  maxDelayMs: 250,
-} as const satisfies ContentionRetryOptions;
 
 /** A provider fact has no caller to refresh, so it re-reads the phase a few times. */
 const PROVIDER_CLOSE_STALE_PHASE_RETRIES = 3;

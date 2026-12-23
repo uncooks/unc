@@ -527,7 +527,7 @@ export interface GuardedTerminalCommandInput {
   participantUserId?: string;
   /** Fence ingress authority before any task-owner locks; held through commit. */
   beforeTaskLock?: (tx: Tx) => Promise<void>;
-  /** The browser can retry contention before the terminal transaction commits. */
+  /** After rollback on lock contention or a held send lease, retry within the 12 s budget. */
   retryLockContention?: true;
   taskId: string;
   commandId: string;
