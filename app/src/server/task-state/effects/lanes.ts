@@ -142,7 +142,7 @@ function gitPushRoutingSql(runtimeId?: string | SQL): SQL {
       ${runtimeId === undefined ? sql`` : sql`AND p.runtime_id = ${runtimeId}`})`;
 }
 
-/** Publication and native push probes consult the same effective dispatch row. */
+/** Native push and publication routes consult the same effective dispatch row. */
 function effectPushProbeRoutingSql(): SQL {
   const native = sql`task_effects.effect_kind = 'git_push'`;
   const pushId = effectivePushIdSql(sql`CASE WHEN ${native} THEN task_effects.payload->>'pushId'
@@ -736,7 +736,10 @@ export function effectRouteSql(options: EffectRouteOptions = {}): SQL<string | n
   };
   const kinds = options.kinds ?? (Object.keys(routing) as TaskEffectKind[]);
   if (kinds.includes("result_publish") && kinds.includes("goal_reached_publish")) {
-    const publication = publicationRoutingSql();
+    // Unnarrowed, native push and publication share one walk to the dispatch row.
+    const oneWalk = kinds.includes("git_push") && options.recipientRuntimeId === undefined;
+    const publication = oneWalk ? effectPushProbeRoutingSql() : publicationRoutingSql();
+    if (oneWalk) routing.git_push = publication;
     routing.result_publish = publication;
     routing.goal_reached_publish = publication;
   }
