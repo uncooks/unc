@@ -1653,9 +1653,8 @@ describe("ActiveAgents reconnect — when the deferred teardown is retried, and 
             }
             return acceptRuntimeCommand(...args);
           });
-        // A supervisor that already observed the fenced generation (a spawn that
-        // raced invalidation and was compensated) still reports the process as
-        // alive. The reconcile must tear it down instead of reviving the row.
+        // Inject an alive witness at the fenced row's generation. Reconciliation
+        // must tear down the reported execution without reviving the row.
         await reconnectWithSnapshot(db, runtimeId, [
           {
             agentId: String(workerAgentId),
