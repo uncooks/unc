@@ -172,6 +172,9 @@ export async function lockForgeStart(
         projectId,
         revision.runAsUserId,
         proof,
+        undefined,
+        undefined,
+        { starting: true },
       );
       if (
         "refused" in principal ||
@@ -197,16 +200,21 @@ export async function lockForgeStart(
 
 /** Refusal must survive the rollback of the canonical admission transaction. */
 export async function retireForgeStart(db: AppDb, task: Task) {
-  if (!task.autoStartRequestedAt || !task.integrationProvenance?.forgeStart) return;
-  // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Internal routed demand only.
-  await db
-    .update(tasks)
-    .set({ autoStartRequestedAt: null })
-    .where(
-      and(
-        eq(tasks.id, task.id),
-        eq(tasks.autoStartRequestedAt, task.autoStartRequestedAt),
-        eq(tasks.inboxDeliveryId, task.integrationProvenance.forgeStart.deliveryId),
-      ),
-    );
+  const queuedAt = task.autoStartRequestedAt,
+    start = task.integrationProvenance?.forgeStart;
+  if (!queuedAt || !start) return;
+  await db.transaction(async (tx) => {
+    await limitLockWaits(tx);
+    // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Internal routed demand only.
+    await tx
+      .update(tasks)
+      .set({ autoStartRequestedAt: null })
+      .where(
+        and(
+          eq(tasks.id, task.id),
+          eq(tasks.autoStartRequestedAt, queuedAt),
+          eq(tasks.inboxDeliveryId, start.deliveryId),
+        ),
+      );
+  });
 }

@@ -2,7 +2,7 @@ import { repositoryDeletionProcedures } from "../helpers/repository-procedures";
 import { hasRuntimeDueWork } from "@/server/runtime/idle";
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { directoryRouter } from "@/server/trpc/routers/directory";
-import { instanceSettings } from "@/server/db/schema";
+import { instanceSettings, runtimes } from "@/server/db/schema";
 import { fakeStoredGithubApp } from "../helpers/fake-github-app";
 import { encryptGithubAppSecret } from "@/server/app-secrets";
 import {
@@ -59,7 +59,6 @@ import { createHash, createHmac, randomUUID } from "node:crypto";
 import { and, eq, like, ne, sql } from "drizzle-orm";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import { taskCreationPolicy, withTaskExecutionPolicy } from "@/lib/task-policy";
-import { SHARED_CONTENTION_RETRY } from "@/server/db/retry";
 import { ulid } from "ulid";
 import type { JsonObject } from "@/lib/json-value";
 import { encryptAppSecret } from "@/server/app-secrets";
@@ -9742,7 +9741,7 @@ describePostgres("remote webhook transport", () => {
           expect(await startRoutedTask(first.db, task.id)).toBe("started");
         },
       };
-      return { row, task, reload, starts };
+      return { row, task, reload, starts, runtimeId: execution.runtimeId };
     }
 
     it.each([
@@ -9781,10 +9780,34 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
-    it.each(["before the pass", "after its first check", "before the final commit"] as const)(
+    it.each(["user", "scheduled"] as const)(
+      "%s start of an issue task while a hook upgrade holds its repository row",
+      async (ingress) => {
+        const { row, starts } = await issueTask();
+        await second.query("begin");
+        try {
+          await second.query("select id from project_git_remotes where id=$1 for no key update", [
+            row.target.remoteId,
+          ]);
+          await starts[ingress]();
+          await flushBackgroundWork();
+          expect(launches).toHaveLength(1);
+        } finally {
+          await second.query("rollback");
+        }
+      },
+    );
+
+    // No session limit here: only the limits that a start sets itself can end these waits.
+    it.each([
+      "before the pass",
+      "after its first check",
+      "before the final commit",
+      "before it closes the task",
+    ] as const)(
       "keeps a scheduled start queued when a delivery takes its conversation %s",
       async (when) => {
-        const { row, task, reload } = await issueTask();
+        const { row, task, reload, runtimeId: executionId } = await issueTask();
         const hold = () =>
           holdDelivery(row, "held", comment(65, 700, "@unc a implement more"), second, "bind");
         let held: Awaited<ReturnType<typeof hold>> | undefined;
@@ -9807,26 +9830,63 @@ describePostgres("remote webhook transport", () => {
             return prepared;
           });
         }
+        if (when === "before it closes the task") {
+          await first.db
+            .update(runtimes)
+            .set({ availableAdapters: [] })
+            .where(eq(runtimes.id, executionId));
+          const transition = await import("@/server/engine/close-transition");
+          const close = transition.claimTaskCloseTransition;
+          vi.spyOn(transition, "claimTaskCloseTransition").mockImplementationOnce(
+            async (...args) => {
+              held = await hold();
+              return close(...args);
+            },
+          );
+        }
         if (when === "before the pass") held = await hold();
-        const clock = useFakeContentionClock();
-        await first.query("set lock_timeout='50ms'");
+        const trace = instrumentPostgresPool(first.db.$client);
+        trace.start();
         try {
           expect(await startRoutedTask(first.db, task.id)).toBe("waiting");
-          // Only a user's start may keep retrying past the shared two seconds.
-          expect(clock.elapsed()).toBeLessThanOrEqual(SHARED_CONTENTION_RETRY.budgetMs);
-          expect(clock.sleep.mock.calls.length > 0).toBe(when !== "before the pass");
+          // One full wait uses up a scheduled start's retry time; a user's start would wait again.
+          expect(trace.queries.filter(({ errorCode }) => errorCode === "55P03")).toHaveLength(1);
           expect(await reload()).toEqual({ phase: "setup", queued: true, effects: [] });
           expect(launches).toEqual([]);
         } finally {
-          clock.restore();
-          await first.query("reset lock_timeout");
+          trace.restore();
           expect(await must(held, "held delivery").finish()).toBe(200);
+        }
+        if (when === "before it closes the task") {
+          expect(await startRoutedTask(first.db, task.id)).toBe("failed");
+          expect(await reload()).toEqual({ phase: "closed", queued: false, effects: [] });
+          return;
         }
         expect(await startRoutedTask(first.db, task.id)).toBe("started");
         await flushBackgroundWork();
         expect(launches).toHaveLength(1);
       },
     );
+
+    it("keeps a refused scheduled start queued while its task is busy", async () => {
+      const { task, reload } = await issueTask();
+      const authority = await import("@/server/integrations/forge/start-authority");
+      vi.spyOn(authority, "prepareForgeStart").mockImplementationOnce(async () => {
+        await second.query("select id from tasks where id=$1 for no key update", [task.id]);
+        throw new authority.ForgeStartDenied();
+      });
+      await second.query("begin");
+      const trace = instrumentPostgresPool(first.db.$client);
+      trace.start();
+      try {
+        expect(await startRoutedTask(first.db, task.id)).toBe("waiting");
+        expect(trace.queries.filter(({ errorCode }) => errorCode === "55P03")).toHaveLength(1);
+      } finally {
+        trace.restore();
+        await second.query("rollback");
+      }
+      expect(await reload()).toEqual({ phase: "setup", queued: true, effects: [] });
+    });
 
     const lockStatements = (queries: readonly { sql: string }[]) =>
       queries
@@ -9914,11 +9974,19 @@ describePostgres("remote webhook transport", () => {
           const responses = await Promise.all(others.map(({ db }, n) => send(10 + n, db)));
           for (const trace of otherTraces) trace.stop();
           expect(responses.map(({ status }) => status)).toEqual(others.map(() => 200));
+          // The receiver hides a failed upgrade, so look for a wait that hit its limit.
+          expect(otherTraces.flatMap(({ queries }) => queries.filter((q) => q.error))).toEqual([]);
         } finally {
           expect(await held.finish()).toBe(200);
         }
 
         if (hook === "outdated") {
+          for (const { queries } of otherTraces)
+            expect(
+              remoteLocks(lockStatements(queries)).filter((text) =>
+                /for no key update skip locked/i.test(text),
+              ),
+            ).toHaveLength(1);
           expect(await attempts()).toBe(0);
           expect(upgradesSent()).toEqual([]);
           for (const n of [20, 21]) expect((await send(n, first.db)).status).toBe(200);

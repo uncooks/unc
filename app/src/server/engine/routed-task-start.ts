@@ -5,6 +5,7 @@ import { checkRetainedAccess } from "@/server/git/remote-connection";
 import { ForgeStartDenied, lockForgeStart } from "@/server/integrations/forge/start-authority";
 import { and, asc, eq, isNotNull, like, lt, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
+import { limitLockWaits } from "@/server/runtime/authority-gate";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { events, projects, runtimes, tasks, taskStates, workflows } from "@/server/db/schema";
 import { resolveTaskRoleConfigs } from "./initiator-runtime";
@@ -189,6 +190,7 @@ async function failRoutedTask(
       ingress: "scheduler",
       commandId: `routing-start-failed:${task.id}:${String(cycle)}`,
       failureReason: failure.detail ?? failure.reason,
+      limitLockWaits: true,
       beforeTaskLock: async (tx) => {
         if (key) check = await lockForgeStart(tx, task.id, key);
         lockedRuntime = await lockChildRuntime(tx, task);
@@ -231,6 +233,7 @@ async function failRoutedTask(
     if (error instanceof ForgeStartDenied && key) {
       // A refused close unwinds its marker update too. Withdraw only that demand.
       await db.transaction(async (tx) => {
+        await limitLockWaits(tx);
         const [live] = await tx
           .select()
           .from(tasks)
@@ -260,10 +263,14 @@ async function failRoutedTask(
   }
 }
 
-/** Durable pinned first-start demand. Unknown/transient failures keep the marker for the next pass. */
+/**
+ * Durable pinned first-start demand. Unknown/transient failures keep the marker for the next pass,
+ * so every transaction of a pass gives up a busy lock instead of holding up the sweep.
+ */
 export async function startRoutedTask(db: AppDb, taskId: string): Promise<RoutedTaskStartOutcome> {
   try {
     const snapshot = await withDispatchCollection(db).transaction(async (tx) => {
+      await limitLockWaits(tx);
       const [discovered] = await tx
         .select({
           provenance: tasks.integrationProvenance,
@@ -384,6 +391,7 @@ export async function startRoutedTask(db: AppDb, taskId: string): Promise<Routed
       throw error;
     }
     await db.transaction(async (tx) => {
+      await limitLockWaits(tx);
       const [state] = await tx
         .select()
         .from(taskStates)

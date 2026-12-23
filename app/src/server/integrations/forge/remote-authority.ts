@@ -314,12 +314,12 @@ export async function lockForgeRemoteTargets(
 export async function lockForgeRemoteAuthority(
   tx: Tx,
   frozen: ForgeRemoteAuthority,
-  options: AuthorityOptions & { coverageHeld?: boolean } = {},
+  options: AuthorityOptions & { coverageHeld?: boolean; projectOnly?: boolean } = {},
 ): Promise<boolean> {
   const ref = forgeRemoteRef(frozen);
   if (!options.coverageHeld) await lockProjectCoverage(tx, ref.accountId, [ref.projectId]);
   try {
-    await lockForgeRemoteTargets(tx, [ref]);
+    await lockForgeRemoteTargets(tx, [ref], { projectOnly: options.projectOnly });
     return await revalidateForgeRemoteAuthority(tx, frozen, options);
   } catch (error) {
     if (error instanceof CoverageChangedError) return false;

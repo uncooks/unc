@@ -18,6 +18,7 @@ import {
   SHARED_CONTENTION_RETRY,
 } from "@/server/db/retry";
 import { limitLockWaits } from "@/server/runtime/authority-gate";
+import type { TerminalPrecondition } from "@/server/task-state/terminal-writers";
 import { isLockContention } from "@/server/task-state/effects/lock-contention";
 import { promptSnapshotFingerprint } from "@/lib/agent-rules";
 import type { JsonValue } from "@/lib/json-value";
@@ -749,6 +750,7 @@ async function replayFirstStart(
 ): Promise<CommittedFirstStart | null> {
   if (!input.candidateExists) return null;
   const replay = async (tx: Tx): Promise<CommittedFirstStart | null> => {
+    await limitLockWaits(tx);
     const verify = prepared && (await lockForgeStart(tx, input.task.id, prepared.key, prepared));
     const [recorded] = await tx
       .select()
@@ -912,7 +914,7 @@ async function readCommittedFirstStart(db: AppDb, input: Parameters<typeof repla
     } catch (error) {
       if (!(error instanceof ForgeStartDenied || error instanceof MissingForgeAssignment))
         throw error;
-      await failForgeAssignment(db, owner.id, assignment.pendingId, async (tx, { task, state }) => {
+      const stillMissing: TerminalPrecondition = async (tx, { task, state }) => {
         if (
           task.initialAssignmentHandedOffAt ||
           state.phase === "closed" ||
@@ -945,7 +947,12 @@ async function readCommittedFirstStart(db: AppDb, input: Parameters<typeof repla
           })
           .where(eq(tasks.id, task.id));
         return true;
-      });
+      };
+      await retryStartContention(db, input.ingress, () =>
+        failForgeAssignment(db, owner.id, assignment.pendingId, stillMissing, {
+          limitLockWaits: true,
+        }),
+      );
       throw new ForgeStartDenied();
     }
   }
@@ -1033,7 +1040,9 @@ export function executeCanonicalFirstStart(
 ): ReturnType<typeof executeCanonicalFirstStartInOutboxBoundary> {
   return withOutboxRetryBoundary(() => executeCanonicalFirstStartInOutboxBoundary(...args)).catch(
     async (error: Error) => {
-      if (error instanceof ForgeStartDenied) await retireForgeStart(args[0], args[1].task);
+      const [db, { task, ingress }] = args;
+      if (error instanceof ForgeStartDenied)
+        await retryStartContention(db, ingress, () => retireForgeStart(db, task));
       throw error;
     },
   );

@@ -5,6 +5,7 @@ import { defaultProjectRemote, setDefaultProjectRemote } from "@/server/git/proj
 import { fixtureCredentials, insertFixtureCredential } from "../helpers/fixture-authority";
 import { seedAccount } from "../helpers/secrets";
 import { flushBackgroundWork } from "@/server/engine/background";
+import { lockCanvasTaskInTransaction } from "@/server/integrations/slack/canvas-lock";
 import { SHARED_POLICY_ATTEMPTS, useFakeContentionClock } from "../helpers/contention-clock";
 import { accountIntegrationEntities, projectWakeBots } from "@/server/db/schema";
 import { setProjectWakeBots } from "@/server/integrations/wake-bot-settings";
@@ -474,10 +475,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     },
   );
 
-  it("routed auto-start terminal precondition cannot close a concurrently started task", async () => {
-    const { startRoutedTask } = await import("@/server/engine/routed-task-start");
-    const terminal = await import("@/server/engine/close-transition");
-    const f = await fixture();
+  async function queuedStart(f: Awaited<ReturnType<typeof fixture>>) {
     const taskId = randomUUID();
     await createTaskWithLifecycle(seed.db, {
       task: withTaskExecutionPolicy({
@@ -503,6 +501,57 @@ describePostgres("INB-05 integration inbox concurrency", () => {
       .update(runtimes)
       .set({ availableAdapters: [] })
       .where(eq(runtimes.id, f.runtimeId));
+    return taskId;
+  }
+
+  // No session limit here: only the limits that a scheduled start sets itself can end these waits.
+  it.each(["assesses", "closes"] as const)(
+    "a scheduled start gives up a busy lock while it %s its task",
+    async (step) => {
+      const { startRoutedTask } = await import("@/server/engine/routed-task-start");
+      const transition = await import("@/server/engine/close-transition");
+      const f = await fixture();
+      const taskId = await queuedStart(f);
+      const close = transition.claimTaskCloseTransition;
+      const closing = vi.spyOn(transition, "claimTaskCloseTransition");
+      await second.query("begin");
+      const trace = instrumentPostgresPool(first.db.$client);
+      trace.start();
+      try {
+        if (step === "assesses")
+          await second.query("select id from projects where id=$1 for no key update", [
+            f.projectId,
+          ]);
+        else
+          closing.mockImplementationOnce(async (...args) => {
+            // The close takes this lock before any other.
+            await lockCanvasTaskInTransaction(second.db as never, taskId);
+            return close(...args);
+          });
+        expect(await startRoutedTask(first.db, taskId)).toBe("waiting");
+        expect(trace.queries.filter(({ errorCode }) => errorCode === "55P03")).toHaveLength(1);
+        expect(closing).toHaveBeenCalledTimes(step === "assesses" ? 0 : 1);
+        const [live] = await seed.db.select().from(tasks).where(eq(tasks.id, taskId));
+        const [state] = await seed.db
+          .select()
+          .from(taskStates)
+          .where(eq(taskStates.taskId, taskId));
+        expect(live?.autoStartRequestedAt).not.toBeNull();
+        expect(state?.phase).toBe("setup");
+      } finally {
+        closing.mockRestore();
+        trace.restore();
+        await second.query("rollback");
+      }
+      expect(await startRoutedTask(first.db, taskId)).toBe("failed");
+    },
+  );
+
+  it("routed auto-start terminal precondition cannot close a concurrently started task", async () => {
+    const { startRoutedTask } = await import("@/server/engine/routed-task-start");
+    const terminal = await import("@/server/engine/close-transition");
+    const f = await fixture();
+    const taskId = await queuedStart(f);
     const entered = barrier(),
       release = barrier();
     const close = terminal.claimTaskCloseTransition;

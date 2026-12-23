@@ -128,6 +128,7 @@ export async function authorizeRoutingActor(
   witness: JsonValue | null = null,
   privateOwnerId?: string | null,
   privateSource?: PrivateChannelAccessTarget,
+  options: { starting?: boolean } = {},
 ): Promise<AuthorityCheck & { userId?: string }> {
   if (inbox.actor.isBot && !inbox.actor.machine) {
     const principal = await readWakeBotPrincipal(tx, projectId, inbox, machineUserId, true);
@@ -164,7 +165,13 @@ export async function authorizeRoutingActor(
     return { refused: "context_only" };
   if (!inbox.actor.machine && provider.revalidatePermission) {
     if (witness === null) return { refused: "context_only" };
-    const result = await provider.revalidatePermission(tx, { inbox, projectId, userId, witness });
+    const result = await provider.revalidatePermission(tx, {
+      inbox,
+      projectId,
+      userId,
+      witness,
+      ...options,
+    });
     if ("refused" in result) return result;
   }
   return { ok: true, userId };
