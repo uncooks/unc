@@ -44,6 +44,8 @@ export function spawnRequestConversionEligibilitySql(input: {
   now: Date | SQL;
   /** The joined agent, task and state are already bound to the same task ID. */
   ownTaskJoined?: boolean;
+  /** The caller applies pause policy to the agent and its own task. */
+  pauseCheckedByCaller?: boolean;
 }): SQL<boolean> {
   const { effect: e, agent: a, task: t, state: s } = input;
   return sql<boolean>`(
@@ -54,9 +56,11 @@ export function spawnRequestConversionEligibilitySql(input: {
     ) ELSE true END
     AND ${a}.pid IS NULL AND ${a}.state IN ('unknown', 'errored')
     AND ${
-      input.ownTaskJoined
-        ? agentOwnTaskUnpausedSql(a, s)
-        : taskExecutionUnpausedSql({ taskId: sql`${t}.id`, agentId: sql`${a}.id` })
+      input.pauseCheckedByCaller
+        ? sql`true`
+        : input.ownTaskJoined
+          ? agentOwnTaskUnpausedSql(a, s)
+          : taskExecutionUnpausedSql({ taskId: sql`${t}.id`, agentId: sql`${a}.id` })
     }
     AND ${s}.phase <> 'closed' AND NOT (${s}.phase = 'assess' AND ${s}.assess_mode = 'dormant')
     AND (NOT (${retiredStopReasonSql(sql`${a}.stop_reason`)}) OR ${e}.payload->>'restartBudget' = 'manual_reset')
