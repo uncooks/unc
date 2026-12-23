@@ -654,6 +654,7 @@ impl PinnedRoot {
 
     /// Finish an already-cleared directory without moving it to a temporary
     /// name. A crash or failed rmdir leaves the journal's exact path intact.
+    #[cfg(target_os = "linux")]
     pub(crate) fn remove_empty_child_if_identity(
         &self,
         leaf: &Path,
@@ -678,25 +679,7 @@ impl PinnedRoot {
 
     pub fn clear_dir_except(&self, relative: &Path, keep: &OsStr) -> io::Result<()> {
         assisted(self, relative, None, || {
-            clear_dir_from_fd(&self.fd, relative, keep, runtime_uid(), None, || {})
-        })
-    }
-
-    pub(crate) fn clear_dir_except_if_identity(
-        &self,
-        relative: &Path,
-        keep: &OsStr,
-        identity: (u64, u64),
-    ) -> io::Result<()> {
-        assisted(self, relative, Some(identity), || {
-            clear_dir_from_fd(
-                &self.fd,
-                relative,
-                keep,
-                runtime_uid(),
-                Some(identity),
-                || {},
-            )
+            clear_dir_from_fd(&self.fd, relative, keep, runtime_uid(), || {})
         })
     }
 
@@ -1009,7 +992,7 @@ fn clear_dir_beneath_except_with<F: FnOnce()>(
     after_open: F,
 ) -> io::Result<()> {
     let root_fd = open_absolute_dir(root)?;
-    clear_dir_from_fd(&root_fd, relative, keep, runtime_uid(), None, after_open)
+    clear_dir_from_fd(&root_fd, relative, keep, runtime_uid(), after_open)
 }
 
 fn clear_dir_from_fd<F: FnOnce()>(
@@ -1017,7 +1000,6 @@ fn clear_dir_from_fd<F: FnOnce()>(
     relative: &Path,
     keep: &OsStr,
     repair_uid: Option<u32>,
-    expected: Option<(u64, u64)>,
     after_open: F,
 ) -> io::Result<()> {
     let names = relative_components(relative, false)?;
@@ -1027,14 +1009,6 @@ fn clear_dir_from_fd<F: FnOnce()>(
         let next = fs::openat(&dir, &name, flags, Mode::empty())
             .map_err(|error| denied_on("open", &dir, &name, os_error(error)));
         dir = next?;
-    }
-    if let Some(expected) = expected {
-        if file_identity(&fs::fstat(&dir).map_err(os_error)?) != expected {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "cleanup target identity changed",
-            ));
-        }
     }
     after_open();
     grant_owner_access(&dir, repair_uid);

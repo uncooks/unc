@@ -17,10 +17,7 @@ pub(crate) fn prune_endpoint_key(url: &str) -> std::io::Result<String> {
 }
 
 pub(crate) use store::assigned_tip;
-pub use store::{
-    LegacyPreflightResult, PartialUnlinkProof, RepoLayout, RepoStore, ResolvedRepo,
-    StoreOwnerMarker,
-};
+pub use store::{RepoLayout, RepoStore, ResolvedRepo, StoreOwnerMarker};
 
 use crate::safe_remove::PassPinnedRoots;
 use crate::timing::{DeadlineCommand, LOCAL_GIT_TIMEOUT};
@@ -1963,14 +1960,15 @@ pub(crate) fn prune_verified_branches_chunk(
     budget: &PruneBudget,
     chunk: usize,
 ) -> Result<PruneChunk, PruneSkip> {
-    let proof = stores
-        .prove_prune_store(bucket, budget)
-        .map_err(|e| read_failed(budget, "Git store proof", e))?;
-    let bare = proof.resolved.bare().descriptor_path();
+    budget.entering_proof();
+    // The KEEP list is per repository, so an unrecorded store has none.
+    let store = stores
+        .lookup_bucket(bucket)
+        .map_err(|e| read_failed(budget, "Git store", e))?
+        .ok_or_else(|| PruneSkip::Rule("Git store has no recorded repository".into()))?;
+    let bare = store.bare().descriptor_path();
     let empty = HashSet::new();
-    let keep = keep
-        .get(&proof.resolved.marker().endpoint_key)
-        .unwrap_or(&empty);
+    let keep = keep.get(&store.marker().endpoint_key).unwrap_or(&empty);
     prune_branches_chunk_at(
         &bare,
         bucket,
@@ -1979,7 +1977,10 @@ pub(crate) fn prune_verified_branches_chunk(
         excluded_names,
         budget,
         chunk,
-        || stores.check_prune_store(&proof),
+        || match stores.lookup_bucket(bucket)? {
+            Some(current) if current.marker() == store.marker() => Ok(()),
+            _ => Err(std::io::Error::other("Git store was replaced")),
+        },
     )
 }
 

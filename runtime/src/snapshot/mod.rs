@@ -1006,7 +1006,7 @@ impl SnapshotRuntime {
             let context = ctx.clone();
             let verified = crate::blocking::run_short_blocking(move || {
                 stores
-                    .verify_workspace(&store, &context.worktree)
+                    .open_workspace(&store, &context.worktree)
                     .is_ok_and(|workspace| {
                         workspace
                             .identity()

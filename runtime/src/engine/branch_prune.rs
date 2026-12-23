@@ -446,8 +446,10 @@ mod tests {
         marked.git(&["config", "remote.origin.url", marked_url]);
         marked.branch("parked", &marked.base);
         marked.branch("done", &marked.base);
-        stores
-            .record_legacy_offline("legacy", &binding(marked_url), marked_url)
+        repo::RepoStore::open(stores.root().clone())
+            .unwrap()
+            .lookup(&binding(marked_url))
+            .unwrap()
             .unwrap();
 
         let unknown = PruneRepo::init(&repos.path().join("unmarked.git"));
@@ -481,12 +483,6 @@ mod tests {
         assert!(!marked.has_branch("done"));
         assert!(unknown.has_branch("done"));
         assert!(replacement.has_branch("done"));
-        assert!(
-            std::fs::read_dir(repos.path().join(".unc-repo-stores/quarantine"))
-                .unwrap()
-                .next()
-                .is_none()
-        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -522,10 +518,6 @@ mod tests {
         );
         assert!(repo.has_branch("done"));
         assert_eq!(std::fs::read(owner).unwrap(), original);
-        assert!(std::fs::read_dir(private.join("quarantine"))
-            .unwrap()
-            .next()
-            .is_none());
     }
 
     #[tokio::test]

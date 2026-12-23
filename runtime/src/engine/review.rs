@@ -431,7 +431,7 @@ impl Resume {
         let path = checked
             .layout()
             .worktree_path(&self.execution.key.agent_id)?;
-        let pinned = roots.repo_store.verify_workspace(checked, &path)?;
+        let pinned = roots.repo_store.open_workspace(checked, &path)?;
         let descriptor = pinned.descriptor_path();
         if let Some(old) = prior {
             if old.identity()? != pinned.identity()?
@@ -463,7 +463,7 @@ impl Resume {
         }
         if roots
             .repo_store
-            .verify_workspace(checked, &path)?
+            .open_workspace(checked, &path)?
             .identity()?
             != pinned.identity()?
         {
@@ -482,13 +482,6 @@ impl Resume {
         let (workspace, bare) = if let Some(old) = &self.prior {
             (old.workspace.clone(), old.bare.clone())
         } else if let Some(record) = &self.park {
-            let resolved = roots
-                .repo_store
-                .lookup(&selected.binding)?
-                .ok_or_else(mismatch)?;
-            if !record.installed_checkout && !resolved.marker().legacy {
-                return Err(mismatch());
-            }
             (
                 record.worktree.clone().ok_or_else(mismatch)?,
                 record.bare_repo.clone().ok_or_else(mismatch)?,
