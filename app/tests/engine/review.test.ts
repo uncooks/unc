@@ -2508,6 +2508,23 @@ describe("reopenCompletedTaskForAgent", () => {
       const last = must(tail.at(-1), "tail cleanup");
       expect(await recheckEffectExecution(db, last)).toMatchObject({ outcome: "approved" });
 
+      // The last chunk commits before the continuation's own effect settles.
+      const { id: continuationId } = await continuation(1);
+      await settleAllBut("");
+      await db
+        .update(taskEffects)
+        .set({
+          state: "leased",
+          leaseToken: "settling-worker",
+          leaseExpiresAt: new Date(Date.now() + 3_600_000),
+        })
+        .where(eq(taskEffects.id, continuationId));
+      expect(await runFollowup()).toEqual({ inputs: [], wakes: [] });
+      await db
+        .update(taskEffects)
+        .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
+        .where(eq(taskEffects.id, continuationId));
+
       await settleAllBut(last.id);
       expect(await runFollowup()).toEqual({ inputs: [], wakes: [] });
       expect(await resolveTaskState(db, s.taskId)).toMatchObject({ phase: "closed", cycle: 1 });
@@ -2637,7 +2654,12 @@ describe("reopenCompletedTaskForAgent", () => {
         firstId: 10_001,
       });
       const { id } = await continuation(1);
-      await stall(id, { state, retryGaveUpAt: state === "dead" ? new Date() : null });
+      await stall(id, {
+        state,
+        retryGaveUpAt: state === "dead" ? new Date() : null,
+        availableAt: new Date(Date.now() + HOUR),
+        retryNotBefore: new Date(Date.now() + HOUR),
+      });
       await migrate();
       expect(await continuation(1)).toMatchObject({
         state: "pending",
@@ -2646,6 +2668,15 @@ describe("reopenCompletedTaskForAgent", () => {
         retryNotBefore: null,
         retryGaveUpAt: null,
       });
+      // Claimed on the database clock, an hour before either stored deadline.
+      expect(
+        await runEffectSweep(database.db, {
+          lane: "db",
+          localSessions: [],
+          effectIds: [id],
+          limit: 1,
+        }),
+      ).toMatchObject({ claimed: 1 });
       await drain(1);
       const targets = (await cleanups(1)).map((row) => row.target);
       expect(targets).toHaveLength(160);
