@@ -689,11 +689,13 @@ pub fn worktree_add_branch_with_eviction_policy(
     local_start_point: bool,
     refuse_eviction: bool,
 ) -> Result<(), WorktreeCliError> {
-    if refuse_eviction {
-        require_branch_available(bare_repo, worktree_path, branch)?;
-    }
     // Clean up stale worktree at the target path.
     if worktree_path.exists() {
+        // Git refuses a branch in use only after this deletion. The check opens
+        // every registered worktree, so a free path leaves it to Git.
+        if refuse_eviction {
+            require_branch_available(bare_repo, worktree_path, branch)?;
+        }
         reclaim_worktree(bare_repo, worktree_path)?;
     }
 
@@ -818,9 +820,6 @@ pub(crate) fn add_branch_at_destination(
         Some((path, start)) => (Some(path), start),
         None => (None, None),
     };
-    if pinned_destination.is_some() {
-        require_branch_available(bare_repo, worktree_path, branch)?;
-    }
     let start_point = selected.as_ref().map_or(start_point, |s| s.commit.as_str());
     let branch_exists = preserve && branch_ref_exists(bare_repo, branch);
     if selected
@@ -860,6 +859,7 @@ pub(crate) fn add_branch_at_destination(
         }
         return Ok(());
     }
+    let published_path = worktree_path;
     let worktree_path = pinned_destination.unwrap_or(worktree_path);
     let status = if branch_exists {
         // Resume, or a local-start-point create reusing an already-existing
@@ -890,6 +890,8 @@ pub(crate) fn add_branch_at_destination(
     };
 
     if !status.success() {
+        // Git's own message is redacted, so name the checkout that has the branch.
+        require_branch_available(bare_repo, published_path, branch)?;
         return Err(WorktreeCliError::CommandFailed(format!(
             "git worktree add {branch} failed: {status}"
         )));
@@ -1184,7 +1186,7 @@ pub(crate) fn list_worktrees_for_store(
     cursor: Option<&str>,
 ) -> Result<WorktreeListing, String> {
     let resolved = match binding {
-        Some(binding) => match store.lookup_inventory(binding).map_err(|e| e.to_string())? {
+        Some(binding) => match store.lookup(binding).map_err(|e| e.to_string())? {
             Some(repo) => Some(repo),
             None if cursor.is_none() => return Ok(WorktreeListing::default()),
             None => return Err("ListWorktrees cursor has no resolved repository".into()),

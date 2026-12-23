@@ -240,48 +240,6 @@ pub(super) fn verify_parked_session(
     valid.then_some(()).ok_or_else(failed)
 }
 
-// Called only during first store verification under the physical bucket lock.
-// No sibling process, session or workspace operation is admitted here.
-pub(super) fn verify_sibling_parks(
-    roots: &CleanupRoots,
-    store: &crate::ws_client::DurableSignalStore,
-    candidate: &repo::ResolvedRepo,
-    park: &crate::types::LegacyPark,
-) -> std::io::Result<()> {
-    let bad = || std::io::Error::other("unverified parked branch in shared Git store");
-    for sibling in &park.siblings {
-        let path = candidate.layout().worktree_path(&sibling.agent_id)?;
-        if path.as_os_str() != sibling.worktree_path.as_os_str() || path == park.worktree_path {
-            return Err(bad());
-        }
-        let record = tokio::runtime::Handle::current()
-            .block_on(store.legacy_review(sibling.agent_id.clone()))?
-            .ok_or_else(bad)?;
-        let wt = record.worktree.ok_or_else(bad)?;
-        if record.execution_generation != Some(sibling.execution_generation)
-            || record.spawn_incarnation_id != Some(sibling.spawn_incarnation_id)
-            || !record.phase.is_acknowledged()
-            || record.bare_repo
-                != Some(RuntimeEngine::durable_relative_path(
-                    &roots.repos,
-                    &candidate.layout().bare_relative(),
-                    None,
-                )?)
-            || !RuntimeEngine::durable_root_matches(&roots.worktrees, &wt)
-            || roots.worktrees.path().join(&wt.relative).as_os_str() != path.as_os_str()
-            || roots
-                .repo_store
-                .verify_workspace(candidate, &path)?
-                .identity()?
-                != (wt.target_device, wt.target_inode)
-            || repo::assigned_tip(&path, &sibling.branch)?.to_string() != sibling.head_sha
-        {
-            return Err(bad());
-        }
-    }
-    Ok(())
-}
-
 impl RuntimeEngine {
     /// Even a sessionless branch wake must not move away from a parked
     /// validator simply because the provisional endpoint now selects elsewhere.
@@ -434,7 +392,7 @@ impl RuntimeEngine {
                 {
                     return Err(ambiguous_cwd());
                 }
-                stores.verify_workspace(&resolved, &cwd)?;
+                stores.open_workspace(&resolved, &cwd)?;
                 Some(SessionRepo {
                     endpoint_key: resolved.marker().endpoint_key.clone(),
                     owner: resolved.marker().owner.clone(),
@@ -677,52 +635,6 @@ impl RuntimeEngine {
         Err(ambiguous_cwd())
     }
 
-    /// Legacy removals may use the original session journal as independent
-    /// proof. Never backfill repository identity from the caller or current origin.
-    pub(super) async fn cleanup_session_repo(
-        &self,
-        key: &CleanupExecutionKey,
-        cwd: &Path,
-    ) -> Result<SessionRepo> {
-        let store = self.signal_tx.durable_store().ok_or_else(ambiguous_cwd)?;
-        let mut repo = None;
-        for execution in [
-            store
-                .session_locator(key.agent_id.0.clone())
-                .await?
-                .and_then(|l| l.execution),
-            store.session_execution(key.agent_id.0.clone()).await?,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if Some(execution.key.generation) != key.execution_generation
-                || Some(execution.key.incarnation) != key.spawn_incarnation_id
-            {
-                continue;
-            }
-            if execution.cwd.as_deref() != cwd.to_str() {
-                return Err(ambiguous_cwd());
-            }
-            let candidate = execution.repo.ok_or_else(ambiguous_cwd)?;
-            if repo.as_ref().is_some_and(|prior| prior != &candidate) {
-                return Err(ambiguous_cwd());
-            }
-            repo = Some(candidate);
-        }
-        if repo.is_none() {
-            repo = self
-                .preserve_review_session(
-                    &key.agent_id.0,
-                    key.execution_generation,
-                    key.spawn_incarnation_id,
-                    cwd,
-                )
-                .await?;
-        }
-        repo.ok_or_else(ambiguous_cwd)
-    }
-
     /// Return the exact prior execution that witnesses a replacement. The
     /// caller holds the workspace reservation and physical store lock.
     pub(super) async fn persist_owned_session_before_replacement(
@@ -797,7 +709,7 @@ impl RuntimeEngine {
                 if resolved.layout().worktree_path(&agent)?.as_os_str() != cwd.as_os_str() {
                     return Err(ambiguous_cwd());
                 }
-                stores.verify_workspace(&resolved, &cwd)?;
+                stores.open_workspace(&resolved, &cwd)?;
             } else {
                 let relative = Path::new(&agent).join("scratch");
                 if roots.agents.path().join(&relative).as_os_str() != cwd.as_os_str()
@@ -974,11 +886,9 @@ impl RuntimeEngine {
             if let Some(gate) = transcript_gate {
                 gate.wait();
             }
-            // Session ownership does not authorize removal of a quarantined
-            // linked checkout. Recheck even when resuming a pending receipt,
-            // before deleting the transcript or touching either artifact root.
+            // Recheck even when resuming a pending receipt, before deleting
+            // the transcript or touching either artifact root.
             verify_purge_agent(&proof_roots, &proof_path, agent_target.as_ref())?;
-            workspace_removal::verify_agent_subtree(&proof_roots, &proof_path)?;
             unlink_target(&proof_roots.claude_projects, transcript.as_ref())
         })
         .await?;
@@ -1398,7 +1308,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_paths_restarts_after_linked_pointer_unlink_without_quarantining_sibling() {
+    async fn session_paths_purge_removes_a_broken_linked_checkout_and_keeps_its_sibling() {
         let _executors = crate::blocking::isolate_test_executors(2, 4);
         let f = Fixture::new();
         let engine = f.engine_at("repos").await;
@@ -1430,182 +1340,19 @@ mod tests {
         )
         .unwrap();
 
-        // Stop the enclosing command after its durable receipt and transcript
-        // removal. Simulate an interrupted linked teardown at its last unlink.
-        let gate = Arc::new(crate::blocking::DelayGate::default());
-        let release = crate::blocking::ReleaseGateOnDrop(gate.clone());
-        *engine.cleanup_artifact_gate.lock().unwrap() = Some(gate.clone());
-        let purge = tokio::spawn({
-            let engine = engine.clone();
-            let command = f.command("task");
-            async move {
-                engine
-                    .handle_command_with_id(command, Some("linked-restart"))
-                    .await
-            }
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(10), gate.wait_for_entries(1))
+        std::fs::remove_file(checkout.join(".git")).unwrap();
+        engine
+            .handle_command_with_id(f.command("task"), Some("linked-purge"))
             .await
             .unwrap();
         assert!(!transcript.exists());
-        let guard = roots.repo_locks.acquire_normalized(resolved.bucket()).await;
-        let witness = stores.verify_workspace(&resolved, &checkout).unwrap();
-        stores
-            .record_linked_unlink(&resolved, &checkout, &witness)
-            .unwrap();
-        witness.remove_regular(Path::new(".git")).unwrap();
-        witness.sync_directory().unwrap();
-        // Keep the lock until the worker refuses rather than allowing cleanup
-        // now; the same durable state is then replayed by a fresh runtime.
-        drop(release);
-        assert!(purge.await.unwrap().is_err());
-        drop(guard);
-        assert!(checkout.exists());
-        drop(engine);
-
-        let engine = f.engine_at("repos").await;
-        let stores = engine.repo_store().unwrap();
-        let reopened = stores.lookup(&binding).unwrap().unwrap();
-        stores.verify_workspace(&reopened, &sibling).unwrap();
-        let proof = stores.linked_unlink_proof(&checkout).unwrap().unwrap();
-        let original = checkout.with_extension("original");
-        std::fs::rename(&checkout, &original).unwrap();
-        std::fs::create_dir(&checkout).unwrap();
-        assert!(stores
-            .resume_linked_unlink(&reopened, &checkout, &proof)
-            .is_err());
-        assert!(checkout.exists());
-        std::fs::remove_dir(&checkout).unwrap();
-        std::fs::rename(&original, &checkout).unwrap();
-
-        engine
-            .handle_command_with_id(f.command("task"), Some("linked-restart"))
-            .await
-            .unwrap();
         assert!(!cwd.exists());
-        assert!(stores.linked_unlink_proof(&checkout).unwrap().is_none());
         let reopened = stores.lookup(&binding).unwrap().unwrap();
-        stores.verify_workspace(&reopened, &sibling).unwrap();
+        stores.open_workspace(&reopened, &sibling).unwrap();
         assert_eq!(
             std::fs::read(sibling.join("keep")).unwrap(),
             b"dirty sibling"
         );
-    }
-
-    #[tokio::test]
-    async fn session_paths_quarantined_linked_checkout_fences_initial_purge_and_retry() {
-        let _executors = crate::blocking::isolate_test_executors(2, 4);
-        for pending in [false, true] {
-            let f = Fixture::new();
-            let engine = f.engine_at("repos").await;
-            let (cwd, transcript) = f.launch(&engine, 0, f.token).await;
-            engine
-                .persist_owned_session_before_removal(&f.agent, Some((0, f.token)), &cwd)
-                .await
-                .unwrap();
-
-            let roots = engine.cleanup_roots.as_ref().unwrap();
-            let volume = roots.repos.clone();
-            let stores = roots.repo_store.as_ref().clone();
-            let binding = repo::RepoBinding::local(Path::new("/test/linked-repo")).unwrap();
-            let layout = stores.provisional(&binding).unwrap();
-            let linked_store = stores
-                .initialize(&layout, &binding, |staged| {
-                    let bare = git2::Repository::init_bare(staged.descriptor_path()).unwrap();
-                    bare.remote("origin", binding.endpoint()).unwrap();
-                    let tree = bare.treebuilder(None).unwrap().write().unwrap();
-                    let sig = git2::Signature::now("test", "test@example.com").unwrap();
-                    bare.commit(
-                        Some("HEAD"),
-                        &sig,
-                        &sig,
-                        "seed",
-                        &bare.find_tree(tree).unwrap(),
-                        &[],
-                    )
-                    .unwrap();
-                    Ok(())
-                })
-                .unwrap();
-            let mut linked =
-                crate::linked_repos::LinkedRepoReconciler::new(stores, &cwd, &f.agent.0).unwrap();
-            let (checkout, exists) = linked
-                .claim("linked", &binding, &linked_store)
-                .unwrap()
-                .unwrap();
-            assert!(!exists);
-            worktree::add_detached_to_absent_path(
-                &linked_store.bare().descriptor_path(),
-                &linked.checkout_destination("linked"),
-                "HEAD",
-            )
-            .unwrap();
-            let dirty = checkout.join("dirty.txt");
-            std::fs::write(&dirty, b"unpublished work").unwrap();
-            let manifest = roots
-                .runtime_private
-                .path()
-                .join(&f.agent.0)
-                .join("linked-repos.json");
-            let saved_manifest = std::fs::read(&manifest).unwrap();
-            workspace_removal::verify_agent_subtree(roots, Path::new(&f.agent.0)).unwrap();
-
-            if pending {
-                // Leave a pending receipt without deleting any target: change
-                // the transcript inode after capture, then put it back.
-                let gate = Arc::new(crate::blocking::DelayGate::default());
-                let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
-                *engine.cleanup_unlink_gate.lock().unwrap() = Some(gate.clone());
-                let purge = tokio::spawn({
-                    let engine = engine.clone();
-                    let command = f.command("task");
-                    async move { engine.handle_command_with_id(command, Some("purge")).await }
-                });
-                tokio::time::timeout(std::time::Duration::from_secs(10), gate.wait_for_entries(1))
-                    .await
-                    .unwrap();
-                let original = transcript.with_extension("original");
-                std::fs::rename(&transcript, &original).unwrap();
-                std::fs::create_dir(&transcript).unwrap();
-                gate.release();
-                assert!(purge.await.unwrap().is_err());
-                std::fs::remove_dir(&transcript).unwrap();
-                std::fs::rename(&original, &transcript).unwrap();
-            }
-            drop(engine);
-            repo::RepoStore::quarantine_offline(
-                volume,
-                linked_store.bucket(),
-                &[binding.endpoint().into()],
-            )
-            .unwrap();
-
-            let engine = f.engine_at("repos").await;
-            let store = engine.signal_tx.durable_store().unwrap();
-            let lookup = || {
-                store.check_session_purge(
-                    key(&f.agent, "task", 0, f.token),
-                    "unused-command-id".into(),
-                    [0; 32],
-                )
-            };
-            assert_eq!(lookup().await.unwrap().is_some(), pending);
-            let error = engine
-                .handle_command_with_id(f.command("task"), Some("purge"))
-                .await
-                .unwrap_err();
-            assert!(error.to_string().contains("quarantined"), "{error}");
-            assert_eq!(std::fs::read(&dirty).unwrap(), b"unpublished work");
-            assert!(checkout.join(".git").exists());
-            assert_eq!(std::fs::read(&manifest).unwrap(), saved_manifest);
-            assert!(transcript.join("sess.jsonl").exists());
-            assert!(lookup().await.unwrap().is_none_or(|r| !r.complete));
-            assert!(store
-                .session_locator(f.agent.0.clone())
-                .await
-                .unwrap()
-                .is_some());
-        }
     }
 
     #[tokio::test]

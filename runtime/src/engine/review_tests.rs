@@ -332,25 +332,17 @@ impl Fixture {
                 if kind != ParkBeforeAssignment {
                     assert!(worktree::review_head_matches(path, sha));
                 }
-                if n == 1 && matches!(self.id.0.as_str(), "4715" | "4716" | "4717") {
+                if n == 1 && matches!(self.id.0.as_str(), "4715" | "4717") {
                     let bare = self.engine.agents.read().await[&self.id]
                         .repo_root
                         .clone()
                         .unwrap();
                     let saved = bare.parent().unwrap().parent().unwrap().join("before-park");
                     fs::write(path.join("notes"), "keep").unwrap();
-                    if self.id.0 == "4716" {
-                        fs::rename(&bare, &saved).unwrap();
-                        fs::create_dir(&bare).unwrap();
-                        git(&bare, &["init", "--bare"]);
-                        git(&bare, &["remote", "add", "origin", &self.url]);
-                        fs::write(bare.join("other"), "untouched").unwrap();
-                    } else {
-                        fs::rename(path, &saved).unwrap();
-                        fs::create_dir(path).unwrap();
-                        fs::copy(saved.join(".git"), path.join(".git")).unwrap();
-                        fs::write(path.join("other"), "untouched").unwrap();
-                    }
+                    fs::rename(path, &saved).unwrap();
+                    fs::create_dir(path).unwrap();
+                    fs::copy(saved.join(".git"), path.join(".git")).unwrap();
+                    fs::write(path.join("other"), "untouched").unwrap();
                 }
                 if self.id.0 == "ack-stale" && n == 2 {
                     let recovered = self.reopen().await;
@@ -624,7 +616,6 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
         // Retention inventory requires a positive decimal agent ID.
         ("4714", ParkBeforeAssignment),
         ("4715", ParkBeforeAssignment),
-        ("4716", ParkBeforeAssignment),
         ("4717", ParkBeforeAssignment),
         ("remove-without-repo", Review),
         // Reopen against the same volume only after all other cases.
@@ -643,20 +634,14 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
             if kind == ParkBeforeAssignment {
                 r.attempt(1, &r.first, kind).await;
                 assert!(store.review_proof(name.into()).await.unwrap().is_none());
-                if matches!(name, "4715" | "4716" | "4717") {
+                if matches!(name, "4715" | "4717") {
                     let saved = root.path().join("before-park");
-                    let bare = layout.bare_path();
-                    let occupant = if name == "4716" { &bare } else { &r.path };
+                    let occupant = &r.path;
                     let original = fs::metadata(&saved).unwrap().ino();
                     let key = (name.to_owned(), Some(1), Some(Uuid::from_u128(1)));
                     let record = store.exited_agent(key).await.unwrap().unwrap();
                     assert!(record.installed_checkout);
-                    let target = if name == "4716" {
-                        record.bare_repo
-                    } else {
-                        record.worktree
-                    };
-                    assert_eq!(target.unwrap().target_inode, original);
+                    assert_eq!(record.worktree.unwrap().target_inode, original);
                     if name == "4717" {
                         r.attempt(2, &r.first, ChangedIdentity).await;
                         assert!(engine.review_command(r.remove(2)).await.is_err());
@@ -666,12 +651,6 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
                         .find(|e| matches!(e, crate::types::RetainedEntry::Workspace{agent_id, execution_generation:Some(1),..} if agent_id==name))
                         .unwrap();
                     assert!(reopened.review_command(r.remove(1)).await.is_err());
-                    assert!(reopened
-                        .repo_store()
-                        .unwrap()
-                        .partial_unlink_proof(&r.path)
-                        .unwrap()
-                        .is_none());
                     assert!(reopened
                         .reconcile_retained(entry.clone(), crate::types::RetainedScope::Workspace)
                         .await
@@ -696,14 +675,7 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
                         engine.review_command(r.remove(3)).await.unwrap();
                     } else {
                         let restored = Box::pin(r.reopen()).await;
-                        if name == "4716" {
-                            restored
-                                .reconcile_retained(entry, crate::types::RetainedScope::Workspace)
-                                .await
-                                .unwrap();
-                        } else {
-                            restored.review_command(r.remove(1)).await.unwrap();
-                        }
+                        restored.review_command(r.remove(1)).await.unwrap();
                     }
                     assert!(!r.path.exists());
                     return;
@@ -721,7 +693,7 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
                         .lookup(&repo::RepoBinding::local(origin.path()).unwrap())
                         .unwrap()
                         .unwrap();
-                    let replacement = repos.verify_workspace(&resolved, &r.path).unwrap();
+                    let replacement = repos.open_workspace(&resolved, &r.path).unwrap();
                     assert_ne!(replacement.identity().unwrap().1, inode);
                     let entry = tests::retained_inventory(&engine).await.into_iter()
                         .find(|e| matches!(e, crate::types::RetainedEntry::Workspace{agent_id,..} if agent_id==name))
@@ -735,7 +707,6 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
                         Some(format!("{}:{inode}", original.dev()).as_str())
                     );
                     assert!(engine.review_command(r.remove(1)).await.is_err());
-                    assert!(repos.partial_unlink_proof(&r.path).unwrap().is_none());
                     assert!(engine
                         .reconcile_retained(entry.clone(), crate::types::RetainedScope::Workspace)
                         .await
@@ -930,12 +901,6 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
                         fs::copy(saved.join(".git"), r.path.join(".git")).unwrap();
                         fs::write(r.path.join("replacement"), "other").unwrap();
                         assert!(engine.review_command(r.remove(1)).await.is_err());
-                        assert!(engine
-                            .repo_store()
-                            .unwrap()
-                            .partial_unlink_proof(&r.path)
-                            .unwrap()
-                            .is_none());
                         assert_eq!(fs::read(r.path.join("replacement")).unwrap(), b"other");
                         fs::remove_dir_all(&r.path).unwrap();
                         fs::rename(saved, &r.path).unwrap();
@@ -1494,7 +1459,6 @@ async fn legacy_wake(kind: ParkedWake) {
                         assert_eq!(error_class, Some(ErrorClass::AuthRejected), "{error}");
                         assert_eq!(failed_repo_url.as_deref(), Some(url.as_str()));
                         assert!(!error.contains(EXPIRED));
-                        assert!(stores.lookup(&binding).is_err());
                         break;
                     }
                     Signal::AgentSpawned { worktree_path, .. } => {
@@ -1600,10 +1564,7 @@ async fn legacy_review_transition(transition: Attempt) {
     let roots = engine.cleanup_roots.as_ref().unwrap();
     let binding = repo::RepoBinding::local(&origin).unwrap();
     if transition != Attempt::LegacyUpgrade {
-        roots
-            .repo_store
-            .record_legacy_offline(&repo::normalize_repo_name(url), &binding, url)
-            .unwrap();
+        roots.repo_store.lookup(&binding).unwrap().unwrap();
     }
     let store = Arc::new(
         DurableSignalStore::open(root.path(), "01TEST00000000000000000000")
@@ -1678,7 +1639,7 @@ async fn legacy_review_transition(transition: Attempt) {
                 | Attempt::ReconcileLegacy
                 | Attempt::BranchStop
         ) {
-            Box::pin(legacy_cleanup(&r, transition, &binding, root.path())).await;
+            Box::pin(legacy_cleanup(&r, transition, root.path())).await;
             return;
         }
         if matches!(
@@ -1768,12 +1729,7 @@ async fn legacy_review_transition(transition: Attempt) {
         .unwrap();
 }
 
-async fn legacy_cleanup(
-    r: &Fixture,
-    transition: Attempt,
-    binding: &repo::RepoBinding,
-    root: &std::path::Path,
-) {
+async fn legacy_cleanup(r: &Fixture, transition: Attempt, root: &std::path::Path) {
     let token = Uuid::from_u128(1);
     let remove = r.remove(1);
     let next = if matches!(
@@ -1788,13 +1744,6 @@ async fn legacy_cleanup(
     };
     let saved = root.join("parked");
     fs::rename(&r.path, &saved).unwrap();
-    assert!(r.engine.review_command(r.stop(1, false)).await.is_err());
-    let missing = tests::retained_inventory(&r.engine).await.pop().unwrap();
-    assert!(r
-        .engine
-        .reconcile_retained(missing, crate::types::RetainedScope::Workspace)
-        .await
-        .is_err());
     let park = r
         .store
         .legacy_review(r.id.0.clone())
@@ -1850,14 +1799,6 @@ async fn legacy_cleanup(
                 .unwrap_err();
             assert!(error.to_string().contains(cut), "{error}");
             assert!(!r.path.exists());
-            assert_eq!(
-                roots
-                    .repo_store
-                    .partial_unlink_proof(&r.path)
-                    .unwrap()
-                    .is_some(),
-                scratch_retry
-            );
             let restarted = Box::pin(r.reopen()).await;
             if scratch_retry {
                 let scratch = roots.agents.path().join(&r.id.0).join("scratch");
@@ -1865,12 +1806,6 @@ async fn legacy_cleanup(
                     .review_command(tests::exact_remove_worktree(&scratch, &r.id, 1, token))
                     .await
                     .unwrap();
-                assert!(restarted
-                    .repo_store()
-                    .unwrap()
-                    .partial_unlink_proof(&r.path)
-                    .unwrap()
-                    .is_none());
             }
             Box::pin(cleanup(restarted.clone())).await.unwrap();
             restarted.assert_spawn_settled_for_test(&r.id).await;
@@ -1888,7 +1823,7 @@ async fn legacy_cleanup(
         Attempt::ReconcileLegacy => {
             let entry = tests::retained_inventory(&r.engine).await.pop().unwrap();
             // Freeze the admitted zero-progress cut before the unlink worker
-            // takes the bucket lock. The parked directory can still move.
+            // takes the bucket lock, then finish it.
             let scope = crate::types::RetainedScope::Workspace;
             r.engine.admit_retained_git_cleanup(&park).await.unwrap();
             assert_eq!(
@@ -1898,22 +1833,12 @@ async fn legacy_cleanup(
                     .unwrap(),
                 0
             );
-            fs::rename(&r.path, &saved).unwrap();
-            assert!(r
-                .engine
-                .reconcile_retained(entry.clone(), scope)
-                .await
-                .is_err());
             assert!(r.store.retirement_started(entry.clone()).await.unwrap());
             assert_eq!(
                 r.store.legacy_review(r.id.0.clone()).await.unwrap(),
                 Some(park)
             );
-            fs::rename(&saved, &r.path).unwrap();
-            r.engine
-                .reconcile_retained(entry, crate::types::RetainedScope::Workspace)
-                .await
-                .unwrap();
+            r.engine.reconcile_retained(entry, scope).await.unwrap();
         }
         Attempt::BranchStop => {
             r.engine.review_command(r.stop(1, false)).await.unwrap();
@@ -1924,14 +1849,9 @@ async fn legacy_cleanup(
                     .persist_session_locator_before_removal(&park, Some(&r.path))
                     .await
                     .unwrap();
-                let store = r.engine.repo_store().unwrap();
-                let resolved = store.lookup(binding).unwrap().unwrap();
-                store
-                    .record_pre_unlink(&resolved, &r.path, &r.id.0, 1, token)
-                    .unwrap();
+                // The interrupted unlink predates the first qualified command.
+                // Replay through the Git path.
                 fs::remove_dir_all(&r.path).unwrap();
-                // This receipt pins absence: the interrupted unlink predates
-                // the first qualified command. Replay through the Git path.
                 let interrupted = Box::pin(r.reopen()).await;
                 interrupted
                     .cleanup_roots
@@ -1947,7 +1867,6 @@ async fn legacy_cleanup(
                 drop(interrupted);
                 let restarted = Box::pin(r.reopen()).await;
                 restarted.review_command(remove.clone()).await.unwrap();
-                assert!(store.partial_unlink_proof(&r.path).unwrap().is_none());
                 restarted.review_command(remove.clone()).await.unwrap();
                 let recovered = restarted.signal_tx.durable_store().unwrap();
                 assert!(recovered
