@@ -28512,7 +28512,12 @@ esac
             )
             .unwrap();
             assert_eq!(listing.entries.len(), count);
-            assert_eq!(store.verified_retention_scope().unwrap().len(), 1);
+            assert_eq!(
+                repo::RepoStore::recorded_at(store.root().clone())
+                    .unwrap()
+                    .len(),
+                1
+            );
             repo::prune_verified_branches_chunk(
                 store,
                 layout.bucket(),
