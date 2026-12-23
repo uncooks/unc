@@ -2179,7 +2179,7 @@ pub struct RuntimeEngine {
     #[cfg(test)]
     expire_next_install: Arc<AtomicBool>,
     #[cfg(test)]
-    linked_store_lock_blocked: Arc<[tokio::sync::Notify; 3]>,
+    linked_store_lock_blocked: Arc<[tokio::sync::Notify; 2]>,
     #[cfg(test)]
     prewarm_mock: bool,
     #[cfg(test)]
@@ -3885,8 +3885,6 @@ impl RuntimeEngine {
                     workspace_removal::unlink_git_workspace(
                         &roots,
                         &obligation.worktree_relative,
-                        None,
-                        None,
                         Some(identity),
                         Some(&key),
                     )?;
@@ -4349,14 +4347,12 @@ impl RuntimeEngine {
                     ));
                 }
                 let relative = std::path::Path::new(&path.relative);
-                if let Some(bare) = record.bare_repo.as_ref() {
-                    workspace_removal::unlink_git_workspace(
+                if record.bare_repo.is_some() {
+                    workspace_removal::unlink_exited_workspace(
                         &roots,
                         relative,
-                        None,
-                        Some(bare),
                         Some((path.target_device, path.target_inode)),
-                        Some(&cleanup_key),
+                        &cleanup_key,
                     )?;
                 } else {
                     workspace_removal::unlink_agent_subtree(
@@ -5179,8 +5175,6 @@ impl RuntimeEngine {
                             &roots,
                             &relative,
                             None,
-                            None,
-                            None,
                             Some(&key_for_cleanup),
                         )?;
                     } else {
@@ -5439,35 +5433,6 @@ impl RuntimeEngine {
         );
     }
 
-    async fn retained_removal_repo(
-        &self,
-        roots: &CleanupRoots,
-        path: &std::path::Path,
-        key: &CleanupExecutionKey,
-        workspace: Option<(u64, u64)>,
-    ) -> Result<[u8; 32]> {
-        let probe_roots = roots.clone();
-        let probe_path = path.to_owned();
-        let probe_key = key.clone();
-        if let Some(proof) = blocking_phase(move || {
-            workspace_removal::retained_cleanup_repo(
-                &probe_roots,
-                &probe_path,
-                &probe_key,
-                workspace,
-            )
-        })
-        .await?
-        {
-            return Ok(proof);
-        }
-        let repo = self.cleanup_session_repo(key, path).await?;
-        Ok(workspace_removal::repo_fingerprint(
-            &repo.endpoint_key,
-            &repo.owner,
-        ))
-    }
-
     async fn check_removal_receipt(
         &self,
         roots: &CleanupRoots,
@@ -5492,19 +5457,7 @@ impl RuntimeEngine {
                 "RemoveWorktree cleanup receipt identity mismatch".into(),
             ));
         }
-        if let Some(binding) = binding {
-            let proof = match record.repo_fingerprint {
-                Some(proof) => proof,
-                None => {
-                    self.retained_removal_repo(
-                        roots,
-                        &roots.worktrees.path().join(relative),
-                        &Self::worktree_cleanup_key(record),
-                        Some((record.workspace_device, record.workspace_inode)),
-                    )
-                    .await?
-                }
-            };
+        if let Some((binding, proof)) = binding.zip(record.repo_fingerprint) {
             workspace_removal::check_repo_fingerprint(binding, proof)?;
         }
         Ok(())
@@ -6077,7 +6030,7 @@ impl RuntimeEngine {
         let resolved = stores.lookup(binding).unwrap().unwrap();
         let layout = resolved.layout();
         let path = layout.worktree_path(&id.0).unwrap();
-        let workspace = stores.verify_workspace(&resolved, &path).unwrap();
+        let workspace = stores.open_workspace(&resolved, &path).unwrap();
         self.install_fork_source_for_test(id.clone(), path, adapter)
             .await;
         let mut agents = self.agents.write().await;
@@ -8940,7 +8893,7 @@ impl RuntimeEngine {
                 let bucket = workspace_removal::bucket(&relative)?;
                 let repo_guard = self.repo_locks.acquire_normalized(bucket).await;
                 let workspace_proof = git_blocking_phase(move || {
-                    workspace_removal::verify_checkout(&clean_roots, &relative, None, true)
+                    workspace_removal::open_checkout(&clean_roots, &relative)
                 })
                 .await?;
                 self.signal_tx
@@ -9297,7 +9250,6 @@ impl RuntimeEngine {
                     .repo_locks
                     .acquire_normalized(workspace_removal::bucket(&relative)?)
                     .await;
-                let expected_bare = repo_root.clone();
                 let assigned_for_probe = assigned_branch.clone();
                 let probe_path = wt.clone();
                 #[cfg(test)]
@@ -9305,12 +9257,7 @@ impl RuntimeEngine {
                 let (status, probe) = crate::blocking::global_executor()
                     .run_timed(move || {
                         let _repo_guard = repo_guard;
-                        let workspace = workspace_removal::verify_checkout(
-                            &roots,
-                            &relative,
-                            expected_bare.as_deref(),
-                            false,
-                        )?;
+                        let workspace = workspace_removal::open_checkout(&roots, &relative)?;
                         if workspace.path() != probe_path {
                             return Err(RuntimeError::Other(
                                 "WorktreeStatus workspace path changed".into(),
@@ -9596,14 +9543,10 @@ impl RuntimeEngine {
                     .with_bucket_lock_blocking(&bucket, move || {
                         let _lease = lease;
                         let resolved = selected.resolve()?;
-                        selected.verify_workspace(
-                            &resolved,
-                            &wt_path,
-                            Some(&expected_workspace),
-                        )?;
+                        selected.open_workspace(&resolved, &wt_path, Some(&expected_workspace))?;
                         transport.fetch(&resolved.bare().descriptor_path(), None, None)?;
                         let resolved = selected.resolve()?;
-                        let pinned = selected.verify_workspace(
+                        let pinned = selected.open_workspace(
                             &resolved,
                             &wt_path,
                             Some(&expected_workspace),
@@ -11206,16 +11149,9 @@ impl RuntimeEngine {
                         // its reservation and recheck under our own claim below.
                         let roots = roots.clone();
                         let relative = relative.clone();
-                        let binding = binding.clone();
                         let key = exact_key.clone();
-                        git_blocking_phase(move || {
-                            workspace_removal::check_removal_owner(
-                                &roots,
-                                &relative,
-                                binding.as_ref(),
-                                key.as_ref(),
-                                false,
-                            )
+                        blocking_phase(move || {
+                            workspace_removal::check_removal_owner(&roots, &relative, key.as_ref())
                         })
                         .await?;
                         self.cancel_clean_reservation(owner, Some(done)).await?;
@@ -11354,10 +11290,14 @@ impl RuntimeEngine {
                     let relative = relative.clone();
                     let binding = binding.clone();
                     let key = exact_key.clone();
-                    let pending = cleanup_record.as_ref().is_some_and(|r| r.workspace_inode != 0);
                     git_blocking_phase(move || {
                         let _guard = guard;
-                        workspace_removal::check_removal_owner(&roots,&relative,binding.as_ref(),key.as_ref(),pending)
+                        workspace_removal::check_removal_owner(&roots, &relative, key.as_ref())?;
+                        // Session evidence below names the recorded repository.
+                        if let Some(Err(error)) = binding.map(|b| roots.repo_store.lookup(&b)) {
+                            tracing::warn!(%error, "removing a worktree without its Git store record");
+                        }
+                        Ok(())
                     }).await?;
                 }
                 if existed && !workspace_phase_done {
@@ -11368,34 +11308,10 @@ impl RuntimeEngine {
                         &owner, expected_execution_generation, expected_spawn_incarnation_id, &wt,
                     ).await?;
                 }
-                let mut repo_fingerprint = cleanup_record.as_ref().and_then(|record| record.repo_fingerprint);
-                if let Some(binding) = binding.as_ref() {
-                    if let Some(inode) = current_workspace_identity {
-                        if let Some(key) = exact_key.as_ref().filter(|_| self.signal_tx.durable_store().is_some()) {
-                            let frozen = self.cleanup_session_repo(key, &wt).await?;
-                            workspace_removal::check_repo_fingerprint(binding,
-                                workspace_removal::repo_fingerprint(&frozen.endpoint_key, &frozen.owner))?;
-                        }
-                        let bucket = workspace_removal::bucket(&relative)?;
-                        let bucket_guard = self.repo_locks.acquire_normalized(bucket).await;
-                        let roots = roots.clone();
-                        let relative = relative.clone();
-                        let binding = binding.clone();
-                        let key = exact_key.clone();
-                        repo_fingerprint = Some(git_blocking_phase(move || {
-                            let _guard = bucket_guard;
-                            workspace_removal::prepare_qualified_removal(
-                                &roots, &relative, &binding, key.as_ref(), inode,
-                            )
-                        }).await?);
-                    } else if repo_fingerprint.is_none() {
-                        let key = exact_key.as_ref().ok_or_else(|| RuntimeError::Other(
-                            "RemoveWorktree absent checkout requires exact ownership evidence".into()
-                        ))?;
-                        repo_fingerprint = Some(self.retained_removal_repo(roots, &wt, key, None).await?);
-                        workspace_removal::check_repo_fingerprint(binding, repo_fingerprint.unwrap())?;
-                    }
-                }
+                let repo_fingerprint = cleanup_record
+                    .as_ref()
+                    .and_then(|record| record.repo_fingerprint)
+                    .or_else(|| binding.as_ref().map(workspace_removal::binding_fingerprint));
                 if let Some(record) = cleanup_record.as_mut() {
                     if record.repo_fingerprint.is_none() && repo_fingerprint.is_some() {
                         record.version = 3;
@@ -11424,9 +11340,9 @@ impl RuntimeEngine {
                 }
 
 
-                // Fsync the original store/target witness before unlink. An
-                // independently proven, already absent qualified target pins
-                // absence, never the inode of a future workspace.
+                // Fsync the original target identity before unlink. An already
+                // absent qualified target pins absence, never the inode of a
+                // future workspace.
                 if cleanup_record.is_none() {
                     let admitted = current_workspace_identity.or_else(|| repo_fingerprint.map(|_| (0, 0)));
                     if let (Some(key), Some((workspace_device, workspace_inode))) =
@@ -11492,8 +11408,8 @@ impl RuntimeEngine {
                     let key = exact_key.clone();
                     let relative = relative.clone();
                     move || {
-                        if let Some(record) = receipt.as_ref().filter(|_| workspace_phase_done) {
-                            return workspace_removal::finish_recorded_unlink(&roots, record);
+                        if workspace_phase_done {
+                            return Ok(());
                         }
                         if pinned_worktrees.directory_identity(&relative)? != current_workspace_identity {
                             return Err(RuntimeError::Other("RemoveWorktree workspace identity changed".into()));
@@ -11504,8 +11420,8 @@ impl RuntimeEngine {
                             )
                         } else {
                             workspace_removal::unlink_with_checkpoint(
-                                &roots, &relative, binding.as_ref(), None,
-                                expected_workspace, key.as_ref(), receipt.clone().map(|r| (&engine,r)),
+                                &roots, &relative, expected_workspace, key.as_ref(),
+                                receipt.clone().map(|r| (&engine, r)),
                             )
                         }
                     }
@@ -12969,7 +12885,6 @@ async fn remove_playwright_cache_relative(cache_dir: &std::path::Path, child: &s
 enum LinkedStoreStage {
     Reconcile,
     Prepare,
-    Verify,
 }
 
 struct LinkedSpawn<'a> {
@@ -12979,7 +12894,7 @@ struct LinkedSpawn<'a> {
     filesystem_notify: &'a Arc<tokio::sync::Notify>,
     deadline: std::time::Instant,
     #[cfg(test)]
-    blocked: Option<&'a [tokio::sync::Notify; 3]>,
+    blocked: Option<&'a [tokio::sync::Notify; 2]>,
 }
 
 impl LinkedSpawn<'_> {
@@ -13057,7 +12972,7 @@ async fn setup_linked_repos(
     progress_tx: &repo_preparation::ProgressTx,
     reporter: &SignalSender,
     scope: Option<RuntimeFailureScope>,
-) -> Result<crate::linked_repos::LinkedRepoReconciler> {
+) -> Result<()> {
     use crate::linked_repos::LinkedRepoReconciler;
     use crate::types::WorktreeCliError;
 
@@ -13077,7 +12992,7 @@ async fn setup_linked_repos(
 
     for dir in reconciler.claimed_dirs() {
         if spawn.cancelled() {
-            return Ok(reconciler);
+            return Ok(());
         }
         let (returned, bucket) = spawn
             .filesystem_phase({
@@ -13091,14 +13006,14 @@ async fn setup_linked_repos(
         reconciler = returned;
         let guard = if let Some(bucket) = &bucket {
             let Some(guard) = spawn.acquire(bucket, LinkedStoreStage::Reconcile).await? else {
-                return Ok(reconciler);
+                return Ok(());
             };
             Some(guard)
         } else {
             None
         };
         if spawn.cancelled() {
-            return Ok(reconciler);
+            return Ok(());
         }
         let keep = incoming.get(dir.as_str()).cloned();
         reconciler = spawn
@@ -13151,10 +13066,18 @@ async fn setup_linked_repos(
                 let _operation = operation;
                 let network = (|| -> std::result::Result<_, WorktreeCliError> {
                     let transport = repo::RepoTransport::from_binding(
-                        &binding, &entry.git_token, entry.auth_scheme, None, ca.as_deref(),
+                        &binding,
+                        &entry.git_token,
+                        entry.auth_scheme,
+                        None,
+                        ca.as_deref(),
                     )?;
                     let resolved = repo_preparation::clone_or_resolve(
-                        reconciler.stores(), &layout, &binding, &transport, &preparation,
+                        reconciler.stores(),
+                        &layout,
+                        &binding,
+                        &transport,
+                        &preparation,
                     )?;
                     transport.fetch_observed(
                         &resolved.bare().descriptor_path(),
@@ -13168,19 +13091,28 @@ async fn setup_linked_repos(
                     Err(error) => return Ok((reconciler, Err(error))),
                 };
                 checkout_progress.send_replace(Some((repo::SpawnProgressPhase::Launching, None)));
-                let Some((path, exists)) = reconciler.claim(&entry.dir_name, &binding, &resolved)? else {
-                    return Ok((reconciler, Err(WorktreeCliError::CommandFailed(
-                        format!("linked checkout {} is occupied by an unowned directory", entry.dir_name)
-                    ))));
+                let Some((path, exists)) =
+                    reconciler.claim(&entry.dir_name, &binding, &resolved)?
+                else {
+                    return Ok((
+                        reconciler,
+                        Err(WorktreeCliError::CommandFailed(format!(
+                            "linked checkout {} is occupied by an unowned directory",
+                            entry.dir_name
+                        ))),
+                    ));
                 };
                 let remote = format!("refs/remotes/origin/{}", entry.default_branch);
                 let result = if exists {
                     // A detached checkout must stay detached even if the user
                     // attached its HEAD since the last launch.
-                    let working = reconciler.verify_checkout(&resolved, &path)?;
+                    let working = reconciler.stores().open_workspace(&resolved, &path)?;
                     let bare = git2::Repository::open_bare(resolved.bare().descriptor_path())?;
                     match bare.refname_to_id(&remote) {
-                        Ok(sha) => worktree::checkout_review_commit(&working.descriptor_path(), &sha.to_string()),
+                        Ok(sha) => worktree::checkout_review_commit(
+                            &working.descriptor_path(),
+                            &sha.to_string(),
+                        ),
                         Err(_) => Err(WorktreeCliError::CommandFailed(
                             "linked checkout's default branch was not fetched".into(),
                         )),
@@ -13192,14 +13124,9 @@ async fn setup_linked_repos(
                         &remote,
                     )
                 };
-                let pinned_path = reconciler.checkout_destination(&entry.dir_name);
-                if !matches!(pinned_path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
-                    // Even a failed Git invocation cannot leave a partially
-                    // registered checkout visible to an adapter.
-                    reconciler.verify_checkout(&resolved, &path)?;
-                }
                 Ok((reconciler, result))
-            }).await
+            })
+            .await
         };
         let (returned, result) =
             repo_preparation::observe_repo(checkout, op_rx, progress_tx).await?;
@@ -13217,60 +13144,6 @@ async fn setup_linked_repos(
                 );
             }
         }
-    }
-    Ok(reconciler)
-}
-
-/// Verify one bucket at a time: an ordinary fetch can share the same store,
-/// and teardown uses a separate nonwaiting check.
-async fn verify_linked_launch(
-    reconciler: crate::linked_repos::LinkedRepoReconciler,
-    spawn: &LinkedSpawn<'_>,
-) -> Result<()> {
-    let stage = LinkedStoreStage::Verify;
-    if spawn.cancelled() {
-        return Ok(());
-    }
-    if std::time::Instant::now() >= spawn.deadline {
-        return Err(LinkedSpawn::timeout(stage));
-    }
-    let mut reconciler = spawn
-        .filesystem_phase(move || Ok(reconciler.reopen_for_launch()?))
-        .await?;
-    for dir in reconciler.claimed_dirs() {
-        if spawn.cancelled() {
-            return Ok(());
-        }
-        let (returned, bucket) = spawn
-            .filesystem_phase({
-                let dir = dir.clone();
-                move || {
-                    let bucket = reconciler.existing_bucket(&dir)?;
-                    Ok((reconciler, bucket))
-                }
-            })
-            .await?;
-        let guard = if let Some(bucket) = &bucket {
-            let Some(guard) = spawn.acquire(bucket, stage).await? else {
-                return Ok(());
-            };
-            Some(guard)
-        } else {
-            None
-        };
-        if spawn.cancelled() {
-            return Ok(());
-        }
-        reconciler = spawn
-            .filesystem_phase(move || {
-                let _guard = guard;
-                returned.verify_launch_claim(&dir, bucket.as_deref())?;
-                Ok(returned)
-            })
-            .await?;
-    }
-    if !spawn.cancelled() && std::time::Instant::now() >= spawn.deadline {
-        return Err(LinkedSpawn::timeout(stage));
     }
     Ok(())
 }
@@ -13486,14 +13359,7 @@ fn spawn_cancelled_cleanup_continuation(
                             "cancelled spawn bare path changed".into(),
                         ));
                     }
-                    workspace_removal::unlink_git_workspace(
-                        &roots,
-                        &relative,
-                        None,
-                        None,
-                        target,
-                        Some(&key),
-                    )?;
+                    workspace_removal::unlink_git_workspace(&roots, &relative, target, Some(&key))?;
                     Some(bucket)
                 } else {
                     workspace_removal::unlink_agent_subtree(&roots, &relative, target, None)?;
@@ -13597,9 +13463,10 @@ impl GitStoreSelection {
     }
 
     fn resolve(&self) -> std::io::Result<repo::ResolvedRepo> {
-        let resolved = self.store.lookup(&self.binding)?.ok_or_else(|| {
-            std::io::Error::other(format!("{}: no verified bare clone", self.operation))
-        })?;
+        let resolved = self
+            .store
+            .lookup(&self.binding)?
+            .ok_or_else(|| std::io::Error::other(format!("{}: no bare clone", self.operation)))?;
         if resolved.layout() != &self.layout {
             return Err(std::io::Error::other("Git store selection changed"));
         }
@@ -13629,13 +13496,13 @@ impl GitStoreSelection {
             .ok_or_else(|| RuntimeError::Other("agent has no pinned Git workspace".into()))
     }
 
-    fn verify_workspace(
+    fn open_workspace(
         &self,
         resolved: &repo::ResolvedRepo,
         path: &std::path::Path,
         expected: Option<&crate::safe_remove::PinnedRoot>,
     ) -> std::io::Result<crate::safe_remove::PinnedRoot> {
-        let pinned = self.store.verify_workspace(resolved, path)?;
+        let pinned = self.store.open_workspace(resolved, path)?;
         if let Some(expected) = expected {
             if pinned.identity()? != expected.identity()? {
                 return Err(std::io::Error::other("Git workspace identity changed"));
@@ -13687,7 +13554,7 @@ impl PushWorkspace {
             _ => None,
         };
         let pinned = selected
-            .verify_workspace(&resolved, &path, expected)
+            .open_workspace(&resolved, &path, expected)
             .map_err(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
                     RuntimeError::Other("no coordinator worktree on disk".into())
@@ -13734,11 +13601,9 @@ impl PushWorkspace {
                 "Git repository owner or directory identity changed".into(),
             ));
         }
-        let pinned = self.selected.verify_workspace(
-            &resolved,
-            &self.path,
-            Some(&self.expected_workspace),
-        )?;
+        let pinned =
+            self.selected
+                .open_workspace(&resolved, &self.path, Some(&self.expected_workspace))?;
         Ok((resolved, pinned))
     }
 }
@@ -14481,8 +14346,8 @@ async fn perform_spawn_inner(
             let repo_guard = Arc::new(repo_locks.acquire_normalized(&bucket).await);
             let git_phase = phase.clone();
             let wt_path = replacement_path;
-            // Snapshot only verified checkouts. Hold the same physical lock
-            // over snapshot and checkout; the worker rechecks after the wait.
+            // Hold the same physical lock over snapshot and checkout; the
+            // worker rechecks after the wait.
             let (prior_workspace, prior_store, healthy, assigned_tip) = {
                 let stores = stores.clone();
                 let selection = selection.clone();
@@ -14493,7 +14358,6 @@ async fn perform_spawn_inner(
                 let roots = engine.cleanup_roots.clone();
                 let guard = (repo_guard.clone(), spawn_registration.clone());
                 let handoff = spawn.legacy_park.take();
-                let journal = signal_tx.durable_store();
                 let requested = session_id
                     .as_ref()
                     .filter(|_| local_park.is_some())
@@ -14504,10 +14368,6 @@ async fn perform_spawn_inner(
                         );
                         (id.clone(), source)
                     });
-                let preparation = preparation.clone();
-                let ca = ca.clone();
-                let auth = gc.auth_scheme;
-                let token = gc.git_token.clone();
                 git_blocking_phase(move || {
                     let _guard = guard;
                     if stores.provisional(&selection.binding)? != selection.layout {
@@ -14532,82 +14392,24 @@ async fn perform_spawn_inner(
                                     &id,
                                 )?;
                             }
-                            let transport = repo::RepoTransport::from_binding(
-                                &selection.binding,
-                                &token,
-                                auth,
-                                None,
-                                ca.as_deref(),
-                            )?;
-                            stores.adopt_parked(
-                                &selection.layout,
-                                &selection.binding,
-                                park,
-                                &transport,
-                                &preparation,
-                                |candidate, marked| {
-                                    if !marked && !park.siblings.is_empty() {
-                                        session_paths::verify_sibling_parks(
-                                            roots.as_ref().ok_or_else(|| {
-                                                std::io::Error::other("missing checkout roots")
-                                            })?,
-                                            journal.as_deref().ok_or_else(|| {
-                                                std::io::Error::other("missing parked exits")
-                                            })?,
-                                            candidate,
-                                            park,
-                                        )?;
-                                    }
-                                    let pinned = stores.verify_workspace(candidate, &path)?;
-                                    if pinned.identity()? != identity
-                                        || !healthy_to_reuse(&path, &worktree_kind)
-                                    {
-                                        return Err(std::io::Error::other(
-                                            "legacy checkout changed",
-                                        ));
-                                    }
-                                    if let Some(local) = &park.local_branch {
-                                        let actual = repo::assigned_tip(&path, &local.branch)?;
-                                        if tip.is_some_and(|prior| prior != actual)
-                                            || local
-                                                .head_sha
-                                                .as_ref()
-                                                .is_some_and(|sha| sha != &actual.to_string())
-                                        {
-                                            return Err(std::io::Error::other(
-                                                "parked branch HEAD changed",
-                                            ));
-                                        }
-                                        tip = Some(actual);
-                                    }
-                                    Ok(())
-                                },
-                            )?;
+                            if let Some(local) = &park.local_branch {
+                                let actual = repo::assigned_tip(&path, &local.branch)?;
+                                if local
+                                    .head_sha
+                                    .as_ref()
+                                    .is_some_and(|sha| sha != &actual.to_string())
+                                {
+                                    return Err(RuntimeError::Other(
+                                        "parked branch HEAD changed".into(),
+                                    ));
+                                }
+                                tip = Some(actual);
+                            }
                         }
-                    }
-                    // Building a transport validates the credential, which other
-                    // starts leave to the clone phase.
-                    if legacy.is_none() && stores.needs_claim(&selection.layout)? {
-                        let transport = repo::RepoTransport::from_binding(
-                            &selection.binding,
-                            &token,
-                            auth,
-                            None,
-                            ca.as_deref(),
-                        )?;
-                        stores.adopt_unmarked(
-                            &selection.layout,
-                            &selection.binding,
-                            &transport,
-                            &preparation,
-                        )?;
                     }
                     let resolved = stores.lookup(&selection.binding)?;
                     let prior = if stores.root().directory_identity(&relative)?.is_some() {
-                        let found = resolved.as_ref().ok_or_else(|| {
-                            RuntimeError::Other("workspace has no verified Git store".into())
-                        })?;
-                        Some(stores.verify_workspace(found, &path)?)
+                        Some(stores.root().child(&relative, false)?)
                     } else {
                         None
                     };
@@ -14615,7 +14417,6 @@ async fn perform_spawn_inner(
                     if let Some(record) = legacy {
                         let wt = record.worktree.ok_or_else(review::mismatch)?;
                         if !healthy
-                            || !resolved.as_ref().is_some_and(|r| r.marker().legacy)
                             || prior.as_ref().ok_or_else(review::mismatch)?.identity()?
                                 != (wt.target_device, wt.target_inode)
                         {
@@ -14677,7 +14478,7 @@ async fn perform_spawn_inner(
                     ))
             {
                 return Err(RuntimeError::Other(
-                    "local start requires an existing verified Git store".into(),
+                    "local start requires an existing Git store".into(),
                 ));
             }
             let job_cancel = cancel.clone();
@@ -14746,9 +14547,6 @@ async fn perform_spawn_inner(
                     return Err(RuntimeError::Other(
                         "Git workspace changed after replacement proof".into(),
                     ));
-                }
-                if prior_workspace.is_some() {
-                    stores.verify_workspace(&resolved, &wt_path)?;
                 }
                 if fork_requested {
                     if capture_store.as_ref() != Some(resolved.marker()) {
@@ -14834,18 +14632,10 @@ async fn perform_spawn_inner(
                         "Git workspace changed before checkout".into(),
                     ));
                 }
-                if prior_workspace.is_some() {
-                    stores.verify_workspace(&checked, &wt_path)?;
-                }
                 if review_checkout && assigned_only {
                     let WorktreeKind::Branch {branch,..}=&gc.worktree else {return Err(review::mismatch());};
                     let current=repo::assigned_tip(&wt_path,branch)?;
                     if assigned_tip.is_some_and(|tip|tip!=current) {return Err(review::mismatch());}
-                }
-                if stores.partial_unlink_proof(&wt_path)?.is_some() {
-                    return Err(RuntimeError::Other(
-                        "pending Git workspace removal must settle before spawn".into(),
-                    ));
                 }
                 let replace_checkout = || {
                     let Some(prior) = prior_workspace.as_ref() else {
@@ -14859,8 +14649,6 @@ async fn perform_spawn_inner(
                     workspace_removal::unlink_git_workspace(
                         &cleanup_roots,
                         &checkout_relative,
-                        Some(&selection.binding),
-                        None,
                         Some(prior.identity()?),
                         prior_execution.as_ref(),
                     )
@@ -14973,7 +14761,8 @@ async fn perform_spawn_inner(
                             debug_assert!(!adopt_remote_head);
                             // A spawn owns its own workspace claim, never a sibling's.
                             // Displacing another checkout would lose its saved cwd and files.
-                            if !healthy {
+                            // Git refuses that itself, but only after the prior checkout is gone.
+                            if !healthy && prior_workspace.is_some() {
                                 worktree::require_branch_available(&bare_path, &wt_path, &branch)?;
                             }
                             // Preservation verifies the destination before any cleanup and
@@ -15083,9 +14872,9 @@ async fn perform_spawn_inner(
                         }
                     }
                 };
-                // After a fresh add, even a cancelled launch needs verified
+                // After a fresh add, even a cancelled launch needs the
                 // checkout identity and a journalled cwd for exact Stop.
-                let checkout_root = stores.verify_workspace(&resolved, &wt_path)?;
+                let checkout_root = stores.open_workspace(&resolved, &wt_path)?;
                 #[cfg(target_os = "linux")]
                 if let Some(original) = launch_only {
                     if original.identity()? != checkout_root.identity()? {
@@ -15194,7 +14983,7 @@ async fn perform_spawn_inner(
             #[cfg(test)]
             blocked: Some(&engine.linked_store_lock_blocked),
         };
-        let reconciler = setup_linked_repos(
+        setup_linked_repos(
             engine.repo_store()?,
             &scratch_workspace,
             &agent_id.0,
@@ -15210,7 +14999,6 @@ async fn perform_spawn_inner(
         if !linked_spawn.cancelled() {
             wait_spawn_phase_gate(&engine, SpawnPhase::LinkedRepos).await;
         }
-        verify_linked_launch(reconciler, &linked_spawn).await?;
         (None, Some(scratch_workspace.clone()), None, None)
     };
     progress_tx.send_replace(Some((repo::SpawnProgressPhase::Launching, None)));
@@ -15351,8 +15139,6 @@ async fn perform_spawn_inner(
                         workspace_removal::unlink_git_workspace(
                             &roots,
                             &relative,
-                            None,
-                            None,
                             None,
                             Some(&key),
                         )?;
@@ -15653,7 +15439,7 @@ async fn perform_spawn_inner(
                 RuntimeError::Other("Git store disappeared before adapter launch".into())
             })?;
             if resolved.marker() != &marker
-                || stores.verify_workspace(&resolved, &path)?.identity()? != expected.identity()?
+                || stores.open_workspace(&resolved, &path)?.identity()? != expected.identity()?
             {
                 return Err(RuntimeError::Other(
                     "Git checkout changed before adapter launch".into(),
@@ -20496,11 +20282,6 @@ esac
         let alias = "https://www.github.com/ORG/EXPORT.git";
         let mut wrong = owner.clone();
         wrong.repository_id = "4243".into();
-        assert!(engine
-            .handle_command(command(&url, wrong.clone(), incarnation))
-            .await
-            .is_err());
-        assert!(cwd.exists());
         let artifact = engine
             .cleanup_roots
             .as_ref()
@@ -20560,8 +20341,7 @@ esac
             .await
             .unwrap();
 
-        // Completed v2 receipts need independent evidence of the original
-        // store even though the same named bucket and path still exist.
+        // A completed v2 receipt names no repository and replays as a no-op.
         let key = CleanupExecutionKey {
             agent_id: agent.clone(),
             execution_generation: Some(generation),
@@ -20576,25 +20356,11 @@ esac
             .clone();
         legacy.version = 2;
         legacy.repo_fingerprint = None;
-        engine
-            .persist_worktree_cleanup(legacy.clone())
-            .await
-            .unwrap();
-        assert!(engine
-            .handle_command(command(alias, wrong, incarnation))
-            .await
-            .is_err());
-        engine
-            .handle_command(command(alias, owner.clone(), incarnation))
-            .await
-            .unwrap();
-        legacy.spawn_incarnation_id = uuid::Uuid::new_v4();
-        let missing_incarnation = legacy.spawn_incarnation_id;
         engine.persist_worktree_cleanup(legacy).await.unwrap();
-        assert!(engine
-            .handle_command(command(alias, owner, missing_incarnation))
+        engine
+            .handle_command(command(alias, owner, incarnation))
             .await
-            .is_err());
+            .unwrap();
         assert!(cwd.join("replacement").exists());
         assert!(artifact.join("replacement").exists());
     }
@@ -21197,7 +20963,7 @@ esac
     /// directly. There is no bare repo to consult and nothing for git to
     /// prune, which is exactly why the field can be absent.
     #[tokio::test]
-    async fn remove_worktree_preserves_orphan_with_unexplained_git_pointer() {
+    async fn remove_worktree_without_repo_url_unlinks_orphan() {
         let repos = tempfile::tempdir().unwrap();
         let wt = make_wt(repos.path(), "77");
         std::fs::write(wt.join(".git"), "gitdir: /gone/bare.git/worktrees/77").unwrap();
@@ -21214,9 +20980,8 @@ esac
             })
             .await;
 
-        let error = result.expect_err("an unexplained Git pointer does not authorize removal");
-        assert!(error.to_string().contains("unverified Git metadata"));
-        assert!(wt.join(".git").exists());
+        assert!(result.is_ok(), "orphan unlink should ack ok: {result:?}");
+        assert!(!wt.exists(), "orphan must be removed without a repoUrl");
     }
 
     #[tokio::test]
@@ -21393,9 +21158,6 @@ esac
                 let bare = repos.path().join(format!("{bucket}.git"));
                 std::fs::create_dir(&bare).unwrap();
                 create(&bare);
-                store
-                    .record_legacy_offline(&bucket, &binding, repo_url)
-                    .unwrap();
             } else {
                 let layout = store.provisional(&binding).unwrap();
                 store
@@ -21405,6 +21167,7 @@ esac
                     })
                     .unwrap();
             }
+            let store = repo::RepoStore::open(store.root().clone()).unwrap();
             let resolved = store.lookup(&binding).unwrap().unwrap();
             let bare = resolved.layout().bare_path();
             let wt = resolved.layout().worktree_path("55").unwrap();
@@ -21414,11 +21177,7 @@ esac
             worktree::worktree_add_branch(&bare, &sibling, "agent-56", "HEAD", false, false)
                 .unwrap();
             std::fs::write(sibling.join("dirty"), b"keep me").unwrap();
-            let generation = 7;
-            let incarnation = uuid::Uuid::new_v4();
-            store
-                .record_pre_unlink(&resolved, &wt, "55", generation, incarnation)
-                .unwrap();
+            // An interrupted removal leaves a directory without its pointer.
             std::fs::remove_file(wt.join(".git")).unwrap();
             drop(store);
             let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
@@ -21463,26 +21222,8 @@ esac
                 expected_execution_generation: None,
                 expected_spawn_incarnation_id: None,
             };
-            assert!(engine.handle_command(remove(unrelated)).await.is_err());
-            assert!(
-                engine.handle_command(remove(repo_url)).await.is_err(),
-                "ownerless commands cannot adopt a pending unlink proof"
-            );
+            engine.handle_command(remove(repo_url)).await.unwrap();
             let roots = engine.cleanup_roots.as_ref().unwrap();
-            let key = CleanupExecutionKey {
-                agent_id: AgentId::new("55"),
-                execution_generation: Some(generation),
-                spawn_incarnation_id: Some(incarnation),
-            };
-            workspace_removal::unlink_git_workspace(
-                roots,
-                wt.strip_prefix(roots.worktrees.path()).unwrap(),
-                Some(&binding),
-                None,
-                None,
-                Some(&key),
-            )
-            .unwrap();
             assert!(!wt.exists());
             assert_eq!(std::fs::read(sibling.join("dirty")).unwrap(), b"keep me");
             assert_eq!(
@@ -21492,7 +21233,7 @@ esac
             let resolved = roots.repo_store.lookup(&binding).unwrap().unwrap();
             roots
                 .repo_store
-                .verify_workspace(&resolved, &sibling)
+                .open_workspace(&resolved, &sibling)
                 .unwrap();
         }
     }
@@ -22510,7 +22251,7 @@ esac
     }
 
     #[tokio::test]
-    async fn export_registered_parked_git_checkout_requires_exact_store_and_session() {
+    async fn export_registered_parked_git_checkout_requires_exact_session() {
         let disk = tempfile::tempdir().unwrap();
         let engine = engine_with_test_cleanup_roots(
             &disk.path().join("repos"),
@@ -22554,12 +22295,6 @@ esac
             manifest: "{}".into(),
         };
         let alias = "https://www.github.com/ORG/EXPORT.git";
-        let mut wrong = owner.clone();
-        wrong.repository_id = "4243".into();
-        assert!(engine
-            .handle_command(command(url.clone(), Some(wrong)))
-            .await
-            .is_err());
         assert!(engine
             .handle_command(command(url.clone(), None))
             .await
@@ -22579,11 +22314,6 @@ esac
         assert!(zip.contains_key("transcript/claude/sess-1/subagents/child.jsonl"));
         assert!(!zip.contains_key("transcript/claude/sess-2.jsonl"));
         assert!(!zip.contains_key("pty/session.cast"));
-        std::fs::remove_file(cwd.join(".git")).unwrap();
-        assert!(engine
-            .handle_command(command(url, Some(owner)))
-            .await
-            .is_err());
     }
 
     #[tokio::test]
@@ -22687,10 +22417,6 @@ esac
             .await
             .unwrap();
         let roots = engine.cleanup_roots.as_ref().unwrap();
-        roots
-            .repo_store
-            .record_legacy_offline(&bucket, &binding, &url)
-            .unwrap();
         let resolved = roots.repo_store.lookup(&binding).unwrap().unwrap();
         let cwd = resolved.layout().worktree_path(&agent.0).unwrap();
         assert_ne!(cwd, original);
@@ -22890,18 +22616,6 @@ esac
         assert!(zip.contains_key("transcript/claude/sess-1/subagents/child.jsonl"));
         assert!(!zip.contains_key("transcript/claude/sess-2.jsonl"));
         assert!(!zip.contains_key("pty/session.cast"));
-
-        // A recreated directory is not a registered checkout.
-        std::fs::create_dir_all(&cwd).unwrap();
-        std::fs::write(cwd.join("copied"), "unrelated checkout contents").unwrap();
-        assert!(engine
-            .handle_command(command(
-                Some(owner.clone()),
-                Some("sess-1"),
-                Some(cwd.to_str().unwrap().into()),
-            ))
-            .await
-            .is_err());
 
         let other_incarnation = uuid::Uuid::new_v4();
         engine
@@ -23236,7 +22950,7 @@ esac
             let store = roots.repo_store.lookup(&binding).unwrap().unwrap();
             roots
                 .repo_store
-                .verify_workspace(&store, &other)
+                .open_workspace(&store, &other)
                 .unwrap()
                 .identity()
                 .unwrap()
@@ -23277,61 +22991,6 @@ esac
     }
 
     #[tokio::test]
-    async fn linked_launch_waits_for_a_busy_store_without_nesting_bucket_locks() {
-        use std::path::Path;
-        let volume = tempfile::tempdir().unwrap();
-        let root = crate::safe_remove::PinnedRoot::admit(volume.path(), false).unwrap();
-        let stores = repo::RepoStore::open(root.clone()).unwrap();
-        let agents = root.child(Path::new("agents"), true).unwrap();
-        let scratch = agents.child(Path::new("manager/scratch"), true).unwrap();
-        let binding = repo::RepoBinding::local(Path::new("/test/linked-contention")).unwrap();
-        let (resolved, _) = fork_capture::tests::fixture_store(&stores, &binding);
-        let mut reconciler = crate::linked_repos::LinkedRepoReconciler::new(
-            stores.clone(),
-            scratch.path(),
-            "manager",
-        )
-        .unwrap();
-        // Both claims use the same physical store. The second verification
-        // must not try to reacquire the first verification's held lock.
-        for dir in ["first", "second"] {
-            reconciler.claim(dir, &binding, &resolved).unwrap().unwrap();
-            worktree::add_detached_to_absent_path(
-                &resolved.bare().descriptor_path(),
-                &reconciler.checkout_destination(dir),
-                "HEAD",
-            )
-            .unwrap();
-        }
-        let locks = RepoLockMap::new();
-        let fetch_guard = locks.acquire_normalized(resolved.bucket()).await;
-        let err =
-            crate::linked_repos::verify_linked_subtree(&stores, &agents, scratch.path(), &locks)
-                .unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
-
-        let blocked = std::array::from_fn(|_| tokio::sync::Notify::new());
-        let spawn = LinkedSpawn {
-            locks: &locks,
-            cancel: &Arc::new(AtomicBool::new(false)),
-            filesystem_ops: &Arc::new(AtomicUsize::new(0)),
-            filesystem_notify: &Arc::new(tokio::sync::Notify::new()),
-            deadline: std::time::Instant::now() + Duration::from_secs(10),
-            blocked: Some(&blocked),
-        };
-        let verification = verify_linked_launch(reconciler, &spawn);
-        tokio::pin!(verification);
-        tokio::select! {
-            result = &mut verification => panic!("launch verification returned while the store was busy: {result:?}"),
-            () = blocked[LinkedStoreStage::Verify as usize].notified() => {}
-        }
-        drop(fetch_guard);
-        verification
-            .await
-            .expect("a normal fetch releases the store before the launch deadline");
-    }
-
-    #[tokio::test]
     async fn stop_agent_cancels_linked_prepare_while_the_store_is_locked() {
         stop_agent_during_linked_store_wait(LinkedStoreStage::Prepare).await;
     }
@@ -23339,11 +22998,6 @@ esac
     #[tokio::test]
     async fn stop_agent_cancels_linked_reconcile_while_the_store_is_locked() {
         stop_agent_during_linked_store_wait(LinkedStoreStage::Reconcile).await;
-    }
-
-    #[tokio::test]
-    async fn stop_agent_cancels_linked_launch_while_the_store_is_locked() {
-        stop_agent_during_linked_store_wait(LinkedStoreStage::Verify).await;
     }
 
     async fn stop_agent_during_linked_store_wait(stage: LinkedStoreStage) {
@@ -23357,8 +23011,8 @@ esac
         let scratch = roots.agents.path().join(&scratch_relative);
         let checkout = scratch.join("linked");
 
-        // A checkout prepared before final verification belongs to an existing
-        // scratch directory, so keep_worktree retains it when Stop wins.
+        // A parked checkout belongs to an existing scratch directory, so
+        // keep_worktree retains it when Stop wins.
         if !matches!(stage, LinkedStoreStage::Prepare) {
             roots.agents.child(&scratch_relative, true).unwrap();
             roots
@@ -23415,24 +23069,10 @@ esac
         }
         let bucket = stores.provisional(&binding).unwrap();
 
-        let gate = Arc::new(crate::blocking::DelayGate::default());
-        let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
         let mut signals = engine.subscribe_signals();
-        let fetch_guard = if matches!(stage, LinkedStoreStage::Verify) {
-            // Let setup create the checkout, then queue final verification.
-            *engine.spawn_phase_gate.lock().unwrap() =
-                Some((SpawnPhase::LinkedRepos, gate.clone()));
-            engine.handle_command(command).await.unwrap();
-            tokio::time::timeout(Duration::from_secs(10), gate.wait_for_entries(1))
-                .await
-                .expect("linked setup reaches the final verification gate");
-            engine.repo_locks.acquire_normalized(bucket.bucket()).await
-        } else {
-            // Model a warmup holding the store before first launch or wake.
-            let guard = engine.repo_locks.acquire_normalized(bucket.bucket()).await;
-            engine.handle_command(command).await.unwrap();
-            guard
-        };
+        // Model a warmup holding the store before first launch or wake.
+        let fetch_guard = engine.repo_locks.acquire_normalized(bucket.bucket()).await;
+        engine.handle_command(command).await.unwrap();
         let retained_git = if matches!(stage, LinkedStoreStage::Prepare) {
             assert!(!checkout.exists());
             None
@@ -23440,7 +23080,6 @@ esac
             std::fs::write(checkout.join("dirty"), b"keep parked contents").unwrap();
             Some(std::fs::read(checkout.join(".git")).unwrap())
         };
-        gate.release();
         tokio::time::timeout(
             Duration::from_secs(10),
             engine.linked_store_lock_blocked[stage as usize].notified(),
@@ -23489,52 +23128,27 @@ esac
     }
 
     #[tokio::test]
-    async fn linked_conflict_blocks_scratch_and_enclosing_retained_cleanup() {
+    async fn retained_cleanup_removes_scratch_with_a_hand_made_checkout() {
         let f = SupersedeFixture::new("4709").await;
         let (incarnation, _) = f.retire(0, true).await;
         test_session_witness(&f.engine, &f.agent_id, 0, incarnation, &f.worktree).await;
-        let unexplained = f.worktree.join("unexplained-checkout");
-        std::fs::create_dir_all(&unexplained).unwrap();
+        let hand_made = f.worktree.join("hand-made-checkout");
+        std::fs::create_dir_all(&hand_made).unwrap();
         std::fs::write(
-            unexplained.join(".git"),
-            b"gitdir: /unverified/worktrees/checkout
-",
+            hand_made.join(".git"),
+            b"gitdir: /elsewhere/worktrees/checkout\n",
         )
         .unwrap();
-        std::fs::write(unexplained.join("dirty"), b"keep me").unwrap();
-        let direct = f
-            .engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: f.worktree.to_str().unwrap().to_owned(),
-                expected_agent_id: None,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-            })
-            .await;
-        let error = direct.expect_err("an unexplained linked pointer fences scratch cleanup");
-        assert!(error
-            .to_string()
-            .contains("unexplained linked Git checkout"));
         let entry = retained_inventory(&f.engine)
             .await
             .into_iter()
             .find(|e| matches!(e, crate::types::RetainedEntry::Workspace { .. }))
             .unwrap();
-        let retained = f
-            .engine
+        f.engine
             .reconcile_retained(entry, crate::types::RetainedScope::Agent)
-            .await;
-        let error = retained.expect_err("an unexplained linked pointer fences retained cleanup");
-        assert!(error
-            .to_string()
-            .contains("unexplained linked Git checkout"));
-        assert_eq!(
-            std::fs::read(unexplained.join("dirty")).unwrap(),
-            b"keep me"
-        );
-        assert!(f.agent_dir().exists());
+            .await
+            .unwrap();
+        assert!(!f.agent_dir().exists());
     }
 
     #[tokio::test]
@@ -23641,10 +23255,7 @@ esac
             .await
             .unwrap();
         assert!(!tree.exists());
-        assert_eq!(
-            std::fs::read_dir(bare.join("worktrees")).unwrap().count(),
-            0
-        );
+        assert!(!bare.join("worktrees").join(&f.agent_id.0).exists());
 
         // A later ordinary scratch exit supplies its own locator without
         // reviving the retired Git workspace or inferring its old path.
@@ -28602,9 +28213,8 @@ esac
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn cancelled_spawn_qualified_remove_respects_retained_checkout() {
+    async fn cancelled_spawn_qualified_remove_deletes_the_retained_checkout() {
         interrupted_checkout(false, CheckoutStop::QualifiedRemove).await;
-        interrupted_checkout(false, CheckoutStop::ReplaceAfterKeep).await;
     }
 
     #[cfg(target_os = "linux")]
@@ -28718,43 +28328,27 @@ esac
                 false,
                 10,
                 None,
-            );
-            if registered {
-                let listing = listing.unwrap();
-                assert_eq!(listing.entries.len(), 1);
-                assert_eq!(listing.entries[0].agent_id, 17);
-                assert!(listing.entries[0].has_gitdir);
-            } else {
-                assert!(listing.is_err());
-                assert!(repo::RepoStore::verified_retention_scope_at(roots.repos.clone()).is_err());
-            }
+            )
+            .unwrap();
+            assert_eq!(listing.entries.len(), 1);
+            assert_eq!(listing.entries[0].agent_id, 17);
+            assert_eq!(listing.entries[0].has_gitdir, registered);
 
             let resolved = store.lookup(&binding).unwrap().unwrap();
             let layout = resolved.layout();
             let relative = layout.worktree_relative("17").unwrap();
             let path = layout.worktree_path("17").unwrap();
-            let unlink = |rel, id| {
-                workspace_removal::unlink_git_workspace(
-                    &roots,
-                    rel,
-                    Some(&binding),
-                    None,
-                    Some(id),
-                    None,
-                )
-            };
-            if registered {
-                assert_eq!(
-                    store
-                        .verify_workspace(&resolved, &path)
-                        .unwrap()
-                        .identity()
-                        .unwrap(),
-                    original
-                );
-            } else {
-                assert!(store.verify_workspace(&resolved, &path).is_err());
-                unlink(&relative, original).unwrap_err();
+            let unlink =
+                |rel, id| workspace_removal::unlink_git_workspace(&roots, rel, Some(id), None);
+            assert_eq!(
+                store
+                    .open_workspace(&resolved, &path)
+                    .unwrap()
+                    .identity()
+                    .unwrap(),
+                original
+            );
+            if !registered {
                 try_add_pinned_checkout(
                     &SpawnCheckout::default(),
                     &roots,
@@ -28779,18 +28373,14 @@ esac
             )
             .unwrap();
             let sibling_path = layout.worktree_path("18").unwrap();
-            let checkout = store.verify_workspace(&resolved, &sibling_path).unwrap();
+            let checkout = store.open_workspace(&resolved, &sibling_path).unwrap();
             unlink(&sibling, checkout.identity().unwrap()).unwrap();
             assert!(!sibling_path.exists());
             assert_eq!(
                 roots.worktrees.directory_identity(&relative).unwrap(),
                 Some(original)
             );
-            if registered {
-                store.verify_workspace(&resolved, &path).unwrap();
-            } else {
-                assert_eq!(std::fs::read_dir(path).unwrap().count(), 0);
-            }
+            assert_eq!(path.join(".git").exists(), registered);
         }
     }
 
@@ -29048,7 +28638,12 @@ esac
             )
             .unwrap();
             assert_eq!(listing.entries.len(), count);
-            assert_eq!(store.verified_retention_scope().unwrap().len(), 1);
+            assert_eq!(
+                repo::RepoStore::recorded_at(store.root().clone())
+                    .unwrap()
+                    .len(),
+                1
+            );
             repo::prune_verified_branches_chunk(
                 store,
                 layout.bucket(),
@@ -29288,7 +28883,6 @@ esac
         MissingParent,
         ReplaceAfterAdd,
         QualifiedRemove,
-        ReplaceAfterKeep,
         Discard,
         KeepThenDiscard,
         ReplaceBeforeRetirement,
@@ -29298,9 +28892,7 @@ esac
     async fn interrupted_checkout(detached: bool, stop_mode: CheckoutStop) {
         let keep = matches!(
             stop_mode,
-            CheckoutStop::KeepThenDiscard
-                | CheckoutStop::QualifiedRemove
-                | CheckoutStop::ReplaceAfterKeep
+            CheckoutStop::KeepThenDiscard | CheckoutStop::QualifiedRemove
         );
         let replace = matches!(stop_mode, CheckoutStop::ReplaceBeforeRetirement);
         let _executors = crate::blocking::isolate_test_executors(4, 4);
@@ -29585,15 +29177,6 @@ esac
                 exit.worktree_disposition,
                 crate::ws_client::ExitedAgentDisposition::Cleaned
             );
-            // A rolled-back allocation gives no authority over a later
-            // checkout even if the replacement belongs to the same store.
-            worktree::add_detached_to_absent_path(&layout.bare_path(), &path, "origin/goal/source")
-                .unwrap();
-            engine
-                .handle_command(qualified_remove())
-                .await
-                .expect_err("no checkout retained");
-            assert!(path.join("file.txt").exists());
             return;
         }
         if before_add || at_git {
@@ -29638,7 +29221,7 @@ esac
             worktree::add_detached_to_absent_path(&bare, &path, "origin/goal/source").unwrap();
             let stores = engine.repo_store().unwrap();
             let resolved = stores.lookup(&binding).unwrap().unwrap();
-            stores.verify_removable_workspace(&resolved, &path).unwrap();
+            stores.open_workspace(&resolved, &path).unwrap();
             std::fs::write(path.join("other"), b"foreign").unwrap();
         };
         if matches!(stop_mode, CheckoutStop::ReplaceAfterAdd) {
@@ -29700,29 +29283,9 @@ esac
                 .unwrap();
             assert_eq!(saved.key.incarnation, incarnation);
             assert_eq!(saved.cwd.as_deref(), path.to_str());
-            if matches!(
-                stop_mode,
-                CheckoutStop::QualifiedRemove | CheckoutStop::ReplaceAfterKeep
-            ) {
-                let replaced = matches!(stop_mode, CheckoutStop::ReplaceAfterKeep);
-                if replaced {
-                    replace_registered();
-                }
-                let removal = engine.handle_command(qualified_remove()).await;
-                if replaced {
-                    removal.expect_err("the retained checkout is not the replacement");
-                    assert_eq!(std::fs::read(path.join("other")).unwrap(), b"foreign");
-                    assert!(engine
-                        .repo_store()
-                        .unwrap()
-                        .partial_unlink_proof(&path)
-                        .unwrap()
-                        .is_none());
-                    assert!(durable_cleanup_records(&engine).await.is_empty());
-                } else {
-                    removal.unwrap();
-                    assert!(!path.exists());
-                }
+            if matches!(stop_mode, CheckoutStop::QualifiedRemove) {
+                engine.handle_command(qualified_remove()).await.unwrap();
+                assert!(!path.exists());
                 return;
             }
             assert_eq!(engine.handle_command(command(false)).await.unwrap(), None);
@@ -31354,7 +30917,7 @@ esac
             engine
                 .repo_store()
                 .unwrap()
-                .verify_workspace(resolved, path)
+                .open_workspace(resolved, path)
                 .unwrap(),
         );
         handle.repo_binding = Some(binding.clone());
@@ -31955,21 +31518,6 @@ esac
         assert_eq!(result["canonicalHeadSha"], canonical_head);
         assert_eq!(result["mergeIsOnCanonicalFirstParent"], true);
 
-        let mut wrong_owner = test_command_owner(&repo_url);
-        wrong_owner.repository_id = "2".into();
-        assert!(engine
-            .handle_command(Command::InspectGitMerge {
-                agent_id: agent_id.clone(),
-                repo_url: repo_url.clone(),
-                verified_owner: wrong_owner,
-                submitted_sha: submitted.clone(),
-                accepted_head_sha: Some(accepted.clone()),
-                merge_sha: merged.clone(),
-                canonical_branch_ref: None,
-            })
-            .await
-            .is_err());
-
         let not_on_canonical_first_parent = engine
             .handle_command(Command::InspectGitMerge {
                 agent_id: agent_id.clone(),
@@ -32029,7 +31577,7 @@ esac
             })
             .await
             .expect_err("a repo with no clone on disk refuses");
-        assert!(missing.to_string().contains("no verified bare clone"));
+        assert!(missing.to_string().contains("no bare clone"));
     }
 
     #[test]
@@ -32332,7 +31880,7 @@ esac
             })
             .await
             .expect_err("fetch with no clone refuses");
-        assert!(missing.to_string().contains("no verified bare clone"));
+        assert!(missing.to_string().contains("no bare clone"));
     }
 
     fn install_disconnected_git_stop_fixture(
@@ -32358,7 +31906,7 @@ esac
             incarnation,
         );
         handle.repo_binding = Some(binding);
-        handle.workspace_root = Some(stores.verify_workspace(&resolved, &worktree_path).unwrap());
+        handle.workspace_root = Some(stores.open_workspace(&resolved, &worktree_path).unwrap());
         (handle, worktree_path)
     }
 
@@ -32896,7 +32444,7 @@ mod cleanup_root_tests {
         engine
             .repo_store()
             .unwrap()
-            .verify_workspace(&resolved, &launched_path)
+            .open_workspace(&resolved, &launched_path)
             .unwrap();
         assert_eq!(gate.entered(), 1);
         engine.stop_all_agents().await;

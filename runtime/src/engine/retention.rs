@@ -222,16 +222,6 @@ impl RuntimeEngine {
                 spawn_incarnation_id: r.spawn_incarnation_id,
             };
             if done == 0 && workspace.target.is_some() {
-                // Refuse ambiguous linked state before publishing any locator
-                // for a workspace that cannot be retired.
-                if r.bare_repo.is_none() {
-                    let roots = roots.clone();
-                    let relative = resources[0].1.clone();
-                    blocking_phase(move || {
-                        workspace_removal::verify_agent_subtree(&roots, &relative)
-                    })
-                    .await?;
-                }
                 self.persist_session_locator_before_removal(&r, None)
                     .await?;
             }
@@ -239,9 +229,9 @@ impl RuntimeEngine {
                 let roots = roots.clone();
                 let check_scratch = i == 1 && r.bare_repo.is_none();
                 if let Some(bare) = r.bare_repo.as_ref().filter(|_| i == 0) {
+                    let same_repos = Self::durable_root_matches(&roots.repos, bare);
                     let bucket = workspace_removal::bucket(&path)?;
                     let guard = self.repo_locks.acquire_normalized(bucket).await;
-                    let bare = bare.clone();
                     let recorded = r.worktree.clone().ok_or_else(review::mismatch)?;
                     let key = key.clone();
                     git_blocking_phase(move || {
@@ -260,14 +250,13 @@ impl RuntimeEngine {
                                 "retained workspace target changed".into(),
                             ));
                         }
-                        workspace_removal::unlink_git_workspace(
-                            &roots,
-                            &path,
-                            None,
-                            Some(&bare),
-                            Some((recorded.target_device, recorded.target_inode)),
-                            Some(&key),
-                        )?;
+                        if target.is_none() && !same_repos {
+                            // The record does not cover a repository that
+                            // took the place of its own.
+                            return Ok(());
+                        }
+                        // `target` equals the snapshot that retirement admitted.
+                        workspace_removal::unlink_exited_workspace(&roots, &path, target, &key)?;
                         Ok(())
                     })
                     .await?;
@@ -290,24 +279,9 @@ impl RuntimeEngine {
                                 return Ok(());
                             };
                             if witness.target.as_ref() != Some(&identity(target)) {
-                                // A replacement without linked state cannot be
-                                // deleted, but it does not own the original
-                                // retirement's independent runtime artifacts.
-                                if root.directory_identity(&path.join("scratch"))?.is_some()
-                                    || !crate::linked_repos::read_manifest(
-                                        &roots.repos,
-                                        path.to_str().ok_or_else(|| {
-                                            RuntimeError::Other(
-                                                "invalid retained agent path".into(),
-                                            )
-                                        })?,
-                                    )?
-                                    .is_empty()
-                                {
-                                    return Err(RuntimeError::Other(
-                                        "retained agent target changed with linked state".into(),
-                                    ));
-                                }
+                                // A replacement cannot be deleted, but it does
+                                // not own the original retirement's
+                                // independent runtime artifacts.
                                 return Ok(());
                             }
                             workspace_removal::unlink_agent_subtree(

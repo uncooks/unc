@@ -554,18 +554,6 @@ impl StartupGc {
         // Start the deletion clock with the protection listing, including
         // construction of its tool sandbox.
         let deadline = Instant::now() + crate::toolchain::GC_TIMEOUT;
-        let repos = self.gc.repos.clone();
-        if !matches!(
-            tokio::time::timeout_at(
-                deadline,
-                detached(move || RepoStore::verified_retention_scope_at(repos)),
-            )
-            .await,
-            Ok(Ok(Ok(_)))
-        ) {
-            tracing::warn!("mise GC: physical repository scope is unproven; skipping deletion");
-            return;
-        }
         let source = Arc::clone(&self.gc.sandbox);
         let Ok(Ok(sandbox)) =
             tokio::time::timeout(GC_CALL_TIMEOUT, detached(move || source.tool())).await
@@ -773,11 +761,6 @@ fn resolve_retention_policies(
             // No physical store: the policy cannot apply to any ledger key.
             continue;
         };
-        if marker.owner != *binding.owner() {
-            return Err(io::Error::other(
-                "retention row does not match the physical repository owner",
-            ));
-        }
         resolved
             .entry(physical_key(marker))
             .and_modify(|prior| *prior = prior.zip(days).map(|(a, b)| a.max(b)))
@@ -794,7 +777,7 @@ pub(crate) async fn write_scoped_retention_snapshot(
     policies: RepoRetentionPolicies,
 ) -> io::Result<RetentionMap> {
     detached(move || {
-        let resolved = RepoStore::verified_retention_scope_at(root)
+        let resolved = RepoStore::recorded_at(root)
             .and_then(|markers| resolve_retention_policies(&markers, policies));
         let map = match resolved {
             Ok(map) => persist_retention_snapshot(&private, map, false)?,
@@ -1003,7 +986,7 @@ fn rust_matches(name: &str, version: &str) -> bool {
 
 fn discover(repos: &PinnedRoot) -> (Vec<Candidate>, bool) {
     let mut out = Vec::new();
-    let (keys, mut complete) = match RepoStore::verified_retention_scope_at(repos.clone()) {
+    let (keys, mut complete) = match RepoStore::recorded_at(repos.clone()) {
         Ok(markers) => (
             markers
                 .iter()
@@ -1028,12 +1011,9 @@ fn discover(repos: &PinnedRoot) -> (Vec<Candidate>, bool) {
                         let repo = name
                             .into_string()
                             .map_err(|_| io::Error::other("non-UTF-8 repo key"))?;
-                        if let Some(key) = keys.get(&repo) {
-                            walk_dirs(&dir, |_, dir| add_candidate(dir, Some(key), &mut out))?;
-                        } else {
-                            // Do not enter a workspace whose repository is unproven.
-                            complete = false;
-                        }
+                        // Tools used by a store without a record are still in use.
+                        let key = keys.get(&repo).map(String::as_str);
+                        walk_dirs(&dir, |_, dir| add_candidate(dir, key, &mut out))?;
                     }
                     Ok(())
                 }) {
@@ -1204,10 +1184,7 @@ mod tests {
                 "17",
             )
             .unwrap();
-            store
-                .record_legacy_offline(bucket, &binding, url)
-                .unwrap()
-                .marker
+            store.lookup(&binding).unwrap().unwrap().marker().clone()
         }
 
         fn now(&self) -> DateTime<Utc> {
@@ -1407,7 +1384,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mise_gc_same_endpoint_different_owner_cannot_shorten_retired_policy() {
+    async fn mise_gc_retired_policy_protects_its_recorded_history() {
         use crate::types::{GitProviderKind, VerifiedRepoOwner};
         let fx = Fixture::new();
         let marker = fx.verified_store("legacy", &[]);
@@ -1447,19 +1424,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(protected, RetentionMap::from([(physical.clone(), None)]));
-        // A no longer appears in the control plane. B's current policy cannot
-        // change A's recorded history before offline retirement of A's store.
-        let replacement = sync(RepoRetentionPolicies::from([row(route, "18", Some(7))]))
-            .await
-            .unwrap();
-        assert_eq!(replacement.get(&physical), Some(&None));
-        assert!(replacement.contains_key(UNPROVEN_SCOPE));
+        // The repository no longer appears in the control plane. Its last
+        // policy still covers the versions the ledger recorded for it.
+        let retired = sync(RepoRetentionPolicies::new()).await.unwrap();
+        assert_eq!(retired, RetentionMap::from([(physical.clone(), None)]));
+        assert_eq!(read_retention_snapshot(&fx.gc.private).unwrap(), retired);
         assert_eq!(
-            read_retention_snapshot(&fx.gc.private).unwrap(),
-            replacement
-        );
-        assert_eq!(
-            RepoStore::verified_retention_scope_at(fx.gc.repos.clone()).unwrap(),
+            RepoStore::recorded_at(fx.gc.repos.clone()).unwrap(),
             vec![marker]
         );
         assert_eq!(
@@ -1469,12 +1440,11 @@ mod tests {
         fs::File::create_new(fx.marker()).unwrap();
         if let Some(startup) = fx.prepare().unwrap().1 {
             assert_eq!(startup.retention.get(&physical), Some(&None));
-            assert!(startup.retention.contains_key(UNPROVEN_SCOPE));
         }
     }
 
     #[tokio::test]
-    async fn mise_gc_unproven_scope_carries_previous_policy_without_creating_stores() {
+    async fn mise_gc_unrecorded_store_carries_previous_policy_without_creating_stores() {
         let fx = Fixture::new();
         let mut ledger = fx.stale_node_ledger();
         ledger.versions.get_mut("node@20.0.0").unwrap().repos = BTreeSet::from(["legacy".into()]);
@@ -1485,8 +1455,9 @@ mod tests {
             .unwrap();
         fx.config("worktrees/legacy/42/.tool-versions");
         let (candidates, complete) = discover(&fx.gc.repos);
-        assert!(!complete);
-        assert!(candidates.is_empty());
+        assert!(complete);
+        assert_eq!(candidates.len(), 1);
+        assert!(candidates[0].repo.is_none());
         let persisted = write_scoped_retention_snapshot(
             fx.gc.private.clone(),
             fx.gc.repos.clone(),
@@ -1494,8 +1465,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(persisted.contains_key(UNPROVEN_SCOPE));
-        assert_eq!(persisted.get("legacy"), Some(&None));
+        assert_eq!(persisted, old_policy);
         assert!(!fx.gc.repos.path().join("legacy.git").exists());
     }
 

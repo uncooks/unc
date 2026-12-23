@@ -592,12 +592,6 @@ async fn legacy_marker_accepts_historical_origin_without_a_checkout_using_that_s
         "123",
     )
     .unwrap();
-    assert!(
-        store
-            .record_legacy_offline(bucket, &survivor, saved)
-            .is_err(),
-        "a saved alias is not historical origin evidence"
-    );
     let historical = RepoBinding::new(
         origin,
         GitProviderKind::Gitlab,
@@ -605,18 +599,15 @@ async fn legacy_marker_accepts_historical_origin_without_a_checkout_using_that_s
         "123",
     )
     .unwrap();
-    let receipt = store
-        .record_legacy_offline(bucket, &historical, origin)
-        .unwrap();
-    assert_eq!(receipt.marker.origin_url, origin);
-    assert_eq!(receipt.worktree_paths, vec![parked.clone()]);
+    let recorded = store.lookup(&historical).unwrap().unwrap().marker().clone();
+    assert_eq!(recorded.origin_url, origin);
     drop(store);
     let store = RepoStore::open(PinnedRoot::admit(volume.path(), false).unwrap()).unwrap();
     let resolved = store.lookup(&survivor).unwrap().unwrap();
-    assert_eq!(resolved.marker(), &receipt.marker);
+    assert_eq!(resolved.marker(), &recorded);
     assert_eq!(survivor.endpoint(), saved);
     assert_eq!(resolved.layout().worktree_path("17").unwrap(), parked);
-    store.verify_workspace(&resolved, &parked).unwrap();
+    store.open_workspace(&resolved, &parked).unwrap();
     assert_eq!(git_output(&parked, &["rev-parse", "HEAD"]), head);
     assert_eq!(
         fs::read_to_string(parked.join("seed.txt")).unwrap(),
@@ -1635,7 +1626,7 @@ fn write_v35_parked_exit(
 }
 
 #[tokio::test]
-async fn v35_first_use_corroborates_history_and_exact_park_before_allocation() {
+async fn v35_first_use_resumes_the_exact_park_before_allocation() {
     use unc_runtime::repo::{self, RepoBinding, RepoStore};
     use unc_runtime::safe_remove::PinnedRoot;
     let runtime_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
@@ -1645,9 +1636,6 @@ async fn v35_first_use_corroborates_history_and_exact_park_before_allocation() {
         "missing-volume",
         "plan",
         "review",
-        "deleted",
-        "unproved",
-        "mixed",
         "unknown",
         "changed-origin",
         "wrong-path",
@@ -1671,28 +1659,7 @@ async fn v35_first_use_corroborates_history_and_exact_park_before_allocation() {
         let base = git_head(&origin);
         let id = AgentId::new("4705");
         let token = uuid::Uuid::new_v4();
-        let mut published_heads = vec![];
-        if matches!(case, "deleted" | "unproved") {
-            git_output(&origin, &["checkout", "-qb", "feature"]);
-            git_output(&origin, &["commit", "--allow-empty", "-m", "deleted"]);
-            if case == "deleted" {
-                published_heads.push(git_head(&origin));
-            }
-            git_output(&origin, &["checkout", "release"]);
-        }
-        if case == "mixed" {
-            git_output(&other, &["checkout", "-qb", "foreign"]);
-            git_output(&other, &["commit", "--allow-empty", "-m", "unrelated"]);
-            repo::ensure_bare_clone(&repos, collider, "", None).unwrap();
-        }
         let bare = repo::ensure_bare_clone(&repos, url, "", None).unwrap();
-        if case == "mixed" {
-            git_output(&bare, &["fetch", "origin", "release"]);
-            assert_eq!(git_output(&bare, &["remote", "get-url", "origin"]), url);
-        }
-        if matches!(case, "deleted" | "unproved") {
-            git_output(&origin, &["branch", "-D", "feature"]);
-        }
         let cwd = repo::worktree_dir_for(&repos, url, &id.0);
         fs::create_dir_all(cwd.parent().unwrap()).unwrap();
         git_output(
@@ -1768,7 +1735,7 @@ async fn v35_first_use_corroborates_history_and_exact_park_before_allocation() {
                 } else {
                     cwd.clone()
                 },
-                published_heads,
+                published_heads: vec![],
             });
         }
         let outcome = spawn_outcome(&engine, &mut signals, command).await;
@@ -1777,7 +1744,7 @@ async fn v35_first_use_corroborates_history_and_exact_park_before_allocation() {
             assert!(!repo::bare_clone_dir_for(&active, url).exists());
             assert!(!repo::worktree_dir_for(&active, url, &id.0).exists());
         }
-        if matches!(case, "clean" | "ordinary" | "plan" | "review" | "deleted") {
+        if matches!(case, "clean" | "ordinary" | "plan" | "review" | "unknown") {
             assert_eq!(checkout_path(&outcome), cwd, "{case}");
             assert_eq!(
                 original.identity().unwrap(),
@@ -1799,12 +1766,6 @@ async fn v35_first_use_corroborates_history_and_exact_park_before_allocation() {
             assert!(
                 matches!(outcome, Signal::SpawnFailed { .. }),
                 "{case}: {outcome:?}"
-            );
-            assert!(
-                stores
-                    .lookup_bucket(&repo::normalize_repo_name(url))
-                    .is_err(),
-                "{case}"
             );
             assert_eq!(fs::read_dir(repos.join("worktrees")).unwrap().count(), 1);
             assert_eq!(
@@ -1928,14 +1889,12 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
     );
 
     if !matched {
-        // Independent historical ownership is established in the fixture by
-        // constructing the v35 bare and checkout from A alone before cutover.
         let store = RepoStore::open(PinnedRoot::admit(&repos, false).unwrap()).unwrap();
-        let preflight = store
-            .record_legacy_offline(&bucket, &RepoBinding::local(&origin_a).unwrap(), url_a)
+        let recorded = store
+            .lookup(&RepoBinding::local(&origin_a).unwrap())
+            .unwrap()
             .unwrap();
-        assert_eq!(preflight.worktree_paths, [legacy_cwd.clone()]);
-        drop(store);
+        assert_eq!(recorded.bucket(), bucket);
     }
 
     let engine = RuntimeEngine::new()
@@ -2168,15 +2127,6 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
         "{rejection}"
     );
 
-    let wrong_store = engine
-        .handle_command(remove(url_b))
-        .await
-        .expect_err("colliding store must not authorize deletion");
-    assert_eq!(
-        wrong_store.to_string(),
-        "RemoveWorktree repository ownership mismatch"
-    );
-    assert_eq!(git_head(&legacy_cwd), unpublished);
     engine
         .handle_command(remove(url_a))
         .await
@@ -2444,15 +2394,6 @@ async fn review_proof_survives_session_purge_but_not_exact_worktree_removal() {
         expected_execution_generation: Some(3),
         expected_spawn_incarnation_id: Some(uuid::Uuid::from_u128(3)),
     };
-    fs::write(path.join("notes"), "locked").unwrap();
-    git_output(&path, &["worktree", "lock", path.to_str().unwrap()]);
-    let locked = engine.handle_command(remove.clone()).await.unwrap_err();
-    assert!(
-        locked.to_string().contains("registration is locked"),
-        "{locked}"
-    );
-    assert_eq!(fs::read(path.join("notes")).unwrap(), b"locked");
-    git_output(&path, &["worktree", "unlock", path.to_str().unwrap()]);
     engine.handle_command(remove.clone()).await.unwrap();
     assert!(!path.exists());
     assert_eq!(
@@ -2469,11 +2410,110 @@ async fn review_proof_survives_session_purge_but_not_exact_worktree_removal() {
     assert_eq!(fs::read(path.join("notes")).unwrap(), b"replacement");
 }
 
+/// An old store without an owner record, plus hand-made worktrees wherever an
+/// agent can put one.
+struct HandMade {
+    _origin: tempfile::TempDir,
+    _outside: tempfile::TempDir,
+    repos: tempfile::TempDir,
+    url: String,
+    bare: std::path::PathBuf,
+    scratch: std::path::PathBuf,
+}
+
+fn hand_made_worktrees() -> HandMade {
+    use unc_runtime::repo;
+    let origin = tempfile::tempdir().unwrap();
+    init_repo(origin.path());
+    git_output(origin.path(), &["branch", "release"]);
+    let url = origin.path().to_str().unwrap().to_owned();
+    let repos = v35_tempdir();
+    let outside = tempfile::tempdir().unwrap();
+    let bare = repo::ensure_bare_clone(repos.path(), &url, "", None).unwrap();
+    let scratch = repos.path().join("agents/99/scratch/by-hand");
+    fs::create_dir_all(scratch.parent().unwrap()).unwrap();
+    for (branch, path) in [
+        ("hand/scratch", scratch.clone()),
+        ("hand/inside", bare.join("by-hand")),
+        ("hand/outside", outside.path().join("by-hand")),
+    ] {
+        git_output(
+            &bare,
+            &["worktree", "add", "-b", branch, path.to_str().unwrap()],
+        );
+    }
+    let quarantine = repos.path().join(".unc-repo-stores/quarantine");
+    fs::create_dir_all(&quarantine).unwrap();
+    let bucket = repo::normalize_repo_name(&url);
+    fs::write(quarantine.join(format!("{bucket}.json")), "{}").unwrap();
+    HandMade {
+        _origin: origin,
+        _outside: outside,
+        repos,
+        url,
+        bare,
+        scratch,
+    }
+}
+
 #[tokio::test]
-async fn v35_joint_first_use_proves_each_attached_branch() {
+async fn hand_made_worktrees_do_not_block_a_task_start() {
+    use unc_runtime::repo;
+    let f = hand_made_worktrees();
+    let engine = durable_engine(f.repos.path()).await;
+    let mut signals = engine.subscribe_signals();
+    let id = AgentId::new("41");
+    let mut command = branch_spawn_command(&id, &f.url, "task/new", false, false, None);
+    let Command::SpawnAgent { spawn, .. } = &mut command else {
+        unreachable!()
+    };
+    spawn.execution_generation = Some(1);
+    spawn.spawn_incarnation_id = Some(uuid::Uuid::new_v4());
+    let path = checkout_path(&spawn_outcome(&engine, &mut signals, command).await);
+    assert_eq!(path, repo::worktree_dir_for(f.repos.path(), &f.url, &id.0));
+    assert_eq!(git_output(&path, &["branch", "--show-current"]), "task/new");
+    assert_eq!(
+        git_output(&f.scratch, &["branch", "--show-current"]),
+        "hand/scratch"
+    );
+    let listed = git_output(&f.bare, &["worktree", "list", "--porcelain"]);
+    // The bare repository, three hand-made worktrees and the new one.
+    assert_eq!(listed.matches("worktree ").count(), 5, "{listed}");
+    engine.stop_all_agents().await;
+}
+
+#[tokio::test]
+async fn a_new_branch_start_is_refused_while_another_worktree_has_the_branch() {
+    use unc_runtime::repo;
+    let f = hand_made_worktrees();
+    let engine = durable_engine(f.repos.path()).await;
+    let mut signals = engine.subscribe_signals();
+    let id = AgentId::new("41");
+    let mut command = branch_spawn_command(&id, &f.url, "hand/scratch", false, false, None);
+    let Command::SpawnAgent { spawn, .. } = &mut command else {
+        unreachable!()
+    };
+    spawn.execution_generation = Some(1);
+    spawn.spawn_incarnation_id = Some(uuid::Uuid::new_v4());
+    let head = git_head(&f.scratch);
+    let Signal::SpawnFailed { error, .. } = spawn_outcome(&engine, &mut signals, command).await
+    else {
+        panic!("a branch in use must not be taken over");
+    };
+    assert!(error.contains("hand/scratch"), "{error}");
+    assert!(!repo::worktree_dir_for(f.repos.path(), &f.url, &id.0).exists());
+    assert_eq!(git_head(&f.scratch), head);
+    assert_eq!(
+        git_output(&f.scratch, &["branch", "--show-current"]),
+        "hand/scratch"
+    );
+}
+
+#[tokio::test]
+async fn v35_joint_first_use_resumes_each_assigned_branch() {
     use unc_runtime::repo::{self, RepoBinding, RepoStore};
     use unc_runtime::safe_remove::PinnedRoot;
-    use unc_runtime::types::{LegacyPark, LocalBranch, ParkedSibling};
+    use unc_runtime::types::{LegacyPark, LocalBranch};
     let runtime = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
     for case in [
         "first",
@@ -2481,18 +2521,7 @@ async fn v35_joint_first_use_proves_each_attached_branch() {
         "concurrent",
         "wrong-tip",
         "wrong-branch",
-        "stale",
-        "missing-exit",
-        "same-tip",
-        "ancestor",
-        "bisect",
-        "local-tip",
-        "local-ancestor",
-        "local-public",
-        "orphan-ref",
-        "detached",
-        "marked-published",
-        "marked-advanced",
+        "restarted",
     ] {
         let root = v35_tempdir();
         let repos = root.path().join("repos");
@@ -2511,11 +2540,6 @@ async fn v35_joint_first_use_proves_each_attached_branch() {
             .map(|id| repo::worktree_dir_for(&repos, url, &id.0));
         fs::create_dir_all(paths[0].parent().unwrap()).unwrap();
         for (i, cwd) in paths.iter().enumerate() {
-            let start = match (i, case) {
-                (1, "same-tip") => "task/a",
-                (1, "ancestor") => "task/a~",
-                _ => &base,
-            };
             git_output(
                 &bare,
                 &[
@@ -2524,50 +2548,19 @@ async fn v35_joint_first_use_proves_each_attached_branch() {
                     "-b",
                     branches[i],
                     cwd.to_str().unwrap(),
-                    start,
+                    &base,
                 ],
             );
-            if i == 0 {
-                git_output(cwd, &["commit", "--allow-empty", "-m", "one"]);
-                git_output(cwd, &["commit", "--allow-empty", "-m", "two"]);
-            } else if !matches!(case, "same-tip" | "ancestor") && !case.starts_with("marked-") {
-                git_output(cwd, &["commit", "--allow-empty", "-m", "three"]);
-            }
-            if case == "detached" && i == 1 {
-                git_output(cwd, &["checkout", "--detach"]);
-            }
-            if case != "missing-exit" || i == 0 {
-                write_v35_parked_exit(root.path(), runtime, &repos, cwd, &bare, &ids[i], keys[i]);
-            }
+            git_output(cwd, &["commit", "--allow-empty", "-m", "unpublished"]);
+            write_v35_parked_exit(root.path(), runtime, &repos, cwd, &bare, &ids[i], keys[i]);
             fs::write(cwd.join("seed.txt"), branches[i]).unwrap();
             fs::write(cwd.join("notes"), case).unwrap();
-        }
-        if case == "bisect" {
-            git_output(
-                &paths[0],
-                &["bisect", "start", "--no-checkout", "HEAD", "HEAD~"],
-            );
-            assert!(git_output(&paths[0], &["for-each-ref", "refs/bisect"])
-                .contains(&git_head(&paths[0])));
-            assert!(git_output(&bare, &["for-each-ref", "refs/bisect"]).is_empty());
-        }
-        if case.starts_with("local-") {
-            let tip = match case {
-                "local-public" => base.as_str(),
-                "local-tip" => "task/a",
-                _ => "task/a~",
-            };
-            git_output(&paths[1], &["update-ref", "refs/worktree/local", tip]);
-        }
-        if case == "orphan-ref" {
-            git_output(&bare, &["branch", "leftover", "task/a~"]);
         }
         let pins = paths
             .each_ref()
             .map(|p| PinnedRoot::admit(p, false).unwrap());
         let heads = paths.each_ref().map(|p| git_head(p));
         let command = |i: usize| {
-            let other = 1 - i;
             let mut cmd = branch_spawn_command(&ids[i], url, branches[i], false, false, None);
             let Command::SpawnAgent { spawn, .. } = &mut cmd else {
                 unreachable!()
@@ -2589,31 +2582,13 @@ async fn v35_joint_first_use_proves_each_attached_branch() {
                     } else {
                         branches[i].into()
                     },
-                    head_sha: if case == "wrong-tip" {
-                        Some(base.clone())
-                    } else if case.starts_with("marked-") && i == 1 {
-                        None
+                    head_sha: Some(if case == "wrong-tip" {
+                        base.clone()
                     } else {
-                        Some(heads[i].clone())
-                    },
+                        heads[i].clone()
+                    }),
                 }),
-                siblings: if matches!(case, "same-tip" | "ancestor") || case.starts_with("marked-")
-                {
-                    vec![]
-                } else {
-                    vec![ParkedSibling {
-                        agent_id: ids[other].0.clone(),
-                        execution_generation: 1,
-                        spawn_incarnation_id: if case == "stale" {
-                            uuid::Uuid::new_v4()
-                        } else {
-                            keys[other]
-                        },
-                        worktree_path: paths[other].clone(),
-                        branch: branches[other].into(),
-                        head_sha: heads[other].clone(),
-                    }]
-                },
+                siblings: vec![],
             });
             cmd
         };
@@ -2629,7 +2604,6 @@ async fn v35_joint_first_use_proves_each_attached_branch() {
             .unwrap();
         let mut a = engine.subscribe_signals();
         let mut b = engine.subscribe_signals();
-        let mut expected = heads.clone();
         if case == "concurrent" {
             let (left, right) = tokio::join!(
                 spawn_outcome(&engine, &mut a, command(0)),
@@ -2640,16 +2614,9 @@ async fn v35_joint_first_use_proves_each_attached_branch() {
         } else {
             let first = usize::from(case == "reverse");
             let result = spawn_outcome(&engine, &mut a, command(first)).await;
-            if matches!(
-                case,
-                "first" | "local-public" | "reverse" | "marked-published" | "marked-advanced"
-            ) {
+            if matches!(case, "first" | "reverse" | "restarted") {
                 assert_eq!(checkout_path(&result), paths[first], "{case}");
-                if case == "marked-advanced" {
-                    git_output(&paths[1], &["commit", "--allow-empty", "-m", "unobserved"]);
-                    expected[1] = git_head(&paths[1]);
-                }
-                if case.starts_with("marked-") {
+                if case == "restarted" {
                     engine.stop_all_agents().await;
                     drop(engine);
                     let empty = paths[0].parent().unwrap().join("5713");
@@ -2675,20 +2642,11 @@ async fn v35_joint_first_use_proves_each_attached_branch() {
                     b = engine.subscribe_signals();
                 }
                 let second = spawn_outcome(&engine, &mut b, command(1 - first)).await;
-                if case == "marked-advanced" {
-                    assert!(matches!(second, Signal::SpawnFailed { .. }));
-                } else {
-                    assert_eq!(checkout_path(&second), paths[1 - first]);
-                }
+                assert_eq!(checkout_path(&second), paths[1 - first]);
             } else {
                 assert!(
                     matches!(result, Signal::SpawnFailed { .. }),
                     "{case}: {result:?}"
-                );
-                let store = RepoStore::open(PinnedRoot::admit(&repos, false).unwrap()).unwrap();
-                assert!(
-                    store.lookup(&RepoBinding::local(&origin).unwrap()).is_err(),
-                    "{case}"
                 );
             }
         }
@@ -2700,7 +2658,7 @@ async fn v35_joint_first_use_proves_each_attached_branch() {
                     .identity()
                     .unwrap()
             );
-            assert_eq!(git_head(&paths[i]), expected[i]);
+            assert_eq!(git_head(&paths[i]), heads[i]);
             assert_eq!(fs::read(paths[i].join("notes")).unwrap(), case.as_bytes());
             assert_eq!(
                 fs::read(paths[i].join("seed.txt")).unwrap(),

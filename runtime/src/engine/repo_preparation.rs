@@ -27,7 +27,6 @@ pub(super) fn clone_or_resolve(
     transport: &repo::RepoTransport,
     preparation: &Preparation,
 ) -> std::result::Result<repo::ResolvedRepo, crate::types::WorktreeCliError> {
-    stores.adopt_unmarked(layout, binding, transport, preparation)?;
     stores.initialize(layout, binding, |staged| {
         transport.clone_into(
             staged,

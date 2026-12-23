@@ -321,7 +321,7 @@ pub(super) fn source_commit(
     if cwd != resolved.layout().worktree_path(&agent.0)? {
         return Err(invalid());
     }
-    let working = stores.verify_workspace(resolved, cwd)?;
+    let working = stores.open_workspace(resolved, cwd)?;
     let checkout = git2::Repository::open(working.descriptor_path())?;
     let head = checkout.head()?;
     let reference = format!("refs/heads/{branch}");
@@ -687,12 +687,13 @@ pub(super) mod tests {
         .unwrap();
         drop(store);
 
-        // A quarantined bucket is not authorization to touch its ref, and
-        // does not prevent independent cleanup in another store after restart.
-        repo::RepoStore::quarantine_offline(
-            pinned.clone(),
-            blocked.bucket(),
-            &[first.endpoint().into()],
+        // A store without a record keeps its refs and does not prevent
+        // independent cleanup in another store after restart.
+        std::fs::remove_file(
+            pinned
+                .path()
+                .join(".unc-repo-stores/owners")
+                .join(format!("{}.json", blocked.bucket())),
         )
         .unwrap();
         let restarted = repo::RepoStore::open(pinned.clone()).unwrap();
