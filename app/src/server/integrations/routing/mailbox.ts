@@ -1156,7 +1156,7 @@ async function reconcileExhaustedMailbox(
       // Retry the whole candidate on a later pass, only after rollback.
       if (describeDbError(error)?.code !== "55P03") throw error;
     } finally {
-      cursors.set(db, { sequence: entry.sequence, id: entry.id });
+      if (!signal?.aborted) cursors.set(db, { sequence: entry.sequence, id: entry.id });
     }
   }
   signal?.throwIfAborted();
@@ -1277,6 +1277,7 @@ async function claimMailbox(
 ) {
   signal?.throwIfAborted();
   await reconcileExhaustedMailbox(db, lane, signal);
+  signal?.throwIfAborted();
   if (lane === "staged-forge") await armStagedMail(db, signal);
   signal?.throwIfAborted();
   if ("taskId" in source)

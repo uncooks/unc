@@ -578,30 +578,39 @@ export async function claimDueBindingWork(
 export async function claimDueBindingWorkWithDocument(
   db: AppDb,
   input: BindingWorkClaimInput,
+  signal?: AbortSignal,
 ): Promise<{ work: BindingWorkRow; documentId: string | undefined } | null> {
-  return claimDueBindingWorkWith(db, input, async (tx, work) => {
-    // The owner read and lease commit together. This advisory exclusion needs no owner lock.
-    const [owner] = await tx
-      .select({ documentId: documentBindings.documentId })
-      .from(documentBindings)
-      .where(eq(documentBindings.id, work.bindingId))
-      .limit(1);
-    return { work, documentId: owner?.documentId ?? undefined };
-  });
+  return claimDueBindingWorkWith(
+    db,
+    input,
+    async (tx, work) => {
+      // The owner read and lease commit together. This advisory exclusion needs no owner lock.
+      const [owner] = await tx
+        .select({ documentId: documentBindings.documentId })
+        .from(documentBindings)
+        .where(eq(documentBindings.id, work.bindingId))
+        .limit(1);
+      return { work, documentId: owner?.documentId ?? undefined };
+    },
+    signal,
+  );
 }
 
 async function claimDueBindingWorkWith<T>(
   db: AppDb,
   input: BindingWorkClaimInput,
   read: (tx: Tx, work: BindingWorkRow) => T | Promise<T>,
+  signal?: AbortSignal,
 ): Promise<T | null> {
   // Keep LIMIT selection separate from UPDATE: a rescanned IN subquery can lease
   // multiple rows while this single-row API returns only the first.
   if (idleClaimProbe(db) && !(await bindingWorkCandidatesQuery(db, input, false)).length)
     return null;
+  signal?.throwIfAborted();
   return db.transaction(async (tx) => {
     const [candidate] = await bindingWorkCandidatesQuery(tx, input);
     if (!candidate) return null;
+    signal?.throwIfAborted();
     const [claimed] = await leaseBindingWorkCandidateQuery(tx, input, candidate.id);
     return claimed ? read(tx, claimed) : null;
   });

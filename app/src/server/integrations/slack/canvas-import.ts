@@ -1161,12 +1161,14 @@ export function claimCanvasImportRequestsSql(options: { limit: number; now?: Dat
 export async function claimCanvasImportRequests(
   db: AppDb,
   options: { limit: number; now?: Date },
+  signal?: AbortSignal,
 ): Promise<CanvasImportRequestRow[]> {
   if (
     idleClaimProbe(db) &&
     !(await db.execute(canvasImportCandidatesSql({ ...options, limit: 1 }, false))).rows.length
   )
     return [];
+  signal?.throwIfAborted();
   return db.transaction(async (tx) => {
     const result = await tx.execute<{ id: string }>(claimCanvasImportRequestsSql(options));
     const ids = result.rows.map((row) => row.id);

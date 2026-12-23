@@ -6161,6 +6161,7 @@ export async function claimCanvasBindingWork(
           rows.map((row) => row.id),
           handledDocuments,
         ),
+        signal,
       );
       if (!claim) break;
       rows.push(claim.work);

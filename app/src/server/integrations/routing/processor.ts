@@ -1351,6 +1351,7 @@ function createRoutingDeliveryJob(
               const [probe] = (
                 await root.execute<{ ready: boolean }>(stagedDeliveryCandidates(horizon))
               ).rows;
+              signal?.throwIfAborted();
               // Keep the free-key worklist independent of the delivery clocks.
               if (
                 probe?.ready === false &&
@@ -1369,8 +1370,11 @@ function createRoutingDeliveryJob(
             if (onPartialError) onPartialError(error);
             else console.error("[due-work] partial routing claim:", error);
           },
-          handleSettlements: (settle, hasLeases) => settleSuppressed(owner, hasLeases, settle),
+          handleSettlements: async (settle, hasLeases) => {
+            if (!signal?.aborted) await settleSuppressed(owner, hasLeases, settle);
+          },
         });
+        if (signal?.aborted) return claimed;
         // Expired-lease completion can exhaust the retry budget. Never make
         // committed leases wait for the sweep's separate watchdog or publication.
         await sweep(owner, claimed.length > 0, (root) =>
@@ -1380,7 +1384,7 @@ function createRoutingDeliveryJob(
               settleRoutingLaneExhaustion(
                 root,
                 lane,
-                deadline,
+                signal ? AbortSignal.any([signal, deadline]) : deadline,
                 EXHAUSTED_SWEEP_PAGE_SIZE,
                 emptyPage,
               ),
@@ -1608,10 +1612,13 @@ async function settleRoutingLaneExhaustion(
       !explicitBatchClaimProbe(db) &&
       !(await db.execute(exhaustedRoutingProbe(after))).rows.length)
   ) {
+    signal?.throwIfAborted();
     if (after) cursors.set(db, {});
     return;
   }
+  signal?.throwIfAborted();
   const candidates = await withoutJit(db, (tx) => exhaustedRoutingDeliveryCandidates(tx, page));
+  signal?.throwIfAborted();
   const last = candidates.at(-1);
   if (candidates.length < pageSize || !last) {
     if (after) cursors.set(db, {});

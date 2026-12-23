@@ -75,7 +75,7 @@ export function gateStorageDelete(db: AppDbOrTx, blob: typeof fileBlobs.$inferSe
   });
 }
 /** A deployment with the same configuration preserves the durable block. */
-export async function resetChangedStorageFailures(db: AppDbOrTx) {
+export async function resetChangedStorageFailures(db: AppDbOrTx, signal?: AbortSignal) {
   const rows = await db
     .select({
       cause: externalFailureCauses,
@@ -84,6 +84,7 @@ export async function resetChangedStorageFailures(db: AppDbOrTx) {
     .from(externalFailureCauses)
     .where(eq(externalFailureCauses.system, "storage"));
   for (const { cause: row, linked } of rows) {
+    signal?.throwIfAborted();
     const current = storageFailureKey(row.scopeKey === "storage:s3" ? "s3" : "local");
     if (
       (row.firstFailedAt || row.blockedAt || linked) &&
@@ -93,6 +94,7 @@ export async function resetChangedStorageFailures(db: AppDbOrTx) {
         db,
         { accountId: null, causeId: row.id },
         "storage_config_changed",
+        signal,
       );
   }
 }

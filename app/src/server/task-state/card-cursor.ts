@@ -140,13 +140,14 @@ export function taskCardDeleteCandidatesSql(options: { now: Date; limit: number 
  */
 export async function pruneTaskCardDeleteMarkers(
   db: AppDb,
-  options: { now: Date; limit: number },
+  options: { now: Date; limit: number; signal?: AbortSignal },
 ): Promise<number> {
   if (
     idleClaimProbe(db) &&
     !(await db.execute(taskCardDeleteCandidatesSql({ ...options, limit: 1 }, false))).rows.length
   )
     return 0;
+  options.signal?.throwIfAborted();
   return db.transaction(async (tx) => {
     const victims = await tx.execute<{ project_id: string; card_change_seq: string | number }>(
       taskCardDeleteCandidatesSql(options),

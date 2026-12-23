@@ -51,6 +51,7 @@ import { rearmEffect, wakeEffectRecipients } from "./rearm";
 import { armDeadEffectRepair } from "./lease";
 
 export interface ClaimEffectsOptions {
+  signal?: AbortSignal;
   lane?: "db" | "runtime";
   runtimeId?: string;
   localSessions?: readonly LocalReadySession[];
@@ -321,10 +322,12 @@ export async function prepareEffectClaims(
   db: AppDb,
   options: ClaimEffectsOptions,
 ): Promise<PreparedEffectClaims> {
+  options.signal?.throwIfAborted();
   if (!claimable(options)) return { probed: null };
   // The foreign wake for explicit ids keeps future deadlines, so its probe does too.
   const futureInclusive = options.effectIds !== undefined;
   const probed = await probeEffectClaims(db, options, { futureInclusive, exclude: false });
+  options.signal?.throwIfAborted();
   const prepared = {
     probed: futureInclusive || options.excludeEffectIds?.length ? null : probed,
   };
@@ -334,6 +337,7 @@ export async function prepareEffectClaims(
   );
   if (externalKinds.length) {
     const candidates = await externalEffectCandidatesQuery(db, options, externalKinds);
+    options.signal?.throwIfAborted();
     await settleEffectOwnerMutations(db, candidates, async (tx, candidate) => {
       const [row] = await tx
         .select()
@@ -366,10 +370,12 @@ export async function prepareEffectClaims(
       return settled ? { outcome: "applied", effect: settled } : { outcome: "lost_lease" };
     });
   }
+  options.signal?.throwIfAborted();
   const exhaustible = probedKinds(probed.filter((row) => row.dueNow && row.failed));
   if (exhaustible.length > 0) await settleExhaustedEffects(db, options, exhaustible);
 
   if (options.lane === "db") return prepared;
+  options.signal?.throwIfAborted();
   const foreignKinds = probedKinds(options.effectIds ? probed : probed.filter((row) => row.dueNow));
   if (foreignKinds.length === 0) return prepared;
   const { clock, foreign, externalAllowed, routedKindFilter, kindFilter, idFilter } = claimFilters(
@@ -383,6 +389,7 @@ export async function prepareEffectClaims(
   const foreignRows = await db.execute(sql`SELECT id FROM task_effects
     WHERE state = 'pending' ${dueFilter} ${kindFilter} ${idFilter} ${routedKindFilter}
     AND ${externalAllowed} AND ${foreign} ORDER BY available_at, id LIMIT ${options.limit}`);
+  options.signal?.throwIfAborted();
   await wakeEffectRecipients(
     db,
     (foreignRows.rows as { id: string }[]).map((row) => row.id),
@@ -431,6 +438,7 @@ async function settleExhaustedEffects(
 ): Promise<void> {
   const { stamp } = claimFilters(options, kinds);
   const exhausted = await exhaustedEffectCandidatesQuery(db, options, kinds);
+  options.signal?.throwIfAborted();
   await settleEffectOwnerMutations(db, exhausted, async (tx, candidate) => {
     const [row] = await exhaustedEffectCandidatesQuery(tx, options, kinds, candidate.id);
     if (!row) return { outcome: "lost_lease" };
@@ -600,16 +608,20 @@ export async function leaseEffects(
   options: ClaimEffectsOptions,
   prepared?: PreparedEffectClaims,
 ): Promise<ClaimedTaskEffect[]> {
+  options.signal?.throwIfAborted();
   if (!claimable(options)) return [];
   const probed =
     prepared?.probed && !options.excludeEffectIds?.length
       ? prepared.probed
       : await probeEffectClaims(db, options, { futureInclusive: false, exclude: true });
+  options.signal?.throwIfAborted();
   const kinds = probedKinds(probed);
   if (kinds.length === 0) return [];
   const token = ulid();
   const failed = probed.some((row) => row.failed);
   const lease = async (writer: AppDb | Tx): Promise<ClaimedTaskEffect[]> => {
+    options.signal?.throwIfAborted();
+    // Once the write starts, report every committed lease even if the caller times out.
     const rows = await leaseEffectCandidatesQuery(writer, options, kinds, failed, token);
     return rows.filter(
       (row): row is ClaimedTaskEffect => row.leaseToken === token && isClaimedEffect(row),

@@ -1160,6 +1160,93 @@ describe("B jobs with existing non-null deadlines", () => {
     });
   });
 
+  it("does not start an effect lease after its candidate probe outlives the claim watchdog", async () => {
+    const task = must((await db.select().from(taskStates))[0], "task");
+    const id = ulid();
+    const attempts = 3;
+    await db.insert(taskEffects).values({
+      id,
+      taskId: task.taskId,
+      originCycle: task.cycle,
+      effectKind: "provider_merge_reconcile",
+      target: task.taskId,
+      payload: {},
+      availableAt: now,
+      attempts,
+    });
+    const job = registeredJob<{
+      effect: Awaited<ReturnType<typeof claimEffects>>[number];
+      now?: Date;
+    }>("socket-free-effects");
+    unregister?.();
+    const entered = barrier();
+    const resume = barrier();
+    const settled = barrier();
+    const counter = createSqlStatementCounter();
+    const restore = instrumentPgliteStatements(pglite, counter);
+    let firstProbe = true;
+    const owner = new Proxy(db, {
+      get(target, key, receiver) {
+        if (key === "execute")
+          return async (...args: Parameters<TestDb["execute"]>) => {
+            const result = await target.execute(...args);
+            if (firstProbe) {
+              firstProbe = false;
+              entered.release();
+              await resume.wait;
+            }
+            return result;
+          };
+        return Reflect.get(target, key, receiver) as object;
+      },
+    });
+    const claimCounts: { statements: number; transactions: number }[] = [];
+    const run = vi.fn(job.run).mockResolvedValue({ next: null });
+    unregister = dueWorkModule.registerDueWorkJob({
+      ...job,
+      async claim(...args) {
+        const before = counter.counts();
+        try {
+          return await job.claim(...args);
+        } finally {
+          const after = counter.counts();
+          claimCounts.push({
+            statements: after.statements - before.statements,
+            transactions: after.transactions - before.transactions,
+          });
+          settled.release();
+        }
+      },
+      run,
+    });
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const expired = runDueWorkJobBatch(owner, job.name, { limit: 1, now }).catch(
+      (error: Error) => error,
+    );
+    try {
+      await entered.wait;
+      await vi.advanceTimersByTimeAsync(dueWorkModule.DUE_WORK_CLAIM_WATCHDOG_MS);
+      expect(await expired).toBeInstanceOf(Error);
+      resume.release();
+      await settled.wait;
+      expect(claimCounts[0]).toEqual({ statements: 1, transactions: 0 });
+      const read = () => db.select().from(taskEffects).where(eq(taskEffects.id, id));
+      expect((await read())[0]).toMatchObject({ attempts, state: "pending", leaseToken: null });
+      expect(run).not.toHaveBeenCalled();
+      expect(await runDueWorkJobBatch(owner, job.name, { limit: 1, now })).toMatchObject({
+        claimed: 1,
+      });
+      expect(claimCounts[1]).toEqual({ statements: 2, transactions: 0 });
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(run.mock.calls[0]?.[0].effect).toMatchObject({ id, attempts: attempts + 1 });
+    } finally {
+      resume.release();
+      await settled.wait;
+      vi.useRealTimers();
+      restore();
+    }
+  });
+
   it("returns an expired unstarted effect but cannot change a replaced, dispatched or swept lease", async () => {
     const task = must((await db.select().from(taskStates))[0], "task");
     const id = ulid();

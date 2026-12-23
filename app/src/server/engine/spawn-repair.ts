@@ -3019,12 +3019,14 @@ export function strandedSpawnFailedCandidatesQuery(db: AppDb, limit: number) {
  */
 export async function reconcileStrandedSpawnFailedEffects(
   db: AppDb,
-  options: { limit: number },
+  options: { limit: number; signal?: AbortSignal },
 ): Promise<number> {
+  options.signal?.throwIfAborted();
   const candidates = await strandedSpawnFailedCandidatesQuery(db, options.limit);
 
   let settled = 0;
   for (const candidate of candidates) {
+    options.signal?.throwIfAborted();
     try {
       const killed = await db.transaction(async (tx) => {
         await tx

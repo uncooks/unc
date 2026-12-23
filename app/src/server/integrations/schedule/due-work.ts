@@ -173,6 +173,7 @@ export function createScheduleTickJob(db: AppDb): DueWorkPassJob {
         const now = new Date(probe.at);
         const next = probe.next_fire_at === null ? null : new Date(probe.next_fire_at);
         // An idle probe skips the scan; its earliest cursor arms the runner instead.
+        if (signal?.aborted) return { now, next, rows: [] };
         const rows =
           next && next <= now ? await scheduleTickCandidatesQuery(db, now, options.limit) : [];
         return { now, next, rows };

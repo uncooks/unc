@@ -38,7 +38,9 @@ export async function externalMutationTransaction<T>(
   db: AppDbOrTx,
   run: (tx: AppDbOrTx, prelockedDomains?: ReadonlySet<string | null>) => Promise<T>,
   recoverDomains?: (tx: AppDbOrTx) => Promise<readonly (string | null)[]>,
+  signal?: AbortSignal,
 ): Promise<T> {
+  signal?.throwIfAborted();
   if (restarting())
     return db.transaction(async (tx) => {
       await boundWait(tx);
@@ -46,12 +48,16 @@ export async function externalMutationTransaction<T>(
     });
   if (!("$client" in db)) return db.transaction(run);
   try {
-    return await withDbRetry(() => db.transaction(run));
+    return await withDbRetry(() => {
+      signal?.throwIfAborted();
+      return db.transaction(run);
+    });
   } catch (error) {
     if (!(error instanceof ExternalCauseBusyError) || !recoverDomains) throw error;
   }
   // This root holds no row locks while waiting. All owner-bearing gate acquisition is nonwaiting.
   for (;;) {
+    signal?.throwIfAborted();
     try {
       const result = await db.transaction(async (tx) => {
         const domains = await recoverDomains(tx);

@@ -167,6 +167,7 @@ async function failRoutedTask(
   task: Task,
   cycle: number,
   failure: Extract<Assessment, { kind: "blocked" }>,
+  signal?: AbortSignal,
 ): Promise<RoutedTaskStartOutcome> {
   // The recheck reuses a runtime row locked before the terminal owners, the
   // same runtime-first order as pause and the initial assessment.
@@ -228,6 +229,7 @@ async function failRoutedTask(
     });
     return closed === null ? "skipped" : "failed";
   } catch (error) {
+    if (signal?.aborted) return "waiting";
     if (error instanceof ForgeStartDenied && key) {
       // A refused close unwinds its marker update too. Withdraw only that demand.
       await db.transaction(async (tx) => {
@@ -261,7 +263,12 @@ async function failRoutedTask(
 }
 
 /** Durable pinned first-start demand. Unknown/transient failures keep the marker for the next pass. */
-export async function startRoutedTask(db: AppDb, taskId: string): Promise<RoutedTaskStartOutcome> {
+export async function startRoutedTask(
+  db: AppDb,
+  taskId: string,
+  signal?: AbortSignal,
+): Promise<RoutedTaskStartOutcome> {
+  signal?.throwIfAborted();
   try {
     const snapshot = await withDispatchCollection(db).transaction(async (tx) => {
       const [discovered] = await tx
@@ -347,18 +354,21 @@ export async function startRoutedTask(db: AppDb, taskId: string): Promise<Routed
       };
     });
     if (!snapshot) return "skipped";
+    if (signal?.aborted) return "waiting";
     const { task, cycle } = snapshot;
     if (snapshot.assessment.kind === "blocked")
-      return await failRoutedTask(db, task, cycle, snapshot.assessment);
+      return await failRoutedTask(db, task, cycle, snapshot.assessment, signal);
     if (snapshot.assessment.kind === "waiting") return "waiting";
     const configuration = (await readScheduledDispatchConfigurations(db, [taskId])).get(taskId);
     if (!configuration) throw new Error("Routed task start configuration is unavailable");
+    if (signal?.aborted) return "waiting";
     const spawnConfig = await resolveCoordinatorStartConfig(
       db,
       task,
       configuration.workflow,
       configuration.coordinatorRole,
     );
+    if (signal?.aborted) return "waiting";
     try {
       await spawnCoordinatorAndDeliverTask(db, {
         task,
@@ -375,14 +385,23 @@ export async function startRoutedTask(db: AppDb, taskId: string): Promise<Routed
     } catch (error) {
       if (error instanceof ForgeStartDenied || error instanceof RoutedStartDemandWithdrawnError)
         return "skipped";
+      if (signal?.aborted) return "waiting";
       if (error instanceof CodeTargetRepositoryMismatchError)
-        return await failRoutedTask(db, task, cycle, {
-          kind: "blocked",
-          reason: error.code,
-          detail: error.message,
-        });
+        return await failRoutedTask(
+          db,
+          task,
+          cycle,
+          {
+            kind: "blocked",
+            reason: error.code,
+            detail: error.message,
+          },
+          signal,
+        );
       throw error;
     }
+    // The next assessment can clear the marker for an already committed start.
+    if (signal?.aborted) return "started";
     await db.transaction(async (tx) => {
       const [state] = await tx
         .select()
@@ -443,10 +462,12 @@ export async function startRoutedTaskBatch(
   cursor: RoutedStartCursor,
   limit: number,
   now = new Date(),
+  signal?: AbortSignal,
 ): Promise<{ cursor: RoutedStartCursor; outcomes: RoutedTaskStartOutcome[] }> {
+  signal?.throwIfAborted();
   const rows = await routedStartCandidatesQuery(db, cursor, limit, now);
   const outcomes: RoutedTaskStartOutcome[] = [];
-  for (const row of rows) outcomes.push(await startRoutedTask(db, row.id));
+  for (const row of rows) outcomes.push(await startRoutedTask(db, row.id, signal));
   const last = rows.at(-1);
   return {
     cursor:

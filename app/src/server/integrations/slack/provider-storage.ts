@@ -2710,7 +2710,7 @@ export async function settleSlackUnfurlWrite(
 
 export async function pruneSlackUnfurlProjections(
   db: AppDb,
-  input: { cutoff: Date; limit: number },
+  input: { cutoff: Date; limit: number; signal?: AbortSignal },
 ): Promise<void> {
   // Keep authority and restricted overwrite coordinates while removing retained rich content.
   const rows = await db
@@ -2725,8 +2725,10 @@ export async function pruneSlackUnfurlProjections(
     )
     .limit(input.limit);
   for (const row of rows) {
+    if (input.signal?.aborted) return;
     const snapshot = await readSlackUnfurlProjection(db, row.id);
     if (!snapshot) continue;
+    if (input.signal?.aborted) return;
     await db.transaction(async (tx) => {
       markOutboxBearingTx(tx);
       await tx.select().from(tasks).where(eq(tasks.id, snapshot.taskId)).for(TASK_ROW_LOCK);

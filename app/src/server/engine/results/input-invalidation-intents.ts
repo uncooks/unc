@@ -297,12 +297,14 @@ async function claimIntents(
   limit: number,
   ids: readonly string[] | undefined,
   now?: Date,
+  signal?: AbortSignal,
 ): Promise<IntentRow[]> {
   if (idleClaimProbe(db)) {
     const candidate = invalidationIntentCandidatesQuery(db, 1, ids, now, false);
     if (!(await readIdleCandidate(db, candidate, async () => (await candidate).length > 0)))
       return [];
   }
+  signal?.throwIfAborted();
   return db.transaction(async (tx) => {
     const rows = await invalidationIntentCandidatesQuery(tx, limit, ids, now);
     if (rows.length === 0) return [];
@@ -491,12 +493,14 @@ export interface ClaimedResultInputInvalidation {
 
 export async function claimResultInputInvalidationIntents(
   db: AppDb,
-  options: { limit: number; now?: Date },
+  options: { limit: number; now?: Date; signal?: AbortSignal },
 ): Promise<ClaimedResultInputInvalidation[]> {
-  return (await claimIntents(db, options.limit, undefined, options.now)).map((intent) => ({
-    intent,
-    now: options.now,
-  }));
+  return (await claimIntents(db, options.limit, undefined, options.now, options.signal)).map(
+    (intent) => ({
+      intent,
+      now: options.now,
+    }),
+  );
 }
 
 export async function releaseUnstartedResultInputInvalidation(
