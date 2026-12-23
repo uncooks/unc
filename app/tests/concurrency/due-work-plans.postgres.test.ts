@@ -2476,8 +2476,8 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
         explain(client, query.sql, { analyzed: true, defaultPlanner: true, values: query.params });
       try {
         await seedProjectCatalog(client, f.accountId, credentialWitness.slot.secretId);
-        // Keep heap layout independent of the preceding owner's backlog. VACUUM FULL alone
-        // retains its deleted rows while any other spec on this server holds a transaction open.
+        // Keep heap layout independent of the preceding owner's backlog. After a DELETE,
+        // VACUUM FULL can keep dead rows for an older write transaction elsewhere on the server.
         await client.query("TRUNCATE project_hook_cleanups");
         await client.query(
           `INSERT INTO project_hook_cleanups

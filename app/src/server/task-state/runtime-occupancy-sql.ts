@@ -78,7 +78,7 @@ function runtimePauseStopPendingSql(agent: SQL): SQL<boolean> {
 
 /**
  * State-independent physical occupancy, including unconfirmed predecessor processes.
- * OFFSET 0 keeps each probe on its index; unfenced, each is also planned as a hashed subplan.
+ * OFFSET 0 plans each probe once, as a correlated subplan, without a hashed alternative.
  */
 export function runtimeCommittedAgentSql(agent: SQL, _now: Date | SQL): SQL<boolean> {
   return sql<boolean>`(${runtimeResumeReservedSql(agent)} OR ${runtimePauseStopPendingSql(agent)} OR ${agent}.pid IS NOT NULL OR ${agent}.process_unconfirmed_at IS NOT NULL

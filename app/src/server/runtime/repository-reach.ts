@@ -428,7 +428,7 @@ export function runtimeRepositoryInFlightSql(
   effects: "check" | "none-leased" = "check",
 ): SQL {
   const clock = clockSql(now);
-  // OFFSET 0 plans each use once; an unfenced EXISTS is also planned as a hashed subplan.
+  // OFFSET 0 plans each use once, as a correlated subplan, without a hashed alternative.
   const serves = (account: SQL) =>
     sql`EXISTS (SELECT 1 FROM runtimes reach_rt
       WHERE reach_rt.id = ${runtimeId} AND ${servesAccountSql(account)} OFFSET 0)`;
