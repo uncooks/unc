@@ -2738,35 +2738,6 @@ fn loose_ref_validity_matches_libgit2() {
     }
 }
 
-/// libgit2's index writer never fsyncs; a linked worktree's index lives in
-/// its own gitdir, which `sync_index` flushes after a reset.
-#[test]
-fn sync_index_flushes_a_linked_worktree_index_after_a_reset() {
-    let forge = TestForge::start(ForgeOptions::default());
-    seed_repo(&forge, "repo");
-    let (dir, bare) = runtime_clone(&forge, "repo");
-    let wt = dir.path().join("wt");
-    git(
-        &bare,
-        &["worktree", "add", "--detach", wt.to_str().unwrap(), "main"],
-    );
-    let checkout = git2::Repository::open(&wt).unwrap();
-    let head = checkout.head().unwrap().peel_to_commit().unwrap();
-    checkout
-        .reset(head.as_object(), git2::ResetType::Hard, None)
-        .unwrap();
-    assert!(checkout.path().join("index").is_file());
-    assert!(checkout.path().starts_with(bare.join("worktrees")));
-    sync_index(&checkout).unwrap();
-
-    let empty = tempfile::tempdir().unwrap();
-    let unborn = git2::Repository::init_bare(empty.path()).unwrap();
-    assert!(
-        sync_index(&unborn).is_err(),
-        "a missing index is an error, not a silent no-op"
-    );
-}
-
 #[test]
 fn default_budget_only_without_caller_bounds() {
     assert!(default_deadline(None, None, GIT_NETWORK_OPERATION_TIMEOUT).is_some());

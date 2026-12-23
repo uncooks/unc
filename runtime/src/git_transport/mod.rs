@@ -433,15 +433,6 @@ pub fn fsync_gitdir_enabled() -> bool {
     FSYNC_GITDIR.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Flush a worktree's index after a libgit2 checkout or reset wrote it.
-/// libgit2's index writer ignores the gitdir fsync option, and an index left
-/// empty by a VM kill breaks every git command in that worktree.
-pub fn sync_index(repo: &Repository) -> std::io::Result<()> {
-    let path = repo.path().join("index");
-    std::fs::File::open(&path)?.sync_all()?;
-    std::fs::File::open(repo.path())?.sync_all()
-}
-
 #[derive(Clone, Copy)]
 pub struct FetchDeadline(Instant);
 

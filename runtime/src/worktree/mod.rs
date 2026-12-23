@@ -496,17 +496,20 @@ pub fn checkout_remote_branch(
             ));
         }
         drop(statuses);
-        checkout
-            .reset(
-                checkout
-                    .find_commit(remote)
-                    .map_err(|e| adopt_error(e.to_string()))?
-                    .as_object(),
-                git2::ResetType::Hard,
-                None,
+        if let Some(local) = current_local.filter(|local| *local != remote) {
+            repo.reference_matching(
+                &format!("refs/heads/{branch}"),
+                remote,
+                true,
+                local,
+                "unc: adopt remote head",
             )
             .map_err(|e| adopt_error(e.to_string()))?;
-        crate::git_transport::sync_index(&checkout).map_err(|e| adopt_error(e.to_string()))?;
+        }
+        checkout_files(worktree_path, &remote_sha)?;
+        checkout
+            .cleanup_state()
+            .map_err(|e| adopt_error(e.to_string()))?;
     } else {
         let write = match repo.find_reference(&format!("refs/heads/{branch}")) {
             Ok(current) => {
@@ -614,8 +617,8 @@ fn add_branch_checkout(
         }
         .map_err(|error| WorktreeCliError::CommandFailed(error.to_string()))?;
         git_in_checkout(checkout, &["symbolic-ref", "HEAD", &branch_ref])?;
-        git_in_checkout(checkout, &["reset", "--hard", "--no-recurse-submodules"])?;
-        // The branch may have moved before `HEAD` named it.
+        checkout_files(checkout, &sha)?;
+        // Whoever moved the branch since keeps their commits.
         if resolve_local_branch_commit(bare, branch)?.as_ref() != Some(&sha) {
             return Err(WorktreeCliError::CommandFailed(format!(
                 "branch {branch} changed during checkout"
@@ -651,6 +654,21 @@ fn git_in_checkout(checkout: &Path, args: &[&str]) -> Result<(), WorktreeCliErro
         )));
     }
     Ok(())
+}
+
+/// Fill a checkout with the files of `commit`. `git reset --hard` would also
+/// write the branch, over any commit made on it while the files are written.
+fn checkout_files(checkout: &Path, commit: &str) -> Result<(), WorktreeCliError> {
+    git_in_checkout(
+        checkout,
+        &[
+            "read-tree",
+            "--reset",
+            "-u",
+            "--no-recurse-submodules",
+            commit,
+        ],
+    )
 }
 
 /// Run the store's `post-checkout` hook the way `git worktree add` does: found
@@ -2440,6 +2458,53 @@ mod tests {
             fails("hook");
             assert_eq!(state().1, worktrees, "{kind}: hook");
         }
+    }
+
+    #[test]
+    fn a_commit_made_while_the_files_are_written_survives() {
+        let (dir, bare, workdirs) = init_store();
+        let hand_made = dir.path().join("hand-made");
+        add_worktree_on(&bare, &hand_made, "other");
+        let commit = |content: &str| {
+            fs::write(hand_made.join("f.txt"), content).unwrap();
+            run(&hand_made, &["commit", "-qam", content]);
+            run(&hand_made, &["rev-parse", "HEAD"])
+        };
+        let published = commit("published");
+        let concurrent = commit("concurrent");
+        // The filter runs while Git writes the files.
+        fs::create_dir_all(bare.join("info")).unwrap();
+        fs::write(bare.join("info/attributes"), "f.txt filter=commit\n").unwrap();
+        let smudge = format!(
+            "git --git-dir='{}' update-ref refs/heads/shared {concurrent}; cat",
+            bare.display()
+        );
+        let survives = |result: Result<(), WorktreeCliError>, label: &str| {
+            run(&bare, &["config", "--unset", "filter.commit.smudge"]);
+            assert!(result.is_err(), "{label}");
+            assert_eq!(run(&bare, &["rev-parse", "shared"]), concurrent, "{label}");
+        };
+        let path = workdirs.join("1");
+        for kind in STARTS {
+            run(&bare, &["config", "filter.commit.smudge", &smudge]);
+            survives(start(&bare, &path, "shared", kind), kind);
+        }
+
+        // The same for a remote head adopted by the checkout that is there.
+        start(&bare, &path, "shared", "reset").unwrap();
+        let local = run(&bare, &["rev-parse", "shared"]);
+        run(
+            &bare,
+            &["update-ref", "refs/remotes/origin/shared", &published],
+        );
+        let adopt =
+            || checkout_remote_branch(&bare, &path, "shared", None, Some(&local), Some(&local));
+        run(&bare, &["config", "filter.commit.smudge", &smudge]);
+        survives(adopt().map(drop), "adopted in place");
+        run(&path, &["reset", "-q", "--hard", &local]);
+        assert_eq!(adopt().unwrap(), published);
+        assert_eq!(fs::read(path.join("f.txt")).unwrap(), b"published");
+        assert_eq!(run(&path, &["status", "--porcelain"]), "");
     }
 
     #[test]
