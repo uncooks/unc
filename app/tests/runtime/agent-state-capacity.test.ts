@@ -27,6 +27,7 @@ import { getRuntimeSessionAdmission, sessionAuthority } from "@/server/runtime/s
 import {
   admitRuntimeLiveTransitions,
   admitRuntimeSlots,
+  runtimeHasReservationSql,
   runtimeReservationCountSql,
   runtimeReservationCandidateSql,
   reserveRuntimeSlotsAllOrNothing,
@@ -731,15 +732,37 @@ describe("physical slots and cross-owner FIFO", () => {
   async function expectReservations(db: TestDb, runtimeId: string, expected: number) {
     const now = new Date();
     const [row] = (
-      await db.execute<{ count: number; possible: boolean }>(
+      await db.execute<{ count: number; exists: boolean; possible: boolean }>(
         sql`SELECT ${runtimeReservationCountSql({ runtimeId, dbNow: now })} AS count,
+          ${runtimeHasReservationSql({ runtimeId, dbNow: now })} AS exists,
           ${runtimeReservationCandidateSql(runtimeId)} AS possible`,
       )
     ).rows;
-    expect(row?.count).toBe(expected);
+    expect(row).toMatchObject({ count: expected, exists: expected > 0 });
     if (expected > 0) expect(row?.possible).toBe(true);
     expect(await isRuntimeQuiet(db, runtimeId, now)).toBe(expected === 0);
   }
+
+  async function reserveValidation(
+    db: TestDb,
+    scaffold: Awaited<ReturnType<typeof scaffoldTask>>,
+    runtimeId: string,
+    validator: typeof agents.$inferSelect,
+  ) {
+    await db.insert(validations).values({
+      id: crypto.randomUUID(),
+      projectId: scaffold.projectId,
+      taskId: scaffold.taskId,
+      number: 1,
+      kind: "result",
+      status: "running",
+      validatorAgentId: validator.id,
+      validatorExecutionGeneration: validator.executionGeneration,
+      reservedRuntimeId: runtimeId,
+    });
+  }
+
+  const LATER = new Date("2099-01-01");
 
   it("reserves an unconfirmed recycle only while the owner is open", async () => {
     const { db, scaffold, runtimeId } = await emptyRuntime();
@@ -796,6 +819,127 @@ describe("physical slots and cross-owner FIFO", () => {
       await expectReservations(db, runtimeId, 0);
     },
   );
+
+  it("keeps a running validation's slot until its validator rests, starts, recycles or occupies one", async () => {
+    const { db, scaffold, runtimeId } = await emptyRuntime();
+    const validator = await insertRuntimeAgent(db, scaffold, runtimeId, "reviewer", {});
+    await reserveValidation(db, scaffold, runtimeId, validator);
+    const setValidator = (values: Partial<typeof agents.$inferInsert>) =>
+      db.update(agents).set(values).where(eq(agents.id, validator.id));
+    const setPaused = (pausedAt: Date | null) =>
+      db
+        .update(taskStates)
+        .set({ pausedAt, pausedBy: pausedAt ? scaffold.userId : null })
+        .where(eq(taskStates.taskId, scaffold.taskId));
+    await expectReservations(db, runtimeId, 1);
+
+    await setValidator({ stopReason: "idle_ttl", intentionalStopAt: new Date() });
+    await expectReservations(db, runtimeId, 0);
+    await setValidator({ stopReason: null, intentionalStopAt: null });
+
+    await setPaused(new Date());
+    await expectReservations(db, runtimeId, 0);
+    await setPaused(null);
+
+    // Its own start owns the slot, and that start is not ready yet.
+    const start = await startOwner(db, validator, runtimeId, { availableAt: LATER });
+    await expectReservations(db, runtimeId, 0);
+    const setStart = (values: Partial<typeof taskEffects.$inferInsert>) =>
+      db.update(taskEffects).set(values).where(eq(taskEffects.id, start.id));
+    await setStart({ capacityWaitingSince: new Date(0) });
+    await expectReservations(db, runtimeId, 1);
+    await setPaused(new Date());
+    await expectReservations(db, runtimeId, 0);
+    await setPaused(null);
+
+    // A start held by its base provision is no start yet, so the validation keeps the slot.
+    const provisionId = crypto.randomUUID();
+    await db.insert(taskEffects).values({
+      id: provisionId,
+      taskId: scaffold.taskId,
+      effectKind: "base_branch_provision",
+      target: provisionId,
+      originCycle: 1,
+      availableAt: LATER,
+      payload: { bound: true },
+    });
+    await setStart({
+      capacityWaitingSince: null,
+      payload: { firstStartProvisionEffectId: provisionId },
+    });
+    await expectReservations(db, runtimeId, 1);
+    await db.delete(taskEffects).where(inArray(taskEffects.id, [start.id, provisionId]));
+
+    // The agent's own retry gate stops conversion; the request's schedule only delays it.
+    const request = await startOwner(db, validator, runtimeId, {
+      effectKind: "agent_spawn_request",
+      target: `${String(validator.id)}:${String(validator.executionGeneration)}`,
+      agentId: null,
+      runtimeId: null,
+      executionGeneration: null,
+      spawnIncarnationId: null,
+      availableAt: LATER,
+      payload: { purpose: "runtime_reconnect", restartBudget: "none" },
+    });
+    await expectReservations(db, runtimeId, 0);
+    await setValidator({ retryReason: "quota_exceeded", retryNotBefore: LATER });
+    await expectReservations(db, runtimeId, 1);
+    await setValidator({ retryReason: null, retryNotBefore: null });
+    // Only a request naming the validator's current generation is its own start.
+    await db
+      .update(taskEffects)
+      .set({
+        target: `${String(validator.id)}:${String(validator.executionGeneration + 1)}`,
+        executionGeneration: validator.executionGeneration,
+      })
+      .where(eq(taskEffects.id, request.id));
+    await expectReservations(db, runtimeId, 1);
+    await db.delete(taskEffects).where(eq(taskEffects.id, request.id));
+
+    // One recycle reserves once, whatever else its agent owns.
+    await setValidator({ validatorRecycleToken: crypto.randomUUID() });
+    await startOwner(db, validator, runtimeId, {
+      availableAt: LATER,
+      capacityWaitingSince: new Date(0),
+    });
+    await expectReservations(db, runtimeId, 1);
+    await setValidator({ validatorRecycleToken: null });
+    await db.delete(taskEffects).where(eq(taskEffects.agentId, String(validator.id)));
+
+    // A process counts as occupancy here, but not on another runtime.
+    await setValidator({ pid: 4321 });
+    await expectReservations(db, runtimeId, 0);
+    const other = await createTestRuntime(db, { accountId: scaffold.accountId });
+    await setValidator({ runtimeId: other.runtimeId });
+    await expectReservations(db, runtimeId, 1);
+  });
+
+  it("reserves for a start waiting on capacity unless its owner already holds a slot", async () => {
+    const { db, scaffold, runtimeId } = await emptyRuntime();
+    const agent = await insertRuntimeAgent(db, scaffold, runtimeId, "waiting", {});
+    await startOwner(db, agent, runtimeId, {
+      availableAt: LATER,
+      capacityWaitingSince: new Date(0),
+    });
+    await expectReservations(db, runtimeId, 1);
+
+    const attemptId = crypto.randomUUID();
+    await db.insert(forkSpawnAttempts).values({
+      attemptId,
+      rootAttemptId: attemptId,
+      agentId: agent.id,
+      taskId: scaffold.taskId,
+      runtimeId,
+      generation: agent.executionGeneration,
+      incarnation: agent.turnIncarnationId ?? "",
+      sourceAgentId: agent.id,
+      sourceSessionId: "retained-source",
+      runtimeCommandId: attemptId,
+      repoExpiries: [],
+      state: "dispatching",
+    });
+    await expectReservations(db, runtimeId, 0);
+  });
 
   it("retains blocked, errored and pending-stop processes regardless of state", async () => {
     const { db, scaffold, runtimeId } = await emptyRuntime();
@@ -1014,6 +1158,9 @@ describe("physical slots and cross-owner FIFO", () => {
       ).rows[0]?.count;
     expect(await count(1)).toBe(0);
     expect(await count(2)).toBe(3);
+    await expectReservations(db, runtimeId, 0);
+    await db.update(runtimes).set({ maxAgents: 2 }).where(eq(runtimes.id, runtimeId));
+    await expectReservations(db, runtimeId, 3);
     const canStart = async (limit: number) =>
       db.transaction(async (tx) => {
         await tx.update(runtimes).set({ maxAgents: limit }).where(eq(runtimes.id, runtimeId));

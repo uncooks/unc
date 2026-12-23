@@ -15,7 +15,7 @@ import {
 import {
   LIVE_AGENT_STATES,
   lockRuntimeCapacity,
-  runtimeReservationCountSql,
+  runtimeHasReservationSql,
   runtimeReservationCandidateSql,
 } from "@/server/task-state/runtime-capacity";
 import { taskStateDbNow } from "@/server/task-state/time";
@@ -80,7 +80,7 @@ export function runtimeInFlightOperationSql(runtimeId: string | SQL, now?: Date 
 export function runtimeQuietSql(runtimeId: string | SQL, now: Date | SQL): SQL {
   return sql`(
     NOT ${liveRuntimeAgentSql(runtimeId)}
-    AND ${runtimeReservationCountSql({ runtimeId, dbNow: now })} = 0
+    AND NOT ${runtimeHasReservationSql({ runtimeId, dbNow: now })}
     AND NOT ${runtimeHasDueWorkSql(runtimeId, now)}
     AND NOT ${runtimeInFlightOperationSql(runtimeId, now)}
   )`;
@@ -147,8 +147,11 @@ export async function clearRuntimeQueued(
 type PollSlots = SqlArgs<{ runtimeId: string; now: Date }>;
 type PollVariant = "wake" | "wake-bound" | "quiet";
 
-// Only drop indentation from unquoted static poll fragments at compile time.
+const QUOTED_OR_INDENT = /('[^']*'|"[^"]*")|\n[ \t]+/g;
+
+// Only drop indentation outside quotes from static poll fragments at compile time.
 // Keep newlines as token separators and leave shared builders and binds intact.
+// A fragment with an unpaired quote, or an unquoted dollar sign or comment marker, is left whole.
 function compactPoll(query: SQL): SQL {
   return new SQL(
     query.queryChunks.map((part) => {
@@ -156,7 +159,9 @@ function compactPoll(query: SQL): SQL {
       if (!is(part, StringChunk)) return part;
       return new StringChunk(
         part.value.map((text) =>
-          /['"$]|--|\/\*|\*\//.test(text) ? text : text.replace(/\n[ \t]+/g, "\n"),
+          /['"$]|--|\/\*|\*\//.test(text.replace(QUOTED_OR_INDENT, "\n"))
+            ? text
+            : text.replace(QUOTED_OR_INDENT, (_match, quoted?: string) => quoted ?? "\n"),
         ),
       );
     }),
@@ -194,10 +199,15 @@ const exactWake = compiledSql(
   (variant) => variant,
 );
 
+/** The whole exact read an inconclusive quiet screen falls back to. */
+export function exactRuntimeQuietSql(runtimeId: string | SQL, now: Date | SQL): SQL {
+  return compactPoll(sql`SELECT ${runtimeQuietSql(runtimeId, now)} AS "quiet"`);
+}
+
 const exactQuiet = compiledSql(
   "isRuntimeQuiet",
   (_variant: null, args: PollSlots) =>
-    sql`SELECT ${runtimeQuietSql(args.runtimeId, compiledClockArg(args.now))} AS "quiet"`,
+    exactRuntimeQuietSql(args.runtimeId, compiledClockArg(args.now)),
   () => "quiet",
 );
 

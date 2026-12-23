@@ -326,6 +326,43 @@ export function runtimeReservationCountSql(input: {
   )`;
 }
 
+/**
+ * Whether `runtimeReservationCountSql` would be above zero for the whole runtime.
+ * The unsent-start set is read once, for reservations and for the validators that own one.
+ * Closure, pause and occupancy apply once to the merged owners. That pause check is exact
+ * for both: a start and its owner share the same pause sources, and a running
+ * validation's sources include those of its validator's own start.
+ */
+export function runtimeHasReservationSql(input: { runtimeId: string | SQL; dbNow: Date | SQL }) {
+  const { runtimeId, dbNow } = input;
+  const recycling = (agent: SQL) =>
+    sql`(${agent}.validator_recycle_token IS NOT NULL AND ${agent}.validator_recycle_stop_confirmed_at IS NULL)`;
+  return sql<boolean>`EXISTS (WITH start_demand AS MATERIALIZED (${eligibleRuntimeStartDemandSql({ runtimeId, now: dbNow, projectReady: true })}),
+    reserved AS (
+      SELECT validation.task_id, validator.id AS agent_id,
+        validator.id IS NULL OR validator.runtime_id IS DISTINCT FROM ${runtimeId} AS elsewhere
+      FROM validations validation LEFT JOIN agents validator ON validator.id = validation.validator_agent_id
+      WHERE validation.reserved_runtime_id = ${runtimeId} AND validation.status = 'running'
+        AND (validator.id IS NULL OR NOT ${closedTaskSql(sql`validator.task_id`)})
+        AND validator.stop_reason IS DISTINCT FROM ${IDLE_TTL_STOP_REASON}
+        AND NOT EXISTS (SELECT 1 FROM start_demand WHERE start_demand."agentId" = validator.id)
+        AND (validator.id IS NULL OR validator.runtime_id IS DISTINCT FROM ${runtimeId} OR NOT ${recycling(sql`validator`)})
+      UNION ALL
+      SELECT recycling_validator.task_id, recycling_validator.id, false FROM agents recycling_validator
+      WHERE recycling_validator.runtime_id = ${runtimeId} AND ${recycling(sql`recycling_validator`)}
+      UNION ALL
+      SELECT spawn_owner.task_id, spawn_owner.id, false FROM start_demand
+      JOIN agents spawn_owner ON spawn_owner.id = start_demand."agentId"
+      WHERE start_demand.ready AND NOT ${recycling(sql`spawn_owner`)}
+        AND coalesce(start_demand."requiredSlots" <=
+          (SELECT ${effectiveRuntimeMaxAgentsSql(sql`max_agents`)} FROM runtimes WHERE id=${runtimeId}), true)
+    )
+    SELECT 1 FROM reserved LEFT JOIN agents owner ON owner.id = reserved.agent_id
+    WHERE (reserved.elsewhere OR NOT ${runtimeCommittedAgentSql(sql`owner`, dbNow)})
+      AND NOT ${closedTaskSql(sql`reserved.task_id`)}
+      AND ${taskExecutionUnpausedSql({ taskId: sql`reserved.task_id`, agentId: sql`reserved.agent_id` })})`;
+}
+
 // These are supersets: a row requires the exact eligibility check, absence rules it out.
 function reservationSources(
   runtimeId: string | SQL,

@@ -81,11 +81,11 @@ export function adoptedGitlabMrHostSql(a: SQL, owner?: SQL) {
         AND EXISTS (SELECT 1 FROM forge_self_operations legacy
           WHERE legacy.kind IN ('pr_open','pr_adopt') AND legacy.host=${logical}
           AND coalesce(legacy.owner_key,'') NOT LIKE ${PINNED_PR_PREFIX + "%"}
-          AND ${completed(sql`legacy`)})
+          AND ${completed(sql`legacy`)} OFFSET 0)
         AND EXISTS (SELECT 1 FROM forge_self_operations adopted
           WHERE adopted.kind='pr_adopt' AND adopted.host=split_part(ar.origin,'://',2)
           AND adopted.owner_key=${PINNED_PR_PREFIX + "adopt:"} || adopted.id::text
-          AND ${completed(sql`adopted`)})
+          AND ${completed(sql`adopted`)} OFFSET 0)
     ) END`;
 }
 
