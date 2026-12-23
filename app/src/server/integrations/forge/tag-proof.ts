@@ -2,6 +2,7 @@ import {
   machineTransaction,
   lockLiveProjects,
   restarting,
+  recordContention,
   restartDeferral,
   bindClaim,
   settleResponse,
@@ -391,6 +392,7 @@ export function tagJob(
       });
     } catch (error) {
       if (restartDeferral(error)) {
+        recordContention(error);
         if (!(error instanceof RetiredOwner)) await settle(c, undefined, undefined, true);
         return false;
       }

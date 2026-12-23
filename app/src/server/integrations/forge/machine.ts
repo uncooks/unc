@@ -121,7 +121,7 @@ export function createForgeMachine(
       await restartItem(() => ci.refresh(id));
   }
   async function drain() {
-    const group: RecoveryGroup = { pending: [], failures: [] };
+    const group: RecoveryGroup = { pending: [], failures: [], contended: false };
     try {
       await drainItems(group);
     } finally {

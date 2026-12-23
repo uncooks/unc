@@ -29,10 +29,12 @@ export const restartDeferral = (error: Parameters<typeof describeDbError>[0]) =>
 
 // Serial until a captured response needs DB-only retries. Let later items
 // progress at that point, and join all continuations before returning.
+// Resolves true when an item gave way to a busy local lock and can try again.
 export async function restartBatch(enumerate: () => Promise<void>) {
   const failures: Error[] = [];
   const pending: Promise<void>[] = [];
-  await batch.run({ pending, failures }, async () => {
+  const group: RecoveryGroup = { pending, failures, contended: false };
+  await batch.run(group, async () => {
     try {
       await enumerate();
     } catch (error) {
@@ -43,16 +45,27 @@ export async function restartBatch(enumerate: () => Promise<void>) {
     await Promise.all(pending);
   });
   if (failures.length) throw new AggregateError(failures, "Forge restart failed");
+  return group.contended;
 }
 export interface RecoveryGroup {
   pending: Promise<void>[];
   failures: Error[];
+  contended: boolean;
 }
 const batch = new AsyncLocalStorage<RecoveryGroup>();
 // Standalone recovery reports counters. Restart reports admission errors
 // after every independent owner and sent continuation has had a turn.
 export function recordReplayFailure(error: Error) {
   batch.getStore()?.failures.push(error);
+}
+
+/** Report a busy lock whose handler restored the work, so the batch can tell it from finished work. */
+export function recordContention(
+  error: Parameters<typeof describeDbError>[0],
+  group = batch.getStore(),
+) {
+  if (group && (busy(error) || error instanceof UnsentDispatchContentionError))
+    group.contended = true;
 }
 
 export async function restartItem<T>(run: () => Promise<T>, group = batch.getStore()) {
@@ -71,7 +84,8 @@ export async function restartItem<T>(run: () => Promise<T>, group = batch.getSto
       try {
         await withExpectedLockContention(run);
       } catch (error) {
-        if (!restartDeferral(error))
+        if (restartDeferral(error)) recordContention(error, group);
+        else
           group.failures.push(
             error instanceof Error ? error : Error("Forge restart failed", { cause: error }),
           );
@@ -99,7 +113,10 @@ export async function recoverRow(db: AppDb, run: (tx: Tx) => Promise<void>) {
       recovery.run({ yield: () => undefined }, () => machineTransaction(db, run)),
     );
   } catch (error) {
-    if (busy(error) || retired(error)) return;
+    if (busy(error) || retired(error)) {
+      recordContention(error);
+      return;
+    }
     const group = batch.getStore();
     if (!group) throw error;
     group.failures.push(

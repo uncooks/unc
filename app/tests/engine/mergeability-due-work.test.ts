@@ -17,6 +17,7 @@ import { createForgeMachine } from "@/server/integrations/forge/machine";
 import { createForgeMachineJobs } from "@/server/integrations/forge/machine-jobs";
 import { PINNED_GITLAB_CI } from "@/server/runtime/protocol";
 import { executeDueWorkItem } from "@/server/scheduler/due-work";
+import { withSpentContentionBudget } from "../helpers/contention-clock";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
@@ -129,7 +130,8 @@ describe("Pinned request polling due work", () => {
         .mockResolvedValue(status());
       const before = await f.work();
       const projection = await f.projection();
-      expect(await f.run()).toMatchObject({ next: null });
+      expect(await withSpentContentionBudget(() => f.run())).toMatchObject({ next: null });
+      expect(read).toHaveBeenCalledOnce();
       expect(await f.work()).toMatchObject({
         dueAt: before?.dueAt,
         retryAttempts: before?.retryAttempts,
