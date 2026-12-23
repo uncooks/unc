@@ -39,9 +39,11 @@ const TERMINAL_TEARDOWN_BACKFILL_PREFIX = "terminal_teardown_backfill:";
  * something else and must not stand in for the closure's own stop. */
 export const TERMINAL_STOP_REASON = "terminal error";
 
-/** How many intents one continuation attempt arms. Bounded by the same
- * proposal grammar the closing transaction ran into, with room to spare. */
-const BACKFILL_CHUNK = 100;
+/** How many intents one continuation attempt arms. The chunk's command id lists
+ * its owner ids, because pre-execution checks each target against that list, and
+ * a projection owner key holds 447 characters. 32 ten-digit ids with a UUID task
+ * id and a ten-digit cycle take 417. */
+const BACKFILL_CHUNK = 32;
 
 export function terminalTeardownBackfillKey(taskId: string): string {
   return `${TERMINAL_TEARDOWN_BACKFILL_PREFIX}${taskId}`;

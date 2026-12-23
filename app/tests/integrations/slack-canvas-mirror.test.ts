@@ -6015,8 +6015,8 @@ describe("Slack canvas access set", () => {
       ).toHaveLength(count);
       expect({ enqueue, delivery, authority, withdrawal }).toEqual(
         count === 1
-          ? { enqueue: 59, delivery: 220, authority: 18, withdrawal: 37 }
-          : { enqueue: 115, delivery: 888, authority: 22, withdrawal: 133 },
+          ? { enqueue: 59, delivery: 221, authority: 18, withdrawal: 37 }
+          : { enqueue: 115, delivery: 891, authority: 22, withdrawal: 133 },
       );
       // Wire accounting includes PGlite's internal BEGIN/COMMIT pairs.
       // Physical owner discovery is one atomic read per access inventory.
@@ -6030,12 +6030,12 @@ describe("Slack canvas access set", () => {
           locks: count === 1 ? 20 : 46,
         },
         delivery: {
-          statements: count === 1 ? 230 : 914,
+          statements: count === 1 ? 231 : 917,
           transactions: count === 1 ? 5 : 13,
           commits: count === 1 ? 5 : 13,
-          reads: count === 1 ? 212 : 864,
+          reads: count === 1 ? 213 : 867,
           writes: 8 * count,
-          locks: count === 1 ? 77 : 361,
+          locks: count === 1 ? 78 : 364,
         },
         authority: {
           statements: count === 1 ? 18 : 22,

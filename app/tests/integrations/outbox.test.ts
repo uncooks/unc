@@ -3078,7 +3078,8 @@ describe("outgoing webhook outbox dispatch", () => {
       op = await post();
       const enqueue = counter.counts();
       // Paired pre-1813 main: enqueue8/1tx, delivery66/6tx. The sole reached
-      // POST adds one read; business writes, locks and all controls stay exact.
+      // POST adds one read and its settlement one account key lock, taken before
+      // the task; business writes and all controls stay exact.
       expect(enqueue).toEqual({
         statements: 8,
         transactions: 1,
@@ -3102,15 +3103,15 @@ describe("outgoing webhook outbox dispatch", () => {
       await dispatch();
       const delivery = counter.counts();
       expect(delivery).toEqual({
-        statements: 67,
+        statements: 68,
         transactions: 6,
         commits: 6,
         rollbacks: 0,
         savepoints: 0,
         releases: 0,
-        reads: 49,
+        reads: 50,
         writes: 6,
-        locks: 22,
+        locks: 23,
       });
       console.log("WEBHOOK_OUTBOX_SQL", JSON.stringify({ enqueue, delivery }));
       expect(webhookFetch).toHaveBeenCalledOnce();

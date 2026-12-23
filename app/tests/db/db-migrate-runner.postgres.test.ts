@@ -255,10 +255,13 @@ describePostgres("migration runner", () => {
 
   async function expectFinalRepositoryModel() {
     const ledger = await journal();
-    const tail = [
+    const retirement = [
       "20261220201649_retire_scalar_repository_seed_triggers",
       "20261220201653_drop_scalar_project_git_columns",
     ];
+    // Everything from the retirement on must have run in order, from the committed SQL.
+    const tail = migrations.slice(migrations.findIndex((name) => name === retirement[0]));
+    expect(tail.slice(0, retirement.length)).toEqual(retirement);
     expect(ledger.slice(-tail.length).map(({ name, hash }) => ({ name, hash }))).toEqual(
       await Promise.all(
         tail.map(async (name) => {
