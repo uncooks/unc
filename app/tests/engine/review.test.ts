@@ -23,6 +23,19 @@ import {
 } from "@/server/engine/memory/repair-coordinator";
 import { armMemoryConflictMaterialize } from "@/server/engine/memory/conflict-materialization";
 import { claimEffects } from "@/server/task-state/effects/claim";
+import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
+import { recheckEffectExecution } from "@/server/task-state/effects/pre-execution";
+import { sweepExpiredLeases } from "@/server/task-state/effects/recovery";
+import { mutateTaskPresentationInTransaction } from "@/server/task-state/presentation-mutation";
+import { serializeProjectionMutationInput } from "@/server/task-state/transition-input";
+import {
+  backfillTerminalTeardownEffects,
+  terminalTeardownBackfillKey,
+} from "@/server/engine/terminal-teardown-backfill";
+import { runDueWorkJobBatch } from "@/server/scheduler/due-work";
+import { registerSchedulerDueWorkJobs } from "@/server/scheduler/due-work-jobs";
+import { must } from "../helpers/assert";
+import { migrationStatements } from "../helpers/migration-sql";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import {
   memories,
@@ -47,6 +60,7 @@ import {
   taskEffects,
   taskFollowupCycleOwners,
   taskAttachments,
+  taskEffectOrigins,
   taskStates,
   tasks,
   todos,
@@ -2350,6 +2364,465 @@ describe("reopenCompletedTaskForAgent", () => {
     } finally {
       await destroyTestDatabase(pglite);
     }
+  });
+
+  /** Close a task whose owners outnumber one proposal, with a follow-up already queued. */
+  async function closeWithTeardownTail(
+    db: Awaited<ReturnType<typeof createTestDatabase>>["db"],
+    options: { owners: number; firstId: number; mode?: "code" | "conversation" },
+  ) {
+    const conversation = options.mode === "conversation";
+    const s = await scaffoldTask(db, {
+      taskStatus: "running",
+      coordinatorState: "unknown",
+      withWorker: false,
+      repository: conversation ? false : undefined,
+    });
+    if (conversation) {
+      const [task] = await updateTaskPolicy(db, s.taskId, {
+        kind: "collab",
+        origin: "channel",
+        deliveryCode: "not_required",
+      });
+      expect(task?.executionPolicy).toMatchObject({ retention: "conversation" });
+    }
+    await setupWithRuntime(db, s.accountId, s.coordinator.id, s.taskId);
+    const [coordinator] = await db
+      .update(agents)
+      .set({ turnIncarnationId: crypto.randomUUID() })
+      .where(eq(agents.id, s.coordinator.id))
+      .returning();
+    await db.insert(agents).values(
+      Array.from({ length: options.owners - 1 }, (_, index) => ({
+        id: options.firstId + index,
+        taskId: s.taskId,
+        roleId: s.coordinatorRoleId,
+        runtimeId: must(coordinator?.runtimeId, "coordinator runtime"),
+        state: "unknown" as const,
+        worktreePath: `/tree/${String(index)}`,
+        branchName: "worker",
+        wireName: `owner_${String(index)}`,
+        instanceIndex: index + 1,
+        agentConfig: { type: "claude" as const, model: "sonnet" },
+      })),
+    );
+    await closeTaskWithLifecycle(db, s.taskId, conversation ? "conversation" : "user");
+    const chat = await seedCoveringUserChat(db, s.taskId, "One more thing.");
+    const start = Date.now();
+    await db
+      .update(events)
+      .set({
+        payload: {
+          type: "UserChat",
+          userId: s.userId,
+          text: "One more thing.",
+          followupIntent: { kind: "closed_success_followup", cycle: 1 },
+        },
+        followupRepairAt: new Date(start),
+      })
+      .where(eq(events.id, chat));
+
+    const cleanups = async (cycle: number) =>
+      (await db.select().from(taskEffects).where(eq(taskEffects.taskId, s.taskId))).filter(
+        (row) => row.originCycle === cycle && row.effectKind === "worktree_cleanup",
+      );
+    const continuation = async (cycle: number) =>
+      must(
+        (
+          await db
+            .select()
+            .from(taskEffects)
+            .where(
+              and(
+                eq(taskEffects.taskId, s.taskId),
+                eq(taskEffects.originCycle, cycle),
+                sql`${taskEffects.payload}->>'repairKey' = ${terminalTeardownBackfillKey(s.taskId)}`,
+              ),
+            )
+        )[0],
+        "teardown continuation",
+      );
+    /** Run the continuation at its own retry gate until it settles. */
+    const drain = async (cycle: number) => {
+      let row = await continuation(cycle);
+      const maxAttempts = Math.ceil(options.owners / 32) + 1;
+      for (let attempt = 0; attempt < maxAttempts && row.state === "pending"; attempt++) {
+        await runEffectSweep(db, {
+          lane: "db",
+          localSessions: [],
+          effectIds: [row.id],
+          limit: 1,
+          now: row.retryNotBefore ?? row.availableAt,
+        });
+        row = await continuation(cycle);
+      }
+      expect(row).toMatchObject({ state: "succeeded" });
+      return (await cleanups(cycle)).filter((effect) => effect.originKey.startsWith("projection:"));
+    };
+    /** Settle every cleanup except one, so it is the only thing left to wait for. */
+    const settleAllBut = async (id: string) => {
+      await db
+        .update(taskEffects)
+        .set({
+          state: sql`CASE WHEN ${taskEffects.id} = ${id} THEN 'pending' ELSE 'succeeded' END`,
+        })
+        .where(
+          and(eq(taskEffects.taskId, s.taskId), eq(taskEffects.effectKind, "worktree_cleanup")),
+        );
+    };
+    /** One scheduler pass of the queued follow-up, past any retry gate. */
+    let pass = 0;
+    const runFollowup = async () => {
+      pass += 1;
+      await runDueWorkJobBatch(db, "followup-recovery", { now: new Date(start + pass * 600_000) });
+      return {
+        inputs: await db
+          .select()
+          .from(pendingAgentInputs)
+          .where(eq(pendingAgentInputs.triggeringEventId, chat)),
+        wakes: await db
+          .select()
+          .from(taskEffects)
+          .where(and(eq(taskEffects.taskId, s.taskId), eq(taskEffects.effectKind, "runtime_wake"))),
+      };
+    };
+    return { s, chat, cleanups, continuation, drain, settleAllBut, runFollowup };
+  }
+
+  it("cleans up 285 agents once per cycle and reopens after the last cleanup", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const unregister = registerSchedulerDueWorkJobs(db);
+    try {
+      const { s, cleanups, continuation, drain, settleAllBut, runFollowup } =
+        await closeWithTeardownTail(db, { owners: 285, firstId: 10_001 });
+      const tail = await drain(1);
+      const targets = (await cleanups(1)).map((row) => row.target);
+      expect(targets).toHaveLength(285);
+      expect(new Set(targets).size).toBe(285);
+      const firstKeys = new Set(tail.map((row) => row.originKey));
+      expect(firstKeys.size).toBe(5);
+      await expect(
+        backfillTerminalTeardownEffects(db, { taskId: s.taskId, originCycle: 1 }),
+      ).resolves.toEqual({ outcome: "complete" });
+      expect(await cleanups(1)).toHaveLength(285);
+      const last = must(tail.at(-1), "tail cleanup");
+      expect(await recheckEffectExecution(db, last)).toMatchObject({ outcome: "approved" });
+
+      await settleAllBut(last.id);
+      expect(await runFollowup()).toEqual({ inputs: [], wakes: [] });
+      expect(await resolveTaskState(db, s.taskId)).toMatchObject({ phase: "closed", cycle: 1 });
+      await db.update(taskEffects).set({ state: "succeeded" }).where(eq(taskEffects.id, last.id));
+      const reopened = await runFollowup();
+      expect(reopened.inputs).toHaveLength(1);
+      expect(reopened.wakes).toHaveLength(1);
+      expect((await runFollowup()).inputs).toHaveLength(1);
+      expect(await resolveTaskState(db, s.taskId)).toMatchObject({ phase: "execute", cycle: 2 });
+
+      await expect(
+        backfillTerminalTeardownEffects(db, { taskId: s.taskId, originCycle: 1 }),
+      ).resolves.toMatchObject({ outcome: "refused" });
+      await closeTaskWithLifecycle(db, s.taskId);
+      await expect(
+        backfillTerminalTeardownEffects(db, { taskId: s.taskId, originCycle: 1 }),
+      ).resolves.toMatchObject({ outcome: "refused" });
+      expect((await continuation(2)).id).not.toBe((await continuation(1)).id);
+      const secondTail = await drain(2);
+      expect(await cleanups(2)).toHaveLength(285);
+      expect(secondTail.some((row) => firstKeys.has(row.originKey))).toBe(false);
+      expect(await cleanups(1)).toHaveLength(285);
+    } finally {
+      unregister();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("follows the applied conversation close past an obsolete lifecycle fact", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const unregister = registerSchedulerDueWorkJobs(db);
+    try {
+      // The largest agent ids PostgreSQL can hold, one owner past a full chunk.
+      const { s, drain, settleAllBut, runFollowup } = await closeWithTeardownTail(db, {
+        owners: 160,
+        firstId: 2_147_483_400,
+        mode: "conversation",
+      });
+      const closed = must(await resolveTaskState(db, s.taskId), "closed state");
+      const [projection] = await db
+        .select()
+        .from(taskStates)
+        .where(eq(taskStates.taskId, s.taskId));
+      const obsolete = await db.transaction((tx) =>
+        appendAndProjectTaskLifecycle(tx, {
+          taskId: s.taskId,
+          dedupeKey: `test:obsolete-after-conversation:${s.taskId}`,
+          previousLifecycleEventId: must(projection?.lastLifecycleEventId, "close event"),
+          source: "system",
+          payload: { type: "TaskFailed", cycle: closed.cycle, cause: "agent_exit" },
+          lockOwners: () =>
+            Promise.resolve({
+              currentPlanId: closed.currentPlanId,
+              activePlanValidationRoundId: closed.activePlanValidationRoundId,
+              currentResultId: null,
+              currentResultAttemptId: null,
+              activeResultValidationRoundId: closed.activeResultValidationRoundId,
+              currentRepositoryHead: null,
+            }),
+        }),
+      );
+      expect(obsolete.applied).toBe(false);
+
+      const tail = await drain(1);
+      const longestKey = Math.max(...tail.map((row) => row.originKey.length));
+      // `projection:` plus a 447-character owner key, leaving room for a ten-digit cycle.
+      expect(longestKey + 9).toBeLessThanOrEqual(11 + 447);
+      const pending = must(tail.at(-1), "tail cleanup");
+      await settleAllBut(pending.id);
+      expect(await runFollowup()).toEqual({ inputs: [], wakes: [] });
+      await db
+        .update(taskEffects)
+        .set({ state: "succeeded" })
+        .where(eq(taskEffects.id, pending.id));
+      const reopened = await runFollowup();
+      expect(reopened.inputs).toHaveLength(1);
+      expect(reopened.wakes).toHaveLength(1);
+      expect(await resolveTaskState(db, s.taskId)).toMatchObject({ phase: "execute", cycle: 2 });
+    } finally {
+      unregister();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  describe("teardown continuation restart migration", () => {
+    const HOUR = 3_600_000;
+    let database: Awaited<ReturnType<typeof createTestDatabase>>;
+    beforeEach(async () => {
+      database = await createTestDatabase();
+    });
+    afterEach(() => destroyTestDatabase(database.pglite));
+
+    const migrate = () =>
+      database.db.transaction(async (tx) => {
+        for (const statement of migrationStatements("_rearm_terminal_teardown_backfills"))
+          await tx.execute(sql.raw(statement));
+      });
+    const effectRows = (taskId: string) =>
+      database.db
+        .select()
+        .from(taskEffects)
+        .where(eq(taskEffects.taskId, taskId))
+        .orderBy(taskEffects.id);
+    /** Put the continuation 25 hours into a retry episode that lasts 24. */
+    const stall = async (
+      id: string,
+      changes: Partial<typeof taskEffects.$inferInsert>,
+    ): Promise<typeof taskEffects.$inferSelect> => {
+      const [row] = await database.db
+        .update(taskEffects)
+        .set({
+          retryAttempts: 290,
+          retryFirstFailedAt: new Date(Date.now() - 25 * HOUR),
+          retryNotBefore: null,
+          retryLastError: "Internal server error",
+          lastError: "Internal server error",
+          ...changes,
+        })
+        .where(eq(taskEffects.id, id))
+        .returning();
+      return must(row, "stalled continuation");
+    };
+
+    it.each(["dead", "pending"] as const)("finishes a %s continuation", async (state) => {
+      const { continuation, cleanups, drain } = await closeWithTeardownTail(database.db, {
+        owners: 160,
+        firstId: 10_001,
+      });
+      const { id } = await continuation(1);
+      await stall(id, { state, retryGaveUpAt: state === "dead" ? new Date() : null });
+      await migrate();
+      expect(await continuation(1)).toMatchObject({
+        state: "pending",
+        retryAttempts: 0,
+        retryFirstFailedAt: null,
+        retryNotBefore: null,
+        retryGaveUpAt: null,
+      });
+      await drain(1);
+      const targets = (await cleanups(1)).map((row) => row.target);
+      expect(targets).toHaveLength(160);
+      expect(new Set(targets).size).toBe(160);
+    });
+
+    it("recovers an abandoned lease past its old deadline", async () => {
+      const { continuation, cleanups, drain } = await closeWithTeardownTail(database.db, {
+        owners: 160,
+        firstId: 10_001,
+      });
+      const { id } = await continuation(1);
+      await stall(id, {
+        state: "leased",
+        leaseToken: "stopped-worker",
+        leaseExpiresAt: new Date(Date.now() - 1000),
+        attemptState: "dispatched",
+      });
+      await migrate();
+      expect(await continuation(1)).toMatchObject({
+        state: "leased",
+        leaseToken: "stopped-worker",
+      });
+      const now = new Date();
+      expect(await sweepExpiredLeases(database.db, { now })).toMatchObject({
+        inspected: 1,
+        rearmed: 1,
+      });
+      const recovered = await continuation(1);
+      expect(recovered).toMatchObject({ state: "pending", retryFirstFailedAt: now });
+      expect(recovered.retryNotBefore?.getTime()).toBeGreaterThan(now.getTime());
+      await drain(1);
+      expect(await cleanups(1)).toHaveLength(160);
+    });
+
+    it("leaves a live lease with its owner", async () => {
+      const { continuation } = await closeWithTeardownTail(database.db, {
+        owners: 160,
+        firstId: 10_001,
+      });
+      const { id } = await continuation(1);
+      const leaseExpiresAt = new Date(Date.now() + HOUR);
+      const before = await stall(id, {
+        state: "leased",
+        leaseToken: "live-worker",
+        leaseExpiresAt,
+        attemptState: "dispatched",
+      });
+      await migrate();
+      expect(await sweepExpiredLeases(database.db)).toMatchObject({ inspected: 0 });
+      expect(await continuation(1)).toMatchObject({
+        state: "leased",
+        leaseToken: "live-worker",
+        leaseExpiresAt,
+        attempts: before.attempts,
+        availableAt: before.availableAt,
+        retryFirstFailedAt: null,
+      });
+    });
+
+    it("ignores refused, reopened and follow-up rows", async () => {
+      const unregister = registerSchedulerDueWorkJobs(database.db);
+      try {
+        const { s, chat, continuation, drain, settleAllBut, runFollowup } =
+          await closeWithTeardownTail(database.db, { owners: 160, firstId: 10_001 });
+        const { id } = await continuation(1);
+        const chatRow = async () =>
+          must((await database.db.select().from(events).where(eq(events.id, chat)))[0], "chat");
+        await database.db
+          .update(events)
+          .set({
+            followupRetryAttempts: 290,
+            followupRetryFirstFailedAt: new Date(Date.now() - 25 * HOUR),
+            followupRetryGaveUpAt: new Date(),
+          })
+          .where(eq(events.id, chat));
+        const expired = await chatRow();
+        await stall(id, { state: "dead", retryFirstFailedAt: null, retryGaveUpAt: null });
+        const refused = await effectRows(s.taskId);
+        await migrate();
+        expect(await effectRows(s.taskId)).toEqual(refused);
+        expect(await chatRow()).toEqual(expired);
+
+        await database.db
+          .update(taskEffects)
+          .set({ state: "pending" })
+          .where(eq(taskEffects.id, id));
+        await drain(1);
+        await settleAllBut("");
+        await database.db
+          .update(events)
+          .set({
+            followupRepairAt: new Date(),
+            followupRetryAttempts: 0,
+            followupRetryFirstFailedAt: null,
+            followupRetryGaveUpAt: null,
+          })
+          .where(eq(events.id, chat));
+        await runFollowup();
+        expect(await resolveTaskState(database.db, s.taskId)).toMatchObject({ cycle: 2 });
+        await stall(id, { state: "dead", retryGaveUpAt: new Date() });
+        const reopened = await effectRows(s.taskId);
+        await migrate();
+        expect(await effectRows(s.taskId)).toEqual(reopened);
+      } finally {
+        unregister();
+      }
+    });
+
+    it("keeps the cleanups a 100-owner chunk already armed", async () => {
+      const { db } = database;
+      const { s, continuation, cleanups, drain } = await closeWithTeardownTail(db, {
+        owners: 285,
+        firstId: 101,
+      });
+      // Replace the first chunk with 100 owners armed under a single key.
+      await db
+        .delete(taskEffects)
+        .where(
+          and(eq(taskEffects.taskId, s.taskId), sql`${taskEffects.originKey} LIKE 'projection:%'`),
+        );
+      await db
+        .delete(taskEffectOrigins)
+        .where(
+          and(
+            eq(taskEffectOrigins.taskId, s.taskId),
+            sql`${taskEffectOrigins.originKey} LIKE 'projection:%'`,
+          ),
+        );
+      const covered = new Set((await cleanups(1)).map((row) => row.target));
+      const chunk = (
+        await db.select().from(agents).where(eq(agents.taskId, s.taskId)).orderBy(agents.id)
+      )
+        .filter((owner) => !covered.has(String(owner.id)))
+        .slice(0, 100);
+      const commandId = `terminal-teardown:${s.taskId}:1:${chunk.map((owner) => owner.id).join(",")}`;
+      await db.transaction((tx) =>
+        mutateTaskPresentationInTransaction(
+          tx,
+          {
+            taskId: s.taskId,
+            commandId,
+            kind: "recompute_projections",
+            ingress: "effect_callback",
+          },
+          serializeProjectionMutationInput({
+            ownerMutations: [],
+            effects: chunk.map((owner) => ({
+              kind: "worktree_cleanup" as const,
+              target: String(owner.id),
+              payload: {
+                worktreePath: owner.worktreePath,
+                runtimeId: owner.runtimeId,
+                executionGeneration: owner.executionGeneration,
+                spawnIncarnationId: owner.turnIncarnationId,
+              },
+            })),
+          }),
+        ),
+      );
+      const armed = async () =>
+        (await effectRows(s.taskId)).filter((row) => row.originKey === `projection:${commandId}`);
+      const before = await armed();
+      expect(before).toHaveLength(100);
+      await stall((await continuation(1)).id, { state: "dead", retryGaveUpAt: new Date() });
+
+      await migrate();
+      const tail = await drain(1);
+      expect(await armed()).toEqual(before);
+      expect(await recheckEffectExecution(db, must(before[0], "earlier cleanup"))).toMatchObject({
+        outcome: "approved",
+      });
+      expect(new Set(tail.map((row) => row.originKey)).size).toBe(3);
+      const targets = (await cleanups(1)).map((row) => row.target);
+      expect(targets).toHaveLength(285);
+      expect(new Set(targets).size).toBe(285);
+    });
   });
 
   it("reuses a repo-less scratch workspace under a fresh generation", async () => {
