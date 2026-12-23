@@ -11,7 +11,15 @@ import { resolveRepoRuntimeTarget, sendRepoRuntimeCommand } from "@/server/engin
 import * as remoteCredentials from "@/server/git/remote-credentials";
 import { readTaskExecutionRepository } from "@/server/git/task-repository";
 import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
-import { defineDispatchOwnerPolicy } from "@/server/runtime/dispatch-policy";
+import {
+  defineDispatchOwnerPolicy,
+  defineDispatchPolicy,
+  executeDispatchPolicy,
+  PINNED_PR_POLICY,
+  validateDispatchPolicy,
+} from "@/server/runtime/dispatch-policy";
+import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
+import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { FIXTURE_GIT_ROUTE, scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
 import { must } from "../helpers/assert";
 import fixture from "../../../runtime/tests/fixtures/commands/configure-toolchains.json";
@@ -48,6 +56,7 @@ import {
 import {
   MCP_STDIO_CAPABILITY,
   REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+  PINNED_PUBLICATION_CAPABILITY,
   PINNED_START_BRANCH_CHECK_CAPABILITY,
   REPOSITORY_EDITOR_READS_CAPABILITY,
   providerOperationCapability,
@@ -1834,6 +1843,102 @@ describe("runtime command dispatch", () => {
           .success,
       ).toBe(false);
     });
+  });
+
+  it("keeps a pinned merge refusal in the sending module graph when another graph registers last", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const server = await startRuntimeWsTestServer();
+    const foreignKind = "test-foreign-only-v1";
+    const registries = globalThis as {
+      __runtimeDispatchPolicies?: Map<string, object>;
+      __runtimeDispatchValidators?: Map<string, object>;
+    };
+    const shared = [
+      must(registries.__runtimeDispatchPolicies, "missing policies"),
+      must(registries.__runtimeDispatchValidators, "missing validators"),
+    ].map((map) => ({ map, entry: map.get(PINNED_PR_POLICY) }));
+    let socket: WebSocket | undefined;
+    try {
+      const { runtimeId, apiKey } = await createTestRuntime(db, {
+        accountId: crypto.randomUUID(),
+      });
+      socket = await connect(server.port, runtimeId, apiKey, [
+        PINNED_PUBLICATION_CAPABILITY,
+        "pinned-merge-v1",
+      ]);
+      const received: string[] = [];
+      socket.on("message", (raw) => {
+        const parsed = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(wsRawToUtf8(raw)));
+        if (parsed.success) received.push(parsed.data.command.type);
+      });
+      const authority = must(authorityForRuntime(runtimeId), "missing authority");
+      const command = {
+        type: "ProviderOp",
+        pinnedPublication: true,
+        provider: "gitlab",
+        repoUrl: "https://gitlab.example/o/r",
+        token: TEST_SEALED_ENVELOPE,
+        authScheme: "gitlab_oauth",
+        deadlineMs: 10_000,
+        op: {
+          type: "mergePullRequest",
+          expectedRepositoryId: "7",
+          number: 5,
+          expectedHeadSha: "a".repeat(40),
+          expectedBaseBranch: "main",
+        },
+      } as const;
+      const refusal = new UnsentDispatchContentionError("pinned publication dispatch", "55P03");
+      const execute = vi.fn(() => Promise.reject(refusal));
+      const policy = defineDispatchPolicy(
+        PINNED_PR_POLICY,
+        z.strictObject({ digest: z.string() }),
+        execute,
+      );
+
+      vi.resetModules();
+      const foreign = await import("@/server/runtime/dispatch-policy-registry");
+      expect(foreign.defineDispatchPolicy).not.toBe(defineDispatchPolicy);
+      const foreignValidate = vi.fn(() => false);
+      const foreignExecute = vi.fn(() => Promise.resolve());
+      foreign.defineDispatchPolicy(PINNED_PR_POLICY, z.custom(foreignValidate), foreignExecute);
+
+      await expect(
+        sendCommandWithAckLocal(
+          runtimeId,
+          { v: RUNTIME_PROTOCOL_VERSION, kind: "command", commandId: newWireCommandId(), command },
+          5_000,
+          [],
+          authority,
+          undefined,
+          policy.fence({ db, authority, command }, { digest: hashTaskStatePayload(command) }),
+        ),
+      ).rejects.toBe(refusal);
+      expect(execute).toHaveBeenCalledOnce();
+      expect(foreignValidate).not.toHaveBeenCalled();
+      expect(foreignExecute).not.toHaveBeenCalled();
+      await socketCheckpoint(socket);
+      expect(received).toEqual([]);
+
+      const onlyForeign = vi.fn(() => Promise.resolve("foreign"));
+      foreign.defineDispatchPolicy(foreignKind, z.literal("valid"), onlyForeign);
+      expect(() => {
+        validateDispatchPolicy({ kind: foreignKind, args: "invalid" });
+      }).toThrow("Invalid runtime dispatch policy witness");
+      const fallback = { kind: foreignKind, args: "valid" };
+      validateDispatchPolicy(fallback);
+      await expect(executeDispatchPolicy({ db, authority }, fallback)).resolves.toBe("foreign");
+      expect(onlyForeign).toHaveBeenCalledOnce();
+    } finally {
+      for (const { map, entry } of shared) {
+        map.delete(foreignKind);
+        if (entry) map.set(PINNED_PR_POLICY, entry);
+        else map.delete(PINNED_PR_POLICY);
+      }
+      socket?.close();
+      await server.close();
+      await destroyTestDatabase(pglite);
+    }
   });
 });
 
