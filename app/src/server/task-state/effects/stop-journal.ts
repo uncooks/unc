@@ -167,8 +167,7 @@ function eligiblePlainStopSql() {
 }
 
 function resumeSql() {
-  // The legacy timestamp is enough to justify a new exact stop, not proof of
-  // a completed one: the previous wire id could have replayed an older ACK.
+  // A legacy timestamp authorizes only a new exact stop.
   const eventMs = sql`(SELECT sum((strpos('0123456789ABCDEFGHJKMNPQRSTVWXYZ',
     substr(newest_listing.id, i + 1, 1)) - 1)::bigint << (5 * (9 - i)))
     FROM generate_series(0, 9) i)`;

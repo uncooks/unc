@@ -449,7 +449,6 @@ describePostgres("invalidation StopAgent proof under concurrent exit and reconne
           ],
           session.connectionId,
         ),
-        // The pathless snapshot contributes listing evidence, not another cleanup worker.
         refireExecutionInvalidationFence: () => Promise.resolve(),
       });
     const listing = async () =>
