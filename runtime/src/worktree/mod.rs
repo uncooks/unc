@@ -514,7 +514,11 @@ pub fn checkout_remote_branch(
         });
         if adopted.is_err() {
             // It was clean, and must be again for the next try to accept it.
-            if let Err(error) = checkout_files(worktree_path, "HEAD") {
+            let before = match resolve_local_branch_commit(bare_repo, branch) {
+                Ok(None) => monitor::EMPTY_TREE_OID,
+                _ => "HEAD",
+            };
+            if let Err(error) = checkout_files(worktree_path, before) {
                 tracing::warn!(%error, "refused adoption left its files behind");
             }
         }
@@ -542,7 +546,7 @@ pub fn checkout_remote_branch(
             Err(e) if e.code() == git2::ErrorCode::NotFound => RefWrite::Create,
             Err(e) => return Err(resolve_error(e)),
         };
-        add_branch_checkout(bare_repo, worktree_path, None, branch, remote, write)?;
+        add_branch_checkout(bare_repo, worktree_path, None, branch, remote, write, None)?;
     }
     let checked = git2::Repository::open(worktree_path)
         .and_then(|checkout| {
@@ -581,8 +585,9 @@ enum RefWrite {
 }
 
 /// Check `branch` out at `commit`, at `path` or in the held, empty `pinned`
-/// directory that `path` names. After a failure it tries to remove the checkout;
-/// a `pinned` directory itself stays.
+/// directory that `path` names. `tracks` becomes the upstream of the branch, as
+/// Git does for one that starts at a remote branch. After a failure it tries to
+/// remove the checkout; a `pinned` directory itself stays.
 ///
 /// `git worktree add <branch>` would apply short-name and DWIM rules (including
 /// to a branch named HEAD) and refuse a branch that any worktree holds, not only
@@ -599,6 +604,7 @@ fn add_branch_checkout(
     branch: &str,
     commit: git2::Oid,
     write: RefWrite,
+    tracks: Option<&str>,
 ) -> Result<(), WorktreeCliError> {
     let branch_ref = format!("refs/heads/{branch}");
     let sha = commit.to_string();
@@ -619,6 +625,14 @@ fn add_branch_checkout(
         // name, not the descriptor link.
         require_branch_available(bare, path, branch, usage)?;
         write_branch(bare, &branch_ref, &sha, &write)?;
+        if let Some(upstream) = tracks {
+            // Only the hook needs it this early: the engine records the upstream
+            // of every start and reports a failure.
+            let args = ["branch", "-q", "--set-upstream-to", upstream, branch];
+            if let Err(error) = run_git_in(bare, &args) {
+                tracing::debug!(%error, "upstream not recorded before the checkout");
+            }
+        }
         run_git_in(checkout, &["symbolic-ref", "HEAD", &branch_ref])?;
         checkout_files(checkout, &sha)?;
         // Whoever moved the branch since keeps their commits.
@@ -808,7 +822,15 @@ pub fn worktree_add_exact_start_branch(
         }
         (commit.id(), RefWrite::Create)
     };
-    add_branch_checkout(bare_repo, worktree_path, None, branch, expected, write)?;
+    add_branch_checkout(
+        bare_repo,
+        worktree_path,
+        None,
+        branch,
+        expected,
+        write,
+        None,
+    )?;
     let checkout = git2::Repository::open(worktree_path).map_err(|_| mismatch())?;
     let head = checkout
         .head()
@@ -957,6 +979,12 @@ pub(crate) fn add_branch_at_destination(
         })?),
         None => RefWrite::Create,
     };
+    let tracks = match write {
+        RefWrite::Keep => None,
+        _ => start_point
+            .strip_prefix("origin/")
+            .map(|parent| format!("refs/remotes/origin/{parent}")),
+    };
     add_branch_checkout(
         bare_repo,
         worktree_path,
@@ -964,6 +992,7 @@ pub(crate) fn add_branch_at_destination(
         branch,
         commit,
         write,
+        tracks.as_deref(),
     )
 }
 
@@ -2392,10 +2421,13 @@ mod tests {
         fs::write(bare.join("info/attributes"), "f.txt filter=mark\n").unwrap();
         // Git finds a relative path from the store and runs a script without `#!`.
         run(&bare, &["config", "core.hooksPath", ".githooks"]);
+        let fetch = "+refs/heads/*:refs/remotes/origin/*";
+        run(&bare, &["config", "remote.origin.fetch", fetch]);
         let log = bare.join("hook-log");
         let script = format!(
             "echo \"$PWD $(git symbolic-ref --short HEAD) $(cat f.txt) $* \\\n\
-             ${{GIT_DIR-unset}} ${{PATH%%:*}}\" >>{}\n",
+             ${{GIT_DIR-unset}} ${{PATH%%:*}} \\\n\
+             $(git for-each-ref --format='%(upstream:short)' $(git symbolic-ref HEAD))\" >>{}\n",
             log.display()
         );
         install_hook(&bare.join(".githooks"), "post-checkout", &script);
@@ -2409,8 +2441,13 @@ mod tests {
             let branch = format!("task/{kind}");
             start(&bare, &path, &branch, kind).unwrap();
             assert_eq!(fs::read(path.join("f.txt")).unwrap(), b"filtered", "{kind}");
+            // As in Git, a branch that starts at a remote one tracks it.
+            let upstream = match *kind {
+                "new" | "reset" | "pinned" => "origin/next",
+                _ => "",
+            };
             let expected = format!(
-                "{} {branch} filtered {} {} 1 unset {exec_path}\n",
+                "{} {branch} filtered {} {} 1 unset {exec_path} {upstream}\n",
                 path.display(),
                 "0".repeat(40),
                 run(&path, &["rev-parse", "HEAD"]),
@@ -2593,6 +2630,11 @@ mod tests {
 
         // A clean checkout can name a branch that does not exist yet.
         run(&path, &["switch", "-q", "--orphan", "unborn"]);
+        let protect = protect.replace("shared", "unborn");
+        install_hook(&bare.join("hooks"), "reference-transaction", &protect);
+        adopt("unborn", None).unwrap_err();
+        assert!(!branch_ref_exists(&bare, "unborn"));
+        fs::remove_file(bare.join("hooks/reference-transaction")).unwrap();
         adopt("unborn", None).unwrap();
         adopted("unborn");
     }
