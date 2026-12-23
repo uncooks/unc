@@ -129,6 +129,7 @@ import {
   documents,
   events,
   findingDecisions,
+  members,
   pendingAgentInputs,
   plans,
   projects,
@@ -391,6 +392,7 @@ import {
   lockNormalWorkProjects,
   NormalWorkPreparationChangedError,
   prepareNormalWorkProjectParticipants,
+  projectAccessSql,
   withNormalWorkProviderPrefix,
 } from "@/server/db/normal-work-authority";
 import {
@@ -663,6 +665,42 @@ function archiveRepositoryChanged() {
   });
 }
 
+class TaskCompletedByMergeError extends Error {
+  constructor() {
+    super("Task was completed by a pull request merge");
+  }
+}
+
+async function readArchiveMergeCompletion(
+  db: AppDb,
+  scope: { taskId: string; projectId: string; userId: string; cycle?: number },
+) {
+  const { taskId, projectId, userId, cycle } = scope;
+  const [row] = await db
+    .select({ task: tasks })
+    .from(tasks)
+    .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
+    .innerJoin(projects, eq(tasks.projectId, projects.id))
+    .innerJoin(
+      members,
+      and(eq(members.organizationId, projects.accountId), eq(members.userId, userId)),
+    )
+    .where(
+      and(
+        eq(tasks.id, taskId),
+        eq(tasks.projectId, projectId),
+        projectAccessSql(tasks.projectId),
+        taskVisibleToUserSql(userId),
+        eq(taskStates.phase, "closed"),
+        eq(taskStates.outcome, "success"),
+        eq(taskStates.closureCause, "pr_merged"),
+        cycle === undefined ? undefined : eq(taskStates.cycle, cycle),
+      ),
+    )
+    .limit(1);
+  return row?.task;
+}
+
 /** Read status from the verified original repository. */
 async function readArchivePullRequestMerge(
   db: AppDb,
@@ -758,6 +796,15 @@ async function readArchivePullRequestMerge(
       status = await provider.getPullRequestStatus({ number });
     }
   } catch (error) {
+    const completed =
+      actor &&
+      (await readArchiveMergeCompletion(db, {
+        taskId: task.id,
+        projectId: project.id,
+        userId: actor.userId,
+        cycle,
+      }).catch(() => undefined));
+    if (completed) throw new TaskCompletedByMergeError();
     console.warn(`[archive] PR #${String(number)} status read failed:`, error);
     const detail = forgeFailureDetail(error instanceof Error ? error : null);
     const reason =
@@ -808,13 +855,23 @@ async function readArchivePullRequestMerge(
 async function archiveEvidenceStillCurrent(
   tx: Tx,
   journal: ArchiveJournal,
-  expectedTask: typeof tasks.$inferSelect,
+  expected: { task: typeof tasks.$inferSelect; cycle: number },
   actor: string,
   task: typeof tasks.$inferSelect,
   project: typeof projects.$inferSelect,
   reference: ArchivePullRequestReference | null,
   verification: Awaited<ReturnType<typeof readArchivePullRequestMerge>>["verification"] | undefined,
 ) {
+  const [state] = await tx
+    .select()
+    .from(taskStates)
+    .where(eq(taskStates.taskId, task.id))
+    .for("update");
+  if (state?.cycle !== expected.cycle) return false;
+  if (state.phase === "closed" && state.outcome === "success" && state.closureCause === "pr_merged")
+    throw new TaskCompletedByMergeError();
+
+  const expectedTask = expected.task;
   if (
     task.remoteId !== expectedTask.remoteId ||
     task.baseBranch !== expectedTask.baseBranch ||
@@ -2281,6 +2338,14 @@ export const taskOrchestrationRouter = router({
           candidate.ownerId === input.action.ownerId,
       );
       if (state.phase === "closed") {
+        if (input.expectedPhase === undefined) {
+          const completed = await readArchiveMergeCompletion(ctx.db, {
+            taskId: input.id,
+            projectId: input.projectId,
+            userId: ctx.session.user.id,
+          });
+          if (completed) return { ...taskMutationResponse(completed), outcome: "success" as const };
+        }
         throw new TRPCError({
           code: "CONFLICT",
           message: `${input.action.kind} is no longer offered: task is already closed (${state.outcome ?? "no outcome"})`,
@@ -2326,174 +2391,188 @@ export const taskOrchestrationRouter = router({
         expectedPhase === undefined
           ? await readArchivePullRequestReference(ctx.db, task, project.accountId, journal)
           : null;
-      const archive = reference
-        ? await readArchivePullRequestMerge(
-            ctx.db,
-            project,
-            task,
-            state.cycle,
-            { userId: ctx.session.user.id },
-            reference,
-          )
-        : null;
-      if (archive?.merge) {
-        const { merge: mergedStatus, verification } = archive;
-        const {
-          selected,
-          source: { provider: gitProvider, host, forgeRepoId },
-        } = verification;
-        const assertRequestEvidence = async (
-          tx: Tx,
-          current: typeof tasks.$inferSelect | undefined,
-        ) => {
-          if (
-            !current ||
-            !(await archiveEvidenceStillCurrent(
-              tx,
-              journal,
-              task,
-              ctx.session.user.id,
-              current,
-              project,
-              reference,
-              verification,
-            ))
-          )
-            throw archiveRepositoryChanged();
-        };
-        const ingested = await ingestProviderTerminalEvent(
-          ctx.db,
-          {
-            ...providerStatusTerminalInput({
-              repository: { host, forgeRepoId },
-              projectId: project.id,
-              provider: gitProvider,
-              commandRowId: input.commandId,
-              taskId: task.id,
-              providerPullRequestId: mergedStatus.id,
-              number: mergedStatus.number,
-              headBranch: mergedStatus.headBranch,
-              terminalHeadSha: mergedStatus.headSha,
-              mergeCommitSha: mergedStatus.mergeCommitSha,
-              occurredAt: mergedStatus.mergedAt,
-              deliveryId: archiveDeliveryId,
-            }),
-            participantUserId: ctx.session.user.id,
-          },
-          {
-            archiveTaskPin: {
-              repository: selected,
-              assertRequestEvidence,
-              // Explicit Archive holds the revalidated task, branch and journal locks
-              // through close. A later branch can have a reservation but no send.
-              afterClose: async (tx) => {
-                for (const row of journal) {
-                  const ev = row.prEvidence;
-                  if (row.ownerKey !== pinnedKey("reserved", row.id) || ev?.knownUnsent) continue;
-                  if (
-                    !ev ||
-                    ev.projectId !== selected.ref.projectId ||
-                    row.accountId !== selected.ref.accountId ||
-                    row.provider !== selected.verifiedOwner.provider ||
-                    row.repoId !== selected.verifiedOwner.repositoryId ||
-                    row.host !== new URL(selected.repoUrl).host ||
-                    ev.repoUrl !== selected.savedUrl ||
-                    row.target !== ev.headBranch ||
-                    !(await releasePinnedAttempt(tx, row.id, "reserved"))
-                  )
-                    throw archiveRepositoryChanged();
-                }
-              },
-              ...(verification.fence
-                ? {
-                    request: {
-                      journalId: reference?.kind === "journal" ? reference.operationId : null,
-                      url: mergedStatus.webUrl,
-                      baseBranch: mergedStatus.targetBranch,
-                    },
-                  }
-                : {}),
-            },
-          },
-        );
-        // The merge fact must close this task through this command; a task
-        // closed meanwhile, or a receipt the reducer ignored, is not a completion
-        // this archive can claim.
-        if (!ingested.applied || ingested.ingressLifecycleEventId === null) {
-          throw new TRPCError({
-            code: "CONFLICT",
-            message: `Pull request #${String(mergedStatus.number)} merge did not close this task (task closed meanwhile or merge receipt ignored)`,
-          });
-        }
-        const [completed] = await ctx.db
-          .select()
-          .from(tasks)
-          .where(and(eq(tasks.id, input.id), taskVisibleToUserSql(ctx.session.user.id)))
-          .limit(1);
-        if (!completed) throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
-        return { ...taskMutationResponse(completed), outcome: "success" as const };
-      }
-
       try {
-        await runGuardedTerminalCommand(ctx.db, {
-          participantUserId: ctx.session.user.id,
-          beforeTaskLock: async (tx) => {
-            if (task.remoteId && expectedPhase === undefined) {
-              await lockRemoteCoverage(tx, project.accountId);
-              await tx
-                .select({ id: projectGitRemotes.id })
-                .from(projectGitRemotes)
-                .where(eq(projectGitRemotes.id, task.remoteId))
-                .for("share");
-            }
-            if (archive && !(await lockProjectRow(tx, project.id, "share")))
+        const archive = reference
+          ? await readArchivePullRequestMerge(
+              ctx.db,
+              project,
+              task,
+              state.cycle,
+              { userId: ctx.session.user.id },
+              reference,
+            )
+          : null;
+        if (archive?.merge) {
+          const { merge: mergedStatus, verification } = archive;
+          const {
+            selected,
+            source: { provider: gitProvider, host, forgeRepoId },
+          } = verification;
+          const assertRequestEvidence = async (
+            tx: Tx,
+            current: typeof tasks.$inferSelect | undefined,
+          ) => {
+            if (
+              !current ||
+              !(await archiveEvidenceStillCurrent(
+                tx,
+                journal,
+                { task, cycle: state.cycle },
+                ctx.session.user.id,
+                current,
+                project,
+                reference,
+                verification,
+              ))
+            )
               throw archiveRepositoryChanged();
-            if (task.parentTaskId !== null) {
-              await acquireGoalChildEntry(tx, task.id, task.parentTaskId);
-            }
-          },
-          taskId: input.id,
-          commandId: input.commandId,
-          ingress: "browser",
-          actionOwner: { ownerKind: "task", ownerId: null },
-          proposal: {
-            type: "close",
-            fromPhase: state.phase,
-            closure: { outcome: "abandoned", cause: "user" },
-          },
-          precondition: (tx, locked) =>
-            expectedPhase !== undefined
-              ? Promise.resolve(
-                  locked.state.phase === expectedPhase && sourceUnchanged(locked.task),
-                )
-              : locked.state.cycle !== state.cycle
-                ? Promise.resolve(false)
+          };
+          const ingested = await ingestProviderTerminalEvent(
+            ctx.db,
+            {
+              ...providerStatusTerminalInput({
+                repository: { host, forgeRepoId },
+                projectId: project.id,
+                provider: gitProvider,
+                commandRowId: input.commandId,
+                taskId: task.id,
+                providerPullRequestId: mergedStatus.id,
+                number: mergedStatus.number,
+                headBranch: mergedStatus.headBranch,
+                terminalHeadSha: mergedStatus.headSha,
+                mergeCommitSha: mergedStatus.mergeCommitSha,
+                occurredAt: mergedStatus.mergedAt,
+                deliveryId: archiveDeliveryId,
+              }),
+              participantUserId: ctx.session.user.id,
+            },
+            {
+              archiveTaskPin: {
+                repository: selected,
+                assertRequestEvidence,
+                // Explicit Archive holds the revalidated task, branch and journal locks
+                // through close. A later branch can have a reservation but no send.
+                afterClose: async (tx) => {
+                  for (const row of journal) {
+                    const ev = row.prEvidence;
+                    if (row.ownerKey !== pinnedKey("reserved", row.id) || ev?.knownUnsent) continue;
+                    if (
+                      !ev ||
+                      ev.projectId !== selected.ref.projectId ||
+                      row.accountId !== selected.ref.accountId ||
+                      row.provider !== selected.verifiedOwner.provider ||
+                      row.repoId !== selected.verifiedOwner.repositoryId ||
+                      row.host !== new URL(selected.repoUrl).host ||
+                      ev.repoUrl !== selected.savedUrl ||
+                      row.target !== ev.headBranch ||
+                      !(await releasePinnedAttempt(tx, row.id, "reserved"))
+                    )
+                      throw archiveRepositoryChanged();
+                  }
+                },
+                ...(verification.fence
+                  ? {
+                      request: {
+                        journalId: reference?.kind === "journal" ? reference.operationId : null,
+                        url: mergedStatus.webUrl,
+                        baseBranch: mergedStatus.targetBranch,
+                      },
+                    }
+                  : {}),
+              },
+            },
+          );
+          // The merge fact must close this task through this command; a task
+          // closed meanwhile, or a receipt the reducer ignored, is not a completion
+          // this archive can claim.
+          if (!ingested.applied || ingested.ingressLifecycleEventId === null) {
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: `Pull request #${String(mergedStatus.number)} merge did not close this task (task closed meanwhile or merge receipt ignored)`,
+            });
+          }
+          const [completed] = await ctx.db
+            .select()
+            .from(tasks)
+            .where(and(eq(tasks.id, input.id), taskVisibleToUserSql(ctx.session.user.id)))
+            .limit(1);
+          if (!completed) throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
+          return { ...taskMutationResponse(completed), outcome: "success" as const };
+        }
+
+        try {
+          await runGuardedTerminalCommand(ctx.db, {
+            participantUserId: ctx.session.user.id,
+            beforeTaskLock: async (tx) => {
+              if (task.remoteId && expectedPhase === undefined) {
+                await lockRemoteCoverage(tx, project.accountId);
+                await tx
+                  .select({ id: projectGitRemotes.id })
+                  .from(projectGitRemotes)
+                  .where(eq(projectGitRemotes.id, task.remoteId))
+                  .for("share");
+              }
+              if (archive && !(await lockProjectRow(tx, project.id, "share")))
+                throw archiveRepositoryChanged();
+              if (task.parentTaskId !== null) {
+                await acquireGoalChildEntry(tx, task.id, task.parentTaskId);
+              }
+            },
+            taskId: input.id,
+            commandId: input.commandId,
+            ingress: "browser",
+            actionOwner: { ownerKind: "task", ownerId: null },
+            proposal: {
+              type: "close",
+              fromPhase: state.phase,
+              closure: { outcome: "abandoned", cause: "user" },
+            },
+            precondition: (tx, locked) =>
+              expectedPhase !== undefined
+                ? Promise.resolve(
+                    locked.state.phase === expectedPhase && sourceUnchanged(locked.task),
+                  )
                 : archiveEvidenceStillCurrent(
                     tx,
                     journal,
-                    task,
+                    { task, cycle: state.cycle },
                     ctx.session.user.id,
                     locked.task,
                     project,
                     reference,
                     archive?.verification,
                   ),
-        });
+          });
+        } catch (error) {
+          if (
+            error instanceof TerminalPreconditionFailedError ||
+            (error instanceof Error && error.name === "TerminalPreconditionFailedError")
+          ) {
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: `${input.action.kind} is no longer offered: task left ${expectedPhase ?? "its phase"} or changed since it was read`,
+              cause: error,
+            });
+          }
+          if (error instanceof Error && isExactTaskActionConflict(error)) {
+            throw new TRPCError({ code: "CONFLICT", message: error.message, cause: error });
+          }
+          throw error;
+        }
       } catch (error) {
-        if (
-          error instanceof TerminalPreconditionFailedError ||
-          (error instanceof Error && error.name === "TerminalPreconditionFailedError")
-        ) {
+        if (!(error instanceof TaskCompletedByMergeError)) throw error;
+        const completed = await readArchiveMergeCompletion(ctx.db, {
+          taskId: input.id,
+          projectId: input.projectId,
+          userId: ctx.session.user.id,
+          cycle: state.cycle,
+        });
+        if (!completed)
           throw new TRPCError({
             code: "CONFLICT",
-            message: `${input.action.kind} is no longer offered: task left ${expectedPhase ?? "its phase"} or changed since it was read`,
-            cause: error,
+            message: `${input.action.kind} is no longer offered: task changed since it was read`,
           });
-        }
-        if (error instanceof Error && isExactTaskActionConflict(error)) {
-          throw new TRPCError({ code: "CONFLICT", message: error.message, cause: error });
-        }
-        throw error;
+        return { ...taskMutationResponse(completed), outcome: "success" as const };
       }
       // The close commits durable per-owner cleanup; runtime ACKs belong to the sweep.
       const [updated] = await ctx.db

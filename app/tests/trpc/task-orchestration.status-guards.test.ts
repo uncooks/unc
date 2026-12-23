@@ -32,6 +32,7 @@ import {
   memories,
   memoryKinds,
   memoryStages,
+  members,
   projects,
   providerEventReceipts,
   codeOwnershipRecords,
@@ -40,6 +41,7 @@ import {
   resultAttemptPublications,
   resultAttempts,
   resultItems,
+  resultReviews,
   runtimes,
   integrationInbox,
   taskEffects,
@@ -144,7 +146,13 @@ import { bindTaskToSlackConversation, seedSlackIntegration } from "../helpers/sl
 import { applyDormancyPark } from "@/server/task-state/seams/dormancy";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
+import { PINNED_PR_POLICY } from "@/server/runtime/dispatch-policy";
+import { PINNED_PUBLICATION_CAPABILITY } from "@/server/runtime/protocol";
 import { cleanupTaskWorktrees } from "@/server/engine/worktree-cleanup";
+import * as providerTerminal from "@/server/engine/results/provider-terminal";
+import * as terminalWriters from "@/server/task-state/terminal-writers";
+import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
+import { seedTerminalPollEvidence } from "../helpers/terminal-poll-evidence";
 import { actionCredentials, abandonActionCredentials } from "../helpers/action-envelope";
 import { readTaskStatus } from "../helpers/task-lifecycle";
 import {
@@ -1487,6 +1495,273 @@ describe("updateStatus on a merged pull request", () => {
     });
   }
 
+  async function archiveWrites(db: TestDb, taskId: string, projectId: string) {
+    return {
+      events: await db.select().from(events).where(eq(events.taskId, taskId)).orderBy(events.id),
+      receipts: await db
+        .select()
+        .from(providerEventReceipts)
+        .where(eq(providerEventReceipts.projectId, projectId))
+        .orderBy(providerEventReceipts.id),
+      effects: await db
+        .select()
+        .from(taskEffects)
+        .where(eq(taskEffects.taskId, taskId))
+        .orderBy(taskEffects.id),
+      reviews: await db
+        .select()
+        .from(resultReviews)
+        .where(eq(resultReviews.taskId, taskId))
+        .orderBy(resultReviews.id),
+    };
+  }
+
+  async function seedArchiveRace(db: TestDb, taskOwned: boolean) {
+    const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+    const { status, attempt } = await seedPublishedReview(db, s);
+    if (taskOwned) await seedKnownCleanupOperation(db, s, status);
+    const [publication] = await db
+      .select({ id: resultAttemptPublications.id })
+      .from(resultAttemptPublications)
+      .where(eq(resultAttemptPublications.attemptId, attempt.attemptId));
+    if (!publication) throw new Error("Missing poll publication");
+    const pr = {
+      providerPullRequestId: status.id,
+      number: status.number,
+      headBranch: status.headBranch,
+      terminalHeadSha: status.headSha,
+    };
+    const poll = await seedTerminalPollEvidence(db, s, pr, publication.id);
+    const occurredAt = new Date();
+    const request = {
+      projectId: s.projectId,
+      id: s.taskId,
+      ...(await abandonActionCredentials(db, s.taskId, "archive-racing-poll")),
+    };
+    const pollInput = providerTerminal.providerStatusTerminalInput({
+      ...pr,
+      commandRowId: "archive-racing-poll",
+      projectId: s.projectId,
+      taskId: s.taskId,
+      provider: "github",
+      mergeCommitSha: "d".repeat(40),
+      occurredAt,
+      deliveryId: "provider-status:poll:archive-racing-poll",
+    });
+    const merged = {
+      ...status,
+      state: "merged" as const,
+      mergeCommitSha: pollInput.eventPayload.mergeCommitSha,
+      mergedAt: occurredAt.toISOString(),
+    };
+    const readWrites = () => archiveWrites(db, s.taskId, s.projectId);
+    const completeByPoll = async () => {
+      const applied = await poll.ingest(db, pollInput);
+      expect(applied.applied).toBe(true);
+      expect(applied.ingressLifecycleEventId).not.toBeNull();
+      expect(await readTaskStatus(db, s.taskId)).toBe("completed");
+      const writes = await readWrites();
+      expect(writes.reviews).toMatchObject([
+        {
+          decision: "provider_merge",
+          state: "committed",
+          providerEventReceiptId: applied.receiptId,
+        },
+      ]);
+      return writes;
+    };
+    return { s, status, merged, request, completeByPoll, readWrites };
+  }
+
+  it.each([
+    "before state read",
+    "before fenced status send",
+    "before merge ingestion",
+    "before task-owned abandon",
+    "before artifact-backed abandon",
+  ] as const)("accepts a poll completion %s without writing anything", async (point) => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const taskOwned =
+        point === "before fenced status send" || point === "before task-owned abandon";
+      const fixture = await seedArchiveRace(db, taskOwned);
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, fixture.s));
+      const afterPoll = vi.fn(fixture.completeByPoll);
+      const realIngest = providerTerminal.ingestProviderTerminalEvent;
+      const realClose = terminalWriters.runGuardedTerminalCommand;
+      using ingest = vi.spyOn(providerTerminal, "ingestProviderTerminalEvent");
+      using close = vi.spyOn(terminalWriters, "runGuardedTerminalCommand");
+      if (point === "before merge ingestion") {
+        mockForgeCalls({ getPullRequestStatus: vi.fn().mockResolvedValue(fixture.merged) });
+        ingest.mockImplementation(async (...args) => {
+          if (args[2]?.archiveTaskPin) await afterPoll();
+          return realIngest(...args);
+        });
+      } else if (
+        point === "before task-owned abandon" ||
+        point === "before artifact-backed abandon"
+      ) {
+        mockForgeCalls({ getPullRequestStatus: vi.fn().mockResolvedValue(fixture.status) });
+        close.mockImplementation(async (...args) => {
+          if (args[1].commandId === fixture.request.commandId) await afterPoll();
+          return realClose(...args);
+        });
+      } else if (point === "before state read") {
+        await afterPoll();
+      }
+
+      if (point === "before fenced status send") {
+        await pinConnectedRuntime(db, fixture.s, [PINNED_PUBLICATION_CAPABILITY]);
+        const send = vi.mocked(sendRuntimeCommand);
+        const previous = send.getMockImplementation();
+        const onWire = vi.fn();
+        const refused = vi.fn();
+        send.mockImplementation(async (...args) => {
+          const command = args[1];
+          if (command.type !== "ProviderOp" || command.op.type !== "getPullRequest")
+            return acceptRuntimeCommand(...args);
+          expect(args[6]?.policy?.kind).toBe(PINNED_PR_POLICY);
+          await afterPoll();
+          try {
+            await runSendBoundary(args, onWire);
+          } catch (error) {
+            refused(error);
+            throw error;
+          }
+          throw new Error("The closed task's provider read reached the socket");
+        });
+        try {
+          await expect(caller.updateStatus(fixture.request)).resolves.toMatchObject({
+            id: fixture.s.taskId,
+            outcome: "success",
+          });
+        } finally {
+          if (previous) send.mockImplementation(previous);
+          else send.mockImplementation(acceptRuntimeCommand);
+          expect(onWire).not.toHaveBeenCalled();
+          expect(refused).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ name: "CoverageChangedError" }),
+          );
+        }
+      } else {
+        await expect(caller.updateStatus(fixture.request)).resolves.toMatchObject({
+          id: fixture.s.taskId,
+          outcome: "success",
+        });
+      }
+      expect(afterPoll).toHaveBeenCalledTimes(1);
+      expect(await fixture.readWrites()).toEqual(await afterPoll.mock.results[0]?.value);
+      expect(await resolveTaskState(db, fixture.s.taskId)).toMatchObject({
+        phase: "closed",
+        outcome: "success",
+        closure: { cause: "pr_merged" },
+      });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("refuses a setup cancel after a merge completed the task", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const fixture = await seedArchiveRace(db, false);
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, fixture.s));
+      const before = await fixture.completeByPoll();
+      await expect(
+        caller.updateStatus({ ...fixture.request, expectedPhase: "setup" }),
+      ).rejects.toMatchObject({
+        code: "CONFLICT",
+        message: "abandon is no longer offered: task is already closed (success)",
+      });
+      expect(await fixture.readWrites()).toEqual(before);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it.each(["merge ingestion", "abandon"] as const)(
+    "refuses %s after the task is reopened during Archive",
+    async (path) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const fixture = await seedArchiveRace(db, false);
+        await pinConnectedRuntime(db, fixture.s);
+        const caller = taskOrchestrationRouter.createCaller(buildCtx(db, fixture.s));
+        const reopen = vi.fn(async () => {
+          await fixture.completeByPoll();
+          await reopenClosedTask(db, fixture.s);
+          return fixture.readWrites();
+        });
+        const realIngest = providerTerminal.ingestProviderTerminalEvent;
+        const realClose = terminalWriters.runGuardedTerminalCommand;
+        using ingest = vi.spyOn(providerTerminal, "ingestProviderTerminalEvent");
+        using close = vi.spyOn(terminalWriters, "runGuardedTerminalCommand");
+        if (path === "merge ingestion") {
+          mockForgeCalls({ getPullRequestStatus: vi.fn().mockResolvedValue(fixture.merged) });
+          ingest.mockImplementation(async (...args) => {
+            if (args[2]?.archiveTaskPin) await reopen();
+            return realIngest(...args);
+          });
+        } else {
+          mockForgeCalls({ getPullRequestStatus: vi.fn().mockResolvedValue(fixture.status) });
+          close.mockImplementation(async (...args) => {
+            if (args[1].commandId === fixture.request.commandId) await reopen();
+            return realClose(...args);
+          });
+        }
+        await expect(caller.updateStatus(fixture.request)).rejects.toMatchObject({
+          ...(path === "merge ingestion"
+            ? {
+                code: "PRECONDITION_FAILED",
+                message: "Could not verify the pull request in its original repository; retry",
+              }
+            : { code: "CONFLICT" }),
+        });
+        expect(reopen).toHaveBeenCalledTimes(1);
+        expect(await fixture.readWrites()).toEqual(await reopen.mock.results[0]?.value);
+        expect(await resolveTaskState(db, fixture.s.taskId)).toMatchObject({
+          phase: "execute",
+          outcome: null,
+          cycle: 2,
+        });
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it("refuses no-write Archive success after the member loses access", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const fixture = await seedArchiveRace(db, false);
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, fixture.s));
+      mockForgeCalls({ getPullRequestStatus: vi.fn().mockResolvedValue(fixture.status) });
+      const realClose = terminalWriters.runGuardedTerminalCommand;
+      const revoke = vi.fn(async () => {
+        await fixture.completeByPoll();
+        await db.delete(members).where(eq(members.userId, fixture.s.userId));
+        return fixture.readWrites();
+      });
+      const close = vi
+        .spyOn(terminalWriters, "runGuardedTerminalCommand")
+        .mockImplementation(async (...args) => {
+          if (args[1].commandId === fixture.request.commandId) await revoke();
+          return realClose(...args);
+        });
+      onTestFinished(() => {
+        close.mockRestore();
+      });
+      await expect(caller.updateStatus(fixture.request)).rejects.toMatchObject({
+        code: "CONFLICT",
+        message: "abandon is no longer offered: task changed since it was read",
+      });
+      expect(revoke).toHaveBeenCalledTimes(1);
+      expect(await fixture.readWrites()).toEqual(await revoke.mock.results[0]?.value);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it.each(["cancel", "failed archive", "lost close response", "retargeted known request"] as const)(
     "closes the task-owned open request after %s and preserves its terminal owner",
     async (mode) => {
@@ -1841,9 +2116,13 @@ describe("updateStatus on a merged pull request", () => {
 });
 
 /** Pin a connected runtime so a closed-success follow-up reopen can admit. */
-async function pinConnectedRuntime(db: TestDb, s: Awaited<ReturnType<typeof scaffoldTask>>) {
+async function pinConnectedRuntime(
+  db: TestDb,
+  s: Awaited<ReturnType<typeof scaffoldTask>>,
+  capabilities: string[] = [],
+) {
   const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
-  const authority = registerStubRuntimeSocket(runtimeId);
+  const authority = registerStubRuntimeSocket(runtimeId, capabilities);
   markRuntimeReady(runtimeId, authority.connectionId, authority.activeConnectionSeq);
   await db
     .update(runtimes)
@@ -1852,6 +2131,7 @@ async function pinConnectedRuntime(db: TestDb, s: Awaited<ReturnType<typeof scaf
       activeConnectionId: authority.connectionId,
       activeConnectionSeq: authority.activeConnectionSeq,
       connectionLeaseAt: new Date(),
+      capabilities,
       availableAdapters: [
         { id: "claude", name: "Claude", models: [{ efforts: [], id: "sonnet" }] },
       ],
