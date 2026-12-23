@@ -36,8 +36,9 @@ const validators = (globalRegistry.__runtimeDispatchValidators ??= new Map<
   (value: ReplicaValue) => void
 >());
 
-// Error classes differ per server bundle, so a caller recognises a refusal only
-// when its own bundle's policy raised it. The shared maps serve other kinds.
+// Error classes differ per server bundle, and in-process dispatch does not restore
+// prototypes. Preferring a bundle's own policies keeps refusals recognisable to its
+// callers; the shared maps serve kinds the bundle does not define.
 const localPolicies: typeof policies = new Map();
 const localValidators: typeof validators = new Map();
 
