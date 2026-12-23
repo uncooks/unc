@@ -2590,8 +2590,10 @@ describe("reopenCompletedTaskForAgent", () => {
 
       const tail = await drain(1);
       const longestKey = Math.max(...tail.map((row) => row.originKey.length));
-      // `projection:` plus a 447-character owner key, leaving room for a ten-digit cycle.
-      expect(longestKey + 9).toBeLessThanOrEqual(11 + 447);
+      // Widen this ULID task and one-digit cycle to a UUID and ten digits.
+      const widestKey = longestKey + (36 - s.taskId.length) + 9;
+      expect(widestKey).toBe("projection:".length + 417);
+      expect(widestKey).toBeLessThanOrEqual("projection:".length + 447);
       const pending = must(tail.at(-1), "tail cleanup");
       await settleAllBut(pending.id);
       expect(await runFollowup()).toEqual({ inputs: [], wakes: [] });
