@@ -1777,10 +1777,6 @@ fn present_heads(bare: &Path, timeout: Duration) -> Result<HashSet<String>, Stri
         .collect())
 }
 
-fn is_object_id(value: &str) -> bool {
-    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 /// A hold file's content, decoded lossily: a branch name that is not UTF-8
 /// is never a candidate, and a lossy name only holds more.
 fn read_hold_file(path: &Path) -> std::io::Result<String> {
@@ -1788,20 +1784,26 @@ fn read_hold_file(path: &Path) -> std::io::Result<String> {
 }
 
 /// Hold the branch a `HEAD` file names. A detached `HEAD` holds nothing; an
-/// absent or unreadable one, or one that is neither form, is an error.
+/// absent or unreadable one, or one that is neither form, is an error. Only
+/// ASCII whitespace delimits: a branch name can end in any other.
 fn hold_head(path: &Path, holds: &mut HashSet<String>) -> Result<(), String> {
     let head = read_hold_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let head = head.trim();
-    if let Some(target) = head.strip_prefix("ref:") {
-        if let Some(branch) = target.trim().strip_prefix("refs/heads/") {
-            holds.insert(branch.to_owned());
+    let head = head.trim_ascii();
+    let valid = match head.strip_prefix("ref:").map(str::trim_ascii_start) {
+        Some(target) => {
+            if let Some(branch) = target.strip_prefix("refs/heads/") {
+                holds.insert(branch.to_owned());
+            }
+            git2::Reference::is_valid_name(target)
         }
-        return Ok(());
+        // libgit2 opens SHA-1 stores only.
+        None => head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit()),
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(format!("{}: unrecognised HEAD", path.display()))
     }
-    if is_object_id(head) {
-        return Ok(());
-    }
-    Err(format!("{}: unrecognised HEAD", path.display()))
 }
 
 /// A state file that is absent when no operation is in progress.
@@ -1839,6 +1841,7 @@ fn checkout_is_gone(dir: &Path) -> bool {
     backlink.parent().is_some_and(absent)
 }
 
+/// What a caller does with a branch: check it out as it is, or move its ref.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum BranchUse {
     Attach,
@@ -1847,20 +1850,17 @@ pub(crate) enum BranchUse {
 
 /// A rebase or bisect can hold a branch even with a detached HEAD.
 /// A queued rebase update prevents a ref write, but not attachment.
-pub(crate) fn operation_branch_holds(
-    dir: &Path,
-    usage: BranchUse,
-) -> Result<HashSet<String>, String> {
+fn operation_branch_holds(dir: &Path, usage: BranchUse) -> Result<HashSet<String>, String> {
     let mut holds = HashSet::new();
     for state in ["rebase-merge/head-name", "rebase-apply/head-name"] {
         if let Some(name) = read_state_file(&dir.join(state))? {
-            if let Some(branch) = name.trim().strip_prefix("refs/heads/") {
+            if let Some(branch) = name.trim_ascii().strip_prefix("refs/heads/") {
                 holds.insert(branch.to_owned());
             }
         }
     }
     if let Some(start) = read_state_file(&dir.join("BISECT_START"))? {
-        let start = start.trim();
+        let start = start.trim_ascii();
         if !start.is_empty() {
             holds.insert(
                 start
@@ -1875,7 +1875,7 @@ pub(crate) fn operation_branch_holds(
             holds.extend(
                 updates
                     .lines()
-                    .filter_map(|line| line.trim().strip_prefix("refs/heads/"))
+                    .filter_map(|line| line.trim_ascii().strip_prefix("refs/heads/"))
                     .map(str::to_owned),
             );
         }
@@ -1883,35 +1883,189 @@ pub(crate) fn operation_branch_holds(
     Ok(holds)
 }
 
-/// Branches the bare `HEAD` and every worktree registration hold: a
-/// registration's `HEAD`, the branch a rebase or bisect will return to, and
-/// the branches a rebase updates. A stale registration (see
-/// [`checkout_is_gone`]) holds nothing. Anything unreadable is an error, so the caller leaves
-/// the clone alone.
+/// Whether `name` is the folder name of an agent's workdir: its id.
+fn is_agent_dir_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        name.parse::<i64>()
+            .is_ok_and(|id| id > 0 && id.to_string() == name)
+    })
+}
+
+/// The Git registration of one agent's workdir.
+struct AgentRegistration {
+    /// `<bare>/worktrees/<name>`.
+    dir: PathBuf,
+    checkout: PathBuf,
+    /// The workdir's own `.git` file names `dir`.
+    linked: bool,
+}
+
+/// The registrations of agent workdirs, `<repos>/worktrees/<bucket>/<agent id>`.
+///
+/// Only an agent's workdir can hold a branch. Agents also register worktrees of
+/// their own in the shared store: in `/tmp`, in a scratch folder, or next to the
+/// workdirs under another name. Those must never affect a start, a fetch or the
+/// branch pruning, so they are left out here, whatever state they are in.
+///
+/// Either link ties a registration to a workdir: the path it records, or the
+/// workdir's own `.git` file. A live workdir keeps working in Git when its
+/// registration has lost the path. Checkouts are never opened as repositories:
+/// that parses the store's whole config once per worktree.
+fn agent_registrations(bare: &Path) -> Result<Vec<AgentRegistration>, String> {
+    use std::os::unix::ffi::OsStrExt;
+    let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
+    let list = |path: &Path| match std::fs::read_dir(path) {
+        Ok(entries) => entries
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(|e| failed(path, e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(failed(path, e)),
+    };
+    // A symlink leads to a checkout that lives elsewhere. An absent path is a
+    // deleted checkout.
+    let is_symlink = |path: &Path| {
+        path.symlink_metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+    };
+    // The path a link file names, relative to the folder the file is in. A
+    // deleted target still has a name, so this never resolves it on disk.
+    let named = |folder: &Path, link: &[u8]| {
+        lexically_normalized(&folder.join(std::ffi::OsStr::from_bytes(link.trim_ascii_end())))
+    };
+
+    let bare = bare.canonicalize().map_err(|e| failed(bare, e))?;
+    let (Some(repos), Some(bucket)) = (
+        bare.parent(),
+        bare.file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".git"))
+            .filter(|bucket| !bucket.is_empty()),
+    ) else {
+        // Not a store, so no agent has a workdir on it.
+        return Ok(Vec::new());
+    };
+    let root = worktrees_root(repos);
+    let workdirs = root.canonicalize().unwrap_or(root).join(bucket);
+    if is_symlink(&workdirs) {
+        return Ok(Vec::new());
+    }
+
+    let mut links = HashMap::new();
+    for entry in list(&workdirs)? {
+        if !is_agent_dir_name(&entry.file_name()) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let checkout = entry.path();
+        if let Ok(link) = std::fs::read(checkout.join(".git")) {
+            if let Some(link) = link.strip_prefix(b"gitdir: ") {
+                links.insert(named(&checkout, link), checkout);
+            }
+        }
+    }
+    let recorded = |dir: &Path| {
+        let link = std::fs::read(dir.join("gitdir")).ok()?;
+        let link = named(dir, &link);
+        let checkout = link.parent()?;
+        (link.file_name()? == ".git"
+            && checkout.parent()? == workdirs
+            && is_agent_dir_name(checkout.file_name()?)
+            && !is_symlink(checkout))
+        .then(|| checkout.to_path_buf())
+    };
+    Ok(list(&bare.join("worktrees"))?
+        .into_iter()
+        .filter_map(|entry| {
+            let dir = entry.path();
+            let link = links.get(&dir);
+            Some(AgentRegistration {
+                checkout: recorded(&dir).or_else(|| link.cloned())?,
+                linked: link.is_some(),
+                dir,
+            })
+        })
+        .collect())
+}
+
+/// `path` without `.` and `..`, resolved by name only.
+fn lexically_normalized(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Branches a registration holds: its `HEAD`, the branch a rebase or bisect
+/// will return to and, against a ref write, the branches a rebase updates.
+fn registration_branch_holds(dir: &Path, usage: BranchUse) -> Result<HashSet<String>, String> {
+    let mut holds = operation_branch_holds(dir, usage)?;
+    hold_head(&dir.join("HEAD"), &mut holds)?;
+    Ok(holds)
+}
+
+/// `path` as registrations name it: under the real path of its folder. The
+/// last part stays, since the path may not exist yet.
+fn registered_name(path: &Path) -> PathBuf {
+    match (path.parent().map(Path::canonicalize), path.file_name()) {
+        (Some(Ok(parent)), Some(name)) => parent.join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Whether `path` is already registered as an agent's workdir.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_registered_workdir(bare: &Path, path: &Path) -> Result<bool, String> {
+    let path = registered_name(path);
+    Ok(agent_registrations(bare)?
+        .iter()
+        .any(|registration| registration.checkout == path))
+}
+
+/// The agent workdir, other than `own`, that holds `branch` against `usage`.
+pub(crate) fn branch_holder(
+    bare: &Path,
+    own: Option<&Path>,
+    branch: &str,
+    usage: BranchUse,
+) -> Result<Option<PathBuf>, String> {
+    let own = own.map(registered_name);
+    for AgentRegistration { dir, checkout, .. } in agent_registrations(bare)? {
+        // Without a `HEAD` it is a `git worktree add` that never finished.
+        let unfinished = matches!(
+            dir.join("HEAD").symlink_metadata(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
+        if unfinished || own.as_ref() == Some(&checkout) {
+            continue;
+        }
+        let holds = registration_branch_holds(&dir, usage)
+            .map_err(|e| format!("cannot inspect {}: {e}", checkout.display()))?;
+        if holds.contains(branch) {
+            return Ok(Some(checkout));
+        }
+    }
+    Ok(None)
+}
+
+/// Branches the bare `HEAD` and every agent workdir hold against a ref write.
+/// A stale registration (see [`checkout_is_gone`]) holds nothing. Anything
+/// unreadable is an error, so the caller leaves the clone alone.
 fn read_branch_holds(bare: &Path, budget: &PruneBudget) -> Result<HashSet<String>, String> {
     budget.check().map_err(|e| e.to_string())?;
     let mut holds = HashSet::new();
     hold_head(&bare.join("HEAD"), &mut holds)?;
-    let registrations = match std::fs::read_dir(bare.join("worktrees")) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(holds),
-        Err(e) => return Err(format!("worktree registrations: {e}")),
-    };
-    for entry in registrations {
+    for AgentRegistration { dir, linked, .. } in agent_registrations(bare)? {
         budget.check().map_err(|e| e.to_string())?;
-        let dir = entry
-            .map_err(|e| format!("worktree registrations: {e}"))?
-            .path();
-        match std::fs::metadata(&dir) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => continue,
-            Err(e) => return Err(format!("{}: {e}", dir.display())),
-        }
-        if checkout_is_gone(&dir) {
+        if !linked && checkout_is_gone(&dir) {
             continue;
         }
-        hold_head(&dir.join("HEAD"), &mut holds)?;
-        holds.extend(operation_branch_holds(&dir, BranchUse::Write)?);
+        holds.extend(registration_branch_holds(&dir, BranchUse::Write)?);
     }
     Ok(holds)
 }
@@ -1930,7 +2084,11 @@ fn default_tracking_oid(bare: &Path, refs: &[ListedRef]) -> Result<String, Prune
         }
         Err(e) => return Err(rule(&e.to_string())),
     };
-    let Some(target) = head.trim().strip_prefix("ref:").map(str::trim) else {
+    let Some(target) = head
+        .trim_ascii()
+        .strip_prefix("ref:")
+        .map(str::trim_ascii_start)
+    else {
         return Err(rule("refs/remotes/origin/HEAD is not a symbolic ref"));
     };
     if !target
@@ -3177,8 +3335,9 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let repo = PruneRepo::init(&dir.path().join("repo.git"));
             repo.branch("done", &repo.base);
-            let wt = repo.bare.join("worktrees/agent");
-            std::fs::create_dir_all(&wt).unwrap();
+            let wt = repo.registration("7");
+            // The same damage to a worktree that is not an agent's workdir.
+            damage(&repo.registration("feature"));
             if label != "absent HEAD" && label != "unreadable HEAD" {
                 std::fs::write(wt.join("HEAD"), format!("{}\n", repo.tip)).unwrap();
             }
@@ -3187,7 +3346,7 @@ mod tests {
             let result = prune(&repo, &[]);
 
             assert!(
-                matches!(&result, Err(PruneSkip::Rule(reason)) if reason.contains("worktrees/agent")),
+                matches!(&result, Err(PruneSkip::Rule(reason)) if reason.contains("worktrees/7")),
                 "{label}: {result:?}"
             );
             assert!(repo.has_branch("done"), "{label}");
@@ -3382,12 +3541,11 @@ mod tests {
         for name in held.iter().chain(&["done"]) {
             repo.branch(name, &repo.base);
         }
-        let checkout = dir.path().join("checkout");
+        let checkout = repo.workdir("1");
         repo.git(&["worktree", "add", checkout.to_str().unwrap(), "checked-out"]);
-        assert!(repo.bare.join("worktrees/checkout/HEAD").is_file());
+        assert!(repo.bare.join("worktrees/1/HEAD").is_file());
         let registration = |name: &str, head: &str, files: &[(&str, String)]| {
-            let wt = repo.bare.join("worktrees").join(name);
-            std::fs::create_dir_all(&wt).unwrap();
+            let wt = repo.registration(name);
             std::fs::write(wt.join("HEAD"), head).unwrap();
             for (path, content) in files {
                 std::fs::create_dir_all(wt.join(path).parent().unwrap()).unwrap();
@@ -3396,7 +3554,7 @@ mod tests {
         };
         let detached = format!("{}\n", repo.tip);
         registration(
-            "rebase",
+            "2",
             &detached,
             &[
                 ("rebase-merge/head-name", "refs/heads/rebasing\n".into()),
@@ -3407,15 +3565,11 @@ mod tests {
             ],
         );
         registration(
-            "am",
+            "3",
             &detached,
             &[("rebase-apply/head-name", "refs/heads/applying\n".into())],
         );
-        registration(
-            "bisect",
-            &detached,
-            &[("BISECT_START", "bisecting\n".into())],
-        );
+        registration("4", &detached, &[("BISECT_START", "bisecting\n".into())]);
         repo.git(&["symbolic-ref", "refs/heads/alias", "refs/heads/target"]);
 
         assert_eq!(prune(&repo, &[]).unwrap(), deleted(1));
@@ -3459,33 +3613,103 @@ mod tests {
     fn only_a_registration_whose_checkout_is_provably_gone_stops_holding() {
         let dir = tempfile::tempdir().unwrap();
         let repo = PruneRepo::init(&dir.path().join("repo.git"));
-        let checkout = |name: &str| dir.path().join(format!("checkout-{name}"));
-        let names = ["orphaned", "locked", "live", "no-backlink", "bad-backlink"];
-        for name in names {
+        let registration = |id: &str| repo.bare.join("worktrees").join(id);
+        let agents = [
+            ("1", "orphaned"),
+            ("2", "locked"),
+            ("3", "live"),
+            ("4", "no-backlink"),
+            ("5", "bad-backlink"),
+            ("6", "relative-orphan"),
+        ];
+        for (id, name) in agents {
             repo.branch(name, &repo.base);
-            repo.git(&["worktree", "add", checkout(name).to_str().unwrap(), name]);
+            repo.git(&["worktree", "add", repo.workdir(id).to_str().unwrap(), name]);
         }
-        repo.git(&["worktree", "lock", checkout("locked").to_str().unwrap()]);
+        repo.git(&["worktree", "lock", repo.workdir("2").to_str().unwrap()]);
         // An orphan's removal unlinks the checkout and leaves its registration.
-        for name in ["orphaned", "locked", "no-backlink"] {
-            std::fs::remove_dir_all(checkout(name)).unwrap();
+        for id in ["1", "2", "6"] {
+            std::fs::remove_dir_all(repo.workdir(id)).unwrap();
         }
-        let registration = |name: &str| repo.bare.join(format!("worktrees/checkout-{name}"));
-        std::fs::remove_file(registration("no-backlink").join("gitdir")).unwrap();
-        // A live checkout whose backlink is malformed keeps its branch and its
-        // metadata.
-        std::fs::write(registration("bad-backlink").join("gitdir"), "").unwrap();
+        // A live workdir whose backlink is missing or malformed keeps its branch
+        // and its metadata.
+        std::fs::remove_file(registration("4").join("gitdir")).unwrap();
+        std::fs::write(registration("5").join("gitdir"), "").unwrap();
+        // Only an absolute backlink proves that the checkout is gone.
+        std::fs::write(
+            registration("6").join("gitdir"),
+            "../../../worktrees/repo/6/.git\n",
+        )
+        .unwrap();
 
         assert_eq!(prune(&repo, &[]).unwrap(), deleted(1));
 
         assert!(!repo.has_branch("orphaned"));
-        for name in &names[1..] {
+        for (_, name) in &agents[1..] {
             assert!(repo.has_branch(name), "{name} must survive");
         }
-        for name in names {
-            assert!(registration(name).join("HEAD").is_file(), "{name}");
+        for (id, name) in agents {
+            assert!(registration(id).join("HEAD").is_file(), "{name}");
         }
-        assert!(registration("bad-backlink").join("index").is_file());
+        assert!(registration("5").join("index").is_file());
+    }
+
+    #[test]
+    fn only_agent_workdirs_hold_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = PruneRepo::init(&dir.path().join("repo.git"));
+        let elsewhere = dir.path().join("elsewhere");
+        let others = [
+            ("outside", elsewhere.join("7")),
+            ("in-the-store", repo.bare.join("8")),
+            ("other-bucket", dir.path().join("worktrees/other/9")),
+            ("beside-the-workdirs", repo.workdir("feature")),
+            ("padded-id", repo.workdir("010")),
+            ("zero", repo.workdir("0")),
+        ];
+        for (name, path) in &others {
+            repo.branch(name, &repo.base);
+            repo.git(&["worktree", "add", path.to_str().unwrap(), name]);
+        }
+        // A symlink named like an agent's workdir leads to one of them.
+        std::os::unix::fs::symlink(&elsewhere.join("7"), repo.workdir("11")).unwrap();
+        // Untied to any workdir: no backlink, and none names it.
+        repo.branch("untied", &repo.base);
+        let untied = repo.bare.join("worktrees/12");
+        std::fs::create_dir_all(&untied).unwrap();
+        std::fs::write(untied.join("HEAD"), "ref: refs/heads/untied\n").unwrap();
+        std::fs::create_dir_all(repo.bare.join("worktrees/no-head")).unwrap();
+        repo.branch("agent", &repo.base);
+        repo.git(&[
+            "worktree",
+            "add",
+            repo.workdir("1").to_str().unwrap(),
+            "agent",
+        ]);
+
+        assert_eq!(prune(&repo, &[]).unwrap(), deleted(7));
+
+        assert!(repo.has_branch("agent"));
+        for (name, path) in &others {
+            assert!(!repo.has_branch(name), "{name}");
+            assert!(path.join(".git").is_file(), "{name}");
+        }
+
+        // The whole bucket folder leads elsewhere.
+        let dir = tempfile::tempdir().unwrap();
+        let repo = PruneRepo::init(&dir.path().join("repo.git"));
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(dir.path().join("worktrees")).unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join("worktrees/repo")).unwrap();
+        repo.branch("done", &repo.base);
+        repo.git(&[
+            "worktree",
+            "add",
+            repo.workdir("1").to_str().unwrap(),
+            "done",
+        ]);
+        assert_eq!(prune(&repo, &[]).unwrap(), deleted(1));
     }
 
     #[test]
@@ -3762,6 +3986,27 @@ pub(crate) mod prune_fixture {
 
         pub(crate) fn branch(&self, name: &str, oid: &str) {
             self.git(&["update-ref", &format!("refs/heads/{name}"), oid]);
+        }
+
+        /// Where agent `id`'s workdir on this store goes.
+        pub(crate) fn workdir(&self, id: &str) -> PathBuf {
+            super::worktrees_root(self.bare.parent().unwrap())
+                .join(self.bare.file_stem().unwrap())
+                .join(id)
+        }
+
+        /// A workdir folder and its registration, each naming the other.
+        /// Returns the registration, which has no `HEAD` yet.
+        pub(crate) fn registration(&self, id: &str) -> PathBuf {
+            let (dir, link) = (
+                self.bare.join("worktrees").join(id),
+                self.workdir(id).join(".git"),
+            );
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::fs::write(&link, format!("gitdir: {}\n", dir.display())).unwrap();
+            std::fs::write(dir.join("gitdir"), format!("{}\n", link.display())).unwrap();
+            dir
         }
 
         /// Whether `name` exists, symbolic or direct, loose or packed.

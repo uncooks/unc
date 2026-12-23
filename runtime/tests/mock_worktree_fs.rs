@@ -1036,7 +1036,7 @@ async fn remote_head_checkout_reuses_dirty_tree_and_preserve_ignores_remote_move
     let url = origin.path().to_str().unwrap();
     let engine = durable_engine(repos.path()).await;
     let mut signals = engine.subscribe_signals();
-    let id = AgentId::new("remote-initial");
+    let id = AgentId::new("75");
     let outcome = spawn_outcome(
         &engine,
         &mut signals,
@@ -1177,7 +1177,7 @@ async fn remote_head_modes_refuse_branch_in_use_without_eviction() {
     let url = origin.path().to_str().unwrap();
     let engine = durable_engine(repos.path()).await;
     let mut signals = engine.subscribe_signals();
-    let owner = AgentId::new("remote-owner");
+    let owner = AgentId::new("71");
     let outcome = spawn_outcome(
         &engine,
         &mut signals,
@@ -1191,9 +1191,9 @@ async fn remote_head_modes_refuse_branch_in_use_without_eviction() {
     let wt = checkout_path(&outcome);
     fs::write(wt.join("retained.txt"), "another agent's work").unwrap();
     for (name, expected, adopt, preserve) in [
-        ("remote-other-first", Some(initial.as_str()), None, false),
-        ("remote-other-adopt", None, Some(initial.as_str()), false),
-        ("remote-other-preserve", None, None, true),
+        ("72", Some(initial.as_str()), None, false),
+        ("73", None, Some(initial.as_str()), false),
+        ("74", None, None, true),
     ] {
         let outcome = spawn_outcome(
             &engine,
@@ -1227,7 +1227,7 @@ async fn remote_head_adopt_refuses_dirty_and_unpushed_then_adopts_reachable_head
     let url = origin.path().to_str().unwrap();
     let engine = durable_engine(repos.path()).await;
     let mut signals = engine.subscribe_signals();
-    let id = AgentId::new("remote-adopt");
+    let id = AgentId::new("76");
     let outcome = spawn_outcome(
         &engine,
         &mut signals,
@@ -1339,7 +1339,7 @@ async fn remote_head_adopt_uses_prefetch_local_evidence_for_idle_default_branch(
     let url = origin.path().to_str().unwrap();
     let engine = durable_engine(repos.path()).await;
     let mut signals = engine.subscribe_signals();
-    let id = AgentId::new("remote-default");
+    let id = AgentId::new("77");
     let outcome = spawn_outcome(
         &engine,
         &mut signals,
@@ -2462,51 +2462,42 @@ async fn hand_made_worktrees_do_not_block_a_task_start() {
     let f = hand_made_worktrees();
     let engine = durable_engine(f.repos.path()).await;
     let mut signals = engine.subscribe_signals();
-    let id = AgentId::new("41");
-    let mut command = branch_spawn_command(&id, &f.url, "task/new", false, false, None);
-    let Command::SpawnAgent { spawn, .. } = &mut command else {
-        unreachable!()
-    };
-    spawn.execution_generation = Some(1);
-    spawn.spawn_incarnation_id = Some(uuid::Uuid::new_v4());
-    let path = checkout_path(&spawn_outcome(&engine, &mut signals, command).await);
-    assert_eq!(path, repo::worktree_dir_for(f.repos.path(), &f.url, &id.0));
-    assert_eq!(git_output(&path, &["branch", "--show-current"]), "task/new");
-    assert_eq!(
-        git_output(&f.scratch, &["branch", "--show-current"]),
-        "hand/scratch"
-    );
-    let listed = git_output(&f.bare, &["worktree", "list", "--porcelain"]);
-    // The bare repository, three hand-made worktrees and the new one.
-    assert_eq!(listed.matches("worktree ").count(), 5, "{listed}");
-    engine.stop_all_agents().await;
-}
-
-#[tokio::test]
-async fn a_new_branch_start_is_refused_while_another_worktree_has_the_branch() {
-    use unc_runtime::repo;
-    let f = hand_made_worktrees();
-    let engine = durable_engine(f.repos.path()).await;
-    let mut signals = engine.subscribe_signals();
-    let id = AgentId::new("41");
-    let mut command = branch_spawn_command(&id, &f.url, "hand/scratch", false, false, None);
-    let Command::SpawnAgent { spawn, .. } = &mut command else {
-        unreachable!()
-    };
-    spawn.execution_generation = Some(1);
-    spawn.spawn_incarnation_id = Some(uuid::Uuid::new_v4());
     let head = git_head(&f.scratch);
+    let start = |id: &AgentId, branch: &str| {
+        let mut command = branch_spawn_command(id, &f.url, branch, false, false, None);
+        let Command::SpawnAgent { spawn, .. } = &mut command else {
+            unreachable!()
+        };
+        spawn.execution_generation = Some(1);
+        spawn.spawn_incarnation_id = Some(uuid::Uuid::new_v4());
+        command
+    };
+    // The second branch is checked out in one of them.
+    for (id, branch) in [("41", "task/new"), ("42", "hand/scratch")] {
+        let command = start(&AgentId::new(id), branch);
+        let path = checkout_path(&spawn_outcome(&engine, &mut signals, command).await);
+        assert_eq!(path, repo::worktree_dir_for(f.repos.path(), &f.url, id));
+        assert_eq!(git_output(&path, &["branch", "--show-current"]), branch);
+        assert_eq!(git_head(&f.scratch), head);
+        assert_eq!(
+            git_output(&f.scratch, &["branch", "--show-current"]),
+            "hand/scratch"
+        );
+    }
+    let listed = git_output(&f.bare, &["worktree", "list", "--porcelain"]);
+    // The bare repository, three hand-made worktrees and the two new ones.
+    assert_eq!(listed.matches("worktree ").count(), 6, "{listed}");
+
+    // Another agent's workdir does hold its branch.
+    let command = start(&AgentId::new("43"), "hand/scratch");
     let Signal::SpawnFailed { error, .. } = spawn_outcome(&engine, &mut signals, command).await
     else {
         panic!("a branch in use must not be taken over");
     };
-    assert!(error.contains("hand/scratch"), "{error}");
-    assert!(!repo::worktree_dir_for(f.repos.path(), &f.url, &id.0).exists());
-    assert_eq!(git_head(&f.scratch), head);
-    assert_eq!(
-        git_output(&f.scratch, &["branch", "--show-current"]),
-        "hand/scratch"
-    );
+    let holder = repo::worktree_dir_for(f.repos.path(), &f.url, "42");
+    assert!(error.contains(holder.to_str().unwrap()), "{error}");
+    assert!(!repo::worktree_dir_for(f.repos.path(), &f.url, "43").exists());
+    engine.stop_all_agents().await;
 }
 
 #[tokio::test]
