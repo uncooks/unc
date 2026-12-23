@@ -25,6 +25,12 @@ import { channelLogicalKey } from "@/server/integrations/routing/channel-identit
 import { deriveExecutionPolicy } from "@/lib/task-policy";
 
 import * as remoteConnection from "@/server/git/remote-connection";
+import * as remoteSettingsLock from "@/server/git/remote-settings-lock";
+import * as providerDispatch from "@/server/git/provider";
+import * as accountDeletion from "@/server/db/account-deletion-authority";
+import { describeDbError } from "@/server/db/error";
+import { SHARED_CONTENTION_RETRY } from "@/server/db/retry";
+import { useFakeContentionClock } from "../helpers/contention-clock";
 import {
   projectRepositoryMetadata,
   defaultRepositoryConnections,
@@ -1063,6 +1069,390 @@ describePostgres("project remote storage", () => {
       await server.close();
       setTestDb(null);
     }
+  });
+
+  async function withHookSetupSocket(
+    provider: "github" | "gitlab",
+    loseAck: boolean,
+    run: (fixture: {
+      input: RemoteRef & { version: string };
+      api: ReturnType<typeof remoteSettingsCaller>;
+      integrationId: string;
+      runtimeId: string;
+      frames: string[];
+    }) => Promise<void>,
+  ) {
+    vi.stubEnv("UNC_PUBLIC_URL", "https://control.test");
+    const { db } = first;
+    const origin = provider === "github" ? "https://github.com" : "https://gitlab.example";
+    const repo = repositoryCoordinates(origin + "/team/hooks");
+    const forgeRepoId = "42";
+    const remote = await db.transaction((tx) =>
+      insertProjectRemote(tx, {
+        ...owner,
+        ...repo,
+        forgeRepoId,
+        defaultBranch: "main",
+        state: "attached",
+      }),
+    );
+    const pat = unverifiedPat(owner.accountId);
+    const config = { ...pat.config, provider, origin };
+    await db.insert(accountIntegrations).values({ ...pat, accessMode: "all_projects", config });
+    await putSealedSecret(db, {
+      accountId: owner.accountId,
+      scope: "account",
+      scopeId: pat.id,
+      name: SECRET_NAMES.gitPatToken,
+      ...(await sealTestSecret(db, owner.accountId, "hook-test-token", gitTokenBinding(origin))),
+    });
+    const [slot] = await db
+      .select({ id: secrets.id, updatedAt: patSecretTimestamp() })
+      .from(secrets)
+      .where(eq(secrets.scopeId, pat.id));
+    await db
+      .update(accountIntegrations)
+      .set({
+        config: { ...config, verifiedSecret: must(slot, "PAT slot") },
+        coverage: [
+          {
+            forgeRepoId,
+            repoUrl: repo.repoUrl,
+            repoUrlKey: repo.repoUrlKey,
+            verifiedAt: new Date().toISOString(),
+          },
+        ],
+      })
+      .where(eq(accountIntegrations.id, pat.id));
+    const api = remoteSettingsCaller(first, await seedRemoteAdmin());
+    const input = { ...owner, remoteId: remote.id, version: (await api.get(owner)).version };
+    const runtime = await env.session("hook socket");
+    const { runtimeId, apiKey } = await createTestRuntime(db, owner);
+    setTestDb(runtime.db);
+    const server = await startRuntimeWsTestServer();
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/runtime`);
+      await new Promise<void>((resolve, reject) => {
+        ws.once("open", resolve);
+        ws.once("error", reject);
+      });
+      ws.send(
+        JSON.stringify(
+          signalEnvelope({
+            type: "Handshake",
+            store: { encrypted: false, tokenKid: null },
+            connectionId: crypto.randomUUID(),
+            runtimeId,
+            apiKey,
+            version: "test",
+            availableAdapters: [],
+            capabilities: [REPOSITORY_BOUND_HOOKS_CAPABILITY],
+          }),
+        ),
+      );
+      await ws.waitForAdmission();
+      const session = must(authorityForRuntime(runtimeId), "hook socket");
+      markRuntimeReady(runtimeId, session.connectionId, session.activeConnectionSeq);
+      const frames: string[] = [];
+      ws.on("message", (raw) => {
+        const bytes = Buffer.isBuffer(raw)
+          ? raw
+          : Array.isArray(raw)
+            ? Buffer.concat(raw)
+            : Buffer.from(raw);
+        const frame = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(bytes.toString()));
+        if (!frame.success || frame.data.command.type !== "ProviderOp") return;
+        const { op } = frame.data.command;
+        frames.push(
+          op.type === "updateWebhookEvents" ? (op.disabled ? "disable" : "enable") : op.type,
+        );
+        if (loseAck) {
+          ws.terminate();
+          return;
+        }
+        ws.send(
+          JSON.stringify({
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId: frame.data.commandId,
+            accepted: true,
+            result: {
+              ok: true,
+              value:
+                op.type === "registerWebhook"
+                  ? {
+                      id: "17",
+                      ...(provider === "gitlab" ? { signed: true, pendingActivation: true } : {}),
+                    }
+                  : null,
+            },
+          }),
+        );
+      });
+      await run({ api, input, integrationId: pat.id, runtimeId, frames });
+    } finally {
+      await server.close();
+      setTestDb(null);
+    }
+  }
+
+  const hookSetupBusy = {
+    settings: 1,
+    "attempt reservation": 2,
+    "command preparation": 4,
+    "command reservation": 5,
+    permissions: 0,
+    checkpoint: 0,
+    install: 0,
+  } as const;
+  type HookSetupBusy = keyof typeof hookSetupBusy;
+  const contentionCases = (Object.keys(hookSetupBusy) as HookSetupBusy[]).flatMap((point) => [
+    { point, exhaust: false },
+    { point, exhaust: true },
+  ]);
+  it.each<{ point: HookSetupBusy | "consume" | "send" | "unsent create"; exhaust: boolean }>([
+    ...contentionCases,
+    { point: "consume", exhaust: false },
+    { point: "consume", exhaust: true },
+    { point: "send", exhaust: false },
+    { point: "send", exhaust: true },
+    { point: "unsent create", exhaust: true },
+  ])(
+    "handles webhook registration lock at $point (exhaust: $exhaust)",
+    async ({ point, exhaust }) => {
+      const provider = point === "unsent create" ? "github" : "gitlab";
+      await withHookSetupSocket(
+        provider,
+        false,
+        async ({ input, api, runtimeId, integrationId, frames }) => {
+          const lockHolder = await env.session("hook contention holder");
+          const clock = useFakeContentionClock();
+          const advance = must(clock.sleep.getMockImplementation(), "fake sleep");
+          const refusal: { from?: string; code?: string } = {};
+          let held = false;
+          let injected = false;
+          let preparing = 0;
+          let runtimeChecks = 0;
+          interface Lease {
+            started: string;
+            until: string;
+          }
+          const readLease = async () =>
+            (
+              await env.readCommitted<Lease>(
+                `select provider_dispatch_started_at::text as started, provider_dispatch_lease_until::text as until
+             from project_webhook_registrations where remote_id=$1`,
+                [input.remoteId],
+              )
+            )[0];
+          let leaseAtRefusal: Lease | undefined;
+          async function releaseHolder() {
+            if (!held) return;
+            await lockHolder.query("rollback");
+            held = false;
+          }
+          async function refuse<T>(from: string, sql: string, id: string, real: () => Promise<T>) {
+            injected = true;
+            await lockHolder.query("begin");
+            held = true;
+            await lockHolder.query(sql, [id]);
+            try {
+              return await real();
+            } catch (error) {
+              refusal.from = from;
+              refusal.code = describeDbError(error)?.code;
+              throw error;
+            }
+          }
+          clock.sleep.mockImplementation(async (ms) => {
+            await advance(ms);
+            if (held && (!exhaust || clock.elapsed() === SHARED_CONTENTION_RETRY.budgetMs)) {
+              await releaseHolder();
+            }
+          });
+          const lockAccount = accountDeletion.lockAccountDeletionAuthority;
+          const account = vi
+            .spyOn(accountDeletion, "lockAccountDeletionAuthority")
+            .mockImplementation(async (...args) => {
+              // If the permission refusal escapes rather than retrying, let
+              // compensation finish so the test fails on the registration result.
+              if (point === "permissions" && refusal.from === "checkHookActor" && !args[2])
+                await releaseHolder();
+              return lockAccount(...args);
+            });
+          const cover = remoteConnection.lockRemoteCoverage;
+          const coverage = vi
+            .spyOn(remoteConnection, "lockRemoteCoverage")
+            .mockImplementation((...args) => {
+              if (injected || args[2]?.sessionGate) return cover(...args);
+              // Settings, two coverage checks in reserve, then prepare and reserve the CREATE command.
+              if (!frames.length) preparing += 1;
+              if (
+                (point === "checkpoint" && frames.length === 2) ||
+                (point === "install" && frames.length === 3) ||
+                (!frames.length &&
+                  point in hookSetupBusy &&
+                  preparing === hookSetupBusy[point as HookSetupBusy])
+              ) {
+                return refuse(
+                  "coverage",
+                  "select id from account_integrations where id=$1 for update",
+                  integrationId,
+                  () => cover(...args),
+                );
+              }
+              return cover(...args);
+            });
+          const checkActor = remoteSettingsLock.checkHookActor;
+          const actor = vi
+            .spyOn(remoteSettingsLock, "checkHookActor")
+            .mockImplementation((...args) =>
+              point === "permissions" && !injected && frames.length === 2 && args[3]
+                ? refuse(
+                    "checkHookActor",
+                    "select id from projects where id=$1 for update",
+                    input.projectId,
+                    () => checkActor(...args),
+                  )
+                : checkActor(...args),
+            );
+          const assertRuntime = providerDispatch.assertProviderRuntime;
+          const runtime = vi
+            .spyOn(providerDispatch, "assertProviderRuntime")
+            .mockImplementation(async (...args) => {
+              if ((point === "unsent create" && !frames.length) || frames.length === 2) {
+                runtimeChecks += 1;
+                if (
+                  !injected &&
+                  (((point === "consume" || point === "unsent create") && runtimeChecks === 1) ||
+                    (point === "send" && runtimeChecks === 2))
+                ) {
+                  leaseAtRefusal = await readLease();
+                  return refuse(
+                    "assertProviderRuntime",
+                    "select id from runtimes where id=$1 for update",
+                    runtimeId,
+                    () => assertRuntime(...args),
+                  );
+                }
+              }
+              return assertRuntime(...args);
+            });
+
+          try {
+            const result = api.registerHook(input);
+            if (exhaust) {
+              const settings = point === "settings";
+              await expect(result).rejects.toMatchObject({
+                code: settings ? "CONFLICT" : "PRECONDITION_FAILED",
+                message: settings
+                  ? "busy, try again"
+                  : "Hook setup could not finish. Refresh repository settings.",
+              });
+              expect(clock.elapsed()).toBe(SHARED_CONTENTION_RETRY.budgetMs);
+            } else {
+              await expect(result).resolves.toEqual({ outcome: "registered" });
+              expect(clock.sleep).toHaveBeenCalledOnce();
+            }
+            expect(refusal).toEqual({
+              code: "55P03",
+              from:
+                point === "permissions"
+                  ? "checkHookActor"
+                  : point === "consume" || point === "send" || point === "unsent create"
+                    ? "assertProviderRuntime"
+                    : "coverage",
+            });
+
+            const installed = () =>
+              env.readCommitted(
+                "select webhook_id, webhook_events_version, webhook_installed_generation from project_git_remotes where id=$1",
+                [input.remoteId],
+              );
+            const cleanups = () =>
+              env.readCommitted("select hook_id from project_hook_cleanups where remote_id=$1", [
+                input.remoteId,
+              ]);
+            if (exhaust) {
+              const sent =
+                point === "checkpoint" ||
+                point === "permissions" ||
+                point === "consume" ||
+                point === "send" ||
+                point === "install"
+                  ? ["registerWebhook", "disable", ...(point === "install" ? ["enable"] : [])]
+                  : [];
+              expect(frames).toEqual(sent);
+              expect(await installed()).toEqual([expect.objectContaining({ webhook_id: null })]);
+              expect(await cleanups()).toEqual(sent.length ? [{ hook_id: "17" }] : []);
+              if (point !== "unsent create") return;
+              expect(
+                await env.readCommitted(
+                  "select state, webhook_id from project_webhook_registrations where remote_id=$1",
+                  [input.remoteId],
+                ),
+              ).toEqual([{ state: "retired", webhook_id: null }]);
+              await expect(
+                api.registerHook({ ...input, version: (await api.get(owner)).version }),
+              ).resolves.toEqual({ outcome: "registered" });
+            }
+            expect(frames).toEqual(
+              provider === "github"
+                ? ["registerWebhook"]
+                : ["registerWebhook", "disable", "enable"],
+            );
+            const rows = await installed();
+            expect(rows).toHaveLength(1);
+            expect(rows[0]).toMatchObject({
+              webhook_id: "17",
+              webhook_events_version: WEBHOOK_EVENTS_VERSION,
+            });
+            expect(rows[0]?.webhook_installed_generation).toEqual(expect.any(String));
+            expect(await cleanups()).toEqual([]);
+            if (point === "consume" || point === "send") {
+              expect(runtimeChecks).toBe(3);
+              const before = must(leaseAtRefusal, "lease at runtime refusal");
+              const settled = must(await readLease(), "settled lease");
+              expect(settled.until).toBe(before.until);
+              if (point === "send") expect(settled.started).toBe(before.started);
+              else expect(settled.started).not.toBe(before.started);
+            }
+          } finally {
+            await releaseHolder();
+            clock.restore();
+            runtime.mockRestore();
+            actor.mockRestore();
+            coverage.mockRestore();
+            account.mockRestore();
+          }
+        },
+      );
+    },
+  );
+
+  it("does not resend webhook registration when the socket loses its acknowledgment", async () => {
+    await withHookSetupSocket("github", true, async ({ input, api, frames }) => {
+      const clock = useFakeContentionClock();
+      try {
+        await expect(api.registerHook(input)).resolves.toEqual({ outcome: "failed" });
+        expect(await api.hookStatus({ ...owner, remoteId: input.remoteId })).toMatchObject({
+          registrationFailed: true,
+          canRegister: false,
+          isSet: false,
+        });
+        expect(
+          await env.readCommitted(
+            "select state, webhook_id from project_webhook_registrations where remote_id=$1",
+            [input.remoteId],
+          ),
+        ).toEqual([{ state: "unknown", webhook_id: null }]);
+        await expect(api.registerHook(input)).resolves.toEqual({ outcome: "failed" });
+        expect(frames).toEqual(["registerWebhook"]);
+        expect(clock.sleep).not.toHaveBeenCalled();
+      } finally {
+        clock.restore();
+      }
+    });
   });
 
   it.each([

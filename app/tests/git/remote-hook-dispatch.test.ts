@@ -1,7 +1,10 @@
 import { and, eq, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import { gitTokenBinding } from "@/lib/sealed-secret";
+import { encryptAppSecret } from "@/server/app-secrets";
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
+import { RowLockBusyError } from "@/server/db/row-lock-busy";
+import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import {
   accountIntegrations,
   hardDeletionRequests,
@@ -16,6 +19,7 @@ import {
 } from "@/server/db/schema";
 import { patSecretTimestamp } from "@/server/git/pat-storage";
 import { remoteHookDispatch } from "@/server/git/remote-hook-dispatch";
+import * as providerDispatch from "@/server/git/provider";
 import { createRemoteHookCleanup } from "@/server/git/remote-hook-cleanup";
 import { remoteHookDelivery } from "@/server/git/remote-hook-delivery";
 import * as hookFailure from "@/server/git/remote-hook-failure";
@@ -23,6 +27,7 @@ import { createRemoteHookCleanupJob } from "@/server/git/remote-hook-jobs";
 import { remoteHasAppDelivery } from "@/server/git/remote-connection";
 import type {
   RemoteHookCleanupFence,
+  RemoteHookOperation,
   RemoteHookRegistrationFence,
 } from "@/server/git/remote-hook-contracts";
 import { insertProjectRemote } from "@/server/git/project-remotes";
@@ -49,6 +54,7 @@ import { socketOwnerTestReplicas } from "../helpers/replica";
 import { newWireCommandId } from "@/server/runtime/command-id";
 import { socketCheckpoint, startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
 import { seedAccount, sealTestSecret, unverifiedPat } from "../helpers/secrets";
+import { useFakeContentionClock as fakeContentionClock } from "../helpers/contention-clock";
 
 describe("remote hook dispatch", () => {
   it.each(["github", "gitlab"] as const)(
@@ -368,9 +374,24 @@ describe("remote hook dispatch", () => {
               }),
           );
         }
-        await expect(remoteHookDispatch.send(db, { fence, operation: register })).resolves.toEqual({
-          id: "17",
-        });
+        const clock = fakeContentionClock();
+        try {
+          const assertRuntime = providerDispatch.assertProviderRuntime;
+          using runtime = vi.spyOn(providerDispatch, "assertProviderRuntime");
+          if (provider === "gitlab")
+            runtime
+              .mockImplementationOnce(assertRuntime)
+              .mockRejectedValueOnce(new RowLockBusyError("provider dispatch runtime"));
+          await expect(
+            remoteHookDispatch.send(db, { fence, operation: register }),
+          ).resolves.toEqual({
+            id: "17",
+          });
+          expect(clock.sleep).toHaveBeenCalledTimes(provider === "gitlab" ? 1 : 0);
+          expect(runtime).toHaveBeenCalledTimes(provider === "gitlab" ? 3 : 2);
+        } finally {
+          clock.restore();
+        }
         expect(received).toEqual([register]);
 
         const call = transport.mock.lastCall;
@@ -413,6 +434,97 @@ describe("remote hook dispatch", () => {
           }),
         ).rejects.toMatchObject({ name: "CommandNotDispatchedError" });
         expect(replay).not.toHaveBeenCalled();
+
+        async function expectSingleFenceAttempt(
+          fence: RemoteHookCleanupFence | RemoteHookRegistrationFence,
+          operation: RemoteHookOperation,
+        ) {
+          const clock = fakeContentionClock();
+          const frames = received.length;
+          using runtime = vi
+            .spyOn(providerDispatch, "assertProviderRuntime")
+            .mockRejectedValueOnce(new RowLockBusyError("provider dispatch runtime"));
+          try {
+            await expect(remoteHookDispatch.send(db, { fence, operation })).rejects.toBeInstanceOf(
+              UnsentDispatchContentionError,
+            );
+            expect(runtime).toHaveBeenCalledOnce();
+            expect(clock.sleep).not.toHaveBeenCalled();
+            await socketCheckpoint(ws);
+            expect(received).toHaveLength(frames);
+          } finally {
+            clock.restore();
+          }
+        }
+
+        const generation = crypto.randomUUID();
+        const upgradeFence: RemoteHookRegistrationFence = {
+          ...fence,
+          attemptId: crypto.randomUUID(),
+          expectedHookId: "17",
+          expectedInstalledGeneration: generation,
+          expectedEventsVersion: 1,
+          restore: undefined,
+        };
+        await db
+          .update(projectGitRemotes)
+          .set({
+            webhookId: "17",
+            webhookInstalledGeneration: generation,
+            webhookEventsVersion: 1,
+            webhookRegistrarKind: pa.credentialWitness.kind,
+            webhookIntegrationId: pat.id,
+            webhookCallbackUrl: callback.url,
+            webhookCredentialWitness: pa.credentialWitness,
+            webhookSecret: encryptAppSecret(
+              {
+                table: "project_git_remotes",
+                column: "webhook_secret_ciphertext",
+                rowId: a.remoteId,
+              },
+              "token-secret",
+            ),
+          })
+          .where(eq(projectGitRemotes.id, a.remoteId));
+        await db.insert(projectWebhookRegistrations).values({
+          id: upgradeFence.attemptId,
+          projectId,
+          remoteId: a.remoteId,
+          forgeRepoId: "11",
+          repoUrl: left.repoUrl,
+          provider,
+          callbackUrl: callback.url,
+          state: "ready",
+          purpose: "update",
+          webhookId: "17",
+          expectedWebhookId: "17",
+          expectedInstalledGeneration: generation,
+          credentialWitness: pa.credentialWitness,
+          targetEventsVersion: 2,
+        });
+        await expectSingleFenceAttempt(upgradeFence, {
+          type: "updateWebhookEvents",
+          expectedRepositoryId: "11",
+          webhookId: "17",
+          webhookUrl: callback.url,
+          secret: "token-secret",
+        });
+        await db
+          .delete(projectWebhookRegistrations)
+          .where(eq(projectWebhookRegistrations.id, upgradeFence.attemptId));
+        await db
+          .update(projectGitRemotes)
+          .set({
+            webhookId: null,
+            webhookInstalledGeneration: null,
+            webhookEventsVersion: 0,
+            webhookRegistrarKind: null,
+            webhookIntegrationId: null,
+            webhookCallbackUrl: null,
+            webhookCredentialWitness: null,
+            webhookSecret: null,
+          })
+          .where(eq(projectGitRemotes.id, a.remoteId));
 
         const cleanup: RemoteHookCleanupFence = {
           kind: "cleanup",
@@ -580,6 +692,11 @@ describe("remote hook dispatch", () => {
           .update(accountIntegrations)
           .set({ accessRevision: cleanup.credentialWitness.accessRevision })
           .where(eq(accountIntegrations.id, pat.id));
+        await expectSingleFenceAttempt(cleanup, del);
+        await db
+          .update(projectHookCleanups)
+          .set({ providerDispatchLeaseUntil: sql`clock_timestamp() - interval '1 second'` })
+          .where(eq(projectHookCleanups.id, cleanup.cleanupId));
         reply = {
           ok: false,
           error: { class: "invalid", message: HOOK_CALLBACK_MISMATCH, unsent: true },
