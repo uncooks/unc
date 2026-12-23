@@ -13,6 +13,7 @@ import { observeBehavioralNotifications } from "./helpers/behavioral-observer";
 import { idleReplies, PLAN_APPROVED } from "./helpers/behavioral-programs";
 import {
   assertScriptedTurns,
+  holdPeriodicMergeRequestPoll,
   observeAgentCommit,
   waitForAcceptedResult,
 } from "./helpers/behavioral-result-evidence";
@@ -114,6 +115,12 @@ test("PUB-05", async ({ page }, testInfo) => {
         await expect(page.getByTestId("sidebar-result-findings")).not.toHaveAccessibleName(
           /^Accepted/,
         );
+        // Keep the periodic poll held so Archive is the first observer of the merge.
+        await holdPeriodicMergeRequestPoll(fixture.seeded.client, {
+          ...state.owner,
+          sha: observed.sha,
+          requestId: String(provider.mergeRequest(1).id),
+        });
         const merged = await provider.mergeOnProvider(1);
         const withheldHook = hooks.mergeRequestHook(1);
         expect(provider.branchHead("main")).toBe(merged.sha);
@@ -183,6 +190,16 @@ test("PUB-05", async ({ page }, testInfo) => {
             mergeSha: merged.sha,
           });
           acceptedReviewIds = reviews.map((review) => review.id);
+          const evidence = await fixture.seeded.client.e2e.inspectForge.query({
+            projectId: state.owner.projectId,
+          });
+          const acceptingReview = evidence.reviews.find((review) =>
+            acceptedReviewIds.includes(review.id),
+          );
+          const receipt = evidence.receipts.find(
+            (row) => row.id === acceptingReview?.providerEventReceiptId,
+          );
+          expect(receipt?.deliveryId).toMatch(/^provider-status:archive:/);
           const completed = await fixture.seeded.client.task.entity.query({
             projectId: fixture.seeded.projectId,
             id: fixture.task.id,
