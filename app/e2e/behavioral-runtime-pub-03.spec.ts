@@ -14,7 +14,11 @@ import {
 import { observeBehavioralNotifications } from "./helpers/behavioral-observer";
 import { idleReplies, PLAN_APPROVED } from "./helpers/behavioral-programs";
 import { releaseObservedCommit, required } from "./helpers/behavioral-result-cases";
-import { assertScriptedTurns, waitForAcceptedResult } from "./helpers/behavioral-result-evidence";
+import {
+  assertScriptedTurns,
+  holdPeriodicMergeRequestPoll,
+  waitForAcceptedResult,
+} from "./helpers/behavioral-result-evidence";
 import { openResultReview } from "./helpers/behavioral-review";
 import { behavioralScenario, withBehavioralRuntime } from "./helpers/behavioral-runtime";
 import { behavioralState } from "./helpers/behavioral-state";
@@ -124,19 +128,7 @@ for (const trigger of ["refusal", "base-push"] as const) {
             requestId: String(provider.mergeRequest(1).id),
           };
           const gate = fixture.seeded.client.e2e.gatePinnedRequest;
-          const holdPoll = async () => {
-            let id: string | null = null;
-            await expect
-              .poll(
-                async () => {
-                  id = await gate.mutate(request);
-                  return id;
-                },
-                { timeout: 120_000 },
-              )
-              .not.toBeNull();
-            return required<string>(id, "Periodic MR poll");
-          };
+          const holdPoll = () => holdPeriodicMergeRequestPoll(fixture.seeded.client, request);
           const deliverAndRecheck = async (
             before: string,
             after: string,
