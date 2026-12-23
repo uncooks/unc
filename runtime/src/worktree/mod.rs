@@ -425,7 +425,12 @@ pub fn checkout_remote_branch(
             }
         }
     }
-    let current_local = repo.refname_to_id(&format!("refs/heads/{branch}")).ok();
+    let branch_ref = format!("refs/heads/{branch}");
+    let current_local = match repo.refname_to_id(&branch_ref) {
+        Ok(local) => Some(local),
+        Err(e) if e.code() == git2::ErrorCode::NotFound => None,
+        Err(e) => return Err(resolve_error(e)),
+    };
     let usage = if current_local == Some(remote) {
         BranchUse::Attach
     } else {
@@ -496,22 +501,29 @@ pub fn checkout_remote_branch(
             ));
         }
         drop(statuses);
-        if let Some(local) = current_local.filter(|local| *local != remote) {
-            repo.reference_matching(
-                &format!("refs/heads/{branch}"),
-                remote,
-                true,
-                local,
-                "unc: adopt remote head",
-            )
-            .map_err(|e| adopt_error(e.to_string()))?;
+        let write = match current_local {
+            Some(local) if local == remote => RefWrite::Keep,
+            Some(local) => RefWrite::Reset(local),
+            None => RefWrite::Create,
+        };
+        // The branch moves last, so a checkout that cannot be written still
+        // names the commit its files are from.
+        let adopted = checkout_files(worktree_path, &remote_sha).and_then(|()| {
+            write_branch(worktree_path, &branch_ref, &remote_sha, &write)
+                .map_err(|e| adopt_error(e.to_string()))
+        });
+        if adopted.is_err() {
+            // It was clean, and must be again for the next try to accept it.
+            if let Err(error) = checkout_files(worktree_path, "HEAD") {
+                tracing::warn!(%error, "refused adoption left its files behind");
+            }
         }
-        checkout_files(worktree_path, &remote_sha)?;
+        adopted?;
         checkout
             .cleanup_state()
             .map_err(|e| adopt_error(e.to_string()))?;
     } else {
-        let write = match repo.find_reference(&format!("refs/heads/{branch}")) {
+        let write = match repo.find_reference(&branch_ref) {
             Ok(current) => {
                 let current = current
                     .target()
@@ -530,7 +542,7 @@ pub fn checkout_remote_branch(
             Err(e) if e.code() == git2::ErrorCode::NotFound => RefWrite::Create,
             Err(e) => return Err(resolve_error(e)),
         };
-        add_branch_checkout(&repo, worktree_path, None, branch, remote, write)?;
+        add_branch_checkout(bare_repo, worktree_path, None, branch, remote, write)?;
     }
     let checked = git2::Repository::open(worktree_path)
         .and_then(|checkout| {
@@ -569,7 +581,8 @@ enum RefWrite {
 }
 
 /// Check `branch` out at `commit`, at `path` or in the held, empty `pinned`
-/// directory that `path` names. A start that fails leaves no checkout behind.
+/// directory that `path` names. After a failure it tries to remove the checkout;
+/// a `pinned` directory itself stays.
 ///
 /// `git worktree add <branch>` would apply short-name and DWIM rules (including
 /// to a branch named HEAD) and refuse a branch that any worktree holds, not only
@@ -580,14 +593,13 @@ enum RefWrite {
 /// files come after `HEAD` names the branch, since filters, hooks and
 /// `includeIf.onbranch` settings can depend on it.
 fn add_branch_checkout(
-    repo: &git2::Repository,
+    bare: &Path,
     path: &Path,
     pinned: Option<&Path>,
     branch: &str,
     commit: git2::Oid,
     write: RefWrite,
 ) -> Result<(), WorktreeCliError> {
-    let bare = repo.path();
     let branch_ref = format!("refs/heads/{branch}");
     let sha = commit.to_string();
     let usage = match write {
@@ -606,17 +618,8 @@ fn add_branch_checkout(
         // have changed since the start was admitted. Checked at the published
         // name, not the descriptor link.
         require_branch_available(bare, path, branch, usage)?;
-        match write {
-            RefWrite::Keep => Ok(()),
-            RefWrite::Create => repo
-                .reference(&branch_ref, commit, false, "unc: create branch")
-                .map(drop),
-            RefWrite::Reset(from) => repo
-                .reference_matching(&branch_ref, commit, true, from, "unc: reset branch")
-                .map(drop),
-        }
-        .map_err(|error| WorktreeCliError::CommandFailed(error.to_string()))?;
-        git_in_checkout(checkout, &["symbolic-ref", "HEAD", &branch_ref])?;
+        write_branch(bare, &branch_ref, &sha, &write)?;
+        run_git_in(checkout, &["symbolic-ref", "HEAD", &branch_ref])?;
         checkout_files(checkout, &sha)?;
         // Whoever moved the branch since keeps their commits.
         if resolve_local_branch_commit(bare, branch)?.as_ref() != Some(&sha) {
@@ -640,10 +643,30 @@ fn add_branch_checkout(
     result
 }
 
-fn git_in_checkout(checkout: &Path, args: &[&str]) -> Result<(), WorktreeCliError> {
-    let status = crate::sandbox::git_worktree_command(checkout)
+/// Create or move a branch, only if nobody else wrote it since. Git does it, not
+/// libgit2, so that a `reference-transaction` hook can refuse it.
+fn write_branch(
+    repo: &Path,
+    branch_ref: &str,
+    commit: &str,
+    write: &RefWrite,
+) -> Result<(), WorktreeCliError> {
+    let (from, message) = match write {
+        RefWrite::Keep => return Ok(()),
+        RefWrite::Create => (git2::Oid::ZERO_SHA1, "unc: create branch"),
+        RefWrite::Reset(from) => (*from, "unc: reset branch"),
+    };
+    let from = from.to_string();
+    run_git_in(
+        repo,
+        &["update-ref", "-m", message, branch_ref, commit, &from],
+    )
+}
+
+fn run_git_in(dir: &Path, args: &[&str]) -> Result<(), WorktreeCliError> {
+    let status = crate::sandbox::git_worktree_command(dir)
         .arg("-C")
-        .arg(checkout)
+        .arg(dir)
         .args(args)
         .pass_pinned_roots()
         .redacted_status()?;
@@ -659,7 +682,7 @@ fn git_in_checkout(checkout: &Path, args: &[&str]) -> Result<(), WorktreeCliErro
 /// Fill a checkout with the files of `commit`. `git reset --hard` would also
 /// write the branch, over any commit made on it while the files are written.
 fn checkout_files(checkout: &Path, commit: &str) -> Result<(), WorktreeCliError> {
-    git_in_checkout(
+    run_git_in(
         checkout,
         &[
             "read-tree",
@@ -785,7 +808,7 @@ pub fn worktree_add_exact_start_branch(
         }
         (commit.id(), RefWrite::Create)
     };
-    add_branch_checkout(&repo, worktree_path, None, branch, expected, write)?;
+    add_branch_checkout(bare_repo, worktree_path, None, branch, expected, write)?;
     let checkout = git2::Repository::open(worktree_path).map_err(|_| mismatch())?;
     let head = checkout
         .head()
@@ -935,7 +958,7 @@ pub(crate) fn add_branch_at_destination(
         None => RefWrite::Create,
     };
     add_branch_checkout(
-        &repo,
+        bare_repo,
         worktree_path,
         pinned_destination,
         branch,
@@ -2439,6 +2462,17 @@ mod tests {
             fs::write(&head, "ref: refs/heads/other\n").unwrap();
             assert_eq!(state(), before, "{kind}: taken");
 
+            // The store's hook protects the branch.
+            let protect = "[ \"$1\" != prepared ] || ! grep -q ' refs/heads/shared$'\n";
+            install_hook(&bare.join("hooks"), "reference-transaction", protect);
+            if ["preserved", "remote"].contains(&kind) {
+                start_seeded(&bare, &path, "shared", kind).unwrap();
+            } else {
+                fails("protected");
+                assert_eq!(state(), before, "{kind}: protected");
+            }
+            fs::remove_file(bare.join("hooks/reference-transaction")).unwrap();
+
             start_seeded(&bare, &path, "shared", kind).unwrap();
             fs::remove_dir_all(&path).unwrap();
             run(&bare, &["worktree", "prune"]);
@@ -2501,10 +2535,66 @@ mod tests {
             || checkout_remote_branch(&bare, &path, "shared", None, Some(&local), Some(&local));
         run(&bare, &["config", "filter.commit.smudge", &smudge]);
         survives(adopt().map(drop), "adopted in place");
-        run(&path, &["reset", "-q", "--hard", &local]);
-        assert_eq!(adopt().unwrap(), published);
-        assert_eq!(fs::read(path.join("f.txt")).unwrap(), b"published");
         assert_eq!(run(&path, &["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn a_refused_adoption_in_place_can_be_retried() {
+        let (_dir, bare, workdirs) = init_store();
+        let path = workdirs.join("1");
+        start(&bare, &path, "shared", "preserved").unwrap();
+        let local = run(&bare, &["rev-parse", "shared"]);
+        fs::write(path.join("f.txt"), "published").unwrap();
+        fs::write(path.join("new.txt"), "new").unwrap();
+        run(&path, &["add", "."]);
+        let tree = run(&path, &["write-tree"]);
+        let published = run(
+            &path,
+            &["commit-tree", &tree, "-p", &local, "-m", "published"],
+        );
+        run(&path, &["reset", "-q", "--hard"]);
+        for branch in ["shared", "unborn"] {
+            let remote = format!("refs/remotes/origin/{branch}");
+            run(&bare, &["update-ref", &remote, &published]);
+        }
+        let adopt = |branch: &str, local: Option<&str>| {
+            checkout_remote_branch(&bare, &path, branch, None, local, local)
+        };
+        let refused = |label: &str| {
+            adopt("shared", Some(&local)).expect_err(label);
+            assert_eq!(run(&bare, &["rev-parse", "shared"]), local, "{label}");
+        };
+        let adopted = |branch: &str| {
+            assert_eq!(run(&bare, &["rev-parse", branch]), published, "{branch}");
+            assert_eq!(fs::read(path.join("f.txt")).unwrap(), b"published");
+            assert_eq!(run(&path, &["status", "--porcelain"]), "", "{branch}");
+        };
+
+        // A Git command that was killed left its lock.
+        let lock = PathBuf::from(run(
+            &path,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "index.lock",
+            ],
+        ));
+        fs::write(&lock, "").unwrap();
+        refused("locked index");
+        fs::remove_file(&lock).unwrap();
+        // The store's hook protects the branch.
+        let protect = "[ \"$1\" != prepared ] || ! grep -q ' refs/heads/shared$'\n";
+        install_hook(&bare.join("hooks"), "reference-transaction", protect);
+        refused("protected");
+        fs::remove_file(bare.join("hooks/reference-transaction")).unwrap();
+        adopt("shared", Some(&local)).unwrap();
+        adopted("shared");
+
+        // A clean checkout can name a branch that does not exist yet.
+        run(&path, &["switch", "-q", "--orphan", "unborn"]);
+        adopt("unborn", None).unwrap();
+        adopted("unborn");
     }
 
     #[test]
