@@ -1,6 +1,6 @@
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { randomBytes } from "node:crypto";
-import { eq, sql, type Query } from "drizzle-orm";
+import { eq, sql, type Query, type SQL } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { pgTable, integer, text, timestamp } from "drizzle-orm/pg-core";
 import { Client, Pool } from "pg";
@@ -11,7 +11,7 @@ import {
   hasRuntimeDueWork,
   isRuntimeQuiet,
   markRuntimeIdleIfQuiet,
-  runtimeQuietSql,
+  exactRuntimeQuietSql,
   runtimeHasDueWorkSql,
 } from "@/server/runtime/idle";
 import { setTestDb } from "@/server/db/client";
@@ -24,6 +24,7 @@ import {
   integrationInboxDeliveries,
   projectGitRemotes,
   runtimes,
+  validations,
 } from "@/server/db/schema";
 import { prepareRemoteHookAdmin } from "@/server/git/remote-credentials";
 import { retireProjectRemote } from "@/server/git/project-remotes";
@@ -41,6 +42,10 @@ import {
   type PlanCase,
 } from "@/server/scheduler/due-work";
 import { PENDING_PLAN_CASES, registerSchedulerDueWorkJobs } from "@/server/scheduler/due-work-jobs";
+import {
+  runtimeHasReservationSql,
+  runtimeReservationCountSql,
+} from "@/server/task-state/runtime-capacity";
 import { runtimeSlotWakeCandidatesSql } from "@/server/task-state/runtime-slot-wake";
 import { scaffoldTask } from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
@@ -77,6 +82,9 @@ const PLAN_COHORT_ROOT = "00000000-0000-4000-8000-000000000001";
 // Largest rendered statement observed in the matched main DORM/onboarding profile.
 const DEFAULT_SQL_SIZE_BYTES = 143_471;
 const DEFAULT_PLANNING_MEMORY_KIB = 32 * 1024;
+// The exact quiet fallback alone may exceed the default planning cap: it decides
+// reservations, due work and in-flight work in one snapshot. 35,093 KiB measured, plus 5%.
+const QUIET_FALLBACK_BUDGET = { sqlBytes: 105_000, planningKiB: 36_847 };
 
 interface StatementBudget {
   sqlBytes: number;
@@ -1153,12 +1161,19 @@ describePostgres("occupancy polls on the migrated schema", () => {
         "ANALYZE forge_ci_head_states; ANALYZE external_failure_causes; ANALYZE task_effects",
       );
       // `busy`: the runtime is not quiet. In-flight work keeps it busy without waking it.
-      const measure = async (load: string, wake: boolean, readCount: 1 | 2, busy = wake) => {
+      const measure = async (
+        load: string,
+        wake: boolean,
+        wakeReads: 1 | 2,
+        busy = wake,
+        quietReads = wakeReads,
+      ) => {
         for (const quiet of [false, true]) {
+          const readCount = quiet ? quietReads : wakeReads;
           // Exercise the hosted database clock on the settled-delivery regression.
           const now = load === "settled" ? undefined : AT;
           const exact = quiet
-            ? sql`SELECT ${runtimeQuietSql(runtimeId, AT)} AS "quiet"`
+            ? exactRuntimeQuietSql(runtimeId, AT)
             : sql`SELECT 1 FROM ${runtimes} WHERE ${runtimes.id} = ${runtimeId}
       AND ${runtimeHasDueWorkSql(runtimeId, now)} LIMIT 1`;
           const before = dialectOf(db).sqlToQuery(exact);
@@ -1179,6 +1194,22 @@ describePostgres("occupancy polls on the migrated schema", () => {
           const screened = readCount === 1;
           expect(reads.length, load).toBe(readCount);
           if (!screened) expect(reads[1]).toEqual({ sql: before.sql, params: before.params });
+          const fallback = quiet ? reads[1]?.sql : undefined;
+          if (fallback) {
+            const usedKiB = await planningMemoryKiB(client, fallback);
+            if (process.env.UNC_POLL_PROFILE)
+              console.info(
+                JSON.stringify({ load, fallback: Buffer.byteLength(fallback), usedKiB }),
+              );
+            expect(
+              sqlSizeViolation(fallback, QUIET_FALLBACK_BUDGET.sqlBytes),
+              load,
+            ).toBeUndefined();
+            expect(
+              planningMemoryViolation(usedKiB, QUIET_FALLBACK_BUDGET.planningKiB),
+              load,
+            ).toBeUndefined();
+          }
           const profile = async (queries: Pick<Query, "sql" | "params">[]) => {
             const total = {
               bytes: 0,
@@ -1297,6 +1328,16 @@ describePostgres("occupancy polls on the migrated schema", () => {
       await client.query("UPDATE agents SET state='unknown',pid=NULL WHERE id=$1", [
         f.coordinator.id,
       ]);
+      // A start waiting on capacity is neither due nor live: only the exact read sees its slot.
+      await client.query(
+        `INSERT INTO task_effects(id,task_id,effect_kind,target,agent_id,runtime_id,execution_generation,
+          spawn_incarnation_id,origin_cycle,available_at,capacity_waiting_since,demand_at)
+        SELECT 'poll-waiting-start',task_id,'runtime_spawn',id::text,id::text,runtime_id,execution_generation,
+          turn_incarnation_id,1,'2100-01-01','2020-01-01','2020-01-01' FROM agents WHERE id=$1`,
+        [f.coordinator.id],
+      );
+      await measure("reservation", false, 1, true, 2);
+      await client.query("DELETE FROM task_effects WHERE id='poll-waiting-start'");
       await client.query(
         "UPDATE forge_ci_head_states SET retry_not_before=NULL WHERE account_id=$1 AND head_sha=lpad('1',40,'0')",
         [foreign.accountId],
@@ -1448,6 +1489,80 @@ describePostgres("occupancy polls on the migrated schema", () => {
       ]);
     }
   }, 120_000);
+
+  it("decides a delayed foreign start backlog without checking its owners", async () => {
+    const client = observer;
+    await client.query("SET jit=off");
+    const runtimeId = "poll-starts";
+    await seedSchedulerRuntime(db, runtimeId, AT);
+    const local = await seedPinnedPollTask(db, {
+      accountId: runtimeId + "-owner-account",
+      userId: runtimeId + "-owner",
+      withRuntime: { coordinatorRuntimeId: runtimeId },
+      coordinatorState: "unknown",
+      withWorker: false,
+    });
+    const foreign = await seedPinnedPollTask(db, {});
+    try {
+      await client.query(
+        `INSERT INTO agents(task_id,role_id,state,agent_config,worktree_path,branch_name,wire_name)
+        SELECT task_id,role_id,'unknown',agent_config,'/poll-start-'||n,'poll-start-'||n,'poll-start-'||n
+        FROM agents, generate_series(1,2000)n WHERE id=$1`,
+        [foreign.coordinator.id],
+      );
+      await client.query(
+        `INSERT INTO task_effects(id,task_id,effect_kind,target,origin_cycle,available_at,retry_not_before,demand_at,payload)
+        SELECT 'poll-start-'||id,task_id,'agent_spawn_request',id||':'||execution_generation,1,'2020-01-01','2100-01-01','2020-01-01',
+          '{"purpose":"runtime_reconnect","restartBudget":"none"}'
+        FROM agents WHERE task_id=$1 AND wire_name LIKE 'poll-start-%'`,
+        [foreign.taskId],
+      );
+      await client.query("ANALYZE agents; ANALYZE task_effects");
+      const analyzed = async (query: SQL) => {
+        const { sql: text, params } = dialectOf(db).sqlToQuery(sql`SELECT ${query} AS held`);
+        const answer = await client.query<{ held: boolean }>(text, params);
+        const root = planRoot(
+          await queryExplain(client, text, {
+            analyzed: true,
+            defaultPlanner: true,
+            values: params,
+          }),
+        );
+        return { held: answer.rows[0]?.held, root };
+      };
+      const compare = async (held: boolean) => {
+        const exists = await analyzed(runtimeHasReservationSql({ runtimeId, dbNow: AT }));
+        const count = await analyzed(
+          sql`${runtimeReservationCountSql({ runtimeId, dbNow: AT })} > 0`,
+        );
+        expect([exists.held, count.held]).toEqual([held, held]);
+        expect(await isRuntimeQuiet(db, runtimeId, AT)).toBe(!held);
+        const ownerReads = nodes(exists.root)
+          .filter((n) => n["Relation Name"] === "agents")
+          .reduce((sum, n) => sum + n["Actual Loops"], 0);
+        expect(ownerReads).toBeLessThan(20);
+        expect(planBlocks(exists.root)).toBeLessThanOrEqual(planBlocks(count.root));
+      };
+      await compare(false);
+      await db.insert(validations).values({
+        id: "poll-starts-validation",
+        projectId: local.projectId,
+        taskId: local.taskId,
+        number: 1,
+        kind: "result",
+        status: "running",
+        validatorAgentId: local.coordinator.id,
+        validatorExecutionGeneration: 0,
+        reservedRuntimeId: runtimeId,
+      });
+      await compare(true);
+    } finally {
+      await client.query("DELETE FROM validations WHERE id='poll-starts-validation'");
+      await client.query("DELETE FROM task_effects WHERE id LIKE 'poll-start-%'");
+      await client.query("DELETE FROM agents WHERE wire_name LIKE 'poll-start-%'");
+      await client.query("ANALYZE agents; ANALYZE task_effects");
+    }
+  }, 60_000);
 
   it("rechecks quiet after a due CI head is claimed while holding the sleep lock", async () => {
     const other = observer;
@@ -2363,6 +2478,9 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
         explain(client, query.sql, { analyzed: true, defaultPlanner: true, values: query.params });
       try {
         await seedProjectCatalog(client, f.accountId, credentialWitness.slot.secretId);
+        // Keep heap layout independent of the preceding owner's backlog. After a DELETE,
+        // VACUUM FULL can keep dead rows for an older write transaction elsewhere on the server.
+        await client.query("TRUNCATE project_hook_cleanups");
         await client.query(
           `INSERT INTO project_hook_cleanups
             (id,account_id,project_id,remote_project_id,remote_id,provider,repo_url,forge_repo_id,
@@ -2386,7 +2504,6 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
             requestId,
           ],
         );
-        // Keep heap layout independent of the preceding owner's backlog.
         await client.query("VACUUM (FULL, ANALYZE) project_hook_cleanups");
 
         const assertDelayed = async (quiet: boolean, dbClock = false, foreign = 0) => {
