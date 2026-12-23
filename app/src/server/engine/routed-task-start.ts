@@ -188,6 +188,7 @@ async function failRoutedTask(
       status: "failed",
       cause: "runtime",
       ingress: "scheduler",
+      signal,
       commandId: `routing-start-failed:${task.id}:${String(cycle)}`,
       failureReason: failure.detail ?? failure.reason,
       beforeTaskLock: async (tx) => {
@@ -268,7 +269,7 @@ export async function startRoutedTask(
   taskId: string,
   signal?: AbortSignal,
 ): Promise<RoutedTaskStartOutcome> {
-  signal?.throwIfAborted();
+  if (signal?.aborted) return "waiting";
   try {
     const snapshot = await withDispatchCollection(db).transaction(async (tx) => {
       const [discovered] = await tx
@@ -381,6 +382,7 @@ export async function startRoutedTask(
         ingress: "scheduler",
         pinTaskRuntime: true,
         requireRoutedStartDemand: true,
+        signal,
       });
     } catch (error) {
       if (error instanceof ForgeStartDenied || error instanceof RoutedStartDemandWithdrawnError)
@@ -401,8 +403,7 @@ export async function startRoutedTask(
       }
       throw error;
     }
-    // The next assessment can clear the marker for an already committed start.
-    if (signal?.aborted) return "started";
+    // The committed start owns the marker clear even when this claim timed out.
     await db.transaction(async (tx) => {
       const [state] = await tx
         .select()
@@ -414,6 +415,7 @@ export async function startRoutedTask(
     });
     return "started";
   } catch (error) {
+    if (signal?.aborted && error === signal.reason) return "waiting";
     logStateDecision({
       subject: "task",
       subjectId: taskId,

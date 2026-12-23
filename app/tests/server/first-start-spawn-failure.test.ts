@@ -21,7 +21,9 @@ import {
   tasks,
 } from "@/server/db/schema";
 import { flushBackgroundWork } from "@/server/engine/background";
-import { TickWatchdogExpiredError } from "@/server/lib/tick-watchdog";
+import { contentionRetryClock } from "@/server/db/retry";
+import { runWithTickWatchdog, TickWatchdogExpiredError } from "@/server/lib/tick-watchdog";
+import * as stateDecisions from "@/server/logging/state-decisions";
 import { DUE_WORK_CLAIM_WATCHDOG_MS, runDueWorkJobBatch } from "@/server/scheduler/due-work";
 import { registerSchedulerDueWorkJobs } from "@/server/scheduler/due-work-jobs";
 import { spawnCoordinatorAndDeliverTask } from "@/server/engine/scheduled-dispatch";
@@ -861,6 +863,140 @@ describe("durable routed first starts", () => {
   const marker = async (taskId: string) =>
     (await db.select({ at: tasks.autoStartRequestedAt }).from(tasks).where(eq(tasks.id, taskId)))[0]
       ?.at;
+  const phase = async (taskId: string) =>
+    (
+      await db
+        .select({ phase: taskStates.phase })
+        .from(taskStates)
+        .where(eq(taskStates.taskId, taskId))
+    )[0]?.phase;
+
+  async function expireRoutedStart(
+    taskId: string,
+    reached: ReturnType<typeof barrier>,
+    release: ReturnType<typeof barrier>,
+  ) {
+    const { startRoutedTask } = await import("@/server/engine/routed-task-start");
+    const late = Promise.withResolvers<string>();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const watchdog = runWithTickWatchdog(
+      { name: "routed start claim", deadlineMs: DUE_WORK_CLAIM_WATCHDOG_MS },
+      (signal) => {
+        const work = startRoutedTask(db, taskId, signal);
+        void work.then(late.resolve, late.reject);
+        return work;
+      },
+    ).catch((error: Error) => error);
+    try {
+      expect(await Promise.race([reached.wait.then(() => "reached"), late.promise])).toBe(
+        "reached",
+      );
+      await vi.advanceTimersByTimeAsync(DUE_WORK_CLAIM_WATCHDOG_MS);
+      expect(await watchdog).toBeInstanceOf(TickWatchdogExpiredError);
+      release.release();
+      return await late.promise;
+    } finally {
+      release.release();
+      await late.promise.catch(() => undefined);
+      vi.useRealTimers();
+    }
+  }
+
+  it("keeps the routed marker when admission would retry after the watchdog", async () => {
+    const s = await pendingRoute();
+    const reached = barrier();
+    const release = barrier();
+    const runTransaction = db.transaction.bind(db);
+    const transaction = vi
+      .spyOn(db, "transaction")
+      .mockImplementationOnce(runTransaction)
+      .mockImplementationOnce((_fn, config) =>
+        runTransaction(async () => {
+          reached.release();
+          await release.wait;
+          throw Object.assign(new Error("lock not available"), { code: "55P03" });
+        }, config),
+      );
+    const sleep = vi.spyOn(contentionRetryClock, "sleep").mockResolvedValue(undefined);
+    const decision = vi.spyOn(stateDecisions, "logStateDecision");
+    try {
+      expect(await expireRoutedStart(s.taskId, reached, release)).toBe("waiting");
+      expect(sleep).toHaveBeenCalledOnce();
+      expect(transaction).toHaveBeenCalledTimes(2);
+      expect(decision).not.toHaveBeenCalledWith(
+        expect.objectContaining({ reason: "routed_start_retry" }),
+      );
+      expect(await phase(s.taskId)).toBe("setup");
+      expect(await marker(s.taskId)).not.toBeNull();
+    } finally {
+      transaction.mockRestore();
+      sleep.mockRestore();
+      decision.mockRestore();
+    }
+    const { startRoutedTask } = await import("@/server/engine/routed-task-start");
+    expect(await deferredPostCommitWork.run([], () => startRoutedTask(db, s.taskId))).toBe(
+      "started",
+    );
+    expect(await marker(s.taskId)).toBeNull();
+  });
+
+  it("does not close the routed task when the terminal pre-read crosses the watchdog", async () => {
+    const s = await pendingRoute();
+    await db.update(tasks).set({ runtimeId: null }).where(eq(tasks.id, s.taskId));
+    const reached = barrier();
+    const release = barrier();
+    const runQuery = pglite.query.bind(pglite);
+    const query = vi.spyOn(pglite, "query").mockImplementation(async (sql, ...args) => {
+      if (sql.includes('from "task_states"') && args[0]?.[0] === s.taskId) {
+        reached.release();
+        await release.wait;
+      }
+      return runQuery(sql, ...args);
+    });
+    const transaction = vi.spyOn(db, "transaction");
+    try {
+      expect(await expireRoutedStart(s.taskId, reached, release)).toBe("waiting");
+      expect(transaction).toHaveBeenCalledOnce();
+      expect(await phase(s.taskId)).toBe("setup");
+      expect(await marker(s.taskId)).not.toBeNull();
+    } finally {
+      query.mockRestore();
+      transaction.mockRestore();
+    }
+    const { startRoutedTask } = await import("@/server/engine/routed-task-start");
+    expect(await startRoutedTask(db, s.taskId)).toBe("failed");
+    expect(await phase(s.taskId)).toBe("closed");
+    expect(await marker(s.taskId)).toBeNull();
+  });
+
+  it("clears the marker and dispatches a first start that commits after the watchdog", async () => {
+    const s = await pendingRoute();
+    const reached = barrier();
+    const release = barrier();
+    const runTransaction = db.transaction.bind(db);
+    const transaction = vi
+      .spyOn(db, "transaction")
+      .mockImplementationOnce(runTransaction)
+      .mockImplementationOnce((fn, config) =>
+        runTransaction(async (tx) => {
+          const result = await fn(tx);
+          reached.release();
+          await release.wait;
+          return result;
+        }, config),
+      );
+    try {
+      expect(await expireRoutedStart(s.taskId, reached, release)).toBe("started");
+      expect(await marker(s.taskId)).toBeNull();
+      await flushBackgroundWork();
+      expect(
+        vi.mocked(sendRuntimeCommand).mock.calls.filter(([, cmd]) => cmd.type === "SpawnAgent"),
+      ).toHaveLength(1);
+    } finally {
+      transaction.mockRestore();
+    }
+  });
+
   it("starts a pinned task once on the kick and clears the marker on replay", async () => {
     const { startRoutedTask } = await import("@/server/engine/routed-task-start");
     const s = await pendingRoute();

@@ -254,8 +254,9 @@ export async function reconcileIntegrationLoopSeeds(
       const storageKey = seedTargetStorageKey(target);
       try {
         if (target.connection.provider !== provider.id) throw new Error("invalid_seed_target");
-        const entered = await withRoutingMetadataRetry(() =>
-          db.transaction(async (tx) => {
+        const entered = await withRoutingMetadataRetry(() => {
+          options.signal?.throwIfAborted();
+          return db.transaction(async (tx) => {
             // Nonwaiting and scheduler-only: never wait here while retaining provider owners.
             const lock = await tx.execute<{ locked: boolean }>(sql`SELECT pg_try_advisory_xact_lock(
             hashtextextended(${seedTargetLockKey(target.projectId, provider.id, storageKey)}, 0)) AS locked`);
@@ -293,8 +294,8 @@ export async function reconcileIntegrationLoopSeeds(
             await seedLoopsForBinding(tx, target);
             options.signal?.throwIfAborted();
             return true;
-          }),
-        );
+          });
+        });
         if (entered) attempted++;
       } catch (error) {
         options.signal?.throwIfAborted();

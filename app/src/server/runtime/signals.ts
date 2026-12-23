@@ -3126,6 +3126,7 @@ export async function settleLostRuntimeStart(
     /** `shutdown_cancelled` when the instance that lost the start announced draining. */
     errorClass: "transient" | "shutdown_cancelled";
     stillLost: (tx: Tx) => Promise<boolean>;
+    signal?: AbortSignal;
   },
 ): Promise<LostRuntimeStartOutcome> {
   const runtimeId = input.authority.runtimeId;
@@ -3138,8 +3139,9 @@ export async function settleLostRuntimeStart(
     errorClass: input.errorClass,
   };
   try {
-    return await withRuntimeSignalReceiptRetry(db, (defer) =>
-      db.transaction(
+    return await withRuntimeSignalReceiptRetry(db, (defer) => {
+      input.signal?.throwIfAborted();
+      return db.transaction(
         async (tx): Promise<LostRuntimeStartOutcome> => {
           const canvasPrelock = await prelockRuntimeSignalCanvas(tx, signal, runtimeId);
           await input.authority.assertHeld(tx);
@@ -3180,8 +3182,8 @@ export async function settleLostRuntimeStart(
         },
         // Pinned for the same owner-CAS re-read reason as the receipt path.
         { isolationLevel: "read committed" },
-      ),
-    );
+      );
+    });
   } catch (error) {
     if (error instanceof LostRuntimeStartUnsettledError) return "unsettled";
     throw error;

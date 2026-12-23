@@ -300,6 +300,8 @@ export interface CanonicalFirstStartInput<
    * to still be armed, and refuses a user-managed child, under the locked task row.
    */
   requireRoutedStartDemand?: boolean;
+  /** Bounds roots before admission; the winner always runs its postlude. */
+  signal?: AbortSignal;
   hooks?: {
     /** Runs inside each admission attempt; implementations must be idempotent. */
     afterStateLock?: () => void | Promise<void>;
@@ -716,10 +718,12 @@ async function replayFirstStart(
     assignmentMissingAfterConsumption: boolean;
     effectiveLaunch: EffectiveFirstStartLaunchSpec;
     goalStartWitness: GoalStartWitness;
+    signal?: AbortSignal;
   },
   prepared?: Awaited<ReturnType<typeof prepareForgeStart>>,
 ): Promise<CommittedFirstStart | null> {
   if (!input.candidateExists) return null;
+  input.signal?.throwIfAborted();
   return db.transaction(async (tx) => {
     const verify = prepared && (await lockForgeStart(tx, input.task.id, prepared.key, prepared));
     const [recorded] = await tx
@@ -878,45 +882,51 @@ async function readCommittedFirstStart(db: AppDb, input: Parameters<typeof repla
     const assignment = owner.integrationProvenance?.forgeAssignment;
     if (!key || !assignment) throw missing;
     try {
-      const prepared = await prepareForgeStart(db, owner);
+      const prepared = await prepareForgeStart(db, owner, input.signal);
       return await replayFirstStart(db, input, prepared);
     } catch (error) {
       if (!(error instanceof ForgeStartDenied || error instanceof MissingForgeAssignment))
         throw error;
-      await failForgeAssignment(db, owner.id, assignment.pendingId, async (tx, { task, state }) => {
-        if (
-          task.initialAssignmentHandedOffAt ||
-          state.phase === "closed" ||
-          !isDeepStrictEqual(task.integrationProvenance?.forgeStart, key) ||
-          !isDeepStrictEqual(task.integrationProvenance?.forgeAssignment, assignment)
-        )
-          return false;
-        const [agent] = await tx.select().from(agents).where(eq(agents.id, assignment.agentId));
-        if (
-          agent?.taskId !== task.id ||
-          agent.turnIncarnationId !== missing.incarnation ||
-          agent.executionGeneration !== assignment.executionGeneration
-        )
-          return false;
-        const [pending] = await tx
-          .select({ id: pendingAgentInputs.id })
-          .from(pendingAgentInputs)
-          .where(
-            sql`${pendingAgentInputs.id}=${assignment.pendingId} or ${pendingAgentInputs.notificationId}=${assignment.notificationId}`,
+      await failForgeAssignment(
+        db,
+        owner.id,
+        assignment.pendingId,
+        async (tx, { task, state }) => {
+          if (
+            task.initialAssignmentHandedOffAt ||
+            state.phase === "closed" ||
+            !isDeepStrictEqual(task.integrationProvenance?.forgeStart, key) ||
+            !isDeepStrictEqual(task.integrationProvenance?.forgeAssignment, assignment)
           )
-          .limit(1);
-        if (pending) return false;
-        await tx
-          .update(tasks)
-          .set({
-            integrationProvenance: {
-              ...task.integrationProvenance,
-              forgeAssignment: { ...assignment, refused: true },
-            },
-          })
-          .where(eq(tasks.id, task.id));
-        return true;
-      });
+            return false;
+          const [agent] = await tx.select().from(agents).where(eq(agents.id, assignment.agentId));
+          if (
+            agent?.taskId !== task.id ||
+            agent.turnIncarnationId !== missing.incarnation ||
+            agent.executionGeneration !== assignment.executionGeneration
+          )
+            return false;
+          const [pending] = await tx
+            .select({ id: pendingAgentInputs.id })
+            .from(pendingAgentInputs)
+            .where(
+              sql`${pendingAgentInputs.id}=${assignment.pendingId} or ${pendingAgentInputs.notificationId}=${assignment.notificationId}`,
+            )
+            .limit(1);
+          if (pending) return false;
+          await tx
+            .update(tasks)
+            .set({
+              integrationProvenance: {
+                ...task.integrationProvenance,
+                forgeAssignment: { ...assignment, refused: true },
+              },
+            })
+            .where(eq(tasks.id, task.id));
+          return true;
+        },
+        input.signal,
+      );
       throw new ForgeStartDenied();
     }
   }
@@ -1004,7 +1014,8 @@ export function executeCanonicalFirstStart(
 ): ReturnType<typeof executeCanonicalFirstStartInOutboxBoundary> {
   return withOutboxRetryBoundary(() => executeCanonicalFirstStartInOutboxBoundary(...args)).catch(
     async (error: Error) => {
-      if (error instanceof ForgeStartDenied) await retireForgeStart(args[0], args[1].task);
+      if (error instanceof ForgeStartDenied)
+        await retireForgeStart(args[0], args[1].task, args[1].signal);
       throw error;
     },
   );
@@ -1217,9 +1228,21 @@ async function prepareFirstStart(
       ? // Receipt replay compares retained inputs. It cannot grant dispatch authority.
         { snapshot: recordedLaunchOwner.agent.executionRepo, project }
       : recordedLaunchOwner
-        ? await resolveStoredAgentExecutionTarget(db, recordedLaunchOwner.agent)
+        ? await resolveStoredAgentExecutionTarget(
+            db,
+            recordedLaunchOwner.agent,
+            undefined,
+            undefined,
+            input.signal,
+          )
         : input.existingAgent
-          ? await resolveStoredAgentExecutionTarget(db, input.existingAgent)
+          ? await resolveStoredAgentExecutionTarget(
+              db,
+              input.existingAgent,
+              undefined,
+              undefined,
+              input.signal,
+            )
           : preparation?.coordinatorRole?.id === input.coordinatorRoleId &&
               preparation.coordinatorRole.scopeProjectId === null
             ? resolvePreparedNewAgentExecutionTarget({
@@ -1280,6 +1303,7 @@ async function prepareFirstStart(
           hostProject: project,
           runtimeId: input.runtimeId,
           actor: { userId: input.task.createdBy },
+          signal: input.signal,
         })
       : [];
   const firstStartLinkedRepos =
@@ -1430,6 +1454,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
 ): Promise<{ agentId: number; spawned: true; replayed: boolean }> {
   // The legacy backfill is a writer, not an advisory read.
   const prepare = async (reader: AppDb, allowLegacyBackfill = false) => {
+    input.signal?.throwIfAborted();
     const prepared = await prepareFirstStart(reader, input, allowLegacyBackfill);
     const { taskRepository, currentGoalStartWitness } = prepared;
     const boundProvision =
@@ -1489,10 +1514,12 @@ async function executeCanonicalFirstStartInOutboxBoundary(
     launchRuntime,
   } = prepared;
   if (branchCheck) {
+    input.signal?.throwIfAborted();
     try {
       const checked = await checkPinnedFirstStartBranch(db, branchCheck, input.runtimeId);
       if (!checked.exists) throw new Error(`Branch "${branchCheck.baseBranch}" does not exist`);
     } catch (error) {
+      input.signal?.throwIfAborted();
       throw new TRPCError({
         code: "PRECONDITION_FAILED",
         message: error instanceof Error ? error.message : "Repository branch could not be checked",
@@ -1500,6 +1527,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
       });
     }
   }
+  input.signal?.throwIfAborted();
   await input.hooks?.afterPromptPreparation?.();
   let { assignmentPayload, firstStartParentBranch, firstStartExpectedParentSha, effectiveLaunch } =
     prepared;
@@ -1574,6 +1602,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
           startConfigurationHash,
           assignmentMissingAfterConsumption,
           effectiveLaunch,
+          signal: input.signal,
           goalStartWitness: currentGoalStartWitness,
           ...(firstStartParentBranch === undefined ? {} : { firstStartParentBranch }),
           ...(firstStartExpectedParentSha === undefined ? {} : { firstStartExpectedParentSha }),
@@ -1585,7 +1614,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
     return runFirstStartPostlude(db, { task: input.task, committed: replay });
   }
   // Prepared inputs are stable; transaction-derived packet/config changes belong to one attempt.
-  const forge = await prepareForgeStart(db, prepared.promptTask);
+  const forge = await prepareForgeStart(db, prepared.promptTask, input.signal);
   const admissionState = {
     assignmentPayload,
     firstStartParentBranch,
@@ -1593,8 +1622,9 @@ async function executeCanonicalFirstStartInOutboxBoundary(
     effectiveLaunch,
     startConfigurationHash,
   };
-  const admit = () =>
-    db.transaction(async (tx) => {
+  const admit = () => {
+    input.signal?.throwIfAborted();
+    return db.transaction(async (tx) => {
       ({
         assignmentPayload,
         firstStartParentBranch,
@@ -2352,6 +2382,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
         progressArmed,
       };
     });
+  };
   const committed =
     "$client" in db
       ? await withDbRetry(admit, {
