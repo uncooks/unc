@@ -210,6 +210,7 @@ export async function verifyForgeWriteWitness(
   _projectId?: string,
   userId?: string,
   activation: "enabled" | "epoch" = "epoch",
+  projectOnly = false,
 ): Promise<boolean> {
   const age = Date.now() - witness.checkedAt;
   if (
@@ -226,6 +227,7 @@ export async function verifyForgeWriteWitness(
         (await lockForgeRemoteAuthority(tx, frozen, {
           coverageHeld: hasRemoteCoverageHeld(tx, frozen.accountId),
           activation,
+          projectOnly,
         }))
       : false)
   )
@@ -279,7 +281,7 @@ export function createForgePermissionWitness(
 }
 export const revalidateForgePermission: NonNullable<
   IntegrationProvider["revalidatePermission"]
-> = async (tx, { inbox, projectId, userId, witness }) => {
+> = async (tx, { inbox, projectId, userId, witness, starting }) => {
   const parsed = forgePermissionWitnessSchema.safeParse(witness),
     frozen = inboxForgeRoutingAuthority(inbox);
   return parsed.success &&
@@ -291,6 +293,8 @@ export const revalidateForgePermission: NonNullable<
       inbox.actor.providerUserId,
       projectId,
       userId,
+      "epoch",
+      starting,
     ))
     ? { ok: true }
     : { refused: "context_only" };

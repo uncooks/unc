@@ -98,6 +98,7 @@ import {
 import type { AppDb } from "@/server/db/client";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import {
+  accounts,
   integrationOutbox,
   integrationInboxDeliveries,
   taskChannels,
@@ -644,10 +645,24 @@ function expiredOutboxDispatchQuery(db: AppDb, now: Date, limit: number, staged 
     .limit(limit);
 }
 
+/**
+ * Rows recorded after an attempt reference its account, so their foreign keys lock it.
+ * Take that key before the task, as senders do: a forge send holds the account exclusively
+ * while it waits for the task. This is lock order only and never refuses a settlement.
+ */
+async function lockSettlementAccount(tx: Tx, accountId: string): Promise<void> {
+  await tx
+    .select({ id: accounts.id })
+    .from(accounts)
+    .where(eq(accounts.id, accountId))
+    .for("key share");
+}
+
 async function recoverExpired(db: AppDb, now: Date, limit: number, staged: boolean): Promise<void> {
   const candidates = await expiredOutboxDispatchQuery(db, now, limit, staged);
   for (const candidate of candidates)
     await db.transaction(async (tx) => {
+      await lockSettlementAccount(tx, candidate.accountId);
       // Recovery records an existing send outcome under the subject's settlement locks.
       if (candidate.taskId && candidate.channelId) {
         await tx.select().from(tasks).where(eq(tasks.id, candidate.taskId)).for(TASK_ROW_LOCK);
@@ -1296,9 +1311,11 @@ async function settleDispatchTransaction(
   evidence: boolean,
 ) {
   await db.transaction(async (tx) => {
+    // A late reply takes the account exclusively; a shared key first would be an upgrade.
     if (evidence) {
       if (await acceptLateReply(tx, op, outcome)) return;
     }
+    await lockSettlementAccount(tx, op.accountId);
     const retracted = "not_sent" in outcome && (await promptRetracted(tx, op));
     const checking = stagedOperation(op) && "sent" in outcome;
     const allowed = !checking || stagedPrompt(op) || (await lockReplyOwner(tx, op, "receipt"));
@@ -1599,6 +1616,7 @@ async function preparationFailed(db: AppDb, op: OutboxRow, error: unknown): Prom
       : undefined) ??
     externalFailureFromError(error instanceof Error ? error : new Error("prepare failed"));
   const deletedChannelId = await db.transaction(async (tx) => {
+    await lockSettlementAccount(tx, op.accountId);
     if (external && ["access", "transient"].includes(external.failure.disposition) && op.taskId)
       await tx.select().from(tasks).where(eq(tasks.id, op.taskId)).for(TASK_ROW_LOCK);
     if (op.channelId)
@@ -2176,6 +2194,7 @@ async function settleReconcile(
   failureCode?: string,
 ): Promise<void> {
   await db.transaction(async (tx) => {
+    await lockSettlementAccount(tx, op.accountId);
     const checking = stagedOperation(op) && "found" in outcome;
     const allowed = !checking || stagedPrompt(op) || (await lockReplyOwner(tx, op, "receipt"));
     const destination = await readOutboundDestination(tx, op);

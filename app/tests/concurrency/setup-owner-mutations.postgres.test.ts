@@ -1,3 +1,4 @@
+import { LockContentionBusyError } from "@/server/db/lock-contention-busy";
 import { mockFixtureGitStart } from "../helpers/verified-git-execution";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
@@ -9,6 +10,7 @@ import {
   insertPendingEffect,
   seedWorkingAgentsWithLifecycle,
   loadBaselineLifecycleEvent,
+  contentionRetryTime,
 } from "../helpers/postgres-task-state";
 import { taskRouter } from "@/server/trpc/routers/task";
 import { setDefaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
@@ -30,6 +32,7 @@ import {
   externalFailureCauses,
   pendingAgentInputs,
   projects,
+  projectBranchRules,
   projectGitRemotes,
   projectTaskCardCounters,
   runtimes,
@@ -197,6 +200,53 @@ describePostgres("setup task owner mutation authority", () => {
       hooks,
     });
   }
+
+  it("limits a scheduled start's wait while it completes a session without a repository record", async () => {
+    const scaffold = await scaffoldTask(seeder.db, {
+      withWorker: false,
+      taskStatus: "created",
+      coordinatorState: "unknown",
+      repository: false,
+    });
+    const { runtimeId } = await createTestRuntime(seeder.db, { accountId: scaffold.accountId });
+    const [coordinator] = await seeder.db
+      .update(agents)
+      .set({ executionRepo: null, executionProjectId: null })
+      .where(eq(agents.id, scaffold.coordinator.id))
+      .returning();
+    const task = await saved(scaffold.taskId);
+    const start = (session: PostgresSession) =>
+      executeCanonicalFirstStart(session.db, {
+        task,
+        coordinatorRoleId: scaffold.coordinatorRoleId,
+        runtimeId,
+        spawnConfig: { type: "claude", model: "opus" },
+        autoResumeOnQuota: false,
+        action: { commandId: `legacy-session-start-${crypto.randomUUID()}` },
+        ingress: "scheduler",
+        existingAgent: coordinator,
+      });
+    const holder = await env.session("legacy session holder");
+    const starter = await env.session("legacy session starter");
+    await holder.query("begin");
+    await holder.query("select id from tasks where id=$1 for update", [task.id]);
+    try {
+      await expect(start(starter)).rejects.toBeInstanceOf(LockContentionBusyError);
+    } finally {
+      await holder.query("rollback");
+    }
+    expect((await start(starter)).agentId).toBe(scaffold.coordinator.id);
+    const [completed] = await seeder.db
+      .select()
+      .from(agents)
+      .where(eq(agents.id, scaffold.coordinator.id));
+    expect(completed?.executionRepo).toEqual({
+      kind: "scratch",
+      projectId: scaffold.projectId,
+      readOnly: false,
+    });
+    await flushBackgroundWork();
+  });
 
   async function saved(id: string) {
     const [row] = await seeder.db.select().from(tasks).where(eq(tasks.id, id));
@@ -586,6 +636,133 @@ describePostgres("setup task owner mutation authority", () => {
     return { f, a, b, task, runtimeId, credential };
   }
 
+  /** Start a goal on repository B whose missing base branch the user agreed to create. */
+  async function authorizeGoalBase(fixture: ConvertedStart, branch: string) {
+    const { f, b, task } = fixture;
+    if (!b.forgeRepoId) throw new Error("Missing selected repository identity");
+    const selectedOwner = {
+      provider: "github",
+      forgeOrigin: b.origin,
+      repositoryId: b.forgeRepoId,
+    } as const;
+    const setup = { projectId: f.projectId, taskId: task.id };
+    await commitSetupTaskEdit(seeder.db, {
+      ...setup,
+      remoteId: b.id,
+      baseBranch: branch,
+      expectedCardChangeSeq: task.cardChangeSeq ?? undefined,
+    });
+    const goal = await saved(task.id);
+    await commitSetupTaskEdit(seeder.db, setup, {
+      goalBaseProvision: {
+        actor: { userId: f.userId },
+        request: {
+          kind: "create_if_missing",
+          expectedCardChangeSeq: goal.cardChangeSeq,
+          branch,
+          repositoryOwner: selectedOwner,
+          sourceRef: "main",
+        },
+      },
+    });
+    const committed = new Error("test stopped after committed first start");
+    await expect(
+      startConverted(
+        seeder,
+        { ...fixture, task: goal },
+        {
+          onCommittedFirstStart: () => {
+            throw committed;
+          },
+        },
+      ),
+    ).rejects.toBe(committed);
+    const [effect] = await seeder.db
+      .select()
+      .from(taskEffects)
+      .where(
+        and(eq(taskEffects.taskId, task.id), eq(taskEffects.effectKind, "base_branch_provision")),
+      );
+    if (!effect) throw new Error("Missing authorized branch effect");
+    return { effect, selectedOwner };
+  }
+
+  it("creates a missing base branch once after its signing rule stops being busy", async () => {
+    const { resetRuntimeConnectionsForTests } = await import("@/server/runtime/connection");
+    const commands = await import("@/server/runtime/commands");
+    const sent: string[] = [];
+    const send = checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(
+      async (...args) => {
+        const ack = await acceptRuntimeCommand(...args);
+        const [, command] = args;
+        if (command.type !== "ProviderOp") return ack;
+        const { op } = command;
+        sent.push(op.type);
+        const value =
+          op.type === "branch_rules"
+            ? { requiresSignedCommits: false }
+            : op.type === "checkBranch"
+              ? { exists: false }
+              : op.type === "pushBranch"
+                ? { branchName: op.branchName, tipSha: "a".repeat(40) }
+                : null;
+        if (!value) throw new Error(`Unexpected branch operation: ${op.type}`);
+        return { ...ack, result: { ok: true, value } };
+      },
+    );
+    const worker = await env.session("base branch worker");
+    const holder = await env.session("signing rule holder");
+    try {
+      const fixture = await seedConvertedStart("main", "goal");
+      const { f, b, task } = fixture;
+      const branch = "goal/delivery";
+      const { effect } = await authorizeGoalBase(fixture, branch);
+      const progress = async () => {
+        const rows = await seeder.db
+          .select({ state: taskEffects.state, attempts: taskEffects.retryAttempts })
+          .from(taskEffects)
+          .where(eq(taskEffects.id, effect.id));
+        return rows[0];
+      };
+      await seeder.db.insert(projectBranchRules).values({
+        remoteId: b.id,
+        projectId: f.projectId,
+        repoUrl: b.repoUrl,
+        gitProvider: "github",
+        branch,
+        checkedAt: new Date(0),
+      });
+      const sweep = {
+        lane: "db",
+        effectIds: [effect.id],
+        kinds: ["base_branch_provision"],
+        limit: 1,
+      } as const;
+      await holder.query("begin");
+      await holder.query(
+        "select remote_id from project_branch_rules where remote_id=$1 for update",
+        [b.id],
+      );
+      // Only the creation's own lock timeout can end this wait.
+      expect(await runEffectSweep(worker.db, sweep)).toMatchObject({ claimed: 1, failed: 0 });
+      expect(await progress()).toEqual({ state: "pending", attempts: 0 });
+      expect(sent).not.toContain("pushBranch");
+      expect((await resolveTaskState(seeder.db, task.id))?.phase).not.toBe("setup");
+      await holder.query("rollback");
+
+      const now = await contentionRetryTime(seeder, effect.id);
+      expect(await runEffectSweep(worker.db, { ...sweep, now })).toMatchObject({ claimed: 1 });
+      expect(await progress()).toMatchObject({ state: "succeeded" });
+      expect(sent.filter((type) => type === "pushBranch")).toHaveLength(1);
+    } finally {
+      await holder.query("rollback");
+      await flushBackgroundWork();
+      send.mockRestore();
+      resetRuntimeConnectionsForTests();
+      await Promise.all([worker.end(), holder.end()]);
+    }
+  });
+
   it("holds bound branch work for a capable host and records only the selected remote's failure", async () => {
     const { registerStubRuntimeSocket, resetRuntimeConnectionsForTests } =
       await import("@/server/runtime/connection");
@@ -614,56 +791,9 @@ describePostgres("setup task owner mutation authority", () => {
     );
     try {
       const fixture = await seedConvertedStart("main", "goal");
-      const { f, a, b, task, runtimeId, credential } = fixture;
-      if (!b.forgeRepoId) throw new Error("Missing selected repository identity");
-      const selectedOwner = {
-        provider: "github",
-        forgeOrigin: b.origin,
-        repositoryId: b.forgeRepoId,
-      } as const;
-      const setup = {
-        projectId: f.projectId,
-        taskId: task.id,
-      };
+      const { f, a, b, runtimeId, credential } = fixture;
       const branch = "goal/delivery";
-      await commitSetupTaskEdit(seeder.db, {
-        ...setup,
-        remoteId: b.id,
-        baseBranch: branch,
-        expectedCardChangeSeq: task.cardChangeSeq ?? undefined,
-      });
-      const goal = await saved(task.id);
-      await commitSetupTaskEdit(seeder.db, setup, {
-        goalBaseProvision: {
-          actor: { userId: f.userId },
-          request: {
-            kind: "create_if_missing",
-            expectedCardChangeSeq: goal.cardChangeSeq,
-            branch,
-            repositoryOwner: selectedOwner,
-            sourceRef: "main",
-          },
-        },
-      });
-      const committed = new Error("test stopped after committed first start");
-      await expect(
-        startConverted(
-          seeder,
-          { ...fixture, task: goal },
-          {
-            onCommittedFirstStart: () => {
-              throw committed;
-            },
-          },
-        ),
-      ).rejects.toBe(committed);
-      const [effect] = await seeder.db
-        .select()
-        .from(taskEffects)
-        .where(
-          and(eq(taskEffects.taskId, task.id), eq(taskEffects.effectKind, "base_branch_provision")),
-        );
-      if (!effect) throw new Error("Missing authorized branch effect");
+      const { effect, selectedOwner } = await authorizeGoalBase(fixture, branch);
       expect(effect.payload).toMatchObject({
         branch,
         repoUrl: b.repoUrl,

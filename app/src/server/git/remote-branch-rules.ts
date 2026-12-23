@@ -34,7 +34,10 @@ import type { RemoteHookTarget } from "./remote-hook-contracts";
 import { RuntimeRequiredError } from "./runtime-required";
 import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
 import { GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY } from "@/server/runtime/protocol";
+import { limitLockWaits } from "@/server/runtime/authority-gate";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
+import { withUnsentDispatchContention } from "@/server/task-state/effects/lock-contention";
+import type { Tx } from "@/server/task-state/tx";
 
 interface RemoteBranchTarget extends Pick<RemoteHookTarget, "forgeRepoId"> {
   defaultBranch: string;
@@ -200,8 +203,15 @@ async function readObservedSigningRule(
 
 interface SettlementOptions {
   branchIndependent?: true;
+  /** A first start: cap lock waits and report contention as unsent, so its owner retries. */
+  firstStart?: true;
   singleRead?: true;
   tryStaticStartPat?: true;
+}
+
+/** The rule transactions contain no provider call, so contention in one never follows its send. */
+function reportRuleContention<T>(options: SettlementOptions | undefined, run: () => Promise<T>) {
+  return options?.firstStart ? withUnsentDispatchContention("branch signing rule", run) : run();
 }
 
 function settlementTarget(anchor: RemoteAnchor) {
@@ -218,25 +228,22 @@ async function reserveSigningObservation(
   options?: SettlementOptions,
 ) {
   const { accountId, projectId, remoteId } = settlementTarget(anchor);
-  const reservation = await withStartPatFence(
-    db,
-    anchor,
-    options?.tryStaticStartPat === true,
-    async (tx, staticPat) => {
-      let startPatVersions: StartPatVersions | undefined;
-      if (staticPat) {
-        const finish = await lockStartPatCoverage(tx, anchor);
-        ({ startPatVersions } = await finish());
-      } else {
-        await lockProjectCoverage(tx, accountId, [projectId]);
-        await finishRemoteFence(tx, anchor, undefined, "read", options);
-      }
-      const {
-        rows: [row],
-      } = await tx.execute<{
-        checkedAt: string;
-        requiresSignedCommits: boolean | null;
-      }>(sql`insert into ${projectBranchRules}
+  const reserve = async (tx: Tx, staticPat: boolean) => {
+    if (options?.firstStart) await limitLockWaits(tx);
+    let startPatVersions: StartPatVersions | undefined;
+    if (staticPat) {
+      const finish = await lockStartPatCoverage(tx, anchor);
+      ({ startPatVersions } = await finish());
+    } else {
+      await lockProjectCoverage(tx, accountId, [projectId]);
+      await finishRemoteFence(tx, anchor, undefined, "read", options);
+    }
+    const {
+      rows: [row],
+    } = await tx.execute<{
+      checkedAt: string;
+      requiresSignedCommits: boolean | null;
+    }>(sql`insert into ${projectBranchRules}
         ("remote_id","project_id","repo_url","git_provider","branch","checked_at")
         values (${remoteId},${projectId},${anchor.repoUrl},${anchor.provider},${branch},date_trunc('milliseconds', clock_timestamp()))
         on conflict ("remote_id","branch") do update set
@@ -244,9 +251,11 @@ async function reserveSigningObservation(
           "checked_at"=greatest(date_trunc('milliseconds', clock_timestamp()), ${projectBranchRules.checkedAt} + interval '1 millisecond')
         returning to_char("checked_at" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') "checkedAt",
           "requires_signed_commits" "requiresSignedCommits"`);
-      await assertAccessRevisions(tx, [anchor]);
-      return row && { ...row, startPatVersions };
-    },
+    await assertAccessRevisions(tx, [anchor]);
+    return row && { ...row, startPatVersions };
+  };
+  const reservation = await reportRuleContention(options, () =>
+    withStartPatFence(db, anchor, options?.tryStaticStartPat === true, reserve),
   );
   if (!reservation) throw new CoverageChangedError();
   return reservation;
@@ -316,7 +325,6 @@ async function settleStaticStartPat(
       SELECT r.id FROM project_git_remotes r
       WHERE r.project_id=(SELECT id FROM start_pat_project)
         AND r.account_id=${accountId} AND r.id=${remoteId} AND ${exactTuple("r", versions.remote)}
-      FOR SHARE NOWAIT
     ), start_pat_rule AS MATERIALIZED (
       SELECT b.remote_id FROM project_branch_rules b
       WHERE b.remote_id=(SELECT id FROM start_pat_remote) AND b.project_id=${projectId}
@@ -423,33 +431,36 @@ async function settleOnlineSigningObservation(
         : null;
     const settled =
       fast ??
-      (await db.transaction(async (tx) => {
-        await lockProjectCoverage(tx, accountId, [projectId]);
-        await finishRemoteFence(tx, anchor, undefined, "read", options);
-        const [applied] =
-          required === null
-            ? []
-            : await tx
-                .update(projectBranchRules)
-                .set({ requiresSignedCommits: required, readError })
-                .where(
-                  and(
-                    current,
-                    sql`${projectBranchRules.checkedAt} = ${reservation.checkedAt}::timestamptz`,
-                  ),
-                )
-                .returning({ required: projectBranchRules.requiresSignedCommits });
-        await assertAccessRevisions(tx, [anchor]);
-        if (applied) return { applied: true, stored: applied.required };
-        const [row] = await tx
-          .select({
-            required: projectBranchRules.requiresSignedCommits,
-            owned: sql<boolean>`${projectBranchRules.checkedAt} = ${reservation.checkedAt}::timestamptz`,
-          })
-          .from(projectBranchRules)
-          .where(current);
-        return { applied: required === null && row?.owned, stored: row?.required ?? null };
-      }));
+      (await reportRuleContention(options, () =>
+        db.transaction(async (tx) => {
+          if (options?.firstStart) await limitLockWaits(tx);
+          await lockProjectCoverage(tx, accountId, [projectId]);
+          await finishRemoteFence(tx, anchor, undefined, "read", options);
+          const [applied] =
+            required === null
+              ? []
+              : await tx
+                  .update(projectBranchRules)
+                  .set({ requiresSignedCommits: required, readError })
+                  .where(
+                    and(
+                      current,
+                      sql`${projectBranchRules.checkedAt} = ${reservation.checkedAt}::timestamptz`,
+                    ),
+                  )
+                  .returning({ required: projectBranchRules.requiresSignedCommits });
+          await assertAccessRevisions(tx, [anchor]);
+          if (applied) return { applied: true, stored: applied.required };
+          const [row] = await tx
+            .select({
+              required: projectBranchRules.requiresSignedCommits,
+              owned: sql<boolean>`${projectBranchRules.checkedAt} = ${reservation.checkedAt}::timestamptz`,
+            })
+            .from(projectBranchRules)
+            .where(current);
+          return { applied: required === null && row?.owned, stored: row?.required ?? null };
+        }),
+      ));
     // Preserve a mixed reply's veto before refusing access, outside the transaction.
     if (refusal) throw refusal;
     if (settled.applied || required)
@@ -518,7 +529,7 @@ export async function settleSelectedMissingBranchPolicy(
       evidence.runtimeAbsent = read.runtimeAbsent;
       return { required: read.policy, readError: ordinary.readError };
     },
-    { branchIndependent: true },
+    { branchIndependent: true, firstStart: true },
   );
   if (observed === true) throw new SignedCommitsRequiredError(branch);
   if (observed === false) return;
@@ -542,13 +553,14 @@ export async function assertSelectedRemoteBranchRules(
   db: AppDb,
   { anchor, provider }: SelectedBranchProvider,
   branch: string,
+  options?: Pick<SettlementOptions, "firstStart">,
 ): Promise<void> {
   const { observed, stored, contended } = await settleOnlineSigningObservation(
     db,
     anchor,
     branch,
     () => observeSigningRule(provider, branch),
-    { branchIndependent: true },
+    { branchIndependent: true, ...options },
   );
   if (contended)
     throw new GitProviderError(
@@ -598,7 +610,7 @@ export async function settleFirstStartBranch(
         },
         input.branch,
       ),
-    { branchIndependent: true, singleRead: true, tryStaticStartPat },
+    { branchIndependent: true, firstStart: true, singleRead: true, tryStaticStartPat },
   );
   if (contended)
     throw new GitProviderError(

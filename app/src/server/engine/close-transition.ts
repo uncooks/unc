@@ -53,6 +53,7 @@ import {
 import { EmittedSystemInputs } from "@/server/engine/pending-input-insert";
 import { settleTerminalAgentSpawnRequests } from "@/server/engine/terminal-spawn-settlement";
 import { collectPostcommitPublication } from "@/server/scheduler/dispatch-collection";
+import { limitLockWaits } from "@/server/runtime/authority-gate";
 
 export interface CloseTransitionIdentity {
   commandId: string;
@@ -66,6 +67,8 @@ export interface CloseTransitionIdentity {
 interface CloseTransitionOptions extends CloseTransitionIdentity {
   /** Authority and ancestor-owner prefix, before the child task owner. */
   beforeTaskLock?: (tx: Tx) => Promise<void>;
+  /** Cap every lock wait of the close at 2 s, for a caller that runs it again later. */
+  limitLockWaits?: true;
   actionOwner?:
     | { ownerKind: "task"; ownerId: null }
     | { ownerKind: "validation" | "artifact" | "result_attempt"; ownerId: string };
@@ -298,6 +301,7 @@ async function closeTaskWithLifecycleAttempt(
   const settleTransition = () => {
     const runTransition = async (tx: Tx) => {
       commitPublicationPending = false;
+      if (input.limitLockWaits) await limitLockWaits(tx);
       // The Canvas advisory lock precedes every task row, the goal's included.
       if (input.status === "cancelled" || input.status === "failed") {
         await lockCanvasTaskInTransaction(tx, taskId);

@@ -16,7 +16,7 @@ import {
 import { parseGitlabBotConfig } from "@/server/git/gitlab-bot/config";
 import {
   lockProjectCoverage,
-  lockRemoteFenceTarget,
+  lockRemoteFenceProject,
   assertAccessRevisions,
   assertProjectCoverage,
 } from "@/server/git/remote-connection";
@@ -643,7 +643,7 @@ async function consume(
       for (const destination of routing.destinations) {
         const { projectId } = destination.anchor;
         if (!liveProjects.has(projectId)) {
-          await lockRemoteFenceTarget(tx, destination.anchor);
+          await lockRemoteFenceProject(tx, destination.anchor);
           liveProjects.set(
             projectId,
             await revalidateForgeRemoteAuthority(tx, destination, { activation: "enabled" }),

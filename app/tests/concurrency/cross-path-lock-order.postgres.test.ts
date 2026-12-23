@@ -6,11 +6,12 @@ import {
   siblingMemoryStageFixture,
   stagedWrite,
 } from "../helpers/memory-stage-postgres";
-import { nowaitProbe } from "../helpers/postgres-lock-probes";
+import { expectRowLockWait, nowaitProbe } from "../helpers/postgres-lock-probes";
+import { migrationStatements } from "../helpers/migration-sql";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
-import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { agents, runtimes, tasks, taskEffects } from "@/server/db/schema";
 import type { AppDb } from "@/server/db/client";
@@ -20,7 +21,12 @@ import { lockProjectArtifactDeletion } from "@/server/artifacts/project-serial";
 import { preDeleteWave1ProjectData } from "@/server/db/wave1-deletion";
 import { accountIntegrations, projectIntegrations } from "@/server/db/schema";
 import { openRound } from "@/server/engine/validation-rounds";
-import { backfillTerminalTeardownEffects } from "@/server/engine/terminal-teardown-backfill";
+import {
+  backfillTerminalTeardownEffects,
+  terminalTeardownBackfillKey,
+} from "@/server/engine/terminal-teardown-backfill";
+import { failEffect } from "@/server/task-state/effects/lease";
+import { settleEffectOwnerMutation } from "@/server/task-state/effects/settlement";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
 import { resolveTaskState } from "@/server/task-state/resolve";
@@ -339,6 +345,137 @@ describePostgres("cross-path canonical lock order", () => {
     } finally {
       await holder.query("COMMIT");
     }
+  });
+  describe("teardown continuation restart migration", () => {
+    const leaseToken = "teardown-worker";
+
+    /** A closed goal whose continuation is leased 25 hours into a 24-hour retry episode. */
+    async function seedStalledContinuation() {
+      const { s } = await seedGoalFixture();
+      await claimTaskCloseTransition(seeder.db, s.taskId, {
+        status: "cancelled",
+        cause: "user",
+        commandId: `browser:cancel-for-restart:${s.taskId}`,
+        ingress: "browser",
+      });
+      const closed = await resolveTaskState(seeder.db, s.taskId);
+      if (closed === null) throw new Error("closed state missing");
+      const repairKey = terminalTeardownBackfillKey(s.taskId);
+      const [effect] = await seeder.db
+        .insert(taskEffects)
+        .values({
+          id: ulid(),
+          originKey: `lifecycle:${closed.transitionId}`,
+          taskId: s.taskId,
+          effectKind: "db_repair",
+          target: s.taskId,
+          state: "leased",
+          leaseToken,
+          leaseExpiresAt: sql`clock_timestamp() + interval '1 hour'`,
+          attemptState: "dispatched",
+          attempts: 290,
+          retryAttempts: 290,
+          retryFirstFailedAt: sql`clock_timestamp() - interval '25 hours'`,
+          retryLastError: "Internal server error",
+          originCycle: closed.cycle,
+          payload: { repairKey },
+        })
+        .returning();
+      if (!effect) throw new Error("continuation missing");
+      return { taskId: s.taskId, effect };
+    }
+    async function migrate(session: PostgresSession, beforeCommit?: () => Promise<void>) {
+      await session.db.transaction(async (tx) => {
+        for (const statement of migrationStatements("_rearm_terminal_teardown_backfills"))
+          await tx.execute(sql.raw(statement));
+        await beforeCommit?.();
+      });
+    }
+    const fail = (effect: typeof taskEffects.$inferSelect) => ({
+      effect,
+      leaseToken,
+      error: "Internal server error",
+      reconciliation: null,
+    });
+    const read = async (id: string) =>
+      (await seeder.db.select().from(taskEffects).where(eq(taskEffects.id, id)))[0];
+
+    it("restarts the row a settlement ahead of it marked dead", async () => {
+      const { taskId, effect } = await seedStalledContinuation();
+      const settler = await caseSession("teardown-settler-first");
+      const migrator = await caseSession("teardown-migrator-second");
+      const settled = deferred();
+      const release = deferred();
+      let settledState: string | undefined;
+      const settlement = settleEffectOwnerMutation(settler.db, effect, async (tx) => {
+        const result = await failEffect(tx, fail(effect));
+        const [row] = await tx.select().from(taskEffects).where(eq(taskEffects.id, effect.id));
+        settledState = row?.state;
+        settled.resolve();
+        await release.promise;
+        return result;
+      });
+      const observedSettlement = Promise.allSettled([settlement]);
+      await Promise.race([settled.promise, settlement]);
+      const migration = migrate(migrator);
+      const observedMigration = Promise.allSettled([migration]);
+      try {
+        expect(settledState).toBe("dead");
+        await expectRowLockWait(
+          env,
+          migrator,
+          settler,
+          { table: "tasks", ids: [taskId] },
+          { operation: migration },
+        );
+      } finally {
+        release.resolve();
+        await Promise.all([observedSettlement, observedMigration]);
+      }
+      await Promise.all([settlement, migration]);
+      expect(await read(effect.id)).toMatchObject({
+        state: "pending",
+        leaseToken: null,
+        attempts: 0,
+        retryAttempts: 0,
+        retryFirstFailedAt: null,
+        retryGaveUpAt: null,
+      });
+    });
+
+    it("makes a settlement behind it start a fresh retry episode", async () => {
+      const { taskId, effect } = await seedStalledContinuation();
+      const migrator = await caseSession("teardown-migrator-first");
+      const settler = await caseSession("teardown-settler-second");
+      const migrated = deferred();
+      const release = deferred();
+      const migration = migrate(migrator, async () => {
+        migrated.resolve();
+        await release.promise;
+      });
+      const observedMigration = Promise.allSettled([migration]);
+      await Promise.race([migrated.promise, migration]);
+      const settlement = failEffect(settler.db, fail(effect));
+      const observedSettlement = Promise.allSettled([settlement]);
+      try {
+        await expectRowLockWait(
+          env,
+          settler,
+          migrator,
+          { table: "tasks", ids: [taskId] },
+          { operation: settlement },
+        );
+      } finally {
+        release.resolve();
+        await Promise.all([observedMigration, observedSettlement]);
+      }
+      await Promise.all([migration, settlement]);
+      const row = await read(effect.id);
+      expect(row).toMatchObject({ state: "pending", retryAttempts: 1, retryGaveUpAt: null });
+      expect(row?.retryFirstFailedAt?.getTime()).toBeGreaterThan(
+        effect.retryFirstFailedAt?.getTime() ?? Infinity,
+      );
+    });
   });
   it("leaves the goal card unchanged when a cascade has no descendants", async () => {
     const fixture = await seedGoalFixture();
