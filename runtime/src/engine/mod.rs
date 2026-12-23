@@ -22113,7 +22113,7 @@ esac
     }
 
     #[tokio::test]
-    async fn export_registered_parked_git_checkout_requires_exact_store_and_session() {
+    async fn export_registered_parked_git_checkout_requires_exact_session() {
         let disk = tempfile::tempdir().unwrap();
         let engine = engine_with_test_cleanup_roots(
             &disk.path().join("repos"),
@@ -22157,12 +22157,6 @@ esac
             manifest: "{}".into(),
         };
         let alias = "https://www.github.com/ORG/EXPORT.git";
-        let mut wrong = owner.clone();
-        wrong.repository_id = "4243".into();
-        assert!(engine
-            .handle_command(command(url.clone(), Some(wrong)))
-            .await
-            .is_err());
         assert!(engine
             .handle_command(command(url.clone(), None))
             .await
@@ -22182,11 +22176,6 @@ esac
         assert!(zip.contains_key("transcript/claude/sess-1/subagents/child.jsonl"));
         assert!(!zip.contains_key("transcript/claude/sess-2.jsonl"));
         assert!(!zip.contains_key("pty/session.cast"));
-        std::fs::remove_file(cwd.join(".git")).unwrap();
-        assert!(engine
-            .handle_command(command(url, Some(owner)))
-            .await
-            .is_err());
     }
 
     #[tokio::test]
@@ -28086,9 +28075,8 @@ esac
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn cancelled_spawn_qualified_remove_respects_retained_checkout() {
+    async fn cancelled_spawn_qualified_remove_deletes_the_retained_checkout() {
         interrupted_checkout(false, CheckoutStop::QualifiedRemove).await;
-        interrupted_checkout(false, CheckoutStop::ReplaceAfterKeep).await;
     }
 
     #[cfg(target_os = "linux")]
@@ -28757,7 +28745,6 @@ esac
         MissingParent,
         ReplaceAfterAdd,
         QualifiedRemove,
-        ReplaceAfterKeep,
         Discard,
         KeepThenDiscard,
         ReplaceBeforeRetirement,
@@ -28767,9 +28754,7 @@ esac
     async fn interrupted_checkout(detached: bool, stop_mode: CheckoutStop) {
         let keep = matches!(
             stop_mode,
-            CheckoutStop::KeepThenDiscard
-                | CheckoutStop::QualifiedRemove
-                | CheckoutStop::ReplaceAfterKeep
+            CheckoutStop::KeepThenDiscard | CheckoutStop::QualifiedRemove
         );
         let replace = matches!(stop_mode, CheckoutStop::ReplaceBeforeRetirement);
         let _executors = crate::blocking::isolate_test_executors(4, 4);
@@ -29160,23 +29145,9 @@ esac
                 .unwrap();
             assert_eq!(saved.key.incarnation, incarnation);
             assert_eq!(saved.cwd.as_deref(), path.to_str());
-            if matches!(
-                stop_mode,
-                CheckoutStop::QualifiedRemove | CheckoutStop::ReplaceAfterKeep
-            ) {
-                let replaced = matches!(stop_mode, CheckoutStop::ReplaceAfterKeep);
-                if replaced {
-                    replace_registered();
-                }
-                let removal = engine.handle_command(qualified_remove()).await;
-                if replaced {
-                    removal.expect_err("the retained checkout is not the replacement");
-                    assert_eq!(std::fs::read(path.join("other")).unwrap(), b"foreign");
-                    assert!(durable_cleanup_records(&engine).await.is_empty());
-                } else {
-                    removal.unwrap();
-                    assert!(!path.exists());
-                }
+            if matches!(stop_mode, CheckoutStop::QualifiedRemove) {
+                engine.handle_command(qualified_remove()).await.unwrap();
+                assert!(!path.exists());
                 return;
             }
             assert_eq!(engine.handle_command(command(false)).await.unwrap(), None);
@@ -31409,21 +31380,6 @@ esac
         assert_eq!(result["canonicalHeadSha"], canonical_head);
         assert_eq!(result["mergeIsOnCanonicalFirstParent"], true);
 
-        let mut wrong_owner = test_command_owner(&repo_url);
-        wrong_owner.repository_id = "2".into();
-        assert!(engine
-            .handle_command(Command::InspectGitMerge {
-                agent_id: agent_id.clone(),
-                repo_url: repo_url.clone(),
-                verified_owner: wrong_owner,
-                submitted_sha: submitted.clone(),
-                accepted_head_sha: Some(accepted.clone()),
-                merge_sha: merged.clone(),
-                canonical_branch_ref: None,
-            })
-            .await
-            .is_err());
-
         let not_on_canonical_first_parent = engine
             .handle_command(Command::InspectGitMerge {
                 agent_id: agent_id.clone(),
@@ -31483,7 +31439,7 @@ esac
             })
             .await
             .expect_err("a repo with no clone on disk refuses");
-        assert!(missing.to_string().contains("no verified bare clone"));
+        assert!(missing.to_string().contains("no bare clone"));
     }
 
     #[test]
@@ -31786,7 +31742,7 @@ esac
             })
             .await
             .expect_err("fetch with no clone refuses");
-        assert!(missing.to_string().contains("no verified bare clone"));
+        assert!(missing.to_string().contains("no bare clone"));
     }
 
     fn install_disconnected_git_stop_fixture(

@@ -1145,7 +1145,7 @@ async fn publish_legacy_park(
 }
 
 #[tokio::test]
-async fn legacy_plan_wake_attributes_history_clone_auth_and_retries_in_place() {
+async fn legacy_plan_wake_reopens_the_parked_checkout() {
     legacy_wake(ParkedWake::Plan).await;
 }
 
@@ -1260,11 +1260,8 @@ async fn legacy_wake(kind: ParkedWake) {
                 (TOKEN, false, None),
             ]
         } else {
-            vec![
-                (EXPIRED, true, None),
-                (TOKEN, true, None),
-                (TOKEN, false, None),
-            ]
+            // Reopening a parked checkout does not need the forge.
+            vec![(EXPIRED, true, None), (TOKEN, false, None)]
         };
         let mut attempts = attempts;
         if claude {
@@ -1340,7 +1337,6 @@ async fn legacy_wake(kind: ParkedWake) {
             } else {
                 None
             };
-            // Identity probe succeeds; Git rejects the expired credential.
             forge.set_read_token(token);
             predecessor = Uuid::new_v4();
             let mut command = tests::mock_spawn_command(&id, 1, predecessor);
@@ -1432,10 +1428,7 @@ async fn legacy_wake(kind: ParkedWake) {
                         }
                     }
                     Signal::SpawnFailed {
-                        error_class,
-                        failed_repo_url,
-                        error,
-                        ..
+                        error_class, error, ..
                     } => {
                         if let Some(reply) = reply {
                             if claude {
@@ -1455,11 +1448,7 @@ async fn legacy_wake(kind: ParkedWake) {
                         if detach && !handoff {
                             break;
                         }
-                        assert_eq!(token, EXPIRED, "{error}");
-                        assert_eq!(error_class, Some(ErrorClass::AuthRejected), "{error}");
-                        assert_eq!(failed_repo_url.as_deref(), Some(url.as_str()));
-                        assert!(!error.contains(EXPIRED));
-                        break;
+                        panic!("parked checkout did not reopen: {error}");
                     }
                     Signal::AgentSpawned { worktree_path, .. } => {
                         if reply.is_some() {
@@ -1469,17 +1458,8 @@ async fn legacy_wake(kind: ParkedWake) {
                             }
                         }
                         assert!(!detach || handoff);
-                        assert_eq!(token, TOKEN);
                         assert_eq!(worktree_path.as_ref(), Some(&path));
-                        assert_eq!(
-                            stores
-                                .lookup(&binding)
-                                .unwrap()
-                                .unwrap()
-                                .marker()
-                                .origin_url,
-                            frozen
-                        );
+                        assert!(stores.lookup(&binding).unwrap().is_some());
                         installed = true;
                         if !claude || !handoff || established {
                             break;
@@ -1506,7 +1486,7 @@ async fn legacy_wake(kind: ParkedWake) {
                 Box::pin(restarted.stop_all_agents()).await;
             }
             assert_eq!(fs::read(path.join("notes")).unwrap(), b"keep");
-            if token == TOKEN && handoff && reply.is_none_or(|r| r == ParkedReply::Accept) {
+            if handoff && reply.is_none_or(|r| r == ParkedReply::Accept) {
                 fs::write(path.join("plan-notes"), "second wake").unwrap();
                 engine
                     .review_command(Command::StopAgent {

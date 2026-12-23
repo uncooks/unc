@@ -184,13 +184,23 @@ impl LinkedRepoReconciler {
             if wanted {
                 return Ok(());
             }
-            // `.git` goes last: it is what identifies the checkout if this
-            // removal is interrupted.
-            let checkout = Path::new(dir);
-            self.scratch
-                .clear_dir_except(checkout, std::ffi::OsStr::new(".git"))?;
-            self.scratch.remove_dir_all(checkout)?;
-            prune(&self.stores, bucket);
+            // An entry that names another repository is no evidence that the
+            // runtime made this checkout. It stays with the agent.
+            let listed = match (self.owned.get(dir), self.stores.lookup_bucket(bucket)?) {
+                (Some(entry), Some(store)) => {
+                    store.matches_endpoint(&entry.repo_url).unwrap_or(false)
+                }
+                _ => false,
+            };
+            if listed {
+                // `.git` goes last: it is what identifies the checkout if this
+                // removal is interrupted.
+                let checkout = Path::new(dir);
+                self.scratch
+                    .clear_dir_except(checkout, std::ffi::OsStr::new(".git"))?;
+                self.scratch.remove_dir_all(checkout)?;
+                prune(&self.stores, bucket);
+            }
         }
         self.owned.remove(dir);
         write_manifest(self.stores.root(), &self.agent_id, &self.owned)

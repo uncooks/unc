@@ -5010,7 +5010,11 @@ mod tests {
             assert!(!ack.accepted);
             assert_eq!(ack.error_class, Some(crate::types::ErrorClass::Permanent));
             assert!(ack.error.as_deref().unwrap().contains(error), "{ack:?}");
-            assert_eq!(self.forge.events().len(), before);
+            // Only the forge's identity lookup may run before the refusal.
+            assert!(self.forge.events()[before..].iter().all(|event| matches!(
+                event,
+                crate::git_transport::test_forge::Event::Probe { .. }
+            )));
         }
 
         fn assert_transport(&self, before: usize, status: u16) {
@@ -5762,7 +5766,7 @@ mod tests {
             &keys,
             &tunnels,
             &command,
-            "Git store owner differs",
+            "repository identity or path differs",
         )
         .await;
         for (status, class) in [
