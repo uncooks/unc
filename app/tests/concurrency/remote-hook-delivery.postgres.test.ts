@@ -2,7 +2,7 @@ import { repositoryDeletionProcedures } from "../helpers/repository-procedures";
 import { hasRuntimeDueWork } from "@/server/runtime/idle";
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { directoryRouter } from "@/server/trpc/routers/directory";
-import { instanceSettings, runtimes } from "@/server/db/schema";
+import { externalFailureCauses, instanceSettings, runtimes } from "@/server/db/schema";
 import { fakeStoredGithubApp } from "../helpers/fake-github-app";
 import { encryptGithubAppSecret } from "@/server/app-secrets";
 import {
@@ -63,6 +63,7 @@ import { ulid } from "ulid";
 import type { JsonObject } from "@/lib/json-value";
 import { encryptAppSecret } from "@/server/app-secrets";
 import { setTestDb, type AppDb } from "@/server/db/client";
+import { GithubAppApiError } from "@/server/git/github-app/client";
 import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
 import { handleGithubAppWebhook } from "@/server/git/github-app/app-webhook";
 import { createRemoteGithubAppInstallationReceiver } from "@/server/git/github-app/remote-webhook-fanout";
@@ -196,6 +197,9 @@ import {
 } from "../helpers/postgres";
 import { nodes, type ExplainRow } from "../helpers/postgres-plan";
 import { must } from "../helpers/assert";
+import { lockExternalCauseMutation } from "@/server/external-failure/mutation-fence";
+import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
+import { executeDispatchPolicy } from "@/server/runtime/dispatch-policy";
 import { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
 import { syncInstallation } from "@/server/git/github-app/installation-sync";
 import {
@@ -520,6 +524,8 @@ describePostgres("remote webhook transport", () => {
     let acknowledgePost = false;
     let visibility: "public" | "private" | "disconnect" = "public";
     let missingBranch: string | undefined;
+    let failPermission: boolean;
+    let pausePermission: ((ack: () => void) => void) | undefined;
     let upgrade: Parameters<typeof receiveRemoteWebhook>[2]["upgrade"];
     let nextComment: number | undefined;
     let markerResult: "found" | "wrong" | "incomplete" | "ambiguous";
@@ -543,6 +549,8 @@ describePostgres("remote webhook transport", () => {
       acknowledgePost = false;
       visibility = "public";
       missingBranch = undefined;
+      failPermission = false;
+      pausePermission = undefined;
       upgrade = () => {
         throw new Error("Fixture webhook already has current events");
       };
@@ -772,6 +780,8 @@ describePostgres("remote webhook transport", () => {
                                       : op.type === "pushBranch"
                                         ? { branchName: op.branchName, tipSha: headSha }
                                         : null;
+          const permissionRead =
+            op.type === "getCollaboratorPermission" || op.type === "getMemberAccessLevel";
           const ack = () => {
             if (op.type === "postComment" && refusePost) {
               ws.send(
@@ -792,18 +802,21 @@ describePostgres("remote webhook transport", () => {
                 commandId,
                 accepted: true,
                 result:
-                  value || op.type === "updateWebhookEvents"
-                    ? { ok: true, value }
-                    : {
-                        ok: false,
-                        error: { class: "invalid", message: "unexpected fixture operation" },
-                      },
+                  permissionRead && failPermission
+                    ? { ok: false, error: { class: "transient", message: "provider unavailable" } }
+                    : value || op.type === "updateWebhookEvents"
+                      ? { ok: true, value }
+                      : {
+                          ok: false,
+                          error: { class: "invalid", message: "unexpected fixture operation" },
+                        },
               }),
             );
           };
           if (op.type === "getPostingIdentity" && pauseIdentity) pauseIdentity(ack);
           else if (op.type === "findCommentByMarker" && pauseMarker) pauseMarker(ack);
           else if (op.type === "postComment" && pausePost) pausePost(ack);
+          else if (permissionRead && pausePermission) pausePermission(ack);
           else if (holdChecks && op.type === "readCommitChecks" && op.pullRequestNumber === 12) {
             holdChecks.entered.release();
             void holdChecks.resume.wait.then(ack);
@@ -9869,35 +9882,73 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
-    it.each(["user", "scheduled"] as const)(
-      "%s start limits its wait for the account while it checks its author's permission",
-      async (ingress) => {
+    /** A permission read that fails on the provider leaves a failure on record. */
+    async function recordPermissionFailure(taskId: string) {
+      failPermission = true;
+      expect(await startRoutedTask(first.db, taskId)).toBe("waiting");
+      failPermission = false;
+      const failures = await permissionFailures();
+      expect(failures).toMatchObject([{ failureCount: 1, blockedAt: null }]);
+      return must(failures[0], "recorded permission failure").id;
+    }
+    const permissionFailures = () =>
+      first.db
+        .select()
+        .from(externalFailureCauses)
+        .where(like(externalFailureCauses.workKind, "forge_inbound_permission:%"));
+
+    const permissionReads = () =>
+      operations.filter(({ op }) => op.type === "getCollaboratorPermission").length;
+
+    it.each([
+      ["user", "account"],
+      ["scheduled", "account"],
+      ["user", "earlier failure"],
+      ["scheduled", "earlier failure"],
+      ["user", "failure it clears"],
+      ["scheduled", "failure it clears"],
+    ] as const)(
+      "%s start limits its wait for the %s while it checks its author's permission",
+      async (ingress, owner) => {
         const { task, reload, starts } = await issueTask();
+        const failure = owner === "account" ? null : await recordPermissionFailure(task.id);
+        const hold = () =>
+          failure
+            ? second.query("select id from external_failure_causes where id=$1 for update", [
+                failure,
+              ])
+            : second.query("select id from accounts where id=$1 for update", [accountId]);
         const eligibility = await import("@/server/integrations/routing/eligibility");
         const prepare = eligibility.prepareRoutingWitness;
         const checks = vi.spyOn(eligibility, "prepareRoutingWitness");
+        // The failure is cleared only after the provider has answered.
+        const clears = owner === "failure it clears";
+        if (clears)
+          pausePermission = (ack) => {
+            pausePermission = undefined;
+            void hold().then(ack);
+          };
         checks.mockImplementationOnce(async (...args) => {
-          await second.query("select id from accounts where id=$1 for update", [accountId]);
+          if (!clears) await hold();
           return prepare(...args);
         });
-        const permissionReads = () =>
-          operations.filter(({ op }) => op.type === "getCollaboratorPermission").length;
         const before = permissionReads();
+        const busyReads = before + (clears ? 1 : 0);
         await second.query("begin");
         const trace = instrumentPostgresPool(first.db.$client);
         trace.start();
         try {
           if (ingress === "user") {
-            // The account stays held until the start checks again by itself.
+            // The lock stays held until the start checks again by itself.
             checks.mockImplementationOnce(async (...args) => {
-              expect(permissionReads()).toBe(before);
+              expect(permissionReads()).toBe(busyReads);
               await second.query("rollback");
               return prepare(...args);
             });
             await starts.user();
           } else {
             expect(await startRoutedTask(first.db, task.id)).toBe("waiting");
-            expect(permissionReads()).toBe(before);
+            expect(permissionReads()).toBe(busyReads);
             expect(await reload()).toEqual({ phase: "setup", queued: true, effects: [] });
             await second.query("rollback");
             await starts.scheduled();
@@ -9908,12 +9959,50 @@ describePostgres("remote webhook transport", () => {
           await second.query("rollback");
         }
         await flushBackgroundWork();
-        expect(permissionReads()).toBeGreaterThan(before);
+        expect(permissionReads()).toBeGreaterThan(busyReads);
+        expect(launches).toHaveLength(1);
+        // A busy lock is not a provider failure, and the successful read clears an earlier one.
+        expect(await permissionFailures()).toMatchObject(
+          failure ? [{ id: failure, failureCount: 0, firstFailedAt: null }] : [],
+        );
+      },
+    );
+
+    it.each(["user", "scheduled"] as const)(
+      "%s start gives up while other work holds the account's failure records",
+      async (ingress) => {
+        const { task, reload, starts, runtimeId: executionId } = await issueTask();
+        await recordPermissionFailure(task.id);
+        const reads = permissionReads();
+        await second.query("begin");
+        try {
+          await lockExternalCauseMutation(second.db, accountId);
+          useFakeContentionClock();
+          if (ingress === "user")
+            await expect(
+              (await browserStart("a", task.id, executionId)).start(),
+            ).rejects.toMatchObject({ code: "CONFLICT" });
+          else expect(await startRoutedTask(first.db, task.id)).toBe("waiting");
+          expect(permissionReads()).toBe(reads);
+        } finally {
+          await second.query("rollback");
+        }
+        expect(await reload()).toEqual({ phase: "setup", queued: true, effects: [] });
+        await starts.scheduled();
+        await flushBackgroundWork();
         expect(launches).toHaveLength(1);
       },
     );
 
-    it.each(["App", "PAT", "private issue", "closing"] as const)(
+    it.each([
+      "App",
+      "PAT",
+      "private issue",
+      "closing",
+      "earlier failure",
+      "failing permission check",
+      "refused token",
+    ] as const)(
       "limits every lock wait of a scheduled start before it commits: %s",
       async (kind) => {
         if (kind === "private issue") visibility = "private";
@@ -9923,26 +10012,35 @@ describePostgres("remote webhook transport", () => {
             .update(runtimes)
             .set({ availableAdapters: [] })
             .where(eq(runtimes.id, executionId));
+        if (kind === "earlier failure") await recordPermissionFailure(task.id);
+        const failing = kind === "failing permission check" || kind === "refused token";
+        failPermission = kind === "failing permission check";
+        if (kind === "refused token")
+          vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockRejectedValue(
+            new GithubAppApiError("installation token", 403),
+          );
         const trace = instrumentPostgresPool(first.db.$client);
         trace.start();
         try {
           expect(await startRoutedTask(first.db, task.id)).toBe(
-            kind === "closing" ? "failed" : "started",
+            kind === "closing" ? "failed" : failing ? "waiting" : "started",
           );
         } finally {
           trace.restore();
         }
         const { queries } = trace;
         const event = queries.find(({ sql }) => sql.startsWith('insert into "events"'));
-        const commit = queries.findIndex(
-          ({ kind, transaction }) => kind === "commit" && transaction === event?.transaction,
-        );
+        const commit = failing
+          ? queries.length
+          : queries.findIndex(
+              ({ kind, transaction }) => kind === "commit" && transaction === event?.transaction,
+            );
         expect(commit).toBeGreaterThan(0);
         const limited = new Set<number | null>();
         const unlimited = queries.slice(0, commit).filter(({ sql, transaction }) => {
           if (sql.includes("lock_timeout")) limited.add(transaction);
           const waits =
-            /\bfor (update|no key update|share|key share)\b|^\s*(update|insert|delete)\b|pg_advisory_xact_lock/i;
+            /\bfor (no key update|share|key share)\b|\b(insert into|update|delete from)\b|pg_advisory_(xact_)?lock/i;
           return (
             waits.test(sql) &&
             !/nowait|skip locked/i.test(sql) &&
@@ -9950,11 +10048,49 @@ describePostgres("remote webhook transport", () => {
           );
         });
         expect(unlimited.map(({ sql }) => sql)).toEqual([]);
+        if (kind === "refused token")
+          expect(queries.map(({ sql }) => sql)).toContainEqual(
+            expect.stringMatching(/insert into "github_app_installation_reconciles"/i),
+          );
         // The check above means nothing unless the start did take locks under a limit.
         expect(limited.size).toBeGreaterThan(kind === "closing" ? 1 : 2);
         await flushBackgroundWork();
       },
     );
+
+    it("limits the waits of a start's requests on the replica that owns the runtime", async () => {
+      const { starts } = await issueTask();
+      const commands = await import("@/server/runtime/commands");
+      const send = commands.sendRuntimeCommand;
+      const sent = vi.fn();
+      const checked: string[] = [];
+      checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(async (...args) => {
+        const [, command, , authority, , , fence] = args;
+        const operation = command.type === "ProviderOp" ? command.op.type : null;
+        if (operation === "checkStartBranch" || operation === "getCollaboratorPermission") {
+          await second.query("begin");
+          await second.query("select id from accounts where id=$1 for update", [accountId]);
+          try {
+            // That replica runs the policy with its own database handle.
+            await expect(
+              executeDispatchPolicy(
+                { db: first.db, authority: must(authority, "session authority"), command },
+                must(fence?.policy, "dispatch policy"),
+                sent,
+              ),
+            ).rejects.toBeInstanceOf(UnsentDispatchContentionError);
+          } finally {
+            await second.query("rollback");
+          }
+          checked.push(operation);
+        }
+        return send(...args);
+      });
+      await starts.scheduled();
+      expect(checked).toEqual(["checkStartBranch", "getCollaboratorPermission"]);
+      expect(sent).not.toHaveBeenCalled();
+      await flushBackgroundWork();
+    });
 
     it("keeps a refused scheduled start queued while its task is busy", async () => {
       const { task, reload } = await issueTask();

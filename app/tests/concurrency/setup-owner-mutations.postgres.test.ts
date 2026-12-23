@@ -1,3 +1,4 @@
+import { LockContentionBusyError } from "@/server/db/lock-contention-busy";
 import { mockFixtureGitStart } from "../helpers/verified-git-execution";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
@@ -199,6 +200,53 @@ describePostgres("setup task owner mutation authority", () => {
       hooks,
     });
   }
+
+  it("limits a scheduled start's wait while it completes a session without a repository record", async () => {
+    const scaffold = await scaffoldTask(seeder.db, {
+      withWorker: false,
+      taskStatus: "created",
+      coordinatorState: "unknown",
+      repository: false,
+    });
+    const { runtimeId } = await createTestRuntime(seeder.db, { accountId: scaffold.accountId });
+    const [coordinator] = await seeder.db
+      .update(agents)
+      .set({ executionRepo: null, executionProjectId: null })
+      .where(eq(agents.id, scaffold.coordinator.id))
+      .returning();
+    const task = await saved(scaffold.taskId);
+    const start = (session: PostgresSession) =>
+      executeCanonicalFirstStart(session.db, {
+        task,
+        coordinatorRoleId: scaffold.coordinatorRoleId,
+        runtimeId,
+        spawnConfig: { type: "claude", model: "opus" },
+        autoResumeOnQuota: false,
+        action: { commandId: `legacy-session-start-${crypto.randomUUID()}` },
+        ingress: "scheduler",
+        existingAgent: coordinator,
+      });
+    const holder = await env.session("legacy session holder");
+    const starter = await env.session("legacy session starter");
+    await holder.query("begin");
+    await holder.query("select id from tasks where id=$1 for update", [task.id]);
+    try {
+      await expect(start(starter)).rejects.toBeInstanceOf(LockContentionBusyError);
+    } finally {
+      await holder.query("rollback");
+    }
+    expect((await start(starter)).agentId).toBe(scaffold.coordinator.id);
+    const [completed] = await seeder.db
+      .select()
+      .from(agents)
+      .where(eq(agents.id, scaffold.coordinator.id));
+    expect(completed?.executionRepo).toEqual({
+      kind: "scratch",
+      projectId: scaffold.projectId,
+      readOnly: false,
+    });
+    await flushBackgroundWork();
+  });
 
   async function saved(id: string) {
     const [row] = await seeder.db.select().from(tasks).where(eq(tasks.id, id));

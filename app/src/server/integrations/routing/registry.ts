@@ -768,12 +768,7 @@ export interface IntegrationProvider {
     db: AppDb,
     input: { cursor?: string; limit: number; projectId?: string; includeSettled?: boolean },
   ): Promise<{ targets: SeedTarget[]; nextCursor: string | null }>;
-  permissionWitness?(
-    db: AppDb,
-    occurrence: NormalizedOccurrence,
-    /** A task start repeats a busy read itself, so the read must not wait long for a lock. */
-    options?: { starting?: boolean },
-  ): Promise<JsonValue | null>;
+  permissionWitness?(db: AppDb, occurrence: NormalizedOccurrence): Promise<JsonValue | null>;
   revalidatePermission?(
     tx: Tx,
     input: {

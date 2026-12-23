@@ -146,7 +146,7 @@ export async function prepareForgeWriteWitness(
   providerUserId: string,
   login: string,
   clientFactory: ForgeRoutingClientFactory,
-  options?: { signal?: AbortSignal; startRead?: true },
+  options?: { signal?: AbortSignal },
 ): Promise<ForgePermissionWitness> {
   if ("mode" in frozen && !forgeIdSchema.safeParse(providerUserId).success)
     throw new RoutingRefusal("context_only");
@@ -247,7 +247,7 @@ export async function verifyForgeWriteWitness(
 export function createForgePermissionWitness(
   clientFactory: ForgeRoutingClientFactory,
 ): NonNullable<IntegrationProvider["permissionWitness"]> {
-  return async (db, occurrence, options) => {
+  return async (db, occurrence) => {
     if (occurrence.envelope.actor.isBot || occurrence.envelope.actor.machine) return null;
     const frozen = await readOccurrenceAuthority(db, occurrence);
     const payload = forgePayloadSchema.safeParse(occurrence.payload);
@@ -271,7 +271,6 @@ export function createForgePermissionWitness(
           ? occurrence.envelope.subject.actorLogin
           : "",
         clientFactory,
-        options?.starting ? { startRead: true } : undefined,
       );
     } catch (error) {
       if (error instanceof GitProviderError && error.errorClass === "repository_identity_mismatch")

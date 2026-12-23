@@ -86,7 +86,11 @@ import {
   type RemoteAnchor,
   originalReplySelection,
 } from "./remote-connection";
-import { limitLockWaits, lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
+import {
+  hasLimitedLockWaits,
+  limitLockWaits,
+  lockRuntimeAuthorityGates,
+} from "@/server/runtime/authority-gate";
 import { accountKeys } from "@/server/db/schema";
 import {
   providerOperationSchema,
@@ -198,8 +202,6 @@ interface DeadlineOptions {
   resultFeatures?: ("missing_commit" | "component_detail")[];
   /** Read-only reconciliation cannot borrow an effect lease for provider mutation. */
   readOnly?: boolean;
-  /** A task start repeats the read itself, so its dispatch gives up a busy lock after 2 s. */
-  startRead?: true;
   /** Historical links fall back to text instead of waiting for dispatch admission. */
   historicalRead?: HistoricalRead;
   /** Internal existing-journal lease; provenance is revalidated beside the actual socket. */
@@ -455,7 +457,10 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
     if (options.readOnly && credentialOp(op) !== "provider_read")
       throw new GitProviderError("Read-only provider attempt cannot mutate", null, "forbidden");
     const nonWaiting =
-      restarting() || providerEffectOwnsDispatch(this.db) || currentProviderSendBinder()?.nonWaiting
+      restarting() ||
+      providerEffectOwnsDispatch(this.db) ||
+      currentProviderSendBinder()?.nonWaiting ||
+      hasLimitedLockWaits(this.db)
         ? true
         : undefined;
     options.dispatchLease ??= await leaseCurrentEffectProviderAttempt(this.db, budgetMs);
@@ -613,7 +618,6 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
                     ciRead: this.snapshot.ciRead,
                     confidentialChannel: this.snapshot.confidentialChannel,
                     restartRead: restarting() ? true : undefined,
-                    startRead: options.startRead,
                     ...(forgeCapability || startBranch
                       ? { forgeCommandDigest: remoteCommandDigest(command) }
                       : {}),
@@ -1934,7 +1938,6 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     deadlineAt: z.number(),
     nonWaiting: z.literal(true).optional(),
     restartRead: z.literal(true).optional(),
-    startRead: z.literal(true).optional(),
     forgeCommandDigest: z
       .string()
       .regex(/^[a-f0-9]{64}$/)
@@ -1961,7 +1964,6 @@ const remoteDispatchPolicy = defineDispatchPolicy(
       deadlineAt,
       nonWaiting,
       restartRead,
-      startRead,
       forgeCommandDigest,
     },
     dispatch,
@@ -1972,6 +1974,11 @@ const remoteDispatchPolicy = defineDispatchPolicy(
       throw new CoverageChangedError();
     checkRemoteOperation(anchor, op, setupActor, ciRead, !!replyAttempt, confidentialChannel);
     const startBranch = op.type === "checkStartBranch";
+    const repeatedPermissionRead =
+      nonWaiting === true &&
+      (op.type === "getCollaboratorPermission" || op.type === "getMemberAccessLevel");
+    // A socket on another replica runs this policy with that replica's own, unlimited handle.
+    const limitWaits = (startBranch || repeatedPermissionRead) && !hasLimitedLockWaits(db);
     if (
       startBranch !== (startBranchTaskId !== undefined) ||
       (startBranch && (historicalRead || permissionAttempt)) ||
@@ -2014,7 +2021,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
         withLockSite("remote provider dispatch", () =>
           withStartPatFence(db, anchor, staticStart, async (tx, staticPat) => {
             if (restartRead) await boundWait(tx);
-            else if (startBranch || startRead) await limitLockWaits(tx);
+            else if (limitWaits) await limitLockWaits(tx);
             const scoped =
               !deletion && !setupActor && !historicalRead && anchor.remoteId
                 ? anchor.projectId
@@ -2214,7 +2221,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
       dispatch,
       historicalRead && credentialOp(op) === "provider_read" && !restartRead
         ? "nowait_read"
-        : historicalRead || restartRead || startBranch || startRead
+        : historicalRead || restartRead || startBranch
           ? true
           : nonWaiting,
     );

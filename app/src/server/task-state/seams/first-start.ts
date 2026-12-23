@@ -17,7 +17,7 @@ import {
   LOCK_TIMEOUT_CONTENTION_RETRY,
   SHARED_CONTENTION_RETRY,
 } from "@/server/db/retry";
-import { limitLockWaits } from "@/server/runtime/authority-gate";
+import { limitLockWaits, withLimitedLockWaits } from "@/server/runtime/authority-gate";
 import type { TerminalPrecondition } from "@/server/task-state/terminal-writers";
 import { isLockContention } from "@/server/task-state/effects/lock-contention";
 import { promptSnapshotFingerprint } from "@/lib/agent-rules";
@@ -1466,6 +1466,8 @@ async function executeCanonicalFirstStartInOutboxBoundary(
   db: AppDb,
   input: CanonicalFirstStartInput,
 ): Promise<{ agentId: number; spawned: true; replayed: boolean }> {
+  // For the shared code that opens its own transactions: the provider and the legacy backfill.
+  const bounded = withLimitedLockWaits(db);
   // The legacy backfill is a writer, not an advisory read.
   const prepare = async (reader: AppDb, allowLegacyBackfill = false) => {
     const prepared = await prepareFirstStart(reader, input, allowLegacyBackfill);
@@ -1494,7 +1496,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
         return {
           prepared,
           boundProvision,
-          branchCheck: { ...taskRepository, prepareProvider: () => selected.provider(db) },
+          branchCheck: { ...taskRepository, prepareProvider: () => selected.provider(bounded) },
         };
       }
       await assertPinnedRepositoryReady(reader, taskRepository);
@@ -1505,7 +1507,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
     prepare(reader),
   ).catch((error: Error) => {
     if (!(error instanceof FirstStartLegacySnapshotRequired)) throw error;
-    return prepare(db, true);
+    return retryStartContention(db, input.ingress, () => prepare(bounded, true));
   });
   const {
     action,

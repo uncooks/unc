@@ -219,7 +219,7 @@ export async function prepareRoutingWitness(
     ...(inbox.explicitTarget ? { explicitTarget: inbox.explicitTarget } : {}),
     ...(inbox.attachments ? { attachments: inbox.attachments } : {}),
   };
-  return provider.permissionWitness(db, occurrence, options);
+  return provider.permissionWitness(db, occurrence);
 }
 
 /** Only the occurrence's authorized member, never a machine run-as or chooser, owns its prose. */

@@ -4,7 +4,9 @@ import { isDeepStrictEqual } from "node:util";
 import { and, eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { withDbRetry, type ContentionRetryOptions } from "@/server/db/retry";
-import { limitLockWaits } from "@/server/runtime/authority-gate";
+import { limitLockWaits, withLimitedLockWaits } from "@/server/runtime/authority-gate";
+import { LockContentionBusyError } from "@/server/db/lock-contention-busy";
+import { ExternalCauseBusyError } from "@/server/external-failure/mutation-busy";
 import { tasks, integrationInboxDeliveries, projectLoopRevisions } from "@/server/db/schema";
 import type { InboxOccurrence } from "../routing/registry";
 import type { Tx } from "@/server/task-state/tx";
@@ -62,8 +64,8 @@ function retainedEdit(inbox: InboxOccurrence, key: Start) {
 
 /**
  * The task owns the winner, including on manual Start with no scheduler demand.
- * `contention` retries the lock transaction and the permission check; without it the
- * caller repeats its own work.
+ * `contention` limits each lock wait and retries the lock transaction and the permission
+ * check; without it the caller repeats its own work.
  */
 export async function prepareForgeStart(
   db: AppDb,
@@ -72,26 +74,32 @@ export async function prepareForgeStart(
 ) {
   const key = task.integrationProvenance?.forgeStart;
   if (!key) return null;
-  const settle = <T>(run: () => Promise<T>) =>
-    contention
-      ? withDbRetry(run, {
-          extraRetryableCodes: new Set(["55P03"]),
-          retryUnsentContention: true,
-          ...contention,
-        })
-      : run();
+  const settle = async <T>(run: (bounded: AppDb) => Promise<T>) => {
+    if (!contention) return run(db);
+    const bounded = withLimitedLockWaits(db);
+    try {
+      return await withDbRetry(() => run(bounded), {
+        extraRetryableCodes: new Set(["55P03"]),
+        retryUnsentContention: true,
+        ...contention,
+      });
+    } catch (error) {
+      if (error instanceof ExternalCauseBusyError)
+        throw new LockContentionBusyError({ cause: error });
+      throw error;
+    }
+  };
   const check = await settle(() => db.transaction((tx) => lockForgeStart(tx, task.id, key)));
   if (!check?.(task)) throw new ForgeStartDenied();
   const source = await origin(db, key.deliveryId);
   if (!source || !remoteRoutingEvidence(source.inbox)) throw new ForgeStartDenied();
   const edit = retainedEdit(source.inbox, key);
-  // The permission check only reads from the provider, so all of it can run again. Its lock
-  // waits are limited only when this function repeats it.
+  // The permission check only reads from the provider, so all of it can run again.
   const options = { starting: contention !== undefined };
-  const [witness, editWitness] = await settle(() =>
+  const [witness, editWitness] = await settle((bounded) =>
     Promise.all([
-      prepareRoutingWitness(db, source.inbox, options),
-      edit ? prepareRoutingWitness(db, edit, options) : null,
+      prepareRoutingWitness(bounded, source.inbox, options),
+      edit ? prepareRoutingWitness(bounded, edit, options) : null,
     ]),
   ).catch((error: Error) => {
     if (error instanceof RoutingRefusal) throw new ForgeStartDenied();
