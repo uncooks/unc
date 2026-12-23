@@ -124,19 +124,6 @@ for (const trigger of ["refusal", "base-push"] as const) {
             requestId: String(provider.mergeRequest(1).id),
           };
           const gate = fixture.seeded.client.e2e.gatePinnedRequest;
-          const holdPoll = async () => {
-            let id: string | null = null;
-            await expect
-              .poll(
-                async () => {
-                  id = await gate.mutate(request);
-                  return id;
-                },
-                { timeout: 120_000 },
-              )
-              .not.toBeNull();
-            return required<string>(id, "Periodic MR poll");
-          };
           const deliverAndRecheck = async (
             before: string,
             after: string,
@@ -179,7 +166,7 @@ for (const trigger of ["refusal", "base-push"] as const) {
               );
             return delivery;
           };
-          const initialPoll = trigger === "base-push" ? await holdPoll() : null;
+          const initialPoll = trigger === "base-push" ? await state.holdRequestPoll(request) : null;
           if (trigger === "refusal") {
             // Keep automatic observations clean until the browser command owns the refusal.
             provider.setMergeability(1, {
@@ -333,7 +320,7 @@ for (const trigger of ["refusal", "base-push"] as const) {
             const delivery = await deliverAndRecheck(
               before,
               drifted,
-              await holdPoll(),
+              await state.holdRequestPoll(request),
               trigger === "base-push" ? 2 : 1,
             );
             const notice = await observer.waitForPrompt("coordinator", CONFLICT_NOTICE);

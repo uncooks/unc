@@ -92,6 +92,21 @@ export function behavioralState(fixture: Pick<BehavioralRuntime, "seeded" | "tas
       if (!validation) throw new Error("Expected validation disappeared");
       return validation;
     },
+    /** Park the periodic merge request poll so it cannot observe the provider before the case does. */
+    holdRequestPoll: async (request: { sha: string; requestId: string }, timeout = 120_000) => {
+      const parked: { deliveryId: string | null } = { deliveryId: null };
+      await expect
+        .poll(
+          async () => {
+            parked.deliveryId = await client.e2e.gatePinnedRequest.mutate({ ...owner, ...request });
+            return parked.deliveryId;
+          },
+          { timeout, message: "periodic merge request poll is parked" },
+        )
+        .not.toBeNull();
+      if (!parked.deliveryId) throw new Error("Periodic merge request poll is missing");
+      return parked.deliveryId;
+    },
     /** A commit is observed only for this agent, branch and exact SHA. */
     waitForCommit: async (
       input: { agentId: number; branch: string; sha: string },
