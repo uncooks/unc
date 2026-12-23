@@ -1431,7 +1431,6 @@ export function registerSchedulerDueWorkJobs(
           undefined,
           signal,
         );
-        signal?.throwIfAborted();
         routedStartCursor = batch.cursor;
         return [];
       },

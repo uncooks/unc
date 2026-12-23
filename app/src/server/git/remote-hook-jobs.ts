@@ -294,21 +294,30 @@ export async function consumeRemoteHookChanges(
     if (group) group.push(row);
     else groups.set(key, [row]);
   }
-  for (const group of groups.values()) {
-    signal?.throwIfAborted();
-    try {
-      count += await consumeAccountChanges(
-        db,
-        group.map((e) => e.id),
-      );
-    } catch (error) {
-      if (!busy(error)) throw error;
+  const attempted = new Set<number>();
+  try {
+    for (const group of groups.values()) {
+      signal?.throwIfAborted();
+      const ids = group.map((e) => e.id);
+      try {
+        count += await consumeAccountChanges(db, ids);
+      } catch (error) {
+        if (!busy(error)) throw error;
+      }
+      for (const id of ids) attempted.add(id);
     }
-    if (count >= limit) break;
+    return count;
+  } finally {
+    // Groups can interleave by ID. Advance only through the attempted prefix,
+    // including busy groups; wrapping will revisit any still unconsumed.
+    let last: number | undefined;
+    for (const row of page) {
+      if (!attempted.has(row.id)) break;
+      last = row.id;
+    }
+    if (last !== undefined) changeCursor.set(db, last);
+    else if (!page.length) changeCursor.set(db, 0);
   }
-  signal?.throwIfAborted();
-  changeCursor.set(db, page.at(-1)?.id ?? 0);
-  return count;
 }
 
 async function consumeAccountChanges(db: AppDb, eventIds: number[]) {

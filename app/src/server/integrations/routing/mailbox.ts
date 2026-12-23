@@ -1156,7 +1156,7 @@ async function reconcileExhaustedMailbox(
       // Retry the whole candidate on a later pass, only after rollback.
       if (describeDbError(error)?.code !== "55P03") throw error;
     } finally {
-      if (!signal?.aborted) cursors.set(db, { sequence: entry.sequence, id: entry.id });
+      cursors.set(db, { sequence: entry.sequence, id: entry.id });
     }
   }
   signal?.throwIfAborted();

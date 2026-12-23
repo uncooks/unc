@@ -229,8 +229,8 @@ async function failRoutedTask(
     });
     return closed === null ? "skipped" : "failed";
   } catch (error) {
-    if (signal?.aborted) return "waiting";
     if (error instanceof ForgeStartDenied && key) {
+      if (signal?.aborted) return "waiting";
       // A refused close unwinds its marker update too. Withdraw only that demand.
       await db.transaction(async (tx) => {
         const [live] = await tx
@@ -385,8 +385,8 @@ export async function startRoutedTask(
     } catch (error) {
       if (error instanceof ForgeStartDenied || error instanceof RoutedStartDemandWithdrawnError)
         return "skipped";
-      if (signal?.aborted) return "waiting";
-      if (error instanceof CodeTargetRepositoryMismatchError)
+      if (error instanceof CodeTargetRepositoryMismatchError) {
+        if (signal?.aborted) return "waiting";
         return await failRoutedTask(
           db,
           task,
@@ -398,6 +398,7 @@ export async function startRoutedTask(
           },
           signal,
         );
+      }
       throw error;
     }
     // The next assessment can clear the marker for an already committed start.
@@ -467,11 +468,15 @@ export async function startRoutedTaskBatch(
   signal?.throwIfAborted();
   const rows = await routedStartCandidatesQuery(db, cursor, limit, now);
   const outcomes: RoutedTaskStartOutcome[] = [];
-  for (const row of rows) outcomes.push(await startRoutedTask(db, row.id, signal));
-  const last = rows.at(-1);
+  for (const row of rows) {
+    if (signal?.aborted) break;
+    outcomes.push(await startRoutedTask(db, row.id, signal));
+  }
+  const last = rows[outcomes.length - 1];
+  if (signal?.aborted && !last) return { cursor, outcomes };
   return {
     cursor:
-      rows.length === limit && last
+      last && (signal?.aborted || rows.length === limit)
         ? { afterTaskId: last.id, requestedAt: last.requestedAt }
         : { afterTaskId: null },
     outcomes,

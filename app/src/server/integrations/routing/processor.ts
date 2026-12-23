@@ -1619,16 +1619,29 @@ async function settleRoutingLaneExhaustion(
   signal?.throwIfAborted();
   const candidates = await withoutJit(db, (tx) => exhaustedRoutingDeliveryCandidates(tx, page));
   signal?.throwIfAborted();
-  const last = candidates.at(-1);
-  if (candidates.length < pageSize || !last) {
-    if (after) cursors.set(db, {});
-  } else cursors.set(db, { after: { id: last.inspectedId, claimUntil: last.inspectedClaimUntil } });
   const seen = new Set<string>();
-  for (const { inspectedId, row, retryGaveUpAtExact, lane: owner } of candidates) {
-    if (seen.has(inspectedId)) continue;
-    seen.add(inspectedId);
-    if (!row?.id || owner !== lane) continue;
-    await settleExhaustedRoutingDelivery(db, { row, retryGaveUpAtExact }, lane, { signal });
+  let last: ExhaustionCursor | undefined;
+  try {
+    for (const {
+      inspectedId,
+      inspectedClaimUntil,
+      row,
+      retryGaveUpAtExact,
+      lane: owner,
+    } of candidates) {
+      signal?.throwIfAborted();
+      last = { id: inspectedId, claimUntil: inspectedClaimUntil };
+      if (seen.has(inspectedId)) continue;
+      seen.add(inspectedId);
+      if (!row?.id || owner !== lane) continue;
+      await settleExhaustedRoutingDelivery(db, { row, retryGaveUpAtExact }, lane, { signal });
+    }
+    if (!signal?.aborted && candidates.length < pageSize) {
+      if (after) cursors.set(db, {});
+      last = undefined;
+    }
+  } finally {
+    if (last) cursors.set(db, { after: last });
   }
 }
 

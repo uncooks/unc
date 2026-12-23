@@ -271,7 +271,7 @@ export async function sweepInactivePrompts(db: AppDb, limit: number, signal?: Ab
         .for("update", { skipLocked: true });
       for (const { row } of locked) await supersedePrompt(tx, row);
     });
-  if (signal?.aborted || promptPositions.get(db) !== after) return;
+  if (promptPositions.get(db) !== after) return;
   const last =
     ids.length === limit ? ids.at(-1) : rows.length === pageSize ? rows.at(-1) : undefined;
   if (last) promptPositions.set(db, last);

@@ -508,7 +508,6 @@ export async function settleLostRuntimeCommands(
         error,
       );
     }
-    options.signal?.throwIfAborted();
     if (options.cursor) options.cursor.afterId = effect.id;
   }
   options.signal?.throwIfAborted();
