@@ -135,10 +135,19 @@ pub(crate) fn add_detached_in_empty_dir(
     worktree_path: &Path,
     remote_ref: &str,
 ) -> Result<(), WorktreeCliError> {
+    add_detached(bare_repo, worktree_path, remote_ref, "--checkout")
+}
+
+fn add_detached(
+    bare_repo: &Path,
+    worktree_path: &Path,
+    remote_ref: &str,
+    files: &str,
+) -> Result<(), WorktreeCliError> {
     let status = crate::sandbox::git_worktree_command(worktree_path)
         .arg("-C")
         .arg(bare_repo)
-        .args(["worktree", "add", "--detach"])
+        .args(["worktree", "add", "--detach", files])
         .arg(worktree_path)
         .arg(remote_ref)
         .pass_pinned_roots()
@@ -499,9 +508,7 @@ pub fn checkout_remote_branch(
             .map_err(|e| adopt_error(e.to_string()))?;
         crate::git_transport::sync_index(&checkout).map_err(|e| adopt_error(e.to_string()))?;
     } else {
-        // A compare-and-swap protects against a local ref writer outside the repo lock.
-        let reference = format!("refs/heads/{branch}");
-        match repo.find_reference(&reference) {
+        let write = match repo.find_reference(&format!("refs/heads/{branch}")) {
             Ok(current) => {
                 let current = current
                     .target()
@@ -511,25 +518,16 @@ pub fn checkout_remote_branch(
                 if current != remote && (!prefetch_matches || expected.is_some()) {
                     return Err(local_error(format!("moved during checkout to {current}")));
                 }
-                if current != remote {
-                    repo.reference_matching(
-                        &reference,
-                        remote,
-                        true,
-                        current,
-                        "unc: adopt remote head",
-                    )
-                    .map_err(resolve_error)?;
+                if current == remote {
+                    RefWrite::Keep
+                } else {
+                    RefWrite::Reset(current)
                 }
             }
-            Err(e) if e.code() == git2::ErrorCode::NotFound => {
-                repo.reference(&reference, remote, false, "unc: checkout remote head")
-                    .map_err(resolve_error)?;
-            }
+            Err(e) if e.code() == git2::ErrorCode::NotFound => RefWrite::Create,
             Err(e) => return Err(resolve_error(e)),
-        }
-        let reference = repo.find_reference(&reference).map_err(resolve_error)?;
-        add_branch_worktree(&repo, worktree_path, &reference)?;
+        };
+        add_branch_checkout(&repo, worktree_path, None, branch, remote, write)?;
     }
     let checked = git2::Repository::open(worktree_path)
         .and_then(|checkout| {
@@ -559,40 +557,142 @@ pub fn checkout_remote_branch(
     Ok(checked.to_string())
 }
 
-/// Check out an existing branch that no other agent's workdir holds.
-fn add_branch_worktree(
-    repo: &git2::Repository,
-    path: &Path,
-    reference: &git2::Reference<'_>,
-) -> Result<(), WorktreeCliError> {
-    let failed = |error: git2::Error| WorktreeCliError::CommandFailed(error.to_string());
-    let branch_ref = reference.name().map_err(failed)?;
-    let branch = branch_ref
-        .strip_prefix("refs/heads/")
-        .ok_or_else(|| WorktreeCliError::CommandFailed("not a local branch".into()))?;
-    require_branch_available(repo.path(), path, branch, BranchUse::Attach)?;
-    let head = reference.peel_to_commit().map_err(failed)?.id();
-    worktree_add_detached(repo.path(), path, &head.to_string())?;
-    attach_head(path, branch_ref)
+/// What a start does to its branch before checking it out.
+enum RefWrite {
+    Keep,
+    Create,
+    /// Move it from this commit.
+    Reset(git2::Oid),
 }
 
-/// Point a detached checkout's `HEAD` at `branch_ref`, whose commit it has.
+/// Check `branch` out at `commit`, at `path` or in the held, empty `pinned`
+/// directory that `path` names. A start that fails leaves no checkout behind.
 ///
 /// `git worktree add <branch>` would apply short-name and DWIM rules (including
 /// to a branch named HEAD) and refuse a branch that any worktree holds, not only
 /// an agent's workdir. `--force` is no way around that: it also lets a new
-/// checkout take over the registration of one that was moved away.
-fn attach_head(path: &Path, branch_ref: &str) -> Result<(), WorktreeCliError> {
-    let status = crate::sandbox::git_worktree_command(path)
+/// checkout take over the registration of one that was moved away. So Git first
+/// reserves the destination, detached and without files. It refuses one that is
+/// occupied or registered to another checkout, before the branch changes. The
+/// files come after `HEAD` names the branch, since filters, hooks and
+/// `includeIf.onbranch` settings can depend on it.
+fn add_branch_checkout(
+    repo: &git2::Repository,
+    path: &Path,
+    pinned: Option<&Path>,
+    branch: &str,
+    commit: git2::Oid,
+    write: RefWrite,
+) -> Result<(), WorktreeCliError> {
+    let bare = repo.path();
+    let branch_ref = format!("refs/heads/{branch}");
+    let sha = commit.to_string();
+    let usage = match write {
+        RefWrite::Keep => BranchUse::Attach,
+        RefWrite::Create | RefWrite::Reset(_) => BranchUse::Write,
+    };
+    if pinned.is_none() && path.exists() {
+        reclaim_worktree(bare, path)?;
+    }
+    // Only the held destination may receive the actual Git writes: Git records
+    // its real path while accessing it through the pinned descriptor.
+    let checkout = pinned.unwrap_or(path);
+    add_detached(bare, checkout, &sha, "--no-checkout")?;
+    let result = (|| {
+        // Agents switch branches without the repository lock, so the holds can
+        // have changed since the start was admitted. Checked at the published
+        // name, not the descriptor link.
+        require_branch_available(bare, path, branch, usage)?;
+        match write {
+            RefWrite::Keep => Ok(()),
+            RefWrite::Create => repo
+                .reference(&branch_ref, commit, false, "unc: create branch")
+                .map(drop),
+            RefWrite::Reset(from) => repo
+                .reference_matching(&branch_ref, commit, true, from, "unc: reset branch")
+                .map(drop),
+        }
+        .map_err(|error| WorktreeCliError::CommandFailed(error.to_string()))?;
+        git_in_checkout(checkout, &["symbolic-ref", "HEAD", &branch_ref])?;
+        git_in_checkout(checkout, &["reset", "--hard", "--no-recurse-submodules"])?;
+        // The branch may have moved before `HEAD` named it.
+        if resolve_local_branch_commit(bare, branch)?.as_ref() != Some(&sha) {
+            return Err(WorktreeCliError::CommandFailed(format!(
+                "branch {branch} changed during checkout"
+            )));
+        }
+        run_post_checkout_hook(bare, checkout, &sha)
+    })();
+    if result.is_err() {
+        let undone = match pinned {
+            Some(held) => clear_held_dir(held)
+                .map_err(WorktreeCliError::from)
+                .and_then(|()| try_prune_worktrees(bare)),
+            None => reclaim_worktree(bare, path),
+        };
+        if let Err(error) = undone {
+            tracing::warn!(%error, "failed start left its checkout behind");
+        }
+    }
+    result
+}
+
+fn git_in_checkout(checkout: &Path, args: &[&str]) -> Result<(), WorktreeCliError> {
+    let status = crate::sandbox::git_worktree_command(checkout)
         .arg("-C")
-        .arg(path)
-        .args(["symbolic-ref", "HEAD", branch_ref])
+        .arg(checkout)
+        .args(args)
         .pass_pinned_roots()
         .redacted_status()?;
     if !status.success() {
         return Err(WorktreeCliError::CommandFailed(format!(
-            "git symbolic-ref HEAD {branch_ref} failed: {status}"
+            "git {} failed: {status}",
+            args.join(" ")
         )));
+    }
+    Ok(())
+}
+
+/// Run the store's `post-checkout` hook the way `git worktree add` does: found
+/// from the store, so a relative `core.hooksPath` never selects a file of the
+/// checkout, and started in the checkout without `GIT_DIR`. `git hook run`
+/// differs in both.
+fn run_post_checkout_hook(
+    bare: &Path,
+    checkout: &Path,
+    commit: &str,
+) -> Result<(), WorktreeCliError> {
+    let Some(hook) = crate::pre_push_hook::resolve_hook(bare, "post-checkout")? else {
+        return Ok(());
+    };
+    // An alias gives the hook the `PATH` that Git gives its hooks.
+    const ALIAS: &str = "alias.run-hook=!f() { \
+        unset GIT_DIR GIT_WORK_TREE GIT_CONFIG_PARAMETERS; exec \"$@\"; }; f";
+    let status = crate::sandbox::git_worktree_command(checkout)
+        .arg("-C")
+        .arg(checkout)
+        .args(["-c", ALIAS, "run-hook"])
+        .arg(hook)
+        .args([&git2::Oid::ZERO_SHA1.to_string(), commit, "1"])
+        .pass_pinned_roots()
+        .redacted_status()?;
+    if !status.success() {
+        return Err(WorktreeCliError::CommandFailed(format!(
+            "post-checkout hook failed: {status}"
+        )));
+    }
+    Ok(())
+}
+
+/// Empty a directory that the caller holds, through its descriptor path.
+fn clear_held_dir(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+        }
     }
     Ok(())
 }
@@ -647,47 +747,32 @@ pub fn worktree_add_exact_start_branch(
     let repo = git2::Repository::open(bare_repo).map_err(|_| mismatch())?;
     let oid = git2::Oid::from_str(sha).map_err(|_| mismatch())?;
     let commit = repo.find_commit(oid).map_err(|_| mismatch())?;
-    let usage = if resume {
-        BranchUse::Attach
+    let exists = require_branch_start(bare_repo, worktree_path, branch, true)? == BranchUse::Attach;
+    if exists != resume {
+        return Err(mismatch());
+    }
+    let (expected, write) = if resume {
+        if worktree_is_healthy_on_branch(worktree_path, branch) {
+            return Ok(());
+        }
+        let tip = repo
+            .find_reference(&format!("refs/heads/{branch}"))
+            .and_then(|reference| reference.peel_to_commit())
+            .map_err(|_| mismatch())?;
+        (tip.id(), RefWrite::Keep)
     } else {
-        BranchUse::Write
-    };
-    require_branch_available(bare_repo, worktree_path, branch, usage)?;
-    let reference = match repo.find_reference(&format!("refs/heads/{branch}")) {
-        Ok(reference) => {
-            if !resume {
-                return Err(mismatch());
-            }
-            if worktree_is_healthy_on_branch(worktree_path, branch) {
-                return Ok(());
-            }
-            reference
+        // A first start never replaces what is there.
+        if worktree_path.exists() {
+            return Err(mismatch());
         }
-        Err(error) if error.code() == git2::ErrorCode::NotFound => {
-            if resume {
-                return Err(mismatch());
-            }
-            // Refuse occupied paths before creating the branch.
-            if worktree_path.exists() {
-                return Err(mismatch());
-            }
-            repo.branch(branch, &commit, false)
-                .map_err(|_| mismatch())?
-                .into_reference()
-        }
-        Err(_) => return Err(mismatch()),
+        (commit.id(), RefWrite::Create)
     };
-    add_branch_worktree(&repo, worktree_path, &reference)?;
+    add_branch_checkout(&repo, worktree_path, None, branch, expected, write)?;
     let checkout = git2::Repository::open(worktree_path).map_err(|_| mismatch())?;
     let head = checkout
         .head()
         .and_then(|head| head.peel_to_commit())
         .map_err(|_| mismatch())?;
-    let expected = if resume {
-        reference.peel_to_commit().map_err(|_| mismatch())?.id()
-    } else {
-        oid
-    };
     if head.id() != expected {
         return Err(mismatch());
     }
@@ -798,7 +883,6 @@ pub(crate) fn add_branch_at_destination(
     let failed = |error: git2::Error| WorktreeCliError::CommandFailed(error.to_string());
     let changed =
         || WorktreeCliError::CommandFailed(format!("branch {branch} changed during checkout"));
-    // Checked at the published name, not the descriptor link.
     let usage = require_branch_start(bare_repo, worktree_path, branch, preserve)?;
     if selected.as_ref().is_some_and(|s| s.usage != Some(usage)) {
         return Err(changed());
@@ -823,43 +907,23 @@ pub(crate) fn add_branch_at_destination(
     if selected.is_some_and(|s| s.commit != commit.to_string()) {
         return Err(changed());
     }
-    let previous = match &existing {
+    let write = match &existing {
+        _ if usage == BranchUse::Attach => RefWrite::Keep,
         // Never reset a preserved branch that appeared after the check.
-        Some(_) if usage == BranchUse::Write && preserve => return Err(changed()),
-        Some(reference) if usage == BranchUse::Write => {
-            Some(reference.target().ok_or_else(|| {
-                WorktreeCliError::CommandFailed(format!("branch {branch} is symbolic"))
-            })?)
-        }
-        _ => None,
+        Some(_) if preserve => return Err(changed()),
+        Some(reference) => RefWrite::Reset(reference.target().ok_or_else(|| {
+            WorktreeCliError::CommandFailed(format!("branch {branch} is symbolic"))
+        })?),
+        None => RefWrite::Create,
     };
-
-    // Git refuses a destination that is occupied or registered to another
-    // checkout, so the branch only changes once this has succeeded. Only the
-    // held destination may receive the actual Git writes: Git records its real
-    // path while accessing it through the pinned descriptor.
-    let checkout = if let Some(destination) = pinned_destination {
-        add_detached_in_empty_dir(bare_repo, destination, &commit.to_string())?;
-        destination
-    } else {
-        worktree_add_detached(bare_repo, worktree_path, &commit.to_string())?;
-        worktree_path
-    };
-    if usage == BranchUse::Write {
-        match previous {
-            Some(previous) => {
-                repo.reference_matching(&branch_ref, commit, true, previous, "unc: reset branch")
-            }
-            None => repo.reference(&branch_ref, commit, false, "unc: create branch"),
-        }
-        .map_err(failed)?;
-    }
-    attach_head(checkout, &branch_ref)?;
-    // Attaching must not silently switch commits if the branch moved meanwhile.
-    if resolve_local_branch_commit(bare_repo, branch)?.as_ref() != Some(&commit.to_string()) {
-        return Err(changed());
-    }
-    Ok(())
+    add_branch_checkout(
+        &repo,
+        worktree_path,
+        pinned_destination,
+        branch,
+        commit,
+        write,
+    )
 }
 
 /// Find and force-remove any worktree that has `branch` checked out.
@@ -2015,14 +2079,27 @@ mod tests {
     /// Start `branch` at `path` in each way a start creates, resets or keeps
     /// one, through the functions the engine calls.
     fn start(bare: &Path, path: &Path, branch: &str, kind: &str) -> Result<(), WorktreeCliError> {
+        seed_branch(bare, branch, kind);
+        start_seeded(bare, path, branch, kind)
+    }
+
+    fn seed_branch(bare: &Path, branch: &str, kind: &str) {
+        let full = format!("refs/heads/{branch}");
+        if ["new", "exact"].contains(&kind) {
+            run(bare, &["update-ref", "-d", &full]);
+        } else {
+            run(bare, &["update-ref", &full, "main"]);
+        }
+    }
+
+    fn start_seeded(
+        bare: &Path,
+        path: &Path,
+        branch: &str,
+        kind: &str,
+    ) -> Result<(), WorktreeCliError> {
         let sha = run(bare, &["rev-parse", "main"]);
         let full = format!("refs/heads/{branch}");
-        let exists = !["new", "exact"].contains(&kind);
-        if exists {
-            run(bare, &["update-ref", &full, "main"]);
-        } else {
-            run(bare, &["update-ref", "-d", &full]);
-        }
         let policy = |start, preserve| {
             worktree_add_branch_with_eviction_policy(
                 bare, path, branch, start, preserve, false, true,
@@ -2240,38 +2317,128 @@ mod tests {
     }
 
     #[test]
-    fn a_start_attaches_the_exact_branch_and_never_takes_over_a_registration() {
-        let (dir, bare, workdirs) = init_store();
+    fn a_start_attaches_the_exact_branch_when_a_tag_has_its_name() {
+        let (_dir, bare, workdirs) = init_store();
         run(&bare, &["update-ref", "refs/tags/shared", "origin/next"]);
         start(&bare, &workdirs.join("1"), "shared", "reset").unwrap();
         run(&bare, &["update-ref", "refs/tags/shared", "main"]);
         start(&bare, &workdirs.join("1"), "shared", "preserved").unwrap();
+    }
 
-        let path = workdirs.join("2");
-        start(&bare, &path, "moved", "new").unwrap();
-        let moved = dir.path().join("moved");
-        fs::rename(&path, &moved).unwrap();
-        let state = || {
-            (
-                run(&bare, &["for-each-ref"]),
-                run(&moved, &["symbolic-ref", "HEAD"]),
-            )
-        };
-        run(&bare, &["update-ref", "refs/heads/other", "main"]);
-        let before = state();
-        for branch in ["other", "created"] {
-            assert!(worktree_add_branch_with_eviction_policy(
-                &bare,
-                &path,
-                branch,
-                "origin/next",
-                false,
-                false,
-                true,
-            )
-            .is_err());
-            assert_eq!(state(), before, "{branch}");
-            assert!(!path.exists());
+    fn install_hook(folder: &Path, name: &str, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(folder).unwrap();
+        fs::write(folder.join(name), script).unwrap();
+        fs::set_permissions(folder.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn files_and_hooks_of_a_start_see_its_branch() {
+        let (_dir, bare, workdirs) = init_store();
+        // A filter that only applies on `task/` branches.
+        let filter = bare.join("task-config");
+        fs::write(
+            &filter,
+            "[filter \"mark\"]\nsmudge = sed s/a/filtered/\nclean = sed s/filtered/a/\n",
+        )
+        .unwrap();
+        let filter = filter.to_str().unwrap();
+        run(
+            &bare,
+            &["config", "includeIf.onbranch:task/**.path", filter],
+        );
+        fs::create_dir_all(bare.join("info")).unwrap();
+        fs::write(bare.join("info/attributes"), "f.txt filter=mark\n").unwrap();
+        // Git finds a relative path from the store and runs a script without `#!`.
+        run(&bare, &["config", "core.hooksPath", ".githooks"]);
+        let log = bare.join("hook-log");
+        let script = format!(
+            "echo \"$PWD $(git symbolic-ref --short HEAD) $(cat f.txt) $* \\\n\
+             ${{GIT_DIR-unset}} ${{PATH%%:*}}\" >>{}\n",
+            log.display()
+        );
+        install_hook(&bare.join(".githooks"), "post-checkout", &script);
+        let exec_path = run(&bare, &["--exec-path"]);
+        run(
+            &bare,
+            &["update-ref", "refs/remotes/origin/task/remote", "main"],
+        );
+        for (id, kind) in STARTS.iter().enumerate() {
+            let path = workdirs.join((id + 1).to_string());
+            let branch = format!("task/{kind}");
+            start(&bare, &path, &branch, kind).unwrap();
+            assert_eq!(fs::read(path.join("f.txt")).unwrap(), b"filtered", "{kind}");
+            let expected = format!(
+                "{} {branch} filtered {} {} 1 unset {exec_path}\n",
+                path.display(),
+                "0".repeat(40),
+                run(&path, &["rev-parse", "HEAD"]),
+            );
+            assert_eq!(fs::read_to_string(&log).unwrap(), expected, "{kind}");
+            fs::remove_file(&log).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_failed_start_leaves_no_checkout_and_a_refused_one_keeps_the_branch() {
+        for kind in STARTS {
+            let (dir, bare, workdirs) = init_store();
+            let holder = workdirs.join("20");
+            let registration = add_worktree_on(&bare, &holder, "other");
+            let path = workdirs.join("1");
+            seed_branch(&bare, "shared", kind);
+            let state = || {
+                (
+                    run(&bare, &["for-each-ref"]),
+                    run(&bare, &["worktree", "list", "--porcelain"]),
+                )
+            };
+            let fails = |label: &str| {
+                let error = start_seeded(&bare, &path, "shared", kind).unwrap_err();
+                let left = fs::read_dir(&path).map_or(0, |entries| entries.count());
+                assert_eq!(left, 0, "{kind}: {label}");
+                error
+            };
+
+            // The path is still registered to a checkout that was moved away.
+            add_worktree_on(&bare, &path, "own");
+            let moved = dir.path().join("moved");
+            fs::rename(&path, &moved).unwrap();
+            let before = state();
+            fails("moved");
+            assert_eq!(state(), before, "{kind}: moved");
+            assert_eq!(run(&moved, &["symbolic-ref", "HEAD"]), "refs/heads/own");
+            run(&moved, &["worktree", "repair"]);
+
+            // Another agent takes the branch after the start was admitted.
+            let before = state();
+            let head = registration.join("HEAD");
+            let take = format!("echo ref: refs/heads/shared >'{}'\n", head.display());
+            install_hook(&bare.join("hooks"), "reference-transaction", &take);
+            assert_in_use(Err(fails("taken")), &holder, kind);
+            fs::remove_file(bare.join("hooks/reference-transaction")).unwrap();
+            assert_eq!(fs::read(&head).unwrap(), b"ref: refs/heads/shared\n");
+            fs::write(&head, "ref: refs/heads/other\n").unwrap();
+            assert_eq!(state(), before, "{kind}: taken");
+
+            start_seeded(&bare, &path, "shared", kind).unwrap();
+            fs::remove_dir_all(&path).unwrap();
+            run(&bare, &["worktree", "prune"]);
+
+            // The files cannot be checked out, or the hook refuses them.
+            fs::create_dir_all(bare.join("info")).unwrap();
+            fs::write(bare.join("info/attributes"), "f.txt filter=broken\n").unwrap();
+            run(&bare, &["config", "filter.broken.required", "true"]);
+            run(&bare, &["config", "filter.broken.smudge", "false"]);
+            seed_branch(&bare, "shared", kind);
+            let worktrees = state().1;
+            fails("filter");
+            assert_eq!(state().1, worktrees, "{kind}: filter");
+            fs::remove_file(bare.join("info/attributes")).unwrap();
+            install_hook(&bare.join("hooks"), "post-checkout", "exit 1\n");
+            seed_branch(&bare, "shared", kind);
+            fails("hook");
+            assert_eq!(state().1, worktrees, "{kind}: hook");
         }
     }
 

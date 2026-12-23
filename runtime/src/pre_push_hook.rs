@@ -77,12 +77,12 @@ fn is_executable_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// The worktree's `pre-push` hook, or `None` when there is none git would run.
-pub fn resolve_hook(worktree: &Path) -> Result<Option<PathBuf>, WorktreeCliError> {
-    let mut cmd = crate::sandbox::git_worktree_command(worktree);
+/// The hook `name` that git would run from `dir`, or `None` when it has none.
+pub fn resolve_hook(dir: &Path, name: &str) -> Result<Option<PathBuf>, WorktreeCliError> {
+    let mut cmd = crate::sandbox::git_worktree_command(dir);
     cmd.arg("-C")
-        .arg(worktree)
-        .args(["rev-parse", "--git-path", "hooks/pre-push"])
+        .arg(dir)
+        .args(["rev-parse", "--git-path", &format!("hooks/{name}")])
         .stdin(Stdio::null());
     for key in git_env_vars() {
         cmd.env_remove(key);
@@ -90,11 +90,11 @@ pub fn resolve_hook(worktree: &Path) -> Result<Option<PathBuf>, WorktreeCliError
     let output = cmd
         .pass_pinned_roots()
         .deadline_output(LOCAL_GIT_TIMEOUT)
-        .map_err(|error| fail(format!("pre-push hook lookup: git rev-parse: {error}")))?;
+        .map_err(|error| fail(format!("{name} hook lookup: git rev-parse: {error}")))?;
     if !output.status.success() {
         return Err(fail(format!(
-            "pre-push hook lookup failed in {}: {}",
-            worktree.display(),
+            "{name} hook lookup failed in {}: {}",
+            dir.display(),
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
@@ -106,7 +106,7 @@ pub fn resolve_hook(worktree: &Path) -> Result<Option<PathBuf>, WorktreeCliError
     }
     let path = PathBuf::from(raw);
     let path = if path.is_relative() {
-        worktree.join(path)
+        dir.join(path)
     } else {
         path
     };
@@ -146,7 +146,7 @@ pub fn prepare_with_expected(
     branch: &str,
     expected_remote_head_sha: Option<&str>,
 ) -> Result<Option<HookCheck>, WorktreeCliError> {
-    let Some(hook) = resolve_hook(worktree)? else {
+    let Some(hook) = resolve_hook(worktree, "pre-push")? else {
         return Ok(None);
     };
     let head = local_head(bare_path, branch)?;
