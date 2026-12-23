@@ -403,7 +403,8 @@ export async function startRoutedTask(
       }
       throw error;
     }
-    // The committed start owns the marker clear even when this claim timed out.
+    // The next assessment can clear the marker for an already committed start.
+    if (signal?.aborted) return "started";
     await db.transaction(async (tx) => {
       const [state] = await tx
         .select()
