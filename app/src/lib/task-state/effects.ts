@@ -925,7 +925,7 @@ export interface TaskEffectResultByKind {
           /** Listing observed at the StopAgent send fence; null means none. */
           dispatchedListingId?: string | null;
           stopAccepted?: true;
-          /** Listing against which the accepted stop or exact exit was proved. */
+          /** Listing ID bound to the stop proof. */
           stopListingId?: string | null;
         };
       };
