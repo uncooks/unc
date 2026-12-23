@@ -26,6 +26,9 @@ interface Measurement {
   plan: PlanNode;
   memory?: number;
 }
+// The smallest block limit below. Only a sample above it needs confirming.
+const CONFIRMED_BLOCKS = 100;
+const CONFIRMING_SAMPLES = 4;
 const page = /select page.id, page.sort_key/i;
 const lease = /claimed as\s*\(/i;
 const blocks = (p: PlanNode) =>
@@ -65,7 +68,10 @@ function checkBounds(plans: Measurement[], discovery: boolean, sources = 1, publ
   }
   // Exhaustion includes task publication, which has its own projection costs.
   // The exhaustion gate counts all physical visits, including publication.
-  if (!publication) expect(total).toBeLessThanOrEqual(discovery ? 2048 * sources : 256);
+  if (!publication)
+    expect(total, plans.map((p) => p.sql.slice(0, 200)).join("\n")).toBeLessThanOrEqual(
+      discovery ? 2048 * sources : 256,
+    );
   for (const [name, count] of visits)
     expect(count, name).toBeLessThanOrEqual(discovery ? 200 * sources : 100);
   for (const [name, count] of probes)
@@ -249,8 +255,19 @@ export async function measureRepair<T>(
       observedLocks.push(held);
       await beforeReceipt?.();
     }
-    await raw(nested ? "SAVEPOINT pre_action" : "BEGIN");
-    try {
+    const isolated = async (work: () => Promise<void>) => {
+      await raw(nested ? "SAVEPOINT pre_action" : "BEGIN");
+      try {
+        await work();
+      } finally {
+        await raw(nested ? "ROLLBACK TO pre_action; RELEASE SAVEPOINT pre_action" : "ROLLBACK");
+      }
+    };
+    const analyze = async () => {
+      const result = await raw<Row>("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) " + sql, binds);
+      return must(result.rows[0], "plan")["QUERY PLAN"][0].Plan;
+    };
+    await isolated(async () => {
       // Scalar claim includes the returned row lookup. Record the subsequent
       // provider, task and settlement work separately from its planner budget.
       const leased = plans.findIndex((p) => lease.test(p.sql));
@@ -289,11 +306,18 @@ export async function measureRepair<T>(
         );
         planIssues.push(...issues);
       }
-      const result = await raw<Row>("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) " + sql, binds);
-      plans.push({ sql, binds, memory, plan: must(result.rows[0], "plan")["QUERY PLAN"][0].Plan });
-    } finally {
-      await raw(nested ? "ROLLBACK TO pre_action; RELEASE SAVEPOINT pre_action" : "ROLLBACK");
-    }
+      plans.push({ sql, binds, memory, plan: await analyze() });
+    });
+    // DDL anywhere on the server can reset this backend's catalog caches, and
+    // EXPLAIN charges the reload to the running statement. A reload only adds
+    // blocks, so the smallest sample is the closest to the plan's own cost and
+    // a plan that is over its limit stays over it in every sample.
+    const measured = must(plans.at(-1), "measurement");
+    for (let n = 1; n < CONFIRMING_SAMPLES && blocks(measured.plan) > CONFIRMED_BLOCKS; n += 1)
+      await isolated(async () => {
+        const plan = await analyze();
+        if (blocks(plan) < blocks(measured.plan)) measured.plan = plan;
+      });
   };
   client.query = new Proxy(raw, {
     apply(target, receiver, args: [string | { text: string }, QueryParam[]]) {
