@@ -204,7 +204,11 @@ import { insertChatFailureEvent } from "@/server/engine/chat-failure-events";
 import { externalFailureFromError } from "@/server/external-failure";
 import { ExternalAdmissionSupersededError } from "@/server/external-failure/types";
 import { EffectLeaseLostError } from "@/server/task-state/effects/handler-fence";
-import { admitEvidence, retirePinnedRequests } from "@/server/integrations/forge/ci-demand";
+import {
+  admitEvidence,
+  prelockEvidenceAccount,
+  retirePinnedRequests,
+} from "@/server/integrations/forge/ci-demand";
 export type GitPushRequestRow = typeof gitPushRequests.$inferSelect;
 export function pinnedFence(row: Pick<GitPushRequestRow, "credentialFence">) {
   const f = row.credentialFence;
@@ -2428,6 +2432,9 @@ export async function settleGitPush(
   };
   const result = await settle(
     runner.transaction(async (tx) => {
+      // Only a reported success can admit evidence below.
+      if (input.authenticatedReport && input.outcome.state === "succeeded")
+        await prelockEvidenceAccount(tx, target.projectId);
       await lockProjectRow(tx, target.projectId, "share");
       return boundary.mutateInTransaction(tx, target.taskId, async (ownerTx) => {
         // Check the current identity before a failed goal root advances its sequence.

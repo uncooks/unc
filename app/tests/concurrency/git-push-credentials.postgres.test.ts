@@ -26,6 +26,7 @@ import {
   sendGitPushCredentialRenewal,
   settleGitPush,
 } from "@/server/engine/git-push-requests";
+import { commitResultSubmission } from "@/server/engine/results/submission";
 import { gitPushCommand, sendRuntimeCommand } from "@/server/runtime/commands";
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 import * as remoteCredentials from "@/server/git/remote-credentials";
@@ -438,6 +439,80 @@ describePostgres("Git push credential row locking", () => {
     expect(await deadline).toMatchObject({ settled: false });
     expect(await seed.db.select().from(gitPushRequests)).toMatchObject([
       { state: "succeeded", headSha: "a".repeat(40) },
+    ]);
+  });
+
+  function cancelTask(session: PostgresSession, f: Awaited<ReturnType<typeof fixture>>) {
+    return taskRouter
+      .createCaller({ db: session.db, session: { user: { id: f.userId }, session: {} } } as never)
+      .updateStatus({
+        projectId: f.projectId,
+        id: f.taskId,
+        commandId: `cancel-${ulid()}`,
+        action: { kind: "abandon", ownerKind: "task", ownerId: null },
+      });
+  }
+
+  it("settles a finished push and a concurrent cancel of its task without a deadlock", async () => {
+    const f = await fixture(true, true);
+    await holder.query("BEGIN");
+    await holder.query("SELECT id FROM git_push_requests WHERE id=$1 FOR UPDATE", [f.pushId]);
+    // The report parks on its push row, after the task.
+    const report = settleGitPush(first.db, {
+      pushId: f.pushId,
+      ...f.report,
+      outcome: { state: "succeeded", headSha: "a".repeat(40) },
+    });
+    expect(await env.waitUntilBlocked(first)).toContain(holder.pid);
+    const settled = Promise.allSettled([report, cancelTask(second, f)]);
+    expect(await env.waitUntilBlocked(second)).toContain(first.pid);
+    await holder.query("COMMIT");
+    expect(await settled).toMatchObject([
+      { status: "fulfilled", value: { settled: true } },
+      { status: "fulfilled", value: { outcome: "abandoned" } },
+    ]);
+    expect(await seed.db.select().from(gitPushRequests)).toMatchObject([
+      { state: "succeeded", headSha: "a".repeat(40) },
+    ]);
+  });
+
+  it("commits a Result submission and a concurrent cancel of its task without a deadlock", async () => {
+    const f = await fixture(false);
+    await holder.query("BEGIN");
+    await holder.query("SELECT task_id FROM task_states WHERE task_id=$1 FOR UPDATE", [f.taskId]);
+    // The submission parks on the task state, after the task.
+    const submission = commitResultSubmission(first.db, {
+      taskId: f.taskId,
+      projectId: f.projectId,
+      coordinatorAgentId: f.coordinator.id,
+      executionGeneration: 0,
+      expectedCycle: 1,
+      request: { commandId: ulid(), summary: "Submitted while cancelled", include: [] },
+      repository: {
+        kind: "repository_snapshot",
+        branch: "b1",
+        headSha: "a".repeat(40),
+        provider: "github",
+        prNumber: null,
+        prUrl: null,
+        mergeCommitSha: null,
+        providerReceipt: { state: "open" },
+      },
+    });
+    expect(await env.waitUntilBlocked(first)).toContain(holder.pid);
+    const settled = Promise.allSettled([submission, cancelTask(second, f)]);
+    expect(await env.waitUntilBlocked(second)).toContain(first.pid);
+    await holder.query("COMMIT");
+    expect(await settled).toMatchObject([
+      { status: "fulfilled" },
+      // The submission moved the task into review, so the offered cancel is stale.
+      {
+        status: "rejected",
+        reason: {
+          code: "CONFLICT",
+          message: expect.stringContaining("task left its phase") as string,
+        },
+      },
     ]);
   });
 
