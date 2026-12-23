@@ -75,9 +75,10 @@ export function liveRequestOwnerSql(i: SQL, projection?: "linked" | "review"): S
         ) link
         WHERE link.task_id=rt.id AND link.status='settled' AND link.decision='created'
           AND (SELECT src.payload#>>'{target,number}' FROM integration_inbox src
-            WHERE src.id=link.inbox_id LIMIT 1)=${r}->>'number')`;
+            WHERE src.id=link.inbox_id LIMIT 1)=${r}->>'number' OFFSET 0)`;
   // A publication replaces just its matching artifact poll. Do not copy
   // a changed task base into an adopted request without provider evidence.
+  // OFFSET 0 plans each nested EXISTS once, not also as a hashed subplan.
   return sql<boolean>`EXISTS (
     SELECT 1 FROM ${
       projection
@@ -136,8 +137,10 @@ export function liveRequestOwnerSql(i: SQL, projection?: "linked" | "review"): S
               AND op.pr_evidence#>>'{request,sourceRepositoryId}'=rm.forge_repo_id
               AND op.pr_evidence#>>'{request,targetRepositoryId}'=rm.forge_repo_id
           )))
+        OFFSET 0
       ) END`
       }
+    OFFSET 0
   )`;
 }
 

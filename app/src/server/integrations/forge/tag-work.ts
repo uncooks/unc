@@ -14,7 +14,7 @@ export function dueProofSql(clock: SQL) {
 const stage = sql`integration_inbox.access_target->'frozen'`;
 
 // Demand and waiting claims run without a provider client. Require the exact
-// original attachment and credential grant.
+// original attachment and credential grant. OFFSET 0 plans the check once per use.
 function liveAuthority(authority: SQL, condition: SQL) {
   return sql`exists(
     select from (select ${authority} as auth) a
@@ -29,7 +29,7 @@ function liveAuthority(authority: SQL, condition: SQL) {
     and r.origin=integration_inbox.access_target#>>'{frozen,target,origin}' and r.forge_repo_id=pin->>'forgeRepoId'
     and r.forge_automation_epoch=auth->>'activationEpoch'
     and ${matchesAutomationWinnerSql(sql`pin`)}
-    and (${condition}))`;
+    and (${condition}) offset 0)`;
 }
 
 const sourceCondition = sql`
@@ -50,7 +50,7 @@ function destinationCondition(connectionKey: SQL) {
     and r.forge_automation->>'repositoryId'=r.forge_repo_id
     and (${stage}->>'owner' is null or exists(select from tasks t
       where t.id=${stage}#>>'{owner,taskId}' and t.project_id=r.project_id
-      and t.remote_id=r.id and t.code_target_epoch::text=${stage}#>>'{owner,epoch}'))`;
+      and t.remote_id=r.id and t.code_target_epoch::text=${stage}#>>'{owner,epoch}' offset 0))`;
 }
 
 function followupDestinations(routing: SQL) {
@@ -110,6 +110,7 @@ export function liveTagRuntimeDemandSql(candidates: SQL) {
         SELECT true AS source, ${stage}->'authority' AS dest, NULL::text AS connection_key
         UNION ALL
         SELECT false, d.* FROM (${followupDestinations(sql`proof.routing`)}) d
+        OFFSET 0
       ) binding_role
       WHERE ${liveAuthority(
         sql`binding_role.dest`,
