@@ -36,6 +36,12 @@ const validators = (globalRegistry.__runtimeDispatchValidators ??= new Map<
   (value: ReplicaValue) => void
 >());
 
+// Error classes differ per server bundle, and in-process dispatch does not restore
+// prototypes. Preferring a bundle's own policies keeps refusals recognisable to its
+// callers; the shared maps serve kinds the bundle does not define.
+const localPolicies: typeof policies = new Map();
+const localValidators: typeof validators = new Map();
+
 /** Named checks are parsed and executed beside the owning runtime socket. */
 export function defineDispatchPolicy<T>(
   kind: string,
@@ -46,14 +52,15 @@ export function defineDispatchPolicy<T>(
     dispatch?: () => void,
   ) => Promise<ReplicaValue> | Promise<void>,
 ) {
-  validators.set(kind, (value) => {
+  const validate = (value: ReplicaValue) => {
     schema.parse(value);
-  });
-  policies.set(
-    kind,
-    async (context, value, dispatch) =>
-      (await execute(context, schema.parse(value), dispatch)) ?? undefined,
-  );
+  };
+  const executor: Executor = async (context, value, dispatch) =>
+    (await execute(context, schema.parse(value), dispatch)) ?? undefined;
+  localValidators.set(kind, validate);
+  validators.set(kind, validate);
+  localPolicies.set(kind, executor);
+  policies.set(kind, executor);
   return {
     descriptor(args: T): DispatchPolicy {
       return { kind, args: replicaValueSchema.parse(schema.parse(args)) };
@@ -74,7 +81,7 @@ export function defineDispatchPolicy<T>(
 }
 
 export function validateDispatchPolicy(policy: DispatchPolicy): void {
-  const validate = validators.get(policy.kind);
+  const validate = localValidators.get(policy.kind) ?? validators.get(policy.kind);
   if (!validate)
     throw new CommandNotDispatchedError(`Unknown runtime dispatch policy: ${policy.kind}`);
   try {
@@ -89,7 +96,7 @@ export function executeDispatchPolicy(
   policy: DispatchPolicy,
   dispatch?: () => void,
 ): Promise<ReplicaValue> {
-  const executor = policies.get(policy.kind);
+  const executor = localPolicies.get(policy.kind) ?? policies.get(policy.kind);
   if (!executor)
     throw new CommandNotDispatchedError(`Unknown runtime dispatch policy: ${policy.kind}`);
   return executor(context, policy.args, dispatch);
