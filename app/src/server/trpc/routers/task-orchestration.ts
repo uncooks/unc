@@ -858,16 +858,12 @@ async function archiveEvidenceStillCurrent(
   expected: { task: typeof tasks.$inferSelect; cycle: number },
   actor: string,
   task: typeof tasks.$inferSelect,
+  state: typeof taskStates.$inferSelect,
   project: typeof projects.$inferSelect,
   reference: ArchivePullRequestReference | null,
   verification: Awaited<ReturnType<typeof readArchivePullRequestMerge>>["verification"] | undefined,
 ) {
-  const [state] = await tx
-    .select()
-    .from(taskStates)
-    .where(eq(taskStates.taskId, task.id))
-    .for("update");
-  if (state?.cycle !== expected.cycle) return false;
+  if (state.cycle !== expected.cycle) return false;
   if (state.phase === "closed" && state.outcome === "success" && state.closureCause === "pr_merged")
     throw new TaskCompletedByMergeError();
 
@@ -2412,14 +2408,21 @@ export const taskOrchestrationRouter = router({
             tx: Tx,
             current: typeof tasks.$inferSelect | undefined,
           ) => {
+            if (!current) throw archiveRepositoryChanged();
+            const [lockedState] = await tx
+              .select()
+              .from(taskStates)
+              .where(eq(taskStates.taskId, current.id))
+              .for("update");
             if (
-              !current ||
+              !lockedState ||
               !(await archiveEvidenceStillCurrent(
                 tx,
                 journal,
                 { task, cycle: state.cycle },
                 ctx.session.user.id,
                 current,
+                lockedState,
                 project,
                 reference,
                 verification,
@@ -2538,6 +2541,7 @@ export const taskOrchestrationRouter = router({
                     { task, cycle: state.cycle },
                     ctx.session.user.id,
                     locked.task,
+                    locked.state,
                     project,
                     reference,
                     archive?.verification,

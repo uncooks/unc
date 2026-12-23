@@ -49,7 +49,7 @@ import {
   tasks,
 } from "@/server/db/schema";
 import { ulid } from "ulid";
-import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
+import { createTestDatabase, destroyTestDatabase, observeTestDatabase } from "../helpers/db";
 import { attachFixtureRepository, scaffoldTask } from "../helpers/fixtures";
 import { acceptConversationResult, submitConversationResult } from "../helpers/result-fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
@@ -609,13 +609,14 @@ describe("updateStatus composite abandon action", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { withWorker: false, taskStatus: "running" });
-      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
       const credentials = await abandonActionCredentials(db, s.taskId);
       const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
       await db
         .update(taskStates)
         .set({ lifecycleVersion: (state?.lifecycleVersion ?? 1) + 1 })
         .where(eq(taskStates.taskId, s.taskId));
+      const observed = observeTestDatabase(pglite);
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(observed.db, s));
       await expect(
         caller.updateStatus({
           projectId: s.projectId,
@@ -623,6 +624,12 @@ describe("updateStatus composite abandon action", () => {
           ...credentials,
         }),
       ).resolves.toMatchObject({ id: s.taskId });
+      // The guard shares the terminal writer's lock. The lifecycle append loads its own joined facts.
+      expect(
+        observed.queries.filter(({ sql }) =>
+          /from "task_states" where\b.*\bfor update\b/i.test(sql),
+        ),
+      ).toHaveLength(1);
       expect(cleanupTaskWorktrees).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(pglite);

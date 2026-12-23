@@ -1274,8 +1274,7 @@ describePostgres("project remote storage", () => {
           const account = vi
             .spyOn(accountDeletion, "lockAccountDeletionAuthority")
             .mockImplementation(async (...args) => {
-              // If the permission refusal escapes rather than retrying, let
-              // compensation finish so the test fails on the registration result.
+              // Release the permission holder when compensation requests account authority.
               if (point === "permissions" && refusal.from === "checkHookActor" && !args[2])
                 await releaseHolder();
               return lockAccount(...args);

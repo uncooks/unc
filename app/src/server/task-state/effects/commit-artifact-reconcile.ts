@@ -436,8 +436,7 @@ async function insertCommitArtifactReconcile(
     },
     intents,
   );
-  // Transaction start precedes any wait for the task lock. Rank fresh walks
-  // by when they were armed under that lock, not when they began waiting.
+  // Rank fresh walks by the time they are armed under the task lock.
   const [walk] = armed;
   if (walk && walk.id === intents[0]?.id) {
     // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Stamp the fresh walk under the task lock; no entity fields change.
