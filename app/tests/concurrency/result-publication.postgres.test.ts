@@ -91,6 +91,7 @@ import {
 } from "@/server/db/schema";
 import { submitResult } from "@/server/engine/results/service";
 import { settleGitPush, startCoordinatorPush } from "@/server/engine/git-push-requests";
+import { setLandingHoldForE2e } from "@/server/engine/results/publication-e2e-hold";
 import { retireProjectRemote } from "@/server/git/project-remotes";
 import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
@@ -155,7 +156,7 @@ describePostgres("exact Result publication under real concurrency", () => {
     await env.destroy();
   });
 
-  const busyPublicationCases = ["retry", "supersede", "retire remote"] as const;
+  const busyPublicationCases = ["retry", "supersede", "retire remote", "released hold"] as const;
   function fixturePublicationStatus(headSha: string, branch: string) {
     return {
       id: "provider-91",
@@ -355,9 +356,38 @@ describePostgres("exact Result publication under real concurrency", () => {
       const first = await submit("Unsent push contention");
       const effect = await publicationFor(first.attemptId);
       const baseline = await contentionAccounting(seeder, effect.id, s.coordinator.id);
+      if (next === "released hold") {
+        vi.stubEnv("E2E_DB", "postgres");
+        setLandingHoldForE2e(s.taskId, true, "beforeSend");
+      }
       observed.start();
       sweep = runEffectSweep(worker.db, { effectIds: [effect.id] });
       const drained = Promise.allSettled([sweep]);
+      if (next === "released hold") {
+        const heldId = await waitFor(() => setLandingHoldForE2e(s.taskId, true, "beforeSend"), {
+          message: "Publication never reached the send hold",
+        });
+        expect(sentIds).toEqual([]);
+        setLandingHoldForE2e(s.taskId, false, "beforeSend");
+        // The send skips the busy task row, rolls back and tries again.
+        await waitFor(
+          () => rolledBackSkip(observed.queries, (sql) => sql.includes(`from "tasks"`)),
+          { message: "Released GitPush never met the busy task row" },
+        );
+        expect(sentIds).toEqual([]);
+        await holder.query("ROLLBACK");
+        expect(await sweep).toMatchObject({ claimed: 1, failed: 0 });
+        expect(unsent).toBeUndefined();
+        expect(pushId).toBe(heldId);
+        expect(sentIds).toEqual([heldId]);
+        const [push] = await seeder.db
+          .select()
+          .from(gitPushRequests)
+          .where(eq(gitPushRequests.id, heldId));
+        expect(push).toMatchObject({ state: "succeeded", command: frozen, sendAttempts: 1 });
+        await audit.assertClean(env);
+        return;
+      }
       const denied = await waitFor(() => unsent, {
         message: "GitPush never certified an unsent busy claim",
       });
@@ -484,6 +514,10 @@ describePostgres("exact Result publication under real concurrency", () => {
       if (!projectEdit) await audit.assertClean(env);
       expect(observed.queries.filter((q) => q.errorCode !== undefined)).toEqual([]);
     } finally {
+      if (next === "released hold") {
+        setLandingHoldForE2e(s.taskId, false, "beforeSend");
+        vi.unstubAllEnvs();
+      }
       releaseRetirement.release();
       await Promise.allSettled([retiring]);
       await holder.query("ROLLBACK");

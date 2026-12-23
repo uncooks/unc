@@ -2151,9 +2151,15 @@ async function driveGitPushInner(
   };
 
   try {
+    let nonWaiting = options.nonWaiting;
     if (row.origin === "publication") {
       const hold = landingHoldForE2e(row.taskId, row.id, "beforeSend");
-      if (hold) await hold;
+      if (hold) {
+        await hold;
+        // Background work can hold the task row at release. Wait it out, so the
+        // released test send always reaches its owner check.
+        nonWaiting = undefined;
+      }
     }
     const send = () => {
       // A bridge invocation may dispatch remotely; its owner supplies any unsent proof.
@@ -2161,7 +2167,7 @@ async function driveGitPushInner(
       return sendRepoRuntimeCommand(db, resolution.target, command, {
         timeoutMs: GIT_PUSH_START_ACK_TIMEOUT_MS,
         commandId: wireCommandId(row.id),
-        nonWaiting: options.nonWaiting,
+        nonWaiting,
         coverageFence: counted.coverageFence,
         pushAnchor: anchor ?? undefined,
         userCredential: counted.userCredential,
