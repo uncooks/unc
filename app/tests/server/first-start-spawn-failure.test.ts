@@ -44,7 +44,10 @@ import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { handleRuntimeSignal } from "@/server/runtime/signals";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
-import { deferredPostCommitWork } from "@/server/task-state/effects/deferred-dispatch";
+import {
+  deferredPostCommitWork,
+  type DeferredPostCommitWork,
+} from "@/server/task-state/effects/deferred-dispatch";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { dispatchRuntimeSpawnEffectById } from "@/server/task-state/effects/runtime-spawn";
 import { and, eq } from "drizzle-orm";
@@ -969,8 +972,14 @@ describe("durable routed first starts", () => {
     expect(await marker(s.taskId)).toBeNull();
   });
 
-  it("clears the marker and dispatches a first start that commits after the watchdog", async () => {
+  it("dispatches a late first start and leaves the marker for the next assessment", async () => {
+    const { startRoutedTask } = await import("@/server/engine/routed-task-start");
+    const dispatch = await import("@/server/engine/scheduled-dispatch");
     const s = await pendingRoute();
+    const requestedAt = await marker(s.taskId);
+    const postCommitWork: DeferredPostCommitWork[] = [];
+    const spawnCalls = () =>
+      vi.mocked(sendRuntimeCommand).mock.calls.filter(([, cmd]) => cmd.type === "SpawnAgent");
     const reached = barrier();
     const release = barrier();
     const runTransaction = db.transaction.bind(db);
@@ -985,16 +994,35 @@ describe("durable routed first starts", () => {
           return result;
         }, config),
       );
+    const start = dispatch.spawnCoordinatorAndDeliverTask;
+    let rootsAfterStart: number | undefined;
+    const observedStart = vi
+      .spyOn(dispatch, "spawnCoordinatorAndDeliverTask")
+      .mockImplementationOnce(async (...args) => {
+        const result = await start(...args);
+        rootsAfterStart = transaction.mock.calls.length;
+        return result;
+      });
     try {
-      expect(await expireRoutedStart(s.taskId, reached, release)).toBe("started");
-      expect(await marker(s.taskId)).toBeNull();
-      await flushBackgroundWork();
       expect(
-        vi.mocked(sendRuntimeCommand).mock.calls.filter(([, cmd]) => cmd.type === "SpawnAgent"),
-      ).toHaveLength(1);
+        await deferredPostCommitWork.run(postCommitWork, () =>
+          expireRoutedStart(s.taskId, reached, release),
+        ),
+      ).toBe("started");
+      expect(transaction.mock.calls.length).toBe(rootsAfterStart);
+      expect(await marker(s.taskId)).toEqual(requestedAt);
     } finally {
+      observedStart.mockRestore();
       transaction.mockRestore();
     }
+    for (const work of postCommitWork) await work.run(db);
+    await flushBackgroundWork();
+    expect(spawnCalls()).toHaveLength(1);
+
+    expect(await startRoutedTask(db, s.taskId)).toBe("skipped");
+    expect(await marker(s.taskId)).toBeNull();
+    await flushBackgroundWork();
+    expect(spawnCalls()).toHaveLength(1);
   });
 
   it("starts a pinned task once on the kick and clears the marker on replay", async () => {
