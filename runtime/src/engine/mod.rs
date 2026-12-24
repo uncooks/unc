@@ -2155,6 +2155,8 @@ pub struct RuntimeEngine {
     /// on a runtime image without docker, which turns the whole feature off:
     /// no `DOCKER_HOST` stamped on agents, no proxies, no cleanup.
     docker: Option<Arc<crate::docker::DockerContext>>,
+    docker_env: Option<crate::docker::DockerEnv>,
+    docker_access_denied_logged: Arc<AtomicBool>,
     /// Live docker proxies, one per agent incarnation. Doubles as the liveness
     /// signal that gates pruning — see [`DockerClaim::shutdown_and_reap`].
     docker_proxies: crate::docker::claim::ProxyRegistry,
@@ -2749,6 +2751,13 @@ impl RuntimeEngine {
             #[cfg(test)]
             self.pause_service_phase(&agent_id, ServicePhase::DevServerStart)
                 .await;
+            let removal = self
+                .agents
+                .read()
+                .await
+                .get(&agent_id)
+                .map(|handle| handle.completion.removal.clone())
+                .unwrap_or_default();
             let handle = crate::dev_server::start_dev_server(
                 agent_id.clone(),
                 key.execution_generation,
@@ -2757,7 +2766,7 @@ impl RuntimeEngine {
                 command,
                 cwd,
                 worktree,
-                self.signal_tx.clone(),
+                self.signal_tx.with_removal_capacity(removal),
                 self.dev_servers.clone(),
                 docker_host,
                 self.repos_dir.as_deref(),
@@ -3658,7 +3667,9 @@ impl RuntimeEngine {
             playwright_dashboards: Arc::new(RwLock::new(HashMap::new())),
             mcp_proxies: Arc::new(RwLock::new(HashMap::new())),
             docker: None,
-            docker_proxies: Arc::new(RwLock::new(HashMap::new())),
+            docker_env: None,
+            docker_access_denied_logged: Arc::default(),
+            docker_proxies: Arc::default(),
             repos_dir: None,
             cleanup_roots: None,
             repo_locks: Arc::new(RepoLockMap::new()),
@@ -3828,6 +3839,11 @@ impl RuntimeEngine {
     }
 
     /// Set the runtime instance id used to tag per-agent tracing spans.
+    pub fn with_docker_env(mut self, env: crate::docker::DockerEnv) -> Self {
+        self.docker_env = Some(env);
+        self
+    }
+
     pub fn with_runtime_id(mut self, runtime_id: Option<String>) -> Self {
         self.runtime_id = runtime_id;
         self
@@ -5875,6 +5891,7 @@ impl RuntimeEngine {
                 stopped: Arc::new(AtomicBool::new(false)),
                 _stop_token: stop_tx,
                 reaped: None,
+                removal_capacity: Default::default(),
             },
         );
     }
@@ -5931,6 +5948,7 @@ impl RuntimeEngine {
             crate::dev_server::PlaywrightDashboardHandle {
                 port: dashboard_port,
                 pgid: i32::MAX,
+                reaped: None,
             },
         );
     }
@@ -30714,6 +30732,7 @@ esac
                 stopped: stopped.clone(),
                 _stop_token: stop_tx,
                 reaped: None,
+                removal_capacity: Default::default(),
             },
         );
         engine.playwright_dashboards.write().await.insert(
@@ -30721,6 +30740,7 @@ esac
             crate::dev_server::PlaywrightDashboardHandle {
                 port: 12346,
                 pgid: i32::MAX,
+                reaped: None,
             },
         );
 

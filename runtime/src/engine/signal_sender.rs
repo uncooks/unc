@@ -327,10 +327,14 @@ pub struct SignalSender {
 }
 
 impl SignalSender {
-    pub(super) fn with_removal_capacity(&self, removal: CancellationToken) -> Self {
+    pub(crate) fn with_removal_capacity(&self, removal: CancellationToken) -> Self {
         let mut sender = self.clone();
         sender.removal_capacity = Some(removal);
         sender
+    }
+
+    pub(crate) fn removal_capacity(&self) -> CancellationToken {
+        self.removal_capacity.clone().unwrap_or_default()
     }
 
     pub(super) fn with_codex_fork_read(

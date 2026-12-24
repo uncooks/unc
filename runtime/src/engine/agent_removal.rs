@@ -16,6 +16,7 @@ use crate::wire::{RemoveAgentDataAckResult, RetainedCheckoutSession};
 pub(crate) const MAX_AGENT_REMOVALS: usize = 8;
 const REMOVAL_TIME_LIMIT: Duration = Duration::from_secs(60);
 const REMOVAL_FILE_CONCURRENCY: usize = 2;
+const SERVICE_EXIT_POLL: Duration = Duration::from_millis(25);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Scope {
@@ -120,11 +121,10 @@ impl Drop for SessionUseGuard {
 struct RemovalDeadline(Instant);
 
 impl RemovalDeadline {
-    fn check(self) -> Result<(), Incomplete> {
+    fn check(self, agent: &AgentId, phase: &'static str) -> Result<(), Incomplete> {
         if Instant::now() >= self.0 {
-            Err(Incomplete::Blocked(
-                "Removing the agent data took too long.",
-            ))
+            tracing::error!(agent_id = %agent, phase, "agent removal deadline elapsed");
+            Err(Incomplete::Busy)
         } else {
             Ok(())
         }
@@ -175,17 +175,19 @@ impl RuntimeEngine {
         scope: Scope,
         deadline: RemovalDeadline,
     ) -> Result<Option<RetainedCheckoutSession>, Incomplete> {
-        deadline.check()?;
+        deadline.check(agent, "stop executions")?;
         let _stopped_paths = self.stop_agent_for_removal(agent, deadline).await?;
-        deadline.check()?;
+        deadline.check(agent, "stop services")?;
+        self.stop_services_for_removal(agent, deadline).await?;
+        deadline.check(agent, "read kept conversation")?;
         let session = if scope == Scope::Checkout {
             self.retained_checkout_session(agent, deadline).await?
         } else {
             None
         };
-        deadline.check()?;
+        deadline.check(agent, "move agent data")?;
         self.move_agent_data(agent, scope).await?;
-        deadline.check()?;
+        deadline.check(agent, "finish move")?;
         Ok(session)
     }
 
@@ -204,7 +206,7 @@ impl RuntimeEngine {
                 let spawning = self.spawning.read().await;
                 let mut deferred = self.deferred_spawns.write().await;
                 let terminals = self.terminal_completions.read().await;
-                deadline.check()?;
+                deadline.check(agent, "request execution stop")?;
 
                 let mut completions: Vec<_> = terminals
                     .iter()
@@ -276,10 +278,171 @@ impl RuntimeEngine {
                 }
                 Ok(())
             }).await.map_err(|_| {
-                tracing::warn!(agent_id = %agent, "agent did not stop within the removal deadline");
+                tracing::error!(agent_id = %agent, phase = "wait for executions", "agent removal deadline elapsed");
                 Incomplete::Busy
             })??;
         }
+    }
+
+    async fn stop_services_for_removal(
+        &self,
+        agent: &AgentId,
+        deadline: RemovalDeadline,
+    ) -> Result<(), Incomplete> {
+        let _claim = self
+            .workspace_claims
+            .try_claim(
+                super::WorkspaceClaimKeys {
+                    agent_id: Some(agent.clone()),
+                    workspace: None,
+                },
+                WorkspaceClaimKind::AgentOperation,
+            )
+            .map_err(|_| Incomplete::Busy)?;
+
+        deadline.check(agent, "stop dev server")?;
+        let dev = self.dev_servers.read().await.get(agent).map(|server| {
+            server
+                .stopped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            server.removal_capacity.cancel();
+            (server.pgid, server.reaped.clone())
+        });
+        if let Some((pgid, reaped)) = dev {
+            reap_service_group(agent, pgid, reaped, deadline).await?;
+            self.dev_servers.write().await.remove(agent);
+        }
+
+        deadline.check(agent, "stop Playwright dashboard")?;
+        let dashboard = self
+            .playwright_dashboards
+            .read()
+            .await
+            .get(agent)
+            .map(|dashboard| (dashboard.pgid, dashboard.reaped.clone()));
+        if let Some((pgid, reaped)) = dashboard {
+            reap_service_group(agent, pgid, reaped, deadline).await?;
+            self.playwright_dashboards.write().await.remove(agent);
+        }
+
+        deadline.check(agent, "stop Playwright daemons")?;
+        if let Some(roots) = &self.cleanup_roots {
+            let cache = roots
+                .runtime_private
+                .descriptor_path()
+                .join(&agent.0)
+                .join("playwright-cache");
+            let id = agent.clone();
+            let pids = file_executor().run(move || {
+                deadline.check(&id, "stop Playwright daemons")?;
+                Ok(crate::playwright::kill_daemons_for_cache(&cache))
+            }).await.map_err(|error| {
+                tracing::error!(agent_id = %agent, %error, "Playwright daemon stop worker failed");
+                Incomplete::Blocked("The runtime could not stop the agent's browser sessions.")
+            })??;
+            if !pids.is_empty() {
+                wait_for_service_exit(agent, deadline, move || {
+                    pids.iter()
+                        .any(|pid| super::process_tree::process_is_running(*pid as u32))
+                })
+                .await?;
+            }
+        }
+
+        deadline.check(agent, "stop MCP proxy")?;
+        let proxy = self.mcp_proxies.write().await.remove(agent);
+        if let Some(proxy) = proxy {
+            proxy.shutdown().await;
+        }
+
+        deadline.check(agent, "stop Docker proxy")?;
+        let proxy = self.docker_proxies.write().await.remove(agent);
+        if let Some(proxy) = proxy {
+            proxy.shutdown().await;
+        }
+        tokio::time::timeout_at(deadline.0, self.docker_proxies.wait_for_creates(agent))
+            .await
+            .map_err(|_| {
+                tracing::error!(agent_id = %agent, phase = "wait for Docker creates", "agent removal deadline elapsed");
+                Incomplete::Busy
+            })?;
+        self.remove_agent_containers(agent, deadline).await
+    }
+
+    async fn remove_agent_containers(
+        &self,
+        agent: &AgentId,
+        deadline: RemovalDeadline,
+    ) -> Result<(), Incomplete> {
+        use crate::docker::{api, reclaim::HELPER_LABEL_PREFIX, LABEL_AGENT_ID, LABEL_RUNTIME_ID};
+
+        deadline.check(agent, "find Docker daemon")?;
+        let socket = if let Some(docker) = &self.docker {
+            Some((docker.socket.clone(), docker.runtime_id.clone()))
+        } else if let Some((env, runtime_id)) = self.docker_env.clone().zip(self.runtime_id.clone())
+        {
+            file_executor()
+                .run(move || env.removal_socket().map(|socket| (socket, runtime_id)))
+                .await
+                .map_err(|error| {
+                    tracing::error!(agent_id = %agent, %error, "Docker socket probe worker failed");
+                    Incomplete::Blocked("The runtime could not find the Docker daemon.")
+                })?
+        } else {
+            None
+        };
+        let Some((socket, runtime_id)) = socket else {
+            return Ok(());
+        };
+
+        let docker_error = |error: api::DockerApiError| {
+            tracing::warn!(agent_id = %agent, path = %socket.display(), %error, "could not confirm Docker container removal");
+            Incomplete::Blocked(
+                "The runtime could not confirm that Docker removed the agent's containers.",
+            )
+        };
+        for label in [agent.0.clone(), format!("{HELPER_LABEL_PREFIX}{agent}")] {
+            deadline.check(agent, "list Docker containers")?;
+            let labels = [
+                format!("{LABEL_RUNTIME_ID}={runtime_id}"),
+                format!("{LABEL_AGENT_ID}={label}"),
+            ];
+            let containers = match api::checked_container_ids(&socket, &labels).await {
+                Err(api::DockerApiError::Connect { source, .. })
+                    if source.kind() == std::io::ErrorKind::PermissionDenied
+                        && self.docker.is_none() =>
+                {
+                    if !self
+                        .docker_access_denied_logged
+                        .swap(true, std::sync::atomic::Ordering::Relaxed)
+                    {
+                        tracing::info!(path = %socket.display(), "Docker socket is not accessible to this runtime");
+                    }
+                    return Ok(());
+                }
+                result => result.map_err(docker_error)?,
+            };
+            if containers.is_empty() {
+                continue;
+            }
+            for container in containers {
+                deadline.check(agent, "remove Docker container")?;
+                api::remove_container(&socket, &container)
+                    .await
+                    .map_err(docker_error)?;
+            }
+            deadline.check(agent, "verify Docker containers are gone")?;
+            if !api::checked_container_ids(&socket, &labels)
+                .await
+                .map_err(docker_error)?
+                .is_empty()
+            {
+                return Err(docker_error(api::DockerApiError::Malformed(
+                    "agent container still present".into(),
+                )));
+            }
+        }
+        Ok(())
     }
 
     async fn retained_checkout_session(
@@ -293,7 +456,7 @@ impl RuntimeEngine {
         let id = agent.clone();
         let result = file_executor()
             .run(move || {
-                deadline.check()?;
+                deadline.check(&id, "read kept conversation")?;
                 records.current(&id).map_err(|error| {
                     tracing::error!(agent_id = %id, %error, "could not read retained conversation");
                     Incomplete::Blocked("The runtime could not read the kept conversation.")
@@ -314,6 +477,57 @@ impl RuntimeEngine {
         ));
         #[cfg(test)]
         return Ok(());
+    }
+}
+
+async fn reap_service_group(
+    agent: &AgentId,
+    pgid: i32,
+    reaped: Option<tokio::sync::watch::Receiver<bool>>,
+    deadline: RemovalDeadline,
+) -> Result<(), Incomplete> {
+    if pgid > 0 {
+        crate::dev_server::send_pgroup_signal(pgid, nix::sys::signal::Signal::SIGKILL);
+    }
+    if let Some(mut reaped) = reaped {
+        match tokio::time::timeout_at(deadline.0, reaped.wait_for(|done| *done)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => {
+                tracing::warn!(agent_id = %agent, pgid, "service reaper closed before reporting completion")
+            }
+            Err(_) => {
+                tracing::error!(agent_id = %agent, pgid, phase = "reap service", "agent removal deadline elapsed");
+                return Err(Incomplete::Busy);
+            }
+        }
+    }
+    wait_for_service_exit(agent, deadline, move || {
+        pgid > 0 && super::process_tree::process_group_has_running_members(pgid as u32)
+    })
+    .await
+}
+
+async fn wait_for_service_exit(
+    agent: &AgentId,
+    deadline: RemovalDeadline,
+    mut running: impl FnMut() -> bool + Send + 'static,
+) -> Result<(), Incomplete> {
+    loop {
+        deadline.check(agent, "verify service process exit")?;
+        let (alive, observation) = file_executor()
+            .run(move || (running(), running))
+            .await
+            .map_err(|error| {
+                tracing::error!(agent_id = %agent, %error, "service process probe worker failed");
+                Incomplete::Blocked(
+                    "The runtime could not confirm that the agent's services stopped.",
+                )
+            })?;
+        if !alive {
+            return Ok(());
+        }
+        running = observation;
+        tokio::time::sleep_until((Instant::now() + SERVICE_EXIT_POLL).min(deadline.0)).await;
     }
 }
 
@@ -456,5 +670,77 @@ mod tests {
             1,
             "only the exact terminal reached the full outbox"
         );
+    }
+    #[tokio::test]
+    async fn removal_queries_docker_without_a_proxy_or_successful_boot_probe() {
+        let daemon = crate::docker::fake::FakeDaemon::start().await;
+        let engine = RuntimeEngine::new()
+            .with_runtime_id(Some("runtime".into()))
+            .with_docker_env(crate::docker::DockerEnv {
+                unc_docker_socket: Some(daemon.socket().display().to_string()),
+                ..Default::default()
+            });
+        daemon.respond_status("/containers/json", 503).await;
+        let agent = AgentId::new("15");
+        let answer = engine.remove_agent_data(agent.clone(), Scope::Agent).await;
+        assert_eq!(answer["done"], false);
+        assert!(answer["retrySoon"].is_null());
+        assert!(answer["error"].as_str().unwrap().contains("Docker"));
+
+        daemon.respond_status("/containers/json", 200).await;
+        daemon
+            .respond_in_order(
+                "/containers/json",
+                [serde_json::json!([{"Id": "c1"}]), serde_json::json!([])],
+            )
+            .await;
+        assert_eq!(
+            engine.remove_agent_data(agent, Scope::Agent).await["done"],
+            true
+        );
+        let requests = daemon.requests().await;
+        assert!(requests
+            .iter()
+            .any(|r| r.method == "DELETE" && r.path == "/containers/c1?force=true&v=true"));
+        let filters: Vec<_> = requests
+            .iter()
+            .filter_map(|r| {
+                let query = r.path.split_once('?')?.1;
+                url::form_urlencoded::parse(query.as_bytes())
+                    .find(|(k, _)| k == "filters")
+                    .map(|(_, value)| value.into_owned())
+            })
+            .collect();
+        assert!(filters.iter().all(|f| f.contains("unc.runtime-id=runtime")));
+        assert!(filters
+            .iter()
+            .any(|f| f.contains("unc.agent-id=reclaim/15")));
+    }
+
+    #[tokio::test]
+    async fn removal_waits_for_dev_server_reaper() {
+        let engine = RuntimeEngine::new();
+        let agent = AgentId::new("1");
+        engine
+            .install_dev_server_for_test(agent.clone(), Some(1), Some(uuid::Uuid::new_v4()))
+            .await;
+        let (reaped, receiver) = tokio::sync::watch::channel(false);
+        let requested = {
+            let mut servers = engine.dev_servers.write().await;
+            let server = servers.get_mut(&agent).unwrap();
+            server.reaped = Some(receiver);
+            server.removal_capacity.clone()
+        };
+        let remove = tokio::spawn({
+            let engine = engine.clone();
+            let agent = agent.clone();
+            async move { engine.remove_agent_data(agent, Scope::Checkout).await }
+        });
+        requested.cancelled().await;
+        assert!(!remove.is_finished());
+        assert!(engine.dev_servers.read().await.contains_key(&agent));
+        reaped.send_replace(true);
+        assert_eq!(remove.await.unwrap()["done"], true);
+        assert!(!engine.dev_servers.read().await.contains_key(&agent));
     }
 }

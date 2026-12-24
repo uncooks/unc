@@ -424,6 +424,7 @@ async fn runtime_main() {
             let engine = Arc::new(
                 engine
                     .with_docker(docker)
+                    .with_docker_env(docker_env)
                     .with_toolchains(toolchains.clone())
                     .with_adapter_catalog(adapter_catalog.clone()),
             );

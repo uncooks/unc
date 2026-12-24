@@ -217,7 +217,7 @@ mod tests {
 
     /// No live agents: the state every prune assertion here assumes.
     fn idle_registry() -> ProxyRegistry {
-        Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new()))
+        Arc::default()
     }
 
     fn ctx(daemon: &FakeDaemon, owned: bool) -> DockerContext {

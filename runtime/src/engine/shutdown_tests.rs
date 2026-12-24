@@ -69,6 +69,7 @@ async fn full_outbox_without_control_plane_reaches_drain_and_stops_client() {
             stopped: stopped.clone(),
             _stop_token: stop_token,
             reaped: None,
+            removal_capacity: Default::default(),
         },
     );
     crate::test_clock::frozen(async {
