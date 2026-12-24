@@ -1860,9 +1860,8 @@ describe("trigger-head recovery Archive and human follow-up", () => {
             },
           })
           .where(eq(events.id, covering));
-        expect(await recoverSuccessfulFollowupInput(db, covering)).toMatchObject({
+        expect(await recoverSuccessfulFollowupInput(db, covering)).toEqual({
           next: expect.any(Date) as Date,
-          preserveRetry: true,
         });
         expect(await runtimeWakeEffects(s.taskId)).toEqual([]);
         await confirmTestAgentDataRemoval(db, runtimeId, coordinator.id);
