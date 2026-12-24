@@ -1112,6 +1112,111 @@ mod tests {
         });
         assert_eq!(claims, 1);
     }
+    #[tokio::test]
+    async fn released_journal_refuses_new_entries_until_its_move_finishes() {
+        let (_dir, _root, records) = conversation_fixture();
+        let agent = AgentId::new("41");
+        records
+            .before_use(&agent, Provider::Claude, "original")
+            .await
+            .unwrap();
+        let mut removal = RemovalRecord::new(&agent);
+        records
+            .give_up_journal(Uuid::new_v4(), &mut removal)
+            .unwrap();
+        let error = records
+            .before_use(&agent, Provider::Claude, "fresh")
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+
+        let journal = records.journal_root().unwrap();
+        std::fs::rename(journal.path().join("41"), journal.path().join(".unc-moved")).unwrap();
+        records
+            .journal_moved(&agent, removal.released_journal.unwrap())
+            .unwrap();
+        records
+            .before_use(&agent, Provider::Claude, "fresh")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn damaged_conversation_files_do_not_block_other_agents() {
+        let (_dir, root, records) = conversation_fixture();
+        let good = AgentId::new("41");
+        let bad = AgentId::new("42");
+        for (id, resumable) in [("prior", false), ("current", true)] {
+            records
+                .started(&good, Provider::Codex, id, resumable, None)
+                .await
+                .unwrap();
+        }
+        let sessions = records.journal_root().unwrap();
+        let bytes = std::fs::read(sessions.path().join("41")).unwrap();
+        let split = bytes.iter().position(|&b| b == b'\n').unwrap() + 1;
+        let mut damaged = bytes[..split].to_vec();
+        damaged.extend(b"{bad-row}\n");
+        damaged.extend(&bytes[split..]);
+        std::fs::write(sessions.path().join("41"), damaged).unwrap();
+        std::fs::write(sessions.path().join("42"), "bad header\n").unwrap();
+        std::fs::write(sessions.path().join("bad.name"), "untouched").unwrap();
+        let trash = root.path().join(".trash").join(Uuid::new_v4().to_string());
+        std::fs::create_dir(&trash).unwrap();
+        std::fs::write(trash.join("record.json"), "bad manifest").unwrap();
+
+        let reopened = ConversationRecords::new(root);
+        reopened.import_legacy(&[]).unwrap();
+        let current = reopened.current(&good).unwrap().unwrap();
+        assert_eq!(current.id, "current");
+        assert!(current.resumable);
+        reopened
+            .started(&bad, Provider::Claude, "replace", false, None)
+            .await
+            .unwrap();
+        assert!(std::fs::read_dir(sessions.path()).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".unc-invalid-")
+        }));
+        assert!(trash.join("record.json").exists());
+    }
+
+    #[test]
+    fn malformed_legacy_claim_is_skipped_among_valid_facts() {
+        use super::super::agent_sessions::LegacyClaim;
+        let (_dir, _root, records) = conversation_fixture();
+        let claim = |id: &str, ordinal| LegacyClaim {
+            agent_id: "41".into(),
+            id: id.into(),
+            provider: None,
+            generation: 1,
+            ordinal,
+            resumable: true,
+            replaces: None,
+            current: true,
+        };
+        records
+            .import_legacy(&[
+                claim("valid", 1),
+                claim("invalid/name", 2),
+                claim("latest", 3),
+            ])
+            .unwrap();
+        let agent = AgentId::new("41");
+        assert_eq!(records.current(&agent).unwrap().unwrap().id, "latest");
+        let mut removal = RemovalRecord::new(&agent);
+        records
+            .give_up_journal(Uuid::new_v4(), &mut removal)
+            .unwrap();
+        assert_eq!(
+            removal.conversations.into_keys().collect::<Vec<_>>(),
+            ["latest", "valid"]
+        );
+    }
+
     use super::*;
     use crate::ws_client::DurableSignalStore;
     use uuid::Uuid;
