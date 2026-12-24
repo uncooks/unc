@@ -63,7 +63,6 @@ async fn mock_spawn_state_transitions() {
     eng.handle_command(Command::StopAgent {
         agent_id: AgentId::new("m1"),
         reason: None,
-        keep_worktree: false,
         expected_execution_generation: None,
         expected_spawn_incarnation_id: None,
     })

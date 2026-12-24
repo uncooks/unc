@@ -141,7 +141,6 @@ async fn proxy_forwards_request_with_bearer_auth() {
         agent_id: AgentId::new("1"),
         agent_root: None,
         materialization: None,
-        created_agent_root: false,
         repository_flush: None,
     })
     .await
@@ -195,7 +194,6 @@ async fn proxy_replaces_agent_bearer_with_session_token() {
         agent_id: AgentId::new("1"),
         agent_root: None,
         materialization: None,
-        created_agent_root: false,
         repository_flush: None,
     })
     .await
@@ -235,7 +233,6 @@ async fn proxy_answers_well_known_locally() {
         agent_id: AgentId::new("1"),
         agent_root: None,
         materialization: None,
-        created_agent_root: false,
         repository_flush: None,
     })
     .await
@@ -281,7 +278,6 @@ async fn proxy_refuses_unconfigured_custom_paths() {
         agent_id: AgentId::new("1"),
         agent_root: None,
         materialization: None,
-        created_agent_root: false,
         repository_flush: None,
     })
     .await
@@ -319,7 +315,6 @@ async fn proxy_forwards_mcp_headers() {
         agent_id: AgentId::new("1"),
         agent_root: None,
         materialization: None,
-        created_agent_root: false,
         repository_flush: None,
     })
     .await
@@ -359,7 +354,6 @@ async fn proxy_shutdown_stops_accepting() {
         agent_id: AgentId::new("1"),
         agent_root: None,
         materialization: None,
-        created_agent_root: false,
         repository_flush: None,
     })
     .await
@@ -413,7 +407,6 @@ async fn proxy_handles_concurrent_requests() {
         agent_id: AgentId::new("1"),
         agent_root: None,
         materialization: None,
-        created_agent_root: false,
         repository_flush: None,
     })
     .await
@@ -479,7 +472,6 @@ async fn submit_plan_injects_file_content_before_forwarding() {
         session_token: "tok-plan".into(),
         agent_id: AgentId::new("1"),
         materialization: None,
-        created_agent_root: false,
         repository_flush: None,
         agent_root: Some(
             unc_runtime::safe_remove::PinnedRoot::admit(std::path::Path::new("/tmp"), false)
@@ -547,7 +539,6 @@ async fn submit_plan_short_circuits_on_missing_file() {
         session_token: "tok-missing".into(),
         agent_id: AgentId::new("1"),
         materialization: None,
-        created_agent_root: false,
         repository_flush: None,
         agent_root: Some(
             unc_runtime::safe_remove::PinnedRoot::admit(std::path::Path::new("/tmp"), false)
@@ -617,7 +608,6 @@ async fn replaced_agent_root_never_forwards_file_input() {
             agent_id: AgentId::new("1"),
             agent_root: Some(root.clone()),
             materialization: None,
-            created_agent_root: false,
             repository_flush: None,
         })
         .await
@@ -658,7 +648,6 @@ async fn submit_plan_short_circuits_on_relative_path() {
         session_token: "tok-rel".into(),
         agent_id: AgentId::new("1"),
         materialization: None,
-        created_agent_root: false,
         repository_flush: None,
         agent_root: Some(
             unc_runtime::safe_remove::PinnedRoot::admit(std::path::Path::new("/tmp"), false)
@@ -713,7 +702,6 @@ async fn non_submit_plan_tool_call_passes_through_unchanged() {
         session_token: "tok-other".into(),
         agent_id: AgentId::new("1"),
         materialization: None,
-        created_agent_root: false,
         repository_flush: None,
         agent_root: Some(
             unc_runtime::safe_remove::PinnedRoot::admit(std::path::Path::new("/tmp"), false)
@@ -766,7 +754,6 @@ async fn submit_plan_short_circuits_on_empty_file() {
         session_token: "tok-empty".into(),
         agent_id: AgentId::new("1"),
         materialization: None,
-        created_agent_root: false,
         repository_flush: None,
         agent_root: Some(
             unc_runtime::safe_remove::PinnedRoot::admit(std::path::Path::new("/tmp"), false)
@@ -864,7 +851,6 @@ async fn proxy_streams_sse_and_forwards_response_headers() {
         agent_id: AgentId::new("1"),
         agent_root: None,
         materialization: None,
-        created_agent_root: false,
         repository_flush: None,
     })
     .await
@@ -941,7 +927,6 @@ async fn stale_claim_leaves_the_replacement_proxy_alone() {
         agent_id: AgentId::new("1"),
         agent_root: None,
         materialization: None,
-        created_agent_root: false,
         repository_flush: None,
     };
 

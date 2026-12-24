@@ -140,7 +140,6 @@ async fn graceful_stop_returns_to_idle_then_exits() {
     eng.handle_command(Command::StopAgent {
         agent_id: AgentId::new("gs-1"),
         reason: Some("graceful stop test".into()),
-        keep_worktree: false,
         expected_execution_generation: None,
         expected_spawn_incarnation_id: None,
     })
@@ -225,7 +224,6 @@ async fn graceful_stop_idle_session_is_fast() {
     eng.handle_command(Command::StopAgent {
         agent_id: AgentId::new("gs-2"),
         reason: None,
-        keep_worktree: false,
         expected_execution_generation: None,
         expected_spawn_incarnation_id: None,
     })

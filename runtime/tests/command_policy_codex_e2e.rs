@@ -292,7 +292,6 @@ async fn stop(
         .handle_command(Command::StopAgent {
             agent_id: agent_id.clone(),
             reason: Some("Codex command-policy checkpoint".into()),
-            keep_worktree: true,
             expected_execution_generation: Some(identity.generation),
             expected_spawn_incarnation_id: Some(identity.incarnation_id),
         })

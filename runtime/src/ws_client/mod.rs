@@ -91,9 +91,8 @@ pub(crate) use outbox::MAX_SUPERSEDED_KEYS;
 pub(crate) use outbox::{
     ArchivedCheckoutLocation, DurableLiveSessionFacts, DurableRelativePath, DurableSignalStore,
     ExitedAgentDisposition, ExitedAgentKey, ExitedAgentPhase, ExitedAgentRecord,
-    ExitedAgentTerminalKind, RetainedItem, ReviewProof, SessionExecution, SessionExecutionKey,
-    SessionLocator, SessionPurgeReceipt, SessionPurgeTargets, SessionRepo, SpawnCleanupRecord,
-    WorktreeCleanupPhase, WorktreeCleanupRecord,
+    ExitedAgentTerminalKind, ReviewProof, SessionExecution, SessionExecutionKey, SessionLocator,
+    SessionRepo,
 };
 
 /// How long `begin_shutdown` waits for a live session to write its draining
@@ -132,12 +131,7 @@ pub const PRUNE_BRANCHES_CAPABILITY: &str = "prune_branches_v1";
 fn repos_dir_capabilities(repos_dir: Option<&std::path::Path>) -> Vec<String> {
     repos_dir
         .into_iter()
-        .flat_map(|_| {
-            [
-                "retained_metadata_v1".to_owned(),
-                PRUNE_BRANCHES_CAPABILITY.to_owned(),
-            ]
-        })
+        .map(|_| PRUNE_BRANCHES_CAPABILITY.to_owned())
         .collect()
 }
 
@@ -2100,9 +2094,6 @@ impl WsClient {
             } => {
                 let lane_wait = admitted_at.elapsed();
                 let replay_identity = command_replay_identity(&text);
-                let purge = opened.as_ref().is_some_and(|msg| {
-                    matches!(&msg.command, WireCommand::PurgeAgentSession { .. })
-                });
                 if let Some((command_id, fingerprint)) = replay_identity.as_ref() {
                     let cached = {
                         self.completed_commands
@@ -2136,7 +2127,6 @@ impl WsClient {
                             if cache == AckCacheDisposition::Store
                                 && ack.error_code.as_deref()
                                     != Some("workspace_cleanup_in_progress")
-                                && !(purge && !ack.accepted)
                             {
                                 completed.insert(command_id, fingerprint, ack.clone());
                             }
@@ -2537,42 +2527,36 @@ impl WsClient {
                     };
                     let engine = self.engine.clone();
                     let root_agent_id = AgentId::new(&agent_id);
-                    let (agent_root, created_agent_root, private_root) =
-                        crate::blocking::run_blocking(move || {
-                            let (root, created) =
-                                engine.pin_agent_root_for_spawn(&root_agent_id)?;
-                            let private = engine.pin_runtime_root_for_proxy(&root_agent_id)?;
-                            Ok::<_, crate::types::RuntimeError>((root, created, private))
-                        })
-                        .await
-                        .map_err(|error| error.to_string())?
-                        .map_err(|error| error.to_string())?;
+                    let (agent_root, private_root) = crate::blocking::run_blocking(move || {
+                        let root = engine.pin_agent_root_for_spawn(&root_agent_id)?;
+                        let private = engine.pin_runtime_root_for_proxy(&root_agent_id)?;
+                        Ok::<_, crate::types::RuntimeError>((root, private))
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.to_string())?;
                     match McpProxy::start(McpProxyConfig {
                         direct,
                         upstream_origin,
                         session_token: token.to_string(),
                         agent_id: AgentId(agent_id.clone()),
-                        materialization: Some(
-                            crate::materialization::MaterializationContext::new(
-                                crate::materialization::Execution {
-                                    agent_id: agent_id.parse().map_err(|_| {
-                                        "materialization requires numeric agent id".to_string()
-                                    })?,
-                                    execution_generation,
-                                    spawn_incarnation_id: spawn_incarnation_id
-                                        .as_deref()
-                                        .map(uuid::Uuid::parse_str)
-                                        .transpose()
-                                        .map_err(|e| format!("invalid spawn incarnation: {e}"))?
-                                        .unwrap_or_else(uuid::Uuid::nil),
-                                },
-                                agent_root.clone(),
-                                private_root.0,
-                            )
-                            .with_created_private_root(private_root.1),
-                        ),
+                        materialization: Some(crate::materialization::MaterializationContext::new(
+                            crate::materialization::Execution {
+                                agent_id: agent_id.parse().map_err(|_| {
+                                    "materialization requires numeric agent id".to_string()
+                                })?,
+                                execution_generation,
+                                spawn_incarnation_id: spawn_incarnation_id
+                                    .as_deref()
+                                    .map(uuid::Uuid::parse_str)
+                                    .transpose()
+                                    .map_err(|e| format!("invalid spawn incarnation: {e}"))?
+                                    .unwrap_or_else(uuid::Uuid::nil),
+                            },
+                            agent_root.clone(),
+                            private_root,
+                        )),
                         agent_root: Some(agent_root),
-                        created_agent_root,
                         repository_flush: Some(repository_flush_hook(
                             Arc::downgrade(&self.engine),
                             AgentId::new(&agent_id),
@@ -3866,7 +3850,7 @@ mod tests {
         assert!(repos_dir_capabilities(None).is_empty());
         assert_eq!(
             repos_dir_capabilities(Some(std::path::Path::new("/repos"))),
-            ["retained_metadata_v1", PRUNE_BRANCHES_CAPABILITY]
+            [PRUNE_BRANCHES_CAPABILITY]
         );
     }
 
@@ -3965,13 +3949,11 @@ mod tests {
             .install_durable_signal_store(store.clone())
             .await
             .unwrap();
-        let incarnation = Uuid::new_v4();
-        let execution_key = crate::ws_client::SessionExecutionKey {
-            agent_id: "busy-agent".into(),
-            task_id: "1".into(),
-            generation: 1,
-            incarnation,
-        };
+        engine
+            .conversation_records()
+            .unwrap()
+            .import_legacy(&[])
+            .unwrap();
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let client = WsClient::new(
             WsClientConfig {
@@ -4001,8 +3983,7 @@ mod tests {
         let tunnels = Arc::new(std::sync::Mutex::new(TunnelMap::new()));
         let text = serde_json::json!({
             "v": crate::wire::PROTOCOL_VERSION, "kind": "command", "commandId": "busy-retry",
-            "command": {"type": "PurgeAgentSession", "agentId": "busy-agent", "repoUrl": null,
-                "taskId": "1", "expectedExecutionGeneration": 1, "expectedSpawnIncarnationId": incarnation}
+            "command": {"type": "RemoveCheckout", "agentId": 17}
         })
         .to_string();
         let run = |text: String| SessionWork::Command {
@@ -4013,8 +3994,7 @@ mod tests {
             admitted_at: std::time::Instant::now(),
             removal_permit: None,
         };
-        let lease =
-            engine.hold_workspace_removal_for_test(crate::types::AgentId::new("busy-agent"));
+        let lease = engine.hold_workspace_removal_for_test(crate::types::AgentId::new("17"));
         let (id, fingerprint) = command_replay_identity(&text).unwrap();
         let (duplicate_tx, mut duplicate_rx) = mpsc::channel(1);
         {
@@ -4030,15 +4010,10 @@ mod tests {
         }
         client.clone().run_session_work(run(text.clone())).await;
         let busy = ack_rx.recv().await.unwrap();
-        assert!(!busy.accepted);
-        assert_eq!(
-            busy.error_code.as_deref(),
-            Some("workspace_cleanup_in_progress")
-        );
-        assert_eq!(
-            duplicate_rx.recv().await.unwrap().error_code,
-            busy.error_code
-        );
+        assert!(busy.accepted);
+        assert_eq!(busy.result.as_ref().unwrap()["done"], false);
+        assert_eq!(busy.result.as_ref().unwrap()["retrySoon"], true);
+        assert_eq!(duplicate_rx.recv().await.unwrap().result, busy.result);
         assert!(client.completed_commands.lock().unwrap().entries.is_empty());
         assert!(client
             .completed_commands
@@ -4048,38 +4023,15 @@ mod tests {
             .is_empty());
         drop(lease);
         client.clone().run_session_work(run(text.clone())).await;
-        assert!(
-            !ack_rx.recv().await.unwrap().accepted,
-            "missing proof is retryable"
-        );
-        assert!(client.completed_commands.lock().unwrap().entries.is_empty());
-        store
-            .begin_session_execution(execution_key.clone())
-            .await
-            .unwrap();
-        let cwd = workdir
-            .path()
-            .canonicalize()
-            .unwrap()
-            .join("agents/busy-agent/scratch");
-        store
-            .record_session_execution(crate::ws_client::SessionExecution {
-                key: execution_key,
-                cwd: Some(cwd.to_str().unwrap().into()),
-                repo: None,
-            })
-            .await
-            .unwrap();
-        client.clone().run_session_work(run(text.clone())).await;
-        assert!(ack_rx.recv().await.unwrap().accepted);
-        let artifact = workdir.path().join("agents/busy-agent/retained");
+        assert_eq!(ack_rx.recv().await.unwrap().result.unwrap()["done"], true);
+        let artifact = workdir.path().join("agents/17/retained");
         std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
         std::fs::write(&artifact, "replacement").unwrap();
         client.clone().run_session_work(run(text)).await;
         assert!(ack_rx.recv().await.unwrap().accepted);
         assert!(
             artifact.exists(),
-            "accepted ACK replay must not purge replacement artifacts"
+            "a completed command replay must not touch replacement artifacts"
         );
         let permanent = serde_json::json!({
             "v": crate::wire::PROTOCOL_VERSION, "kind": "command", "commandId": "permanent",
@@ -5210,7 +5162,6 @@ mod tests {
             state_sequence: None,
             ordinal: None,
             envelope_json: None,
-            keep_worktree: true,
             service_disposition: ExitedAgentDisposition::Pending,
             worktree_disposition: ExitedAgentDisposition::Retained,
             worktree: None,

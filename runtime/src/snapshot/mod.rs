@@ -1180,30 +1180,6 @@ impl SnapshotRuntime {
         Ok(Some((path, entry)))
     }
 
-    /// Unqualified removal still uses retained identities, never a fabricated incarnation.
-    pub async fn capture_final_path(self: &Arc<Self>, path: &Path) {
-        let identities = self.retained_contexts(|ctx| ctx.worktree == path);
-        if identities.is_empty() && self.config().is_some() && path.join(".git").exists() {
-            let key = format!("path:{}", path.display());
-            if !self.missing_final_contexts.lock().unwrap().insert(key) {
-                return;
-            }
-            self.report_capture_failure(
-                RuntimeFailureScope::Runtime {},
-                RuntimeFailureCause::Unknown,
-                "final snapshot has no retained identity",
-            );
-        }
-        for ctx in identities {
-            self.capture_final_snapshot(
-                &ctx.agent_id,
-                Some(ctx.execution_generation),
-                Some(ctx.spawn_incarnation_id),
-                Some(path),
-            )
-            .await;
-        }
-    }
     /// One helper for supervisor exit, retained cleanup and explicit destructive commands.
     pub async fn capture_final_snapshot(
         self: &Arc<Self>,
@@ -1221,7 +1197,7 @@ impl SnapshotRuntime {
         self.capture_selected(agent_id, generation, incarnation, path, contexts)
             .await;
     }
-    /// Final capture for owner-bearing `RemoveWorktree` and for `CleanWorktree`.
+    /// Final capture for `CleanWorktree`.
     ///
     /// Agent and path establish that a context is retained; validator recycle
     /// advances the row's generation without a new launch, so the command's
@@ -1984,7 +1960,6 @@ mod tests {
             .capture_final_snapshot("2", Some(3), Some(incarnation), Some(&detached))
             .await;
         assert_eq!(runtime.final_capture_probe(), (0, false));
-        runtime.capture_final_path(&detached).await;
         assert_eq!(runtime.final_capture_probe(), (0, true));
     }
     /// A Branch validator reviewing a detached commit still captures from its
@@ -3138,44 +3113,24 @@ mod tests {
         assert!(config.root.join("queue").join(e.archive.unwrap()).exists());
     }
     #[tokio::test]
-    async fn remove_worktree_command_captures_retained_identity_before_unlink() {
+    async fn checkout_removal_captures_retained_identity_before_move() {
         let (_dir, engine, runtime, wt, _incarnation) = retained_owner_fixture();
         engine
-            .handle_command(crate::types::Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: wt.to_string_lossy().into_owned(),
-                expected_agent_id: None,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
+            .conversation_records()
+            .unwrap()
+            .import_legacy(&[])
+            .unwrap();
+        let answer = engine
+            .handle_command(crate::types::Command::RemoveCheckout {
+                agent_id: AgentId::new("1"),
             })
             .await
+            .unwrap()
             .unwrap();
+        assert_eq!(answer["done"], true);
         assert!(!wt.exists());
         assert_two_archives(&runtime);
-        assert_owner_retired(&runtime);
-    }
-
-    /// An identity-free retry whose artifact cleanup fails after the unlink
-    /// has already retired the context.
-    #[tokio::test]
-    async fn remove_worktree_retires_contexts_before_artifact_cleanup() {
-        let (_dir, engine, runtime, wt, _incarnation) = retained_owner_fixture();
-        engine
-            .fail_next_remove_worktree_artifact_cleanup
-            .store(true, Ordering::SeqCst);
-        assert!(engine
-            .handle_command(crate::types::Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: wt.to_string_lossy().into_owned(),
-                expected_agent_id: None,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-            })
-            .await
-            .is_err());
-        assert!(!wt.exists());
+        runtime.reconcile();
         assert_owner_retired(&runtime);
     }
 
@@ -3244,54 +3199,6 @@ mod tests {
             )
             .unwrap();
         (dir, engine, runtime, wt, ctx.spawn_incarnation_id)
-    }
-
-    fn owner_removal(wt: &Path, generation: u64, incarnation: Uuid) -> crate::types::Command {
-        crate::types::Command::RemoveWorktree {
-            repo_url: None,
-            verified_owner: None,
-            worktree_path: wt.to_string_lossy().into_owned(),
-            expected_agent_id: Some(crate::types::AgentId::new("1")),
-            expected_execution_generation: Some(generation),
-            expected_spawn_incarnation_id: Some(incarnation),
-        }
-    }
-
-    /// Recycle advances the row's generation without a new launch: removal
-    /// names generation 8 while the retained context ran under 7.
-    #[tokio::test]
-    async fn remove_worktree_after_recycle_reports_nothing_and_captures_nothing() {
-        let (_dir, engine, runtime, wt, incarnation) = retained_owner_fixture();
-        engine
-            .handle_command(owner_removal(&wt, 8, incarnation))
-            .await
-            .unwrap();
-        assert!(!wt.exists());
-        assert_eq!(runtime.final_capture_probe(), (0, false));
-    }
-
-    #[tokio::test]
-    async fn remove_worktree_at_the_retained_generation_captures_it() {
-        let (_dir, engine, runtime, wt, incarnation) = retained_owner_fixture();
-        engine
-            .handle_command(owner_removal(&wt, 7, incarnation))
-            .await
-            .unwrap();
-        assert!(!wt.exists());
-        assert_two_archives(&runtime);
-        assert_eq!(runtime.final_capture_probe(), (2, false));
-        assert_owner_retired(&runtime);
-    }
-
-    #[tokio::test]
-    async fn remove_worktree_naming_an_unretained_incarnation_captures_nothing() {
-        let (_dir, engine, runtime, wt, _incarnation) = retained_owner_fixture();
-        engine
-            .handle_command(owner_removal(&wt, 7, Uuid::new_v4()))
-            .await
-            .unwrap();
-        assert!(!wt.exists());
-        assert_eq!(runtime.final_capture_probe(), (0, false));
     }
 
     /// A genuinely missing context still reaches the control plane scoped to

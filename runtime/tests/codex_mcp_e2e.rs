@@ -256,7 +256,6 @@ async fn codex_completes_an_mcp_tool_call() {
         .handle_command(Command::StopAgent {
             agent_id: agent_id.clone(),
             reason: Some("Codex MCP E2E complete".into()),
-            keep_worktree: false,
             expected_execution_generation: Some(identity.generation),
             expected_spawn_incarnation_id: Some(identity.incarnation_id),
         })

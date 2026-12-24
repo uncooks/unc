@@ -1256,28 +1256,10 @@ pub enum WireCommand {
         agent_id: String,
         #[serde(default)]
         reason: Option<String>,
-        #[serde(rename = "keepWorktree", default)]
-        keep_worktree: bool,
         #[serde(rename = "expectedExecutionGeneration")]
         expected_execution_generation: u64,
         #[serde(rename = "expectedSpawnIncarnationId")]
         expected_spawn_incarnation_id: uuid::Uuid,
-    },
-    RemoveWorktree {
-        /// Optional: absent when reclaiming an orphan whose project row is
-        /// gone, so there is no repo URL to send.
-        #[serde(rename = "repoUrl", default)]
-        repo_url: Option<String>,
-        #[serde(rename = "verifiedOwner", default)]
-        verified_owner: Option<VerifiedRepoOwner>,
-        #[serde(rename = "worktreePath")]
-        worktree_path: String,
-        #[serde(rename = "expectedAgentId", default)]
-        expected_agent_id: Option<String>,
-        #[serde(rename = "expectedExecutionGeneration", default)]
-        expected_execution_generation: Option<u64>,
-        #[serde(rename = "expectedSpawnIncarnationId", default)]
-        expected_spawn_incarnation_id: Option<uuid::Uuid>,
     },
     /// Run the project's cleanup command inside a worktree the control plane is
     /// KEEPING — a retired agent's tree, or one a closed task left on disk. It
@@ -1285,9 +1267,8 @@ pub enum WireCommand {
     ///
     /// SECURITY: `command` is arbitrary shell supplied over the wire and
     /// `worktreePath` says where it runs, so the pair is only as safe as the
-    /// path check. Confinement is the same as `RemoveWorktree` — canonicalise,
-    /// require `<repos_dir>/worktrees/<bucket>/<agent>` — plus one more the
-    /// delete does not need: the directory leaf MUST equal `expectedAgentId`.
+    /// path check. Canonicalise and require `<repos_dir>/worktrees/<bucket>/<agent>`;
+    /// the directory leaf MUST equal `expectedAgentId`.
     /// Worktree dirs are named by agent id (`repo::worktree_dir_for`), so
     /// without that check a stale command for stopped agent 7 would run a
     /// project's command inside stopped agent 8's tree.
@@ -1306,38 +1287,15 @@ pub enum WireCommand {
     RemoveCheckout(WireRemoveAgentData),
     RemoveAgent(WireRemoveAgentData),
     ListAgentIds(WireListAgentIds),
-    ListRetainedMetadata {
-        #[serde(rename = "pageSize")]
-        page_size: usize,
-        cursor: Option<String>,
-    },
-    ReconcileRetainedMetadata {
-        entry: crate::types::RetainedEntry,
-        scope: crate::types::RetainedScope,
-    },
     /// Delete stale local branches of every bare clone. `repos` is the KEEP
     /// set by repo URL: the branch names that must survive.
     PruneBranches {
         repos: Vec<WireBranchKeepSet>,
     },
-    /// Read-only worktree enumeration. `repoUrl` is optional: it is absent
-    /// when the control plane is hunting orphans left by a deleted project,
-    /// which no longer has a repo URL to name.
+    /// Read-only absence probe for exact managed workspace paths.
     ListWorktrees {
-        #[serde(rename = "repoUrl", default)]
-        repo_url: Option<String>,
-        #[serde(rename = "verifiedOwner", default)]
-        verified_owner: Option<VerifiedRepoOwner>,
-        /// Opt in to the full per-worktree size walk. Defaults to false for
-        /// the fast path.
-        #[serde(rename = "includeSizes", default)]
-        include_sizes: bool,
-        #[serde(rename = "pageSize")]
-        page_size: usize,
-        #[serde(default)]
-        cursor: Option<String>,
-        #[serde(rename = "checkPaths", default)]
-        check_paths: Option<Vec<String>>,
+        #[serde(rename = "checkPaths")]
+        check_paths: Vec<String>,
     },
     WorktreeStatus {
         #[serde(rename = "agentId")]
@@ -1751,27 +1709,6 @@ pub enum WireCommand {
         service: crate::types::PreviewService,
         #[serde(rename = "expectedExecutionGeneration", default)]
         expected_execution_generation: Option<u64>,
-    },
-    PurgeAgentSession {
-        /// Historical Git URL or absent for scratch. Neither the URL nor a
-        /// path hint authorizes purging without exact execution evidence.
-        #[serde(rename = "repoUrl", default)]
-        repo_url: Option<String>,
-        #[serde(rename = "verifiedOwner", default)]
-        verified_owner: Option<VerifiedRepoOwner>,
-        #[serde(rename = "taskId")]
-        task_id: String,
-        #[serde(rename = "expectedExecutionGeneration")]
-        expected_execution_generation: u64,
-        #[serde(
-            rename = "expectedSpawnIncarnationId",
-            deserialize_with = "canonical_uuid"
-        )]
-        expected_spawn_incarnation_id: uuid::Uuid,
-        #[serde(rename = "worktreePath")]
-        worktree_path: Option<String>,
-        #[serde(rename = "agentId")]
-        agent_id: String,
     },
 }
 
@@ -3408,11 +3345,7 @@ pub fn wire_agent_state_str(state: &WireAgentState) -> &'static str {
 ///
 /// `worktree_path` must be the agent's actual working-tree **path**: the
 /// control plane writes it straight into `agents.worktreePath` on reconnect
-/// reconciliation, and that column is what a later `RemoveWorktree` teardown is
-/// issued against. It used to be filled from `worktree_name`, which meant a
-/// reconnect replaced the path with a branch name (teardown then silently
-/// no-ops on a path that doesn't exist) or blanked it for detached/repo-less
-/// agents (teardown never fires at all).
+/// reconciliation.
 pub fn agent_record_to_snapshot(rec: &AgentRecord) -> ActiveAgentSnapshot {
     let ws = agent_state_to_wire(&rec.state);
     let state = wire_agent_state_str(&ws).to_string();
@@ -4570,16 +4503,6 @@ impl WireCommand {
                 }
                 Ok(())
             }
-            Self::RemoveWorktree {
-                repo_url,
-                verified_owner,
-                ..
-            }
-            | Self::ListWorktrees {
-                repo_url,
-                verified_owner,
-                ..
-            } => validate_paired_repo_owner(repo_url.as_deref(), verified_owner.as_ref(), false),
             Self::ExportAgentSession {
                 repo_url,
                 verified_owner,
@@ -4588,21 +4511,6 @@ impl WireCommand {
             } => {
                 validate_paired_repo_owner(repo_url.as_deref(), verified_owner.as_ref(), true)?;
                 validate_path_hint(worktree_path.as_deref())
-            }
-            Self::PurgeAgentSession {
-                repo_url,
-                verified_owner,
-                task_id,
-                expected_execution_generation,
-                worktree_path,
-                ..
-            } => {
-                validate_paired_repo_owner(repo_url.as_deref(), verified_owner.as_ref(), true)?;
-                validate_exact_execution(
-                    task_id,
-                    *expected_execution_generation,
-                    worktree_path.as_deref(),
-                )
             }
             _ => Ok(()),
         }
@@ -4841,13 +4749,10 @@ impl WireCommand {
             }
             Self::ConfigureToolchains(_)
             | Self::StopAgent { .. }
-            | Self::RemoveWorktree { .. }
             | Self::CleanWorktree { .. }
             | Self::RemoveCheckout(_)
             | Self::RemoveAgent(_)
             | Self::ListAgentIds(_)
-            | Self::ListRetainedMetadata { .. }
-            | Self::ReconcileRetainedMetadata { .. }
             | Self::PruneBranches { .. }
             | Self::ListWorktrees { .. }
             | Self::WorktreeStatus { .. }
@@ -4878,7 +4783,6 @@ impl WireCommand {
             | Self::ExportAgentSession { .. }
             | Self::StartPreviewTunnel { .. }
             | Self::StopPreviewTunnel { .. }
-            | Self::PurgeAgentSession { .. }
             | Self::GetGitPushStatus { .. }
             | Self::SetGitPushSshPermission(_)
             | Self::RefuseGitPushCredentialRenewal { .. }
@@ -5454,30 +5358,13 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
         WireCommand::StopAgent {
             agent_id,
             reason,
-            keep_worktree,
             expected_execution_generation,
             expected_spawn_incarnation_id,
         } => Ok(Command::StopAgent {
             agent_id: AgentId::new(agent_id),
             reason,
-            keep_worktree,
             expected_execution_generation: Some(expected_execution_generation),
             expected_spawn_incarnation_id: Some(expected_spawn_incarnation_id),
-        }),
-        WireCommand::RemoveWorktree {
-            repo_url,
-            verified_owner,
-            worktree_path,
-            expected_agent_id,
-            expected_execution_generation,
-            expected_spawn_incarnation_id,
-        } => Ok(Command::RemoveWorktree {
-            repo_url,
-            verified_owner,
-            worktree_path,
-            expected_agent_id: expected_agent_id.map(AgentId::new),
-            expected_execution_generation,
-            expected_spawn_incarnation_id,
         }),
         WireCommand::CleanWorktree {
             worktree_path,
@@ -5509,24 +5396,6 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
         WireCommand::ListAgentIds(payload) => Ok(Command::ListAgentIds {
             after: payload.after.map(|id| id.0),
         }),
-        WireCommand::ListRetainedMetadata { page_size, cursor } => {
-            if !(1..=128).contains(&page_size) || cursor.as_ref().is_some_and(|s| s.len() > 512) {
-                return Err("invalid retained metadata page request".into());
-            }
-            Ok(Command::ListRetainedMetadata { page_size, cursor })
-        }
-        WireCommand::ReconcileRetainedMetadata { entry, scope } => {
-            if entry
-                .agent_id()
-                .parse::<i32>()
-                .ok()
-                .filter(|n| *n > 0 && n.to_string() == entry.agent_id())
-                .is_none()
-            {
-                return Err("invalid retained agent id".into());
-            }
-            Ok(Command::ReconcileRetainedMetadata { entry, scope })
-        }
         WireCommand::PruneBranches { repos } => {
             if repos.len() > PRUNE_BRANCHES_MAX_REPOS {
                 return Err(format!(
@@ -5561,36 +5430,15 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
                     .collect(),
             })
         }
-        WireCommand::ListWorktrees {
-            repo_url,
-            verified_owner,
-            include_sizes,
-            page_size,
-            cursor,
-            check_paths,
-        } => {
-            if !(1..=512).contains(&page_size) {
-                return Err("ListWorktrees pageSize must be between 1 and 512".into());
-            }
-            if cursor.as_ref().is_some_and(|value| value.len() > 2 * 1024) {
-                return Err("ListWorktrees cursor exceeds 2048 bytes".into());
-            }
-            if check_paths.as_ref().is_some_and(|paths| {
-                !(1..=128).contains(&paths.len())
-                    || paths
-                        .iter()
-                        .any(|path| path.is_empty() || path.encode_utf16().count() > 4096)
-            }) {
+        WireCommand::ListWorktrees { check_paths } => {
+            if !(1..=128).contains(&check_paths.len())
+                || check_paths
+                    .iter()
+                    .any(|path| path.is_empty() || path.encode_utf16().count() > 4096)
+            {
                 return Err("ListWorktrees checkPaths must contain 1 to 128 bounded paths".into());
             }
-            Ok(Command::ListWorktrees {
-                repo_url,
-                verified_owner,
-                include_sizes,
-                page_size,
-                cursor,
-                check_paths,
-            })
+            Ok(Command::ListWorktrees { check_paths })
         }
         WireCommand::WorktreeStatus {
             agent_id,
@@ -6199,23 +6047,6 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             service,
             expected_execution_generation,
         }),
-        WireCommand::PurgeAgentSession {
-            repo_url,
-            verified_owner,
-            task_id,
-            expected_execution_generation,
-            expected_spawn_incarnation_id,
-            worktree_path,
-            agent_id,
-        } => Ok(Command::PurgeAgentSession {
-            repo_url,
-            verified_owner,
-            task_id,
-            expected_execution_generation,
-            expected_spawn_incarnation_id,
-            worktree_path,
-            agent_id: AgentId::new(agent_id),
-        }),
     }
 }
 
@@ -6286,6 +6117,25 @@ mod tests {
             .map_err(serde::de::Error::custom)?;
         Ok(command)
     }
+    #[test]
+    fn stop_agent_ignores_legacy_keep_worktree_values() {
+        for keep in [None, Some(true), Some(false)] {
+            let mut command = serde_json::json!({
+                "type": "StopAgent",
+                "agentId": "17",
+                "expectedExecutionGeneration": 7,
+                "expectedSpawnIncarnationId": "00000000-0000-0000-0000-000000000011",
+            });
+            if let Some(keep) = keep {
+                command["keepWorktree"] = keep.into();
+            }
+            assert!(matches!(
+                decode_command(command).unwrap(),
+                WireCommand::StopAgent { agent_id, .. } if agent_id == "17"
+            ));
+        }
+    }
+
     fn decode_message(raw: &str) -> Result<ControlPlaneMessage, serde_json::Error> {
         let mut value: serde_json::Value = serde_json::from_str(raw)?;
         test_kbs::seal_command(&mut value);
@@ -6566,25 +6416,6 @@ mod tests {
             convert(wrong_binding).unwrap_err(),
             "secret_binding_mismatch"
         );
-    }
-
-    #[test]
-    fn repository_inventory_and_removal_require_both_url_and_owner_or_neither() {
-        use serde_json::json;
-        for mut body in [
-            json!({"type":"ListWorktrees", "pageSize":1}),
-            json!({"type":"RemoveWorktree", "worktreePath":"/opaque/workspace/42"}),
-        ] {
-            let parse = |value| wire_command_to_command(serde_json::from_value(value).unwrap());
-            assert!(parse(body.clone()).is_ok());
-            body["repoUrl"] = json!("https://www.github.com:443/OWNER/REPO.git");
-            assert!(parse(body.clone()).is_err());
-            body["verifiedOwner"] =
-                json!({"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"});
-            assert!(parse(body.clone()).is_ok());
-            body.as_object_mut().unwrap().remove("repoUrl");
-            assert!(parse(body).is_err());
-        }
     }
 
     #[test]
@@ -7998,13 +7829,11 @@ mod tests {
             Command::StopAgent {
                 agent_id,
                 reason,
-                keep_worktree,
                 expected_spawn_incarnation_id,
                 ..
             } => {
                 assert_eq!(agent_id.0, "7");
                 assert!(reason.is_none());
-                assert!(!keep_worktree);
                 assert_eq!(
                     expected_spawn_incarnation_id,
                     Some(uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap())
@@ -8552,10 +8381,7 @@ mod tests {
 
     /// `ActiveAgents` snapshots must carry the working-tree **path**. The
     /// control plane writes this field straight into `agents.worktreePath` on
-    /// every reconnect reconciliation, and later issues `RemoveWorktree`
-    /// against that column — so reporting the branch name here (as this used
-    /// to) silently replaced a live path with a string that names no directory,
-    /// and teardown became a permanent no-op.
+    /// reconnect. A branch name does not identify a managed directory.
     #[test]
     fn active_agent_snapshot_reports_the_worktree_path_not_the_branch() {
         let incarnation = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
@@ -8856,64 +8682,6 @@ mod tests {
             }
             _ => panic!("expected ExportAgentSession"),
         }
-    }
-
-    #[test]
-    fn purge_agent_session_wire_requires_exact_execution() {
-        let json = serde_json::json!({
-            "type": "PurgeAgentSession",
-            "repoUrl": "http://example.com:80/o/repo",
-            "agentId": "42",
-            "taskId": "1",
-            "expectedExecutionGeneration": 7,
-            "expectedSpawnIncarnationId": "00000000-0000-4000-8000-000000000007",
-            "worktreePath": "/legacy/worktree/42",
-        });
-        let convert =
-            |value| decode_command(value).map(|cmd| wire_command_to_command(cmd).unwrap());
-        for key in [
-            "taskId",
-            "expectedExecutionGeneration",
-            "expectedSpawnIncarnationId",
-        ] {
-            let mut missing = json.clone();
-            missing.as_object_mut().unwrap().remove(key);
-            assert!(convert(missing).is_err(), "{key}");
-        }
-        let Command::PurgeAgentSession {
-            repo_url,
-            verified_owner,
-            agent_id,
-            task_id,
-            expected_execution_generation,
-            expected_spawn_incarnation_id,
-            worktree_path,
-        } = convert(json.clone()).unwrap()
-        else {
-            panic!("expected PurgeAgentSession")
-        };
-        assert_eq!(repo_url.as_deref(), Some("http://example.com:80/o/repo"));
-        assert!(verified_owner.is_none());
-        assert_eq!(agent_id, AgentId::new("42"));
-        assert_eq!(task_id, "1");
-        assert_eq!(expected_execution_generation, 7);
-        assert_eq!(
-            expected_spawn_incarnation_id.to_string(),
-            "00000000-0000-4000-8000-000000000007"
-        );
-        assert_eq!(worktree_path.as_deref(), Some("/legacy/worktree/42"));
-
-        let mut scratch = json;
-        scratch["repoUrl"] = serde_json::Value::Null;
-        assert!(matches!(
-            convert(scratch.clone()).unwrap(),
-            Command::PurgeAgentSession { repo_url: None, .. }
-        ));
-        scratch.as_object_mut().unwrap().remove("repoUrl");
-        assert!(matches!(
-            convert(scratch).unwrap(),
-            Command::PurgeAgentSession { repo_url: None, .. }
-        ));
     }
 
     #[test]
@@ -9952,50 +9720,24 @@ mod tests {
     }
 
     #[test]
-    fn list_worktrees_requires_bounded_page_size_and_cursor() {
-        let parse = |page_size: usize, cursor: Option<String>| {
-            let mut command = serde_json::json!({
-                "type": "ListWorktrees",
-                "includeSizes": false,
-                "pageSize": page_size,
-            });
-            if let Some(cursor) = cursor {
-                command["cursor"] = serde_json::Value::String(cursor);
-            }
-            let message: ControlPlaneMessage = serde_json::from_value(serde_json::json!({
-                "v": PROTOCOL_VERSION,
-                "kind": "command",
-                "commandId": "list",
-                "command": command,
-            }))
-            .unwrap();
-            wire_command_to_command(message.command)
-        };
-        for invalid in [0, 513] {
-            assert!(parse(invalid, None).unwrap_err().contains("pageSize"));
-        }
-        assert!(parse(1, None).is_ok());
-        assert!(parse(512, None).is_ok());
-        assert!(parse(1, Some("x".repeat(2049)))
-            .unwrap_err()
-            .contains("2048"));
-    }
-
-    #[test]
     fn list_worktrees_check_paths_are_bounded() {
         let parse = |paths: Vec<String>| {
             let command: WireCommand = serde_json::from_value(serde_json::json!({
-                "type": "ListWorktrees", "pageSize": 1, "checkPaths": paths,
+                "type": "ListWorktrees", "checkPaths": paths,
             }))
             .unwrap();
             wire_command_to_command(command)
         };
+        assert!(serde_json::from_value::<WireCommand>(serde_json::json!({
+            "type": "ListWorktrees", "pageSize": 1
+        }))
+        .is_err());
         assert!(parse(vec![]).is_err());
         assert!(parse(vec!["/path".to_owned(); 129]).is_err());
         assert!(parse(vec![String::new()]).is_err());
         assert!(parse(vec!["x".repeat(4097)]).is_err());
         assert!(matches!(parse(vec!["/path".to_owned()]).unwrap(),
-            Command::ListWorktrees {check_paths: Some(paths), ..} if paths == vec!["/path"]));
+            Command::ListWorktrees {check_paths: paths} if paths == vec!["/path"]));
     }
 
     #[test]

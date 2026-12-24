@@ -298,7 +298,7 @@ impl RuntimeEngine {
                         stopped_paths.insert(path.clone());
                     }
                     completions.push(handle.completion.subscribe());
-                    StopTarget::Live(handle).request(Some(STOP_REASON.into()), true);
+                    StopTarget::Live(handle).request(Some(STOP_REASON.into()));
                     handle.completion.removal.cancel();
                 }
                 if let Some(reservation) = spawning.get(agent) {
@@ -307,11 +307,11 @@ impl RuntimeEngine {
                         reservation.filesystem_ops.clone(),
                         reservation.filesystem_notify.clone(),
                     ));
-                    StopTarget::Starting(reservation).request(None, true);
+                    StopTarget::Starting(reservation).request(None);
                     reservation.completion.removal.cancel();
                 }
                 if let Some(entry) = deferred.remove(agent) {
-                    StopTarget::Deferred(&entry).request(None, true);
+                    StopTarget::Deferred(&entry).request(None);
                     let engine = self.clone();
                     let agent = agent.clone();
                     tokio::spawn(async move {
@@ -346,6 +346,17 @@ impl RuntimeEngine {
                 }
                 if let Some((count, notify)) = filesystem {
                     wait_for_spawn_filesystem(&count, &notify, 0).await;
+                    loop {
+                        let released = notify.notified();
+                        tokio::pin!(released);
+                        released.as_mut().enable();
+                        if !self.spawning.read().await.get(agent).is_some_and(|reservation| {
+                            Arc::ptr_eq(&count, &reservation.filesystem_ops)
+                        }) {
+                            break;
+                        }
+                        released.await;
+                    }
                 }
                 if completions.is_empty() && admitting {
                     changed.await;
@@ -885,11 +896,9 @@ mod tests {
                 },
                 queued_inputs: Vec::new(),
                 cancel: Arc::default(),
-                keep_worktree_on_cancel: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 wake: Arc::default(),
                 handed_over: Arc::default(),
                 completion: TerminalCompletion::pending(),
-                worktree_relative: None,
                 fork_from: None,
             },
         );
@@ -936,7 +945,6 @@ mod tests {
                 Some(1),
                 Some(incarnation),
                 terminal.recv().await.unwrap(),
-                true,
                 completion,
             )
             .await;
@@ -1111,6 +1119,11 @@ mod tests {
     }
     #[tokio::test]
     async fn starting_removal_waits_for_files_even_after_terminal_is_stored() {
+        assert_starting_removal_waits_for_files(false).await;
+        assert_starting_removal_waits_for_files(true).await;
+    }
+
+    async fn assert_starting_removal_waits_for_files(timed_out: bool) {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let root = tempfile::tempdir().unwrap();
         let engine = RuntimeEngine::new().with_repos_dir(Some(root.path().join("repos")));
@@ -1135,6 +1148,7 @@ mod tests {
         let count = Arc::new(AtomicUsize::new(0));
         let notify = Arc::new(tokio::sync::Notify::new());
         let files = super::super::filesystem_operation(&count, &notify);
+        let finished = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(AtomicBool::new(false));
         let worker = tokio::spawn(std::future::pending::<()>());
         engine.spawning.write().await.insert(
@@ -1143,12 +1157,11 @@ mod tests {
                 checkout: Default::default(),
                 review: false,
                 cancel: cancel.clone(),
-                keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
                 worktree_relative: None,
                 bare_relative: None,
-                finished: Arc::default(),
+                finished: finished.clone(),
                 filesystem_ops: count,
-                filesystem_notify: notify,
+                filesystem_notify: notify.clone(),
                 abort: worker.abort_handle(),
                 record: engine.starting_spawn_record(
                     &agent,
@@ -1161,6 +1174,13 @@ mod tests {
                 completion: completion.clone(),
             },
         );
+        super::super::release_finished_spawn(
+            engine.spawning.clone(),
+            agent.clone(),
+            Some(1),
+            Some(incarnation),
+            notify.clone(),
+        );
         let remove = tokio::spawn({
             let engine = engine.clone();
             let agent = agent.clone();
@@ -1168,27 +1188,45 @@ mod tests {
         });
         completion.removal.cancelled().await;
         assert!(cancel.load(Ordering::SeqCst));
+        let signal = if timed_out {
+            crate::types::Signal::SpawnFailed {
+                agent_id: agent.clone(),
+                execution_generation: Some(1),
+                spawn_incarnation_id: Some(incarnation),
+                error: "spawn timed out".into(),
+                error_class: Some(crate::types::ErrorClass::Transient),
+                failed_repo_url: None,
+            }
+        } else {
+            crate::types::Signal::AgentExited {
+                agent_id: agent.clone(),
+                execution_generation: Some(1),
+                spawn_incarnation_id: Some(incarnation),
+                exit_code: None,
+                signal: None,
+                exit_reason: crate::types::ExitReason::Stopped,
+            }
+        };
         engine
             .finish_terminal_signal(
                 super::super::TerminalOwner::Spawning,
                 agent.clone(),
                 Some(1),
                 Some(incarnation),
-                crate::types::Signal::AgentExited {
-                    agent_id: agent,
-                    execution_generation: Some(1),
-                    spawn_incarnation_id: Some(incarnation),
-                    exit_code: None,
-                    signal: None,
-                    exit_reason: crate::types::ExitReason::Stopped,
-                },
-                true,
+                signal,
                 completion,
             )
             .await;
+        finished.store(true, Ordering::SeqCst);
+        notify.notify_waiters();
+        assert!(engine.spawning.read().await.contains_key(&agent));
         assert!(!remove.is_finished());
+        let scratch = root.path().join("repos/agents/15/scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join("last-write"), b"written before release").unwrap();
         drop(files);
         assert_eq!(remove.await.unwrap()["done"], true);
+        assert!(!scratch.exists());
         worker.abort();
     }
     #[tokio::test]

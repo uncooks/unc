@@ -330,7 +330,6 @@ async fn stop_and_wait(
         .handle_command(Command::StopAgent {
             agent_id: agent_id.clone(),
             reason: Some("OpenCode command-policy E2E checkpoint".into()),
-            keep_worktree: true,
             expected_execution_generation: Some(identity.generation),
             expected_spawn_incarnation_id: Some(identity.incarnation_id),
         })

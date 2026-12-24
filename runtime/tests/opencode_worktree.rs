@@ -331,7 +331,6 @@ async fn opencode_worktree_lifecycle() {
     eng.handle_command(Command::StopAgent {
         agent_id: id.clone(),
         reason: Some("test complete".into()),
-        keep_worktree: false,
         expected_execution_generation: None,
         expected_spawn_incarnation_id: None,
     })

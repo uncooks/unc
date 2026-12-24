@@ -11,8 +11,8 @@ fn context(engine: &RuntimeEngine, incarnation: uuid::Uuid) -> MaterializationCo
             execution_generation: 3,
             spawn_incarnation_id: incarnation,
         },
-        engine.pin_agent_root_for_spawn(&id).unwrap().0,
-        engine.pin_runtime_root_for_proxy(&id).unwrap().0,
+        engine.pin_agent_root_for_spawn(&id).unwrap(),
+        engine.pin_runtime_root_for_proxy(&id).unwrap(),
     )
 }
 fn response(context: &MaterializationContext, uploads: Value) -> Vec<u8> {
@@ -26,7 +26,6 @@ async fn proxy(context: &MaterializationContext, origin: &str) -> McpProxy {
         agent_id: AgentId::new("7"),
         agent_root: Some(context.root.clone()),
         materialization: Some(context.clone()),
-        created_agent_root: false,
         repository_flush: None,
     })
     .await
@@ -167,7 +166,6 @@ async fn materialization_exit_claim_and_stop_agent_retire_before_returning() {
         .handle_command(Command::StopAgent {
             agent_id: id.clone(),
             reason: None,
-            keep_worktree: true,
             expected_execution_generation: Some(3),
             expected_spawn_incarnation_id: Some(stopped.execution.spawn_incarnation_id),
         })

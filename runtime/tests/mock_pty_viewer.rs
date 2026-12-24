@@ -506,7 +506,6 @@ async fn an_orphaned_stream_stops_emitting_output_after_the_wire_stop_all() {
         engine.handle_command(unc_runtime::types::Command::StopAgent {
             agent_id: agent_id.clone(),
             reason: None,
-            keep_worktree: false,
             expected_execution_generation: None,
             expected_spawn_incarnation_id: None,
         }),
