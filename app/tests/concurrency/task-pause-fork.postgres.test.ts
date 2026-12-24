@@ -1,3 +1,4 @@
+import { CommandAckLostError } from "@/server/runtime/command-errors";
 import { must } from "../helpers/assert";
 import { executeDueWorkItem } from "@/server/scheduler/due-work";
 import { reconcileActiveAgents } from "@/server/task-state/seams/runtime-reconciliation";
@@ -385,12 +386,6 @@ describePostgres("paused accepted fork ownership", () => {
         acknowledge.release();
         await launching;
       }
-      if (resumes) {
-        expect((await launching).forks).toMatchObject([
-          { status: "failed", error: "fork spawn was superseded; retry" },
-        ]);
-        return;
-      }
       expect((await launching).forks).toMatchObject([{ status: "spawned" }]);
       expect(
         await seed.db
@@ -400,6 +395,63 @@ describePostgres("paused accepted fork ownership", () => {
       ).toEqual([{ runtimeId: f.runtimeId }]);
     },
   );
+
+  it("keeps a captured fork when the SpawnAgent answer is lost", async () => {
+    const f = await fixture(0);
+    await seed.db.update(runtimes).set({ maxAgents: null }).where(eq(runtimes.id, f.runtimeId));
+    await seed.db.update(tasks).set({ runtimeId: null }).where(eq(tasks.id, f.taskId));
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      const ack = await acceptRuntimeCommand(...args);
+      const body = args[1];
+      if (body.type === "SpawnAgent" && body.forkFrom) {
+        await completeForkContext(seed.db, f.runtimeId, {
+          attemptId: body.forkFrom.attemptId,
+          agentId: Number(body.agentId),
+        });
+        throw new CommandAckLostError({
+          runtimeId: f.runtimeId,
+          commandId: ack.commandId,
+          commandType: "SpawnAgent",
+          dispatchedAt: new Date(),
+          message: "runtime answer lost after capture",
+        });
+      }
+      return ack;
+    });
+    const result = await mcpForkAgent(
+      worker.db,
+      buildMcpSession(f, "coordinator", { requirePlanApproval: false }),
+      {
+        source_agent_id: must(f.worker, "fork source").wireName,
+        n: 1,
+        assignments: ["keep the captured fork"],
+      },
+    );
+    expect(result.forks).toMatchObject([{ status: "spawned" }]);
+    const [attempt] = await seed.db
+      .select()
+      .from(forkSpawnAttempts)
+      .where(eq(forkSpawnAttempts.taskId, f.taskId));
+    const retained = must(attempt, "captured attempt");
+    expect(retained).toMatchObject({ state: "captured", captureError: null });
+    expect(await dreamAgent(seed.db, retained.agentId)).toMatchObject({
+      forkCleanupAttemptId: null,
+      intentionalStopAt: null,
+      runtimeId: f.runtimeId,
+    });
+    expect(
+      await seed.db
+        .select()
+        .from(agentDataRemovals)
+        .where(eq(agentDataRemovals.agentId, retained.agentId)),
+    ).toEqual([]);
+    expect(
+      await seed.db
+        .select({ runtimeId: tasks.runtimeId })
+        .from(tasks)
+        .where(eq(tasks.id, f.taskId)),
+    ).toEqual([{ runtimeId: f.runtimeId }]);
+  });
 
   async function usage(f: Fixture) {
     return (
