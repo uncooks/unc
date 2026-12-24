@@ -2108,7 +2108,7 @@ export async function executeSpawnWorker(
   opts: ExecuteSpawnWorkerOptions,
 ): Promise<CommandAckMessage | void> {
   const attempt = opts.spawnAttempt;
-  if (await removalPending(opts.db, opts.coordinatorRuntimeId, opts.workerAgentId)) {
+  if (!attempt && (await removalPending(opts.db, opts.coordinatorRuntimeId, opts.workerAgentId))) {
     const decision = await opts.db.transaction((tx) =>
       agentDataLaunchDecision(tx, opts.coordinatorRuntimeId, opts.workerAgentId),
     );
@@ -5414,7 +5414,7 @@ export async function respawnAgent(
     // currently installed token here; legacy/test rows without a durable
     // activeConnectionId have no session that can meaningfully own the write.
     if (opts?.authority && opts.authority.runtimeId !== rt.id) return "stale";
-    if (await removalPending(db, rt.id, agent.id)) {
+    if (!opts?.spawnAttempt && (await removalPending(db, rt.id, agent.id))) {
       const decision = await db.transaction((tx) => agentDataLaunchDecision(tx, rt.id, agent.id));
       if (decision.kind !== "clear")
         throw new AgentDataRemovalPendingError(decision.kind === "failed" ? decision.error : null);
