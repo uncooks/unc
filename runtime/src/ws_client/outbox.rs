@@ -6250,7 +6250,14 @@ mod tests {
             rollout: None,
             session_id: Some("locator".into()),
             execution: None,
-            archived_checkout: None,
+            archived_checkout: Some(retention::ArchivedCheckoutLocation {
+                cwd: work
+                    .path()
+                    .join("old-checkout")
+                    .to_string_lossy()
+                    .into_owned(),
+                repo: None,
+            }),
         });
         write_atomic(
             &outbox.dir,
@@ -6325,7 +6332,7 @@ mod tests {
         };
         for (agent, id, provider, resumable) in [
             ("41", "locator", "null", true),
-            ("42", "exit", "null", false),
+            ("42", "exit", "\"codex\"", false),
             ("43", "session", "\"codex\"", true),
             ("44", "cached-candidate", "\"codex\"", false),
             ("45", "pending-start", "null", false),
@@ -6345,6 +6352,10 @@ mod tests {
                 "{agent}: {text}"
             );
         }
+        assert!(journal("41").contains(&work.path().join("old-checkout").display().to_string()));
+        assert!(
+            journal("42").contains(&work.path().join("worktrees/repo/42").display().to_string())
+        );
         let store = store_for(outbox);
         assert!(store.promote_codex_candidate(candidate).await.unwrap());
         assert!(journal("44").contains("\"resumable\":true"));
