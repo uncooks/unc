@@ -21486,7 +21486,16 @@ esac
         let check_inventory = |engine: &RuntimeEngine, count| {
             let roots = engine.cleanup_roots.as_ref().unwrap();
             let store = &roots.repo_store;
-            assert_eq!(usize::from(path.is_dir()), count);
+            let bucket = path.parent().unwrap();
+            let checkouts = match std::fs::read_dir(bucket) {
+                Ok(entries) => entries
+                    .map(|entry| entry.unwrap().file_type().unwrap())
+                    .filter(|kind| kind.is_dir())
+                    .count(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(error) => panic!("read checkout bucket: {error}"),
+            };
+            assert_eq!(checkouts, count);
             assert_eq!(
                 repo::RepoStore::recorded_at(store.root().clone())
                     .unwrap()

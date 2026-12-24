@@ -1517,6 +1517,35 @@ async fn legacy_review_transition(transition: Attempt) {
         false,
     )
     .await;
+    // The parked checkout was written by the released runtime. Open it
+    // through startup recovery before the first review command can use it.
+    let runtime_id = "01TEST00000000000000000000";
+    let codex = engine
+        .cleanup_roots
+        .as_ref()
+        .unwrap()
+        .codex_home
+        .path()
+        .to_owned();
+    drop((engine, store));
+    let engine = Arc::new(test_engine(root.path()).with_runtime_id(Some(runtime_id.into())));
+    let store = Arc::new(
+        DurableSignalStore::open_with_session_lists(
+            root.path(),
+            runtime_id,
+            codex,
+            engine.session_list_recovery(),
+            crate::blocking::short_executor().clone(),
+            #[cfg(feature = "test-support")]
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    engine
+        .install_durable_signal_store(store.clone())
+        .await
+        .unwrap();
     let (_peer, ack_gate) =
         crate::ws_client::review_ack_peer(root.path(), engine.clone(), store.clone()).await;
     git(&origin, &["commit", "--allow-empty", "-m", "published"]);

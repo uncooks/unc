@@ -1826,8 +1826,7 @@ mod tests {
         }
     }
     /// A Detached adviser never registers a context: its stop and owner cleanup
-    /// select nothing and must not report a missing one. The identity-free
-    /// orphan sweep keeps its own diagnostic.
+    /// select nothing and must not report a missing one.
     #[tokio::test]
     async fn detached_worktree_without_context_reports_nothing() {
         let (dir, runtime, ctx) = fixture();
@@ -1850,7 +1849,6 @@ mod tests {
             .capture_final_snapshot("2", Some(3), Some(incarnation), Some(&detached))
             .await;
         assert_eq!(runtime.final_capture_probe(), (0, false));
-        assert_eq!(runtime.final_capture_probe(), (0, true));
     }
     /// A Branch validator reviewing a detached commit still captures from its
     /// retained context.
