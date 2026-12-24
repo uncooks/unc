@@ -795,6 +795,13 @@ export async function invalidateLockedAgentExecutionTargets(
             state: agent.state,
             pid: agent.pid,
             errorType: agent.errorType,
+            retryNotBefore: canonicalOwnerMutationDate(agent.retryNotBefore),
+            retryReason: agent.retryReason,
+            intentionalStopAt: canonicalOwnerMutationDate(agent.intentionalStopAt),
+            stopReason: agent.stopReason,
+            stoppedAt: canonicalOwnerMutationDate(agent.stoppedAt),
+            runningMs: agent.runningMs,
+            runningSince: canonicalOwnerMutationDate(agent.runningSince),
           },
           changes: {
             runtimeId: agent.runtimeId,
