@@ -24,21 +24,20 @@ import {
   sweepReleasedDocuments,
 } from "@/server/engine/documents";
 import * as documentRetention from "@/server/db/wave1-deletion";
-import { deadlockCount, expectRowLockWait, nowaitProbe } from "../helpers/postgres-lock-probes";
-import * as retentionWitness from "@/server/db/task-retention-witness";
-import { RetentionLeaseExpiredError } from "@/server/scheduler/retention-lease";
+import { deadlockCount, nowaitProbe } from "../helpers/postgres-lock-probes";
+import { contentionRetryClock } from "@/server/db/retry";
+import * as retentionLease from "@/server/scheduler/retention-lease";
+import { PINNED_PR_PREFIX } from "@/server/engine/results/pinned-pr-key";
+import { markProjectHardDeletionStarted } from "@/server/engine/hard-delete";
+import { writeUpload } from "@/server/storage/uploads";
+import { grantDocumentAttachmentAsHuman } from "@/server/engine/document-attachments";
+import { citableDocument } from "../helpers/document-grant-fixtures";
+import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
 import { createIntegrationOutboxDispatchJob } from "@/server/integrations/outbound/processor";
 import { setSlackRoutingClientFactory } from "@/server/integrations/slack/routing-provider";
 import { runSlackCoreJobPass } from "../helpers/slack-core";
 import { seedSlackReviewFixture } from "../helpers/slack-review-capability";
 import { createFakeSlackClient } from "../helpers/fake-slack";
-import {
-  acquireTaskRetentionEnrollmentGuards,
-  insertTaskRetentionCleanupWitness,
-  reapTaskRetentionProofRows,
-  removeTaskRetentionCleanupWitness,
-} from "@/server/db/task-retention-witness";
-import type { Tx } from "@/server/task-state/tx";
 import * as retentionGroup from "@/server/db/task-retention-group";
 import {
   armProjectRetentionPolicyChange,
@@ -78,7 +77,6 @@ import { updateTaskPolicy } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { planNodes, type PlanNode } from "../../scripts/memory-query-plans";
-import { Client, type QueryConfig, type QueryResult } from "pg";
 import { and, eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ulid } from "ulid";
@@ -101,26 +99,26 @@ import {
   taskEffects,
   gitPushRequests,
   taskAttachments,
-  taskRetentionClaims,
   taskRetentionBlockedWitnesses,
-  taskRetentionCleanupWitnesses,
-  taskRetentionGuards,
-  taskRetentionRetiredGuards,
   validations,
   events,
   providerEventReceipts,
   taskCardChanges,
+  uploads,
+  integrationActionReceipts,
+  memoryKinds,
+  memoryStages,
+  forgeSelfOperations,
 } from "@/server/db/schema";
 import { runTaskDataRetention } from "@/server/engine/retention/task-data-retention";
 import { runConversationRetention } from "@/server/engine/retention/conversation-retention";
 import { runGuardedReopenCommand } from "@/server/task-state/terminal-writers";
 import { applyDormancyPark } from "@/server/task-state/seams/dormancy";
 import * as validationCancellation from "@/server/engine/validation-rounds";
-import * as worktree from "@/server/engine/worktree-cleanup";
+import * as uploadDetach from "@/server/engine/upload-detach";
 import {
   taskDataRetentionColumns,
   conversationRetentionColumns,
-  registerSchedulerDueWorkJobs,
 } from "@/server/scheduler/due-work-jobs";
 import {
   barrier,
@@ -134,7 +132,7 @@ import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 import { terminallyRemovePendingInput } from "@/server/engine/pending-input-outbox";
-import { completeDueRow, runDueWorkJobBatch } from "@/server/scheduler/due-work";
+import { completeDueRow } from "@/server/scheduler/due-work";
 import { seedAcceptedResult, seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { seedValidationRound } from "../helpers/validation-v2-schema";
 import { armForTest, claimRetention } from "../helpers/retention-due-work";
@@ -253,92 +251,215 @@ describePostgres("task-owned retention concurrency", () => {
     };
   }
 
-  it("keeps the first scheduler lease on a cross-project attachment cycle when a later lease competes", async () => {
+  it("serializes two due workers on one cross-project attachment component", async () => {
     const a = await seedArchivedRetentionTask(seed.db);
     const b = await seedArchivedRetentionTask(seed.db, "completed", {
       accountId: a.accountId,
       userId: a.userId,
     });
-    const [rival, owner] = a.taskId < b.taskId ? [a, b] : [b, a];
     await seed.db.insert(taskAttachments).values([directedCitation(a, b), directedCitation(b, a)]);
-    const started = barrier(),
-      proceed = barrier();
-    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
-      async (_db, _id, beforeCleanup) => {
-        await beforeCleanup?.();
-        started.release();
-        await proceed.wait;
-      },
-    );
-    await armForTest(seed.db, taskDataRetentionColumns, owner.taskId);
-    const lease = await claimRetention(seed.db, taskDataRetentionColumns, owner.taskId);
-    const ownerConnection = await env.session("cross-project cycle owner");
-    const rivalConnection = await env.session("cross-project cycle competitor");
-    const pending = runTaskDataRetention(ownerConnection.db, lease, now);
+    const ownerLease = await dueLease(a);
+    const rivalLease = await dueLease(b);
+    const owner = await env.session("cross-project cycle owner");
+    const rival = await env.session("cross-project cycle competitor");
+    const pause = pauseBeforeDelete();
+    const first = runTaskDataRetention(owner.db, ownerLease, now);
+    let second: typeof first | undefined;
     try {
-      await waitForRetentionPause({ entered: started }, pending);
-      const claims = await seed.db.select().from(taskRetentionClaims);
-      expect(claims).toHaveLength(2);
-      expect(
-        claims.every(
-          (claim) =>
-            claim.leaseOwnerTaskId === owner.taskId &&
-            claim.token === lease.taskDataRetentionClaimToken,
-        ),
-      ).toBe(true);
-      await armForTest(seed.db, taskDataRetentionColumns, rival.taskId);
-      const later = await claimRetention(seed.db, taskDataRetentionColumns, rival.taskId);
-      await expect(runTaskDataRetention(rivalConnection.db, later, now)).resolves.toEqual({
-        retryable: "retention_authority_changed",
-      });
-      expect(await seed.db.select().from(taskRetentionClaims)).toEqual(claims);
+      await waitForRetentionPause(pause, first);
+      second = runTaskDataRetention(rival.db, rivalLease, now);
+      expect(await env.waitUntilBlocked(rival, { operation: second })).toContain(owner.pid);
     } finally {
-      proceed.release();
-      await pending;
+      pause.release.release();
+      await Promise.allSettled([first, second]);
     }
-    await expect(pending).resolves.toBeNull();
+    await expect(first).resolves.toBeNull();
+    await expect(second).resolves.toBeNull();
     expect(await seed.db.select().from(tasks)).toEqual([]);
     expect(await seed.db.select().from(taskAttachments)).toEqual([]);
   });
 
-  it("refuses the next cleanup step after a new directed attachment commits under its reference fence", async () => {
-    const source = await seedArchivedRetentionTask(seed.db);
-    const holder = await scaffoldTask(seed.db, {
-      accountId: source.accountId,
-      userId: source.userId,
-      withWorker: false,
-    });
-    const cleaner = await env.session("directed source cleaner");
-    const writer = await env.session("directed attachment writer");
-    const inserted = barrier();
-    let cleanupSteps = 0;
-    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
-      async (_db, _id, beforeCleanup) => {
-        await beforeCleanup?.();
-        await writer.query("BEGIN");
-        await writer.db.insert(taskAttachments).values(directedCitation(holder, source));
-        inserted.release();
-        await beforeCleanup?.();
-        cleanupSteps += 1;
+  it.each(["new", "revoked"] as const)(
+    "rechecks a %s attachment committed by a writer holding the task",
+    async (kind) => {
+      const source = await seedArchivedRetentionTask(seed.db);
+      const holder = await sibling(source, 2, 0, "running");
+      const cleaner = await env.session("directed source cleaner");
+      const writer = await env.session("directed attachment writer");
+      const link = directedCitation(holder, source);
+      if (kind === "revoked")
+        await seed.db.insert(taskAttachments).values({ ...link, revokedAt: now });
+      const lease = await dueLease(source);
+      await writer.query("BEGIN");
+      let pending: ReturnType<typeof runTaskDataRetention> | undefined;
+      try {
+        await writer.query("SELECT id FROM tasks WHERE id=$1 FOR NO KEY UPDATE", [source.taskId]);
+        pending = runTaskDataRetention(cleaner.db, lease, now);
+        expect(await env.waitUntilBlocked(cleaner, { operation: pending })).toContain(writer.pid);
+        if (kind === "new") await writer.db.insert(taskAttachments).values(link);
+        else
+          await writer.db
+            .update(taskAttachments)
+            .set({ revokedAt: null, independent: true, originPending: false })
+            .where(eq(taskAttachments.id, link.id));
+      } finally {
+        await writer.query("COMMIT");
+        await Promise.allSettled([pending]);
+      }
+      expect(await pending).toBeInstanceOf(Date);
+      expect(await seed.db.$count(tasks)).toBe(2);
+      expect(await seed.db.$count(taskAttachments)).toBe(1);
+    },
+  );
+
+  it.each(["new", "revoked"] as const)(
+    "fences a %s attachment when deletion holds the source first",
+    async (kind) => {
+      const source = await seedArchivedRetentionTask(seed.db);
+      const holder = await sibling(source, 2, 0, "running");
+      const link = directedCitation(holder, source);
+      if (kind === "revoked")
+        await seed.db.insert(taskAttachments).values({ ...link, revokedAt: now });
+      const cleaner = await env.session("attachment source cleaner");
+      const writer = await env.session("attachment writer");
+      const lease = await dueLease(source);
+      const pause = pauseAfterGroupLock(1, "dependents");
+      const retaining = runTaskDataRetention(cleaner.db, lease, now);
+      let writing: PromiseLike<object> | undefined;
+      try {
+        await waitForRetentionPause(pause, retaining);
+        writing = (
+          kind === "new"
+            ? writer.db.insert(taskAttachments).values(link)
+            : writer.db
+                .update(taskAttachments)
+                .set({ revokedAt: null, independent: true, originPending: false })
+                .where(eq(taskAttachments.id, link.id))
+                .returning({ id: taskAttachments.id })
+        ).execute();
+        void Promise.allSettled([writing]);
+        expect(
+          await env.waitUntilBlocked(writer, { operation: Promise.resolve(writing) }),
+        ).toContain(cleaner.pid);
+      } finally {
+        pause.release.release();
+        await Promise.allSettled([retaining, writing]);
+      }
+      await expect(retaining).resolves.toBeNull();
+      if (kind === "new") await expect(writing).rejects.toMatchObject({ cause: { code: "23503" } });
+      else await expect(writing).resolves.toEqual([]);
+      expect(await seed.db.$count(tasks, eq(tasks.id, source.taskId))).toBe(0);
+      expect(await seed.db.$count(taskAttachments)).toBe(0);
+    },
+  );
+
+  it.each(["writer", "deletion"] as const)(
+    "revalidates release when the %s starts before an origin-pending attachment activation",
+    async (first) => {
+      const holder = await seedArchivedRetentionTask(seed.db);
+      const document = await citableDocument(seed.db, holder);
+      await grantDocumentAttachmentAsHuman(seed.db, holder, {
+        documentId: document.id,
+        taskId: holder.taskId,
+        revisionId: document.revision.id,
+        role: "reference",
+        agentAccess: "read",
+      });
+      const [row] = await seed.db
+        .update(taskAttachments)
+        .set({ setup: false, independent: false, originPending: true })
+        .where(eq(taskAttachments.documentId, document.id))
+        .returning({ id: taskAttachments.id });
+      const cleaner = await env.session("origin pending cleaner");
+      const writer = await env.session("origin classifier");
+      const lease = await dueLease(holder);
+      const pause = first === "writer" ? pauseFinalPrefix() : pauseAfterGroupLock(1, "dependents");
+      const expireRetry = expireBusyRetryBudget();
+      const retaining = runTaskDataRetention(cleaner.db, lease, now);
+      let activation: Promise<{ id: string }[]> | undefined;
+      try {
+        await waitForRetentionPause(pause, retaining);
+        activation = writer.db
+          .update(taskAttachments)
+          .set({ originPending: false, independent: true })
+          .where(eq(taskAttachments.id, must(row, "pending attachment").id))
+          .returning({ id: taskAttachments.id })
+          .execute();
+        if (first === "writer") await activation;
+        else
+          expect(await env.waitUntilBlocked(writer, { operation: activation })).toContain(
+            cleaner.pid,
+          );
+      } finally {
+        pause.release.release();
+        await Promise.allSettled([retaining, activation]);
+        expireRetry();
+      }
+      if (first === "writer") {
+        expect(await retaining).toMatchObject({ error: { name: "LockContentionBusyError" } });
+        expect(await seed.db.$count(tasks)).toBe(1);
+        await expect(activation).resolves.toEqual([row]);
+        await expect(runTaskDataRetention(cleaner.db, lease, now)).resolves.toBeNull();
+      } else {
+        await expect(retaining).resolves.toBeNull();
+        await expect(activation).resolves.toEqual([]);
+      }
+      expect(await seed.db.$count(tasks)).toBe(0);
+      expect(await seed.db.$count(taskAttachments)).toBe(0);
+    },
+  );
+
+  it("reports an ordinary not-found for a document citation when its chat destination is deleted", async () => {
+    const s = await seedArchivedRetentionTask(seed.db);
+    const cited = await citableDocument(seed.db, s);
+    const lease = await dueLease(s);
+    const cleaner = await env.session("chat destination cleaner");
+    const writer = await env.session("chat document writer");
+    const caller = taskOrchestrationRouter.createCaller({
+      db: writer.db,
+      session: {
+        session: {
+          id: "session",
+          userId: s.userId,
+          activeOrganizationId: s.accountId,
+          expiresAt: shifted(DAY_MS),
+          token: "test",
+          createdAt: now,
+          updatedAt: now,
+        },
+        user: {
+          id: s.userId,
+          name: "Citing user",
+          email: "u@test.local",
+          emailVerified: true,
+          image: null,
+          createdAt: now,
+          updatedAt: now,
+        },
       },
-    );
-    await armForTest(seed.db, taskDataRetentionColumns, source.taskId);
-    const lease = await claimRetention(seed.db, taskDataRetentionColumns, source.taskId);
-    const pending = runTaskDataRetention(cleaner.db, lease, now);
+    });
+    const pause = pauseBeforeDelete();
+    const retaining = runTaskDataRetention(cleaner.db, lease, now);
+    let sending: ReturnType<typeof caller.sendCoordinatorInput> | undefined;
     try {
-      await waitForRetentionPause({ entered: inserted }, pending);
-      expect(await env.waitUntilBlocked(cleaner)).toContain(writer.pid);
+      await waitForRetentionPause(pause, retaining);
+      sending = caller.sendCoordinatorInput({
+        projectId: s.projectId,
+        taskId: s.taskId,
+        commandId: ulid(),
+        text: `Read ${cited.wire}.`,
+      });
+      expect(await env.waitUntilBlocked(writer, { operation: sending })).toContain(cleaner.pid);
     } finally {
-      await writer.query("COMMIT");
-      await pending;
+      pause.release.release();
+      await Promise.allSettled([retaining, sending]);
     }
-    expect(await pending).toBeInstanceOf(Date);
-    expect(cleanupSteps).toBe(0);
-    expect(await seed.db.select().from(tasks)).toHaveLength(2);
-    expect(await seed.db.select().from(taskRetentionClaims)).toEqual([]);
+    await expect(retaining).resolves.toBeNull();
+    await expect(sending).rejects.toMatchObject({ code: "NOT_FOUND", message: "Task not found" });
+    expect(await seed.db.$count(taskAttachments)).toBe(0);
   });
 
-  it("refuses setup detachment during a one-way holder's cleanup and rearms its surviving source", async () => {
+  it("reports a gone attachment destination while retention removes a one-way holder and rearms its surviving source", async () => {
     const holder = await seedArchivedRetentionTask(seed.db);
     const source = await seedArchivedRetentionTask(seed.db, "completed", {
       accountId: holder.accountId,
@@ -347,16 +468,7 @@ describePostgres("task-owned retention concurrency", () => {
     await seed.db.insert(taskAttachments).values(directedCitation(holder, source, true));
     const cleaner = await env.session("one-way holder cleaner");
     const author = await env.session("setup citation editor");
-    const started = barrier(),
-      proceed = barrier();
-    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
-      async (_db, _id, beforeCleanup) => {
-        await beforeCleanup?.();
-        started.release();
-        await proceed.wait;
-      },
-    );
-    // Use the real clock for both the scheduler lease and G's endpoint check.
+    const pause = pauseBeforeDelete();
     const at = new Date();
     await seed.db
       .update(taskStates)
@@ -365,33 +477,35 @@ describePostgres("task-owned retention concurrency", () => {
     await armForTest(seed.db, taskDataRetentionColumns, holder.taskId, at);
     const lease = await claimRetention(seed.db, taskDataRetentionColumns, holder.taskId, at);
     const pending = runTaskDataRetention(cleaner.db, lease, at);
+    let editing: Promise<void> | undefined;
     try {
-      await waitForRetentionPause({ entered: started }, pending);
-      await expect(
-        author.db.transaction(async (tx) => {
-          const prepared = await discoverTaskRefAttachmentsInTransaction(tx, {
-            accountId: holder.accountId,
-            projectId: holder.projectId,
-            taskId: holder.taskId,
-            actor: { kind: "human", userId: holder.userId },
-            refs: [],
-            retainedSetupRefs: [],
-            origin: "setup",
-          });
-          await prelockTaskRefAttachmentsInTransaction(tx, prepared);
-          const admission = await validateTaskRefAttachmentsInTransaction(
-            tx,
-            prepared,
-            holder.taskId,
-          );
-          await applyTaskRefAttachmentsInTransaction(tx, admission);
-        }),
-      ).rejects.toThrow("Attachment destination is being retained; retry");
+      await waitForRetentionPause(pause, pending);
+      editing = author.db.transaction(async (tx) => {
+        const prepared = await discoverTaskRefAttachmentsInTransaction(tx, {
+          accountId: holder.accountId,
+          projectId: holder.projectId,
+          taskId: holder.taskId,
+          actor: { kind: "human", userId: holder.userId },
+          refs: [],
+          retainedSetupRefs: [],
+          origin: "setup",
+        });
+        await prelockTaskRefAttachmentsInTransaction(tx, prepared);
+        const admission = await validateTaskRefAttachmentsInTransaction(
+          tx,
+          prepared,
+          holder.taskId,
+        );
+        await applyTaskRefAttachmentsInTransaction(tx, admission);
+      });
+      void Promise.allSettled([editing]);
+      expect(await env.waitUntilBlocked(author, { operation: editing })).toContain(cleaner.pid);
       expect(await seed.db.select().from(taskAttachments)).toHaveLength(1);
     } finally {
-      proceed.release();
-      await pending;
+      pause.release.release();
+      await Promise.allSettled([pending, editing]);
     }
+    await expect(editing).rejects.toThrow("Attachment destination not found");
     expect(await pending).toBeNull();
     expect(await seed.db.select().from(taskAttachments)).toEqual([]);
     const [survivor] = await seed.db.select().from(tasks);
@@ -556,28 +670,15 @@ describePostgres("task-owned retention concurrency", () => {
     }
   }, 120_000);
 
-  it("refuses reopen while a live retention cleanup owns the task", async () => {
-    const s = await seedArchivedRetentionTask(seed.db);
-    await armForTest(seed.db, taskDataRetentionColumns, s.taskId);
-    const claim = await claimRetention(seed.db, taskDataRetentionColumns, s.taskId);
-    const entered = barrier(),
-      release = barrier();
-    const original = worktree.deleteAllTaskUploads;
-    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(async (...args) => {
-      entered.release();
-      await release.wait;
-      return original(...args);
-    });
-    const cleaner = await env.session("retention cleanup");
-    const reopener = await env.session("browser reopen");
-    const pending = runTaskDataRetention(cleaner.db, claim, now);
-    try {
-      await entered.wait;
-      expect((await seed.db.select().from(taskRetentionClaims))[0]?.token).toBe(
-        claim.taskDataRetentionClaimToken,
-      );
+  it.each(["reopen", "retention"] as const)(
+    "gives a committed %s priority over the rival",
+    async (first) => {
+      const s = await seedArchivedRetentionTask(seed.db);
+      const claim = await dueLease(s);
       const state = await loadRetentionState(seed.db, s.taskId);
-      await expect(
+      const cleaner = await env.session("retention transaction");
+      const reopener = await env.session("browser reopen");
+      const reopen = () =>
         runGuardedReopenCommand(reopener.db, {
           taskId: s.taskId,
           terminalEventId: must(state.lastLifecycleEventId, "terminal event"),
@@ -586,15 +687,40 @@ describePostgres("task-owned retention concurrency", () => {
           actionOwner: { ownerKind: "task", ownerId: null },
           proposal: { type: "success_followup", toPhase: "execute" },
           followupOwner: { agentId: s.coordinator.id, executionGeneration: 0, branchName: "main" },
-        }),
-      ).rejects.toThrow("task retention cleanup is in progress");
-      expect(await loadRetentionState(seed.db, s.taskId)).toEqual(state);
-    } finally {
-      release.release();
-      await pending;
-    }
-    expect(await seed.db.select().from(tasks).where(eq(tasks.id, s.taskId))).toEqual([]);
-  });
+        });
+      if (first === "reopen") {
+        const pause = pauseFinalPrefix();
+        const retaining = runTaskDataRetention(cleaner.db, claim, now);
+        try {
+          await waitForRetentionPause(pause, retaining);
+          expect(await reopen()).toMatchObject({ applied: true });
+        } finally {
+          pause.release.release();
+          await Promise.allSettled([retaining]);
+        }
+        await expect(retaining).resolves.toBeNull();
+        expect(await loadRetentionState(seed.db, s.taskId)).toMatchObject({ phase: "execute" });
+        return;
+      }
+      const pause = pauseBeforeDelete();
+      const retaining = runTaskDataRetention(cleaner.db, claim, now);
+      let reopening: ReturnType<typeof reopen> | undefined;
+      try {
+        await waitForRetentionPause(pause, retaining);
+        reopening = reopen();
+        void Promise.allSettled([reopening]);
+        expect(await env.waitUntilBlocked(reopener, { operation: reopening })).toContain(
+          cleaner.pid,
+        );
+      } finally {
+        pause.release.release();
+        await Promise.allSettled([reopening, retaining]);
+      }
+      await expect(reopening).rejects.toThrow("task state not found");
+      await expect(retaining).resolves.toBeNull();
+      expect(await seed.db.$count(tasks, eq(tasks.id, s.taskId))).toBe(0);
+    },
+  );
 
   it.each(["task-data", "conversation"] as const)(
     "%s waits for the policy owner and evaluates the committed lengthening",
@@ -1068,11 +1194,6 @@ describePostgres("task-owned retention concurrency", () => {
         await seed.query(
           `update git_push_requests set credential_fence='{"checkout":{},"recoveredByPushId":null}' where id='late'`,
         );
-      vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
-        async (_db, _id, beforeCleanup) => {
-          await beforeCleanup?.();
-        },
-      );
       expect(await runTaskDataRetention(seed.db, claim, now)).toMatchObject({
         retryable: "provider_receipt_work_pending",
       });
@@ -1087,7 +1208,53 @@ describePostgres("task-owned retention concurrency", () => {
     },
   );
 
-  it("waits for the settled receipt lock then deletes receipts, agents and lifecycle events together", async () => {
+  it("postpones on a busy review by a deleting agent, then settles the surviving review", async () => {
+    const member = await seedArchivedRetentionTask(seed.db);
+    const outside = await accepted(await sibling(member, 2, 0, "running"));
+    const reviewId = ulid();
+    await seed.db.insert(resultReviews).values({
+      id: reviewId,
+      projectId: outside.projectId,
+      taskId: outside.taskId,
+      resultId: outside.resultId,
+      attemptId: outside.attemptId,
+      decision: "accept",
+      state: "pending",
+      goalieAgentId: member.coordinator.id,
+      ingress: "browser",
+      commandId: reviewId,
+      requestHash: "a".repeat(64),
+      actionRevision: 1,
+    });
+    const claim = await dueLease(member);
+    const cleaner = await env.session("retention cleaner");
+    const writer = await env.session("surviving review holder");
+    const finishRetries = expireBusyRetryBudget();
+    await writer.query("BEGIN");
+    try {
+      await writer.query("SELECT id FROM result_reviews WHERE id=$1 FOR UPDATE", [reviewId]);
+      expect(await runTaskDataRetention(cleaner.db, claim, now)).toMatchObject({
+        error: { name: "LockContentionBusyError" },
+      });
+      expect(await seed.db.$count(tasks)).toBe(2);
+    } finally {
+      finishRetries();
+      await writer.query("COMMIT");
+    }
+    expect(await runTaskDataRetention(cleaner.db, claim, now)).toBeNull();
+    expect(await seed.db.$count(tasks, eq(tasks.id, member.taskId))).toBe(0);
+    expect(
+      await seed.db.select().from(resultReviews).where(eq(resultReviews.id, reviewId)),
+    ).toMatchObject([
+      {
+        goalieAgentId: null,
+        deletedGoalieAgentId: member.coordinator.id,
+        state: "abandoned",
+      },
+    ]);
+  });
+
+  it("postpones on a busy settled receipt, then deletes receipts, agents and events together", async () => {
     const s = await seedArchivedRetentionTask(seed.db),
       other = await seedArchivedRetentionTask(seed.db);
     const id = await settledReceipt(s),
@@ -1096,16 +1263,13 @@ describePostgres("task-owned retention concurrency", () => {
     const claim = await claimRetention(seed.db, taskDataRetentionColumns, s.taskId);
     const cleaner = await env.session("receipt cascade cleaner"),
       holder = await env.session("settled receipt holder");
-    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
-      async (_db, _id, beforeCleanup) => {
-        await beforeCleanup?.();
-      },
-    );
     await holder.query("BEGIN");
     await holder.query("SELECT id FROM provider_event_receipts WHERE id = $1 FOR UPDATE", [id]);
-    const pending = runTaskDataRetention(cleaner.db, claim, now);
+    const finishRetries = expireBusyRetryBudget();
     try {
-      expect(await env.waitUntilBlocked(cleaner)).toContain(holder.pid);
+      expect(await runTaskDataRetention(cleaner.db, claim, now)).toMatchObject({
+        error: { name: "LockContentionBusyError" },
+      });
       expect(
         await env.readCommitted("SELECT id FROM tasks WHERE id = $1", [s.taskId]),
       ).toHaveLength(1);
@@ -1116,17 +1280,11 @@ describePostgres("task-owned retention concurrency", () => {
         (await env.readCommitted("SELECT id FROM events WHERE task_id = $1", [s.taskId])).length,
       ).toBeGreaterThan(0);
     } finally {
+      finishRetries();
       await holder.query("COMMIT");
-      await pending.catch(() => null);
     }
-    expect(await pending).toBeNull();
-    for (const table of [
-      "tasks",
-      "agents",
-      "events",
-      "provider_event_receipts",
-      "task_retention_claims",
-    ]) {
+    expect(await runTaskDataRetention(cleaner.db, claim, now)).toBeNull();
+    for (const table of ["tasks", "agents", "events", "provider_event_receipts"]) {
       expect(
         await env.readCommitted(
           `SELECT * FROM ${table} WHERE ${table === "tasks" ? "id" : "task_id"} = $1`,
@@ -1139,168 +1297,54 @@ describePostgres("task-owned retention concurrency", () => {
     ).toEqual([{ id: otherId }]);
   });
 
-  it("rechecks a repair committed after inspection before touching worktree files", async () => {
-    const s = await seedArchivedRetentionTask(seed.db),
-      id = await settledReceipt(s);
-    await armForTest(seed.db, taskDataRetentionColumns, s.taskId);
-    const claim = await claimRetention(seed.db, taskDataRetentionColumns, s.taskId);
-    const cleaner = await env.session("before-cleanup repair cleaner"),
-      repair = await env.session("before-cleanup repair writer");
-    const entered = barrier(),
-      release = barrier();
-    let fileCleanups = 0;
-    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
-      async (_db, _id, beforeCleanup) => {
-        entered.release();
-        await release.wait;
-        await beforeCleanup?.();
-        fileCleanups += 1;
-      },
-    );
-    const pending = runTaskDataRetention(cleaner.db, claim, now);
-    await entered.wait;
-    await repair.query("BEGIN");
-    await repair.query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE", [s.taskId]);
-    await repair.query("UPDATE provider_event_receipts SET repair_due_at = $2 WHERE id = $1", [
-      id,
-      now,
-    ]);
-    try {
-      release.release();
-      expect(await env.waitUntilBlocked(cleaner)).toContain(repair.pid);
-    } finally {
-      release.release();
-      await repair.query("COMMIT");
-      await pending.catch(() => null);
-    }
-    expect(await pending).toEqual({ retryable: "provider_receipt_work_pending" });
-    expect(fileCleanups).toBe(0);
-    expect(await env.readCommitted("SELECT id FROM tasks WHERE id = $1", [s.taskId])).toHaveLength(
-      1,
-    );
-    expect(
-      await env.readCommitted("SELECT repair_due_at FROM provider_event_receipts WHERE id = $1", [
-        id,
-      ]),
-    ).toEqual([{ repair_due_at: now }]);
-    expect(
-      await env.readCommitted("SELECT * FROM task_retention_claims WHERE task_id = $1", [s.taskId]),
-    ).toEqual([]);
-  });
-
-  it("rechecks a repair committed after the cleanup gate's snapshot but before its lock probe", async () => {
-    const { goal: s, child } = await acceptedGoalGroup();
-    const id = await settledReceipt(child);
-    await armForTest(seed.db, taskDataRetentionColumns, s.taskId);
-    const claim = await claimRetention(seed.db, taskDataRetentionColumns, s.taskId);
-    const cleaner = await env.session("gate-snapshot repair cleaner"),
-      repair = await env.session("gate-snapshot repair writer");
-    // The witness lock statement has a snapshot, but has not locked the row.
-    const pause = 7_164_903;
-    let paused = 0;
-    // oxlint-disable-next-line typescript/unbound-method -- re-applied with each client as `this`.
-    const query = Client.prototype.query;
-    // oxlint-disable-next-line typescript/no-misused-promises -- pg's query overloads return void only with a callback, passed through unchanged.
-    vi.spyOn(Client.prototype, "query").mockImplementation(function (
-      this: Client,
-      config: QueryConfig | string,
-      ...rest: [QueryParam[]?, ((error: Error, result: QueryResult) => void)?]
-    ) {
-      if (
-        paused === 0 &&
-        typeof config === "object" &&
-        config.text.includes("SELECT owner_id FROM task_retention_cleanup_witnesses")
-      ) {
-        paused += 1;
-        config = {
-          ...config,
-          text: config.text.replace(
-            "WHERE owner_id =",
-            `WHERE (SELECT true FROM pg_advisory_xact_lock(${String(pause)})) AND owner_id =`,
-          ),
-        };
+  it.each(["repair due", "repair lease"] as const)(
+    "retries a busy receipt and evaluates its committed %s before deleting",
+    async (mode) => {
+      const { goal, child } = await acceptedGoalGroup();
+      const id = await settledReceipt(child);
+      const claim = await dueLease(goal);
+      const cleaner = await env.session("receipt cleaner");
+      const writer = await env.session("receipt writer");
+      const finishRetries = expireBusyRetryBudget();
+      await writer.query("BEGIN");
+      const patch =
+        mode === "repair due"
+          ? { repairDueAt: now }
+          : { repairClaimToken: "repair-owner", repairClaimUntil: shifted(60_000) };
+      try {
+        await writer.db
+          .update(providerEventReceipts)
+          .set(patch)
+          .where(eq(providerEventReceipts.id, id));
+        expect(await runTaskDataRetention(cleaner.db, claim, now)).toMatchObject({
+          error: { name: "LockContentionBusyError" },
+        });
+        expect(await seed.db.$count(tasks)).toBe(2);
+      } finally {
+        finishRetries();
+        await writer.query("COMMIT");
       }
-      return Reflect.apply(query, this, [config, ...rest]) as Promise<QueryResult>;
-    } as typeof query);
-    let fileCleanups = 0;
-    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
-      async (_db, _id, beforeCleanup) => {
-        if (fileCleanups === 0) {
-          await repair.query("BEGIN");
-          await repair.query("SELECT pg_advisory_xact_lock($1)", [pause]);
-          await repair.query(
-            "UPDATE provider_event_receipts SET repair_due_at = $2 WHERE id = $1",
-            [id, now],
-          );
-          const gate = beforeCleanup?.();
-          try {
-            expect(await env.waitUntilBlocked(cleaner, { operation: gate })).toContain(repair.pid);
-          } finally {
-            await repair.query("COMMIT");
-          }
-          await gate;
-        } else await beforeCleanup?.();
-        fileCleanups += 1;
-      },
-    );
-    expect(await runTaskDataRetention(cleaner.db, claim, now)).toEqual({
-      retryable: "provider_receipt_work_pending",
-    });
-    expect(paused).toBe(1);
-    expect(fileCleanups).toBe(0);
-    expect(await env.readCommitted("SELECT id FROM tasks WHERE id = $1", [s.taskId])).toHaveLength(
-      1,
-    );
-    expect(
-      await env.readCommitted("SELECT * FROM task_retention_claims WHERE task_id = $1", [s.taskId]),
-    ).toEqual([]);
-  });
-
-  it("rereads a receipt repair that commits while final deletion waits on its row", async () => {
-    const s = await seedArchivedRetentionTask(seed.db),
-      id = await settledReceipt(s);
-    await armForTest(seed.db, taskDataRetentionColumns, s.taskId);
-    const claim = await claimRetention(seed.db, taskDataRetentionColumns, s.taskId);
-    const cleaner = await env.session("final repair cleaner"),
-      repair = await env.session("final receipt repair");
-    const checked = barrier(),
-      release = barrier();
-    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
-      async (_db, _id, beforeCleanup) => {
-        await beforeCleanup?.();
-        checked.release();
-        await release.wait;
-      },
-    );
-    const pending = runTaskDataRetention(cleaner.db, claim, now);
-    await checked.wait;
-    await repair.query("BEGIN");
-    await repair.query(
-      "UPDATE provider_event_receipts SET repair_claim_token = 'repair-owner', repair_claim_until = $2 WHERE id = $1",
-      [id, shifted(60_000)],
-    );
-    try {
-      release.release();
-      expect(await env.waitUntilBlocked(cleaner)).toContain(repair.pid);
-    } finally {
-      release.release();
-      await repair.query("COMMIT");
-      await pending.catch(() => null);
-    }
-    expect(await pending).toEqual({ retryable: "provider_receipt_work_pending" });
-    expect(await env.readCommitted("SELECT id FROM tasks WHERE id = $1", [s.taskId])).toHaveLength(
-      1,
-    );
-    expect(
-      await env.readCommitted(
-        "SELECT repair_claim_token, repair_claim_until FROM provider_event_receipts WHERE id = $1",
-        [id],
-      ),
-    ).toEqual([{ repair_claim_token: "repair-owner", repair_claim_until: shifted(60_000) }]);
-    expect(
-      await env.readCommitted("SELECT * FROM task_retention_claims WHERE task_id = $1", [s.taskId]),
-    ).toEqual([]);
-  });
+      expect(await runTaskDataRetention(cleaner.db, claim, now)).toEqual({
+        retryable: "provider_receipt_work_pending",
+      });
+      expect(
+        (
+          await seed.db.select().from(providerEventReceipts).where(eq(providerEventReceipts.id, id))
+        )[0],
+      ).toMatchObject(patch);
+      expect(await seed.db.$count(tasks)).toBe(2);
+      await seed.db
+        .update(providerEventReceipts)
+        .set({
+          repairDueAt: null,
+          repairClaimToken: null,
+          repairClaimUntil: null,
+        })
+        .where(eq(providerEventReceipts.id, id));
+      expect(await runTaskDataRetention(cleaner.db, claim, now)).toBeNull();
+      expect(await seed.db.$count(tasks)).toBe(0);
+    },
+  );
 
   async function sibling(
     base: ScaffoldResult,
@@ -1374,17 +1418,64 @@ describePostgres("task-owned retention concurrency", () => {
         : { acceptedResultId: to.resultId, acceptedResultState: "accepted" as const }),
     };
   }
+  const incomingItemKinds = ["task", "related_result", "repository_snapshot", "artifact"] as const;
+  type IncomingItemKind = (typeof incomingItemKinds)[number];
+  async function incomingItemEdge(
+    from: ResultFixture,
+    to: ResultFixture,
+    kind: IncomingItemKind,
+  ): Promise<typeof resultItems.$inferInsert> {
+    const edge = edgeValues(from, to, kind === "related_result" ? kind : "task");
+    if (kind === "repository_snapshot")
+      return {
+        ...edge,
+        registeredType: kind,
+        directTaskId: null,
+        snapshotSourceTaskId: to.taskId,
+        snapshotBranch: "main",
+        snapshotHeadSha: "a".repeat(40),
+      };
+    if (kind === "artifact") {
+      const artifactId = ulid();
+      await seed.db.insert(artifacts).values({
+        seq: 2,
+        id: artifactId,
+        taskId: to.taskId,
+        type: "commit",
+        refData: { sha: "a".repeat(40) },
+      });
+      return {
+        ...edge,
+        registeredType: kind,
+        directTaskId: null,
+        artifactTaskId: to.taskId,
+        artifactId,
+      };
+    }
+    return edge;
+  }
+
   async function runMember(s: ScaffoldResult, at = now) {
     await armForTest(seed.db, taskDataRetentionColumns, s.taskId, at);
     const claim = await claimRetention(seed.db, taskDataRetentionColumns, s.taskId, at);
     return { claim, outcome: await runTaskDataRetention(seed.db, claim, at) };
   }
-  function mockCleanup() {
-    return vi
-      .spyOn(worktree, "deleteAllTaskUploads")
-      .mockImplementation(async (_db, _id, beforeCleanup) => {
-        await beforeCleanup?.();
-      });
+  async function dueLease(task: ScaffoldResult, at = now) {
+    await armForTest(seed.db, taskDataRetentionColumns, task.taskId, at);
+    return claimRetention(seed.db, taskDataRetentionColumns, task.taskId, at);
+  }
+
+  function expireBusyRetryBudget() {
+    let ms = 0;
+    const clock = vi.spyOn(contentionRetryClock, "now").mockImplementation(() => ms);
+    const sleep = vi.spyOn(contentionRetryClock, "sleep").mockImplementation(() => {
+      ms += 30_000;
+      return Promise.resolve();
+    });
+    return () => {
+      clock.mockRestore();
+      sleep.mockRestore();
+    };
   }
 
   it("commits an offline task's removal while the runtime capacity row is held", async () => {
@@ -1549,7 +1640,7 @@ describePostgres("task-owned retention concurrency", () => {
       mergeSha: "b".repeat(40),
       committedAt: now,
     });
-    const cleanup = mockCleanup();
+    const cleanup = vi.spyOn(uploadDetach, "deleteTaskUploads");
     expect((await runMember(f)).outcome).toBeNull();
     expect(cleanup).toHaveBeenCalledOnce();
     for (const table of [
@@ -1568,7 +1659,6 @@ describePostgres("task-owned retention concurrency", () => {
       "validations",
       "validation_rounds",
       "artifacts",
-      "task_retention_claims",
     ])
       expect(await env.readCommitted(`SELECT * FROM ${table}`), table).toEqual([]);
   });
@@ -1580,7 +1670,7 @@ describePostgres("task-owned retention concurrency", () => {
     await seed.db
       .insert(resultItems)
       .values([edgeValues(a, b, "related_result"), edgeValues(b, c, "task")]);
-    const cleanup = mockCleanup();
+    const cleanup = vi.spyOn(uploadDetach, "deleteTaskUploads");
     const member = must([a, b, c][index], "member");
     const first = await runMember(member);
     expect(first.outcome).toEqual(shifted(DAY_MS));
@@ -1594,7 +1684,7 @@ describePostgres("task-owned retention concurrency", () => {
       now,
     });
     expect((await runMember(member, shifted(DAY_MS))).outcome).toBeNull();
-    expect(cleanup.mock.calls.map((call) => call[1]).sort()).toEqual(
+    expect(cleanup.mock.calls.flatMap(([, ids]) => ids).sort()).toEqual(
       [a.taskId, b.taskId, c.taskId].sort(),
     );
     expect(await seed.db.select().from(tasks)).toEqual([]);
@@ -1632,7 +1722,7 @@ describePostgres("task-owned retention concurrency", () => {
         headSha: "a".repeat(40),
       });
     }
-    mockCleanup();
+
     expect((await runMember(must(children[0], "child"))).outcome).toEqual(shifted(DAY_MS));
     expect(await seed.db.select().from(tasks)).toHaveLength(3);
     expect((await runMember(goal, shifted(DAY_MS))).outcome).toBeNull();
@@ -1661,7 +1751,7 @@ describePostgres("task-owned retention concurrency", () => {
   it("keeps a closed goal and its goal_task_id link while a child without Result edges is open", async () => {
     const goal = await archivedGoal();
     const child = await goalChild(goal, 2, "running");
-    const cleanup = mockCleanup();
+    const cleanup = vi.spyOn(uploadDetach, "deleteTaskUploads");
     expect((await runMember(goal)).outcome).toBeNull();
     expect(cleanup).not.toHaveBeenCalled();
     expect(
@@ -1690,9 +1780,9 @@ describePostgres("task-owned retention concurrency", () => {
   it("deletes a closed goal together with its retainable children as one group", async () => {
     const goal = await archivedGoal();
     const children = [await goalChild(goal, 2), await goalChild(goal, 3)];
-    const cleanup = mockCleanup();
+    const cleanup = vi.spyOn(uploadDetach, "deleteTaskUploads");
     expect((await runMember(must(children[1], "child"))).outcome).toBeNull();
-    expect(cleanup.mock.calls.map((call) => call[1]).sort()).toEqual(
+    expect(cleanup.mock.calls.flatMap(([, ids]) => ids).sort()).toEqual(
       [goal.taskId, ...children.map((child) => child.taskId)].sort(),
     );
     expect(await seed.db.select().from(tasks)).toEqual([]);
@@ -1708,7 +1798,7 @@ describePostgres("task-owned retention concurrency", () => {
       .set({ goalTaskId: goal.taskId, parentTaskId: goal.taskId })
       .where(eq(tasks.id, child.taskId));
     expect(goal.taskId > child.taskId).toBe(true);
-    const cleanup = mockCleanup();
+    const cleanup = vi.spyOn(uploadDetach, "deleteTaskUploads");
     await armForTest(seed.db, taskDataRetentionColumns, child.taskId, now);
     const claim = await claimRetention(seed.db, taskDataRetentionColumns, child.taskId, now);
     const fence = await env.session("goal MCP fence"),
@@ -1733,39 +1823,65 @@ describePostgres("task-owned retention concurrency", () => {
       await fence.query("ROLLBACK");
       await retaining?.catch(() => null);
     }
-    expect(cleanup.mock.calls.map((call) => call[1]).sort()).toEqual(
+    expect(cleanup.mock.calls.flatMap(([, ids]) => ids).sort()).toEqual(
       [child.taskId, goal.taskId].sort(),
     );
     expect(await seed.db.select().from(tasks)).toEqual([]);
   });
 
-  it("preserves the goal group when a goal child appears during upload cleanup", async () => {
-    const goal = await archivedGoal();
-    const child = await goalChild(goal, 2);
-    const late = await sibling(goal, 3);
-    let added = false;
-    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
-      async (_db, id, beforeCleanup) => {
-        await beforeCleanup?.();
-        if (id === child.taskId && !added) {
-          added = true;
-          await seed.db
+  it.each(["goal", "replacement", "outgoing item", "review"] as const)(
+    "notices a %s link added while the deleter waits for its member row",
+    async (kind) => {
+      const source =
+        kind === "goal" || kind === "review"
+          ? await accepted(await archivedGoal())
+          : await accepted(await seedArchivedRetentionTask(seed.db));
+      const outside = await accepted(await sibling(source, 2, 0, "running"));
+      const writer = await env.session("member link writer");
+      const cleaner = await env.session("retention cleaner");
+      const claim = await dueLease(source);
+      await writer.query("BEGIN");
+      let pending: ReturnType<typeof runTaskDataRetention> | undefined;
+      try {
+        await writer.query("select id from tasks where id=$1 for no key update", [source.taskId]);
+        pending = runTaskDataRetention(cleaner.db, claim, now);
+        expect(await env.waitUntilBlocked(cleaner, { operation: pending })).toContain(writer.pid);
+        if (kind === "outgoing item") {
+          await writer.db.insert(resultItems).values(edgeValues(source, outside, "task"));
+        } else if (kind === "review") {
+          await writer.db.insert(resultReviews).values({
+            projectId: source.projectId,
+            taskId: outside.taskId,
+            resultId: outside.resultId,
+            attemptId: outside.attemptId,
+            owningGoalTaskId: source.taskId,
+            id: ulid(),
+            actorUserId: source.userId,
+            ingress: "browser",
+            decision: "accept",
+            state: "pending",
+            commandId: ulid(),
+            requestHash: "a".repeat(64),
+            actionRevision: 1,
+          });
+        } else {
+          await writer.db
             .update(tasks)
-            .set({ goalTaskId: goal.taskId, parentTaskId: goal.taskId })
-            .where(eq(tasks.id, late.taskId));
+            .set(
+              kind === "goal"
+                ? { goalTaskId: source.taskId }
+                : { replacementSourceAttemptId: source.attemptId },
+            )
+            .where(eq(tasks.id, outside.taskId));
         }
-      },
-    );
-    const { claim, outcome } = await runMember(goal);
-    expect(outcome).toEqual({ retryable: "retention_group_changed" });
-    expect(await seed.db.select().from(tasks)).toHaveLength(3);
-    const [owner] = await seed.db
-      .select({ token: tasks.taskDataRetentionClaimToken })
-      .from(tasks)
-      .where(eq(tasks.id, goal.taskId));
-    expect(owner?.token).toBe(claim.taskDataRetentionClaimToken);
-    expect(await seed.db.select().from(taskRetentionClaims)).toEqual([]);
-  });
+      } finally {
+        await writer.query("COMMIT");
+        await Promise.allSettled([pending]);
+      }
+      expect(await pending).toEqual({ retryable: "retention_group_changed" });
+      expect(await seed.db.$count(tasks)).toBe(2);
+    },
+  );
 
   it("keeps a replacement and its source together until the replacement deadline", async () => {
     const source = await accepted(await seedArchivedRetentionTask(seed.db));
@@ -1774,7 +1890,7 @@ describePostgres("task-owned retention concurrency", () => {
       .update(tasks)
       .set({ replacementSourceAttemptId: source.attemptId })
       .where(eq(tasks.id, replacement.taskId));
-    mockCleanup();
+
     expect((await runMember(source)).outcome).toEqual(shifted(DAY_MS));
     expect((await runMember(replacement, shifted(DAY_MS))).outcome).toBeNull();
     expect(await seed.db.select().from(tasks)).toEqual([]);
@@ -1795,7 +1911,7 @@ describePostgres("task-owned retention concurrency", () => {
       payload: "pin",
       refId: id,
     });
-    const cleanup = mockCleanup();
+    const cleanup = vi.spyOn(uploadDetach, "deleteTaskUploads");
     const first = await runMember(a);
     expect(first.outcome).toBeNull();
     expect(cleanup).not.toHaveBeenCalled();
@@ -1817,29 +1933,116 @@ describePostgres("task-owned retention concurrency", () => {
     expect(await seed.db.select({ id: tasks.id }).from(tasks)).toEqual([{ id: host.taskId }]);
   });
 
-  it.each(["task", "related_result"] as const)(
+  it.each(["source", "target agent"] as const)(
+    "captures an input that commits first through its %s",
+    async (edge) => {
+      const member = await seedArchivedRetentionTask(seed.db);
+      const recipient = await sibling(member, 2, 0, "running");
+      const source = edge === "source" ? member : await sibling(member, 3);
+      const claim = await dueLease(member);
+      const cleaner = await env.session("pending input cleaner");
+      const writer = await env.session("pending input writer");
+      const expireRetry = expireBusyRetryBudget();
+      const pause = pauseFinalPrefix();
+      const retaining = runTaskDataRetention(cleaner.db, claim, now);
+      const id = ulid();
+      try {
+        await waitForRetentionPause(pause, retaining);
+        await writer.db.insert(pendingAgentInputs).values({
+          id,
+          taskId: recipient.taskId,
+          targetAgentId: edge === "source" ? recipient.coordinator.id : member.coordinator.id,
+          sourceChildTaskId: source.taskId,
+          kind: "goal_child_notice",
+          payload: "input",
+          refId: id,
+        });
+      } finally {
+        pause.release.release();
+        await Promise.allSettled([retaining]);
+        expireRetry();
+      }
+      expect(await seed.db.$count(tasks, eq(tasks.id, member.taskId))).toBe(1);
+      expect(await seed.db.$count(pendingAgentInputs)).toBe(1);
+      if (edge === "source") await expect(retaining).resolves.toBeNull();
+      else {
+        expect(await retaining).toMatchObject({ error: { name: "LockContentionBusyError" } });
+        expect(await runTaskDataRetention(cleaner.db, claim, now)).toBeNull();
+        expect(await seed.db.$count(pendingAgentInputs)).toBe(0);
+        const [survivor] = await seed.db.select().from(tasks).where(eq(tasks.id, source.taskId));
+        expect(survivor?.taskDataRetentionDueAt).toEqual(now);
+      }
+    },
+  );
+
+  it.each(["source", "target agent"] as const)(
+    "fences a new input to the deleted %s, even with a different recipient",
+    async (edge) => {
+      const member = await seedArchivedRetentionTask(seed.db);
+      const recipient = await sibling(member, 2, 0, "running");
+      const source = edge === "source" ? member : await sibling(member, 3);
+      const claim = await dueLease(member);
+      const cleaner = await env.session("pending input cleaner");
+      const writer = await env.session("pending input writer");
+      const pause = pauseAfterGroupLock(1, "dependents");
+      const retaining = runTaskDataRetention(cleaner.db, claim, now);
+      let writing: PromiseLike<object> | undefined;
+      try {
+        await waitForRetentionPause(pause, retaining);
+        const id = ulid();
+        writing = writer.db
+          .insert(pendingAgentInputs)
+          .values({
+            id,
+            taskId: recipient.taskId,
+            targetAgentId: edge === "source" ? recipient.coordinator.id : member.coordinator.id,
+            sourceChildTaskId: source.taskId,
+            kind: "goal_child_notice",
+            payload: "input",
+            refId: id,
+          })
+          .execute();
+        expect(
+          await env.waitUntilBlocked(writer, { operation: Promise.resolve(writing) }),
+        ).toContain(cleaner.pid);
+      } finally {
+        pause.release.release();
+        await Promise.allSettled([retaining, writing]);
+      }
+      await expect(retaining).resolves.toBeNull();
+      await expect(writing).rejects.toMatchObject({ cause: { code: "23503" } });
+      expect(await seed.db.$count(tasks, eq(tasks.id, member.taskId))).toBe(0);
+      expect(await seed.db.$count(pendingAgentInputs)).toBe(0);
+    },
+  );
+
+  it.each(incomingItemKinds)(
     "rechecks a concurrent incoming %s edge after locking its referenced parent",
     async (kind) => {
       const a = await accepted(await seedArchivedRetentionTask(seed.db));
       const outside = await accepted(await sibling(a, 2, 29));
       const holder = await env.session("edge writer"),
         cleaner = await env.session("edge retention");
-      const cleanup = mockCleanup();
+      const edge = await incomingItemEdge(outside, a, kind);
+      const cleanup = vi.spyOn(uploadDetach, "deleteTaskUploads");
       await armForTest(seed.db, taskDataRetentionColumns, a.taskId);
       const claim = await claimRetention(seed.db, taskDataRetentionColumns, a.taskId);
       await holder.query("BEGIN");
       await holder.query(
-        kind === "task"
-          ? "SELECT id FROM tasks WHERE id=$1 FOR KEY SHARE"
-          : "SELECT id FROM task_results WHERE id=$1 FOR KEY SHARE",
-        [kind === "task" ? a.taskId : a.resultId],
+        kind === "related_result"
+          ? "SELECT id FROM task_results WHERE id=$1 FOR KEY SHARE"
+          : "SELECT id FROM tasks WHERE id=$1 FOR KEY SHARE",
+        [kind === "related_result" ? a.resultId : a.taskId],
       );
+      const pause = pauseFinalPrefix();
       const pending = runTaskDataRetention(cleaner.db, claim, now);
       try {
-        expect(await env.waitUntilBlocked(cleaner)).toContain(holder.pid);
-        await holder.db.insert(resultItems).values(edgeValues(outside, a, kind));
+        await waitForRetentionPause(pause, pending);
+        await holder.db.insert(resultItems).values(edge);
       } finally {
         await holder.query("COMMIT");
+        pause.release.release();
+        await Promise.allSettled([pending]);
       }
       expect(await pending).toEqual({ retryable: "retention_group_changed" });
       expect(cleanup).not.toHaveBeenCalled();
@@ -1848,58 +2051,73 @@ describePostgres("task-owned retention concurrency", () => {
     },
   );
 
-  it("blocks sibling reopen and a competing group runner while the initiating lease owns cleanup", async () => {
-    const a = await accepted(await seedArchivedRetentionTask(seed.db)),
-      b = await accepted(await sibling(a, 2));
-    await seed.db.insert(resultItems).values(edgeValues(a, b, "task"));
-    const entered = barrier(),
-      release = barrier();
-    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
-      async (_db, _id, beforeCleanup) => {
-        await beforeCleanup?.();
-        entered.release();
-        await release.wait;
-      },
-    );
-    await armForTest(seed.db, taskDataRetentionColumns, a.taskId);
-    const claim = await claimRetention(seed.db, taskDataRetentionColumns, a.taskId);
-    const cleaner = await env.session("group owner"),
-      competitor = await env.session("group competitor");
-    const pending = runTaskDataRetention(cleaner.db, claim, now);
-    try {
-      await entered.wait;
-      const claims = await seed.db.select().from(taskRetentionClaims);
-      expect(claims).toHaveLength(2);
-      expect(
-        claims.every(
-          (c) => c.leaseOwnerTaskId === a.taskId && c.token === claim.taskDataRetentionClaimToken,
-        ),
-      ).toBe(true);
-      const state = await loadRetentionState(seed.db, b.taskId);
-      await expect(
-        runGuardedReopenCommand(competitor.db, {
-          taskId: b.taskId,
-          terminalEventId: must(state.lastLifecycleEventId, "event"),
-          commandId: ulid(),
-          ingress: "browser",
-          actionOwner: { ownerKind: "task", ownerId: null },
-          proposal: { type: "success_followup", toPhase: "execute" },
-          followupOwner: { agentId: b.coordinator.id, executionGeneration: 0, branchName: "main" },
-        }),
-      ).rejects.toThrow("task retention cleanup is in progress");
-      await armForTest(seed.db, taskDataRetentionColumns, b.taskId);
-      const rival = await claimRetention(seed.db, taskDataRetentionColumns, b.taskId);
-      expect(await runTaskDataRetention(competitor.db, rival, now)).toEqual({
-        retryable: "retention_authority_changed",
-      });
-      expect(await seed.db.select().from(taskRetentionClaims)).toEqual(claims);
-    } finally {
-      release.release();
-      await pending;
-    }
-    expect(await pending).toBeNull();
-    expect(await seed.db.select().from(tasks)).toEqual([]);
-  });
+  it.each([...incomingItemKinds, "outgoing item", "goal", "replacement", "review"] as const)(
+    "prevents a %s edge when deletion owns the FK reference first",
+    async (kind) => {
+      const a = await accepted(
+        kind === "goal" || kind === "review"
+          ? await archivedGoal()
+          : await seedArchivedRetentionTask(seed.db),
+      );
+      const outside = await accepted(await sibling(a, 2, 0, "running"));
+      const item =
+        kind === "goal" || kind === "replacement" || kind === "review"
+          ? null
+          : kind === "outgoing item"
+            ? edgeValues(a, outside, "task")
+            : await incomingItemEdge(outside, a, kind);
+      const lease = await dueLease(a);
+      const cleaner = await env.session("edge cleaner");
+      const writer = await env.session("edge writer");
+      const pause = pauseAfterGroupLock(1, "dependents");
+      const retaining = runTaskDataRetention(cleaner.db, lease, now);
+      let writing: PromiseLike<object> | undefined;
+      try {
+        await waitForRetentionPause(pause, retaining);
+        if (kind === "goal" || kind === "replacement")
+          writing = writer.db
+            .update(tasks)
+            .set(
+              kind === "goal"
+                ? { goalTaskId: a.taskId }
+                : { replacementSourceAttemptId: a.attemptId },
+            )
+            .where(eq(tasks.id, outside.taskId))
+            .execute();
+        else if (kind === "review")
+          writing = writer.db
+            .insert(resultReviews)
+            .values({
+              projectId: a.projectId,
+              taskId: outside.taskId,
+              resultId: outside.resultId,
+              attemptId: outside.attemptId,
+              owningGoalTaskId: a.taskId,
+              id: ulid(),
+              actorUserId: a.userId,
+              ingress: "browser",
+              decision: "accept",
+              state: "pending",
+              commandId: ulid(),
+              requestHash: "a".repeat(64),
+              actionRevision: 1,
+            })
+            .execute();
+        else
+          writing = writer.db.insert(resultItems).values(must(item, "Result item edge")).execute();
+        expect(
+          await env.waitUntilBlocked(writer, { operation: Promise.resolve(writing) }),
+        ).toContain(cleaner.pid);
+      } finally {
+        pause.release.release();
+        await Promise.allSettled([retaining, writing]);
+      }
+      await expect(retaining).resolves.toBeNull();
+      await expect(writing).rejects.toMatchObject({ cause: { code: "23503" } });
+      expect(await seed.db.$count(tasks, eq(tasks.id, a.taskId))).toBe(0);
+      expect(await seed.db.$count(tasks, eq(tasks.id, outside.taskId))).toBe(1);
+    },
+  );
 
   type BlockerKind = "unresolved-receipt" | "reconcile-effect" | "pending-merge" | "leased-outbox";
   const blockerKinds: BlockerKind[] = [
@@ -1994,6 +2212,12 @@ describePostgres("task-owned retention concurrency", () => {
     return id;
   }
   /** Raw SQL turning a settled blocker live, for a writer session holding the task lock. */
+  async function acceptedGoalGroup() {
+    const goal = await accepted(await archivedGoal());
+    const child = await accepted(await goalChild(goal, 2));
+    return { goal, child };
+  }
+
   function blockSql(kind: BlockerKind): string {
     switch (kind) {
       case "unresolved-receipt":
@@ -2006,353 +2230,259 @@ describePostgres("task-owned retention concurrency", () => {
         return "UPDATE integration_outbox SET status = 'sending' WHERE id = $1";
     }
   }
-  async function seedCleanupWitness(tx: Tx, ownerId: string, token: string, taskIds: string[]) {
-    await tx
-      .insert(taskRetentionClaims)
-      .values(taskIds.map((taskId) => ({ taskId, leaseOwnerTaskId: ownerId, token })));
-    expect(
-      await insertTaskRetentionCleanupWitness(tx, {
-        ownerId,
-        token,
-        expiresAt: shifted(DAY_MS),
-      }),
-    ).toBe(true);
-  }
-
-  it("enrollment witness sees a writer that starts before claims exist, without locking unrelated project tasks", async () => {
-    const owner = await accepted(await seedArchivedRetentionTask(seed.db));
-    const member = await accepted(await sibling(owner, 2));
-    const unrelated = await accepted(await sibling(owner, 3));
-    const memberReceipt = await insertBlocker("unresolved-receipt", member, true);
-    const unrelatedOutbox = await insertBlocker("leased-outbox", unrelated);
-    const enroll = await env.session("witness enrollment");
-    const writer = await env.session("witness member writer");
-    const sender = await env.session("unrelated confirmed send");
-    await sender.query("SET statement_timeout = '4s'");
-    const guarded = barrier(),
-      resume = barrier();
-    const scope = { projectIds: [owner.projectId], taskIds: [owner.taskId, member.taskId] };
-    const pendingEnrollment = enroll.db.transaction(async (tx) => {
-      expect(await acquireTaskRetentionEnrollmentGuards(tx, scope)).toBe(true);
-      guarded.release();
-      await resume.wait;
-      await seedCleanupWitness(tx, owner.taskId, "first", scope.taskIds);
-    });
-    try {
-      await Promise.race([guarded.wait, pendingEnrollment]);
-      const mutation = writer.query(blockSql("unresolved-receipt"), [memberReceipt]);
-      const settled = Promise.allSettled([mutation]);
-      try {
-        await expectRowLockWait(
-          env,
-          writer,
-          enroll,
-          {
-            table: "task_retention_guards",
-            key: "owner_id",
-            ids: [member.taskId],
-          },
-          { operation: mutation },
-        );
-        await sender.query(
-          "UPDATE integration_outbox SET status = 'sent', provider_dispatch_lease_until = NULL WHERE id = $1",
-          [unrelatedOutbox],
-        );
-        expect(
-          (
-            await seed.db
-              .select({ status: integrationOutbox.status })
-              .from(integrationOutbox)
-              .where(eq(integrationOutbox.id, unrelatedOutbox))
-          )[0]?.status,
-        ).toBe("sent");
-        expect(await seed.db.select().from(taskRetentionCleanupWitnesses)).toEqual([]);
-      } finally {
-        resume.release();
-        await settled;
-      }
-      await mutation;
-    } finally {
-      resume.release();
-      await pendingEnrollment;
-    }
-    expect(await seed.db.select().from(taskRetentionCleanupWitnesses)).toMatchObject([
-      { ownerId: owner.taskId, token: "first", dirty: true },
-    ]);
-  });
-
-  it("enrollment witness fails NOWAIT against an existing member writer and fails closed on a missing guard", async () => {
-    const owner = await accepted(await seedArchivedRetentionTask(seed.db));
-    const member = await accepted(await sibling(owner, 2));
-    const blocker = await insertBlocker("reconcile-effect", member, true);
-    const writer = await env.session("witness dependency writer");
-    const enroll = await env.session("witness enroll contender");
-    const scope = { taskIds: [owner.taskId, member.taskId], projectIds: [owner.projectId] };
-    await writer.query("BEGIN");
-    try {
-      await writer.query(blockSql("reconcile-effect"), [blocker]);
-      await expect(
-        enroll.db.transaction((tx) => acquireTaskRetentionEnrollmentGuards(tx, scope)),
-      ).rejects.toSatisfy((error: Error) => describeDbError(error)?.code === "55P03");
-    } finally {
-      await writer.query("COMMIT");
-    }
-    await enroll.db.transaction(async (tx) => {
-      expect(await acquireTaskRetentionEnrollmentGuards(tx, scope)).toBe(true);
-      const [effect] = await tx
-        .select({ state: taskEffects.state })
-        .from(taskEffects)
-        .where(eq(taskEffects.id, blocker));
-      expect(effect?.state).toBe("pending");
-    });
-    await seed.db
-      .delete(taskRetentionGuards)
-      .where(
-        and(eq(taskRetentionGuards.kind, "task"), eq(taskRetentionGuards.ownerId, member.taskId)),
-      );
-    expect(
-      await enroll.db.transaction((tx) => acquireTaskRetentionEnrollmentGuards(tx, scope)),
-    ).toBe(false);
-  });
-
-  it.each(["claim", "policy", "legacy edge", "attachment", "teardown"] as const)(
-    "enrollment witness invalidates the exact group token on %s and cannot reset it",
-    async (change) => {
-      const owner = await accepted(await seedArchivedRetentionTask(seed.db));
-      const member = await accepted(await sibling(owner, 2));
-      await seed.db.transaction(async (tx) => {
-        expect(
-          await acquireTaskRetentionEnrollmentGuards(tx, {
-            projectIds: [owner.projectId],
-            taskIds: [owner.taskId, member.taskId],
-          }),
-        ).toBe(true);
-        await seedCleanupWitness(tx, owner.taskId, "prior", [owner.taskId, member.taskId]);
-      });
-      // Lease renewal and non-eligibility bookkeeping never touch the witness.
-      await seed.query(
-        "UPDATE tasks SET task_data_retention_claim_until = clock_timestamp() WHERE id = $1",
-        [member.taskId],
-      );
-      expect((await seed.db.select().from(taskRetentionCleanupWitnesses))[0]?.dirty).toBe(false);
-      if (change === "claim") {
-        await seed.db
-          .update(taskRetentionClaims)
-          .set({ token: "replacement" })
-          .where(eq(taskRetentionClaims.taskId, member.taskId));
-      } else if (change === "policy") {
-        await seed.db
-          .update(projects)
-          .set({ taskDataRetentionDays: null })
-          .where(eq(projects.id, member.projectId));
-      } else if (change === "legacy edge") {
-        await seed.db.insert(resultItems).values(edgeValues(member, owner, "related_result"));
-      } else if (change === "attachment") {
-        const outside = await sibling(owner, 3);
-        await seed.db.insert(taskAttachments).values({
-          id: ulid(),
-          accountId: owner.accountId,
-          kind: "task",
-          independent: true,
-          taskId: outside.taskId,
-          taskProjectId: outside.projectId,
-          retentionSourceTaskId: member.taskId,
-          sourceProjectId: member.projectId,
-        });
-      } else {
-        await seed.db
-          .update(projects)
-          .set({ canvasDeletionStartedAt: now })
-          .where(eq(projects.id, member.projectId));
-      }
-
-      await seed.db.transaction(async (tx) => {
-        expect((await tx.select().from(taskRetentionCleanupWitnesses))[0]?.dirty).toBe(true);
-        expect(
-          await insertTaskRetentionCleanupWitness(tx, {
-            ownerId: owner.taskId,
-            token: "prior",
-            expiresAt: shifted(2 * DAY_MS),
-          }),
-        ).toBe(false);
-        expect((await tx.select().from(taskRetentionCleanupWitnesses))[0]?.dirty).toBe(true);
-        await tx.delete(taskRetentionClaims).where(eq(taskRetentionClaims.token, "prior"));
-        await removeTaskRetentionCleanupWitness(tx, { ownerId: owner.taskId, token: "prior" });
-      });
-      expect(await seed.db.select().from(taskRetentionCleanupWitnesses)).toEqual([]);
-    },
-  );
-
-  it("enrollment witness reaps expired proofs and guards whose owners are gone", async () => {
-    const owner = await seedArchivedRetentionTask(seed.db);
-    const member = await sibling(owner, 2);
-    await seed.db.transaction(async (tx) => {
-      expect(
-        await acquireTaskRetentionEnrollmentGuards(tx, {
-          projectIds: [owner.projectId],
-          taskIds: [owner.taskId, member.taskId],
-        }),
-      ).toBe(true);
-      await seedCleanupWitness(tx, owner.taskId, "prior", [owner.taskId, member.taskId]);
-    });
-    await seed.db.delete(tasks).where(eq(tasks.id, member.taskId));
-    expect(await seed.db.select().from(taskRetentionRetiredGuards)).toEqual([
-      { kind: "task", ownerId: member.taskId },
-    ]);
-    expect(await seed.db.select().from(taskRetentionGuards)).toHaveLength(3);
-    const holder = await env.session("retired guard holder");
-    await holder.query("BEGIN");
-    try {
-      await holder.query(
-        "SELECT owner_id FROM task_retention_guards WHERE kind = 'task' AND owner_id = $1 FOR UPDATE",
-        [member.taskId],
-      );
-      await seed.db.transaction((tx) =>
-        reapTaskRetentionProofRows(tx, { at: shifted(2 * DAY_MS), limit: 1 }),
-      );
-      expect(await seed.db.select().from(taskRetentionCleanupWitnesses)).toEqual([]);
-      expect(await seed.db.select().from(taskRetentionRetiredGuards)).toHaveLength(1);
-    } finally {
-      await holder.query("ROLLBACK");
-    }
-    await seed.db.transaction((tx) =>
-      reapTaskRetentionProofRows(tx, { at: shifted(2 * DAY_MS), limit: 1 }),
-    );
-    expect(await seed.db.select().from(taskRetentionRetiredGuards)).toEqual([]);
-    expect(await seed.db.select().from(taskRetentionGuards)).toHaveLength(2);
-  });
-
-  it("reaps proof rows on the periodic maintenance pass even with no due tasks", async () => {
-    const retired = await scaffoldTask(seed.db, { withWorker: false });
-    await seed.db.delete(tasks).where(eq(tasks.id, retired.taskId));
-    await seed.db.insert(taskRetentionCleanupWitnesses).values({
-      ownerId: retired.taskId,
-      token: "expired",
-      expiresAt: new Date(0),
-    });
-    const unregister = registerSchedulerDueWorkJobs(seed.db, { includeRetention: true });
-    try {
-      await runDueWorkJobBatch(seed.db, "released-document-cleanup");
-      expect(await seed.db.select().from(taskRetentionCleanupWitnesses)).toEqual([]);
-      expect(await seed.db.select().from(taskRetentionRetiredGuards)).toEqual([]);
-      expect(await seed.db.select().from(taskRetentionGuards)).toEqual([
-        { kind: "project", ownerId: retired.projectId },
-      ]);
-    } finally {
-      unregister();
-    }
-  });
-
-  async function acceptedGoalGroup() {
-    const goal = await accepted(await archivedGoal());
-    const child = await accepted(await goalChild(goal, 2));
-    return { goal, child };
-  }
-  /** Cleanup mock with two fenced steps per member and a hook after the first step. */
-  function steppedCleanup(between: () => Promise<void>, purge?: () => void) {
-    let steps = 0,
-      fired = false;
-    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
-      async (_db, _id, beforeCleanup) => {
-        await beforeCleanup?.();
-        steps += 1;
-        if (!fired) {
-          fired = true;
-          await between();
-        }
-        await beforeCleanup?.();
-        purge?.();
-        steps += 1;
-      },
-    );
-    return () => steps;
-  }
-
   it.each(blockerKinds)("keeps a goal group while a non-owner member has %s", async (kind) => {
     const { goal, child } = await acceptedGoalGroup();
     await insertBlocker(kind, child);
-    const cleanup = mockCleanup();
+    const cleanup = vi.spyOn(uploadDetach, "deleteTaskUploads");
     expect((await runMember(goal)).outcome).toEqual({ retryable: blockerCode(kind) });
     expect(cleanup).not.toHaveBeenCalled();
     expect(await seed.db.select().from(tasks)).toHaveLength(2);
-    expect(await seed.db.select().from(taskRetentionClaims)).toEqual([]);
   });
 
   it("keeps a Result-linked task whose attempt names an open task", async () => {
     const a = await accepted(await seedArchivedRetentionTask(seed.db)),
       b = await accepted(await sibling(a, 2, 30, "running"));
     await seed.db.insert(resultItems).values(edgeValues(a, b, "task"));
-    const cleanup = mockCleanup();
+    const cleanup = vi.spyOn(uploadDetach, "deleteTaskUploads");
     expect((await runMember(a)).outcome).toBeNull();
     expect(cleanup).not.toHaveBeenCalled();
     expect(await seed.db.select().from(tasks)).toHaveLength(2);
   });
 
   it.each(blockerKinds)(
-    "refuses final deletion when %s commits under a member lock after cleanup",
+    "rechecks a newly activated %s after the task writer commits",
     async (kind) => {
       const { goal, child } = await acceptedGoalGroup();
       const blockerId = await insertBlocker(kind, child, true);
-      const cleaner = await env.session("final blocker cleaner"),
-        writer = await env.session("final blocker writer");
-      const cleaned = barrier(),
-        proceed = barrier();
-      let calls = 0;
-      vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
-        async (_db, _id, beforeCleanup) => {
-          await beforeCleanup?.();
-          calls += 1;
-          if (calls === 2) {
-            cleaned.release();
-            await proceed.wait;
-          }
-        },
-      );
-      await armForTest(seed.db, taskDataRetentionColumns, goal.taskId);
-      const claim = await claimRetention(seed.db, taskDataRetentionColumns, goal.taskId);
-      const pending = runTaskDataRetention(cleaner.db, claim, now);
-      await cleaned.wait;
+      const cleaner = await env.session("blocker cleaner");
+      const writer = await env.session("blocker writer");
+      const claim = await dueLease(goal);
       await writer.query("BEGIN");
-      await writer.query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE", [child.taskId]);
-      await writer.query(blockSql(kind), [blockerId]);
+      let retaining: ReturnType<typeof runTaskDataRetention> | undefined;
       try {
-        proceed.release();
-        expect(await env.waitUntilBlocked(cleaner)).toContain(writer.pid);
+        await writer.query("SELECT id FROM tasks WHERE id = $1 FOR NO KEY UPDATE", [child.taskId]);
+        retaining = runTaskDataRetention(cleaner.db, claim, now);
+        expect(await env.waitUntilBlocked(cleaner, { operation: retaining })).toContain(writer.pid);
+        await writer.query(blockSql(kind), [blockerId]);
       } finally {
-        proceed.release();
         await writer.query("COMMIT");
-        await pending.catch(() => null);
+        await Promise.allSettled([retaining]);
       }
-      expect(await pending).toEqual({ retryable: blockerCode(kind) });
-      expect(await seed.db.select().from(tasks)).toHaveLength(2);
-      expect(await seed.db.select().from(taskRetentionClaims)).toEqual([]);
+      expect(await retaining).toEqual({ retryable: blockerCode(kind) });
+      expect(await seed.db.$count(tasks)).toBe(2);
     },
   );
 
-  it("stops the next cleanup step when a blocker commits between steps", async () => {
+  it.each(blockerKinds)("holds even an inactive %s while deleting the component", async (kind) => {
     const { goal, child } = await acceptedGoalGroup();
-    const steps = steppedCleanup(async () => {
-      await insertBlocker("pending-merge", child);
-    });
-    expect((await runMember(goal)).outcome).toEqual({ retryable: "provider_receipt_work_pending" });
-    expect(steps()).toBe(1);
-    expect(await seed.db.select().from(tasks)).toHaveLength(2);
-    expect(await seed.db.select().from(taskRetentionClaims)).toEqual([]);
+    const blockerId = await insertBlocker(kind, child, true);
+    const cleaner = await env.session("blocker cleaner");
+    const writer = await env.session("blocker writer");
+    const claim = await dueLease(goal);
+    const pause = pauseAfterGroupLock(1, "dependents");
+    const retaining = runTaskDataRetention(cleaner.db, claim, now);
+    let writing: ReturnType<typeof writer.query> | undefined;
+    try {
+      await waitForRetentionPause(pause, retaining);
+      writing = writer.query(blockSql(kind) + " RETURNING id", [blockerId]);
+      expect(await env.waitUntilBlocked(writer, { operation: writing })).toContain(cleaner.pid);
+    } finally {
+      pause.release.release();
+      await Promise.allSettled([retaining, writing]);
+    }
+    await expect(retaining).resolves.toBeNull();
+    await expect(writing).resolves.toEqual([]);
+    expect(await seed.db.$count(tasks)).toBe(0);
   });
 
-  it("stops the next upload cleanup when a push deadline leaves a clean witness", async () => {
+  const mutableBlockers = [
+    "memory stage",
+    "input materialization",
+    "mailbox obligation",
+    "forge evidence",
+    "push dispatch",
+    "action receipt",
+  ] as const;
+  type MutableBlocker = (typeof mutableBlockers)[number];
+
+  async function seedInactiveBlocker(kind: MutableBlocker, task: ScaffoldResult) {
+    const id = ulid();
+    const pin = { retryable: "provider_receipt_work_pending" };
+    switch (kind) {
+      case "memory stage": {
+        const kindId = ulid();
+        await seed.db.insert(memoryKinds).values({
+          id: kindId,
+          projectId: task.projectId,
+          name: "entity",
+          description: "Entities",
+        });
+        await seed.db.insert(memoryStages).values({
+          id,
+          projectId: task.projectId,
+          ownerTaskId: task.taskId,
+          kindId,
+          cycle: 1,
+          seq: 1,
+          op: "create",
+          baseKind: "none",
+          description: "proposed knowledge",
+          content: "proposal",
+          status: "discarded",
+        });
+        return {
+          update: "UPDATE memory_stages SET status='pending' WHERE id=$1",
+          params: [id],
+          outcome: null,
+        };
+      }
+      case "input materialization":
+        await seed.db.insert(pendingAgentInputs).values({
+          id,
+          taskId: task.taskId,
+          targetAgentId: task.coordinator.id,
+          kind: "user_chat",
+          payload: "chat",
+        });
+        return {
+          update: "UPDATE pending_agent_inputs SET materialization='{}' WHERE id=$1",
+          params: [id],
+          outcome: null,
+        };
+      case "mailbox obligation": {
+        const mailboxId = crypto.randomUUID();
+        await seed.query(
+          "INSERT INTO task_input_mailbox (id,task_id,delivery_id,payload,sender) VALUES ($1,$2,gen_random_uuid(),'mail','{}')",
+          [mailboxId, task.taskId],
+        );
+        return {
+          update: `UPDATE task_input_mailbox SET presentation='{"obligation":{}}' WHERE id=$1`,
+          params: [mailboxId],
+          outcome: pin,
+        };
+      }
+      case "forge evidence": {
+        const forgeId = crypto.randomUUID();
+        await seed.db.insert(forgeSelfOperations).values({
+          id: forgeId,
+          accountId: task.accountId,
+          taskId: task.taskId,
+          ownerKey: "inactive",
+          kind: "pr_open",
+          provider: "github",
+          host: "github.com",
+          repoId: "7",
+          target: "test",
+        });
+        return {
+          update: "UPDATE forge_self_operations SET owner_key=$2 WHERE id=$1",
+          params: [forgeId, PINNED_PR_PREFIX + "open:" + id],
+          outcome: pin,
+        };
+      }
+      case "push dispatch":
+        await seed.query(
+          `INSERT INTO git_push_requests
+             (id,task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,
+              default_branch,branch,origin,timeout_seconds,deadline_at,completed_at,state,send_attempts)
+           VALUES ($1,$2,$3,'runtime',$4,'git@github.com:org/repo','github',
+                   'main','work','ssh',60,now(),now(),'failed',1)`,
+          [id, task.taskId, task.projectId, task.coordinator.id],
+        );
+        return {
+          update: "UPDATE git_push_requests SET failure_cause='runtime_no_report' WHERE id=$1",
+          params: [id],
+          outcome: pin,
+        };
+      case "action receipt": {
+        const slack = await seedSlackIntegration(seed.db, task);
+        await seed.db.insert(integrationActionReceipts).values({
+          id,
+          accountId: task.accountId,
+          projectId: task.projectId,
+          accountIntegrationId: slack.integration.id,
+          projectIntegrationId: slack.binding.id,
+          authorizingUserId: task.userId,
+          providerOperation: "fixture",
+          target: "external",
+          targetKind: "external",
+          preparedPayloadHash: "a".repeat(64),
+          idempotencyKey: id,
+          state: "ambiguous",
+        });
+        return {
+          update:
+            "UPDATE integration_action_receipts SET task_id=$2,acting_task_project_id=$3 WHERE id=$1",
+          params: [id, task.taskId, task.projectId],
+          outcome: null,
+        };
+      }
+    }
+  }
+
+  it.each(mutableBlockers)(
+    "observes an active %s committed before member locking",
+    async (kind) => {
+      const task = await seedArchivedRetentionTask(seed.db);
+      const evidence = await seedInactiveBlocker(kind, task);
+      const lease = await dueLease(task);
+      const cleaner = await env.session("retention cleaner");
+      const writer = await env.session("pin writer");
+      const pause = pauseFinalPrefix();
+      const retaining = runTaskDataRetention(cleaner.db, lease, now);
+      try {
+        await waitForRetentionPause(pause, retaining);
+        await writer.query(evidence.update, evidence.params);
+      } finally {
+        pause.release.release();
+        await Promise.allSettled([retaining]);
+      }
+      expect(await retaining).toEqual(evidence.outcome);
+      expect(await seed.db.$count(tasks, eq(tasks.id, task.taskId))).toBe(1);
+    },
+  );
+
+  it.each(mutableBlockers)("fences an inactive %s while deleting the member", async (kind) => {
+    const task = await seedArchivedRetentionTask(seed.db);
+    const evidence = await seedInactiveBlocker(kind, task);
+    const lease = await dueLease(task);
+    const cleaner = await env.session("retention cleaner");
+    const writer = await env.session("pin writer");
+    const pause = pauseAfterGroupLock(1, "dependents");
+    const retaining = runTaskDataRetention(cleaner.db, lease, now);
+    let writing: ReturnType<typeof writer.query> | undefined;
+    try {
+      await waitForRetentionPause(pause, retaining);
+      writing = writer.query(evidence.update + " RETURNING id", evidence.params);
+      expect(await env.waitUntilBlocked(writer, { operation: writing })).toContain(cleaner.pid);
+    } finally {
+      pause.release.release();
+      await Promise.allSettled([retaining, writing]);
+    }
+    await expect(retaining).resolves.toBeNull();
+    if (kind === "action receipt") await expect(writing).rejects.toMatchObject({ code: "23503" });
+    else await expect(writing).resolves.toEqual([]);
+    expect(await seed.db.$count(tasks)).toBe(0);
+  });
+
+  it("reads a deadline-set unresolved push on a fresh snapshot", async () => {
     const { goal, child } = await acceptedGoalGroup();
-    const writer = await env.session("push deadline between cleanup steps");
-    const purge = vi.fn();
-    const steps = steppedCleanup(async () => {
-      await writer.query(
-        `insert into git_push_requests
-           (id,task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,
-            default_branch,branch,origin,timeout_seconds,deadline_at,state,send_attempts)
-         values ('deadline',$1,$2,'runtime',$3,'git@github.com:org/repo','github',
-                 'main','work','ssh',60,$4,'running',1)`,
-        [child.taskId, child.projectId, child.coordinator.id, shifted(-DAY_MS)],
-      );
+    const writer = await env.session("push deadline writer");
+    const cleaner = await env.session("push retention cleaner");
+    const lease = await dueLease(goal);
+    await writer.query(
+      `insert into git_push_requests
+         (id,task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,
+          default_branch,branch,origin,timeout_seconds,deadline_at,state,send_attempts)
+       values ('deadline',$1,$2,'runtime',$3,'git@github.com:org/repo','github',
+               'main','work','ssh',60,$4,'running',1)`,
+      [child.taskId, child.projectId, child.coordinator.id, shifted(-DAY_MS)],
+    );
+    const pause = pauseFinalPrefix();
+    const retaining = runTaskDataRetention(cleaner.db, lease, now);
+    const uploads = vi.spyOn(uploadDetach, "deleteTaskUploads");
+    try {
+      await waitForRetentionPause(pause, retaining);
       const [claim] = await claimGitPushDeadlines(writer.db, { limit: 1, now });
       await runClaimedGitPushDeadline(writer.db, must(claim, "push deadline claim"));
       expect(
@@ -2361,239 +2491,16 @@ describePostgres("task-owned retention concurrency", () => {
           .from(gitPushRequests)
           .where(eq(gitPushRequests.id, "deadline")),
       ).toEqual([{ failure: "runtime_no_report" }]);
-      expect(
-        await writer.db
-          .select({ dirty: taskRetentionCleanupWitnesses.dirty })
-          .from(taskRetentionCleanupWitnesses),
-      ).toEqual([{ dirty: false }]);
-    }, purge);
-    expect((await runMember(goal)).outcome).toEqual({ retryable: "provider_receipt_work_pending" });
-    expect(steps()).toBe(1);
-    expect(purge).not.toHaveBeenCalled();
-    expect(await seed.db.select().from(tasks)).toHaveLength(2);
-    expect(await seed.db.select().from(taskRetentionClaims)).toEqual([]);
-  });
-
-  it("falls back to the waiting inspection when a non-owner member is locked by a receipt repair", async () => {
-    const { goal, child } = await acceptedGoalGroup();
-    const receiptId = await settledReceipt(child);
-    const cleaner = await env.session("member-contention cleaner"),
-      repair = await env.session("member receipt repair");
-    const locked = barrier();
-    const steps = steppedCleanup(async () => {
-      await repair.query("BEGIN");
-      await repair.query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE", [child.taskId]);
-      await repair.query("UPDATE provider_event_receipts SET repair_due_at = $2 WHERE id = $1", [
-        receiptId,
-        now,
-      ]);
-      locked.release();
-    });
-    await armForTest(seed.db, taskDataRetentionColumns, goal.taskId);
-    const claim = await claimRetention(seed.db, taskDataRetentionColumns, goal.taskId);
-    const pending = runTaskDataRetention(cleaner.db, claim, now);
-    try {
-      await locked.wait;
-      expect(await env.waitUntilBlocked(cleaner)).toContain(repair.pid);
     } finally {
-      await repair.query("COMMIT");
-      await pending.catch(() => null);
+      pause.release.release();
+      await Promise.allSettled([retaining]);
     }
-    expect(await pending).toEqual({ retryable: "provider_receipt_work_pending" });
-    expect(steps()).toBe(1);
-    expect(await seed.db.select().from(tasks)).toHaveLength(2);
-    expect(await seed.db.select().from(taskRetentionClaims)).toEqual([]);
+    expect(await retaining).toEqual({ retryable: "provider_receipt_work_pending" });
+    expect(uploads).not.toHaveBeenCalled();
+    expect(await seed.db.$count(tasks)).toBe(2);
   });
 
-  it.each(["task", "related_result"] as const)(
-    "falls back to the waiting inspection while an incoming %s reference is in flight",
-    async (kind) => {
-      const a = await accepted(await seedArchivedRetentionTask(seed.db));
-      const outside = await accepted(await sibling(a, 2, 29));
-      const cleaner = await env.session("incoming-reference cleaner"),
-        writer = await env.session("incoming-reference writer");
-      const inFlight = barrier();
-      let fileCleanups = 0;
-      vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
-        async (_db, _id, beforeCleanup) => {
-          await beforeCleanup?.();
-          await writer.query("BEGIN");
-          // The FK lock an item insert takes on its referenced task or Result.
-          await writer.query(
-            kind === "task"
-              ? "SELECT id FROM tasks WHERE id = $1 FOR KEY SHARE"
-              : "SELECT id FROM task_results WHERE id = $1 FOR KEY SHARE",
-            [kind === "task" ? a.taskId : a.resultId],
-          );
-          await writer.db.insert(resultItems).values(edgeValues(outside, a, kind));
-          inFlight.release();
-          await beforeCleanup?.();
-          fileCleanups += 1;
-        },
-      );
-      await armForTest(seed.db, taskDataRetentionColumns, a.taskId);
-      const claim = await claimRetention(seed.db, taskDataRetentionColumns, a.taskId);
-      const pending = runTaskDataRetention(cleaner.db, claim, now);
-      try {
-        await inFlight.wait;
-        expect(await env.waitUntilBlocked(cleaner)).toContain(writer.pid);
-      } finally {
-        await writer.query("COMMIT");
-        await pending.catch(() => null);
-      }
-      expect(await pending).toEqual({ retryable: "retention_group_changed" });
-      expect(fileCleanups).toBe(0);
-      expect(await seed.db.select().from(tasks)).toHaveLength(2);
-      expect(await seed.db.select().from(taskRetentionClaims)).toEqual([]);
-    },
-  );
-
-  it("stops the next cleanup step when the owner token is lost between steps", async () => {
-    const { goal } = await acceptedGoalGroup();
-    const steps = steppedCleanup(async () => {
-      await seed.db
-        .update(tasks)
-        .set({ taskDataRetentionClaimToken: "replaced-owner" })
-        .where(eq(tasks.id, goal.taskId));
-    });
-    expect((await runMember(goal)).outcome).toBeNull();
-    expect(steps()).toBe(1);
-    expect(await seed.db.select().from(tasks)).toHaveLength(2);
-  });
-
-  it("stops the next cleanup step when the policy is disabled between steps", async () => {
-    const { goal } = await acceptedGoalGroup();
-    const steps = steppedCleanup(async () => {
-      await seed.db
-        .update(projects)
-        .set({ taskDataRetentionDays: null })
-        .where(eq(projects.id, goal.projectId));
-    });
-    expect((await runMember(goal)).outcome).toBeNull();
-    expect(steps()).toBe(1);
-    expect(await seed.db.select().from(tasks)).toHaveLength(2);
-    expect(await seed.db.select().from(taskRetentionClaims)).toEqual([]);
-  });
-
-  it("refuses the next gate on the initiating member after a different member loses its claim", async () => {
-    const { goal, child } = await acceptedGoalGroup();
-    const steps = steppedCleanup(async () => {
-      await seed.db
-        .update(taskRetentionClaims)
-        .set({ token: "member-replacement" })
-        .where(eq(taskRetentionClaims.taskId, child.taskId));
-    });
-    expect((await runMember(goal)).outcome).toEqual({ retryable: "retention_authority_changed" });
-    expect(steps()).toBe(1);
-    expect(await seed.db.select().from(tasks)).toHaveLength(2);
-    expect(await seed.db.select().from(taskRetentionClaims)).toMatchObject([
-      { taskId: child.taskId, token: "member-replacement" },
-    ]);
-    expect(await seed.db.select().from(taskRetentionCleanupWitnesses)).toEqual([]);
-  });
-
-  it("cannot revive the initiating lease after it expires between cleanup operations", async () => {
-    const { goal } = await acceptedGoalGroup();
-    const steps = steppedCleanup(async () => {
-      await seed.db
-        .update(tasks)
-        .set({ taskDataRetentionClaimUntil: now })
-        .where(eq(tasks.id, goal.taskId));
-      expect((await seed.db.select().from(taskRetentionCleanupWitnesses))[0]?.dirty).toBe(false);
-    });
-    await expect(runMember(goal)).rejects.toBeInstanceOf(RetentionLeaseExpiredError);
-    expect(steps()).toBe(1);
-    expect(await seed.db.select().from(tasks)).toHaveLength(2);
-    expect(await seed.db.select().from(taskRetentionClaims)).toEqual([]);
-    expect(await seed.db.select().from(taskRetentionCleanupWitnesses)).toEqual([]);
-  });
-
-  it.each(["missing", "expired"] as const)("stops the batch on a %s witness", async (mode) => {
-    const { goal } = await acceptedGoalGroup();
-    const steps = steppedCleanup(async () => {
-      if (mode === "missing") {
-        await seed.db.delete(taskRetentionCleanupWitnesses);
-      } else {
-        await seed.db.update(taskRetentionCleanupWitnesses).set({ expiresAt: now });
-      }
-    });
-    expect((await runMember(goal)).outcome).toEqual({ retryable: "retention_authority_changed" });
-    expect(steps()).toBe(1);
-    expect(await seed.db.select().from(tasks)).toHaveLength(2);
-    expect(await seed.db.select().from(taskRetentionClaims)).toEqual([]);
-    expect(await seed.db.select().from(taskRetentionCleanupWitnesses)).toEqual([]);
-  });
-
-  it("cannot pass a contended witness; the next token can fully retry cleanup", async () => {
-    const { goal } = await acceptedGoalGroup();
-    const cleaner = await env.session("contended witness cleaner");
-    const writer = await env.session("witness lock holder");
-    const refused = barrier();
-    const trace = instrumentPostgresPool(cleaner.db.$client, {
-      observe: ({ type, query }) => {
-        if (
-          type === "query-end" &&
-          query?.errorCode === "55P03" &&
-          query.sql.includes("SELECT owner_id FROM task_retention_cleanup_witnesses")
-        )
-          refused.release();
-      },
-    });
-    let completed = 0;
-    let first = true;
-    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
-      async (_db, _id, beforeCleanup) => {
-        if (first) {
-          first = false;
-          await writer.query("BEGIN");
-          await writer.query(
-            "SELECT owner_id FROM task_retention_cleanup_witnesses WHERE owner_id = $1 FOR UPDATE",
-            [goal.taskId],
-          );
-        }
-        await beforeCleanup?.();
-        completed++;
-      },
-    );
-    await armForTest(seed.db, taskDataRetentionColumns, goal.taskId);
-    const claim = await claimRetention(seed.db, taskDataRetentionColumns, goal.taskId);
-    const retaining = runTaskDataRetention(cleaner.db, claim, now);
-    try {
-      await waitForRetentionPause({ entered: refused }, retaining);
-      expect(completed).toBe(0);
-    } finally {
-      await writer.query("ROLLBACK");
-      await retaining.catch(() => null);
-      trace.restore();
-    }
-    const outcome = await retaining;
-    expect(outcome).toEqual({ retryable: "retention_authority_changed" });
-    expect(completed).toBe(0);
-    expect(await seed.db.select().from(taskRetentionCleanupWitnesses)).toEqual([]);
-    await completeDueRow(seed.db, {
-      ...taskDataRetentionColumns,
-      id: goal.taskId,
-      token: must(claim.taskDataRetentionClaimToken, "first token"),
-      outcome: { retryable: "retention_authority_changed" },
-      now,
-    });
-    const [settled] = await seed.db
-      .select({
-        retryAt: tasks.taskDataRetentionRetryNotBefore,
-        token: tasks.taskDataRetentionClaimToken,
-      })
-      .from(tasks)
-      .where(eq(tasks.id, goal.taskId));
-    expect(settled?.token).toBeNull();
-    const later = must(settled?.retryAt, "persisted retry deadline");
-    const retry = await claimRetention(seed.db, taskDataRetentionColumns, goal.taskId, later);
-    expect(retry.taskDataRetentionClaimToken).not.toBe(claim.taskDataRetentionClaimToken);
-    expect(await runTaskDataRetention(cleaner.db, retry, later)).toBeNull();
-    expect(completed).toBe(2);
-    expect(await seed.db.select().from(tasks)).toEqual([]);
-  });
-
-  it("probes only exact rows per cleanup operation on a large mature attachment ring", async () => {
+  it("locks and deletes a large attachment ring as one set", async () => {
     const count = 128;
     const owner = await seedArchivedRetentionTask(seed.db);
     const members = [owner];
@@ -2605,103 +2512,54 @@ describePostgres("task-owned retention concurrency", () => {
           directedCitation(member, must(members[(i + 1) % count], "ring successor")),
         ),
       );
-    await armForTest(seed.db, taskDataRetentionColumns, owner.taskId);
-    const claim = await claimRetention(seed.db, taskDataRetentionColumns, owner.taskId);
-    const cleaner = await env.session("large mature ring cleaner");
-    let phase = "enrollment";
-    const trace = instrumentPostgresPool(cleaner.db.$client, {
-      label: () => phase,
-      captureParameters: (statement) =>
-        statement.includes("FOR UPDATE OF g NOWAIT") ? [2] : phase === "cleanup",
-    });
-    const prober = await env.session("retention gate EXPLAIN");
-    let gateRows = 0;
-    let gates = 0;
-    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
-      async (_db, _id, beforeCleanup) => {
-        phase = "cleanup";
-        for (let i = 0; i < 3; i++) {
-          await beforeCleanup?.();
-          if (gates === 0) {
-            // Measure actual rows visited, not only the rows returned by the probes.
-            const statements = trace.queries.filter(
-              (q) => q.label === "cleanup" && q.kind === "statement" && q.rowCount === 1,
-            );
-            await prober.query("BEGIN");
-            try {
-              for (const q of statements) {
-                const [explained] = await prober.query<{
-                  "QUERY PLAN": { Plan: PlanNode }[];
-                }>(`EXPLAIN (ANALYZE, FORMAT JSON) ${q.sql}`, q.parameters);
-                const nodes = planNodes(must(explained?.["QUERY PLAN"][0], "gate plan").Plan);
-                for (const node of nodes) {
-                  if (!node["Relation Name"] || !node["Node Type"]?.endsWith("Scan")) continue;
-                  const filtered =
-                    "Rows Removed by Filter" in node ? node["Rows Removed by Filter"] : 0;
-                  gateRows +=
-                    ((node["Actual Rows"] ?? 0) + (typeof filtered === "number" ? filtered : 0)) *
-                    (node["Actual Loops"] ?? 1);
-                }
-              }
-            } finally {
-              await prober.query("ROLLBACK");
-            }
-          }
-          gates++;
-        }
-        phase = "final";
-      },
+    const ids = members.map(({ taskId }) => taskId);
+    await seed.query(
+      `INSERT INTO agents (task_id, role_id, state, agent_config, worktree_path, branch_name, wire_name)
+       SELECT task_id, role_id, 'unknown', agent_config, '', branch_name, 'history-' || n
+       FROM agents CROSS JOIN generate_series(1,8) n WHERE task_id = ANY($1::text[])`,
+      [ids],
     );
+    await seed.query(
+      `INSERT INTO events (id, task_id, event_type, source, payload)
+       SELECT lpad((82000000 + row_number() over ())::text, 26, '0'), id, 'AgentMessage', 'agent',
+         '{"type":"AgentMessage","text":"historical message"}'
+       FROM tasks CROSS JOIN generate_series(1,16) WHERE id = ANY($1::text[])`,
+      [ids],
+    );
+    const claim = await dueLease(owner);
+    const cleaner = await env.session("large mature ring cleaner");
+    const trace = instrumentPostgresPool(cleaner.db.$client);
     trace.start();
     try {
       expect(await runTaskDataRetention(cleaner.db, claim, now)).toBeNull();
-      const statements = trace.queries.filter((query) => query.kind === "statement");
-      const enrollments = statements.filter((q) => q.sql.includes("FOR UPDATE OF g NOWAIT"));
-      expect(enrollments).toHaveLength(1);
-      expect(enrollments[0]?.label).toBe("enrollment");
-      expect(enrollments[0]?.parameters).toEqual([null, null, count + 1]);
-      const checks = statements.filter(
-        (q) => q.label === "cleanup" && !q.sql.startsWith("set transaction"),
-      );
-      expect(gates).toBe(3 * count);
-      expect(checks).toHaveLength(3 * gates);
-      expect(gateRows).toBeGreaterThanOrEqual(4);
-      expect(gateRows).toBeLessThanOrEqual(8);
-      expect(checks.every((q) => q.rowCount === 1)).toBe(true);
-      expect(checks.filter((q) => q.sql.includes("FOR SHARE NOWAIT"))).toHaveLength(2 * gates);
-      expect(checks.filter((q) => q.sql.includes("WITH owner_lease AS MATERIALIZED"))).toHaveLength(
-        gates,
-      );
-      const exactForgeState = /join task_states s on s\.task_id=t\.id\s+where t\.id=op\.task_id/;
-      const gateSql = checks.map((q) => q.sql.replace(exactForgeState, "")).join("\n");
-      expect(gateSql).not.toMatch(
-        /task_attachments|task_results|result_attempts|task_states|provider_event_receipts/,
-      );
-      const outboxChecks = checks.filter((q) => q.sql.includes('"integration_outbox"'));
-      expect(outboxChecks).toHaveLength(gates);
-      for (const { sql, parameters } of outboxChecks) {
-        expect(sql).toContain("UPDATE tasks t SET task_data_retention_claim_until");
-        expect(sql.match(/\b(?:FROM|JOIN) "integration_outbox"/gi)).toHaveLength(1);
-        const scoped = must(
-          /SELECT 1 FROM "integration_outbox"\s+WHERE "integration_outbox"\."task_id" in \(([^)]+)\) AND/.exec(
-            sql,
-          )?.[1],
-          "exact unresolved remote send scope",
+      const [deletion] = trace.queries.filter(({ sql }) => sql.startsWith('delete from "tasks"'));
+      expect(deletion?.rowCount).toBe(count);
+      const tx = trace.queries.filter(({ transaction }) => transaction === deletion?.transaction);
+      for (const [table, rows] of [
+        ["agents", count * 9],
+        ["task_attachments", count],
+        ["task_results", 0],
+      ] as const) {
+        const locks = tx.filter(
+          ({ sql }) =>
+            sql.startsWith(`select "id" from "${table}" `) && sql.endsWith("for update nowait"),
         );
-        const ids = scoped
-          .split(",")
-          .map((placeholder) => parameters?.[Number(placeholder.trim().slice(1)) - 1]);
-        expect(new Set(ids)).toEqual(new Set(members.map(({ taskId }) => taskId)));
-        expect(sql).toContain("\"integration_outbox\".\"status\" in ('sending','unconfirmed')");
+        expect(
+          locks.map(({ rowCount }) => rowCount),
+          table,
+        ).toEqual([rows]);
       }
+      expect(tx.filter(({ sql }) => sql.startsWith('delete from "uploads"'))).toHaveLength(1);
+      expect(await seed.db.$count(tasks)).toBe(0);
+      expect(await seed.db.$count(taskAttachments)).toBe(0);
+      expect(await seed.db.$count(agents)).toBe(0);
+      expect(await seed.db.$count(events)).toBe(0);
     } finally {
       trace.restore();
     }
-    expect(await seed.db.select().from(tasks)).toEqual([]);
-    expect(await seed.db.select().from(taskRetentionCleanupWitnesses)).toEqual([]);
-  }, 120_000);
+  }, 60_000);
 
-  it("settles an unrelated confirmed provider send while real enrollment holds its exact guards", async () => {
+  it("settles an unrelated confirmed provider send while retention holds the member receipts", async () => {
     vi.stubEnv("UNC_PUBLIC_URL", process.env.UNC_PUBLIC_URL);
     const f = await seedSlackReviewFixture(seed.db, { proposal: false });
     const owner = await sibling(f.task, 2);
@@ -2729,26 +2587,7 @@ describePostgres("task-owned retention concurrency", () => {
     setSlackRoutingClientFactory(() => fake);
     const sending = runSlackCoreJobPass(sender.db, createIntegrationOutboxDispatchJob(sender.db));
     const observeSend = Promise.allSettled([sending]);
-    const guardsHeld = barrier(),
-      enroll = barrier(),
-      cleanup = barrier();
-    const acquireGuards = retentionWitness.acquireTaskRetentionEnrollmentGuards;
-    vi.spyOn(retentionWitness, "acquireTaskRetentionEnrollmentGuards").mockImplementation(
-      async (tx, input) => {
-        const acquired = await acquireGuards(tx, input);
-        guardsHeld.release();
-        await enroll.wait;
-        return acquired;
-      },
-    );
-    let fileCleanups = 0;
-    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
-      async (_db, _id, beforeCleanup) => {
-        await cleanup.wait;
-        await beforeCleanup?.();
-        fileCleanups++;
-      },
-    );
+    const pause = pauseAfterGroupLock(1, "dependents");
     let retaining: ReturnType<typeof runTaskDataRetention> | undefined;
     let mutation: ReturnType<typeof writer.query> | undefined;
     try {
@@ -2761,9 +2600,9 @@ describePostgres("task-owned retention concurrency", () => {
       await armForTest(seed.db, taskDataRetentionColumns, owner.taskId);
       const claim = await claimRetention(seed.db, taskDataRetentionColumns, owner.taskId);
       retaining = runTaskDataRetention(cleaner.db, claim, now);
-      await waitForRetentionPause({ entered: guardsHeld }, retaining);
+      await waitForRetentionPause(pause, retaining);
       mutation = writer.query(
-        "UPDATE provider_event_receipts SET repair_due_at = $2 WHERE id = $1",
+        "UPDATE provider_event_receipts SET repair_due_at = $2 WHERE id = $1 RETURNING id",
         [receipt, now],
       );
       void Promise.allSettled([mutation]);
@@ -2779,53 +2618,24 @@ describePostgres("task-owned retention concurrency", () => {
       ).toMatchObject([
         { status: "sent", lastErrorCode: null, retryFirstFailedAt: null, reconcileDueAt: null },
       ]);
-      expect(await seed.db.select().from(taskRetentionCleanupWitnesses)).toEqual([]);
-      enroll.release();
-      await mutation;
-      cleanup.release();
-      expect(await retaining).toEqual({ retryable: "provider_receipt_work_pending" });
-      expect(fileCleanups).toBe(0);
+      pause.release.release();
+      await expect(mutation).resolves.toEqual([]);
+      expect(await retaining).toBeNull();
     } finally {
       acknowledge.release();
-      enroll.release();
-      cleanup.release();
+      pause.release.release();
       await Promise.allSettled([observeSend, retaining, mutation]);
       setSlackRoutingClientFactory();
       vi.unstubAllEnvs();
     }
   }, 30_000);
 
-  it("refuses a member reopen between cleanup steps and completes the cleanup", async () => {
-    const { goal, child } = await acceptedGoalGroup();
-    const state = await loadRetentionState(seed.db, child.taskId);
-    const steps = steppedCleanup(async () => {
-      await expect(
-        runGuardedReopenCommand(seed.db, {
-          taskId: child.taskId,
-          terminalEventId: must(state.lastLifecycleEventId, "terminal event"),
-          commandId: ulid(),
-          ingress: "browser",
-          actionOwner: { ownerKind: "task", ownerId: null },
-          proposal: { type: "success_followup", toPhase: "execute" },
-          followupOwner: {
-            agentId: child.coordinator.id,
-            executionGeneration: 0,
-            branchName: "main",
-          },
-        }),
-      ).rejects.toThrow("task retention cleanup is in progress");
-    });
-    expect((await runMember(goal)).outcome).toBeNull();
-    expect(steps()).toBe(4);
-    expect(await seed.db.select().from(tasks)).toEqual([]);
-  });
-
   it.each(["pending-merge", "leased-outbox"] as const)(
     "defers %s until provider work settles",
     async (kind) => {
       const f = await accepted(await seedArchivedRetentionTask(seed.db));
       const id = await insertBlocker(kind, f);
-      const cleanup = mockCleanup();
+      const cleanup = vi.spyOn(uploadDetach, "deleteTaskUploads");
       const { claim, outcome } = await runMember(f);
       expect(outcome).toHaveProperty("retryable");
       expect(cleanup).not.toHaveBeenCalled();
@@ -2848,80 +2658,57 @@ describePostgres("task-owned retention concurrency", () => {
     const a = await accepted(await seedArchivedRetentionTask(seed.db)),
       b = await accepted(await sibling(a, 2));
     await seed.db.insert(resultItems).values(edgeValues(a, b, "task"));
+    const uploadId = await writeUpload(seed.db, {
+      projectId: a.projectId,
+      taskId: a.taskId,
+      uploadedBy: a.userId,
+      filename: "rollback.txt",
+      mimeType: "text/plain",
+      body: Buffer.from("keep on rollback"),
+    });
     await seed.query(`CREATE FUNCTION refuse_retention_delete() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN RAISE EXCEPTION 'retention delete failpoint'; END $$;
       CREATE TRIGGER refuse_retention_delete BEFORE DELETE ON tasks FOR EACH STATEMENT EXECUTE FUNCTION refuse_retention_delete();`);
-    mockCleanup();
+
     const { claim, outcome } = await runMember(a);
     expect(outcome).toHaveProperty("retryable");
     expect(await seed.db.select().from(tasks)).toHaveLength(2);
     expect(await seed.db.select().from(taskResults)).toHaveLength(2);
     expect(await seed.db.select().from(resultItems)).toHaveLength(1);
-    expect(await seed.db.select().from(taskRetentionClaims)).toEqual([]);
+    expect(await seed.db.$count(uploads, eq(uploads.id, uploadId))).toBe(1);
+
     await seed.query("DROP TRIGGER refuse_retention_delete ON tasks");
     expect(await runTaskDataRetention(seed.db, claim, now)).toBeNull();
     expect(await seed.db.select().from(tasks)).toEqual([]);
+    expect(await seed.db.$count(uploads, eq(uploads.id, uploadId))).toBe(0);
   });
 
-  it("rechecks membership after upload cleanup and preserves the whole group on growth", async () => {
-    const a = await accepted(await seedArchivedRetentionTask(seed.db)),
-      b = await accepted(await sibling(a, 2));
-    const outside = await accepted(await sibling(a, 3, 29));
-    await seed.db.insert(resultItems).values(edgeValues(a, b, "task"));
-    let added = false;
-    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
-      async (_db, id, beforeCleanup) => {
-        await beforeCleanup?.();
-        if (id === b.taskId && !added) {
-          added = true;
-          await seed.db.insert(resultItems).values(edgeValues(outside, a, "related_result"));
-        }
-      },
+  it("rolls back uploads and preserves receipt evidence when the due lease expires at the tail", async () => {
+    const task = await seedArchivedRetentionTask(seed.db);
+    const receiptId = await settledReceipt(task);
+    const lease = await dueLease(task);
+    const uploadId = await writeUpload(seed.db, {
+      projectId: task.projectId,
+      taskId: task.taskId,
+      uploadedBy: task.userId,
+      filename: "lease.txt",
+      mimeType: "text/plain",
+      body: Buffer.from("keep on expired lease"),
+    });
+    const check = retentionLease.assertRetentionLease;
+    let calls = 0;
+    vi.spyOn(retentionLease, "assertRetentionLease").mockImplementation((tx, name, until, at) =>
+      check(tx, name, until, ++calls === 2 ? shifted(DAY_MS) : at),
     );
-    expect((await runMember(a)).outcome).toEqual({ retryable: "retention_group_changed" });
-    expect(await seed.db.select().from(tasks)).toHaveLength(3);
-    expect(await seed.db.select().from(taskResults)).toHaveLength(3);
-    expect(await seed.db.select().from(taskRetentionClaims)).toEqual([]);
-  });
-
-  it("lets a sibling recover an expired group claim without stale cleanup releasing its claims", async () => {
-    const a = await accepted(await seedArchivedRetentionTask(seed.db)),
-      b = await accepted(await sibling(a, 2));
-    await seed.db.insert(resultItems).values(edgeValues(a, b, "task"));
-    const entered = barrier(),
-      release = barrier();
-    let first = true;
-    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
-      async (_db, _id, beforeCleanup) => {
-        if (first) {
-          first = false;
-          entered.release();
-          await release.wait;
-        }
-        await beforeCleanup?.();
-      },
+    await expect(runTaskDataRetention(seed.db, lease, now)).rejects.toBeInstanceOf(
+      retentionLease.RetentionLeaseExpiredError,
     );
-    await armForTest(seed.db, taskDataRetentionColumns, a.taskId);
-    const claimA = await claimRetention(seed.db, taskDataRetentionColumns, a.taskId);
-    const old = await env.session("expired group runner"),
-      recovered = await env.session("recovered group runner");
-    const pending = runTaskDataRetention(old.db, claimA, now);
-    try {
-      await entered.wait;
-      await seed.db
-        .update(tasks)
-        .set({ taskDataRetentionClaimUntil: shifted(-1) })
-        .where(eq(tasks.id, a.taskId));
-      await armForTest(seed.db, taskDataRetentionColumns, b.taskId);
-      const claimB = await claimRetention(seed.db, taskDataRetentionColumns, b.taskId);
-      expect(await runTaskDataRetention(recovered.db, claimB, now)).toBeNull();
-    } finally {
-      release.release();
-      await pending;
-    }
-    expect(await pending).toBeNull();
-    expect(await seed.db.select().from(tasks)).toEqual([]);
-    expect(await seed.db.select().from(taskRetentionClaims)).toEqual([]);
+    expect(calls).toBe(2);
+    expect(await seed.db.$count(tasks)).toBe(1);
+    expect(await seed.db.$count(uploads, eq(uploads.id, uploadId))).toBe(1);
+    expect(
+      await seed.db.$count(providerEventReceipts, eq(providerEventReceipts.id, receiptId)),
+    ).toBe(1);
   });
 
   async function waitForRetentionPause(
@@ -2994,7 +2781,6 @@ describePostgres("task-owned retention concurrency", () => {
     });
     await armForTest(seed.db, taskDataRetentionColumns, task.taskId);
     const claim = await claimRetention(seed.db, taskDataRetentionColumns, task.taskId);
-    vi.spyOn(worktree, "deleteAllTaskUploads").mockResolvedValue(undefined);
     return { task, slack, source, link, claim };
   }
 
@@ -3026,20 +2812,29 @@ describePostgres("task-owned retention concurrency", () => {
     return { entered, release, failures, attempts: () => attempts };
   }
 
-  function pauseAfterGroupLock(at: number) {
+  function pauseAfterGroupLock(at: number, phase: "owners" | "dependents" = "owners") {
     const entered = barrier(),
       release = barrier();
-    const lock = retentionGroup.lockTaskRetentionGroup;
     let calls = 0;
-    vi.spyOn(retentionGroup, "lockTaskRetentionGroup").mockImplementation(async (...args) => {
-      const members = await lock(...args);
-      calls += 1;
-      if (calls === at) {
-        entered.release();
-        await release.wait;
-      }
-      return members;
-    });
+    async function pause() {
+      if (++calls !== at) return;
+      entered.release();
+      await release.wait;
+    }
+    if (phase === "owners") {
+      const lock = retentionGroup.lockTaskRetentionGroup;
+      vi.spyOn(retentionGroup, "lockTaskRetentionGroup").mockImplementation(async (...args) => {
+        const members = await lock(...args);
+        await pause();
+        return members;
+      });
+    } else {
+      const lock = uploadDetach.deleteTaskUploads;
+      vi.spyOn(uploadDetach, "deleteTaskUploads").mockImplementation(async (...args) => {
+        await pause();
+        await lock(...args);
+      });
+    }
     return { entered, release };
   }
 
@@ -3069,10 +2864,11 @@ describePostgres("task-owned retention concurrency", () => {
       await archive(...args);
       if (!paused) {
         paused = true;
-        const setting = await args[0].execute<{ value: string }>(
-          sql`SELECT current_setting('statement_timeout') AS value`,
+        const setting = await args[0].execute<{ timeout: string; isolation: string }>(
+          sql`SELECT current_setting('statement_timeout') AS timeout,
+            current_setting('transaction_isolation') AS isolation`,
         );
-        expect(setting.rows[0]?.value).toBe("5min");
+        expect(setting.rows[0]).toEqual({ timeout: "5min", isolation: "read committed" });
         entered.release();
         await release.wait;
       }
@@ -3080,14 +2876,14 @@ describePostgres("task-owned retention concurrency", () => {
     return { entered, release };
   }
 
-  it.each(["claim", "final"] as const)(
+  it.each(["task locks", "prefix"] as const)(
     "admits non-key aggregate writers, Slack lifecycle changes and handoff SHARE during a parked %s transaction",
     async (phase) => {
       const f = await aggregateFixture();
       const worker = await env.session(`parked ${phase}`),
         writer = await env.session("aggregate writers");
       await writer.query("SET lock_timeout='750ms'");
-      const pause = phase === "claim" ? pauseAfterGroupLock(1) : pauseFinalPrefix();
+      const pause = phase === "task locks" ? pauseAfterGroupLock(1) : pauseFinalPrefix();
       const retaining = runTaskDataRetention(worker.db, f.claim, now);
       const done = Promise.allSettled([retaining]);
       try {
@@ -3389,7 +3185,7 @@ describePostgres("task-owned retention concurrency", () => {
         .update(tasks)
         .set({ reviewNotifyDueAt: null, conditionCheckDueAt: null })
         .where(eq(tasks.id, child.taskId));
-      mockCleanup();
+
       await armForTest(seed.db, taskDataRetentionColumns, goal.taskId, now);
       const claim = await claimRetention(seed.db, taskDataRetentionColumns, goal.taskId, now);
       const worker = await env.session("goal group retention"),
@@ -3518,7 +3314,7 @@ describePostgres("task-owned retention concurrency", () => {
 
   it("queues a retention-policy change behind a parked final deletion", async () => {
     const s = await seedArchivedRetentionTask(seed.db);
-    mockCleanup();
+
     await armForTest(seed.db, taskDataRetentionColumns, s.taskId);
     const claim = await claimRetention(seed.db, taskDataRetentionColumns, s.taskId);
     const worker = await env.session("parked final retention"),
@@ -3551,6 +3347,57 @@ describePostgres("task-owned retention concurrency", () => {
     }
     expect(await deadlockCount(env, [worker, editor])).toBe(before);
     expect(await seed.db.select().from(tasks).where(eq(tasks.id, s.taskId))).toEqual([]);
+  });
+
+  it.each(["project", "task"] as const)("serializes the %s deletion first", async (first) => {
+    const task = await seedArchivedRetentionTask(seed.db);
+    const claim = await dueLease(task);
+    const worker = await env.session("task retention");
+    const deleter = await env.session("project deletion");
+    if (first === "project") {
+      await deleter.query("BEGIN");
+      let retaining: ReturnType<typeof runTaskDataRetention> | undefined;
+      try {
+        await deleter.query("select id from projects where id=$1 for update", [task.projectId]);
+        await deleter.query("update projects set canvas_deletion_started_at=$2 where id=$1", [
+          task.projectId,
+          now,
+        ]);
+        retaining = runTaskDataRetention(worker.db, claim, now);
+        expect(await env.waitUntilBlocked(worker, { operation: retaining })).toContain(deleter.pid);
+      } finally {
+        await deleter.query("COMMIT");
+        await Promise.allSettled([retaining]);
+      }
+      await expect(retaining).resolves.toEqual({ retryable: "retention_group_changed" });
+      expect(await seed.db.$count(tasks, eq(tasks.id, task.taskId))).toBe(1);
+    } else {
+      const pause = pauseBeforeDelete();
+      const retaining = runTaskDataRetention(worker.db, claim, now);
+      let deleting: Promise<void> | undefined;
+      try {
+        await waitForRetentionPause(pause, retaining);
+        deleting = deleter.db.transaction((tx) =>
+          markProjectHardDeletionStarted(tx, [task.projectId]),
+        );
+        expect(await env.waitUntilBlocked(deleter, { operation: deleting })).toContain(worker.pid);
+      } finally {
+        pause.release.release();
+        await Promise.allSettled([retaining, deleting]);
+      }
+      await expect(retaining).resolves.toBeNull();
+      await expect(deleting).resolves.toBeUndefined();
+      expect(await seed.db.$count(tasks, eq(tasks.id, task.taskId))).toBe(0);
+    }
+    expect(
+      await createRepositoryDeletion(deleter.db).remove({
+        target: { kind: "project", accountId: task.accountId, projectId: task.projectId },
+        actorUserId: task.userId,
+        forceAbandonSlackCanvases: false,
+        forceAbandonSlackTokens: false,
+      }),
+    ).toMatchObject({ status: "deleted" });
+    expect(await seed.db.$count(projects, eq(projects.id, task.projectId))).toBe(0);
   });
 
   it("fences an orphaned task document sweep at the project before its document locks", async () => {

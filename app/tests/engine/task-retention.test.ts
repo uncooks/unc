@@ -101,7 +101,6 @@ import {
   taskAttachments,
   taskRetentionBlockedWitnesses,
   tasks,
-  taskRetentionClaims,
   taskCardChanges,
   userNotifications,
   validationFindings,
@@ -133,24 +132,15 @@ import {
   integrationOutbox,
 } from "@/server/db/schema";
 
-// The retention path reaches `deleteAllTaskUploads`, which imports BOTH
-// `getConnectedRuntimeIds` and `isRuntimeConnected` from this module. `vi.mock`
-// replaces the whole module, so the factory MUST export both (worktree-sweep's
-// factory omits `isRuntimeConnected` — do not copy it verbatim).
 vi.mock("@/server/runtime/connection", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
   getConnectedRuntimeIds: vi.fn((): string[] => []),
   isRuntimeConnected: vi.fn((): boolean => true),
 }));
 
-// Passthrough spy: `deleteAllTaskUploads` runs for real everywhere (the reap and
-// purge assertions depend on that), and ONE test overrides it with
-// `mockRejectedValueOnce` to exercise the reap's rollback path. A runtime send
-// failure cannot stand in for it — the cleanup swallows those per agent by
-// design — so the throw has to come from the call itself.
-vi.mock("@/server/engine/worktree-cleanup", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/engine/worktree-cleanup")>();
-  return { ...actual, deleteAllTaskUploads: vi.fn(actual.deleteAllTaskUploads) };
+vi.mock("@/server/engine/upload-detach", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/server/engine/upload-detach")>();
+  return { ...actual, deleteTaskUploads: vi.fn(actual.deleteTaskUploads) };
 });
 
 vi.mock("@/server/runtime/commands", async (importOriginal) => {
@@ -188,7 +178,7 @@ vi.mock("@/server/db/jit", async (importOriginal) => {
 });
 
 import { sendRuntimeCommand } from "@/server/runtime/commands";
-import { deleteAllTaskUploads } from "@/server/engine/worktree-cleanup";
+import { deleteTaskUploads } from "@/server/engine/upload-detach";
 import { prepareTaskDocumentsForRetention } from "@/server/db/wave1-deletion";
 import { readTaskStatus, readTaskFinishedAt } from "../helpers/task-lifecycle";
 import { applyDormancyPark } from "@/server/task-state/seams/dormancy";
@@ -635,16 +625,16 @@ describe("drainRetentionJobs", () => {
     });
     expect((await taskRow(db, initiating.taskId))?.taskDataRetentionDueAt).toEqual(maturity);
     expect((await taskRow(db, first.taskId))?.taskDataRetentionDueAt).toBeNull();
-    vi.mocked(deleteAllTaskUploads).mockClear();
+    vi.mocked(deleteTaskUploads).mockClear();
     await expect(drainDueJob(db, "task-data-retention", maturity)).resolves.toMatchObject({
       claimed: 1,
       failed: 0,
     });
     expect(await db.select().from(tasks)).toEqual([]);
     expect(await db.select().from(taskAttachments)).toEqual([]);
-    expect(vi.mocked(deleteAllTaskUploads).mock.calls.map(([, id]) => id)).toEqual(
-      owners.map((member) => member.taskId),
-    );
+    expect(vi.mocked(deleteTaskUploads).mock.calls.map(([, ids]) => ids)).toEqual([
+      owners.map((member) => member.taskId).sort(),
+    ]);
   });
 
   it.each(["oldest-first", "newest-first"] as const)(
@@ -848,7 +838,7 @@ describe("drainRetentionJobs", () => {
     const publish = vi
       .spyOn(cardNotifications, "publishNotificationSnapshots")
       .mockResolvedValue(undefined);
-    vi.mocked(deleteAllTaskUploads).mockRejectedValueOnce(new Error("test cleanup failure"));
+    vi.mocked(deleteTaskUploads).mockRejectedValueOnce(new Error("test cleanup failure"));
     try {
       await expect(drainRetentionJobs(db)).rejects.toThrow("task-data-retention failed");
       expect(await taskExists(db, expired.taskId)).toBe(true);
@@ -912,8 +902,8 @@ describe("drainRetentionJobs", () => {
     const foreign = await scaffoldTask(db, { withWorker: false });
     await citeUploadInHistoricalRevision(db, foreign, ordinaryId);
 
-    await deleteAllTaskUploads(db, s.taskId);
-    await deleteAllTaskUploads(db, s.taskId);
+    await db.transaction((tx) => deleteTaskUploads(tx, [s.taskId]));
+    await db.transaction((tx) => deleteTaskUploads(tx, [s.taskId]));
     await reclaimStoredFiles(db);
 
     expect(await db.select().from(uploads).where(eq(uploads.id, ordinaryId))).toEqual([]);
@@ -944,17 +934,11 @@ describe("drainRetentionJobs", () => {
     expect(await db.select().from(uploads).where(eq(uploads.id, uploadId))).toEqual([]);
   });
 
-  it("ignores citations committed during cleanup before the final task cascade", async () => {
+  it("deletes an expired task with a historical citation to its provider upload", async () => {
     const s = await scaffoldTask(db, { taskStatus: "completed", withWorker: false });
     const provider = await seedCoreProviderUpload(db, s);
     await ageTask(db, s.taskId, 40);
-    const actual = await vi.importActual<typeof import("@/server/engine/worktree-cleanup")>(
-      "@/server/engine/worktree-cleanup",
-    );
-    vi.mocked(deleteAllTaskUploads).mockImplementationOnce(async (...args) => {
-      await actual.deleteAllTaskUploads(...args);
-      await citeUploadInHistoricalRevision(db, s, provider.upload.id);
-    });
+    await citeUploadInHistoricalRevision(db, s, provider.upload.id);
     expect((await drainRetentionJobs(db, new Date())).tasksDeleted).toBe(1);
     expect(await taskExists(db, s.taskId)).toBe(false);
     expect(await db.select().from(uploads).where(eq(uploads.id, provider.upload.id))).toEqual([]);
@@ -1227,9 +1211,6 @@ describe("drainRetentionJobs", () => {
     ).toHaveLength(1);
     await reclaimStoredFiles(db);
     expect(await readUploadText(db, provider.upload)).toBe("provider bytes");
-    await expect(
-      db.select().from(taskRetentionClaims).where(eq(taskRetentionClaims.taskId, s.taskId)),
-    ).resolves.toHaveLength(0);
     const [failedTask] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
     const retryAt = failedTask?.taskDataRetentionRetryNotBefore;
     if (!retryAt) throw new Error("task retention retry gate missing");
@@ -1279,13 +1260,13 @@ describe("drainRetentionJobs", () => {
       .update(taskResults)
       .set({ currentAttemptId: "retention-attempt" })
       .where(eq(taskResults.id, "retention-result"));
-    vi.mocked(deleteAllTaskUploads).mockClear();
+    vi.mocked(deleteTaskUploads).mockClear();
 
     const summary = await drainRetentionJobs(db);
 
     expect(summary.tasksDeleted).toBe(1);
     expect(await taskExists(db, s.taskId)).toBe(false);
-    expect(deleteAllTaskUploads).toHaveBeenCalled();
+    expect(deleteTaskUploads).toHaveBeenCalled();
     expect(await db.select().from(taskResults)).toEqual([]);
     expect(await db.select().from(resultAttempts)).toEqual([]);
   });
@@ -1855,10 +1836,10 @@ describe("drainRetentionJobs", () => {
       sourceChildTaskId: child.taskId,
     });
 
-    vi.mocked(deleteAllTaskUploads).mockClear();
+    vi.mocked(deleteTaskUploads).mockClear();
     await expect(drainRetentionJobs(db)).resolves.toMatchObject({ tasksDeleted: 0 });
     await expect(taskExists(db, child.taskId)).resolves.toBe(true);
-    expect(deleteAllTaskUploads).not.toHaveBeenCalled();
+    expect(deleteTaskUploads).not.toHaveBeenCalled();
 
     await db.delete(pendingAgentInputs).where(eq(pendingAgentInputs.id, noticeId));
     await db
@@ -2551,15 +2532,15 @@ describe("drainRetentionJobs", () => {
       origin: "imported",
       creationProvenance: "fixture",
     });
-    vi.mocked(deleteAllTaskUploads).mockClear();
+    vi.mocked(deleteTaskUploads).mockClear();
     const now = await dueWorkTime(db);
 
     const summary = await drainRetentionJobs(db, now);
 
     expect(summary.tasksDeleted).toBe(1);
     expect(await taskExists(db, s.taskId)).toBe(false);
-    expect(deleteAllTaskUploads).toHaveBeenCalledOnce();
-    expect(vi.mocked(deleteAllTaskUploads).mock.calls[0]?.[2]).toBeTypeOf("function");
+    expect(deleteTaskUploads).toHaveBeenCalledOnce();
+    expect(vi.mocked(deleteTaskUploads).mock.calls[0]?.[1]).toEqual([s.taskId]);
     const [preserved] = await db
       .select()
       .from(documents)
@@ -2598,7 +2579,7 @@ describe("drainRetentionJobs", () => {
       rationale: "Retention fixture",
       sourceKind: "backfill",
     });
-    vi.mocked(deleteAllTaskUploads).mockClear();
+    vi.mocked(deleteTaskUploads).mockClear();
 
     const summary = await drainRetentionJobs(db);
 

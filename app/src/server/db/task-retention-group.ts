@@ -3,7 +3,7 @@ import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { Tx } from "@/server/task-state/tx";
 import { TASK_ROW_LOCK } from "./row-locks";
 import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
-import { resultAttempts, resultItems, resultReviews, taskResults, tasks } from "./schema";
+import { agents, resultAttempts, resultItems, resultReviews, taskResults, tasks } from "./schema";
 
 /** Indexed outgoing and incoming edges for one frontier of a retention component. */
 export function taskRetentionNeighborsSql(
@@ -172,7 +172,14 @@ export async function lockTaskRetentionResultLinks(tx: Tx, taskIds: string[]): P
     .select({ id: resultReviews.id })
     .from(resultReviews)
     .where(
-      or(inArray(resultReviews.taskId, taskIds), inArray(resultReviews.owningGoalTaskId, taskIds)),
+      or(
+        inArray(resultReviews.taskId, taskIds),
+        inArray(resultReviews.owningGoalTaskId, taskIds),
+        inArray(
+          resultReviews.goalieAgentId,
+          tx.select({ id: agents.id }).from(agents).where(inArray(agents.taskId, taskIds)),
+        ),
+      ),
     )
     .orderBy(resultReviews.id)
     .for("update", { noWait: true });

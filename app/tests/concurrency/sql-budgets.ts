@@ -1002,16 +1002,16 @@ export const BACKGROUND_JOB_BUDGETS: Record<
   // The archive step ends with one bounded prune of expired memory calls and
   // copies none: memory_calls rows outlive their task without an archive copy.
   retentionGroup1: {
-    run: { statements: 194, transactions: 12 },
-    total: { statements: 198, transactions: 13 },
+    run: { statements: 155, transactions: 4 },
+    total: { statements: 159, transactions: 5 },
   },
   retentionGroup10: {
-    run: { statements: 594, transactions: 75 },
-    total: { statements: 598, transactions: 76 },
+    run: { statements: 228, transactions: 4 },
+    total: { statements: 232, transactions: 5 },
   },
   retentionGroup50: {
-    run: { statements: 2354, transactions: 355 },
-    total: { statements: 2358, transactions: 356 },
+    run: { statements: 548, transactions: 4 },
+    total: { statements: 552, transactions: 5 },
   },
   memoryGraphRefresh: {
     run: { statements: 27, transactions: 4 },

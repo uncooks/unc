@@ -443,8 +443,6 @@ async function seedSlotCoordinatorTasks(
     workersPerTask?: number;
   },
 ) {
-  // The AFTER INSERT owner trigger seeds retention guards at statement end.
-  // Insert lifecycle rows in a later statement within the fixture transaction.
   await client.query(
     `INSERT INTO tasks (id, slug, project_id, number, workflow_id, title, content, execution_policy,
       created_by, updated_at)

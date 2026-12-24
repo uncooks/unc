@@ -1859,8 +1859,6 @@ describePostgres("scheduler pass and background job SQL budgets", () => {
     const queries = runs.flatMap((b) => b.queries);
     // Every full group inspection locks the group's Results once.
     const inspections = queries.filter((q) => sqlTarget(q.sql) === "select…lock task_results");
-    const enrollment = queries.filter((q) => q.sql.includes("FOR UPDATE OF g NOWAIT"));
-    expect(enrollment, "one guard enrollment").toHaveLength(1);
     const byTransaction = new Map<number, SqlQuery[]>();
     for (const q of queries) {
       if (q.transaction === null) continue;
@@ -1877,7 +1875,6 @@ describePostgres("scheduler pass and background job SQL budgets", () => {
       const tx = must(byTransaction.get(transaction), "traced transaction");
       return Math.max(...tx.map((q) => q.issuedAt)) - Math.min(...tx.map((q) => q.issuedAt));
     };
-    const n = taskIds.length;
     const cap = queries.filter((q) => q.sql === "SELECT set_config('lock_timeout', '2000', true)");
     const projectChecks = queries.filter(
       (q) =>
@@ -1908,53 +1905,19 @@ describePostgres("scheduler pass and background job SQL budgets", () => {
       "all delete cursors share the final statement",
     ).toHaveLength(1);
     const holdMs = span(deletion);
-    // Full inspections are confined to enrollment and final deletion. Each
-    // cleanup gate instead locks the two exact ownership rows, locks the
-    // witness without waiting, then renews on a separate fresh snapshot.
-    expect(inspections.map((q) => q.transaction)).toEqual([enrollment[0]?.transaction, deletion]);
-    const witnessProbes = queries.filter(
-      (q) =>
-        q.sql.includes("SELECT owner_id FROM task_retention_cleanup_witnesses") &&
-        q.sql.includes("FOR SHARE NOWAIT"),
-    );
-    const gates = [
-      ...new Set(witnessProbes.map((q) => must(q.transaction, "cleanup gate transaction"))),
-    ];
-    // These archived fixtures have one agent and no connected runtime:
-    // gate poll-guardrail cleanup, workspace inspection and uploads.
-    expect(witnessProbes, "one witness probe per cleanup gate").toHaveLength(3 * n);
-    expect(gates, "one transaction per cleanup gate").toHaveLength(witnessProbes.length);
-    for (const transaction of gates) {
-      const gate = must(byTransaction.get(transaction), "traced cleanup gate");
-      expect(gate.map((q) => q.kind)).toEqual([
-        "begin",
-        "statement",
-        "statement",
-        "statement",
-        "commit",
-      ]);
-      const statements = gate.filter((q) => q.kind === "statement");
-      expect(statements.map((q) => q.rowCount)).toEqual([1, 1, 1]);
-      expect(statements.map((q) => q.sql.trim())).toEqual([
-        expect.stringMatching(
-          /^WITH owner_lease AS MATERIALIZED[\s\S]*FOR NO KEY UPDATE[\s\S]*FROM task_retention_claims c[\s\S]*FOR SHARE NOWAIT/,
-        ),
-        expect.stringMatching(
-          /^SELECT owner_id FROM task_retention_cleanup_witnesses[\s\S]*FOR SHARE NOWAIT$/,
-        ),
-        expect.stringMatching(
-          /^WITH fence AS MATERIALIZED[\s\S]*task_retention_cleanup_witnesses w[\s\S]*NOT w\.dirty AND w\.expires_at > fence\.checked_at/,
-        ),
-      ]);
-    }
-    const gateMs = Math.max(0, ...gates.map(span));
+    expect(inspections.map((q) => q.transaction)).toEqual([deletion]);
+    const uploadDeletes = queries.filter((q) => q.sql.startsWith('delete from "uploads"'));
+    expect(uploadDeletes.map((q) => q.transaction)).toEqual([deletion]);
+    expect(uploadDeletes[0]?.sql).toContain('"integration_delivery_attachments"');
+    const deletionStatements = must(byTransaction.get(deletion), "deletion statements");
+    expect(deletionStatements[0]?.kind).toBe("begin");
+    expect(deletionStatements.at(-1)?.kind).toBe("commit");
     recordJob(
       fixture,
       batches,
       [maxBatch(batches)],
       { tasks: taskIds.length, runs: runs.length },
-      `full inspections ${String(inspections.length)}; deletion tx ${holdMs.toFixed(0)} ms; ` +
-        `gates ${String(gates.length)}, longest ${gateMs.toFixed(0)} ms`,
+      `one inspection and one upload delete; deletion tx ${holdMs.toFixed(0)} ms`,
     );
   }
 

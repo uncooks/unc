@@ -1478,10 +1478,10 @@ describePostgres("development handoff: authority fences on existing records", ()
       .where(eq(projects.id, f.target.projectId));
     const retried = barrier();
     let attempts = 0,
-      cleanupClaims = 0;
+      deletions = 0;
     const retainer = await env.session("retention source-owner retry", {
       onQuery(query) {
-        if (query.includes('insert into "task_retention_claims"')) cleanupClaims++;
+        if (query.includes('delete from "tasks"')) deletions++;
         if (
           query.includes('from "tasks"') &&
           query.includes("for no key update nowait") &&
@@ -1507,7 +1507,7 @@ describePostgres("development handoff: authority fences on existing records", ()
     const outcome = (await done)[0];
     if (outcome.status === "rejected") throw outcome.reason;
     expect(attempts).toBeGreaterThanOrEqual(2);
-    expect(cleanupClaims).toBe(1);
+    expect(deletions).toBe(1);
     const [handoff] = await seed.db
       .select()
       .from(taskHandoffs)
