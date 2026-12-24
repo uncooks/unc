@@ -213,7 +213,7 @@ impl Fixture {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(answer["done"], true, "{answer}");
+        assert_eq!(answer["done"], true, "{}: {answer}", self.id);
     }
 
     fn stop(&self, n: u64) -> Command {
@@ -726,6 +726,7 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
             first: first.clone(),
             second: second.clone(),
         };
+        let transcript = matches!(name, "ack-failed" | "ack-candidate");
         let case = Box::pin(async {
             if kind == ParkBeforeAssignment {
                 r.attempt(1, &r.first, kind).await;
@@ -787,7 +788,6 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
                 r.refuse_replacement_then_retry(2, &r.first).await;
                 return;
             }
-            let transcript = matches!(name, "ack-failed" | "ack-candidate");
             if transcript {
                 r.prepare_installed_review().await;
             } else {
@@ -817,9 +817,6 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
                 }
                 drop(hold);
                 r.wait_for_ack(2, outcome, kind == Review).await;
-                if transcript {
-                    Box::pin(r.assert_export(&engine)).await;
-                }
                 assert_eq!(
                     store
                         .exited_agent((name.into(), Some(1), Some(Uuid::from_u128(1))))
@@ -850,12 +847,11 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
                     assert_eq!(installed, proof);
                     assert_eq!(fs::read(r.path.join("notes")).unwrap(), b"keep");
                 }
+                if transcript {
+                    return;
+                }
                 r.remove_checkout(&engine).await;
                 assert!(!r.path.exists());
-                if transcript {
-                    Box::pin(r.assert_export(&engine)).await;
-                    Box::pin(r.assert_export(&r.reopen().await)).await;
-                }
                 assert!(store.review_proof(name.into()).await.unwrap().is_none());
                 r.attempt(3, &r.second, Review).await;
                 return;
@@ -903,6 +899,22 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
         tokio::time::timeout(Duration::from_secs(30), case)
             .await
             .unwrap_or_else(|_| panic!("review transition timed out: {name}"));
+        if transcript {
+            // The after-ACK export, removal, and reopen are a separate phase
+            // from the candidate's launch and the export while its ACK is held.
+            let case = Box::pin(async {
+                Box::pin(r.assert_export(&engine)).await;
+                r.remove_checkout(&engine).await;
+                assert!(!r.path.exists());
+                Box::pin(r.assert_export(&engine)).await;
+                Box::pin(r.assert_export(&r.reopen().await)).await;
+                assert!(store.review_proof(name.into()).await.unwrap().is_none());
+                r.attempt(3, &r.second, Review).await;
+            });
+            tokio::time::timeout(Duration::from_secs(30), case)
+                .await
+                .unwrap_or_else(|_| panic!("review export after ACK timed out: {name}"));
+        }
     }
 }
 
