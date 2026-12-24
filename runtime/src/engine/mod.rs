@@ -677,6 +677,7 @@ const SHUTDOWN_SPAWN_RETIRE_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Clone, Debug)]
 pub(crate) struct TerminalCompletion {
     state: Arc<watch::Sender<bool>>,
+    removal: tokio_util::sync::CancellationToken,
 }
 
 impl TerminalCompletion {
@@ -684,6 +685,7 @@ impl TerminalCompletion {
         let (state, _) = watch::channel(false);
         Self {
             state: Arc::new(state),
+            removal: tokio_util::sync::CancellationToken::new(),
         }
     }
 
@@ -703,6 +705,43 @@ impl TerminalCompletion {
             receiver.changed().await.map_err(|_| ())?;
             if *receiver.borrow_and_update() {
                 return Ok(());
+            }
+        }
+    }
+}
+
+enum StopTarget<'a> {
+    Live(&'a SupervisorHandle),
+    Starting(&'a SpawnReservation),
+    Deferred(&'a DeferredSpawn),
+}
+
+impl StopTarget<'_> {
+    fn request(self, reason: Option<String>, keep_worktree: bool) -> bool {
+        match self {
+            Self::Live(handle) => {
+                if !keep_worktree {
+                    handle.cleanup_required.store(true, Ordering::SeqCst);
+                }
+                handle.tx.send(SupervisorMsg::Stop { reason }).is_err()
+            }
+            Self::Starting(reservation) => {
+                if !keep_worktree {
+                    reservation
+                        .keep_worktree_on_cancel
+                        .store(false, Ordering::SeqCst);
+                }
+                reservation.cancel.store(true, Ordering::SeqCst);
+                reservation.filesystem_notify.notify_waiters();
+                false
+            }
+            Self::Deferred(entry) => {
+                if !keep_worktree {
+                    entry.keep_worktree_on_cancel.store(false, Ordering::SeqCst);
+                }
+                entry.cancel.store(true, Ordering::SeqCst);
+                entry.wake.notify_one();
+                false
             }
         }
     }
@@ -3159,7 +3198,15 @@ impl RuntimeEngine {
             return Ok(true);
         }
 
-        self.promote_review_on_exit(&store, &key).await?;
+        let removing = self
+            .agents
+            .read()
+            .await
+            .get(agent_id)
+            .is_some_and(|handle| handle.completion.removal.is_cancelled());
+        if !removing {
+            self.promote_review_on_exit(&store, &key).await?;
+        }
         let Some(owned) = self
             .retirement_record_for_owner(
                 TerminalOwner::Installed,
@@ -4674,16 +4721,9 @@ impl RuntimeEngine {
                 match mismatch("agent", actual_generation, actual_incarnation) {
                     Some(error) => refusal = Some(error),
                     None => {
-                        if !keep_worktree {
-                            handle.cleanup_required.store(true, Ordering::SeqCst);
-                        }
                         let receiver = handle.completion.subscribe();
-                        let disconnected = handle
-                            .tx
-                            .send(SupervisorMsg::Stop {
-                                reason: reason.clone(),
-                            })
-                            .is_err();
+                        let disconnected =
+                            StopTarget::Live(handle).request(reason.clone(), keep_worktree);
                         return Ok((
                             key(actual_generation, actual_incarnation),
                             receiver,
@@ -4701,14 +4741,8 @@ impl RuntimeEngine {
                         refusal.get_or_insert(error);
                     }
                     None => {
-                        if !keep_worktree {
-                            reservation
-                                .keep_worktree_on_cancel
-                                .store(false, Ordering::SeqCst);
-                        }
                         let receiver = reservation.completion.subscribe();
-                        reservation.cancel.store(true, Ordering::SeqCst);
-                        reservation.filesystem_notify.notify_waiters();
+                        StopTarget::Starting(reservation).request(reason.clone(), keep_worktree);
                         return Ok((key(actual_generation, actual_incarnation), receiver, false));
                     }
                 }
@@ -4722,12 +4756,8 @@ impl RuntimeEngine {
                         refusal.get_or_insert(error);
                     }
                     None => {
-                        if !keep_worktree {
-                            entry.keep_worktree_on_cancel.store(false, Ordering::SeqCst);
-                        }
                         let receiver = entry.completion.subscribe();
-                        entry.cancel.store(true, Ordering::SeqCst);
-                        entry.wake.notify_one();
+                        StopTarget::Deferred(entry).request(reason.clone(), keep_worktree);
                         return Ok((key(actual_generation, actual_incarnation), receiver, false));
                     }
                 }
@@ -8325,7 +8355,7 @@ impl RuntimeEngine {
                         capture_store,
                         project_slug,
                         files,
-                        signal_tx: engine.signal_tx.clone(),
+                        signal_tx: engine.signal_tx.with_removal_capacity(completion.removal.clone()),
                         agents: engine.agents.clone(),
                         agent_root,
                         created_agent_root,
@@ -8366,6 +8396,7 @@ impl RuntimeEngine {
                     });
                 let capture_cancel = cancel.clone();
                 let terminal_completion = completion.clone();
+                let capture_signal_tx = engine.signal_tx.with_removal_capacity(completion.removal.clone());
                 let terminal_keep_worktree = keep_worktree_on_cancel.clone();
                 // The reservation is published before this gate opens. For a
                 // Claude fork, durable ForkContextCaptured persistence opens
@@ -8401,6 +8432,7 @@ impl RuntimeEngine {
                         }
                     }
                     let spawn_result = if let Err(error) = admission {
+                        drop(make_params);
                         Ok(Ok(Err(error)))
                     } else if ready {
                         let params = make_params();
@@ -8409,6 +8441,7 @@ impl RuntimeEngine {
                         let work = AssertUnwindSafe(perform_spawn(params, &launched)).catch_unwind();
                         review::spawn_deadline(deadline, &launched, work).await
                     } else {
+                        drop(make_params);
                         Ok(Ok(Ok(SpawnOutcome::Cancelled)))
                     };
                     let terminal = match spawn_result {
@@ -8605,8 +8638,7 @@ impl RuntimeEngine {
                 drop(spawning_w);
                 drop(agents_w);
                 if let Some(attempt_id) = claude_fork_attempt {
-                    if let Err(error) = engine
-                        .signal_tx
+                    if let Err(error) = capture_signal_tx
                         .send(Signal::ForkContextCaptured {
                             agent_id: agent_id.clone(),
                             attempt_id,

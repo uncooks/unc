@@ -1,10 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::time::Instant;
 
-use super::RuntimeEngine;
+use super::{
+    wait_for_spawn_filesystem, DeferredSpawnTerminal, RuntimeEngine, StopTarget,
+    TerminalCompletion, WorkspaceClaimKind,
+};
 use crate::blocking::BlockingExecutor;
 use crate::types::AgentId;
 use crate::wire::{RemoveAgentDataAckResult, RetainedCheckoutSession};
@@ -127,6 +131,8 @@ impl RemovalDeadline {
     }
 }
 
+const STOP_REASON: &str = "Agent data is being removed.";
+
 impl RuntimeEngine {
     pub(super) fn begin_fork_read(
         &self,
@@ -170,6 +176,8 @@ impl RuntimeEngine {
         deadline: RemovalDeadline,
     ) -> Result<Option<RetainedCheckoutSession>, Incomplete> {
         deadline.check()?;
+        let _stopped_paths = self.stop_agent_for_removal(agent, deadline).await?;
+        deadline.check()?;
         let session = if scope == Scope::Checkout {
             self.retained_checkout_session(agent, deadline).await?
         } else {
@@ -179,6 +187,99 @@ impl RuntimeEngine {
         self.move_agent_data(agent, scope).await?;
         deadline.check()?;
         Ok(session)
+    }
+
+    async fn stop_agent_for_removal(
+        &self,
+        agent: &AgentId,
+        deadline: RemovalDeadline,
+    ) -> Result<HashSet<PathBuf>, Incomplete> {
+        let mut stopped_paths = HashSet::new();
+        loop {
+            let changed = self.workspace_claims.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let (mut completions, filesystem, admitting) = {
+                let agents = self.agents.read().await;
+                let spawning = self.spawning.read().await;
+                let mut deferred = self.deferred_spawns.write().await;
+                let terminals = self.terminal_completions.read().await;
+                deadline.check()?;
+
+                let mut completions: Vec<_> = terminals
+                    .iter()
+                    .filter(|(key, completion)| {
+                        &key.agent_id == agent && !*completion.state.borrow()
+                    })
+                    .map(|(_, completion)| {
+                        completion.removal.cancel();
+                        completion.subscribe()
+                    })
+                    .collect();
+                let mut filesystem = None;
+                if let Some(handle) = agents.get(agent) {
+                    if let Some(path) = &handle.worktree_path {
+                        stopped_paths.insert(path.clone());
+                    }
+                    completions.push(handle.completion.subscribe());
+                    StopTarget::Live(handle).request(Some(STOP_REASON.into()), true);
+                    handle.completion.removal.cancel();
+                }
+                if let Some(reservation) = spawning.get(agent) {
+                    completions.push(reservation.completion.subscribe());
+                    filesystem = Some((
+                        reservation.filesystem_ops.clone(),
+                        reservation.filesystem_notify.clone(),
+                    ));
+                    StopTarget::Starting(reservation).request(None, true);
+                    reservation.completion.removal.cancel();
+                }
+                if let Some(entry) = deferred.remove(agent) {
+                    StopTarget::Deferred(&entry).request(None, true);
+                    let engine = self.clone();
+                    let agent = agent.clone();
+                    tokio::spawn(async move {
+                        engine
+                            .finish_deferred_spawn(
+                                &agent,
+                                entry,
+                                DeferredSpawnTerminal::Stopped,
+                                None,
+                                true,
+                            )
+                            .await;
+                    });
+                }
+                let admitting = self
+                    .workspace_claims
+                    .has_claim(agent, WorkspaceClaimKind::SpawnAdmission);
+                (completions, filesystem, admitting)
+            };
+            if completions.is_empty() && !admitting {
+                return Ok(stopped_paths);
+            }
+
+            // These are observations of ownership and file writers; the
+            // supervisor and blocking jobs own their work through completion.
+            tokio::time::timeout_at(deadline.0, async {
+                for completion in &mut completions {
+                    TerminalCompletion::wait(completion).await.map_err(|()| {
+                        tracing::error!(agent_id = %agent, "agent stopped without storing terminal facts");
+                        Incomplete::Blocked("The runtime could not confirm that the agent stopped.")
+                    })?;
+                }
+                if let Some((count, notify)) = filesystem {
+                    wait_for_spawn_filesystem(&count, &notify, 0).await;
+                }
+                if completions.is_empty() && admitting {
+                    changed.await;
+                }
+                Ok(())
+            }).await.map_err(|_| {
+                tracing::warn!(agent_id = %agent, "agent did not stop within the removal deadline");
+                Incomplete::Busy
+            })??;
+        }
     }
 
     async fn retained_checkout_session(
@@ -255,6 +356,105 @@ mod tests {
         assert_eq!(
             engine.handle_command(command).await.unwrap().unwrap(),
             serde_json::json!({"done": true})
+        );
+    }
+    #[tokio::test]
+    async fn removal_stops_live_and_parked_runs_with_a_full_outbox() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = RuntimeEngine::new().with_repos_dir(Some(root.path().join("repos")));
+        let durable = Arc::new(
+            crate::ws_client::DurableSignalStore::open(root.path(), "01TEST00000000000000000000")
+                .await
+                .unwrap(),
+        );
+        engine
+            .install_durable_signal_store(durable.clone())
+            .await
+            .unwrap();
+        durable.force_count_quota_full().unwrap();
+        let agent = AgentId::new("1");
+        let incarnation = uuid::Uuid::new_v4();
+        engine
+            .install_exact_agent_for_test(agent.clone(), 1, incarnation)
+            .await;
+        let (stop, mut requested) = tokio::sync::mpsc::unbounded_channel();
+        let (completion, parked) = {
+            let mut agents = engine.agents.write().await;
+            let handle = agents.get_mut(&agent).unwrap();
+            handle.tx = stop;
+            let parked = handle.status_rx.borrow().clone();
+            (handle.completion.clone(), parked)
+        };
+        engine.deferred_spawns.write().await.insert(
+            agent.clone(),
+            super::super::DeferredSpawn {
+                record: crate::types::AgentRecord {
+                    execution_generation: Some(2),
+                    spawn_incarnation_id: Some(uuid::Uuid::new_v4()),
+                    ..parked
+                },
+                queued_inputs: Vec::new(),
+                cancel: Arc::default(),
+                keep_worktree_on_cancel: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                wake: Arc::default(),
+                handed_over: Arc::default(),
+                completion: TerminalCompletion::pending(),
+                worktree_relative: None,
+                fork_from: None,
+            },
+        );
+        let remove = tokio::spawn({
+            let engine = engine.clone();
+            let agent = agent.clone();
+            async move { engine.remove_agent_data(agent, Scope::Agent).await }
+        });
+        assert!(matches!(
+            requested.recv().await,
+            Some(super::super::SupervisorMsg::Stop { .. })
+        ));
+        assert!(!remove.is_finished());
+        assert!(!engine.deferred_spawns.read().await.contains_key(&agent));
+        let (tx, mut terminal) = engine
+            .signal_tx
+            .with_removal_capacity(completion.removal.clone())
+            .capture_terminal();
+        let tx = tx.ordered_publisher();
+        tx.send(crate::types::Signal::SessionStarted {
+            agent_id: agent.clone(),
+            execution_generation: Some(1),
+            spawn_incarnation_id: Some(incarnation),
+            session_id: "kept".into(),
+            replaces_session_id: None,
+            resumable: true,
+        })
+        .await
+        .unwrap();
+        tx.send(crate::types::Signal::AgentExited {
+            agent_id: agent.clone(),
+            execution_generation: Some(1),
+            spawn_incarnation_id: Some(incarnation),
+            exit_code: None,
+            signal: None,
+            exit_reason: crate::types::ExitReason::Stopped,
+        })
+        .await
+        .unwrap();
+        engine
+            .finish_terminal_signal(
+                super::super::TerminalOwner::Installed,
+                agent,
+                Some(1),
+                Some(incarnation),
+                terminal.recv().await.unwrap(),
+                true,
+                completion,
+            )
+            .await;
+        assert_eq!(remove.await.unwrap(), serde_json::json!({"done": true}));
+        assert_eq!(
+            durable.persisted_next(),
+            1,
+            "only the exact terminal reached the full outbox"
         );
     }
 }

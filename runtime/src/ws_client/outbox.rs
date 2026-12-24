@@ -1987,6 +1987,17 @@ impl DurableSignalStore {
         Ok(self.persist_emission_with_ordinal(emission).await?.stamped)
     }
 
+    pub(crate) async fn persist_until_removal(
+        &self,
+        emission: crate::types::SignalEmission,
+        removal: &tokio_util::sync::CancellationToken,
+    ) -> io::Result<bool> {
+        Ok(self
+            .persist_emission_with_capacity(emission, true, Some(removal))
+            .await?
+            .is_some())
+    }
+
     async fn persist_emission_with_ordinal(
         &self,
         emission: crate::types::SignalEmission,
@@ -2040,14 +2051,13 @@ impl DurableSignalStore {
                 gate: self.persist_gate.clone(),
                 reply,
             }));
-            if let Some(stop) = stop {
-                tokio::select! {
+            match stop.filter(|_| !wait_for_capacity) {
+                Some(stop) => tokio::select! {
                     biased;
                     _ = stop.cancelled() => return Ok(None),
                     _ = self.writer.tx.send(request) => {}
-                }
-            } else {
-                self.writer.submit(request).await;
+                },
+                None => self.writer.submit(request).await,
             }
             let persisted = persisted
                 .await
@@ -2064,10 +2074,16 @@ impl DurableSignalStore {
 
             // A watch generation makes the capacity wait cancellation-safe and
             // closes the check-to-wait race without occupying a Tokio worker.
-            capacity_rx
-                .changed()
-                .await
-                .map_err(|_| redacted_error("durable signal capacity notifier closed"))?;
+            let capacity = capacity_rx.changed();
+            match stop {
+                Some(stop) => tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Ok(None),
+                    result = capacity => result,
+                },
+                None => capacity.await,
+            }
+            .map_err(|_| redacted_error("durable signal capacity notifier closed"))?;
         }
     }
 
@@ -3328,10 +3344,11 @@ impl DurableSignalOutbox {
         .with_delivery_metadata(emitted_at, Some(ordinal));
         let envelope_json = redacted_to_string(&envelope)
             .map_err(|_| redacted_error("exited agent envelope serialization failed"))?;
-        if envelope_json.len() as u64 > MAX_ENTRY_BYTES
-            || !self.has_capacity_for(envelope_json.len() as u64)
-        {
-            return Err(redacted_error("durable signal outbox capacity exhausted"));
+        // An exact terminal releases local execution ownership even when
+        // ordinary signals have no capacity. Its durable record is limited
+        // to one terminal per execution and still subject to the size cap.
+        if envelope_json.len() as u64 > MAX_ENTRY_BYTES {
+            return Err(redacted_error("exited agent envelope exceeds record limit"));
         }
         record.signal_id = Some(signal_id);
         record.stream_epoch = Some(stream_epoch);
