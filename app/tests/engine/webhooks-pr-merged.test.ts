@@ -16,6 +16,9 @@ import { readTaskRepositoryIdentity } from "@/server/git/task-repository";
 import { authorizesPrArtifactRepository } from "@/server/engine/pr-artifact-repository";
 import { verifyTaskLifecycleProjection } from "@/server/lifecycle/projector";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
+import * as runtimeCommands from "@/server/runtime/commands";
+
+checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(acceptRuntimeCommand);
 import {
   registerStubRuntimeSocket,
   resetRuntimeConnectionsForTests,
@@ -25,7 +28,11 @@ import { sendAgentDataRemovals } from "@/server/engine/agent-data-removal-dispat
 import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
 import { claimDueWakeups } from "@/server/scheduler/wakeups";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
-import { runSendBoundary } from "../helpers/runtime-command-mocks";
+import {
+  acceptRuntimeCommand,
+  checkedSpyOn,
+  runSendBoundary,
+} from "../helpers/runtime-command-mocks";
 import * as terminalLease from "@/server/task-state/terminal-lease";
 import { and, eq, inArray } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -36,12 +43,7 @@ import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtur
 import { readTaskStatus } from "../helpers/task-lifecycle";
 import { useFakeContentionClock } from "../helpers/contention-clock";
 
-vi.mock("@/server/runtime/commands", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  return { ...actual, sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand) };
-});
+vi.mock("@/server/runtime/commands", { spy: true });
 
 beforeEach(() => {
   process.env.VITEST = "true";

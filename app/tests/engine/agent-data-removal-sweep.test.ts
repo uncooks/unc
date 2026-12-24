@@ -21,7 +21,11 @@ import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import type { TestDb } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
-import { runSendBoundary } from "../helpers/runtime-command-mocks";
+import {
+  acceptRuntimeCommand,
+  checkedSpyOn,
+  runSendBoundary,
+} from "../helpers/runtime-command-mocks";
 import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
 import { sendAgentDataRemovals } from "@/server/engine/agent-data-removal-dispatch";
 import { sweepRuntimeAgentData } from "@/server/engine/agent-data-removal-sweep";
@@ -50,18 +54,11 @@ vi.mock("@/server/runtime/connection", async (importOriginal) => ({
   runtimeHasCapability: vi.fn(() => false),
 }));
 
-vi.mock("@/server/runtime/commands", async (importOriginal) => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
-  };
-});
+vi.mock("@/server/runtime/commands", { spy: true });
 
 import { runtimeHasCapability } from "@/server/runtime/connection";
 import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/commands";
+import * as runtimeCommands from "@/server/runtime/commands";
 import {
   loadBranchKeepSet,
   provenTerminalTaskStateSql,
@@ -147,7 +144,7 @@ describe("agent data removal demand", () => {
           lastError: error,
         });
       } finally {
-        vi.mocked(sendRuntimeCommand).mockReset();
+        vi.mocked(sendRuntimeCommand).mockReset().mockImplementation(acceptRuntimeCommand);
         await destroyTestDatabase(pglite);
       }
     },
@@ -335,7 +332,9 @@ describe("agent data removal demand", () => {
 
 beforeEach(() => {
   vi.mocked(runtimeHasCapability).mockReset().mockReturnValue(false);
-  vi.mocked(sendRuntimeCommand).mockReset();
+  checkedSpyOn(runtimeCommands, "sendRuntimeCommand")
+    .mockReset()
+    .mockImplementation(acceptRuntimeCommand);
 });
 
 afterEach(() => {

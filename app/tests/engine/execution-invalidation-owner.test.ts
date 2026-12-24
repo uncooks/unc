@@ -8,10 +8,10 @@ import { updateTaskPolicy } from "../helpers/fixtures";
 import { installTestCodeTarget } from "../helpers/code-target";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
 import { dispatchManualAgentSpawn } from "@/server/engine/spawn-repair";
-import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { eq, sql } from "drizzle-orm";
 import { eligibleRuntimeStartDemandSql } from "@/server/task-state/runtime-start-demand";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   agentDataRemovals,
   agents,
@@ -33,6 +33,7 @@ import { flushBackgroundWork } from "@/server/engine/background";
 import { requestBrowserAgentRespawn } from "@/server/engine/browser-agent-actions";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
+import * as runtimeCommands from "@/server/runtime/commands";
 import {
   registerStubRuntimeSocket,
   resetRuntimeConnectionsForTests,
@@ -54,18 +55,14 @@ import {
 } from "../helpers/runtime-signal";
 import { FIXTURE_GIT_ROUTE, scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
 
-vi.mock("@/server/runtime/commands", async (importOriginal) => {
-  const { checkedRuntimeCommandMock, acceptRuntimeCommand } =
-    await import("../helpers/runtime-command-mocks");
-  return {
-    ...(await importOriginal<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
-  };
+vi.mock("@/server/runtime/commands", { spy: true });
+
+beforeEach(() => {
+  checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(acceptRuntimeCommand);
 });
 
 afterEach(() => {
   resetRuntimeConnectionsForTests();
-  vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
   vi.restoreAllMocks();
   vi.clearAllMocks();
 });

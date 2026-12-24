@@ -1,3 +1,4 @@
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { dbNow, dbNowPlus } from "@/server/db/sql-clock";
 import { agentDataRemovals } from "@/server/db/schema";
 import { requestAgentDataRemoval, removalPending } from "@/server/engine/agent-data-removal";
@@ -110,17 +111,7 @@ vi.mock("@/server/runtime/connection", async (importOriginal) => {
   };
 });
 
-vi.mock("@/server/runtime/commands", async () => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  const actual = await vi.importActual<typeof import("@/server/runtime/commands")>(
-    "@/server/runtime/commands",
-  );
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
-  };
-});
+vi.mock("@/server/runtime/commands", { spy: true });
 
 vi.mock("@/server/engine/lifecycle", { spy: true });
 
@@ -165,6 +156,7 @@ async function listedCoordinatorTools(
 }
 
 import { sendRuntimeCommand, CommandAckRejectedError } from "@/server/runtime/commands";
+import * as runtimeCommands from "@/server/runtime/commands";
 import { isRuntimeConnected } from "@/server/runtime/connection";
 import {
   buildInitialPrompt,
@@ -182,6 +174,7 @@ afterEach(() => {
 });
 
 beforeEach(() => {
+  checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(acceptRuntimeCommand);
   vi.mocked(armMemoryConflictMaterialize).mockResolvedValue(undefined);
   vi.mocked(executeSpawnWorker).mockResolvedValue(undefined);
   vi.mocked(buildCoordinatorInitialPrompt).mockResolvedValue("test-initial-prompt");

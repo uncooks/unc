@@ -1,3 +1,4 @@
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { removalPending } from "@/server/engine/agent-data-removal";
 import { FOLLOWUP_REMOVAL_WAIT_CODE } from "@/server/engine/agent-data-removal-state";
 import { mockFixtureGitStart } from "../helpers/verified-git-execution";
@@ -91,6 +92,9 @@ import { countCommitted } from "../helpers/postgres-task-state";
 import { deadlockCount } from "../helpers/postgres-lock-probes";
 
 import { sendRuntimeCommand } from "@/server/runtime/commands";
+import * as runtimeCommands from "@/server/runtime/commands";
+
+checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(acceptRuntimeCommand);
 
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 
@@ -135,14 +139,7 @@ vi.mock("@/server/runtime/connection", async (importOriginal) => {
     ),
   });
 });
-vi.mock("@/server/runtime/commands", async (importOriginal) => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  return {
-    ...(await importOriginal<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
-  };
-});
+vi.mock("@/server/runtime/commands", { spy: true });
 describePostgres("development handoff: authority fences on existing records", () => {
   let env: PostgresTestEnv;
   let seed: PostgresSession;

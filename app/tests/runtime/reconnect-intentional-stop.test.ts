@@ -1,3 +1,4 @@
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { ulid } from "ulid";
 import { scaffoldTask } from "../helpers/fixtures";
 import {
@@ -67,17 +68,7 @@ import type { RuntimeSignalContext } from "@/server/runtime/connection";
 import { sweepIdleAgentProcesses } from "@/server/engine/idle-agent-park";
 import { DORMANCY_PARK_STOP_REASON } from "@/server/engine/dormancy-wake";
 
-vi.mock("@/server/runtime/commands", async () => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  const actual = await vi.importActual<typeof import("@/server/runtime/commands")>(
-    "@/server/runtime/commands",
-  );
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
-  };
-});
+vi.mock("@/server/runtime/commands", { spy: true });
 
 vi.mock("@/server/runtime/connection", async () => {
   const actual = await vi.importActual<typeof import("@/server/runtime/connection")>(
@@ -100,6 +91,9 @@ import {
   pauseMatrix,
 } from "../helpers/pause-fixtures";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
+import * as runtimeCommands from "@/server/runtime/commands";
+
+checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(acceptRuntimeCommand);
 import { publishUiTaskEvent } from "@/server/ui/hub";
 
 function fakeCtx(

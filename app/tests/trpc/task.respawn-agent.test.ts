@@ -93,7 +93,11 @@ import { resolveTaskState } from "@/server/task-state/resolve";
 import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
 import { must } from "../helpers/assert";
-import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
+import {
+  acceptRuntimeCommand,
+  checkedSpyOn,
+  runSendBoundary,
+} from "../helpers/runtime-command-mocks";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { signUpAndCreateOrganization } from "../helpers/fixtures";
 import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
@@ -116,17 +120,7 @@ vi.mock("@/server/runtime/connection", async () => {
   };
 });
 
-vi.mock("@/server/runtime/commands", async () => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  const actual = await vi.importActual<typeof import("@/server/runtime/commands")>(
-    "@/server/runtime/commands",
-  );
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
-  };
-});
+vi.mock("@/server/runtime/commands", { spy: true });
 
 import {
   authorityForRuntime,
@@ -136,6 +130,7 @@ import {
   resetRuntimeConnectionsForTests,
 } from "@/server/runtime/connection";
 import { sendRuntimeCommand, CommandAckRejectedError } from "@/server/runtime/commands";
+import * as runtimeCommands from "@/server/runtime/commands";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { rearmEffect } from "@/server/task-state/effects/rearm";
 import { confirmManualAgentReplacementStop } from "@/server/engine/manual-agent-replacement";
@@ -156,8 +151,9 @@ beforeEach(async () => {
     "@/server/runtime/connection",
   );
   vi.mocked(authorityForRuntime).mockImplementation(actual.authorityForRuntime);
-  vi.mocked(sendRuntimeCommand).mockReset();
-  vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
+  checkedSpyOn(runtimeCommands, "sendRuntimeCommand")
+    .mockReset()
+    .mockImplementation(acceptRuntimeCommand);
 });
 
 // Keep one immutable authenticated seed; every case still gets a reset database.

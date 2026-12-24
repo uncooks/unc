@@ -1,3 +1,4 @@
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { seedManagerWorkflow, setProjectManagerRole } from "@/server/engine/manager-workflow";
 import { z } from "zod";
 import { updateTaskPolicy } from "../helpers/fixtures";
@@ -65,36 +66,7 @@ vi.mock("@/server/runtime/connection", async (importOriginal) => {
   };
 });
 
-vi.mock("@/server/runtime/commands", async () => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  const actual = await vi.importActual<typeof import("@/server/runtime/commands")>(
-    "@/server/runtime/commands",
-  );
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(async (...args) => {
-      const ack = await acceptRuntimeCommand(...args);
-      const command = args[1];
-      if (command.type !== "ProviderOp" || command.op.type !== "probe") return ack;
-      expect(command).toMatchObject({
-        repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
-        provider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
-      });
-      return {
-        ...ack,
-        result: {
-          ok: true,
-          value: {
-            gitProvider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
-            defaultBranch: "main",
-            repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
-          },
-        },
-      };
-    }),
-  };
-});
+vi.mock("@/server/runtime/commands", { spy: true });
 
 const productionExecuteSpawnWorker = vi.hoisted(() =>
   vi.fn<typeof import("@/server/engine/lifecycle").executeSpawnWorker>(),
@@ -119,6 +91,28 @@ vi.mock("@/server/mcp/auth", () => ({
 
 import { isRuntimeConnected } from "@/server/runtime/connection";
 import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/commands";
+import * as runtimeCommands from "@/server/runtime/commands";
+
+checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(async (...args) => {
+  const ack = await acceptRuntimeCommand(...args);
+  const command = args[1];
+  if (command.type !== "ProviderOp" || command.op.type !== "probe") return ack;
+  expect(command).toMatchObject({
+    repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+    provider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+  });
+  return {
+    ...ack,
+    result: {
+      ok: true,
+      value: {
+        gitProvider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+        defaultBranch: "main",
+        repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+      },
+    },
+  };
+});
 import { buildCoordinatorInitialPrompt, executeSpawnWorker } from "@/server/engine/lifecycle";
 import { readTaskStatus, readTaskFinishedAt } from "../helpers/task-lifecycle";
 import { resolveTaskState } from "@/server/task-state/resolve";

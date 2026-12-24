@@ -1,3 +1,4 @@
+import { checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { agentDataRemovals } from "@/server/db/schema";
 import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
@@ -59,59 +60,7 @@ async function removeFixtureAgents(db: TestDb, taskId: string, agentId?: number)
   await db.delete(agents).where(eq(agents.id, agentId));
 }
 
-vi.mock("@/server/runtime/commands", async () => {
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  const actual = await vi.importActual<typeof import("@/server/runtime/commands")>(
-    "@/server/runtime/commands",
-  );
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(
-      async (
-        _runtimeId,
-        command,
-        _timeoutMs,
-        _authority,
-        commandId,
-        beforeDispatch,
-        dispatchFence,
-      ) => {
-        await beforeDispatch?.();
-        await dispatchFence?.(() => {
-          /* stands in for the synchronous socket send */
-        });
-        const startBranch = command.type === "ProviderOp" && command.op.type === "checkStartBranch";
-        if (startBranch) {
-          expect(command).toMatchObject({
-            provider: "github",
-            repoUrl: DEFAULT_FIXTURE_REPOSITORY.repoUrl,
-            op: {
-              branch: DEFAULT_FIXTURE_REPOSITORY.defaultBranch ?? "main",
-              expectedRepositoryId: DEFAULT_FIXTURE_REPOSITORY.forgeRepoId,
-            },
-          });
-        }
-        return {
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck",
-          commandId: commandId ?? "test",
-          accepted: true,
-          ...(startBranch
-            ? {
-                result: {
-                  ok: true,
-                  value: {
-                    signing: { ok: true, value: { requiresSignedCommits: false } },
-                    existence: { ok: true, value: { exists: true } },
-                  },
-                },
-              }
-            : {}),
-        };
-      },
-    ),
-  };
-});
+vi.mock("@/server/runtime/commands", { spy: true });
 
 vi.mock("@/server/engine/lifecycle", { spy: true });
 
@@ -129,6 +78,44 @@ import { spawnCoordinatorAndDeliverTask } from "@/server/engine/scheduled-dispat
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { removalPending } from "@/server/engine/agent-data-removal";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
+import * as runtimeCommands from "@/server/runtime/commands";
+
+checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(
+  async (_runtimeId, command, _timeoutMs, _authority, commandId, beforeDispatch, dispatchFence) => {
+    await beforeDispatch?.();
+    await dispatchFence?.(() => {
+      /* stands in for the synchronous socket send */
+    });
+    const startBranch = command.type === "ProviderOp" && command.op.type === "checkStartBranch";
+    if (startBranch) {
+      expect(command).toMatchObject({
+        provider: "github",
+        repoUrl: DEFAULT_FIXTURE_REPOSITORY.repoUrl,
+        op: {
+          branch: DEFAULT_FIXTURE_REPOSITORY.defaultBranch ?? "main",
+          expectedRepositoryId: DEFAULT_FIXTURE_REPOSITORY.forgeRepoId,
+        },
+      });
+    }
+    return {
+      v: RUNTIME_PROTOCOL_VERSION,
+      kind: "commandAck",
+      commandId: commandId ?? "test",
+      accepted: true,
+      ...(startBranch
+        ? {
+            result: {
+              ok: true,
+              value: {
+                signing: { ok: true, value: { requiresSignedCommits: false } },
+                existence: { ok: true, value: { exists: true } },
+              },
+            },
+          }
+        : {}),
+    };
+  },
+);
 import { projectRouter } from "@/server/trpc/routers/project";
 import { roleRouter } from "@/server/trpc/routers/role";
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";

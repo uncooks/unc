@@ -53,7 +53,7 @@ import { reclaimStoredFiles, readUploadText } from "../helpers/upload-storage";
 import { writeUpload } from "@/server/storage/uploads";
 import { SLACK_DUE_WORK_LANES } from "@/server/integrations/slack/due-work";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
-import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
 import { raiseTestNotification, notificationRow } from "../helpers/notifications";
 import * as cardNotifications from "@/server/notifications/notifications";
@@ -142,15 +142,7 @@ vi.mock("@/server/engine/upload-detach", async (importOriginal) => {
   return { ...actual, deleteTaskUploads: vi.fn(actual.deleteTaskUploads) };
 });
 
-vi.mock("@/server/runtime/commands", async (importOriginal) => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
-  };
-});
+vi.mock("@/server/runtime/commands", { spy: true });
 
 vi.mock("@/server/db/wave1-deletion", { spy: true });
 
@@ -177,6 +169,9 @@ vi.mock("@/server/db/jit", async (importOriginal) => {
 });
 
 import { sendRuntimeCommand } from "@/server/runtime/commands";
+import * as runtimeCommands from "@/server/runtime/commands";
+
+checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(acceptRuntimeCommand);
 import { deleteTaskUploads } from "@/server/engine/upload-detach";
 import { prepareTaskDocumentsForRetention } from "@/server/db/wave1-deletion";
 import { readTaskStatus, readTaskFinishedAt } from "../helpers/task-lifecycle";

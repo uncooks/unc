@@ -1,3 +1,4 @@
+import { checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { removalPending } from "@/server/engine/agent-data-removal";
 import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
 import { fixtureCodePin } from "../helpers/fixtures";
@@ -47,24 +48,20 @@ vi.mock("@/server/runtime/connection", async (orig) => ({
   isRuntimeConnected: vi.fn(() => true),
   runtimeHasCapability: vi.fn(() => true),
 }));
-vi.mock("@/server/runtime/commands", async (orig) => {
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  const actual = await orig<typeof import("@/server/runtime/commands")>();
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(
-      async (_runtimeId, _command, _timeoutMs, _authority, commandId, beforeDispatch) => {
-        await beforeDispatch?.();
-        return {
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck",
-          commandId: commandId ?? "test",
-          accepted: true,
-        };
-      },
-    ),
-  };
-});
+vi.mock("@/server/runtime/commands", { spy: true });
+import * as runtimeCommands from "@/server/runtime/commands";
+
+checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(
+  async (_runtimeId, _command, _timeoutMs, _authority, commandId, beforeDispatch) => {
+    await beforeDispatch?.();
+    return {
+      v: RUNTIME_PROTOCOL_VERSION,
+      kind: "commandAck",
+      commandId: commandId ?? "test",
+      accepted: true,
+    };
+  },
+);
 vi.mock("@/server/engine/close-transition", { spy: true });
 
 async function afterFirstChildClose(run: (taskId: string) => Promise<void>) {
