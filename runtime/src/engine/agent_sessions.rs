@@ -731,27 +731,6 @@ impl ConversationRecords {
         Ok(())
     }
 
-    /// Record a readiness fact for an existing conversation, never an owner.
-    pub(crate) fn codex_resumable(&self, agent: &str, id: &str) -> io::Result<()> {
-        self.with_index(|index, _| {
-            self.append(
-                index,
-                agent,
-                Event {
-                    facts: Facts {
-                        id: id.into(),
-                        provider: Some(Provider::Codex),
-                        resumable: true,
-                        replaces: None,
-                    },
-                    current: None,
-                },
-                true,
-                false,
-            )
-        })
-    }
-
     pub(super) async fn before_use(
         &self,
         agent: &AgentId,

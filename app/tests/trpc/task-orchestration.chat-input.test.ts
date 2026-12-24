@@ -94,6 +94,8 @@ import {
   registerStubRuntimeSocket,
 } from "@/server/runtime/connection";
 import { applyDormancyPark } from "@/server/task-state/seams/dormancy";
+import { runDueWorkJobBatch } from "@/server/scheduler/due-work";
+import { registerSchedulerDueWorkJobs } from "@/server/scheduler/due-work-jobs";
 import { readTaskStatus } from "../helpers/task-lifecycle";
 import {
   scaffoldVerifiedGitTask,
@@ -1489,8 +1491,8 @@ describe("sendCoordinatorInput", () => {
         agentId: s.coordinator.id,
         scope: "checkout",
       });
-      await expect(recoverSuccessfulFollowupInput(db, source.id)).resolves.toMatchObject({
-        preserveRetry: true,
+      await expect(recoverSuccessfulFollowupInput(db, source.id)).resolves.toEqual({
+        next: expect.any(Date) as Date,
       });
       expect(await readTaskStatus(db, s.taskId)).toBe("completed");
       await confirmTestAgentDataRemoval(db, runtimeId, s.coordinator.id);
@@ -1519,6 +1521,63 @@ describe("sendCoordinatorInput", () => {
       expect(claimedSource?.followupInputEnqueuedAt).toBeInstanceOf(Date);
     } finally {
       restoreForgeRead?.();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("ends the follow-up recovery retry episode while waiting for checkout removal", async () => {
+    const { db, pglite } = await createTestDatabase();
+    let unregister: (() => void) | undefined;
+    try {
+      const s = await scaffoldVerifiedGitTask(db, {
+        taskStatus: "completed",
+        coordinatorState: "unknown",
+        withWorker: false,
+      });
+      await installClosedLifecycleHead(db, s.taskId);
+      const runtimeId = await pinConnectedRuntime(db, s);
+      await db.insert(agentDataRemovals).values({
+        runtimeId,
+        agentId: s.coordinator.id,
+        scope: "checkout",
+      });
+      const now = new Date("2030-01-01T00:00:00Z");
+      const sourceId = ulid();
+      await db.insert(events).values({
+        id: sourceId,
+        taskId: s.taskId,
+        eventType: "UserChat",
+        source: "user",
+        payload: {
+          type: "UserChat",
+          userId: s.userId,
+          text: "Continue after checkout removal",
+          followupIntent: { kind: "closed_success_followup", cycle: 1 },
+        },
+        followupRepairAt: now,
+        followupRetryAttempts: 2,
+        followupRetryFirstFailedAt: new Date(now.getTime() - 10 * 60_000),
+        followupRetryLastError: "no_progress",
+        followupRetryNotBefore: now,
+      });
+
+      unregister = registerSchedulerDueWorkJobs(db);
+      const recover = () => runDueWorkJobBatch(db, "followup-recovery", { now, limit: 1 });
+      expect(await recover()).toMatchObject({ claimed: 1, failed: 0 });
+      const [source] = await db.select().from(events).where(eq(events.id, sourceId));
+      expect(source).toMatchObject({
+        followupRetryAttempts: 0,
+        followupRetryFirstFailedAt: null,
+        followupRetryLastError: null,
+        followupRetryNotBefore: null,
+        followupInputEnqueuedAt: null,
+      });
+      expect(source?.followupRepairAt?.getTime()).toBeGreaterThan(now.getTime());
+      expect(await recover()).toMatchObject({ claimed: 0, failed: 0 });
+      expect(await readTaskStatus(db, s.taskId)).toBe("completed");
+      expect(await db.select().from(pendingAgentInputs)).toHaveLength(0);
+    } finally {
+      unregister?.();
       await destroyTestDatabase(pglite);
     }
   });

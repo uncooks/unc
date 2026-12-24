@@ -1973,13 +1973,6 @@ struct CleanReservation {
     done: Arc<tokio::sync::Notify>,
 }
 
-struct ExitedSessionMetadata {
-    facts: Option<agent_supervisor::SessionExportFacts>,
-    execution: Option<crate::ws_client::SessionExecution>,
-    archived_checkout: Option<crate::ws_client::ArchivedCheckoutLocation>,
-    unpaired_facts: bool,
-}
-
 #[derive(Clone)]
 struct CleanupRoots {
     #[cfg(all(test, target_os = "linux"))]
@@ -4194,159 +4187,6 @@ impl RuntimeEngine {
             .filter(|record| record.agent_id == agent_id.0)
             .max_by_key(|r| (r.execution_generation.unwrap_or(0), r.ordinal.unwrap_or(0)))
             .cloned()
-    }
-
-    async fn export_metadata_for_session(
-        &self,
-        agent_id: &AgentId,
-        roots: &CleanupRoots,
-        session_id: Option<&str>,
-    ) -> Result<ExitedSessionMetadata> {
-        let mut record = self.latest_session_exit(agent_id).await;
-        let (locator, mut execution) = match self.durable_store.read().await.clone() {
-            Some(store) => (
-                store.session_locator(agent_id.0.clone()).await?,
-                store.session_execution(agent_id.0.clone()).await?,
-            ),
-            None => (None, None),
-        };
-        if let Some((id, locator, checkout)) = session_id.and_then(|id| {
-            let l = locator.as_ref()?;
-            let checkout = l.archived_checkout.as_ref()?;
-            let exact = l.session_id.as_deref() == Some(id);
-            let untagged = l.session_id.is_none()
-                && execution
-                    .as_ref()
-                    .is_none_or(|e| e.key.generation <= l.generation)
-                && record
-                    .as_ref()
-                    .is_none_or(|r| r.execution_generation.unwrap_or(0) <= l.generation);
-            (exact || untagged).then_some((id, l, checkout))
-        }) {
-            let rollout = locator
-                .rollout
-                .as_ref()
-                .filter(|_| locator.session_id.as_deref() == Some(id))
-                .filter(|path| Self::durable_root_matches(&roots.codex_home, path))
-                .map(|path| roots.codex_home.path().join(&path.relative));
-            return Ok(ExitedSessionMetadata {
-                facts: Some(agent_supervisor::SessionExportFacts {
-                    session_id: Some(id.to_owned()),
-                    codex_rollout_path: rollout,
-                    http_base_url: None,
-                }),
-                execution: None,
-                archived_checkout: Some(checkout.clone()),
-                unpaired_facts: false,
-            });
-        }
-        // An uninstalled reservation has no adapter facts. Use the paired
-        // locator for the requested session or the exact journal exit.
-        if record.as_ref().is_some_and(|r| r.review_reservation) || record.is_none() {
-            if let Some(located) = locator
-                .as_ref()
-                .filter(|l| l.session_id.as_deref() == session_id && session_id.is_some())
-                .and_then(|l| l.execution.as_ref())
-                .filter(|l| {
-                    execution.as_ref().is_none_or(|e| {
-                        e.key.task_id == l.key.task_id && e.cwd == l.cwd && e.repo == l.repo
-                    })
-                })
-            {
-                execution = Some(located.clone());
-                record = None;
-            } else if execution.is_none() {
-                if let Some(store) = self.signal_tx.durable_store() {
-                    if let Some(park) = store.legacy_review(agent_id.0.clone()).await?.filter(|r| {
-                        session_id.is_some()
-                            && r.live_session_facts.session_id.as_deref() == session_id
-                    }) {
-                        let path = roots.worktrees.path().join(
-                            &park
-                                .worktree
-                                .as_ref()
-                                .ok_or_else(review::mismatch)?
-                                .relative,
-                        );
-                        execution = Some(self.legacy_execution(&park, &path).await?);
-                        record = Some(park);
-                    }
-                }
-            } else if let Some(e) = &execution {
-                record = self
-                    .exited_agents
-                    .read()
-                    .await
-                    .get(&CleanupExecutionKey {
-                        agent_id: agent_id.clone(),
-                        execution_generation: Some(e.key.generation),
-                        spawn_incarnation_id: Some(e.key.incarnation),
-                    })
-                    .cloned();
-            }
-        }
-        let roots = roots.clone();
-        let data = crate::blocking::run_blocking(move || {
-            let from_locator = locator.as_ref().is_some_and(|l| {
-                record.as_ref().is_none_or(|r| {
-                    (l.generation, l.ordinal)
-                        >= (r.execution_generation.unwrap_or(0), r.ordinal.unwrap_or(0))
-                })
-            });
-            // Keep the session tag, rollout and execution source together.
-            let (session_id, rollout, fact_owner) = if from_locator {
-                let locator = locator.as_ref().expect("locator selected");
-                (
-                    locator.session_id.clone(),
-                    locator.rollout.clone(),
-                    locator
-                        .execution
-                        .as_ref()
-                        .map(|e| (Some(e.key.generation), Some(e.key.incarnation))),
-                )
-            } else if let Some(record) = &record {
-                (
-                    record.live_session_facts.session_id.clone(),
-                    record.live_session_facts.codex_rollout.clone(),
-                    Some((record.execution_generation, record.spawn_incarnation_id)),
-                )
-            } else {
-                (None, None, None)
-            };
-            let located = locator.as_ref().and_then(|l| l.execution.as_ref());
-            let execution = match (located, execution) {
-                (Some(l), Some(e)) if e.key.generation >= l.key.generation => Some(e),
-                (Some(l), _) => Some(l.clone()),
-                (None, e) => e,
-            };
-            let proven_fact_owner = fact_owner.filter(|&key| {
-                if from_locator {
-                    located == execution.as_ref()
-                } else {
-                    execution
-                        .as_ref()
-                        .is_none_or(|e| key == (Some(e.key.generation), Some(e.key.incarnation)))
-                }
-            });
-            let unpaired_facts =
-                proven_fact_owner.is_none() && (fact_owner.is_some() || session_id.is_some());
-            let facts = proven_fact_owner.map(|_| agent_supervisor::SessionExportFacts {
-                session_id,
-                codex_rollout_path: rollout
-                    .filter(|path| Self::durable_root_matches(&roots.codex_home, path))
-                    .map(|path| roots.codex_home.path().join(path.relative)),
-                http_base_url: None,
-            });
-            ExitedSessionMetadata {
-                facts,
-                execution,
-                archived_checkout: None,
-                unpaired_facts,
-            }
-        })
-        .await
-        .map_err(|e| RuntimeError::Other(format!("session metadata lookup failed: {e}")))?;
-        Ok(data)
     }
 
     /// Clone the engine's canonical signal creation handle. Durable emissions
@@ -9433,8 +9273,34 @@ impl RuntimeEngine {
                         h.live_facts.snapshot(),
                     )
                 });
-                let live_owner = live.is_some();
-                let (live_cwd, exited_execution, archived_checkout, facts, unpaired_facts) =
+                let owned = match session_id.as_deref() {
+                    Some(id) => {
+                        self.check_conversation_source(&agent_id, &adapter, id)
+                            .await?
+                    }
+                    None => None,
+                };
+                if let (None, Some(store), Some(folder)) = (
+                    live.as_ref(),
+                    self.signal_tx.durable_store(),
+                    owned.as_ref().and_then(|entry| entry.folder.as_deref()),
+                ) {
+                    if let Some(execution) = store
+                        .session_execution(agent_id.0.clone())
+                        .await?
+                        .filter(|execution| {
+                            execution.cwd.as_deref().map(std::path::Path::new) == Some(folder)
+                        })
+                    {
+                        hints.check(&execution)?;
+                        if hints.cwd.is_none() && execution.repo != hints.repo {
+                            return Err(RuntimeError::Other(
+                                "session repository does not match the recorded checkout".into(),
+                            ));
+                        }
+                    }
+                }
+                let (workspace, live_facts, include_artifacts) =
                     if let Some((cwd, binding, live_adapter, facts)) = live {
                         if live_adapter != adapter {
                             return Err(RuntimeError::Other(
@@ -9442,165 +9308,61 @@ impl RuntimeEngine {
                             ));
                         }
                         hints.check_live(binding.as_ref(), cwd.as_deref())?;
-                        (cwd, None, None, Some(facts), false)
-                    } else {
-                        let exited = self
-                            .export_metadata_for_session(
+                        if session_id.is_some() && facts.session_id == session_id {
+                            (cwd, Some(facts), true)
+                        } else {
+                            (None, None, false)
+                        }
+                    } else if hints.cwd.is_some() {
+                        let kept = self
+                            .existing_export_cwd(
                                 &agent_id,
-                                cleanup_roots,
-                                session_id.as_deref(),
+                                &hints,
+                                repo_url.as_deref(),
+                                verified_owner.as_ref(),
                             )
                             .await?;
-                        if let Some(e) = exited.execution.as_ref() {
-                            hints.check(e)?;
-                        }
-                        if let Some(checkout) = exited.archived_checkout.as_ref() {
-                            hints.check_address(checkout.repo.as_ref(), Some(&checkout.cwd))?;
-                            if hints.repo != checkout.repo {
-                                return Err(RuntimeError::Other(
-                                    "session repository does not match the saved checkout".into(),
-                                ));
-                            }
-                        }
-                        (
-                            None,
-                            exited.execution,
-                            exited.archived_checkout,
-                            exited.facts,
-                            exited.unpaired_facts,
-                        )
+                        let record = self.latest_session_exit(&agent_id).await.filter(|record| {
+                            session_id.is_some()
+                                && record.live_session_facts.session_id == session_id
+                                && !record.review_reservation
+                                && !record.physical_cleanup_complete
+                        });
+                        let verified =
+                            if let Some(record) = record {
+                                let roots = cleanup_roots.clone();
+                                let workspace = kept.clone();
+                                blocking_phase(move || {
+                                    Ok(session_paths::witness_path(&roots, &record, &workspace)
+                                        .is_ok())
+                                })
+                                .await?
+                            } else {
+                                false
+                            };
+                        (verified.then_some(kept), None, verified)
+                    } else {
+                        (None, None, false)
                     };
-                if let Some(id) = session_id.as_deref() {
-                    self.check_conversation_source(&agent_id, &adapter, id)
-                        .await?;
-                }
-                let matches_session = facts
-                    .as_ref()
-                    .and_then(|facts| facts.session_id.as_ref())
-                    .zip(session_id.as_ref())
-                    .is_some_and(|(actual, requested)| !actual.is_empty() && actual == requested);
-                let tagged = facts
-                    .as_ref()
-                    .is_some_and(|facts| facts.session_id.is_some());
-                let live_facts = facts.filter(|_| matches_session);
-                let cached = if hints.cwd.is_none()
-                    && repo_url.is_none()
-                    && self.signal_tx.durable_store().is_none()
-                {
-                    let scratch = cleanup_roots
-                        .agents
-                        .path()
-                        .join(&agent_id.0)
-                        .join("scratch");
-                    self.workspace_identities
-                        .read()
-                        .await
-                        .get(&agent_id)
-                        .filter(|id| id.path == scratch)
-                        .map(|id| id.path.clone())
+                let claude = (adapter == "claude").then(|| session_export::ClaudeAddress {
+                    projects: cleanup_roots.claude_projects.clone(),
+                    cwd: workspace
+                        .clone()
+                        .or_else(|| owned.and_then(|entry| entry.folder)),
+                    historical: workspace.is_none(),
+                });
+                let artifacts_root = if include_artifacts {
+                    let root = cleanup_roots.runtime_private.clone();
+                    let name = std::path::PathBuf::from(&agent_id.0);
+                    blocking_phase(move || match root.child(&name, false) {
+                        Ok(root) => Ok(Some(root)),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                        Err(error) => Err(error.into()),
+                    })
+                    .await?
                 } else {
                     None
                 };
-                // A historical cwd locates only the exact session's transcript.
-                // A supplied cwd instead selects the physical checkout lane.
-                let historical_cwd = archived_checkout
-                    .filter(|_| hints.cwd.is_none())
-                    .map(|c| c.cwd)
-                    .or_else(|| {
-                        exited_execution
-                            .filter(|e| {
-                                hints.cwd.is_none()
-                                    && matches_session
-                                    && hints.repo == e.repo
-                                    && e.key.agent_id == agent_id.0
-                            })
-                            .and_then(|e| e.cwd)
-                    })
-                    .map(std::path::PathBuf::from)
-                    .filter(|cwd| cwd.is_absolute());
-                let transcript_only = historical_cwd.is_some();
-                let worktree_path = if let Some(cwd) = live_cwd.or(historical_cwd).or(cached) {
-                    cwd
-                } else {
-                    self.existing_export_cwd(
-                        &agent_id,
-                        &hints,
-                        repo_url.as_deref(),
-                        verified_owner.as_ref(),
-                    )
-                    .await?
-                };
-                tracing::info!(
-                    agent_id = %agent_id,
-                    adapter = %adapter,
-                    export_id = %export_id,
-                    layout = if repo_url.as_deref().is_some_and(|u| !u.is_empty()) {
-                        "worktree"
-                    } else {
-                        "scratch"
-                    },
-                    cwd = %worktree_path.display(),
-                    "ExportAgentSession: derived session paths"
-                );
-
-                // Unscoped artifacts may describe another session. Only an
-                // exact dead scratch layout can prove ownership without a tag.
-                let proven_untagged_scratch = !live_owner
-                    && !tagged
-                    && !unpaired_facts
-                    && repo_url.is_none()
-                    && hints.cwd.is_some()
-                    && self
-                        .existing_export_cwd(&agent_id, &hints, None, None)
-                        .await
-                        .is_ok();
-                let include_artifacts =
-                    !transcript_only && (matches_session || proven_untagged_scratch);
-                let admission_roots = cleanup_roots.clone();
-                let admission_id = agent_id.clone();
-                let admission_workspace = worktree_path.clone();
-                let (artifacts_root, claude_project_root) = blocking_phase(move || {
-                    let artifacts_root = if !include_artifacts {
-                        None
-                    } else {
-                        match admission_roots
-                            .runtime_private
-                            .child(std::path::Path::new(admission_id.0.as_str()), false)
-                        {
-                            Ok(root) => Some(root),
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                            Err(error) => {
-                                return Err(RuntimeError::Other(format!(
-                                    "ExportAgentSession artifact admission failed: {error}"
-                                )))
-                            }
-                        }
-                    };
-                    let project_name = crate::adapter::claude_jsonl::project_dir_for_exact_cwd(
-                        &admission_workspace,
-                    )
-                    .file_name()
-                    .ok_or_else(|| {
-                        RuntimeError::Other(
-                            "ExportAgentSession derived no Claude project name".into(),
-                        )
-                    })?
-                    .to_owned();
-                    let claude_project_root = match admission_roots
-                        .claude_projects
-                        .child(std::path::Path::new(&project_name), false)
-                    {
-                        Ok(root) => Some(root),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                        Err(error) => {
-                            return Err(RuntimeError::Other(format!(
-                                "ExportAgentSession transcript admission failed: {error}"
-                            )))
-                        }
-                    };
-                    Ok((artifacts_root, claude_project_root))
-                })
-                .await?;
                 let job = session_export::ExportJob {
                     agent_id,
                     adapter,
@@ -9609,11 +9371,11 @@ impl RuntimeEngine {
                     events_url,
                     upload_url,
                     manifest,
-                    worktree_path,
+                    worktree_path: workspace.unwrap_or_default(),
                     artifacts_root,
                     staging_root: cleanup_roots.exports.descriptor_path(),
                     cleanup_root: cleanup_roots.exports.clone(),
-                    claude_project_root,
+                    claude,
                     codex_root: cleanup_roots.codex_home.clone(),
                     durable_store: self.signal_tx.durable_store(),
                     live_facts,
@@ -12123,7 +11885,7 @@ async fn perform_spawn_inner(
                     Arc::new((spawn_registration.clone(), repo_guard.clone())),
                     async {
                         let prior = engine
-                            .persist_owned_session_before_replacement(
+                            .owned_session_before_replacement(
                                 &agent_id,
                                 &selection.binding,
                                 &wt_path,
@@ -16924,6 +16686,9 @@ esac
         let roots = CleanupRoots::admit_with(repos, claude, codex).unwrap();
         let mut engine = RuntimeEngine::new();
         engine.repos_dir = Some(roots.repos.path().to_path_buf());
+        engine.session_lists = Some(Arc::new(
+            agent_sessions::list::SessionLists::load(&roots.runtime_private).unwrap(),
+        ));
         engine.cleanup_roots = Some(roots);
         engine
     }
@@ -17419,7 +17184,26 @@ esac
             .path()
             .join(project.file_name().unwrap());
         std::fs::create_dir_all(transcript.join("sess-1/subagents")).unwrap();
-        std::fs::write(transcript.join("sess-1.jsonl"), "{\"type\":\"original\"}\n").unwrap();
+        std::fs::write(
+            transcript.join("sess-1.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({"type": "original", "sessionId": "sess-1", "cwd": cwd})
+            ),
+        )
+        .unwrap();
+        engine
+            .session_lists()
+            .unwrap()
+            .started(
+                &agent,
+                agent_sessions::Provider::Claude,
+                "sess-1",
+                Some(&cwd),
+                true,
+                None,
+            )
+            .unwrap();
         std::fs::write(transcript.join("sess-1/subagents/child.jsonl"), "{}\n").unwrap();
         std::fs::write(
             transcript.join("sess-2.jsonl"),
@@ -17473,16 +17257,7 @@ esac
         let open_store = || {
             crate::ws_client::DurableSignalStore::open(disk.path(), "01TEST00000000000000000000")
         };
-        let mut engine = engine_with_test_cleanup_roots(&repos, &claude, &codex);
-        let runtime_root = engine
-            .cleanup_roots
-            .as_ref()
-            .unwrap()
-            .runtime_private
-            .clone();
-        let conversations = agent_sessions::ConversationRecords::new(runtime_root);
-        conversations.import_legacy(&[]).unwrap();
-        engine.conversation_records = Some(conversations);
+        let engine = engine_with_test_cleanup_roots(&repos, &claude, &codex);
         engine
             .install_durable_signal_store(Arc::new(open_store().await.unwrap()))
             .await
@@ -17523,7 +17298,26 @@ esac
         let project_path = crate::adapter::claude_jsonl::project_dir_for_exact_cwd(&cwd);
         let project = projects.join(project_path.file_name().unwrap());
         std::fs::create_dir_all(project.join("sess-1/subagents")).unwrap();
-        std::fs::write(project.join("sess-1.jsonl"), "{\"type\":\"original\"}\n").unwrap();
+        std::fs::write(
+            project.join("sess-1.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({"type": "original", "sessionId": "sess-1", "cwd": cwd})
+            ),
+        )
+        .unwrap();
+        engine
+            .session_lists()
+            .unwrap()
+            .started(
+                &agent,
+                agent_sessions::Provider::Claude,
+                "sess-1",
+                Some(&cwd),
+                true,
+                None,
+            )
+            .unwrap();
         std::fs::write(project.join("sess-1/subagents/child.jsonl"), "{}\n").unwrap();
         std::fs::write(project.join("sess-2.jsonl"), "{}\n").unwrap();
         engine
@@ -17542,14 +17336,7 @@ esac
             )
             .await
             .unwrap();
-        let result = engine
-            .handle_command(Command::RemoveCheckout {
-                agent_id: agent.clone(),
-            })
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(result["done"], true, "{result}");
+        std::fs::rename(&cwd, disk.path().join("moved-checkout")).unwrap();
         assert!(!cwd.exists());
         drop(engine);
 
@@ -17559,13 +17346,6 @@ esac
             .install_durable_signal_store(store.clone())
             .await
             .unwrap();
-        let locator = store
-            .session_locator(agent.0.clone())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(locator.session_id.as_deref(), Some("sess-1"));
-
         let (server, events, mut uploaded) = export_test_server().await;
         let command =
             |owner, session_id: Option<&str>, worktree_path| Command::ExportAgentSession {
@@ -17586,7 +17366,6 @@ esac
             command(Some(wrong_owner), Some("sess-1"), None),
             command(None, Some("sess-1"), None),
             command(Some(owner.clone()), Some("sess-2"), None),
-            command(Some(owner.clone()), None, None),
             command(
                 Some(owner.clone()),
                 Some("sess-1"),
@@ -17713,6 +17492,20 @@ esac
             handle.live_facts.set_session(id, Some(rollout));
             handle
         };
+        for id in ["sess-1", "sess-2"] {
+            engine
+                .session_lists()
+                .unwrap()
+                .started(
+                    &agent,
+                    agent_sessions::Provider::Codex,
+                    id,
+                    Some(&cwd),
+                    true,
+                    None,
+                )
+                .unwrap();
+        }
         let first = handle_for(1, "sess-1", &original);
         let mutable_facts = first.live_facts.clone();
         engine.agents.write().await.insert(agent.clone(), first);
@@ -18759,6 +18552,26 @@ esac
         assert!(marker.exists(), "accepted run spawned its child");
     }
 
+    fn record_claude_fork_fixture(
+        engine: &RuntimeEngine,
+        agent: &AgentId,
+        session: &str,
+        folder: &std::path::Path,
+    ) {
+        engine
+            .session_lists()
+            .unwrap()
+            .started(
+                agent,
+                agent_sessions::Provider::Claude,
+                session,
+                Some(folder),
+                true,
+                None,
+            )
+            .unwrap();
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn fork_capture_reuse_survives_auth_failure_restart_and_source_removal() {
         use crate::git_transport::test_forge::{seed_repo, ForgeOptions, TestForge, TOKEN};
@@ -18842,6 +18655,7 @@ esac
             source_worktree.display()
         );
         std::fs::write(&transcript, &snapshot).unwrap();
+        record_claude_fork_fixture(&engine, &source_id, &source_session, &source_worktree);
         let bare = resolved.layout().bare_path();
         let mut source = fake_supervisor_handle(
             &source_id,
@@ -19072,6 +18886,7 @@ esac
             crate::adapter::claude_jsonl::jsonl_path_for(&source_worktree, &session_id);
         std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
         std::fs::write(&transcript, "{}\n").unwrap();
+        record_claude_fork_fixture(&engine, &source_id, &session_id, &source_worktree);
 
         let mut source =
             fake_supervisor_handle(&source_id, Some(bare), Some(source_worktree.clone()));
@@ -20716,6 +20531,7 @@ esac
             )
             .unwrap();
             let engine = RuntimeEngine::new().with_repos_dir(Some(repos_dir.clone()));
+            record_claude_fork_fixture(&engine, &source_id, &source_session, &source_worktree);
             let mut source = fake_supervisor_handle(
                 &source_id,
                 Some(bare.clone()),
@@ -22487,11 +22303,6 @@ esac
                     } else {
                         assert!(names.is_empty());
                     }
-                    assert!(store
-                        .session_locator(agent.0.clone())
-                        .await
-                        .unwrap()
-                        .is_none());
                 } else if occupied {
                     assert_eq!(std::fs::read(path.join("nested/foreign")).unwrap(), b"keep");
                     assert!(!path.join(".git").exists());
@@ -22591,11 +22402,7 @@ esac
         if cross_mount || unconfined {
             assert_eq!(reply.unwrap(), None);
             assert!(path.join("file.txt").exists());
-            assert!(store
-                .session_locator(agent.0.clone())
-                .await
-                .unwrap()
-                .is_none());
+
             return;
         }
         let reply = reply.unwrap();

@@ -268,10 +268,6 @@ impl DurableSignalStore {
                     }
                 }
                 if full {
-                    if let Some(revision) = o.exited.sidecars.sessions.get(&id).map(|l| l.revision)
-                    {
-                        o.retire_session_locator(&id, revision)?;
-                    }
                     o.retire_removed_agent_codex_records(&id)?;
                     persisted.send_replace(o.meta.next);
                 }
@@ -413,13 +409,11 @@ impl DurableSignalStore {
                 {
                     return Err(redacted_error("invalid parked review owner"));
                 }
-                if park.live_session_facts.session_id.is_some() {
-                    if !installed
-                        && read_agent_tasks(&o.agent_tasks).get(id) != Some(&agent.attempt.task_id)
-                    {
-                        return Err(redacted_error("legacy review task mismatch"));
-                    }
-                    o.write_exact_locator(Some(park), proof.execution.clone())?;
+                if park.live_session_facts.session_id.is_some()
+                    && !installed
+                    && read_agent_tasks(&o.agent_tasks).get(id) != Some(&agent.attempt.task_id)
+                {
+                    return Err(redacted_error("legacy review task mismatch"));
                 }
                 agent.review = Some(proof);
                 o.write_session_entry(Entry::Agent(agent))
@@ -527,9 +521,6 @@ impl DurableSignalStore {
                         .is_some_and(|e| e.key == execution.key && *e != execution)
                 {
                     return Err(redacted_error("conflicting session execution evidence"));
-                }
-                if agent.execution.as_ref() != Some(&execution) {
-                    o.preserve_review_facts(&execution.key.agent_id)?;
                 }
                 agent.execution = Some(execution);
                 o.write_session_entry(Entry::Agent(agent))
