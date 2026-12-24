@@ -7752,7 +7752,7 @@ describe("acceptance criteria", () => {
       actionOwner: { ownerKind: "task", ownerId: null },
       proposal: { type: "close", fromPhase: state.phase, closure: { outcome, cause: "user" } },
     });
-    if (outcome !== "error") await confirmCoordinatorCheckout(taskId);
+    await confirmCoordinatorCheckout(taskId);
     return result;
   }
   async function pendingFor(deliveryId: string) {

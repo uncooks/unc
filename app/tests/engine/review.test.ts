@@ -2512,7 +2512,7 @@ describe("reopenCompletedTaskForAgent", () => {
         taskId: s.taskId,
         roleId: s.coordinatorRoleId,
         runtimeId,
-        state: (options.live ? "working" : "unknown") as "working" | "unknown",
+        state: options.live ? "working" : "unknown",
         turnIncarnationId: options.live ? crypto.randomUUID() : null,
         worktreePath: `/tree/${String(index)}`,
         branchName: "worker",
