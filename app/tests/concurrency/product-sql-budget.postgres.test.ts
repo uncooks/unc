@@ -39,7 +39,7 @@ import {
  * Checkpoints (see `sql-budgets.ts`):
  * - acceptance (`accept-merge`, `accept`, `goalie-accept`): `admission` (the
  *   request's own path through its response, possibly `accepted_pending`), `accepted` (the commit that
- *   accepts the Result), `teardown` (task-closure stop/cleanup/notice work,
+ *   accepts the Result), `teardown` (task-closure stop/removal/notice work,
  *   classified by phase label), `due`, `total`;
  * - mutations (`approve-plan`, `answer-question`, `start-task`): `frame` (the
  *   run's own SendInput, or the coordinator's SpawnAgent), `settled`, `due`, `total`;
@@ -654,7 +654,7 @@ describePostgres("product SQL budgets", () => {
     }
     expect(
       sqlCounts(teardown.queries.filter((q) => q.label !== AGENT_DATA_REMOVAL_LABEL)),
-    ).toMatchObject({ statements: 95 + extra, transactions: 7, rollbacks: 0 });
+    ).toMatchObject({ statements: 92 + extra, transactions: 7, rollbacks: 0 });
     return extra;
   }
 
@@ -813,7 +813,7 @@ describePostgres("product SQL budgets", () => {
         for (const query of service) serviceWakeups.add(query);
       }
     }
-    // Acceptance arms normal work and service cleanup in one owner transaction;
+    // Closure arms normal work and service removal in one owner transaction;
     // replay and other product mutations have no mixed-lane surcharge.
     expect(serviceWakeups.size, `${m.flow}/${m.run}: mixed-lane upserts`).toBe(
       !replay &&
@@ -874,8 +874,9 @@ describePostgres("product SQL budgets", () => {
     if (m.flow === "goalie-accept") assertGoalieFence(m);
     if (m.flow === "start-task" && m.run !== "replay")
       assertFirstStartOwners(m, firstStartActorLocks, firstStart);
-    // Every product publication joins its commit's group: none opens one outside a transaction.
-    expect(m.publication.lazyInserts, `${m.flow}/${m.run}: lazy publication groups`).toBe(0);
+    // Cancel publishes its list and card notices after the terminal writer returns.
+    const lazy = m.flow === "cancel-task" && !replay ? 2 : 0;
+    expect(m.publication.lazyInserts, `${m.flow}/${m.run}: lazy publication groups`).toBe(lazy);
   }
 
   function assertFirstStartOwners(
@@ -1960,10 +1961,17 @@ describePostgres("product SQL budgets", () => {
         (frame) => frame.type === "StopAgent" && frame.command.reason === "task terminal",
       ),
     ).toEqual([]);
+    const isRemovalRequest = (q: SqlQuery) =>
+      /^INSERT INTO "agent_data_removals" /i.test(q.sql.trim());
     const enqueue = h.commitMarkOf(
-      (q) => /^INSERT INTO "agent_data_removals" /i.test(q.sql.trim()),
+      isRemovalRequest,
       "the terminal writer commits one batched removal request",
     );
+    expect(
+      must(m.buckets.total, "terminal total")
+        .queries.filter(isRemovalRequest)
+        .map((q) => q.rowCount),
+    ).toEqual([ownerIds.length]);
     const service = must(m.buckets.teardown, "terminal teardown").queries.filter(
       (q) => q.label === AGENT_DATA_REMOVAL_LABEL,
     );
@@ -1976,6 +1984,16 @@ describePostgres("product SQL budgets", () => {
     const deletes = service.filter((q) => q.sql.startsWith('delete from "agent_data_removals"'));
     expect(deletes.map((q) => q.rowCount)).toEqual(ownerIds.map(() => 1));
     expect(deletes.every((q) => q.transaction !== null)).toBe(true);
+    const waiterWakes = service.filter((q) =>
+      /^update "(integration_inbox_deliveries|task_handoffs)" set/.test(q.sql),
+    );
+    expect(waiterWakes.map((q) => q.sql.split(" ")[1])).toEqual([
+      '"integration_inbox_deliveries"',
+      '"task_handoffs"',
+    ]);
+    expect(waiterWakes[0]?.transaction).toBe(waiterWakes[1]?.transaction);
+    expect(deletes.some((q) => q.transaction === waiterWakes[0]?.transaction)).toBe(true);
+
     for (const frame of removals) {
       expect(enqueue.queries).toBeLessThan(frame.mark.queries);
       const fence = must(
@@ -3445,6 +3463,7 @@ describePostgres("product SQL budgets", () => {
     } finally {
       f.peer.hold = null;
       for (const id of f.peer.held) f.peer.ack(id);
+      await fresh.catch(() => undefined);
     }
     const { m, response, run } = await fresh;
     expect(response.outcome).toBe("abandoned");

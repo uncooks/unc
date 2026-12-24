@@ -90,7 +90,8 @@ export type ProductRun = "cold" | "warm" | "replay" | "retry";
  * - `accepted`: request start → the commit that accepts the Result, teardown excluded;
  * - `frame`: request start → the run's own runtime command (SendInput, or SpawnAgent for start-task);
  * - `response`: request start → the procedure/tool returns (mutations, MCP, replays);
- * - `teardown`: task-closure stop/cleanup/retention/notice work, by phase label;
+ * - `teardown`: task-closure stop, removal, retention and notice work, by phase label;
+ * - `removalService`: the runtime service lane that drains the committed removal rows; included in `teardown` and `total`;
  * - `memoryApply`: the Result memory application inside `result_document_apply`
  *   (analysis, publication units, links, index), part of `accepted`.
  */
@@ -374,37 +375,15 @@ export const SQL_BUDGETS: {
   // guardrails on top of these domain-query ceilings, preserving raw journals.
   product: {
     /**
-     * Acceptance cancels the running round; its settlement notice to the closed
-     * coordinator resolves without a pending input, so `due` runs
-     * the coordinator's closure review dream (`signal:AgentStateChanged`) and
-     * `teardown` the worktree cleanup without a hold. The closed owner's teardown
-     * supersedes the validator recycle in either ACK/exit order: no confirmation
-     * or entity frame runs, and the validator's exit settles at its frozen
-     * generation (+20 statements / +5 transactions per validator).
-     * An ordinary exact coordinator exit also checks the prior exit fact,
-     * retirement witness and captured validation ids under the owner lock:
-     * three statements in teardown and total, with no extra checkout or transaction.
-     * Due work retains its exact deadline frontier; no timing allowance is added.
+     * Acceptance cancels the round and commits a batched set of removal rows.
+     * The removal service holds the coordinator while the review dream runs.
+     * It confirms each removal under the runtime, task and agent owner locks.
+     * The validator recycle keeps its exact exit receipt in either ACK order;
+     * closed ownership precludes a recycle confirmation or generation change.
+     * The service subtotal includes its claim, sends, confirmation/wake,
+     * publication and completion. Two concurrent acknowledgements can split
+     * a publication group; the exact cases include both observed shapes.
      */
-    // N=2 reached getPullRequest gates: member merge and receipt reconciliation.
-    // Each adds one lock-free read/check-out; no healthy ledger writes, locks,
-    // controls, metadata/clock reads or success clear. DB-only continuation adds 0.
-    // Generation ownership and the committed execution/receipt fences add a
-    // fixed cost, independent of memory count. Reusing one execution proof
-    // keeps MemoryApply at exactly 43/3tx/4checkouts; 10 memories or 16 edits
-    // 46/3/4; 200 creates/edits 490/27/28. No duplicate recovery scans or
-    // per-executor execution transactions are charged to the hot path.
-    // Folding member-merge dispatch into its existing lease transaction saves
-    // one transaction and two checkouts; the document execution fence adds
-    // one transaction in due work (+7 statements), leaving accepted/total
-    // transaction counts unchanged. Due caps retain the exact exit-first ceiling.
-    // The locked task policy read selects terminal versus conversational ingress.
-    // Ordinary terminal ingress does not read a checkpoint state; repeated receipts
-    // carry immutable source-event type in their existing receipt read.
-    // The member merge waits for the document application that commits its
-    // command in one rearm transaction (+1 statement / +1 transaction until
-    // settled) and sends no failed attempt to retry (-39 statements /
-    // -6 transactions / -18 checkouts of due work).
     "accept-merge": {
       cold: {
         // Required durable slot-release wake/admission work, pinned to measured checkpoint costs.
@@ -419,6 +398,7 @@ export const SQL_BUDGETS: {
         toSettled: b(415, 25),
         due: bc(466, 47, 103),
         teardown: bc(357, 31, 126),
+        removalService: bc(292, 25, 107),
         total: bc(1238, 103, 299),
       },
       warm: {
@@ -431,6 +411,7 @@ export const SQL_BUDGETS: {
         toSettled: b(408, 24),
         due: bc(466, 47, 103),
         teardown: bc(357, 31, 126),
+        removalService: bc(292, 25, 107),
         total: bc(1231, 102, 297),
       },
       replay: {
@@ -454,6 +435,7 @@ export const SQL_BUDGETS: {
         toSettled: null,
         due: null,
         teardown: null,
+        removalService: bc(292, 25, 107),
         total: null,
       },
     },
@@ -469,6 +451,7 @@ export const SQL_BUDGETS: {
         toSettled: null,
         due: null,
         teardown: null,
+        removalService: bc(292, 25, 107),
         total: null,
       },
     },
@@ -484,12 +467,13 @@ export const SQL_BUDGETS: {
         toSettled: null,
         due: null,
         teardown: null,
+        removalService: bc(292, 25, 107),
         total: null,
       },
     },
     /**
-     * Validator cancellation, findings and purge intents remain set-based.
-     * Each validator owns one fresh pause admission; terminal cleanup owns two reads.
+     * Validator cancellation, findings and removal requests write set-based SQL.
+     * Each validator owns one pause admission; closure owns the bounded pause-owner reads.
      */
     "accept-sets-1": {
       warm: {
@@ -502,6 +486,7 @@ export const SQL_BUDGETS: {
         toSettled: null,
         due: null,
         teardown: null,
+        removalService: bc(287, 25, 102),
         total: null,
       },
     },
@@ -518,6 +503,7 @@ export const SQL_BUDGETS: {
         toSettled: null,
         due: null,
         teardown: null,
+        removalService: bc(394, 33, 125),
         total: null,
       },
     },
@@ -531,6 +517,7 @@ export const SQL_BUDGETS: {
         toSettled: null,
         due: null,
         teardown: null,
+        removalService: bc(292, 25, 107),
         total: null,
       },
     },
@@ -545,6 +532,7 @@ export const SQL_BUDGETS: {
         toSettled: b(161, 6),
         due: bc(257, 30, 74),
         teardown: bc(352, 31, 121),
+        removalService: bc(287, 25, 102),
         total: bc(770, 67, 207),
       },
       warm: {
@@ -556,6 +544,7 @@ export const SQL_BUDGETS: {
         toSettled: b(154, 5),
         due: bc(257, 30, 74),
         teardown: bc(352, 31, 121),
+        removalService: bc(287, 25, 102),
         total: bc(763, 66, 205),
       },
       replay: {
@@ -568,7 +557,7 @@ export const SQL_BUDGETS: {
         total: b(5, 0),
       },
     },
-    /** The worktree cleanup and AgentExited settle order varies the teardown. */
+    /** A single coordinator settles checkout removal without a review dream or a recycle. */
     "accept-no-round": {
       cold: {
         // Required durable slot-release wake/admission work, pinned to measured checkpoint costs.
@@ -579,6 +568,7 @@ export const SQL_BUDGETS: {
         toSettled: b(119, 5),
         due: bc(51, 9, 18),
         teardown: bc(73, 7, 22),
+        removalService: bc(73, 7, 22),
         total: bc(243, 21, 52),
       },
       warm: {
@@ -590,6 +580,7 @@ export const SQL_BUDGETS: {
         toSettled: b(112, 4),
         due: bc(51, 9, 18),
         teardown: bc(73, 7, 22),
+        removalService: bc(73, 7, 22),
         total: bc(236, 20, 50),
       },
       replay: {
@@ -603,8 +594,8 @@ export const SQL_BUDGETS: {
       },
     },
     /**
-     * Complete pause scope authorization brackets runtime I/O; terminal cleanup
-     * deletes scoped holds with RETURNING, retaining the owned-marker lookup.
+     * Pause authorization brackets runtime I/O, and the terminal writer clears scoped holds.
+     * The goalie freeze and the subsequent checkout removal have independent authority fences.
      * Cold/warm share measured maxima. Gate controls and exact freeze-confirmation
      * work remain separately attributed, with every closed descendant counted.
      * The child transition arm adds one parent discovery and two durable
@@ -622,10 +613,10 @@ export const SQL_BUDGETS: {
         // Advisory and final quiescence pause predicates share no authority across the
         // wait; the child's closed notice admits and wakes the goal coordinator.
         due: bc(203, 20, 50),
-        // The child's last runtime_stop step lands before or after its
-        // AgentExited signal: a 5-statement no-op check or an 8-statement
-        // write, in the same transactions. Warm shares the pin.
-        teardown: bc(159, 14, 31),
+        // The independently pinned freeze confirmation can add three statements.
+        // Checkout removal claims its own lease after acceptance commits.
+        teardown: bc(156, 14, 31),
+        removalService: bc(69, 7, 18),
         total: b(705, 57),
       },
       warm: {
@@ -636,7 +627,8 @@ export const SQL_BUDGETS: {
         settled: NONE,
         toSettled: b(343, 23),
         due: bc(203, 20, 50),
-        teardown: bc(159, 14, 31),
+        teardown: bc(156, 14, 31),
+        removalService: bc(69, 7, 18),
         total: b(705, 57),
       },
       replay: {
@@ -658,6 +650,7 @@ export const SQL_BUDGETS: {
         toSettled: bc(97, 6, 27),
         due: bc(82, 11, 27),
         teardown: bc(68, 7, 17),
+        removalService: bc(68, 7, 17),
         total: bc(247, 24, 71),
       },
       replay: {
@@ -846,7 +839,7 @@ export const SQL_BUDGETS: {
   // Includes the account-key-reseal empty claim: 4 statements / 1 transaction / 1 checkout.
   // Runtime connection lease expiry: +1 statement (the expired-connection SELECT).
   // Forge CI parked-head wake sweep (at most every 5s): one autocommit candidate read.
-  // Released-Result publication repair and wedged recycle cleanup repair: +1 statement each.
+  // Released-Result publication repair: one candidate read.
   // Idle schedule tick, GitLab bot change consumer and effect lease recovery polls: 1, 1 and 2
   // autocommit reads, no explicit BEGIN/COMMIT.
   idleSweep: b(176, 39),
