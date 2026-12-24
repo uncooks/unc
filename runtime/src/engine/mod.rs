@@ -18552,6 +18552,26 @@ esac
         assert!(marker.exists(), "accepted run spawned its child");
     }
 
+    fn record_claude_fork_fixture(
+        engine: &RuntimeEngine,
+        agent: &AgentId,
+        session: &str,
+        folder: &std::path::Path,
+    ) {
+        engine
+            .session_lists()
+            .unwrap()
+            .started(
+                agent,
+                agent_sessions::Provider::Claude,
+                session,
+                Some(folder),
+                true,
+                None,
+            )
+            .unwrap();
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn fork_capture_reuse_survives_auth_failure_restart_and_source_removal() {
         use crate::git_transport::test_forge::{seed_repo, ForgeOptions, TestForge, TOKEN};
@@ -18635,6 +18655,7 @@ esac
             source_worktree.display()
         );
         std::fs::write(&transcript, &snapshot).unwrap();
+        record_claude_fork_fixture(&engine, &source_id, &source_session, &source_worktree);
         let bare = resolved.layout().bare_path();
         let mut source = fake_supervisor_handle(
             &source_id,
@@ -18865,6 +18886,7 @@ esac
             crate::adapter::claude_jsonl::jsonl_path_for(&source_worktree, &session_id);
         std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
         std::fs::write(&transcript, "{}\n").unwrap();
+        record_claude_fork_fixture(&engine, &source_id, &session_id, &source_worktree);
 
         let mut source =
             fake_supervisor_handle(&source_id, Some(bare), Some(source_worktree.clone()));
@@ -20509,6 +20531,7 @@ esac
             )
             .unwrap();
             let engine = RuntimeEngine::new().with_repos_dir(Some(repos_dir.clone()));
+            record_claude_fork_fixture(&engine, &source_id, &source_session, &source_worktree);
             let mut source = fake_supervisor_handle(
                 &source_id,
                 Some(bare.clone()),

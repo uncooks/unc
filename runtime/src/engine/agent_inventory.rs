@@ -198,17 +198,18 @@ impl RuntimeEngine {
                 let provider_files = self.agent_ids.provider_files.clone();
                 let repos = roots.repos.path().to_owned();
                 *slot = Some(ProviderJob(tokio::spawn(async move {
-                    match list_conversations(provider, homes, provider_files).await {
-                        Ok(complete) => {
-                            if let Err(error) =
-                                files.run(move || lists.add_found(&repos, complete)).await
-                            {
-                                tracing::warn!(?provider, %error, "conversation inventory write task failed");
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(?provider, %error, "provider inventory incomplete")
-                        }
+                    let result = async {
+                        let complete = list_conversations(provider, homes, provider_files)
+                            .await
+                            .map_err(io::Error::other)?;
+                        files
+                            .run(move || lists.add_found(&repos, complete))
+                            .await
+                            .map_err(io::Error::other)
+                    }
+                    .await;
+                    if let Err(error) = result {
+                        tracing::warn!(?provider, %error, "provider inventory incomplete");
                     }
                 })));
             }

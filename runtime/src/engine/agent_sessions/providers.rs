@@ -3,7 +3,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     future::Future,
-    io::{self, BufRead, BufReader},
+    io::{self, BufRead, BufReader, Read},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -15,7 +15,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{invalid, valid_name, ConversationRecords, Provider};
+use super::{
+    invalid,
+    list::{Entry, Key},
+    valid_name, ConversationRecords, Provider,
+};
 use crate::{
     adapter::provider_server::{CodexServer, OpencodeServer, ServerError},
     agent_env::{agent_base_env, ProviderHomes},
@@ -88,6 +92,8 @@ impl CompleteInventory {
 pub(in crate::engine) enum ProviderError {
     #[error(transparent)]
     Server(#[from] ServerError),
+    #[error("could not start provider: {0}")]
+    Unavailable(ServerError),
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error("Codex did not confirm the runtime SQLite store")]
@@ -450,39 +456,19 @@ enum ClaudeRow {
 
 fn read_claude_row(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> io::Result<ClaudeRow> {
     bytes.clear();
-    let mut oversized = false;
-    loop {
-        let buffer = reader.fill_buf()?;
-        if buffer.is_empty() {
-            return Ok(if oversized {
-                ClaudeRow::Oversized
-            } else if bytes.is_empty() {
-                ClaudeRow::Eof
-            } else {
-                ClaudeRow::Data
-            });
+    let len = reader
+        .by_ref()
+        .take((MAX_CLAUDE_ROW_BYTES + 1) as u64)
+        .read_until(b'\n', bytes)?;
+    if len > MAX_CLAUDE_ROW_BYTES {
+        if !bytes.ends_with(b"\n") {
+            reader.skip_until(b'\n')?;
         }
-        let length = buffer
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(buffer.len(), |pos| pos + 1);
-        let newline = buffer[length - 1] == b'\n';
-        if !oversized {
-            if bytes.len() + length > MAX_CLAUDE_ROW_BYTES {
-                bytes.clear();
-                oversized = true;
-            } else {
-                bytes.extend_from_slice(&buffer[..length]);
-            }
-        }
-        reader.consume(length);
-        if newline {
-            return Ok(if oversized {
-                ClaudeRow::Oversized
-            } else {
-                ClaudeRow::Data
-            });
-        }
+        Ok(ClaudeRow::Oversized)
+    } else if len == 0 {
+        Ok(ClaudeRow::Eof)
+    } else {
+        Ok(ClaudeRow::Data)
     }
 }
 
@@ -1303,7 +1289,7 @@ impl DeletionProviders {
 
 const DELETE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const DELETE_ITEM_TIMEOUT: Duration = Duration::from_secs(45);
-const DELETE_FOLDER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const DELETE_PASS_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const DELETE_SERVER_CLOSE_BUDGET: Duration = Duration::from_secs(4);
 
 type ConversationLocation = (Provider, String, PathBuf);
@@ -1414,7 +1400,9 @@ impl ExactServers {
     async fn codex(&mut self, homes: &ProviderHomes) -> Result<&mut CodexServer, ProviderError> {
         if self.attempted.insert(Provider::Codex) {
             let mut server =
-                CodexServer::start_with(OsStr::new("codex"), homes, agent_base_env(&[])).await?;
+                CodexServer::start_with(OsStr::new("codex"), homes, agent_base_env(&[]))
+                    .await
+                    .map_err(ProviderError::Unavailable)?;
             match verify_codex_store(&mut server, &homes.codex_sqlite).await {
                 Ok(()) => self.codex = Some(server),
                 Err(error) => {
@@ -1430,7 +1418,8 @@ impl ExactServers {
         if self.attempted.insert(Provider::Opencode) {
             self.opencode = Some(
                 OpencodeServer::start_with(OsStr::new("opencode"), homes, agent_base_env(&[]))
-                    .await?,
+                    .await
+                    .map_err(ProviderError::Unavailable)?,
             );
         }
         self.opencode.as_ref().ok_or(ProviderError::Incomplete)
@@ -1462,100 +1451,135 @@ async fn deadline_result<T>(
         .map_err(|_| ServerError::Timeout)?
 }
 
-async fn delete_exact_key(
-    servers: &mut ExactServers,
-    files: &crate::blocking::BlockingExecutor,
-    homes: &Arc<ProviderHomes>,
-    key: &super::list::Key,
-    provider: &mut Provider,
-) -> Result<(), ProviderError> {
-    let id = key.id.as_str();
-    let claude = |delete| {
-        let (homes, id) = (homes.clone(), id.to_owned());
-        files.run(move || visit_claude_exact(&homes, &id, delete))
-    };
-    *provider = match key.provider {
-        Some(typed) => typed,
-        None if opencode_id(id) => Provider::Opencode,
-        None if codex_uuid(id) => {
-            let has_claude = claude(false).await.map_err(io::Error::other)??;
-            *provider = Provider::Codex;
-            let has_codex = codex_exists(servers.codex(homes).await?, id).await?;
-            match (has_claude, has_codex) {
-                (true, false) => Provider::Claude,
-                (false, true) => Provider::Codex,
-                (false, false) => return Ok(()),
-                (true, true) => return Err(ProviderError::Ambiguous),
-            }
-        }
-        None => return Err(invalid("unrecognized legacy conversation ID").into()),
-    };
-    match *provider {
-        Provider::Claude if codex_uuid(id) => {
-            claude(true).await.map_err(io::Error::other)??;
-            if claude(false).await.map_err(io::Error::other)?? {
-                return Err(ProviderError::NotDeleted);
-            }
-        }
-        Provider::Codex if codex_uuid(id) => {
-            exact_codex_delete(servers.codex(homes).await?, id).await?
-        }
-        Provider::Opencode if opencode_id(id) => {
-            exact_opencode_delete(servers.opencode(homes).await?, id).await?;
-            let (homes, id) = (homes.clone(), id.to_owned());
-            files
-                .run(move || delete_opencode_diffs(&homes.opencode_data, &id, Vec::new()))
-                .await
-                .map_err(io::Error::other)??;
-        }
-        _ => return Err(invalid("invalid conversation ID for provider").into()),
+trait DeletePass {
+    fn delete(
+        &mut self,
+        homes: &Arc<ProviderHomes>,
+        key: &Key,
+        provider: &mut Provider,
+    ) -> impl Future<Output = Result<(), ProviderError>> + Send;
+
+    fn stop(&mut self, provider: Provider) -> impl Future<Output = ()> + Send;
+}
+
+impl DeletePass for ExactServers {
+    async fn stop(&mut self, provider: Provider) {
+        self.close(provider).await;
     }
-    Ok(())
+
+    async fn delete(
+        &mut self,
+        homes: &Arc<ProviderHomes>,
+        key: &Key,
+        provider: &mut Provider,
+    ) -> Result<(), ProviderError> {
+        static FILES: std::sync::LazyLock<crate::blocking::BlockingExecutor> =
+            std::sync::LazyLock::new(|| {
+                crate::blocking::BlockingExecutor::named("provider deletion", 1)
+            });
+        let id = key.id.as_str();
+        let claude = |delete| {
+            let (homes, id) = (homes.clone(), id.to_owned());
+            FILES.run(move || visit_claude_exact(&homes, &id, delete))
+        };
+        *provider = match key.provider {
+            Some(typed) => typed,
+            None if opencode_id(id) => Provider::Opencode,
+            None if codex_uuid(id) => {
+                let has_claude = claude(false).await.map_err(io::Error::other)??;
+                *provider = Provider::Codex;
+                let has_codex = codex_exists(self.codex(homes).await?, id).await?;
+                match (has_claude, has_codex) {
+                    (true, false) => Provider::Claude,
+                    (false, true) => Provider::Codex,
+                    (false, false) => return Ok(()),
+                    (true, true) => return Err(ProviderError::Ambiguous),
+                }
+            }
+            None => return Err(invalid("unrecognized legacy conversation ID").into()),
+        };
+        match *provider {
+            Provider::Claude if codex_uuid(id) => {
+                claude(true).await.map_err(io::Error::other)??;
+                if claude(false).await.map_err(io::Error::other)?? {
+                    return Err(ProviderError::NotDeleted);
+                }
+            }
+            Provider::Codex if codex_uuid(id) => {
+                exact_codex_delete(self.codex(homes).await?, id).await?
+            }
+            Provider::Opencode if opencode_id(id) => {
+                exact_opencode_delete(self.opencode(homes).await?, id).await?;
+                let (homes, id) = (homes.clone(), id.to_owned());
+                FILES
+                    .run(move || delete_opencode_diffs(&homes.opencode_data, &id, Vec::new()))
+                    .await
+                    .map_err(io::Error::other)??;
+            }
+            _ => return Err(invalid("invalid conversation ID for provider").into()),
+        }
+        Ok(())
+    }
 }
 
 #[allow(dead_code)]
-pub(crate) async fn delete_conversations(
-    entries: Vec<super::list::Entry>,
-) -> BTreeSet<super::list::Key> {
-    use tokio::time::Instant;
-    static FILES: std::sync::LazyLock<crate::blocking::BlockingExecutor> =
-        std::sync::LazyLock::new(|| {
-            crate::blocking::BlockingExecutor::named("provider deletion", 1)
-        });
+pub(crate) async fn delete_conversations(entries: Vec<Entry>) -> BTreeSet<Key> {
     let homes = Arc::new(crate::agent_env::provider_homes().into_owned());
-    let mut servers = ExactServers::default();
+    run_delete_pass(entries, &homes, ExactServers::default()).await
+}
+
+async fn run_delete_pass(
+    entries: Vec<Entry>,
+    homes: &Arc<ProviderHomes>,
+    mut pass: impl DeletePass,
+) -> BTreeSet<Key> {
+    use tokio::time::Instant;
     let mut gone = BTreeSet::new();
-    let deadline = Instant::now() + DELETE_FOLDER_TIMEOUT - DELETE_SERVER_CLOSE_BUDGET;
+    let mut unavailable = BTreeSet::new();
+    let deadline = Instant::now() + DELETE_PASS_TIMEOUT - DELETE_SERVER_CLOSE_BUDGET;
     for entry in entries {
         if Instant::now() >= deadline {
-            tracing::warn!("conversation deletion reached its folder deadline");
+            tracing::warn!("conversation deletion reached its pass deadline");
             break;
         }
         let key = entry.key;
-        let mut provider = key.provider.unwrap_or(Provider::Claude);
+        let known = key
+            .provider
+            .or_else(|| opencode_id(&key.id).then_some(Provider::Opencode));
+        if known.map_or_else(
+            || unavailable.contains(&Provider::Claude) || unavailable.contains(&Provider::Codex),
+            |provider| unavailable.contains(&provider),
+        ) {
+            continue;
+        }
+        let mut provider = known.unwrap_or(Provider::Claude);
         let item_deadline = deadline.min(Instant::now() + DELETE_ITEM_TIMEOUT);
-        match deadline_result(
-            item_deadline,
-            delete_exact_key(&mut servers, &FILES, &homes, &key, &mut provider),
-        )
-        .await
-        {
+        match deadline_result(item_deadline, pass.delete(homes, &key, &mut provider)).await {
             Ok(()) => {
                 gone.insert(key);
             }
             Err(error) => {
-                tracing::warn!(?provider, conversation_id = %key.id, %error, "conversation deletion deferred");
-                if let ProviderError::Server(ServerError::Rpc { message, .. }) = &error {
-                    tracing::warn!(?provider, conversation_id = %key.id, diagnostic = %redacted_diagnostic(message), "provider refused conversation deletion");
-                }
-                if matches!(error, ProviderError::Server(ServerError::Timeout)) {
-                    servers.close(provider).await;
+                let diagnostic = match &error {
+                    ProviderError::Server(ServerError::Rpc { message, .. }) => {
+                        Some(redacted_diagnostic(message))
+                    }
+                    _ => None,
+                };
+                tracing::warn!(?provider, conversation_id = %key.id, %error, ?diagnostic, "conversation deletion deferred");
+                if matches!(
+                    error,
+                    ProviderError::Server(ServerError::Timeout)
+                        | ProviderError::Unavailable(_)
+                        | ProviderError::CodexStore
+                ) {
+                    unavailable.insert(provider);
+                    pass.stop(provider).await;
                 }
             }
         }
     }
-    servers.close(Provider::Codex).await;
-    servers.close(Provider::Opencode).await;
+    pass.stop(Provider::Codex).await;
+    pass.stop(Provider::Opencode).await;
     gone
 }
 
@@ -1953,6 +1977,62 @@ mod tests {
             assert_eq!(exact_opencode_delete(&rpc, ID).await.is_ok(), gone);
             assert!(rpc.0.lock().unwrap().is_empty());
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deletion_pass_does_not_restart_a_timed_out_provider_or_skip_healthy_work() {
+        use std::sync::Mutex;
+        #[derive(Default)]
+        struct Stub(Arc<Mutex<Vec<Provider>>>);
+        impl DeletePass for Stub {
+            async fn delete(
+                &mut self,
+                _: &Arc<ProviderHomes>,
+                _: &Key,
+                provider: &mut Provider,
+            ) -> Result<(), ProviderError> {
+                self.0.lock().unwrap().push(*provider);
+                match provider {
+                    Provider::Codex => std::future::pending().await,
+                    Provider::Opencode => Ok(()),
+                    Provider::Claude => {
+                        panic!("a legacy UUID cannot be resolved after Codex timed out")
+                    }
+                }
+            }
+            async fn stop(&mut self, _: Provider) {}
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let homes = Arc::new(fixture_home(temp.path()).0);
+        let make = |provider, id: &str| Entry {
+            key: Key {
+                provider,
+                id: id.into(),
+            },
+            folder: None,
+            resumable: false,
+            replaces: None,
+            found: false,
+        };
+        let opencode = make(Some(Provider::Opencode), "ses_root");
+        let stub = Stub::default();
+        let attempts = stub.0.clone();
+        let result = run_delete_pass(
+            vec![
+                make(Some(Provider::Codex), ROOT),
+                make(Some(Provider::Codex), CHILD),
+                opencode.clone(),
+                make(None, CHILD),
+            ],
+            &homes,
+            stub,
+        )
+        .await;
+        assert_eq!(
+            *attempts.lock().unwrap(),
+            [Provider::Codex, Provider::Opencode]
+        );
+        assert_eq!(result, BTreeSet::from([opencode.key]));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2750,5 +2830,78 @@ mod tests {
             Some(Path::new("/repos/worktrees/a_b/41"))
         );
         assert_eq!(row.created_ms, Some(1_767_323_045_001));
+    }
+    #[tokio::test]
+    async fn installed_codex_lists_and_verifies_exact_archive_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let (homes, env) = fixture_home(dir.path());
+        let path = homes.codex_home.join(format!(
+            "archived_sessions/rollout-2026-01-02T03-04-05-{ROOT}.jsonl"
+        ));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let ts = "2026-01-02T03:04:05.001Z";
+        fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                json!({"timestamp":ts,"type":"session_meta","payload":{
+                    "id":ROOT,"timestamp":ts,"cwd":"/repos/worktrees/store/41","source":"cli",
+                    "model_provider":"openai","originator":"codex","cli_version":"0.180.0",
+                }}),
+                json!({"timestamp":ts,"type":"event_msg","payload":{
+                    "type":"user_message","message":"fixture only","kind":"plain",
+                }})
+            ),
+        )
+        .unwrap();
+        let mut server = match CodexServer::start_with(OsStr::new("codex"), &homes, env).await {
+            Err(error) if error.binary_missing() => return,
+            result => result.unwrap(),
+        };
+        verify_codex_store(&mut server, &homes.codex_sqlite)
+            .await
+            .unwrap();
+        assert!(codex_exists(&mut server, ROOT).await.unwrap());
+        assert_eq!(
+            read_codex_inventory(&mut server, None)
+                .await
+                .unwrap()
+                .sessions[ROOT]
+                .cwd,
+            Some("/repos/worktrees/store/41".into())
+        );
+        exact_codex_delete(&mut server, ROOT).await.unwrap();
+        assert!(!path.exists());
+        exact_codex_delete(&mut server, ROOT).await.unwrap();
+        server.close().await;
+    }
+
+    #[tokio::test]
+    async fn installed_opencode_lists_and_verifies_exact_session_and_diff_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let (homes, env) = fixture_home(dir.path());
+        let server = match OpencodeServer::start_with(OsStr::new("opencode"), &homes, env).await {
+            Err(error) if error.binary_missing() => return,
+            result => result.unwrap(),
+        };
+        let id = server.create_session_fixture(None).await.unwrap();
+        let diff = homes
+            .opencode_data
+            .join(format!("opencode/storage/session_diff/{id}.json"));
+        fs::create_dir_all(diff.parent().unwrap()).unwrap();
+        fs::write(&diff, b"[]").unwrap();
+        assert!(
+            read_opencode_inventory(OPENCODE_PAGE_SIZE, |route| opencode_list_page(
+                &server, route
+            ))
+            .await
+            .unwrap()
+            .contains(&id)
+        );
+        exact_opencode_delete(&server, &id).await.unwrap();
+        delete_opencode_diffs(&homes.opencode_data, &id, Vec::new()).unwrap();
+        assert!(!diff.exists());
+        exact_opencode_delete(&server, &id).await.unwrap();
+        server.close().await;
     }
 }
