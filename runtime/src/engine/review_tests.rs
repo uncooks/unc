@@ -280,6 +280,18 @@ impl Fixture {
                         self.engine.agents.read().await[&self.id]
                             .live_facts
                             .set_session("sess-1", Some(&rollout(&self.engine)));
+                        self.engine
+                            .session_lists()
+                            .unwrap()
+                            .started(
+                                &self.id,
+                                agent_sessions::Provider::Codex,
+                                "sess-1",
+                                Some(&self.path),
+                                true,
+                                None,
+                            )
+                            .unwrap();
                     }
                     assert!(self
                         .store
@@ -410,26 +422,12 @@ impl Fixture {
     }
 
     async fn assert_export(&self, engine: &RuntimeEngine) {
-        let metadata = engine
-            .export_metadata_for_session(
-                &self.id,
-                engine.cleanup_roots.as_ref().unwrap(),
-                Some("sess-1"),
-            )
-            .await
+        let entry = engine
+            .session_lists()
+            .unwrap()
+            .check_source(&self.id, agent_sessions::Provider::Codex, "sess-1")
             .unwrap();
-        if let Some(archived) = &metadata.archived_checkout {
-            assert!(!self.path.exists());
-            assert_eq!(archived.cwd, self.path.to_str().unwrap());
-        } else {
-            assert_eq!(metadata.execution.unwrap().key.generation, 1);
-        }
-        let facts = metadata.facts.unwrap();
-        assert_eq!(facts.session_id.as_deref(), Some("sess-1"));
-        assert_eq!(
-            fs::read_to_string(facts.codex_rollout_path.unwrap()).unwrap(),
-            TRANSCRIPT
-        );
+        assert_eq!(entry.folder.as_deref(), Some(self.path.as_path()));
         let (server, events, mut uploaded) = tests::export_test_server().await;
         // The terminal signal or previous upload can precede release of
         // the agent claim. Wait for that release before the one-shot export.
@@ -766,11 +764,6 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
             if name.starts_with("discard") {
                 assert_eq!(r.proof().await, proof);
                 r.remove_checkout(&engine).await;
-                let locator = store.session_locator(name.into()).await.unwrap().unwrap();
-                assert_eq!(
-                    locator.execution.unwrap().key.generation,
-                    if kind == Conflict { 1 } else { 2 }
-                );
                 assert!(!r.path.exists());
                 assert!(store.review_proof(name.into()).await.unwrap().is_none());
                 r.attempt(3, &r.second, Review).await;
@@ -896,17 +889,9 @@ async fn checkout_removal_preserves_park_only_export_across_restart() {
         .bare_path();
     let codex = roots.codex_home.path().to_path_buf();
     let store = Arc::new(
-        DurableSignalStore::open_for_runtime(
-            dir.path(),
-            RUNTIME,
-            codex.clone(),
-            engine.conversation_records(),
-            crate::blocking::short_executor().clone(),
-            #[cfg(feature = "test-support")]
-            None,
-        )
-        .await
-        .unwrap(),
+        DurableSignalStore::open_with_codex_home(dir.path(), RUNTIME, codex.clone())
+            .await
+            .unwrap(),
     );
     publish_legacy_park(
         &engine,
@@ -924,28 +909,28 @@ async fn checkout_removal_preserves_park_only_export_across_restart() {
         .await
         .unwrap()
         .is_none());
+    drop((engine, store));
+    let engine = test_engine(dir.path());
+    let store = Arc::new(
+        DurableSignalStore::open_with_session_lists(
+            dir.path(),
+            RUNTIME,
+            codex.clone(),
+            engine.session_list_recovery(),
+            crate::blocking::short_executor().clone(),
+            #[cfg(feature = "test-support")]
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    engine
+        .install_durable_signal_store(store.clone())
+        .await
+        .unwrap();
     let remove = Command::RemoveCheckout {
         agent_id: agent.clone(),
     };
-    let locator_file = dir
-        .path()
-        .join(".unc/runtime-signal-outbox-v6")
-        .join(RUNTIME)
-        .join("metadata.retention.v1.session.4971.json");
-    fs::create_dir(&locator_file).unwrap();
-    let failed = Box::pin(engine.handle_command(remove.clone()))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(failed["done"], false);
-    assert!(checkout.exists());
-    assert!(store
-        .legacy_review(agent.0.clone())
-        .await
-        .unwrap()
-        .is_some());
-    fs::remove_dir(&locator_file).unwrap();
-
     let done = Box::pin(engine.handle_command(remove))
         .await
         .unwrap()
@@ -965,11 +950,11 @@ async fn checkout_removal_preserves_park_only_export_across_restart() {
 
     let reopened = test_engine(dir.path());
     let store = Arc::new(
-        DurableSignalStore::open_for_runtime(
+        DurableSignalStore::open_with_session_lists(
             dir.path(),
             RUNTIME,
             codex,
-            reopened.conversation_records(),
+            reopened.session_list_recovery(),
             crate::blocking::short_executor().clone(),
             #[cfg(feature = "test-support")]
             None,
@@ -981,13 +966,16 @@ async fn checkout_removal_preserves_park_only_export_across_restart() {
         .install_durable_signal_store(store.clone())
         .await
         .unwrap();
-    let stored = store
-        .session_locator(agent.0.clone())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(stored.session_id.as_deref(), Some("sess-1"));
-    assert!(!stored.archived_checkout.unwrap().cwd.is_empty());
+    assert_eq!(
+        reopened
+            .session_lists()
+            .unwrap()
+            .check_source(&agent, agent_sessions::Provider::Codex, "sess-1")
+            .unwrap()
+            .folder
+            .as_deref(),
+        Some(checkout.as_path()),
+    );
     let (server, events, mut uploaded) = tests::export_test_server().await;
     Box::pin(reopened.handle_command(Command::ExportAgentSession {
         agent_id: agent,
@@ -1046,11 +1034,11 @@ async fn checkout_removal_allows_a_normal_launch_after_a_legacy_review_park() {
         .unwrap()
         .unwrap();
     let store = Arc::new(
-        DurableSignalStore::open_for_runtime(
+        DurableSignalStore::open_with_session_lists(
             dir.path(),
             RUNTIME,
             dir.path().join("codex"),
-            engine.conversation_records(),
+            engine.session_list_recovery(),
             crate::blocking::short_executor().clone(),
             #[cfg(feature = "test-support")]
             None,

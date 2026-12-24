@@ -1,15 +1,12 @@
 use super::{CleanupRoots, RuntimeEngine};
 use std::{io, path::Path};
 
-use super::agent_sessions::{
-    providers::{list_provider_conversations, CompleteInventory, ProviderError},
-    Provider,
-};
+use super::agent_sessions::{providers::list_conversations, Provider};
 use crate::{
     blocking::BlockingExecutor, safe_remove::PinnedRoot, types::RuntimeError,
     wire::ListAgentIdsAckResult,
 };
-use std::{collections::BTreeSet, ffi::OsStr, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, time::Duration};
 use tokio::{sync::Mutex, task::JoinHandle, time::Instant};
 
 impl RuntimeEngine {
@@ -75,7 +72,7 @@ const PAGE_SIZE: usize = 1_000;
 const LIST_PROVIDER_WAIT: Duration = Duration::from_secs(12);
 const LIST_AGENT_IDS_BUDGET: Duration = Duration::from_secs(24);
 
-struct ProviderJob(JoinHandle<Result<Arc<CompleteInventory>, ProviderError>>);
+struct ProviderJob(JoinHandle<()>);
 
 impl Drop for ProviderJob {
     fn drop(&mut self) {
@@ -92,6 +89,7 @@ struct ListingState {
 pub(super) struct AgentIdListing {
     state: Mutex<ListingState>,
     files: BlockingExecutor,
+    provider_files: BlockingExecutor,
 }
 
 impl Default for AgentIdListing {
@@ -99,77 +97,61 @@ impl Default for AgentIdListing {
         Self {
             state: Mutex::default(),
             files: BlockingExecutor::named("agent ID inventory", 1),
+            provider_files: BlockingExecutor::named("provider inventory", 1),
         }
     }
 }
 
-fn agent_id(name: &OsStr) -> Option<i32> {
-    let name = name.to_str()?;
+fn agent_id(name: &str) -> Option<i32> {
     name.parse::<i32>()
         .ok()
         .filter(|id| *id > 0 && id.to_string() == name)
 }
 
-fn disk_agent_ids(roots: &CleanupRoots) -> io::Result<BTreeSet<i32>> {
-    fn read(root: &PinnedRoot, ids: &mut BTreeSet<i32>) -> io::Result<()> {
+fn disk_agent_ids(roots: &CleanupRoots) -> io::Result<Vec<i32>> {
+    fn read(root: &PinnedRoot, files: bool, ids: &mut BTreeSet<i32>) -> io::Result<()> {
         for entry in std::fs::read_dir(root.descriptor_path())? {
             let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            if let Some(id) = agent_id(&entry.file_name()) {
-                ids.insert(id);
+            let kind = entry.file_type()?;
+            if if files { kind.is_file() } else { kind.is_dir() } {
+                let name = entry.file_name();
+                ids.extend(name.to_str().and_then(agent_id));
             }
         }
         Ok(())
     }
     let mut ids = BTreeSet::new();
-    read(&roots.agents, &mut ids)?;
-    read(&roots.runtime_private, &mut ids)?;
+    read(&roots.agents, false, &mut ids)?;
+    read(&roots.runtime_private, false, &mut ids)?;
+    read(
+        &roots.runtime_private.child(Path::new(".sessions"), false)?,
+        true,
+        &mut ids,
+    )?;
     for entry in std::fs::read_dir(roots.worktrees.descriptor_path())? {
         let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        match roots.worktrees.child(Path::new(&entry.file_name()), false) {
-            Ok(bucket) => read(&bucket, &mut ids)?,
-            Err(error)
-                if error.kind() == io::ErrorKind::NotFound
-                    || matches!(
-                        error.raw_os_error(),
-                        Some(libc::ENOTDIR) | Some(libc::ELOOP)
-                    ) => {}
-            Err(error) => return Err(error),
+        if entry.file_type()?.is_dir() {
+            match roots.worktrees.child(Path::new(&entry.file_name()), false) {
+                Ok(bucket) => read(&bucket, false, &mut ids)?,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) || error.raw_os_error() == Some(libc::ELOOP) => {}
+                Err(error) => return Err(error),
+            }
         }
     }
-    Ok(ids)
+    Ok(ids.into_iter().collect())
 }
 
-async fn wait_for_inventory(
-    provider: Provider,
-    job: &mut Option<ProviderJob>,
-    deadline: Instant,
-) -> Option<Arc<CompleteInventory>> {
-    let finished = tokio::time::timeout_at(deadline, &mut job.as_mut()?.0).await;
-    if finished.is_ok() {
-        *job = None;
-    }
-    match finished {
-        Ok(Ok(Ok(inventory))) => Some(inventory),
-        Ok(Ok(Err(error))) => {
-            tracing::warn!(?provider, %error, "provider omitted from agent ID inventory");
-            None
-        }
-        Ok(Err(error)) => {
-            tracing::warn!(?provider, %error, "agent ID inventory provider task failed");
-            None
-        }
-        Err(_) => {
-            tracing::warn!(
-                ?provider,
-                "provider inventory not ready; keeping search for the next listing"
-            );
-            None
+async fn wait_for_inventory(job: &mut Option<ProviderJob>, deadline: Instant) {
+    if let Some(active) = job {
+        if let Ok(result) = tokio::time::timeout_at(deadline, &mut active.0).await {
+            if let Err(error) = result {
+                tracing::warn!(%error, "agent ID discovery task failed");
+            }
+            *job = None;
         }
     }
 }
@@ -197,9 +179,7 @@ impl RuntimeEngine {
     }
 
     async fn list_agent_ids_inner(&self, after: Option<i32>) -> io::Result<ListAgentIdsAckResult> {
-        let (Some(roots), Some(records)) =
-            (self.cleanup_roots.clone(), self.conversation_records())
-        else {
+        let (Some(roots), Some(lists)) = (self.cleanup_roots.clone(), self.session_lists()) else {
             return Ok(list_page(&[], after));
         };
         let mut state = self.agent_ids.state.lock().await;
@@ -207,44 +187,46 @@ impl RuntimeEngine {
             if let Some(snapshot) = &state.snapshot {
                 return Ok(list_page(snapshot, after));
             }
-        }
-        let files = &self.agent_ids.files;
-        let homes = crate::agent_env::provider_homes();
-        for (provider, slot) in Provider::ALL.into_iter().zip(&mut state.providers) {
-            if slot.is_none() {
-                let homes = homes.clone().into_owned();
-                let files = files.clone();
-                *slot = Some(ProviderJob(tokio::spawn(list_provider_conversations(
-                    provider, homes, files,
-                ))));
+        } else {
+            let homes = crate::agent_env::provider_homes();
+            for (provider, slot) in Provider::ALL.into_iter().zip(&mut state.providers) {
+                if slot.is_some() {
+                    continue;
+                }
+                let (lists, homes) = (lists.clone(), homes.clone().into_owned());
+                let files = self.agent_ids.files.clone();
+                let provider_files = self.agent_ids.provider_files.clone();
+                let repos = roots.repos.path().to_owned();
+                *slot = Some(ProviderJob(tokio::spawn(async move {
+                    let result = async {
+                        let complete = list_conversations(provider, homes, provider_files)
+                            .await
+                            .map_err(io::Error::other)?;
+                        files
+                            .run(move || lists.add_found(&repos, complete))
+                            .await
+                            .map_err(io::Error::other)
+                    }
+                    .await;
+                    if let Err(error) = result {
+                        tracing::warn!(?provider, %error, "provider inventory incomplete");
+                    }
+                })));
             }
-        }
-        let deadline = Instant::now() + LIST_PROVIDER_WAIT;
-        let [claude, codex, opencode] = &mut state.providers;
-        let inventories = async {
-            let (claude, codex, opencode) = tokio::join!(
-                wait_for_inventory(Provider::Claude, claude, deadline),
-                wait_for_inventory(Provider::Codex, codex, deadline),
-                wait_for_inventory(Provider::Opencode, opencode, deadline),
+            let deadline = Instant::now() + LIST_PROVIDER_WAIT;
+            let [claude, codex, opencode] = &mut state.providers;
+            tokio::join!(
+                wait_for_inventory(claude, deadline),
+                wait_for_inventory(codex, deadline),
+                wait_for_inventory(opencode, deadline),
             );
-            [claude, codex, opencode]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-        };
-        let disk_roots = roots.clone();
-        let (ids, inventories) =
-            tokio::join!(files.run(move || disk_agent_ids(&disk_roots)), inventories);
-        let mut ids = ids.map_err(io::Error::other)??;
-        let reconciled = files
-            .run(move || {
-                let inventory = inventories.iter().map(Arc::as_ref).collect::<Vec<_>>();
-                records.conversation_agent_ids(roots.repos.path(), &inventory)
-            })
+        }
+        let snapshot = self
+            .agent_ids
+            .files
+            .run(move || disk_agent_ids(&roots))
             .await
             .map_err(io::Error::other)??;
-        ids.extend(reconciled.iter().filter_map(|id| agent_id(OsStr::new(id))));
-        let snapshot: Vec<_> = ids.into_iter().collect();
         let page = list_page(&snapshot, after);
         state.snapshot = Some(snapshot);
         Ok(page)
@@ -264,8 +246,8 @@ mod tests {
             &path.join("codex"),
         )
         .unwrap();
-        engine.conversation_records = Some(super::super::agent_sessions::ConversationRecords::new(
-            roots.runtime_private.clone(),
+        engine.session_lists = Some(std::sync::Arc::new(
+            super::super::agent_sessions::list::SessionLists::load(&roots.runtime_private).unwrap(),
         ));
         engine.cleanup_roots = Some(roots);
         engine
@@ -330,10 +312,8 @@ mod tests {
         }
     }
 
-    fn empty_job(provider: Provider) -> Option<ProviderJob> {
-        Some(ProviderJob(tokio::spawn(async move {
-            Ok(Arc::new(CompleteInventory::new(provider)))
-        })))
+    fn empty_job(_: Provider) -> Option<ProviderJob> {
+        Some(ProviderJob(tokio::spawn(async {})))
     }
 
     #[tokio::test]
@@ -364,78 +344,72 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn listing_keeps_new_files_and_open_ids_and_does_not_claim_discovered_conversations() {
-        use super::super::agent_sessions::{providers::Conversation, RemovalRecord, RemovalScope};
+    async fn listing_includes_only_physical_disk_ids_and_hints_are_not_owners() {
         use crate::types::AgentId;
         let dir = tempfile::tempdir().unwrap();
         let engine = fixture(dir.path());
         let roots = engine.cleanup_roots.as_ref().unwrap();
-        let records = engine.conversation_records().unwrap();
-        let agent = AgentId::new("37");
-        let mut old = RemovalRecord::new(&agent);
-        old.closed = true;
-        old.scope = RemovalScope::Agent;
-        old.conversations
-            .insert("old".into(), Some(Provider::Claude));
-        records
-            .update_removal(uuid::Uuid::new_v4(), Some(old), |_| Ok(()))
+        let lists = engine.session_lists().unwrap();
+        let p = Provider::Claude;
+        let trash = uuid::Uuid::new_v4();
+        fs::create_dir(
+            roots
+                .runtime_private
+                .path()
+                .join(".trash")
+                .join(trash.to_string()),
+        )
+        .unwrap();
+        lists
+            .before_use(&AgentId::new("41"), p, "retired", None)
             .unwrap();
-        records
-            .update_removal(
-                uuid::Uuid::new_v4(),
-                Some(RemovalRecord::new(&AgentId::new("50"))),
-                |_| Ok(()),
-            )
+        lists.hand_off(&AgentId::new("41"), trash).unwrap();
+        lists
+            .before_use(&AgentId::new("42"), p, "live", None)
             .unwrap();
-        fs::create_dir(roots.runtime_private.path().join("37")).unwrap();
-        let mut provider = CompleteInventory::new(Provider::Claude);
-        for (conversation, agent) in [("old", "99"), ("resume-me", "66")] {
-            provider.insert(Conversation {
-                id: conversation.into(),
-                cwd: Some(roots.worktrees.path().join("repo").join(agent)),
-                created_ms: Some(1),
-                parent: None,
-            });
-        }
+        let repos = roots.repos.path().to_owned();
+        let folder = roots.worktrees.path().join("store");
         engine.agent_ids.state.lock().await.providers = [
-            Some(ProviderJob(tokio::spawn(async { Ok(Arc::new(provider)) }))),
+            Some(ProviderJob(tokio::spawn({
+                let lists = lists.clone();
+                async move {
+                    lists.add_found(
+                        &repos,
+                        [
+                            (p, "found".into(), folder.join("43")),
+                            (p, "live".into(), folder.join("44")),
+                            (p, "retired".into(), folder.join("45")),
+                        ],
+                    );
+                }
+            }))),
             empty_job(Provider::Codex),
             empty_job(Provider::Opencode),
         ];
         assert_eq!(
             engine.list_agent_ids_inner(None).await.unwrap().ids,
-            [37, 50, 66]
+            [42, 43]
         );
-        assert!(!records.is_given_up("resume-me").unwrap());
-        engine
-            .record_conversation_use(&AgentId::new("66"), "claude", "resume-me")
-            .await
-            .unwrap();
+        assert!(lists.check_source(&AgentId::new("43"), p, "found").is_err());
     }
 
     #[tokio::test(start_paused = true)]
-    async fn timed_out_provider_search_is_not_restarted_or_cancelled() {
+    async fn timed_out_provider_keeps_search_and_healthy_provider_finishes_independently() {
         let (ready, wait) = tokio::sync::oneshot::channel();
-        let mut job = Some(ProviderJob(tokio::spawn(async move {
+        let mut slow = Some(ProviderJob(tokio::spawn(async move {
             wait.await.unwrap();
-            Ok(Arc::new(CompleteInventory::new(Provider::Claude)))
         })));
-        assert!(wait_for_inventory(
-            Provider::Claude,
-            &mut job,
-            Instant::now() + LIST_PROVIDER_WAIT
-        )
-        .await
-        .is_none());
-        assert!(job.is_some());
+        let mut healthy = empty_job(Provider::Codex);
+        let deadline = Instant::now() + LIST_PROVIDER_WAIT;
+        tokio::join!(
+            wait_for_inventory(&mut slow, deadline),
+            wait_for_inventory(&mut healthy, deadline),
+        );
+        assert!(slow.is_some());
+        assert!(healthy.is_none());
+        assert_eq!(Instant::now(), deadline);
         ready.send(()).unwrap();
-        assert!(wait_for_inventory(
-            Provider::Claude,
-            &mut job,
-            Instant::now() + LIST_PROVIDER_WAIT
-        )
-        .await
-        .is_some());
-        assert!(job.is_none());
+        wait_for_inventory(&mut slow, deadline + LIST_PROVIDER_WAIT).await;
+        assert!(slow.is_none());
     }
 }
