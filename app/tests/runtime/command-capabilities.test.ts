@@ -454,7 +454,7 @@ describe("runtime command dispatch", () => {
       }
     });
 
-    it("rejects physical bucket entries and an ownerless repository policy on v36", () => {
+    it("rejects physical bucket entries and an ownerless repository policy", () => {
       const envelope = {
         v: RUNTIME_PROTOCOL_VERSION,
         kind: "command",
@@ -467,7 +467,12 @@ describe("runtime command dispatch", () => {
         expect(
           controlPlaneToRuntimeMessageSchema.safeParse({
             ...envelope,
-            command: { type: "ConfigureToolchains", toolchains: [], repoRetentionDays },
+            command: {
+              type: "ConfigureToolchains",
+              toolchains: [],
+              repoRetentionDays,
+              retentionComplete: true,
+            },
           }).success,
         ).toBe(false);
       }
@@ -691,6 +696,7 @@ describe("runtime command dispatch", () => {
             expect(sent.map(({ command }) => command)).toEqual([
               {
                 type: "ConfigureToolchains",
+                retentionComplete: true,
                 toolchains: [{ tool: "removed-from-registry", version: "1.2.3" }],
                 repoRetentionDays: [
                   { repoUrl: retainedUrl, verifiedOwner: retainedOwner, days: 7 },
@@ -740,6 +746,7 @@ describe("runtime command dispatch", () => {
               runtimeId,
               {
                 type: "ConfigureToolchains",
+                retentionComplete: true,
                 toolchains: [],
                 repoRetentionDays: [],
               },
@@ -803,6 +810,7 @@ describe("runtime command dispatch", () => {
           for (const { command } of sent) {
             expect(command).toEqual({
               type: "ConfigureToolchains",
+              retentionComplete: true,
               toolchains: [{ tool: "jq", version: "1.7.1" }],
               repoRetentionDays: [],
             });

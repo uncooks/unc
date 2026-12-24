@@ -192,6 +192,8 @@ export const wireAgentIdSchema = z
     const n = Number(s);
     return Number.isSafeInteger(n) && n >= 1;
   }, "agentId must be a positive integer in Number.MAX_SAFE_INTEGER range");
+/** Agent data commands carry the database's positive serial ID as a JSON number. */
+const numericWireAgentIdSchema = z.int().min(1).max(2_147_483_647);
 const exactAgentCommandIdentitySchema = {
   expectedExecutionGeneration: z.number().int().nonnegative(),
   expectedSpawnIncarnationId: z.uuid(),
@@ -1795,6 +1797,7 @@ export const configureToolchainsAckResultSchema = z.union([
 const configureToolchainsCommandSchema = z.strictObject({
   type: z.literal("ConfigureToolchains"),
   toolchains: z.array(runtimeToolchainSchema).max(RUNTIME_TOOLCHAINS_MAX),
+  retentionComplete: z.boolean(),
   repoRetentionDays: z
     .array(
       verifiedGitRepositorySchema.safeExtend({
@@ -2095,6 +2098,18 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
       expectedSpawnIncarnationId: z.uuid(),
     })
     .strict(),
+  z.strictObject({
+    type: z.literal("RemoveCheckout"),
+    agentId: numericWireAgentIdSchema,
+  }),
+  z.strictObject({
+    type: z.literal("RemoveAgent"),
+    agentId: numericWireAgentIdSchema,
+  }),
+  z.strictObject({
+    type: z.literal("ListAgentIds"),
+    after: numericWireAgentIdSchema.nullable(),
+  }),
   // A qualified request supplies the effective endpoint and its verified
   // owner together. Without them the runtime must independently prove the
   // opaque path, the workspace and any associated store before mutating.
@@ -2766,6 +2781,33 @@ export const fetchRepoResultSchema = z.strictObject({
 });
 
 export type CommandAckMessage = z.infer<typeof commandAckSchema>;
+
+export const removeAgentResultSchema = z.strictObject({
+  done: z.boolean(),
+  retrySoon: z.boolean().optional(),
+  error: z.string().optional(),
+});
+
+export const removeCheckoutResultSchema = removeAgentResultSchema.extend({
+  session: z
+    .strictObject({
+      id: z.string(),
+      resumable: z.boolean(),
+      replaces: z.string().optional(),
+    })
+    .optional(),
+});
+
+export const listAgentIdsResultSchema = z.strictObject({
+  ids: z
+    .array(numericWireAgentIdSchema)
+    .max(10_000)
+    .refine(
+      (ids) => ids.every((id, i) => id > (ids[i - 1] ?? 0)),
+      "Agent IDs must be strictly ascending",
+    ),
+  next: numericWireAgentIdSchema.nullable(),
+});
 
 /**
  * Accepted result for a `StopAgent` whose exited execution's worktree path is

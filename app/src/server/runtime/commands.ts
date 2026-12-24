@@ -105,13 +105,13 @@ export async function sendRuntimeCommand(
   additionalRequiredCapability?: string,
 ): Promise<CommandAckMessage> {
   assertRuntimeIoOutsideTransaction(command.type);
-  const agentId = "agentId" in command ? (command as { agentId?: string }).agentId : undefined;
+  const agentId = "agentId" in command ? command.agentId : undefined;
   return withSpan(
     "ws.runtime.command",
     {
       "runtime.id": runtimeId,
       "command.type": command.type,
-      ...(typeof agentId === "string" && { "agent.id": agentId }),
+      ...(agentId !== undefined && { "agent.id": String(agentId) }),
     },
     async () => {
       const envelope = commandEnvelope(command, commandId);
@@ -549,6 +549,18 @@ export function stopAgentCommand(
     expectedExecutionGeneration,
     expectedSpawnIncarnationId,
   };
+}
+
+export function removeCheckoutCommand(agentId: number): RuntimeCommandBody {
+  return { type: "RemoveCheckout", agentId };
+}
+
+export function removeAgentCommand(agentId: number): RuntimeCommandBody {
+  return { type: "RemoveAgent", agentId };
+}
+
+export function listAgentIdsCommand(after: number | null): RuntimeCommandBody {
+  return { type: "ListAgentIds", after };
 }
 
 /**

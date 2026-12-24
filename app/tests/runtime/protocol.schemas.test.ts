@@ -20,6 +20,9 @@ import {
   gitMergeabilityResultSchema,
   runtimeCommandBodySchema,
   configureToolchainsAckResultSchema,
+  listAgentIdsResultSchema,
+  removeAgentResultSchema,
+  removeCheckoutResultSchema,
   LIST_WORKTREES_MAX_CURSOR_BYTES,
   LIST_WORKTREES_MAX_PAGE_SIZE,
   listWorktreesResultSchema,
@@ -32,7 +35,13 @@ import { describe, expect, it } from "vitest";
 import { ulid } from "ulid";
 import { TEST_CONNECTION_ID } from "../helpers/runtime-signal";
 import { TEST_SEALED_ENVELOPE } from "../fixtures/sealed-envelope";
-import { sendInputCommand, listWorktreesCommand } from "@/server/runtime/commands";
+import {
+  sendInputCommand,
+  listWorktreesCommand,
+  listAgentIdsCommand,
+  removeAgentCommand,
+  removeCheckoutCommand,
+} from "@/server/runtime/commands";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { derivedWireCommandId } from "@/server/runtime/derived-command-id";
@@ -1538,6 +1547,95 @@ describe("McpStdioExited strict signal schema", () => {
   );
 });
 
+describe("agent data commands", () => {
+  const maxAgentId = 2_147_483_647;
+
+  it.each([
+    ["RemoveCheckout", removeCheckoutCommand],
+    ["RemoveAgent", removeAgentCommand],
+  ] as const)("%s carries only a numeric agent ID", (type, buildCommand) => {
+    for (const agentId of [1, maxAgentId]) {
+      expect(runtimeCommandBodySchema.parse(buildCommand(agentId))).toEqual({ type, agentId });
+    }
+    for (const agentId of [undefined, null, "1", -1, 0, 1.5, maxAgentId + 1]) {
+      expect(runtimeCommandBodySchema.safeParse({ type, agentId }).success).toBe(false);
+    }
+    expect(runtimeCommandBodySchema.safeParse({ ...buildCommand(1), ...exact }).success).toBe(
+      false,
+    );
+  });
+
+  it("requires a nullable numeric listing cursor", () => {
+    for (const after of [null, 1, maxAgentId]) {
+      expect(runtimeCommandBodySchema.parse(listAgentIdsCommand(after))).toEqual({
+        type: "ListAgentIds",
+        after,
+      });
+    }
+    for (const after of [undefined, "1", -1, 0, 1.5, maxAgentId + 1]) {
+      expect(runtimeCommandBodySchema.safeParse({ type: "ListAgentIds", after }).success).toBe(
+        false,
+      );
+    }
+  });
+
+  it("requires both listing fields and a bounded, strictly ascending page", () => {
+    for (const page of [
+      { ids: [], next: null },
+      { ids: [1, maxAgentId], next: null },
+      { ids: Array.from({ length: 10_000 }, (_, i) => i + 1), next: 10_000 },
+    ]) {
+      expect(listAgentIdsResultSchema.parse(page)).toEqual(page);
+    }
+    for (const page of [
+      { ids: [], next: "1" },
+      { ids: [] },
+      { next: null },
+      { ids: null, next: null },
+      { ids: [2, 1], next: null },
+      { ids: [1, 1], next: null },
+      { ids: Array.from({ length: 10_001 }, (_, i) => i + 1), next: null },
+    ]) {
+      expect(listAgentIdsResultSchema.safeParse(page).success).toBe(false);
+    }
+    for (const id of ["1", null, -1, 0, 1.5, maxAgentId + 1]) {
+      expect(listAgentIdsResultSchema.safeParse({ ids: [id], next: null }).success).toBe(false);
+    }
+    for (const next of [-1, 0, 1.5, maxAgentId + 1]) {
+      expect(listAgentIdsResultSchema.safeParse({ ids: [1], next }).success).toBe(false);
+    }
+  });
+
+  it("requires done and omits unavailable removal result fields rather than sending null", () => {
+    for (const schema of [removeAgentResultSchema, removeCheckoutResultSchema]) {
+      expect(schema.parse({ done: true })).toEqual({ done: true });
+      const unfinished = { done: false, retrySoon: true, error: "busy" };
+      expect(schema.parse(unfinished)).toEqual(unfinished);
+      expect(schema.safeParse({}).success).toBe(false);
+      for (const key of ["done", "retrySoon", "error"]) {
+        const result = { done: true, [key]: null };
+        expect(schema.safeParse(result).success).toBe(false);
+      }
+    }
+  });
+
+  it("allows a kept session only for RemoveCheckout", () => {
+    const session = { id: "session", resumable: true };
+    for (const result of [
+      { done: true, session },
+      { done: true, session: { ...session, replaces: "previous" } },
+    ]) {
+      expect(removeCheckoutResultSchema.parse(result)).toEqual(result);
+      expect(removeAgentResultSchema.safeParse(result).success).toBe(false);
+    }
+    for (const invalid of [null, { id: "session" }, { ...session, replaces: null }]) {
+      expect(removeCheckoutResultSchema.safeParse({ done: true, session: invalid }).success).toBe(
+        false,
+      );
+    }
+  });
+});
+
 describe("ConfigureToolchains", () => {
   const tool = { tool: "node", version: "22.11.0" };
   const retention = {
@@ -1549,7 +1647,18 @@ describe("ConfigureToolchains", () => {
     type: "ConfigureToolchains",
     toolchains: [tool],
     repoRetentionDays: [retention],
+    retentionComplete: true,
   };
+
+  it("requires a retention completeness boolean", () => {
+    const incomplete = { ...command, retentionComplete: false };
+    expect(runtimeCommandBodySchema.parse(incomplete)).toEqual(incomplete);
+    for (const retentionComplete of [undefined, null, "true"]) {
+      expect(runtimeCommandBodySchema.safeParse({ ...command, retentionComplete }).success).toBe(
+        false,
+      );
+    }
+  });
 
   it.each([
     "22.11.0",

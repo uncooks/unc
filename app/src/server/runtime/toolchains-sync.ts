@@ -106,7 +106,12 @@ export async function readToolchainsConfiguration(
       const repoRetentionDays = [...byRepository]
         .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
         .map(([, repository]) => repository);
-      return { type: "ConfigureToolchains", toolchains, repoRetentionDays };
+      return {
+        type: "ConfigureToolchains",
+        toolchains,
+        repoRetentionDays,
+        retentionComplete: true,
+      };
     },
     { isolationLevel: "repeatable read", accessMode: "read only" },
   );
