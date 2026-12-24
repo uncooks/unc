@@ -16,9 +16,14 @@ import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
 import { uiEventWireFromRowOrNull } from "@/server/ui/event-wire";
 import { actionCredentials } from "../helpers/action-envelope";
-import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import {
+  confirmTestAgentDataRemoval,
+  connectTestRuntime,
+  createTestRuntime,
+} from "../helpers/runtime-fixtures";
 import { toTaskAvailableAction } from "@/lib/task-state/presentation-dto";
 import {
+  agentDataRemovals,
   agents,
   events,
   pendingAgentInputs,
@@ -1503,36 +1508,22 @@ describe("sendCoordinatorInput", () => {
       });
       expect(source?.followupInputEnqueuedAt).toBeNull();
 
-      await pinConnectedRuntime(db, s);
-      const state = await resolveTaskState(db, s.taskId);
-      const [owner] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
-      if (state?.phase !== "closed" || !owner || !source) throw new Error("intent owner missing");
-      const [stateRow] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
-      if (!stateRow?.lastLifecycleEventId) throw new Error("closed lifecycle head missing");
+      const runtimeId = await pinConnectedRuntime(db, s);
+      if (!source) throw new Error("intent owner missing");
       await db
         .update(taskEffects)
         .set({ state: "succeeded" })
         .where(eq(taskEffects.taskId, s.taskId));
-      await db.insert(taskEffects).values({
-        id: ulid(),
-        originKey: `lifecycle:${stateRow.lastLifecycleEventId}`,
-        taskId: s.taskId,
-        effectKind: "worktree_cleanup",
-        target: String(owner.id),
-        state: "succeeded",
-        originCycle: state.cycle,
-        payload: {
-          worktreePath: owner.worktreePath,
-          runtimeId: owner.runtimeId,
-          executionGeneration: owner.executionGeneration,
-          spawnIncarnationId: null,
-        },
+      await db.insert(agentDataRemovals).values({
+        runtimeId,
+        agentId: s.coordinator.id,
+        scope: "checkout",
       });
-      await expect(recoverSuccessfulFollowupInput(db, source.id)).resolves.toBe(
-        "retryable_pending_disposition",
-      );
+      await expect(recoverSuccessfulFollowupInput(db, source.id)).resolves.toMatchObject({
+        preserveRetry: true,
+      });
       expect(await readTaskStatus(db, s.taskId)).toBe("completed");
-      await appendCoordinatorExit(db, s);
+      await confirmTestAgentDataRemoval(db, runtimeId, s.coordinator.id);
       await expect(recoverSuccessfulFollowupInput(db, source.id)).resolves.toBe("recovered");
       expect(await readTaskStatus(db, s.taskId)).toBe("running");
       expect(
@@ -1711,7 +1702,7 @@ describe("sendCoordinatorInput", () => {
     },
   );
 
-  it("does not treat a succeeded stop command as the retiring incarnation's exit", async () => {
+  it("waits for removal even when the retiring incarnation has a succeeded stop", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, {
@@ -1738,6 +1729,9 @@ describe("sendCoordinatorInput", () => {
       ) {
         throw new Error("retiring owner missing");
       }
+      await db
+        .insert(agentDataRemovals)
+        .values({ runtimeId, agentId: retiring.id, scope: "checkout" });
       await db.insert(taskEffects).values({
         id: ulid(),
         originKey: `lifecycle:${closedEventId}`,
@@ -1750,7 +1744,7 @@ describe("sendCoordinatorInput", () => {
         executionGeneration: retiring.executionGeneration,
         spawnIncarnationId: retiring.turnIncarnationId,
         originCycle: state.cycle,
-        payload: { reason: "completed", keepWorktree: true },
+        payload: { reason: "completed" },
       });
 
       const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
@@ -1777,25 +1771,7 @@ describe("sendCoordinatorInput", () => {
       });
       expect(await db.select().from(pendingAgentInputs)).toHaveLength(0);
 
-      await db.transaction((tx) =>
-        appendAndProjectAgentLifecycle(tx, {
-          taskId: s.taskId,
-          agentId: retiring.id,
-          dedupeKey: `test:followup-retiring-exit:${s.taskId}`,
-          previousLifecycleEventId: retiring.lastLifecycleEventId,
-          source: "runtime",
-          payload: {
-            type: "AgentLifecycleExited",
-            agentId: retiring.id,
-            runtimeId,
-            executionGeneration: retiring.executionGeneration,
-            spawnIncarnationId: retiring.turnIncarnationId,
-            exitCode: 0,
-            signal: null,
-            reason: "stopped",
-          },
-        }),
-      );
+      await confirmTestAgentDataRemoval(db, runtimeId, retiring.id);
       if (!source) throw new Error("follow-up intent missing");
       await sweepSuccessfulFollowupInputs(db);
       expect(await readTaskStatus(db, s.taskId)).toBe("running");
@@ -1978,30 +1954,15 @@ describe("sendCoordinatorInput", () => {
         withWorker: false,
       });
       await installClosedLifecycleHead(db, s.taskId);
-      await pinConnectedRuntime(db, s);
-      const state = await resolveTaskState(db, s.taskId);
-      const [owner] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
-      if (state?.phase !== "closed" || owner === undefined) throw new Error("closed owner missing");
-      const [stateRow] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
-      if (!stateRow?.lastLifecycleEventId) throw new Error("closed lifecycle head missing");
+      const runtimeId = await pinConnectedRuntime(db, s);
       await db
         .update(taskEffects)
         .set({ state: "succeeded" })
         .where(eq(taskEffects.taskId, s.taskId));
-      await db.insert(taskEffects).values({
-        id: ulid(),
-        originKey: `lifecycle:${stateRow.lastLifecycleEventId}`,
-        taskId: s.taskId,
-        effectKind: "worktree_cleanup",
-        target: String(owner.id),
-        state: "succeeded",
-        originCycle: state.cycle,
-        payload: {
-          worktreePath: owner.worktreePath,
-          runtimeId: owner.runtimeId,
-          executionGeneration: owner.executionGeneration,
-          spawnIncarnationId: null,
-        },
+      await db.insert(agentDataRemovals).values({
+        runtimeId,
+        agentId: s.coordinator.id,
+        scope: "checkout",
       });
       const actor = { projectId: s.projectId, userId: s.userId };
       const document = await createDocumentAsHuman(db, actor, {
@@ -2053,14 +2014,18 @@ describe("sendCoordinatorInput", () => {
           (event) => event.eventType === "TaskReopened",
         ),
       ).toHaveLength(0);
-      await appendCoordinatorExit(db, s);
+      await confirmTestAgentDataRemoval(db, runtimeId, s.coordinator.id);
+      const [removedCard] = await db
+        .select({ cardChangeSeq: tasks.cardChangeSeq })
+        .from(tasks)
+        .where(eq(tasks.id, s.taskId));
       await sweepSuccessfulFollowupInputs(db);
 
       const taskRow = (await db.select().from(tasks).where(eq(tasks.id, s.taskId)).limit(1))[0];
       expect(await readTaskStatus(db, taskRow?.id)).toBe("running");
       // Reopening changes the lifecycle projection and advances the attached
       // document grant to the revision frozen into the follow-up input.
-      expect(taskRow?.cardChangeSeq).toBe((queuedCard?.cardChangeSeq ?? 0) + 2);
+      expect(taskRow?.cardChangeSeq).toBe((removedCard?.cardChangeSeq ?? 0) + 2);
 
       expect(vi.mocked(executeSpawnWorker)).not.toHaveBeenCalled();
       const [wake] = await db
@@ -3450,6 +3415,7 @@ describe("browser admission with held runtime ACK", () => {
         const s = await scaffoldTask(db, {
           coordinatorState: kind === "respawn" ? "errored" : "idle",
           withWorker: false,
+          freezeGitExecution: kind === "respawn",
           taskStatus: isPlan ? "planning" : "running",
           requirePlanApproval: isPlan,
         });

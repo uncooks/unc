@@ -39,6 +39,7 @@ import type { AppDb } from "@/server/db/client";
 import {
   agents,
   events,
+  forkSpawnAttempts,
   roles,
   runtimes,
   secrets,
@@ -54,6 +55,7 @@ import { publishInsertedTaskEvent, insertTaskEventRowIfAbsent } from "@/server/e
 import {
   armAgentSpawnRepairInTransaction,
   invalidatedStartTarget,
+  readLiveSpawnOwner,
   clearErrorOccurrenceForManualStart,
   dispatchManualAgentSpawnEffect,
   publishArmedAgentSpawnRepair,
@@ -70,7 +72,13 @@ import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
 import { commitOptionalTaskCardMutation } from "@/server/task-state/card-publication";
 import { armLifecycleEffects, preallocateEffectIntents } from "@/server/task-state/effects/arm";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
-import { EXECUTION_REPO_INVALIDATED } from "@/server/engine/agent-execution-repo";
+import {
+  EXECUTION_REPO_INVALIDATED,
+  invalidateLockedAgentExecutionTargets,
+  readStoredExecutionMismatch,
+} from "@/server/engine/agent-execution-repo";
+import { CodeTargetRepositoryMismatchError } from "@/server/engine/code-target-launch";
+import { withNotificationPublicationTransaction } from "@/server/notifications/notifications";
 import {
   lockReplacementStartFailureParentRows,
   type ReplacementStartFailureParentLocks,
@@ -406,7 +414,7 @@ export async function requestBrowserAgentRespawn(
   input: BrowserAgentActionInput,
 ): Promise<{ ok: true }> {
   const auditKey = `${input.coordinatorConfig ? "browser-spawn-coordinator" : "browser-agent-respawn"}:${input.commandId}`;
-  const admitted = await db.transaction(async (tx) => {
+  const admitted = await withNotificationPublicationTransaction(db, async (tx) => {
     const [task] = await tx
       .select()
       .from(tasks)
@@ -471,17 +479,89 @@ export async function requestBrowserAgentRespawn(
         "Task was archived after it failed; duplicate it to continue",
       );
     }
-    const [placement] = await tx
-      .select({ runtimeId: agents.runtimeId })
+    let [owner] = await tx
+      .select()
       .from(agents)
       .where(and(eq(agents.id, input.agentId), eq(agents.taskId, input.taskId)))
       .for("update");
-    const runtimeId = task.runtimeId ?? placement?.runtimeId;
+    const runtimeId = task.runtimeId ?? owner?.runtimeId;
     if (runtimeId) {
       const decision = await agentDataLaunchDecision(tx, runtimeId, input.agentId);
       if (decision.kind !== "clear")
         return { removalWait: decision.kind === "failed" ? decision.error : REMOVAL_WAIT_MESSAGE };
     }
+    if (!owner) throw new BrowserAgentActionNotFoundError("Agent not found on this task");
+    if (state.phase === "closed" && state.outcome !== "error")
+      throw new BrowserAgentActionStateError("Cannot start an agent for a terminal task");
+    if (owner.state !== "unknown" && owner.state !== "errored") {
+      throw new BrowserAgentActionStateError(
+        `Cannot start agent in state ${owner.state}; only unknown or errored agents can be manually started`,
+      );
+    }
+    if (owner.stopReason?.startsWith(MANUAL_REPLACEMENT_PREFIX)) {
+      throw new BrowserAgentActionConflictError("Manual replacement is already pending");
+    }
+    if (owner.pid !== null && (!owner.runtimeId || !owner.turnIncarnationId)) {
+      throw new BrowserAgentActionStateError(
+        "Manual replacement requires an exact process incarnation",
+      );
+    }
+    if (owner.errorType !== EXECUTION_REPO_INVALIDATED) {
+      const mismatch = await readStoredExecutionMismatch(tx, task, owner);
+      if (mismatch) {
+        if (task.codeTarget && owner.wireName === "coordinator")
+          throw new CodeTargetRepositoryMismatchError(
+            `The code target checkout is unavailable: ${mismatch.message}`,
+          );
+        if (owner.executionRepo?.kind === "git" && owner.executionRepo.legacyPark) throw mismatch;
+        const [fork] =
+          owner.forkCleanupAttemptId !== null && owner.turnIncarnationId !== null
+            ? await tx
+                .select({ id: forkSpawnAttempts.attemptId })
+                .from(forkSpawnAttempts)
+                .where(
+                  and(
+                    eq(forkSpawnAttempts.attemptId, owner.forkCleanupAttemptId),
+                    eq(forkSpawnAttempts.agentId, owner.id),
+                    eq(forkSpawnAttempts.generation, owner.executionGeneration),
+                    eq(forkSpawnAttempts.incarnation, owner.turnIncarnationId),
+                    inArray(forkSpawnAttempts.state, [
+                      "waiting_slot",
+                      "dispatching",
+                      "reissue_pending",
+                      "captured",
+                    ]),
+                  ),
+                )
+            : [];
+        if (
+          owner.pid !== null ||
+          owner.processUnconfirmedAt !== null ||
+          (owner.runtimeSpawnAcceptedIncarnationId !== null &&
+            owner.runtimeSpawnAcceptedIncarnationId === owner.turnIncarnationId) ||
+          fork !== undefined ||
+          (await readLiveSpawnOwner(tx, {
+            taskId: task.id,
+            agentId: owner.id,
+            executionGeneration: owner.executionGeneration,
+          })) !== null
+        )
+          throw new BrowserAgentActionConflictError(
+            "Execution cleanup requires the exact stopped owner",
+          );
+        await invalidatedStartTarget(tx, task, owner);
+        await invalidateLockedAgentExecutionTargets(tx, [owner]);
+        if (owner.runtimeId !== null) {
+          const decision = await agentDataLaunchDecision(tx, owner.runtimeId, owner.id);
+          return {
+            removalWait: decision.kind === "failed" ? decision.error : REMOVAL_WAIT_MESSAGE,
+          };
+        }
+        [owner] = await tx.select().from(agents).where(eq(agents.id, input.agentId));
+        if (!owner) throw new BrowserAgentActionNotFoundError("Agent not found on this task");
+      }
+    }
+    const agent = owner;
     if (state.phase === "closed" && state.outcome === "error") {
       const revival = await reviveFailedTaskInTransaction(tx, task, {
         userId: input.userId,
@@ -500,28 +580,8 @@ export async function requestBrowserAgentRespawn(
         .limit(1);
       if (!state) throw new BrowserAgentActionNotFoundError("Task state not found");
     }
-    const [agent] = await tx
-      .select()
-      .from(agents)
-      .where(and(eq(agents.id, input.agentId), eq(agents.taskId, input.taskId)))
-      .for("update")
-      .limit(1);
-    if (!agent) throw new BrowserAgentActionNotFoundError("Agent not found on this task");
     if (state.phase === "closed") {
       throw new BrowserAgentActionStateError("Cannot start an agent for a terminal task");
-    }
-    if (agent.state !== "unknown" && agent.state !== "errored") {
-      throw new BrowserAgentActionStateError(
-        `Cannot start agent in state ${agent.state}; only unknown or errored agents can be manually started`,
-      );
-    }
-    if (agent.stopReason?.startsWith(MANUAL_REPLACEMENT_PREFIX)) {
-      throw new BrowserAgentActionConflictError("Manual replacement is already pending");
-    }
-    if (agent.pid !== null && (!agent.runtimeId || !agent.turnIncarnationId)) {
-      throw new BrowserAgentActionStateError(
-        "Manual replacement requires an exact process incarnation",
-      );
     }
     let wakeReplacement: typeof agents.$inferSelect | undefined;
     if (state.phase === "assess" && state.assessMode === "dormant" && task.workflowId !== null) {
@@ -532,31 +592,37 @@ export async function requestBrowserAgentRespawn(
         .for("update");
       if (coordinator?.errorType === EXECUTION_REPO_INVALIDATED) {
         if (task.codeTarget)
-          throw new BrowserAgentActionStateError("The code target checkout is unavailable");
-        if (task.runtimeId !== null && task.runtimeId !== coordinator.runtimeId)
+          throw new CodeTargetRepositoryMismatchError("The code target checkout is unavailable");
+        if (
+          coordinator.runtimeId !== null &&
+          task.runtimeId !== null &&
+          task.runtimeId !== coordinator.runtimeId
+        )
           throw new BrowserAgentActionStateError(
             "The dormant task runtime no longer owns the invalidated coordinator",
           );
-        if (
-          !coordinator.runtimeId ||
-          coordinator.pid !== null ||
-          coordinator.state !== "errored" ||
-          agent.pid !== null
-        )
+        if (coordinator.pid !== null || coordinator.state !== "errored" || agent.pid !== null)
           throw new BrowserAgentActionStateError("Starting requires the exact stopped coordinator");
-        const decision = await agentDataLaunchDecision(tx, coordinator.runtimeId, coordinator.id);
-        if (decision.kind !== "clear")
-          return {
-            removalWait: decision.kind === "failed" ? decision.error : REMOVAL_WAIT_MESSAGE,
-          };
+        if (coordinator.runtimeId !== null && coordinator.id !== agent.id) {
+          const decision = await agentDataLaunchDecision(tx, coordinator.runtimeId, coordinator.id);
+          if (decision.kind !== "clear")
+            return {
+              removalWait: decision.kind === "failed" ? decision.error : REMOVAL_WAIT_MESSAGE,
+            };
+        }
         wakeReplacement = coordinator;
       }
     }
     const invalidated = agent.errorType === EXECUTION_REPO_INVALIDATED;
     if (invalidated && task.codeTarget && agent.wireName === "coordinator")
-      throw new BrowserAgentActionStateError("The code target checkout is unavailable");
-    if (invalidated && (!agent.runtimeId || agent.pid !== null))
+      throw new CodeTargetRepositoryMismatchError("The code target checkout is unavailable");
+    if (invalidated && agent.pid !== null)
       throw new BrowserAgentActionStateError("Execution cleanup requires the exact stopped owner");
+    if (invalidated && agent.runtimeId !== null && agent.runtimeId !== runtimeId) {
+      const decision = await agentDataLaunchDecision(tx, agent.runtimeId, agent.id);
+      if (decision.kind !== "clear")
+        return { removalWait: decision.kind === "failed" ? decision.error : REMOVAL_WAIT_MESSAGE };
+    }
     const replacement = invalidated ? await invalidatedStartTarget(tx, task, agent) : null;
     const wakeTarget = wakeReplacement
       ? wakeReplacement.id === agent.id

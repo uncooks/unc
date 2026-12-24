@@ -1218,7 +1218,11 @@ export async function recoverDormantConversationWake(
           let replacement;
           if (binding) {
             const [task] = await tx.select().from(tasks).where(eq(tasks.id, input.taskId));
-            if (!task || agent.runtimeId !== lockedRuntime.id || !(await ownsBoundRepair(tx)))
+            if (
+              !task ||
+              (agent.runtimeId !== null && agent.runtimeId !== lockedRuntime.id) ||
+              !(await ownsBoundRepair(tx))
+            )
               return declineAgentLiveTransition("lost_lease");
             const checked = await checkInvalidatedCoordinator(tx, task, agent, binding);
             if (checked.outcome !== "ready")
