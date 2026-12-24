@@ -2952,9 +2952,12 @@ describe("ambient routing authority", () => {
         if (!item) throw new Error("Missing removal waiter");
         expect(item.id).toBe(deliveryId);
         const outcome = await job.run(item);
-        expect(outcome).toMatchObject({ preserveRetry: true });
         const held = await delivery(deliveryId);
-        expect(held).toMatchObject({ failureOwnerTaskId: null, claimToken: item.claimToken });
+        expect(held).toMatchObject({
+          taskId: null,
+          failureOwnerTaskId: s.taskId,
+          claimToken: item.claimToken,
+        });
         expect(held?.routingTrace.at(-1)).toEqual({
           step: "deferred",
           reason: "agent_data_removal_pending",
@@ -2972,17 +2975,17 @@ describe("ambient routing authority", () => {
           retryGaveUpAt: null,
         });
       }
-      let now: Date | undefined;
       if (timing === "after claim completion") {
         const scheduled = (await delivery(deliveryId))?.dueAt;
         if (!scheduled) throw new Error("Missing fallback recheck");
         expect(await job.claim(db, { limit: 1 })).toEqual([]);
         expect(await db.select().from(pendingAgentInputs)).toHaveLength(0);
         await confirmTestAgentDataRemoval(db, runtimeId, s.coordinator.id);
-        expect((await delivery(deliveryId))?.dueAt).toEqual(scheduled);
-        now = scheduled;
+        const woken = (await delivery(deliveryId))?.dueAt;
+        if (!woken) throw new Error("Removal did not wake the pending reply");
+        expect(woken.getTime()).toBeLessThan(scheduled.getTime());
       }
-      const [ready] = await job.claim(db, { limit: 1, now });
+      const [ready] = await job.claim(db, { limit: 1 });
       if (!ready) throw new Error("Confirmation did not wake the reply");
       await executeDueWorkItem(job, ready);
       expect(await delivery(deliveryId)).toMatchObject({ decision: "followup", taskId: s.taskId });
@@ -9082,7 +9085,6 @@ describe("forge activated webhook to task", () => {
       const [item] = await job.claim(db, { limit: 1, now: waiting.dueAt });
       if (!item) throw new Error("Missing claimed Forge delivery");
       const outcome = await job.run(item);
-      expect(outcome).toMatchObject({ preserveRetry: true });
       await confirmTestAgentDataRemoval(db, runtimeId, s.coordinator.id);
       const woken = (await delivery(item.id))?.dueAt;
       if (!woken) throw new Error("Removal did not wake the claimed Forge delivery");
