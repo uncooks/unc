@@ -1,6 +1,7 @@
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { removalPending, requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
+import { reopenCompletedTaskForAgent } from "@/server/engine/review";
 import {
   sessionExportCheckout,
   sessionExportDispatchPolicy,
@@ -541,6 +542,7 @@ describePostgres("pending input conditional claims", () => {
       runtime: LiveRuntimeSession;
       agentIds: [number, number];
       taskId: string;
+      userId: string;
       insertRow: (agentId: number, payload: string, createdAt?: Date) => Promise<string>;
     }) => Promise<void>,
     setup: "running" | "review" | "dormant" = "running",
@@ -599,6 +601,7 @@ describePostgres("pending input conditional claims", () => {
         runtime,
         agentIds,
         taskId: scaffold.taskId,
+        userId: scaffold.userId,
         insertRow,
       });
       // Requests made inside a pass and framed ACKs run detached; let them
@@ -791,7 +794,7 @@ describePostgres("pending input conditional claims", () => {
       await withLiveAgents(
         mode,
         undefined,
-        async ({ db, runtime, runtimeId, agentIds, taskId }) => {
+        async ({ db, runtime, runtimeId, agentIds, taskId, userId }) => {
           const [agentId] = agentIds;
           const state = await resolveTaskState(db, taskId);
           if (!state) throw new Error("task state missing");
@@ -835,6 +838,17 @@ describePostgres("pending input conditional claims", () => {
           await dispatchPendingInputsForAgent(db, agentId);
           await socketCheckpoint(runtime.ws);
           expect(sentTexts(runtime)).toEqual(mode === "checkout" ? [dream] : []);
+          if (mode === "checkout") {
+            const [coordinator] = await db.select().from(agents).where(eq(agents.id, agentId));
+            if (!coordinator) throw new Error("coordinator missing");
+            await expect(
+              reopenCompletedTaskForAgent(db, taskId, coordinator, { userId, source: "user" }),
+            ).resolves.toMatchObject({ outcome: "blocked_pending_disposition", reopened: false });
+            expect(await resolveTaskState(db, taskId)).toMatchObject({
+              phase: "closed",
+              cycle: state.cycle,
+            });
+          }
         },
       );
     },
