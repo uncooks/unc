@@ -25,6 +25,7 @@ import {
   todos,
 } from "@/server/db/schema";
 import { mcpForkAgent, recoverForkBatch } from "@/server/engine/plan";
+import { claimForkAgentSpawn, settleForkAgentSpawn } from "@/server/engine/lifecycle";
 import {
   pauseTaskExecution,
   resumeTaskExecution,
@@ -395,6 +396,63 @@ describePostgres("paused accepted fork ownership", () => {
       ).toEqual([{ runtimeId: f.runtimeId }]);
     },
   );
+
+  it("keeps a capacity-requeued fork when an earlier settlement reports stale", async () => {
+    const f = await fixture(1);
+    const waiting = must(f.attempts[0], "waiting fork");
+    const source = await dreamAgent(seed.db, f.sourceId);
+    await seed.db.update(runtimes).set({ maxAgents: null }).where(eq(runtimes.id, f.runtimeId));
+    const claim = await claimForkAgentSpawn(worker.db, {
+      forkAgentId: waiting.agentId,
+      source,
+      attempt: waiting,
+    });
+    if (claim === "stale") throw new Error("fork admission was superseded");
+    expect(claim.waitingForSlot).toBe(false);
+    const [admitted] = await seed.db
+      .select()
+      .from(forkSpawnAttempts)
+      .where(eq(forkSpawnAttempts.attemptId, claim.attemptId));
+    expect(admitted?.state).toBe("dispatching");
+
+    await seed.db.update(runtimes).set({ maxAgents: 1 }).where(eq(runtimes.id, f.runtimeId));
+    const requeued = await claimForkAgentSpawn(pauser.db, {
+      forkAgentId: waiting.agentId,
+      source,
+      attempt: must(admitted, "admitted fork"),
+    });
+    expect(requeued).toMatchObject({
+      waitingForSlot: true,
+      slotWaitMessage: "waiting for a free agent slot",
+      attemptId: claim.attemptId,
+      spawnIncarnationId: claim.spawnIncarnationId,
+    });
+    const attemptsBefore = await seed.db
+      .select()
+      .from(forkSpawnAttempts)
+      .where(eq(forkSpawnAttempts.agentId, waiting.agentId));
+    const ownerBefore = await dreamAgent(seed.db, waiting.agentId);
+    expect(attemptsBefore).toMatchObject([{ state: "waiting_slot" }]);
+    expect(ownerBefore.forkCleanupAttemptId).toBe(claim.attemptId);
+
+    await expect(
+      settleForkAgentSpawn(worker.db, { claim, outcome: Promise.resolve({ kind: "stale" }) }),
+    ).resolves.toBe("queued");
+
+    expect(
+      await seed.db
+        .select()
+        .from(forkSpawnAttempts)
+        .where(eq(forkSpawnAttempts.agentId, waiting.agentId)),
+    ).toEqual(attemptsBefore);
+    expect(await dreamAgent(seed.db, waiting.agentId)).toEqual(ownerBefore);
+    expect(
+      await seed.db
+        .select()
+        .from(agentDataRemovals)
+        .where(eq(agentDataRemovals.agentId, waiting.agentId)),
+    ).toEqual([]);
+  });
 
   it("keeps a captured fork when the SpawnAgent answer is lost", async () => {
     const f = await fixture(0);
