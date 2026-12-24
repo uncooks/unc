@@ -7,6 +7,7 @@ import { eq, sql } from "drizzle-orm";
 import {
   agentDataRemovals,
   agents,
+  runtimes,
   schedulerServiceWakeups,
   tasks,
   taskStates,
@@ -23,14 +24,15 @@ import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtur
 import { runSendBoundary } from "../helpers/runtime-command-mocks";
 import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
 import { sendAgentDataRemovals } from "@/server/engine/agent-data-removal-dispatch";
-import { sessionAuthority } from "@/server/runtime/session-authority";
+import { sweepRuntimeAgentData } from "@/server/engine/agent-data-removal-sweep";
+import { SessionSupersededError, sessionAuthority } from "@/server/runtime/session-authority";
 import {
   PRUNE_BRANCHES_CAPABILITY,
   PRUNE_BRANCHES_MAX_KEEP_BRANCHES,
   type CommandAckMessage,
 } from "@/server/runtime/protocol";
-import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
-import { claimDueWakeups } from "@/server/scheduler/wakeups";
+import { CommandAckLostError, CommandNotDispatchedError } from "@/server/runtime/command-errors";
+import { claimDueWakeups, WakeupLeaseLostError } from "@/server/scheduler/wakeups";
 import {
   CLOSURE_CAUSES,
   taskClosureSchema,
@@ -59,7 +61,7 @@ vi.mock("@/server/runtime/commands", async (importOriginal) => {
 });
 
 import { runtimeHasCapability } from "@/server/runtime/connection";
-import { sendRuntimeCommand } from "@/server/runtime/commands";
+import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/commands";
 import {
   loadBranchKeepSet,
   provenTerminalTaskStateSql,
@@ -408,6 +410,87 @@ async function closeTask(
 function pruneCalls() {
   return vi.mocked(sendRuntimeCommand).mock.calls.filter(([, c]) => c.type === "PruneBranches");
 }
+
+describe("branch pruning during agent data discovery", () => {
+  it.each([
+    "unsupported",
+    "not dispatched",
+    "malformed result",
+    "rejected command",
+    "session superseded",
+    "ack lost",
+    "lease lost",
+  ] as const)("handles %s without losing the sweep deadline", async (mode) => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { runtimeId } = await createTestRuntime(db, { accountId: "acct-prune-discovery" });
+      const authority = sessionAuthority(runtimeId, "prune-discovery", 1);
+      const dueAt = new Date("2026-01-03T03:04:05.000Z");
+      const now = new Date("2026-01-03T03:04:06.000Z");
+      await db
+        .update(runtimes)
+        .set({ worktreeSweepDueAt: dueAt })
+        .where(eq(runtimes.id, runtimeId));
+      vi.mocked(runtimeHasCapability).mockImplementation(
+        (_, capability) => mode !== "unsupported" && capability === PRUNE_BRANCHES_CAPABILITY,
+      );
+      const fatal =
+        mode === "session superseded"
+          ? new SessionSupersededError()
+          : mode === "ack lost"
+            ? new CommandAckLostError({
+                runtimeId,
+                commandId: "prune-ack-lost",
+                commandType: "PruneBranches",
+                dispatchedAt: now,
+                message: "Socket closed before prune acknowledgement",
+              })
+            : mode === "lease lost"
+              ? new WakeupLeaseLostError(runtimeId)
+              : null;
+      vi.spyOn(console, "info").mockImplementation(() => undefined);
+      const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        await runSendBoundary(args);
+        if (args[1].type === "ListAgentIds") return ack({ ids: [], next: null });
+        if (fatal) throw fatal;
+        if (mode === "not dispatched") {
+          throw new CommandNotDispatchedError("Runtime lacks branch pruning", {
+            missingCapabilities: [PRUNE_BRANCHES_CAPABILITY],
+          });
+        }
+        if (mode === "rejected command") throw new CommandAckRejectedError("prune", "Rejected");
+        return ack({ malformed: true });
+      });
+
+      const pass = sweepRuntimeAgentData(db, {
+        authority,
+        admission: {},
+        observedDueAt: dueAt,
+        now: () => Promise.resolve(now),
+      });
+      if (fatal) await expect(pass).rejects.toBe(fatal);
+      else await expect(pass).resolves.toBe(false);
+
+      expect(pruneCalls()).toHaveLength(mode === "unsupported" ? 0 : 1);
+      const [runtime] = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+      if (fatal) expect(runtime?.worktreeSweepDueAt).toEqual(dueAt);
+      else expect(runtime?.worktreeSweepDueAt?.getTime()).toBeGreaterThan(now.getTime());
+      if (mode === "rejected command" || mode === "malformed result") {
+        expect(warning).toHaveBeenCalledTimes(1);
+        expect(warning.mock.calls[0]?.[1]).toMatchObject({
+          runtimeId,
+          operation: "branch pruning failed",
+        });
+      } else {
+        expect(warning).not.toHaveBeenCalled();
+      }
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
+
 describe("branch prune keep set", () => {
   it("keeps every branch of a task not proven terminal, per repo, and nothing else", async () => {
     const { db, pglite } = await createTestDatabase();

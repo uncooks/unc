@@ -2004,7 +2004,6 @@ describe("runtime process effect dispatch", () => {
     ).toMatchObject({ state: "working", pid: 4242, restartAttempts: 2 });
     expect(runtimeMocks.sendRuntimeCommand.mock.calls[0]?.[1]).toMatchObject({
       type: "StopAgent",
-      keepWorktree: true,
       expectedExecutionGeneration: 7,
       expectedSpawnIncarnationId: f.effect.spawnIncarnationId,
     });
@@ -2490,7 +2489,6 @@ describe("runtime process effect dispatch", () => {
         expect(runtimeMocks.sendRuntimeCommand.mock.calls[0]?.[1]).toMatchObject({
           expectedExecutionGeneration: 7,
           expectedSpawnIncarnationId: f.effect.spawnIncarnationId,
-          keepWorktree: true,
         });
       } else {
         const streamEpoch = crypto.randomUUID();
@@ -2742,7 +2740,6 @@ describe("runtime process effect dispatch", () => {
           type: "StopAgent",
           agentId: effect.agentId,
           reason,
-          keepWorktree: true,
           expectedExecutionGeneration: 7,
           expectedSpawnIncarnationId: effect.spawnIncarnationId,
         },

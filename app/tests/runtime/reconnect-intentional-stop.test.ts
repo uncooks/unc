@@ -517,9 +517,14 @@ describe("ActiveAgents reconciliation — intentionally stopped agents", () => {
           expect((await db.select().from(agents).where(eq(agents.id, worker.id)))[0]).toMatchObject(
             { executionGeneration: worker.executionGeneration + 1, state: "working", pid: 99 },
           );
-          expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, cmd]) => cmd.type)).not.toContain(
-            "RemoveWorktree",
-          );
+          expect(await removalPending(db, f.runtimeId, worker.id)).toBeUndefined();
+          expect(
+            vi
+              .mocked(sendRuntimeCommand)
+              .mock.calls.filter(
+                ([, cmd]) => cmd.type === "RemoveCheckout" || cmd.type === "RemoveAgent",
+              ),
+          ).toEqual([]);
           expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, cmd]) => cmd.type)).not.toContain(
             "StopAgent",
           );
