@@ -3801,10 +3801,7 @@ export const agents = pgTable(
      * A PATH, never a branch name. The runtime's `ActiveAgents` snapshot reports
      * it as such on every reconnect (`AgentRecord.worktree_path`, deliberately
      * NOT `worktree_name`), and `signals.ts` writes that value here unconditionally.
-     * The two readers rely on it being a real directory: teardown issues
-     * `RemoveWorktree` against it, and `resolveManagerWorktreeForTask` hands it
-     * to the `/usage` probe as a cwd — a branch name in this column made both
-     * silently do nothing.
+     * Usage probes, MCP readiness and push hooks require a directory path.
      */
     worktreePath: text("worktree_path").notNull(),
     /**
@@ -7627,11 +7624,6 @@ export const taskEffects = pgTable(
       .where(
         sql`${t.effectKind} IN ('runtime_spawn', 'runtime_wake') AND ${t.state} = 'ambiguous' AND ${t.attemptState} = 'dispatched' AND (${t.payload}->>'firstStart') IS DISTINCT FROM 'true'`,
       ),
-    index("task_effects_recycle_wedged_idx")
-      .on(t.lastError, t.id)
-      .where(
-        sql`${t.effectKind} = 'worktree_cleanup' AND ${t.state} = 'dead' AND ${t.retryGaveUpAt} IS NULL AND jsonb_typeof(${t.payload}->'executionGeneration') = 'number'`,
-      ),
     index("task_effects_runtime_owner_due_idx")
       .on(t.runtimeId, sql`greatest(${t.availableAt}, ${t.retryNotBefore})`)
       .where(
@@ -7648,16 +7640,6 @@ export const taskEffects = pgTable(
     index("task_effects_task_owner_lease_idx")
       .on(t.taskId, t.leaseExpiresAt)
       .where(sql`${t.state} = 'leased' AND ${t.retryGaveUpAt} IS NULL`),
-    index("task_effects_payload_runtime_due_idx")
-      .on(sql`(${t.payload}->>'runtimeId')`, sql`greatest(${t.availableAt}, ${t.retryNotBefore})`)
-      .where(
-        sql`${t.state} = 'pending' AND ${t.retryGaveUpAt} IS NULL AND ${t.effectKind} IN ('worktree_cleanup', 'agent_session_purge')`,
-      ),
-    index("task_effects_payload_runtime_lease_idx")
-      .on(sql`(${t.payload}->>'runtimeId')`, t.leaseExpiresAt)
-      .where(
-        sql`${t.state} = 'leased' AND ${t.retryGaveUpAt} IS NULL AND ${t.effectKind} IN ('worktree_cleanup', 'agent_session_purge')`,
-      ),
     index("task_effects_kind_lease_idx")
       .on(t.effectKind, t.leaseExpiresAt)
       .where(sql`${t.state} = 'leased' AND ${t.retryGaveUpAt} IS NULL`),
