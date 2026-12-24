@@ -1,3 +1,4 @@
+mod agent_inventory;
 pub(crate) mod agent_removal;
 pub(crate) mod agent_sessions;
 pub mod agent_supervisor;
@@ -2120,6 +2121,7 @@ pub struct RuntimeEngine {
     toolchains: Option<crate::toolchain::ToolchainState>,
     warm_repos: repo_preparation::WarmRegistry,
     signal_tx: SignalSender,
+    agent_ids: Arc<agent_inventory::AgentIdListing>,
     conversation_records: Option<agent_sessions::ConversationRecords>,
     /// Operator HTTP policy shared by provider and OAuth commands.
     upstream_transport:
@@ -2245,6 +2247,7 @@ pub struct RuntimeEngine {
     /// same-agent spawn cancels this one rather than racing it.
     cleaning: Arc<RwLock<HashMap<AgentId, CleanReservation>>>,
     shutting_down: Arc<AtomicBool>,
+    launch_admission: Arc<std::sync::Mutex<()>>,
     pub max_agent_file_bytes: Arc<std::sync::atomic::AtomicU64>,
     /// Whether a control-plane WebSocket session is up. `ws_client` sets it
     /// once Handshake and ActiveAgents are sent and clears it when that
@@ -3649,6 +3652,7 @@ impl RuntimeEngine {
             warm_repos: Default::default(),
             signal_tx,
             conversation_records: None,
+            agent_ids: Arc::default(),
             upstream_transport: Arc::new(std::sync::RwLock::new(Default::default())),
             agents: Arc::new(RwLock::new(HashMap::new())),
             spawning: Arc::new(RwLock::new(HashMap::new())),
@@ -3657,6 +3661,7 @@ impl RuntimeEngine {
             terminal_completions: Arc::new(RwLock::new(HashMap::new())),
             cleaning: Arc::new(RwLock::new(HashMap::new())),
             shutting_down: Arc::new(AtomicBool::new(false)),
+            launch_admission: Arc::default(),
             max_agent_file_bytes: Arc::new(std::sync::atomic::AtomicU64::new(1_073_741_824)),
             control_plane_connected: Arc::new(AtomicBool::new(false)),
             toolchains: None,
@@ -8726,9 +8731,7 @@ impl RuntimeEngine {
                 self.remove_agent_data(agent_id, agent_removal::Scope::Agent)
                     .await,
             )),
-            Command::ListAgentIds { .. } => Err(RuntimeError::Other(
-                "agent id listing is not available yet".into(),
-            )),
+            Command::ListAgentIds { after } => self.list_agent_ids(after).await,
             Command::ListRetainedMetadata { page_size, cursor } => {
                 self.retained_metadata_page(page_size, cursor).await
             }
@@ -12229,13 +12232,30 @@ impl RuntimeEngine {
             });
     }
 
+    pub(crate) fn freeze_agent_launches(&self) {
+        let _launch = self
+            .launch_admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    fn enter_agent_launch(&self, cancelled: &AtomicBool) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let launch = self
+            .launch_admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (!self.shutting_down.load(Ordering::SeqCst) && !cancelled.load(Ordering::SeqCst))
+            .then_some(launch)
+    }
+
     pub async fn stop_all_agents(&self) {
         use std::sync::atomic::Ordering;
         {
             // Admission checks shutdown under agents R, then registers setup
             // under agents W; neither can cross this shutdown fence.
             let _agents = self.agents.write().await;
-            self.shutting_down.store(true, Ordering::SeqCst);
+            self.freeze_agent_launches();
             self.ssh_push_permissions.shutdown();
         }
         // Setup has no published reservation yet. Let its owned operation
@@ -15679,18 +15699,25 @@ async fn perform_spawn_inner(
             let recording_path = artifacts_dir
                 .as_deref()
                 .map(crate::pty::recorder::pty_recording_path_for);
-            if requires_prewarm && mcp.servers.contains_key("unc") {
-                proxy_claim.mark_cli_launch();
-            }
-            let (session, output_rx) = PtySession::spawn_recorded(
+            let Some((session, output_rx)) = PtySession::spawn_recorded_if(
                 program.as_str(),
                 &args,
                 Some(spawn.working_dir.as_path()),
                 &env_vec,
                 recording_path,
                 &sandbox,
+                || {
+                    let permit = engine.enter_agent_launch(&cancel)?;
+                    if requires_prewarm && mcp.servers.contains_key("unc") {
+                        proxy_claim.mark_cli_launch();
+                    }
+                    Some(permit)
+                },
             )
-            .await?;
+            .await?
+            else {
+                return Ok(SpawnOutcome::Cancelled);
+            };
 
             // The supervisor can publish AgentSpawned as soon as it starts.
             launched.store(review_start.is_some(), Ordering::Release);
@@ -15900,17 +15927,22 @@ async fn perform_spawn_inner(
                 None
             };
 
-            if requires_prewarm && mcp.servers.contains_key("unc") {
-                proxy_claim.mark_cli_launch();
-            }
-            let (child, pgid) = http_supervisor::spawn_http_child(
-                program.as_str(),
-                &args,
-                spawn.working_dir.as_path(),
-                &env_vec,
-                &sandbox,
-            )
-            .map_err(|e| RuntimeError::Other(format!("http child spawn: {e}")))?;
+            let (child, pgid) = {
+                let Some(_permit) = engine.enter_agent_launch(&cancel) else {
+                    return Ok(SpawnOutcome::Cancelled);
+                };
+                if requires_prewarm && mcp.servers.contains_key("unc") {
+                    proxy_claim.mark_cli_launch();
+                }
+                http_supervisor::spawn_http_child(
+                    program.as_str(),
+                    &args,
+                    spawn.working_dir.as_path(),
+                    &env_vec,
+                    &sandbox,
+                )
+                .map_err(|e| RuntimeError::Other(format!("http child spawn: {e}")))?
+            };
             launched.store(review_start.is_some(), Ordering::Release);
             progress_tx.send_replace(None);
 

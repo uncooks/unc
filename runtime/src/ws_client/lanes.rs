@@ -145,6 +145,10 @@ impl<T> LaneScheduler<T> {
         self.waiting.push_back((keys, item));
     }
 
+    pub(super) fn retain(&mut self, keep: impl Fn(&T) -> bool) {
+        self.waiting.retain(|(_, item)| keep(item));
+    }
+
     /// Remove every waiting item that may start now, in admission order, and
     /// hold its lanes until [`Self::release`].
     pub(super) fn take_ready(&mut self) -> Vec<(Vec<LaneKey>, T)> {

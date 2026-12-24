@@ -632,7 +632,7 @@ impl RepoStore {
     }
 
     /// Every bare folder that can be opened.
-    fn stores(&self) -> io::Result<Vec<(String, PinnedRoot)>> {
+    pub(crate) fn stores(&self) -> io::Result<Vec<(String, PinnedRoot)>> {
         let mut stores = vec![];
         for entry in fs::read_dir(self.root.descriptor_path())? {
             let name = entry?.file_name();

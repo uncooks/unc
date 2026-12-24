@@ -100,6 +100,8 @@ pub(crate) use outbox::{
 /// it within this bound is about to fail and reconnect anyway.
 const DRAINING_ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(1);
 
+const REVOKED_DRAIN_LIMIT: Duration = Duration::from_secs(5 * 60);
+
 /// Host-dependent support for opencode credential operations.
 pub const OPENCODE_AUTH_CAPABILITY: &str = "opencode-auth-v1";
 const GUARDED_FEEDBACK_CAPABILITY: &str = "guarded_feedback_v1";
@@ -224,6 +226,8 @@ pub struct WsClient {
     catalog_updates: Arc<CatalogUpdates>,
     resources: Arc<resources::Resources>,
     command_shutdown: watch::Sender<bool>,
+    revoked: watch::Sender<bool>,
+    revocation_interrupt: watch::Sender<bool>,
     /// True once a live session told the control plane that this process is
     /// draining, either through `Handshake.draining` or `RuntimeDraining`.
     /// `begin_shutdown` waits on it so the notice precedes every shutdown
@@ -626,6 +630,8 @@ impl WsClient {
             catalog_updates: Arc::new(CatalogUpdates::default()),
             resources: Arc::new(resources::Resources::default()),
             command_shutdown: watch::channel(false).0,
+            revoked: watch::channel(false).0,
+            revocation_interrupt: watch::channel(false).0,
             draining_announced: watch::channel(false).0,
             command_gate: Arc::new(tokio::sync::RwLock::new(())),
             completed_commands: Arc::new(std::sync::Mutex::new(CommandResultCache::new())),
@@ -787,6 +793,43 @@ impl WsClient {
         let _command = self.command_gate.write().await;
     }
 
+    pub fn access_revoked(&self) -> bool {
+        *self.revoked.borrow()
+    }
+
+    /// A process stop signal takes priority over revoked-access draining.
+    pub fn interrupt_revocation(&self) {
+        self.revocation_interrupt.send_replace(true);
+    }
+
+    async fn finish_revoked(&self, worker: &mut SessionWorkerTask) {
+        self.engine.freeze_agent_launches();
+        self.engine.cancel_repo_preparations();
+        self.revoked.send_replace(true);
+        self.resources.stop();
+
+        let mut interrupt = self.revocation_interrupt.subscribe();
+        let mut shutdown = self.shutdown.clone();
+        let deadline = tokio::time::Instant::now() + REVOKED_DRAIN_LIMIT;
+        let interrupted = tokio::select! {
+            biased;
+            _ = interrupt.wait_for(|requested| *requested) => true,
+            _ = shutdown.wait_for(|requested| *requested) => true,
+            _ = tokio::time::sleep_until(deadline) => true,
+            result = &mut worker.0 => {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "revoked command worker ended abnormally");
+                }
+                false
+            }
+        };
+        if interrupted {
+            let remaining = crate::engine::agent_removal::MAX_AGENT_REMOVALS
+                .saturating_sub(self.removal_slots.available_permits());
+            tracing::warn!(remaining, "revoked access drain interrupted");
+        }
+    }
+
     /// Producers must be quiesced before requesting a bounded publication/ACK drain.
     pub async fn drain(&self, timeout: Duration) -> DrainOutcome {
         self.engine.signal_sender().snapshots.pause_uploads();
@@ -811,6 +854,7 @@ impl WsClient {
     pub async fn run(&self) -> Result<(), WsClientError> {
         crate::kbs::client::validate_endpoint(&self.config.url, self.config.kbs_url.as_ref())
             .map_err(WsClientError::AttestationConfig)?;
+        self.engine.recover_startup_checkouts().await;
         let mut backoff = Backoff::new();
 
         #[cfg(test)]
@@ -872,7 +916,7 @@ impl WsClient {
         let mut sig_rx = self.engine.subscribe_signals();
         let (work_tx, work_rx) = mpsc::channel(SESSION_WORK_CAPACITY);
         let worker_client = self.clone();
-        let _worker = SessionWorkerTask(tokio::spawn(async move {
+        let mut worker = SessionWorkerTask(tokio::spawn(async move {
             worker_client.run_session_worker(work_rx).await;
         }));
 
@@ -914,7 +958,10 @@ impl WsClient {
                 }
                 Err(e) if e.is::<FetchError>() => {
                     match *e.downcast::<FetchError>().expect("checked admission error") {
-                        FetchError::Unauthorized => return Err(WsClientError::Unauthorized),
+                        FetchError::Unauthorized => {
+                            self.finish_revoked(&mut worker).await;
+                            return Err(WsClientError::Unauthorized);
+                        }
                         error @ (FetchError::Fatal | FetchError::UnexpectedStatus { .. }) => {
                             return Err(WsClientError::Admission(error));
                         }
@@ -1977,7 +2024,14 @@ impl WsClient {
         let mut running = tokio::task::JoinSet::new();
         let mut running_lanes = HashMap::new();
         let mut open = true;
+        let mut revoked = self.revoked.subscribe();
+        let mut draining = false;
         loop {
+            if !draining && *revoked.borrow() {
+                draining = true;
+                work_rx.close();
+                lanes.retain(session_work_is_removal);
+            }
             for (keys, work) in lanes.take_ready() {
                 let client = self.clone();
                 let job = running.spawn(async move { client.run_session_work(work).await });
@@ -1988,11 +2042,14 @@ impl WsClient {
                 break;
             }
             tokio::select! {
+                biased;
+                _ = revoked.wait_for(|revoked| *revoked), if !draining => {}
                 work = work_rx.recv(), if open && admitted < SESSION_WORK_CAPACITY => match work {
-                    Some(work) => {
+                    Some(work) if !draining || session_work_is_removal(&work) => {
                         let keys = session_work_lane_keys(&work);
                         lanes.push(keys, work);
                     }
+                    Some(_) => {}
                     None => open = false,
                 },
                 Some(done) = running.join_next_with_id(), if !running.is_empty() => {
@@ -2034,9 +2091,7 @@ impl WsClient {
                             .get(command_id, fingerprint)
                     };
                     if let Some(ack) = cached {
-                        if ack_tx.send(ack).await.is_err() {
-                            tracing::debug!(%command_id, "replayed command ACK receiver closed");
-                        }
+                        self.deliver_command_ack(&ack_tx, ack).await;
                         return;
                     }
                 }
@@ -2072,7 +2127,7 @@ impl WsClient {
                         }
                     }
                     for recipient in recipients {
-                        let _ = recipient.send(ack.clone()).await;
+                        self.deliver_command_ack(&recipient, ack.clone()).await;
                     }
                 }
             }
@@ -2082,14 +2137,28 @@ impl WsClient {
                 spawn_incarnation_id,
                 superseded,
             } => {
-                self.teardown_agent_services(
-                    &agent_id,
-                    execution_generation,
-                    spawn_incarnation_id,
-                    superseded,
-                )
-                .await;
+                let mut revoked = self.revoked.subscribe();
+                tokio::select! {
+                    biased;
+                    _ = revoked.wait_for(|revoked| *revoked) => {}
+                    () = self.teardown_agent_services(
+                        &agent_id, execution_generation, spawn_incarnation_id, superseded,
+                    ) => {}
+                }
             }
+        }
+    }
+
+    async fn deliver_command_ack(
+        &self,
+        tx: &mpsc::Sender<CommandAckMessage>,
+        ack: CommandAckMessage,
+    ) {
+        let mut revoked = self.revoked.subscribe();
+        tokio::select! {
+            biased;
+            _ = revoked.wait_for(|revoked| *revoked) => {}
+            _ = tx.send(ack) => {}
         }
     }
 
@@ -2105,13 +2174,16 @@ impl WsClient {
             None => serde_json::from_str(text).ok()?,
         };
         let policy = crate::redaction_policy::command_ack_policy(&msg.command);
+        let removal = is_removal_command(&msg.command);
         let _command = self.command_gate.read().await;
         let mut stopping = self.command_shutdown.subscribe();
+        let mut revoked = self.revoked.subscribe();
         tokio::select! {
             biased;
             // A cancelled handler may have dispatched work before its next
             // await. Leave its result ambiguous rather than sending a rejection.
             _ = stopping.wait_for(|stop| *stop) => None,
+            _ = revoked.wait_for(|revoked| *revoked), if !removal => None,
             result = self.handle_admitted_command_message(msg, tunnels, lane_wait) => {
                 let mut outcome = result;
                 outcome.ack.content_policy = policy;
@@ -2718,6 +2790,25 @@ fn try_enqueue_session_work(
         std::io::Error::other(format!("session work queue unavailable: {error}"))
     })?;
     Ok(())
+}
+
+fn is_removal_command(command: &WireCommand) -> bool {
+    matches!(
+        command,
+        WireCommand::RemoveAgent(_) | WireCommand::RemoveCheckout(_)
+    )
+}
+
+fn session_work_is_removal(work: &SessionWork) -> bool {
+    match work {
+        SessionWork::Command {
+            opened: Some(message),
+            ..
+        } => is_removal_command(&message.command),
+        SessionWork::Command { text, .. } => serde_json::from_str::<ControlPlaneMessage>(text)
+            .is_ok_and(|message| is_removal_command(&message.command)),
+        SessionWork::TeardownAgentServices { .. } => false,
+    }
 }
 
 /// Lanes a work item occupies in the ordered worker.
@@ -4128,8 +4219,11 @@ mod tests {
                     .await;
                 let ack = ack_rx.try_recv().unwrap();
                 if listing {
-                    assert!(!ack.accepted);
-                    assert!(ack.result.is_none());
+                    assert!(ack.accepted, "{ack:?}");
+                    assert_eq!(
+                        ack.result.unwrap(),
+                        serde_json::json!({"ids": [], "next": null})
+                    );
                 } else {
                     assert!(ack.accepted);
                     assert_eq!(ack.result.unwrap(), serde_json::json!({ "done": true }));

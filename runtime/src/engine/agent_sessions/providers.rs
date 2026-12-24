@@ -53,7 +53,7 @@ pub(in crate::engine) struct CompleteInventory {
 }
 
 impl CompleteInventory {
-    pub(super) fn new(provider: Provider) -> Self {
+    pub(in crate::engine) fn new(provider: Provider) -> Self {
         Self {
             provider,
             sessions: BTreeMap::new(),
@@ -198,7 +198,7 @@ async fn verify_codex_store(rpc: &mut impl CodexRpc, expected: &Path) -> Result<
 
 pub(in crate::engine) struct CodexInventory {
     server: CodexServer,
-    pub inventory: CompleteInventory,
+    pub inventory: std::sync::Arc<CompleteInventory>,
 }
 
 impl CodexInventory {
@@ -220,7 +220,10 @@ impl CodexInventory {
         }
         .await;
         match initial {
-            Ok(inventory) => Ok(Self { server, inventory }),
+            Ok(inventory) => Ok(Self {
+                server,
+                inventory: std::sync::Arc::new(inventory),
+            }),
             Err(error) => {
                 server.close().await;
                 Err(error)
@@ -240,6 +243,11 @@ impl CodexInventory {
             .sessions
             .into_values()
             .collect())
+    }
+
+    async fn into_inventory(self) -> std::sync::Arc<CompleteInventory> {
+        self.server.close().await;
+        self.inventory
     }
 
     pub(in crate::engine) async fn close(self) {
@@ -309,7 +317,7 @@ fn opencode_descendants(
 
 pub(in crate::engine) struct OpencodeInventory {
     server: OpencodeServer,
-    pub inventory: CompleteInventory,
+    pub inventory: std::sync::Arc<CompleteInventory>,
 }
 
 impl OpencodeInventory {
@@ -359,7 +367,10 @@ impl OpencodeInventory {
         }
         .await;
         match initial {
-            Ok(inventory) => Ok(Self { server, inventory }),
+            Ok(inventory) => Ok(Self {
+                server,
+                inventory: std::sync::Arc::new(inventory),
+            }),
             Err(error) => {
                 server.close().await;
                 Err(error)
@@ -375,6 +386,11 @@ impl OpencodeInventory {
             return Err(ServerError::InvalidResponse.into());
         }
         opencode_descendants(&self.inventory, id)
+    }
+
+    async fn into_inventory(self) -> std::sync::Arc<CompleteInventory> {
+        self.server.close().await;
+        self.inventory
     }
 
     pub(in crate::engine) async fn close(self) {
@@ -499,7 +515,7 @@ pub(in crate::engine) struct ClaudeInventory {
     config: Option<PinnedRoot>,
     projects: Option<PinnedRoot>,
     locations: BTreeMap<String, BTreeSet<OsString>>,
-    pub inventory: CompleteInventory,
+    pub inventory: std::sync::Arc<CompleteInventory>,
 }
 
 impl ClaudeInventory {
@@ -508,7 +524,7 @@ impl ClaudeInventory {
             config: optional_root(&homes.claude_config)?,
             projects: None,
             locations: BTreeMap::new(),
-            inventory: CompleteInventory::new(Provider::Claude),
+            inventory: std::sync::Arc::new(CompleteInventory::new(Provider::Claude)),
         };
         let Some(config) = &result.config else {
             return Ok(result);
@@ -537,7 +553,9 @@ impl ClaudeInventory {
                     let Some(file) = open_claude_file(&project, &name)? else {
                         continue;
                     };
-                    result.inventory.insert(claude_conversation(file, id)?);
+                    std::sync::Arc::get_mut(&mut result.inventory)
+                        .expect("inventory under construction")
+                        .insert(claude_conversation(file, id)?);
                     result
                         .locations
                         .entry(id.into())
@@ -994,6 +1012,24 @@ pub(in crate::engine) async fn resolve_legacy_provider(
     }
     let codex = codex.ok_or(ProviderError::Incomplete)?;
     Ok(codex.contains(id).await?.then_some(Provider::Codex))
+}
+
+pub(in crate::engine) async fn list_provider_conversations(
+    provider: Provider,
+    homes: ProviderHomes,
+    files: crate::blocking::BlockingExecutor,
+) -> Result<std::sync::Arc<CompleteInventory>, ProviderError> {
+    match provider {
+        Provider::Claude => files
+            .run(move || ClaudeInventory::open(&homes).map(|store| store.inventory))
+            .await
+            .map_err(io::Error::other)?,
+        Provider::Codex => Ok(CodexInventory::open(&homes).await?.into_inventory().await),
+        Provider::Opencode => Ok(OpencodeInventory::open(&homes)
+            .await?
+            .into_inventory()
+            .await),
+    }
 }
 
 /// Keep the opened providers together for one worker pass. An unavailable
