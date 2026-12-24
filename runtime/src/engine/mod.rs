@@ -8613,6 +8613,18 @@ impl RuntimeEngine {
         command_id: Option<&str>,
     ) -> Result<Option<serde_json::Value>> {
         match cmd {
+            Command::RemoveCheckout { .. } | Command::RemoveAgent { .. } => Ok(Some(
+                serde_json::to_value(crate::wire::RemoveAgentDataAckResult {
+                    done: false,
+                    retry_soon: None,
+                    error: Some("agent data removal is not available yet".into()),
+                    session: None,
+                })
+                .expect("removal result serializes"),
+            )),
+            Command::ListAgentIds { .. } => Err(RuntimeError::Other(
+                "agent id listing is not available yet".into(),
+            )),
             Command::ListRetainedMetadata { page_size, cursor } => {
                 self.retained_metadata_page(page_size, cursor).await
             }
@@ -8626,6 +8638,7 @@ impl RuntimeEngine {
             Command::ConfigureToolchains {
                 toolchains,
                 repo_retention_days,
+                ..
             } => {
                 let state = self.toolchains().ok_or_else(|| {
                     RuntimeError::Other("toolchain configuration unavailable".into())
@@ -26541,6 +26554,7 @@ esac
             let ack = engine.handle_command(Command::ConfigureToolchains {
                 toolchains: Vec::new(),
                 repo_retention_days: Default::default(),
+                retention_complete: true,
             }).await.unwrap().unwrap();
             assert_eq!(ack["outcome"], "applied");
             while !marker.exists() {

@@ -787,6 +787,7 @@ async fn toolchain_hook_runs_in_the_tool_domain() {
                 version: "1.7.1".into(),
             }],
             repo_retention_days: Default::default(),
+            retention_complete: true,
         })
         .await
         .unwrap()
