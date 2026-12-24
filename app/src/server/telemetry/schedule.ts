@@ -32,14 +32,21 @@ export function nextTelemetryDueAt(now: Date, offsetSeconds: number): Date {
   return new Date(midnight.getTime() + offsetSeconds * 1000);
 }
 
-export async function seedTelemetryHeartbeat(db: AppDb, now?: Date): Promise<void> {
+export async function seedTelemetryHeartbeat(
+  db: AppDb,
+  now?: Date,
+  signal?: AbortSignal,
+): Promise<void> {
   const [row] = await db
     .select({ id: telemetryHeartbeat.id })
     .from(telemetryHeartbeat)
     .where(eq(telemetryHeartbeat.id, TELEMETRY_HEARTBEAT_ID));
   if (row) return;
-  const settings = await ensureTelemetrySettings(db);
+  signal?.throwIfAborted();
+  const settings = await ensureTelemetrySettings(db, signal);
+  signal?.throwIfAborted();
   const at = await dueWorkTime(db, now);
+  signal?.throwIfAborted();
   await db
     .insert(telemetryHeartbeat)
     .values({

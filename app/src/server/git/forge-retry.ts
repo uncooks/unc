@@ -3,6 +3,7 @@ import {
   restartDeferral,
   restarting,
   settleResponse,
+  throwIfForgeBatchAborted,
 } from "@/server/git/forge-recovery";
 import {
   forgeFailureDetail,
@@ -528,6 +529,7 @@ export async function runForgeDueUnit(
           };
         return successes.length ? { ...outcome, externalSuccesses: successes } : outcome;
       } catch (caught) {
+        throwIfForgeBatchAborted();
         const error = caught instanceof Error ? caught : new Error("Forge work failed");
         if (restartDeferral(error)) {
           recordContention(error);

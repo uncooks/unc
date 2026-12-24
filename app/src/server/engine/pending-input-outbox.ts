@@ -1875,17 +1875,19 @@ export function closedTaskPendingInputOrphanCandidatesSql(limit: number): SQL {
  */
 export async function purgeClosedTaskPendingInputOrphans(
   db: AppDb,
-  options: { limit?: number } = {},
+  options: { limit?: number; signal?: AbortSignal } = {},
 ): Promise<number> {
   const limit = options.limit ?? 50;
   if (!Number.isInteger(limit) || limit <= 0) throw new RangeError("invalid orphan sweep limit");
+  options.signal?.throwIfAborted();
   const owners = (
     await db.execute<{ taskId: string }>(closedTaskPendingInputOrphanCandidatesSql(limit))
   ).rows;
   let removed = 0;
   for (const { taskId } of owners) {
-    removed += await withTaskTerminalLeaseRetry(db, () =>
-      db.transaction(async (tx) => {
+    removed += await withTaskTerminalLeaseRetry(db, () => {
+      options.signal?.throwIfAborted();
+      return db.transaction(async (tx) => {
         await tx
           .select({ id: tasks.id })
           .from(tasks)
@@ -1903,8 +1905,8 @@ export async function purgeClosedTaskPendingInputOrphans(
           reason: "task_terminal",
         });
         return ids.length;
-      }),
-    );
+      });
+    });
   }
   return removed;
 }
@@ -1915,7 +1917,7 @@ export async function failForgeAssignment(
   taskId: string,
   pendingId: string,
   precondition?: import("@/server/task-state/terminal-writers").TerminalPrecondition,
-  options: { limitLockWaits?: true } = {},
+  options: { limitLockWaits?: true; signal?: AbortSignal } = {},
 ) {
   await claimTaskCloseTransition(db, taskId, {
     ...options,

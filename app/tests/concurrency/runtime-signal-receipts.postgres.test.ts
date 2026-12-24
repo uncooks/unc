@@ -4385,10 +4385,11 @@ const SOCKET_BASELINE_LIMITS: Record<
     // Three owner-locked reads: exact prior exit, retirement witness, captured pass ids.
     ack: [51, 49, 7],
     // +1 cold/warm lane statement: the slot wake's default-ceiling occupancy count.
-    lane: [53, 51, 7],
+    // The receipt scans once for dispatched stops matching the exact exited process.
+    lane: [54, 52, 7],
     ackCheckouts: [3, 2, 1],
     laneCheckouts: [5, 4, 1],
-    transaction: [51, 50, 7],
+    transaction: [52, 51, 7],
     publication: [0, 0, 0],
     begin: [3, 3, 1],
     drain: [0, 0, 0],
@@ -9076,7 +9077,12 @@ describePostgres("runtime socket task-lane commit order", () => {
         "receipt commit",
       );
       const locks = trace.queries.filter(
-        (query) => taskLock.test(query.sql) && query.parameters?.includes(goal.taskId),
+        (query) =>
+          taskLock.test(query.sql) &&
+          query.parameters?.some(
+            (param) =>
+              param === goal.taskId || (Array.isArray(param) && param.includes(goal.taskId)),
+          ),
       );
       expect(locks.length).toBeGreaterThan(0);
       for (const lock of locks) {

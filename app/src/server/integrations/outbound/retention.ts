@@ -32,13 +32,15 @@ function compactionCandidates(db: AppDb, cutoff: Date, limit: number) {
 /** Compact durable channel receipts; unresolved outcomes remain repairable indefinitely. */
 export async function pruneIntegrationOutbox(
   db: AppDb,
-  options: { now?: Date; limit?: number } = {},
+  options: { now?: Date; limit?: number; signal?: AbortSignal } = {},
 ): Promise<void> {
   await outboxWorkerBoundary(async () => {
     const cutoff = new Date((await dueWorkTime(db, options.now)).getTime() - OUTBOX_RETENTION_MS);
+    if (options.signal?.aborted) return;
     const expired = compactionPredicate(cutoff);
     const rows = await compactionCandidates(db, cutoff, options.limit ?? 32);
-    for (const row of rows)
+    for (const row of rows) {
+      if (options.signal?.aborted) return;
       await db.transaction(async (tx) => {
         if (row.taskId)
           await tx.select().from(tasks).where(eq(tasks.id, row.taskId)).for(TASK_ROW_LOCK);
@@ -99,8 +101,15 @@ export async function pruneIntegrationOutbox(
           await tx.delete(integrationOutbox).where(eq(integrationOutbox.id, live.id));
         }
       });
-    for (const provider of listIntegrationProviders())
-      await provider.pruneOutboundProjections?.(db, { cutoff, limit: options.limit ?? 32 });
+    }
+    for (const provider of listIntegrationProviders()) {
+      if (options.signal?.aborted) return;
+      await provider.pruneOutboundProjections?.(db, {
+        cutoff,
+        limit: options.limit ?? 32,
+        signal: options.signal,
+      });
+    }
   });
 }
 export function createIntegrationOutboxRetentionJob(db: AppDb): DueWorkJob<never> {
@@ -117,8 +126,8 @@ export function createIntegrationOutboxRetentionJob(db: AppDb): DueWorkJob<never
     name: "integration-outbox-retention",
     pollMs: 60000,
     concurrency: 1,
-    claim: async (_db, options) => {
-      await pruneIntegrationOutbox(db, { now: options.now, limit: options.limit });
+    claim: async (_db, options, signal) => {
+      await pruneIntegrationOutbox(db, { ...options, signal });
       return [];
     },
     run: () => Promise.resolve({ next: null }),

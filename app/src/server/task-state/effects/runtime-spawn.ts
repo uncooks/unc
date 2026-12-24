@@ -188,6 +188,7 @@ import {
   failEffect,
   killEffect,
   lockActiveEffectLeaseForCommit,
+  lockEffectLeaseForSend,
   markAmbiguous,
   markDispatched,
 } from "./lease";
@@ -1353,14 +1354,14 @@ async function dispatchRuntimeStartFenced(
             });
             if (
               (
-                await lockActiveEffectLeaseForCommit(
+                await lockEffectLeaseForSend(
                   tx,
                   {
                     id: marked.id,
                     leaseToken: input.leaseToken,
                     attemptState: "dispatched",
                   },
-                  lock.effect,
+                  { heldEffect: lock.effect },
                 )
               ).outcome !== "applied"
             )

@@ -162,7 +162,7 @@ export function createScheduleTickJob(db: AppDb): DueWorkPassJob {
     name: "integration-schedule-tick",
     pollMs: 1000,
     concurrency: 4,
-    claim: async (_connection, options) => {
+    claim: async (_connection, options, signal) => {
       const { now, next, rows } = await scheduleWorkerBoundary(async () => {
         const [probe] = (
           await db.execute<{ at: string | Date; next_fire_at: string | Date | null }>(
@@ -173,6 +173,7 @@ export function createScheduleTickJob(db: AppDb): DueWorkPassJob {
         const now = new Date(probe.at);
         const next = probe.next_fire_at === null ? null : new Date(probe.next_fire_at);
         // An idle probe skips the scan; its earliest cursor arms the runner instead.
+        if (signal?.aborted) return { now, next, rows: [] };
         const rows =
           next && next <= now ? await scheduleTickCandidatesQuery(db, now, options.limit) : [];
         return { now, next, rows };
@@ -184,6 +185,7 @@ export function createScheduleTickJob(db: AppDb): DueWorkPassJob {
       // Each tick is isolated so one failing schedule cannot stall the rest of the scan.
       let failed = false;
       for (const row of rows) {
+        signal?.throwIfAborted();
         try {
           await tickSchedule(db, row.id, { now });
         } catch {

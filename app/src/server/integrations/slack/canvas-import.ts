@@ -1161,18 +1161,37 @@ export function claimCanvasImportRequestsSql(options: { limit: number; now?: Dat
 export async function claimCanvasImportRequests(
   db: AppDb,
   options: { limit: number; now?: Date },
+  signal?: AbortSignal,
 ): Promise<CanvasImportRequestRow[]> {
   if (
     idleClaimProbe(db) &&
     !(await db.execute(canvasImportCandidatesSql({ ...options, limit: 1 }, false))).rows.length
   )
     return [];
+  signal?.throwIfAborted();
   return db.transaction(async (tx) => {
     const result = await tx.execute<{ id: string }>(claimCanvasImportRequestsSql(options));
     const ids = result.rows.map((row) => row.id);
     if (ids.length === 0) return [];
     return tx.select().from(canvasImportRequests).where(inArray(canvasImportRequests.id, ids));
   });
+}
+
+export async function releaseUnstartedCanvasImport(
+  tx: Tx,
+  claim: CanvasImportRequestRow,
+): Promise<void> {
+  if (!claim.leaseToken) return;
+  await tx
+    .update(canvasImportRequests)
+    .set({ leaseToken: null, leaseExpiresAt: null })
+    .where(
+      and(
+        eq(canvasImportRequests.id, claim.id),
+        eq(canvasImportRequests.leaseToken, claim.leaseToken),
+        eq(canvasImportRequests.state, "pending"),
+      ),
+    );
 }
 
 export interface CanvasImportDeps {

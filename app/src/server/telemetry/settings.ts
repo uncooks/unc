@@ -14,9 +14,13 @@ export async function readTelemetrySettings(db: AppDbOrTx): Promise<TelemetrySet
   return row ? telemetrySettingSchema.parse(row.value) : null;
 }
 
-export async function ensureTelemetrySettings(db: AppDbOrTx): Promise<TelemetrySettingValue> {
+export async function ensureTelemetrySettings(
+  db: AppDbOrTx,
+  signal?: AbortSignal,
+): Promise<TelemetrySettingValue> {
   const existing = await readTelemetrySettings(db);
   if (existing) return existing;
+  signal?.throwIfAborted();
   await db
     .insert(instanceSettings)
     .values({

@@ -41,7 +41,11 @@ import { dbNow, dbNowPlus } from "@/server/db/sql-clock";
 import { ulid } from "ulid";
 import { taskEffectKindEnum } from "@/lib/task-state/effects";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { claimEffects, EFFECT_LEASE_TTL_SECONDS } from "@/server/task-state/effects/claim";
+import {
+  claimEffects,
+  EFFECT_LEASE_TTL_SECONDS,
+  releaseUnsentEffectClaim,
+} from "@/server/task-state/effects/claim";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import {
   completeEffect,
@@ -554,7 +558,7 @@ describePostgres("task effect outbox under real concurrency", () => {
     }
   });
 
-  it.each(["authority", "generation", "lease"] as const)(
+  it.each(["authority", "generation", "lease", "slow ACK"] as const)(
     "remote send holds %s ownership, then releases every transaction before ACK",
     async (change) => {
       const scope = await freshScope();
@@ -674,9 +678,41 @@ describePostgres("task effect outbox under real concurrency", () => {
             { policy: { kind: "runtime-stop", args: effectDispatchWitness(effect) } },
           ),
         };
+        let recoverAt: Date | undefined;
+        if (change === "slow ACK") {
+          const [clock] = await writer.query<{ recover_at: Date }>(
+            `UPDATE task_effects SET lease_expires_at = clock_timestamp() + interval '10 seconds'
+             WHERE id = $1 RETURNING lease_expires_at + interval '2 seconds' AS recover_at`,
+            [effectId],
+          );
+          recoverAt = clock?.recover_at;
+          expect(recoverAt).toBeInstanceOf(Date);
+        }
         pending = routerA.send(request);
         await gate.entered;
         expect(sends).toBe(1);
+        if (change === "slow ACK") {
+          gate.release();
+          await awaitingAck.wait;
+          await assertSessionConnectionFree(caller);
+          await assertSessionConnectionFree(owner);
+          expect(await settleState(pending)).toBe("pending");
+          expect(await sweepExpiredLeases(writer.db, { now: recoverAt })).toMatchObject({
+            inspected: 0,
+          });
+          expect(await effectState(effectId)).toMatchObject({
+            state: "leased",
+            attempt_state: "dispatched",
+            lease_token: leaseToken,
+          });
+          ack.release();
+          await expect(pending).resolves.toMatchObject({ accepted: true });
+          expect(await completeEffect(caller.db, { id: effectId, leaseToken })).toMatchObject({
+            outcome: "applied",
+          });
+          expect(sends).toBe(1);
+          return;
+        }
         mutation =
           change === "authority"
             ? writer.db.transaction(async (tx) => {
@@ -1071,6 +1107,54 @@ describePostgres("task effect outbox under real concurrency", () => {
     expect((await effectState(effectId))?.state).toBe("succeeded");
 
     await Promise.all([first.end(), second.end(), verifier.end()]);
+  });
+
+  it("returns an expired unsent effect without charging an attempt when recovery overlaps", async () => {
+    const id = await insertPendingEffect(seeder, {
+      ...(await freshScope()),
+      kind: "worktree_cleanup",
+      target: "late-unsent-release",
+    });
+    const claimant = await env.session("unsent effect release");
+    const recovery = await env.session("unsent effect recovery");
+    const [claim] = await claimEffects(claimant.db, { effectIds: [id], limit: 1 });
+    if (!claim) throw new Error("unsent effect was not claimed");
+    await expireLease(seeder, id);
+
+    const written = barrier();
+    const mayCommit = barrier();
+    const release = claimant.db.transaction(async (tx) => {
+      await releaseUnsentEffectClaim(tx, claim);
+      written.release();
+      await mayCommit.wait;
+    });
+    try {
+      await written.wait;
+      expect(await effectState(id)).toEqual({
+        state: "leased",
+        lease_token: claim.leaseToken,
+        attempt_state: "claimed",
+        attempts: 1,
+      });
+      // Discovery sees the expired lease, but cannot take the row until the release commits.
+      expect(await sweepExpiredLeases(recovery.db)).toMatchObject({
+        inspected: 1,
+        rearmed: 0,
+        lostLease: 1,
+      });
+    } finally {
+      mayCommit.release();
+      await release;
+    }
+    expect(await effectState(id)).toMatchObject({
+      state: "pending",
+      lease_token: null,
+      attempts: 0,
+    });
+    const [reclaimed] = await claimEffects(recovery.db, { effectIds: [id], limit: 1 });
+    expect(reclaimed).toMatchObject({ id, attempts: 1 });
+    expect(reclaimed?.leaseToken).not.toBe(claim.leaseToken);
+    await recovery.db.delete(taskEffects).where(eq(taskEffects.id, id));
   });
 
   /* ── spec 8 ─────────────────────────────────────────────────────────── */

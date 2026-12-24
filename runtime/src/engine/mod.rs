@@ -109,7 +109,11 @@ const COMPLETED_WORKTREE_CLEANUP_RETENTION: Duration = Duration::from_secs(7 * 2
 /// Least time between two prunes of expired `Completed` records while the
 /// runtime runs; startup always prunes.
 const COMPLETED_WORKTREE_CLEANUP_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
-const STOP_AGENT_COMPLETION_TIMEOUT: Duration = Duration::from_secs(90);
+pub(crate) const STOP_AGENT_COMPLETION_TIMEOUT: Duration = Duration::from_secs(90);
+const _: () = assert!(
+    crate::snapshot::FINAL_SNAPSHOT_CAPTURE_BUDGET.as_nanos()
+        < STOP_AGENT_COMPLETION_TIMEOUT.as_nanos()
+);
 const SPAWN_TIMEOUT: Duration = Duration::from_secs(300);
 /// The control plane waits 150 seconds for an `AttachTaskRef` ack. Keep this
 /// request deadline lower so cleanup, rename, and ack delivery retain margin.
@@ -4769,9 +4773,7 @@ impl RuntimeEngine {
                             )
                             .await
                             .map_err(|_| {
-                                RuntimeError::Other(format!(
-                                    "StopAgent {agent_id}: terminal publication timed out"
-                                ))
+                                RuntimeError::StopTerminalPublicationTimedOut(agent_id.clone())
                             })?
                             .map_err(|_| {
                                 RuntimeError::Other(format!(
@@ -4824,11 +4826,7 @@ impl RuntimeEngine {
             TerminalCompletion::wait(&mut completion_rx),
         )
         .await
-        .map_err(|_| {
-            RuntimeError::Other(format!(
-                "StopAgent {agent_id}: terminal publication timed out"
-            ))
-        })?
+        .map_err(|_| RuntimeError::StopTerminalPublicationTimedOut(agent_id.clone()))?
         .map_err(|_| {
             RuntimeError::Other(format!("StopAgent {agent_id}: terminal completion closed"))
         })?;
@@ -5964,6 +5962,20 @@ impl RuntimeEngine {
             }
             let _ = stop_seen_tx.send(());
             let _ = release_rx.await;
+            engine
+                .signal_tx
+                .snapshots
+                .capture_final_snapshot(
+                    &supervisor_agent_id.0,
+                    Some(execution_generation),
+                    Some(spawn_incarnation_id),
+                    None,
+                )
+                .await;
+            assert!(
+                rx.try_recv().is_err(),
+                "supervisor received more than one Stop"
+            );
             engine
                 .finish_terminal_signal(
                     TerminalOwner::Installed,
@@ -20098,6 +20110,131 @@ esac
     }
 
     #[tokio::test]
+    async fn exact_exit_allows_remove_replay_and_purge_without_another_stop() {
+        use crate::ws_client::{ExitedAgentDisposition, ExitedAgentPhase, WorktreeCleanupPhase};
+
+        let _executors = crate::blocking::isolate_test_executors(2, 1);
+        let disk = tempfile::tempdir().unwrap();
+        let engine = durable_cleanup_engine(&disk.path().join("repos"), disk.path()).await;
+        let agent = AgentId::new("exit-then-cleanup");
+        let generation = 6;
+        let incarnation = uuid::Uuid::new_v4();
+        let (url, owner, binding, cwd) = init_export_git_checkout(&engine, &agent);
+        engine
+            .begin_session_attempt(&agent, "1", Some(generation), Some(incarnation))
+            .await
+            .unwrap();
+        engine
+            .record_session_cwd(
+                &agent,
+                "1",
+                Some(generation),
+                Some(incarnation),
+                Some(crate::ws_client::SessionRepo {
+                    endpoint_key: binding.endpoint_key().into(),
+                    owner: binding.owner().clone(),
+                }),
+                &cwd,
+            )
+            .await
+            .unwrap();
+
+        let roots = engine.cleanup_roots.as_ref().unwrap();
+        let resolved = roots.repo_store.lookup(&binding).unwrap().unwrap();
+        let transcript_dir = crate::adapter::claude_jsonl::project_dir_for_exact_cwd(&cwd);
+        let transcript = roots
+            .claude_projects
+            .path()
+            .join(transcript_dir.file_name().unwrap());
+        std::fs::create_dir(&transcript).unwrap();
+        std::fs::write(transcript.join("session.jsonl"), "{}\n").unwrap();
+        let mut handle = fake_supervisor_handle_for_identity(
+            &agent,
+            Some(resolved.layout().bare_path()),
+            Some(cwd.clone()),
+            Some(generation),
+            Some(incarnation),
+        );
+        handle.repo_binding = Some(binding);
+        engine.agents.write().await.insert(agent.clone(), handle);
+        engine
+            .retire_exact_agent(
+                &agent,
+                Some(generation),
+                Some(incarnation),
+                Signal::AgentExited {
+                    agent_id: agent.clone(),
+                    execution_generation: Some(generation),
+                    spawn_incarnation_id: Some(incarnation),
+                    exit_code: None,
+                    signal: None,
+                    exit_reason: ExitReason::Stopped,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(engine.active_agents().await.is_empty());
+        assert!(
+            cwd.exists(),
+            "the keep-worktree exit must leave the checkout"
+        );
+        let key = CleanupExecutionKey {
+            agent_id: agent.clone(),
+            execution_generation: Some(generation),
+            spawn_incarnation_id: Some(incarnation),
+        };
+        let exit = engine.reload_exited_agent(&key).await.unwrap().unwrap();
+        assert_eq!(exit.phase, ExitedAgentPhase::PublishedPendingAck);
+        assert_eq!(exit.service_disposition, ExitedAgentDisposition::Pending);
+        assert_eq!(exit.worktree_disposition, ExitedAgentDisposition::Retained);
+
+        let remove = || Command::RemoveWorktree {
+            repo_url: Some(url.clone()),
+            verified_owner: Some(owner.clone()),
+            worktree_path: cwd.to_str().unwrap().into(),
+            expected_agent_id: Some(agent.clone()),
+            expected_execution_generation: Some(generation),
+            expected_spawn_incarnation_id: Some(incarnation),
+        };
+        let _ = engine
+            .handle_command_with_id(remove(), Some("remove-after-exit"))
+            .await
+            .unwrap();
+        assert!(!cwd.exists());
+        assert_eq!(
+            durable_cleanup_records(&engine).await[0].phase,
+            WorktreeCleanupPhase::Completed,
+        );
+        engine
+            .handle_command_with_id(remove(), Some("remove-after-exit"))
+            .await
+            .unwrap();
+        assert!(
+            transcript.exists(),
+            "RemoveWorktree does not purge the session"
+        );
+        engine
+            .handle_command_with_id(
+                Command::PurgeAgentSession {
+                    repo_url: Some(url),
+                    verified_owner: Some(owner),
+                    task_id: "1".into(),
+                    expected_execution_generation: generation,
+                    expected_spawn_incarnation_id: incarnation,
+                    worktree_path: Some(cwd.to_str().unwrap().into()),
+                    agent_id: agent,
+                },
+                Some("purge-after-exit"),
+            )
+            .await
+            .unwrap();
+        assert!(!transcript.exists());
+        let exit = engine.reload_exited_agent(&key).await.unwrap().unwrap();
+        assert_eq!(exit.service_disposition, ExitedAgentDisposition::Pending);
+    }
+
+    #[tokio::test]
     async fn qualified_cleanup_replay_binds_original_owner_across_restart() {
         let disk = tempfile::tempdir().unwrap();
         let repos = disk.path().join("repos");
@@ -23994,7 +24131,7 @@ esac
             return;
         }
         let fixture = SupersedeFixture::new("replacement-blocked").await;
-        let (old, _) = fixture.retire(2, true).await;
+        let (old, _) = fixture.retire_with_session(2, true).await;
         let locked = fixture.worktree.join("locked");
         std::fs::create_dir_all(&locked).unwrap();
         std::fs::write(locked.join("file"), b"old").unwrap();

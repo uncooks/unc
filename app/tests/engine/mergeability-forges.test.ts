@@ -1,3 +1,4 @@
+import { effectLeaseRemainingMs, shortenEffectLease } from "../helpers/effect-retry-clock";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -708,7 +709,28 @@ describe.each(["github", "gitlab"] as const)(
         const probe = await f.probe();
         runtime.fetch.mockClear();
         runtime.send.mockClear();
+        const mock = vi.mocked(sendRuntimeCommand);
+        const send = mock.getMockImplementation();
+        if (!send) throw new Error("Missing Git command mock");
+        const margins: number[] = [];
+        const fetchLeaseMs: number[] = [];
+        mock.mockImplementation(async (...args) => {
+          if (args[1].type === "FetchRepo" && margins.length === 0) {
+            const ack = await send(...args);
+            fetchLeaseMs.push(await effectLeaseRemainingMs(f.db, probe.id));
+            return ack;
+          }
+          if (args[1].type !== "InspectGitMergeability") return send(...args);
+          await shortenEffectLease(f.db, probe.id);
+          const ack = await send(...args);
+          margins.push((await effectLeaseRemainingMs(f.db, probe.id)) - (args[2] ?? 10_000));
+          return ack;
+        });
         expect(await handleMergeabilityProbe(f.db, probe)).toEqual({ outcome: "settled" });
+        expect(fetchLeaseMs).toHaveLength(1);
+        expect(fetchLeaseMs[0]).toBeGreaterThan(50_000);
+        expect(margins).toHaveLength(1);
+        expect(margins[0]).toBeGreaterThan(2_000);
         // The probe fetch preceded inspection. Confirming a conflict also fetches
         // before queueing its coordinator notice.
         expect(runtime.fetch).toHaveBeenCalledTimes(conflicting ? 2 : 1);

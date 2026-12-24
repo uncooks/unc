@@ -230,7 +230,7 @@ export async function disposeFailedPrompt(tx: Tx, row: OutboxRow) {
 // prompts. Advance past inactive history even if the whole page is a miss.
 const promptPositions = new WeakMap<AppDb, { hold: string; id: string }>();
 /** Pending is reachable only before mutation or after a certified non-send. */
-export async function sweepInactivePrompts(db: AppDb, limit: number) {
+export async function sweepInactivePrompts(db: AppDb, limit: number, signal?: AbortSignal) {
   const inactive = sql`${journal.op}='identity_prompt' and ${journal.destination}#>>'{coordinates,authority,mode}'='remote'
  and (${journal.providerCheckpoint} is null or ${journal.providerCheckpoint}->>'stage'='reply_preflight')
  and ${journal.status} in ('pending','failed') and ${journal.claimToken} is null and ${journal.reconcileClaimToken} is null
@@ -251,6 +251,7 @@ export async function sweepInactivePrompts(db: AppDb, limit: number) {
     SELECT ${journal.id}, ${journal.identityHoldId} AS hold,
       (SELECT ${inactive} FROM ${deliveries} WHERE ${deliveries.id}=${journal.identityHoldId}) AS inactive
     FROM page AS integration_outbox ORDER BY hold,${journal.id}`);
+  if (signal?.aborted) return;
   const ids = rows.filter((row) => row.inactive).slice(0, limit);
   if (ids.length)
     await db.transaction(async (tx) => {

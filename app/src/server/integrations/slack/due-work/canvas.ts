@@ -1,3 +1,4 @@
+import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { e2eFixturesEnabled } from "@/lib/e2e-mode";
 import type { AppDb } from "@/server/db/client";
 import { documentSyncDrains } from "@/server/db/schema";
@@ -5,6 +6,7 @@ import {
   claimDueRows,
   defineDueClaim,
   completeDueRow,
+  releaseDueRow,
   registerDueWorkJob,
   executeDueWorkItem,
   type DueWorkJob,
@@ -14,6 +16,7 @@ import {
   claimCanvasImportRequestsSql,
   canvasImportCandidatesSql,
   runClaimedCanvasImport,
+  releaseUnstartedCanvasImport,
   type CanvasImportRequestRow,
   type CanvasImportDeps,
 } from "../canvas-import";
@@ -30,10 +33,14 @@ import {
   editableCanvasPullCandidatesQuery,
   leaseEditableCanvasPullCandidatesQuery,
   executeClaimedCanvasPull,
+  releaseUnstartedCanvasPull,
   type ClaimedCanvasPull,
   type CanvasPullDeps,
 } from "../canvas-round-trip-service";
-import type { BindingWorkRow } from "@/server/integrations/provider-sync-storage";
+import {
+  releaseBindingWork,
+  type BindingWorkRow,
+} from "@/server/integrations/provider-sync-storage";
 import { canvasLeaseAttempt, CANVAS_JOB_LEASE_MS } from "./canvas-lease";
 
 export const canvasSyncDrainColumns = {
@@ -75,6 +82,7 @@ export function canvasImportJob(
     pollMs: 1000,
     concurrency: 20,
     claim: claimCanvasImportRequests,
+    release: (row) => [(tx) => releaseUnstartedCanvasImport(tx, row)],
     run: async (row) => {
       await runClaimedCanvasImport(db, row, deps);
       return { next: null };
@@ -137,6 +145,19 @@ export function canvasBindingWorkJob(
     pollMs: 1000,
     concurrency: 5,
     claim: claimCanvasBindingWork,
+    release: (row) => [
+      async (tx) => {
+        if (!row.leaseToken) return;
+        await releaseBindingWork(
+          tx,
+          { workId: row.id, token: row.leaseToken },
+          {
+            preserveFailure: true,
+            nextAttemptAt: await dueWorkTime(tx),
+          },
+        );
+      },
+    ],
     run: async (row) => {
       await runClaimedCanvasBindingWork(db, row, deps);
       return { next: null };
@@ -152,8 +173,9 @@ export function canvasSyncDrainJob(db: AppDb): DueWorkJob<typeof documentSyncDra
     name: "slack-canvas-sync-drain",
     pollMs: 1000,
     concurrency: 20,
-    claim: (database, options) =>
-      claimDueRows(database, claim, { ...options, leaseMs: CANVAS_JOB_LEASE_MS }),
+    claim: (database, options, signal) =>
+      claimDueRows(database, claim, { ...options, signal, leaseMs: CANVAS_JOB_LEASE_MS }),
+    release: (row) => releaseDueRow(canvasSyncDrainColumns, row.documentId, row.claimToken),
     run: async (row) => {
       await canvasLeaseAttempt(db, canvasSyncDrainColumns, row.documentId, row.claimToken ?? "")();
       await drainClaimedCanvasSyncRequests(db, row.documentId, row.claimToken ?? "");
@@ -199,6 +221,7 @@ export function canvasPullJob(db: AppDb, deps: CanvasPullDeps = {}): DueWorkJob<
     pollMs: 1000,
     concurrency: 20,
     claim: claimEditableCanvasPulls,
+    release: (row) => [(tx) => releaseUnstartedCanvasPull(tx, row)],
     run: async (row) => {
       await executeClaimedCanvasPull(
         db,

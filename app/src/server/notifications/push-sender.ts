@@ -225,13 +225,14 @@ export function notificationPushCandidatesQuery(
 /** Notification locks only. A committed lease survives process death. */
 export async function claimDueNotificationPushes(
   db: AppDb,
-  options: { limit?: number; now?: Date } = {},
+  options: { limit?: number; now?: Date; signal?: AbortSignal } = {},
 ): Promise<NotificationPushClaim[]> {
   if (
     idleClaimProbe(db) &&
     !(await notificationPushCandidatesQuery(db, options.now ?? dbNow(), 1, false)).length
   )
     return [];
+  options.signal?.throwIfAborted();
   return db.transaction(async (tx) => {
     const now = await dueWorkTime(tx, options.now);
     const rows = await notificationPushCandidatesQuery(tx, now, options.limit ?? 10);
@@ -312,6 +313,22 @@ export async function claimDueNotificationPushes(
     }
     return claims;
   });
+}
+
+export async function releaseUnstartedNotificationPush(
+  tx: Tx,
+  claim: NotificationPushClaim,
+): Promise<void> {
+  await tx
+    .update(userNotifications)
+    .set({
+      pushClaimToken: null,
+      pushClaimedUntil: null,
+      pushAttempts: sql`greatest(0, ${userNotifications.pushAttempts} - 1)`,
+    })
+    .where(
+      and(eq(userNotifications.id, claim.id), eq(userNotifications.pushClaimToken, claim.token)),
+    );
 }
 
 async function readOwned(

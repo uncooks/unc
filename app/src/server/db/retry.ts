@@ -1,6 +1,9 @@
 import { UnsentDispatchContentionError } from "./unsent-dispatch-contention";
 import { LifecyclePolicyBusyError } from "./lifecycle-policy-busy";
-import { TaskTerminalLeaseBusyError } from "@/server/task-state/terminal-lease";
+import {
+  PENDING_INPUT_SEND_LEASE_MS,
+  TaskTerminalLeaseBusyError,
+} from "@/server/task-state/terminal-lease";
 import { withOutboxRetryBoundary } from "@/server/integrations/outbound/errors";
 import { withBrowserCommandAttempt } from "@/server/task-state/browser-command-context";
 // Retry an operation on transient Postgres conflicts (deadlock / serialization /
@@ -50,6 +53,13 @@ export interface ContentionRetryOptions {
 /** Default budget for root DB conflicts and nonwaiting fences: about two seconds of waiting. */
 export const SHARED_CONTENTION_RETRY = {
   budgetMs: 2_000,
+  baseDelayMs: 25,
+  maxDelayMs: 250,
+} as const satisfies ContentionRetryOptions;
+
+/** A terminal transaction's retry budget outlasts the pending-input send lease. */
+export const TERMINAL_SEND_LEASE_CONTENTION_RETRY = {
+  budgetMs: PENDING_INPUT_SEND_LEASE_MS + 2_000,
   baseDelayMs: 25,
   maxDelayMs: 250,
 } as const satisfies ContentionRetryOptions;
@@ -212,13 +222,25 @@ export async function withLifecyclePolicyRetry<T>(db: object, run: () => Promise
 export async function withTaskTerminalLeaseRetry<T>(
   db: object,
   run: () => Promise<T>,
-  options: ContentionRetryOptions = {},
+  options: ContentionRetryOptions & { retryLockContention?: true } = {},
 ): Promise<T> {
   if (!("$client" in db)) return run();
-  return withOutboxRetryBoundary(() =>
-    retryWhileBusy(() => withBrowserCommandAttempt(run), {
-      ...options,
-      isBusy: (error) => error instanceof TaskTerminalLeaseBusyError,
-    }),
-  );
+  const isBusy = (error: object) =>
+    error instanceof TaskTerminalLeaseBusyError ||
+    (options.retryLockContention === true &&
+      (error instanceof LifecyclePolicyBusyError ||
+        describeDbError(error)?.code === LOCK_NOT_AVAILABLE));
+  return withOutboxRetryBoundary(async () => {
+    try {
+      return await retryWhileBusy(() => withBrowserCommandAttempt(run), {
+        ...options,
+        ...(options.retryLockContention ? TERMINAL_SEND_LEASE_CONTENTION_RETRY : {}),
+        isBusy,
+      });
+    } catch (error) {
+      if (options.retryLockContention && error instanceof Error && isBusy(error))
+        throw new LockContentionBusyError({ cause: error });
+      throw error;
+    }
+  });
 }

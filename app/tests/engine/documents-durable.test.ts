@@ -213,6 +213,37 @@ describe("documents-durable", () => {
         "coordinator",
         { taskDeliveryCode: "not_required" },
       );
+      const relatedTaskIds = [source.taskId, attachedTask.id];
+      const readDeadlines = async () => {
+        return Promise.all(
+          relatedTaskIds.map(async (taskId) => {
+            const [taskRow] = await db
+              .select({
+                cardChangeSeq: tasks.cardChangeSeq,
+                reviewNotifyDueAt: tasks.reviewNotifyDueAt,
+                conditionCheckDueAt: tasks.conditionCheckDueAt,
+              })
+              .from(tasks)
+              .where(eq(tasks.id, taskId));
+            if (!taskRow) throw new Error("related task fixture missing");
+            const { cardChangeSeq, ...taskDeadlines } = taskRow;
+            const agentDeadlines = await db
+              .select({ id: agents.id, strandedRepairAt: agents.strandedRepairAt })
+              .from(agents)
+              .where(eq(agents.taskId, taskId))
+              .orderBy(asc(agents.id));
+            return { cardChangeSeq, deadlines: { taskDeadlines, agentDeadlines } };
+          }),
+        );
+      };
+      for (const taskId of relatedTaskIds) {
+        await db
+          .update(tasks)
+          .set({ reviewNotifyDueAt: null, conditionCheckDueAt: null })
+          .where(eq(tasks.id, taskId));
+        await db.update(agents).set({ strandedRepairAt: null }).where(eq(agents.taskId, taskId));
+      }
+      const beforeEdit = await readDeadlines();
       const patched = await mcpPatchDocument(db, session, {
         document_id: promoted.wire,
         old_string: "Initial.",
@@ -226,6 +257,12 @@ describe("documents-durable", () => {
       expect(
         (await db.select().from(documents).where(eq(documents.id, created.id)))[0]?.retentionState,
       ).toBe("ordinary");
+
+      const afterEdit = await readDeadlines();
+      for (const [index, before] of beforeEdit.entries()) {
+        expect(afterEdit[index]?.cardChangeSeq).toBeGreaterThan(before.cardChangeSeq ?? 0);
+        expect(afterEdit[index]?.deadlines).toEqual(before.deadlines);
+      }
 
       const attachedList = await mcpListDocuments(db, session, {});
       expect(

@@ -78,6 +78,7 @@ import * as branchCredentials from "@/server/git/e2e-branch-operations";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
 import { LOCK_TIMEOUT_POLICY_ATTEMPTS, useFakeContentionClock } from "../helpers/contention-clock";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
+import { TickWatchdogExpiredError } from "@/server/lib/tick-watchdog";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { commitSetupTaskEdit } from "@/server/task-state/setup-owner-mutation";
@@ -1669,6 +1670,44 @@ function databaseError(code: string) {
     Object.assign(new Error("driver failure"), { code }),
   );
 }
+
+it("does not reopen start admission when the scheduler claim expires during contention backoff", async () => {
+  const { db, pglite } = await createTestDatabase();
+  const clock = useFakeContentionClock();
+  const controller = new AbortController();
+  const expired = new TickWatchdogExpiredError("routed start claim", 30_000);
+  try {
+    const { input, s } = await fixture(db, "none");
+    const transaction = vi.spyOn(db, "transaction");
+    const afterStateLock = vi.fn(() => {
+      throw databaseError("55P03");
+    });
+    let transactionsBeforeExpiry = 0;
+    clock.sleep.mockImplementationOnce(() => {
+      transactionsBeforeExpiry = transaction.mock.calls.length;
+      controller.abort(expired);
+      return Promise.resolve();
+    });
+    await expect(
+      executeCanonicalFirstStart(db, {
+        ...input,
+        ingress: "scheduler",
+        signal: controller.signal,
+        hooks: { afterStateLock },
+      }),
+    ).rejects.toBe(expired);
+    expect(clock.sleep).toHaveBeenCalledOnce();
+    expect(afterStateLock).toHaveBeenCalledOnce();
+    expect(transactionsBeforeExpiry).toBeGreaterThan(0);
+    expect(transaction).toHaveBeenCalledTimes(transactionsBeforeExpiry);
+    const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
+    expect(state?.phase).toBe("setup");
+  } finally {
+    clock.restore();
+    vi.restoreAllMocks();
+    await destroyTestDatabase(pglite);
+  }
+});
 
 describe.each(["startTask", "spawnCoordinator"] as const)("browser %s errors", (procedure) => {
   let db: Parameters<typeof scaffoldTask>[0];

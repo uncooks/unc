@@ -19,6 +19,11 @@ import {
   taskEffects,
   members,
   forgeSelfOperations,
+  providerEventReceipts,
+  events,
+  pendingAgentInputs,
+  externalFailureCauses,
+  taskStates,
 } from "@/server/db/schema";
 import { updateTaskPolicy, scaffoldTask, hostExecutionTarget } from "../helpers/fixtures";
 import { useFakeContentionClock } from "../helpers/contention-clock";
@@ -63,6 +68,11 @@ import {
   type PostgresTestEnv,
 } from "../helpers/postgres";
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
+import { abandonActionCredentials, taskActionsContext } from "../helpers/action-envelope";
+import { CommandAckLostError } from "@/server/runtime/command-errors";
+import { LOCK_TIMEOUT_CONTENTION_RETRY, SHARED_CONTENTION_RETRY } from "@/server/db/retry";
+import { PENDING_INPUT_SEND_LEASE_MS } from "@/server/task-state/terminal-lease";
+import { lockExternalCauseMutation } from "@/server/external-failure/mutation-fence";
 
 vi.mock("@/server/runtime/commands", async (original) => {
   const actual = await original<typeof import("@/server/runtime/commands")>();
@@ -168,6 +178,523 @@ describePostgres("provider dispatch leases and hard deletion", () => {
     await expect(operation).rejects.toHaveProperty("cause", expect.any(rowLocks.RowLockBusyError));
     await expect(operation).rejects.toHaveProperty("cause.code", "55P03");
   }
+
+  async function archiveFixture(
+    reference: "journal" | "artifact" | "recovery" | "none" = "journal",
+    state: "open" | "merged" = "merged",
+  ) {
+    const s = await fixture();
+    await updateTaskPolicy(seed.db, s.taskId, { deliveryCode: "required" });
+    const status: PullRequestStatus = {
+      id: "91",
+      number: 91,
+      state,
+      webUrl: `${GITHUB_REPO}/pull/91`,
+      sourceRepositoryId: "7",
+      targetRepositoryId: "7",
+      mergeable: null,
+      headBranch: "b1",
+      headSha: "a".repeat(40),
+      mergeCommitSha: state === "merged" ? "b".repeat(40) : null,
+      targetBranch: "main",
+      mergedAt: state === "merged" ? new Date().toISOString() : null,
+    };
+    const id = crypto.randomUUID();
+    if (reference === "artifact") {
+      await seed.db.insert(artifacts).values({
+        ...(await allocateProjectArtifactSerial(seed.db, s.taskId)),
+        id: ulid(),
+        taskId: s.taskId,
+        agentId: s.coordinator.id,
+        type: "pr",
+        title: "PR 91",
+        refData: {
+          providerId: status.id,
+          headBranch: status.headBranch,
+          headSha: status.headSha,
+          repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
+        },
+        prNumber: status.number,
+        prUrl: status.webUrl,
+      });
+    } else if (reference !== "none")
+      await seed.db.insert(forgeSelfOperations).values({
+        id,
+        accountId: s.accountId,
+        taskId: s.taskId,
+        provider: "github",
+        host: "github.com",
+        repoId: "7",
+        target: status.headBranch,
+        sha: status.headSha,
+        kind: "pr_open",
+        ownerKey: pinnedKey("possible", id),
+        prEvidence: {
+          projectId: s.projectId,
+          repoUrl: GITHUB_REPO,
+          cycle: 1,
+          headBranch: status.headBranch,
+          baseBranch: status.targetBranch,
+          deadlineAt: new Date().toISOString(),
+          ...(reference === "journal"
+            ? {
+                request: {
+                  id: status.id,
+                  number: status.number,
+                  url: status.webUrl,
+                  sourceRepositoryId: "7",
+                  targetRepositoryId: "7",
+                },
+              }
+            : {}),
+        },
+      });
+    const caller = appRouter.createCaller(taskActionsContext(first.db, s.userId, s.accountId));
+    const input = {
+      projectId: s.projectId,
+      id: s.taskId,
+      ...(await abandonActionCredentials(seed.db, s.taskId)),
+    };
+    const receipts = () =>
+      seed.db
+        .select()
+        .from(providerEventReceipts)
+        .where(
+          eq(
+            providerEventReceipts.deliveryId,
+            `provider-status:archive:${s.taskId}:${input.commandId}`,
+          ),
+        );
+    const snapshot = async () => ({
+      receipts: await receipts(),
+      task: await seed.db.select().from(tasks).where(eq(tasks.id, s.taskId)),
+      state: await seed.db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId)),
+      events: await seed.db
+        .select()
+        .from(events)
+        .where(eq(events.taskId, s.taskId))
+        .orderBy(events.id),
+      effects: await seed.db
+        .select()
+        .from(taskEffects)
+        .where(eq(taskEffects.taskId, s.taskId))
+        .orderBy(taskEffects.id),
+      journal: await seed.db
+        .select()
+        .from(forgeSelfOperations)
+        .where(eq(forgeSelfOperations.id, id)),
+    });
+    return {
+      ...s,
+      status,
+      journalId: id,
+      archive: () => caller.task.updateStatus(input),
+      receipts,
+      snapshot,
+    };
+  }
+
+  function stubArchiveStatus(
+    s: Awaited<ReturnType<typeof archiveFixture>>,
+    options: {
+      beforeRead?: (op: string) => Promise<void>;
+      afterRead?: () => Promise<void>;
+      unavailable?: true;
+    } = {},
+  ) {
+    const sent: string[] = [];
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      const command = args[1];
+      const op = command.type === "ProviderOp" ? command.op.type : null;
+      if (op) await options.beforeRead?.(op);
+      await runSendBoundary(args, () => {
+        if (op) sent.push(op);
+      });
+      if (op === "getPullRequest") await options.afterRead?.();
+      const summary = {
+        targetKind: "pr",
+        number: s.status.number,
+        title: "PR 91",
+        state: s.status.state,
+        author: { login: "reviewer", bot: false },
+        labels: [],
+        updatedAt: new Date().toISOString(),
+        url: s.status.webUrl,
+      };
+      return {
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck",
+        commandId: args[4] ?? "archive",
+        accepted: true,
+        result: options.unavailable
+          ? {
+              ok: false,
+              error: { class: "transient", httpStatus: 503, message: "Repository unavailable" },
+            }
+          : {
+              ok: true,
+              value:
+                op === "listForgeItems"
+                  ? { recoveryComplete: true, items: [summary] }
+                  : op === "readForgeItem"
+                    ? {
+                        item: {
+                          ...summary,
+                          body: prMarker(s.journalId),
+                          confidential: false,
+                          createdAt: summary.updatedAt,
+                        },
+                        truncated: false,
+                      }
+                    : s.status,
+            },
+      };
+    });
+    return sent;
+  }
+
+  it.each(["journal", "artifact", "recovery", "exhausted"] as const)(
+    "holds the runtime capacity row during Archive (%s)",
+    async (scenario) => {
+      const s = await archiveFixture(scenario === "exhausted" ? "journal" : scenario);
+      const snapshot = await s.snapshot();
+      const ready = barrier();
+      const release = barrier();
+      const acquire = () =>
+        second.db.transaction(async (tx) => {
+          await lockRuntimeCapacity(tx, s.runtimeId);
+          ready.release();
+          await release.wait;
+        });
+      let holder: Promise<void> | undefined;
+      const startHolder = async () => {
+        if (holder) return;
+        holder = acquire();
+        await Promise.race([ready.wait, holder]);
+      };
+      const observed = instrumentPostgresPool(first.db.$client);
+      observed.start();
+      const clock = useFakeContentionClock();
+      const advance = clock.sleep.getMockImplementation();
+      if (!advance) throw new Error("Missing fake clock");
+      const sent = stubArchiveStatus(s, {
+        beforeRead: async (op) => {
+          if (scenario === "recovery" && op === "getPullRequest") await startHolder();
+        },
+      });
+      clock.sleep.mockImplementation(async (ms) => {
+        await advance(ms);
+        if (scenario === "exhausted") return;
+        expect(sent).toEqual(scenario === "recovery" ? ["listForgeItems", "readForgeItem"] : []);
+        release.release();
+        await holder;
+      });
+      try {
+        if (scenario !== "recovery") await startHolder();
+        if (scenario === "exhausted") {
+          await expect(s.archive()).rejects.toMatchObject({
+            code: "CONFLICT",
+            message: "busy, try again",
+          });
+          expect(clock.elapsed()).toBe(LOCK_TIMEOUT_CONTENTION_RETRY.budgetMs);
+          expect(sent).toEqual([]);
+          expect(await s.snapshot()).toEqual(snapshot);
+        } else {
+          await expect(s.archive()).resolves.toMatchObject({ outcome: "success" });
+          expect(sent).toEqual(
+            scenario === "recovery"
+              ? ["listForgeItems", "readForgeItem", "getPullRequest"]
+              : ["getPullRequest"],
+          );
+          expect(await s.receipts()).toHaveLength(1);
+        }
+        expectRolledBackSkip(observed.queries, "runtimes");
+      } finally {
+        release.release();
+        await holder;
+        clock.restore();
+        observed.restore();
+      }
+    },
+  );
+
+  it("does not repeat an Archive read after the acknowledgement is lost", async () => {
+    const s = await archiveFixture();
+    const snapshot = await s.snapshot();
+    const clock = useFakeContentionClock();
+    const sent = stubArchiveStatus(s, {
+      afterRead: () =>
+        Promise.reject(
+          new CommandAckLostError({
+            runtimeId: s.runtimeId,
+            commandId: "archive-status",
+            commandType: "ProviderOp",
+            dispatchedAt: new Date(),
+            message: "Connection lost after dispatch",
+          }),
+        ),
+    });
+    try {
+      await expect(s.archive()).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+      expect(sent).toEqual(["getPullRequest"]);
+      expect(clock.sleep).not.toHaveBeenCalled();
+      expect(await s.snapshot()).toMatchObject(snapshot);
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it.each(["abandon", "merge", "exhausted"] as const)(
+    "waits out a pending-input send lease during Archive (%s)",
+    async (scenario) => {
+      const merged = scenario !== "abandon";
+      const s = await archiveFixture(merged ? "journal" : "none");
+      const leaseId = ulid();
+      await seed.db.insert(pendingAgentInputs).values({
+        id: leaseId,
+        taskId: s.taskId,
+        targetAgentId: s.coordinator.id,
+        kind: "review_notice",
+        payload: "Integration input in flight",
+        integrationDeliveryId: crypto.randomUUID(),
+        dispatchClaimedAt: sql`date_trunc('milliseconds', now())`,
+        deliveryAttemptId: ulid(),
+        sentSpawnIncarnationId: ulid(),
+      });
+      const inputLease = () =>
+        seed.db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.id, leaseId));
+      const before = await s.snapshot();
+      const lease = await inputLease();
+      const sent = stubArchiveStatus(s);
+      const clock = useFakeContentionClock();
+      const advance = clock.sleep.getMockImplementation();
+      if (!advance) throw new Error("Missing fake clock");
+      let released = false;
+      clock.sleep.mockImplementation(async (ms) => {
+        await advance(ms);
+        if (
+          released ||
+          scenario === "exhausted" ||
+          clock.elapsed() <= SHARED_CONTENTION_RETRY.budgetMs
+        )
+          return;
+        expect(await s.snapshot()).toEqual(before);
+        await seed.db
+          .update(pendingAgentInputs)
+          .set({ dispatchClaimedAt: null, deliveryAttemptId: null, sentSpawnIncarnationId: null })
+          .where(eq(pendingAgentInputs.id, leaseId));
+        released = true;
+      });
+      try {
+        if (scenario === "exhausted") {
+          await expect(s.archive()).rejects.toMatchObject({
+            code: "CONFLICT",
+            message: "busy, try again",
+          });
+          expect(clock.elapsed()).toBe(PENDING_INPUT_SEND_LEASE_MS + 2_000);
+          expect(await s.snapshot()).toEqual(before);
+          expect(await inputLease()).toEqual(lease);
+        } else {
+          const outcome = merged ? "success" : "abandoned";
+          await expect(s.archive()).resolves.toMatchObject({ outcome });
+          expect(released).toBe(true);
+          expect(clock.elapsed()).toBeGreaterThan(SHARED_CONTENTION_RETRY.budgetMs);
+          const closed = await s.snapshot();
+          expect(closed.state).toMatchObject([{ phase: "closed", outcome }]);
+          const eventType = merged ? "TaskCompleted" : "TaskCancelled";
+          expect(closed.events.filter((row) => row.eventType === eventType)).toHaveLength(1);
+          expect(closed.receipts).toHaveLength(merged ? 1 : 0);
+          await expect(s.archive()).resolves.toMatchObject({ outcome });
+          expect(await s.snapshot()).toEqual(closed);
+        }
+        expect(sent).toEqual(merged ? ["getPullRequest"] : []);
+      } finally {
+        clock.restore();
+      }
+    },
+  );
+
+  it.each([
+    ["journal runtime gate", "runtime_authority_gates", "runtime_id", "runtime", "dispatch"],
+    ["journal integration", "account_integrations", "id", "integration", "dispatch"],
+    [
+      "journal project grant",
+      "account_integration_projects",
+      "account_integration_id",
+      "integration",
+      "dispatch",
+    ],
+    ["journal secret", "secrets", "scope_id", "integration", "dispatch"],
+    ["journal key", "account_keys", "account_id", "account", "dispatch"],
+    ["journal remote", "project_git_remotes", "id", "remote", "dispatch"],
+    ["artifact project", "projects", "id", "project", "dispatch"],
+    ["artifact coverage gate", "git coverage", "account", "account", "dispatch"],
+    ["journal project timeout", "projects", "id", "project", "dispatch"],
+    ["journal task timeout", "tasks", "id", "task", "dispatch"],
+    ["journal task state timeout", "task_states", "task_id", "task", "dispatch"],
+    ["journal branch timeout", "pinned branch", "branch", "journal", "dispatch"],
+    ["journal operation timeout", "forge_self_operations", "id", "journal", "dispatch"],
+    ["merge ingress integration", "account_integrations", "id", "integration", "ingress"],
+    ["merge ingress task timeout", "tasks", "id", "task", "ingress"],
+    ["abandon integration", "account_integrations", "id", "integration", "abandon"],
+  ] as const)(
+    "releases Archive contention at %s without repeating a sent read",
+    async (label, table, column, key, phase) => {
+      const s = await archiveFixture(
+        label.startsWith("artifact") ? "artifact" : "journal",
+        phase === "abandon" ? "open" : "merged",
+      );
+      const id = {
+        account: s.accountId,
+        integration: s.integrationId,
+        remote: s.ref.remoteId,
+        project: s.projectId,
+        task: s.taskId,
+        runtime: s.runtimeId,
+        journal: s.journalId,
+      }[key];
+      // Exercise the real timeout path on the dedicated Archive session.
+      if (label.endsWith("timeout")) await first.query("SET lock_timeout = '100ms'");
+      const observed = instrumentPostgresPool(first.db.$client);
+      observed.start();
+      const clock = useFakeContentionClock();
+      const advance = clock.sleep.getMockImplementation();
+      if (!advance) throw new Error("Missing fake clock");
+      let held = false;
+      const hold = async () => {
+        await second.query("BEGIN");
+        held = true;
+        if (table === "pinned branch") {
+          await second.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
+            JSON.stringify(["github", "github.com", "7", s.status.headBranch]),
+          ]);
+        } else if (table === "git coverage") {
+          await second.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
+            JSON.stringify(["git-coverage-v1", s.accountId, null]),
+          ]);
+        } else {
+          await second.query(`SELECT ${column} FROM ${table} WHERE ${column}=$1 FOR UPDATE`, [id]);
+        }
+      };
+      const release = async () => {
+        if (!held) return;
+        await second.query("ROLLBACK");
+        held = false;
+      };
+      const sent = stubArchiveStatus(s, phase === "dispatch" ? {} : { afterRead: hold });
+      clock.sleep.mockImplementation(async (ms) => {
+        await advance(ms);
+        expect(sent).toEqual(phase === "dispatch" ? [] : ["getPullRequest"]);
+        if (label === "artifact project") {
+          const refused = observed.queries.filter((q) => q.errorCode === "55P03");
+          expect(refused).toHaveLength(1);
+          expect(refused[0]?.sql).toMatch(/from projects\b[\s\S]*for share nowait/i);
+        }
+        expect(await s.receipts()).toEqual([]);
+        await release();
+      });
+      try {
+        if (phase === "dispatch") await hold();
+        await expect(s.archive()).resolves.toMatchObject({
+          outcome: phase === "abandon" ? "abandoned" : "success",
+        });
+        const failures = observed.queries.filter((q) =>
+          table === "git coverage"
+            ? q.sql.includes("pg_try_advisory_xact_lock_shared")
+            : table === "runtime_authority_gates"
+              ? q.sql.includes(table) && /skip locked/i.test(q.sql) && q.rowCount === 0
+              : q.errorCode === "55P03",
+        );
+        if (table === "git coverage") {
+          // Both the refused and the successful attempt try the coverage key.
+          expect(failures).toHaveLength(3);
+        } else {
+          expect(failures).toHaveLength(1);
+          expect(failures[0]?.sql).toContain(
+            table === "pinned branch" ? "pg_advisory_xact_lock" : table,
+          );
+        }
+        expect(observed.queries).toContainEqual(
+          expect.objectContaining({ kind: "rollback", transaction: failures[0]?.transaction }),
+        );
+        expect(sent).toEqual(["getPullRequest"]);
+        expect(await s.receipts()).toHaveLength(phase === "abandon" ? 0 : 1);
+      } finally {
+        await release();
+        clock.restore();
+        observed.restore();
+      }
+    },
+  );
+
+  it("reads artifact Archive status while a webhook writer holds the remote row", async () => {
+    const s = await archiveFixture("artifact", "merged");
+    const clock = useFakeContentionClock();
+    let held = false;
+    const release = async () => {
+      if (!held) return;
+      await second.query("ROLLBACK");
+      held = false;
+    };
+    const sent = stubArchiveStatus(s, { afterRead: release });
+    try {
+      await second.query("BEGIN");
+      held = true;
+      const rows = await second.query("SELECT id FROM project_git_remotes WHERE id=$1 FOR UPDATE", [
+        s.ref.remoteId,
+      ]);
+      expect(rows).toHaveLength(1);
+      await expect(s.archive()).resolves.toMatchObject({ outcome: "success" });
+      expect(clock.sleep).not.toHaveBeenCalled();
+      expect(sent).toEqual(["getPullRequest"]);
+      expect(await s.receipts()).toHaveLength(1);
+    } finally {
+      await release();
+      clock.restore();
+    }
+  });
+
+  it("waits behind the external cause gate and clears the failure after sending one Archive read", async () => {
+    const s = await archiveFixture();
+    const firstRead = stubArchiveStatus(s, { unavailable: true });
+    await expect(s.archive()).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+    expect(firstRead).toEqual(["getPullRequest"]);
+    const readCause = () =>
+      seed.db
+        .select()
+        .from(externalFailureCauses)
+        .where(eq(externalFailureCauses.accountId, s.accountId));
+    expect(await readCause()).toMatchObject([{ failureCount: 1 }]);
+    const ready = barrier();
+    const release = barrier();
+    const holder = second.db.transaction(async (tx) => {
+      await lockExternalCauseMutation(tx, s.accountId);
+      ready.release();
+      await release.wait;
+    });
+    const sent = stubArchiveStatus(s);
+    const clock = useFakeContentionClock();
+    const advance = clock.sleep.getMockImplementation();
+    if (!advance) throw new Error("Missing fake clock");
+    clock.sleep.mockImplementation(async (ms) => {
+      await advance(ms);
+      expect(sent).toEqual([]);
+      release.release();
+      await holder;
+    });
+    try {
+      await Promise.race([ready.wait, holder]);
+      await expect(s.archive()).resolves.toMatchObject({ outcome: "success" });
+      expect(clock.sleep).toHaveBeenCalledTimes(1);
+      expect(sent).toEqual(["getPullRequest"]);
+      expect(await s.receipts()).toHaveLength(1);
+      expect(await readCause()).toMatchObject([{ failureCount: 0 }]);
+    } finally {
+      release.release();
+      await holder;
+      clock.restore();
+    }
+  });
 
   it("returns CONFLICT for listRepoFiles after real provider-fence contention without a ProviderOp send", async () => {
     const s = await fixture();

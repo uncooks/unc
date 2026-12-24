@@ -435,6 +435,7 @@ export async function resolveStoredAgentExecutionTarget(
     project: ExecutionProject;
     remote: Parameters<typeof taskRepositoryFromRemote>[1];
   },
+  signal?: AbortSignal,
 ): Promise<AgentExecutionTarget> {
   if (agent.errorType === EXECUTION_REPO_INVALIDATED) throw new ExecutionRepoUnavailableError();
   const snapshot = agent.executionRepo;
@@ -470,6 +471,7 @@ export async function resolveStoredAgentExecutionTarget(
       );
     const hostSnapshot = { kind: "scratch", projectId: host.id, readOnly: false } as const;
     const legacyBoundary = productionTaskEntityMutationBoundary(db);
+    signal?.throwIfAborted();
     await legacyBoundary.settle(
       db.transaction(async (tx) => {
         await lockNormalTaskCreation(tx, task.projectId);
@@ -1095,9 +1097,9 @@ async function armExecutionInvalidationReconciliationStop(
       };
     }
 
-    // A process may report either the generation invalidation superseded or
-    // the still-fenced row generation from a spawn that raced the fence. No
-    // other generation/incarnation can authorize destructive reconciliation.
+    // A runtime process keeps its launch generation. Reconciliation accepts a
+    // witness at the fenced row's generation or at a generation recorded by
+    // a cleanup effect for this fence and the same runtime and incarnation.
     const witnessOwnsFencedExecution =
       witness.executionGeneration === current.executionGeneration ||
       priorEffects.some((effect) => {

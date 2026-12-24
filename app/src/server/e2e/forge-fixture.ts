@@ -894,6 +894,7 @@ export const forgeE2eProcedures = {
               taskId: resultReviews.taskId,
               decision: resultReviews.decision,
               feedback: resultReviews.feedback,
+              providerEventReceiptId: resultReviews.providerEventReceiptId,
             })
             .from(resultReviews)
             .where(inArray(resultReviews.taskId, ids))
@@ -905,6 +906,7 @@ export const forgeE2eProcedures = {
       receipts: await ctx.db
         .select({
           id: providerEventReceipts.id,
+          deliveryId: providerEventReceipts.deliveryId,
           taskId: providerEventReceipts.taskId,
           eventKind: providerEventReceipts.eventKind,
           resolution: providerEventReceipts.resolution,

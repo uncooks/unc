@@ -38,6 +38,7 @@ import { requestDispatch } from "@/server/scheduler/wakeups";
 import {
   resolveTaskPlanNotifications,
   withNotificationPublicationTransaction,
+  withTerminalLeaseNotificationTransaction,
 } from "@/server/notifications/notifications";
 import { and, eq, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
 import type { CommandIngress, TerminalCommandEvidence } from "@/lib/task-state/commands";
@@ -526,6 +527,8 @@ export interface GuardedTerminalCommandInput {
   participantUserId?: string;
   /** Fence ingress authority before any task-owner locks; held through commit. */
   beforeTaskLock?: (tx: Tx) => Promise<void>;
+  /** After rollback on lock contention or a held send lease, retry within the 12 s budget. */
+  retryLockContention?: true;
   taskId: string;
   commandId: string;
   expectedRevision?: number;
@@ -1522,15 +1525,23 @@ async function runGuardedTerminalCommandOnRoot(
   db: AppDb,
   input: GuardedTerminalCommandInput,
 ): Promise<TaskLifecycleCommandResult> {
+  const transact = async (tx: Tx) => {
+    // The close cancels running rounds and arms a goal reviewer's stop on
+    // the goal, so the goal owner locks before this task.
+    await input.beforeTaskLock?.(tx);
+    await prelockCancelRoundOwnerTasks(tx, input.taskId);
+    return runGuardedTerminalCommandInTransaction(tx, { ...input, beforeTaskLock: undefined });
+  };
+  if (input.retryLockContention) {
+    const result = await withTerminalLeaseNotificationTransaction(db, transact, {
+      retryLockContention: true,
+    });
+    await finishCommittedTerminalCommand(db, input.taskId, result);
+    return result;
+  }
   for (;;) {
     try {
-      const result = await withNotificationPublicationTransaction(db, async (tx) => {
-        // The close cancels running rounds and arms a goal reviewer's stop on
-        // the goal, so the goal owner locks before this task.
-        await input.beforeTaskLock?.(tx);
-        await prelockCancelRoundOwnerTasks(tx, input.taskId);
-        return runGuardedTerminalCommandInTransaction(tx, { ...input, beforeTaskLock: undefined });
-      });
+      const result = await withNotificationPublicationTransaction(db, transact);
       await finishCommittedTerminalCommand(db, input.taskId, result);
       return result;
     } catch (error) {

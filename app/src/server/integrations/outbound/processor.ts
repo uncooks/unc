@@ -658,9 +658,16 @@ async function lockSettlementAccount(tx: Tx, accountId: string): Promise<void> {
     .for("key share");
 }
 
-async function recoverExpired(db: AppDb, now: Date, limit: number, staged: boolean): Promise<void> {
+async function recoverExpired(
+  db: AppDb,
+  now: Date,
+  limit: number,
+  staged: boolean,
+  signal?: AbortSignal,
+): Promise<void> {
   const candidates = await expiredOutboxDispatchQuery(db, now, limit, staged);
-  for (const candidate of candidates)
+  for (const candidate of candidates) {
+    if (signal?.aborted) return;
     await db.transaction(async (tx) => {
       await lockSettlementAccount(tx, candidate.accountId);
       // Recovery records an existing send outcome under the subject's settlement locks.
@@ -717,6 +724,7 @@ async function recoverExpired(db: AppDb, now: Date, limit: number, staged: boole
         await armConvergence(tx, row, now, false);
       }
     });
+  }
 }
 
 function outboxClaimSuppressedSql(now: Date | SQL): SQL<boolean> {
@@ -762,17 +770,21 @@ function outboxDispatchCandidatesQuery(
 async function claimDispatch(
   db: AppDb,
   staged: boolean,
-  options: { limit: number; now?: Date },
+  options: { limit: number; now?: Date; signal?: AbortSignal },
 ): Promise<OutboxRow[]> {
   return outboxWorkerBoundary(async () => {
     const now = await dueWorkTime(db, options.now);
-    await recoverExpired(db, now, options.limit, staged);
-    if (staged) await sweepInactivePrompts(db, options.limit);
+    if (options.signal?.aborted) return [];
+    await recoverExpired(db, now, options.limit, staged, options.signal);
+    if (options.signal?.aborted) return [];
+    if (staged) await sweepInactivePrompts(db, options.limit, options.signal);
+    if (options.signal?.aborted) return [];
     if (
       idleClaimProbe(db) &&
       !(await outboxDispatchCandidatesQuery(db, now, 1, false, staged)).length
     )
       return [];
+    if (options.signal?.aborted) return [];
     return db.transaction(async (tx) => {
       const rows = await outboxDispatchCandidatesQuery(tx, now, options.limit, true, staged);
       const result: OutboxRow[] = [];
@@ -1840,6 +1852,24 @@ export function createIntegrationOutboxDispatchJob(db: AppDb): DueWorkJob<Outbox
 export function createStagedForgeOutboxDispatchJob(db: AppDb) {
   return dispatchJob(db, true);
 }
+async function releaseUnstartedOutboxDispatch(tx: Tx, op: OutboxRow): Promise<void> {
+  if (!op.claimToken) return;
+  await tx
+    .update(integrationOutbox)
+    .set({
+      claimToken: null,
+      claimExpiresAt: null,
+      dueAt: sql`greatest(coalesce(${integrationOutbox.dueAt}, ${dbNow()}), ${dbNow()})`,
+    })
+    .where(
+      and(
+        eq(integrationOutbox.id, op.id),
+        eq(integrationOutbox.claimToken, op.claimToken),
+        eq(integrationOutbox.status, "pending"),
+      ),
+    );
+}
+
 function dispatchJob(db: AppDb, staged: boolean): DueWorkJob<OutboxRow> {
   const name = staged ? "staged-forge-outbox-dispatch" : "integration-outbox-dispatch";
   return {
@@ -1863,7 +1893,9 @@ function dispatchJob(db: AppDb, staged: boolean): DueWorkJob<OutboxRow> {
     name,
     pollMs: 1000,
     concurrency: 32,
-    claim: (connection, options) => claimDispatch(connection, staged, options),
+    claim: (connection, options, signal) =>
+      claimDispatch(connection, staged, { ...options, signal }),
+    release: (op) => [(tx) => releaseUnstartedOutboxDispatch(tx, op)],
     run: (claimed) =>
       outboxWorkerBoundary(async () => {
         if (stagedOperation(claimed) !== staged) return { next: null };
@@ -2083,7 +2115,7 @@ function outboxReconcileCandidatesQuery(
 async function claimReconcile(
   db: AppDb,
   staged: boolean,
-  options: { limit: number; now?: Date; opId?: string },
+  options: { limit: number; now?: Date; opId?: string; signal?: AbortSignal },
 ): Promise<OutboxRow[]> {
   return outboxWorkerBoundary(async () => {
     if (
@@ -2100,6 +2132,7 @@ async function claimReconcile(
       ).length
     )
       return [];
+    if (options.signal?.aborted) return [];
     return db.transaction(async (tx) => {
       const now = await dueWorkTime(tx, options.now);
       const rows = await outboxReconcileCandidatesQuery(
@@ -2454,6 +2487,25 @@ export function createIntegrationOutboxReconcileJob(db: AppDb, opId?: string) {
 export function createStagedForgeOutboxReconcileJob(db: AppDb, opId?: string) {
   return reconcileJob(db, true, opId);
 }
+async function releaseUnstartedOutboxReconcile(tx: Tx, op: OutboxRow): Promise<void> {
+  if (!op.reconcileClaimToken) return;
+  await tx
+    .update(integrationOutbox)
+    .set({
+      reconcileClaimToken: null,
+      reconcileClaimExpiresAt: null,
+      reconcileDueAt: dbNow(),
+      reconcileAttempts: sql`greatest(0, ${integrationOutbox.reconcileAttempts} - 1)`,
+    })
+    .where(
+      and(
+        eq(integrationOutbox.id, op.id),
+        eq(integrationOutbox.reconcileClaimToken, op.reconcileClaimToken),
+        eq(integrationOutbox.status, "unconfirmed"),
+      ),
+    );
+}
+
 function reconcileJob(db: AppDb, staged: boolean, opId?: string): DueWorkJob<OutboxRow> {
   const name = staged ? "staged-forge-outbox-reconcile" : "integration-outbox-reconcile";
   return {
@@ -2495,7 +2547,9 @@ function reconcileJob(db: AppDb, staged: boolean, opId?: string): DueWorkJob<Out
     name,
     pollMs: 1000,
     concurrency: 16,
-    claim: (connection, options) => claimReconcile(connection, staged, { ...options, opId }),
+    claim: (connection, options, signal) =>
+      claimReconcile(connection, staged, { ...options, opId, signal }),
+    release: (op) => [(tx) => releaseUnstartedOutboxReconcile(tx, op)],
     run: (op) =>
       outboxWorkerBoundary(async () => {
         if (stagedOperation(op) !== staged) return { next: null };

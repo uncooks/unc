@@ -69,7 +69,11 @@ import {
   preallocateEffectIntents,
   stableTaskEffectOriginKey,
 } from "@/server/task-state/effects/arm";
-import { lockActiveEffectLeaseForCommit, renewLease } from "@/server/task-state/effects/lease";
+import {
+  lockEffectLeaseForSend,
+  lockActiveEffectLeaseForCommit,
+  renewLease,
+} from "@/server/task-state/effects/lease";
 import { recheckEffectExecution } from "@/server/task-state/effects/pre-execution";
 import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
 import type { TaskEffectRow } from "@/server/task-state/effects/claim";
@@ -196,7 +200,7 @@ const worktreeStopPolicy = defineDispatchPolicy(
       )
         throw new CleanupAuthorityLostError();
       if (input.lease) {
-        const lease = await lockActiveEffectLeaseForCommit(tx as Tx, {
+        const lease = await lockEffectLeaseForSend(tx as Tx, {
           id: input.lease.effectId,
           leaseToken: input.lease.leaseToken,
         });
@@ -474,7 +478,7 @@ const sessionPurgePolicy = defineDispatchPolicy(
       )
         throw new CleanupAuthorityLostError();
       const applicable = await recheckEffectExecution(tx, effect);
-      const lease = await lockActiveEffectLeaseForCommit(tx as Tx, {
+      const lease = await lockEffectLeaseForSend(tx as Tx, {
         id: effect.id,
         leaseToken: effect.leaseToken ?? "",
       });

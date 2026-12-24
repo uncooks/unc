@@ -31,6 +31,7 @@ import { SpawnFailedStartOwnerChangedError } from "@/server/runtime/signals/spaw
 import {
   claimDueRows,
   completeDueRow,
+  releaseDueRow,
   defineDueClaim,
   type DueWorkJob,
 } from "@/server/scheduler/due-work";
@@ -305,8 +306,9 @@ function createForkAdmissionJob(
     concurrency: 2,
     pollMs: 1000,
     drainBacklog: true,
-    claim: (connection, options) =>
-      claimDueRows(connection, claim, { ...options, leaseMs: 360_000 }),
+    claim: (connection, options, signal) =>
+      claimDueRows(connection, claim, { ...options, signal, leaseMs: 360_000 }),
+    release: (row) => releaseDueRow(forkSpawnReissueColumns, row.attemptId, row.claimToken),
     run: async (row) => {
       const authority = authorityForRuntime(row.runtimeId);
       if (!authority) return { next: new Date(Date.now() + 30_000) };

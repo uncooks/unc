@@ -6,6 +6,7 @@ import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
 import { decryptAppSecret, encryptAppSecret } from "@/server/app-secrets";
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
 import type { AppDb } from "@/server/db/client";
+import { withDbRetry } from "@/server/db/retry";
 import {
   accounts,
   projectGitRemotes as remotes,
@@ -66,6 +67,7 @@ type Attempt = typeof attempts.$inferSelect;
 type Cleanup = typeof cleanups.$inferSelect;
 type Settings = RemoteHookRegistrationFence["settings"];
 type Restore = RemoteHookRegistrationFence["restore"];
+const hookSetupRetry = { extraRetryableCodes: new Set(["55P03"]) };
 
 export class RemoteHookRegistrationPendingError extends Error {
   constructor(readonly notBefore: Date | null) {
@@ -594,7 +596,7 @@ export function createRemoteHookRegistration(
     settings?: Settings,
   ): Promise<Admission> {
     const ref = prepared.target;
-    return db.transaction(async (tx) => {
+    const attempt = async (tx: Tx): Promise<Admission> => {
       if (settings) {
         await lockRemoteCoverage(tx, ref.accountId);
         await checkHookActor(tx, ref, settings);
@@ -803,7 +805,8 @@ export function createRemoteHookRegistration(
 
       const journal = await createAttempt(tx, row, prepared, webhookUrl, restore);
       return { kind: "ready", row, journal };
-    });
+    };
+    return withDbRetry(() => db.transaction(attempt), hookSetupRetry);
   }
 
   async function recover(
@@ -1120,8 +1123,8 @@ export function createRemoteHookRegistration(
             },
           });
           activating = false;
-          if (disabled)
-            await db.transaction(async (tx) => {
+          if (disabled) {
+            const checkpoint = async (tx: Tx) => {
               const live = await currentPrepared(tx, prepared, restore);
               const current = await lockAttempt(tx, ref, journal.id);
               if (
@@ -1135,10 +1138,12 @@ export function createRemoteHookRegistration(
                 .update(attempts)
                 .set({ updatedAt: sql`clock_timestamp()` })
                 .where(remoteAttempt(ref, journal.id));
-            });
+            };
+            await withDbRetry(() => db.transaction(checkpoint), hookSetupRetry);
+          }
         }
       }
-      await db.transaction(async (tx) => {
+      const install = async (tx: Tx) => {
         const live = await currentPrepared(tx, prepared, restore);
         const current = await lockAttempt(tx, ref, journal.id);
         if (
@@ -1167,7 +1172,8 @@ export function createRemoteHookRegistration(
           })
           .where(owner(ref));
         await retireAttempt(tx, ref, journal.id);
-      });
+      };
+      await withDbRetry(() => db.transaction(install), hookSetupRetry);
       return "registered" as const;
     } catch (error) {
       if (!(error instanceof Error)) throw error;

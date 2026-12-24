@@ -5,6 +5,7 @@ import { and, eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { withDbRetry, type ContentionRetryOptions } from "@/server/db/retry";
 import { limitLockWaits, withLimitedLockWaits } from "@/server/runtime/authority-gate";
+import { withSchedulerAdmission } from "@/server/scheduler/admission-context";
 import { LockContentionBusyError } from "@/server/db/lock-contention-busy";
 import { ExternalCauseBusyError } from "@/server/external-failure/mutation-busy";
 import { tasks, integrationInboxDeliveries, projectLoopRevisions } from "@/server/db/schema";
@@ -70,15 +71,18 @@ function retainedEdit(inbox: InboxOccurrence, key: Start) {
 export async function prepareForgeStart(
   db: AppDb,
   task: Task,
-  contention?: ContentionRetryOptions,
+  { contention, signal }: { contention?: ContentionRetryOptions; signal?: AbortSignal } = {},
 ) {
   const key = task.integrationProvenance?.forgeStart;
   if (!key) return null;
-  const settle = async <T>(run: (bounded: AppDb) => Promise<T>) => {
-    if (!contention) return run(db);
-    const bounded = withLimitedLockWaits(db);
+  const settle = async <T>(run: () => Promise<T>) => {
+    const attempt = () => {
+      signal?.throwIfAborted();
+      return run();
+    };
+    if (!contention) return attempt();
     try {
-      return await withDbRetry(() => run(bounded), {
+      return await withDbRetry(attempt, {
         extraRetryableCodes: new Set(["55P03"]),
         retryUnsentContention: true,
         ...contention,
@@ -95,16 +99,22 @@ export async function prepareForgeStart(
   if (!source || !remoteRoutingEvidence(source.inbox)) throw new ForgeStartDenied();
   const edit = retainedEdit(source.inbox, key);
   // The permission check only reads from the provider, so all of it can run again.
+  const permissionDb = contention
+    ? withLimitedLockWaits(db, signal)
+    : signal
+      ? withSchedulerAdmission(db, { signal })
+      : db;
   const options = { starting: contention !== undefined };
-  const [witness, editWitness] = await settle((bounded) =>
+  const [witness, editWitness] = await settle(() =>
     Promise.all([
-      prepareRoutingWitness(bounded, source.inbox, options),
-      edit ? prepareRoutingWitness(bounded, edit, options) : null,
+      prepareRoutingWitness(permissionDb, source.inbox, options),
+      edit ? prepareRoutingWitness(permissionDb, edit, options) : null,
     ]),
   ).catch((error: Error) => {
     if (error instanceof RoutingRefusal) throw new ForgeStartDenied();
     throw error;
   });
+  signal?.throwIfAborted();
   return { key, source, witness, editWitness };
 }
 
@@ -218,10 +228,11 @@ export async function lockForgeStart(
 }
 
 /** Refusal must survive the rollback of the canonical admission transaction. */
-export async function retireForgeStart(db: AppDb, task: Task) {
+export async function retireForgeStart(db: AppDb, task: Task, signal?: AbortSignal) {
   const queuedAt = task.autoStartRequestedAt,
     start = task.integrationProvenance?.forgeStart;
   if (!queuedAt || !start) return;
+  signal?.throwIfAborted();
   await db.transaction(async (tx) => {
     await limitLockWaits(tx);
     // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Internal routed demand only.

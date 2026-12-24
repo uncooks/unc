@@ -177,6 +177,7 @@ import {
   completeEffect,
   deferEffectWithoutAttempt,
   lockActiveEffectLeaseForCommit,
+  lockEffectLeaseForSend,
 } from "@/server/task-state/effects/lease";
 import type { EffectHandlerResult } from "@/server/task-state/effects/routing";
 import { landingHoldForE2e } from "./results/publication-e2e-hold";
@@ -3069,13 +3070,14 @@ export function gitPushDeadlineCandidatesQuery(
 
 export async function claimGitPushDeadlines(
   db: AppDb,
-  options: { limit: number; now?: Date; pushId?: string },
+  options: { limit: number; now?: Date; pushId?: string; signal?: AbortSignal },
 ): Promise<ClaimedGitPushDeadline[]> {
   if (idleClaimProbe(db)) {
     const candidate = gitPushDeadlineCandidatesQuery(db, { ...options, limit: 1 }, false);
     if (!(await readIdleCandidate(db, candidate, async () => (await candidate).length > 0)))
       return [];
   }
+  options.signal?.throwIfAborted();
   return db.transaction(async (tx) => {
     const rows = await gitPushDeadlineCandidatesQuery(tx, options);
     const claims: ClaimedGitPushDeadline[] = [];
@@ -3094,6 +3096,22 @@ export async function claimGitPushDeadlines(
     }
     return claims;
   });
+}
+
+export async function releaseUnstartedGitPushDeadline(
+  tx: Tx,
+  { row }: ClaimedGitPushDeadline,
+): Promise<void> {
+  if (!row.deadlineClaimToken) return;
+  await tx
+    .update(gitPushRequests)
+    .set({ deadlineClaimToken: null, deadlineClaimUntil: null })
+    .where(
+      and(
+        eq(gitPushRequests.id, row.id),
+        eq(gitPushRequests.deadlineClaimToken, row.deadlineClaimToken),
+      ),
+    );
 }
 
 export async function runClaimedGitPushDeadline(
@@ -4855,8 +4873,15 @@ async function lockGitPushStartOwner(
     pinnedFence(locked) &&
     leaseToken &&
     locked.ownerEffectId &&
-    (await lockActiveEffectLeaseForCommit(tx, { id: locked.ownerEffectId, leaseToken })).outcome ===
-      "lost_lease"
+    (
+      await lockEffectLeaseForSend(
+        tx,
+        { id: locked.ownerEffectId, leaseToken },
+        {
+          ackTimeoutMs: GIT_PUSH_START_ACK_TIMEOUT_MS,
+        },
+      )
+    ).outcome === "lost_lease"
   )
     throw new GitPushFenceError("Push lease lost");
   if (locked.origin === "ssh") {

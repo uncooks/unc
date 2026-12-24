@@ -1,5 +1,9 @@
 import { createSqlStatementCounter } from "../helpers/sql-budget";
 import { instrumentPgliteStatements } from "../helpers/db";
+import { contentionRetryClock } from "@/server/db/retry";
+import { runWithTickWatchdog, TickWatchdogExpiredError } from "@/server/lib/tick-watchdog";
+import { DUE_WORK_CLAIM_WATCHDOG_MS } from "@/server/scheduler/due-work";
+import { barrier } from "../helpers/postgres";
 import { clearExternalFailureCauses } from "@/server/external-failure";
 import {
   slackExternalCall,
@@ -15,7 +19,7 @@ import { slackRosterScanJob } from "@/server/integrations/slack/due-work/houseke
 import { runHousekeepingJob } from "../helpers/slack-housekeeping";
 import type { AppDb } from "@/server/db/client";
 import { and, eq, inArray, isNull } from "drizzle-orm";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   integrationLoopSeedDemands,
   workflows,
@@ -235,6 +239,59 @@ describe("scanWorkspaceRoster", () => {
 });
 
 describe("runDueRoster", () => {
+  it("does not start a new seed transaction when a rollback races the claim watchdog", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const { reconcileIntegrationLoopSeeds } =
+      await import("@/server/integrations/routing/loop-seeds");
+    const s = await scaffoldTask(db, { withWorker: false });
+    await seedSlackIntegration(db, s);
+    const reached = barrier();
+    const release = barrier();
+    const late = Promise.withResolvers<{ attempted: number; failed: number } | Error>();
+    const runTransaction = db.transaction.bind(db);
+    const transaction = vi.spyOn(db, "transaction").mockImplementationOnce((_fn, config) =>
+      runTransaction(async () => {
+        reached.release();
+        await release.wait;
+        throw Object.assign(new Error("serialization failure"), { code: "40001" });
+      }, config),
+    );
+    const sleep = vi.spyOn(contentionRetryClock, "sleep").mockResolvedValue(undefined);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const watchdog = runWithTickWatchdog(
+      { name: "loop seed claim", deadlineMs: DUE_WORK_CLAIM_WATCHDOG_MS },
+      (signal) => {
+        const work = reconcileIntegrationLoopSeeds(db, { maxMs: 60_000, mode: "slack", signal });
+        void work.then(late.resolve, late.resolve);
+        return work;
+      },
+    ).catch((error: Error) => error);
+    try {
+      expect(await Promise.race([reached.wait.then(() => "reached"), late.promise])).toBe(
+        "reached",
+      );
+      await vi.advanceTimersByTimeAsync(DUE_WORK_CLAIM_WATCHDOG_MS);
+      const error = await watchdog;
+      expect(error).toBeInstanceOf(TickWatchdogExpiredError);
+      release.release();
+      expect(await late.promise).toBe(error);
+      expect(sleep).toHaveBeenCalledOnce();
+      expect(transaction).toHaveBeenCalledOnce();
+      transaction.mockRestore();
+      expect(await reconcileIntegrationLoopSeeds(db, { maxMs: 60_000, mode: "slack" })).toEqual({
+        attempted: 1,
+        failed: 0,
+      });
+    } finally {
+      release.release();
+      await late.promise;
+      vi.useRealTimers();
+      transaction.mockRestore();
+      sleep.mockRestore();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("seed semantics: real Slack observation, policy and roster refresh writers leave settled targets clean", async () => {
     const { db, pglite } = await createTestDatabase();
     try {

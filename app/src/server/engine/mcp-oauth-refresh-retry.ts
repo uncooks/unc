@@ -189,12 +189,15 @@ export function createMcpOAuthRefreshRetryJob(db: AppDb): DueWorkJob<RefreshRepl
     name: "mcp-oauth-refresh-replay",
     pollMs: 5000,
     concurrency: 2,
-    claim: async (connection, options) => {
+    claim: async (connection, options, signal) => {
       const now = await dueWorkTime(connection, options.now);
+      signal?.throwIfAborted();
       const read = (after: RefreshReplayCursor | null) =>
         mcpRefreshReplayCandidatesQuery(connection, now, Math.min(options.limit, 20), after);
       let rows = await read(cursor);
+      signal?.throwIfAborted();
       if (rows.length === 0 && cursor !== null) rows = await read(null);
+      signal?.throwIfAborted();
       const last = rows.at(-1);
       cursor = last ? { expiry: last.expiry, id: last.id } : null;
       // The cursor lets each replica visit leases owned by other replicas without starving its own.

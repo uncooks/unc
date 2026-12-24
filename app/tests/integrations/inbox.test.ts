@@ -1,3 +1,10 @@
+import { barrier } from "../helpers/postgres";
+import { TickWatchdogExpiredError } from "@/server/lib/tick-watchdog";
+import { createDecisionGroupJob } from "@/server/integrations/routing/decision-groups";
+import {
+  DEFAULT_DECISION_GROUP_POLICY,
+  initialDecisionGroup,
+} from "@/server/integrations/routing/decision-group-state";
 import { mockFixtureGitStart } from "../helpers/verified-git-execution";
 import * as dueWorkPoke from "@/server/scheduler/due-work-poke";
 import { fixtureCredentials, insertFixtureCredential } from "../helpers/fixture-authority";
@@ -50,7 +57,7 @@ import {
   RUNTIME_MATERIALIZATION_KEY,
 } from "@/server/mcp/runtime-materialization";
 import { formatTaskSessionClaimForTest } from "../helpers/session-claims";
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { isNull, and, asc, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import type { AppDb } from "@/server/db/client";
@@ -102,6 +109,7 @@ import { RoutingRetry } from "@/server/integrations/routing/settlement-errors";
 import { prepareConnectionDefault } from "@/server/integrations/routing/metadata-authority";
 import {
   createIntegrationDeliveryJob,
+  wakeIntegrationRouting,
   processIntegrationDelivery,
   planRouting,
 } from "@/server/integrations/routing/processor";
@@ -114,7 +122,7 @@ import {
 } from "@/server/integrations/routing/registry";
 import { ensureRoutingProviders } from "@/server/integrations/routing/providers";
 import { installationAuthority } from "@/server/integrations/routing/authority/installation";
-import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
+import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { scaffoldTask, updateTaskPolicy, type ScaffoldResult } from "../helpers/fixtures";
 import { scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
 import { installTestCodeTarget } from "../helpers/code-target";
@@ -150,7 +158,7 @@ vi.mock("@/server/engine/delivery", async (original) => ({
   ensurePendingInputsDrainableForTask: vi.fn(),
 }));
 
-let db: AppDb;
+let db: TestDb;
 let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
 let s: ScaffoldResult;
 let routingRuntimeId: string;
@@ -213,6 +221,24 @@ async function delivery(id: string | null) {
     .from(integrationInboxDeliveries)
     .where(eq(integrationInboxDeliveries.id, id ?? "00000000-0000-0000-0000-000000000000"));
   return row;
+}
+
+function interruptNextTransaction(connection: TestDb, controller?: AbortController) {
+  let first = true;
+  return new Proxy(connection, {
+    get(target, key, receiver) {
+      if (key === "transaction")
+        return async (...args: Parameters<TestDb["transaction"]>) => {
+          if (!first) return target.transaction(...args);
+          first = false;
+          if (!controller) throw new Error("first candidate failed");
+          const result = await target.transaction(...args);
+          controller.abort(new Error("stop after first row"));
+          return result;
+        };
+      return Reflect.get(target, key, receiver) as object;
+    },
+  });
 }
 
 beforeEach(async () => {
@@ -1131,6 +1157,59 @@ describe("leased delivery arbitration", () => {
     },
   );
 
+  it("coalesces real routing wakes while a timer claim holds a delivery", async () => {
+    const admitted = await admit(occurrence());
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const first = barrier();
+    const hold = barrier();
+    const followUp = barrier();
+    const trailing = barrier();
+    const job = createIntegrationDeliveryJob(db);
+    const claim = vi
+      .fn(job.claim)
+      .mockImplementationOnce(async (...args) => {
+        const rows = await job.claim(...args);
+        first.release();
+        await hold.wait;
+        return rows;
+      })
+      .mockImplementationOnce(async (...args) => {
+        wakeIntegrationRouting(db);
+        wakeIntegrationRouting(db);
+        const rows = await job.claim(...args);
+        followUp.release();
+        return rows;
+      })
+      .mockImplementation(async (...args) => {
+        const rows = await job.claim(...args);
+        trailing.release();
+        return rows;
+      });
+    const stop = routingScheduler.registerDueWorkJob({ ...job, claim });
+    const runner = routingScheduler.startDueWorkRunner(db);
+    try {
+      await first.wait;
+      expect((await delivery(admitted.deliveryId))?.claimToken).not.toBeNull();
+      for (let i = 0; i < 3; i++) wakeIntegrationRouting(db);
+      expect(claim).toHaveBeenCalledTimes(1);
+      hold.release();
+      await followUp.wait;
+      await trailing.wait;
+      await runner.stop();
+      expect(claim).toHaveBeenCalledTimes(3);
+      expect(await delivery(admitted.deliveryId)).toMatchObject({
+        status: "settled",
+        decision: "created",
+        claimToken: null,
+      });
+    } finally {
+      hold.release();
+      await runner.stop();
+      stop();
+      vi.useRealTimers();
+    }
+  });
+
   it("contains wake failures without logging thrown payloads", async () => {
     const { wakeIntegrationRouting } = await import("@/server/integrations/routing/processor");
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -1193,6 +1272,56 @@ describe("durable retry budget", () => {
       )[0],
     ).toMatchObject({ decision: "refused", reason: "dead_letter" });
   });
+  it.each(["abort", "failure"])(
+    "resumes the exhausted decision page after a mid-page %s",
+    async (mode) => {
+      const inputs = [];
+      for (let index = 0; index < 16; index++) inputs.push(await admit(occurrence()));
+      const sorted = inputs.map((input) => input.deliveryId ?? "").sort();
+      const retryGaveUpAt = new Date();
+      for (const [index, id] of sorted.entries()) {
+        await db
+          .update(integrationInboxDeliveries)
+          .set({
+            decisionRetryGaveUpAt: retryGaveUpAt,
+            ...(index >= 2
+              ? {}
+              : {
+                  status: "awaiting_decision" as const,
+                  decisionKey: `aborted-page-${id}`,
+                  decisionGeneration: 1,
+                  decisionSequence: 1,
+                  decisionState: {
+                    ...initialDecisionGroup(DEFAULT_DECISION_GROUP_POLICY),
+                    nextSequence: 2,
+                  },
+                }),
+          })
+          .where(eq(integrationInboxDeliveries.id, id));
+      }
+      const controller = mode === "abort" ? new AbortController() : undefined;
+      const interruptedDb = interruptNextTransaction(db, controller);
+      const job = createDecisionGroupJob(interruptedDb);
+      await expect(job.claim(interruptedDb, { limit: 1 }, controller?.signal)).rejects.toThrow(
+        mode === "abort" ? "stop after first row" : "first candidate failed",
+      );
+      if (mode === "abort") {
+        expect(await delivery(sorted[0] ?? null)).toMatchObject({
+          decisionClaimToken: null,
+          decisionState: { phase: "failed" },
+        });
+      } else {
+        expect((await delivery(sorted[0] ?? null))?.decisionRetryGaveUpAt).not.toBeNull();
+      }
+      expect((await delivery(sorted[1] ?? null))?.decisionRetryGaveUpAt).not.toBeNull();
+      await expect(job.claim(interruptedDb, { limit: 1 })).resolves.toEqual([]);
+      expect(await delivery(sorted[1] ?? null)).toMatchObject({
+        decisionClaimToken: null,
+        decisionState: { phase: "failed" },
+      });
+    },
+  );
+
   it("sweeps exhausted deliveries at most once per poll interval across claims and wake batches", async () => {
     let clock = 0;
     const job = createIntegrationDeliveryJob(db, { clock: () => clock });
@@ -2040,6 +2169,105 @@ describe("integration mailbox and payload retention", () => {
       ).toEqual([s.taskId]);
     } finally {
       publish.mockRestore();
+    }
+  });
+
+  it.each(["abort", "failure"])(
+    "resumes the exhausted mailbox page after a mid-page %s",
+    async (mode) => {
+      const retryGaveUpAt = new Date();
+      await db.insert(taskInputMailbox).values(
+        Array.from({ length: 32 }, () => ({
+          taskId: s.taskId,
+          deliveryId: randomUUID(),
+          payload: "orphaned exhausted input",
+          sender: { userId: s.userId },
+          retryGaveUpAt,
+        })),
+      );
+      const unopened = () => db.$count(taskInputMailbox, isNull(taskInputMailbox.drainedAt));
+      const controller = mode === "abort" ? new AbortController() : undefined;
+      const interruptedDb = interruptNextTransaction(db, controller);
+      const job = createIntegrationMailboxJob(interruptedDb);
+      await expect(job.claim(interruptedDb, { limit: 1 }, controller?.signal)).rejects.toThrow();
+      expect(await unopened()).toBe(mode === "abort" ? 31 : 32);
+      await expect(job.claim(interruptedDb, { limit: 1 })).resolves.toEqual([]);
+      expect(await unopened()).toBe(mode === "abort" ? 0 : 1);
+    },
+  );
+
+  it("resumes exhausted mailbox work after a busy row outlives the claim watchdog", async () => {
+    const retryGaveUpAt = new Date();
+    await db.insert(taskInputMailbox).values(
+      Array.from({ length: 33 }, () => ({
+        taskId: s.taskId,
+        deliveryId: randomUUID(),
+        payload: "orphaned exhausted input",
+        sender: { userId: s.userId },
+        retryGaveUpAt,
+      })),
+    );
+    const unopened = () =>
+      db
+        .select({ id: taskInputMailbox.id })
+        .from(taskInputMailbox)
+        .where(isNull(taskInputMailbox.drainedAt))
+        .orderBy(asc(taskInputMailbox.sequence));
+    const [first] = await unopened();
+    const entered = barrier();
+    const hold = barrier();
+    const settled = barrier();
+    let firstTransaction = true;
+    const owner = new Proxy(db, {
+      get(target, key, receiver) {
+        if (key === "transaction")
+          return (...args: Parameters<TestDb["transaction"]>) => {
+            if (!firstTransaction) return target.transaction(...args);
+            firstTransaction = false;
+            return target.transaction(async (tx) => {
+              await args[0](tx);
+              entered.release();
+              await hold.wait;
+              // The first row remains eligible after this transaction rolls back.
+              throw Object.assign(new Error("first row busy"), { code: "55P03" });
+            });
+          };
+        return Reflect.get(target, key, receiver) as object;
+      },
+    });
+    const job = createIntegrationMailboxJob(owner);
+    const stop = routingScheduler.registerDueWorkJob({
+      ...job,
+      async claim(...args) {
+        try {
+          return await job.claim(...args);
+        } finally {
+          settled.release();
+        }
+      },
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const expired = routingScheduler
+      .runDueWorkJobBatch(owner, job.name)
+      .catch((error: Error) => error);
+    try {
+      await entered.wait;
+      await vi.advanceTimersByTimeAsync(routingScheduler.DUE_WORK_CLAIM_WATCHDOG_MS);
+      expect(await expired).toBeInstanceOf(TickWatchdogExpiredError);
+      hold.release();
+      await settled.wait;
+      expect(await unopened()).toHaveLength(33);
+      expect(await routingScheduler.runDueWorkJobBatch(owner, job.name)).toMatchObject({
+        claimed: 0,
+        errors: [],
+      });
+      // One full page starting at the second row, with the busy first row left for wraparound.
+      expect(await unopened()).toEqual([first]);
+    } finally {
+      hold.release();
+      await settled.wait;
+      stop();
+      vi.useRealTimers();
     }
   });
 

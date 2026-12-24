@@ -5,6 +5,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDb } from "@/server/db/client";
 import { AccountDeletionStartedError } from "@/server/db/account-deletion-authority";
+import { retryWhileBusy, SHARED_CONTENTION_RETRY } from "@/server/db/retry";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import {
   hardDeletionRequests,
@@ -17,6 +18,7 @@ import {
 import {
   providerDispatchLeaseSchema,
   ProviderDispatchLeaseExpired,
+  type ProviderDispatchLease,
 } from "@/server/db/provider-dispatch-contract";
 import {
   assertConsumedRemoteHookDispatchLease,
@@ -52,7 +54,11 @@ import {
   type SessionAuthority,
   type AppDbOrTx,
 } from "@/server/runtime/session-authority";
-import { withUnsentDispatchContention } from "@/server/task-state/effects/lock-contention";
+import {
+  createSendWitness,
+  isLockContention,
+  withUnsentDispatchContention,
+} from "@/server/task-state/effects/lock-contention";
 import type { Tx } from "@/server/task-state/tx";
 import { checkHookActor } from "./remote-settings-lock";
 import { CoverageChangedError } from "./coverage-changed-error";
@@ -86,6 +92,22 @@ import { RuntimeRequiredError, runtimeSessionSupersededError } from "./runtime-r
 type HookCommand = Extract<RuntimeCommandBody, { type: "ProviderOp" }>;
 const CALL_BUDGET_MS = 20_000;
 const LEASE_BUDGET_MS = CALL_BUDGET_MS + 5_000;
+
+function withHookDispatchContention<T>(
+  fence: RemoteHookDispatchFence,
+  site: string,
+  run: (send?: () => void) => Promise<T>,
+  dispatch?: () => void,
+): Promise<T> {
+  const witness = createSendWitness();
+  const attempt = () => withUnsentDispatchContention(site, run, dispatch, witness);
+  return fence.kind === "registration" && fence.expectedEventsVersion === undefined
+    ? retryWhileBusy(attempt, {
+        ...SHARED_CONTENTION_RETRY,
+        isBusy: (error) => !witness.sendStarted && error instanceof UnsentDispatchContentionError,
+      })
+    : attempt();
+}
 
 function journalOwner(fence: RemoteHookDispatchFence) {
   return fence.kind === "registration"
@@ -152,10 +174,14 @@ async function lockHookAdmission(
     fence.kind === "registration" && fence.expectedEventsVersion !== undefined
       ? await lockProjectCoverage(tx, target.accountId, [target.projectId], coverage)
       : await lockRemoteCoverage(tx, target.accountId, coverage);
-  if (fence.kind === "registration" && fence.settings)
-    await checkHookActor(tx, target, fence.settings, true).catch(() => {
+  if (fence.kind === "registration" && fence.settings) {
+    try {
+      await checkHookActor(tx, target, fence.settings, true);
+    } catch (error) {
+      if (error instanceof Error && isLockContention(error)) throw error;
       throw new CoverageChangedError();
-    });
+    }
+  }
   const [project] = await tx
     .select({
       accountId: projects.accountId,
@@ -493,7 +519,9 @@ const remoteHookPolicy = defineDispatchPolicy(
     )
       stale();
 
-    await withUnsentDispatchContention(
+    let consumed: ProviderDispatchLease | undefined;
+    await withHookDispatchContention(
+      fence,
       "remote hook dispatch",
       async (send) => {
         async function admit(tx: Tx, phase: "consume" | "send") {
@@ -509,13 +537,15 @@ const remoteHookPolicy = defineDispatchPolicy(
             throw new CoverageChangedError();
           return "claims" in admitted ? admitted.claims : null;
         }
-        const consumed = await db.transaction(async (tx) => {
+        // A committed consume advances the token. Retry the final fence using that
+        // token, never the original reservation or a fresh command.
+        const current = (consumed ??= await db.transaction(async (tx) => {
           await admit(tx, "consume");
           return consumeRemoteHookDispatchLease(tx, owner, lease, CALL_BUDGET_MS);
-        });
+        }));
         await db.transaction(async (tx) => {
           const claims = await admit(tx, "send");
-          await assertConsumedRemoteHookDispatchLease(tx, owner, consumed, CALL_BUDGET_MS);
+          await assertConsumedRemoteHookDispatchLease(tx, owner, current, CALL_BUDGET_MS);
           if (claims) {
             const now = await databaseTime(tx);
             assertLeaseCurrentUntil(claims.child, now, CALL_BUDGET_MS);
@@ -550,7 +580,7 @@ async function sendHook<Operation extends RemoteHookOperation>(
   assertOperation(fence, operation);
   const target = fence.target;
   const owner = journalOwner(fence);
-  const admitted = await withUnsentDispatchContention("remote hook preparation", () =>
+  const admitted = await withHookDispatchContention(fence, "remote hook preparation", () =>
     db.transaction((tx) => lockHookAdmission(tx, fence, operation, "prepare")),
   ).catch(preflightError);
 
@@ -598,7 +628,7 @@ async function sendHook<Operation extends RemoteHookOperation>(
     )
       throw runtimeSessionSupersededError(runtime.name, { mutationUnsent: true });
 
-    const lease = await withUnsentDispatchContention("remote hook lease", () =>
+    const lease = await withHookDispatchContention(fence, "remote hook lease", () =>
       db.transaction(async (tx) => {
         const current = await lockHookAdmission(tx, admitted.fence, operation, "reserve");
         if (

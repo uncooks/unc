@@ -675,7 +675,10 @@ export interface IntegrationProvider {
   ingress?: IntegrationIngress;
   eventTypes: Record<string, EventTypeSpec>;
   channelKinds?: Record<string, ChannelKindSpec>;
-  pruneOutboundProjections?(db: AppDb, input: { cutoff: Date; limit: number }): Promise<void>;
+  pruneOutboundProjections?(
+    db: AppDb,
+    input: { cutoff: Date; limit: number; signal?: AbortSignal },
+  ): Promise<void>;
   listDestinations?(
     db: AppDb,
     input: { accountId: string; projectId: string },

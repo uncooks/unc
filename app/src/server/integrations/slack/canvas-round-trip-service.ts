@@ -1,3 +1,5 @@
+import type { Tx } from "@/server/task-state/tx";
+import { dbNow } from "@/server/db/sql-clock";
 import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import { liveCanvasPullExpirySql } from "@/server/db/effective-due";
 import {
@@ -1126,14 +1128,33 @@ export function leaseEditableCanvasPullCandidatesQuery(
     .returning({ id: documentBindings.id });
 }
 
+export async function releaseUnstartedCanvasPull(
+  tx: Tx,
+  { binding }: ClaimedCanvasPull,
+): Promise<void> {
+  if (!binding.pullLeaseToken) return;
+  await tx
+    .update(documentBindings)
+    .set({ pullLeaseToken: null, pullLeaseExpiresAt: null, nextPullAt: dbNow() })
+    .where(
+      and(
+        eq(documentBindings.id, binding.id),
+        eq(documentBindings.pullLeaseToken, binding.pullLeaseToken),
+        eq(documentBindings.state, "live"),
+      ),
+    );
+}
+
 /** Claim a bounded batch under the shared manual/scheduled pull lease. */
 export async function claimEditableCanvasPulls(
   db: AppDb,
   options: { limit: number; now?: Date },
+  signal?: AbortSignal,
 ): Promise<ClaimedCanvasPull[]> {
   const at = options.now ?? new Date();
   if (idleClaimProbe(db) && !(await editableCanvasPullCandidatesQuery(db, at, 1, false)).length)
     return [];
+  signal?.throwIfAborted();
   const token = ulid();
   const rows = await db.transaction(async (tx) => {
     const candidates = await editableCanvasPullCandidatesQuery(tx, at, options.limit);

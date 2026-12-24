@@ -1,3 +1,12 @@
+import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
+import {
+  invalidationStopShouldResume,
+  stoppedRuntimeEvidenceSql,
+} from "@/server/task-state/effects/stop-journal";
+import {
+  rearmInvalidationStop,
+  settleLockedStopFromExit,
+} from "@/server/task-state/effects/settle-runtime-stop-exit";
 import { isTaskPauseStopPayload } from "@/server/runtime/task-pause";
 import {
   findTaskPauseStop,
@@ -69,6 +78,7 @@ import {
 import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
 import { IDLE_TTL_STOP_REASON } from "@/server/engine/idle-agent-rest";
 import { ensureQueuedInputOwner } from "@/server/engine/spawn-repair";
+import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signals";
 import { dispatchedStopLeaseDeadlineSql } from "@/server/db/effective-due";
 import { dbNow } from "@/server/db/sql-clock";
 import { publishInsertedTaskEvent } from "@/server/engine/events";
@@ -306,7 +316,7 @@ async function killLockedLostEffect(
   effect: TaskEffectRow,
   error: string,
 ): Promise<{ outcome: "applied" | "not_lost" }> {
-  // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- every caller runs inside settleEffectOwnerMutation, which locks task owners and declares settlement sources.
+  // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- callers lock task owners and declare due-work demand and any settlement sources at the task entity boundary.
   const [killed] = await tx
     .update(taskEffects)
     .set({
@@ -344,10 +354,14 @@ const backstopCursor: LostRuntimeCommandCursor = { afterId: null };
  * poll inspected and wraps at the end, so a command that keeps failing cannot
  * hold every poll.
  */
-export async function settleLostRuntimeCommandsBackstop(db: AppDb): Promise<number> {
+export async function settleLostRuntimeCommandsBackstop(
+  db: AppDb,
+  signal?: AbortSignal,
+): Promise<number> {
   return settleLostRuntimeCommands(db, {
     limit: LOST_RUNTIME_COMMANDS_PER_POLL,
     cursor: backstopCursor,
+    signal,
   });
 }
 
@@ -393,7 +407,12 @@ export function lostRuntimeCommandCandidatesQuery(
           eq(taskEffects.id, options.effectId),
           afterId === null ? undefined : gt(taskEffects.id, afterId),
           runtimeScope,
-          or(loss, runtimeInputRefusalPredicate(), confirmedRecycleContinuation()),
+          or(
+            loss,
+            runtimeInputRefusalPredicate(),
+            confirmedRecycleContinuation(),
+            and(ambiguousRecycle, stoppedRuntimeEvidenceSql("either")),
+          ),
           processableLostCommand(),
         ),
       )
@@ -437,6 +456,19 @@ export function lostRuntimeCommandCandidatesQuery(
           ),
         ),
     )
+    .unionAll(
+      db
+        .select()
+        .from(taskEffects)
+        .where(
+          and(
+            runtimeScope,
+            ambiguousRecycle,
+            sql`(${loss}) IS NOT TRUE`,
+            stoppedRuntimeEvidenceSql("either"),
+          ),
+        ),
+    )
     .as("lost_runtime_command_evidence");
   return (
     db
@@ -460,32 +492,34 @@ export async function settleLostRuntimeCommands(
     limit: number;
     excludedTaskIds?: ReadonlySet<string>;
     cursor?: LostRuntimeCommandCursor;
+    signal?: AbortSignal;
   },
 ): Promise<number> {
   const afterId = options.cursor?.afterId ?? null;
   const candidates = await lostRuntimeCommandCandidatesQuery(db, options, afterId);
-  if (options.cursor) {
-    const last = candidates.at(-1);
-    options.cursor.afterId =
-      candidates.length < options.limit || last === undefined ? null : last.id;
-  }
   let settled = 0;
   for (const effect of candidates) {
+    options.signal?.throwIfAborted();
     try {
-      if ((await settleLostRuntimeCommand(db, effect)) === "settled") settled += 1;
+      if ((await settleLostRuntimeCommand(db, effect, options.signal)) === "settled") settled += 1;
     } catch (error) {
+      if (options.signal?.aborted && error === options.signal.reason) throw error;
       console.error(
         `[lost-runtime-commands] settlement failed for ${effect.effectKind} effect ${effect.id}:`,
         error,
       );
     }
+    if (options.cursor) options.cursor.afterId = effect.id;
   }
+  options.signal?.throwIfAborted();
+  if (options.cursor && candidates.length < options.limit) options.cursor.afterId = null;
   return settled;
 }
 
 async function settleLostRuntimeCommand(
   db: AppDb,
   effect: TaskEffectRow,
+  signal?: AbortSignal,
 ): Promise<LostRuntimeCommandOutcome> {
   const runtimeId = effect.runtimeId;
   const spawnIncarnationId = effect.spawnIncarnationId;
@@ -494,16 +528,16 @@ async function settleLostRuntimeCommand(
   switch (effect.effectKind) {
     case "runtime_spawn":
     case "runtime_wake":
-      outcome = await settleLostStart(db, effect, runtimeId, spawnIncarnationId);
+      outcome = await settleLostStart(db, effect, runtimeId, spawnIncarnationId, signal);
       break;
     case "runtime_input":
-      outcome = await settleLostInput(db, effect, spawnIncarnationId);
+      outcome = await settleLostInput(db, effect, spawnIncarnationId, signal);
       break;
     case "runtime_stop":
-      outcome = await settleLostStop(db, effect, runtimeId, spawnIncarnationId);
+      outcome = await settleLostStop(db, effect, runtimeId, spawnIncarnationId, signal);
       break;
     default:
-      outcome = await settleLostDead(db, effect, spawnIncarnationId);
+      outcome = await settleLostDead(db, effect, spawnIncarnationId, signal);
   }
   if (outcome === "settled") await requestDispatch(db, runtimeId);
   return outcome;
@@ -514,6 +548,7 @@ async function settleLostStart(
   effect: TaskEffectRow,
   runtimeId: string,
   spawnIncarnationId: string,
+  signal?: AbortSignal,
 ): Promise<LostRuntimeCommandOutcome> {
   if (effect.agentId === null || effect.executionGeneration === null) return "skipped";
   const [runtime] = await db
@@ -525,6 +560,7 @@ async function settleLostStart(
     .from(runtimes)
     .where(and(eq(runtimes.id, runtimeId), runtimeSessionLiveSql()))
     .limit(1);
+  signal?.throwIfAborted();
   // The SpawnFailed cascade runs under runtime authority. A runtime that
   // disconnected or whose lease expired after selection keeps the effect for
   // its next snapshot.
@@ -546,6 +582,7 @@ async function settleLostStart(
       ? `runtime ${runtimeId} shutdown cancelled the acknowledged spawn`
       : `runtime ${runtimeId} lost the acknowledged spawn`,
     errorClass: shutdownCancelled ? "shutdown_cancelled" : "transient",
+    signal,
     stillLost: async (tx) =>
       (await lockLostEffect(tx, effect.id, spawnIncarnationId)) !== undefined,
   });
@@ -557,11 +594,12 @@ async function settleLostStart(
     );
     return "skipped";
   }
-  return killStartWithMovedOwner(db, effect, {
-    runtimeId,
-    executionGeneration: effect.executionGeneration,
-    spawnIncarnationId,
-  });
+  return killStartWithMovedOwner(
+    db,
+    effect,
+    { runtimeId, executionGeneration: effect.executionGeneration, spawnIncarnationId },
+    signal,
+  );
 }
 
 /**
@@ -572,9 +610,11 @@ async function killStartWithMovedOwner(
   db: AppDb,
   effect: TaskEffectRow,
   identity: { runtimeId: string; executionGeneration: number; spawnIncarnationId: string },
+  signal?: AbortSignal,
 ): Promise<LostRuntimeCommandOutcome> {
   const { runtimeId, executionGeneration, spawnIncarnationId } = identity;
 
+  signal?.throwIfAborted();
   const killed = await db.transaction(async (tx) => {
     await tx
       .select({ id: tasks.id })
@@ -725,11 +765,13 @@ async function settleLostInput(
   db: AppDb,
   effect: TaskEffectRow,
   spawnIncarnationId: string,
+  signal?: AbortSignal,
 ): Promise<LostRuntimeCommandOutcome> {
   const parsed = lostInputPayloadSchema.safeParse(effect.payload);
   const input = parsed.success ? parsed.data.input : RESUME_CONTINUE_NUDGE;
   const triggeringEventId = parsed.success ? parsed.data.triggeringEventId : undefined;
   const requeued: { event?: Awaited<ReturnType<typeof insertPendingAgentInput>>["event"] } = {};
+  signal?.throwIfAborted();
   const result = await settleEffectOwnerMutation(db, effect, async (tx) => {
     requeued.event = undefined;
     await lockAgent(tx, effect);
@@ -781,13 +823,44 @@ async function settleLostInput(
   return "settled";
 }
 
+async function settleLockedLostStopFromJournal(
+  tx: Tx,
+  effect: TaskEffectRow,
+  spawnIncarnationId: string,
+  idleRest: boolean,
+): Promise<LostRuntimeCommandOutcome> {
+  await lockAgent(tx, effect);
+  const [locked] = await tx
+    .select()
+    .from(taskEffects)
+    .where(
+      and(
+        eq(taskEffects.id, effect.id),
+        eq(taskEffects.spawnIncarnationId, spawnIncarnationId),
+        or(lostRuntimeCommandPredicate(), ambiguousRecycle),
+      ),
+    )
+    .for("update");
+  if (!locked) return "skipped";
+  if (await settleLockedStopFromExit(tx, locked)) return "settled";
+  if (await invalidationStopShouldResume(tx, locked.id))
+    return (await rearmInvalidationStop(tx, locked)) ? "settled" : "skipped";
+  if (idleRest) return "skipped";
+  const lost = await lockLostEffect(tx, locked.id, spawnIncarnationId);
+  if (!lost) return "skipped";
+  const result = await killLockedLostEffect(tx, lost, LOST_TARGET_ERROR);
+  return result.outcome === "applied" ? "settled" : "skipped";
+}
+
 async function settleLostStop(
   db: AppDb,
   effect: TaskEffectRow,
   runtimeId: string,
   spawnIncarnationId: string,
+  signal?: AbortSignal,
 ): Promise<LostRuntimeCommandOutcome> {
   if (isTaskPauseStopPayload(effect.payload)) {
+    signal?.throwIfAborted();
     return runTaskPauseEffectTransaction(db, effect, async (tx) => {
       await lockAgent(tx, effect);
       const locked = await lockLostEffect(tx, effect.id, spawnIncarnationId);
@@ -809,6 +882,7 @@ async function settleLostStop(
       .from(runtimes)
       .where(and(eq(runtimes.id, runtimeId), runtimeSessionLiveSql()))
       .limit(1);
+    signal?.throwIfAborted();
     if (!runtime?.connectionId || runtime.seq === null) return "skipped";
     const authority = sessionAuthority(runtimeId, runtime.connectionId, runtime.seq);
     const resumed = await authority.runFenced(db, async (connection) => {
@@ -852,19 +926,46 @@ async function settleLostStop(
     // settlement independently rechecks conclusive process-loss proof; a mere
     // confirmed-continuation candidate is not enough to kill the stop.
     if (resumed === "session_expired") return "skipped";
-    return resumed ? "settled" : settleLostDead(db, effect, spawnIncarnationId);
+    return resumed ? "settled" : settleLostDead(db, effect, spawnIncarnationId, signal);
   }
-  if (z.object({ reason: z.literal(IDLE_TTL_STOP_REASON) }).safeParse(effect.payload).success) {
-    return settleLostIdleRestStop(db, effect, runtimeId, spawnIncarnationId);
-  }
+  const idleRest = z
+    .object({ reason: z.literal(IDLE_TTL_STOP_REASON) })
+    .safeParse(effect.payload).success;
   const freezeToken = z
     .object({ goalAcceptanceFreezeToken: z.string().min(1) })
     .safeParse(effect.payload);
   if (!freezeToken.success || effect.executionGeneration === null) {
-    return settleLostDead(db, effect, spawnIncarnationId);
+    const boundary = productionTaskEntityMutationBoundary(db);
+    const taskIds = [effect.taskId];
+    signal?.throwIfAborted();
+    const outcome = await boundary.settle(
+      db.transaction(async (tx) => {
+        if (!(await lockRuntimeAuthorityGates(tx, [runtimeId])).includes(runtimeId))
+          return { value: "runtime_missing" as const, installs: [] };
+        return boundary.mutateBatchInTransaction(tx, taskIds, async (ownerTx) => {
+          const value = await settleLockedLostStopFromJournal(
+            ownerTx,
+            effect,
+            spawnIncarnationId,
+            idleRest,
+          );
+          return {
+            value,
+            targets: [{ taskId: effect.taskId, armDueWork: value === "settled", sources: [] }],
+          };
+        });
+      }),
+      taskIds,
+    );
+    if (idleRest && outcome !== "settled")
+      return settleLostIdleRestStop(db, effect, runtimeId, spawnIncarnationId, signal);
+    return outcome === "runtime_missing"
+      ? settleLostDead(db, effect, spawnIncarnationId, signal)
+      : outcome;
   }
   const executionGeneration = effect.executionGeneration;
 
+  signal?.throwIfAborted();
   const result = await settleEffectOwnerMutation(db, effect, async (tx) => {
     await lockAgent(tx, effect);
     const locked = await lockLostEffect(tx, effect.id, spawnIncarnationId);
@@ -904,9 +1005,11 @@ async function settleLostIdleRestStop(
   effect: TaskEffectRow,
   runtimeId: string,
   spawnIncarnationId: string,
+  signal?: AbortSignal,
 ): Promise<LostRuntimeCommandOutcome> {
   const agentId = Number(effect.agentId);
   const demand = { owed: false };
+  signal?.throwIfAborted();
   const result = await settleEffectOwnerMutation(db, effect, async (tx) => {
     await lockAgent(tx, effect);
     const locked = await lockLostEffect(tx, effect.id, spawnIncarnationId);
@@ -984,7 +1087,9 @@ async function settleLostDead(
   db: AppDb,
   effect: TaskEffectRow,
   spawnIncarnationId: string,
+  signal?: AbortSignal,
 ): Promise<LostRuntimeCommandOutcome> {
+  signal?.throwIfAborted();
   const result = await settleEffectOwnerMutation(db, effect, async (tx) => {
     await lockAgent(tx, effect);
     const locked = await lockLostEffect(tx, effect.id, spawnIncarnationId);

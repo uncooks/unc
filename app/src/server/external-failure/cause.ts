@@ -940,31 +940,37 @@ export async function clearExternalFailureCauses(
     causeId?: string;
   },
   _reason: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   if (!selector.credentialKey && !selector.projectId && !selector.causeId)
     throw new Error("External reset requires an exact selector");
-  await externalMutationTransaction(db, async (tx) => {
-    await lockExternalCauseMutation(tx, selector.accountId);
-    const selected = await tx
-      .select()
-      .from(causes)
-      .where(
-        and(
-          selector.accountId === null
-            ? isNull(causes.accountId)
-            : eq(causes.accountId, selector.accountId),
-          selector.credentialKey ? eq(causes.credentialKey, selector.credentialKey) : undefined,
-          selector.projectId ? eq(causes.projectId, selector.projectId) : undefined,
-          selector.scopeKey ? eq(causes.scopeKey, selector.scopeKey) : undefined,
-          selector.errorClass ? eq(causes.errorClass, selector.errorClass) : undefined,
-          selector.causeId ? eq(causes.id, selector.causeId) : undefined,
-        ),
-      )
-      .orderBy(causes.id)
-      .for("update");
-    const now = await dueWorkTime(tx);
-    for (const cause of selected) await resetCause(tx, cause, now);
-  });
+  await externalMutationTransaction(
+    db,
+    async (tx) => {
+      await lockExternalCauseMutation(tx, selector.accountId);
+      const selected = await tx
+        .select()
+        .from(causes)
+        .where(
+          and(
+            selector.accountId === null
+              ? isNull(causes.accountId)
+              : eq(causes.accountId, selector.accountId),
+            selector.credentialKey ? eq(causes.credentialKey, selector.credentialKey) : undefined,
+            selector.projectId ? eq(causes.projectId, selector.projectId) : undefined,
+            selector.scopeKey ? eq(causes.scopeKey, selector.scopeKey) : undefined,
+            selector.errorClass ? eq(causes.errorClass, selector.errorClass) : undefined,
+            selector.causeId ? eq(causes.id, selector.causeId) : undefined,
+          ),
+        )
+        .orderBy(causes.id)
+        .for("update");
+      const now = await dueWorkTime(tx);
+      for (const cause of selected) await resetCause(tx, cause, now);
+    },
+    undefined,
+    signal,
+  );
 }
 
 /** Promote URL evidence without losing an older failure clock or blocked owners. */

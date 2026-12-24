@@ -12,7 +12,6 @@ import type { PgColumn, PgTable } from "drizzle-orm/pg-core";
 import type { EventPayloadJson } from "@/server/db/json-types";
 import {
   agents,
-  artifacts,
   events,
   ownerNotificationIntents,
   providerEventReceipts,
@@ -261,14 +260,14 @@ export async function armTaskDueWork(
 ): Promise<void> {
   const demand = {
     taskId,
-    at: clock(options.now),
+    ...taskDueClock(options.now),
     task: true,
     goalie: false,
     taskRowArmed: options.taskRowArmed === true,
     quiescence: false,
   };
   if (collectTaskDueWork(tx, demand, options.skipIfArmed)) return;
-  await armLockedBatch(tx, taskDueBatches(demand));
+  await armLockedBatch(tx, taskDueBatches(demand, [demand.taskId]));
 }
 
 export async function armGoalieOwnerIntents(
@@ -278,14 +277,14 @@ export async function armGoalieOwnerIntents(
 ): Promise<void> {
   const demand = {
     taskId: goalTaskId,
-    at: clock(options.now),
+    ...taskDueClock(options.now),
     task: false,
     goalie: true,
     taskRowArmed: false,
     quiescence: false,
   };
   if (collectTaskDueWork(tx, demand)) return;
-  await armLockedBatch(tx, taskDueBatches(demand));
+  await armLockedBatch(tx, taskDueBatches(demand, [demand.taskId]));
 }
 
 /**
@@ -300,7 +299,7 @@ export function collectTaskQuiescence(
 ): boolean {
   return collectTaskDueWork(tx, {
     taskId,
-    at: clock(options.now),
+    ...taskDueClock(options.now),
     task: false,
     goalie: false,
     taskRowArmed: false,
@@ -308,9 +307,27 @@ export function collectTaskQuiescence(
   });
 }
 
-interface TaskDueDemand {
+interface TaskDueClock {
+  databaseClock: boolean;
+  explicitClock: Date | undefined;
+}
+
+const taskDueClock = (now?: Date): TaskDueClock => ({
+  databaseClock: now === undefined,
+  explicitClock: now,
+});
+
+function mergeTaskDueClocks(a: TaskDueClock, b: TaskDueClock): TaskDueClock {
+  const x = a.explicitClock;
+  const y = b.explicitClock;
+  return {
+    databaseClock: a.databaseClock || b.databaseClock,
+    explicitClock: x && y ? (x <= y ? x : y) : (x ?? y),
+  };
+}
+
+interface TaskDueDemand extends TaskDueClock {
   taskId: string;
-  at: SQL;
   task: boolean;
   goalie: boolean;
   taskRowArmed: boolean;
@@ -346,7 +363,7 @@ function collectTaskDueWork(tx: AppDbOrTx, demand: TaskDueDemand, skipIfArmed = 
     previous
       ? {
           taskId: demand.taskId,
-          at: sql`least(${previous.at}, ${demand.at})`,
+          ...mergeTaskDueClocks(previous, demand),
           task: previous.task || demand.task,
           goalie: previous.goalie || demand.goalie,
           taskRowArmed: previous.taskRowArmed || demand.taskRowArmed,
@@ -411,8 +428,11 @@ async function armLockedBatch(db: AppDbOrTx, batches: readonly DeadlineBatch[]):
   else await run(db);
 }
 
-function taskDueBatches(demand: TaskDueDemand): DeadlineBatch[] {
-  const { taskId, at } = demand;
+function taskDueBatches(demand: TaskDueDemand, ids: string[]): DeadlineBatch[] {
+  const explicit = demand.explicitClock;
+  const at =
+    demand.databaseClock && explicit ? sql`least(${dbNow()}, ${clock(explicit)})` : clock(explicit);
+  const anyTask = (column: PgColumn) => sql`${column} = ANY(${sql.param(ids)}::text[])`;
   const batches: DeadlineBatch[] = [];
   const taskWrites = [
     ...(demand.task && !demand.taskRowArmed
@@ -421,23 +441,23 @@ function taskDueBatches(demand: TaskDueDemand): DeadlineBatch[] {
     ...(demand.quiescence ? [merge(tasks.quiescenceDueAt, at)] : []),
   ];
   if (taskWrites.length > 0)
-    batches.push({ table: tasks, scope: eq(tasks.id, taskId), writes: taskWrites });
+    batches.push({ table: tasks, scope: anyTask(tasks.id), writes: taskWrites });
   if (demand.task) {
     batches.push(
       {
         table: agents,
-        scope: and(eq(agents.taskId, taskId), isNull(agents.runtimeId)),
+        scope: and(anyTask(agents.taskId), isNull(agents.runtimeId)),
         writes: [merge(agents.strandedRepairAt, at)],
       },
       {
         table: validationRounds,
-        scope: and(eq(validationRounds.taskId, taskId), eq(validationRounds.status, "running")),
+        scope: and(anyTask(validationRounds.taskId), eq(validationRounds.status, "running")),
         writes: [merge(validationRounds.repairDueAt, at)],
       },
       {
         table: events,
         scope: and(
-          eq(events.taskId, taskId),
+          anyTask(events.taskId),
           isNull(events.followupInputEnqueuedAt),
           sql`${events.payload}->'followupIntent'->>'kind' = 'closed_success_followup'`,
         ),
@@ -447,11 +467,9 @@ function taskDueBatches(demand: TaskDueDemand): DeadlineBatch[] {
         table: userNotifications,
         scope: and(
           or(
-            eq(userNotifications.taskId, taskId),
-            eq(
-              pendingNotificationSubjectSql(userNotifications.state, userNotifications.subjectRef),
-              childFailedSubjectRef(taskId),
-            ),
+            anyTask(userNotifications.taskId),
+            sql`${pendingNotificationSubjectSql(userNotifications.state, userNotifications.subjectRef)}
+              = ANY(${sql.param(ids.map(childFailedSubjectRef))}::text[])`,
           ),
           eq(userNotifications.state, "pending"),
         ),
@@ -464,7 +482,7 @@ function taskDueBatches(demand: TaskDueDemand): DeadlineBatch[] {
       table: ownerNotificationIntents,
       scope: and(
         isNull(ownerNotificationIntents.consumedAt),
-        sql`${ownerNotificationIntents.taskId} IN (SELECT id FROM ${tasks} WHERE ${tasks.goalTaskId} = ${taskId})`,
+        sql`${ownerNotificationIntents.taskId} IN (SELECT id FROM ${tasks} WHERE ${anyTask(tasks.goalTaskId)})`,
       ),
       writes: [merge(ownerNotificationIntents.materializeAt, at)],
     });
@@ -477,16 +495,29 @@ export async function flushTaskDueWork(tx: AppDbOrTx): Promise<void> {
   if (!collection || collection.demands.size === 0) return;
   const demands = [...collection.demands.values()].sort((a, b) => a.taskId.localeCompare(b.taskId));
   collection.demands.clear();
+  const demandGroups = new Map<string, { demand: TaskDueDemand; ids: string[] }>();
+  for (const demand of demands) {
+    const key = JSON.stringify([
+      demand.task,
+      demand.goalie,
+      demand.taskRowArmed,
+      demand.quiescence,
+      demand.databaseClock,
+      demand.explicitClock?.getTime(),
+    ]);
+    const group = demandGroups.get(key);
+    if (group) group.ids.push(demand.taskId);
+    else demandGroups.set(key, { demand, ids: [demand.taskId] });
+  }
   const grouped = new Map<PgTable, DeadlineBatch[]>();
-  for (const demand of demands)
-    for (const batch of taskDueBatches(demand)) {
+  for (const { demand, ids } of demandGroups.values())
+    for (const batch of taskDueBatches(demand, ids)) {
       const group = grouped.get(batch.table) ?? [];
       group.push(batch);
       grouped.set(batch.table, group);
     }
   const order = [
     tasks,
-    artifacts,
     agents,
     validationRounds,
     events,
@@ -513,18 +544,10 @@ export async function flushTaskDueWork(tx: AppDbOrTx): Promise<void> {
           }));
           return {
             column,
-            next:
-              table === artifacts
-                ? sql`CASE ${sql.join(
-                    candidates.map(({ scope, next }) => sql`WHEN ${scope} THEN ${next}`),
-                    sql` `,
-                  )} ELSE ${column} END`
-                : sql`least(${sql.join(
-                    candidates.map(
-                      ({ scope, next }) => sql`CASE WHEN ${scope} THEN ${next} ELSE NULL END`,
-                    ),
-                    sql`, `,
-                  )})`,
+            next: sql`least(${sql.join(
+              candidates.map(({ scope, next }) => sql`CASE WHEN ${scope} THEN ${next} END`),
+              sql`, `,
+            )})`,
           };
         }),
       },
@@ -717,9 +740,16 @@ export function recoverMemoryGraphWorkSql(): SQL {
 }
 
 /** Dirty rows include late commits with lower sequence versions. */
-export async function recoverMemoryGraphWork(db: AppDbOrTx, now?: Date): Promise<void> {
+export async function recoverMemoryGraphWork(
+  db: AppDbOrTx,
+  now?: Date,
+  signal?: AbortSignal,
+): Promise<void> {
   const projectsToArm = await db.execute<{ project_id: string }>(recoverMemoryGraphWorkSql());
-  for (const row of projectsToArm.rows) await armMemoryGraphWork(db, row.project_id, { now });
+  for (const row of projectsToArm.rows) {
+    signal?.throwIfAborted();
+    await armMemoryGraphWork(db, row.project_id, { now });
+  }
 }
 
 /** Durable repair marks the project corpus; ordinary writers record exact memory IDs. */

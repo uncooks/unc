@@ -1,3 +1,4 @@
+import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import {
   agents,
@@ -6,12 +7,17 @@ import {
   runtimeSignalReceipts,
   runtimeStateStreamCursors,
   runtimes,
+  schedulerWakeups,
   taskEffects,
   taskAgentResumeOwners,
   taskStates,
   tasks,
 } from "@/server/db/schema";
 import { flushBackgroundWork } from "@/server/engine/background";
+import { contentionRetryClock } from "@/server/db/retry";
+import { IDLE_TTL_STOP_REASON } from "@/server/engine/idle-agent-rest";
+import { runWithTickWatchdog, TickWatchdogExpiredError } from "@/server/lib/tick-watchdog";
+import { DUE_WORK_CLAIM_WATCHDOG_MS } from "@/server/scheduler/due-work";
 import { insertTaskEventRow } from "@/server/engine/events";
 import { resolveCoordinatorStartConfig } from "@/server/engine/coordinator-start-config";
 import {
@@ -48,11 +54,15 @@ import { ulid } from "ulid";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
+import { barrier } from "../helpers/postgres";
 import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { createTestRuntime, setRuntimeStateStream } from "../helpers/runtime-fixtures";
 import { TEST_STREAM_EPOCH, testSignalContext, testSignalId } from "../helpers/runtime-signal";
 
-const faults = vi.hoisted(() => ({ failPendingInsert: false }));
+const faults = vi.hoisted(() => ({
+  failPendingInsert: false,
+  beforePendingInsert: undefined as (() => Promise<void>) | undefined,
+}));
 
 vi.mock("@/server/runtime/connection", { spy: true });
 vi.mock("@/server/runtime/commands", { spy: true });
@@ -65,8 +75,9 @@ vi.mock("@/server/engine/pending-input-insert", async (original) => {
     ...actual,
     insertPendingAgentInput: vi
       .spyOn(actual, "insertPendingAgentInput")
-      .mockImplementation((...args: Parameters<typeof actual.insertPendingAgentInput>) => {
+      .mockImplementation(async (...args: Parameters<typeof actual.insertPendingAgentInput>) => {
         if (faults.failPendingInsert) throw new Error("injected pending input failure");
+        if (faults.beforePendingInsert) await faults.beforePendingInsert();
         return insertPendingAgentInput(...args);
       }),
   };
@@ -88,6 +99,7 @@ beforeEach(async () => {
 
   ({ db, pglite } = await createTestDatabase());
   faults.failPendingInsert = false;
+  faults.beforePendingInsert = undefined;
   vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
   vi.mocked(authorityForRuntime).mockImplementation((id) => sessionAuthority(id, `test:${id}`, 1));
 });
@@ -204,6 +216,94 @@ async function commandFixture() {
 
   return { ...s, runtimeId, spawnIncarnationId, insertCommand };
 }
+
+describe("recorded runtime stop exit backstop", () => {
+  it("settles only the exact stop without another continuation", async () => {
+    const s = await commandFixture();
+    const clearTaskDueWork = () =>
+      db
+        .update(tasks)
+        .set({ conditionCheckDueAt: null, reviewNotifyDueAt: null })
+        .where(eq(tasks.id, s.taskId));
+    const taskDueWork = async () =>
+      (
+        await db
+          .select({
+            conditionCheckDueAt: tasks.conditionCheckDueAt,
+            reviewNotifyDueAt: tasks.reviewNotifyDueAt,
+          })
+          .from(tasks)
+          .where(eq(tasks.id, s.taskId))
+      )[0];
+    const [plain, ...untouched] = await Promise.all([
+      s.insertCommand("runtime_stop"),
+      s.insertCommand("runtime_stop", { spawnIncarnationId: crypto.randomUUID() }),
+      s.insertCommand("runtime_stop", { executionGeneration: 2 }),
+      s.insertCommand("runtime_stop", { attemptState: "claimed" }),
+      ...[
+        "taskPause",
+        "validatorRecycleToken",
+        "goalAcceptanceFreezeToken",
+        "manualReplacement",
+        "conversationRolloverId",
+      ].map((key) =>
+        s.insertCommand("runtime_stop", {
+          payload: { reason: "test stop", [key]: "other continuation" },
+        }),
+      ),
+      s.insertCommand("runtime_stop", { payload: { reason: "idle_ttl" } }),
+    ]);
+    await clearTaskDueWork();
+    expect(await settleLostRuntimeCommands(db, { effectId: plain.id, limit: 1 })).toBe(0);
+    expect(await taskDueWork()).toEqual({ conditionCheckDueAt: null, reviewNotifyDueAt: null });
+    const before = await agentRow(s.coordinator.id);
+    await db.transaction((tx) =>
+      appendAndProjectAgentLifecycle(tx, {
+        taskId: s.taskId,
+        agentId: s.coordinator.id,
+        previousLifecycleEventId: before.lastLifecycleEventId,
+        dedupeKey: ulid(),
+        source: "runtime",
+        preclassifiedObsoleteReason: "stale_turn_epoch",
+        payload: {
+          type: "AgentLifecycleExited",
+          agentId: s.coordinator.id,
+          runtimeId: s.runtimeId,
+          executionGeneration: 3,
+          spawnIncarnationId: s.spawnIncarnationId,
+          exitCode: 0,
+          signal: null,
+          reason: "stopped",
+        },
+      }),
+    );
+    expect(await taskDueWork()).toEqual({ conditionCheckDueAt: null, reviewNotifyDueAt: null });
+    expect(await settleLostRuntimeCommands(db, { limit: 20 })).toBe(1);
+    const armed = await taskDueWork();
+    expect(armed?.conditionCheckDueAt).toBeInstanceOf(Date);
+    expect(armed?.reviewNotifyDueAt).toBeInstanceOf(Date);
+    expect(await effectRow(plain.id)).toMatchObject({
+      state: "succeeded",
+      attemptState: "acked",
+      ambiguousAt: null,
+      ambiguityDetail: null,
+    });
+    for (const effect of untouched)
+      expect(await effectRow(effect.id)).toMatchObject({
+        state: effect.state,
+        attemptState: effect.attemptState,
+      });
+    expect(await agentRow(s.coordinator.id)).toMatchObject({
+      executionGeneration: before.executionGeneration,
+      turnIncarnationId: before.turnIncarnationId,
+      state: before.state,
+      pid: before.pid,
+      stopReason: before.stopReason,
+    });
+    expect(sendRuntimeCommand).not.toHaveBeenCalled();
+    expect(await settleLostRuntimeCommands(db, { effectId: plain.id, limit: 1 })).toBe(0);
+  });
+});
 
 async function firstStartFixture() {
   const s = await scaffoldTask(db, {
@@ -1015,6 +1115,47 @@ describe("absence stamps and the loss predicate", () => {
 });
 
 describe("durable backstop", () => {
+  async function lostStart() {
+    const s = await firstStartFixture();
+    await dispatchRuntimeSpawnEffectById(db, s.spawn.id);
+    await connectSecondProcess(s.runtimeId);
+    await stamp(s.runtimeId, 2, INSTANCE_B);
+    return s;
+  }
+
+  async function expireBackstopAt(
+    reached: ReturnType<typeof barrier>,
+    release: ReturnType<typeof barrier>,
+    cursor: LostRuntimeCommandCursor,
+  ) {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const completed = Promise.withResolvers<number | Error>();
+    const watchdog = runWithTickWatchdog(
+      { name: "lost command claim", deadlineMs: DUE_WORK_CLAIM_WATCHDOG_MS },
+      async (signal) => {
+        const work = settleLostRuntimeCommands(db, { limit: 1, cursor, signal });
+        void work.then(completed.resolve, completed.resolve);
+        return work;
+      },
+    ).catch((error: Error) => error);
+    try {
+      const boundary = await Promise.race([
+        reached.wait.then(() => "reached"),
+        completed.promise.then(() => "completed"),
+      ]);
+      expect(boundary).toBe("reached");
+      await vi.advanceTimersByTimeAsync(DUE_WORK_CLAIM_WATCHDOG_MS);
+      const error = await watchdog;
+      expect(error).toBeInstanceOf(TickWatchdogExpiredError);
+      release.release();
+      expect(await completed.promise).toBe(error);
+    } finally {
+      release.release();
+      await completed.promise;
+      vi.useRealTimers();
+    }
+  }
+
   it("a replica without the runtime socket settles a lost start from durable evidence", async () => {
     const s = await firstStartFixture();
     await dispatchRuntimeSpawnEffectById(db, s.spawn.id);
@@ -1094,6 +1235,161 @@ describe("durable backstop", () => {
       .where(eq(runtimes.id, s.runtimeId));
     expect(await settleLostRuntimeCommands(db, { limit: 10 })).toBe(1);
     expect((await effectRow(s.spawn.id)).state).toBe("pending");
+  });
+
+  it("resumes just after the last processed command when a backstop page is aborted", async () => {
+    const s = await commandFixture();
+    const first = await s.insertCommand("runtime_input", {
+      processAbsentAtSeq: 2,
+      processAbsentInstanceId: INSTANCE_B,
+    });
+    const second = await s.insertCommand("runtime_stop", {
+      processAbsentAtSeq: 2,
+      processAbsentInstanceId: INSTANCE_B,
+    });
+    const cursor: LostRuntimeCommandCursor = { afterId: null };
+    const entered = barrier();
+    const hold = barrier();
+    const settled = barrier();
+    const dispatchSeq = async () =>
+      (
+        await db.select().from(schedulerWakeups).where(eq(schedulerWakeups.runtimeId, s.runtimeId))
+      )[0]?.seq ?? 0;
+    const beforeSeq = await dispatchSeq();
+    faults.beforePendingInsert = async () => {
+      entered.release();
+      await hold.wait;
+    };
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const pass = runWithTickWatchdog(
+      { name: "lost command claim", deadlineMs: DUE_WORK_CLAIM_WATCHDOG_MS },
+      async (signal) => {
+        try {
+          return await settleLostRuntimeCommands(db, { limit: 2, cursor, signal });
+        } finally {
+          settled.release();
+        }
+      },
+    ).catch((error: Error) => error);
+    try {
+      await entered.wait;
+      await vi.advanceTimersByTimeAsync(DUE_WORK_CLAIM_WATCHDOG_MS);
+      expect(await pass).toBeInstanceOf(TickWatchdogExpiredError);
+      hold.release();
+      await settled.wait;
+      expect((await effectRow(first.id)).state).toBe("dead");
+      expect((await effectRow(second.id)).state).toBe("ambiguous");
+      expect(cursor.afterId).toBe(first.id);
+      expect(await dispatchSeq()).toBeGreaterThan(beforeSeq);
+      expect(await settleLostRuntimeCommands(db, { limit: 2, cursor })).toBe(1);
+      expect((await effectRow(second.id)).state).toBe("dead");
+    } finally {
+      hold.release();
+      await settled.wait;
+      faults.beforePendingInsert = undefined;
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not settle a lost spawn when the live runtime lookup returns after the watchdog", async () => {
+    const earlier = await commandFixture();
+    const first = await earlier.insertCommand("runtime_input", {
+      processAbsentAtSeq: 2,
+      processAbsentInstanceId: INSTANCE_B,
+    });
+    const s = await lostStart();
+    const cursor: LostRuntimeCommandCursor = { afterId: null };
+    expect(await settleLostRuntimeCommands(db, { cursor, limit: 1 })).toBe(1);
+    expect(cursor.afterId).toBe(first.id);
+    const before = await effectRow(s.spawn.id);
+    const reached = barrier();
+    const release = barrier();
+    const runQuery = pglite.query.bind(pglite);
+    const query = vi.spyOn(pglite, "query").mockImplementation(async (sql, ...args) => {
+      if (sql.includes('"draining_instance_id"') && sql.includes('from "runtimes"')) {
+        reached.release();
+        await release.wait;
+      }
+      return runQuery(sql, ...args);
+    });
+    const transaction = vi.spyOn(db, "transaction");
+    const log = vi.spyOn(console, "error");
+    try {
+      await expireBackstopAt(reached, release, cursor);
+      expect(transaction).not.toHaveBeenCalled();
+      expect(log).not.toHaveBeenCalledWith(
+        expect.stringContaining("settlement failed"),
+        expect.anything(),
+      );
+      expect(await effectRow(s.spawn.id)).toEqual(before);
+      expect(cursor.afterId).toBe(first.id);
+    } finally {
+      log.mockRestore();
+      query.mockRestore();
+      transaction.mockRestore();
+    }
+    expect(await settleLostRuntimeCommands(db, { cursor, limit: 1 })).toBe(1);
+    expect((await effectRow(s.spawn.id)).state).toBe("pending");
+  });
+
+  it("does not open a second receipt transaction when the first becomes retryable after the watchdog", async () => {
+    const s = await lostStart();
+    const cursor: LostRuntimeCommandCursor = { afterId: null };
+    const before = await effectRow(s.spawn.id);
+    const reached = barrier();
+    const release = barrier();
+    const sleep = vi.spyOn(contentionRetryClock, "sleep").mockResolvedValue(undefined);
+    const runTransaction = db.transaction.bind(db);
+    const transaction = vi.spyOn(db, "transaction").mockImplementationOnce((_fn, config) =>
+      runTransaction(async () => {
+        reached.release();
+        await release.wait;
+        throw Object.assign(new Error("lock not available"), { code: "55P03" });
+      }, config),
+    );
+    try {
+      await expireBackstopAt(reached, release, cursor);
+      expect(sleep).toHaveBeenCalledOnce();
+      expect(transaction).toHaveBeenCalledOnce();
+      expect(cursor.afterId).toBeNull();
+      expect(await effectRow(s.spawn.id)).toEqual(before);
+    } finally {
+      transaction.mockRestore();
+      sleep.mockRestore();
+    }
+    expect(await settleLostRuntimeCommands(db, { cursor, limit: 1 })).toBe(1);
+    expect((await effectRow(s.spawn.id)).state).toBe("pending");
+  });
+
+  it("does not open the idle-stop fallback after a journal transaction crosses the watchdog", async () => {
+    const s = await commandFixture();
+    const stop = await s.insertCommand("runtime_stop", {
+      payload: { reason: IDLE_TTL_STOP_REASON },
+      processAbsentAtSeq: 2,
+      processAbsentInstanceId: INSTANCE_B,
+    });
+    const cursor: LostRuntimeCommandCursor = { afterId: null };
+    const reached = barrier();
+    const release = barrier();
+    const runTransaction = db.transaction.bind(db);
+    const transaction = vi.spyOn(db, "transaction").mockImplementationOnce((fn, config) =>
+      runTransaction(async (tx) => {
+        const result = await fn(tx);
+        reached.release();
+        await release.wait;
+        return result;
+      }, config),
+    );
+    try {
+      await expireBackstopAt(reached, release, cursor);
+      expect(transaction).toHaveBeenCalledOnce();
+      expect(cursor.afterId).toBeNull();
+      expect(await effectRow(stop.id)).toEqual(stop);
+    } finally {
+      transaction.mockRestore();
+    }
+    expect(await settleLostRuntimeCommands(db, { cursor, limit: 1 })).toBe(1);
+    expect((await effectRow(stop.id)).state).toBe("succeeded");
   });
 
   it("the backstop cursor moves past a command that keeps failing", async () => {

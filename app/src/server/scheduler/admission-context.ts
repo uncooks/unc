@@ -15,6 +15,8 @@ export type SchedulerAdmissionWitness = z.infer<typeof schedulerAdmissionSchema>
 
 export interface SchedulerAdmissionHooks {
   witness?: SchedulerAdmissionWitness;
+  /** Gate entry only; an already-open transaction can settle. */
+  signal?: AbortSignal;
   prelock?: (tx: AppDbOrTx) => Promise<void>;
   beforeCommit?: (tx: AppDbOrTx) => Promise<void>;
   /**
@@ -36,16 +38,18 @@ export function withSchedulerAdmission(db: AppDb, hooks?: SchedulerAdmissionHook
   const admitted = new Proxy(db, {
     get(target, property, receiver) {
       if (property === "transaction") {
-        const transaction = <T>(
+        const transaction = async <T>(
           callback: (tx: AppDbOrTx) => Promise<T>,
           config?: Parameters<AppDb["transaction"]>[1],
-        ) =>
-          target.transaction(async (tx) => {
+        ) => {
+          hooks.signal?.throwIfAborted();
+          return target.transaction(async (tx) => {
             await hooks.prelock?.(tx);
             const result = await callback(tx);
             await hooks.beforeCommit?.(tx);
             return result;
           }, config);
+        };
         return transaction;
       }
       const value = Reflect.get(target, property, receiver) as object;

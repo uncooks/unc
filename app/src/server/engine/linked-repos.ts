@@ -129,6 +129,7 @@ export async function resolveLinkedRepoWorkspaces(
     runtimeId: string;
     actor?: GitActor;
     fresh?: boolean;
+    signal?: AbortSignal;
   },
 ): Promise<LinkedRepoWorkspace[]> {
   const { hostProject } = opts;
@@ -152,11 +153,14 @@ export async function resolveLinkedRepoWorkspaces(
 
   const result: LinkedRepoWorkspace[] = [];
   for (const row of rows) {
+    opts.signal?.throwIfAborted();
     if (!SLUG_REGEX.test(row.slug)) throw missingLinkedManifest();
     const selected = await readProjectDefaultExecutionRepository(db, row);
     if (selected.kind === "scratch") continue;
     if (!(await readPinnedRepositoryReadiness(db, selected))?.ready) continue;
+    opts.signal?.throwIfAborted();
     const credential = await prepareExecutionFetchCredential(db, selected, opts.actor);
+    opts.signal?.throwIfAborted();
     result.push({
       dirName: row.slug,
       repoUrl: selected.repoUrl,

@@ -8,6 +8,7 @@ import {
   claimDueRows,
   defineDueClaim,
   completeDueRow,
+  releaseDueRow,
   registerDueWorkJob,
   dueWorkOutcome,
   type DueRowColumns,
@@ -97,10 +98,16 @@ function rowJob<T extends PgTable>(
     name,
     pollMs: 1_000,
     concurrency: opts.concurrency ?? 4,
-    claim: async (handle, options) =>
-      (await claimDueRows(handle, claim, { ...options, leaseMs: SLACK_HOUSEKEEPING_LEASE_MS })).map(
-        (row) => ({ row, now: options.now }),
-      ),
+    claim: async (handle, options, signal) =>
+      (
+        await claimDueRows(handle, claim, {
+          ...options,
+          signal,
+          leaseMs: SLACK_HOUSEKEEPING_LEASE_MS,
+        })
+      ).map((row) => ({ row, now: options.now })),
+    release: ({ row, now }) =>
+      releaseDueRow(columns, (row as InferSelectModel<T> & { id: string }).id, token(row), now),
     run: async ({ row, now }) => {
       const claimToken = token(row);
       if (!claimToken) throw new Error("Slack job has no claim token");

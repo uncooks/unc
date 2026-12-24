@@ -2719,22 +2719,18 @@ describePostgres("remote webhook transport", () => {
         const { lockRemoteRouting } = await import("@/server/integrations/forge/remote-routing");
         const { createStagedForgeDeliveryJob } =
           await import("@/server/integrations/routing/processor");
-        const { registerDueWorkJob, runDueWorkJobBatch, startDueWorkRunner } =
-          await import("@/server/scheduler/due-work");
-        const watchdog = await import("@/server/lib/tick-watchdog");
-        const controller = new AbortController();
+        const {
+          DUE_WORK_CLAIM_WATCHDOG_MS,
+          registerDueWorkJob,
+          runDueWorkJobBatch,
+          startDueWorkRunner,
+        } = await import("@/server/scheduler/due-work");
         const job = createStagedForgeDeliveryJob(second.db);
         const run = vi.spyOn(job, "run");
         const claim = vi.spyOn(job, "claim");
         const unregister = registerDueWorkJob({ ...job, pollMs: 60000 });
-        const tick = vi
-          .spyOn(watchdog, "runWithTickWatchdog")
-          .mockImplementation(async (options, fn) => {
-            if (options.name !== "due-work claim " + job.name) throw new Error("unrelated poll");
-            return fn(controller.signal);
-          });
-        const stopped = new Error("claim expired");
         let pending: Promise<void> | undefined;
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
         try {
           await first.db.transaction(async (tx) => {
             await lockRemoteRouting(tx, must(await loadEffectiveInbox(tx, h.held), "inbox"));
@@ -2743,19 +2739,38 @@ describePostgres("remote webhook transport", () => {
                 ? runDueWorkJobBatch(second.db, job.name).then(() => undefined)
                 : startDueWorkRunner(second.db, { onError: () => undefined }).stop();
             void Promise.allSettled([pending]);
-            expect(await env.waitUntilBlocked(second, { operation: pending })).toContain(first.pid);
-            controller.abort(stopped);
+            await vi.waitFor(
+              async () => {
+                const [row] = await env.readCommitted<{ blocked: boolean }>(
+                  "select $1 = any(pg_blocking_pids($2)) as blocked",
+                  [first.pid, second.pid],
+                );
+                expect(row?.blocked).toBe(true);
+              },
+              { interval: 5, timeout: 2000 },
+            );
+            await vi.advanceTimersByTimeAsync(DUE_WORK_CLAIM_WATCHDOG_MS);
+            expect(claim.mock.calls[0]?.[2]?.reason).toHaveProperty(
+              "name",
+              "TickWatchdogExpiredError",
+            );
           });
           await expect(claim.mock.results[0]?.value).rejects.toThrow("integration_routing_failed");
           expect(run).not.toHaveBeenCalled();
-          expect((await deliveries()).find((row) => row.id === ready.id)).toMatchObject({
+          const rows = await deliveries();
+          expect(rows.find((row) => row.id === ready.id)).toMatchObject({
             claimToken: null,
             claimUntil: null,
           });
+          // The aborted expiry transaction must not publish a terminal decision.
+          expect(rows.find((row) => row.id === h.held.id)).toMatchObject({
+            status: "awaiting_identity",
+            decision: "awaiting_identity",
+          });
         } finally {
           if (pending) await Promise.allSettled([pending]);
-          tick.mockRestore();
           unregister();
+          vi.useRealTimers();
         }
         expect(await job.claim(second.db, { limit: 4 })).toEqual(
           expect.arrayContaining([expect.objectContaining({ id: ready.id })]),
@@ -5486,6 +5501,7 @@ describePostgres("remote webhook transport", () => {
         done.release();
       });
       const healthy = barrier();
+      const retrying = barrier();
       const claim = vi.fn(job.claim);
       const unregister = scheduler.registerDueWorkJob({ ...job, claim, run: dispatch, complete });
       const state = () =>
@@ -5530,6 +5546,7 @@ describePostgres("remote webhook transport", () => {
           // Hold only the healthy timer pass until the rolled-back state is observed.
           if (runner)
             claim.mockImplementationOnce(async (...args) => {
+              retrying.release();
               await healthy.wait;
               return job.claim(...args);
             });
@@ -5545,7 +5562,8 @@ describePostgres("remote webhook transport", () => {
             vi.useRealTimers();
             continue;
           }
-          // At the watchdog deadline the same runner already starts its next timer claim.
+          // The refused timer request runs only after the aborted transaction rolled back.
+          await retrying.wait;
           expect(claim).toHaveBeenCalledTimes(3);
           healthy.release();
           vi.useRealTimers();
@@ -5577,6 +5595,75 @@ describePostgres("remote webhook transport", () => {
       expect((await deliveries())[0]?.status).toBe("awaiting_identity");
       expect(await first.db.$count(integrationOutbox)).toBe(1);
     });
+    it("returns a staged delivery whose claim crosses the watchdog after commit", async () => {
+      const fixture = await identityFixture("github", { beforeArm: true });
+      const { createStagedForgeDeliveryJob } =
+        await import("@/server/integrations/routing/processor");
+      const scheduler = await import("@/server/scheduler/due-work");
+      const state = async () => {
+        const [row] = await first.query<{
+          claim_token: string | null;
+          claim_until: Date | null;
+          retry_attempts: number;
+          retry_first_failed_at: Date | null;
+          retry_not_before: Date | null;
+          retry_last_error: string | null;
+          retry_gave_up_at: Date | null;
+        }>(
+          `select claim_token,claim_until,retry_attempts,retry_first_failed_at,retry_not_before,
+            retry_last_error,retry_gave_up_at from integration_inbox_deliveries where id=$1`,
+          [fixture.held.id],
+        );
+        return row;
+      };
+      const before = await state();
+      const committed = barrier();
+      const deliverClaim = barrier();
+      const returned = barrier();
+      let held = false;
+      const owner = new Proxy(second.db, {
+        get(target, key, receiver) {
+          if (key === "transaction")
+            return async (...args: Parameters<typeof target.transaction>) => {
+              const result = await target.transaction(...args);
+              const row = await state();
+              if (!held && row?.claim_token) {
+                held = true;
+                committed.release();
+                await deliverClaim.wait;
+              } else if (held && !row?.claim_token) returned.release();
+              return result;
+            };
+          return Reflect.get(target, key, receiver) as object;
+        },
+      });
+      const job = createStagedForgeDeliveryJob(owner);
+      const claim = vi.fn(job.claim);
+      const run = vi.fn(job.run);
+      const stop = scheduler.registerDueWorkJob({ ...job, claim, run });
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      const batch = scheduler.runDueWorkJobBatch(owner, job.name).catch((error: Error) => error);
+      try {
+        await committed.wait;
+        const leased = await state();
+        expect(leased?.claim_token).toEqual(expect.any(String));
+        expect(leased?.claim_until).not.toBeNull();
+        await vi.advanceTimersByTimeAsync(scheduler.DUE_WORK_CLAIM_WATCHDOG_MS);
+        expect(await batch).toBeInstanceOf(Error);
+        deliverClaim.release();
+        await expect(claim.mock.results[0]?.value).resolves.toMatchObject([
+          { id: fixture.held.id, claimToken: leased?.claim_token },
+        ]);
+        await returned.wait;
+        expect(run).not.toHaveBeenCalled();
+        expect(await state()).toEqual(before);
+      } finally {
+        deliverClaim.release();
+        stop();
+        vi.useRealTimers();
+      }
+    });
+
     async function repairHistory(size: number) {
       const { scaffoldTask } = await import("../helpers/fixtures");
       const history = await scaffoldTask(first.db, { withWorker: false });

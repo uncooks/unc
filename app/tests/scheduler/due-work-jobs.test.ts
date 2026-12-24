@@ -1,3 +1,4 @@
+import { createHardDeletionCompletionJob } from "@/server/engine/hard-deletion";
 import { createHash } from "node:crypto";
 import {
   configureForgeAutomationFixture,
@@ -76,11 +77,13 @@ import {
   runDueWorkJobBatch,
   startDueWorkRunner,
   type DueRowColumns,
+  type DueWorkJob,
 } from "@/server/scheduler/due-work";
 import {
   checkRuntimeSafety,
   createUncCloudCapabilitiesJob,
   createProviderMergeBindingRepairJob,
+  createTaskNotificationConditionsJob,
   followupRepairColumns,
   notificationConditionColumns,
   nullRuntimeRepairColumns,
@@ -299,6 +302,53 @@ async function metadata(columns: DueRowColumns, id: string | number) {
   );
   return result.rows[0];
 }
+
+it("forwards the claim abort signal through a shared row job", async () => {
+  const fixture = await scaffoldTask(db, { withWorker: false });
+  await writeDeadline(taskConditionColumns, fixture.taskId, now);
+  const controller = new AbortController();
+  const reason = new Error("cancel row claim");
+  controller.abort(reason);
+  const job = createTaskNotificationConditionsJob(db);
+  await expect(job.claim(db, { limit: 1, now }, controller.signal)).rejects.toBe(reason);
+  expect((await metadata(taskConditionColumns, fixture.taskId))?.token).toBeNull();
+});
+
+it("returns a shared claim when the scheduled job's completion is owned by its handler", async () => {
+  const fixture = await scaffoldTask(db, { withWorker: false });
+  await db.insert(hardDeletionRequests).values({
+    id: fixture.projectId,
+    projectId: fixture.projectId,
+    accountId: fixture.accountId,
+    kind: "project",
+    dueAt: now,
+    retryAttempts: 6,
+  });
+  const job = createHardDeletionCompletionJob(db, () => {
+    throw new Error("late release must not run the deletion handler");
+  });
+  const item = must((await job.claim(db, { limit: 1, now }))[0], "deletion claim");
+  await job.complete();
+  const read = () =>
+    db.select().from(hardDeletionRequests).where(eq(hardDeletionRequests.id, fixture.projectId));
+  expect((await read())[0]?.claimToken).toBe(item.row.claimToken);
+  const expired = new Date(now.getTime() - 1);
+  await db
+    .update(hardDeletionRequests)
+    .set({ claimUntil: expired })
+    .where(eq(hardDeletionRequests.id, fixture.projectId));
+  await db.transaction(async (tx) => {
+    for (const release of job.release(item)) await release(tx);
+  });
+  expect((await read())[0]).toMatchObject({
+    dueAt: now,
+    claimToken: null,
+    claimUntil: null,
+    retryAttempts: 6,
+  });
+  const next = must((await job.claim(db, { limit: 1, now }))[0], "returned claim");
+  expect(next.row.claimToken).not.toBe(item.row.claimToken);
+});
 
 describe("B row-family leases", () => {
   beforeEach(seedRowFamilies);
@@ -909,6 +959,17 @@ describe("compiled due claims", () => {
 describe("B jobs with existing non-null deadlines", () => {
   beforeEach(seedRowFamilies);
 
+  function registeredJob<T>(name: string): DueWorkJob<T> {
+    const register = vi.spyOn(dueWorkModule, "registerDueWorkJob");
+    try {
+      unregister = registerSchedulerDueWorkJobs(db);
+      const capture = register.mock.calls.find(([job]) => job.name === name);
+      return must(capture, name)[0] as DueWorkJob<T>;
+    } finally {
+      register.mockRestore();
+    }
+  }
+
   it("invalidation producer rolls back its deadline and a replaced token cannot consume the intent", async () => {
     const task = must((await db.select().from(tasks))[0], "task");
     const produce = (rollback: boolean) =>
@@ -932,11 +993,39 @@ describe("B jobs with existing non-null deadlines", () => {
       (await claimResultInputInvalidationIntents(db, { limit: 1, now }))[0],
       "claim",
     );
+    const read = async () =>
+      must(
+        (
+          await db
+            .select()
+            .from(resultInputInvalidationIntents)
+            .where(eq(resultInputInvalidationIntents.id, id))
+        )[0],
+        "intent",
+      );
+    const job = registeredJob<typeof old>("result-input-invalidation");
+    const entry = must(job.release?.(old)[0], "invalidation release");
+    const release = () => db.transaction(entry);
+    await db
+      .update(resultInputInvalidationIntents)
+      .set({ claimUntil: new Date(0) })
+      .where(eq(resultInputInvalidationIntents.id, id));
+    await release();
+    expect(await read()).toMatchObject({
+      claimToken: null,
+      claimUntil: null,
+      availableAt: old.intent.availableAt,
+      attempts: old.intent.attempts,
+    });
     const later = new Date(now.getTime() + 61_000);
     const current = must(
       (await claimResultInputInvalidationIntents(db, { limit: 1, now: later }))[0],
       "new claim",
     );
+    expect(current.intent.claimToken).not.toBe(old.intent.claimToken);
+    const replaced = await read();
+    await release();
+    expect(await read()).toEqual(replaced);
     await runClaimedResultInputInvalidationIntent(db, old);
     expect(
       (
@@ -975,15 +1064,36 @@ describe("B jobs with existing non-null deadlines", () => {
         origin: "manual",
         timeoutSeconds: 30,
         deadlineAt: now,
+        sendAttempts: 2,
       }),
     );
     const old = must((await claimGitPushDeadlines(db, { limit: 1, now }))[0], "push claim");
     expect(old.row.deadlineAt).toEqual(now);
+    const read = async () =>
+      must((await db.select().from(gitPushRequests).where(eq(gitPushRequests.id, id)))[0], "push");
+    const job = registeredJob<typeof old>("git-push-deadline");
+    const entry = must(job.release?.(old)[0], "deadline release");
+    const release = () => db.transaction(entry);
+    await db
+      .update(gitPushRequests)
+      .set({ deadlineClaimUntil: new Date(0) })
+      .where(eq(gitPushRequests.id, id));
+    await release();
+    expect(await read()).toMatchObject({
+      deadlineAt: now,
+      sendAttempts: old.row.sendAttempts,
+      deadlineClaimToken: null,
+      deadlineClaimUntil: null,
+    });
     const later = new Date(now.getTime() + 61_000);
     const current = must(
       (await claimGitPushDeadlines(db, { limit: 1, now: later }))[0],
       "replacement push claim",
     );
+    expect(current.row.deadlineClaimToken).not.toBe(old.row.deadlineClaimToken);
+    const replaced = await read();
+    await release();
+    expect(await read()).toEqual(replaced);
     await runClaimedGitPushDeadline(db, old);
     expect((await db.select().from(gitPushRequests))[0]?.state).toBe("dispatching");
     await runClaimedGitPushDeadline(db, current);
@@ -1048,6 +1158,151 @@ describe("B jobs with existing non-null deadlines", () => {
       state: "succeeded",
       leaseToken: null,
     });
+  });
+
+  it("does not start an effect lease after its candidate probe outlives the claim watchdog", async () => {
+    const task = must((await db.select().from(taskStates))[0], "task");
+    const id = ulid();
+    const attempts = 3;
+    await db.insert(taskEffects).values({
+      id,
+      taskId: task.taskId,
+      originCycle: task.cycle,
+      effectKind: "provider_merge_reconcile",
+      target: task.taskId,
+      payload: {},
+      availableAt: now,
+      attempts,
+    });
+    const job = registeredJob<{
+      effect: Awaited<ReturnType<typeof claimEffects>>[number];
+      now?: Date;
+    }>("socket-free-effects");
+    unregister?.();
+    const entered = barrier();
+    const resume = barrier();
+    const settled = barrier();
+    const counter = createSqlStatementCounter();
+    const restore = instrumentPgliteStatements(pglite, counter);
+    let firstProbe = true;
+    const owner = new Proxy(db, {
+      get(target, key, receiver) {
+        if (key === "execute")
+          return async (...args: Parameters<TestDb["execute"]>) => {
+            const result = await target.execute(...args);
+            if (firstProbe) {
+              firstProbe = false;
+              entered.release();
+              await resume.wait;
+            }
+            return result;
+          };
+        return Reflect.get(target, key, receiver) as object;
+      },
+    });
+    const claimCounts: { statements: number; transactions: number }[] = [];
+    const run = vi.fn(job.run).mockResolvedValue({ next: null });
+    unregister = dueWorkModule.registerDueWorkJob({
+      ...job,
+      async claim(...args) {
+        const before = counter.counts();
+        try {
+          return await job.claim(...args);
+        } finally {
+          const after = counter.counts();
+          claimCounts.push({
+            statements: after.statements - before.statements,
+            transactions: after.transactions - before.transactions,
+          });
+          settled.release();
+        }
+      },
+      run,
+    });
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const expired = runDueWorkJobBatch(owner, job.name, { limit: 1, now }).catch(
+      (error: Error) => error,
+    );
+    try {
+      await entered.wait;
+      await vi.advanceTimersByTimeAsync(dueWorkModule.DUE_WORK_CLAIM_WATCHDOG_MS);
+      expect(await expired).toBeInstanceOf(Error);
+      resume.release();
+      await settled.wait;
+      expect(claimCounts[0]).toEqual({ statements: 1, transactions: 0 });
+      const read = () => db.select().from(taskEffects).where(eq(taskEffects.id, id));
+      expect((await read())[0]).toMatchObject({ attempts, state: "pending", leaseToken: null });
+      expect(run).not.toHaveBeenCalled();
+      expect(await runDueWorkJobBatch(owner, job.name, { limit: 1, now })).toMatchObject({
+        claimed: 1,
+      });
+      expect(claimCounts[1]).toEqual({ statements: 2, transactions: 0 });
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(run.mock.calls[0]?.[0].effect).toMatchObject({ id, attempts: attempts + 1 });
+    } finally {
+      resume.release();
+      await settled.wait;
+      vi.useRealTimers();
+      restore();
+    }
+  });
+
+  it("returns an expired unstarted effect but cannot change a replaced, dispatched or swept lease", async () => {
+    const task = must((await db.select().from(taskStates))[0], "task");
+    const id = ulid();
+    const scope = eq(taskEffects.id, id);
+    const read = async () => must((await db.select().from(taskEffects).where(scope))[0], "effect");
+    await db.insert(taskEffects).values({
+      id,
+      taskId: task.taskId,
+      originCycle: task.cycle,
+      effectKind: "provider_merge_reconcile",
+      target: task.taskId,
+      payload: {},
+      availableAt: now,
+    });
+    const job = registeredJob<{
+      effect: Awaited<ReturnType<typeof claimEffects>>[number];
+      now?: Date;
+    }>("socket-free-effects");
+    const first = must((await job.claim(db, { limit: 1, now }))[0], "first claim");
+    const release = must(job.release?.(first)[0], "release");
+    const gate = new Date(now.getTime() + 120_000);
+    await db
+      .update(taskEffects)
+      .set({ retryNotBefore: gate, leaseExpiresAt: new Date(0) })
+      .where(scope);
+    await db.transaction(release);
+    expect(await read()).toMatchObject({
+      state: "pending",
+      leaseToken: null,
+      leaseExpiresAt: null,
+      attemptState: "claimed",
+      attempts: first.effect.attempts - 1,
+      retryNotBefore: gate,
+      availableAt: gate,
+    });
+    expect(await job.claim(db, { limit: 1, now })).toEqual([]);
+    const second = must((await job.claim(db, { limit: 1, now: gate }))[0], "second claim");
+    expect(second.effect.leaseToken).not.toBe(first.effect.leaseToken);
+    const replacement = await read();
+    await db.transaction(release);
+    expect(await read()).toEqual(replacement);
+
+    const releaseSecond = must(job.release?.(second)[0], "replacement release");
+    await db
+      .update(taskEffects)
+      .set({ attemptState: "dispatched", dispatchedAt: now, leaseExpiresAt: new Date(0) })
+      .where(scope);
+    const dispatched = await read();
+    await db.transaction(releaseSecond);
+    expect(await read()).toEqual(dispatched);
+    await sweepExpiredLeases(db, { limit: 1, now: gate });
+    const swept = await read();
+    expect(swept.leaseToken).toBeNull();
+    expect(swept.state).not.toBe(dispatched.state);
+    await db.transaction(releaseSecond);
+    expect(await read()).toEqual(swept);
   });
 
   it("expired effect reconciliation reads the current transaction handle", async () => {

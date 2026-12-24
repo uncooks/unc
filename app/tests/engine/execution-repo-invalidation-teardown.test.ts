@@ -1,3 +1,8 @@
+import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
+import { settleLostRuntimeCommands } from "@/server/engine/lost-runtime-commands";
+import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
+import type { AgentLifecycleEventPayload } from "@/lib/lifecycle-events";
+import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
 import { runTaskDataRetention } from "@/server/engine/retention/task-data-retention";
 import { projects } from "@/server/db/schema";
 import { ulid } from "ulid";
@@ -10,9 +15,14 @@ import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
 import { cleanupTaskWorktrees } from "@/server/engine/worktree-cleanup";
 import { sweepExpiredLeases } from "@/server/task-state/effects/recovery";
 import { reconcileRuntimeEffectOwner } from "@/server/task-state/effects/routing";
-import { connectTestRuntime } from "../helpers/runtime-fixtures";
+import { connectTestRuntime, setRuntimeStateStream } from "../helpers/runtime-fixtures";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
-import { activeAgentsSignal, testSignalContext } from "../helpers/runtime-signal";
+import {
+  TEST_STREAM_EPOCH,
+  activeAgentsSignal,
+  identifiedRuntimeSignal,
+  testSignalContext,
+} from "../helpers/runtime-signal";
 /**
  * `invalidateAgentExecutionTargets` — what it GUARANTEES vs what it ATTEMPTS.
  *
@@ -333,9 +343,7 @@ describe("invalidateAgentExecutionTargets — durable fence vs best-effort teard
         ),
       });
       expect(sweep.claimed).toBe(errorCode ? 0 : 1);
-      expect(sentCommandTypes()).toEqual(
-        errorCode ? [] : ["StopAgent", "RemoveWorktree", "PurgeAgentSession"],
-      );
+      expect(sentCommandTypes()).toEqual(errorCode ? [] : ["RemoveWorktree", "PurgeAgentSession"]);
       const [settled] = await db.select().from(taskEffects).where(eq(taskEffects.id, effect.id));
       expect(settled).toMatchObject(
         errorCode
@@ -649,6 +657,523 @@ describe("ActiveAgents reconnect — when the deferred teardown is retried, and 
     vi.mocked(isRuntimeConnected).mockReturnValue(true);
   }
 
+  async function stoppedFixture() {
+    const { db, pglite } = await createTestDatabase();
+    const { projectId, runtimeId, workerAgentId } = await seedProjectWithOneAgent(db);
+    await invalidateWhileDisconnected(db, projectId);
+    const session = registerStubRuntimeSocket(runtimeId);
+    await connectTestRuntime(db, runtimeId, { session });
+    await setRuntimeStateStream(db, runtimeId, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
+    const stop = async () => {
+      const [effect] = await db
+        .select()
+        .from(taskEffects)
+        .where(eq(taskEffects.agentId, String(workerAgentId)));
+      if (!effect) throw new Error("Missing stop");
+      return effect;
+    };
+    const again = async () => {
+      const effect = await stop();
+      return runEffectSweep(db, {
+        effectIds: [effect.id],
+        now: new Date(
+          Math.max(effect.availableAt.getTime(), effect.retryNotBefore?.getTime() ?? 0) + 1,
+        ),
+      });
+    };
+    const identity = (executionGeneration: number) => ({
+      agentId: workerAgentId,
+      runtimeId,
+      executionGeneration,
+      spawnIncarnationId: SPAWN_INCARNATION_ID,
+    });
+    const journal = async (payload: AgentLifecycleEventPayload, obsoleteReason?: string) => {
+      const [agent] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
+      if (!agent) throw new Error("Missing agent");
+      return db.transaction((tx) =>
+        appendAndProjectAgentLifecycle(tx, {
+          taskId: agent.taskId,
+          agentId: agent.id,
+          dedupeKey: ulid(),
+          source: "runtime",
+          previousLifecycleEventId: agent.lastLifecycleEventId,
+          payload,
+          preclassifiedObsoleteReason: obsoleteReason ?? "execution_repository_invalidated",
+        }),
+      );
+    };
+    const listing = (generation = 1, processAbsent = false) =>
+      journal({
+        type: "AgentLifecycleReconciled",
+        ...identity(generation),
+        processAbsent,
+        state: "working",
+        pid: 4242,
+        turnEpoch: 0,
+        runtimeObservedState: "working",
+        runtimeObservedTurnEpoch: 0,
+        runtimeObservedAt: new Date().toISOString(),
+      });
+    const journalExit = (generation = 0, reason?: string) =>
+      journal(
+        {
+          type: "AgentLifecycleExited",
+          ...identity(generation),
+          exitCode: 0,
+          signal: null,
+          reason: "stopped",
+        },
+        reason,
+      );
+    const exit = async (generation = 0) => {
+      const authority = authorityForRuntime(runtimeId);
+      if (!authority) throw new Error("Missing fixture authority");
+      await handleRuntimeSignal(
+        identifiedRuntimeSignal({
+          ...identity(generation),
+          agentId: String(workerAgentId),
+          type: "AgentExited",
+          exitCode: 0,
+          signal: null,
+          exitReason: "stopped",
+        }),
+        { ...fakeCtx(runtimeId, authority), signalId: crypto.randomUUID() },
+      );
+    };
+    return { db, pglite, stop, again, exit, journalExit, listing, workerAgentId, runtimeId };
+  }
+
+  type SendArgs = Parameters<typeof sendRuntimeCommand>;
+  async function loseAck(args: SendArgs): Promise<never> {
+    await runSendBoundary(args);
+    throw new CommandAckLostError({
+      runtimeId: args[0],
+      commandId: String(args[4]),
+      commandType: args[1].type,
+      dispatchedAt: new Date(),
+      message: "lost test ACK",
+    });
+  }
+
+  it.each([true, false])(
+    "finishes invalidation after exact exit (before lost ACK: %s)",
+    async (first) => {
+      const s = await stoppedFixture();
+      try {
+        vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+          await runSendBoundary(args);
+          if (first) await s.exit();
+          throw new CommandAckLostError({
+            runtimeId: args[0],
+            commandId: String(args[4]),
+            commandType: "StopAgent",
+            dispatchedAt: new Date(),
+            message: "lost StopAgent ACK",
+          });
+        });
+        await s.again();
+        if (!first) {
+          expect((await s.stop()).state).toBe("ambiguous");
+          await s.exit();
+        }
+        expect(await s.stop()).toMatchObject({
+          state: "pending",
+          result: { invalidation: { stopAccepted: true, stopListingId: null } },
+        });
+        vi.mocked(sendRuntimeCommand).mockImplementation((...args) =>
+          args[1].type === "StopAgent" ? loseAck(args) : acceptRuntimeCommand(...args),
+        );
+        await s.again();
+        expect(sentCommandTypes()).toEqual(["StopAgent", "RemoveWorktree", "PurgeAgentSession"]);
+        expect((await s.stop()).state).toBe("succeeded");
+      } finally {
+        await destroyTestDatabase(s.pglite);
+      }
+    },
+  );
+
+  it.each(["ack", "crash", "process-loss"] as const)(
+    "re-arms an unstamped %s only after a newer pathless listing",
+    async (failure) => {
+      const s = await stoppedFixture();
+      try {
+        vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+          await runSendBoundary(args);
+          const snapshot = [
+            {
+              agentId: String(s.workerAgentId),
+              executionGeneration: 1,
+              spawnIncarnationId: SPAWN_INCARNATION_ID,
+              state: "working" as const,
+              pid: 4242,
+            },
+          ];
+          registerStubRuntimeSocket(s.runtimeId);
+          await reconnectWithSnapshot(s.db, s.runtimeId, snapshot);
+          if (failure === "crash") {
+            await s.db
+              .update(taskEffects)
+              .set({ leaseExpiresAt: new Date(0) })
+              .where(eq(taskEffects.id, (await s.stop()).id));
+            expect(
+              await sweepExpiredLeases(s.db, {
+                reconciliationProvider: reconcileRuntimeEffectOwner,
+              }),
+            ).toMatchObject({ rearmed: 1, ambiguous: 0 });
+          }
+          if (failure === "process-loss") {
+            const effect = await s.stop();
+            if (effect.dispatchConnectionSeq === null) throw new Error("Missing dispatch epoch");
+            await s.db
+              .update(taskEffects)
+              .set({
+                processAbsentAtSeq: effect.dispatchConnectionSeq + 1,
+                dispatchInstanceId: "before-restart",
+                processAbsentInstanceId: "after-restart",
+              })
+              .where(eq(taskEffects.id, effect.id));
+            expect(await settleLostRuntimeCommands(s.db, { effectId: effect.id, limit: 1 })).toBe(
+              1,
+            );
+          }
+          throw new CommandAckLostError({
+            runtimeId: args[0],
+            commandId: String(args[4]),
+            commandType: "StopAgent",
+            dispatchedAt: new Date(),
+            message: "lost after listing",
+          });
+        });
+        await s.again();
+        expect(sentCommandTypes()).toEqual(["StopAgent"]);
+        expect((await s.stop()).state).toBe("pending");
+        await s.again();
+        expect(sentCommands()).toMatchObject([
+          { type: "StopAgent", expectedExecutionGeneration: 0 },
+          { type: "StopAgent", expectedExecutionGeneration: 1 },
+          { type: "RemoveWorktree", expectedExecutionGeneration: 0 },
+          { type: "PurgeAgentSession", expectedExecutionGeneration: 0 },
+        ]);
+        const [initial, repeated] = vi.mocked(sendRuntimeCommand).mock.calls;
+        expect(initial?.[4]).not.toBe(repeated?.[4]);
+        expect((await s.stop()).state).toBe("succeeded");
+      } finally {
+        await destroyTestDatabase(s.pglite);
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "uses a fresh StopAgent but the same Purge after a pathless listing (legacy stamp: %s)",
+    async (legacy) => {
+      const s = await stoppedFixture();
+      try {
+        vi.mocked(sendRuntimeCommand).mockImplementation((...args) =>
+          args[1].type === "PurgeAgentSession" ? loseAck(args) : acceptRuntimeCommand(...args),
+        );
+        await s.again();
+        expect((await s.stop()).state).toBe("pending");
+        if (legacy)
+          await s.db
+            .update(taskEffects)
+            .set({
+              result: { invalidation: { stopAccepted: true, dispatchedWitnessId: null } },
+            })
+            .where(eq(taskEffects.id, (await s.stop()).id));
+        const listing = await s.listing();
+        vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
+        vi.mocked(sendRuntimeCommand).mockImplementationOnce(() => {
+          throw new CommandNotDispatchedError("test pre-send refusal");
+        });
+        await s.again();
+        expect(sentCommandTypes()).toEqual([
+          "StopAgent",
+          "RemoveWorktree",
+          "PurgeAgentSession",
+          "StopAgent",
+        ]);
+        await s.again();
+        const calls = vi.mocked(sendRuntimeCommand).mock.calls;
+        expect(calls[3]?.[4]).not.toBe(calls[0]?.[4]);
+        expect(calls[3]?.[4]).toContain(listing.event.id);
+        expect(calls[4]?.[4]).toBe(calls[3]?.[4]);
+        expect(calls[6]?.[4]).toBe(calls[2]?.[4]);
+        expect(calls[6]?.[1]).toEqual(calls[2]?.[1]);
+        expect((await s.stop()).state).toBe("succeeded");
+      } finally {
+        await destroyTestDatabase(s.pglite);
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "uses a superseding-generation exit after a qualified stop loses its ACK (backstop: %s)",
+    async (backstop) => {
+      const s = await stoppedFixture();
+      try {
+        const oldExit = await s.journalExit();
+        const listing = await s.listing();
+        vi.mocked(sendRuntimeCommand).mockImplementation((...args) =>
+          args[1].type === "StopAgent" ? loseAck(args) : acceptRuntimeCommand(...args),
+        );
+        await s.again();
+        expect(sentCommands()).toMatchObject([
+          { type: "StopAgent", expectedExecutionGeneration: 1 },
+        ]);
+        const id = (await s.stop()).id;
+        expect(await settleLostRuntimeCommands(s.db, { effectId: id, limit: 1 })).toBe(0);
+        expect(oldExit.event.id < listing.event.id).toBe(true);
+        expect((await s.stop()).state).toBe("ambiguous");
+        if (backstop) {
+          await s.journalExit(1);
+          expect(await settleLostRuntimeCommands(s.db, { limit: 1 })).toBe(1);
+        } else {
+          await s.exit(1);
+        }
+        expect(await s.stop()).toMatchObject({
+          state: "pending",
+          result: { invalidation: { stopAccepted: true, stopListingId: listing.event.id } },
+        });
+        await s.again();
+        expect(sentCommandTypes()).toEqual(["StopAgent", "RemoveWorktree", "PurgeAgentSession"]);
+      } finally {
+        await destroyTestDatabase(s.pglite);
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "ignores a replay covered by a listing unless the latest reconciliation reports absence (%s)",
+    async (absent) => {
+      const s = await stoppedFixture();
+      try {
+        await s.listing();
+        vi.mocked(sendRuntimeCommand).mockImplementationOnce((...args) => loseAck(args));
+        await s.again();
+        if (absent) await s.listing(1, true);
+        await s.journalExit(1, "sequence_superseded");
+        expect(await settleLostRuntimeCommands(s.db, { limit: 1 })).toBe(absent ? 1 : 0);
+        expect((await s.stop()).state).toBe(absent ? "pending" : "ambiguous");
+      } finally {
+        await destroyTestDatabase(s.pglite);
+      }
+    },
+  );
+
+  it.each(["denied", "retry", "exhausted", "stale", "contention"] as const)(
+    "applies %s to cleanup without another StopAgent after exit",
+    async (mode) => {
+      const s = await stoppedFixture();
+      try {
+        vi.mocked(sendRuntimeCommand).mockImplementationOnce((...args) => loseAck(args));
+        await s.again();
+        await s.exit();
+        const stamped = await s.stop();
+        expect(stamped).toMatchObject({
+          state: "pending",
+          result: { invalidation: { stopAccepted: true } },
+        });
+        vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+          expect(args[1].type).toBe("RemoveWorktree");
+          if (mode === "stale") {
+            await s.db
+              .update(agents)
+              .set({ worktreePath: "/different" })
+              .where(eq(agents.id, s.workerAgentId));
+            return acceptRuntimeCommand(...args);
+          }
+          if (mode === "contention")
+            throw new UnsentDispatchContentionError("test cleanup fence", "55P03");
+          await runSendBoundary(args);
+          if (mode === "exhausted")
+            await s.db
+              .update(taskEffects)
+              .set({ retryAttempts: 1, retryFirstFailedAt: new Date(0) })
+              .where(eq(taskEffects.id, stamped.id));
+          throw new CommandAckRejectedError(
+            String(args[4]),
+            "cleanup refused",
+            mode === "denied" ? "cleanup_permission_denied" : undefined,
+          );
+        });
+        await s.again();
+        expect(sentCommandTypes()).toEqual(["StopAgent", "RemoveWorktree"]);
+        const settled = await s.stop();
+        expect(settled.state).toBe(
+          mode === "denied" || mode === "stale" || mode === "exhausted" ? "dead" : "pending",
+        );
+        expect(settled.retryAttempts).toBe(mode === "retry" ? 1 : mode === "exhausted" ? 2 : 0);
+        if (mode === "exhausted") expect(settled.retryGaveUpAt).toBeInstanceOf(Date);
+        if (mode === "contention") expect(settled.attempts).toBe(stamped.attempts);
+      } finally {
+        await destroyTestDatabase(s.pglite);
+      }
+    },
+  );
+
+  it("does not overwrite a newer exact exit proof when the first StopAgent ACK resumes", async () => {
+    const s = await stoppedFixture();
+    try {
+      const wire: string[] = [];
+      let newerListingId: string | undefined;
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        const ack = await acceptRuntimeCommand(...args);
+        wire.push(args[1].type);
+        if (args[1].type === "StopAgent") {
+          newerListingId = (await s.listing()).event.id;
+          await s.exit(1);
+        }
+        return ack;
+      });
+      await s.again();
+      expect(wire).toEqual(["StopAgent"]);
+      expect(newerListingId).toBeDefined();
+      expect(await s.stop()).toMatchObject({
+        state: "pending",
+        result: { invalidation: { stopAccepted: true, stopListingId: newerListingId } },
+      });
+      await s.again();
+      expect(wire).toEqual(["StopAgent", "RemoveWorktree", "PurgeAgentSession"]);
+      expect((await s.stop()).state).toBe("succeeded");
+    } finally {
+      await destroyTestDatabase(s.pglite);
+    }
+  });
+
+  it.each([
+    { changed: false, accepted: true },
+    { changed: true, accepted: true },
+    { changed: false, accepted: false },
+  ])(
+    "re-arms a legacy ambiguous stop only at its current worktree (changed: $changed, accepted: $accepted)",
+    async ({ changed, accepted }) => {
+      const s = await stoppedFixture();
+      try {
+        vi.mocked(sendRuntimeCommand).mockImplementationOnce((...args) => loseAck(args));
+        await s.again();
+        const effect = await s.stop();
+        expect(effect.state).toBe("ambiguous");
+        await s.journalExit();
+        const { event } = await s.listing();
+        await s.db
+          .update(taskEffects)
+          .set({
+            result: {
+              invalidation: {
+                ...(accepted ? { stopAccepted: true as const } : {}),
+                dispatchedWitnessId: null,
+              },
+            },
+          })
+          .where(eq(taskEffects.id, effect.id));
+        if (changed)
+          await s.db
+            .update(agents)
+            .set({ worktreePath: "/other" })
+            .where(eq(agents.id, s.workerAgentId));
+        expect(await settleLostRuntimeCommands(s.db, { effectId: effect.id, limit: 1 })).toBe(
+          changed ? 0 : 1,
+        );
+        expect((await s.stop()).state).toBe(changed ? "ambiguous" : "pending");
+        if (changed) expect((await s.stop()).updatedAt).toEqual(effect.updatedAt);
+        else {
+          await s.again();
+          expect(sentCommandTypes()).toEqual([
+            "StopAgent",
+            "StopAgent",
+            "RemoveWorktree",
+            "PurgeAgentSession",
+          ]);
+          expect(vi.mocked(sendRuntimeCommand).mock.calls[1]?.[4]).toContain(event.id);
+          expect((await s.stop()).state).toBe("succeeded");
+        }
+      } finally {
+        await destroyTestDatabase(s.pglite);
+      }
+    },
+  );
+
+  it("does not re-arm an older ambiguous stop while the successor owns cleanup", async () => {
+    const s = await stoppedFixture();
+    try {
+      vi.mocked(sendRuntimeCommand).mockImplementationOnce((...args) => loseAck(args));
+      await s.again();
+      const old = await s.stop();
+      const id = ulid();
+      await s.db.insert(taskEffects).values({
+        ...old,
+        id,
+        originKey: `test:${id}`,
+        state: "pending",
+        attemptState: null,
+        dispatchedAt: null,
+        ambiguityDetail: null,
+        ambiguousAt: null,
+        createdAt: new Date(old.createdAt.getTime() + 1),
+      });
+      await s.exit();
+      const [oldRow] = await s.db.select().from(taskEffects).where(eq(taskEffects.id, old.id));
+      expect(oldRow).toEqual(old);
+      expect(await settleLostRuntimeCommands(s.db, { effectId: old.id, limit: 1 })).toBe(0);
+      await runEffectSweep(s.db, { effectIds: [id] });
+      expect(sentCommandTypes()).toEqual([
+        "StopAgent",
+        "StopAgent",
+        "RemoveWorktree",
+        "PurgeAgentSession",
+      ]);
+      const [newRow] = await s.db.select().from(taskEffects).where(eq(taskEffects.id, id));
+      expect(newRow?.state).toBe("succeeded");
+    } finally {
+      await destroyTestDatabase(s.pglite);
+    }
+  });
+
+  it("does not stamp a newly joined witness from a baseline exit", async () => {
+    const s = await stoppedFixture();
+    try {
+      vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+        await runSendBoundary(args);
+        registerStubRuntimeSocket(s.runtimeId);
+        await reconnectWithSnapshot(s.db, s.runtimeId, [
+          {
+            agentId: String(s.workerAgentId),
+            executionGeneration: 1,
+            spawnIncarnationId: SPAWN_INCARNATION_ID,
+            state: "working",
+            pid: 4242,
+            worktreePath: "/live",
+          },
+        ]);
+        await s.exit();
+        expect(await s.stop()).toMatchObject({
+          result: {
+            invalidation: { dispatchedWitnessId: null, witness: { worktreePath: "/live" } },
+          },
+        });
+        expect(invalidationProgress(await s.stop())?.stopAccepted).toBeUndefined();
+        throw new CommandAckLostError({
+          runtimeId: args[0],
+          commandId: String(args[4]),
+          commandType: "StopAgent",
+          dispatchedAt: new Date(),
+          message: "baseline ACK lost",
+        });
+      });
+      await s.again();
+      expect((await s.stop()).state).toBe("pending");
+      await s.again();
+      expect(sentCommands().slice(1)).toMatchObject([
+        { type: "StopAgent", expectedExecutionGeneration: 1 },
+        { type: "RemoveWorktree", worktreePath: "/w" },
+        { type: "RemoveWorktree", worktreePath: "/live" },
+        { type: "PurgeAgentSession", worktreePath: "/live" },
+      ]);
+    } finally {
+      await destroyTestDatabase(s.pglite);
+    }
+  });
+
   it("retries StopAgent + RemoveWorktree when the agent is ABSENT from the reconnect snapshot", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
@@ -736,7 +1261,6 @@ describe("ActiveAgents reconnect — when the deferred teardown is retried, and 
       expect(sentCommandTypes()).toEqual([
         "StopAgent",
         "RemoveWorktree",
-        "StopAgent",
         "RemoveWorktree",
         "PurgeAgentSession",
       ]);
@@ -746,7 +1270,7 @@ describe("ActiveAgents reconnect — when the deferred teardown is retried, and 
           expectedSpawnIncarnationId: SPAWN_INCARNATION_ID,
         });
       expect(vi.mocked(sendRuntimeCommand).mock.calls[1]?.[4]).toEqual(
-        vi.mocked(sendRuntimeCommand).mock.calls[3]?.[4],
+        vi.mocked(sendRuntimeCommand).mock.calls[2]?.[4],
       );
     } finally {
       await destroyTestDatabase(pglite);
@@ -1129,9 +1653,8 @@ describe("ActiveAgents reconnect — when the deferred teardown is retried, and 
             }
             return acceptRuntimeCommand(...args);
           });
-        // A supervisor that already observed the fenced generation (a spawn that
-        // raced invalidation and was compensated) still reports the process as
-        // alive. The reconcile must tear it down instead of reviving the row.
+        // Inject an alive witness at the fenced row's generation. Reconciliation
+        // must tear down the reported execution without reviving the row.
         await reconnectWithSnapshot(db, runtimeId, [
           {
             agentId: String(workerAgentId),

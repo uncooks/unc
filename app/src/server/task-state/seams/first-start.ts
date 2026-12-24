@@ -18,6 +18,7 @@ import {
   SHARED_CONTENTION_RETRY,
 } from "@/server/db/retry";
 import { limitLockWaits, withLimitedLockWaits } from "@/server/runtime/authority-gate";
+import { withSchedulerAdmission } from "@/server/scheduler/admission-context";
 import type { TerminalPrecondition } from "@/server/task-state/terminal-writers";
 import { isLockContention } from "@/server/task-state/effects/lock-contention";
 import { promptSnapshotFingerprint } from "@/lib/agent-rules";
@@ -310,6 +311,8 @@ export interface CanonicalFirstStartInput<
    * to still be armed, and refuses a user-managed child, under the locked task row.
    */
   requireRoutedStartDemand?: boolean;
+  /** Bounds roots before admission; the winner always runs its postlude. */
+  signal?: AbortSignal;
   hooks?: {
     /** Runs inside each admission attempt; implementations must be idempotent. */
     afterStateLock?: () => void | Promise<void>;
@@ -745,6 +748,7 @@ async function replayFirstStart(
     assignmentMissingAfterConsumption: boolean;
     effectiveLaunch: EffectiveFirstStartLaunchSpec;
     goalStartWitness: GoalStartWitness;
+    signal?: AbortSignal;
   },
   prepared?: Awaited<ReturnType<typeof prepareForgeStart>>,
 ): Promise<CommittedFirstStart | null> {
@@ -894,7 +898,10 @@ async function replayFirstStart(
       },
     };
   };
-  return retryStartContention(db, input.ingress, () => db.transaction(replay));
+  return retryStartContention(db, input.ingress, () => {
+    input.signal?.throwIfAborted();
+    return db.transaction(replay);
+  });
 }
 
 /** Probe replay without provider I/O. Only a missing, unconsumed assignment
@@ -909,7 +916,10 @@ async function readCommittedFirstStart(db: AppDb, input: Parameters<typeof repla
     const assignment = owner.integrationProvenance?.forgeAssignment;
     if (!key || !assignment) throw missing;
     try {
-      const prepared = await prepareForgeStart(db, owner, startContention(input.ingress));
+      const prepared = await prepareForgeStart(db, owner, {
+        contention: startContention(input.ingress),
+        signal: input.signal,
+      });
       return await replayFirstStart(db, input, prepared);
     } catch (error) {
       if (!(error instanceof ForgeStartDenied || error instanceof MissingForgeAssignment))
@@ -951,6 +961,7 @@ async function readCommittedFirstStart(db: AppDb, input: Parameters<typeof repla
       await retryStartContention(db, input.ingress, () =>
         failForgeAssignment(db, owner.id, assignment.pendingId, stillMissing, {
           limitLockWaits: true,
+          signal: input.signal,
         }),
       );
       throw new ForgeStartDenied();
@@ -1038,11 +1049,13 @@ async function runFirstStartPostlude(
 export function executeCanonicalFirstStart(
   ...args: Parameters<typeof executeCanonicalFirstStartInOutboxBoundary>
 ): ReturnType<typeof executeCanonicalFirstStartInOutboxBoundary> {
+  const [db, { task, ingress, signal }] = args;
   return withOutboxRetryBoundary(() => executeCanonicalFirstStartInOutboxBoundary(...args)).catch(
     async (error: Error) => {
-      const [db, { task, ingress }] = args;
+      // Aborts stop the scheduled attempt, even if an earlier rollback carried outbox writes.
+      signal?.throwIfAborted();
       if (error instanceof ForgeStartDenied)
-        await retryStartContention(db, ingress, () => retireForgeStart(db, task));
+        await retryStartContention(db, ingress, () => retireForgeStart(db, task, signal));
       throw error;
     },
   );
@@ -1255,9 +1268,21 @@ async function prepareFirstStart(
       ? // Receipt replay compares retained inputs. It cannot grant dispatch authority.
         { snapshot: recordedLaunchOwner.agent.executionRepo, project }
       : recordedLaunchOwner
-        ? await resolveStoredAgentExecutionTarget(db, recordedLaunchOwner.agent)
+        ? await resolveStoredAgentExecutionTarget(
+            db,
+            recordedLaunchOwner.agent,
+            undefined,
+            undefined,
+            input.signal,
+          )
         : input.existingAgent
-          ? await resolveStoredAgentExecutionTarget(db, input.existingAgent)
+          ? await resolveStoredAgentExecutionTarget(
+              db,
+              input.existingAgent,
+              undefined,
+              undefined,
+              input.signal,
+            )
           : preparation?.coordinatorRole?.id === input.coordinatorRoleId &&
               preparation.coordinatorRole.scopeProjectId === null
             ? resolvePreparedNewAgentExecutionTarget({
@@ -1318,6 +1343,7 @@ async function prepareFirstStart(
           hostProject: project,
           runtimeId: input.runtimeId,
           actor: { userId: input.task.createdBy },
+          signal: input.signal,
         })
       : [];
   const firstStartLinkedRepos =
@@ -1467,9 +1493,11 @@ async function executeCanonicalFirstStartInOutboxBoundary(
   input: CanonicalFirstStartInput,
 ): Promise<{ agentId: number; spawned: true; replayed: boolean }> {
   // For the shared code that opens its own transactions: the provider and the legacy backfill.
-  const bounded = withLimitedLockWaits(db);
+  const bounded = withLimitedLockWaits(db, input.signal);
+  const startDb = input.signal ? withSchedulerAdmission(db, { signal: input.signal }) : db;
   // The legacy backfill is a writer, not an advisory read.
   const prepare = async (reader: AppDb, allowLegacyBackfill = false) => {
+    input.signal?.throwIfAborted();
     const prepared = await prepareFirstStart(reader, input, allowLegacyBackfill);
     const { taskRepository, currentGoalStartWitness } = prepared;
     const boundProvision =
@@ -1503,8 +1531,12 @@ async function executeCanonicalFirstStartInOutboxBoundary(
     }
     return { prepared, boundProvision, branchCheck: null };
   };
-  const { prepared, boundProvision, branchCheck } = await withReadConnection(db, (reader) =>
-    prepare(reader),
+  const { prepared, boundProvision, branchCheck } = await withReadConnection(startDb, (reader) =>
+    prepare(
+      input.signal && reader !== startDb
+        ? withSchedulerAdmission(reader, { signal: input.signal })
+        : reader,
+    ),
   ).catch((error: Error) => {
     if (!(error instanceof FirstStartLegacySnapshotRequired)) throw error;
     return retryStartContention(db, input.ingress, () => prepare(bounded, true));
@@ -1529,10 +1561,14 @@ async function executeCanonicalFirstStartInOutboxBoundary(
     launchRuntime,
   } = prepared;
   if (branchCheck) {
+    input.signal?.throwIfAborted();
     try {
       // The check only reads from the provider, so all of it can run again.
       const checked = await retryWhileBusy(
-        () => checkPinnedFirstStartBranch(db, branchCheck, input.runtimeId),
+        () => {
+          input.signal?.throwIfAborted();
+          return checkPinnedFirstStartBranch(startDb, branchCheck, input.runtimeId);
+        },
         {
           ...startContention(input.ingress),
           isBusy: (error) => error instanceof Error && isLockContention(error),
@@ -1540,6 +1576,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
       );
       if (!checked.exists) throw new Error(`Branch "${branchCheck.baseBranch}" does not exist`);
     } catch (error) {
+      input.signal?.throwIfAborted();
       if (error instanceof Error && isLockContention(error))
         throw new LockContentionBusyError({ cause: error });
       // A database error message quotes the statement and its values.
@@ -1550,6 +1587,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
       throw new TRPCError({ code: "PRECONDITION_FAILED", message, cause: error });
     }
   }
+  input.signal?.throwIfAborted();
   await input.hooks?.afterPromptPreparation?.();
   let { assignmentPayload, firstStartParentBranch, firstStartExpectedParentSha, effectiveLaunch } =
     prepared;
@@ -1624,6 +1662,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
           startConfigurationHash,
           assignmentMissingAfterConsumption,
           effectiveLaunch,
+          signal: input.signal,
           goalStartWitness: currentGoalStartWitness,
           ...(firstStartParentBranch === undefined ? {} : { firstStartParentBranch }),
           ...(firstStartExpectedParentSha === undefined ? {} : { firstStartExpectedParentSha }),
@@ -1635,7 +1674,10 @@ async function executeCanonicalFirstStartInOutboxBoundary(
     return runFirstStartPostlude(db, { task: input.task, committed: replay });
   }
   // Prepared inputs are stable; transaction-derived packet/config changes belong to one attempt.
-  const forge = await prepareForgeStart(db, prepared.promptTask, startContention(input.ingress));
+  const forge = await prepareForgeStart(db, prepared.promptTask, {
+    contention: startContention(input.ingress),
+    signal: input.signal,
+  });
   const admissionState = {
     assignmentPayload,
     firstStartParentBranch,
@@ -1643,8 +1685,9 @@ async function executeCanonicalFirstStartInOutboxBoundary(
     effectiveLaunch,
     startConfigurationHash,
   };
-  const admit = () =>
-    db.transaction(async (tx) => {
+  const admit = () => {
+    input.signal?.throwIfAborted();
+    return db.transaction(async (tx) => {
       await limitLockWaits(tx);
       ({
         assignmentPayload,
@@ -2403,6 +2446,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
         progressArmed,
       };
     });
+  };
   const committed = await retryStartContention(db, input.ingress, admit);
   if (!committed.transition.replayed)
     input.onCommittedFirstStart?.({

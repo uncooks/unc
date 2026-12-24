@@ -922,7 +922,11 @@ export interface TaskEffectResultByKind {
           witness?: { eventId: string; executionGeneration: number; worktreePath: string };
           /** StopAgent send fence: null names the baseline; absent means no version proof. */
           dispatchedWitnessId?: string | null;
+          /** Listing observed at the StopAgent send fence; null means none. */
+          dispatchedListingId?: string | null;
           stopAccepted?: true;
+          /** Listing ID bound to the stop proof. */
+          stopListingId?: string | null;
         };
       };
   repository_mergeability_probe: {

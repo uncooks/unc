@@ -26,11 +26,8 @@ import {
 } from "@/server/task-state/owner-mutations";
 import type { Tx } from "@/server/task-state/tx";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
-import {
-  PENDING_INPUT_SEND_LEASE_MS,
-  TaskTerminalLeaseBusyError,
-} from "@/server/task-state/terminal-lease";
-import { retryWhileBusy, type ContentionRetryOptions } from "@/server/db/retry";
+import { TaskTerminalLeaseBusyError } from "@/server/task-state/terminal-lease";
+import { retryWhileBusy, TERMINAL_SEND_LEASE_CONTENTION_RETRY } from "@/server/db/retry";
 import type { TaskStatusChangeReason } from "@/server/db/json-types";
 import { lockCanvasTaskInTransaction } from "@/server/integrations/slack/canvas-lock";
 import { requestCanvasSyncForTasks } from "@/server/integrations/slack/canvas-sync-requests";
@@ -65,6 +62,7 @@ export interface CloseTransitionIdentity {
 }
 
 interface CloseTransitionOptions extends CloseTransitionIdentity {
+  signal?: AbortSignal;
   /** Authority and ancestor-owner prefix, before the child task owner. */
   beforeTaskLock?: (tx: Tx) => Promise<void>;
   /** Cap every lock wait of the close at 2 s, for a caller that runs it again later. */
@@ -203,16 +201,6 @@ export async function claimTaskCloseTransition(
   return closeTaskWithLifecycleAttempt(db, taskId, input, 0);
 }
 
-/**
- * A root terminal command waits out a live pending-input send lease: the budget
- * outlasts the lease window. Exhaustion rethrows `TaskTerminalLeaseBusyError`.
- */
-const TERMINAL_SEND_LEASE_CONTENTION_RETRY = {
-  budgetMs: PENDING_INPUT_SEND_LEASE_MS + 2_000,
-  baseDelayMs: 25,
-  maxDelayMs: 250,
-} as const satisfies ContentionRetryOptions;
-
 /** A provider fact has no caller to refresh, so it re-reads the phase a few times. */
 const PROVIDER_CLOSE_STALE_PHASE_RETRIES = 3;
 
@@ -282,6 +270,7 @@ async function closeTaskWithLifecycleAttempt(
   const commitPublication = input.commitPublication;
   let commitPublicationPending = false as boolean;
   const recoverTransition = async (error: Error) => {
+    input.signal?.throwIfAborted();
     // A competing terminal command is a normal lost claim. Preserve stale
     // revision errors on live tasks so interactive callers refresh the phase.
     const latest = await readTaskLifecycleState(db, taskId);
@@ -448,7 +437,7 @@ async function closeTaskWithLifecycleAttempt(
     // An enclosing owner transaction must unwind its savepoint before recovery
     // can read the latest phase. Only a root command can wait for a send lease.
     return "$client" in db
-      ? runCloseTransitionOnRoot(db, runTransition, recoverTransition)
+      ? runCloseTransitionOnRoot(db, runTransition, recoverTransition, input.signal)
       : db.transaction(runTransition).catch(recoverTransition);
   };
   const transition = await settleTransition();
@@ -488,11 +477,18 @@ async function runCloseTransitionOnRoot<T, TRecovered>(
   root: AppDb,
   run: (tx: Tx) => Promise<T>,
   recover: (error: Error) => Promise<TRecovered>,
+  signal?: AbortSignal,
 ): Promise<T | TRecovered> {
-  return retryWhileBusy(() => withNotificationPublicationTransaction(root, run), {
-    ...TERMINAL_SEND_LEASE_CONTENTION_RETRY,
-    isBusy: (error) => error instanceof TaskTerminalLeaseBusyError,
-  }).catch(recover);
+  return retryWhileBusy(
+    () => {
+      signal?.throwIfAborted();
+      return withNotificationPublicationTransaction(root, run);
+    },
+    {
+      ...TERMINAL_SEND_LEASE_CONTENTION_RETRY,
+      isBusy: (error) => error instanceof TaskTerminalLeaseBusyError,
+    },
+  ).catch(recover);
 }
 
 async function dispatchTerminalTeardownBackfillOnRoot(root: AppDb, taskId: string): Promise<void> {

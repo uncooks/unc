@@ -10,6 +10,32 @@ Document-chat `settled` uses transaction-BEGIN ownership at its lower boundary. 
 
 On an N100 chat-mean failure, diagnostics print at most 15 lines of normalized SQL-family deltas with new-shape markers and SHA256 identifiers. `runtime-load-chat-families.json` provides the diagnostic reference decomposition of 1,355 statements across 30 chat operations; concurrent gates derive from `runtime-load-calibration.json`. The fake runtime answers ListWorktrees with a schema-validated empty terminal page, and the workload asserts that maintenance requests it. Inventory classification returns without candidate SQL for an empty page.
 
+## Current exit, first-start and acceptance measurements
+
+These are observed driver costs (S/T/C) on the real PostgreSQL fixtures. The configuration comparisons below retain their recorded measurements.
+
+| Fixture / checkpoint                                         | Cold      | Warm      | Replay |
+| ------------------------------------------------------------ | --------- | --------- | ------ |
+| `AgentExited` at ACK                                         | 42/1/3    | 40/1/2    | 7/1/1  |
+| `AgentExited` settled socket lane                            | 54/3/5    | 52/3/4    | 7/1/1  |
+| First start, request to settled                              | 329/24/68 | 322/23/66 | 8/0/7  |
+| First start, closed total                                    | 411/36/96 | 404/35/94 | 8/0/7  |
+| First start with unrelated-owner scaling, request to settled | —         | 323/23/66 | —      |
+
+An exact `AgentExited` receipt scans for dispatched stop effects under the journal's existing owner locks. Receipt replay does not run the scan. The separate `effectRuntimeAgentExit` background repair costs **18/1/4** for its claimed batch and **19/1/5** through the empty poll; this fixture measures after the exit receipt commits.
+
+First start extends its effect lease before sending `SpawnAgent`. The warm scaling sample costs 323/23/66 with either assignment claimant and with 0 or 100 unrelated owners. These totals count all SQL; the regression ceilings charge verified lock-control and admission statements separately.
+
+| Acceptance fixture, closed total                       | Cold         | Warm         |
+| ------------------------------------------------------ | ------------ | ------------ |
+| Terminal three sets, coordinator ACK first             | —            | 1154/97/318  |
+| Terminal three sets, coordinator exit first            | —            | 1160/97/318  |
+| Validator Accept, either validator recycle order       | 871/74/244   | 864/73/242   |
+| Validator Accept+Merge, either validator recycle order | 1337/110/336 | 1330/109/334 |
+| Goalie Accept with stop confirmation                   | 678/53/146   | 678/53/146   |
+
+These closed totals include the coordinator's exact exit scan. Accept+Merge also checks and extends the effect lease before the status probe and extends it before the merge mutation.
+
 ## Baseline provenance
 
 - **C1a chat:** `db7cba82c:app/tests/concurrency/SQL_BUDGETS.md`, closed-accounting 30-run baseline.

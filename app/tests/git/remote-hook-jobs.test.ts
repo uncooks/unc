@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq, isNull } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import {
@@ -312,6 +312,53 @@ describe("remote hook jobs", () => {
       dueAt: null,
       retryGaveUpAt: aged,
     });
+  });
+
+  it("revisits a busy hook change group on wrap without skipping interleaved events", async () => {
+    const { db } = instance;
+    const event = {
+      accountId: owner.accountId,
+      integrationId: "removed",
+      provider: "github_app" as const,
+      lifecycleRevision: 2,
+    };
+    const [first, second, third] = await db
+      .insert(integrationChangeEvents)
+      .values([
+        { ...event, kind: "removed" },
+        { ...event, kind: "access_changed:v1:[]" },
+        { ...event, kind: "removed" },
+      ])
+      .returning({ id: integrationChangeEvents.id });
+    const pending = () =>
+      db
+        .select({ id: integrationChangeEvents.id })
+        .from(integrationChangeEvents)
+        .where(isNull(integrationChangeEvents.consumedAt))
+        .orderBy(asc(integrationChangeEvents.id));
+
+    const controller = new AbortController();
+    const tx = vi.spyOn(db, "transaction").mockImplementationOnce(() => {
+      controller.abort(new Error("stop between change groups"));
+      return Promise.reject(Object.assign(new Error("group busy"), { code: "55P03" }));
+    });
+    try {
+      await expect(consumeRemoteHookChanges(db, 3, controller.signal)).rejects.toThrow(
+        "stop between change groups",
+      );
+      expect(tx).toHaveBeenCalledTimes(1);
+      expect(await pending()).toEqual([first, second, third]);
+
+      // The unhandled scoped change is between two rows in the busy account group.
+      expect(await consumeRemoteHookChanges(db, 1)).toBe(1);
+      expect(await pending()).toEqual([first, third]);
+      expect(await consumeRemoteHookChanges(db, 1)).toBe(1);
+      expect(await pending()).toEqual([first]);
+      expect(await consumeRemoteHookChanges(db, 1)).toBe(1);
+      expect(await pending()).toEqual([]);
+    } finally {
+      tx.mockRestore();
+    }
   });
 
   it("isolates eligibility loss and default changes; a superseded claim cannot register", async () => {
@@ -1053,6 +1100,84 @@ describe("remote hook jobs", () => {
       .from(projectHookReconciles)
       .where(eq(projectHookReconciles.remoteId, a.remoteId));
     expect(rearmed?.dueAt).toBeInstanceOf(Date);
+  });
+
+  it("returns expired reconcile work without modifying retry history or replacing another token", async () => {
+    const { db } = instance;
+    await db.transaction((tx) => armRemoteHookReconcile(tx, a));
+    await db.update(projectHookReconciles).set({ retryAttempts: 2 });
+    const job = createRemoteHookReconcileJob(db, dependencies());
+    const first = must((await job.claim(db, { limit: 1 }))[0], "first claim");
+    const release = must(job.release?.(first)[0], "release");
+    const scope = eq(projectHookReconciles.remoteId, a.remoteId);
+    const read = async () =>
+      must((await db.select().from(projectHookReconciles).where(scope))[0], "reconcile row");
+    await db
+      .update(projectHookReconciles)
+      .set({ claimUntil: new Date(0), dueAt: past })
+      .where(scope);
+    await db.transaction(release);
+    expect(await read()).toMatchObject({
+      claimToken: null,
+      claimUntil: null,
+      dueAt: past,
+      retryAttempts: first.row.retryAttempts,
+      retryNotBefore: first.row.retryNotBefore,
+    });
+    const second = must((await job.claim(db, { limit: 1 }))[0], "second claim");
+    expect(second.row.claimToken).not.toBe(first.row.claimToken);
+    const replaced = await read();
+    await db.transaction(release);
+    expect(await read()).toEqual(replaced);
+  });
+
+  it("only returns expired cleanup work that has not dispatched", async () => {
+    const { db } = instance;
+    await db.insert(projectHookCleanups).values({
+      id: a.remoteId,
+      ...owner,
+      provider: "github",
+      repoUrl: a.repoUrl,
+      hookId: "cleanup-hook",
+      dueAt: past,
+      retryAttempts: 2,
+      remoteId: a.remoteId,
+      remoteProjectId: owner.projectId,
+      forgeRepoId: a.forgeRepoId,
+      callbackUrl: "https://unc.example/api/webhooks/project/a",
+      credentialWitness: witness,
+    });
+    const job = createRemoteHookCleanupJob(db, {
+      run: vi.fn(() => Promise.resolve({ next: null })),
+      complete: vi.fn(() => Promise.resolve()),
+    });
+    const first = must((await job.claim(db, { limit: 1 }))[0], "first claim");
+    const release = must(job.release?.(first)[0], "release");
+    const scope = eq(projectHookCleanups.id, first.row.id);
+    const read = async () =>
+      must((await db.select().from(projectHookCleanups).where(scope))[0], "cleanup row");
+    await db
+      .update(projectHookCleanups)
+      .set({ claimUntil: new Date(0), retryLastError: "deletion_dispatch_unknown" })
+      .where(scope);
+    const unknown = await read();
+    await db.transaction(release);
+    expect(await read()).toEqual(unknown);
+    await db.update(projectHookCleanups).set({ retryLastError: null }).where(scope);
+    await db.transaction(release);
+    const released = await read();
+    expect(released.dueAt).toBeInstanceOf(Date);
+    expect(released).toMatchObject({
+      claimToken: null,
+      claimUntil: null,
+      retryAttempts: first.row.retryAttempts,
+      retryNotBefore: first.row.retryNotBefore,
+    });
+    const second = must((await job.claim(db, { limit: 1 }))[0], "second claim");
+    expect(second.row.claimToken).not.toBe(first.row.claimToken);
+    const replaced = await read();
+    await db.transaction(release);
+    expect(await read()).toEqual(replaced);
   });
 
   it("claims a specific cleanup without leasing an earlier sibling or scalar work", async () => {

@@ -1923,7 +1923,9 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
         if (PENDING_PLAN_CASES.has(job)) continue;
         recorder.start();
         try {
-          await runDueWorkJobBatch(db, job, { limit: BATCH });
+          const result = await runDueWorkJobBatch(db, job, { limit: BATCH });
+          for (const error of result.errors)
+            problems.add(`${job}: handler failed: ${String(error)}`);
         } catch (error) {
           problems.add(`${job}: batch failed: ${String(error)}`);
         } finally {

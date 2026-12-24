@@ -103,6 +103,8 @@ import { ensurePendingInputsDrainableForTask } from "@/server/engine/delivery";
 import {
   claimDueRows,
   completeDueRow,
+  releaseDueRow,
+  type DueWorkClaimOptions,
   defineDueClaim,
   type DueClaim,
   registerDueWorkJob,
@@ -1019,13 +1021,12 @@ async function reconcileExhaustedMailbox(
   const cursors = mailboxCursors[lane];
   const entries = await exhaustedMailboxCandidates(db, lane, cursors.get(db));
   signal?.throwIfAborted();
-  const last = entries.at(-1);
-  if (last && entries.length === mailboxPageSize)
-    cursors.set(db, { sequence: last.sequence, id: last.id });
-  else cursors.delete(db);
   for (const entry of entries) {
     signal?.throwIfAborted();
-    if (entry.lane !== lane) continue;
+    if (entry.lane !== lane) {
+      cursors.set(db, { sequence: entry.sequence, id: entry.id });
+      continue;
+    }
     const deliveryId = entry.deliveryId;
     try {
       await db.transaction(async (tx) => {
@@ -1154,8 +1155,12 @@ async function reconcileExhaustedMailbox(
       if (lane === "staged-forge" && error instanceof AccountDeletionStartedError) continue;
       // Retry the whole candidate on a later pass, only after rollback.
       if (describeDbError(error)?.code !== "55P03") throw error;
+    } finally {
+      cursors.set(db, { sequence: entry.sequence, id: entry.id });
     }
   }
+  signal?.throwIfAborted();
+  if (entries.length < mailboxPageSize) cursors.delete(db);
 }
 
 const stagedMailMode = (deliveryId: SQL) => sql`(SELECT i.access_target#>>'{frozen,mode}'
@@ -1265,22 +1270,24 @@ function mailboxClaimPredicate(lane: RoutingDeliveryLane, taskId?: string, now?:
 /** The job polls through its compiled claim; a per-task drain claims that task's head. */
 async function claimMailbox(
   db: AppDb,
-  options: { limit: number; now?: Date },
+  options: DueWorkClaimOptions,
   source: DueClaim<typeof taskInputMailbox> | { taskId: string },
   lane: RoutingDeliveryLane = "scalar",
   signal?: AbortSignal,
 ) {
   signal?.throwIfAborted();
   await reconcileExhaustedMailbox(db, lane, signal);
+  signal?.throwIfAborted();
   if (lane === "staged-forge") await armStagedMail(db, signal);
   signal?.throwIfAborted();
   if ("taskId" in source)
     return claimDueRows(db, {
       ...integrationMailboxColumns,
       ...options,
+      signal,
       extraPredicate: mailboxClaimPredicate(lane, source.taskId, options.now),
     });
-  return claimDueRows(db, source, signal ? { ...options, signal } : options);
+  return claimDueRows(db, source, { ...options, signal });
 }
 
 /** Contain retained payloads before any scheduler or direct caller records an exception. */
@@ -1348,10 +1355,24 @@ function mailboxJob(db: AppDb, lane: RoutingDeliveryLane): DueWorkJob<MailboxEnt
     name,
     pollMs: 1000,
     concurrency: 4,
-    claimUsesWatchdog: lane === "staged-forge",
-    claim: (_db, options, signal) =>
+    claim: (owner, options, signal) =>
       mailboxWorkerBoundary(() =>
-        claimMailbox(db, options, claim, lane, lane === "staged-forge" ? signal : undefined),
+        claimMailbox(
+          owner,
+          {
+            ...options,
+            onPartialError: options.onPartialError
+              ? () => options.onPartialError?.(new Error("integration_mailbox_failed"))
+              : undefined,
+          },
+          claim,
+          lane,
+          signal,
+        ),
+      ),
+    release: (entry) =>
+      releaseDueRow(integrationMailboxColumns, entry.id, entry.claimToken).map(
+        (release) => (tx) => mailboxWorkerBoundary(() => release(tx)),
       ),
     run: (entry) =>
       mailboxWorkerBoundary(async () => {

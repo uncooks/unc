@@ -90,6 +90,7 @@ export async function spawnCoordinatorAndDeliverTask(
     goalStartWitness?: GoalStartWitness;
     pinTaskRuntime?: boolean;
     requireRoutedStartDemand?: boolean;
+    signal?: AbortSignal;
     hooks?: { afterStateLock?: () => void | Promise<void> };
   },
 ): Promise<{ agentId: number; spawned: true }> {
@@ -105,6 +106,7 @@ export async function spawnCoordinatorAndDeliverTask(
     actorUserId: opts.actorUserId,
     participantUserId: opts.participantUserId,
     onCommittedFirstStart: opts.onCommittedFirstStart,
+    signal: opts.signal,
     ...(opts.goalStartWitness === undefined ? {} : { goalStartWitness: opts.goalStartWitness }),
     ...(opts.existingAgent === undefined ? {} : { existingAgent: opts.existingAgent }),
     ...(opts.hooks === undefined ? {} : { hooks: opts.hooks }),

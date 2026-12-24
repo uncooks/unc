@@ -41,16 +41,20 @@ function expiredSessions(db: AppDb, now: Date, limit: number) {
 
 export async function pruneRoutingMetadata(
   db: AppDb,
-  options: { now?: Date; limit?: number } = {},
+  options: { now?: Date; limit?: number; signal?: AbortSignal } = {},
 ): Promise<void> {
   const now = await dueWorkTime(db, options.now);
   const cutoff = new Date(now.getTime() - RETENTION_MS);
   const limit = Math.max(1, Math.min(options.limit ?? 32, 100));
   const expired = expiredSessions(db, now, limit);
+  options.signal?.throwIfAborted();
   await db.delete(sessions).where(and(inArray(sessions.id, expired), lt(sessions.expiresAt, now)));
-  await pruneTaskCardDeleteMarkers(db, { now, limit });
+  options.signal?.throwIfAborted();
+  await pruneTaskCardDeleteMarkers(db, { now, limit, signal: options.signal });
+  options.signal?.throwIfAborted();
   const claims = await closedClaims(db, cutoff, limit);
-  for (const claim of claims)
+  for (const claim of claims) {
+    options.signal?.throwIfAborted();
     await db.transaction(async (tx) => {
       const [owner] = await tx
         .select({ id: tasks.id })
@@ -70,6 +74,7 @@ export async function pruneRoutingMetadata(
           ),
         );
     });
+  }
 }
 
 export function createIntegrationRetentionJob(db: AppDb): DueWorkJob<never> {
@@ -98,8 +103,8 @@ export function createIntegrationRetentionJob(db: AppDb): DueWorkJob<never> {
     name: "integration-inbox-retention",
     pollMs: 60000,
     concurrency: 32,
-    claim: async (_db, options) => {
-      await pruneRoutingMetadata(db, { now: options.now, limit: options.limit });
+    claim: async (_db, options, signal) => {
+      await pruneRoutingMetadata(db, { ...options, signal });
       return [];
     },
     run: () => Promise.resolve({ next: null }),

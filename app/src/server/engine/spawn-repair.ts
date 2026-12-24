@@ -2707,19 +2707,71 @@ export async function settleRequestSpawnChildFailure(
       const [snapshot] = await tx
         .select()
         .from(agents)
-        .where(
-          and(
-            eq(agents.id, agentId),
-            eq(agents.taskId, input.effect.taskId),
-            eq(agents.runtimeId, runtimeId),
-            eq(agents.executionGeneration, generation),
-            eq(agents.turnIncarnationId, incarnation),
-          ),
-        )
+        .where(and(eq(agents.id, agentId), eq(agents.taskId, input.effect.taskId)))
         .for("update")
         .limit(1);
-      if (task === undefined || taskState === undefined || snapshot === undefined) {
+      if (task === undefined || taskState === undefined) {
         throw new SpawnRequestLeaseLostError();
+      }
+      const exactEffect = and(
+        eq(taskEffects.id, input.effect.id),
+        eq(taskEffects.taskId, input.effect.taskId),
+        eq(taskEffects.effectKind, "runtime_spawn"),
+        eq(taskEffects.state, "leased"),
+        eq(taskEffects.leaseToken, input.leaseToken),
+        eq(taskEffects.runtimeId, runtimeId),
+        eq(taskEffects.agentId, String(agentId)),
+        eq(taskEffects.target, String(agentId)),
+        eq(taskEffects.executionGeneration, generation),
+        eq(taskEffects.spawnIncarnationId, incarnation),
+        sql`${taskEffects.attemptState} IS NOT DISTINCT FROM ${attemptState}`,
+        sql`${taskEffects.dispatchedAt} IS NOT DISTINCT FROM ${dispatchedAt}`,
+        sql`${taskEffects.payload}->>'requestId' IS NOT DISTINCT FROM ${commandId}`,
+        sql`${taskEffects.payload}->>'recoveryRequestId' IS NOT DISTINCT FROM ${recoveryRequestId}`,
+      );
+      const markDead = async () => {
+        const [dead] = await tx
+          .update(taskEffects)
+          .set({
+            state: "dead",
+            capacityWaitedUntil: sql`CASE WHEN ${taskEffects.capacityWaitingSince} IS NOT NULL THEN ${dbNow()} ELSE ${taskEffects.capacityWaitedUntil} END`,
+            capacityWaitingSince: null,
+            leaseToken: null,
+            leaseExpiresAt: null,
+            lastError:
+              input.reason === "auto_start_cap"
+                ? `AutoRespawnRefused: ${input.error}`
+                : input.error,
+            updatedAt: dbNow(),
+          })
+          .where(exactEffect)
+          .returning({ id: taskEffects.id });
+        if (dead === undefined) throw new SpawnRequestLeaseLostError();
+        await releaseDeadTaskResumeLaunchInTransaction(tx, input.effect);
+      };
+      if (
+        snapshot === undefined ||
+        snapshot.runtimeId !== runtimeId ||
+        snapshot.executionGeneration !== generation ||
+        snapshot.turnIncarnationId !== incarnation
+      ) {
+        const lease = await lockActiveEffectLeaseForCommit(tx, {
+          id: input.effect.id,
+          leaseToken: input.leaseToken,
+        });
+        if (
+          lease.outcome !== "applied" ||
+          lease.effect.dispatchedAt !== null ||
+          lease.effect.dispatchConnectionSeq !== null ||
+          lease.effect.dispatchInstanceId !== null ||
+          lease.effect.attemptState === "dispatched"
+        ) {
+          throw new SpawnRequestLeaseLostError();
+        }
+        await markDead();
+        await requestRuntimeSlotWake(tx, runtimeId);
+        await unclaimPendingInputsForIncarnation(tx, agentId, incarnation);
+        return { kind: "superseded" as const };
       }
       if (snapshot.pid !== null || snapshot.runtimeSpawnAcceptedIncarnationId === incarnation) {
         if (
@@ -2779,22 +2831,6 @@ export async function settleRequestSpawnChildFailure(
         !(taskState.phase === "assess" && taskState.assessMode === "dormant");
       const shouldCompensate =
         taskState.phase !== "closed" && !isSpawnFailureFence(snapshot.errorType);
-      const exactEffect = and(
-        eq(taskEffects.id, input.effect.id),
-        eq(taskEffects.taskId, input.effect.taskId),
-        eq(taskEffects.effectKind, "runtime_spawn"),
-        eq(taskEffects.state, "leased"),
-        eq(taskEffects.leaseToken, input.leaseToken),
-        eq(taskEffects.runtimeId, runtimeId),
-        eq(taskEffects.agentId, String(agentId)),
-        eq(taskEffects.target, String(agentId)),
-        eq(taskEffects.executionGeneration, generation),
-        eq(taskEffects.spawnIncarnationId, incarnation),
-        sql`${taskEffects.attemptState} IS NOT DISTINCT FROM ${attemptState}`,
-        sql`${taskEffects.dispatchedAt} IS NOT DISTINCT FROM ${dispatchedAt}`,
-        sql`${taskEffects.payload}->>'requestId' IS NOT DISTINCT FROM ${commandId}`,
-        sql`${taskEffects.payload}->>'recoveryRequestId' IS NOT DISTINCT FROM ${recoveryRequestId}`,
-      );
       if (input.reason !== undefined) {
         const lease = await lockActiveEffectLeaseForCommit(tx, {
           id: input.effect.id,
@@ -2814,22 +2850,7 @@ export async function settleRequestSpawnChildFailure(
           return { kind: "terminal_refusal" as const };
         }
       }
-      const [dead] = await tx
-        .update(taskEffects)
-        .set({
-          state: "dead",
-          capacityWaitedUntil: sql`CASE WHEN ${taskEffects.capacityWaitingSince} IS NOT NULL THEN ${dbNow()} ELSE ${taskEffects.capacityWaitedUntil} END`,
-          capacityWaitingSince: null,
-          leaseToken: null,
-          leaseExpiresAt: null,
-          lastError:
-            input.reason === "auto_start_cap" ? `AutoRespawnRefused: ${input.error}` : input.error,
-          updatedAt: dbNow(),
-        })
-        .where(exactEffect)
-        .returning({ id: taskEffects.id });
-      if (dead === undefined) throw new SpawnRequestLeaseLostError();
-      await releaseDeadTaskResumeLaunchInTransaction(tx, input.effect);
+      await markDead();
       if (input.reason !== undefined) {
         if (input.reason === "auto_start_cap" && shouldCompensate) {
           fenceEvents = await fenceRestartLoopInTransaction(tx, {
@@ -2916,7 +2937,7 @@ export async function settleRequestSpawnChildFailure(
     if (outcome.kind === "settled_from_evidence") return "settled_from_evidence";
     if (markerEvent) await publishInsertedTaskEvent(db, markerEvent);
     for (const event of fenceEvents) await publishInsertedTaskEvent(db, event);
-    if (outcome.kind === "terminal_refusal" || !outcome.transition.replayed) {
+    if (outcome.kind !== "handed_back" || !outcome.transition.replayed) {
       await publishCommittedTaskMutationWithoutPreImage(db, {
         taskId: input.effect.taskId,
         signals: [{ tag: "agentChanged" }, { tag: "taskChanged" }],
@@ -2998,12 +3019,14 @@ export function strandedSpawnFailedCandidatesQuery(db: AppDb, limit: number) {
  */
 export async function reconcileStrandedSpawnFailedEffects(
   db: AppDb,
-  options: { limit: number },
+  options: { limit: number; signal?: AbortSignal },
 ): Promise<number> {
+  options.signal?.throwIfAborted();
   const candidates = await strandedSpawnFailedCandidatesQuery(db, options.limit);
 
   let settled = 0;
   for (const candidate of candidates) {
+    options.signal?.throwIfAborted();
     try {
       const killed = await db.transaction(async (tx) => {
         await tx

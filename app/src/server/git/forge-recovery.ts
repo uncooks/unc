@@ -30,17 +30,18 @@ export const restartDeferral = (error: Parameters<typeof describeDbError>[0]) =>
 // Serial until a captured response needs DB-only retries. Let later items
 // progress at that point, and join all continuations before returning.
 // Resolves true when an item gave way to a busy local lock and can try again.
-export async function restartBatch(enumerate: () => Promise<void>) {
+export async function restartBatch(enumerate: () => Promise<void>, signal?: AbortSignal) {
   const failures: Error[] = [];
   const pending: Promise<void>[] = [];
-  const group: RecoveryGroup = { pending, failures, contended: false };
+  const group: RecoveryGroup = { pending, failures, contended: false, signal };
   await batch.run(group, async () => {
     try {
       await enumerate();
     } catch (error) {
-      failures.push(
-        error instanceof Error ? error : Error("Forge restart failed", { cause: error }),
-      );
+      if (!signal?.aborted)
+        failures.push(
+          error instanceof Error ? error : Error("Forge restart failed", { cause: error }),
+        );
     }
     await Promise.all(pending);
   });
@@ -51,12 +52,18 @@ export interface RecoveryGroup {
   pending: Promise<void>[];
   failures: Error[];
   contended: boolean;
+  signal?: AbortSignal;
 }
 const batch = new AsyncLocalStorage<RecoveryGroup>();
+export function throwIfForgeBatchAborted() {
+  batch.getStore()?.signal?.throwIfAborted();
+}
+
 // Standalone recovery reports counters. Restart reports admission errors
 // after every independent owner and sent continuation has had a turn.
 export function recordReplayFailure(error: Error) {
-  batch.getStore()?.failures.push(error);
+  const group = batch.getStore();
+  if (group && !group.signal?.aborted) group.failures.push(error);
 }
 
 /** Report a busy lock whose handler restored the work, so the batch can tell it from finished work. */
@@ -64,7 +71,11 @@ export function recordContention(
   error: Parameters<typeof describeDbError>[0],
   group = batch.getStore(),
 ) {
-  if (group && (busy(error) || error instanceof UnsentDispatchContentionError))
+  if (
+    group &&
+    !group.signal?.aborted &&
+    (busy(error) || error instanceof UnsentDispatchContentionError)
+  )
     group.contended = true;
 }
 
@@ -82,8 +93,10 @@ export async function restartItem<T>(run: () => Promise<T>, group = batch.getSto
     },
     async () => {
       try {
+        group.signal?.throwIfAborted();
         await withExpectedLockContention(run);
       } catch (error) {
+        if (group.signal?.aborted) return;
         if (restartDeferral(error)) recordContention(error, group);
         else
           group.failures.push(
@@ -101,6 +114,7 @@ export async function boundWait(tx: Tx) {
   await tx.execute(sql`set local lock_timeout = '1ms'`);
 }
 export function machineTransaction<T>(db: AppDb, run: (tx: Tx) => Promise<T>) {
+  throwIfForgeBatchAborted();
   return db.transaction(async (tx) => {
     if (restarting()) await boundWait(tx);
     return run(tx);
@@ -113,6 +127,7 @@ export async function recoverRow(db: AppDb, run: (tx: Tx) => Promise<void>) {
       recovery.run({ yield: () => undefined }, () => machineTransaction(db, run)),
     );
   } catch (error) {
+    throwIfForgeBatchAborted();
     if (busy(error) || retired(error)) {
       recordContention(error);
       return;
@@ -138,6 +153,7 @@ export function bindClaim(current: NonNullable<Attempt["current"]>) {
 // and revalidates the live lease. The database clock determines lease expiry.
 export async function settleResponse<T>(db: AppDb, run: (tx: Tx) => Promise<T>) {
   const item = recovery.getStore();
+  throwIfForgeBatchAborted();
   if (!item?.current) return db.transaction(run);
   const retry = startContentionRetry({ budgetMs: Infinity });
   for (;;) {
@@ -147,6 +163,7 @@ export async function settleResponse<T>(db: AppDb, run: (tx: Tx) => Promise<T>) 
         return run(tx);
       });
     } catch (error) {
+      throwIfForgeBatchAborted();
       if (!busy(error)) throw error;
       item.yield();
       await retry.next();

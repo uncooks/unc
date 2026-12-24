@@ -40,12 +40,14 @@ import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
 import {
   completeEffect,
   lockActiveEffectLeaseForCommit,
+  lockEffectLeaseForSend,
   renewLease,
 } from "@/server/task-state/effects/lease";
 import { rearmEffect } from "@/server/task-state/effects/rearm";
 import type { EffectHandlerResult } from "@/server/task-state/effects/routing";
 import {
   inspectRepositoryMergeLineage,
+  INSPECT_MERGE_TIMEOUT_MS,
   RepositoryEvidenceStageAbortedError,
 } from "./repository-evidence";
 import {
@@ -220,6 +222,7 @@ async function handleRepositoryLineageProbeInner(
       beforeStage: async () => (await renewLease(db, ref, 40)).outcome === "applied",
       nonWaiting: true,
       lockOwners: lineageOwnerPolicy.bind({ ...ref, pinned: true }),
+      lockInspectOwners: lineageOwnerPolicy.bind({ ...ref, pinned: true, inspect: true }),
       context: {
         projectId: owner.projectId,
         taskId: effect.taskId,
@@ -301,9 +304,16 @@ async function verifyPinnedProbe(tx: Tx, probe: typeof taskEffects.$inferSelect)
 
 const lineageOwnerPolicy = defineDispatchOwnerPolicy(
   "lineage-owner",
-  z.object({ id: z.string(), leaseToken: z.string(), pinned: z.boolean().optional() }),
+  z.object({
+    id: z.string(),
+    leaseToken: z.string(),
+    pinned: z.boolean().optional(),
+    inspect: z.literal(true).optional(),
+  }),
   async (tx, ref) => {
-    const held = await lockActiveEffectLeaseForCommit(tx as Tx, ref);
+    const held = ref.inspect
+      ? await lockEffectLeaseForSend(tx as Tx, ref, { ackTimeoutMs: INSPECT_MERGE_TIMEOUT_MS })
+      : await lockActiveEffectLeaseForCommit(tx as Tx, ref);
     if (held.outcome === "lost_lease") throw new RepositoryEvidenceStageAbortedError();
     if (ref.pinned) await verifyPinnedProbe(tx as Tx, held.effect);
   },

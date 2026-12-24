@@ -1,3 +1,4 @@
+import { settleRuntimeStopsFromExit } from "@/server/task-state/effects/settle-runtime-stop-exit";
 import { settleTransportReceipt } from "@/server/engine/input-transport";
 import { LifecycleCorruptionError } from "@/server/lifecycle/reducer";
 import type { AgentResourceUsage } from "@/lib/agent-resource-usage";
@@ -3125,6 +3126,7 @@ export async function settleLostRuntimeStart(
     /** `shutdown_cancelled` when the instance that lost the start announced draining. */
     errorClass: "transient" | "shutdown_cancelled";
     stillLost: (tx: Tx) => Promise<boolean>;
+    signal?: AbortSignal;
   },
 ): Promise<LostRuntimeStartOutcome> {
   const runtimeId = input.authority.runtimeId;
@@ -3137,8 +3139,9 @@ export async function settleLostRuntimeStart(
     errorClass: input.errorClass,
   };
   try {
-    return await withRuntimeSignalReceiptRetry(db, (defer) =>
-      db.transaction(
+    return await withRuntimeSignalReceiptRetry(db, (defer) => {
+      input.signal?.throwIfAborted();
+      return db.transaction(
         async (tx): Promise<LostRuntimeStartOutcome> => {
           const canvasPrelock = await prelockRuntimeSignalCanvas(tx, signal, runtimeId);
           await input.authority.assertHeld(tx);
@@ -3179,8 +3182,8 @@ export async function settleLostRuntimeStart(
         },
         // Pinned for the same owner-CAS re-read reason as the receipt path.
         { isolationLevel: "read committed" },
-      ),
-    );
+      );
+    });
   } catch (error) {
     if (error instanceof LostRuntimeStartUnsettledError) return "unsettled";
     throw error;
@@ -4488,6 +4491,8 @@ async function handleRuntimeSignalCore(
               signalOwnerLocks?.taskId === subject.taskId &&
               signalOwnerLocks.agentIds.includes(payload.agentId),
           });
+          if (payload.type === "AgentLifecycleExited")
+            await settleRuntimeStopsFromExit(tx, lifecycle.event);
           let idleRestSettled = false;
           let resumeEvent: typeof events.$inferSelect | undefined;
           if (payload.type === "AgentLifecycleExited" && reason === "sequence_superseded") {
@@ -7386,6 +7391,7 @@ async function handleRuntimeSignalCore(
                   payload,
                   agentAlreadyLocked: true,
                 });
+                await settleRuntimeStopsFromExit(tx, lifecycle.event);
                 if (stop)
                   await settleTaskPauseStopEvidence(tx, stop, {
                     kind: "exited",
@@ -7735,6 +7741,7 @@ async function handleRuntimeSignalCore(
                       )
                         throw new AgentExitedRecoveryOwnerUnavailableError();
                     }
+                    await settleRuntimeStopsFromExit(tx, transition.event);
                   }
                   if (idleStop && isReversibleIdleRest(live)) {
                     // Exact process death ends uncertainty for unconsumed claims of this incarnation.

@@ -1,3 +1,6 @@
+import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
+import { DEFAULT_COMMAND_TIMEOUT_MS } from "@/server/runtime/command-timeouts";
+import { effectLeaseRemainingMs, shortenEffectLease } from "../helpers/effect-retry-clock";
 import { seedVerifiedGitAgents } from "../helpers/verified-git-execution";
 import { requestBrowserAgentRespawn } from "@/server/engine/browser-agent-actions";
 import { LEGACY_PROVISION_WAIT } from "@/lib/task-state/first-start-provision";
@@ -34,7 +37,12 @@ import { durableSpawnLaunchSchema } from "@/server/task-state/durable-spawn-laun
 import { runGuardedTerminalCommand } from "@/server/task-state/terminal-writers";
 import { confirmValidatorRecycleStop } from "@/server/task-state/effects/validator-recycle-confirmation";
 import { claimEffects } from "@/server/task-state/effects/claim";
-import { completeEffect, markDispatched, failEffect } from "@/server/task-state/effects/lease";
+import {
+  completeEffect,
+  markDispatched,
+  failEffect,
+  renewLease,
+} from "@/server/task-state/effects/lease";
 import {
   recoverExpiredEffectLeases,
   sweepExpiredLeases,
@@ -235,6 +243,167 @@ async function insertRuntimeEffect(
   if (!effect) throw new Error("missing runtime effect");
   return { effect, authority, scaffold, runtime, agentId: owner.id };
 }
+
+describe("runtime effect ACK lease", () => {
+  it.each([
+    ["runtime_spawn", "SpawnAgent"],
+    ["runtime_input", "SendInput"],
+    ["runtime_stop", "StopAgent"],
+    ["input_interrupt", "InterruptAgent"],
+  ] as const)("extends %s at the %s fence", async (kind, commandType) => {
+    const { effect } = await insertRuntimeEffect(
+      kind === "input_interrupt" ? "runtime_input" : kind,
+      "effect ACK lease",
+    );
+    if (kind === "input_interrupt") {
+      await db
+        .update(agents)
+        .set({ state: "working", turnEpoch: 0 })
+        .where(eq(agents.id, Number(effect.agentId)));
+      await db
+        .update(taskEffects)
+        .set({ effectKind: kind, payload: { pendingInputId: ulid() }, turnEpoch: 0 })
+        .where(eq(taskEffects.id, effect.id));
+    }
+    const writes: string[] = [];
+    const remainingAckMargins: number[] = [];
+    const recordLease = async (timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS) => {
+      remainingAckMargins.push((await effectLeaseRemainingMs(db, effect.id)) - timeoutMs);
+    };
+    if (kind === "runtime_spawn") {
+      runtimeMocks.respawnAgent.mockImplementation(async (_db, _agentId, opts) => {
+        const before = opts.beforeSpawnDispatch;
+        if (!before) throw new Error("Missing spawn dispatch marker");
+        await before();
+        await shortenEffectLease(db, effect.id);
+        await runSpawnDispatchBoundary({ ...opts, beforeSpawnDispatch: undefined }, () =>
+          writes.push("SpawnAgent"),
+        );
+        await recordLease();
+        return undefined;
+      });
+    } else {
+      runtimeMocks.sendRuntimeCommand.mockImplementation(async (...args) => {
+        const [, command, timeout, , commandId, before, fence] = args;
+        if (kind === "runtime_stop") {
+          if (!before) throw new Error("Missing stop dispatch boundary");
+          await shortenEffectLease(db, effect.id);
+          await runSendBoundary(args, () => {
+            writes.push(command.type);
+          });
+        } else {
+          if (!fence) throw new Error("Missing runtime dispatch fence");
+          await before?.();
+          await shortenEffectLease(db, effect.id);
+          await fence(() => {
+            writes.push(command.type);
+          });
+        }
+        await recordLease(timeout);
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: commandId ?? effect.id,
+          accepted: true,
+        };
+      });
+    }
+    await runEffectSweep(db, { effectIds: [effect.id], limit: 1 });
+    expect(writes).toEqual([commandType]);
+    expect(remainingAckMargins).toHaveLength(1);
+    expect(remainingAckMargins[0]).toBeGreaterThan(2_000);
+  });
+
+  it("does not shorten a longer lease when sending", async () => {
+    const { effect } = await insertRuntimeEffect("runtime_input", "long effect lease");
+    const leaseAtSend: (Date | null | undefined)[] = [];
+    const longExpiry = new Date(Date.now() + 120_000);
+    runtimeMocks.sendRuntimeCommand.mockImplementation(async (...args) => {
+      const [, command, , , commandId, before, fence] = args;
+      if (command.type !== "SendInput" || !before || !fence)
+        throw new Error("Missing input dispatch boundary");
+      await before();
+      await db
+        .update(taskEffects)
+        .set({ leaseExpiresAt: longExpiry })
+        .where(eq(taskEffects.id, effect.id));
+      await fence(() => undefined);
+      const [current] = await db.select().from(taskEffects).where(eq(taskEffects.id, effect.id));
+      leaseAtSend.push(current?.leaseExpiresAt);
+      return {
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck",
+        commandId: commandId ?? effect.id,
+        accepted: true,
+      };
+    });
+    expect(await runEffectSweep(db, { effectIds: [effect.id], limit: 1 })).toMatchObject({
+      completed: 1,
+    });
+    expect(leaseAtSend).toEqual([longExpiry]);
+  });
+
+  it("extends the lease for each send of an invalidation stop and keeps a longer renewal", async () => {
+    const { effect, scaffold, agentId } = await insertRuntimeEffect("runtime_stop", "invalidation");
+    await seedVerifiedGitCoordinator(db, scaffold);
+    const [agent] = await db
+      .update(agents)
+      .set({
+        pid: null,
+        executionGeneration: 8,
+        errorType: "execution_repo_invalidated",
+        stopReason: "execution_repo_invalidated",
+        worktreePath: "/worktrees/invalidated",
+      })
+      .where(eq(agents.id, agentId))
+      .returning();
+    if (agent?.executionRepo?.kind !== "git") throw new Error("Missing Git fixture");
+    await db
+      .update(taskEffects)
+      .set({
+        payload: {
+          reason: "execution scope invalidated",
+          executionInvalidationCleanup: {
+            supersedingExecutionGeneration: 8,
+            worktreePath: agent.worktreePath,
+            repoUrl: agent.executionRepo.effectiveRepoUrl,
+            verifiedOwner: agent.executionRepo.verifiedOwner,
+            purgeSession: true,
+          },
+        },
+      })
+      .where(eq(taskEffects.id, effect.id));
+
+    const writes: string[] = [];
+    runtimeMocks.sendRuntimeCommand.mockImplementation(async (...args) => {
+      if (!args[6]) throw new Error("Missing invalidation dispatch fence");
+      await shortenEffectLease(db, effect.id);
+      await runSendBoundary(args, () => {
+        writes.push(args[1].type);
+      });
+      expect(await effectLeaseRemainingMs(db, effect.id)).toBeGreaterThan(
+        (args[2] ?? DEFAULT_COMMAND_TIMEOUT_MS) + 2_000,
+      );
+      if (args[1].type === "StopAgent") {
+        const [stopped] = await db.select().from(taskEffects).where(eq(taskEffects.id, effect.id));
+        if (!stopped?.leaseToken) throw new Error("Missing live stop lease");
+        expect(
+          await renewLease(db, { id: effect.id, leaseToken: stopped.leaseToken }, 1),
+        ).toMatchObject({ outcome: "applied", effect: { leaseExpiresAt: stopped.leaseExpiresAt } });
+      }
+      return {
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck",
+        commandId: args[4] ?? effect.id,
+        accepted: true,
+      };
+    });
+    expect(await runEffectSweep(db, { effectIds: [effect.id], limit: 1 })).toMatchObject({
+      completed: 1,
+    });
+    expect(writes).toEqual(["StopAgent", "RemoveWorktree", "PurgeAgentSession"]);
+  });
+});
 
 async function makeLifecycleOwnedFirstStart(
   effect: typeof taskEffects.$inferSelect,

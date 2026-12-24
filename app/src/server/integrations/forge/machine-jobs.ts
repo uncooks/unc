@@ -61,7 +61,6 @@ function laneJob(lane: Lane, run: (item: Candidate) => Promise<boolean>) {
     name: name(lane),
     concurrency: 4,
     pollMs: 2000,
-    claimUsesWatchdog: true,
     planCases: () => [{ key: `${name(lane)}:discover`, build: () => discover(lane) }],
     async claim(db, { limit }, signal) {
       const hint = first(hints),
@@ -113,10 +112,12 @@ function laneJob(lane: Lane, run: (item: Candidate) => Promise<boolean>) {
       active.add(item.id);
       const progress = { done: false };
       const attempt = () =>
-        restartBatch(() =>
-          restartItem(async () => {
-            progress.done = await run(item);
-          }),
+        restartBatch(
+          () =>
+            restartItem(async () => {
+              progress.done = await run(item);
+            }),
+          signal,
         );
       try {
         // Lanes poll on one shared cadence and take the same task row without
@@ -124,7 +125,7 @@ function laneJob(lane: Lane, run: (item: Candidate) => Promise<boolean>) {
         const retry = startContentionRetry();
         do {
           progress.done = false;
-        } while ((await attempt()) && (await retry.next()) && !signal?.aborted);
+        } while ((await attempt()) && !signal?.aborted && (await retry.next()) && !signal?.aborted);
         return { next: null };
       } finally {
         active.delete(item.id);

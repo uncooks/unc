@@ -254,8 +254,9 @@ export async function reconcileIntegrationLoopSeeds(
       const storageKey = seedTargetStorageKey(target);
       try {
         if (target.connection.provider !== provider.id) throw new Error("invalid_seed_target");
-        const entered = await withRoutingMetadataRetry(() =>
-          db.transaction(async (tx) => {
+        const entered = await withRoutingMetadataRetry(() => {
+          options.signal?.throwIfAborted();
+          return db.transaction(async (tx) => {
             // Nonwaiting and scheduler-only: never wait here while retaining provider owners.
             const lock = await tx.execute<{ locked: boolean }>(sql`SELECT pg_try_advisory_xact_lock(
             hashtextextended(${seedTargetLockKey(target.projectId, provider.id, storageKey)}, 0)) AS locked`);
@@ -293,8 +294,8 @@ export async function reconcileIntegrationLoopSeeds(
             await seedLoopsForBinding(tx, target);
             options.signal?.throwIfAborted();
             return true;
-          }),
-        );
+          });
+        });
         if (entered) attempted++;
       } catch (error) {
         options.signal?.throwIfAborted();
@@ -402,7 +403,7 @@ export function createIntegrationLoopSeedJob(
       mode === "remote-forge" ? "integration-remote-forge-loop-seeds" : "integration-loop-seeds",
     pollMs: 1000,
     concurrency: 1,
-    claim: async (_connection, options) => {
+    claim: async (_connection, options, claimSignal) => {
       const now = options.now?.getTime() ?? Date.now();
       if (running) return { worked: false };
       if (now < nextSweep && seenGeneration === requests.generation)
@@ -415,7 +416,8 @@ export function createIntegrationLoopSeedJob(
       try {
         await runWithTickWatchdog(
           { name: "routing loop seed sweep", deadlineMs: BACKGROUND_SWEEP_WATCHDOG_MS },
-          async (signal) => {
+          async (deadline) => {
+            const signal = claimSignal ? AbortSignal.any([claimSignal, deadline]) : deadline;
             const nextProgress = { ...progress, pending: progress.pending?.slice() };
             const swept = await reconcileIntegrationLoopSeeds(db, {
               progress: nextProgress,

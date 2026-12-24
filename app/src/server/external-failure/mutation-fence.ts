@@ -1,4 +1,4 @@
-import { restarting, boundWait } from "@/server/git/forge-recovery";
+import { restarting, boundWait, throwIfForgeBatchAborted } from "@/server/git/forge-recovery";
 import { sql } from "drizzle-orm";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { withDbRetry } from "@/server/db/retry";
@@ -39,22 +39,30 @@ export async function externalMutationTransaction<T>(
   db: AppDbOrTx,
   run: (tx: AppDbOrTx, prelockedDomains?: ReadonlySet<string | null>) => Promise<T>,
   recoverDomains?: (tx: AppDbOrTx) => Promise<readonly (string | null)[]>,
+  signal?: AbortSignal,
 ): Promise<T> {
-  if (restarting())
+  signal?.throwIfAborted();
+  if (restarting()) {
+    if ("$client" in db) throwIfForgeBatchAborted();
     return db.transaction(async (tx) => {
       await boundWait(tx);
       return run(tx);
     });
+  }
   if (!("$client" in db)) return db.transaction(run);
   // An owner that limits its lock waits repeats this whole operation itself.
   const retry = hasLimitedLockWaits(db) ? { maxRetries: 0 } : {};
   try {
-    return await withDbRetry(() => db.transaction(run), retry);
+    return await withDbRetry(() => {
+      signal?.throwIfAborted();
+      return db.transaction(run);
+    }, retry);
   } catch (error) {
     if (!(error instanceof ExternalCauseBusyError) || !recoverDomains) throw error;
   }
   // This root holds no row locks while waiting. All owner-bearing gate acquisition is nonwaiting.
   for (;;) {
+    signal?.throwIfAborted();
     try {
       const result = await db.transaction(async (tx) => {
         const domains = await recoverDomains(tx);

@@ -391,7 +391,8 @@ export function ownedIdleFinalizerCredit(
 
 // The complete deferred-source root, pinned without changing SQL normalization.
 // The images include unc_agent_execution_status; the pending image includes
-// bounded fork occupancy. The notification statements use pending-subject keys.
+// bounded fork occupancy. The deadline lock and write target stranded repair;
+// notification statements use pending-subject keys.
 const DEFERRED_SOURCE_SQL_HASHES = [
   "e6f07d43b5c21db0fbb9a31feac2dc599787763393dd5acbfad80e247eb02ad5",
   "108a476321a8126925f1077f1724a039be15736593394c7ecf3b0ca2a6ebbb87",
@@ -399,8 +400,8 @@ const DEFERRED_SOURCE_SQL_HASHES = [
   "3bc69bc6de7d94fd04df5972cfcaad0bf5cc523461a441a354e9bdc69d2b2d85",
   "9a70ab964c5c0e5fd9bb42f61d0c803bc070a2501f20986348c1a2b4bcd92d2c",
   "42fa957d6b4de4fb40ac3fdeeea7f61edca91e6780f677392c33d797c2f33e22",
-  "d39170d0488505fdf701da4162cac1f261c8e0984c8f20c4226ed604ca53ea78",
-  "aaeee2c4ef551aba2c7e487eb4d564567dabdb7ae560ce9abab6b505b9d94cc9",
+  "165745be5e572a2ce41d9b55309d2c01c1e658fac6a6bf82709cdd45a54314a4",
+  "07df3061b3189a011c27223927668647ee46e72415b29829f0dcca39c707b0d1",
   "020105bb35153c2a03fc5e86d0f53952494538b92fa3ccd667b8eb2f947cba33",
   "f5e6abfa012b000d5428fcf10a7ccf3801e4ec23041131c220e30facb6750d7a",
   "9505cacb7c710ed17125fcc6cb3669e8ddca6c8cd8af6a31f6b3cd64604c3098",

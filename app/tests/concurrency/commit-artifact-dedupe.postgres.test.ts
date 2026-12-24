@@ -13,8 +13,8 @@ import {
  * The holder session parks on that task row, writes the sibling artifact, and
  * commits. The handler must then see the committed row and skip its insert.
  */
-import { and, eq } from "drizzle-orm";
-import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
+import { and, eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { ulid } from "ulid";
 import type { WebSocket } from "ws";
 import { agents, events, runtimes, taskCardChanges, taskEffects, tasks } from "@/server/db/schema";
@@ -30,6 +30,10 @@ import {
   registerStubRuntimeSocket,
   resetRuntimeConnectionsForTests,
 } from "@/server/runtime/connection";
+import {
+  armCommitArtifactReconcileForBaseChange,
+  rearmPartialCommitArtifactReconcilesInTransaction,
+} from "@/server/task-state/effects/commit-artifact-reconcile";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { TASK_ENTITY_FIELDS } from "@/server/task-state/entity-dependencies";
@@ -244,10 +248,9 @@ describePostgres("commit artifact dedupe under a concurrent sibling report", () 
     return socket;
   }
 
-  it("re-arms an unsent commit walk while its project is held and applies a fresh reply", async () => {
+  async function walkFixture() {
     const f = await fixture();
-    const { taskId, projectId, coordinator } = f.scaffold;
-    const head = "b".repeat(40);
+    const { taskId, coordinator } = f.scaffold;
     const branch = "unc/commit-dedupe-1/coordinator";
     const epoch = crypto.randomUUID();
     const authority = registerStubRuntimeSocket(f.runtimeId, []);
@@ -258,128 +261,372 @@ describePostgres("commit artifact dedupe under a concurrent sibling report", () 
       .update(agents)
       .set({ branchName: branch })
       .where(eq(agents.id, coordinator.id));
-    await handleRuntimeSignal(
-      {
-        type: "WorktreeChanged",
-        agentId: String(coordinator.id),
-        executionGeneration: 0,
-        spawnIncarnationId: f.spawnIncarnationId,
-        dirty: false,
-        changedFiles: [],
-        uncommittedOnly: true,
-        streamEpoch: epoch,
-        stateSequence: 1,
-        observedAt: new Date().toISOString(),
-        assignedBranch: branch,
-        assignedBranchHead: head,
-      },
-      testSignalContext({
-        runtimeId: f.runtimeId,
-        connectionId: authority.connectionId,
-        sessionAuthority: authority,
-      }),
-    );
-    const [armed] = await session.db
-      .select()
-      .from(taskEffects)
-      .where(
-        and(
-          eq(taskEffects.taskId, taskId),
-          eq(taskEffects.effectKind, "commit_artifact_reconcile"),
-        ),
+    const walks = (reader: PostgresSession = session) =>
+      reader.db
+        .select()
+        .from(taskEffects)
+        .where(
+          and(
+            eq(taskEffects.taskId, taskId),
+            eq(taskEffects.effectKind, "commit_artifact_reconcile"),
+          ),
+        );
+    const observeHead = (head: string, sequence = 1) =>
+      handleRuntimeSignal(
+        {
+          type: "WorktreeChanged",
+          agentId: String(coordinator.id),
+          executionGeneration: 0,
+          spawnIncarnationId: f.spawnIncarnationId,
+          dirty: false,
+          changedFiles: [],
+          uncommittedOnly: true,
+          streamEpoch: epoch,
+          stateSequence: sequence,
+          observedAt: new Date().toISOString(),
+          assignedBranch: branch,
+          assignedBranchHead: head,
+        },
+        testSignalContext({
+          runtimeId: f.runtimeId,
+          connectionId: authority.connectionId,
+          sessionAuthority: authority,
+          signalId: crypto.randomUUID(),
+        }),
       );
-    const effect = must(armed, "missing commit reconcile intent");
-    const accounting = await contentionAccounting(session, effect.id, coordinator.id);
-    const denied = barrier();
-    const observed = instrumentPostgresPool(session.db.$client);
-    let refusal: Error | undefined;
-    let sends = 0;
+    return { taskId, coordinator, projectId: f.scaffold.projectId, branch, observeHead, walks };
+  }
+
+  it.each(["project", "task"] as const)(
+    "re-arms an unsent commit walk before its %s lock is released and applies a fresh reply",
+    async (heldOwner) => {
+      const { taskId, projectId, coordinator, branch, observeHead, walks } = await walkFixture();
+      const head = "b".repeat(40);
+      await observeHead(head);
+      const effect = must((await walks())[0], "missing commit reconcile intent");
+      const accounting = await contentionAccounting(session, effect.id, coordinator.id);
+      const denied = barrier();
+      const observed = instrumentPostgresPool(session.db.$client);
+      let refusal: Error | undefined;
+      let sends = 0;
+      const mock = checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(
+        async (...args) => {
+          expect(args[1]).toMatchObject({ type: "ListBranchCommits", branch });
+          try {
+            await runSendBoundary(args, () => {
+              sends += 1;
+            });
+          } catch (error) {
+            if (error instanceof Error) refusal = error;
+            denied.release();
+            throw error;
+          }
+          return {
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId: ulid(),
+            accepted: true,
+            result: {
+              resolvedHead: head,
+              commits: [{ sha: head, message: "reconciled head", key: "patch-key" }],
+              known: [],
+              baseless: false,
+            },
+          };
+        },
+      );
+      let sweep: ReturnType<typeof runEffectSweep> | undefined;
+      try {
+        await holder.query("BEGIN");
+        if (heldOwner === "project")
+          await holder.query("SELECT id FROM projects WHERE id = $1 FOR NO KEY UPDATE", [
+            projectId,
+          ]);
+        else await holder.query("SELECT id FROM tasks WHERE id = $1 FOR NO KEY UPDATE", [taskId]);
+        observed.start();
+        sweep = runEffectSweep(session.db, { effectIds: [effect.id] });
+        const drained = Promise.allSettled([sweep]);
+        await Promise.race([
+          denied.wait,
+          sweep.then(() => {
+            throw new Error("commit reconcile settled before certifying refusal");
+          }),
+        ]);
+        expect(refusal).toBeInstanceOf(UnsentDispatchContentionError);
+        expect(refusal).toMatchObject({
+          cause: {
+            code: "55P03",
+            site: heldOwner === "project" ? "project row" : "repository runtime task",
+          },
+        });
+        expect(refusal?.cause).toBeInstanceOf(RowLockBusyError);
+        expect(
+          rolledBackSkip(observed.queries, (sql) =>
+            heldOwner === "project"
+              ? /from "projects".*for share skip locked/i.test(sql)
+              : /from "tasks".*for (?:share|no key update) skip locked/i.test(sql),
+          ),
+        ).toBeDefined();
+        expect(observed.queries.filter((q) => q.errorCode !== undefined)).toEqual([]);
+        expect(sends).toBe(0);
+        expect(await commitArtifactCount(taskId, head)).toBe(0);
+        expect(await completeWhileHeld(sweep)).toMatchObject({ claimed: 1, failed: 0 });
+        await drained;
+        await holder.query("ROLLBACK");
+        expect(await contentionAccounting(session, effect.id, coordinator.id)).toEqual(accounting);
+        const [pending] = await session.db
+          .select()
+          .from(taskEffects)
+          .where(eq(taskEffects.id, effect.id));
+        expect(pending).toMatchObject({
+          state: "pending",
+          target: effect.target,
+          payload: effect.payload,
+        });
+        expect(
+          await runEffectSweep(session.db, {
+            effectIds: [effect.id],
+            now: await contentionRetryTime(session, effect.id),
+          }),
+        ).toMatchObject({ claimed: 1, completed: 1, failed: 0 });
+        const [settled] = await session.db
+          .select({ state: taskEffects.state })
+          .from(taskEffects)
+          .where(eq(taskEffects.id, effect.id));
+        expect(settled?.state).toBe("succeeded");
+        expect(sends).toBe(1);
+        expect(await commitArtifactCount(taskId, head)).toBe(1);
+        expect(observed.queries.filter((q) => q.errorCode !== undefined)).toEqual([]);
+      } finally {
+        await holder.query("ROLLBACK");
+        await Promise.allSettled([sweep]);
+        mock.mockRestore();
+        observed.restore();
+      }
+    },
+  );
+
+  async function completeWhileHeld<T>(operation: Promise<T>) {
+    const blocked = env.waitUntilBlocked(session, { operation }).then(
+      (pids) => {
+        throw new Error(`commit walk waited on held owner: ${pids.join(", ")}`);
+      },
+      () => operation,
+    );
+    return Promise.race([operation, blocked]);
+  }
+
+  function acknowledgeWalk(head: string, sha = head) {
+    return {
+      v: RUNTIME_PROTOCOL_VERSION,
+      kind: "commandAck" as const,
+      commandId: ulid(),
+      accepted: true,
+      result: {
+        resolvedHead: head,
+        commits: [{ sha, message: "reconciled commit", key: sha }],
+        known: [],
+        baseless: false,
+      },
+    };
+  }
+
+  it("closes a superseded commit walk before the task lock is released", async () => {
+    const f = await walkFixture();
+    await f.observeHead("a".repeat(40));
+    const old = must((await f.walks())[0], "missing old walk");
+    await f.observeHead("b".repeat(40), 2);
+    const newer = must(
+      (await f.walks()).find((walk) => walk.id !== old.id),
+      "missing newer walk",
+    );
     const mock = checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(
       async (...args) => {
-        expect(args[1]).toMatchObject({ type: "ListBranchCommits", branch });
-        try {
-          await runSendBoundary(args, () => {
-            sends += 1;
-          });
-        } catch (error) {
-          if (error instanceof Error) refusal = error;
-          denied.release();
-          throw error;
-        }
-        return {
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck",
-          commandId: ulid(),
-          accepted: true,
-          result: {
-            resolvedHead: head,
-            commits: [{ sha: head, message: "reconciled head", key: "patch-key" }],
-            known: [],
-            baseless: false,
-          },
-        };
+        await runSendBoundary(args);
+        return acknowledgeWalk("b".repeat(40));
       },
     );
     let sweep: ReturnType<typeof runEffectSweep> | undefined;
     try {
       await holder.query("BEGIN");
-      await holder.query("SELECT id FROM projects WHERE id = $1 FOR NO KEY UPDATE", [projectId]);
-      observed.start();
-      sweep = runEffectSweep(session.db, { effectIds: [effect.id] });
-      const drained = Promise.allSettled([sweep]);
-      await Promise.race([
-        denied.wait,
-        sweep.then(() => {
-          throw new Error("commit reconcile settled before certifying refusal");
-        }),
-      ]);
-      expect(refusal).toBeInstanceOf(UnsentDispatchContentionError);
-      expect(refusal).toMatchObject({
-        cause: { code: "55P03", site: "project row" },
-      });
-      expect(refusal?.cause).toBeInstanceOf(RowLockBusyError);
+      await holder.query("SELECT id FROM tasks WHERE id = $1 FOR NO KEY UPDATE", [f.taskId]);
+      sweep = runEffectSweep(session.db, { effectIds: [old.id] });
+      expect(await completeWhileHeld(sweep)).toMatchObject({ claimed: 1, completed: 1 });
       expect(
-        rolledBackSkip(observed.queries, (sql) =>
-          /from "projects".*for share skip locked/i.test(sql),
-        ),
-      ).toBeDefined();
-      expect(observed.queries.filter((q) => q.errorCode !== undefined)).toEqual([]);
-      expect(sends).toBe(0);
-      expect(await commitArtifactCount(taskId, head)).toBe(0);
-      await holder.query("ROLLBACK");
-      expect(await sweep).toMatchObject({ claimed: 1, failed: 0 });
-      await drained;
-      expect(await contentionAccounting(session, effect.id, coordinator.id)).toEqual(accounting);
-      const [pending] = await session.db
-        .select()
-        .from(taskEffects)
-        .where(eq(taskEffects.id, effect.id));
-      expect(pending).toMatchObject({
-        state: "pending",
-        target: effect.target,
-        payload: effect.payload,
+        (
+          await env.readCommitted("SELECT state, last_error FROM task_effects WHERE id = $1", [
+            old.id,
+          ])
+        )[0],
+      ).toEqual({
+        state: "succeeded",
+        last_error: "superseded by a newer branch walk",
       });
+      expect(mock).not.toHaveBeenCalled();
       expect(
-        await runEffectSweep(session.db, {
-          effectIds: [effect.id],
-          now: await contentionRetryTime(session, effect.id),
-        }),
-      ).toMatchObject({ claimed: 1, completed: 1, failed: 0 });
-      const [settled] = await session.db
-        .select({ state: taskEffects.state })
-        .from(taskEffects)
-        .where(eq(taskEffects.id, effect.id));
-      expect(settled?.state).toBe("succeeded");
-      expect(sends).toBe(1);
-      expect(await commitArtifactCount(taskId, head)).toBe(1);
-      expect(observed.queries.filter((q) => q.errorCode !== undefined)).toEqual([]);
+        (await env.readCommitted("SELECT state FROM task_effects WHERE id = $1", [newer.id]))[0],
+      ).toEqual({ state: "pending" });
     } finally {
       await holder.query("ROLLBACK");
       await Promise.allSettled([sweep]);
       mock.mockRestore();
-      observed.restore();
     }
   });
+
+  async function fetchWalk(f: Awaited<ReturnType<typeof walkFixture>>) {
+    return holder.db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT id FROM tasks WHERE id = ${f.taskId} FOR NO KEY UPDATE`);
+      return rearmPartialCommitArtifactReconcilesInTransaction(tx, f.taskId);
+    });
+  }
+
+  it("refuses a commit walk if a newer same-head walk is armed between the early check and send", async () => {
+    const f = await walkFixture();
+    const head = "a".repeat(40);
+    await f.observeHead(head);
+    const old = must((await f.walks())[0], "missing leased walk");
+    const reached = barrier();
+    const proceed = barrier();
+    const sent =
+      vi.fn<(command: Parameters<typeof runtimeCommands.sendRuntimeCommand>[1]) => void>();
+    const mock = checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(
+      async (...args) => {
+        reached.release();
+        await proceed.wait;
+        await runSendBoundary(args, () => {
+          sent(args[1]);
+        });
+        return acknowledgeWalk(head);
+      },
+    );
+    const sweep = runEffectSweep(session.db, { effectIds: [old.id] });
+    const drained = Promise.allSettled([sweep]);
+    try {
+      await Promise.race([
+        reached.wait,
+        sweep.then(() => {
+          throw new Error("walk settled before the send fence");
+        }),
+      ]);
+      expect(await fetchWalk(f)).toBe(1);
+      const newer = must(
+        (await f.walks(holder)).find((walk) => walk.id !== old.id),
+        "missing fetch walk",
+      );
+      expect(newer).toMatchObject({ state: "pending", target: old.target });
+      proceed.release();
+      expect(await sweep).toMatchObject({ claimed: 1, completed: 1 });
+      expect(sent).not.toHaveBeenCalled();
+      expect((await f.walks()).find((walk) => walk.id === old.id)).toMatchObject({
+        state: "succeeded",
+        lastError: "superseded by a newer branch walk",
+      });
+      expect(await runEffectSweep(session.db, { effectIds: [newer.id] })).toMatchObject({
+        claimed: 1,
+        completed: 1,
+      });
+      expect(sent).toHaveBeenCalledOnce();
+      expect(await commitArtifactCount(f.taskId, head)).toBe(1);
+    } finally {
+      proceed.release();
+      await drained;
+      mock.mockRestore();
+    }
+  });
+
+  it.each(["base change", "fetch"] as const)(
+    "orders a same-head %s walk by arming order, not transaction start",
+    async (kind) => {
+      const f = await walkFixture();
+      const head = "a".repeat(40);
+      const freshSha = "c".repeat(40);
+      const begun = barrier();
+      const arm = barrier();
+      const reached = barrier();
+      const proceed = barrier();
+      const sent =
+        vi.fn<(command: Parameters<typeof runtimeCommands.sendRuntimeCommand>[1]) => void>();
+      const arming = holder.db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT now()`);
+        begun.release();
+        await arm.wait;
+        await tx.execute(sql`SELECT id FROM tasks WHERE id = ${f.taskId} FOR NO KEY UPDATE`);
+        if (kind === "fetch")
+          return rearmPartialCommitArtifactReconcilesInTransaction(tx, f.taskId);
+        await tx.update(tasks).set({ baseBranch: "release" }).where(eq(tasks.id, f.taskId));
+        return Number(
+          await armCommitArtifactReconcileForBaseChange(tx, {
+            taskId: f.taskId,
+            baseBranch: "release",
+          }),
+        );
+      });
+      const armed = Promise.allSettled([arming]);
+      let firstSweep: ReturnType<typeof runEffectSweep> | undefined;
+      const mock = checkedSpyOn(runtimeCommands, "sendRuntimeCommand")
+        .mockImplementationOnce(async (...args) => {
+          if (kind === "fetch") {
+            reached.release();
+            await proceed.wait;
+          }
+          await runSendBoundary(args, () => {
+            sent(args[1]);
+          });
+          return acknowledgeWalk(head);
+        })
+        .mockImplementation(async (...args) => {
+          await runSendBoundary(args, () => {
+            sent(args[1]);
+          });
+          return acknowledgeWalk(head, freshSha);
+        });
+      try {
+        await begun.wait;
+        await f.observeHead(head);
+        const first = must((await f.walks())[0], "missing original head walk");
+        firstSweep = runEffectSweep(session.db, { effectIds: [first.id] });
+        void Promise.allSettled([firstSweep]);
+        if (kind === "base change") {
+          expect(await firstSweep).toMatchObject({ completed: 1 });
+          expect(sent).toHaveBeenCalledOnce();
+        } else {
+          await Promise.race([
+            reached.wait,
+            firstSweep.then(() => {
+              throw new Error("original walk missed its send gate");
+            }),
+          ]);
+          expect(sent).not.toHaveBeenCalled();
+        }
+        arm.release();
+        expect(await arming).toBe(1);
+        const later = must(
+          (await f.walks(holder)).find((walk) => walk.id !== first.id),
+          "missing later walk",
+        );
+        expect(later).toMatchObject({ state: "pending", target: first.target });
+        expect(await runEffectSweep(holder.db, { effectIds: [later.id] })).toMatchObject({
+          claimed: 1,
+          completed: 1,
+        });
+        expect((await f.walks(holder)).find((walk) => walk.id === later.id)).toMatchObject({
+          state: "succeeded",
+          lastError: null,
+        });
+        expect(await commitArtifactCount(f.taskId, freshSha)).toBe(1);
+        expect(sent).toHaveBeenCalledTimes(kind === "base change" ? 2 : 1);
+        proceed.release();
+        await firstSweep;
+        expect(sent).toHaveBeenCalledTimes(kind === "base change" ? 2 : 1);
+      } finally {
+        arm.release();
+        proceed.release();
+        await armed;
+        await Promise.allSettled([firstSweep]);
+        mock.mockRestore();
+      }
+    },
+  );
 
   it("blocks on the shared task row and then skips the commit a sibling wrote", async () => {
     const f = await fixture();
