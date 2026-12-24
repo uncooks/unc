@@ -14,7 +14,7 @@ export async function settleLockedStopFromExit(
   tx: Tx,
   effect: TaskEffectRow,
   exitId?: string,
-): Promise<"settled" | "stamped" | false> {
+): Promise<"settled" | false> {
   if (
     effect.effectKind !== "runtime_stop" ||
     effect.attemptState !== "dispatched" ||
@@ -30,10 +30,7 @@ export async function settleLockedStopFromExit(
   return settleProvedStop(tx, effect);
 }
 
-async function settleProvedStop(
-  tx: Tx,
-  effect: TaskEffectRow,
-): Promise<"settled" | "stamped" | false> {
+async function settleProvedStop(tx: Tx, effect: TaskEffectRow): Promise<"settled" | false> {
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Journal proof consumes only the exact stop under the task, agent and effect locks.
   await tx
     .update(taskEffects)
@@ -120,7 +117,7 @@ export async function settleRuntimeStopsFromExit(
     .for("update");
   let settled = false;
   for (const effect of effects) {
-    if ((await settleLockedStopFromExit(tx, effect, event.id)) === "settled") settled = true;
+    if (await settleLockedStopFromExit(tx, effect, event.id)) settled = true;
   }
   if (settled) await armTaskDueWork(tx, event.taskId, { skipIfArmed: true });
 }
