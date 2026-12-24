@@ -1,3 +1,4 @@
+import { removalPending } from "@/server/engine/agent-data-removal";
 import { runAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
 import { terminallyRemovePendingInputsForAgent } from "@/server/engine/pending-input-outbox";
 import { EmittedSystemInputs } from "@/server/engine/pending-input-insert";
@@ -327,89 +328,8 @@ export async function releaseTodosForRetiredAgent(
 export interface RetireOutcome {
   /** Open todos the retire cancelled. */
   releasedCount: number;
-  /**
-   * Set when we buried a repository-invalidated row after a connected runtime
-   * REFUSED its teardown, so a process (and its worktree) may still be alive
-   * out there and nothing further is coming for them. See
-   * {@link reportUnstoppedFencedAgent}.
-   *
-   * Deliberately NOT set when no runtime was reachable and therefore no stop
-   * was attempted at all — that is {@link pendingRuntimeCleanup}.
-   */
-  liveProcessResidue: boolean;
-  /**
-   * Set when we buried a repository-invalidated row while its runtime was not
-   * connected, so no `StopAgent` was ever sent. Distinct from residue: nothing
-   * was refused, nothing is known to have leaked, and the reconnect retry is
-   * still ahead of us. See {@link reportFencedRetirePendingCleanup}.
-   */
+  /** A durable removal owns the runtime cleanup. */
   pendingRuntimeCleanup: boolean;
-}
-
-/**
- * The alarm for a retire whose teardown was ATTEMPTED and REFUSED.
- *
- * Only reachable for a row carrying the repository-invalidation fence, and that
- * restriction is the whole point. For an ordinary dead row the generation on
- * the row IS the live incarnation's, so a rejected `StopAgent` means the
- * runtime has no such agent — nothing survives and there is nothing to report.
- * A fenced row is the opposite: `invalidateAgentExecutionTargets` INCREMENTED
- * the generation while the surviving process stayed at the pre-bump one, and
- * that pre-bump value is stored nowhere (`pid` is already null too). So the
- * stop we send names a dead incarnation, the runtime rejects it
- * (`runtime/src/engine/mod.rs:1407`) and then refuses `RemoveWorktree` because
- * the agent is still live (`:1580`) — and we cannot name a generation that
- * would work, because nothing at this call site witnessed the live one. Unlike
- * the reconnect refire and the `ActiveAgents` stale-incarnation branch, which
- * tear down at a generation a runtime just proved alive, retire is driven by a
- * coordinator or a human with no runtime evidence in hand.
- *
- * Retiring is still correct — the row is genuinely dead and its todos must be
- * released — but the teardown half did not happen, and the only remaining
- * retries are opportunistic: a reconnect `ActiveAgents` snapshot or an
- * off-generation `AgentStateChanged`. A runtime that never comes
- * back keeps the process and the worktree forever, and after this call nothing
- * else in the system is looking for them. Hence `console.error` naming the task,
- * the agent, the runtime and the worktree an operator needs to clean up by hand
- * — best-effort cleanup stated, not assumed.
- *
- * Raise this alarm only for a stop the runtime refuses. An unreachable runtime
- * gets the pending-cleanup record instead: there is no refusal and reconnect
- * still has a chance to retry. See {@link reportFencedRetirePendingCleanup}.
- */
-function reportUnstoppedFencedAgent(
-  agent: typeof agents.$inferSelect,
-  runtimeId: string | null,
-): void {
-  console.error(
-    `[agent-retire] LIVE PROCESS RESIDUE — task ${agent.taskId}: agent ${agent.wireName} (#${String(agent.id)}) was retired while repository-invalidated, but its StopAgent was not accepted (runtime ${runtimeId ?? "unknown"}); the surviving process belongs to an execution generation this row no longer records, so it and its worktree ${agent.worktreePath || "(unknown path)"} may still be live and must be removed by hand if that runtime never reconnects`,
-  );
-}
-
-/**
- * The quieter record for a fenced retire taken while the runtime was DOWN.
- *
- * Same fence, different evidence. `liveProcessResidue` names a teardown a
- * connected runtime refused: we asked, we were told no, and the retries left
- * are opportunistic. Here nothing was asked — `isRuntimeConnected` was false,
- * so no `StopAgent` left the control plane — and the reconnect retry
- * has not yet had its turn. Collapsing the two would fire the
- * residue alarm on every fenced retire that happens while a runtime is merely
- * dormant, which is the common shape, and an alarm that fires when nothing is
- * known to be wrong is one nobody reads when something is.
- *
- * So: `console.warn`, not `console.error`. It carries the same identifying
- * detail an operator would need — task, agent, runtime, worktree — because if
- * the reconnect never comes this IS the only trace, and it deliberately
- * promises nothing: a runtime that never reconnects never runs the retry.
- */
-function reportFencedRetirePendingCleanup(
-  agent: typeof agents.$inferSelect,
-  runtimeId: string | null,
-): void {
-  console.warn(
-    `[agent-retire] pending cleanup on reconnect — task ${agent.taskId}: agent ${agent.wireName} (#${String(agent.id)}) was retired while repository-invalidated and no StopAgent was sent, because its runtime ${runtimeId ?? "unknown"} is not connected; any surviving process and its worktree ${agent.worktreePath || "(unknown path)"} are left to the teardown retry that runs when that runtime next reconnects. That retry is not guaranteed: a runtime that never reconnects never runs it`,
-  );
 }
 
 /**
@@ -422,13 +342,6 @@ function reportFencedRetirePendingCleanup(
  * path cannot serve at all: it throws when the runtime is disconnected, and
  * otherwise only queues a dream that `dispatchNextWorkerDream` skips for
  * non-live agents, leaving the row `errored` with a stale marker forever.
- *
- * Reports residue: a FENCED retire can bury the row after a connected runtime
- * refuses to stop the process behind it, and that must not read as success —
- * see {@link reportUnstoppedFencedAgent}. A fenced retire that found no runtime
- * to ask is a different, quieter record ({@link
- * reportFencedRetirePendingCleanup}). An ordinary retire whose stop went
- * nowhere is neither, and is not reported at all.
  */
 export async function retireAgent(
   db: AppDb,
@@ -450,13 +363,7 @@ export async function retireAgent(
   // the second pass catches a spawn that landed during the first stop. Bounded
   // at two — this is a race window, not a fight.
   let stopped = false;
-  // Residue is a property of the LAST pass, not of the retire as a whole: a
-  // second pass that finds the fence cleared by a manual Start stops a row
-  // whose generation is authoritative again, and that stop either works or
-  // proves the process is gone.
-  let residue = false;
-  let pendingCleanup = false;
-  let fencedRuntimeId: string | null = null;
+  const removal = { pending: false };
   let live: typeof agents.$inferSelect | undefined;
   // Re-derived at the top of every pass rather than read once: the resurrection
   // this loop exists to catch is a manual Start, which is also the one action
@@ -465,26 +372,17 @@ export async function retireAgent(
   let observed: typeof agents.$inferSelect = agent;
   const lossRepairIds: string[] = [];
   for (let pass = 0; pass < 2; pass++) {
-    // A fenced agent is genuinely dead and retiring it is legitimate — the
-    // coordinator must still be able to bury a worker whose execution repo was
-    // invalidated. What retire must not do is unfence it: `state` and
-    // `stopReason` are the durable record of WHY it is dead, and
-    // `RETIRED_STOP_REASON` would erase a cause nothing re-derives. So the
-    // retire proceeds (assignments released, StopAgent sent, event appended)
-    // and only the fence fields are carried through. Leaving the row `errored`
-    // no longer wedges the task: `handleTaskQuiescence` excludes a fenced row
-    // from its live set (`engine/review.ts`).
-    //
-    // The claim is a CAS on the observed generation AND marker, not a bare
-    // `WHERE id`, because both halves of that classification can change under
-    // us and either direction writes a corrupt hybrid row — see
-    // `claimAgentRowWithFence`. It also keeps the row we hand `executeStopAgent`
-    // at the generation we actually claimed, so the stop is fenced against the
-    // incarnation this pass buried rather than one a concurrent bump published.
+    // A repository-invalidated row retains its marker. Its removal owns the
+    // old process, which need not have the incarnation now on the row.
+    removal.pending = false;
     const claimIntent = (writer: AppDb, owner: typeof agents.$inferSelect) =>
       claimAgentRowWithFence(writer, {
         agent: owner,
         onClaimed: async (tx, claimed) => {
+          removal.pending =
+            claimed.runtimeId !== null &&
+            (await removalPending(tx, claimed.runtimeId, claimed.id)) !== undefined;
+
           const [role] = claimed.roleId
             ? await tx
                 .select({ isValidator: roles.isValidator })
@@ -562,36 +460,15 @@ export async function retireAgent(
     live = claim.updated ?? live;
     const rid = live?.runtimeId ?? claim.observed.runtimeId ?? agent.runtimeId;
 
-    // Unconditional on the prior state (unlike the UI Stop's "was it already
-    // down?" gate): the whole point here is that we may not know whether a
-    // process exists. The runtime aborts an in-flight spawn, stops a live
-    // agent, or returns a tolerated error for an id it doesn't know.
-    let attempted = false;
-    let accepted = false;
-    if (rid && isRuntimeConnected(rid)) {
-      attempted = true;
+    // A normal retirement also stops an in-flight spawn without a pid.
+    if (!executionInvalidated && !removal.pending && rid && isRuntimeConnected(rid)) {
       try {
         await executeStopAgent({ ...(live ?? claim.observed), runtimeId: rid });
-        accepted = true;
         stopped = true;
       } catch (err) {
         console.warn(`[agent-retire] stop agent ${String(agent.id)}:`, err);
       }
     }
-    // The outcome of that command is evidence, not noise — but "refused" and
-    // "never asked" are two different pieces of evidence and only one of them
-    // is bad news.
-    //
-    // On a fenced row the generation we just claimed is the POST-invalidation
-    // one, so a stop a CONNECTED runtime rejected tore nothing down and no
-    // generation we hold could have done better: that is residue, and nothing
-    // else is looking for what survived. When no runtime was reachable we sent
-    // nothing at all — that is not a refusal, it is the ordinary shape of a
-    // fenced retire taken while the runtime is down, and the reconnect retry
-    // is still ahead of it. Recorded, quietly, as its own thing.
-    residue = executionInvalidated && attempted && !accepted;
-    pendingCleanup = executionInvalidated && !attempted;
-    fencedRuntimeId = rid ?? null;
 
     const [after] = await db.select().from(agents).where(eq(agents.id, agent.id)).limit(1);
     if (
@@ -625,16 +502,7 @@ export async function retireAgent(
     );
   }
 
-  if (residue) reportUnstoppedFencedAgent(observed, fencedRuntimeId);
-  else if (pendingCleanup) reportFencedRetirePendingCleanup(observed, fencedRuntimeId);
-
-  // A retired row is the clearest "done with its directory" the system has: its
-  // todos are cancelled, no automatic path respawns it, and only a deliberate
-  // Start brings it back. So the project's cleanup command may reclaim what its
-  // build left behind. Not on a FENCED row — its process may have survived a
-  // stop the runtime refused, and running a command in a directory something
-  // might still be writing to is the one case worth skipping.
-  if (!residue && !pendingCleanup && observed.stopReason === RETIRED_STOP_REASON) {
+  if (!removal.pending && observed.stopReason === RETIRED_STOP_REASON) {
     await cleanWorkspaceForStoppedAgent(db, observed);
   }
 
@@ -661,14 +529,7 @@ export async function retireAgent(
     signals: [{ tag: "agentChanged" }, { tag: "taskChanged" }],
   });
 
-  // Only the fenced flags are reported out, and only `liveProcessResidue` is
-  // meant to change what a caller says. Whether the stop was accepted is
-  // recorded in the `StopAgent` event above, but on an unfenced row it carries
-  // no bad news — the runtime is simply gone or has no such agent — so raising
-  // it to callers would make every routine retire look like a failed teardown.
-  // `pendingRuntimeCleanup` is the same kind of not-news: nothing was refused,
-  // so it is logged and returned for tests and future callers, not surfaced.
-  return { ...released, liveProcessResidue: residue, pendingRuntimeCleanup: pendingCleanup };
+  return { ...released, pendingRuntimeCleanup: removal.pending };
 }
 
 /**

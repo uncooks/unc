@@ -1,13 +1,9 @@
-import { NORMAL_RUNTIME_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
 import { acquireGoalChildEntry } from "@/server/engine/goal-child-entry";
-import { and, eq, or, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
-import { projects, tasks, taskEffects } from "@/server/db/schema";
+import { projects, tasks } from "@/server/db/schema";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { McpToolError } from "@/server/engine/delivery";
-import { runAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
-import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
-import { terminalTeardownBackfillKey } from "@/server/engine/terminal-teardown-backfill";
 import type { CloseTransitionIdentity } from "@/server/engine/close-transition";
 
 /**
@@ -55,29 +51,4 @@ export async function cancelCreatedTask(
     statusEvent: { agentId: args.agentId },
   });
   if (!won) throw new McpToolError("task is already terminal");
-  runAfterCommit(db, "cancelled task worktree cleanup", async (root) => {
-    const effects = await root
-      .select({ id: taskEffects.id })
-      .from(taskEffects)
-      .where(
-        and(
-          eq(taskEffects.taskId, t.id),
-          or(
-            eq(taskEffects.effectKind, "worktree_cleanup"),
-            and(
-              eq(taskEffects.effectKind, "db_repair"),
-              sql`${taskEffects.payload}->>'repairKey' = ${terminalTeardownBackfillKey(t.id)}`,
-            ),
-          ),
-        ),
-      );
-    const effectIds = effects.map((effect) => effect.id);
-    if (effectIds.length > 0)
-      await runEffectSweep(root, {
-        kinds: NORMAL_RUNTIME_EFFECT_KINDS,
-        effectIds,
-        limit: effectIds.length,
-      });
-  });
-  // The terminal winner arms a durable cascade for goal closure.
 }

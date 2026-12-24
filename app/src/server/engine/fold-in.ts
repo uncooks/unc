@@ -4,7 +4,6 @@ import { TRPCError } from "@trpc/server";
 import { eq, inArray } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { taskStates, tasks } from "@/server/db/schema";
-import { finalizeCancel } from "@/server/engine/goal-terminal-cascade";
 import { readCancelRoundOwnerTaskIds } from "@/server/engine/validation-rounds";
 import { NormalWorkPreparationChangedError } from "@/server/db/normal-work-authority";
 import {
@@ -176,16 +175,9 @@ export async function closeFoldedFollowUpInTransaction(
   };
 }
 
-/** Post-commit half of a fold-in close: publication and worktree teardown. */
+/** Post-commit half of a fold-in close: publication. */
 export async function finishFoldedFollowUp(db: AppDb, close: FoldInClose): Promise<void> {
   if (close.result === null) return;
   await finishCommittedTerminalCommand(db, close.followUpTaskId, close.result);
   await publishNotificationSnapshots(db, close.notificationKeys);
-  const [followUp] = await db
-    .select({ id: tasks.id, kind: tasks.kind, projectId: tasks.projectId })
-    .from(tasks)
-    .where(eq(tasks.id, close.followUpTaskId))
-    .limit(1);
-  if (!followUp) return;
-  await finalizeCancel(db, followUp, null);
 }

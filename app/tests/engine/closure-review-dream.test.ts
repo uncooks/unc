@@ -1,10 +1,22 @@
 import { removalHeld } from "@/server/engine/agent-data-removal-dispatch";
 import { removalPending, requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
+import { ulid } from "ulid";
+import { archiveFailedTaskClosure } from "@/server/engine/archive-failure";
+import { runConversationRetention } from "@/server/engine/retention/conversation-retention";
+import { conversationRetentionColumns } from "@/server/scheduler/due-work-jobs";
+import { applyDormancyPark } from "@/server/task-state/seams/dormancy";
+import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { armForTest, claimRetention } from "../helpers/retention-due-work";
+import { prepareRetentionPark, RETENTION_NOW } from "../helpers/task-retention-due-work";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  accounts,
+  agentDataRemovals,
   agents,
+  forkSpawnAttempts,
+  gitPushRequests,
   artifacts,
   events,
   pendingAgentInputs,
@@ -21,10 +33,7 @@ import {
   dispatchPendingInputsForAgent,
 } from "@/server/engine/delivery";
 import { initiateCoordinatorDreaming } from "@/server/engine/lifecycle";
-import {
-  CLOSURE_REVIEW_DREAM_HOLD_MS,
-  holdTeardownForClosureReviewDream,
-} from "@/server/engine/closure-review-dream";
+import { CLOSURE_REVIEW_DREAM_HOLD_MS } from "@/server/engine/closure-review-dream";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { resultAssessmentSafetyMessage } from "@/server/engine/messages/results";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
@@ -33,7 +42,6 @@ import * as runtimeCommands from "@/server/runtime/commands";
 import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { handleRuntimeSignal } from "@/server/runtime/signals";
-import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { seedDreamReview as seedReview } from "../helpers/dream-review";
 import { createValidatorTopology, scaffoldTask } from "../helpers/fixtures";
@@ -80,8 +88,6 @@ async function seedDreamReview(db: Db) {
 
 type Fixture = Awaited<ReturnType<typeof seedDreamReview>>;
 
-const HOLD_MESSAGE = "waiting for the coordinator review dream";
-
 async function openLiveRound(db: Db, fixture: Fixture) {
   const topology = await createValidatorTopology(db, fixture, { count: 1, state: "unknown" });
   const validator = topology.validators[0];
@@ -113,19 +119,10 @@ async function memberAccept(db: Db, fixture: Fixture) {
   });
 }
 
-async function coordinatorTeardown(db: Db, fixture: Fixture) {
-  const [effect] = await db
-    .select()
-    .from(taskEffects)
-    .where(
-      and(
-        eq(taskEffects.taskId, fixture.taskId),
-        eq(taskEffects.effectKind, "worktree_cleanup"),
-        eq(taskEffects.target, String(fixture.coordinator.id)),
-      ),
-    );
-  if (!effect) throw new Error("coordinator worktree_cleanup missing");
-  return effect;
+async function coordinatorRemoval(db: Db, fixture: Fixture) {
+  const row = await removalPending(db, fixture.runtimeId, fixture.coordinator.id);
+  if (!row) throw new Error("Missing coordinator removal");
+  return row;
 }
 
 async function dreamRows(db: Db, fixture: Fixture) {
@@ -213,8 +210,8 @@ describe("member accept before the coordinator review dream", () => {
         displayMetadata: {},
       });
       await memberAccept(db, fixture);
-      const teardown = await coordinatorTeardown(db, fixture);
-      expect(await holdTeardownForClosureReviewDream(db, teardown)).toBeNull();
+      const teardown = await coordinatorRemoval(db, fixture);
+      expect(await removalHeld(db, teardown)).toBe(false);
       expect(await dreamRows(db, fixture)).toHaveLength(0);
       const [goalie] = await db.select().from(agents).where(eq(agents.id, fixture.coordinator.id));
       expect(goalie?.lastDreamCompletedAt).toBeNull();
@@ -241,10 +238,8 @@ describe("member accept before the coordinator review dream", () => {
         .where(eq(validationRounds.id, round.roundId));
       expect(cancelled?.status).toBe("cancelled");
 
-      const teardown = await coordinatorTeardown(db, fixture);
-      await runEffectSweep(db, { effectIds: [teardown.id] });
-      const [held] = await db.select().from(taskEffects).where(eq(taskEffects.id, teardown.id));
-      expect(held).toMatchObject({ state: "pending", lastError: HOLD_MESSAGE });
+      const teardown = await coordinatorRemoval(db, fixture);
+      expect(await removalHeld(db, teardown)).toBe(true);
 
       expect(await reviewInputs(db, fixture.taskId)).toHaveLength(1);
       // The closed-task dream prompt passes both delivery fences.
@@ -257,29 +252,7 @@ describe("member accept before the coordinator review dream", () => {
       await coordinatorState(fixture, "idle");
       const [dreamed] = await db.select().from(agents).where(eq(agents.id, fixture.coordinator.id));
       expect(dreamed?.lastDreamCompletedAt).toBeInstanceOf(Date);
-      expect(await holdTeardownForClosureReviewDream(db, teardown)).toBeNull();
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
-
-  it("holds checkout removal for a live closure review dream, but not a full purge", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const fixture = await seedDreamReview(db);
-      await initiateCoordinatorDreaming(db, fixture.coordinator);
-      await memberAccept(db, fixture);
-      const agentId = fixture.coordinator.id;
-      const runtimeId = fixture.runtimeId;
-      await db.transaction((tx) =>
-        requestAgentDataRemoval(tx, [{ agentId, runtimeId, scope: "checkout" }]),
-      );
-      const row = await removalPending(db, runtimeId, agentId);
-      if (!row) throw new Error("Missing checkout removal");
-      expect(await removalHeld(db, row, row.createdAt)).toBe(true);
-      expect(await removalHeld(db, { ...row, scope: "agent" }, row.createdAt)).toBe(false);
-      const expired = new Date(row.createdAt.getTime() + CLOSURE_REVIEW_DREAM_HOLD_MS);
-      expect(await removalHeld(db, row, expired)).toBe(false);
+      expect(await removalHeld(db, teardown)).toBe(false);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -290,20 +263,14 @@ describe("member accept before the coordinator review dream", () => {
     try {
       const fixture = await seedDreamReview(db);
       await memberAccept(db, fixture);
-      const teardown = await coordinatorTeardown(db, fixture);
+      const teardown = await coordinatorRemoval(db, fixture);
 
-      // The deadline is read on the database clock.
-      await db
-        .update(taskEffects)
-        .set({
-          createdAt: sql`${taskEffects.createdAt} - make_interval(secs => ${CLOSURE_REVIEW_DREAM_HOLD_MS / 1000})`,
-        })
-        .where(eq(taskEffects.id, teardown.id));
-      expect(await holdTeardownForClosureReviewDream(db, teardown)).toBeNull();
+      const expired = new Date(teardown.createdAt.getTime() + CLOSURE_REVIEW_DREAM_HOLD_MS);
+      expect(await removalHeld(db, teardown, expired)).toBe(false);
       expect(await reviewInputs(db, fixture.taskId)).toHaveLength(0);
 
       await db.update(agents).set({ pid: null }).where(eq(agents.id, fixture.coordinator.id));
-      expect(await holdTeardownForClosureReviewDream(db, teardown)).toBeNull();
+      expect(await removalHeld(db, teardown)).toBe(false);
       expect(await reviewInputs(db, fixture.taskId)).toHaveLength(0);
     } finally {
       await destroyTestDatabase(pglite);
@@ -330,7 +297,7 @@ describe("member accept before the coordinator review dream", () => {
         phaseChangedAt: closed?.phaseChangedAt.toISOString(),
       });
 
-      await runEffectSweep(db, { effectIds: [(await coordinatorTeardown(db, fixture)).id] });
+      expect(await removalHeld(db, await coordinatorRemoval(db, fixture))).toBe(true);
       await drainCoordinator(db, fixture);
       const [sent] = await dreamRows(db, fixture);
       if (!sent?.deliveryAttemptId) throw new Error("kept dream prompt was not dispatched");
@@ -360,8 +327,8 @@ describe("member accept before the coordinator review dream", () => {
       vi.mocked(authorityForRuntime).mockImplementation((runtimeId) =>
         sessionAuthority(runtimeId, TEST_CONNECTION_ID, 0),
       );
-      const teardown = await coordinatorTeardown(db, fixture);
-      await holdTeardownForClosureReviewDream(db, teardown);
+      const teardown = await coordinatorRemoval(db, fixture);
+      expect(await removalHeld(db, teardown)).toBe(true);
 
       const rows = await db
         .select()
@@ -521,4 +488,270 @@ describe("member accept before the coordinator review dream", () => {
       await destroyTestDatabase(pglite);
     }
   });
+});
+
+describe("agent data removal events and holds", () => {
+  it.each([
+    { event: "task succeeds", trigger: "success", coordinator: "checkout", worker: "checkout" },
+    { event: "task is abandoned", trigger: "abandon", coordinator: "checkout", worker: "checkout" },
+    {
+      event: "task fails before work began",
+      trigger: "never_started",
+      coordinator: "checkout",
+      worker: "checkout",
+    },
+    {
+      event: "failed task is archived",
+      trigger: "archive",
+      coordinator: "checkout",
+      worker: "checkout",
+    },
+    { event: "conversation expires", trigger: "expire", coordinator: "agent", worker: "agent" },
+    { event: "task fails after work began", trigger: "fail", coordinator: null, worker: null },
+    {
+      event: "successful task keeps coordinator scratch",
+      trigger: "keep_scratch",
+      coordinator: null,
+      worker: "checkout",
+    },
+  ] as const)("event: $event", async ({ trigger, coordinator, worker: expectedWorker }) => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const fixture = await scaffoldTask(db, {
+        withWorker: true,
+        taskStatus: trigger === "archive" ? "failed" : "running",
+        coordinatorState: "idle",
+        workerState: "unknown",
+      });
+      const { runtimeId } = await createTestRuntime(db, { accountId: fixture.accountId });
+      const { worker } = fixture;
+      if (!worker) throw new Error("Missing worker");
+      const incarnation = crypto.randomUUID();
+      await db
+        .update(agents)
+        .set({ runtimeId, worktreePath: "" })
+        .where(eq(agents.taskId, fixture.taskId));
+      if (trigger === "fail" || trigger === "keep_scratch") {
+        await db
+          .update(agents)
+          .set({
+            turnIncarnationId: incarnation,
+            pid: 123,
+            worktreePath: "/checkout",
+            ...(trigger === "keep_scratch"
+              ? {
+                  executionRepo: {
+                    kind: "scratch",
+                    projectId: fixture.projectId,
+                    readOnly: false,
+                  } as const,
+                }
+              : {}),
+          })
+          .where(eq(agents.id, fixture.coordinator.id));
+      }
+
+      if (trigger === "archive") {
+        expect(
+          await archiveFailedTaskClosure(db, {
+            taskId: fixture.taskId,
+            projectId: fixture.projectId,
+            commandId: "archive",
+            ingress: "browser",
+            actionOwner: { ownerKind: "task", ownerId: null },
+          }),
+        ).toEqual({ outcome: "archived" });
+      } else if (trigger === "expire") {
+        const park = await prepareRetentionPark(db, fixture);
+        expect(await applyDormancyPark(db, park)).toMatchObject({ parked: true });
+        await armForTest(db, conversationRetentionColumns, fixture.taskId);
+        const claim = await claimRetention(db, conversationRetentionColumns, fixture.taskId);
+        expect(await runConversationRetention(db, claim, RETENTION_NOW)).toBeNull();
+      } else {
+        const common = {
+          commandId: "close",
+          ingress: "browser",
+          eagerDevNotification: false,
+        } as const;
+        const transition =
+          trigger === "never_started" || trigger === "fail"
+            ? ({
+                status: "failed",
+                cause: "runtime",
+                reclaimWorktreesOnFailure: trigger === "never_started",
+              } as const)
+            : trigger === "abandon"
+              ? ({ status: "cancelled", cause: "user" } as const)
+              : ({ status: "completed", cause: "user" } as const);
+        expect(
+          await claimTaskCloseTransition(db, fixture.taskId, { ...common, ...transition }),
+        ).not.toBeNull();
+      }
+
+      const rows = await db
+        .select()
+        .from(agentDataRemovals)
+        .where(eq(agentDataRemovals.runtimeId, runtimeId))
+        .orderBy(agentDataRemovals.agentId);
+      expect(rows.map(({ agentId, scope }) => [agentId, scope])).toEqual(
+        [
+          [fixture.coordinator.id, coordinator],
+          [worker.id, expectedWorker],
+        ].flatMap(([id, scope]) => (scope === null ? [] : [[id, scope]])),
+      );
+      const effects = await db
+        .select()
+        .from(taskEffects)
+        .where(eq(taskEffects.taskId, fixture.taskId));
+      expect(
+        effects.filter(
+          (effect) =>
+            effect.effectKind === "worktree_cleanup" || effect.effectKind === "agent_session_purge",
+        ),
+      ).toEqual([]);
+      const stops = effects.filter((effect) => effect.effectKind === "runtime_stop");
+      if (trigger === "fail" || trigger === "keep_scratch") {
+        expect(stops).toMatchObject([
+          { target: String(fixture.coordinator.id), spawnIncarnationId: incarnation },
+        ]);
+      } else {
+        expect(stops).toEqual([]);
+      }
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it.todo("event: repository change invalidates an agent");
+  it.todo("event: a fork fails permanently");
+  it.todo("event: task is deleted");
+  it.todo("event: project is deleted");
+  it.todo("event: account is deleted");
+
+  it("hold: closing review dream only holds checkout removal", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const fixture = await seedDreamReview(db);
+      await initiateCoordinatorDreaming(db, fixture.coordinator);
+      await memberAccept(db, fixture);
+      const agentId = fixture.coordinator.id;
+      const runtimeId = fixture.runtimeId;
+      const row = await removalPending(db, runtimeId, agentId);
+      if (!row) throw new Error("Missing checkout removal");
+      expect(await removalHeld(db, row, row.createdAt)).toBe(true);
+      expect(await removalHeld(db, { ...row, scope: "agent" }, row.createdAt)).toBe(false);
+      const expired = new Date(row.createdAt.getTime() + CLOSURE_REVIEW_DREAM_HOLD_MS);
+      expect(await removalHeld(db, row, expired)).toBe(false);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it.each(["recent waiting or running source fork", "sent push using the exact checkout"])(
+    "hold: %s",
+    async (hold) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const fixture = await scaffoldTask(db, { withWorker: true });
+        const { runtimeId } = await createTestRuntime(db, { accountId: fixture.accountId });
+        const agentId = fixture.coordinator.id;
+        const worker = fixture.worker;
+        if (!worker) throw new Error("Missing fork target");
+        const incarnation = crypto.randomUUID();
+        const path = "/exact-checkout";
+        await db
+          .update(agents)
+          .set({ runtimeId, turnIncarnationId: incarnation, worktreePath: path })
+          .where(eq(agents.id, agentId));
+        await db.transaction((tx) =>
+          requestAgentDataRemoval(tx, [{ agentId, runtimeId, scope: "agent" }]),
+        );
+        const row = await removalPending(db, runtimeId, agentId);
+        if (!row) throw new Error("Missing removal");
+        const createdAt = row.createdAt;
+        const at = (delta: number) => new Date(createdAt.getTime() + delta);
+        if (hold === "recent waiting or running source fork") {
+          const attemptId = crypto.randomUUID();
+          await db.insert(forkSpawnAttempts).values({
+            attemptId,
+            rootAttemptId: attemptId,
+            demandOrderId: attemptId,
+            taskId: fixture.taskId,
+            agentId: worker.id,
+            runtimeId,
+            generation: 0,
+            incarnation: crypto.randomUUID(),
+            runtimeCommandId: crypto.randomUUID(),
+            sourceAgentId: agentId,
+            sourceSessionId: "source",
+            state: "waiting_slot",
+            createdAt,
+            repoExpiries: [],
+          });
+          const quarterHour = 15 * 60_000;
+          for (const state of ["waiting_slot", "dispatching", "reissue_pending"] as const) {
+            await db
+              .update(forkSpawnAttempts)
+              .set({ state })
+              .where(eq(forkSpawnAttempts.attemptId, attemptId));
+            expect(await removalHeld(db, row, at(quarterHour - 1))).toBe(true);
+            expect(await removalHeld(db, row, at(quarterHour))).toBe(false);
+          }
+          await db
+            .update(forkSpawnAttempts)
+            .set({ state: "captured" })
+            .where(eq(forkSpawnAttempts.attemptId, attemptId));
+          expect(await removalHeld(db, row, at(1))).toBe(false);
+          return;
+        }
+        const pushId = ulid();
+        await db.insert(gitPushRequests).values({
+          id: pushId,
+          taskId: fixture.taskId,
+          projectId: fixture.projectId,
+          runtimeId,
+          coordinatorAgentId: agentId,
+          repoUrl: "https://github.com/example/repo",
+          gitProvider: "github",
+          defaultBranch: "main",
+          branch: "work",
+          origin: "manual",
+          timeoutSeconds: 30,
+          deadlineAt: at(30_000),
+          createdAt,
+        });
+        await db.execute(
+          sql`UPDATE git_push_requests SET credential_fence = ${JSON.stringify({
+            checkout: {
+              worktreePath: path,
+              expectedExecutionGeneration: 0,
+              expectedSpawnIncarnationId: incarnation,
+            },
+          })}::jsonb WHERE id = ${pushId}`,
+        );
+        expect(await removalHeld(db, row, at(1))).toBe(false);
+        await db
+          .update(gitPushRequests)
+          .set({ sendAttempts: 1 })
+          .where(eq(gitPushRequests.id, pushId));
+        expect(await removalHeld(db, row, at(29_999))).toBe(true);
+        expect(await removalHeld(db, row, at(30_000))).toBe(false);
+        await db
+          .update(agents)
+          .set({ worktreePath: "/another-checkout" })
+          .where(eq(agents.id, agentId));
+        expect(await removalHeld(db, row, at(100))).toBe(false);
+        await db.update(agents).set({ worktreePath: path }).where(eq(agents.id, agentId));
+        await db
+          .update(accounts)
+          .set({ deletionStartedAt: at(100) })
+          .where(eq(accounts.id, fixture.accountId));
+        expect(await removalHeld(db, row, at(100))).toBe(false);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it.todo("hold: a session export has started on the runtime");
 });

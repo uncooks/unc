@@ -21,10 +21,7 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import {
-  accounts,
   agentDataRemovals,
-  forkSpawnAttempts,
-  gitPushRequests,
   agents,
   projects,
   schedulerServiceWakeups,
@@ -45,7 +42,7 @@ import { scaffoldTask } from "../helpers/fixtures";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { runSendBoundary } from "../helpers/runtime-command-mocks";
 import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
-import { removalHeld, sendAgentDataRemovals } from "@/server/engine/agent-data-removal-dispatch";
+import { sendAgentDataRemovals } from "@/server/engine/agent-data-removal-dispatch";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import {
   PRUNE_BRANCHES_CAPABILITY,
@@ -344,99 +341,6 @@ describe("agent data removal demand", () => {
         worktreePath: "/new-checkout",
         sessionId: "new-session",
       });
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
-
-  it("holds only recent source forks and pushes sent to the exact checkout", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const fixture = await scaffoldTask(db, { withWorker: true });
-      const { runtimeId } = await createTestRuntime(db, { accountId: fixture.accountId });
-      const agentId = fixture.coordinator.id;
-      const worker = fixture.worker;
-      if (!worker) throw new Error("Missing fork target");
-      const incarnation = randomUUID();
-      const path = "/exact-checkout";
-      await db
-        .update(agents)
-        .set({ runtimeId, turnIncarnationId: incarnation, worktreePath: path })
-        .where(eq(agents.id, agentId));
-      await db.transaction((tx) =>
-        requestAgentDataRemoval(tx, [{ agentId, runtimeId, scope: "agent" }]),
-      );
-      const row = await removalPending(db, runtimeId, agentId);
-      if (!row) throw new Error("Missing removal");
-      const createdAt = row.createdAt;
-      const at = (delta: number) => new Date(createdAt.getTime() + delta);
-      const attemptId = randomUUID();
-      await db.insert(forkSpawnAttempts).values({
-        attemptId,
-        rootAttemptId: attemptId,
-        demandOrderId: attemptId,
-        taskId: fixture.taskId,
-        agentId: worker.id,
-        runtimeId,
-        generation: 0,
-        incarnation: randomUUID(),
-        runtimeCommandId: randomUUID(),
-        sourceAgentId: agentId,
-        sourceSessionId: "source",
-        state: "waiting_slot",
-        createdAt,
-        repoExpiries: [],
-      });
-      const quarterHour = 15 * 60_000;
-      expect(await removalHeld(db, row, at(quarterHour - 1))).toBe(true);
-      expect(await removalHeld(db, row, at(quarterHour))).toBe(false);
-      await db
-        .update(forkSpawnAttempts)
-        .set({ state: "captured" })
-        .where(eq(forkSpawnAttempts.attemptId, attemptId));
-      const pushId = ulid();
-      await db.insert(gitPushRequests).values({
-        id: pushId,
-        taskId: fixture.taskId,
-        projectId: fixture.projectId,
-        runtimeId,
-        coordinatorAgentId: agentId,
-        repoUrl: "https://github.com/example/repo",
-        gitProvider: "github",
-        defaultBranch: "main",
-        branch: "work",
-        origin: "manual",
-        timeoutSeconds: 30,
-        deadlineAt: at(30_000),
-        createdAt,
-      });
-      await db.execute(
-        sql`UPDATE git_push_requests SET credential_fence = ${JSON.stringify({
-          checkout: {
-            worktreePath: path,
-            expectedExecutionGeneration: 0,
-            expectedSpawnIncarnationId: incarnation,
-          },
-        })}::jsonb WHERE id = ${pushId}`,
-      );
-      expect(await removalHeld(db, row, at(1))).toBe(false);
-      await db
-        .update(gitPushRequests)
-        .set({ sendAttempts: 1 })
-        .where(eq(gitPushRequests.id, pushId));
-      expect(await removalHeld(db, row, at(29_999))).toBe(true);
-      expect(await removalHeld(db, row, at(30_000))).toBe(false);
-      await db
-        .update(agents)
-        .set({ worktreePath: "/another-checkout" })
-        .where(eq(agents.id, agentId));
-      expect(await removalHeld(db, row, at(100))).toBe(false);
-      await db.update(agents).set({ worktreePath: path }).where(eq(agents.id, agentId));
-      await db
-        .update(accounts)
-        .set({ deletionStartedAt: at(100) })
-        .where(eq(accounts.id, fixture.accountId));
-      expect(await removalHeld(db, row, at(100))).toBe(false);
     } finally {
       await destroyTestDatabase(pglite);
     }

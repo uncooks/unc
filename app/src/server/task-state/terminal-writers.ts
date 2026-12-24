@@ -1,10 +1,5 @@
 import { carryMail } from "@/server/integrations/routing/owed-input";
-import { executionGitRepository } from "@/server/git/verified-repository-owner";
-import {
-  EXECUTION_REPO_INVALIDATED,
-  readInvalidatedSessionOwner,
-} from "@/server/engine/agent-execution-repo";
-import { purgeRepository, type SessionPurgeOwner } from "@/server/engine/session-purge-owner";
+import { requestTerminalAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
 import { isDeepStrictEqual } from "node:util";
 import {
   runtimeProcessingFailurePayloadSchema,
@@ -40,7 +35,7 @@ import {
   withNotificationPublicationTransaction,
   withTerminalLeaseNotificationTransaction,
 } from "@/server/notifications/notifications";
-import { and, eq, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
+import { and, eq, isNotNull, or, sql } from "drizzle-orm";
 import type { CommandIngress, TerminalCommandEvidence } from "@/lib/task-state/commands";
 /* oxlint-disable unc/no-owner-write-outside-task-boundary */
 import type { TaskClosure } from "@/lib/task-state/axes";
@@ -126,12 +121,6 @@ import { requestCanvasSyncForTasks } from "@/server/integrations/slack/canvas-sy
 type LivePhase = Exclude<TaskState["phase"], "closed">;
 type ProposedPatch = Partial<TaskState>;
 
-export class TerminalCleanupOwnerUnrecoverableError extends Error {
-  constructor(readonly code: "source_runtime_deleted") {
-    super(code);
-    this.name = "TerminalCleanupOwnerUnrecoverableError";
-  }
-}
 export interface TaskLifecycleCommandResult {
   id: string;
   taskId: string;
@@ -875,16 +864,7 @@ async function runGuardedTerminalCommandInTransaction(
   // Resolve the frozen source projection in the same transaction as closure.
   // Task closure is distinct from a recipient answer or a replacement question.
 
-  // The task/state lock excludes lifecycle writers. Capture cleanup owners
-  // (including mid-spawn rows) and retry-only owners in one ordered agent lock.
-  const needsCleanup = sql<boolean>`(${or(
-    isNotNull(agents.runtimeId),
-    ne(agents.worktreePath, ""),
-    ...(input.cleanup?.purgeSessions
-      ? [isNotNull(agents.sessionId), isNotNull(agents.turnIncarnationId)]
-      : []),
-    sql`(${agents.pid} IS NOT NULL OR ${agents.state} NOT IN ('unknown', 'errored'))`,
-  )})`;
+  // A close fences every owner, including a start that has not recorded a checkout.
   const hasRetryMarker = sql<boolean>`(${or(
     isNotNull(agents.retryNotBefore),
     isNotNull(agents.retryReason),
@@ -897,19 +877,18 @@ async function runGuardedTerminalCommandInTransaction(
       worktreePath: agents.worktreePath,
       runtimeId: agents.runtimeId,
       executionGeneration: agents.executionGeneration,
-      spawnIncarnationId: agents.turnIncarnationId,
+      turnIncarnationId: agents.turnIncarnationId,
+      runtimeSpawnTerminalIncarnationId: agents.runtimeSpawnTerminalIncarnationId,
       wireName: agents.wireName,
       executionRepo: agents.executionRepo,
-      sessionId: agents.sessionId,
       errorType: agents.errorType,
-      needsCleanup,
+      lastErrorProviderCode: agents.lastErrorProviderCode,
       hasRetryMarker,
     })
     .from(agents)
-    .where(and(eq(agents.taskId, input.taskId), or(needsCleanup, hasRetryMarker)))
+    .where(eq(agents.taskId, input.taskId))
     .orderBy(agents.id)
     .for("update");
-  const cleanupOwners = terminalOwners.filter((agent) => agent.needsCleanup);
   const clearRetryMarkers =
     terminalOwners.some((agent) => agent.hasRetryMarker) ||
     ownerMutations.some(
@@ -918,12 +897,22 @@ async function runGuardedTerminalCommandInTransaction(
         (mutation.changes.retryNotBefore != null || mutation.changes.retryReason != null),
     );
 
+  const failedClosure = input.proposal.closure.outcome === "error";
+  const reclaimFailedWorktrees =
+    failedClosure &&
+    (input.cleanup?.reclaimWorktreesOnFailure === true ||
+      (archivesReleasedFailure && replacementRelease !== null));
+  const removalScope = input.cleanup?.purgeSessions
+    ? "agent"
+    : !failedClosure || reclaimFailedWorktrees
+      ? "checkout"
+      : null;
   const retainSuccessfulScratch =
     input.proposal.closure.outcome === "success" &&
-    !input.cleanup?.purgeSessions &&
+    removalScope === "checkout" &&
     !input.cleanup?.deleteAllUploads;
   const retainedScratchOwnerIds = new Set(
-    cleanupOwners.flatMap((agent) =>
+    terminalOwners.flatMap((agent) =>
       retainSuccessfulScratch &&
       agent.wireName === "coordinator" &&
       agent.executionRepo?.kind === "scratch" &&
@@ -934,34 +923,14 @@ async function runGuardedTerminalCommandInTransaction(
     ),
   );
 
-  /*
-   * A failed close touches NOTHING an agent left behind.
-   *
-   * It arms no `worktree_cleanup` at all. The project cleanup command inside
-   * the surviving tree and the agent row stay untouched. The user resumes a
-   * failure by restarting the agent or sending it a message, and everything it
-   * left has to still be there when they do.
-   *
-   * Live agents still have to stop, since a closed task must not keep a process
-   * running, so they get `runtime_stop`, which sends `StopAgent` with
-   * `keep_worktree: true` and touches no directory, upload or session.
-   */
-  const failedClosure = input.proposal.closure.outcome === "error";
-  const reclaimFailedWorktrees = failedClosure && input.cleanup?.reclaimWorktreesOnFailure === true;
-  if (
-    reclaimFailedWorktrees &&
-    (task.runtimeId === null || cleanupOwners.some((owner) => owner.runtimeId === null))
-  ) {
-    throw new TerminalCleanupOwnerUnrecoverableError("source_runtime_deleted");
-  }
+  const removalOwners =
+    removalScope === null
+      ? []
+      : terminalOwners.filter((owner) => !retainedScratchOwnerIds.has(owner.id));
+  const removalOwnerIds = new Set(removalOwners.map((owner) => owner.id));
 
-  /*
-   * A retained scratch coordinator keeps its workspace and is stopped instead
-   * of cleaned. There is at most one per task, so it never rides the deferred
-   * tail below: it is always armed in the closing transaction, which is also
-   * what lets the continuation read it as covered.
-   */
-  const retentionStopIntents: TaskEffectIntent[] = cleanupOwners.flatMap(
+  // A retained scratch coordinator keeps its workspace but stops running.
+  const retentionStopIntents: TaskEffectIntent[] = terminalOwners.flatMap(
     (agent): TaskEffectIntent[] => {
       if (!retainedScratchOwnerIds.has(agent.id)) return [];
       if (agent.runtimeId === null) throw new Error("retained scratch owner lost its runtime");
@@ -977,54 +946,20 @@ async function runGuardedTerminalCommandInTransaction(
             runtimeId: agent.runtimeId,
             agentId: String(agent.id),
             executionGeneration: agent.executionGeneration,
-            ...(agent.spawnIncarnationId === null
+            ...(agent.turnIncarnationId === null
               ? {}
-              : { spawnIncarnationId: agent.spawnIncarnationId }),
+              : { spawnIncarnationId: agent.turnIncarnationId }),
           },
         },
       ];
     },
   );
 
-  const cleanupIntents: TaskEffectIntent[] =
-    failedClosure && !reclaimFailedWorktrees
-      ? []
-      : cleanupOwners.flatMap((agent): TaskEffectIntent[] => {
-          const repository = executionGitRepository(agent.executionRepo);
-          return retainedScratchOwnerIds.has(agent.id)
-            ? []
-            : [
-                {
-                  kind: "worktree_cleanup",
-                  target: String(agent.id),
-                  payload: {
-                    worktreePath: agent.worktreePath,
-                    runtimeId: agent.runtimeId,
-                    executionGeneration: agent.executionGeneration,
-                    spawnIncarnationId: agent.spawnIncarnationId,
-                    ...(repository === null ? {} : { repository }),
-                  },
-                },
-              ];
-        });
-
-  /*
-   * The liveness predicate is the one `cleanupTaskWorktreeEffect` stops on, so
-   * an in-flight spawn (state past `unknown`, no pid yet) is stopped like any
-   * other live owner.
-   *
-   * A live row with no spawn incarnation gets nothing: `runtime_stop` requires
-   * an exact incarnation by kernel rule, and the generation-only legacy stop
-   * lives in the cleanup path this branch replaces. No spawn produces such a
-   * row, since `first-start.ts` stamps `turnIncarnationId` in the transition
-   * that arms the spawn, so only a process started before incarnations existed
-   * and still running can land here. Accepted; the orphaned sibling problem in
-   * general is its own work.
-   */
+  // Failed tasks that keep their files stop only exact live processes.
   const failureStopIntents: TaskEffectIntent[] =
-    failedClosure && !reclaimFailedWorktrees
-      ? cleanupOwners.flatMap((agent): TaskEffectIntent[] => {
-          const { runtimeId, spawnIncarnationId } = agent;
+    removalScope === null
+      ? terminalOwners.flatMap((agent): TaskEffectIntent[] => {
+          const { runtimeId, turnIncarnationId: spawnIncarnationId } = agent;
           if (runtimeId === null || spawnIncarnationId === null) return [];
           if (agent.state === "unknown" && agent.pid === null) return [];
           return [
@@ -1044,14 +979,14 @@ async function runGuardedTerminalCommandInTransaction(
       : [];
 
   const exactStops =
-    failedClosure && !reclaimFailedWorktrees
+    removalScope === null
       ? (input.additionalExactStops ?? []).filter((reported) =>
-          cleanupOwners.some(
+          terminalOwners.some(
             (owner) =>
               owner.id === reported.agentId &&
               owner.runtimeId === reported.runtimeId &&
               owner.executionGeneration === reported.executionGeneration &&
-              owner.spawnIncarnationId === reported.spawnIncarnationId,
+              owner.turnIncarnationId === reported.spawnIncarnationId,
           ),
         )
       : [];
@@ -1094,67 +1029,33 @@ async function runGuardedTerminalCommandInTransaction(
   let effects: readonly TaskEffectIntent[] = [
     ...goalCascadeEffects,
     ...staticEffects,
-    ...validationCancellation.effects,
+    ...validationCancellation.effects.filter(
+      (effect) => !removalOwnerIds.has(Number(effect.target)),
+    ),
     ...retentionStopIntents,
   ];
-  if (input.cleanup?.purgeSessions || input.cleanup?.deleteAllUploads) {
-    const sessionOwners: SessionPurgeOwner[] = [];
-    if (input.cleanup.purgeSessions) {
-      for (const agent of cleanupOwners) {
-        if (
-          agent.runtimeId === null &&
-          agent.worktreePath === "" &&
-          agent.sessionId === null &&
-          agent.spawnIncarnationId === null
-        )
-          continue;
-        const address = {
-          agentId: agent.id,
-          runtimeId: agent.runtimeId,
-          worktreePath: agent.worktreePath,
-          ...purgeRepository(agent.executionRepo),
-        };
-        if (agent.errorType === EXECUTION_REPO_INVALIDATED) {
-          const invalidated = await readInvalidatedSessionOwner(tx, {
-            ...agent,
-            taskId: task.id,
-            turnIncarnationId: agent.spawnIncarnationId,
-          });
-          sessionOwners.push(invalidated?.owner ?? address);
-        } else {
-          sessionOwners.push({
-            ...address,
-            executionGeneration: agent.executionGeneration,
-            spawnIncarnationId: agent.spawnIncarnationId,
-          });
-        }
-      }
-    }
+  if (input.cleanup?.deleteAllUploads) {
     effects = [
       ...effects,
       {
         kind: "task_data_purge",
         target: input.taskId,
-        payload: {
-          ...(input.cleanup.deleteAllUploads ? { deleteAllUploads: true } : {}),
-          sessionOwners,
-        },
+        payload: { deleteAllUploads: true, sessionOwners: [] },
       },
     ];
   }
 
   if (
-    retainedScratchOwnerIds.size === 0 &&
-    !reclaimFailedWorktrees &&
+    removalScope === null &&
     (input.ingress === "runtime_signal" || input.ingress === "effect_callback")
   ) {
-    const coordinator = cleanupOwners.find(
+    const coordinator = terminalOwners.find(
       (agent) =>
         agent.wireName === "coordinator" &&
         agent.runtimeId !== null &&
-        agent.spawnIncarnationId !== null,
+        agent.turnIncarnationId !== null,
     );
-    if (coordinator?.runtimeId && coordinator.spawnIncarnationId) {
+    if (coordinator?.runtimeId && coordinator.turnIncarnationId) {
       effects = [
         ...effects,
         {
@@ -1165,7 +1066,7 @@ async function runGuardedTerminalCommandInTransaction(
             runtimeId: coordinator.runtimeId,
             agentId: String(coordinator.id),
             executionGeneration: coordinator.executionGeneration,
-            spawnIncarnationId: coordinator.spawnIncarnationId,
+            spawnIncarnationId: coordinator.turnIncarnationId,
           },
         },
       ];
@@ -1181,27 +1082,8 @@ async function runGuardedTerminalCommandInTransaction(
     });
   effects = withoutDuplicates(effects);
 
-  /*
-   * One intent per agent row, and agent rows are append-only: nothing deletes
-   * one, and a stopped or retired worker keeps its runtime and worktree path,
-   * so it stays an owner forever. A task that has run a few hundred workers
-   * therefore proposes a few hundred intents, and the proposal grammar refuses
-   * more than MAX_EFFECT_INTENTS — which made every close of such a task throw
-   * with no way through.
-   *
-   * Both closure shapes fan out per owner, so both are budgeted here: the
-   * cleanup that reclaims the tree, and the stop that ends the process on a
-   * failed close. The close arms what fits and hands the rest to a durable
-   * continuation: one `db_repair` whose handler arms the next chunk per attempt
-   * until every owner has its own intent. Per-agent targets, payload fences and
-   * independent retry are unchanged; the only thing that moves is WHEN the tail
-   * is armed.
-   */
-  const ownerIntents = withoutDuplicates(
-    failedClosure && !reclaimFailedWorktrees
-      ? [...exactStopIntents, ...failureStopIntents]
-      : cleanupIntents,
-  );
+  // Only process stops need a continuation when they outgrow one proposal.
+  const ownerIntents = withoutDuplicates([...exactStopIntents, ...failureStopIntents]);
   const ownerBudget = MAX_EFFECT_INTENTS - effects.length;
   const needsBackfill = ownerIntents.length > ownerBudget;
   const immediateOwners = needsBackfill
@@ -1369,6 +1251,9 @@ async function runGuardedTerminalCommandInTransaction(
         });
       const dispatchRuntimeIds = await taskDispatchRuntimeIds(ownerTx, task.id);
       await applyTaskOwnerMutations(ownerTx, task, ownerMutations);
+      if (removalScope !== null) {
+        await requestTerminalAgentDataRemoval(ownerTx, task.id, removalScope, removalOwners);
+      }
       // A successful or cancelled close drops the task's input queue, so an
       // input whose delivery is still unknown is owed to nobody. A failed close
       // keeps both for the retry reopen.
@@ -1396,7 +1281,14 @@ async function runGuardedTerminalCommandInTransaction(
         );
       await resolveTaskPlanNotifications(ownerTx, task.id);
       if (lockedResultCancellation) {
-        await applyLockedValidationCancellation(ownerTx, lockedResultCancellation, event.createdAt);
+        await applyLockedValidationCancellation(
+          ownerTx,
+          lockedResultCancellation,
+          event.createdAt,
+          {
+            removalOwners: removalOwnerIds,
+          },
+        );
       }
       for (const notificationId of validationCancellation.pendingInputNotificationIds) {
         await deleteExactUndeliveredValidationInput(ownerTx, {
@@ -1405,25 +1297,6 @@ async function runGuardedTerminalCommandInTransaction(
         });
       }
       if (replacementRelease) await replacementRelease.clearCarry(ownerTx, event.createdAt);
-      if (input.cleanup?.purgeSessions && cleanupOwners.length > 0) {
-        await ownerTx
-          .update(agents)
-          .set({
-            sessionId: null,
-            sessionProvisional: false,
-            promptSnapshot: null,
-            promptSnapshotFingerprint: null,
-          })
-          .where(
-            and(
-              eq(agents.taskId, task.id),
-              inArray(
-                agents.id,
-                cleanupOwners.map((owner) => owner.id),
-              ),
-            ),
-          );
-      }
       await settleTaskPauseOwnersForTerminalInTransaction(ownerTx, task.id);
       const parsedState: TaskState = taskStateSchema.parse({
         ...state,

@@ -27,7 +27,7 @@ import { settleRuntimeStopsFromRemoval } from "@/server/task-state/effects/settl
 import { confirmValidatorRecycleStop } from "@/server/task-state/effects/validator-recycle-confirmation";
 import { requestRuntimeSlotWake } from "@/server/task-state/runtime-slot-wake";
 import type { Tx } from "@/server/task-state/tx";
-import { AGENT_DATA_REMOVAL_FAILURE_CODE } from "./agent-data-removal";
+import { AGENT_DATA_REMOVAL_FAILURE_CODE, requestAgentDataRemoval } from "./agent-data-removal";
 import { requestPendingInputDrain } from "./delivery";
 import { armValidatorRestartLoss } from "./manual-agent-replacement";
 import {
@@ -66,6 +66,68 @@ export function agentDataResetValues(
       promptSnapshotFingerprint: null,
     }),
   };
+}
+
+type EndedOwner = Pick<
+  Agent,
+  | "state"
+  | "errorType"
+  | "lastErrorProviderCode"
+  | "turnIncarnationId"
+  | "runtimeSpawnTerminalIncarnationId"
+>;
+
+function removalFailureReset(owner: EndedOwner) {
+  return owner.errorType === "spawn_failed" &&
+    owner.lastErrorProviderCode === AGENT_DATA_REMOVAL_FAILURE_CODE
+    ? { errorType: null, lastErrorProviderCode: null, lastErrorMessage: null }
+    : undefined;
+}
+
+function removedRunValues(owner: EndedOwner) {
+  const state = owner.state === "errored" && !removalFailureReset(owner) ? "errored" : "unknown";
+  return {
+    state,
+    turnIncarnationId: null,
+    ...endedSpawnReservationValues(
+      owner.turnIncarnationId ?? owner.runtimeSpawnTerminalIncarnationId,
+    ),
+    processUnconfirmedAt: null,
+    processUnconfirmedIncarnationId: null,
+    dreamingRequestedAt: null,
+    dreamingQueuedAt: null,
+    ...stoppedAtFor(state),
+    ...runningTimeFor(state),
+  } as const;
+}
+
+/** All owners must already be locked, after the task row. A missing runtime cannot acknowledge cleanup. */
+export async function requestTerminalAgentDataRemoval(
+  tx: Tx,
+  taskId: string,
+  scope: Removal["scope"],
+  owners: readonly (EndedOwner & Pick<Agent, "id" | "runtimeId" | "executionRepo">)[],
+) {
+  const requests = [];
+  let resetOwner = false;
+  for (const owner of owners) {
+    if (owner.runtimeId !== null) {
+      requests.push({ agentId: owner.id, runtimeId: owner.runtimeId, scope });
+      continue;
+    }
+    resetOwner = true;
+    // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Caller retains the task and agent owner locks.
+    await tx
+      .update(agents)
+      .set({
+        ...agentDataResetValues(scope, owner.executionRepo),
+        ...removalFailureReset(owner),
+        ...removedRunValues(owner),
+      })
+      .where(and(eq(agents.taskId, taskId), eq(agents.id, owner.id)));
+  }
+  await requestAgentDataRemoval(tx, requests);
+  if (resetOwner) await declareTaskEntitySources(tx, taskId, ["agents"]);
 }
 
 /** Recheck only unsent owners of this agent; preserve independent retry gates. */
@@ -243,34 +305,15 @@ export async function settleAgentDataRemoval(
       if (!removed || !state || agent?.runtimeId !== row.runtimeId)
         return { value: null, sources: [] };
       const { unsent, startDemand } = await settleRemovedProcess(ownerTx, row, agent, state);
-      const clearRemovalFailure =
-        agent.errorType === "spawn_failed" &&
-        agent.lastErrorProviderCode === AGENT_DATA_REMOVAL_FAILURE_CODE;
-      const stateAfterRemoval =
-        agent.state === "errored" && !clearRemovalFailure ? "errored" : "unknown";
       await ownerTx
         .update(agents)
         .set({
           ...agentDataResetValues(row.scope, agent.executionRepo),
-          ...(clearRemovalFailure && {
-            errorType: null,
-            lastErrorProviderCode: null,
-            lastErrorMessage: null,
-          }),
+          ...removalFailureReset(agent),
           ...(unsent
             ? {}
             : {
-                state: stateAfterRemoval,
-                turnIncarnationId: null,
-                ...endedSpawnReservationValues(
-                  agent.turnIncarnationId ?? agent.runtimeSpawnTerminalIncarnationId,
-                ),
-                processUnconfirmedAt: null,
-                processUnconfirmedIncarnationId: null,
-                dreamingRequestedAt: null,
-                dreamingQueuedAt: null,
-                ...stoppedAtFor(stateAfterRemoval),
-                ...runningTimeFor(stateAfterRemoval),
+                ...removedRunValues(agent),
                 ...(row.scope === "checkout" && result.session
                   ? sessionStartedValues(agent, result.session)
                   : {}),

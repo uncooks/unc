@@ -5,7 +5,7 @@
  * give the composite-state conversion one import boundary while retaining each
  * implementation and its side-effect chain in its owning module.
  */
-export { cascadeGoalTerminalForTask, finalizeCancel } from "@/server/engine/goal-terminal-cascade";
+export { cascadeGoalTerminalForTask } from "@/server/engine/goal-terminal-cascade";
 export {
   mcpCreateGoalChild,
   mcpUpdateChild,

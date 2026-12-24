@@ -1,3 +1,9 @@
+import { sendAgentDataRemovals } from "@/server/engine/agent-data-removal-dispatch";
+import { removalPending } from "@/server/engine/agent-data-removal";
+import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
+import { claimDueWakeups } from "@/server/scheduler/wakeups";
+import { sessionAuthority } from "@/server/runtime/session-authority";
+import { runGuardedReopenCommand } from "@/server/task-state/terminal-writers";
 import { fixtureCodePin } from "../helpers/fixtures";
 import { pinConvertedTask } from "../helpers/converted-task";
 import { must } from "../helpers/assert";
@@ -3166,8 +3172,8 @@ describe("drainRetentionJobs — resting conversations", () => {
     ).toEqual([]);
   });
 
-  it("reaps a conversation parked past the default window: completed + full runtime reclaim", async () => {
-    const s = await scaffoldTask(db, { taskStatus: "running" });
+  it("reaps an expired conversation, then removes the never-restarted worker after reopen", async () => {
+    const s = await scaffoldTask(db, { taskStatus: "running", withWorker: true });
     const citedUploadId = await seedTaskUpload(db, s);
     const ordinaryUploadId = await seedTaskUpload(db, s);
     await citeUploadInHistoricalRevision(db, s, citedUploadId);
@@ -3184,10 +3190,6 @@ describe("drainRetentionJobs — resting conversations", () => {
     await seedSlackTaskChannel(db, s, { channel: "C1", ts: "1.0" });
 
     const summary = await drainRetentionJobs(db);
-    await runEffectSweep(db, {
-      lane: "runtime",
-      kinds: ["agent_session_purge", "worktree_cleanup"],
-    });
 
     expect(summary.conversationsReaped).toBe(1);
     expect(await db.select().from(uploads).where(eq(uploads.id, ordinaryUploadId))).toEqual([]);
@@ -3199,14 +3201,70 @@ describe("drainRetentionJobs — resting conversations", () => {
     expect(await readTaskStatus(db, after?.id)).toBe("completed");
     expect(await readTaskFinishedAt(db, after?.id)).not.toBeNull();
 
-    // Runtime data reclaimed: transcripts purged, upload dirs cleaned, and the
-    // agents' worktree refs blanked by cleanupTaskWorktrees.
-    expectExactSessionPurges(s.taskId, execution, "scratch");
-    const agentRows = await db.select().from(agents).where(eq(agents.taskId, s.taskId));
-    expect(agentRows.every((a) => a.worktreePath === "")).toBe(true);
-    // The resume key goes with the purged transcript — a later wake must start a
-    // fresh CLI conversation rather than `--resume` a session that no longer exists.
-    expect(agentRows.every((a) => a.sessionId === null)).toBe(true);
+    const workerId = must(s.worker, "worker for expired task").id;
+    const runtimeId = execution.runtimeId;
+    const workerRemoval = await removalPending(db, runtimeId, workerId);
+    expect(workerRemoval).toMatchObject({ scope: "agent" });
+    const [closed] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
+    const [coordinator] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+    if (!closed?.lastLifecycleEventId || !coordinator) throw new Error("Missing closure owner");
+    await runGuardedReopenCommand(db, {
+      taskId: s.taskId,
+      terminalEventId: closed.lastLifecycleEventId,
+      commandId: "reopen-before-agent-removal",
+      ingress: "browser",
+      actionOwner: { ownerKind: "task", ownerId: null },
+      proposal: { type: "success_followup", toPhase: "execute" },
+      followupOwner: {
+        agentId: coordinator.id,
+        executionGeneration: coordinator.executionGeneration,
+        branchName: coordinator.branchName,
+      },
+    });
+    expect(await readTaskStatus(db, s.taskId)).toBe("running");
+    expect(await removalPending(db, runtimeId, workerId)).toEqual(workerRemoval);
+
+    const now = new Date();
+    const session = await connectTestRuntime(db, runtimeId, { now });
+    const [lease] = await claimDueWakeups(db, {
+      lane: "service",
+      now,
+      limit: 1,
+      localSessions: [session],
+    });
+    if (!lease) throw new Error("Missing removal wake");
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      const ack = await acceptRuntimeCommand(...args);
+      return args[1].type === "RemoveAgent" ? { ...ack, result: { done: true } } : ack;
+    });
+    await sendAgentDataRemovals(
+      {
+        db,
+        runtimeId,
+        leaseToken: lease.leaseToken,
+        leaseNow: () => now,
+        authority: sessionAuthority(runtimeId, session.connectionId, session.activeConnectionSeq),
+      },
+      (row, result) => settleAgentDataRemoval(db, row, result),
+    );
+    expect(await removalPending(db, runtimeId, workerId)).toBeUndefined();
+    expect(
+      vi
+        .mocked(sendRuntimeCommand)
+        .mock.calls.filter(([, command]) => command.type === "RemoveAgent")
+        .map(([, command]) => command),
+    ).toEqual(
+      expect.arrayContaining([
+        { type: "RemoveAgent", agentId: workerId },
+        { type: "RemoveAgent", agentId: coordinator.id },
+      ]),
+    );
+    expect((await db.select().from(agents).where(eq(agents.id, workerId)))[0]).toMatchObject({
+      state: "unknown",
+      pid: null,
+      worktreePath: "",
+      sessionId: null,
+    });
 
     // The reap is a status transition, not a deletion: the row survives this run
     // and becomes eligible for the archived hard-delete pass only after it has
