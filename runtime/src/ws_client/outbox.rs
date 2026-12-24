@@ -6551,6 +6551,12 @@ mod tests {
         outbox.write_exited_agent(&exit).unwrap();
         let store = store_for(outbox);
         let marker = candidate_with_marker(&store, "43").await;
+        let marker_path = codex_dir(&codex).join(codex_marker_name(
+            &marker.agent_id,
+            marker.execution_generation,
+            &marker.session_id,
+        ));
+        let saved_marker = fs::read(&marker_path).unwrap();
         let marker_pending = store.pending().await.unwrap().unwrap();
         store
             .acknowledge(&marker_pending, marker_pending.signal_id)
@@ -6588,6 +6594,9 @@ mod tests {
             .await
             .unwrap();
         drop(store);
+        // Keep only an unfinished marker for this conversation, without its
+        // candidate or a queued SessionResumable to supply the same fact.
+        fs::write(marker_path, saved_marker).unwrap();
 
         let outbox = DurableSignalOutbox::open_with_recovery_gate(
             work.path(),
@@ -6597,8 +6606,10 @@ mod tests {
             None,
         )
         .unwrap();
-        let journal =
-            |agent: &str| fs::read_to_string(runtime.join(".sessions").join(agent)).unwrap();
+        let journal = |agent: &str| {
+            fs::read_to_string(runtime.join(".sessions").join(agent))
+                .unwrap_or_else(|error| panic!("missing evidence for {agent}: {error}"))
+        };
         for (agent, id, provider, resumable) in [
             ("41", "locator", "null", true),
             ("42", "exit", "null", false),
