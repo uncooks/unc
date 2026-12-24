@@ -38,6 +38,13 @@ fn redacted_to_string<T: Serialize + ?Sized>(record: &T) -> serde_json::Result<S
 
 const OUTBOX_ROOT: &str = "runtime-signal-outbox-v6";
 const META_FILE: &str = "meta.json";
+const CONVERSATION_COPY_FILE: &str = "metadata.conversation-copy.v1.json";
+const MAX_CONVERSATION_COPY_BYTES: u64 = 64 * 1024 * 1024;
+
+use crate::engine::agent_sessions::{
+    ConversationRecords, LegacyClaim, Provider as ConversationProvider,
+};
+
 const ENTRY_SUFFIX: &str = ".json";
 const QUARANTINE_DIR: &str = "quarantine";
 const MAX_ENTRIES: usize = 16_384;
@@ -1716,10 +1723,31 @@ impl DurableSignalStore {
         executor: crate::blocking::BlockingExecutor,
         #[cfg(feature = "test-support")] guard: Option<Arc<dyn Send + Sync>>,
     ) -> io::Result<Self> {
+        Self::open_for_runtime(
+            workdir,
+            runtime_id,
+            codex_home,
+            None,
+            executor,
+            #[cfg(feature = "test-support")]
+            guard,
+        )
+        .await
+    }
+
+    pub(crate) async fn open_for_runtime(
+        workdir: &Path,
+        runtime_id: &str,
+        codex_home: PathBuf,
+        records: Option<ConversationRecords>,
+        executor: crate::blocking::BlockingExecutor,
+        #[cfg(feature = "test-support")] guard: Option<Arc<dyn Send + Sync>>,
+    ) -> io::Result<Self> {
         Self::open_with_recovery_gate(
             workdir,
             runtime_id,
             codex_home,
+            records,
             executor,
             #[cfg(feature = "test-support")]
             guard,
@@ -1729,10 +1757,21 @@ impl DurableSignalStore {
         .await
     }
 
+    pub(crate) async fn retry_conversation_import(
+        &self,
+        records: ConversationRecords,
+    ) -> io::Result<()> {
+        self.writer
+            .run(move |outbox| outbox.import_conversations(&records, Vec::new(), false))
+            .await
+            .map_err(|_| redacted_error("conversation recovery task failed"))?
+    }
+
     async fn open_with_recovery_gate(
         workdir: &Path,
         runtime_id: &str,
         codex_home: PathBuf,
+        records: Option<ConversationRecords>,
         executor: crate::blocking::BlockingExecutor,
         #[cfg(feature = "test-support")] guard: Option<Arc<dyn Send + Sync>>,
         #[cfg(test)] recovery_gate: Option<Arc<crate::blocking::DelayGate>>,
@@ -1746,17 +1785,14 @@ impl DurableSignalStore {
                 // The accepted job retains fixture storage through cancellation.
                 #[cfg(feature = "test-support")]
                 let _guard = recovery_guard;
-                #[cfg(test)]
-                {
-                    DurableSignalOutbox::open_with_recovery_gate(
-                        &workdir,
-                        &runtime_id,
-                        codex_home,
-                        recovery_gate,
-                    )
-                }
-                #[cfg(not(test))]
-                DurableSignalOutbox::open_with_codex_home(&workdir, &runtime_id, codex_home)
+                DurableSignalOutbox::open_with_recovery_gate(
+                    &workdir,
+                    &runtime_id,
+                    codex_home,
+                    records.as_ref(),
+                    #[cfg(test)]
+                    recovery_gate,
+                )
             })
             .await
             .map_err(|_| redacted_error("durable signal outbox recovery failed"))??;
@@ -3768,6 +3804,7 @@ impl DurableSignalOutbox {
             workdir,
             runtime_id,
             codex_home,
+            None,
             #[cfg(test)]
             None,
         )
@@ -3777,6 +3814,7 @@ impl DurableSignalOutbox {
         workdir: &Path,
         runtime_id: &str,
         codex_home: PathBuf,
+        conversations: Option<&ConversationRecords>,
         #[cfg(test)] recovery_gate: Option<Arc<crate::blocking::DelayGate>>,
     ) -> io::Result<Self> {
         validate_runtime_id(runtime_id)?;
@@ -3835,6 +3873,7 @@ impl DurableSignalOutbox {
         // the durable FIFO, even if their envelopes are otherwise valid.
         let mut telemetry_unlinked = false;
         let mut exited_records = Vec::new();
+        let mut conversation_claims = Vec::new();
         let mut sidecars = retention::Sidecars::default();
         let mut agent_tasks = HashMap::new();
 
@@ -3852,7 +3891,10 @@ impl DurableSignalOutbox {
             if sidecars.load(&dir, name_str)? {
                 return Ok(());
             }
-            if name_str == META_FILE || name_str == QUARANTINE_DIR {
+            if matches!(
+                name_str,
+                META_FILE | QUARANTINE_DIR | CONVERSATION_COPY_FILE
+            ) {
                 return Ok(());
             }
             if name_str.starts_with(SPAWN_CLEANUP_PREFIX) {
@@ -4094,6 +4136,11 @@ impl DurableSignalOutbox {
                     telemetry_unlinked = true;
                 }
                 Ok(ReadEnvelope(json, envelope, bytes)) => {
+                    if conversations.is_some() {
+                        if let Some(claim) = legacy_signal_claim(&envelope.signal, ordinal) {
+                            conversation_claims.push(claim);
+                        }
+                    }
                     entry_count = entry_count.saturating_add(1);
                     #[cfg(test)]
                     if entry_count == 1 {
@@ -4237,6 +4284,10 @@ impl DurableSignalOutbox {
             }
         }
         outbox.load_codex_index()?;
+        if let Some(records) = conversations {
+            outbox.collect_conversations(&exited_records, &mut conversation_claims);
+            outbox.import_conversations(records, conversation_claims, true)?;
+        }
         // An ACKed record keeps its ordinal after its entry is gone. A later
         // append must never reuse it: repair would unlink the new entry as
         // that record's envelope.
@@ -4266,6 +4317,120 @@ impl DurableSignalOutbox {
         outbox.persist_meta()?;
         recovery.log();
         Ok(outbox)
+    }
+
+    fn collect_conversations(&self, exits: &[ExitedAgentRecord], claims: &mut Vec<LegacyClaim>) {
+        claims.extend(self.exited.sidecars.sessions.values().filter_map(|record| {
+            Some(LegacyClaim {
+                agent_id: record.agent_id.clone(),
+                id: record.session_id.clone()?,
+                provider: None,
+                generation: record.generation,
+                ordinal: record.ordinal,
+                resumable: true,
+                replaces: None,
+                current: true,
+            })
+        }));
+        claims.extend(exits.iter().filter_map(|record| {
+            Some(LegacyClaim {
+                agent_id: record.agent_id.clone(),
+                id: record.live_session_facts.session_id.clone()?,
+                provider: None,
+                generation: record.execution_generation.unwrap_or_default(),
+                ordinal: record.ordinal.unwrap_or_default(),
+                resumable: false,
+                replaces: None,
+                current: record.terminal_kind == ExitedAgentTerminalKind::AgentExited,
+            })
+        }));
+        claims.extend(self.codex.candidates.values().map(|record| LegacyClaim {
+            agent_id: record.agent_id.clone(),
+            id: record.session_id.clone(),
+            provider: Some(ConversationProvider::Codex),
+            generation: record.execution_generation,
+            ordinal: record.ordinal,
+            resumable: record.materialized,
+            replaces: record.replaces_session_id.clone(),
+            current: true,
+        }));
+        claims.extend(self.codex.markers.values().map(|record| LegacyClaim {
+            agent_id: record.agent_id.clone(),
+            id: record.session_id.clone(),
+            provider: Some(ConversationProvider::Codex),
+            generation: record.execution_generation,
+            ordinal: record.ordinal,
+            resumable: true,
+            replaces: None,
+            current: false,
+        }));
+    }
+
+    fn import_conversations(
+        &self,
+        records: &ConversationRecords,
+        mut claims: Vec<LegacyClaim>,
+        during_recovery: bool,
+    ) -> io::Result<()> {
+        let staged = match read_regular_file(
+            &self.dir,
+            CONVERSATION_COPY_FILE,
+            MAX_CONVERSATION_COPY_BYTES,
+        ) {
+            Ok((bytes, _)) => {
+                let pending: Vec<LegacyClaim> = serde_json::from_slice(&bytes)?;
+                claims.extend(pending);
+                true
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        claims.sort_by(|a, b| {
+            (
+                &a.agent_id,
+                a.generation,
+                a.ordinal,
+                &a.id,
+                a.provider,
+                a.current,
+                a.resumable,
+                &a.replaces,
+            )
+                .cmp(&(
+                    &b.agent_id,
+                    b.generation,
+                    b.ordinal,
+                    &b.id,
+                    b.provider,
+                    b.current,
+                    b.resumable,
+                    &b.replaces,
+                ))
+        });
+        claims.dedup_by(|a, b| a == b);
+        match records.import_legacy(&claims) {
+            Ok(()) => {
+                if staged {
+                    unlink_name(&self.dir, CONVERSATION_COPY_FILE)?;
+                    sync_dir(&self.dir)?;
+                }
+            }
+            Err(error) if during_recovery => {
+                // Outbox repair may retire exits or candidates. Keep their
+                // exact claims here until the journal can accept them.
+                let bytes = serde_json::to_vec(&claims)?;
+                if bytes.len() as u64 > MAX_CONVERSATION_COPY_BYTES {
+                    return Err(redacted_error(
+                        "conversation recovery exceeds staging limit",
+                    ));
+                }
+                write_atomic(&self.dir, CONVERSATION_COPY_FILE, &bytes, true)?;
+                sync_dir(&self.dir)?;
+                tracing::warn!(%error, "conversation recovery pending");
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
     }
 
     fn register_agent_task(&mut self, agent_id: String, task_id: String) -> io::Result<()> {
@@ -5451,6 +5616,44 @@ fn ensure_private_directory(parent: &OwnedFd, name: &OsStr) -> io::Result<OwnedF
     };
     unix_fs::fchmod(&fd, PRIVATE_DIR).map_err(os_error)?;
     Ok(fd)
+}
+
+fn legacy_signal_claim(signal: &wire::WireSignal, ordinal: u64) -> Option<LegacyClaim> {
+    match signal {
+        wire::WireSignal::SessionStarted {
+            agent_id,
+            execution_generation,
+            session_id,
+            resumable,
+            replaces_session_id,
+            ..
+        } => Some(LegacyClaim {
+            agent_id: agent_id.clone(),
+            id: session_id.clone(),
+            provider: None,
+            generation: execution_generation.unwrap_or_default(),
+            ordinal,
+            resumable: *resumable,
+            replaces: replaces_session_id.clone(),
+            current: true,
+        }),
+        wire::WireSignal::SessionResumable {
+            agent_id,
+            execution_generation,
+            session_id,
+            ..
+        } => Some(LegacyClaim {
+            agent_id: agent_id.clone(),
+            id: session_id.clone(),
+            provider: None,
+            generation: execution_generation.unwrap_or_default(),
+            ordinal,
+            resumable: true,
+            replaces: None,
+            current: false,
+        }),
+        _ => None,
+    }
 }
 
 fn read_meta(dir: &OwnedFd) -> io::Result<Option<OutboxMeta>> {
@@ -7907,6 +8110,7 @@ mod tests {
                     &root_path,
                     RUNTIME_ID,
                     root_path.join(TEST_CODEX_HOME),
+                    None,
                     crate::blocking::BlockingExecutor::new(1),
                     #[cfg(feature = "test-support")]
                     None,

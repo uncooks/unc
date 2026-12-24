@@ -596,6 +596,25 @@ impl OpenCodeHttpProtocol {
         if !ctx.signal_tx.review_ready().await {
             return;
         }
+        if let Err(error) = ctx
+            .signal_tx
+            .record_session_started(&ctx.agent_id, &session_id, true, None)
+            .await
+        {
+            ctx.mark_protocol_failed();
+            let _ = ctx
+                .signal_tx
+                .send(Signal::SpawnFailed {
+                    failed_repo_url: None,
+                    error_class: Some(crate::types::ErrorClass::Permanent),
+                    agent_id: ctx.agent_id.clone(),
+                    execution_generation: ctx.execution_generation,
+                    spawn_incarnation_id: crate::engine::signal_identity(&ctx.status_tx).0,
+                    error,
+                })
+                .await;
+            return;
+        }
         ctx.live_facts.set_session(&session_id, None);
         if is_fresh {
             let _ = ctx

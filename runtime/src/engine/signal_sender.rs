@@ -305,6 +305,10 @@ pub(super) struct DirectPublication {
 /// publication order.
 #[derive(Clone)]
 pub struct SignalSender {
+    conversations: Option<(
+        super::agent_sessions::ConversationRecords,
+        super::agent_sessions::Provider,
+    )>,
     pub(super) review_start: Option<Arc<super::review::Start>>,
     pub(crate) snapshots: Arc<crate::snapshot::SnapshotRuntime>,
     pub(super) artifact_uploads: Arc<super::artifact_upload::UploadJobs>,
@@ -320,6 +324,65 @@ pub struct SignalSender {
 }
 
 impl SignalSender {
+    pub(super) fn with_conversation_records(
+        mut self,
+        records: Option<super::agent_sessions::ConversationRecords>,
+        provider: Option<super::agent_sessions::Provider>,
+    ) -> Self {
+        self.conversations = records.zip(provider);
+        self
+    }
+
+    pub(crate) async fn record_session_started(
+        &self,
+        agent: &AgentId,
+        id: &str,
+        resumable: bool,
+        replaces: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some((records, provider)) = &self.conversations {
+            records
+                .started(agent, *provider, id, resumable, replaces)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn record_session_resumable(
+        &self,
+        agent: &AgentId,
+        id: &str,
+    ) -> Result<(), String> {
+        if let Some((records, provider)) = &self.conversations {
+            records
+                .resumable(agent, *provider, id)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    async fn record_session_signal(&self, signal: &Signal) -> Result<(), String> {
+        if let Signal::SessionStarted {
+            agent_id,
+            session_id,
+            resumable,
+            replaces_session_id,
+            ..
+        } = signal
+        {
+            self.record_session_started(
+                agent_id,
+                session_id,
+                *resumable,
+                replaces_session_id.as_deref(),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     pub(super) fn with_agent_resource_root(
         mut self,
         agent_id: AgentId,
@@ -579,6 +642,7 @@ impl SignalSender {
         signal: Signal,
         rollout_relative: String,
     ) -> Result<crate::ws_client::CodexSessionCandidate, String> {
+        self.record_session_signal(&signal).await?;
         let signal: SignalEmission = signal.into();
         if self.ordered.is_some() {
             let (reply, result) = tokio::sync::oneshot::channel();
@@ -719,6 +783,7 @@ impl SignalSender {
     pub(crate) fn new(observer_capacity: usize) -> Self {
         let (observers, _) = broadcast::channel(observer_capacity);
         Self {
+            conversations: None,
             snapshots: Arc::new(crate::snapshot::SnapshotRuntime::default()),
             artifact_uploads: Arc::new(super::artifact_upload::UploadJobs::default()),
             observers,
@@ -817,6 +882,7 @@ impl SignalSender {
 
     pub(crate) async fn send_emission(&self, emission: SignalEmission) -> Result<usize, String> {
         let signal = &emission.signal;
+        self.record_session_signal(signal).await?;
         if self.ordered.is_some() && !matches!(signal, Signal::PtyOutput { .. }) {
             let ends_execution = matches!(
                 signal,

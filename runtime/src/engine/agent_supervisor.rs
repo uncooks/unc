@@ -6075,7 +6075,7 @@ async fn run_supervisor_with_git(
                             if let Some(facts) = &git_execution.live_facts {
                                 facts.set_session(&sid, None);
                             }
-                            let _ = signal_tx.send(Signal::SessionStarted {
+                            let result = signal_tx.send(Signal::SessionStarted {
                                 agent_id: agent_id.clone(),
                                 execution_generation,
                                 spawn_incarnation_id: crate::engine::signal_identity(&status_tx).0,
@@ -6083,7 +6083,10 @@ async fn run_supervisor_with_git(
                                 resumable: true,
                                 replaces_session_id: None,
                             }).await;
-                            session_id_emitted = true;
+                            match result {
+                                Ok(_) => session_id_emitted = true,
+                                Err(error) => tracing::warn!(agent = %agent_id, %error, "session announcement deferred"),
+                            }
                         }
                     }
                 }
