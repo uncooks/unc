@@ -1054,8 +1054,10 @@ fn record_deliveries_dropped(status_tx: &watch::Sender<AgentRecord>, ids: &[Stri
 /// An error the provider reported after that write is the input's answer and
 /// stays; an older one is over. Returns whether an error was cleared.
 ///
-/// Untagged input clears an error too, but owes no receipt, so its late log
-/// entry does not reopen an agent that has gone idle since.
+/// Untagged input (typed in the terminal, a nudge) clears an error only where
+/// the detector ties errors to prompts; elsewhere the error stays until the
+/// provider's output ends it. It owes no receipt, so its late log entry does
+/// not reopen an agent that has gone idle since.
 fn confirm_logged_input(
     detector: &mut StateDetector,
     status_tx: &watch::Sender<AgentRecord>,
@@ -1064,7 +1066,7 @@ fn confirm_logged_input(
     tagged: bool,
 ) -> bool {
     let errored = matches!(detector.state(), AgentState::Errored(_));
-    if !tagged && !errored {
+    if !tagged && !(errored && detector.ties_errors_to_prompts()) {
         detector.note_write_accepted(written_at);
         return false;
     }
@@ -8367,6 +8369,39 @@ mod tests {
             h.script(vec![logged_auth_failure(b - Duration::from_secs(5))]);
             h.drain(false).await;
             assert!(!is_auth_failure(&h.detector.state()), "{case}");
+        }
+    }
+
+    /// In a new session a typed retry leaves the error in place until the
+    /// provider produces output, whether it opens a turn or is absorbed.
+    #[tokio::test]
+    async fn a_typed_retry_in_a_new_session_keeps_the_error() {
+        for absorbed in [false, true] {
+            let (mut h, _, b) = resumed_with_two_writes();
+            h.detector = crate::detector::StateDetector::new(
+                Box::new(crate::adapter::claude::ClaudeScreenParser),
+                Duration::from_millis(50),
+            );
+            h.queue.clear();
+            push_delivery_entry(&h.status_tx, &mut h.queue, None, "typed");
+            h.script(vec![logged_auth_failure(b)]);
+            h.drain(false).await;
+            h.queue[0].queued_at = Instant::now() + Duration::from_secs(1);
+            h.script(if absorbed {
+                vec![crate::adapter::TailerEntry::QueuedInputConsumed {
+                    text: "typed".into(),
+                }]
+            } else {
+                logged_start("typed").into()
+            });
+            h.drain(false).await;
+            let states = h.emitted_states();
+            assert!(
+                matches!(&states[..], [state] if is_auth_failure(state)),
+                "{absorbed} {states:?}"
+            );
+            assert!(is_auth_failure(&h.detector.state()), "{absorbed}");
+            assert!(is_auth_failure(&h.watched_state()), "{absorbed}");
         }
     }
 

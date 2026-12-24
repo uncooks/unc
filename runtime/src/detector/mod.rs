@@ -226,6 +226,12 @@ impl StateDetector {
         self
     }
 
+    /// Whether a logged error is tied to the prompt it answers, so that a later
+    /// prompt ends it: resumed sessions with a tailed log only.
+    pub fn ties_errors_to_prompts(&self) -> bool {
+        self.banners_need_proof
+    }
+
     /// Read zone-less quota reset times (Claude's auto-continue notice) in
     /// `zone`, the agent CLI's own zone.
     pub fn with_reset_zone(mut self, zone: ResetZone) -> Self {
