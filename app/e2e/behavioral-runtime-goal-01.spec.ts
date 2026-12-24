@@ -140,7 +140,7 @@ test("GOAL-01 The goal starts and reviews its first child Plan", async ({ page }
           await field.press("Enter");
           await page.getByTestId("task-setup-base-branch-create").click();
           await expect(page.getByTestId("task-setup-base-branch-error")).toHaveText(
-            "Will be created from main when the goal starts.",
+            "If missing, it will be created from main when the goal starts.",
           );
           await fixture.go();
           await expect.poll(() => provider.branchHead(base), { timeout: 40_000 }).toBe(main);

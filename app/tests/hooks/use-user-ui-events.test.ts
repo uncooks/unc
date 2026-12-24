@@ -1018,15 +1018,9 @@ describe("connection edge during visibility catch-up", () => {
       const projectId = scope.projectId;
       const branch = { projectId, branch: "release" };
       const queryKey = getQueryKey(trpc.project.checkBranchExists, branch, "query");
-      const pinKey = getQueryKey(
-        trpc.project.checkBranchExists,
-        { ...branch, scope: { taskId: "task", remoteId: "remote", expectedCardChangeSeq: 1 } },
-        "query",
-      );
       const a = Promise.withResolvers<boolean>();
       const b = Promise.withResolvers<boolean>();
       const c = Promise.withResolvers<boolean>();
-      const pin = Promise.withResolvers<boolean>();
       const queryFn = vi
         .fn(() => c.promise)
         .mockReturnValueOnce(a.promise)
@@ -1043,7 +1037,6 @@ describe("connection edge during visibility catch-up", () => {
       const observer = new QueryObserver(f.queryClient, { ...options, enabled: false });
       if (!inactive) cleanups.push(observer.subscribe(() => undefined));
       const previous = f.queryClient.query({ ...options, staleTime: 0 });
-      const pinned = f.queryClient.query({ queryKey: pinKey, queryFn: () => pin.promise });
       expect(queryFn).toHaveBeenCalledOnce();
       const signal = () => {
         f.send({ type: "projectChanged", projectId, slug: "current" });
@@ -1060,7 +1053,6 @@ describe("connection edge during visibility catch-up", () => {
         fetchStatus: "idle",
         isInvalidated: true,
       });
-      expect(f.queryClient.getQueryState(pinKey)?.fetchStatus).toBe("fetching");
       a.resolve(true);
       await previous;
       await settle();
@@ -1084,12 +1076,6 @@ describe("connection edge during visibility catch-up", () => {
       signal();
       await settle();
       expect(observer.getCurrentResult()).toMatchObject({ status: "success", data: true });
-      pin.resolve(false);
-      await expect(pinned).resolves.toBe(false);
-      expect(f.queryClient.getQueryState(pinKey)).toMatchObject({
-        data: false,
-        isInvalidated: false,
-      });
     },
   );
 
@@ -1187,15 +1173,19 @@ describe("connection edge during visibility catch-up", () => {
     await settle();
   });
 
-  it("refreshes coverage and default branch checks at once and task pins once with the project's reset on projectChanged", async () => {
+  it("refreshes coverage and branch checks at once and a task's file tree with the project's reset on projectChanged", async () => {
     const f = providerHarness();
     const projectId = scope.projectId;
     const branch = { projectId, branch: "release" };
     const check = f.holdRead(getQueryKey(trpc.project.checkBranchExists, branch, "query"));
     const pinned = f.holdRead(
       getQueryKey(
-        trpc.project.checkBranchExists,
-        { ...branch, scope: { taskId: "task", remoteId: "remote", expectedCardChangeSeq: 1 } },
+        trpc.project.listRepoFiles,
+        {
+          projectId,
+          ref: "release",
+          scope: { taskId: "task", remoteId: "remote", expectedCardChangeSeq: 1 },
+        },
         "query",
       ),
     );
@@ -1211,8 +1201,8 @@ describe("connection edge during visibility catch-up", () => {
     expect(check.read).toHaveBeenCalledOnce();
     expect(pinned.read).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(200);
-    // The signal expired the pin's grant; the reset reads it again, and
-    // leaves the default check to the read the receipt already started.
+    // The reset reads the file tree again, and leaves the branch check to the
+    // read the receipt already started.
     expect(check.read).toHaveBeenCalledOnce();
     expect(pinned.read).toHaveBeenCalledOnce();
     expect(coverage.read).toHaveBeenCalledOnce();
@@ -1804,11 +1794,6 @@ describe("connection edge during visibility catch-up", () => {
     const reads = [
       getQueryKey(trpc.task.repositorySetup, { ...own, taskId: scope.taskId }, "query"),
       getQueryKey(trpc.project.checkBranchExists, { ...own, branch: "main" }, "query"),
-      getQueryKey(
-        trpc.project.checkBranchExists,
-        { ...own, branch: "release/next", scope: pairScope },
-        "query",
-      ),
       getQueryKey(trpc.project.listRepoFiles, own, "query"),
       getQueryKey(
         trpc.project.listRepoFiles,
@@ -1837,11 +1822,11 @@ describe("connection edge during visibility catch-up", () => {
     expect(queryClient.getQueryData(reads[0] ?? [])).toEqual({ cached: true });
 
     await vi.advanceTimersByTimeAsync(200);
-    // The default check is refreshed on receipt instead: kept, marked stale.
-    const [setupRead, defaultCheck, ...pinnedReads] = reads;
-    for (const key of [setupRead ?? [], ...pinnedReads])
+    // The branch check is refreshed on receipt instead: kept, marked stale.
+    const [setupRead, branchCheck, ...trees] = reads;
+    for (const key of [setupRead ?? [], ...trees])
       expect(queryClient.getQueryData(key)).toBeUndefined();
-    expect(queryClient.getQueryState(defaultCheck ?? [])).toMatchObject({
+    expect(queryClient.getQueryState(branchCheck ?? [])).toMatchObject({
       data: { cached: true },
       isInvalidated: true,
     });

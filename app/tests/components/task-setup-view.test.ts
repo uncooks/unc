@@ -32,11 +32,6 @@ const fakes = vi.hoisted(() => ({
   enqueue: vi.fn(),
   errorToast: vi.fn(),
   fetchSetup: vi.fn<() => Promise<RepositorySetup>>(),
-  checkBranch: vi.fn<(input: BranchCheckInput) => Promise<object>>(),
-  /** What the mounted branch check reads when it has no answer cached. */
-  mountedCheck: vi.fn<(input: BranchCheckInput) => Promise<object>>(),
-  branchQuery: vi.fn<(input: BranchCheckInput, options: { enabled: boolean }) => void>(),
-  cancelCheck: vi.fn<(input: object) => Promise<void>>(),
   actions: vi.fn<() => object>(),
   amend: vi.fn<(input: object) => Promise<object>>(),
   sshPush: vi.fn<(input: object) => void>(),
@@ -197,24 +192,6 @@ vi.mock("@/components/providers", () => {
           },
         },
         account: { publicKey: { fetch: (input: object) => fakes.publicKey(input) } },
-        project: {
-          checkBranchExists: {
-            fetch: (input: BranchCheckInput, options?: { staleTime?: number }) =>
-              queryClient.query({
-                queryKey: readKey("checkBranchExists", input),
-                queryFn: () => fakes.checkBranch(input),
-                staleTime: options?.staleTime ?? 0,
-              }),
-            cancel: async (input?: object) => {
-              if (!input) return;
-              await fakes.cancelCheck(input);
-              await queryClient.cancelQueries({
-                queryKey: readKey("checkBranchExists", input),
-                exact: true,
-              });
-            },
-          },
-        },
         workflow: {
           get: {
             ensureData: ({ id }: { id: string }) =>
@@ -260,6 +237,7 @@ vi.mock("@/components/providers", () => {
         },
       },
       search: { everything: { _def: () => ({ path: ["search", "everything"] }) } },
+      // No branch check: a component that asked for one would throw.
       project: {
         get: {
           useQuery: () => ({
@@ -274,14 +252,6 @@ vi.mock("@/components/providers", () => {
                     defaultBranch: "main",
                   },
           }),
-        },
-        checkBranchExists: {
-          useQuery: (input: BranchCheckInput, options: { enabled: boolean }) => {
-            fakes.branchQuery(input, options);
-            return cachedRead("checkBranchExists", input, options.enabled, () =>
-              fakes.mountedCheck(input),
-            );
-          },
         },
         listLinks: emptyQuery,
       },
@@ -326,7 +296,7 @@ import {
   WorkflowPanelConfig,
   WorkflowSelect,
 } from "@/components/workflow-select";
-import { TooltipTrigger } from "@/components/ui/tooltip";
+import { TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { StatusMarkDot } from "@/components/status-mark-dot";
 import { ValidationEffortControl } from "@/components/validation-effort-control";
 import { useTaskWorkerOverrides } from "@/hooks/use-task-worker-overrides";
@@ -341,6 +311,7 @@ import {
   repositoryErrorOutcome,
   retryRepositoryRead,
   type RepositoryPairDraft,
+  type RepositoryReadScope,
   type RepositorySetup,
 } from "@/lib/task-repository-pair";
 import type { useTaskHeavySlices } from "@/hooks/use-task-heavy-slices";
@@ -349,7 +320,6 @@ import { repositoryReadWitness } from "@/lib/repository-read-witness";
 import { RepositoryTreeBudget } from "@/lib/repository-tree-budget";
 import { repositoryAccessKey, repositoryAccessLedger } from "@/lib/repository-access-ledger";
 import { resetClientCacheGeneration } from "@/lib/client-cache/generation";
-import { signedCommitsBaseMessage } from "@/lib/connection-label";
 
 const scope = { projectId: "project", taskId: "task" };
 const snapshotKey = getQueryKey(trpc.task.snapshot, scope, "query");
@@ -383,15 +353,15 @@ function confirmSetupNow() {
     action: { type: "success", data: repo.cached, manual: false },
   });
 }
-/** The query key tRPC gives a scoped repository read. */
-function readKey(procedure: "checkBranchExists" | "listRepoFiles", input: object) {
-  return [["project", procedure], { input, type: "query" }];
+/** The query key tRPC gives a file tree read. */
+function treeKey(input: object) {
+  return [["project", "listRepoFiles"], { input, type: "query" }];
 }
-/** One scoped read through the query cache, held until it is answered. */
-function heldRead(procedure: "checkBranchExists" | "listRepoFiles", input: object) {
+/** One file tree read through the query cache, held until it is answered. */
+function heldTree(input: object) {
   const answer = Promise.withResolvers<object>();
   const done = queryClient
-    .query({ queryKey: readKey(procedure, input), queryFn: () => answer.promise })
+    .query({ queryKey: treeKey(input), queryFn: () => answer.promise })
     .catch(() => undefined);
   return {
     resolve: async (data: object) => {
@@ -402,50 +372,6 @@ function heldRead(procedure: "checkBranchExists" | "listRepoFiles", input: objec
       answer.reject(rpcError(code, message));
       await done;
     },
-  };
-}
-/**
- * A refusal the cache records at once, as its fetch and error dispatches
- * notify: for a moment no promise can reach.
- */
-function refuseAtOnce(input: object, message: string) {
-  const cache = queryClient.getQueryCache();
-  const query = cache.build(queryClient, { queryKey: readKey("listRepoFiles", input) });
-  cache.notify({ type: "updated", query, action: { type: "fetch" } });
-  cache.notify({
-    type: "updated",
-    query,
-    action: { type: "error", error: rpcError("FORBIDDEN", message) },
-  });
-}
-/** What a sign-out or sign-in does to repository reads: reset, then dropped. */
-function resetAuth() {
-  resetClientCacheGeneration();
-  queryClient.removeQueries({ queryKey: [["project"]] });
-}
-/**
- * A mounted read backed by the query cache, as `useQuery` reports it: it
- * reads when enabled with nothing cached (first, or after a reset), and shows
- * whatever the cache holds for its key, imperative reads included.
- */
-function cachedRead(
-  procedure: "checkBranchExists" | "listRepoFiles",
-  input: object,
-  enabled: boolean,
-  read: () => Promise<object>,
-) {
-  const queryKey = readKey(procedure, input);
-  const cached = queryClient.getQueryState(queryKey);
-  if (enabled && (!cached || (cached.status === "pending" && cached.fetchStatus === "idle")))
-    void queryClient.query({ queryKey, queryFn: read }).catch(() => undefined);
-  const state = queryClient.getQueryState(queryKey);
-  return {
-    data: state?.data,
-    error: state?.error ?? null,
-    isError: state?.status === "error",
-    dataUpdatedAt: state?.dataUpdatedAt ?? 0,
-    errorUpdatedAt: state?.errorUpdatedAt ?? 0,
-    fetchStatus: state?.fetchStatus ?? "idle",
   };
 }
 let entityCache: TaskEntityCache;
@@ -468,6 +394,7 @@ const runtime = {
   id: "runtime",
   assigneeUserId: null as string | null,
   socketConnected: true,
+  status: "connected" as "connected" | "disconnected" | "idle" | "queued",
   availableAdapters: [
     { id: "claude", models: [{ efforts: [], id: "sonnet" }] },
     { id: "codex", models: [{ efforts: [], id: "gpt-5" }] },
@@ -514,24 +441,14 @@ let replacementStart: { branch: string; headSha: string } | null = null;
 let goalChildCoordinatorConfig: AgentConfig | null = null;
 let loadedWorkflows = workflows;
 let uploads: string[] = [];
-let runtimes = [runtime];
+/** The runtimes the viewer can use; undefined until the list loads. */
+let runtimes: (typeof runtime)[] | undefined = [runtime];
 let projectReady = true;
 /** The project summary: complete, without a scalar repository URL, or not loaded. */
 let projectSummary: "full" | "no-url" | "missing" = "full";
 /** The card revision the page's task snapshot shows; none by default. */
 let shownCard: number | undefined;
 
-interface BranchCheckInput {
-  projectId: string;
-  branch: string;
-  scope?: {
-    taskId: string;
-    expectedCardChangeSeq: number;
-    remoteId: string | null;
-    draft?: { deliverable: "code" | "answer"; remoteId?: string; baseBranch?: string };
-  };
-  policyEvidence?: "missing" | "recheck";
-}
 const originRemote = {
   id: "r-origin",
   name: "origin",
@@ -574,10 +491,7 @@ const convertedSetup: RepositorySetup = {
   remotes: [originRemote, anotherRemote],
   baseProvision: null,
 };
-/**
- * The task's repository setup as the server has it and as the query cache
- * shows it, and the branches each remote has (`remoteId:branch`).
- */
+/** The task's repository setup as the server has it and as the query cache shows it. */
 const repo = {
   server: scratchSetup,
   cached: scratchSetup as RepositorySetup | undefined,
@@ -588,7 +502,6 @@ const repo = {
   /** A read is in flight. */
   fetching: false,
   updatedAt: 1,
-  branches: new Set<string>(),
 };
 function serveSetup() {
   repo.cached = structuredClone(repo.server);
@@ -621,25 +534,6 @@ function signalRepository() {
 function rpcError(code: string, message = code) {
   return Object.assign(new Error(message), { data: { code } });
 }
-/** What a scoped branch check answers: the existence of the pair it resolved. */
-function checkAnswer(input: BranchCheckInput) {
-  const { scope: readScope } = input;
-  if (!readScope) return { exists: true };
-  const remoteId = readScope.draft?.remoteId ?? readScope.remoteId ?? "";
-  const baseBranch = readScope.draft?.baseBranch ?? input.branch;
-  const exists = repo.branches.has(`${remoteId}:${baseBranch}`);
-  // An existing branch's rule reads as none; a missing one's only through
-  // the policy evidence of a saved pair.
-  const observed = exists || (input.policyEvidence !== undefined && !readScope.draft);
-  return {
-    exists,
-    remoteId,
-    baseBranch,
-    requiresSignedCommits: observed ? false : null,
-    signingRuleObserved: observed,
-  };
-}
-
 function serveRepository(setup: RepositorySetup) {
   repo.server = { ...setup, identity: taskIdentity() };
   repo.cached = repo.server;
@@ -661,7 +555,6 @@ function serveRepository(setup: RepositorySetup) {
       if (!remote) return Promise.reject(rpcError("BAD_REQUEST"));
       const typed = input.baseBranch?.trim() ?? "";
       const baseBranch = typed === "" ? remote.defaultBranch : typed;
-      const pairChanged = remote.id !== server.remoteId || baseBranch !== server.baseBranch;
       repo.server = {
         ...server,
         cardChangeSeq: server.cardChangeSeq + 1,
@@ -669,9 +562,7 @@ function serveRepository(setup: RepositorySetup) {
         baseBranch,
       };
       task = { ...task, baseBranch };
-      return Promise.resolve({
-        repositoryPairRevision: pairChanged ? server.cardChangeSeq + 1 : null,
-      });
+      return Promise.resolve();
     },
   );
   fakes.setTaskKind.mockImplementation(
@@ -738,24 +629,8 @@ beforeEach(() => {
   repo.errorAt = 0;
   repo.fetching = false;
   repo.updatedAt = 1;
-  repo.branches = new Set([
-    "r-origin:main",
-    "r-origin:develop",
-    "r-another:trunk",
-    "r-another:main",
-    "r-another:release/next",
-  ]);
   fakes.fetchSetup.mockImplementation(serveSetup);
   confirmSetupNow();
-  fakes.checkBranch.mockImplementation((input: BranchCheckInput) =>
-    input.scope && input.scope.expectedCardChangeSeq !== repo.server.cardChangeSeq
-      ? Promise.reject(rpcError("CONFLICT"))
-      : Promise.resolve(checkAnswer(input)),
-  );
-  fakes.mountedCheck.mockImplementation((input: BranchCheckInput) =>
-    Promise.resolve(checkAnswer(input)),
-  );
-  fakes.cancelCheck.mockResolvedValue(undefined);
   fakes.actions.mockImplementation(() => ({ availableActions: [startAction] }));
   accountMembers = [viewerMember, peerMember];
   fakes.update.mockImplementation(
@@ -765,7 +640,7 @@ beforeEach(() => {
         task = { ...task, deliveryCode: "not_required", baseBranch: null };
       if (input.baseBranch !== undefined) task = { ...task, baseBranch: input.baseBranch || null };
       if (input.brief !== undefined) task = { ...task, brief: input.brief };
-      return Promise.resolve({ repositoryPairRevision: null });
+      return Promise.resolve();
     },
   );
   fakes.setWorkflowId.mockImplementation(({ workflowId }: { workflowId: string }) => {
@@ -822,10 +697,8 @@ interface ElementProps {
   };
 }
 
-/** The element the check line's Retry renders as, and a press hands its handler. */
+/** The element the setup line's Retry renders as, and a press hands its handler. */
 const retryButton: HTMLElement = { focus: vi.fn() } as never;
-/** The element the setup line's Retry renders as. */
-const setupRetryButton: HTMLElement = { focus: vi.fn() } as never;
 
 function mountedSetup(withRemote = false) {
   if (withRemote) {
@@ -841,37 +714,28 @@ function mountedSetup(withRemote = false) {
     });
   }
   const frame = harness.mount();
-  // Retry controls mount and unmount with their lines, by kind: their
-  // effects hand focus on as a line goes.
-  const retries = new Map<string, ReturnType<typeof harness.mount>>();
-  const syncRetries = (tree: ReactNode) => {
-    const nodes = new Map(
-      jsxNodes<ElementProps>(tree)
-        .filter(({ type }) => typeof type === "function" && type.name === "BaseBranchRetry")
-        .map((node) => [(node.props as { testId?: string }).testId ?? "setup", node] as const),
+  // Retry mounts and unmounts with its line: its effect hands focus on as the
+  // line goes.
+  let retry: ReturnType<typeof harness.mount> | null = null;
+  const syncRetry = (tree: ReactNode) => {
+    const node = jsxNodes<ElementProps>(tree).find(
+      ({ type }) => typeof type === "function" && type.name === "BaseBranchRetry",
     );
-    for (const [kind, retry] of retries) {
-      if (nodes.has(kind)) continue;
-      retry.unmount();
-      retries.delete(kind);
+    if (!node) {
+      retry?.unmount();
+      retry = null;
+      return;
     }
-    for (const [kind, node] of nodes) {
-      let retry = retries.get(kind);
-      if (!retry) {
-        retry = harness.mount();
-        retries.set(kind, retry);
-      }
-      retry(() => {
-        const button = callChild(node) as ReactElement<{ ref?: { current: object | null } }>;
-        if (button.props.ref)
-          button.props.ref.current = kind === "setup" ? setupRetryButton : retryButton;
-        return button;
-      });
-    }
+    retry ??= harness.mount();
+    retry(() => {
+      const button = callChild(node) as ReactElement<{ ref?: { current: object | null } }>;
+      if (button.props.ref) button.props.ref.current = retryButton;
+      return button;
+    });
   };
   const view = () => {
     const tree = frame(() => callChild(TaskSetupView(scope)));
-    syncRetries(tree);
+    syncRetry(tree);
     return tree;
   };
   let root = view();
@@ -1530,15 +1394,52 @@ describe("Execution pickers", () => {
     task = { ...task, runtimeId: "elsewhere" };
     const ui = mountedSetup();
     expect(ui.pick("task-setup-primary").disabled).toBe(true);
-    expect(ui.pick("task-setup-pinned-runtime-unavailable").children).toBe(
+    expect(ui.pick("task-setup-runtime-notice").children).toBe(
       "Pinned to a runtime you can't use. A member assigned to that runtime must start this task.",
     );
   });
 
-  it("keeps a goal child's inherited branch read-only and never checks it on origin", async () => {
-    const check = vi
-      .spyOn(trpc.project.checkBranchExists, "useQuery")
-      .mockReturnValue({ data: { exists: false } } as never);
+  it("shows no runtime line for a connected runtime or while the list loads", () => {
+    const line = (ui: ReturnType<typeof mountedSetup>) =>
+      jsxNodes<ElementProps>(ui.find(() => true)).find(
+        ({ props }) => props["data-testid"] === "task-setup-runtime-notice",
+      );
+    expect(line(mountedSetup())).toBeUndefined();
+    harness.dispose();
+    runtimes = undefined;
+    expect(line(mountedSetup())).toBeUndefined();
+  });
+
+  it.each([
+    ["idle", "Runtime is idle. The task starts when it wakes.", true],
+    ["queued", "Runtime is queued. The task starts when capacity frees up.", true],
+    ["disconnected", "Runtime offline. Connect the selected runtime to run this task.", false],
+    [null, "No runtime available. Connect a runtime to run this task.", false],
+  ] as const)(
+    "says beside the picker and on Go why it waits or cannot run (runtime: %s)",
+    async (status, text, starts) => {
+      runtimes = status ? [{ ...runtime, socketConnected: false, status }] : [];
+      task = { ...task, deliveryCode: "required", baseBranch: "main" };
+      const ui = mountedSetup(true);
+      await ui.advance();
+      const line = ui.pick("task-setup-runtime-notice");
+      expect(line.children).toBe(text);
+      expect(line.className).toContain(starts ? "text-t3" : "text-[var(--tone-error)]");
+      expect(ui.find(({ type }) => type === TooltipContent).props.children).toBe(text);
+      expect(
+        jsxNodes<ElementProps>(ui.find(() => true)).some(
+          ({ type }) => typeof type === "function" && type.name === "BaseBranchRetry",
+        ),
+      ).toBe(false);
+      expect(ui.pick("task-setup-primary").disabled).toBe(!starts);
+      if (!starts) return;
+      ui.go();
+      await ui.advance();
+      expectStart(basic);
+    },
+  );
+
+  it("keeps a goal child's inherited branch read-only and starts from it", async () => {
     task = {
       ...task,
       deliveryCode: "required",
@@ -1550,9 +1451,6 @@ describe("Execution pickers", () => {
     await ui.advance();
     expect(ui.branch().disabled).toBe(true);
     ui.find(({ props }) => props.children === "From the goal");
-    expect(check.mock.calls.some(([, options]) => (options as { enabled: boolean }).enabled)).toBe(
-      false,
-    );
     expect(ui.pick("task-setup-primary").disabled).toBe(false);
   });
 
@@ -1762,9 +1660,8 @@ describe("repository pair in a project with remotes", () => {
     value: RepositoryPairDraft;
     disabled: boolean;
     held: boolean;
-    invalid: boolean;
     onOpen: () => void;
-    onChange: (next: RepositoryPairDraft, typed: boolean) => void;
+    onChange: (next: RepositoryPairDraft) => void;
     /** `explicit` is Enter; leaving the group is not. */
     onCommit: (explicit: boolean) => void;
     onCancel: () => void;
@@ -1772,12 +1669,11 @@ describe("repository pair in a project with remotes", () => {
   interface RetryProps {
     pending: boolean;
     onRetry: (button: HTMLElement) => Promise<void>;
-    testId?: string;
   }
   interface EditorProps {
     repoUrl?: string;
     repoFiles?: {
-      scope: BranchCheckInput["scope"];
+      scope: RepositoryReadScope;
       pair: { remoteId: string; baseBranch: string };
     };
     fileLinks?: { webUrl: string; ref: string } | "inert";
@@ -1807,9 +1703,9 @@ describe("repository pair in a project with remotes", () => {
       await vi.advanceTimersByTimeAsync(400);
       await ui.advance();
     };
-    const choose = async (next: RepositoryPairDraft, typed = true) => {
+    const choose = async (next: RepositoryPairDraft) => {
       pair().onOpen();
-      pair().onChange(next, typed);
+      pair().onChange(next);
       await settle();
     };
     /** Enter in the open group. */
@@ -1823,21 +1719,17 @@ describe("repository pair in a project with remotes", () => {
       await settle();
     };
     const goDisabled = () => ui.pick("task-setup-primary").disabled === true;
-    const retry = (kind: "setup" | "check") =>
-      jsxNodes<ElementProps>(ui.find(() => true))
-        .filter(({ type }) => typeof type === "function" && type.name === "BaseBranchRetry")
-        .map(({ props }) => {
-          const retryProps: RetryProps = props as never;
-          return retryProps;
-        })
-        .find(({ testId }) =>
-          kind === "check" ? testId === "task-setup-base-branch-retry" : testId === undefined,
-        ) ?? null;
-    /** Press a line's Retry, as `retryButton`; resolves once its read settled. */
-    const pressRetry = (kind: "setup" | "check") => {
-      const control = retry(kind);
-      if (!control) throw new Error(`Expected the ${kind} Retry`);
-      return control.onRetry(kind === "setup" ? setupRetryButton : retryButton);
+    const retry = () => {
+      const node = jsxNodes<ElementProps>(ui.find(() => true)).find(
+        ({ type }) => typeof type === "function" && type.name === "BaseBranchRetry",
+      );
+      return node ? (node.props as never as RetryProps) : null;
+    };
+    /** Press the setup line's Retry; resolves once its read settled. */
+    const pressRetry = () => {
+      const control = retry();
+      if (!control) throw new Error("Expected Retry");
+      return control.onRetry(retryButton);
     };
     // Where focus is, for a Retry handing it back; and what the Base branch
     // control receives.
@@ -1845,7 +1737,7 @@ describe("repository pair in a project with remotes", () => {
     vi.stubGlobal("document", focus);
     const baseRow = () => {
       const { ref }: { ref: { current: object | null } } = ui.find(
-        ({ props }) => "data-goal-base-intent" in props,
+        ({ props }) => props.className?.includes("sm:flex-row-reverse") ?? false,
       ).props as never;
       ref.current = { querySelector: () => focus.baseBranch };
     };
@@ -1870,12 +1762,6 @@ describe("repository pair in a project with remotes", () => {
   const pairWrite = (baseBranch: string, expectedCardChangeSeq: number, remoteId?: string) => [
     { ...scope, baseBranch, expectedCardChangeSeq, remoteId: remoteId ?? "r-origin" },
   ];
-  const checkedPairs = () =>
-    fakes.checkBranch.mock.calls.map(([input]) => {
-      const answer = checkAnswer(input);
-      return "remoteId" in answer ? `${answer.remoteId}:${answer.baseBranch}` : "unscoped";
-    });
-
   beforeEach(() => {
     task = { ...task, deliveryCode: "required", baseBranch: "main" };
   });
@@ -1892,7 +1778,6 @@ describe("repository pair in a project with remotes", () => {
     expect(repo.server).toMatchObject({ remoteId: "r-origin", baseBranch: "develop" });
     ui.go();
     await ui.advance();
-    expect(checkedPairs()).toEqual(["r-origin:develop"]);
     expectStart(basic);
   });
 
@@ -1902,7 +1787,7 @@ describe("repository pair in a project with remotes", () => {
     await ui.settle();
     expect(ui.pair().value).toEqual({ remoteId: "r-origin", branch: "main" });
 
-    await ui.choose({ remoteId: "r-another", branch: "trunk" }, false);
+    await ui.choose({ remoteId: "r-another", branch: "trunk" });
     await ui.commit();
     expect(fakes.update.mock.calls).toEqual([pairWrite("trunk", 5, "r-another")]);
 
@@ -1922,22 +1807,21 @@ describe("repository pair in a project with remotes", () => {
     expect(ui.message()).toBeNull();
   });
 
-  it("writes once per settled pair and checks only the settled pair", async () => {
+  it("writes once per settled pair and reads only the settled pair's tree", async () => {
     serveRepository(convertedSetup);
     const ui = pairUi();
     await ui.settle();
-    fakes.branchQuery.mockClear();
     ui.pair().onOpen();
     for (const branch of ["r", "re", "release/next"]) {
-      ui.pair().onChange({ remoteId: "r-another", branch }, true);
+      ui.pair().onChange({ remoteId: "r-another", branch });
       await ui.advance();
+      expect(ui.editor()).toMatchObject({ repoFiles: null });
     }
     await vi.advanceTimersByTimeAsync(400);
     await ui.advance();
-    const checked = fakes.branchQuery.mock.calls
-      .filter(([, options]) => options.enabled)
-      .map(([input]) => input.branch);
-    expect(new Set(checked)).toEqual(new Set(["release/next"]));
+    expect(ui.editor()).toMatchObject({
+      repoFiles: { pair: { remoteId: "r-another", baseBranch: "release/next" } },
+    });
     await ui.commit();
     await ui.commit();
     expect(fakes.update.mock.calls).toEqual([pairWrite("release/next", 5, "r-another")]);
@@ -1948,7 +1832,7 @@ describe("repository pair in a project with remotes", () => {
     const ui = pairUi();
     await ui.settle();
     ui.pair().onOpen();
-    ui.pair().onChange({ remoteId: "r-another", branch: "release/next" }, true);
+    ui.pair().onChange({ remoteId: "r-another", branch: "release/next" });
     await ui.advance();
     await vi.advanceTimersByTimeAsync(400);
     await ui.advance();
@@ -1958,7 +1842,6 @@ describe("repository pair in a project with remotes", () => {
     ui.go();
     await ui.settle();
     expect(fakes.update).not.toHaveBeenCalled();
-    expect(checkedPairs()).toEqual(["r-origin:main"]);
     expectStart(basic);
   });
 
@@ -1972,7 +1855,7 @@ describe("repository pair in a project with remotes", () => {
     });
     const ui = pairUi();
     await ui.settle();
-    await ui.choose({ remoteId: "r-another", branch: "trunk" }, false);
+    await ui.choose({ remoteId: "r-another", branch: "trunk" });
     await ui.commit();
     await ui.choose({ remoteId: "r-origin", branch: "develop" });
     ui.pair().onCancel();
@@ -1988,7 +1871,7 @@ describe("repository pair in a project with remotes", () => {
     serveRepository(convertedSetup);
     const ui = pairUi();
     await ui.settle();
-    await ui.choose({ remoteId: "r-another", branch: "trunk" }, false);
+    await ui.choose({ remoteId: "r-another", branch: "trunk" });
     repo.server = { ...repo.server, cardChangeSeq: 6, baseBranch: "develop" };
     await ui.commit();
     expect(fakes.update).not.toHaveBeenCalled();
@@ -2005,7 +1888,7 @@ describe("repository pair in a project with remotes", () => {
     });
     const ui = pairUi();
     await ui.settle();
-    await ui.choose({ remoteId: "r-another", branch: "trunk" }, false);
+    await ui.choose({ remoteId: "r-another", branch: "trunk" });
     const reads = fakes.fetchSetup.mock.calls.length;
     await ui.commit();
     expect(fakes.fetchSetup.mock.calls.length).toBeGreaterThan(reads + 1);
@@ -2017,7 +1900,6 @@ describe("repository pair in a project with remotes", () => {
       pairWrite("trunk", 5, "r-another"),
       pairWrite("trunk", 6, "r-another"),
     ]);
-    expect(checkedPairs()).toEqual(["r-another:trunk"]);
     expectStart(basic);
   });
 
@@ -2026,13 +1908,12 @@ describe("repository pair in a project with remotes", () => {
     fakes.update.mockImplementationOnce(() => Promise.reject(new Error("Branch refused")));
     const ui = pairUi();
     await ui.settle();
-    await ui.choose({ remoteId: "r-another", branch: "trunk" }, false);
+    await ui.choose({ remoteId: "r-another", branch: "trunk" });
     ui.go();
     await ui.settle();
     expect(fakes.errorToast).toHaveBeenCalledExactlyOnceWith("Branch refused");
-    expect(fakes.checkBranch).not.toHaveBeenCalled();
     expect(fakes.enqueue).not.toHaveBeenCalled();
-    await ui.choose({ remoteId: "r-origin", branch: "main" }, false);
+    await ui.choose({ remoteId: "r-origin", branch: "main" });
     ui.go();
     await ui.settle();
     expectStart(basic);
@@ -2077,7 +1958,7 @@ describe("repository pair in a project with remotes", () => {
       value: { remoteId: "r-origin", branch: "main" },
       disabled: false,
     });
-    await ui.choose({ remoteId: "r-another", branch: "trunk" }, false);
+    await ui.choose({ remoteId: "r-another", branch: "trunk" });
     await ui.commit();
     expect(fakes.update.mock.calls).toEqual([pairWrite("trunk", 6, "r-another")]);
     expect(repo.server).toMatchObject({ remoteId: "r-another", baseBranch: "trunk" });
@@ -2093,7 +1974,7 @@ describe("repository pair in a project with remotes", () => {
     });
     const ui = pairUi();
     await ui.settle();
-    await ui.choose({ remoteId: "r-another", branch: "trunk" }, false);
+    await ui.choose({ remoteId: "r-another", branch: "trunk" });
     await ui.commit();
     await ui.choose({ remoteId: "r-another", branch: "release/next" });
     held.resolve(undefined);
@@ -2329,11 +2210,8 @@ describe("repository pair in a project with remotes", () => {
       } else {
         const save = fakes.update.getMockImplementation();
         fakes.update.mockImplementationOnce(async (input: object) => {
-          const result = await (save?.(input) as Promise<{
-            repositoryPairRevision: number | null;
-          }>);
+          await save?.(input);
           replacePin();
-          return result;
         });
       }
       await ui.leave();
@@ -2375,7 +2253,7 @@ describe("repository pair in a project with remotes", () => {
       await held.promise;
       return update?.(input) as Promise<void> | undefined;
     });
-    await ui.choose({ remoteId: "r-another", branch: "main" }, false);
+    await ui.choose({ remoteId: "r-another", branch: "main" });
     await ui.commit();
     expect(fakes.update).toHaveBeenCalledOnce();
     ui.type().onValueChange?.(["answer"]);
@@ -2603,7 +2481,7 @@ describe("repository pair in a project with remotes", () => {
     });
   });
 
-  it("flushes the open pair before checking it, and starts from it", async () => {
+  it("writes the open pair before the setup read that Go starts from", async () => {
     serveRepository(convertedSetup);
     const ui = pairUi();
     await ui.settle();
@@ -2611,40 +2489,15 @@ describe("repository pair in a project with remotes", () => {
     ui.go();
     await ui.settle();
     expect(fakes.update.mock.calls).toEqual([pairWrite("release/next", 5, "r-another")]);
-    expect(fakes.checkBranch.mock.calls).toEqual([
-      [
-        {
-          projectId: scope.projectId,
-          branch: "release/next",
-          scope: { taskId: scope.taskId, expectedCardChangeSeq: 6, remoteId: "r-another" },
-        },
-      ],
-    ]);
     const [write] = fakes.update.mock.invocationCallOrder;
-    const [check] = fakes.checkBranch.mock.invocationCallOrder;
+    const read = fakes.fetchSetup.mock.invocationCallOrder.at(-1);
     const [start] = fakes.enqueue.mock.invocationCallOrder;
-    expect(write).toBeLessThan(check ?? 0);
-    expect(check).toBeLessThan(start ?? 0);
-  });
-
-  it("with Go's check held, proceeds when the provider times out", async () => {
-    serveRepository(convertedSetup);
-    const held = Promise.withResolvers<undefined>();
-    fakes.checkBranch.mockImplementationOnce(async () => {
-      await held.promise;
-      throw rpcError("TIMEOUT");
-    });
-    const ui = pairUi();
-    await ui.settle();
-    ui.go();
-    await ui.settle();
-    expect(fakes.enqueue).not.toHaveBeenCalled();
-    held.resolve(undefined);
-    await ui.settle();
+    expect(write).toBeLessThan(read ?? 0);
+    expect(read).toBeLessThan(start ?? 0);
     expectStart(basic);
   });
 
-  it("holds Go back on a remote that is not ready, with no reads, though the project is connected", async () => {
+  it("holds Go back on a remote that is not ready, though the project is connected", async () => {
     serveRepository({
       ...convertedSetup,
       remotes: [{ ...originRemote, ready: false }, anotherRemote],
@@ -2655,197 +2508,13 @@ describe("repository pair in a project with remotes", () => {
     expect(ui.pair()).toMatchObject({ value: { remoteId: "r-origin", branch: "main" } });
     expect(ui.goDisabled()).toBe(true);
     expect(ui.editor()).toMatchObject({ repoFiles: null, fileLinks: "inert" });
-    expect(fakes.branchQuery.mock.calls.some(([, options]) => options.enabled)).toBe(false);
     // Switching to a ready remote is the user's choice, and recovers.
-    await ui.choose({ remoteId: "r-another", branch: "trunk" }, false);
+    await ui.choose({ remoteId: "r-another", branch: "trunk" });
     expect(ui.message()).toBeNull();
     expect(ui.goDisabled()).toBe(false);
   });
 
-  it("offers Create for a written typed missing branch and consents at the intent's revision", async () => {
-    task = { ...task, kind: "goal", workflowId: "goal" };
-    serveRepository(convertedSetup);
-    const consent = fakes.update.getMockImplementation();
-    fakes.update.mockImplementation(
-      (input: { expectedCardChangeSeq?: number; goalBaseProvision?: object }) => {
-        if (!input.goalBaseProvision) return consent?.(input) as Promise<object>;
-        const server = repo.server;
-        if (input.expectedCardChangeSeq !== server.cardChangeSeq)
-          return Promise.reject(rpcError("CONFLICT"));
-        repo.server = {
-          ...server,
-          cardChangeSeq: server.cardChangeSeq + 1,
-          baseProvision: input.goalBaseProvision as RepositorySetup["baseProvision"],
-        };
-        return Promise.resolve({ repositoryPairRevision: null });
-      },
-    );
-    const ui = pairUi();
-    await ui.settle();
-    const create = () =>
-      jsxNodes<ElementProps & { onClick?: () => void }>(ui.find(() => true)).find(
-        ({ props }) => props["data-testid"] === "task-setup-base-branch-create",
-      ) ?? null;
-    await ui.choose({ remoteId: "r-another", branch: "goal/x-y" });
-    // A draft is never consented for.
-    expect(create()).toBeNull();
-    await ui.commit();
-    expect(fakes.update.mock.calls).toEqual([pairWrite("goal/x-y", 5, "r-another")]);
-    // The written intent's check asks the policy a missing branch would get.
-    expect(fakes.mountedCheck.mock.lastCall?.[0]).toMatchObject({
-      branch: "goal/x-y",
-      policyEvidence: "missing",
-    });
-    expect(ui.message()).toBe('Branch "goal/x-y" does not exist on another.');
-    expect(ui.goDisabled()).toBe(true);
-    const button = create();
-    expect(jsxText(button)).toBe("Create from trunk");
-    button?.props.onClick?.();
-    await ui.settle();
-    expect(fakes.update.mock.calls.at(-1)).toEqual([
-      {
-        ...scope,
-        expectedCardChangeSeq: 6,
-        goalBaseProvision: { remoteId: "r-another", branch: "goal/x-y", sourceRef: "trunk" },
-      },
-    ]);
-    // The setup reports the grant: the line says so, and Go reads the
-    // consented check and starts on a missing branch.
-    await ui.settle();
-    expect(create()).toBeNull();
-    expect(ui.message()).toBe("Will be created from trunk when the goal starts.");
-    expect(ui.goDisabled()).toBe(false);
-    ui.go();
-    await ui.settle();
-    expect(fakes.checkBranch.mock.lastCall?.[0]).toMatchObject({
-      branch: "goal/x-y",
-      policyEvidence: "missing",
-    });
-    expect(fakes.enqueue).toHaveBeenCalledOnce();
-  });
-
-  it("blocks a goal's missing branch, keeping the typed intent until the pair changes", async () => {
-    task = { ...task, kind: "goal", workflowId: "goal" };
-    serveRepository(convertedSetup);
-    const ui = pairUi();
-    await ui.settle();
-    const intent = () =>
-      jsxNodes<ElementProps & { "data-goal-base-intent"?: string }>(ui.find(() => true)).some(
-        ({ props }) => props["data-goal-base-intent"] === "typed",
-      );
-    await ui.choose({ remoteId: "r-another", branch: "goal/new" });
-    expect(ui.message()).toBe('Branch "goal/new" does not exist on another.');
-    expect(ui.goDisabled()).toBe(true);
-    expect(intent()).toBe(true);
-    await ui.commit();
-    expect(fakes.update.mock.calls).toEqual([pairWrite("goal/new", 5, "r-another")]);
-    expect(ui.pair().value).toEqual({ remoteId: "r-another", branch: "goal/new" });
-    expect(intent()).toBe(true);
-    expect(ui.goDisabled()).toBe(true);
-
-    harness.dispose();
-    const fresh = pairUi();
-    await fresh.settle();
-    expect(fresh.pair().value).toEqual({ remoteId: "r-another", branch: "goal/new" });
-    expect(
-      jsxNodes<ElementProps & { "data-goal-base-intent"?: string }>(fresh.find(() => true)).some(
-        ({ props }) => props["data-goal-base-intent"] === "typed",
-      ),
-    ).toBe(false);
-    expect(fresh.message()).toBe('Branch "goal/new" does not exist on another.');
-    expect(fresh.goDisabled()).toBe(true);
-  });
-
-  it("records no typed intent for a goal's saved missing branch on retyping the saved branch", async () => {
-    task = { ...task, kind: "goal", workflowId: "goal", baseBranch: "goal/saved" };
-    serveRepository({ ...convertedSetup, baseBranch: "goal/saved", remotes: [originRemote] });
-    const ui = pairUi();
-    await ui.settle();
-    const intent = () =>
-      jsxNodes<ElementProps & { "data-goal-base-intent"?: string }>(ui.find(() => true)).some(
-        ({ props }) => props["data-goal-base-intent"] === "typed",
-      );
-    const { pair } = ui.branch() as ElementProps & {
-      pair?: { onOpen: () => void };
-    };
-    if (!pair) throw new Error("Expected the one remote's branch editor");
-    expect(ui.message()).toBe('Branch "goal/saved" does not exist on origin.');
-    expect(intent()).toBe(false);
-    pair.onOpen();
-    ui.branch().onChange?.("goal/save");
-    await ui.advance();
-    ui.branch().onChange?.("goal/saved");
-    await ui.settle();
-    expect(ui.branch()).toMatchObject({ value: "goal/saved" });
-    expect(intent()).toBe(false);
-    expect(fakes.update).not.toHaveBeenCalled();
-    // A reopened saved branch reads no policy, and offers no Create.
-    expect(fakes.branchQuery.mock.calls.some(([input]) => input.policyEvidence)).toBe(false);
-    expect(
-      jsxNodes<ElementProps>(ui.find(() => true)).some(
-        ({ props }) => props["data-testid"] === "task-setup-base-branch-create",
-      ),
-    ).toBe(false);
-  });
-
-  it.each([
-    ["released after Escape", "escape"],
-    ["released after retyping its branch", "retype"],
-    ["with no pair revision", "unrevised"],
-  ] as const)(
-    "records no typed intent from a goal's held autosave reply %s",
-    async (_case, edit) => {
-      task = { ...task, kind: "goal", workflowId: "goal", baseBranch: "goal/saved" };
-      serveRepository({ ...convertedSetup, baseBranch: "goal/saved", remotes: [originRemote] });
-      const save = Promise.withResolvers<undefined>();
-      const pairWrites = fakes.update.getMockImplementation();
-      fakes.update.mockImplementationOnce(async (input: object) => {
-        await save.promise;
-        const reply = (await pairWrites?.(input)) as object;
-        return edit === "unrevised" ? { repositoryPairRevision: null } : reply;
-      });
-      const ui = pairUi();
-      await ui.settle();
-      const intent = () =>
-        jsxNodes<ElementProps & { "data-goal-base-intent"?: string }>(ui.find(() => true)).some(
-          ({ props }) => props["data-goal-base-intent"] === "typed",
-        );
-      const field = () => {
-        const { pair } = ui.branch() as ElementProps & {
-          pair?: { onOpen: () => void; onCancel: (openedWith: string) => void };
-        };
-        if (!pair) throw new Error("Expected the one remote's branch editor");
-        return pair;
-      };
-      field().onOpen();
-      ui.branch().onChange?.("goal/other");
-      await ui.settle();
-      // The autosave is out, held.
-      expect(fakes.update).toHaveBeenCalledOnce();
-      expect(intent()).toBe(true);
-      if (edit === "escape") field().onCancel("goal/saved");
-      if (edit === "retype") {
-        ui.branch().onChange?.("goal/othe");
-        await ui.advance();
-        ui.branch().onChange?.("goal/other");
-      }
-      await ui.advance();
-      save.resolve(undefined);
-      await ui.settle();
-      await ui.settle();
-      if (edit === "retype") expect(fakes.update).toHaveBeenCalledOnce();
-      // Escape ends the typed intent; otherwise it stays typed, never written.
-      expect(intent()).toBe(edit !== "escape");
-      expect(fakes.branchQuery.mock.calls.some(([input]) => input.policyEvidence)).toBe(false);
-      expect(
-        jsxNodes<ElementProps>(ui.find(() => true)).some(
-          ({ props }) => props["data-testid"] === "task-setup-base-branch-create",
-        ),
-      ).toBe(false);
-    },
-  );
-
-  it("shows a pin with no remote left disabled, and starts no read", async () => {
+  it("shows a pin with no remote left disabled, and holds Go", async () => {
     serveRepository({ ...convertedSetup, remoteId: "r-gone", baseBranch: "legacy", remotes: [] });
     const ui = pairUi();
     await ui.settle();
@@ -2853,7 +2522,6 @@ describe("repository pair in a project with remotes", () => {
     expect(ui.branch()).toMatchObject({ value: "legacy", disabled: true });
     expect(ui.message()).toBe(REPOSITORY_UNAVAILABLE);
     expect(ui.goDisabled()).toBe(true);
-    expect(fakes.branchQuery.mock.calls.some(([, options]) => options.enabled)).toBe(false);
   });
 
   it("lets a pin that left the options recover on another remote, without rewriting it on load", async () => {
@@ -2872,7 +2540,7 @@ describe("repository pair in a project with remotes", () => {
     expect(ui.message()).toBe(REPOSITORY_UNAVAILABLE);
     expect(ui.goDisabled()).toBe(true);
     expect(fakes.update).not.toHaveBeenCalled();
-    await ui.choose({ remoteId: "r-origin", branch: "main" }, false);
+    await ui.choose({ remoteId: "r-origin", branch: "main" });
     await ui.commit();
     expect(fakes.update.mock.calls).toEqual([pairWrite("main", 5, "r-origin")]);
     expect(ui.message()).toBeNull();
@@ -2942,31 +2610,10 @@ describe("repository pair in a project with remotes", () => {
     expectStart(basic);
   });
 
-  it("holds Go back after its check is refused, until a check Retry grants", async () => {
-    serveRepository(convertedSetup);
-    const ui = pairUi();
-    await ui.settle();
-    fakes.checkBranch.mockImplementationOnce(() =>
-      Promise.reject(rpcError("NOT_FOUND", "Repository not found")),
-    );
-    ui.go();
-    await ui.settle();
-    expect(fakes.enqueue).not.toHaveBeenCalled();
-    expect(fakes.errorToast).toHaveBeenCalledExactlyOnceWith(REPOSITORY_UNVERIFIED);
-    expect(ui.goDisabled()).toBe(true);
-    expect(ui.message()).toBe("Repository not found");
-    await ui.pressRetry("check");
-    await ui.settle();
-    expect(ui.goDisabled()).toBe(false);
-    ui.go();
-    await ui.settle();
-    expectStart(basic);
-  });
-
-  it("discards a late error verdict for a pair committed during Go", async () => {
+  it("starts from a pair committed while Go's setup read is out", async () => {
     serveRepository(convertedSetup);
     const held = Promise.withResolvers<undefined>();
-    fakes.checkBranch.mockImplementationOnce(async () => {
+    fakes.fetchSetup.mockImplementationOnce(async () => {
       await held.promise;
       throw rpcError("BAD_REQUEST", "Provider refused");
     });
@@ -2980,100 +2627,98 @@ describe("repository pair in a project with remotes", () => {
     await ui.settle();
     expect(fakes.errorToast).not.toHaveBeenCalled();
     expect(fakes.update.mock.calls).toEqual([pairWrite("main", 5, "r-another")]);
-    expect(checkedPairs()).toEqual(["r-origin:main", "r-another:main"]);
-    const [, recheck] = fakes.checkBranch.mock.invocationCallOrder;
-    const [write] = fakes.update.mock.invocationCallOrder;
-    expect(write).toBeLessThan(recheck ?? 0);
     expectStart(basic);
   });
 
-  it("restarts Go on a readiness-only repository signal during the check", async () => {
-    serveRepository(convertedSetup);
-    const held = Promise.withResolvers<undefined>();
-    fakes.checkBranch.mockImplementationOnce(async () => {
-      await held.promise;
-      return { exists: false, remoteId: "r-origin", baseBranch: "main" };
-    });
-    const ui = pairUi();
-    await ui.settle();
-    ui.go();
-    await ui.settle();
-    bumpRepositorySignal(scope.projectId);
-    held.resolve(undefined);
-    await ui.settle();
-    expect(fakes.errorToast).not.toHaveBeenCalled();
-    expect(checkedPairs()).toEqual(["r-origin:main", "r-origin:main"]);
-    expectStart(basic);
-  });
-
-  it.each(["before", "after"])(
-    "stops Go when a competing pair refresh finishes %s the held verdict",
-    async (order) => {
+  it.each(["while the setup is read", "before the start is queued"])(
+    "reads the setup again for Go on a repository signal %s",
+    async (moment) => {
       serveRepository(convertedSetup);
-      shownCard = convertedSetup.cardChangeSeq;
-      const held = Promise.withResolvers<undefined>();
-      fakes.checkBranch.mockImplementationOnce(async () => {
-        await held.promise;
-        return { exists: true, remoteId: "r-origin", baseBranch: "main" };
-      });
       const ui = pairUi();
       await ui.settle();
-      ui.go();
-      await ui.settle();
-      // Another tab retargets the task; this page receives its card first.
-      repo.server = { ...repo.server, cardChangeSeq: 6, remoteId: "r-another", baseBranch: "main" };
-      const setupRead = Promise.withResolvers<undefined>();
-      fakes.fetchSetup.mockImplementation(async () => {
-        await setupRead.promise;
-        return serveSetup();
-      });
-      shownCard = 6;
-      if (order === "before") {
-        setupRead.resolve(undefined);
-        await serveSetup();
+      let readsAtSignal = Infinity;
+      const signal = () => {
+        readsAtSignal = fakes.fetchSetup.mock.calls.length;
+        bumpRepositorySignal(scope.projectId);
+      };
+      if (moment === "while the setup is read") {
+        fakes.fetchSetup.mockImplementationOnce(() => {
+          signal();
+          return serveSetup();
+        });
+      } else {
+        fakes.actions.mockImplementationOnce(() => {
+          signal();
+          return { availableActions: [startAction] };
+        });
       }
-      await ui.advance();
-      if (order === "before")
-        expect(ui.pair().value).toEqual({ remoteId: "r-another", branch: "main" });
-      held.resolve(undefined);
-      await ui.settle();
-      expect(fakes.enqueue).not.toHaveBeenCalled();
-      if (order === "after") setupRead.resolve(undefined);
-      await ui.settle();
-      expect(fakes.errorToast).toHaveBeenCalledWith(
-        "Repository selection changed; reload and retry.",
-      );
-      expect(fakes.enqueue).not.toHaveBeenCalled();
-      expect(checkedPairs()).toEqual(["r-origin:main"]);
-      expect(ui.pair().value).toEqual({ remoteId: "r-another", branch: "main" });
       ui.go();
-      await ui.advance();
-      expect(checkedPairs()).toEqual(["r-origin:main", "r-another:main"]);
+      await ui.settle();
+      expect(fakes.errorToast).not.toHaveBeenCalled();
+      expect(fakes.fetchSetup.mock.calls.length).toBeGreaterThan(readsAtSignal);
       expectStart(basic);
     },
   );
 
-  it("writes text typed while the check is held before it starts", async () => {
+  it.each(["before", "after"])(
+    "stops Go when a competing pair refresh finishes %s its held setup read",
+    async (order) => {
+      serveRepository(convertedSetup);
+      shownCard = convertedSetup.cardChangeSeq;
+      const outdated = repo.server;
+      const held = Promise.withResolvers<undefined>();
+      const ui = pairUi();
+      await ui.settle();
+      fakes.fetchSetup.mockImplementationOnce(async () => {
+        await held.promise;
+        return outdated;
+      });
+      ui.go();
+      await ui.settle();
+      // Another tab retargets the task; this page receives its card first.
+      repo.server = { ...repo.server, cardChangeSeq: 6, remoteId: "r-another", baseBranch: "main" };
+      if (order === "before") {
+        await serveSetup();
+        shownCard = 6;
+        await ui.advance();
+        expect(ui.pair().value).toEqual({ remoteId: "r-another", branch: "main" });
+      } else {
+        // The card arrives, but not yet the setup read it asks for.
+        shownCard = 6;
+        await ui.advance();
+      }
+      held.resolve(undefined);
+      await ui.settle();
+      expect(fakes.errorToast).toHaveBeenCalledWith(REPOSITORY_CHANGED);
+      expect(fakes.enqueue).not.toHaveBeenCalled();
+      expect(ui.pair().value).toEqual({ remoteId: "r-another", branch: "main" });
+      ui.go();
+      await ui.advance();
+      expectStart(basic);
+    },
+  );
+
+  it("writes text typed while Go's setup read is held before it starts", async () => {
     serveRepository(convertedSetup);
     const held = Promise.withResolvers<undefined>();
-    fakes.checkBranch.mockImplementationOnce(async () => {
-      await held.promise;
-      return { exists: true, remoteId: "r-origin", baseBranch: "main" };
-    });
     const ui = pairUi();
     await ui.settle();
+    fakes.fetchSetup.mockImplementationOnce(async () => {
+      await held.promise;
+      return serveSetup();
+    });
     const typeInBrief = ui.liveBrief(task.brief);
     ui.go();
     await ui.settle();
-    typeInBrief("Typed while the branch was checked");
+    typeInBrief("Typed while the setup was read");
     held.resolve(undefined);
     await ui.settle();
     expect(fakes.update).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ ...scope, brief: "Typed while the branch was checked" }),
+      expect.objectContaining({ ...scope, brief: "Typed while the setup was read" }),
     );
     const [write] = fakes.update.mock.invocationCallOrder;
-    const [, recheck] = fakes.checkBranch.mock.invocationCallOrder;
-    expect(write).toBeLessThan(recheck ?? 0);
+    const [start] = fakes.enqueue.mock.invocationCallOrder;
+    expect(write).toBeLessThan(start ?? 0);
     expectStart(basic);
   });
 
@@ -3099,33 +2744,6 @@ describe("repository pair in a project with remotes", () => {
     recoverSetupRead();
     await ui.advance();
     expect(ui.branch()).toMatchObject({ disabled: false, held: false });
-  });
-
-  it("asks the provider again at Go over a cached positive check", async () => {
-    serveRepository(convertedSetup);
-    const ui = pairUi();
-    await ui.settle();
-    expect(ui.message()).toBeNull();
-    repo.branches.delete("r-origin:main");
-    ui.go();
-    await ui.settle();
-    expect(fakes.enqueue).not.toHaveBeenCalled();
-    expect(fakes.errorToast).toHaveBeenCalledExactlyOnceWith(
-      'Branch "main" does not exist on origin.',
-    );
-  });
-
-  it("ignores a check answered for another pair", async () => {
-    serveRepository(convertedSetup);
-    fakes.mountedCheck.mockResolvedValue({
-      exists: false,
-      remoteId: "r-origin",
-      baseBranch: "develop",
-    });
-    const ui = pairUi();
-    await ui.settle();
-    expect(ui.message()).toBeNull();
-    expect(ui.goDisabled()).toBe(false);
   });
 
   it("offers Code from the default remote's setup readiness, never the project's connection", async () => {
@@ -3216,7 +2834,6 @@ describe("repository pair in a project with remotes", () => {
     expect(ui.message()).toBeNull();
     ui.go();
     await ui.settle();
-    expect(checkedPairs()).toEqual(["r-another:trunk"]);
     expectStart(basic);
   });
 
@@ -3266,7 +2883,6 @@ describe("repository pair in a project with remotes", () => {
     });
     ui.go();
     await ui.settle();
-    expect(checkedPairs()).toEqual(["r-origin:main"]);
     expectStart(basic);
   });
 
@@ -3286,7 +2902,7 @@ describe("repository pair in a project with remotes", () => {
     expect(ui.editor()).toMatchObject({ repoFiles: null, fileLinks: "inert" });
     const reads = fakes.fetchSetup.mock.calls.length;
     repo.failed = false;
-    void ui.pressRetry("setup");
+    void ui.pressRetry();
     await ui.settle();
     expect(fakes.fetchSetup.mock.calls.length).toBe(reads + 1);
     expect(ui.pair()).toMatchObject({
@@ -3302,7 +2918,7 @@ describe("repository pair in a project with remotes", () => {
     await ui.settle();
     failSetupRead();
     await ui.settle();
-    expect(ui.retry("setup")).toMatchObject({ pending: false });
+    expect(ui.retry()).toMatchObject({ pending: false });
     const retryRead = Promise.withResolvers<undefined>();
     const goRead = Promise.withResolvers<undefined>();
     fakes.fetchSetup
@@ -3314,7 +2930,7 @@ describe("repository pair in a project with remotes", () => {
         await goRead.promise;
         throw rpcError("INTERNAL_SERVER_ERROR");
       });
-    const retrying = ui.pressRetry("setup");
+    const retrying = ui.pressRetry();
     await ui.advance();
     // Go's read cancels the Retry's, which resolves with the cached setup:
     // no answer, so the Retry joins Go's read instead.
@@ -3322,13 +2938,13 @@ describe("repository pair in a project with remotes", () => {
     await ui.advance();
     retryRead.resolve(undefined);
     await ui.advance();
-    expect(ui.retry("setup")).toMatchObject({ pending: true });
+    expect(ui.retry()).toMatchObject({ pending: true });
     expect(ui.pair()).toMatchObject({ held: true });
     expect(fakes.enqueue).not.toHaveBeenCalled();
     goRead.resolve(undefined);
     await retrying;
     await ui.settle();
-    expect(ui.retry("setup")).toMatchObject({ pending: false });
+    expect(ui.retry()).toMatchObject({ pending: false });
     expect(ui.pair()).toMatchObject({ held: true });
     expect(fakes.update).not.toHaveBeenCalled();
     expect(fakes.enqueue).not.toHaveBeenCalled();
@@ -3340,7 +2956,7 @@ describe("repository pair in a project with remotes", () => {
     await ui.settle();
     const draft = { remoteId: "r-another", branch: "release/next" };
     ui.pair().onOpen();
-    ui.pair().onChange(draft, true);
+    ui.pair().onChange(draft);
     failSetupRead();
     await ui.settle();
     expect(ui.pair()).toMatchObject({ value: draft, held: true });
@@ -3349,9 +2965,9 @@ describe("repository pair in a project with remotes", () => {
       await held.promise;
       return serveSetup();
     });
-    const retrying = ui.pressRetry("setup");
+    const retrying = ui.pressRetry();
     await ui.settle();
-    expect(ui.retry("setup")).toMatchObject({ pending: true });
+    expect(ui.retry()).toMatchObject({ pending: true });
     expect(ui.pair()).toMatchObject({ value: draft, held: true });
     // Enter and leaving the group write nothing while held.
     await ui.commit();
@@ -3360,7 +2976,7 @@ describe("repository pair in a project with remotes", () => {
     held.resolve(undefined);
     await retrying;
     await ui.settle();
-    expect(ui.retry("setup")).toBeNull();
+    expect(ui.retry()).toBeNull();
     expect(ui.pair()).toMatchObject({ value: draft, held: false });
     expect(fakes.update).not.toHaveBeenCalled();
     // Recovered, the draft still waits for an explicit commit: Tab away
@@ -3373,7 +2989,7 @@ describe("repository pair in a project with remotes", () => {
     expect(fakes.update.mock.calls).toEqual([pairWrite("release/next", 5, "r-another")]);
     // A draft typed after recovery saves when the group is left.
     ui.pair().onOpen();
-    ui.pair().onChange({ remoteId: "r-another", branch: "main" }, true);
+    ui.pair().onChange({ remoteId: "r-another", branch: "main" });
     await ui.settle();
     await ui.leave();
     expect(fakes.update.mock.calls).toEqual([
@@ -3388,12 +3004,12 @@ describe("repository pair in a project with remotes", () => {
     await ui.settle();
     const draft = { remoteId: "r-another", branch: "release/next" };
     ui.pair().onOpen();
-    ui.pair().onChange(draft, true);
+    ui.pair().onChange(draft);
     repo.cached = undefined;
     failSetupRead();
     await ui.settle();
     expect(ui.pair()).toMatchObject({ value: draft, held: true });
-    await ui.pressRetry("setup");
+    await ui.pressRetry();
     await ui.settle();
     expect(ui.pair()).toMatchObject({ value: draft, held: false });
     // Left unwritten, reopened, then Escape: the saved pair is back.
@@ -3431,7 +3047,7 @@ describe("repository pair in a project with remotes", () => {
       await ui.settle();
       expect(ui.branch()).toMatchObject({ value: "develop", held: true });
       expect(fakes.update).not.toHaveBeenCalled();
-      await ui.pressRetry("setup");
+      await ui.pressRetry();
       await ui.settle();
       expect(ui.branch()).toMatchObject({ value: "develop", held: false });
       await ui.settle();
@@ -3480,7 +3096,7 @@ describe("repository pair in a project with remotes", () => {
     const ui = pairUi();
     await ui.settle();
     ui.pair().onOpen();
-    ui.pair().onChange({ remoteId: "r-another", branch: "release/next" }, true);
+    ui.pair().onChange({ remoteId: "r-another", branch: "release/next" });
     failSetupRead();
     await ui.settle();
     fakes.fetchSetup.mockRejectedValueOnce(rpcError("INTERNAL_SERVER_ERROR"));
@@ -3492,7 +3108,6 @@ describe("repository pair in a project with remotes", () => {
     ui.go();
     await ui.settle();
     expect(fakes.update.mock.calls).toEqual([pairWrite("release/next", 5, "r-another")]);
-    expect(checkedPairs()).toEqual(["r-another:release/next"]);
     expectStart(basic);
   });
 
@@ -3500,7 +3115,7 @@ describe("repository pair in a project with remotes", () => {
     serveRepository(convertedSetup);
     const ui = pairUi();
     await ui.settle();
-    await ui.choose({ remoteId: "r-another", branch: "main" }, false);
+    await ui.choose({ remoteId: "r-another", branch: "main" });
     // The read before the write succeeds; the read-back after it fails.
     fakes.fetchSetup.mockImplementationOnce(serveSetup).mockImplementationOnce(() => {
       failSetupRead();
@@ -3526,403 +3141,36 @@ describe("repository pair in a project with remotes", () => {
 
   describe("access to the saved pair", () => {
     const live = { webUrl: "https://github.com/org/another", ref: "main" };
-    const answer = {
-      exists: true,
-      remoteId: "r-another",
-      baseBranch: "main",
-      requiresSignedCommits: false,
-      signingRuleObserved: true,
-    };
     const listed = { files: [{ path: "README.md" }], remoteId: "r-another", baseBranch: "main" };
-    const readScope = { taskId: scope.taskId, expectedCardChangeSeq: 5, remoteId: "r-another" };
-    const checkInput = { projectId: scope.projectId, branch: "main", scope: readScope };
-    const treeInput = { projectId: scope.projectId, scope: readScope, ref: "main" };
-    const accessKey = repositoryAccessKey(scope.projectId, scope.taskId, {
-      remoteId: "r-another",
-      baseBranch: "main",
-    });
-    const access = () => repositoryAccessLedger(queryClient).pair(accessKey).state;
-    const refused = () => rpcError("FORBIDDEN", "No access");
-    /** A repository signal, and the reset of repository reads that follows it. */
-    const signal = () => {
-      void signalRepository();
-      return queryClient.resetQueries({ queryKey: [["project"]] });
+    const treeInput = {
+      projectId: scope.projectId,
+      scope: { taskId: scope.taskId, expectedCardChangeSeq: 5, remoteId: "r-another" },
+      ref: "main",
     };
 
     beforeEach(() => {
       serveRepository({ ...convertedSetup, remoteId: "r-another", baseBranch: "main" });
     });
 
-    it("recovers on a check Retry, and keeps access through a later timeout or failure", async () => {
-      fakes.mountedCheck.mockRejectedValueOnce(refused());
+    it("opens file references until a file tree is refused; Go never waits for one", async () => {
       const ui = pairUi();
       await ui.settle();
-      expect(ui.goDisabled()).toBe(true);
+      expect(ui.editor()).toMatchObject({ fileLinks: live });
+      await heldTree(treeInput).fail("FORBIDDEN", "No access");
+      await ui.settle();
       expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
-      await ui.pressRetry("check");
-      await ui.settle();
-      expect(access()).toBe("granted");
-      expect(ui.goDisabled()).toBe(false);
-      expect(ui.editor()).toMatchObject({ fileLinks: live });
       expect(ui.message()).toBeNull();
-      for (const code of ["TIMEOUT", "INTERNAL_SERVER_ERROR"]) {
-        await heldRead("checkBranchExists", checkInput).fail(code, `Check failed: ${code}`);
-        await ui.settle();
-        expect(access()).toBe("granted");
-        expect(ui.goDisabled()).toBe(false);
-        expect(ui.editor()).toMatchObject({ fileLinks: live });
-        expect(ui.message()).toBe(`Check failed: ${code}`);
-        expect(ui.retry("check")).toMatchObject({ pending: false });
-      }
-    });
-
-    it("keeps a failed first check's line and Retry while Retry reads, then starts", async () => {
-      fakes.mountedCheck.mockRejectedValueOnce(
-        rpcError("INTERNAL_SERVER_ERROR", "Provider failed"),
-      );
-      const ui = pairUi();
-      await ui.settle();
-      expect(ui.message()).toBe("Provider failed");
       expect(ui.goDisabled()).toBe(false);
-      const held = Promise.withResolvers<object>();
-      fakes.checkBranch.mockImplementationOnce(() => held.promise);
-      const retrying = ui.pressRetry("check");
-      await ui.advance();
-      // The read from idle clears the cached error; the line stays as it was.
-      expect(queryClient.getQueryState(readKey("checkBranchExists", checkInput))?.error).toBeNull();
-      expect(ui.message()).toBe("Provider failed");
-      expect(ui.retry("check")).toMatchObject({ pending: true });
-      held.resolve(answer);
-      await retrying;
+      // The refusal stands through a repository signal, until a tree grants.
+      await signalRepository();
       await ui.settle();
-      expect(ui.message()).toBeNull();
-      expect(ui.retry("check")).toBeNull();
-      expect(ui.editor()).toMatchObject({ fileLinks: live });
-
-      // Go's own check fails: a recoverable stop that leaves access as it was.
-      fakes.checkBranch.mockRejectedValueOnce(rpcError("INTERNAL_SERVER_ERROR", "Provider failed"));
-      ui.go();
-      await ui.settle();
-      expect(fakes.enqueue).not.toHaveBeenCalled();
-      expect(fakes.errorToast).toHaveBeenCalledExactlyOnceWith(REPOSITORY_UNVERIFIED);
-      expect(ui.goDisabled()).toBe(false);
-      expect(ui.editor()).toMatchObject({ fileLinks: live });
-      expect(ui.message()).toBe("Provider failed");
-      expect(ui.retry("check")).toMatchObject({ pending: false });
-      ui.go();
-      await ui.settle();
-      expectStart(basic);
-    });
-
-    it("keeps focus on a check Retry whose read fails again, over an older grant", async () => {
-      const ui = pairUi();
-      await ui.settle();
-      ui.baseRow();
-      expect(access()).toBe("granted");
-      // Go's own check fails: its line and Retry show, access stays granted.
-      fakes.checkBranch.mockRejectedValueOnce(rpcError("INTERNAL_SERVER_ERROR", "Provider failed"));
-      ui.go();
-      await ui.settle();
-      expect(ui.retry("check")).toMatchObject({ pending: false });
-      // A keyboard Retry fails the same way: the Retry stays, and so does focus.
-      fakes.checkBranch.mockRejectedValueOnce(rpcError("INTERNAL_SERVER_ERROR", "Provider failed"));
-      ui.focus.activeElement = retryButton;
-      await ui.pressRetry("check");
-      await ui.settle();
-      expect(access()).toBe("granted");
-      expect(ui.retry("check")).toMatchObject({ pending: false });
-      expect(ui.message()).toBe("Provider failed");
-      expect(ui.focus.baseBranch.focus).not.toHaveBeenCalled();
-      // The next one answers: the line goes, and focus moves to the branch.
-      await ui.pressRetry("check");
-      await ui.settle();
-      expect(ui.retry("check")).toBeNull();
-      expect(ui.focus.baseBranch.focus).toHaveBeenCalledTimes(1);
-    });
-
-    it("stops Go on a refusal that arrives while its check is read, then times out", async () => {
-      const ui = pairUi();
-      await ui.settle();
-      expect(access()).toBe("granted");
-      const held = Promise.withResolvers<object>();
-      fakes.checkBranch.mockImplementationOnce(() => held.promise);
-      ui.go();
-      await ui.advance();
-      expect(fakes.checkBranch).toHaveBeenCalledTimes(1);
-      await heldRead("listRepoFiles", treeInput).fail("FORBIDDEN", "No access");
-      held.reject(rpcError("TIMEOUT", "The provider did not answer"));
-      await ui.settle();
-      expect(fakes.enqueue).not.toHaveBeenCalled();
-      expect(fakes.errorToast).toHaveBeenCalledExactlyOnceWith("No access");
-      expect(ui.goDisabled()).toBe(true);
-      expect(ui.message()).toBe("No access");
       expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
-    });
-
-    it.each([
-      ["an existing branch", { exists: true }, { exists: false }, false],
-      ["the signing rule", null, { exists: true }, true],
-    ] as const)(
-      "reads %s answered before a refusal again at Go, though access recovered meanwhile",
-      async (_shape, stale, fresh, starts) => {
-        const ui = pairUi();
-        await ui.settle();
-        const held = Promise.withResolvers<object>();
-        fakes.checkBranch
-          .mockImplementationOnce(() => held.promise)
-          .mockResolvedValue({ ...answer, ...fresh });
-        ui.go();
-        await ui.advance();
-        // Refused, then a tree read asked after the refusal grants again.
-        await heldRead("listRepoFiles", treeInput).fail("FORBIDDEN", "No access");
-        await heldRead("listRepoFiles", treeInput).resolve(listed);
-        expect(access()).toBe("granted");
-        if (stale) held.resolve({ ...answer, ...stale });
-        else held.reject(rpcError("BAD_REQUEST", signedCommitsBaseMessage("main")));
-        await ui.settle();
-        // Go's answer is outdated whatever access says now: it reads again,
-        // once, and that answer decides.
-        expect(fakes.checkBranch).toHaveBeenCalledTimes(2);
-        if (starts) {
-          expect(fakes.errorToast).not.toHaveBeenCalled();
-          expectStart(basic);
-        } else {
-          expect(fakes.enqueue).not.toHaveBeenCalled();
-          expect(fakes.errorToast).toHaveBeenCalledExactlyOnceWith(
-            'Branch "main" does not exist on another.',
-          );
-        }
-      },
-    );
-
-    it("starts nothing on Go's check canceled by a check Retry; Retry's missing branch decides", async () => {
-      const ui = pairUi();
+      await heldTree(treeInput).resolve(listed);
       await ui.settle();
-      // A cached positive answer, then a recoverable failure: line and Retry.
-      await heldRead("checkBranchExists", checkInput).fail(
-        "TIMEOUT",
-        "The provider did not answer",
-      );
-      await ui.settle();
-      expect(ui.retry("check")).toMatchObject({ pending: false });
-      const goRead = Promise.withResolvers<object>();
-      const retryRead = Promise.withResolvers<object>();
-      fakes.checkBranch
-        .mockImplementationOnce(() => goRead.promise)
-        .mockImplementationOnce(() => retryRead.promise);
-      ui.go();
-      await ui.advance();
-      // The check Retry cancels Go's read, which resolves with the cached
-      // positive answer: no answer was read, so Go asks again.
-      const retrying = ui.pressRetry("check");
-      await ui.advance();
-      expect(fakes.enqueue).not.toHaveBeenCalled();
-      retryRead.resolve({ ...answer, exists: false });
-      goRead.resolve(answer);
-      await retrying;
-      await ui.settle();
-      expect(fakes.enqueue).not.toHaveBeenCalled();
-      expect(fakes.errorToast).toHaveBeenCalledWith('Branch "main" does not exist on another.');
-    });
-
-    it("stops Go when a refusal outdates its check twice", async () => {
-      const ui = pairUi();
-      await ui.settle();
-      const first = Promise.withResolvers<object>();
-      const second = Promise.withResolvers<object>();
-      fakes.checkBranch
-        .mockImplementationOnce(() => first.promise)
-        .mockImplementationOnce(() => second.promise);
-      ui.go();
-      await ui.advance();
-      for (const held of [first, second]) {
-        await heldRead("listRepoFiles", treeInput).fail("FORBIDDEN", "No access");
-        await heldRead("listRepoFiles", treeInput).resolve(listed);
-        held.resolve(answer);
-        await ui.settle();
-      }
-      for (let pass = 0; pass < 3; pass += 1) await ui.settle();
-      // Go read twice and stopped; the row then reads its outdated check once
-      // on its own, and nothing asks again.
-      expect(fakes.checkBranch).toHaveBeenCalledTimes(3);
-      const [, , rowRecheck] = fakes.checkBranch.mock.invocationCallOrder;
-      const [stopped] = fakes.errorToast.mock.invocationCallOrder;
-      expect(rowRecheck).toBeGreaterThan(stopped ?? Infinity);
-      expect(fakes.enqueue).not.toHaveBeenCalled();
-      expect(fakes.errorToast).toHaveBeenCalledExactlyOnceWith(REPOSITORY_UNVERIFIED);
-      expect(ui.message()).toBeNull();
-      expect(ui.goDisabled()).toBe(false);
-    });
-
-    it("queues no start when a refusal lands between the verdict and the queue", async () => {
-      const ui = pairUi();
-      await ui.settle();
-      fakes.actions.mockImplementationOnce(() => {
-        refuseAtOnce(treeInput, "No access");
-        return { availableActions: [startAction] };
-      });
-      ui.go();
-      await ui.settle();
-      // The barrier starts over: its second check, asked after the refusal,
-      // grants, and only then is the start queued.
-      expect(fakes.checkBranch).toHaveBeenCalledTimes(2);
-      const [, second] = fakes.checkBranch.mock.invocationCallOrder;
-      const [queued] = fakes.enqueue.mock.invocationCallOrder;
-      expect(queued).toBeGreaterThan(second ?? Infinity);
-      expectStart(basic);
-    });
-
-    it("checks again once when a tree grants after a refused check; Retry asks after that", async () => {
-      const branchRefused = () => rpcError("BAD_REQUEST", "Branch refused");
-      fakes.mountedCheck.mockRejectedValueOnce(branchRefused());
-      const ui = pairUi();
-      await ui.settle();
-      expect(ui.goDisabled()).toBe(true);
-      fakes.checkBranch.mockRejectedValueOnce(branchRefused());
-      await heldRead("listRepoFiles", treeInput).resolve(listed);
-      await ui.settle();
-      // The automatic check is refused again: denied.
-      expect(fakes.checkBranch).toHaveBeenCalledTimes(1);
-      expect(access()).toBe("denied");
-      expect(ui.goDisabled()).toBe(true);
-      expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
-      // A tree granting again asks no further check; the refusal stays shown.
-      await heldRead("listRepoFiles", treeInput).resolve(listed);
-      for (let pass = 0; pass < 3; pass += 1) await ui.settle();
-      expect(fakes.checkBranch).toHaveBeenCalledTimes(1);
-      expect(ui.goDisabled()).toBe(true);
-      expect(ui.message()).toBe("Branch refused");
-      await ui.pressRetry("check");
-      await ui.settle();
-      expect(fakes.checkBranch).toHaveBeenCalledTimes(2);
-      expect(ui.goDisabled()).toBe(false);
       expect(ui.editor()).toMatchObject({ fileLinks: live });
-      expect(ui.message()).toBeNull();
     });
 
-    it("offers Retry on a check left stale once its automatic read is spent", async () => {
-      fakes.mountedCheck.mockResolvedValueOnce({ ...answer, exists: false });
-      const ui = pairUi();
-      await ui.settle();
-      expect(ui.message()).toBe('Branch "main" does not exist on another.');
-      await heldRead("listRepoFiles", treeInput).fail("FORBIDDEN", "No access");
-      const recheck = Promise.withResolvers<object>();
-      fakes.checkBranch.mockImplementationOnce(() => recheck.promise);
-      await heldRead("listRepoFiles", treeInput).resolve(listed);
-      await ui.settle();
-      expect(fakes.checkBranch).toHaveBeenCalledTimes(1);
-      // Refused again while the automatic read is out: its answer is stale.
-      await heldRead("listRepoFiles", treeInput).fail("FORBIDDEN", "No access");
-      recheck.resolve(answer);
-      await ui.settle();
-      expect(ui.goDisabled()).toBe(true);
-      await heldRead("listRepoFiles", treeInput).resolve(listed);
-      for (let pass = 0; pass < 3; pass += 1) await ui.settle();
-      expect(fakes.checkBranch).toHaveBeenCalledTimes(1);
-      expect(ui.message()).toBe("Branch not checked");
-      expect(ui.goDisabled()).toBe(false);
-      await ui.pressRetry("check");
-      await ui.settle();
-      expect(fakes.checkBranch).toHaveBeenCalledTimes(2);
-      expect(ui.message()).toBeNull();
-      expect(ui.retry("check")).toBeNull();
-    });
-
-    it("retains a signing veto across a concurrent refusal; Retry finds the rule still there", async () => {
-      const policy = () => rpcError("BAD_REQUEST", signedCommitsBaseMessage("main"));
-      const ui = pairUi();
-      await ui.settle();
-      ui.baseRow();
-      await heldRead("listRepoFiles", treeInput).fail("FORBIDDEN", "No access");
-      const recheck = Promise.withResolvers<object>();
-      fakes.checkBranch.mockImplementationOnce(() => recheck.promise);
-      await heldRead("listRepoFiles", treeInput).resolve(listed);
-      await ui.settle();
-      expect(fakes.checkBranch).toHaveBeenCalledTimes(1);
-      // A concurrent tree refusal invalidates a clear but not a veto.
-      await heldRead("listRepoFiles", treeInput).fail("FORBIDDEN", "No access");
-      recheck.reject(policy());
-      await ui.settle();
-      expect(ui.goDisabled()).toBe(true);
-      await heldRead("listRepoFiles", treeInput).resolve(listed);
-      for (let pass = 0; pass < 3; pass += 1) await ui.settle();
-      expect(fakes.checkBranch).toHaveBeenCalledTimes(1);
-      expect(ui.message()).toBe(signedCommitsBaseMessage("main"));
-      expect(ui.retry("check")).not.toBeNull();
-      expect(ui.goDisabled()).toBe(true);
-      // A keyboard Retry: a rule still there keeps the line, with Retry as
-      // a Recheck of the branch.
-      fakes.checkBranch.mockRejectedValueOnce(policy());
-      ui.focus.activeElement = retryButton;
-      await ui.pressRetry("check");
-      await ui.settle();
-      expect(fakes.checkBranch).toHaveBeenCalledTimes(2);
-      expect(ui.focus.baseBranch.focus).not.toHaveBeenCalled();
-      expect(ui.retry("check")).not.toBeNull();
-      fakes.checkBranch.mockRejectedValueOnce(policy());
-      await ui.pressRetry("check");
-      await ui.settle();
-      expect(fakes.checkBranch.mock.lastCall?.[0]).toMatchObject({
-        branch: "main",
-        policyEvidence: "recheck",
-      });
-      expect(ui.message()).toBe(signedCommitsBaseMessage("main"));
-      expect(ui.goDisabled()).toBe(true);
-    });
-
-    it("does not hand focus to the Base branch control once focus moved on", async () => {
-      fakes.mountedCheck.mockRejectedValueOnce(
-        rpcError("INTERNAL_SERVER_ERROR", "Provider failed"),
-      );
-      const ui = pairUi();
-      await ui.settle();
-      ui.baseRow();
-      const held = Promise.withResolvers<object>();
-      fakes.checkBranch.mockImplementationOnce(() => held.promise);
-      ui.focus.activeElement = retryButton;
-      const retrying = ui.pressRetry("check");
-      await ui.advance();
-      ui.focus.activeElement = { other: true };
-      held.resolve(answer);
-      await retrying;
-      await ui.settle();
-      expect(ui.retry("check")).toBeNull();
-      expect(ui.focus.baseBranch.focus).not.toHaveBeenCalled();
-    });
-
-    it("keeps a held keyboard check Retry mounted and focused through a signal", async () => {
-      fakes.mountedCheck.mockRejectedValueOnce(
-        rpcError("INTERNAL_SERVER_ERROR", "Provider failed"),
-      );
-      const ui = pairUi();
-      await ui.settle();
-      ui.baseRow();
-      const held = Promise.withResolvers<object>();
-      fakes.checkBranch.mockImplementation(() => held.promise);
-      ui.focus.activeElement = retryButton;
-      const retrying = ui.pressRetry("check");
-      await ui.advance();
-      const setupRead = Promise.withResolvers<undefined>();
-      fakes.fetchSetup.mockImplementationOnce(async () => {
-        await setupRead.promise;
-        return serveSetup();
-      });
-      await signal();
-      await ui.settle();
-      // No pair is readable while the setup is read again: the line, its
-      // pending Retry and focus stay.
-      expect(ui.retry("check")).toMatchObject({ pending: true });
-      expect(ui.message()).toBe("Provider failed");
-      expect(ui.focus.baseBranch.focus).not.toHaveBeenCalled();
-      held.resolve(answer);
-      await retrying;
-      setupRead.resolve(undefined);
-      await ui.settle();
-      expect(ui.retry("check")).toBeNull();
-      expect(ui.focus.baseBranch.focus).toHaveBeenCalledOnce();
-    });
-
-    it("withdraws even a captured setup link during a local readiness refresh without a branch probe", async () => {
+    it("withdraws even a captured setup link during a local readiness refresh", async () => {
       // The mounted observer exposes the cache's structurally shared answer.
       repo.cached = queryClient.getQueryData<RepositorySetup>(setupKey);
       const ui = pairUi();
@@ -3930,7 +3178,6 @@ describe("repository pair in a project with remotes", () => {
       const link = ui.editor().fileLinks;
       if (!link || link === "inert") throw new Error("Missing file link");
       expect(repositoryFileUrl(link, "README.md")).toBe(live.webUrl + "/blob/main/README.md");
-      const checks = fakes.mountedCheck.mock.calls.length;
       void queryClient.invalidateQueries({ queryKey: setupKey });
       expect(repositoryFileUrl(link, "README.md")).toBeNull();
       repo.fetching = true;
@@ -3946,88 +3193,41 @@ describe("repository pair in a project with remotes", () => {
       await ui.settle();
       expect(ui.editor().fileLinks).toBe("inert");
       expect(repositoryFileUrl(link, "README.md")).toBeNull();
-      expect(fakes.mountedCheck).toHaveBeenCalledTimes(checks);
     });
 
-    it("counts no grant from before a repository signal", async () => {
+    it.each([
+      ["hands focus to the Base branch control as a focused Retry's line goes", true],
+      ["does not hand focus to the Base branch control once focus moved on", false],
+    ])("%s", async (_title, stays) => {
       const ui = pairUi();
       await ui.settle();
-      expect(ui.editor()).toMatchObject({ fileLinks: live });
-      const held = Promise.withResolvers<object>();
-      fakes.mountedCheck.mockImplementationOnce(() => held.promise);
-      await signal();
+      failSetupRead();
       await ui.settle();
-      expect(fakes.mountedCheck).toHaveBeenCalledTimes(2);
-      expect(access()).toBe("unknown");
-      expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
-      held.resolve(answer);
+      ui.baseRow();
+      const held = Promise.withResolvers<undefined>();
+      fakes.fetchSetup.mockImplementationOnce(async () => {
+        await held.promise;
+        return serveSetup();
+      });
+      ui.focus.activeElement = retryButton;
+      const retrying = ui.pressRetry();
+      await ui.advance();
+      if (!stays) ui.focus.activeElement = { other: true };
+      held.resolve(undefined);
+      await retrying;
       await ui.settle();
-      expect(access()).toBe("granted");
-      expect(ui.editor()).toMatchObject({ fileLinks: live });
-      expect(ui.goDisabled()).toBe(false);
-    });
-
-    it("keeps a standing refusal through a signal and a timeout", async () => {
-      fakes.mountedCheck.mockRejectedValueOnce(refused());
-      const ui = pairUi();
-      await ui.settle();
-      fakes.mountedCheck.mockRejectedValueOnce(rpcError("TIMEOUT", "The provider did not answer"));
-      await signal();
-      await ui.settle();
-      expect(access()).toBe("denied");
-      expect(ui.goDisabled()).toBe(true);
-      expect(ui.message()).toBe("No access");
-    });
-
-    it("forgets a denied pair at an auth reset", async () => {
-      fakes.mountedCheck.mockRejectedValueOnce(refused());
-      const ui = pairUi();
-      await ui.settle();
-      expect(access()).toBe("denied");
-      const late = heldRead("listRepoFiles", treeInput);
-      fakes.mountedCheck.mockRejectedValueOnce(rpcError("TIMEOUT", "The provider did not answer"));
-      resetAuth();
-      await ui.settle();
-      // An answer asked for the previous user counts for nobody.
-      await late.resolve(listed);
-      await ui.settle();
-      expect(access()).toBe("unknown");
-      expect(ui.goDisabled()).toBe(false);
-      expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
+      expect(ui.retry()).toBeNull();
+      expect(ui.focus.baseBranch.focus).toHaveBeenCalledTimes(stays ? 1 : 0);
     });
   });
 
   describe("goal base creation consent", () => {
     type SetupUi = ReturnType<typeof pairUi>;
-    const typed = { remoteId: "r-another", branch: "feat/x-y" };
-    const pairScope = (seq: number) => ({
-      taskId: scope.taskId,
-      expectedCardChangeSeq: seq,
-      remoteId: "r-another",
-    });
-    /** The scoped check of B's `branch` at setup revision `seq`. */
-    const checkOf = (seq: number, policyEvidence?: "missing" | "recheck", branch = "feat/x-y") => ({
-      projectId: scope.projectId,
-      branch,
-      scope: pairScope(seq),
-      ...(policyEvidence ? { policyEvidence } : {}),
-    });
     const grant = { remoteId: "r-another", branch: "feat/x-y", sourceRef: "trunk" };
-    const missingLine = 'Branch "feat/x-y" does not exist on another.';
-    const grantLine = "Will be created from trunk when the goal starts.";
-    const signing = (branch = "feat/x-y") =>
-      rpcError("BAD_REQUEST", signedCommitsBaseMessage(branch));
-    const timeout = () => rpcError("TIMEOUT", "The provider did not answer");
-    const uncertain = {
-      exists: false,
-      remoteId: "r-another",
-      baseBranch: "feat/x-y",
-      requiresSignedCommits: null,
-      signingRuleObserved: false,
-    };
-    const clear = { ...uncertain, requiresSignedCommits: false, signingRuleObserved: true };
+    const grantLine = "If missing, it will be created from trunk when the goal starts.";
+    const consentWrite = [{ ...scope, expectedCardChangeSeq: 5, goalBaseProvision: grant }];
 
-    /** The server's consent: a grant at the card revision, from B's default now. */
+    /** The server's consent: a grant at the card revision, from the remote's default now. */
     const serveConsent = () => {
       const pairWrites = fakes.update.getMockImplementation();
       fakes.update.mockImplementation(
@@ -4036,421 +3236,173 @@ describe("repository pair in a project with remotes", () => {
           goalBaseProvision?: RepositorySetup["baseProvision"];
         }) => {
           const consent = input.goalBaseProvision;
-          if (!consent) return pairWrites?.(input) as Promise<object>;
+          if (!consent) return pairWrites?.(input) as Promise<void>;
           const server = repo.server;
-          const remote = server.remotes.find(({ id }) => id === consent.remoteId);
-          if (
-            input.expectedCardChangeSeq !== server.cardChangeSeq ||
-            remote?.defaultBranch !== consent.sourceRef
-          )
+          if (input.expectedCardChangeSeq !== server.cardChangeSeq)
             return Promise.reject(rpcError("CONFLICT", "Repository selection changed"));
           repo.server = {
             ...server,
             cardChangeSeq: server.cardChangeSeq + 1,
             baseProvision: consent,
           };
-          return Promise.resolve({ repositoryPairRevision: null });
+          return Promise.resolve();
         },
       );
     };
-    const consents = () =>
-      fakes.update.mock.calls.filter((call: object[]) =>
-        call.some((input) => "goalBaseProvision" in input),
-      );
     const createButton = (ui: SetupUi) =>
-      jsxNodes<ElementProps>(ui.find(() => true)).find(
+      jsxNodes<ElementProps & { "aria-disabled"?: boolean }>(ui.find(() => true)).find(
         ({ props }) => props["data-testid"] === "task-setup-base-branch-create",
       ) ?? null;
-    const rowCheck = () => fakes.branchQuery.mock.lastCall?.[0];
-
-    /** A standalone goal on B with `feat/x-y` typed and saved, at revision 6. */
-    const typedGoal = async (commit = true) => {
-      task = { ...task, kind: "goal", workflowId: "goal" };
-      serveRepository(convertedSetup);
-      serveConsent();
-      const ui = pairUi();
-      await ui.settle();
-      await ui.choose(typed);
-      if (commit) await ui.commit();
-      return ui;
-    };
-    /** A goal saved on B's missing `feat/x-y` with its creation granted, at revision 5. */
-    const grantedGoal = async (rowAnswer?: () => Promise<object>) => {
-      task = { ...task, kind: "goal", workflowId: "goal", baseBranch: "feat/x-y" };
+    /** A standalone goal saved on another's `feat/x-y`, at revision 5. */
+    const savedGoal = async (
+      setup: Partial<RepositorySetup> = {},
+      override: Partial<typeof task> = {},
+    ) => {
+      task = { ...task, kind: "goal", workflowId: "goal", baseBranch: "feat/x-y", ...override };
       serveRepository({
         ...convertedSetup,
         remoteId: "r-another",
         baseBranch: "feat/x-y",
-        baseProvision: grant,
+        ...setup,
       });
       serveConsent();
-      if (rowAnswer) fakes.mountedCheck.mockImplementationOnce(rowAnswer);
       const ui = pairUi();
       await ui.settle();
       return ui;
     };
-    /** A regular Code task saved on B's `branch`. */
-    const codeTask = async (branch: string, rowAnswer?: () => Promise<object>) => {
-      task = { ...task, baseBranch: branch };
-      serveRepository({ ...convertedSetup, remoteId: "r-another", baseBranch: branch });
-      if (rowAnswer) fakes.mountedCheck.mockImplementationOnce(rowAnswer);
-      const ui = pairUi();
-      await ui.settle();
-      return ui;
-    };
-    /** A repository signal and the reset of repository reads that follows it. */
-    const signalAndReset = async (ui: SetupUi) => {
-      void signalRepository();
-      await queryClient.resetQueries({ queryKey: [["project"]] });
-      await ui.settle();
-    };
 
-    it.each(["Escape", "a card change"] as const)(
-      "reads the missing branch's policy for the written intent only, until %s",
-      async (end) => {
-        const ui = await typedGoal();
-        expect(rowCheck()).toEqual(checkOf(6, "missing"));
-        expect(createButton(ui)).not.toBeNull();
-        if (end === "Escape") {
-          ui.pair().onOpen();
-          ui.pair().onChange({ remoteId: "r-another", branch: "feat/other" }, true);
-          await ui.advance();
-          ui.pair().onCancel();
-        } else {
-          repo.server = { ...repo.server, cardChangeSeq: 7 };
-          shownCard = 7;
-        }
-        await ui.settle();
-        expect(rowCheck()).toEqual(checkOf(end === "Escape" ? 6 : 7));
-        expect(createButton(ui)).toBeNull();
-        expect(ui.message()).toBe(missingLine);
-      },
-    );
-
-    it("starts a granted goal on its missing branch, read with no policy observed", async () => {
-      const ui = await grantedGoal();
-      expect(rowCheck()).toEqual(checkOf(5));
-      expect(ui.message()).toBe(grantLine);
-      expect(createButton(ui)).toBeNull();
+    it("offers to create a goal's saved base, says so once consented, and starts", async () => {
+      const ui = await savedGoal();
+      expect(jsxText(createButton(ui))).toBe("Create from trunk if missing");
+      expect(ui.message()).toBeNull();
+      // The start needs no consent: the branch may exist.
       expect(ui.goDisabled()).toBe(false);
-      fakes.checkBranch.mockResolvedValueOnce(uncertain);
+      createButton(ui)?.props.onClick?.();
+      await ui.settle();
+      expect(fakes.update.mock.calls).toEqual([consentWrite]);
+      expect(createButton(ui)).toBeNull();
+      expect(ui.message()).toBe(grantLine);
       ui.go();
       await ui.settle();
-      expect(fakes.checkBranch.mock.calls).toEqual([[checkOf(5, "missing")]]);
-      expect(fakes.enqueue).toHaveBeenCalledOnce();
-      expect(consents()).toEqual([]);
+      expectStart(alternative);
     });
 
-    it("stops a granted goal whose consented read loses coverage, and starts after Retry", async () => {
-      const ui = await grantedGoal();
-      const held = Promise.withResolvers<object>();
-      fakes.checkBranch.mockImplementationOnce(() => held.promise);
+    it("starts a goal without the consent, sending none", async () => {
+      const ui = await savedGoal();
       ui.go();
+      await ui.settle();
+      expect(fakes.update).not.toHaveBeenCalled();
+      expectStart(alternative);
+    });
+
+    it("starts with a consent still saving as Go is pressed", async () => {
+      const ui = await savedGoal();
+      const held = Promise.withResolvers<undefined>();
+      const save = fakes.update.getMockImplementation();
+      fakes.update.mockImplementationOnce(async (input: object) => {
+        await held.promise;
+        await save?.(input);
+      });
+      createButton(ui)?.props.onClick?.();
       await ui.advance();
-      held.reject(rpcError("FORBIDDEN", "No credential covers another"));
+      expect(createButton(ui)?.props["aria-disabled"]).toBe(true);
+      ui.go();
       await ui.settle();
       expect(fakes.enqueue).not.toHaveBeenCalled();
-      expect(ui.message()).toBe("No credential covers another");
-      expect(ui.goDisabled()).toBe(true);
-      await ui.pressRetry("check");
+      held.resolve(undefined);
       await ui.settle();
-      expect(ui.message()).toBe(grantLine);
+      expect(fakes.update.mock.calls).toEqual([consentWrite]);
+      expect(repo.server).toMatchObject({ cardChangeSeq: 6, baseProvision: grant });
+      expectStart(alternative);
+    });
+
+    it("sends no start when the consent Go waits for fails, and offers it again", async () => {
+      const ui = await savedGoal();
+      const held = Promise.withResolvers<undefined>();
+      fakes.update.mockImplementationOnce(async () => {
+        await held.promise;
+        throw rpcError("CONFLICT", "Repository selection changed");
+      });
+      createButton(ui)?.props.onClick?.();
+      await ui.advance();
       ui.go();
       await ui.settle();
-      expect(fakes.enqueue).toHaveBeenCalledOnce();
+      held.resolve(undefined);
+      await ui.settle();
+      expect(fakes.errorToast).toHaveBeenCalledExactlyOnceWith("Repository selection changed");
+      expect(fakes.enqueue).not.toHaveBeenCalled();
+      expect(createButton(ui)).not.toBeNull();
+      ui.go();
+      await ui.settle();
+      expectStart(alternative);
     });
 
-    it.each<[string, () => Promise<SetupUi>, string | null, boolean, number]>([
-      [
-        "no grant: Go's existing answer released after a newer typed missing one",
-        async () => {
-          // No check of feat/x-y answers before Go: no verdict holds it back.
-          fakes.mountedCheck.mockImplementation((input) =>
-            input.branch === "feat/x-y"
-              ? Promise.reject(timeout())
-              : Promise.resolve(checkAnswer(input)),
-          );
-          const ui = await typedGoal();
-          const goRead = Promise.withResolvers<object>();
-          fakes.checkBranch.mockImplementationOnce(() => goRead.promise);
-          ui.go();
-          await ui.advance();
-          await ui.pressRetry("check");
-          goRead.resolve({ ...clear, exists: true });
-          await ui.settle();
-          expect(createButton(ui)).not.toBeNull();
-          return ui;
-        },
-        missingLine,
-        false,
-        0,
-      ],
-      [
-        "grant line, then Go's consented signing error",
-        async () => {
-          const ui = await grantedGoal();
-          expect(ui.message()).toBe(grantLine);
-          fakes.checkBranch.mockRejectedValueOnce(signing());
-          ui.go();
-          await ui.settle();
-          expect(fakes.errorToast).toHaveBeenCalledWith(signedCommitsBaseMessage("feat/x-y"));
-          return ui;
-        },
-        signedCommitsBaseMessage("feat/x-y"),
-        true,
-        0,
-      ],
-      [
-        "grant vetoed: Retry's recheck answers uncertain",
-        async () => {
-          const ui = await grantedGoal(() => Promise.reject(signing()));
-          fakes.checkBranch.mockResolvedValueOnce(uncertain);
-          await ui.pressRetry("check");
-          await ui.settle();
-          expect(fakes.checkBranch.mock.calls).toEqual([[checkOf(5, "recheck")]]);
-          expect(ui.goDisabled()).toBe(true);
-          return ui;
-        },
-        signedCommitsBaseMessage("feat/x-y"),
-        true,
-        0,
-      ],
-      [
-        "grant: an older signing reply released after Go's newer consented permission",
-        async () => {
-          const older = Promise.withResolvers<object>();
-          const ui = await grantedGoal(() => older.promise);
-          ui.go();
-          await ui.settle();
-          expect(fakes.enqueue).toHaveBeenCalledOnce();
-          older.reject(signing());
-          await ui.settle();
-          return ui;
-        },
-        grantLine,
-        false,
-        1,
-      ],
-      [
-        "existing branch vetoed, rule removed: an ordinary read after a signal lifts nothing; Retry's recheck does",
-        async () => {
-          const ui = await codeTask("main", () => Promise.reject(signing("main")));
-          expect(ui.message()).toBe(signedCommitsBaseMessage("main"));
-          fakes.mountedCheck.mockResolvedValueOnce({
-            ...uncertain,
-            exists: true,
-            baseBranch: "main",
-          });
-          await signalAndReset(ui);
-          expect(ui.message()).toBe(signedCommitsBaseMessage("main"));
-          expect(ui.retry("check")).not.toBeNull();
-          expect(ui.goDisabled()).toBe(true);
-          await ui.pressRetry("check");
-          await ui.settle();
-          expect(fakes.checkBranch.mock.calls).toEqual([[checkOf(5, "recheck", "main")]]);
-          expect(ui.message()).toBeNull();
-          expect(fakes.enqueue).not.toHaveBeenCalled();
-          ui.go();
-          await ui.settle();
-          return ui;
-        },
-        null,
-        false,
-        1,
-      ],
-      [
-        "a missing branch, then a timed-out check",
-        async () => {
-          const ui = await codeTask("feat/x-y");
-          await heldRead("checkBranchExists", checkOf(5)).fail(
-            "TIMEOUT",
-            "The provider did not answer",
-          );
-          await ui.settle();
-          expect(ui.goDisabled()).toBe(true);
-          return ui;
-        },
-        `${missingLine} The provider did not answer`,
-        true,
-        0,
-      ],
-    ])("decides Go from the pair's verdict: %s", async (_row, run, message, retry, starts) => {
-      const ui = await run();
-      expect(ui.message()).toBe(message);
-      expect(ui.retry("check") !== null).toBe(retry);
-      expect(fakes.enqueue).toHaveBeenCalledTimes(starts);
-    });
-
-    it("ends the intent on a consent refused as stale, until a new typed write", async () => {
-      const ui = await typedGoal();
-      // B's default changed; this page has not read it yet.
+    it("sends no consent for a source that changed since the offer", async () => {
+      const ui = await savedGoal();
       repo.server = {
         ...repo.server,
         remotes: [originRemote, { ...anotherRemote, defaultBranch: "develop" }],
       };
       createButton(ui)?.props.onClick?.();
       await ui.settle();
-      expect(consents()).toHaveLength(1);
-      expect(fakes.errorToast).toHaveBeenCalledWith("Repository selection changed");
-      expect(createButton(ui)).toBeNull();
-      expect(ui.message()).toBe(missingLine);
-      await ui.choose({ remoteId: "r-another", branch: "feat/x-z" });
-      await ui.commit();
-      expect(jsxText(createButton(ui))).toBe("Create from develop");
+      expect(fakes.update).not.toHaveBeenCalled();
+      expect(fakes.errorToast).toHaveBeenCalledExactlyOnceWith(REPOSITORY_CHANGED);
+      expect(jsxText(createButton(ui))).toBe("Create from develop if missing");
     });
 
-    it("offers no Create once another editor saved the pair again, and a forced press sends nothing", async () => {
-      const ui = await typedGoal();
-      const button = createButton(ui);
-      expect(button).not.toBeNull();
-      // Another editor saves feat/other, then feat/x-y again.
-      repo.server = { ...repo.server, cardChangeSeq: 8 };
-      await readSetupAgain();
-      button?.props.onClick?.();
-      await vi.advanceTimersByTimeAsync(0);
-      shownCard = 8;
-      await ui.settle();
-      expect(createButton(ui)).toBeNull();
-      expect(consents()).toEqual([]);
-    });
-
-    it.each([
-      [
-        "a repository signal",
-        () => {
-          bumpRepositorySignal(scope.projectId);
-          return Promise.resolve();
-        },
-      ],
-      [
-        "a refusal outdating the typed read",
-        () =>
-          heldRead("listRepoFiles", {
-            projectId: scope.projectId,
-            scope: pairScope(6),
-            ref: "feat/x-y",
-          }).fail("FORBIDDEN", "No access"),
-      ],
-    ])("sends no consent for Create pressed after %s, before it renders", async (_event, event) => {
-      const ui = await typedGoal();
-      const button = createButton(ui);
-      expect(button).not.toBeNull();
-      await event();
-      button?.props.onClick?.();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(consents()).toEqual([]);
-    });
-
-    it("starts on an existing branch whose policy was not observed, as before", async () => {
-      const unobserved = { ...uncertain, exists: true, baseBranch: "main" };
-      fakes.mountedCheck.mockResolvedValue(unobserved);
-      fakes.checkBranch.mockResolvedValue(unobserved);
-      const ui = await codeTask("main");
-      expect(ui.message()).toBeNull();
+    it("takes no consent while a start is being prepared", async () => {
+      const ui = await savedGoal();
+      const held = Promise.withResolvers<undefined>();
+      fakes.fetchSetup.mockImplementationOnce(async () => {
+        await held.promise;
+        return serveSetup();
+      });
       ui.go();
+      await ui.advance();
+      expect(createButton(ui)?.props["aria-disabled"]).toBe(true);
+      createButton(ui)?.props.onClick?.();
+      held.resolve(undefined);
       await ui.settle();
-      expectStart(basic);
+      expect(fakes.update).not.toHaveBeenCalled();
+      expectStart(alternative);
     });
 
-    /** The typed check of a written intent answers `answer`; every other as the provider. */
-    const typedAnswer = (answer: () => Promise<object>) => {
-      fakes.mountedCheck.mockImplementation((input) =>
-        input.policyEvidence ? answer() : Promise.resolve(checkAnswer(input)),
-      );
-    };
-    /** The setup changes on the server and is read again after a repository signal. */
-    const serverChange = async (
-      ui: SetupUi,
-      change: (setup: RepositorySetup) => RepositorySetup,
-    ) => {
-      repo.server = change(repo.server);
-      await signalAndReset(ui);
-    };
     it.each<[string, () => Promise<SetupUi>]>([
+      ["the remote's default branch", () => savedGoal({ baseBranch: "trunk" })],
+      ["a regular task", () => savedGoal({}, { kind: "regular", workflowId: "A" })],
+      ["a goal under another task", () => savedGoal({}, { parentTaskId: "parent" })],
+      ["a fixed pair", () => savedGoal({ fixed: true })],
+      ["a creation already granted", () => savedGoal({ baseProvision: grant })],
       [
-        "a loaded branch",
-        async () => {
-          task = { ...task, kind: "goal", workflowId: "goal", baseBranch: "feat/x-y" };
-          serveRepository({ ...convertedSetup, remoteId: "r-another", baseBranch: "feat/x-y" });
-          const ui = pairUi();
-          await ui.settle();
-          return ui;
-        },
-      ],
-      [
-        "another remote than the typed one",
-        async () => {
-          const ui = await typedGoal(false);
-          await ui.choose({ remoteId: "r-origin", branch: "feat/x-y" }, false);
-          await ui.commit();
-          return ui;
-        },
-      ],
-      [
-        "a source other than the confirmed default",
-        async () => {
-          const ui = await typedGoal();
-          await serverChange(ui, (setup) => ({
-            ...setup,
-            remotes: [originRemote, { ...anotherRemote, defaultBranch: "develop" }],
-          }));
-          return ui;
-        },
-      ],
-      [
-        "a refusal",
-        () => {
-          typedAnswer(() => Promise.reject(rpcError("FORBIDDEN", "No access")));
-          return typedGoal();
-        },
-      ],
-      [
-        "an unobserved policy",
-        () => {
-          typedAnswer(() => Promise.resolve(uncertain));
-          return typedGoal();
-        },
-      ],
-      [
-        "a goal under another task",
-        () => {
-          task = { ...task, parentTaskId: "parent" };
-          return typedGoal();
-        },
-      ],
-      [
-        "a fixed pair",
-        async () => {
-          const ui = await typedGoal();
-          await serverChange(ui, (setup) => ({ ...setup, fixed: true }));
-          return ui;
-        },
+        "a remote that is not ready",
+        () => savedGoal({ remotes: [originRemote, { ...anotherRemote, ready: false }] }),
       ],
       [
         "a locked task",
-        async () => {
-          const ui = await typedGoal();
+        () => {
           access.canEditSettings = false;
-          await ui.settle();
+          return savedGoal();
+        },
+      ],
+      [
+        "a branch being edited",
+        async () => {
+          const ui = await savedGoal();
+          await ui.choose({ remoteId: "r-another", branch: "feat/other" });
           return ui;
         },
       ],
       [
-        "a regular task",
+        "an unverified setup",
         async () => {
-          serveRepository(convertedSetup);
-          const ui = pairUi();
+          const ui = await savedGoal();
+          failSetupRead();
           await ui.settle();
-          await ui.choose(typed);
-          await ui.commit();
-          expect(ui.message()).toBe(missingLine);
           return ui;
         },
       ],
-    ])("offers no Create for %s", async (_case, run) => {
-      const ui = await run();
-      expect(createButton(ui)).toBeNull();
-      expect(consents()).toEqual([]);
+    ])("offers no creation for %s", async (_case, run) => {
+      expect(createButton(await run())).toBeNull();
     });
   });
 
@@ -4671,7 +3623,6 @@ describe("repository pair in a project with remotes", () => {
           expectedRoute: { remoteId: pinnedToB.remoteId, webUrl: pinnedToB.webUrl },
         });
         expect(fakes.fetchSetup).not.toHaveBeenCalled();
-        expect(fakes.checkBranch).not.toHaveBeenCalled();
       });
 
       it("refuses to open the SSH dialog for a repository with no address, and seals or sends nothing", async () => {
@@ -4757,7 +3708,7 @@ describe("repository pair in a project with remotes", () => {
     const ui = pairUi();
     await ui.settle();
     ui.pair().onOpen();
-    ui.pair().onChange({ remoteId: "r-another", branch: "release/next" }, true);
+    ui.pair().onChange({ remoteId: "r-another", branch: "release/next" });
     await ui.advance();
     // A reconnect resets the setup; the replacement read is in flight.
     repo.cached = undefined;
@@ -4818,7 +3769,7 @@ describe("repository pair in a project with remotes", () => {
     });
   });
 
-  it("keeps a goal child's inherited base read-only, unchecked and its file references inert", async () => {
+  it("keeps a goal child's inherited base read-only and its file references inert", async () => {
     task = { ...task, goalTaskId: "goal-task", runtimeId: "runtime", baseBranch: "goal-branch" };
     serveRepository({ ...convertedSetup, baseBranch: "goal-branch", local: true });
     const ui = pairUi();
@@ -4826,10 +3777,8 @@ describe("repository pair in a project with remotes", () => {
     expect(ui.pairNodes()).toEqual([]);
     expect(ui.branch()).toMatchObject({ value: "goal-branch", disabled: true });
     expect(ui.editor()).toMatchObject({ repoFiles: null, fileLinks: "inert" });
-    expect(fakes.branchQuery.mock.calls.some(([, options]) => options.enabled)).toBe(false);
     ui.go();
     await ui.settle();
-    expect(fakes.checkBranch).not.toHaveBeenCalled();
     expectStart(basic);
   });
 
@@ -5222,25 +4171,21 @@ describe("project home Getting started", () => {
 
 describe("scoped repository reads", () => {
   const pair = { remoteId: "r-origin", baseBranch: "main" };
-  const signed = 'Branch "main" requires signed commits. unc cannot push to it.';
-  const checkInput = {
+  const treeAt = (expectedCardChangeSeq: number) => ({
     projectId: "project",
-    branch: "main",
-    scope: { taskId: "task", expectedCardChangeSeq: 5, remoteId: "r-origin" },
-  };
-  const treeInput = { projectId: "project", scope: checkInput.scope, ref: "main" };
+    scope: { taskId: "task", expectedCardChangeSeq, remoteId: "r-origin" },
+    ref: "main",
+  });
+  const treeInput = treeAt(5);
+  /** Another read of the same pair. */
+  const otherTree = treeAt(4);
   const key = repositoryAccessKey("project", "task", pair);
   const ledger = () => repositoryAccessLedger(queryClient);
-  const grant = { exists: true, ...pair };
+  const grant = { files: ["README.md"], ...pair };
 
-  it("classifies each answer: a policy and a matching answer grant, a refusal denies", () => {
-    const answer = (data: object) => repositoryDataOutcome(data, pair);
-    expect(answer({ exists: true, ...pair })).toBe("grant");
-    expect(answer({ exists: false, ...pair })).toBe("grant");
-    expect(answer({ exists: true, ...pair, remoteId: "x" })).toBe(null);
-    const failed = (code: string, message?: string) =>
-      repositoryErrorOutcome(rpcError(code, message), "main");
-    expect(failed("BAD_REQUEST", signed)).toBe("grant");
+  it("classifies each answer: a matching answer grants, a refusal denies", () => {
+    expect(repositoryDataOutcome(grant, pair)).toBe("grant");
+    expect(repositoryDataOutcome({ ...grant, remoteId: "x" }, pair)).toBe(null);
     for (const code of [
       "BAD_REQUEST",
       "UNAUTHORIZED",
@@ -5248,85 +4193,61 @@ describe("scoped repository reads", () => {
       "NOT_FOUND",
       "PRECONDITION_FAILED",
     ])
-      expect(failed(code, "No access")).toBe("refusal");
+      expect(repositoryErrorOutcome(rpcError(code, "No access"))).toBe("refusal");
     for (const code of ["TIMEOUT", "CONFLICT", "INTERNAL_SERVER_ERROR"])
-      expect(failed(code)).toBe(null);
-    expect(repositoryErrorOutcome(new Error("Failed to fetch"), "main")).toBe(null);
+      expect(repositoryErrorOutcome(rpcError(code))).toBe(null);
+    expect(repositoryErrorOutcome(new Error("Failed to fetch"))).toBe(null);
   });
 
-  it.each(["refusal", "signal"])(
-    "requires a fresh clear after a %s even with contents restored",
-    async (event) => {
-      await heldRead("checkBranchExists", checkInput).fail("BAD_REQUEST", signed);
-      const clear = { ...grant, requiresSignedCommits: false, signingRuleObserved: true };
-      const early = heldRead("checkBranchExists", checkInput);
-      if (event === "signal") bumpRepositorySignal("project");
-      else await heldRead("listRepoFiles", treeInput).fail("FORBIDDEN");
-      await early.resolve(clear);
-      await heldRead("checkBranchExists", checkInput).resolve({
-        ...grant,
-        requiresSignedCommits: null,
-        signingRuleObserved: false,
-      });
-      expect(ledger().pair(key).state).toBe("granted");
-      expect(ledger().verdict(key).signing).toBe("veto");
-      await heldRead("checkBranchExists", checkInput).resolve(clear);
-      expect(ledger().verdict(key).signing).toBe("clear");
-    },
-  );
-
   it("lets no grant asked before a refusal lift it, whenever it arrives", async () => {
-    const early = heldRead("checkBranchExists", checkInput);
-    const refused = heldRead("listRepoFiles", treeInput);
+    const early = heldTree(otherTree);
+    const refused = heldTree(treeInput);
     await refused.fail("FORBIDDEN", "No access");
-    expect(ledger().pair(key)).toEqual({ state: "denied", message: "No access" });
+    expect(ledger().pair(key)).toBe("denied");
     await early.resolve(grant);
-    expect(ledger().pair(key)).toEqual({ state: "denied", message: "No access" });
-    expect(ledger().read("checkBranchExists", checkInput)).toBe("stale");
-    await heldRead("listRepoFiles", treeInput).resolve(grant);
-    expect(ledger().pair(key)).toEqual({ state: "granted", message: null });
+    expect(ledger().pair(key)).toBe("denied");
+    expect(ledger().read(otherTree)).toBe("stale");
+    await heldTree(treeInput).resolve(grant);
+    expect(ledger().pair(key)).toBe("granted");
     // An answer that says nothing about access leaves the grant standing.
     for (const code of ["TIMEOUT", "INTERNAL_SERVER_ERROR", "CONFLICT"]) {
-      await heldRead("checkBranchExists", checkInput).fail(code);
-      expect(ledger().pair(key).state).toBe("granted");
+      await heldTree(otherTree).fail(code);
+      expect(ledger().pair(key)).toBe("granted");
     }
-    await heldRead("checkBranchExists", checkInput).fail("BAD_REQUEST", signed);
-    expect(ledger().pair(key).state).toBe("granted");
-    expect(ledger().read("checkBranchExists", checkInput)).toBe("usable");
   });
 
   it("expires grants at a repository signal, and keeps a standing refusal", async () => {
-    await heldRead("checkBranchExists", checkInput).resolve(grant);
+    await heldTree(otherTree).resolve(grant);
     bumpRepositorySignal("project");
-    expect(ledger().pair(key).state).toBe("unknown");
-    expect(ledger().read("checkBranchExists", checkInput)).toBe("stale");
+    expect(ledger().pair(key)).toBe("unknown");
+    expect(ledger().read(otherTree)).toBe("stale");
     // A grant asked before the signal and answered after it grants nothing.
-    const early = heldRead("checkBranchExists", checkInput);
+    const early = heldTree(otherTree);
     bumpRepositorySignal("project");
     await early.resolve(grant);
-    expect(ledger().pair(key).state).toBe("unknown");
-    await heldRead("listRepoFiles", treeInput).fail("NOT_FOUND", "Gone");
+    expect(ledger().pair(key)).toBe("unknown");
+    await heldTree(treeInput).fail("NOT_FOUND", "Gone");
     bumpRepositorySignal("project");
-    expect(ledger().pair(key)).toEqual({ state: "denied", message: "Gone" });
-    await heldRead("checkBranchExists", checkInput).fail("TIMEOUT");
-    expect(ledger().pair(key).state).toBe("denied");
+    expect(ledger().pair(key)).toBe("denied");
+    await heldTree(otherTree).fail("TIMEOUT");
+    expect(ledger().pair(key)).toBe("denied");
   });
 
   it("forgets every pair at an auth reset, and ignores answers asked before it", async () => {
-    await heldRead("listRepoFiles", treeInput).fail("FORBIDDEN", "No access");
-    const late = heldRead("checkBranchExists", checkInput);
+    await heldTree(treeInput).fail("FORBIDDEN", "No access");
+    const late = heldTree(otherTree);
     resetClientCacheGeneration();
-    expect(ledger().pair(key).state).toBe("unknown");
+    expect(ledger().pair(key)).toBe("unknown");
     await late.resolve(grant);
-    expect(ledger().pair(key).state).toBe("unknown");
-    await heldRead("checkBranchExists", checkInput).resolve(grant);
-    const lateRefusal = heldRead("listRepoFiles", treeInput);
+    expect(ledger().pair(key)).toBe("unknown");
+    await heldTree(otherTree).resolve(grant);
+    const lateRefusal = heldTree(treeInput);
     resetClientCacheGeneration();
-    expect(ledger().pair(key).state).toBe("unknown");
+    expect(ledger().pair(key)).toBe("unknown");
     await lateRefusal.fail("FORBIDDEN", "No access");
-    expect(ledger().pair(key).state).toBe("unknown");
-    await heldRead("checkBranchExists", checkInput).fail("TIMEOUT");
-    expect(ledger().pair(key).state).toBe("unknown");
+    expect(ledger().pair(key)).toBe("unknown");
+    await heldTree(otherTree).fail("TIMEOUT");
+    expect(ledger().pair(key)).toBe("unknown");
   });
 
   describe("file picker budget", () => {
@@ -5345,7 +4266,7 @@ describe("scoped repository reads", () => {
         held.push(request);
         return request.promise;
       });
-      let tree = readKey("listRepoFiles", input);
+      let tree = treeKey(input);
       let open = false;
       const options = () => ({
         queryKey: tree,
@@ -5372,7 +4293,7 @@ describe("scoped repository reads", () => {
           sync();
         },
         rekey: (next: object) => {
-          tree = readKey("listRepoFiles", next);
+          tree = treeKey(next);
           sync();
         },
         /** What the popover does while its tree is outdated and idle. */
@@ -5399,24 +4320,24 @@ describe("scoped repository reads", () => {
     }
 
     it("sends one recovery request per opening of a fresh cached tree", async () => {
-      await heldRead("listRepoFiles", treeInput).resolve(listed);
+      await heldTree(treeInput).resolve(listed);
       const ui = picker();
       ui.open();
       await vi.advanceTimersByTimeAsync(0);
       expect(ui.requests()).toBe(0);
-      await heldRead("checkBranchExists", checkInput).fail("FORBIDDEN", "No access");
-      expect(ledger().read("listRepoFiles", treeInput)).toBe("stale");
+      await heldTree(otherTree).fail("FORBIDDEN", "No access");
+      expect(ledger().read(treeInput)).toBe("stale");
       ui.recover();
       expect(ui.requests()).toBe(1);
       // A refetch while it is out replaces nothing.
-      await queryClient.invalidateQueries({ queryKey: readKey("listRepoFiles", treeInput) });
+      await queryClient.invalidateQueries({ queryKey: treeKey(treeInput) });
       expect(ui.requests()).toBe(1);
       await ui.fail("TIMEOUT");
       expect(ui.requests()).toBe(1);
       await ui.signal();
       ui.recover();
       expect(ui.requests()).toBe(1);
-      ui.rekey({ ...treeInput, scope: { ...checkInput.scope, expectedCardChangeSeq: 6 } });
+      ui.rekey(treeAt(6));
       await vi.advanceTimersByTimeAsync(0);
       ui.recover();
       expect(ui.requests()).toBe(1);
@@ -5427,14 +4348,14 @@ describe("scoped repository reads", () => {
     });
 
     it("spends the opening's request on a reset's read, which does not retry", async () => {
-      await heldRead("listRepoFiles", treeInput).resolve(listed);
+      await heldTree(treeInput).resolve(listed);
       const ui = picker();
       ui.open();
       await ui.signal();
       expect(ui.requests()).toBe(1);
       await ui.fail("TIMEOUT");
       expect(ui.requests()).toBe(1);
-      await heldRead("checkBranchExists", checkInput).fail("FORBIDDEN", "No access");
+      await heldTree(otherTree).fail("FORBIDDEN", "No access");
       ui.recover();
       await vi.advanceTimersByTimeAsync(0);
       expect(ui.requests()).toBe(1);
@@ -5460,13 +4381,13 @@ describe("scoped repository reads", () => {
     });
 
     it("sends nothing over a read still out from an earlier opening", async () => {
-      await heldRead("listRepoFiles", treeInput).resolve(listed);
+      await heldTree(treeInput).resolve(listed);
       const ui = picker();
       ui.open();
       await ui.signal();
       await ui.answer(listed);
       ui.recover();
-      await heldRead("checkBranchExists", checkInput).fail("FORBIDDEN", "No access");
+      await heldTree(otherTree).fail("FORBIDDEN", "No access");
       ui.close();
       ui.open();
       ui.recover();
@@ -5474,7 +4395,7 @@ describe("scoped repository reads", () => {
       ui.close();
       ui.open();
       // An invalidation would cancel the read out and send another uncounted.
-      await queryClient.invalidateQueries({ queryKey: readKey("listRepoFiles", treeInput) });
+      await queryClient.invalidateQueries({ queryKey: treeKey(treeInput) });
       ui.recover();
       expect(ui.requests()).toBe(2);
       await ui.fail("TIMEOUT");

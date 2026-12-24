@@ -21,7 +21,6 @@ import { createGitLabWebhooks } from "./helpers/gitlab-webhooks";
 import { loginViaApi, skipEmptyWelcome } from "./helpers/login";
 import { E2E_INSTANCE_ADMIN_EMAIL, seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { sealForAccount } from "./helpers/sealed-secrets";
-import { renderedTaskActionCredentials } from "./helpers/task-action";
 import { suppressToastPointerEvents } from "./helpers/toasts";
 import { createTrpcClient } from "./helpers/trpc-client";
 
@@ -641,138 +640,27 @@ test("ordinary Start publishes and settles CI on the saved non-default repositor
 
         const wire = required(fixture.runtimeWsProxy, "Runtime wire audit");
         wire.beginAudit();
-        const startWithSigning = async (requiredSigning: boolean | null) => {
-          original.setRequiredCommitSigning(requiredSigning);
-          const before = wire.audit.length;
-          const reads = original.requests.length;
-          const siblingReads = sibling.requests.length;
-          if (requiredSigning !== false) {
-            // Exercise the refusal before opening Task Setup, so editor
-            // advisory reads cannot mask the exact Start frame count.
-            const action = await renderedTaskActionCredentials(
-              client,
-              projectId,
-              fixture.task.id,
-              "start_task",
-            );
-            await expect(
-              client.task.startTask.mutate({
-                ...state.owner,
-                ...action,
-                expectedCardChangeSeq: (await setup()).cardChangeSeq,
-                runtimeId: fixture.runtimeId,
-                adapterType: "opencode",
-                model: "fake/scripted",
-              }),
-            ).rejects.toThrow('Branch "main" requires signed commits');
-            expect(await state.phase()).toBe("setup");
-          } else {
-            await fixture.navigate();
-            await fixture.go();
-            await expect
-              .poll(() =>
-                wire.audit
-                  .slice(before)
-                  .some(
-                    ({ direction, message }) =>
-                      direction === "command" && message.command?.type === "SpawnAgent",
-                  ),
-              )
-              .toBe(true);
-          }
-          const commands = wire.audit
-            .slice(before)
-            .filter(({ direction }) => direction === "command");
-          const providerCommands = commands
-            .filter(({ message }) => message.command?.type === "ProviderOp")
-            .map(({ message }) => {
-              const { command } = message;
-              if (
-                !command ||
-                !("op" in command) ||
-                !("repoUrl" in command) ||
-                !("provider" in command)
-              )
-                throw new Error("Missing provider command");
-              return {
-                commandId: message.commandId,
-                provider: command.provider,
-                repoUrl: command.repoUrl,
-                op: command.op,
-              };
-            });
-          // A real Go click opens Task Setup, whose current-pair advisory uses
-          // these two legacy operations. Every other provider frame is tested.
-          const startCommands = providerCommands.filter(
-            ({ repoUrl, op }) =>
-              !(
-                requiredSigning === false &&
-                repoUrl === original.repoUrl &&
-                op &&
-                typeof op === "object" &&
-                "type" in op &&
-                "branch" in op &&
-                op.branch === "main" &&
-                (op.type === "branch_rules" || op.type === "checkBranch")
+        // The start asks the forge nothing about its branch, whatever its rules say.
+        original.setRequiredCommitSigning(true);
+        const reads = [original, sibling].map((provider) => provider.requests.length);
+        await fixture.navigate();
+        await fixture.go();
+        const commands = (type: string) =>
+          wire.audit.filter(
+            ({ direction, message }) => direction === "command" && message.command?.type === type,
+          );
+        await expect.poll(() => commands("SpawnAgent")).toHaveLength(1);
+        expect(commands("ProviderOp").map(({ message }) => message.command)).toEqual([]);
+        for (const [index, provider] of [original, sibling].entries())
+          expect(
+            provider.requests
+              .slice(reads[index])
+              .filter(
+                ({ method, path }) =>
+                  method === "GET" && /\/(push_rule|repository\/branches\/main)$/.test(path),
               ),
-          );
-          expect(
-            startCommands.map(({ provider, repoUrl, op }) => ({ provider, repoUrl, op })),
-          ).toEqual([
-            {
-              provider: "gitlab",
-              repoUrl: original.repoUrl,
-              op: { type: "checkStartBranch", branch: "main", expectedRepositoryId: "1" },
-            },
-          ]);
-          const { commandId } = required(startCommands[0], "Combined Start frame");
-          const acks = wire.audit
-            .slice(before)
-            .filter(
-              ({ direction, message }) =>
-                direction === "runtime" &&
-                message.kind === "commandAck" &&
-                message.commandId === commandId,
-            )
-            .map(({ message }) => ({ accepted: message.accepted, result: message.result }));
-          expect(acks).toEqual([
-            {
-              accepted: true,
-              result: {
-                ok: true,
-                value: {
-                  signing: { ok: true, value: { requiresSignedCommits: requiredSigning } },
-                  existence: { ok: true, value: { exists: true } },
-                },
-              },
-            },
-          ]);
-          expect(
-            commands.filter(({ message }) => message.command?.type === "SpawnAgent"),
-          ).toHaveLength(requiredSigning === false ? 1 : 0);
-          const branchReads = (requests: typeof original.requests) =>
-            requests.filter(
-              ({ method, path }) =>
-                method === "GET" && /\/(push_rule|repository\/branches\/main)$/.test(path),
-            );
-          expect(branchReads(original.requests.slice(reads))).toEqual(
-            expect.arrayContaining([
-              expect.objectContaining({
-                path: expect.stringMatching(/\/push_rule$/),
-                status: requiredSigning === null ? 403 : 200,
-              }),
-              expect.objectContaining({
-                path: expect.stringMatching(/\/repository\/branches\/main$/),
-                status: 200,
-              }),
-            ]),
-          );
-          expect(branchReads(sibling.requests.slice(siblingReads))).toEqual([]);
-        };
-        await startWithSigning(true);
-        // An inconclusive reply still refuses: the first check's veto settled.
-        await startWithSigning(null);
-        await startWithSigning(false);
+          ).toEqual([]);
+        original.setRequiredCommitSigning(false);
         await fixture.waitForGate(commitGate);
         const observed = await observeAgentCommit(fixture);
         original.setPipeline({
