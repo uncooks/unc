@@ -5736,7 +5736,6 @@ async function handleRuntimeSignalCore(
                   stopAgentCommand(
                     String(agentId),
                     "automatic start requires user recovery",
-                    true,
                     signalGeneration,
                     signal.spawnIncarnationId,
                   ),
@@ -5945,7 +5944,6 @@ async function handleRuntimeSignalCore(
                       agentRow[0].errorType === "nudge_loop"
                         ? "system-input loop budget exceeded"
                         : "automatic start requires user recovery",
-                      true,
                       signalGeneration,
                       signal.spawnIncarnationId,
                     ),
@@ -6134,7 +6132,6 @@ async function handleRuntimeSignalCore(
                       stopAgentCommand(
                         String(agentId),
                         "shutdown after dreaming",
-                        true,
                         signalGeneration,
                         incarnation,
                       ),
@@ -6967,7 +6964,6 @@ async function handleRuntimeSignalCore(
                     stopAgentCommand(
                       String(agentId),
                       stopReason,
-                      true,
                       signalGeneration,
                       signal.spawnIncarnationId,
                     ),
@@ -7764,7 +7760,6 @@ async function handleRuntimeSignalCore(
                     stopAgentCommand(
                       String(hbAgentId),
                       "shutdown timeout",
-                      true,
                       signal.executionGeneration ?? 0,
                       row[0].turnIncarnationId,
                     ),
@@ -9291,7 +9286,7 @@ async function closeRuntimeSessionSteps(
   // Only agents that were still LIVE at disconnect (state !== "unknown") get
   // parked + a RuntimeDisconnected event. Runtimes are account-scoped and
   // long-lived, so hundreds of terminal tasks leave `agents` rows pinned here
-  // already in `unknown` (cleanupTaskWorktrees parks them on task teardown).
+  // already in `unknown` after stop or removal settlement.
   // Without this filter, a single disconnect (e.g. a redeploy) writes a red
   // "Runtime disconnected" error into EVERY past task that ever ran on this
   // runtime — the "broadcast to all tasks" bug. Skipping `unknown` agents

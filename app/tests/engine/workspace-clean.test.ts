@@ -1,3 +1,4 @@
+import { requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
 /**
  * The claim behind the project cleanup command.
  *
@@ -8,7 +9,7 @@
  * allowed to write when its agent has already moved on.
  */
 import { describe, expect, it, vi, afterEach, beforeEach } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { wireCommandId } from "@/server/runtime/command-id";
 import type { PGlite } from "@electric-sql/pglite";
@@ -128,6 +129,88 @@ it("discovers retired workspace owners from the database, without a disk listing
   });
   await cleanRetiredRuntimeWorkspaces(db, runtimeId, opts);
   expect(cleanSends()).toHaveLength(1);
+});
+
+describe("periodic workspace cleanup", () => {
+  const now = new Date("2026-12-24T10:00:00Z");
+  const optsFor = (runtimeId: string) => ({
+    authority: sessionAuthority(runtimeId, "workspace-sweep", 1),
+    admission: {},
+    now,
+  });
+
+  it.each([
+    { latestSpawn: null, cleans: true },
+    { latestSpawn: new Date("2026-12-24T08:00:00Z"), cleans: true },
+    { latestSpawn: new Date("2026-12-24T09:30:00Z"), cleans: false },
+  ])(
+    "selects only recycled validators not revived since confirmation: $latestSpawn",
+    async ({ latestSpawn, cleans }) => {
+      const { db, runtimeId, owner } = await fixture();
+      await db
+        .update(agents)
+        .set({
+          validatorRecycleStopConfirmedAt: new Date("2026-12-24T09:00:00Z"),
+          lastSpawnAt: latestSpawn,
+        })
+        .where(eq(agents.id, owner.agentId));
+      await cleanRetiredRuntimeWorkspaces(db, runtimeId, optsFor(runtimeId));
+      expect(cleanSends()).toHaveLength(cleans ? 1 : 0);
+    },
+  );
+
+  it.each(["ready", "removing", "scratch", "live", "no_command"] as const)(
+    "checks a closed task's retained workspace: %s",
+    async (mode) => {
+      const { db, s, runtimeId, owner } = await fixture({
+        cleanupCommand: mode === "no_command" ? null : "cargo clean",
+      });
+      await db
+        .update(taskStates)
+        .set({
+          phase: "closed",
+          outcome: "error",
+          closureCause: "other",
+          planGate: "none",
+          assessMode: "none",
+          finishedAt: now,
+        })
+        .where(eq(taskStates.taskId, s.taskId));
+      if (mode === "removing") {
+        await db.transaction((tx) =>
+          requestAgentDataRemoval(tx, [{ agentId: owner.agentId, runtimeId, scope: "checkout" }]),
+        );
+      } else if (mode === "scratch") {
+        await db
+          .update(agents)
+          .set({ worktreePath: `/repos/agents/${String(owner.agentId)}/scratch` })
+          .where(eq(agents.id, owner.agentId));
+      } else if (mode === "live") {
+        await db.update(agents).set({ state: "working" }).where(eq(agents.id, owner.agentId));
+      }
+      await cleanRetiredRuntimeWorkspaces(db, runtimeId, optsFor(runtimeId));
+      expect(cleanSends()).toHaveLength(mode === "ready" ? 1 : 0);
+    },
+  );
+
+  it("limits the work per pass and catches up on the next pass", async () => {
+    const { db, runtimeId, owner } = await fixture();
+    await db.execute(sql`
+      INSERT INTO agents (task_id, runtime_id, role_id, state, agent_config, worktree_path,
+        branch_name, wire_name, instance_index, stop_reason, turn_incarnation_id)
+      SELECT a.task_id, a.runtime_id, a.role_id, 'unknown', a.agent_config, '/w' || n, '',
+        'retired_' || n, 1, 'retired', a.turn_incarnation_id
+      FROM agents a CROSS JOIN generate_series(1, 52) series(n) WHERE a.id = ${owner.agentId}
+    `);
+    const opts = optsFor(runtimeId);
+    await cleanRetiredRuntimeWorkspaces(db, runtimeId, opts);
+    expect(cleanSends()).toHaveLength(50);
+    await cleanRetiredRuntimeWorkspaces(db, runtimeId, opts);
+    expect(cleanSends()).toHaveLength(52);
+    expect(
+      new Set(cleanSends().map(([, c]) => c.type === "CleanWorktree" && c.expectedAgentId)).size,
+    ).toBe(52);
+  });
 });
 
 describe("cleanAgentWorkspace", () => {

@@ -31,7 +31,6 @@ import {
   type McpOAuthRefreshResult,
   type ControlPlaneToRuntimeMessage,
   type RuntimeCommandBody,
-  type ListWorktreesResult,
   type PruneBranchesResult,
   type RuntimeHandshakeAdapter,
   type RuntimeSignal,
@@ -66,10 +65,8 @@ import {
  * the inert default a single `SendInput` or `StopAgent` stalls the whole request
  * past any Playwright timeout. Acking does not make the runtime do anything — it
  * only stops the control plane blocking on a reply that will never come.
- * (Same client-side behaviour as the vitest runtime-WS harness.) The
- * exceptions are the worktree sweep's commands, whose acks must carry a
- * result: `ListWorktrees` gets an empty final page, and `PruneBranches` (sent
- * only to a fake advertising `prune_branches_v1`) reports nothing pruned.
+ * The built-in replies have no agent data or branches to prune, and report
+ * requested workspace paths missing.
  *
  * `{ results }` supplies typed command results; missing or invalid
  * ProviderOp/McpOAuthRefresh results fail assertNoErrors/close.
@@ -362,13 +359,6 @@ export function buildFakeRuntimeResult(
   const build = results?.[command.type] as ((input: RuntimeCommandBody) => BuiltResult) | undefined;
   return build?.(command);
 }
-
-/** An acking fake runtime has no worktrees: one empty, final page. */
-const EMPTY_WORKTREE_PAGE = {
-  entries: [],
-  unparsed: [],
-  nextCursor: null,
-} satisfies ListWorktreesResult;
 
 /** An acking fake runtime has no on-disk agent data. */
 const EMPTY_AGENT_ID_PAGE = { ids: [], next: null };
@@ -666,7 +656,7 @@ export async function connectFakeRuntime(
         built !== undefined
           ? built
           : command.type === "ListWorktrees"
-            ? EMPTY_WORKTREE_PAGE
+            ? { missingPaths: command.checkPaths }
             : command.type === "ListAgentIds"
               ? EMPTY_AGENT_ID_PAGE
               : command.type === "PruneBranches"

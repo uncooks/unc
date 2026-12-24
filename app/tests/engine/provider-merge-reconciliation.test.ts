@@ -9839,10 +9839,7 @@ describe("a provider merge settles the open Result of the cycle it closes", () =
       .update(taskEffects)
       .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
       .where(
-        and(
-          eq(taskEffects.taskId, f.seeded.taskId),
-          inArray(taskEffects.effectKind, ["runtime_stop", "worktree_cleanup"]),
-        ),
+        and(eq(taskEffects.taskId, f.seeded.taskId), eq(taskEffects.effectKind, "runtime_stop")),
       );
     await db
       .update(agents)
@@ -10345,10 +10342,7 @@ describe("goal document publication after matched merge", () => {
         .update(taskEffects)
         .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
         .where(
-          and(
-            eq(taskEffects.taskId, f.seeded.taskId),
-            inArray(taskEffects.effectKind, ["runtime_stop", "worktree_cleanup"]),
-          ),
+          and(eq(taskEffects.taskId, f.seeded.taskId), eq(taskEffects.effectKind, "runtime_stop")),
         );
       await db
         .update(agents)
@@ -10690,10 +10684,7 @@ describe("goal document publication after matched merge", () => {
         .update(taskEffects)
         .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
         .where(
-          and(
-            eq(taskEffects.taskId, f.seeded.taskId),
-            inArray(taskEffects.effectKind, ["runtime_stop", "worktree_cleanup"]),
-          ),
+          and(eq(taskEffects.taskId, f.seeded.taskId), eq(taskEffects.effectKind, "runtime_stop")),
         );
       await db
         .update(agents)

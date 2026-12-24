@@ -163,13 +163,7 @@ describe("handshake takeover — local socket ownership", () => {
       // just a map entry. This is precisely what the bug destroyed.
       const ack = await sendRuntimeCommand(
         runtimeId,
-        stopAgentCommand(
-          "1",
-          "post-interleaving probe",
-          true,
-          0,
-          "550e8400-e29b-41d4-a716-446655440000",
-        ),
+        stopAgentCommand("1", "post-interleaving probe", 0, "550e8400-e29b-41d4-a716-446655440000"),
         5_000,
       );
       expect(ack.accepted).toBe(true);
@@ -232,13 +226,7 @@ describe("handshake takeover — local socket ownership", () => {
 
       const ack = await sendRuntimeCommand(
         runtimeId,
-        stopAgentCommand(
-          "1",
-          "overtaken-winner probe",
-          true,
-          0,
-          "550e8400-e29b-41d4-a716-446655440000",
-        ),
+        stopAgentCommand("1", "overtaken-winner probe", 0, "550e8400-e29b-41d4-a716-446655440000"),
         5_000,
       );
       expect(ack.accepted).toBe(true);
@@ -292,7 +280,7 @@ describe("handshake takeover — local socket ownership", () => {
 
       const ack = await sendRuntimeCommand(
         runtimeId,
-        stopAgentCommand("1", "sequential probe", true, 0, "550e8400-e29b-41d4-a716-446655440000"),
+        stopAgentCommand("1", "sequential probe", 0, "550e8400-e29b-41d4-a716-446655440000"),
         5_000,
       );
       expect(ack.accepted).toBe(true);

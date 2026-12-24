@@ -192,24 +192,22 @@ More than one control-plane replica needs S3 and Redis, with the same bucket and
 
 Durations are in milliseconds. An invalid or non-positive value falls back to the default, except for `SCHEDULER_PASS_SLOTS`, which stops the scheduler. A `*_DISABLED` variable takes effect only when set to exactly `true`.
 
-| Variable                           | Default                   | Description                                                                                                                                 |
-| ---------------------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SCHEDULER_PASS_SLOTS`             | `4`                       | Runtime scheduler passes that run at once                                                                                                   |
-| `MEMORY_WORK_CONCURRENCY`          | Half the CPUs, at least 1 | Memory graph refreshes and memory writes that run at once                                                                                   |
-| `MEMORY_GRAPH_REFRESH_DEBOUNCE_MS` | `2000`                    | Wait after a memory change before the graph refreshes                                                                                       |
-| `MEMORY_GRAPH_REFRESH_MAX_WAIT_MS` | `10000`                   | Longest a pending graph refresh waits                                                                                                       |
-| `DORMANCY_IDLE_TTL_MS`             | `600000`                  | Quiet time before a conversational task starts its dream-and-park cycle                                                                     |
-| `DORMANCY_DREAM_TIMEOUT_MS`        | `300000`                  | How long a dormancy memory-review dream may run before parking goes ahead                                                                   |
-| `CLOSURE_REVIEW_DREAM_HOLD_MS`     | `900000`                  | How long a closed task waits for its review dream before it stops the coordinator                                                           |
-| `UNC_PUBLICATION_GATE_TIMEOUT_MS`  | `2000`                    | Longest a chat message's browser update waits for the message to reach the runtime                                                          |
-| `WORKTREE_SWEEP_INTERVAL_MS`       | `21600000`                | Time between sweeps for leftover worktrees on each runtime                                                                                  |
-| `WORKTREE_SWEEP_GRACE_MS`          | `604800000`               | How long a finished task's worktrees stay before the sweep deletes them                                                                     |
-| `WORKTREE_SWEEP_MAX_DELETES`       | `50`                      | Most cleanup attempts one sweep makes: worktree deletions and retained-metadata retirements together, split so neither starves. Range 2–50  |
-| `WORKTREE_SWEEP_DISABLED`          | Off                       | `true` turns off the worktree sweep                                                                                                         |
-| `TASK_RETENTION_SWEEP_DISABLED`    | Off                       | `true` stops the retention jobs: stale task data, resting conversations, and old Slack and audit records. They catch up once turned back on |
-| `CANVAS_MIRROR_DEBOUNCE_MS`        | `2000`                    | Wait after a document change before it mirrors to a Slack canvas                                                                            |
-| `CANVAS_MIRROR_MAX_WAIT_MS`        | `10000`                   | Longest a pending canvas mirror waits                                                                                                       |
-| `CANVAS_MIRROR_SWEEPER_DISABLED`   | Off                       | `true` turns off the three Slack canvas background jobs: sync drain, binding work, and pull                                                 |
+| Variable                           | Default                   | Description                                                                                                                                              |
+| ---------------------------------- | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SCHEDULER_PASS_SLOTS`             | `4`                       | Runtime scheduler passes that run at once                                                                                                                |
+| `MEMORY_WORK_CONCURRENCY`          | Half the CPUs, at least 1 | Memory graph refreshes and memory writes that run at once                                                                                                |
+| `MEMORY_GRAPH_REFRESH_DEBOUNCE_MS` | `2000`                    | Wait after a memory change before the graph refreshes                                                                                                    |
+| `MEMORY_GRAPH_REFRESH_MAX_WAIT_MS` | `10000`                   | Longest a pending graph refresh waits                                                                                                                    |
+| `DORMANCY_IDLE_TTL_MS`             | `600000`                  | Quiet time before a conversational task starts its dream-and-park cycle                                                                                  |
+| `DORMANCY_DREAM_TIMEOUT_MS`        | `300000`                  | How long a dormancy memory-review dream may run before parking goes ahead                                                                                |
+| `CLOSURE_REVIEW_DREAM_HOLD_MS`     | `900000`                  | How long a closed task waits for its review dream before it stops the coordinator                                                                        |
+| `UNC_PUBLICATION_GATE_TIMEOUT_MS`  | `2000`                    | Longest a chat message's browser update waits for the message to reach the runtime                                                                       |
+| `WORKTREE_SWEEP_INTERVAL_MS`       | `21600000`                | Time between sweeps on each runtime. A sweep finds files of agents that no longer exist, runs cleanup commands that were missed, and prunes old branches |
+| `WORKTREE_SWEEP_DISABLED`          | Off                       | `true` turns off this sweep. Files of closed and deleted tasks are still removed                                                                         |
+| `TASK_RETENTION_SWEEP_DISABLED`    | Off                       | `true` stops the retention jobs: stale task data, resting conversations, and old Slack and audit records. They catch up once turned back on              |
+| `CANVAS_MIRROR_DEBOUNCE_MS`        | `2000`                    | Wait after a document change before it mirrors to a Slack canvas                                                                                         |
+| `CANVAS_MIRROR_MAX_WAIT_MS`        | `10000`                   | Longest a pending canvas mirror waits                                                                                                                    |
+| `CANVAS_MIRROR_SWEEPER_DISABLED`   | Off                       | `true` turns off the three Slack canvas background jobs: sync drain, binding work, and pull                                                              |
 
 ## Runtime
 

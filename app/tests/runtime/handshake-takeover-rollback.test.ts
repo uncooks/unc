@@ -269,13 +269,7 @@ describe("post-CAS rollback of an abandoned handshake takeover", () => {
       // Local ownership is a working route, not just a map entry.
       const ack = await sendRuntimeCommand(
         runtimeId,
-        stopAgentCommand(
-          "1",
-          "post-rollback probe",
-          true,
-          0,
-          "550e8400-e29b-41d4-a716-446655440000",
-        ),
+        stopAgentCommand("1", "post-rollback probe", 0, "550e8400-e29b-41d4-a716-446655440000"),
         5_000,
       );
       expect(ack.accepted).toBe(true);
@@ -317,7 +311,7 @@ describe("post-CAS rollback of an abandoned handshake takeover", () => {
 
       const ack = await sendRuntimeCommand(
         runtimeId,
-        stopAgentCommand("1", "happy-path probe", true, 0, "550e8400-e29b-41d4-a716-446655440000"),
+        stopAgentCommand("1", "happy-path probe", 0, "550e8400-e29b-41d4-a716-446655440000"),
         5_000,
       );
       expect(ack.accepted).toBe(true);

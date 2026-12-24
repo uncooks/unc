@@ -204,11 +204,7 @@ describe("task Result UI projection", () => {
           const lifecycle = await db.select().from(events).where(eq(events.taskId, seeded.taskId));
           expect(lifecycle.some((row) => row.eventType === "TaskCompleted")).toBe(false);
           expect(lifecycle.filter((row) => row.eventType === "TaskResumed")).toHaveLength(1);
-          expect(
-            beforeEffects.some(
-              (row) => row.effectKind === "runtime_stop" || row.effectKind === "worktree_cleanup",
-            ),
-          ).toBe(false);
+          expect(beforeEffects.some((row) => row.effectKind === "runtime_stop")).toBe(false);
           const next = await submit("conversation-retention-next");
           expect(next.resultId).not.toBe(submitted.resultId);
           await acceptResultAttempt(db, {

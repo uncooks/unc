@@ -370,7 +370,6 @@ test("ERR-07 Runtime connection loss, crash and shutdown", async ({ page }, info
             );
           expect(stop?.message.command?.expectedSpawnIncarnationId).toEqual(expect.any(String));
           expect(stop?.message.command).toMatchObject({
-            keepWorktree: true,
             expectedExecutionGeneration: agent.executionGeneration,
             expectedSpawnIncarnationId: wire.audit
               .slice(0, wireCutoff)
@@ -613,7 +612,6 @@ for (const kind of ["collab", "manager"] as const) {
                   row.message.command.agentId === String(before.id),
               )?.message.command,
           ).toMatchObject({
-            keepWorktree: true,
             expectedExecutionGeneration: before.executionGeneration,
             expectedSpawnIncarnationId: incarnation,
           });

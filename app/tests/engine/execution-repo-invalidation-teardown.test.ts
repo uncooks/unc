@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
-import { ulid } from "ulid";
 import { OutboxError } from "@/server/integrations/outbound/errors";
 import {
   agentDataRemovals,
@@ -9,13 +8,10 @@ import {
   runtimes,
   taskEffects,
   tasks,
-  taskStates,
   type AgentExecutionRepo,
 } from "@/server/db/schema";
 import { invalidateAgentExecutionTargets } from "@/server/engine/agent-execution-repo";
-import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
-import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
-import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/commands";
+import { sendRuntimeCommand } from "@/server/runtime/commands";
 import {
   isRuntimeConnected,
   authorityForRuntime,
@@ -25,7 +21,6 @@ import {
 import type { RuntimeSignalContext } from "@/server/runtime/connection";
 import type { RuntimeSignal } from "@/server/runtime/protocol";
 import { handleRuntimeSignal } from "@/server/runtime/signals";
-import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
 import {
@@ -308,124 +303,6 @@ describe("repository invalidation removal", () => {
       }
     },
   );
-
-  it.each([false, true])(
-    "hands off an invalidated batch member at the session purge send fence (other member refused=%s)",
-    async (refused) => {
-      const { db, pglite } = await createTestDatabase();
-      try {
-        const { projectId, runtimeId, workerAgentId, coordinatorAgentId, taskId } =
-          await seedProjectWithOneAgent(db);
-        await invalidateAgentExecutionTargets(db, { executionProjectId: projectId });
-        const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, taskId));
-        if (!state) throw new Error("Missing task state");
-        const closed = await db.transaction((tx) =>
-          appendAndProjectTaskLifecycle(tx, {
-            taskId,
-            dedupeKey: `test:purge-close:${taskId}`,
-            previousLifecycleEventId: state.lastLifecycleEventId,
-            source: "system",
-            payload: { type: "TaskCompleted", cycle: state.cycle, cause: "user" },
-          }),
-        );
-        expect(closed.applied).toBe(true);
-        const parentEffectId = ulid();
-        await db.insert(taskEffects).values({
-          id: parentEffectId,
-          taskId,
-          target: taskId,
-          effectKind: "task_data_purge",
-          originCycle: state.cycle,
-          originKey: `lifecycle:${closed.event.id}`,
-          state: "succeeded",
-          payload: {},
-        });
-        const child = { id: ulid() };
-        await db.insert(taskEffects).values({
-          ...child,
-          taskId,
-          target: runtimeId,
-          effectKind: "agent_session_purge",
-          originCycle: state.cycle,
-          originKey: `task_data_purge:${parentEffectId}:${runtimeId}`,
-          payload: {
-            parentEffectId,
-            cycle: state.cycle,
-            runtimeId,
-            sessions: [
-              {
-                agentId: coordinatorAgentId,
-                repoUrl: null,
-                executionGeneration: 0,
-                spawnIncarnationId: SPAWN_INCARNATION_ID,
-              },
-              {
-                agentId: workerAgentId,
-                worktreePath: "/w",
-                repoUrl: "https://github.com/o/r",
-                verifiedOwner: {
-                  provider: "github",
-                  forgeOrigin: "https://github.com",
-                  repositoryId: "123",
-                },
-                executionGeneration: 0,
-                spawnIncarnationId: SPAWN_INCARNATION_ID,
-              },
-            ],
-          },
-        });
-        const now = new Date();
-        await connectTestRuntime(db, runtimeId, { now });
-        // Make the marker visible between the optimistic owner check and the wire fence.
-        await db.update(agents).set({ errorType: null }).where(eq(agents.id, workerAgentId));
-        const sent: string[] = [];
-        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
-          const command = args[1];
-          if (command.type !== "PurgeAgentSession") throw new Error("Unexpected command");
-          if (command.agentId === String(workerAgentId)) {
-            await db
-              .update(agents)
-              .set({ errorType: "execution_repo_invalidated" })
-              .where(eq(agents.id, workerAgentId));
-          }
-          const ack = await acceptRuntimeCommand(...args);
-          sent.push(command.agentId);
-          if (refused) throw new CommandAckRejectedError(String(args[4]), "session refused");
-          return ack;
-        });
-
-        await runEffectSweep(db, { lane: "runtime", effectIds: [child.id], now });
-
-        expect(sendRuntimeCommand).toHaveBeenCalledTimes(2);
-        expect(sent).toEqual([String(coordinatorAgentId)]);
-        expect(
-          await db.select().from(taskEffects).where(eq(taskEffects.id, child.id)),
-        ).toMatchObject([
-          {
-            state: refused ? "pending" : "succeeded",
-            retryAttempts: refused ? 1 : 0,
-          },
-        ]);
-        const later = new Date(now.getTime() + RETRY_GIVE_UP_MS + 2_000);
-        await connectTestRuntime(db, runtimeId, { now: later });
-        await runEffectSweep(db, { lane: "runtime", effectIds: [child.id], now: later });
-        expect(sent.every((agentId) => agentId === String(coordinatorAgentId))).toBe(true);
-        expect(
-          await db.select().from(taskEffects).where(eq(taskEffects.id, child.id)),
-        ).toMatchObject([{ state: refused ? "dead" : "succeeded" }]);
-        expect(await db.select().from(agentDataRemovals)).toMatchObject([
-          {
-            runtimeId,
-            agentId: workerAgentId,
-            scope: "agent",
-            attemptedAt: null,
-          },
-        ]);
-      } finally {
-        await destroyTestDatabase(pglite);
-      }
-    },
-  );
 });
 
 describe("stale live execution reconciliation", () => {
@@ -469,7 +346,6 @@ describe("stale live execution reconciliation", () => {
       expect(vi.mocked(sendRuntimeCommand).mock.calls[0]?.[1]).toMatchObject({
         type: "StopAgent",
         agentId: String(workerAgentId),
-        keepWorktree: true,
         expectedExecutionGeneration: 0,
         expectedSpawnIncarnationId: abandonedIncarnation,
       });

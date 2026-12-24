@@ -19,7 +19,6 @@ import {
   stopDevServerCommand,
 } from "@/server/runtime/commands";
 import {
-  commandAckSchema,
   controlPlaneToRuntimeMessageSchema,
   interruptAgentOutcomeSchema,
   runtimeSignalSchema,
@@ -84,23 +83,6 @@ describe("commands", () => {
       message: "runtime redaction registry is full",
       ackError: "runtime redaction registry is full",
       errorCode: "redaction_capacity_exceeded",
-    });
-  });
-
-  it("keeps a permanent cleanup denial's runtime diagnostic", () => {
-    const detail = 'rmdir "data" denied: containing directory is uid 999 gid 999 mode 0700';
-    const ack = commandAckSchema.parse({
-      v: RUNTIME_PROTOCOL_VERSION,
-      kind: "commandAck",
-      commandId: "01JEFFECT0000000000000000A",
-      accepted: false,
-      errorCode: "cleanup_permission_denied",
-      error: detail,
-    });
-    expect(new CommandAckRejectedError("remove", detail, ack.errorCode)).toMatchObject({
-      message: `Command rejected: ${detail}`,
-      ackError: detail,
-      errorCode: "cleanup_permission_denied",
     });
   });
 
@@ -327,16 +309,15 @@ describe("commands", () => {
   describe("stopAgentCommand", () => {
     it("requires and serializes the exact generation and spawn incarnation", () => {
       const incarnation = crypto.randomUUID();
-      expect(stopAgentCommand("42", "replace", true, 7, incarnation)).toEqual({
+      expect(stopAgentCommand("42", "replace", 7, incarnation)).toEqual({
         type: "StopAgent",
         agentId: "42",
         reason: "replace",
-        keepWorktree: true,
         expectedExecutionGeneration: 7,
         expectedSpawnIncarnationId: incarnation,
       });
       expect(
-        runtimeCommandBodySchema.safeParse(stopAgentCommand("42", undefined, true, 7, incarnation))
+        runtimeCommandBodySchema.safeParse(stopAgentCommand("42", undefined, 7, incarnation))
           .success,
       ).toBe(true);
     });

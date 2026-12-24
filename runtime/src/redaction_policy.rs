@@ -537,14 +537,11 @@ pub(crate) fn command_ack_policy(command: &crate::wire::WireCommand) -> AckConte
         WireCommand::GitPush { .. } => AckContentPolicy::Structural,
         WireCommand::GitPushSsh { .. } => AckContentPolicy::Structural,
         WireCommand::StopAgent { .. } => AckContentPolicy::Structural,
-        WireCommand::RemoveWorktree { .. } => AckContentPolicy::Structural,
         WireCommand::CleanWorktree { .. } => AckContentPolicy::Structural,
         WireCommand::RemoveCheckout(_) | WireCommand::RemoveAgent(_) => {
             AckContentPolicy::AgentRemoval
         }
         WireCommand::ListAgentIds(_)
-        | WireCommand::ListRetainedMetadata { .. }
-        | WireCommand::ReconcileRetainedMetadata { .. }
         | WireCommand::PruneBranches { .. }
         | WireCommand::ListWorktrees { .. } => AckContentPolicy::Structural,
         WireCommand::WorktreeStatus { .. } => AckContentPolicy::Structural,
@@ -583,7 +580,6 @@ pub(crate) fn command_ack_policy(command: &crate::wire::WireCommand) -> AckConte
         WireCommand::ExportAgentSession { .. } => AckContentPolicy::Structural,
         WireCommand::StartPreviewTunnel { .. } => AckContentPolicy::Structural,
         WireCommand::StopPreviewTunnel { .. } => AckContentPolicy::Structural,
-        WireCommand::PurgeAgentSession { .. } => AckContentPolicy::Structural,
     }
 }
 

@@ -235,7 +235,6 @@ async fn run_repro(label: &str, mcp_url: Option<String>, prompt: &str, watch_sec
         .handle_command(Command::StopAgent {
             agent_id: id.clone(),
             reason: Some("repro done".into()),
-            keep_worktree: false,
             expected_execution_generation: None,
             expected_spawn_incarnation_id: None,
         })

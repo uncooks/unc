@@ -124,7 +124,6 @@ pub struct MaterializationContext {
     pub execution: Execution,
     pub root: PinnedRoot,
     private_root: PinnedRoot,
-    pub(crate) created_private_root: bool,
     gate: Arc<Mutex<GateState>>,
 }
 
@@ -138,15 +137,9 @@ impl MaterializationContext {
             execution,
             root,
             private_root,
-            created_private_root: false,
             gate: Arc::new(Mutex::new(GateState::default())),
         }
     }
-    pub(crate) fn with_created_private_root(mut self, created: bool) -> Self {
-        self.created_private_root = created;
-        self
-    }
-
     /// Completes after every publication already admitted by this launch.
     pub async fn retire(&self) {
         self.gate.lock().await.retired = true;

@@ -424,21 +424,6 @@ async function seedReadyClosedFollowup(db: Db, withWorker = false) {
   const [stateRow] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
   if (!stateRow?.lastLifecycleEventId) throw new Error("closed lifecycle head missing");
   await db.update(taskEffects).set({ state: "succeeded" }).where(eq(taskEffects.taskId, s.taskId));
-  await db.insert(taskEffects).values({
-    id: ulid(),
-    originKey: `lifecycle:${stateRow.lastLifecycleEventId}`,
-    taskId: s.taskId,
-    effectKind: "worktree_cleanup",
-    target: String(owner.id),
-    state: "succeeded",
-    originCycle: state.cycle,
-    payload: {
-      worktreePath: owner.worktreePath,
-      runtimeId: owner.runtimeId,
-      executionGeneration: owner.executionGeneration,
-      spawnIncarnationId: null,
-    },
-  });
   await appendCoordinatorExit(db, s);
   return s;
 }
@@ -452,21 +437,6 @@ async function makeClosedFollowupDispositionReady(db: Db, s: Scaffold) {
     throw new Error("closed follow-up owner missing");
   }
   await db.update(taskEffects).set({ state: "succeeded" }).where(eq(taskEffects.taskId, s.taskId));
-  await db.insert(taskEffects).values({
-    id: ulid(),
-    originKey: `lifecycle:${stateRow.lastLifecycleEventId}`,
-    taskId: s.taskId,
-    effectKind: "worktree_cleanup",
-    target: String(owner.id),
-    state: "succeeded",
-    originCycle: state.cycle,
-    payload: {
-      worktreePath: owner.worktreePath,
-      runtimeId: owner.runtimeId,
-      executionGeneration: owner.executionGeneration,
-      spawnIncarnationId: null,
-    },
-  });
   await appendCoordinatorExit(db, s);
 }
 
@@ -1900,16 +1870,6 @@ describe("sendCoordinatorInput", () => {
         const [beforeTask] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
         const [closed] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
         if (!s.worker || !closed?.lastLifecycleEventId) throw new Error("closed worker missing");
-        await db.insert(taskEffects).values({
-          id: ulid(),
-          originKey: `lifecycle:${closed.lastLifecycleEventId}`,
-          taskId: s.taskId,
-          effectKind: "worktree_cleanup",
-          target: String(s.worker.id),
-          state: "succeeded",
-          originCycle: closed.cycle,
-          payload: {},
-        });
         const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
         const response = await caller.sendCoordinatorInput({
           commandId: ulid(),

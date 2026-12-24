@@ -23,9 +23,8 @@ import {
   listAgentIdsResultSchema,
   removeAgentResultSchema,
   removeCheckoutResultSchema,
-  LIST_WORKTREES_MAX_CURSOR_BYTES,
-  LIST_WORKTREES_MAX_PAGE_SIZE,
   listWorktreesResultSchema,
+  parseWorktreePathCheckResult,
   MAX_ARTIFACT_CONTENTS_LEN,
   MAX_PRESENT_FILE_BYTES,
   attachWireframeBundleResultSchema,
@@ -651,105 +650,32 @@ describe("SendInput/InputSent correlation", () => {
   });
 });
 
-const entry = {
-  repo: "repo",
-  agentId: 1,
-  sizeBytes: null,
-  hasGitdir: true,
-  path: "/repos/worktrees/repo/1",
-};
+describe("ListWorktrees path checks", () => {
+  const path = "/repos/worktrees/repo/1";
 
-describe("protocol v11 ListWorktrees pagination", () => {
-  it("builds the default 512-record first page and preserves an opaque cursor", () => {
-    expect(listWorktreesCommand()).toEqual({ type: "ListWorktrees", pageSize: 512 });
-    const command = {
-      type: "ListWorktrees",
-      repoUrl: "https://example.com/repo.git",
-      verifiedOwner: exampleOwner,
-      includeSizes: false,
-      pageSize: 17,
-      cursor: "opaque:page:2",
-    };
+  it("serializes only requested paths and requires one to 128 bounded paths", () => {
+    const command = listWorktreesCommand([path]);
+    expect(command).toEqual({ type: "ListWorktrees", checkPaths: [path] });
     expect(runtimeCommandBodySchema.parse(command)).toEqual(command);
-    expect(
-      runtimeCommandBodySchema.safeParse({ ...command, verifiedOwner: undefined }).success,
-    ).toBe(false);
-  });
-
-  it("requires pageSize in 1..512 and caps cursor UTF-8 bytes at 2 KiB", () => {
     expect(runtimeCommandBodySchema.safeParse({ type: "ListWorktrees" }).success).toBe(false);
-    expect(runtimeCommandBodySchema.safeParse({ type: "ListWorktrees", pageSize: 0 }).success).toBe(
-      false,
-    );
-    expect(
-      runtimeCommandBodySchema.safeParse({
-        type: "ListWorktrees",
-        pageSize: LIST_WORKTREES_MAX_PAGE_SIZE + 1,
-      }).success,
-    ).toBe(false);
-    expect(
-      runtimeCommandBodySchema.safeParse({
-        type: "ListWorktrees",
-        pageSize: 1,
-        cursor: "😀".repeat(LIST_WORKTREES_MAX_CURSOR_BYTES / 4),
-      }).success,
-    ).toBe(true);
-    expect(
-      runtimeCommandBodySchema.safeParse({
-        type: "ListWorktrees",
-        pageSize: 1,
-        cursor: `${"😀".repeat(LIST_WORKTREES_MAX_CURSOR_BYTES / 4)}x`,
-      }).success,
-    ).toBe(false);
-  });
-
-  it("validates bounded exact-path checks and distinguishes them from listings", () => {
-    const command = listWorktreesCommand({ pageSize: 1, checkPaths: [entry.path] });
-    expect(runtimeCommandBodySchema.parse(command)).toEqual(command);
-    for (const checkPaths of [[], [""], ["x".repeat(4097)], Array(129).fill(entry.path)]) {
+    for (const checkPaths of [[], [""], ["x".repeat(4097)], Array(129).fill(path)]) {
       expect(runtimeCommandBodySchema.safeParse({ ...command, checkPaths }).success).toBe(false);
     }
-    const listing = { entries: [], unparsed: [], nextCursor: null };
-    const result = { ...listing, missingPaths: [entry.path], artifactFreePaths: [entry.path] };
-    expect(listWorktreesResultSchema.parse(result)).toEqual(result);
-    expect(listWorktreesResultSchema.parse(listing).missingPaths).toBeUndefined();
-    expect(
-      listWorktreesResultSchema.safeParse({ ...listing, artifactFreePaths: [entry.path] }).success,
-    ).toBe(false);
-    expect(
-      listWorktreesResultSchema.safeParse({ ...result, artifactFreePaths: ["/unrequested"] })
-        .success,
-    ).toBe(false);
-    expect(listWorktreesResultSchema.safeParse({ ...result, entries: [entry] }).success).toBe(
-      false,
-    );
-    expect(listWorktreesResultSchema.safeParse({ ...result, nextCursor: "next" }).success).toBe(
-      false,
-    );
-    expect(
-      listWorktreesResultSchema.safeParse({
-        ...listing,
-        missingPaths: Array(129).fill(entry.path),
-      }).success,
-    ).toBe(false);
+    const bounded = listWorktreesCommand(Array.from({ length: 128 }, () => "x".repeat(4096)));
+    expect(runtimeCommandBodySchema.safeParse(bounded).success).toBe(true);
   });
 
-  it("requires nextCursor and shares one 512-record result budget", () => {
-    expect(listWorktreesResultSchema.safeParse({ entries: [], unparsed: [] }).success).toBe(false);
+  it("accepts only explicit missing paths from the request", () => {
+    expect(parseWorktreePathCheckResult({ missingPaths: [path] }, [path])).toEqual({
+      missingPaths: [path],
+    });
+    expect(listWorktreesResultSchema.safeParse({}).success).toBe(false);
     expect(
-      listWorktreesResultSchema.safeParse({ entries: [entry], unparsed: [], nextCursor: null })
-        .success,
-    ).toBe(true);
-    expect(
-      listWorktreesResultSchema.safeParse({
-        entries: Array.from({ length: 300 }, (_, index) => ({ ...entry, agentId: index + 1 })),
-        unparsed: Array.from({ length: 213 }, (_, index) => ({
-          repo: "repo",
-          name: `bad-${String(index)}`,
-        })),
-        nextCursor: "next",
-      }).success,
+      listWorktreesResultSchema.safeParse({ missingPaths: Array(129).fill(path) }).success,
     ).toBe(false);
+    expect(() => parseWorktreePathCheckResult({ missingPaths: ["/unrequested"] }, [path])).toThrow(
+      "unrequested path",
+    );
   });
 });
 

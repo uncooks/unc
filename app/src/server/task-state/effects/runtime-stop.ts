@@ -664,7 +664,6 @@ export async function handleRuntimeStopEffect(
         const command = stopAgentCommand(
           effect.agentId,
           payload.reason,
-          true,
           executionGeneration,
           spawnIncarnationId,
         );

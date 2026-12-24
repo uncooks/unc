@@ -153,7 +153,6 @@ async fn resume_rejoins_thread_and_remembers_prior_turn() {
     eng.handle_command(Command::StopAgent {
         agent_id: AgentId::new("codex-resume-1"),
         reason: None,
-        keep_worktree: true,
         expected_execution_generation: Some(identity.generation),
         expected_spawn_incarnation_id: Some(identity.incarnation_id),
     })
@@ -198,7 +197,6 @@ async fn resume_rejoins_thread_and_remembers_prior_turn() {
     eng.handle_command(Command::StopAgent {
         agent_id: AgentId::new("codex-resume-1"),
         reason: None,
-        keep_worktree: false,
         expected_execution_generation: Some(resumed_identity.generation),
         expected_spawn_incarnation_id: Some(resumed_identity.incarnation_id),
     })

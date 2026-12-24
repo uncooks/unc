@@ -5805,9 +5805,8 @@ export const taskOrchestrationRouter = router({
           )
           .limit(1);
 
-        // Liveness = the codebase's canonical definition (worktree-sweep.ts
-        // "keep-agent-live"): a non-`unknown`, non-`errored` state on a connected
-        // runtime. We deliberately do NOT gate on `pid != null`: a mid-spawn agent
+        // A non-`unknown`, non-`errored` agent on a connected runtime is live.
+        // Do not gate on `pid != null`: a mid-spawn agent
         // — the `state:"working", pid:null` row written before the runtime's pid
         // ack lands — is live, and treating it as dead would respawn it and
         // duplicate the coordinator on a race.

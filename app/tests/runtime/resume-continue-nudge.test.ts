@@ -276,7 +276,7 @@ describe("handleRuntimeSocketClosed — RuntimeDisconnected event scoping", () =
     try {
       const { runtimeId, coordinatorAgentId, workerAgentId } = await setupConnectedRuntime(db);
       // Coordinator is live (working); worker is already parked `unknown`
-      // (as a terminal task's agents would be after cleanupTaskWorktrees).
+      // (as a terminal task's agents are after removal settlement).
       await db.update(agents).set({ state: "working" }).where(eq(agents.id, coordinatorAgentId));
       await db
         .update(agents)
@@ -1751,8 +1751,8 @@ describe("execution repository invalidation — socket-drop/reconnect fence", ()
           .mock.calls.filter(
             ([, command]) =>
               command.type === "StopAgent" ||
-              command.type === "RemoveWorktree" ||
-              command.type === "PurgeAgentSession" ||
+              command.type === "RemoveCheckout" ||
+              command.type === "RemoveAgent" ||
               command.type === "SpawnAgent",
           ),
       ).toEqual([]);

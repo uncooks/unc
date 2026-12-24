@@ -3,7 +3,7 @@
 //! The manifest lists the checkouts the runtime created. Anything else in
 //! scratch belongs to the agent and stays until the whole folder is removed.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::is_safe_filename;
-use crate::repo::{self, RepoBinding, RepoStore, ResolvedRepo, StoreOwnerMarker};
+use crate::repo::{RepoBinding, RepoStore, ResolvedRepo, StoreOwnerMarker};
 use crate::safe_remove::PinnedRoot;
 
 const MAX_MANIFEST: u64 = 256 * 1024;
@@ -262,66 +262,6 @@ fn prune(stores: &RepoStore, bucket: &str) {
     }
 }
 
-/// The stores that have a checkout directly in this scratch folder, whoever
-/// created it.
-fn checkout_buckets(stores: &RepoStore, scratch: &PinnedRoot) -> io::Result<BTreeSet<String>> {
-    let mut buckets = BTreeSet::new();
-    for entry in fs::read_dir(scratch.descriptor_path())? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            // An unreadable folder is still deleted with the rest.
-            buckets.extend(
-                scratch
-                    .child(Path::new(&entry.file_name()), false)
-                    .and_then(|checkout| stores.checkout_bucket(&checkout))
-                    .unwrap_or_default(),
-            );
-        }
-    }
-    Ok(buckets)
-}
-
-/// Delete an agent folder or its scratch folder under the caller's workspace
-/// claim, then unregister the checkouts it held. Never waits for a busy store.
-pub(crate) fn unlink_agent_subtree(
-    stores: &RepoStore,
-    agents: &PinnedRoot,
-    locks: &repo::RepoLockMap,
-    relative: &Path,
-    expected: Option<(u64, u64)>,
-    held_bucket: Option<&str>,
-) -> io::Result<()> {
-    let Some(identity) = agents.directory_identity(relative)? else {
-        return Ok(());
-    };
-    if expected.is_some_and(|expected| expected != identity) {
-        return Err(invalid("agent cleanup target identity changed"));
-    }
-    let scratch = if relative.components().count() == 1 {
-        relative.join("scratch")
-    } else {
-        relative.to_owned()
-    };
-    let buckets = agents
-        .child(&scratch, false)
-        .and_then(|scratch| checkout_buckets(stores, &scratch))
-        .unwrap_or_else(|error| {
-            if error.kind() != io::ErrorKind::NotFound {
-                tracing::warn!(path = %relative.display(), %error, "scratch checkouts not listed");
-            }
-            BTreeSet::new()
-        });
-    agents.remove_dir_all_if_identity(relative, identity.0, identity.1)?;
-    for bucket in buckets {
-        if held_bucket == Some(bucket.as_str()) {
-            prune(stores, &bucket);
-        } else if let Some(_guard) = locks.try_acquire_bucket_now(&bucket) {
-            prune(stores, &bucket);
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,9 +270,7 @@ mod tests {
     struct Fixture {
         _volume: tempfile::TempDir,
         root: PinnedRoot,
-        agents: PinnedRoot,
         scratch: PathBuf,
-        stores: RepoStore,
         binding: RepoBinding,
         resolved: ResolvedRepo,
     }
@@ -367,11 +305,9 @@ mod tests {
             })
             .unwrap();
         Fixture {
-            agents: root.child(Path::new("agents"), false).unwrap(),
             _volume: volume,
             root,
             scratch,
-            stores,
             binding,
             resolved,
         }
@@ -448,45 +384,5 @@ mod tests {
             .unwrap()
             .is_none());
         assert_eq!(fs::read(path.join("notes")).unwrap(), b"keep");
-    }
-
-    #[test]
-    fn removing_an_agent_removes_every_checkout_in_its_scratch_and_no_other() {
-        for relative in ["agent", "agent/scratch"] {
-            for held in [false, true] {
-                let f = fixture();
-                let bucket = f.resolved.bucket();
-                let sibling = f.root.path().join("worktrees").join(bucket).join("18");
-                f.add(&sibling);
-                fs::write(sibling.join("notes"), "keep").unwrap();
-                let mut linked = f.reconciler();
-                let (path, _) = linked
-                    .claim("linked", &f.binding, &f.resolved)
-                    .unwrap()
-                    .unwrap();
-                f.add(&path);
-                // A checkout, a clone and a broken pointer the agent made.
-                f.add(&f.scratch.join("handmade"));
-                git2::Repository::init(f.scratch.join("clone")).unwrap();
-                fs::create_dir(f.scratch.join("broken")).unwrap();
-                fs::write(f.scratch.join("broken/.git"), "gitdir: /nowhere").unwrap();
-                assert_eq!(f.registrations(), 3);
-
-                unlink_agent_subtree(
-                    &f.stores,
-                    &f.agents,
-                    &repo::RepoLockMap::new(),
-                    Path::new(relative),
-                    None,
-                    held.then_some(bucket),
-                )
-                .unwrap();
-                assert!(!f.root.path().join("agents").join(relative).exists());
-                assert_eq!(f.registrations(), 1);
-                assert_eq!(fs::read(sibling.join("notes")).unwrap(), b"keep");
-                let checkout = git2::Repository::open(&sibling).unwrap();
-                assert!(checkout.head_detached().unwrap());
-            }
-        }
     }
 }

@@ -1,5 +1,4 @@
 import { agentDataRemovals } from "@/server/db/schema";
-import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { updateTaskPolicy } from "../helpers/fixtures";
 /**
  * Coverage for `resetConversation`, a task-orchestration.ts agent-lifecycle
@@ -74,8 +73,7 @@ import {
   EXECUTION_REPO_INVALIDATED,
 } from "@/server/engine/agent-execution-repo";
 import { executeStopAgent } from "@/server/engine/lifecycle";
-import { sendRuntimeCommand } from "@/server/runtime/commands";
-import { getConnectedRuntimeIds, isRuntimeConnected } from "@/server/runtime/connection";
+import { isRuntimeConnected } from "@/server/runtime/connection";
 
 beforeEach(() => {
   process.env.VITEST = "true";
@@ -464,18 +462,7 @@ describe("resetConversation", () => {
       const [afterResume] = await db.select().from(agents).where(eq(agents.id, row.id));
       expect(afterResume?.restartAttempts).toBe(0);
       expect(row.stopReason).toBe("execution_repo_invalidated");
-      vi.mocked(getConnectedRuntimeIds).mockReturnValue([runtimeId]);
-      vi.mocked(sendRuntimeCommand).mockResolvedValue({
-        v: RUNTIME_PROTOCOL_VERSION,
-        kind: "commandAck",
-        commandId: "sweep",
-        accepted: true,
-        result: { entries: [], unparsed: [], nextCursor: null },
-      });
-      const { sweepWorktrees } = await import("@/server/engine/worktree-sweep");
-      await sweepWorktrees(db);
-      const [afterSweep] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
-      expect(afterSweep?.worktreePath).toBe("/invalidated-conversation-worktree");
+      expect(afterResume?.worktreePath).toBe("/invalidated-conversation-worktree");
       expect(vi.mocked(executeStopAgent)).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(pglite);

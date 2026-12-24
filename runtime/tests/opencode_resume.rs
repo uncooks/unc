@@ -61,7 +61,6 @@ async fn stop_agent(eng: &RuntimeEngine, id: &str) {
         .handle_command(Command::StopAgent {
             agent_id: AgentId::new(id),
             reason: None,
-            keep_worktree: false,
             expected_execution_generation: None,
             expected_spawn_incarnation_id: None,
         })
@@ -84,7 +83,6 @@ async fn stop_and_wait(
         .handle_command(Command::StopAgent {
             agent_id: AgentId::new(id),
             reason: None,
-            keep_worktree: false,
             expected_execution_generation: None,
             expected_spawn_incarnation_id: None,
         })

@@ -85,25 +85,14 @@ pub enum RuntimeError {
     Io(#[from] std::io::Error),
     #[error("git: {0}")]
     Git(#[from] git2::Error),
-    /// A cleanup the runtime cannot finish because a directory in the tree
-    /// belongs to another uid (a container wrote it) and could not be handed
-    /// back. Permanent: acked with [`CLEANUP_PERMISSION_DENIED`], which the
-    /// control plane settles instead of retrying.
-    #[error("{0}")]
-    CleanupPermissionDenied(String),
     #[error("{0}")]
     Other(String),
 }
-
-/// `errorCode` of a command rejected with
-/// [`RuntimeError::CleanupPermissionDenied`].
-pub const CLEANUP_PERMISSION_DENIED: &str = "cleanup_permission_denied";
 
 impl RuntimeError {
     /// Machine-readable rejection code for the command ack, if any.
     pub fn error_code(&self) -> Option<&'static str> {
         match self {
-            Self::CleanupPermissionDenied(_) => Some(CLEANUP_PERMISSION_DENIED),
             Self::WorkspaceCleanupInProgress => Some("workspace_cleanup_in_progress"),
             _ => None,
         }

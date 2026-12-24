@@ -370,13 +370,7 @@ describe("socket invalidation causes racing a replacement takeover", () => {
         expect(peerB.everClosed()).toBe(false);
         const ack = await sendRuntimeCommand(
           runtimeId,
-          stopAgentCommand(
-            "1",
-            `post-${cause} probe`,
-            true,
-            0,
-            "550e8400-e29b-41d4-a716-446655440000",
-          ),
+          stopAgentCommand("1", `post-${cause} probe`, 0, "550e8400-e29b-41d4-a716-446655440000"),
           5_000,
         );
         expect(ack.accepted).toBe(true);

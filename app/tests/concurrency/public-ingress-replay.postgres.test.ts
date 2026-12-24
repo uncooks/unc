@@ -4,7 +4,7 @@ import { integrationInboxDeliveries, taskInputMailbox } from "@/server/db/schema
 import { flushBackgroundWork } from "@/server/engine/background";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { createHmac } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
@@ -18,7 +18,6 @@ import {
   pendingAgentInputs,
   projects,
   runtimes,
-  taskEffects,
   taskStates,
   tasks,
 } from "@/server/db/schema";
@@ -32,7 +31,6 @@ import {
   appendAndProjectTaskLifecycle,
 } from "@/server/lifecycle/projector";
 import { resolveTaskState } from "@/server/task-state/resolve";
-import { armLifecycleEffects, preallocateEffectIntents } from "@/server/task-state/effects/arm";
 import { scaffoldTask, seedFixtureRemoteHook, type ScaffoldResult } from "../helpers/fixtures";
 import { defaultProjectRemote } from "@/server/git/project-remotes";
 import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";
@@ -344,38 +342,6 @@ describePostgres("public ingress row replay", () => {
       }),
     );
     if (!closed.applied) throw new Error("closed lifecycle fact did not apply");
-    const cleanup = preallocateEffectIntents(
-      owners.map((owner) => ({
-        kind: "worktree_cleanup" as const,
-        target: String(owner.id),
-        payload: {
-          worktreePath: owner.worktreePath,
-          runtimeId: owner.runtimeId,
-          executionGeneration: owner.executionGeneration,
-          spawnIncarnationId: owner.turnIncarnationId,
-        },
-      })),
-    );
-    await seed.db.transaction((tx) =>
-      armLifecycleEffects(
-        tx,
-        {
-          taskId: fixture.taskId,
-          lifecycleEventId: closed.event.id,
-          originCycle: state.cycle,
-        },
-        cleanup,
-      ),
-    );
-    await seed.db
-      .update(taskEffects)
-      .set({ state: "succeeded" })
-      .where(
-        and(
-          eq(taskEffects.taskId, fixture.taskId),
-          eq(taskEffects.originKey, `lifecycle:${closed.event.id}`),
-        ),
-      );
     for (const owner of owners) {
       if (!owner.runtimeId || !owner.lastLifecycleEventId) continue;
       const ownerRuntimeId = owner.runtimeId;

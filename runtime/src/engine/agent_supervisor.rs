@@ -2723,7 +2723,6 @@ pub struct SupervisorHandle {
     pub worktree_relative: Option<std::path::PathBuf>,
     /// Monotonic teardown intent. Once false-keep cleanup is requested, a
     /// later StopAgent cannot downgrade the same execution to keep files.
-    pub cleanup_required: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Per-agent playwright daemon cache dir (`XDG_CACHE_HOME`). Used for
     /// playwright teardown (close-all) and playwright session polling.
     pub playwright_cache_dir: Option<std::path::PathBuf>,
@@ -11392,7 +11391,6 @@ mod tests {
                 repo_root: None,
                 worktree_path: None,
                 worktree_relative: None,
-                cleanup_required: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 playwright_cache_dir: None,
                 artifacts_dir: None,
                 agent_root: None,
@@ -11632,7 +11630,6 @@ mod tests {
                     repo_root: Some(harness.dir.path().to_path_buf()),
                     worktree_path: Some(harness.dir.path().to_path_buf()),
                     worktree_relative: None,
-                    cleanup_required: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     playwright_cache_dir: None,
                     artifacts_dir: None,
                     agent_root: None,

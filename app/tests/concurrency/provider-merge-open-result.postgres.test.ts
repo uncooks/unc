@@ -2,7 +2,7 @@ import { seedTerminalPollEvidence } from "../helpers/terminal-poll-evidence";
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { updateTaskPolicy } from "../helpers/fixtures";
 /* eslint-disable @typescript-eslint/no-restricted-types -- settled race results stay untyped at the test boundary */
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { setTestDb } from "@/server/db/client";
@@ -247,7 +247,7 @@ describePostgres("provider merge settles the open Result against a change reques
       .where(
         and(
           eq(taskEffects.taskId, fixture.seeded.taskId),
-          inArray(taskEffects.effectKind, ["runtime_stop", "worktree_cleanup"]),
+          eq(taskEffects.effectKind, "runtime_stop"),
         ),
       );
     await seed.db

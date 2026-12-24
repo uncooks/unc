@@ -1,3 +1,5 @@
+import { agentDataRemovals } from "@/server/db/schema";
+import { requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
 import { requestBrowserAgentRespawn } from "@/server/engine/browser-agent-actions";
 import * as validationModule from "@/server/engine/validation";
 import { armValidatorRestartLoss } from "@/server/engine/manual-agent-replacement";
@@ -743,14 +745,7 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
         spawnIncarnationId: TEST_EXECUTION_IDENTITY.spawnIncarnationId,
         payload: { reason: "terminal error" },
       });
-      expect(
-        await db
-          .select()
-          .from(taskEffects)
-          .where(
-            and(eq(taskEffects.taskId, taskId), eq(taskEffects.effectKind, "worktree_cleanup")),
-          ),
-      ).toHaveLength(0);
+      expect(await db.select().from(agentDataRemovals)).toEqual([]);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -781,6 +776,9 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
           worktreePath: "/surviving-invalidated-worktree",
         })
         .where(eq(agents.id, workerAgentId));
+      await db.transaction((tx) =>
+        requestAgentDataRemoval(tx, [{ agentId: workerAgentId, runtimeId, scope: "agent" }]),
+      );
       await db
         .update(agents)
         .set({ state: "working", pid: 1234 })
@@ -804,20 +802,10 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
       await expect(resolveStoredAgentExecutionTarget(db, row)).rejects.toBeInstanceOf(
         ExecutionRepoUnavailableError,
       );
-      const connection = await import("@/server/runtime/connection");
-      const { sendRuntimeCommand } = await import("@/server/runtime/commands");
-      vi.spyOn(connection, "getConnectedRuntimeIds").mockReturnValue([runtimeId]);
-      vi.mocked(sendRuntimeCommand).mockResolvedValue({
-        v: RUNTIME_PROTOCOL_VERSION,
-        kind: "commandAck",
-        commandId: "sweep",
-        accepted: true,
-        result: { entries: [], unparsed: [], nextCursor: null },
-      });
-      const { sweepWorktrees } = await import("@/server/engine/worktree-sweep");
-      await sweepWorktrees(db);
-      const [afterSweep] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
-      expect(afterSweep?.worktreePath).toBe("/surviving-invalidated-worktree");
+      expect(await db.select().from(agentDataRemovals)).toMatchObject([
+        { agentId: workerAgentId, runtimeId, scope: "agent", attemptedAt: null },
+      ]);
+      expect(row.worktreePath).toBe("/surviving-invalidated-worktree");
       expect(row.stopReason).toBe("execution_repo_invalidated");
       expect(row.intentionalStopAt).toEqual(invalidatedAt);
       const liveAgents = await db
@@ -827,7 +815,7 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
       expect(liveAgents).toEqual([]);
       expect(
         vi
-          .mocked(sendRuntimeCommand)
+          .mocked(commandsModule.sendRuntimeCommand)
           .mock.calls.some(
             ([, command]) =>
               command.type === "StopAgent" && command.agentId === String(workerAgentId),
@@ -1630,6 +1618,8 @@ describe("AgentExited handler — dead-validator validation reset", () => {
           workerRuntimeId: runtimeId,
           coordinatorRuntimeId: runtimeId,
         });
+        await seedVerifiedGitAgents(db, f, [f.workerAgentId]);
+        await mockFixtureGitProbe();
         await db
           .update(agents)
           .set({ state: "working", pid: 1111 })

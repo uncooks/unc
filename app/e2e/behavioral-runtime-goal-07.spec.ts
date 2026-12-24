@@ -433,7 +433,6 @@ test("GOAL-07: Pausing, resuming and cancelling a goal cascades", async ({ page 
                     row.message.command.agentId === String(before.id),
                 )?.message.command,
             ).toMatchObject({
-              keepWorktree: true,
               expectedExecutionGeneration: before.executionGeneration,
               expectedSpawnIncarnationId: incarnation,
             });

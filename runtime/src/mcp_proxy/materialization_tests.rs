@@ -29,7 +29,6 @@ async fn start(context: &MaterializationContext, app: Router) -> (McpProxy, Join
         agent_id: AgentId::new("7"),
         agent_root: Some(context.root.clone()),
         materialization: Some(context.clone()),
-        created_agent_root: false,
         repository_flush: None,
     })
     .await

@@ -2592,7 +2592,6 @@ export const e2eRouter = router({
                 "runtime_stop",
                 "runtime_wake",
                 "db_repair",
-                "worktree_cleanup",
                 "task_data_purge",
                 "result_member_merge",
                 "provider_merge_reconcile",
@@ -6860,10 +6859,10 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
           (session) =>
             session.runtimeId === input.runtimeId && session.connectionId === connectionId,
         );
-      // Startup safety and worktree jobs both claim the runtime row needed by hook dispatch.
+      // Startup safety and the agent data sweep both claim the runtime row needed by hook dispatch.
       const [runtime] = await ctx.db
         .select({
-          swept: sql<boolean>`${runtimes.worktreeSweepDueAt} > now()`,
+          agentDataSweepFinished: sql<boolean>`${runtimes.worktreeSweepDueAt} > now()`,
           safetyReady: sql<boolean>`${runtimes.claimToken} is null and (${runtimes.safetyCheckAt} is null or ${runtimes.safetyCheckAt} > now())`,
         })
         .from(runtimes)
@@ -6873,7 +6872,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         ready,
         hookDispatchReady:
           runtime?.safetyReady === true &&
-          (process.env.WORKTREE_SWEEP_DISABLED === "true" || runtime.swept),
+          (process.env.WORKTREE_SWEEP_DISABLED === "true" || runtime.agentDataSweepFinished),
       };
     }),
 

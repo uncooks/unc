@@ -90,7 +90,7 @@ describe("task-state-effect-retry-exhaustion", () => {
   });
 
   async function seed(
-    kind: "worktree_cleanup" | "runtime_input" | "commit_artifact_reconcile" = "worktree_cleanup",
+    kind: "task_data_purge" | "runtime_input" | "commit_artifact_reconcile" = "task_data_purge",
   ) {
     const f = await scaffoldTask(db, { withWorker: false });
     const state = must(
@@ -1146,7 +1146,7 @@ describe("task-state-effect-retry-exhaustion", () => {
       // A non-external owner with the same domain retry clock is the claim baseline.
       await db
         .update(taskEffects)
-        .set({ effectKind: "worktree_cleanup", retryFirstFailedAt: at(-1000), retryLastError })
+        .set({ effectKind: "task_data_purge", retryFirstFailedAt: at(-1000), retryLastError })
         .where(eq(taskEffects.id, effect.id));
       const counter = createSqlStatementCounter();
       const restore = instrumentPgliteStatements(pglite, counter);
@@ -1359,7 +1359,7 @@ describe("task-state-effect-retry-exhaustion", () => {
       { now: NOW },
     );
     const id = await seed();
-    const unregister = registerExternalEffectAdmission("worktree_cleanup", (tx, row, now) =>
+    const unregister = registerExternalEffectAdmission("task_data_purge", (tx, row, now) =>
       externalCauseGate(tx, key, { now, firstFailedAt: row.retryFirstFailedAt }),
     );
     try {

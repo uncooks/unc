@@ -249,7 +249,7 @@ impl FrontDoor {
         app: Arc<tokio::sync::Mutex<App>>,
         mode: FailureMode,
     ) -> Self {
-        let (root, created) = engine.pin_agent_root_for_spawn(agent).unwrap();
+        let root = engine.pin_agent_root_for_spawn(agent).unwrap();
         let proxy = McpProxy::start(McpProxyConfig {
             direct: None,
             upstream_origin: format!("http://{}", app.lock().await.address),
@@ -257,7 +257,6 @@ impl FrontDoor {
             agent_id: agent.clone(),
             agent_root: Some(root),
             materialization: None,
-            created_agent_root: created,
             repository_flush: None,
         })
         .await
@@ -454,7 +453,6 @@ async fn stop(
         .handle_command(Command::StopAgent {
             agent_id: agent.clone(),
             reason: Some("outage test complete".into()),
-            keep_worktree: true,
             expected_execution_generation: Some(1),
             expected_spawn_incarnation_id: Some(incarnation),
         })

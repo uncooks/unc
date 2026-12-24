@@ -57,10 +57,6 @@ import {
   documentProposalMutationCommand,
 } from "@/server/engine/document-proposals";
 
-vi.mock("@/server/engine/worktree-cleanup", () => ({
-  cleanupTaskWorktrees: vi.fn(() => Promise.resolve()),
-}));
-
 vi.mock("@/server/runtime/commands", async (importOriginal) => {
   const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
   return {

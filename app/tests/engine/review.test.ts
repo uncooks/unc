@@ -2310,7 +2310,7 @@ describe("reopenCompletedTaskForAgent", () => {
         executionGeneration: owner.executionGeneration,
         spawnIncarnationId: owner.turnIncarnationId,
         originCycle: closed.cycle,
-        payload: { reason: "successful Code closure", keepWorktree: false },
+        payload: { reason: "successful Code closure" },
       });
 
       const removal = must(await removalPending(db, owner.runtimeId, owner.id), "checkout removal");
@@ -3039,7 +3039,6 @@ describe("reopenCompletedTaskForAgent", () => {
         {
           type: "StopAgent",
           agentId: String(s.coordinator.id),
-          keepWorktree: true,
           expectedSpawnIncarnationId: spawnIncarnationId,
         },
       ]);

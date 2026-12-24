@@ -16,7 +16,20 @@ import { sanitizeEffectDiagnostic } from "@/server/task-state/effects/sanitize";
 import { requestAgentDataRemoval } from "./agent-data-removal";
 import { pruneRuntimeBranches } from "./branch-prune";
 import { cleanRetiredRuntimeWorkspaces } from "./workspace-clean";
-import { WORKTREE_SWEEP_INTERVAL_MS } from "./worktree-sweep";
+
+function envInt(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const n = Number(raw);
+  if (Number.isFinite(n) && n > 0) return Math.floor(n);
+  console.warn(
+    `[agent-data-removal-sweep] ${name}=${raw} is not a positive integer — falling back to default ${String(fallback)}.`,
+  );
+  return fallback;
+}
+
+/** Deadline offset after each runtime worktree discovery pass. */
+const WORKTREE_SWEEP_INTERVAL_MS = envInt("WORKTREE_SWEEP_INTERVAL_MS", 6 * 60 * 60 * 1000);
 
 const LIST_AGENT_IDS_ACK_TIMEOUT_MS = 30_000;
 

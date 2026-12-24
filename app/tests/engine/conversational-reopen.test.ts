@@ -912,7 +912,6 @@ describe("reopenConversationalTaskForAgent", () => {
         agentId: String(coord.id),
         expectedExecutionGeneration: coord.executionGeneration,
         expectedSpawnIncarnationId: coord.turnIncarnationId,
-        keepWorktree: true,
       },
     ]);
     expect(executeSpawnWorker).toHaveBeenCalledOnce();
@@ -1317,7 +1316,7 @@ describe("reopenConversationalTaskForAgent", () => {
 
   it("W4b — wakes a DORMANCY-PARKED conversation out of released `review`", async () => {
     // What the sweep leaves behind: released `review`, a live cycle anchor, and
-    // an `unknown` agent stopped with `keepWorktree`. Before W4b this status was
+    // an `unknown` agent stopped without removing its workspace. This status is
     // refused outright and the thread was stranded — the sweep only ever selects
     // `running`, so nothing else would have moved it again.
     const s = await setupRestedConversation(db);

@@ -1025,7 +1025,6 @@ export async function reconcileActiveAgents(
         agentId: number,
         generation: number,
         reason: string,
-        keepWorktree: boolean,
         spawnIncarnationId: string | null,
       ) => {
         if (spawnIncarnationId === null) return;
@@ -1034,13 +1033,7 @@ export async function reconcileActiveAgents(
           run: async () => {
             await sendRuntimeCommand(
               runtimeId,
-              stopAgentCommand(
-                String(agentId),
-                reason,
-                keepWorktree,
-                generation,
-                spawnIncarnationId,
-              ),
+              stopAgentCommand(String(agentId), reason, generation, spawnIncarnationId),
               DEFAULT_COMMAND_TIMEOUT_MS,
               authority,
             ).catch((error) => {
@@ -1069,13 +1062,7 @@ export async function reconcileActiveAgents(
         let cur = dbAgentById.get(id);
         if (!cur || cur.runtimeId !== runtimeId) {
           removals.push({ runtimeId, agentId: id, scope: cur ? "checkout" : "agent" });
-          stopAfterCommit(
-            id,
-            snapshotGeneration,
-            "stale execution owner",
-            true,
-            snapshotIncarnation,
-          );
+          stopAfterCommit(id, snapshotGeneration, "stale execution owner", snapshotIncarnation);
           continue;
         }
         const excludedTaskId = excludedTaskByAgentId.get(id);
@@ -1096,7 +1083,6 @@ export async function reconcileActiveAgents(
               id,
               snapshotGeneration,
               "stale excluded execution identity",
-              true,
               snapshotIncarnation,
             );
             continue;
@@ -1105,7 +1091,7 @@ export async function reconcileActiveAgents(
           if (state.phase === "closed") {
             const reportedState = mapWireStateToDbAgentState(snap.state);
             if (LIVE_AGENT_STATES.includes(reportedState as never) || (snap.pid ?? null) !== null)
-              stopAfterCommit(id, snapshotGeneration, "task closed", true, snapshotIncarnation);
+              stopAfterCommit(id, snapshotGeneration, "task closed", snapshotIncarnation);
           } else if (snapshotIncarnation !== null) {
             const reports = reportedProcessesByTask.get(excludedTaskId) ?? [];
             if (!reports.some(({ agentId }) => agentId === id))
@@ -1172,7 +1158,6 @@ export async function reconcileActiveAgents(
             id,
             snapshotGeneration,
             "stale execution generation",
-            true,
             snapshotIncarnation,
           );
           continue;
@@ -1183,13 +1168,7 @@ export async function reconcileActiveAgents(
           (snapshotIncarnation === null && cur.runtimeSpawnTerminalIncarnationId !== null)
         ) {
           mismatchedSnapshotIds.add(id);
-          stopAfterCommit(
-            id,
-            snapshotGeneration,
-            "stale spawn incarnation",
-            true,
-            snapshotIncarnation,
-          );
+          stopAfterCommit(id, snapshotGeneration, "stale spawn incarnation", snapshotIncarnation);
           reconcile(cur, reported, undefined, "snapshot_spawn_incarnation_mismatch");
           continue;
         }
@@ -1228,7 +1207,7 @@ export async function reconcileActiveAgents(
           mismatchedSnapshotIds.add(id);
           if (pauseStop) await rearmObservedTaskPauseStop(tx, pauseStop);
           else if (snapshotIncarnation !== null)
-            stopAfterCommit(id, snapshotGeneration, "task paused", true, snapshotIncarnation);
+            stopAfterCommit(id, snapshotGeneration, "task paused", snapshotIncarnation);
           continue;
         }
         if (cur.forkCleanupAttemptId) {
@@ -1255,7 +1234,6 @@ export async function reconcileActiveAgents(
             spawnFailed
               ? "terminal spawn failure requires user recovery"
               : "system-input loop budget exceeded",
-            true,
             snapshotIncarnation,
           );
           continue;
@@ -1267,7 +1245,6 @@ export async function reconcileActiveAgents(
             id,
             cur.executionGeneration,
             cur.stopReason ?? "stopped",
-            true,
             snapshotIncarnation,
           );
           continue;
@@ -1287,7 +1264,7 @@ export async function reconcileActiveAgents(
         ) {
           reconcile(cur, reported, undefined, "task_closed");
           mismatchedSnapshotIds.add(id);
-          stopAfterCommit(id, snapshotGeneration, "task closed", true, snapshotIncarnation);
+          stopAfterCommit(id, snapshotGeneration, "task closed", snapshotIncarnation);
           continue;
         }
         const now = reported.at;

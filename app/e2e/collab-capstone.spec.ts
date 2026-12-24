@@ -954,8 +954,8 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
       messages: precedingMessages,
     });
     preIngestCommandBaseline = commands().length;
-    // Worktree inventory is independent of Slack ingest.
-    expect(commands().filter((command) => command.type !== "ListWorktrees")).toHaveLength(0);
+    // Agent data discovery is independent of Slack ingest.
+    expect(commands().filter((command) => command.type !== "ListAgentIds")).toHaveLength(0);
   });
 
   test("wrong HMAC is rejected before it can create a task", async ({ request }) => {
@@ -972,7 +972,7 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
     });
     expect(rows).toHaveLength(0);
     expect(
-      commandsAfter(preIngestCommandBaseline).filter((command) => command.type !== "ListWorktrees"),
+      commandsAfter(preIngestCommandBaseline).filter((command) => command.type !== "ListAgentIds"),
     ).toHaveLength(0);
   });
 
@@ -2214,8 +2214,7 @@ test.describe("dormancy dream, queued input, park, and wake", () => {
         { timeout: 30_000 },
       )
       .toBe("assess");
-    const stop = await waitForCommand(parkBaseline, isStopFor(coordinatorAgentId));
-    expect(stop.keepWorktree).toBe(true);
+    await waitForCommand(parkBaseline, isStopFor(coordinatorAgentId));
     expect(commandCount("StopAgent", parkBaseline)).toBe(1);
     expect(
       (await taskAgents(sourceProjectId, sourceTaskId)).find(

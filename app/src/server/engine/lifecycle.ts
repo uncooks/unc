@@ -4593,13 +4593,7 @@ export async function executeStopAgent(
   }
   await sendRuntimeCommand(
     rid,
-    stopAgentCommand(
-      String(agent.id),
-      "stop",
-      true,
-      agent.executionGeneration,
-      agent.turnIncarnationId,
-    ),
+    stopAgentCommand(String(agent.id), "stop", agent.executionGeneration, agent.turnIncarnationId),
     // Runtime cancellation joins file-upload jobs before publishing AgentExited.
     120_000,
   );

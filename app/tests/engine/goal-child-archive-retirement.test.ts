@@ -180,14 +180,7 @@ describe("archive-retirement removal requests", () => {
           attemptedAt: null,
         })),
       );
-      expect(
-        (await f.childEffects()).filter(
-          (e) =>
-            e.effectKind === "worktree_cleanup" ||
-            e.effectKind === "agent_session_purge" ||
-            e.effectKind === "runtime_stop",
-        ),
-      ).toEqual([]);
+      expect((await f.childEffects()).filter((e) => e.effectKind === "runtime_stop")).toEqual([]);
       expect(sendRuntimeCommand).not.toHaveBeenCalled();
     },
   );
@@ -222,10 +215,6 @@ describe("archive-retirement removal requests", () => {
     expect(
       (await f.removals()).map(({ agentId, runtimeId, scope }) => ({ agentId, runtimeId, scope })),
     ).toEqual(f.owners.map(({ id, runtimeId }) => ({ agentId: id, runtimeId, scope: "checkout" })));
-    expect(
-      (await f.childEffects()).filter(
-        (e) => e.effectKind === "db_repair" || e.effectKind === "worktree_cleanup",
-      ),
-    ).toEqual([]);
+    expect((await f.childEffects()).filter((e) => e.effectKind === "db_repair")).toEqual([]);
   });
 });

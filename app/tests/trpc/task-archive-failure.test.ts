@@ -1,23 +1,16 @@
+import { createTestRuntime } from "../helpers/runtime-fixtures";
 /**
  * `task.archiveFailure` is the failed-task Archive button. It is terminal: the
  * marker and agent retirement commit together under a stable projection origin.
  */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { agents, events, taskEffectOrigins, taskEffects, tasks } from "@/server/db/schema";
+import { agentDataRemovals, agents, events, taskEffects, tasks } from "@/server/db/schema";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
 import type { TestDb } from "../helpers/db";
 
-vi.mock("@/server/engine/worktree-cleanup", async () => {
-  const actual = await vi.importActual<typeof import("@/server/engine/worktree-cleanup")>(
-    "@/server/engine/worktree-cleanup",
-  );
-  return { ...actual, cleanupTaskWorktrees: vi.fn(() => Promise.resolve()) };
-});
-
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
-import { cleanupTaskWorktrees } from "@/server/engine/worktree-cleanup";
 import { respawnAgent } from "@/server/engine/lifecycle";
 import { armOriginKeyEffects, stableTaskEffectOriginKey } from "@/server/task-state/effects/arm";
 import { resolveTaskState } from "@/server/task-state/resolve";
@@ -25,7 +18,6 @@ import { actionCredentials } from "../helpers/action-envelope";
 
 beforeEach(() => {
   process.env.VITEST = "true";
-  vi.mocked(cleanupTaskWorktrees).mockClear();
 });
 
 function buildCtx(db: TestDb, s: Awaited<ReturnType<typeof scaffoldTask>>) {
@@ -56,6 +48,8 @@ function buildCtx(db: TestDb, s: Awaited<ReturnType<typeof scaffoldTask>>) {
 
 async function failedTask(db: TestDb) {
   const s = await scaffoldTask(db, { taskStatus: "failed" });
+  const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+  await db.update(agents).set({ runtimeId }).where(eq(agents.taskId, s.taskId));
   return { s, caller: taskOrchestrationRouter.createCaller(buildCtx(db, s)) };
 }
 
@@ -81,7 +75,6 @@ describe("task.archiveFailure", () => {
       expect(after).toMatchObject({ phase: "closed", outcome: "error" });
       expect(after?.revision).toBe(before?.revision);
       expect(after?.availableActions.map((a) => a.kind)).toEqual(["duplicate_as_new"]);
-      expect(vi.mocked(cleanupTaskWorktrees)).toHaveBeenCalledTimes(1);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -113,29 +106,13 @@ describe("task.archiveFailure", () => {
       const { s, caller } = await failedTask(db);
       const credentials = await actionCredentials(db, s.taskId, "archive_failure", "archive-twice");
       await caller.archiveFailure({ projectId: s.projectId, id: s.taskId, ...credentials });
-      const countOrigins = async () =>
-        (
-          await db
-            .select({ originKey: taskEffectOrigins.originKey })
-            .from(taskEffectOrigins)
-            .where(
-              and(
-                eq(taskEffectOrigins.taskId, s.taskId),
-                eq(
-                  taskEffectOrigins.originKey,
-                  `projection:archive-failure:${credentials.commandId}`,
-                ),
-              ),
-            )
-        ).length;
-      expect(await countOrigins()).toBe(1);
+      const firstRemovals = await db.select().from(agentDataRemovals);
+      expect(firstRemovals.length).toBeGreaterThan(0);
 
       await expect(
         caller.archiveFailure({ projectId: s.projectId, id: s.taskId, ...credentials }),
       ).resolves.toEqual({ ok: true });
-      expect(await countOrigins()).toBe(1);
-      // The replay still re-runs the runtime half, which is the point of it.
-      expect(vi.mocked(cleanupTaskWorktrees)).toHaveBeenCalledTimes(2);
+      expect(await db.select().from(agentDataRemovals)).toEqual(firstRemovals);
 
       await expect(
         caller.archiveFailure({
@@ -175,7 +152,6 @@ describe("task.archiveFailure", () => {
           action: { kind: "archive_failure", ownerKind: "task", ownerId: null },
         }),
       ).rejects.toMatchObject({ code: "CONFLICT" });
-      expect(vi.mocked(cleanupTaskWorktrees)).not.toHaveBeenCalled();
       const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
       expect(task?.errorArchivedAt).toBeNull();
     } finally {
@@ -221,7 +197,6 @@ describe("task.archiveFailure", () => {
           },
         }),
       ).rejects.toMatchObject({ code: "CONFLICT" });
-      expect(vi.mocked(cleanupTaskWorktrees)).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -336,25 +311,14 @@ describe("task.archiveFailure", () => {
     }
   });
 
-  it("tells the teardown which agents it just retired, so their processes are stopped", async () => {
+  it("requests checkout removal for every agent, including a live process", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { s, caller } = await failedTask(db);
-      // A failed task whose worker is still working: the row the teardown will
-      // read has already been flipped to `unknown` by the command, so without
-      // the hand-off it would skip StopAgent and try to remove a worktree the
-      // runtime still holds open.
       await db
         .update(agents)
         .set({ state: "working", pid: 4242 })
         .where(eq(agents.id, s.coordinator.id));
-
-      const liveBefore = new Set(
-        (await db.select().from(agents).where(eq(agents.taskId, s.taskId)))
-          .filter((agent) => agent.state !== "unknown" || agent.pid !== null)
-          .map((agent) => agent.id),
-      );
-      expect(liveBefore.has(s.coordinator.id)).toBe(true);
 
       await caller.archiveFailure({
         projectId: s.projectId,
@@ -362,8 +326,15 @@ describe("task.archiveFailure", () => {
         ...(await actionCredentials(db, s.taskId, "archive_failure")),
       });
 
-      const call = vi.mocked(cleanupTaskWorktrees).mock.calls[0];
-      expect(call?.[3]?.knownLiveAgentIds).toEqual(liveBefore);
+      const rows = await db.select().from(agents).where(eq(agents.taskId, s.taskId));
+      const removals = await db.select().from(agentDataRemovals);
+      expect(removals).toHaveLength(rows.length);
+      for (const { id, runtimeId } of rows) {
+        expect(removals.find((removal) => removal.agentId === id)).toMatchObject({
+          runtimeId,
+          scope: "checkout",
+        });
+      }
     } finally {
       await destroyTestDatabase(pglite);
     }

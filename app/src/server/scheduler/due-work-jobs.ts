@@ -68,7 +68,6 @@ import * as graphRefreshModule from "@/server/engine/memory/embedding/graph-refr
 import { readChunkGraphClaim } from "@/server/engine/memory/embedding/graph-refresh";
 import { createPatHostRetirementJob } from "@/server/engine/pat-host-retirement";
 import * as pendingInputOutboxModule from "@/server/engine/pending-input-outbox";
-import * as recycleWedgedCleanupRepairModule from "@/server/engine/recycle-wedged-cleanup-repair";
 import * as resultPublicationRequestModule from "@/server/engine/results/publication-request";
 import * as pollGuardrailsModule from "@/server/engine/poll-guardrails";
 import {
@@ -132,7 +131,6 @@ import { runStorageMaintenance, seedStorageMaintenance } from "@/server/storage/
 import * as claimModule from "@/server/task-state/effects/claim";
 import * as dispatcherModule from "@/server/task-state/effects/dispatcher";
 import { ensureExternalEffectsRegistered } from "@/server/task-state/effects/external";
-import { SERVICE_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
 import * as recoveryModule from "@/server/task-state/effects/recovery";
 import type { SQL } from "drizzle-orm";
 import { eq, isNull, sql } from "drizzle-orm";
@@ -775,7 +773,7 @@ export function checkRuntimeServiceSafetySql(
       WHERE runtime_id = ${runtimeId} AND retry_at <= ${clock}
       ORDER BY retry_at, id LIMIT 1) IS NOT NULL THEN true
     WHEN ${worktreeSweepEnabled ? sql`(${runtimes.worktreeSweepDueAt} IS NULL OR ${runtimes.worktreeSweepDueAt} <= ${clock})` : sql`false`} THEN true
-    ELSE ${runtimeEffectDueSql({ runtimeId, now }, SERVICE_EFFECT_KINDS, true)}
+    ELSE false
   END LIMIT 1`;
 }
 
@@ -804,7 +802,8 @@ registerRuntimePlanCase(
   safetyPlanColumns,
 );
 const serviceSafetyPlanColumns = [
-  ...safetyPlanColumns,
+  "runtimes.id",
+  "runtimes.worktree_sweep_due_at",
   "agent_data_removals.runtime_id",
   "agent_data_removals.retry_at",
 ];
@@ -929,7 +928,6 @@ export function registerSchedulerDueWorkJobs(
     lostRuntimeCommands: lostRuntimeCommandsModule,
     leaseExpiry: connectionLeaseExpiryModule,
     inputOutbox: pendingInputOutboxModule,
-    recycleWedgedCleanups: recycleWedgedCleanupRepairModule,
     releasedPublications: resultPublicationRequestModule,
   };
   let routedStartCursor: RoutedStartCursor = { afterTaskId: null };
@@ -1203,27 +1201,6 @@ export function registerSchedulerDueWorkJobs(
       run: () => Promise.resolve({ next: null }),
       complete: async () => {
         /* Each task's orphans commit in their own bounded transaction. */
-      },
-    }),
-    registerDueWorkJob<never>({
-      planCases: () => [
-        {
-          key: "recycle-wedged-cleanup-repair:claim",
-          selectiveOn: ["last_error"],
-          build: (db) =>
-            modules.recycleWedgedCleanups.recycleWedgedCleanupCandidatesQuery(db, 4).getSQL(),
-        },
-      ],
-      name: "recycle-wedged-cleanup-repair",
-      pollMs: 60_000,
-      concurrency: 1,
-      claim: async (connection, _options, signal) => {
-        await modules.recycleWedgedCleanups.repairRecycleWedgedCleanups(connection, { signal });
-        return [];
-      },
-      run: () => Promise.resolve({ next: null }),
-      complete: async () => {
-        /* Each cleanup re-arms in its own revalidated transaction. */
       },
     }),
     registerDueWorkJob<never>({

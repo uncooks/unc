@@ -1040,7 +1040,6 @@ mod tests {
             agent_id: AgentId::new("7"),
             agent_root: None,
             materialization: None,
-            created_agent_root: false,
             repository_flush: None,
         })
         .await
@@ -1734,7 +1733,6 @@ mod stdio_lifecycle_tests {
                 agent_id: AgentId::new("42"),
                 agent_root: None,
                 materialization: None,
-                created_agent_root: false,
                 repository_flush: None,
             })
             .await
