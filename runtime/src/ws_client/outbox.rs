@@ -38,6 +38,7 @@ fn redacted_to_string<T: Serialize + ?Sized>(record: &T) -> serde_json::Result<S
 
 const OUTBOX_ROOT: &str = "runtime-signal-outbox-v6";
 const META_FILE: &str = "meta.json";
+const INVALID_CONVERSATION_COPY_PREFIX: &str = ".unc-invalid-conversation-copy-";
 const CONVERSATION_COPY_PREFIX: &str = "metadata.conversation-copy.v1.";
 const MAX_CONVERSATION_COPY_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -2332,6 +2333,8 @@ pub(super) struct DurableSignalOutbox {
     conversations: Option<ConversationRecords>,
     conversation_copies: BTreeSet<String>,
     logged_bad_copies: BTreeSet<String>,
+    #[cfg(test)]
+    fail_conversation_copy_read: bool,
     agent_tasks: AgentTasks,
     #[cfg(test)]
     fail_after_codex_candidate_fsync: bool,
@@ -3898,6 +3901,9 @@ impl DurableSignalOutbox {
             if sidecars.load(&dir, name_str)? {
                 return Ok(());
             }
+            if name_str.starts_with(INVALID_CONVERSATION_COPY_PREFIX) {
+                return Ok(());
+            }
             if name_str.starts_with(CONVERSATION_COPY_PREFIX) && name_str.ends_with(".json") {
                 conversation_copies.insert(name_str.to_owned());
                 return Ok(());
@@ -4257,6 +4263,8 @@ impl DurableSignalOutbox {
             conversations: conversations.cloned(),
             conversation_copies,
             logged_bad_copies: BTreeSet::new(),
+            #[cfg(test)]
+            fail_conversation_copy_read: false,
             agent_tasks: Arc::new(RwLock::new(agent_tasks)),
             #[cfg(test)]
             fail_after_codex_candidate_fsync: false,
@@ -4385,23 +4393,39 @@ impl DurableSignalOutbox {
     ) -> io::Result<()> {
         let fresh = during_recovery.then(|| claims.clone());
         let mut staged = Vec::new();
-        let mut complete = true;
+        let mut retry = None;
+        let mut invalid_copies = Vec::new();
         for name in &self.conversation_copies {
-            let pending = read_regular_file(&self.dir, name, MAX_CONVERSATION_COPY_BYTES).and_then(
-                |(bytes, _)| serde_json::from_slice::<Vec<LegacyClaim>>(&bytes).map_err(Into::into),
-            );
-            match pending {
+            match self.read_conversation_copy(name) {
                 Ok(pending) => {
                     claims.extend(pending);
                     staged.push(name.clone());
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => staged.push(name.clone()),
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    invalid_copies.push(name.clone());
+                    if self.logged_bad_copies.insert(name.clone()) {
+                        tracing::error!(file = %name, %error, "set aside invalid conversation recovery claims");
+                    }
+                }
                 Err(error) => {
                     if self.logged_bad_copies.insert(name.clone()) {
                         tracing::error!(file = %name, %error, "cannot read staged conversation recovery claims");
                     }
-                    complete = false;
+                    retry = Some(error);
                 }
+            }
+        }
+        for name in invalid_copies {
+            let target = format!("{INVALID_CONVERSATION_COPY_PREFIX}{}", Uuid::new_v4());
+            match unix_fs::renameat(&self.dir, name.as_str(), &self.dir, target.as_str())
+                .map_err(os_error)
+                .and_then(|_| sync_dir(&self.dir))
+            {
+                Ok(()) => {
+                    self.conversation_copies.remove(&name);
+                }
+                Err(error) => retry = Some(error),
             }
         }
         claims.sort_by(|a, b| {
@@ -4427,7 +4451,7 @@ impl DurableSignalOutbox {
                 ))
         });
         claims.dedup_by(|a, b| a == b);
-        match records.import_legacy_chunk(&claims, complete) {
+        match records.import_legacy_chunk(&claims, retry.is_none()) {
             Ok(()) => {
                 if !staged.is_empty() {
                     for name in staged {
@@ -4451,7 +4475,37 @@ impl DurableSignalOutbox {
                 None => return Err(error),
             },
         }
+        if let Some(error) = retry {
+            if !during_recovery {
+                return Err(error);
+            }
+        }
         Ok(())
+    }
+
+    fn read_conversation_copy(&self, name: &str) -> io::Result<Vec<LegacyClaim>> {
+        #[cfg(test)]
+        if self.fail_conversation_copy_read {
+            return Err(io::Error::from_raw_os_error(libc::EMFILE));
+        }
+        let stat = unix_fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(os_error)?;
+        if !FileType::from_raw_mode(stat.st_mode).is_file()
+            || stat.st_nlink != 1
+            || stat.st_size < 0
+            || stat.st_size as u64 > MAX_CONVERSATION_COPY_BYTES
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid staged conversation file",
+            ));
+        }
+        let (bytes, _) = read_regular_file(&self.dir, name, MAX_CONVERSATION_COPY_BYTES)?;
+        serde_json::from_slice(&bytes).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid staged conversation claims",
+            )
+        })
     }
 
     fn stage_conversations(&mut self, claims: &[LegacyClaim]) -> io::Result<()> {
@@ -6642,14 +6696,34 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(outbox.conversation_copies.contains(&name));
+        assert!(outbox.conversation_copies.is_empty());
         assert!(outbox.logged_bad_copies.contains(&name));
-        // Repair the staged entry and retry it in the existing outbox.
-        write_atomic(&outbox.dir, &name, b"[]", true).unwrap();
+
+        outbox
+            .stage_conversations(&[LegacyClaim {
+                agent_id: "41".into(),
+                id: "kept-after-retry".into(),
+                provider: None,
+                generation: 1,
+                ordinal: 1,
+                resumable: true,
+                replaces: None,
+                current: true,
+            }])
+            .unwrap();
+        outbox.fail_conversation_copy_read = true;
+        assert!(outbox
+            .import_conversations(&records, Vec::new(), false)
+            .is_err());
+        assert_eq!(outbox.conversation_copies.len(), 1);
+        outbox.fail_conversation_copy_read = false;
         outbox
             .import_conversations(&records, Vec::new(), false)
             .unwrap();
         assert!(outbox.conversation_copies.is_empty());
+        assert!(fs::read_to_string(work.path().join(".sessions/41"))
+            .unwrap()
+            .contains("kept-after-retry"));
     }
 
     #[tokio::test]

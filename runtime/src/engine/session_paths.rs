@@ -1113,6 +1113,35 @@ mod tests {
         assert_eq!(claims, 1);
     }
     #[tokio::test]
+    async fn released_journal_refuses_new_entries_until_its_move_finishes() {
+        let (_dir, _root, records) = conversation_fixture();
+        let agent = AgentId::new("41");
+        records
+            .before_use(&agent, Provider::Claude, "original")
+            .await
+            .unwrap();
+        let mut removal = RemovalRecord::new(&agent);
+        records
+            .give_up_journal(Uuid::new_v4(), &mut removal)
+            .unwrap();
+        let error = records
+            .before_use(&agent, Provider::Claude, "fresh")
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+
+        let journal = records.journal_root().unwrap();
+        std::fs::rename(journal.path().join("41"), journal.path().join(".unc-moved")).unwrap();
+        records
+            .journal_moved(&agent, removal.released_journal.unwrap())
+            .unwrap();
+        records
+            .before_use(&agent, Provider::Claude, "fresh")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn damaged_conversation_files_do_not_block_other_agents() {
         let (_dir, root, records) = conversation_fixture();
         let good = AgentId::new("41");

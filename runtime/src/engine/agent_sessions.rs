@@ -147,10 +147,23 @@ impl RemovalRecord {
 #[derive(Default)]
 struct Index {
     journals: BTreeMap<String, Journal>,
+    unreadable: BTreeMap<String, (io::ErrorKind, String)>,
     removals: BTreeMap<Uuid, RemovalRecord>,
 }
 
 impl Index {
+    fn check_readable(&self, agent: &str) -> io::Result<()> {
+        self.unreadable.get(agent).map_or(Ok(()), |(kind, error)| {
+            Err(io::Error::new(*kind, error.clone()))
+        })
+    }
+
+    fn journal_released(&self, agent: &str) -> bool {
+        self.journals
+            .get(agent)
+            .is_some_and(|journal| journal.was_released(agent, &self.removals))
+    }
+
     fn given_up(&self, id: &str) -> bool {
         self.removals
             .values()
@@ -225,6 +238,10 @@ fn complete_len(bytes: &[u8]) -> usize {
 }
 
 fn read_journal(root: &PinnedRoot, agent: &str) -> io::Result<(Journal, bool)> {
+    let metadata = fs::symlink_metadata(root.descriptor_path().join(agent))?;
+    if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > MAX_JOURNAL_BYTES {
+        return Err(invalid("invalid conversation journal file"));
+    }
     let bytes = read_bounded(root, Path::new(agent), MAX_JOURNAL_BYTES)?;
     let length = complete_len(&bytes);
     let mut lines = bytes[..length].split_inclusive(|&byte| byte == b'\n');
@@ -232,7 +249,8 @@ fn read_journal(root: &PinnedRoot, agent: &str) -> io::Result<(Journal, bool)> {
         lines
             .next()
             .ok_or_else(|| invalid("missing conversation journal header"))?,
-    )?;
+    )
+    .map_err(|_| invalid("invalid conversation journal header"))?;
     if header.version != 1 || header.epoch.is_nil() {
         return Err(invalid("invalid conversation journal header"));
     }
@@ -273,6 +291,14 @@ impl ConversationRecords {
     }
 
     fn load(&self, logged: &mut BTreeSet<std::path::PathBuf>) -> io::Result<Index> {
+        self.load_with(logged, read_journal)
+    }
+
+    fn load_with(
+        &self,
+        logged: &mut BTreeSet<std::path::PathBuf>,
+        read: impl Fn(&PinnedRoot, &str) -> io::Result<(Journal, bool)>,
+    ) -> io::Result<Index> {
         let mut bad = |path: std::path::PathBuf, reason: &str| {
             if logged.insert(path.clone()) {
                 tracing::error!(path = %path.display(), reason, "invalid conversation ownership file");
@@ -290,14 +316,14 @@ impl ConversationRecords {
                 bad(path, "unexpected journal name");
                 continue;
             };
-            match read_journal(&sessions, agent) {
+            match read(&sessions, agent) {
                 Ok((journal, skipped)) => {
                     if skipped {
                         bad(path, "skipped malformed journal rows");
                     }
                     index.journals.insert(agent.into(), journal);
                 }
-                Err(error) => {
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                     // Renaming the directory entry does not follow a symlink.
                     // Keep the damaged journal for diagnosis, outside the index.
                     let directory = sessions.descriptor_path();
@@ -309,10 +335,21 @@ impl ConversationRecords {
                     let reason = match moved {
                         Ok(()) => format!("set aside unreadable journal: {error}"),
                         Err(moved) => {
-                            format!("cannot set aside unreadable journal: {error}; {moved}")
+                            let reason =
+                                format!("cannot set aside unreadable journal: {error}; {moved}");
+                            index
+                                .unreadable
+                                .insert(agent.into(), (moved.kind(), reason.clone()));
+                            reason
                         }
                     };
                     bad(path, &reason);
+                }
+                Err(error) => {
+                    bad(path, &error.to_string());
+                    index
+                        .unreadable
+                        .insert(agent.into(), (error.kind(), error.to_string()));
                 }
             }
         }
@@ -341,6 +378,7 @@ impl ConversationRecords {
                     index.removals.insert(id, record);
                 }
                 Ok(_) => bad(path, "invalid removal identity"),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => bad(path, &error.to_string()),
             }
         }
@@ -360,10 +398,9 @@ impl ConversationRecords {
         }
         let ready = state.legacy_ready;
         let result = operation(state.index.as_mut().expect("index loaded"), ready);
-        if result
-            .as_ref()
-            .is_err_and(|error| error.kind() != io::ErrorKind::NotFound)
-        {
+        if result.as_ref().is_err_and(|error| {
+            error.kind() != io::ErrorKind::NotFound || error.to_string() != MISSING_SESSION
+        }) {
             state.index = None;
         }
         result
@@ -378,7 +415,8 @@ impl ConversationRecords {
         legacy: bool,
     ) -> io::Result<()> {
         validate_facts(agent, &event.facts)?;
-        if index.given_up(&event.facts.id) {
+        index.check_readable(agent)?;
+        if index.given_up(&event.facts.id) || index.journal_released(agent) {
             return if legacy || existing_only {
                 Ok(())
             } else {
@@ -395,6 +433,7 @@ impl ConversationRecords {
         events: impl IntoIterator<Item = Event>,
         existing_only: bool,
     ) -> io::Result<()> {
+        index.check_readable(agent)?;
         let original = index.journals.get(agent);
         let mut journal = original.cloned().unwrap_or_else(|| Journal {
             epoch: Uuid::new_v4(),
@@ -477,9 +516,7 @@ impl ConversationRecords {
         self.with_index(|index, _| {
             for group in claims.chunk_by(|a, b| a.agent_id == b.agent_id) {
                 let agent = &group[0].agent_id;
-                if index.journals.get(agent)
-                    .is_some_and(|journal| journal.was_released(agent, &index.removals))
-                {
+                if index.journal_released(agent) {
                     continue;
                 }
                 let events: Vec<_> = group.iter().filter_map(|claim| {
@@ -603,6 +640,7 @@ impl ConversationRecords {
 
     pub(super) fn current(&self, agent: &AgentId) -> io::Result<Option<RetainedCheckoutSession>> {
         self.with_index(|index, _| {
+            index.check_readable(&agent.0)?;
             let Some(journal) = index.journals.get(&agent.0) else {
                 return Ok(None);
             };
@@ -643,6 +681,7 @@ impl ConversationRecords {
                     "conversation recovery is incomplete",
                 ));
             }
+            index.check_readable(&record.agent_id)?;
             if let Some(journal) = index.journals.get(&record.agent_id) {
                 if record.released_journal.is_none() {
                     for (id, facts) in &journal.facts {
@@ -671,5 +710,41 @@ impl ConversationRecords {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn temporary_journal_read_error_cannot_replace_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = PinnedRoot::admit(dir.path(), false).unwrap();
+        let records = ConversationRecords::new(root.clone());
+        let agent = AgentId::new("41");
+        records
+            .started(&agent, Provider::Claude, "original", true, None)
+            .await
+            .unwrap();
+        let file = dir.path().join(".sessions/41");
+        let original = fs::read(&file).unwrap();
+
+        let reopened = ConversationRecords::new(root);
+        let index = reopened
+            .load_with(&mut BTreeSet::new(), |sessions, id| {
+                if id == "41" {
+                    return Err(io::Error::from_raw_os_error(libc::EMFILE));
+                }
+                read_journal(sessions, id)
+            })
+            .unwrap();
+        reopened.state.lock().unwrap().index = Some(index);
+        assert!(reopened
+            .before_use(&agent, Provider::Claude, "other")
+            .await
+            .is_err());
+        assert_eq!(fs::read(&file).unwrap(), original);
+        assert_eq!(reopened.current(&agent).unwrap().unwrap().id, "original");
     }
 }
