@@ -218,6 +218,7 @@ export const SQL_BUDGETS: {
 } = {
   chat: {
     // N=0 registered external operations in these chat fixtures: ledger delta+0.
+    // Each SendInput includes a removal read under its final agent lock.
     /**
      * The commit's publications wait for its row's frame (publication gate), so
      * the frame goes out before any of them and nothing settles after it.
@@ -225,34 +226,34 @@ export const SQL_BUDGETS: {
     plain: {
       cold: {
         auth: COLD_AUTH,
-        frame: b(56, 4),
-        delivery: b(23, 2),
+        frame: b(54, 4),
+        delivery: b(24, 2),
         settled: NONE,
-        toSettled: b(69, 6),
-        due: b(25, 5),
+        toSettled: b(67, 6),
+        due: b(22, 4),
         teardown: NONE,
-        total: b(94, 11),
+        total: b(89, 10),
       },
       warm: {
         auth: WARM_AUTH,
-        frame: b(46, 3),
-        delivery: b(23, 2),
+        frame: b(47, 3),
+        delivery: b(24, 2),
         settled: NONE,
-        toSettled: b(58, 5),
-        due: b(25, 5),
+        toSettled: b(59, 5),
+        due: b(22, 4),
         teardown: NONE,
-        total: b(83, 10),
+        total: b(81, 9),
       },
       replay: REPLAY,
       http: {
         auth: WARM_AUTH,
-        frame: b(46, 3),
-        delivery: b(23, 2),
+        frame: b(47, 3),
+        delivery: b(24, 2),
         settled: NONE,
-        toSettled: b(58, 5),
-        due: b(25, 5),
+        toSettled: b(59, 5),
+        due: b(22, 4),
         teardown: NONE,
-        total: b(83, 10),
+        total: b(81, 9),
       },
     },
     /**
@@ -262,25 +263,25 @@ export const SQL_BUDGETS: {
     doc: {
       cold: {
         auth: COLD_AUTH,
-        frame: b(86, 4),
-        delivery: b(23, 2),
+        frame: b(83, 4),
+        delivery: b(24, 2),
         // Phase boundary: doc notice fence may land either side of settle.
         settled: b(0, 0),
-        toSettled: b(141, 9),
-        due: b(25, 5),
+        toSettled: b(139, 9),
+        due: b(22, 4),
         teardown: NONE,
-        total: b(166, 14),
+        total: b(161, 13),
       },
       warm: {
         auth: WARM_AUTH,
         frame: b(76, 3),
-        delivery: b(23, 2),
+        delivery: b(24, 2),
         // Phase boundary: doc notice fence may land either side of settle.
         settled: b(9, 1),
-        toSettled: b(130, 8),
-        due: b(25, 5),
+        toSettled: b(131, 8),
+        due: b(22, 4),
         teardown: NONE,
-        total: b(155, 13),
+        total: b(153, 12),
       },
       replay: REPLAY,
     },
@@ -292,23 +293,23 @@ export const SQL_BUDGETS: {
     assess: {
       cold: {
         auth: COLD_AUTH,
-        frame: b(58, 4),
-        delivery: b(24, 2),
+        frame: b(56, 4),
+        delivery: b(25, 2),
         settled: NONE,
-        toSettled: b(70, 6),
-        due: b(25, 5),
+        toSettled: b(68, 6),
+        due: b(22, 4),
         teardown: NONE,
-        total: b(95, 11),
+        total: b(90, 10),
       },
       warm: {
         auth: WARM_AUTH,
-        frame: b(48, 3),
-        delivery: b(24, 2),
+        frame: b(49, 3),
+        delivery: b(25, 2),
         settled: NONE,
-        toSettled: b(60, 5),
-        due: b(25, 5),
+        toSettled: b(61, 5),
+        due: b(22, 4),
         teardown: NONE,
-        total: b(85, 10),
+        total: b(83, 9),
       },
       replay: REPLAY,
     },
@@ -322,29 +323,25 @@ export const SQL_BUDGETS: {
         auth: COLD_AUTH,
         frame: null,
         delivery: null,
-        inputPath: b(20, 2),
+        inputPath: b(21, 2),
         // The first MCP config delivery (5 statements, 1 transaction) lands on
         // either side of the routed frame; after it, settled carries it.
         settled: b(58, 5),
-        toSettled: b(543, 41),
-        // MCP delivery's reachability fence adds one transaction (+7 statements).
-        due: b(81, 12),
+        toSettled: b(540, 41),
+        due: b(76, 11),
         teardown: NONE,
-        // The spawned agent's two default-ceiling admission occupancy counts (+2).
-        total: b(622, 53),
+        total: b(616, 52),
       },
       warm: {
         auth: WARM_AUTH,
         frame: null,
         delivery: null,
-        inputPath: b(20, 2),
+        inputPath: b(21, 2),
         settled: b(55, 4),
-        // Includes the spawned agent's two default-ceiling admission occupancy counts.
-        toSettled: b(533, 40),
-        due: b(81, 12),
+        toSettled: b(532, 40),
+        due: b(76, 11),
         teardown: NONE,
-        // The spawned agent's two default-ceiling admission occupancy counts (+2).
-        total: b(614, 52),
+        total: b(608, 51),
       },
       replay: REPLAY,
     },
@@ -352,13 +349,13 @@ export const SQL_BUDGETS: {
   /** Two warm requests; `frame2` and `total` cover both. */
   chatConcurrent: {
     auth: b(8, 0),
-    frame1: b(49, 3),
-    frame2: b(108, 8),
+    frame1: b(47, 3),
+    frame2: b(107, 8),
     settled: NONE,
-    toSettled: b(120, 10),
-    due: b(25, 5),
+    toSettled: b(119, 10),
+    due: b(22, 4),
     teardown: NONE,
-    total: b(145, 15),
+    total: b(141, 14),
   },
   /**
    * Each chat commit is one group. Neither flow has a lazy group.
@@ -742,21 +739,21 @@ export const SQL_BUDGETS: {
         auth: COLD_AUTH,
         frame: null,
         settled: null,
-        // The final SpawnAgent fence extends the effect lease under its existing owner lock.
-        toSettled: b(289, 22),
-        due: b(85, 13),
+        // SpawnAgent and its first SendInput each check for removal under the owner lock.
+        toSettled: b(290, 22),
+        due: b(82, 12),
         teardown: NONE,
-        total: b(373, 35),
+        total: b(372, 34),
       },
       warm: {
         // Required durable slot-release wake/admission work, pinned to measured checkpoint costs.
         auth: WARM_AUTH,
         frame: null,
         settled: null,
-        toSettled: b(282, 21),
-        due: b(85, 13),
+        toSettled: b(284, 21),
+        due: b(82, 12),
         teardown: NONE,
-        total: b(366, 34),
+        total: b(366, 33),
       },
       replay: {
         auth: WARM_AUTH,
@@ -1046,8 +1043,9 @@ export const BACKGROUND_JOB_BUDGETS: Record<
   // the request owner transactions; the empty poll adds one statement.
   effectAgentSpawnRequest: {
     // Completion's slot wake reads occupancy against the default ceiling (+1).
-    run: { statements: 42, transactions: 2 },
-    total: { statements: 43, transactions: 2 },
+    // The locked start owner classifies pending removal before storing a waiter.
+    run: { statements: 43, transactions: 2 },
+    total: { statements: 44, transactions: 2 },
   },
   effectGoalResultReview: {
     run: { statements: 109, transactions: 7 },
@@ -1380,9 +1378,9 @@ export const SCHEDULER_DEMAND_BUDGETS: Readonly<
     stage: { name: "pass/4 dispatch", counts: [17, 1, 15] },
   },
   // Mixed drains include two fenced input transactions and one bounded
-  // runtime-slot wake transaction; totals retain their independent ceiling.
-  mixedDrain49: { total: [63, 6, 20], stage: { name: "pass/1 maintenance", counts: [40, 3, 9] } },
-  mixedDrain99: { total: [63, 6, 20], stage: { name: "pass/1 maintenance", counts: [40, 3, 9] } },
+  // runtime-slot wake transaction. The final SendInput reads pending removal.
+  mixedDrain49: { total: [61, 6, 15], stage: { name: "pass/1 maintenance", counts: [41, 3, 8] } },
+  mixedDrain99: { total: [61, 6, 15], stage: { name: "pass/1 maintenance", counts: [41, 3, 8] } },
   overlappingDrains: {
     total: [38, 4, 18],
     stage: { name: "pass/1 maintenance", counts: [10, 1, 6] },
@@ -1470,8 +1468,8 @@ export const PRODUCT_CHECKOUT_BUDGETS: Partial<
   },
   "start-task": {
     // MCP delivery's reachability precheck and fenced send add two checkouts.
-    cold: { toSettled: 66, due: 29, total: 95 },
-    warm: { toSettled: 64, due: 29, total: 93 },
-    replay: { toSettled: 8, due: 0, total: 8 },
+    cold: { toSettled: 63, due: 28, total: 91 },
+    warm: { toSettled: 61, due: 28, total: 89 },
+    replay: { toSettled: 7, due: 0, total: 7 },
   },
 };

@@ -691,6 +691,94 @@ describePostgres("agent spawn claim uniqueness", () => {
     expect(claimed?.sentSpawnIncarnationId).toBe(successor);
   });
 
+  it("defers an unsent start when removal commits while the socket fence waits for its agent", async () => {
+    const task = await fixture();
+    const request = await leasedRequest(task);
+    const converted = await recoverAgentSpawn(first.db, {
+      taskId: task.taskId,
+      identity: { agentId: request.agentId, executionGeneration: 0 },
+      effect: request.effect,
+    });
+    if (converted.outcome !== "already_settled" || !converted.childEffectId)
+      throw new Error("Missing repair child");
+    const id = converted.childEffectId;
+    const [child] = await first.db.select().from(taskEffects).where(eq(taskEffects.id, id));
+    if (!child?.runtimeId) throw new Error("Missing child runtime");
+    const runtimeId = child.runtimeId;
+    const [owner] = await first.db
+      .select({ autoStartCount: agents.autoStartCount })
+      .from(agents)
+      .where(eq(agents.id, request.agentId));
+    if (!owner) throw new Error("Missing start owner");
+    const marked = barrier();
+    const removalWritten = barrier();
+    const allowCommit = barrier();
+    const outbound = vi.fn();
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      await runSendBoundary(args, () => {
+        if (args[1].type === "SpawnAgent") outbound();
+      });
+      return {
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck",
+        commandId: args[4] ?? "test",
+        accepted: true,
+      };
+    });
+    const removal = (async () => {
+      await marked.wait;
+      await second.db.transaction(async (tx) => {
+        await tx
+          .select({ id: agents.id })
+          .from(agents)
+          .where(eq(agents.id, request.agentId))
+          .for("update");
+        await requestAgentDataRemoval(tx, [
+          { agentId: request.agentId, runtimeId, scope: "checkout" },
+        ]);
+        removalWritten.release();
+        await allowCommit.wait;
+      });
+    })();
+    const sweep = runEffectSweep(first.db, {
+      effectIds: [id],
+      afterRuntimeDispatchMarked: async (effect) => {
+        expect(effect).toMatchObject({ id, attemptState: "dispatched" });
+        marked.release();
+        await Promise.race([removalWritten.wait, removal]);
+      },
+    });
+    const drained = Promise.allSettled([sweep, removal]);
+    try {
+      expect(await env.waitUntilBlocked(first, { operation: sweep })).toContain(second.pid);
+      allowCommit.release();
+      await removal;
+      await expect(sweep).resolves.toMatchObject({ claimed: 1, failed: 0, ambiguous: 0 });
+      expect(outbound).not.toHaveBeenCalled();
+      expect(
+        (await first.db.select().from(taskEffects).where(eq(taskEffects.id, id)))[0],
+      ).toMatchObject({
+        state: "pending",
+        attempts: child.attempts,
+        attemptState: "claimed",
+        dispatchedAt: null,
+        dispatchConnectionSeq: null,
+        dispatchInstanceId: null,
+        autoStartChargedAt: null,
+      });
+      expect(await removalPending(first.db, runtimeId, request.agentId)).toMatchObject({
+        wanted: true,
+      });
+      expect(
+        (await first.db.select().from(agents).where(eq(agents.id, request.agentId)))[0],
+      ).toMatchObject({ autoStartCount: owner.autoStartCount, pid: null });
+    } finally {
+      marked.release();
+      allowCommit.release();
+      await drained;
+    }
+  });
+
   it("reports a hard removal refusal without charging a send or losing queued input", async () => {
     const task = await fixture();
     const request = await leasedRequest(task);

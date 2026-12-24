@@ -4349,14 +4349,14 @@ const SOCKET_BASELINE_LIMITS: Record<
     drainCheckouts: [4, 2, 2],
     drainBegin: [3, 2, 2],
   },
-  // The queued input is claimed and sent before the ACK: one SendInput.
+  // The queued input is claimed and sent before the ACK, including the removal fence.
   "AgentStateChanged working→idle pending input": {
     gateCaps: [4, 4, 1],
-    ack: [67, 64, 7],
-    lane: [62, 60, 7],
-    ackCheckouts: [9, 7, 1],
+    ack: [63, 61, 7],
+    lane: [63, 61, 7],
+    ackCheckouts: [8, 7, 1],
     laneCheckouts: [8, 7, 1],
-    transaction: [58, 57, 7],
+    transaction: [59, 58, 7],
     publication: [0, 0, 0],
     begin: [4, 4, 1],
     drain: [0, 0, 0],
