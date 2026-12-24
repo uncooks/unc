@@ -3717,6 +3717,7 @@ const BUCKET_ORDER = [
   "idle",
   "periodic",
   "teardown",
+  "removalService",
   "total",
 ];
 
@@ -3763,7 +3764,8 @@ function baselineMarkdown(rows: BaselineRow[], sweeps: Record<string, SweepRow[]
     "signal handlers it started are charged to `accepted` and later buckets). `idle` (due-job polls identical to a verified empty-database poll shape) is excluded from",
     "`total` and every other bucket; its cost is the idle sweeps below. `periodic` records claimed runtime-safety heartbeat work separately;",
     "`total` + `idle` + `periodic` partitions every recorded statement and checkout. `teardown` (task-closure",
-    "stop/cleanup/notice work, by phase label) is excluded from every bucket except `total`.",
+    "stop/removal/notice work, by phase label) contributes to `total` but not request or due counts.",
+    "`removalService` is the runtime service subset of `teardown`.",
     "Chat only: `frame−publish` is `frame` without the `post-commit publish` interleave (report-only);",
     "`delivery` is the statements labelled `delivery:*` within `frame` (the pre-read, the",
     "claim-admission transaction and the final fence).",

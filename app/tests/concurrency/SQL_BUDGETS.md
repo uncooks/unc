@@ -8,7 +8,7 @@ The product harness drives due jobs with explicit ticks and settles each job's p
 
 Document-chat `settled` uses transaction-BEGIN ownership at its lower boundary. A transaction whose BEGIN precedes that boundary contributes its post-boundary statements to `settledPriorTail`. Physical frame checkpoints and cumulative/total gates include every statement. The cold settled budget is 29 statements.
 
-On an N100 chat-mean failure, diagnostics print at most 15 lines of normalized SQL-family deltas with new-shape markers and SHA256 identifiers. `runtime-load-chat-families.json` provides the diagnostic reference decomposition of 1,355 statements across 30 chat operations; concurrent gates derive from `runtime-load-calibration.json`. The fake runtime answers ListWorktrees with a schema-validated empty terminal page, and the workload asserts that maintenance requests it. Inventory classification returns without candidate SQL for an empty page.
+On an N100 chat-mean failure, diagnostics print at most 15 lines of normalized SQL-family deltas with new-shape markers and SHA256 identifiers. `runtime-load-chat-families.json` provides the diagnostic reference decomposition of 1,355 statements across 30 chat operations; concurrent gates derive from `runtime-load-calibration.json`. The inventory responder sends a schema-validated empty terminal page; the workload verifies its maintenance request. An empty inventory page needs no candidate SQL.
 
 ## Current exit, first-start and acceptance measurements
 
@@ -26,15 +26,33 @@ An exact `AgentExited` receipt scans for dispatched stop effects under the journ
 
 First start extends its effect lease before sending `SpawnAgent`. The warm scaling sample costs 323/23/66 with either assignment claimant and with 0 or 100 unrelated owners. These totals count all SQL; the regression ceilings charge verified lock-control and admission statements separately.
 
-| Acceptance fixture, closed total                       | Cold         | Warm         |
-| ------------------------------------------------------ | ------------ | ------------ |
-| Terminal three sets, coordinator ACK first             | —            | 1154/97/318  |
-| Terminal three sets, coordinator exit first            | —            | 1160/97/318  |
-| Validator Accept, either validator recycle order       | 871/74/244   | 864/73/242   |
-| Validator Accept+Merge, either validator recycle order | 1337/110/336 | 1330/109/334 |
-| Goalie Accept with stop confirmation                   | 678/53/146   | 678/53/146   |
+### Durable removal in closed product flows
 
-These closed totals include the coordinator's exact exit scan. Accept+Merge also checks and extends the effect lease before the status probe and extends it before the merge mutation.
+The terminal writer commits one batched removal request for the task's agents. The harness drives the real service wakeup claim, pass and completion, and then drains the resulting publications and due work. The `service:agent-data-removal` label is reported as `removalService`, a subset of `teardown` and `total`. It includes the coordinator's review-dream hold and input dispatch when needed. The periodic inventory sweep is outside this measurement.
+
+| Closed fixture                                      | Cold total S/T/C      | Warm total S/T/C      | Due S/T/C  | Removal service S/T/C |
+| --------------------------------------------------- | --------------------- | --------------------- | ---------- | --------------------- |
+| Accept without a round                              | 246/21/52             | 239/20/50             | 51/9/18    | 75/7/22               |
+| Accept with a round, either validator recycle order | 783–791/67/206–207    | 776–784/66/204–205    | 263/30/74  | 288–296/25/101–102    |
+| Accept+Merge, either validator recycle order        | 1251–1259/103/298–299 | 1244–1252/102/296–297 | 472/47/103 | 293–301/25/106–107    |
+| Accept with three validator sets                    | —                     | 1041–1049/86/267–268  | 265/30/76  | 397–405/33/124–125    |
+| Goalie Accept with exit-first freeze                | 716/57/148            | 716/57/148            | 205/20/50  | 71/7/18               |
+| Cancel with one coordinator                         | —                     | 250/24/71             | 82/11/27   | 70/7/17               |
+
+A split in the publication group for concurrent removal acknowledgements accounts for eight statements and one checkout, with no additional transaction. Validator recycling retains its ACK/exit orders and exact receipt identity. The goalie confirms the child's freeze stop before the merge, then confirms the checkout removal after the close. Cancel holds the removal acknowledgement while asserting that the committed request and checkout remain visible and that no database connection is retained.
+
+The confirmation uses the already locked task and agent rows to release input claims. It also wakes waiting inbound replies and handoffs for the coordinator using their task-owner indexes; validator acknowledgements do not write those queues. A service pass that skips periodic inventory reads its sweep deadline once. Replays produce no removal command or new removal work; Cancel replay costs 7/0/7. The approve-plan frame includes a single removal lookup in a separate statement after the target agent lock so it sees a removal committed while the lock acquisition waited.
+
+The goalie's single-removal service pass breaks down as follows. Its independent freeze stop and exit are outside this subtotal.
+
+| Service phase | S/T/C   | Scope                                                                                           |
+| ------------- | ------- | ----------------------------------------------------------------------------------------------- |
+| Claim         | 11/2/2  | Ready wakeup probe and claim; runtime authority and service lease admission                     |
+| Send          | 14/1/7  | Due removal discovery, hold checks, and exact fenced socket write                               |
+| Confirm       | 31/2/2  | Delete exact removal, settle process and inputs, wake waiters and release the runtime slot      |
+| Publish       | 8/1/3   | Marker and card capture in the confirmation transaction, audience fetch and marker finalization |
+| Complete      | 7/1/4   | Empty removal poll, next deadlines, and fenced wakeup completion                                |
+| Total         | 71/7/18 | All recorded service SQL                                                                        |
 
 ## Baseline provenance
 
@@ -58,7 +76,7 @@ All four final warm flows have zero rollbacks and zero lazy publication groups. 
 
 ## Product before / after
 
-Warm successful requests; acceptance admission and accepted are not interchangeable. Full totals include separately measured due/teardown work. Ask/assign command-conflict cases are measured separately and excluded from this successful-row comparison.
+Warm successful requests from the C1b comparison; acceptance admission and accepted are not interchangeable. See the durable removal measurements above for closed flows. Full totals include separately measured due/teardown work. Ask/assign command-conflict cases are measured separately and excluded from this successful-row comparison.
 
 | flow            | C1b settled               | final settled S/T/C | C1b total                     | final total S/T/C | final due S/T/C |
 | --------------- | ------------------------- | ------------------- | ----------------------------- | ----------------- | --------------- |
