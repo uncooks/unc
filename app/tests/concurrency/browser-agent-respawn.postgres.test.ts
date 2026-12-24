@@ -2,12 +2,16 @@ import { browserCommandContext } from "@/server/task-state/browser-command-conte
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { agents, taskEffects, taskStates, tasks } from "@/server/db/schema";
+import { agents, pendingAgentInputs, taskEffects, taskStates, tasks } from "@/server/db/schema";
 import { requestBrowserAgentRespawn } from "@/server/engine/browser-agent-actions";
 import { insertTaskEventRowIfAbsent } from "@/server/engine/events";
+import { reopenConversationalTaskForAgent } from "@/server/engine/review";
 import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
 import { resolveTaskState } from "@/server/task-state/resolve";
-import { scaffoldTask } from "../helpers/fixtures";
+import { runGuardedReopenCommand } from "@/server/task-state/terminal-writers";
+import { ulid } from "ulid";
+import { scaffoldTask, seedCoveringUserChat, updateTaskPolicy } from "../helpers/fixtures";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import {
   barrier,
   createPostgresTestEnv,
@@ -24,6 +28,100 @@ describePostgres("browser agent respawn replay ordering", () => {
 
   afterAll(async () => {
     await env.destroy();
+  });
+
+  it("keeps conversation input queued when a newer failure wins before the reopen lock", async () => {
+    const writer = await env.session("conversation error writer");
+    const reader = await env.session("conversation follow-up reader");
+    const fixture = await scaffoldTask(writer.db, {
+      withWorker: false,
+      coordinatorState: "unknown",
+      taskStatus: "failed",
+      repository: false,
+    });
+    const { taskId, userId } = fixture;
+    const { runtimeId } = await createTestRuntime(writer.db, { accountId: fixture.accountId });
+    await connectTestRuntime(writer.db, runtimeId, { localReady: false });
+    await updateTaskPolicy(writer.db, taskId, { runtimeId, kind: "collab", origin: "channel" });
+    const [agent] = await writer.db
+      .update(agents)
+      .set({ runtimeId })
+      .where(eq(agents.id, fixture.coordinator.id))
+      .returning();
+    const [original] = await writer.db
+      .select()
+      .from(taskStates)
+      .where(eq(taskStates.taskId, taskId));
+    if (!agent || !original?.lastLifecycleEventId) throw new Error("closed owner missing");
+    const terminalEventId = original.lastLifecycleEventId;
+    const message = "Keep this conversation input queued.";
+    const chatId = await seedCoveringUserChat(writer.db, taskId, message);
+    const inputId = ulid();
+    await writer.db.insert(pendingAgentInputs).values({
+      id: inputId,
+      kind: "user_chat",
+      taskId,
+      targetAgentId: agent.id,
+      triggeringEventId: chatId,
+      payload: message,
+    });
+
+    const observed = barrier();
+    const mayReopen = barrier();
+    const followup = reopenConversationalTaskForAgent(reader.db, taskId, agent, {
+      source: "user",
+      userId,
+      beforeTaskLock: async () => {
+        observed.release();
+        await mayReopen.wait;
+      },
+    });
+    try {
+      await Promise.race([
+        observed.wait,
+        followup.then(() => {
+          throw new Error("conversation follow-up did not reach the lock");
+        }),
+      ]);
+      await writer.db.transaction(async (tx) => {
+        const competing = await runGuardedReopenCommand(tx, {
+          taskId,
+          terminalEventId,
+          commandId: ulid(),
+          ingress: "browser",
+          actionOwner: { ownerKind: "task", ownerId: null },
+          proposal: { type: "retry_error", toPhase: "execute" },
+        });
+        const next = await appendAndProjectTaskLifecycle(tx, {
+          taskId,
+          dedupeKey: `later-conversation-failure:${taskId}`,
+          previousLifecycleEventId: competing.eventId,
+          source: "runtime",
+          payload: { type: "TaskFailed", cycle: competing.state.cycle, cause: "agent_exit" },
+        });
+        expect(next.applied).toBe(true);
+      });
+    } finally {
+      mayReopen.release();
+    }
+    await expect(followup).resolves.toEqual({ reopened: false, respawned: false });
+    expect(await resolveTaskState(writer.db, taskId)).toMatchObject({
+      phase: "closed",
+      outcome: "error",
+      cycle: original.cycle + 1,
+    });
+    const [input] = await writer.db
+      .select()
+      .from(pendingAgentInputs)
+      .where(eq(pendingAgentInputs.id, inputId));
+    expect(input).toMatchObject({
+      payload: message,
+      dispatchClaimedAt: null,
+      deliveryAttemptId: null,
+    });
+    expect(
+      await writer.db.select().from(taskEffects).where(eq(taskEffects.taskId, taskId)),
+    ).toEqual([]);
   });
 
   it.each(["historical", "current"] as const)(
