@@ -1,11 +1,14 @@
-import * as executionRepo from "@/server/engine/agent-execution-repo";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import {
   claimGitPushDeadlines,
   runClaimedGitPushDeadline,
   settleGitPush,
 } from "@/server/engine/git-push-requests";
-import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import {
+  createRepositoryDeletion,
+  repositoryDeletionOwner,
+} from "@/server/engine/repository-deletion";
+import { createRemoteDeletion } from "@/server/engine/remote-deletion";
 import {
   applyTaskRefAttachmentsInTransaction,
   discoverTaskRefAttachmentsInTransaction,
@@ -81,6 +84,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ulid } from "ulid";
 import {
   tasks,
+  agentDataRemovals,
   agents,
   taskStates,
   projects,
@@ -852,20 +856,19 @@ describePostgres("task-owned retention concurrency", () => {
     return id;
   }
 
-  it.each([true, false])(
-    "drives only the surviving linked execution before deleting its repository (closed=%s)",
-    async (closed) => {
-      const target = await seedArchivedRetentionTask(seed.db);
-      const { userId, accountId } = target;
-      const host = await scaffoldTask(seed.db, {
-        accountId,
-        userId,
-        withWorker: true,
-        ...(closed ? { taskStatus: "completed" as const } : {}),
-      });
-      const { runtimeId } = await createTestRuntime(seed.db, { accountId });
-      const id = host.coordinator.id;
-      await seed.db
+  async function linkedExecutionFixture(closed: boolean) {
+    const target = await seedArchivedRetentionTask(seed.db);
+    const { userId, accountId } = target;
+    const host = await scaffoldTask(seed.db, {
+      accountId,
+      userId,
+      withWorker: true,
+      ...(closed ? { taskStatus: "completed" as const } : {}),
+    });
+    const { runtimeId } = await createTestRuntime(seed.db, { accountId });
+    const id = host.coordinator.id;
+    const writeLink = (session: PostgresSession) =>
+      session.db
         .update(agents)
         .set({
           runtimeId,
@@ -883,62 +886,123 @@ describePostgres("task-owned retention concurrency", () => {
           worktreePath: "/linked",
         })
         .where(eq(agents.id, id));
-      const other = () =>
-        seed.db
-          .select()
-          .from(agents)
-          .where(eq(agents.id, must(host.worker, "worker").id));
+    const other = () =>
+      seed.db
+        .select()
+        .from(agents)
+        .where(eq(agents.id, must(host.worker, "worker").id));
+    const input = {
+      target: { kind: "project" as const, accountId, projectId: target.projectId },
+      actorUserId: userId,
+      forceAbandonSlackCanvases: false,
+      forceAbandonSlackTokens: false,
+    };
+    return { target, host, id, runtimeId, writeLink, other, input };
+  }
+
+  it.each([true, false])(
+    "deletes the repository with only the offline linked execution marked (closed=%s)",
+    async (closed) => {
+      const { target, host, id, runtimeId, writeLink, other, input } =
+        await linkedExecutionFixture(closed);
+      await writeLink(seed);
       const before = await other();
-      const remove = () =>
-        createRepositoryDeletion(seed.db).remove({
-          target: { kind: "project", accountId, projectId: target.projectId },
-          actorUserId: userId,
-          forceAbandonSlackCanvases: false,
-          forceAbandonSlackTokens: false,
-        });
-      const stops = () =>
-        seed.db
-          .select()
-          .from(taskEffects)
-          .where(
-            and(eq(taskEffects.taskId, host.taskId), eq(taskEffects.effectKind, "runtime_stop")),
-          );
-      const ensure = executionRepo.ensureExecutionInvalidationTeardown;
-      using stale = vi
-        .spyOn(executionRepo, "ensureExecutionInvalidationTeardown")
-        .mockImplementationOnce(async (...args) => {
-          await seed.query("update hard_deletion_requests set claim_until=to_timestamp(1)");
-          return ensure(...args);
-        });
-      expect(await remove()).toMatchObject({ status: "deleting" });
-      expect(stale).toHaveBeenCalledOnce();
-      expect(await stops()).toHaveLength(0);
+      const deletion = createRepositoryDeletion(seed.db);
+      const removal = () =>
+        seed.db.select().from(agentDataRemovals).where(eq(agentDataRemovals.agentId, id));
+
+      const holder = await env.session("linked execution owner");
+      await holder.query("BEGIN");
+      try {
+        await holder.query("select id from agents where id=$1 for update", [id]);
+        expect(await deletion.remove(input)).toEqual({ status: "deleting" });
+        expect(await removal()).toEqual([]);
+      } finally {
+        await holder.query("ROLLBACK");
+      }
+      const makeDue = () =>
+        seed.query(
+          "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1) where id=$1",
+          [target.projectId],
+        );
+      await makeDue();
+      const stale = must(
+        (await deletion.job.claim(seed.db, { target: input.target, limit: 1 }))[0],
+        "deletion claim",
+      );
+      await seed.query(
+        "update hard_deletion_requests set claim_until=to_timestamp(1) where id=$1",
+        [target.projectId],
+      );
+      await deletion.job.run(stale);
+      expect(await removal()).toEqual([]);
       expect(await seed.db.select().from(agents).where(eq(agents.id, id))).toMatchObject([
-        { executionGeneration: 3 },
+        { executionGeneration: 3, errorType: null },
       ]);
-      await seed.query(
-        "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
-      );
-      expect(await remove()).toMatchObject({ status: "deleting" });
-      const [stop] = await stops();
-      expect(stop).toMatchObject({
-        agentId: String(id),
-        executionGeneration: 3,
-        payload: { executionInvalidationCleanup: { worktreePath: "/linked" } },
-      });
-      await seed.db
-        .update(taskEffects)
-        .set({ state: "succeeded" })
-        .where(eq(taskEffects.id, must(stop, "stop").id));
-      await seed.query(
-        "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
-      );
-      expect(await remove()).toEqual({ status: "deleted" });
-      expect(await stops()).toHaveLength(1);
+      expect(await seed.db.$count(projects, eq(projects.id, target.projectId))).toBe(1);
+
+      await makeDue();
+      expect(await deletion.remove(input)).toEqual({ status: "deleted" });
+      expect(await seed.db.$count(projects, eq(projects.id, target.projectId))).toBe(0);
+      expect(await removal()).toMatchObject([
+        { agentId: id, runtimeId, scope: "agent", attemptedAt: null },
+      ]);
+      expect(await seed.db.select().from(agents).where(eq(agents.id, id))).toMatchObject([
+        { executionGeneration: 4, errorType: "execution_repo_invalidated" },
+      ]);
+      expect(
+        await seed.db.$count(
+          taskEffects,
+          and(
+            eq(taskEffects.taskId, host.taskId),
+            eq(taskEffects.agentId, String(id)),
+            eq(taskEffects.effectKind, "runtime_stop"),
+          ),
+        ),
+      ).toBe(0);
       expect(await other()).toEqual(before);
       expect(await seed.db.$count(tasks, eq(tasks.id, host.taskId))).toBe(1);
     },
   );
+
+  it("rechecks for a linked execution that arrives after the deletion claim", async () => {
+    const { target, id, runtimeId, writeLink, input } = await linkedExecutionFixture(false);
+    const writer = await env.session("late linked execution");
+    const owner = repositoryDeletionOwner(seed.db);
+    let linked = false;
+    const deletion = createRemoteDeletion(seed.db, {
+      ...owner,
+      async reconcile(claim, work) {
+        if (!linked) {
+          expect(await env.readCommitted("select * from agent_data_removals")).toEqual([]);
+          await writeLink(writer);
+          linked = true;
+        }
+        return owner.reconcile(claim, work);
+      },
+    });
+
+    expect(await deletion.remove(input)).toEqual({ status: "deleting" });
+    expect(linked).toBe(true);
+    expect(
+      await env.readCommitted("select id from projects where id=$1", [target.projectId]),
+    ).toHaveLength(1);
+    expect(await env.readCommitted("select * from agent_data_removals")).toEqual([]);
+
+    await seed.query(
+      "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1) where id=$1",
+      [target.projectId],
+    );
+    expect(await deletion.remove(input)).toEqual({ status: "deleted" });
+    expect(
+      await env.readCommitted("select id from projects where id=$1", [target.projectId]),
+    ).toEqual([]);
+    expect(
+      await env.readCommitted(
+        "select agent_id,runtime_id,scope,attempted_at from agent_data_removals",
+      ),
+    ).toEqual([{ agent_id: id, runtime_id: runtimeId, scope: "agent", attempted_at: null }]);
+  });
 
   async function latePush(s: ScaffoldResult, mode = "SSH") {
     await seed.query(

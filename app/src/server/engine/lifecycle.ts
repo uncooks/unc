@@ -2442,8 +2442,8 @@ export async function assertForkConfigAvailable(
  * A durable fork claim under the `fork_agent` fence. Admitted claims can
  * dispatch once that fence commits; waiting claims belong to the admission job.
  * `attemptId` is persisted on the row as
- * `forkCleanupAttemptId` with the claim, so a crash before the capture settles
- * leaves a marker ActiveAgents reconciliation finalizes as a failed fork.
+ * `forkCleanupAttemptId` with the claim. ActiveAgents finishes exact captured
+ * forks and records unresolved dispatching or failed attempts as failed forks.
  */
 export interface ForkAgentSpawnClaim {
   waitingForSlot: boolean;
@@ -3099,13 +3099,7 @@ export async function settleForkAgentSpawn(
   }
 
   if (outcome.kind === "captured") {
-    const [launched] = await db
-      .select({ turnIncarnationId: agents.turnIncarnationId })
-      .from(agents)
-      .where(eq(agents.id, fork.id))
-      .limit(1);
-    const incarnation = launched?.turnIncarnationId ?? null;
-    const { changed: cleared, value: deferredSettlement } = await commitOptionalTaskCardMutation(
+    const { value: settlement } = await commitOptionalTaskCardMutation(
       db,
       {
         taskId: fork.taskId,
@@ -3113,29 +3107,42 @@ export async function settleForkAgentSpawn(
         signals: [{ tag: "agentChanged" }],
       },
       async (tx) => {
-        const held = await forkSettlementDeferred(tx, inFlight.claim);
-        if (held) return { changed: false, value: held };
-        const rows = await tx
-          .update(agents)
-          .set({ forkCleanupAttemptId: null })
+        const [owner] = await tx
+          .select({ marker: agents.forkCleanupAttemptId })
+          .from(agents)
           .where(
             and(
               eq(agents.id, fork.id),
+              eq(agents.taskId, task.id),
+              eq(agents.runtimeId, rt.id),
               eq(agents.executionGeneration, fork.executionGeneration),
-              eq(agents.forkCleanupAttemptId, attemptId),
+              eq(agents.turnIncarnationId, inFlight.claim.spawnIncarnationId),
               isNull(agents.intentionalStopAt),
-              incarnation === null
-                ? isNull(agents.turnIncarnationId)
-                : eq(agents.turnIncarnationId, incarnation),
             ),
           )
-          .returning({ id: agents.id });
-        return { changed: rows.length > 0, value: undefined };
+          .for("update");
+        const held = await forkSettlementDeferred(tx, inFlight.claim);
+        if (held) return { changed: false, value: held };
+        if (!owner || (owner.marker !== null && owner.marker !== attemptId))
+          return { changed: false, value: "obsolete" as const };
+        const [captured] = await tx
+          .select({ id: forkSpawnAttempts.attemptId })
+          .from(forkSpawnAttempts)
+          .where(
+            and(
+              eq(forkSpawnAttempts.attemptId, attemptId),
+              eq(forkSpawnAttempts.state, "captured"),
+            ),
+          )
+          .for("update");
+        if (!captured) return { changed: false, value: "obsolete" as const };
+        if (owner.marker === null) return { changed: false, value: "spawned" as const };
+        await tx.update(agents).set({ forkCleanupAttemptId: null }).where(eq(agents.id, fork.id));
+        return { changed: true, value: "spawned" as const };
       },
     );
-    if (deferredSettlement === "cancelled" || deferredSettlement === "paused")
-      return deferredSettlement;
-    if (!cleared) {
+    if (settlement === "cancelled" || settlement === "paused") return settlement;
+    if (settlement === "obsolete") {
       const [currentAttempt] = await db
         .select({ state: forkSpawnAttempts.state })
         .from(forkSpawnAttempts)

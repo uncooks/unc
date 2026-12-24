@@ -930,13 +930,44 @@ export async function reconcileActiveAgents(
           ...(obsoleteReason ? { obsoleteReason } : {}),
         });
       };
+      const reconcileCapturedFork = async (agent: AgentRow) => {
+        if (agent.forkCleanupAttemptId === null || agent.turnIncarnationId === null)
+          return { agent, failedAttemptId: null };
+        const [attempt] = await tx
+          .select({ id: forkSpawnAttempts.attemptId, state: forkSpawnAttempts.state })
+          .from(forkSpawnAttempts)
+          .where(
+            and(
+              eq(forkSpawnAttempts.attemptId, agent.forkCleanupAttemptId),
+              eq(forkSpawnAttempts.taskId, agent.taskId),
+              eq(forkSpawnAttempts.agentId, agent.id),
+              eq(forkSpawnAttempts.runtimeId, runtimeId),
+              eq(forkSpawnAttempts.generation, agent.executionGeneration),
+              eq(forkSpawnAttempts.incarnation, agent.turnIncarnationId),
+            ),
+          )
+          .for("update");
+        if (attempt?.state !== "captured") {
+          return {
+            agent,
+            failedAttemptId:
+              attempt?.state === "dispatching" || attempt?.state === "failed" ? attempt.id : null,
+          };
+        }
+        // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Snapshot holds the exact task, agent and captured attempt; the declaration joins this commit.
+        await tx.update(agents).set({ forkCleanupAttemptId: null }).where(eq(agents.id, agent.id));
+        const captured = { ...agent, forkCleanupAttemptId: null };
+        dbAgentById.set(agent.id, captured);
+        await declareTaskEntitySources(tx, agent.taskId, ["agents"]);
+        return { agent: captured, failedAttemptId: null };
+      };
       const reconcileFailedFork = async (
         agent: AgentRow,
+        attemptId: string,
         observed: TaskGroup["reconciliations"][number]["observed"],
       ) => {
-        if (agent.forkCleanupAttemptId === null) return;
-        // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Snapshot holds the task and exact agent, and declares the attempt with the reconciliation.
-        const [attempt] = await tx
+        // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Snapshot holds the exact task, agent and attempt, and declares the failure with the reconciliation.
+        await tx
           .update(forkSpawnAttempts)
           .set({
             state: "failed",
@@ -945,24 +976,7 @@ export async function reconcileActiveAgents(
             claimToken: null,
             claimUntil: null,
           })
-          .where(
-            and(
-              eq(forkSpawnAttempts.attemptId, agent.forkCleanupAttemptId),
-              eq(forkSpawnAttempts.taskId, agent.taskId),
-              eq(forkSpawnAttempts.agentId, agent.id),
-              eq(forkSpawnAttempts.runtimeId, runtimeId),
-              eq(forkSpawnAttempts.generation, agent.executionGeneration),
-              agent.turnIncarnationId === null
-                ? sql`false`
-                : eq(forkSpawnAttempts.incarnation, agent.turnIncarnationId),
-              inArray(forkSpawnAttempts.state, ["dispatching", "failed"]),
-            ),
-          )
-          .returning({ id: forkSpawnAttempts.attemptId });
-        if (!attempt) {
-          reconcile(agent, observed, undefined, "fork_setup_in_progress");
-          return;
-        }
+          .where(eq(forkSpawnAttempts.attemptId, attemptId));
         const now = canonicalOwnerMutationDate(observed.at);
         reconcile(agent, observed, {
           ownerKind: "agent",
@@ -1052,7 +1066,7 @@ export async function reconcileActiveAgents(
         if (id === undefined) continue;
         const snapshotGeneration = snap.executionGeneration ?? 0;
         const snapshotIncarnation = snap.spawnIncarnationId ?? null;
-        const cur = dbAgentById.get(id);
+        let cur = dbAgentById.get(id);
         if (!cur || cur.runtimeId !== runtimeId) {
           removals.push({ runtimeId, agentId: id, scope: cur ? "checkout" : "agent" });
           stopAfterCommit(
@@ -1184,6 +1198,8 @@ export async function reconcileActiveAgents(
           reconcile(cur, reported, undefined, "snapshot_turn_epoch_obsolete");
           continue;
         }
+        const captured = await reconcileCapturedFork(cur);
+        cur = captured.agent;
         const pauseStop = snapshotPauseStop;
         if (pauseStop || pausedByAgentId.get(id) !== false) {
           const observedState = mapWireStateToDbAgentState(snap.state);
@@ -1216,7 +1232,8 @@ export async function reconcileActiveAgents(
           continue;
         }
         if (cur.forkCleanupAttemptId) {
-          await reconcileFailedFork(cur, reported);
+          if (captured.failedAttemptId !== null)
+            await reconcileFailedFork(cur, captured.failedAttemptId, reported);
           mismatchedSnapshotIds.add(id);
           continue;
         }
@@ -1550,8 +1567,10 @@ export async function reconcileActiveAgents(
           });
       }
 
-      for (const agent of promptSuperseded ? [] : dbAgents) {
-        if (mismatchedSnapshotIds.has(agent.id) || snapshotSet.has(agent.id)) continue;
+      for (const candidate of promptSuperseded ? [] : dbAgents) {
+        if (mismatchedSnapshotIds.has(candidate.id) || snapshotSet.has(candidate.id)) continue;
+        const captured = await reconcileCapturedFork(candidate);
+        const agent = captured.agent;
         const pauseStop =
           agent.turnIncarnationId === null
             ? undefined
@@ -1651,7 +1670,8 @@ export async function reconcileActiveAgents(
           continue;
         }
         if (agent.forkCleanupAttemptId) {
-          await reconcileFailedFork(agent, {
+          if (captured.failedAttemptId === null) continue;
+          await reconcileFailedFork(agent, captured.failedAttemptId, {
             executionGeneration: agent.executionGeneration,
             spawnIncarnationId: agent.turnIncarnationId,
             state: "unknown",
