@@ -359,7 +359,10 @@ import {
   getProjectForUser,
   isRuntimeActorEligible,
 } from "@/server/trpc/access";
-import { dispatchTaskEffectsAndWait } from "@/server/trpc/e2e-task-effects";
+import {
+  dispatchTaskEffectsAndWait,
+  settleTaskAgentDataRemovalsAndWait,
+} from "@/server/trpc/e2e-task-effects";
 import { protectedProcedure, requireActiveOrganizationId, router } from "@/server/trpc/init";
 import { directoryRouter } from "@/server/trpc/routers/directory";
 import { documentRouter } from "@/server/trpc/routers/document";
@@ -2628,6 +2631,22 @@ export const e2eRouter = router({
         observe: input.observe,
         timeoutMs: input.timeoutMs,
       });
+    }),
+
+  settleTaskAgentDataRemovals: protectedProcedure
+    .input(
+      z.strictObject({
+        projectId: z.string().min(1),
+        taskId: z.string().min(1),
+        observe: z.boolean().optional(),
+        timeoutMs: z.number().int().positive().max(300_000).optional(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      assertBehavioralE2eGate();
+      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      await assertTaskInProject(ctx.db, input.projectId, input.taskId);
+      return settleTaskAgentDataRemovalsAndWait(ctx.db, input);
     }),
 
   /** Run a task-scoped pass at genuine runtime idle and report its recorded reminder evidence. */

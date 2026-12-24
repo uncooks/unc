@@ -4,10 +4,13 @@ import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
 import { gitTransportTokenBinding } from "@/lib/sealed-secret";
 import { getAuth } from "@/server/auth/auth";
 import {
+  agentDataRemovals,
   agents,
   events,
   projectWebhookRegistrations,
   projects,
+  runtimes,
+  schedulerServiceWakeups,
   schedulerWakeups,
   taskEffects,
   tasks,
@@ -24,7 +27,9 @@ import * as runtimeCommands from "@/server/runtime/commands";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import * as runtimeConnection from "@/server/runtime/connection";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
+import { runRuntimeServicePass } from "@/server/scheduler/runtime-service-pass";
 import { readSchedulerRetryResumeCandidates, runRuntimeRetryPass } from "@/server/scheduler/tick";
+import { claimDueWakeups } from "@/server/scheduler/wakeups";
 import { startSchedulerWorker } from "@/server/scheduler/worker";
 import { claimEffects } from "@/server/task-state/effects/claim";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
@@ -33,7 +38,10 @@ import { rearmEffect } from "@/server/task-state/effects/rearm";
 import { EFFECT_HANDLERS } from "@/server/task-state/effects/routing";
 import { applyDormancyPark } from "@/server/task-state/seams/dormancy";
 import { createTRPCContext } from "@/server/trpc/context";
-import { dispatchTaskEffectsAndWait } from "@/server/trpc/e2e-task-effects";
+import {
+  dispatchTaskEffectsAndWait,
+  settleTaskAgentDataRemovalsAndWait,
+} from "@/server/trpc/e2e-task-effects";
 import type { AppRouter } from "@/server/trpc/router";
 import { appRouter } from "@/server/trpc/router";
 import type { inferRouterInputs } from "@trpc/server";
@@ -1177,6 +1185,102 @@ describe("e2e behavioral scenario fixtures", () => {
       vi.stubEnv("E2E_DB", "pglite");
       setResultPublishHoldForE2e(task.id, false);
     }
+  });
+
+  it.each([true, false])("waits for the leased agent data removal (done: %s)", async (done) => {
+    const f = await seedIdleDreamTask(db, { accountId, userId }, 0);
+    const createdAt = new Date();
+    const removal = { agentId: f.coordinator.id, runtimeId: f.runtimeId, scope: "agent" as const };
+    const futureAt = new Date(createdAt.getTime() + 60_000);
+    if (!f.worker) throw new Error("worker missing");
+    const future = { ...removal, agentId: f.worker.id };
+    await db
+      .insert(agentDataRemovals)
+      .values([
+        { ...removal, createdAt, retryAt: createdAt },
+        ...(done ? [] : [{ ...future, createdAt, retryAt: futureAt }]),
+      ]);
+    await db
+      .update(runtimes)
+      .set({ worktreeSweepDueAt: futureAt })
+      .where(eq(runtimes.id, f.runtimeId));
+    const attempts: number[] = [];
+    runtimeCommand.mockImplementation(async (...args) => {
+      const ack = await acceptRuntimeCommand(...args);
+      if (args[1].type !== "RemoveAgent") return ack;
+      attempts.push(args[1].agentId);
+      return { ...ack, result: done ? { done } : { done, error: "workspace is busy" } };
+    });
+    const localSessions = [
+      { runtimeId: f.runtimeId, connectionId: `test:${f.runtimeId}`, activeConnectionSeq: 1 },
+    ];
+    let time = 0;
+    const wait = vi.fn(async (ms: number) => {
+      time += ms;
+      const [lease] = await claimDueWakeups(db, { lane: "service", localSessions, limit: 1 });
+      if (!lease) throw new Error("missing service wakeup");
+      await runRuntimeServicePass(lease, { db });
+    });
+    const result = await settleTaskAgentDataRemovalsAndWait(
+      db,
+      { taskId: f.taskId, timeoutMs: 50 },
+      { now: () => time, wait },
+    );
+    expect(wait).toHaveBeenCalledExactlyOnceWith(50);
+    expect(attempts).toEqual([removal.agentId]);
+    if (done) {
+      expect(result.remaining).toEqual([]);
+      await expect(
+        caller.e2e.settleTaskAgentDataRemovals({ projectId: f.projectId, taskId: f.taskId }),
+      ).resolves.toEqual({ remaining: [] });
+    } else {
+      const [failed, untouched] = result.remaining;
+      expect(result.remaining).toHaveLength(2);
+      expect(failed).toMatchObject({ ...removal, createdAt, lastError: "workspace is busy" });
+      expect(failed?.attemptedAt).toBeInstanceOf(Date);
+      expect(failed?.retryAt.getTime()).toBeGreaterThan(futureAt.getTime());
+      expect(untouched).toEqual({
+        ...future,
+        createdAt,
+        retryAt: futureAt,
+        attemptedAt: null,
+        lastError: null,
+      });
+    }
+  });
+
+  it("observes only the requested task's agent data removals without waking the service lane", async () => {
+    const f = await seedIdleDreamTask(db, { accountId, userId }, 0);
+    const other = await seedIdleDreamTask(db, { accountId, userId }, 0);
+    const at = new Date();
+    const due = { createdAt: at, retryAt: at, attemptedAt: null, lastError: null };
+    const removal = {
+      ...due,
+      agentId: f.coordinator.id,
+      runtimeId: f.runtimeId,
+      scope: "checkout" as const,
+    };
+    const wrongRuntime = { ...removal, runtimeId: other.runtimeId };
+    await db
+      .insert(agentDataRemovals)
+      .values([removal, wrongRuntime, { ...removal, agentId: other.coordinator.id }]);
+    const readWakeups = () =>
+      db
+        .select()
+        .from(schedulerServiceWakeups)
+        .where(eq(schedulerServiceWakeups.runtimeId, f.runtimeId));
+    const before = await readWakeups();
+    const owner = { projectId: f.projectId, taskId: f.taskId };
+    const observed = await caller.e2e.settleTaskAgentDataRemovals({ ...owner, observe: true });
+    expect(observed.remaining).toHaveLength(2);
+    expect(observed.remaining).toEqual(expect.arrayContaining([removal, wrongRuntime]));
+    await expect(
+      caller.e2e.settleTaskAgentDataRemovals({ ...owner, taskId: other.taskId }),
+    ).rejects.toMatchObject({ code: "NOT_FOUND", message: "Task not found" });
+    await expect(foreignCaller.e2e.settleTaskAgentDataRemovals(owner)).rejects.toMatchObject({
+      code: "NOT_FOUND",
+    });
+    expect(await readWakeups()).toEqual(before);
   });
 
   it("waits for a rearmed publication retry gate before dispatch and settlement", async () => {
