@@ -5,7 +5,7 @@ use crate::ws_client::{
 };
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 fn test_engine(root: &std::path::Path) -> RuntimeEngine {
@@ -79,6 +79,128 @@ impl RuntimeEngine {
 }
 
 impl Fixture {
+    async fn prepare_installed_review(&self) {
+        let binding = repo::RepoBinding::local(Path::new(&self.url)).unwrap();
+        let roots = self.engine.cleanup_roots.clone().unwrap();
+        let layout = roots.repo_store.provisional(&binding).unwrap();
+        let (resolved, workspace) = git_blocking_phase({
+            let binding = binding.clone();
+            let roots = roots.clone();
+            let relative = layout.worktree_relative(&self.id.0).unwrap();
+            let path = self.path.clone();
+            let first = self.first.clone();
+            move || {
+                let transport = repo::RepoTransport::from_binding(&binding, "", None, None, None)?;
+                let resolved = roots.repo_store.initialize(&layout, &binding, |stage| {
+                    transport.clone_into(stage, crate::git_transport::SPAWN_NETWORK_RETRY, None)
+                })?;
+                fs::create_dir_all(path.parent().unwrap())?;
+                worktree::add_detached_to_absent_path(
+                    &resolved.bare().descriptor_path(),
+                    &path,
+                    &first,
+                )?;
+                Ok((resolved, roots.worktrees.child(&relative, false)?))
+            }
+        })
+        .await
+        .unwrap();
+        let incarnation = Some(Uuid::from_u128(1));
+        self.store
+            .register_agent_task(&self.id.0, "1")
+            .await
+            .unwrap();
+        self.engine
+            .begin_session_attempt(&self.id, "1", Some(1), incarnation)
+            .await
+            .unwrap();
+        self.engine
+            .record_session_cwd(
+                &self.id,
+                "1",
+                Some(1),
+                incarnation,
+                Some(session_paths::session_repo(&binding)),
+                &self.path,
+            )
+            .await
+            .unwrap();
+        let execution = self
+            .store
+            .session_execution(self.id.0.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        self.store
+            .record_review(
+                review::proof(&roots, execution, resolved.marker(), &workspace, true).unwrap(),
+            )
+            .await
+            .unwrap();
+        let rollout = rollout(&self.engine);
+        self.engine
+            .session_lists()
+            .unwrap()
+            .started(
+                &self.id,
+                agent_sessions::Provider::Codex,
+                "sess-1",
+                Some(&self.path),
+                true,
+                None,
+            )
+            .unwrap();
+        let key = CleanupExecutionKey {
+            agent_id: self.id.clone(),
+            execution_generation: Some(1),
+            spawn_incarnation_id: incarnation,
+        };
+        let exit = Signal::AgentExited {
+            agent_id: self.id.clone(),
+            execution_generation: Some(1),
+            spawn_incarnation_id: incarnation,
+            exit_code: Some(0),
+            signal: None,
+            exit_reason: crate::types::ExitReason::Stopped,
+        };
+        let lease = self.engine.claim_agent_operation(&self.id).await;
+        let mut record = self
+            .engine
+            .exited_agent_record_from_input(
+                &key,
+                &exit,
+                RetirementInput {
+                    checkout: None,
+                    git_worktree: true,
+                    roots: Some(roots),
+                    worktree_relative: Some(
+                        resolved.layout().worktree_relative(&self.id.0).unwrap(),
+                    ),
+                    bare_relative: Some(resolved.layout().bare_relative()),
+                    session: agent_supervisor::SessionExportFacts {
+                        session_id: Some("sess-1".into()),
+                        codex_rollout_path: Some(rollout),
+                        ..Default::default()
+                    },
+                },
+                lease.agent_proof(&self.id),
+            )
+            .await
+            .unwrap();
+        record.installed_checkout = true;
+        let prepared = self
+            .store
+            .prepare_exited_agent(record, exit.clone())
+            .await
+            .unwrap();
+        let published = self.store.publish_exited_agent(&prepared).await.unwrap();
+        self.engine
+            .record_published_exit(&self.store, key, published)
+            .await;
+        drop(lease);
+        self.wait_for_ack(1, exit, false).await;
+    }
+
     fn checkout_removal(&self) -> Command {
         Command::RemoveCheckout {
             agent_id: self.id.clone(),
@@ -279,10 +401,7 @@ impl Fixture {
             ) => {
                 assert_eq!(path, &self.path);
                 if kind == Ordinary {
-                    if matches!(
-                        self.id.0.as_str(),
-                        "ack-failed" | "delayed-discard" | "ack-candidate"
-                    ) {
+                    if self.id.0 == "delayed-discard" {
                         self.engine.agents.read().await[&self.id]
                             .live_facts
                             .set_session("sess-1", Some(&rollout(&self.engine)));
@@ -668,7 +787,12 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
                 r.refuse_replacement_then_retry(2, &r.first).await;
                 return;
             }
-            r.attempt(1, &r.first, Ordinary).await;
+            let transcript = matches!(name, "ack-failed" | "ack-candidate");
+            if transcript {
+                r.prepare_installed_review().await;
+            } else {
+                r.attempt(1, &r.first, Ordinary).await;
+            }
             let proof = r.proof().await;
             assert!(proof.installed);
             fs::write(r.path.join("notes"), "keep").unwrap();
@@ -688,7 +812,6 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
                 let hold = ack_gate.lock().await;
                 let outcome = Box::pin(r.run_until_terminal(2, &r.second, kind)).await;
                 engine.review_command(r.stop(2)).await.unwrap();
-                let transcript = matches!(name, "ack-failed" | "ack-candidate");
                 if transcript {
                     Box::pin(r.assert_export(&engine)).await;
                 }
