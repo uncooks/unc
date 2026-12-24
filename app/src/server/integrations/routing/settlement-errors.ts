@@ -9,6 +9,12 @@ export class RoutingDeferred extends Error {
     super(`deferred:${reason}`);
   }
 }
+/** A deferred close with an exact coordinator removal dependency. */
+export class RoutingRemovalDeferred extends RoutingDeferred {
+  constructor(readonly taskId: string) {
+    super("blocked_pending_disposition");
+  }
+}
 export class RoutingRefusal extends Error {
   constructor(
     readonly reason: string,

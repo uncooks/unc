@@ -1,15 +1,17 @@
+import { agentDataResetValues, FOLLOWUP_REMOVAL_WAIT_CODE } from "./agent-data-removal-state";
 import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import {
   agentDataRemovals,
   agents,
   forkSpawnAttempts,
+  integrationInboxDeliveries,
   runtimes,
   taskEffects,
+  taskHandoffs,
   tasks,
   taskStates,
 } from "@/server/db/schema";
-import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { runningTimeFor, stoppedAtFor } from "@/server/db/lifecycle";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { dbNow } from "@/server/db/sql-clock";
@@ -46,32 +48,6 @@ import { productionTaskEntityMutationBoundary, publishCommittedTaskMutation } fr
 type Removal = typeof agentDataRemovals.$inferSelect;
 type Agent = typeof agents.$inferSelect;
 type State = typeof taskStates.$inferSelect;
-
-export function agentDataResetValues(
-  scope: Removal["scope"],
-  executionRepo: Agent["executionRepo"],
-) {
-  const repository =
-    executionRepo?.kind === "git" && executionRepo.legacyPark
-      ? (({ legacyPark: _legacyPark, ...rest }) => rest)(executionRepo)
-      : undefined;
-  return {
-    pid: null,
-    worktreePath: "",
-    devServerId: null,
-    devServerUrl: null,
-    playwrightSessions: null,
-    ...clearResourceUsageOnProcessChange({ pid: null }),
-    ...(repository && { executionRepo: repository }),
-    ...(scope === "agent" && {
-      sessionId: null,
-      sessionProvisional: false,
-      sessionStartedAt: null,
-      promptSnapshot: null,
-      promptSnapshotFingerprint: null,
-    }),
-  };
-}
 
 type EndedOwner = Pick<
   Agent,
@@ -214,6 +190,38 @@ async function wakeAgentDataRemovalWaiters(
       )
       .returning({ id: taskEffects.id });
     if (repairs.length) wakeDueWorkJobs(["socket-free-effects"]);
+    const inboxWaiters = await tx
+      .update(integrationInboxDeliveries)
+      .set({ dueAt: sql`least(${integrationInboxDeliveries.dueAt}, ${dbNow()})` })
+      .where(
+        and(
+          eq(integrationInboxDeliveries.failureOwnerTaskId, owner.taskId),
+          inArray(integrationInboxDeliveries.status, ["pending", "held"]),
+          isNull(integrationInboxDeliveries.retryGaveUpAt),
+          or(
+            isNotNull(integrationInboxDeliveries.dueAt),
+            isNotNull(integrationInboxDeliveries.claimToken),
+          ),
+          sql`${integrationInboxDeliveries.routingTrace}->-1->>'reason' = ${FOLLOWUP_REMOVAL_WAIT_CODE}`,
+        ),
+      )
+      .returning({ id: integrationInboxDeliveries.id });
+    if (inboxWaiters.length)
+      wakeDueWorkJobs(["integration-inbox-delivery", "staged-forge-inbox-delivery"]);
+    const handoffWaiters = await tx
+      .update(taskHandoffs)
+      .set({
+        coordinatorNextAttemptAt: sql`least(${taskHandoffs.coordinatorNextAttemptAt}, ${dbNow()})`,
+      })
+      .where(
+        and(
+          eq(taskHandoffs.sourceTaskId, owner.taskId),
+          eq(taskHandoffs.returnState, "admitted"),
+          eq(taskHandoffs.coordinatorLastError, FOLLOWUP_REMOVAL_WAIT_CODE),
+        ),
+      )
+      .returning({ id: taskHandoffs.id });
+    if (handoffWaiters.length) wakeDueWorkJobs(["task-handoff-return"]);
   }
   await requestDispatch(tx, runtimeId);
   await armTaskDueWork(tx, owner.taskId);

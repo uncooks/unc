@@ -1,3 +1,4 @@
+import { RoutingRemovalDeferred } from "./settlement-errors";
 import { routingSourceChannelIds } from "./source-channel";
 import { publishIntegrationTaskTitles } from "./task-title";
 import { createReopenDocumentRefs } from "./reopen-document-refs";
@@ -155,9 +156,12 @@ export async function reopenRoutingOwner(
   try {
     if (hasConversationRetention(profile.task)) {
       const result = await reopenConversationalTaskForAgent(db, profile.task.id, agent, opts);
+      if (result.removalWait) throw new RoutingRemovalDeferred(profile.task.id);
       blocked = !result.reopened && !result.respawned;
     } else {
       const result = await reopenCompletedTaskForAgent(db, profile.task.id, agent, opts);
+      if (result.outcome === "blocked_pending_disposition" && result.removalWait)
+        throw new RoutingRemovalDeferred(profile.task.id);
       blocked = result.outcome === "blocked_pending_disposition";
     }
   } catch (error) {

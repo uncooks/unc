@@ -8,7 +8,7 @@ import {
 } from "./runtime-occupancy-sql";
 export { runtimeForkSlotRequirementSql, runtimeCommittedAgentSql } from "./runtime-occupancy-sql";
 import { sql, type SQL } from "drizzle-orm";
-import { noAgentDataRemovalSql } from "@/server/engine/agent-data-removal";
+import { noAgentDataRemovalSql } from "@/server/engine/agent-data-removal-state";
 import {
   spawnRequestConversionEligibilitySql,
   spawnRequestRuntimeEligibleSql,

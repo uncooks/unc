@@ -1041,7 +1041,6 @@ async function lockRuntimeStartDispatchOwners(
       .limit(1);
     if (agent === undefined)
       throw new SessionSupersededError("Spawn owner changed before dispatch");
-    await assertAgentDataRemovalCleared(tx, input.attempt.runtimeId, agent.id);
     assertParkedSpawn(agent, expiries);
     await assertParkDispatch(
       tx,
@@ -1132,6 +1131,9 @@ async function lockRuntimeStartDispatchOwners(
         throw new FirstStartSpawnOwnerStaleError(ownerFence.field);
       }
     }
+    if (currentEffect.state !== "leased" || currentEffect.leaseToken !== input.leaseToken)
+      throw new RuntimeSpawnLeaseLostError();
+    await assertAgentDataRemovalCleared(tx, input.attempt.runtimeId, agent.id);
     const assertBoundCredentials = async () => {
       await assertSpawnRepositoryCredentials(
         tx,
@@ -1198,8 +1200,6 @@ async function lockRuntimeStartDispatchOwners(
           ),
         );
     if (input.attempt.restartBudget === "charge") {
-      if (currentEffect.state !== "leased" || currentEffect.leaseToken !== input.leaseToken)
-        throw new RuntimeSpawnLeaseLostError();
       // Both fences check the locked record: a human reset between the marker
       // and the socket write clears the debit for this attempt.
       if (currentEffect.autoStartChargedAt !== null)
@@ -1703,6 +1703,7 @@ async function settleRemovalBlockedStart(
       await lockRuntimeCapacity(tx, attempt.runtimeId);
       return boundary.mutateInTransaction<
         | Exclude<Awaited<ReturnType<typeof agentDataLaunchDecision>>, { kind: "wait" }>
+        | { kind: "stale"; error: FirstStartSpawnOwnerStaleError }
         | { kind: "deferred"; applied: boolean }
       >(tx, attempt.taskId, async (ownerTx) => {
         await ownerTx
@@ -1710,6 +1711,12 @@ async function settleRemovalBlockedStart(
           .from(agents)
           .where(eq(agents.id, attempt.agentId))
           .for("update");
+        const owner = await recheckEffectExecution(ownerTx, effect);
+        if (owner.outcome === "rejected")
+          return {
+            value: { kind: "stale", error: new FirstStartSpawnOwnerStaleError(owner.field) },
+            sources: [],
+          };
         const decision = await agentDataLaunchDecision(ownerTx, attempt.runtimeId, attempt.agentId);
         if (decision.kind === "failed" || (decision.kind === "clear" && !recheckAfterRefusal))
           return { value: decision, sources: [] };
@@ -1731,6 +1738,8 @@ async function settleRemovalBlockedStart(
     [attempt.taskId],
   );
   if (blocked.kind === "clear") return;
+  if (blocked.kind === "stale")
+    return settleStaleRuntimeStart(db, effect, attempt, leaseToken, blocked.error);
   if (blocked.kind === "deferred")
     return { outcome: blocked.applied ? "wait_deferred" : "lost_lease" };
   const settled = await settleRefusedRuntimeStart(db, effect, attempt, blocked.error, {
@@ -1740,6 +1749,22 @@ async function settleRemovalBlockedStart(
   return {
     outcome: settled === "prepared" ? "wait_deferred" : settled ? "already_settled" : "lost_lease",
   };
+}
+
+async function settleStaleRuntimeStart(
+  db: AppDb,
+  effect: TaskEffectRow,
+  attempt: RuntimeSpawnAttempt,
+  leaseToken: string,
+  error: FirstStartSpawnOwnerStaleError,
+): Promise<EffectHandlerResult> {
+  if (attempt.firstStart !== true) return { outcome: "compensated", error: error.message };
+  const finalized = await settleRejectedFirstStart(db, {
+    effect,
+    leaseToken,
+    error: error.message,
+  });
+  return finalized === "settled" ? { outcome: "settled" } : { outcome: "lost_lease" };
 }
 
 async function handleRuntimeStartAttempt(
@@ -2184,15 +2209,7 @@ async function handleRuntimeStartAttempt(
         return { outcome: "lost_lease" };
       }
       if (error instanceof FirstStartSpawnOwnerStaleError) {
-        if (attempt.firstStart === true) {
-          const finalized = await settleRejectedFirstStart(db, {
-            effect,
-            leaseToken,
-            error: error.message,
-          });
-          return finalized === "settled" ? { outcome: "settled" } : { outcome: "lost_lease" };
-        }
-        return { outcome: "compensated", error: error.message };
+        return await settleStaleRuntimeStart(db, effect, attempt, leaseToken, error);
       }
       const errorName =
         typeof error === "object" && error !== null && "name" in error ? String(error.name) : "";
