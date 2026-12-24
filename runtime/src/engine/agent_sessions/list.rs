@@ -821,6 +821,7 @@ mod tests {
                 (claim("new", 4, None, false, true), None),
                 (claim("new", 3, None, true, false), Some(folder.clone())),
                 (claim("old", 2, Some(P), true, true), None),
+                (claim("invalid/name", 5, None, true, true), None),
             ]
         };
         let mut captured = false;
@@ -837,12 +838,13 @@ mod tests {
 
         let batch = batch(&lists);
         lists.hand_off(&agent, batch).unwrap();
-        let gone = lists
+        let gone: BTreeSet<_> = lists
             .pending(batch)
             .unwrap()
             .into_iter()
             .map(|e| e.key)
             .collect();
+        assert_eq!(gone.len(), 2);
         assert!(lists.settle(batch, &gone).unwrap());
         let reopened = SessionLists::load(&runtime).unwrap();
         reopened.import_legacy(&mut captured, claims());

@@ -5942,13 +5942,45 @@ mod tests {
         for (name, payload) in &original {
             fs::write(dir.join(name), payload).unwrap();
         }
+        let codex = work.path().join(TEST_CODEX_HOME);
+        fs::create_dir_all(codex_dir(&codex)).unwrap();
+        let mut candidate_envelope: serde_json::Value =
+            serde_json::from_str(&original["00000000000000000000.json"]).unwrap();
+        let signal_id = Uuid::from_u128(20);
+        let incarnation = Uuid::from_u128(21);
+        candidate_envelope["ordinal"] = 2.into();
+        candidate_envelope["signalId"] = serde_json::json!(signal_id);
+        candidate_envelope["signal"]["agentId"] = "20".into();
+        candidate_envelope["signal"]["sessionId"] = "prepared-thread".into();
+        candidate_envelope["signal"]["resumable"] = false.into();
+        candidate_envelope["signal"]["spawnIncarnationId"] = serde_json::json!(incarnation);
+        // A crash left just the v36 candidate, before writing its FIFO entry.
+        let candidate = CodexSessionCandidate {
+            version: 1,
+            agent_id: "20".into(),
+            execution_generation: 7,
+            session_id: "prepared-thread".into(),
+            origin_spawn_incarnation_id: incarnation,
+            rollout_relative: "sessions/prepared.jsonl".into(),
+            replaces_session_id: None,
+            phase: CodexPublicationPhase::Prepared,
+            signal_id,
+            ordinal: 2,
+            envelope_json: candidate_envelope.to_string(),
+            materialized: false,
+        };
+        fs::write(
+            codex_dir(&codex).join(codex_candidate_name("20", 7, "prepared-thread")),
+            serde_json::to_vec(&candidate).unwrap(),
+        )
+        .unwrap();
         let repos = work.path().join("repos");
         let engine = crate::engine::RuntimeEngine::new().with_repos_dir(Some(repos.clone()));
         let store = Arc::new(
             DurableSignalStore::open_with_session_lists(
                 work.path(),
                 RUNTIME_ID,
-                work.path().join(TEST_CODEX_HOME),
+                codex,
                 engine.session_list_recovery(),
                 crate::blocking::short_executor().clone(),
                 #[cfg(feature = "test-support")]
@@ -5959,8 +5991,8 @@ mod tests {
         );
 
         let pending = store.pending_after(None, 8).await.unwrap();
-        assert_eq!(pending.len(), 2);
-        for (ordinal, signal) in pending.iter().enumerate() {
+        assert_eq!(pending.len(), 3);
+        for (ordinal, signal) in pending[..2].iter().enumerate() {
             let filename = format!("{ordinal:020}.json");
             let mut expected: serde_json::Value =
                 serde_json::from_str(&original[&filename]).unwrap();
@@ -5970,6 +6002,20 @@ mod tests {
                 expected
             );
         }
+        candidate_envelope["v"] = wire::PROTOCOL_VERSION.into();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&pending[2].json).unwrap(),
+            candidate_envelope
+        );
+        assert_eq!(
+            store
+                .codex_candidate("20".into(), 7, "prepared-thread".into())
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            CodexPublicationPhase::PublishedPendingAck
+        );
 
         let key = ("17".into(), Some(7), Some(Uuid::from_u128(17)));
         let record = store.exited_agent(key).await.unwrap().unwrap();
@@ -5996,7 +6042,12 @@ mod tests {
         let review = store.review_proof("17".into()).await.unwrap().unwrap();
         assert_eq!(review.execution, execution);
         assert!(review.installed);
-        for (agent, thread) in [("17", "locator-thread"), ("18", "pending-thread")] {
+        for (agent, thread) in [
+            ("17", "locator-thread"),
+            ("17", "exit-thread"),
+            ("18", "pending-thread"),
+            ("20", "prepared-thread"),
+        ] {
             let journal = fs::read_to_string(repos.join("runtime/.sessions").join(agent)).unwrap();
             assert!(journal.contains(thread), "{journal}");
         }
@@ -6145,6 +6196,9 @@ mod tests {
         seed.persist(codex_started("41", 1, "undelivered"))
             .await
             .unwrap();
+        seed.persist(codex_started("42", 1, "healthy"))
+            .await
+            .unwrap();
         let signal_id = seed.pending().await.unwrap().unwrap().signal_id;
         drop(seed);
 
@@ -6162,6 +6216,9 @@ mod tests {
             fs::read(runtime.join(".sessions/41")).unwrap(),
             b"broken list"
         );
+        assert!(fs::read_to_string(runtime.join(".sessions/42"))
+            .unwrap()
+            .contains("healthy"));
     }
 
     #[tokio::test]

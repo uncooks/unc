@@ -477,6 +477,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remove_agent_confirms_and_launches_continue_while_provider_hangs() {
+        use crate::{engine::tests, types::Command};
+
+        let temp = tempfile::tempdir().unwrap();
+        let repos = temp.path().join("repos");
+        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.clone()));
+        let removed = AgentId::new("41");
+        let unrelated = AgentId::new("42");
+        let (seen, observed) = tokio::sync::oneshot::channel();
+        let seen = Mutex::new(Some(seen));
+        let lists = engine.session_lists().unwrap();
+        lists
+            .started(
+                &removed,
+                Provider::Opencode,
+                "ses_retired",
+                None,
+                false,
+                None,
+            )
+            .unwrap();
+        let worker = engine
+            .start_agent_trash(move |entries| {
+                seen.lock().unwrap().take().unwrap().send(entries).unwrap();
+                std::future::pending()
+            })
+            .unwrap();
+        let scratch = repos.join("agents/41");
+        fs::create_dir_all(&scratch).unwrap();
+        fs::write(scratch.join("old"), "removed payload").unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let result = engine
+                .handle_command(Command::RemoveAgent {
+                    agent_id: removed.clone(),
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result["done"], true, "{result}");
+            assert!(!scratch.exists());
+            let pending = observed.await.unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].key.id, "ses_retired");
+
+            let mut first = engine.subscribe_signals();
+            let mut second = engine.subscribe_signals();
+            let (same, other) = tokio::join!(
+                engine.handle_command(tests::mock_spawn_command(&removed, 2, Uuid::new_v4())),
+                engine.handle_command(tests::mock_spawn_command(&unrelated, 1, Uuid::new_v4())),
+            );
+            same.unwrap();
+            other.unwrap();
+            tokio::join!(
+                tests::wait_for_replacement_spawn(&removed, &mut first),
+                tests::wait_for_replacement_spawn(&unrelated, &mut second),
+            );
+        })
+        .await
+        .expect("removal and launches must not wait for provider deletion");
+        assert!(!worker.task.is_finished());
+        drop(worker);
+        engine.stop_all_agents().await;
+    }
+
+    #[tokio::test]
     async fn refusal_does_not_block_another_folder_and_idle_worker_retries_hourly() {
         crate::test_clock::frozen(async {
             let temp = tempfile::tempdir().unwrap();

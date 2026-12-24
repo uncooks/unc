@@ -523,14 +523,13 @@ fn visit_claude_exact(
     fn visit(
         root: &PinnedRoot,
         id: &Path,
-        transcript: Option<&Path>,
+        transcript: Option<&OsStr>,
         delete: bool,
     ) -> io::Result<bool> {
         let session = optional(root.child(id, false))?;
-        let file = match transcript.map(|name| root.open_regular(name)) {
-            Some(Ok(file)) => Some(file),
-            Some(Err(error)) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => None,
+        let file = match transcript {
+            Some(name) => open_claude_file(root, name)?,
+            None => None,
         };
         let present = session.is_some() || file.is_some();
         if delete {
@@ -538,7 +537,7 @@ fn visit_claude_exact(
                 remove_claude_dir(root, id, &session)?;
             }
             if let (Some(name), Some(file)) = (transcript, file) {
-                remove_known_file(root, name, &file)?;
+                remove_known_file(root, Path::new(name), &file)?;
             }
         }
         Ok(present)
@@ -554,9 +553,9 @@ fn visit_claude_exact(
             present |= visit(&parent, name, None, delete)?;
         }
     }
-    let transcript = PathBuf::from(format!("{id}.jsonl"));
+    let transcript = format!("{id}.jsonl");
     visit_projects(&config, |project| {
-        present |= visit(project, name, Some(&transcript), delete)?;
+        present |= visit(project, name, Some(OsStr::new(&transcript)), delete)?;
         Ok(())
     })?;
     Ok(present)
@@ -1019,6 +1018,8 @@ mod tests {
 
     #[test]
     fn exact_claude_deletes_all_copies_and_auxiliary_files_but_not_other_ids() {
+        use std::os::unix::fs::symlink;
+
         let temp = tempfile::tempdir().unwrap();
         let (homes, _) = fixture_home(temp.path());
         for project in ["project-a", "project-b"] {
@@ -1031,11 +1032,87 @@ mod tests {
         for store in CLAUDE_AUX_DIRS {
             std::fs::create_dir_all(homes.claude_config.join(store).join(ROOT)).unwrap();
         }
+        let outside = temp.path().join("outside");
+        fs::write(&outside, b"outside").unwrap();
+        let projects = homes.claude_config.join("projects");
+        let linked = ["symlink", "hardlink"].map(|project| {
+            let dir = projects.join(project);
+            fs::create_dir_all(dir.join(ROOT)).unwrap();
+            dir.join(format!("{ROOT}.jsonl"))
+        });
+        symlink(&outside, &linked[0]).unwrap();
+        fs::hard_link(&outside, &linked[1]).unwrap();
+
         assert!(visit_claude_exact(&homes, ROOT, false).unwrap());
         assert!(visit_claude_exact(&homes, ROOT, true).unwrap());
         assert!(!visit_claude_exact(&homes, ROOT, false).unwrap());
         assert!(!visit_claude_exact(&homes, ROOT, true).unwrap());
         assert!(visit_claude_exact(&homes, CHILD, false).unwrap());
+        assert!(linked[0].symlink_metadata().unwrap().is_symlink());
+        assert!(linked[1].is_file());
+        assert_eq!(fs::read(outside).unwrap(), b"outside");
+    }
+
+    #[test]
+    fn claude_inventory_skips_nonfiles_oversized_rows_and_copied_history() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (homes, _) = fixture_home(dir.path());
+        let project = homes.claude_config.join("projects/agent");
+        fs::create_dir_all(&project).unwrap();
+        let path = project.join(format!("{ROOT}.jsonl"));
+        let mut file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_CLAUDE_ROW_BYTES as u64 + 1).unwrap();
+        file.seek(SeekFrom::End(0)).unwrap();
+        writeln!(file).unwrap();
+        for row in [
+            json!({"sessionId": ROOT}),
+            json!({"sessionId": CHILD, "cwd": "/repos/agents/42/scratch"}),
+            json!({"sessionId": ROOT, "cwd": "/repos/worktrees/a_b/41"}),
+            json!({"sessionId": ROOT, "cwd": "/repos/worktrees/a-b/42"}),
+        ] {
+            writeln!(file, "{row}").unwrap();
+        }
+        symlink(path, project.join(format!("{CHILD}.jsonl"))).unwrap();
+        assert_eq!(
+            list_claude(&homes).unwrap(),
+            Inventory::from([(ROOT.into(), Some("/repos/worktrees/a_b/41".into()))]),
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn codex_conversation_list_has_an_overall_timeout() {
+        struct NoAnswer;
+        impl CodexRpc for NoAnswer {
+            async fn call(&mut self, _: &str, _: Value) -> Result<Value, ServerError> {
+                std::future::pending().await
+            }
+        }
+        assert!(matches!(
+            deadline_result(
+                tokio::time::Instant::now() + LIST_TIMEOUT,
+                read_codex_inventory(&mut NoAnswer),
+            )
+            .await,
+            Err(ProviderError::Server(ServerError::Timeout))
+        ));
+    }
+
+    #[tokio::test]
+    async fn missing_provider_command_is_a_start_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-command");
+        let (homes, env) = fixture_home(dir.path());
+        assert!(matches!(
+            CodexServer::start_with(missing.as_os_str(), &homes, env.clone()).await,
+            Err(error) if error.binary_missing()
+        ));
+        assert!(matches!(
+            OpencodeServer::start_with(missing.as_os_str(), &homes, env).await,
+            Err(error) if error.binary_missing()
+        ));
     }
 
     #[tokio::test]
@@ -1043,23 +1120,42 @@ mod tests {
         let mut fake = FakeCodex::new([
             Ok(json!({"data":[codex_row(ROOT, "/one")],"nextCursor":"page2"})),
             Ok(json!({"data":[],"nextCursor":null})),
-            Ok(json!({"data":[codex_row(CHILD, "/other")],"nextCursor":null})),
+            Ok(
+                json!({"data":[codex_row(ROOT, "/one"), codex_row(CHILD, "relative")],"nextCursor":null}),
+            ),
         ]);
-        assert_eq!(read_codex_inventory(&mut fake).await.unwrap().len(), 2);
+        assert_eq!(
+            read_codex_inventory(&mut fake).await.unwrap(),
+            Inventory::from([(ROOT.into(), Some("/one".into())), (CHILD.into(), None)]),
+        );
         assert_eq!(fake.requests[0].1["archived"], false);
         assert_eq!(fake.requests[1].1["cursor"], "page2");
         assert_eq!(fake.requests[2].1["archived"], true);
-        let mut repeated = FakeCodex::new([
-            Ok(json!({"data":[],"nextCursor":"again"})),
-            Ok(json!({"data":[],"nextCursor":"again"})),
-        ]);
-        assert!(read_codex_inventory(&mut repeated).await.is_err());
+        for (_, params) in fake.requests {
+            assert_eq!(params["sourceKinds"], json!(CODEX_SOURCE_KINDS));
+            assert_eq!(params["modelProviders"], json!([]));
+            assert!(params.get("useStateDbOnly").is_none());
+        }
     }
 
     #[tokio::test]
-    async fn installed_codex_lists_and_verifies_exact_archive_deletion() {
-        let dir = tempfile::tempdir().unwrap();
-        let (homes, env) = fixture_home(dir.path());
+    async fn codex_does_not_accept_wrong_store_or_ambiguous_pages() {
+        let mut rpc = FakeCodex::new([Ok(json!({"config": {"sqlite_home": "/wrong"}}))]);
+        assert!(matches!(
+            verify_codex_store(&mut rpc, Path::new("/correct")).await,
+            Err(ProviderError::CodexStore)
+        ));
+        for second in [
+            json!({"data": [], "nextCursor": "again"}),
+            json!({"data": []}),
+        ] {
+            let mut rpc =
+                FakeCodex::new([Ok(json!({"data": [], "nextCursor": "again"})), Ok(second)]);
+            assert!(read_codex_inventory(&mut rpc).await.is_err());
+        }
+    }
+
+    fn archived_codex_rollout(homes: &ProviderHomes) -> PathBuf {
         let path = homes.codex_home.join(format!(
             "archived_sessions/rollout-2026-01-02T03-04-05-{ROOT}.jsonl"
         ));
@@ -1079,6 +1175,14 @@ mod tests {
             ),
         )
         .unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn installed_codex_lists_and_verifies_exact_archive_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let (homes, env) = fixture_home(dir.path());
+        let path = archived_codex_rollout(&homes);
         let mut server = match CodexServer::start_with(OsStr::new("codex"), &homes, env).await {
             Err(error) if error.binary_missing() => return,
             result => result.unwrap(),
@@ -1124,5 +1228,96 @@ mod tests {
         assert!(!diff.exists());
         exact_opencode_delete(&server, &id).await.unwrap();
         server.close().await;
+    }
+
+    #[tokio::test]
+    async fn installed_providers_settle_one_real_agent_trash_pass() {
+        use crate::{
+            engine::RuntimeEngine,
+            types::{AgentId, Command},
+        };
+        use std::{sync::Mutex, time::Duration};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (homes, env) = fixture_home(dir.path());
+        let codex_rollout = archived_codex_rollout(&homes);
+        let mut codex =
+            match CodexServer::start_with(OsStr::new("codex"), &homes, env.clone()).await {
+                Err(error) if error.binary_missing() => {
+                    eprintln!("skipping installed provider test: Codex not found");
+                    return;
+                }
+                result => result.unwrap(),
+            };
+        verify_codex_store(&mut codex, &homes.codex_sqlite)
+            .await
+            .unwrap();
+        assert!(codex_exists(&mut codex, ROOT).await.unwrap());
+        let opencode =
+            match OpencodeServer::start_with(OsStr::new("opencode"), &homes, env.clone()).await {
+                Err(error) if error.binary_missing() => {
+                    codex.close().await;
+                    eprintln!("skipping installed provider test: OpenCode not found");
+                    return;
+                }
+                result => result.unwrap(),
+            };
+        let opencode_id = opencode.create_session_fixture(None).await.unwrap();
+        let diff = homes
+            .opencode_data
+            .join(format!("opencode/storage/session_diff/{opencode_id}.json"));
+        fs::create_dir_all(diff.parent().unwrap()).unwrap();
+        fs::write(&diff, b"[]").unwrap();
+        let claude = homes.claude_config.join("projects/agent");
+        fs::create_dir_all(claude.join(CHILD)).unwrap();
+        fs::write(claude.join(format!("{CHILD}.jsonl")), b"fixture").unwrap();
+
+        let repos = dir.path().join("repos");
+        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.clone()));
+        let agent = AgentId::new("41");
+        let lists = engine.session_lists().unwrap();
+        for (provider, id) in [
+            (Provider::Claude, CHILD),
+            (Provider::Codex, ROOT),
+            (Provider::Opencode, opencode_id.as_str()),
+        ] {
+            lists
+                .started(&agent, provider, id, None, false, None)
+                .unwrap();
+        }
+        let reply = engine
+            .handle_command(Command::RemoveAgent { agent_id: agent })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["done"], true, "{reply}");
+        let trash = repos.join("runtime/.trash");
+        assert_eq!(fs::read_dir(&trash).unwrap().count(), 1);
+        let servers = Mutex::new(Some(ExactServers {
+            codex: Some(codex),
+            opencode: Some(opencode),
+            attempted: BTreeSet::from([Provider::Codex, Provider::Opencode]),
+        }));
+        let homes = Arc::new(homes);
+        let temp_homes = homes.clone();
+        let mut worker = engine
+            .start_agent_trash(move |entries| {
+                let servers = servers.lock().unwrap().take().expect("one provider pass");
+                let homes = temp_homes.clone();
+                async move { run_delete_pass(entries, &homes, servers).await }
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(30), worker.finish())
+            .await
+            .unwrap();
+        assert_eq!(fs::read_dir(trash).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(claude).unwrap().count(), 0);
+        assert!(!codex_rollout.exists());
+        assert!(!diff.exists());
+        let opencode = OpencodeServer::start_with(OsStr::new("opencode"), &homes, env)
+            .await
+            .unwrap();
+        assert!(!opencode_exists(&opencode, &opencode_id).await.unwrap());
+        opencode.close().await;
     }
 }
