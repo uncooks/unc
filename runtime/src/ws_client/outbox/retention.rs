@@ -63,24 +63,21 @@ impl Sidecars {
         if !name.starts_with(PREFIX) {
             return Ok(false);
         }
-        // A corrupt obligation cannot safely be discarded and re-observed.
         let (bytes, _) = read_regular_file(dir, name, MAX_EXITED_AGENT_BYTES)?;
         let c: Sidecar = serde_json::from_slice(&bytes)?;
         if c.name() != name {
             return Err(redacted_error("retention sidecar identity mismatch"));
         }
         let Sidecar::Session(l) = &c;
+        if l.cwd.as_ref().is_some_and(|p| !valid_relative_path(p, 2))
+            || l.rollout
+                .as_ref()
+                .is_some_and(|p| !valid_relative_path(p, 16))
+            || l.archived_checkout
+                .as_ref()
+                .is_some_and(|c| !Path::new(&c.cwd).is_absolute())
         {
-            if l.cwd.as_ref().is_some_and(|p| !valid_relative_path(p, 2))
-                || l.rollout
-                    .as_ref()
-                    .is_some_and(|p| !valid_relative_path(p, 16))
-                || l.archived_checkout
-                    .as_ref()
-                    .is_some_and(|c| !Path::new(&c.cwd).is_absolute())
-            {
-                return Err(redacted_error("invalid session locator"));
-            }
+            return Err(redacted_error("invalid session locator"));
         }
         self.insert(c);
         Ok(true)

@@ -16105,6 +16105,102 @@ esac
         assert!(wt.join("target").exists());
     }
 
+    #[tokio::test]
+    async fn clean_worktree_refuses_a_deferred_spawn() {
+        let repos = tempfile::tempdir().unwrap();
+        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
+        let mut signals = engine.subscribe_signals();
+        let agent = AgentId::new("clean-deferred");
+        let (origin, base) = init_expected_parent_repo();
+        let mut git_config = git_for_expected_parent(false, None);
+        git_config.repo_url = origin.path().to_str().unwrap().into();
+        git_config.verified_owner = spawn_test_owner("local");
+        let WorktreeKind::Branch {
+            branch,
+            preserve_existing_branch,
+            ..
+        } = &mut git_config.worktree
+        else {
+            unreachable!()
+        };
+        *preserve_existing_branch = true;
+        let selected = initialize_command_test_store(&engine, &git_config.repo_url, origin.path());
+        let wt = selected.worktree_path(&agent).unwrap();
+        std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+        worktree::worktree_add_exact_start_branch(
+            &selected.layout.bare_path(),
+            &wt,
+            branch,
+            &base,
+            false,
+        )
+        .unwrap();
+        let marker = wt.join("kept.txt");
+        std::fs::write(&marker, "kept workspace").unwrap();
+
+        let clean = clean_command(&wt, &agent.0, "rm -f kept.txt", 30);
+        let lock = engine
+            .repo_locks
+            .try_lock_normalized(selected.layout.bucket())
+            .await;
+        let repo_guard = lock.clone().lock_owned().await;
+        let held = Arc::strong_count(&lock);
+        let waiting_clean = tokio::spawn({
+            let engine = engine.clone();
+            let clean = clean.clone();
+            async move { engine.handle_command(clean).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // The waiter takes an Arc only after passing the initial owner check.
+            while Arc::strong_count(&lock) == held {
+                assert!(!waiting_clean.is_finished());
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("CleanWorktree must reach the held repo lock");
+
+        let predecessor = uuid::Uuid::new_v4();
+        let successor = uuid::Uuid::new_v4();
+        let (handle, mut rx) = handle_for_test(&agent, Some((3, predecessor)));
+        let completion = handle.completion.clone();
+        engine.agents.write().await.insert(agent.clone(), handle);
+        let mut launch = mock_spawn_command(&agent, 4, successor);
+        let Command::SpawnAgent { git, .. } = &mut launch else {
+            unreachable!()
+        };
+        *git = Some(git_config);
+        engine.handle_command(launch).await.unwrap();
+        assert!(matches!(rx.try_recv().unwrap(), SupervisorMsg::Stop { .. }));
+
+        // The predecessor's handle is gone, but it has not published its end.
+        engine.agents.write().await.remove(&agent).unwrap();
+        assert!(!engine.spawning.read().await.contains_key(&agent));
+        assert!(engine.deferred_spawns.read().await.contains_key(&agent));
+
+        let error = tokio::time::timeout(Duration::from_secs(5), engine.handle_command(clean))
+            .await
+            .expect("the initial owner check must not wait for the repo lock")
+            .expect_err("the initial owner check must refuse a deferred spawn");
+        assert!(error.to_string().contains("deferred"), "{error}");
+        drop(repo_guard);
+        let error = tokio::time::timeout(Duration::from_secs(5), waiting_clean)
+            .await
+            .expect("CleanWorktree must finish after releasing the repo lock")
+            .unwrap()
+            .expect_err("the final owner check must refuse a deferred spawn");
+        assert!(error.to_string().contains("waiting to spawn"), "{error}");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "kept workspace");
+
+        completion.publish();
+        let launched = wait_for_signal(&mut signals, |signal| spawned(signal, successor)).await;
+        assert!(matches!(launched, Signal::AgentSpawned {
+            worktree_path: Some(path), ..
+        } if path == wt));
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "kept workspace");
+        engine.stop_all_agents().await;
+    }
+
     /// One cleanup per workspace. The second command is refused rather than
     /// queued: two shells deleting the same tree is nobody's intent.
     #[tokio::test]
