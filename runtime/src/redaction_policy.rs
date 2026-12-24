@@ -274,6 +274,7 @@ fn ack_content(redactor: &Redactor, result: &mut Value, policy: AckContentPolicy
             text_at(redactor, commit, "/message", SHORT_TEXT)
         }),
         AckContentPolicy::Opencode => opencode_content(redactor, result),
+        AckContentPolicy::AgentRemoval => text_at(redactor, result, "/error", SHORT_TEXT),
     }
 }
 
@@ -515,6 +516,7 @@ pub(crate) enum AckContentPolicy {
     Provider,
     Commits,
     Opencode,
+    AgentRemoval,
 }
 
 pub(crate) fn command_ack_policy(command: &crate::wire::WireCommand) -> AckContentPolicy {
@@ -537,7 +539,11 @@ pub(crate) fn command_ack_policy(command: &crate::wire::WireCommand) -> AckConte
         WireCommand::StopAgent { .. } => AckContentPolicy::Structural,
         WireCommand::RemoveWorktree { .. } => AckContentPolicy::Structural,
         WireCommand::CleanWorktree { .. } => AckContentPolicy::Structural,
-        WireCommand::ListRetainedMetadata { .. }
+        WireCommand::RemoveCheckout(_) | WireCommand::RemoveAgent(_) => {
+            AckContentPolicy::AgentRemoval
+        }
+        WireCommand::ListAgentIds(_)
+        | WireCommand::ListRetainedMetadata { .. }
         | WireCommand::ReconcileRetainedMetadata { .. }
         | WireCommand::PruneBranches { .. }
         | WireCommand::ListWorktrees { .. } => AckContentPolicy::Structural,

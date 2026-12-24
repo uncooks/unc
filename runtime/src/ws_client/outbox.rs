@@ -5450,7 +5450,7 @@ fn read_valid_envelope(dir: &OwnedFd, name: &str, limit: u64) -> io::Result<Read
 
 /// Only the immediately preceding wire protocol and the live protocol are
 /// accepted from disk. A bump must preserve the preceding decoder.
-const PERSISTED_SIGNAL_VERSIONS: &[u8] = &[35, wire::PROTOCOL_VERSION];
+const PERSISTED_SIGNAL_VERSIONS: &[u8] = &[36, wire::PROTOCOL_VERSION];
 
 const _: () = assert!(
     PERSISTED_SIGNAL_VERSIONS.len() == 2

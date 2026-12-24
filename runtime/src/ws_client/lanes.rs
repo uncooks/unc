@@ -34,6 +34,10 @@ pub(super) fn command_lane_keys(command: &WireCommand) -> Vec<LaneKey> {
     match command {
         WireCommand::RewrapAccountSecrets { .. } => vec![LaneKey::Global],
         WireCommand::PrepareRepo { .. } => vec![LaneKey::Global],
+        WireCommand::ListAgentIds(_) => vec![LaneKey::Maintenance],
+        WireCommand::RemoveCheckout(request) | WireCommand::RemoveAgent(request) => {
+            vec![LaneKey::Agent(request.agent_id())]
+        }
         WireCommand::PruneBranches { .. } => vec![LaneKey::Maintenance],
         WireCommand::FetchRepo {
             repo_url,

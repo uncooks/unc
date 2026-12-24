@@ -25,7 +25,7 @@ use crate::types::{
 };
 
 /// Protocol version — must match `RUNTIME_PROTOCOL_VERSION` in protocol.ts.
-pub const PROTOCOL_VERSION: u8 = 36;
+pub const PROTOCOL_VERSION: u8 = 37;
 
 pub const REWRAP_BATCH_CT_BUDGET: usize = 512 * 1024;
 pub const REWRAP_ENVELOPE_CT_MAX: usize = 262_156;
@@ -913,6 +913,69 @@ pub enum WireOpencodeAuthOp {
 pub struct WireConfigureToolchains {
     toolchains: Vec<crate::toolchain::ToolchainPin>,
     repo_retention_days: Vec<WireRepoRetention>,
+    retention_complete: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(try_from = "i32")]
+struct PositiveAgentId(i32);
+
+impl TryFrom<i32> for PositiveAgentId {
+    type Error = &'static str;
+
+    fn try_from(id: i32) -> Result<Self, Self::Error> {
+        if id > 0 {
+            Ok(Self(id))
+        } else {
+            Err("agent id must be positive")
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WireRemoveAgentData {
+    agent_id: PositiveAgentId,
+}
+
+impl WireRemoveAgentData {
+    pub(crate) fn agent_id(&self) -> String {
+        self.agent_id.0.to_string()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireListAgentIds {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    after: Option<PositiveAgentId>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveAgentDataAckResult {
+    pub done: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_soon: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<RetainedCheckoutSession>,
+}
+
+/// The retained conversation, returned only by RemoveCheckout.
+#[derive(Serialize)]
+pub struct RetainedCheckoutSession {
+    pub id: String,
+    pub resumable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct ListAgentIdsAckResult {
+    pub ids: Vec<i32>,
+    pub next: Option<i32>,
 }
 
 /// One repository's entry in a `PruneBranches` keep set.
@@ -1240,6 +1303,9 @@ pub enum WireCommand {
         #[serde(rename = "timeoutSecs")]
         timeout_secs: u64,
     },
+    RemoveCheckout(WireRemoveAgentData),
+    RemoveAgent(WireRemoveAgentData),
+    ListAgentIds(WireListAgentIds),
     ListRetainedMetadata {
         #[serde(rename = "pageSize")]
         page_size: usize,
@@ -4777,6 +4843,9 @@ impl WireCommand {
             | Self::StopAgent { .. }
             | Self::RemoveWorktree { .. }
             | Self::CleanWorktree { .. }
+            | Self::RemoveCheckout(_)
+            | Self::RemoveAgent(_)
+            | Self::ListAgentIds(_)
             | Self::ListRetainedMetadata { .. }
             | Self::ReconcileRetainedMetadata { .. }
             | Self::PruneBranches { .. }
@@ -4987,6 +5056,7 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             Ok(Command::ConfigureToolchains {
                 toolchains: payload.toolchains,
                 repo_retention_days,
+                retention_complete: payload.retention_complete,
             })
         }
         WireCommand::ProviderOp {
@@ -5423,6 +5493,15 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
                 timeout_secs,
             })
         }
+        WireCommand::RemoveCheckout(payload) => Ok(Command::RemoveCheckout {
+            agent_id: AgentId::new(payload.agent_id()),
+        }),
+        WireCommand::RemoveAgent(payload) => Ok(Command::RemoveAgent {
+            agent_id: AgentId::new(payload.agent_id()),
+        }),
+        WireCommand::ListAgentIds(payload) => Ok(Command::ListAgentIds {
+            after: payload.after.map(|id| id.0),
+        }),
         WireCommand::ListRetainedMetadata { page_size, cursor } => {
             if !(1..=128).contains(&page_size) || cursor.as_ref().is_some_and(|s| s.len() > 512) {
                 return Err("invalid retained metadata page request".into());
@@ -6785,11 +6864,26 @@ mod tests {
         let Command::ConfigureToolchains {
             toolchains,
             repo_retention_days,
+            retention_complete,
         } = wire_command_to_command(message.command).unwrap()
         else {
             panic!("expected ConfigureToolchains");
         };
         assert_eq!(toolchains[1].tool, "npm:@unc/example");
+        assert!(retention_complete);
+        let mut incomplete = body.clone();
+        incomplete["retentionComplete"] = false.into();
+        let incomplete = serde_json::from_value(incomplete).unwrap();
+        assert!(matches!(
+            wire_command_to_command(incomplete).unwrap(),
+            Command::ConfigureToolchains {
+                retention_complete: false,
+                ..
+            }
+        ));
+        let mut missing = body.clone();
+        missing.as_object_mut().unwrap().remove("retentionComplete");
+        assert!(serde_json::from_value::<WireCommand>(missing).is_err());
         assert_eq!(repo_retention_days.len(), 3);
         for id in ["17", "18", "19"] {
             let ((route, _), days) = repo_retention_days
@@ -6985,7 +7079,7 @@ mod tests {
     #[test]
     fn deserialize_spawn_agent_command() {
         let raw = r#"{
-            "v": 36,
+            "v": 37,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -7524,7 +7618,7 @@ mod tests {
     #[test]
     fn pty_stream_stop_all_decodes_with_its_execution_fence() {
         let raw = r#"{
-            "v": 36,
+            "v": 37,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -7557,7 +7651,7 @@ mod tests {
     #[test]
     fn spawn_config_without_effort_field_decodes_to_none() {
         let raw = r#"{
-            "v": 36,
+            "v": 37,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -7592,7 +7686,7 @@ mod tests {
     #[test]
     fn spawn_guardrail_policy_and_incarnation_round_trip_contract() {
         let raw = r#"{
-            "v": 36,
+            "v": 37,
             "kind": "command",
             "commandId": "cmd-policy",
             "command": {
@@ -7753,7 +7847,7 @@ mod tests {
     fn deserialize_send_input_command() {
         // Without triggeringEventId — field should default to None.
         let raw = r#"{
-            "v": 36,
+            "v": 37,
             "kind": "command",
             "commandId": "cmd-1",
             "command": {
@@ -7792,7 +7886,7 @@ mod tests {
 
         // With triggeringEventId — field should round-trip correctly.
         let raw_with_id = r#"{
-            "v": 36,
+            "v": 37,
             "kind": "command",
             "commandId": "cmd-1b",
             "command": {
@@ -7835,7 +7929,7 @@ mod tests {
         // The generation fence is optional on the wire — an omitted field must
         // deserialize as "unfenced", not fail.
         let raw = r#"{
-            "v": 36,
+            "v": 37,
             "kind": "command",
             "commandId": "cmd-c1",
             "command": {
@@ -7856,7 +7950,7 @@ mod tests {
         }
 
         let raw_fenced = r#"{
-            "v": 36,
+            "v": 37,
             "kind": "command",
             "commandId": "cmd-c2",
             "command": {
@@ -7881,7 +7975,7 @@ mod tests {
     #[test]
     fn deserialize_stop_agent_command() {
         let raw = r#"{
-            "v": 36,
+            "v": 37,
             "kind": "command",
             "commandId": "cmd-2",
             "command": {
@@ -7939,7 +8033,7 @@ mod tests {
     #[test]
     fn deserialize_authenticate_cli_command() {
         let raw = r#"{
-            "v": 36,
+            "v": 37,
             "kind": "command",
             "commandId": "cmd-3",
             "command": {
@@ -9149,7 +9243,7 @@ mod tests {
     #[test]
     fn deserialize_interrupt_agent_command() {
         let raw = r#"{
-            "v": 36,
+            "v": 37,
             "kind": "command",
             "commandId": "cmd-5",
             "command": {
@@ -9203,14 +9297,14 @@ mod tests {
         }
 
         let missing_epoch: ControlPlaneMessage = serde_json::from_str(
-            r#"{"v":36,"kind":"command","commandId":"interrupt","command":{"type":"InterruptAgent","agentId":"42","expectedSpawnIncarnationId":"550e8400-e29b-41d4-a716-446655440000"}}"#,
+            r#"{"v":37,"kind":"command","commandId":"interrupt","command":{"type":"InterruptAgent","agentId":"42","expectedSpawnIncarnationId":"550e8400-e29b-41d4-a716-446655440000"}}"#,
         )
         .unwrap();
         assert!(validate_protocol_compatibility(&missing_epoch).is_err());
         assert!(wire_command_to_command(missing_epoch.command).is_err());
 
         let noncanonical: ControlPlaneMessage = serde_json::from_str(
-            r#"{"v":36,"kind":"command","commandId":"interrupt","command":{"type":"InterruptAgent","agentId":"42","expectedSpawnIncarnationId":"550E8400-E29B-41D4-A716-446655440000","expectedTurnEpoch":9}}"#,
+            r#"{"v":37,"kind":"command","commandId":"interrupt","command":{"type":"InterruptAgent","agentId":"42","expectedSpawnIncarnationId":"550E8400-E29B-41D4-A716-446655440000","expectedTurnEpoch":9}}"#,
         )
         .unwrap();
         assert!(validate_protocol_compatibility(&noncanonical)
@@ -9321,7 +9415,7 @@ mod tests {
     #[test]
     fn deserialize_spawn_agent_without_session_id() {
         let raw = r#"{
-            "v": 36,
+            "v": 37,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -9410,7 +9504,7 @@ mod tests {
     #[test]
     fn deserialize_fetch_repo_command() {
         let raw = r#"{
-            "v": 36,
+            "v": 37,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -9449,7 +9543,7 @@ mod tests {
     #[test]
     fn deserialize_git_push_ssh_command() {
         let raw = r#"{
-            "v": 36,
+            "v": 37,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -9488,7 +9582,7 @@ mod tests {
     #[test]
     fn deserialize_git_push_command() {
         let raw = r#"{
-            "v": 36,
+            "v": 37,
             "kind": "command",
             "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "command": {
@@ -9767,7 +9861,7 @@ mod tests {
     #[test]
     fn start_preview_tunnel_service_playwright_parses() {
         let raw = r#"{
-            "v": 36,
+            "v": 37,
             "kind": "command",
             "commandId": "cmd-pt-2",
             "command": {
@@ -9796,7 +9890,7 @@ mod tests {
     #[test]
     fn start_preview_tunnel_service_dev_server_explicit_parses() {
         let raw = r#"{
-            "v": 36,
+            "v": 37,
             "kind": "command",
             "commandId": "cmd-pt-3",
             "command": {
@@ -9821,7 +9915,7 @@ mod tests {
     #[test]
     fn stop_preview_tunnel_service_dev_server_parses() {
         let raw = r#"{
-            "v": 36,
+            "v": 37,
             "kind": "command",
             "commandId": "cmd-pt-4",
             "command": {

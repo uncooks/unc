@@ -2188,6 +2188,10 @@ impl WsClient {
                     &cmd,
                     Command::FetchRepo { .. } | Command::RefreshWorktree { .. }
                 );
+                let agent_removal = matches!(
+                    &cmd,
+                    Command::RemoveCheckout { .. } | Command::RemoveAgent { .. }
+                );
                 let cmd_span = command_span(&cmd, &command_id, lane_wait);
                 if lane_wait >= crate::timing::SLOW_OP {
                     tracing::warn!(
@@ -2213,7 +2217,9 @@ impl WsClient {
                     Ok(Err(
                         crate::types::RuntimeError::StopTerminalPublicationTimedOut(_)
                     ))
-                ) {
+                ) || (agent_removal
+                    && !matches!(&result, Ok(Ok(Some(body))) if body["done"].as_bool() == Some(true)))
+                {
                     AckCacheDisposition::DoNotStore
                 } else {
                     AckCacheDisposition::Store
@@ -4030,6 +4036,52 @@ mod tests {
             engine,
             shutdown_rx,
         )
+    }
+
+    #[tokio::test]
+    async fn agent_data_placeholders_never_confirm_removal_or_listing() {
+        let workdir = tempfile::tempdir().unwrap();
+        let client = stop_test_client(workdir.path(), Arc::new(RuntimeEngine::new()));
+        let tunnels = Arc::new(std::sync::Mutex::new(TunnelMap::new()));
+        let (ack_tx, mut ack_rx) = mpsc::channel(1);
+        for kind in ["RemoveCheckout", "RemoveAgent", "ListAgentIds"] {
+            let listing = kind == "ListAgentIds";
+            let command = if listing {
+                serde_json::json!({"type": kind, "after": null})
+            } else {
+                serde_json::json!({"type": kind, "agentId": 1})
+            };
+            let text = serde_json::json!({
+                "v": wire::PROTOCOL_VERSION, "kind": "command", "commandId": kind, "command": command,
+            }).to_string();
+            for _ in 0..2 {
+                client
+                    .clone()
+                    .run_session_work(SessionWork::Command {
+                        opened: Some(Box::new(serde_json::from_str(&text).unwrap())),
+                        text: text.clone(),
+                        ack_tx: ack_tx.clone(),
+                        tunnels: tunnels.clone(),
+                        admitted_at: std::time::Instant::now(),
+                    })
+                    .await;
+                let ack = ack_rx.try_recv().unwrap();
+                if listing {
+                    assert!(!ack.accepted);
+                    assert!(ack.result.is_none());
+                } else {
+                    assert!(ack.accepted);
+                    assert_eq!(
+                        ack.result.unwrap(),
+                        serde_json::json!({
+                            "done": false, "error": "agent data removal is not available yet",
+                        })
+                    );
+                    let cache = client.completed_commands.lock().unwrap();
+                    assert!(!cache.entries.contains_key(kind));
+                }
+            }
+        }
     }
 
     /// A graceful stop that waits for a busy provider delays only its own

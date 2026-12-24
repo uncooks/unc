@@ -212,6 +212,7 @@ pub enum Command {
     ConfigureToolchains {
         toolchains: Vec<crate::toolchain::ToolchainPin>,
         repo_retention_days: super::RepoRetentionPolicies,
+        retention_complete: bool,
     },
     RewrapAccountSecrets {
         result: serde_json::Value,
@@ -486,6 +487,15 @@ pub enum Command {
         expected_agent_id: AgentId,
         expected_execution_generation: u64,
         timeout_secs: u64,
+    },
+    RemoveCheckout {
+        agent_id: AgentId,
+    },
+    RemoveAgent {
+        agent_id: AgentId,
+    },
+    ListAgentIds {
+        after: Option<i32>,
     },
     ListRetainedMetadata {
         page_size: usize,
@@ -901,6 +911,8 @@ impl Command {
             | Command::ExportAgentSession { agent_id, .. }
             | Command::StartPreviewTunnel { agent_id, .. }
             | Command::StopPreviewTunnel { agent_id, .. }
+            | Command::RemoveCheckout { agent_id }
+            | Command::RemoveAgent { agent_id }
             | Command::PurgeAgentSession { agent_id, .. } => Some(agent_id.0.as_str()),
             Command::CleanWorktree {
                 expected_agent_id, ..
@@ -917,6 +929,7 @@ impl Command {
             | Command::ConfigureToolchains { .. }
             | Command::OpencodeAuth { .. }
             | Command::RemoveWorktree { .. }
+            | Command::ListAgentIds { .. }
             | Command::ListRetainedMetadata { .. }
             | Command::ReconcileRetainedMetadata { .. }
             | Command::PruneBranches { .. }
@@ -964,6 +977,9 @@ impl Command {
             Command::ProvideFeedback { .. } => "ProvideFeedback",
             Command::RemoveWorktree { .. } => "RemoveWorktree",
             Command::CleanWorktree { .. } => "CleanWorktree",
+            Command::RemoveCheckout { .. } => "RemoveCheckout",
+            Command::RemoveAgent { .. } => "RemoveAgent",
+            Command::ListAgentIds { .. } => "ListAgentIds",
             Command::ListRetainedMetadata { .. } => "ListRetainedMetadata",
             Command::ReconcileRetainedMetadata { .. } => "ReconcileRetainedMetadata",
             Command::PruneBranches { .. } => "PruneBranches",
@@ -1051,6 +1067,10 @@ impl Command {
                 "CleanWorktree(worktree_path={:?}, expected_agent_id={}, expected_execution_generation={}, timeout_secs={})",
                 worktree_path, expected_agent_id, expected_execution_generation, timeout_secs
             ),
+            Command::RemoveCheckout { agent_id } | Command::RemoveAgent { agent_id } => {
+                format!("{}(agent_id={agent_id})", self.kind())
+            }
+            Command::ListAgentIds { after } => format!("ListAgentIds(after={after:?})"),
             Command::ListRetainedMetadata { .. } => "ListRetainedMetadata".to_owned(),
             Command::ReconcileRetainedMetadata { entry,.. } => format!("ReconcileRetainedMetadata(agent_id={})",entry.agent_id()),
             Command::PruneBranches { repos } => format!(
