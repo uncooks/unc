@@ -63,7 +63,13 @@ Agents run as the runtime's user, so they can change any object or ref in the sh
 
 ### Clean up worktrees
 
-A worktree stays on disk after its agent stops. Retired workers, validators that a coordinator stopped, and failed tasks that unc keeps for resuming all leave a worktree behind, with whatever their builds wrote. A long goal leaves hundreds of validator worktrees. The project's [cleanup command](/reference/settings#cleanup-command) frees that disk and keeps the work. Build output is usually what fills the disk. Deleting dependencies costs a full reinstall when an agent resumes in the worktree, so leave them.
+A checkout includes the agent's worktree, scratch folder, and caches, but not its conversation. When a task succeeds or is cancelled, the runtime removes the checkouts. A coordinator can keep its scratch workspace on success. A failed task keeps its files until you archive it, unless its work never began. Stopped workers and validators on an open task can still have worktrees. Use the project's [cleanup command](/reference/settings#cleanup-command) to clear build output in worktrees unc keeps.
+
+Removal can wait for the coordinator's closing memory review, a fork, a push, or a session export that still uses the files. A follow-up waits for pending removal, usually for a few seconds. Reopening does not cancel removal. If the runtime cannot move the old files, the start reports the problem.
+
+Repository changes that invalidate an agent's checkout, and forks that fail for good, also remove the affected agent's conversation. [Task retention](/concepts/tasks#retention) explains what goes when records are deleted.
+
+If a runtime is offline, it removes the files when it next connects and can still access the account. Files on a runtime that never reconnects stay there. If removal fails, unc retries automatically after an hour, or after a minute if the runtime is busy. Check the runtime log for errors that need your attention.
 
 ## Credentials
 
