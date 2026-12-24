@@ -1,7 +1,8 @@
 use super::*;
 use crate::git_transport::test_forge::git;
 use crate::ws_client::{
-    DurableSignalStore, ExitedAgentDisposition, ExitedAgentTerminalKind, ReviewProof,
+    DurableSignalStore, ExitedAgentDisposition, ExitedAgentPhase, ExitedAgentTerminalKind,
+    ReviewProof,
 };
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -512,11 +513,12 @@ impl Fixture {
 
     async fn wait_for_ack(&self, n: u64, outcome: Signal, supersedes: bool) {
         let token = Uuid::from_u128(n.into());
-        // Wait on the ACKed key and its service disposition, never resubmit a spawn.
+        // Stop may clean services before ACK. AckObserved then has a cleaned
+        // disposition even while the socket teardown has its claim pending.
         loop {
             let key = (self.id.0.clone(), Some(n), Some(token));
             if let Some(record) = self.store.exited_agent(key).await.unwrap() {
-                if record.phase.is_acknowledged()
+                if record.phase == ExitedAgentPhase::ServicesCleaned
                     && record.service_disposition == ExitedAgentDisposition::Cleaned
                 {
                     assert!(record.envelope_json.is_none());
