@@ -6664,6 +6664,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn removal_terminal_above_quota_reopens_and_stays_after_ordinary_signals() {
+        let root = tempfile::tempdir().unwrap();
+        drop(DurableSignalOutbox::open(root.path(), RUNTIME_ID).unwrap());
+        let dir = outbox_path(root.path());
+        let signal = Signal::AuthFailed {
+            adapter_type: "codex".into(),
+            error: "test".into(),
+        };
+        for ordinal in 0..MAX_ENTRIES as u64 {
+            let frame = wire::signal_to_wire(&signal, None)
+                .into_envelope(Uuid::from_u128(ordinal as u128 + 1))
+                .with_delivery_metadata(0, Some(ordinal));
+            fs::write(
+                dir.join(entry_name(ordinal)),
+                redacted_to_vec(&frame).unwrap(),
+            )
+            .unwrap();
+        }
+        let terminal_id = {
+            let mut outbox = DurableSignalOutbox::open(root.path(), RUNTIME_ID).unwrap();
+            assert_eq!(outbox.pending_count(), MAX_ENTRIES);
+            let incarnation = Uuid::new_v4();
+            let prepared = outbox
+                .prepare_exited_agent(
+                    owned_exited_record("retired", incarnation),
+                    exact_exit("retired", incarnation).into(),
+                )
+                .unwrap();
+            outbox
+                .publish_exited_agent(&prepared)
+                .unwrap()
+                .signal_id
+                .unwrap()
+        };
+        let store = DurableSignalStore::open(root.path(), RUNTIME_ID)
+            .await
+            .unwrap();
+        assert_eq!(store.pending_count().unwrap(), MAX_ENTRIES + 1);
+        assert!(store.persist_if_capacity(signal).await.unwrap().is_none());
+        let pending = store.pending_after(None, MAX_ENTRIES + 1).await.unwrap();
+        assert_eq!(pending.len(), MAX_ENTRIES + 1);
+        for (ordinal, next) in pending.iter().enumerate() {
+            assert_eq!(next.ordinal, ordinal as u64);
+            if ordinal < MAX_ENTRIES {
+                assert_eq!(next.signal_id, Uuid::from_u128(ordinal as u128 + 1));
+            } else {
+                assert_eq!(next.signal_id, terminal_id);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn exited_agent_prepared_recovery_reuses_terminal_identity_and_order() {
         let root = tempfile::tempdir().unwrap();
         let store = DurableSignalStore::open(root.path(), RUNTIME_ID)

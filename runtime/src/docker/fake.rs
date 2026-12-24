@@ -220,6 +220,7 @@ async fn handle(
         return Ok(res);
     }
 
+    let gated_create = bare == "/containers/create" && path.ends_with("?holdForTest=1");
     let body = req
         .into_body()
         .collect()
@@ -247,6 +248,11 @@ async fn handle(
                 Some((Ok::<_, Infallible>(frame), (i + 1, gate)))
             });
         return Ok(Response::new(BoxBody::new(StreamBody::new(stream))));
+    }
+
+    if gated_create {
+        let mut gate = stream_gate;
+        let _ = gate.wait_for(|released| *released).await;
     }
 
     let canned = {

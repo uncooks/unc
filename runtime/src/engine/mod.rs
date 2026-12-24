@@ -6742,12 +6742,9 @@ impl RuntimeEngine {
             .and_then(|h| h.playwright_cache_dir.clone())
     }
 
-    /// Kill the playwright dashboard for `agent_id` if one is running.
-    /// Removes the handle from the map and spawns `kill_pgroup_graceful`.
+    /// Stop the Playwright dashboard and keep its handle until reaped.
     pub async fn stop_playwright_dashboard_for_agent(&self, agent_id: &AgentId) {
-        if let Some(handle) = self.playwright_dashboards.write().await.remove(agent_id) {
-            tokio::spawn(crate::dev_server::kill_pgroup_graceful(handle.pgid));
-        }
+        self.stop_playwright_dashboard_checked(agent_id).await;
     }
 
     pub fn pin_agent_root_for_spawn(
@@ -7918,10 +7915,10 @@ impl RuntimeEngine {
                 let relative = selected.layout.worktree_relative(&agent_id.0)?;
                 let keys = WorkspaceClaimKeys {
                     agent_id: Some(agent_id.clone()),
-                    workspace: Some(WorkspaceKey {
+                    workspaces: vec![WorkspaceKey {
                         root_identity: roots.worktrees_identity,
                         relative_path: relative.clone(),
-                    }),
+                    }],
                 };
                 (
                     path,
@@ -8048,10 +8045,20 @@ impl RuntimeEngine {
                     }
                 };
 
-                let fork_read = fork_from
-                    .as_ref()
-                    .map(|source| engine.begin_fork_read(source))
-                    .transpose()?;
+                let fork_read = match fork_from.as_ref() {
+                    Some(fork) => {
+                        let read = match engine.begin_fork_read(fork) {
+                            Ok(read) => read,
+                            Err(_) if source == AdmissionSource::Deferred => {
+                                return Ok(SpawnAdmitted::NotReady);
+                            }
+                            Err(error) => return Err(error),
+                        };
+                        engine.check_fork_conversation(fork).await?;
+                        Some(read)
+                    }
+                    None => None,
+                };
 
                 // A retired agent coming back finds its own workspace, which a
                 // cleanup command may be deleting build artifacts from right
@@ -10891,7 +10898,7 @@ impl RuntimeEngine {
                     .try_claim(
                         workspace_claims::WorkspaceClaimKeys {
                             agent_id: Some(agent_id.clone()),
-                            workspace: None,
+                            workspaces: Vec::new(),
                         },
                         workspace_claims::WorkspaceClaimKind::AgentOperation,
                     )
@@ -15508,11 +15515,6 @@ async fn perform_spawn_inner(
             .record_conversation_use(&agent_id, adapter.name(), id)
             .await?;
     }
-    if let Some(source) = fork_from.as_ref() {
-        engine
-            .record_conversation_use(&source.agent_id, adapter.name(), &source.session_id)
-            .await?;
-    }
     let signal_tx = signal_tx.with_conversation_records(
         engine.conversation_records(),
         agent_sessions::Provider::from_adapter(adapter.name()),
@@ -16787,7 +16789,7 @@ mod tests {
         let _ = retirement.await;
         let keys = workspace_claims::WorkspaceClaimKeys {
             agent_id: Some(id.clone()),
-            workspace: None,
+            workspaces: Vec::new(),
         };
         assert!(matches!(
             engine
@@ -16968,7 +16970,7 @@ mod tests {
         lease.agent_proof(&id).assert_agent(&id);
         let keys = workspace_claims::WorkspaceClaimKeys {
             agent_id: Some(id.clone()),
-            workspace: None,
+            workspaces: Vec::new(),
         };
         for kind in [
             WorkspaceClaimKind::SpawnAdmission,
@@ -19119,6 +19121,27 @@ esac
             .cancel_cleanup_for_agent(&AgentId::new("agent-1".to_string()))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn checkout_removal_cancels_running_clean_worktree() {
+        let repos = tempfile::tempdir().unwrap();
+        let agent_id = AgentId::new("77");
+        let (engine, wt) = clean_worktree_fixture(&repos, &agent_id.0);
+        engine
+            .handle_command(clean_command(&wt, &agent_id.0, "exec sleep 30", 30))
+            .await
+            .unwrap();
+        assert!(engine.cleaning.read().await.contains_key(&agent_id));
+
+        let result = engine
+            .handle_command(Command::RemoveCheckout {
+                agent_id: agent_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(result, Some(serde_json::json!({"done": true})));
+        assert!(!engine.cleaning.read().await.contains_key(&agent_id));
     }
 
     /// A command that will not finish is killed at its timeout and releases the

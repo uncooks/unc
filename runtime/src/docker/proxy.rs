@@ -927,6 +927,45 @@ mod tests {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[tokio::test]
+    async fn removal_tracks_creates_after_proxy_shutdown_and_client_disconnect() {
+        let daemon = FakeDaemon::start().await;
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("proxy.sock");
+        let agent = crate::types::AgentId::new("15");
+        let registry = super::super::claim::ProxyRegistry::default();
+        let proxy = DockerProxy::start_tracked(
+            daemon.socket().to_path_buf(),
+            socket.clone(),
+            Labels::for_agent("15", "test-runtime", 1, None),
+            Policy::new(Vec::new(), Vec::new()),
+            1,
+            Some((Arc::downgrade(&registry), agent.clone())),
+        )
+        .await
+        .unwrap();
+        let mut client = UnixStream::connect(&socket).await.unwrap();
+        client.write_all(
+            b"POST /containers/create?holdForTest=1 HTTP/1.1\r\nHost: local\r\nContent-Length: 2\r\n\r\n{}"
+        ).await.unwrap();
+        tokio::time::timeout(DOCKER_CONNECT_TIMEOUT, async {
+            while daemon.requests_to("/containers/create").await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the request reached the daemon");
+        drop(client);
+        proxy.shutdown().await;
+        assert!(!socket.exists());
+        drop(proxy);
+        let wait = registry.wait_for_creates(&agent);
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        daemon.release_stream();
+        wait.await;
+    }
+
     #[test]
     fn endpoint_timeout_policy() {
         for path in [

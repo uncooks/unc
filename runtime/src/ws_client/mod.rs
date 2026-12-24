@@ -4141,6 +4141,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn removal_finishes_after_its_ack_receiver_disconnects() {
+        let workdir = tempfile::tempdir().unwrap();
+        let client = stop_test_client(workdir.path(), Arc::new(RuntimeEngine::new()));
+        let tunnels = Arc::new(std::sync::Mutex::new(TunnelMap::new()));
+        let keys = AccountKeyStore::default();
+        let (old_tx, old_rx) = mpsc::channel(1);
+        let (work_tx, mut work_rx) = mpsc::channel(1);
+        let text = serde_json::json!({
+            "v": wire::PROTOCOL_VERSION, "kind": "command",
+            "commandId": "remove-after-disconnect",
+            "command": {"type": "RemoveCheckout", "agentId": 15},
+        })
+        .to_string();
+        client
+            .admit_command("account", &text, &keys, &old_tx, &tunnels, &work_tx)
+            .unwrap();
+        let work = work_rx.recv().await.unwrap();
+        drop(old_rx);
+        client.clone().run_session_work(work).await;
+        let (new_tx, mut new_rx) = mpsc::channel(1);
+        client
+            .admit_command("account", &text, &keys, &new_tx, &tunnels, &work_tx)
+            .unwrap();
+        let ack = new_rx.try_recv().unwrap();
+        assert!(ack.accepted);
+        assert_eq!(ack.result.unwrap(), serde_json::json!({"done": true}));
+        assert!(
+            work_rx.try_recv().is_err(),
+            "only this completed command's exact replay is cached"
+        );
+    }
+
+    #[tokio::test]
     async fn removals_cannot_fill_command_admission() {
         let workdir = tempfile::tempdir().unwrap();
         let client = stop_test_client(workdir.path(), Arc::new(RuntimeEngine::new()));

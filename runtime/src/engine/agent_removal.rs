@@ -24,6 +24,11 @@ pub(super) enum Scope {
     Agent,
 }
 
+struct ClaimedWorkspaces {
+    checkouts: Vec<PathBuf>,
+    _lease: Arc<super::WorkspaceClaimLease>,
+}
+
 enum Incomplete {
     Busy,
     Blocked(&'static str),
@@ -143,6 +148,30 @@ impl RuntimeEngine {
         })
     }
 
+    /// Revalidate a parked fork without recreating the source agent's journal.
+    pub(super) async fn check_fork_conversation(
+        &self,
+        source: &crate::types::ForkSource,
+    ) -> crate::types::Result<()> {
+        let Some(records) = self.conversation_records() else {
+            return Ok(());
+        };
+        let session = source.session_id.clone();
+        let given_up = super::blocking_phase(move || Ok(records.is_given_up(&session)?)).await;
+        match given_up {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(crate::types::RuntimeError::Other(
+                super::agent_sessions::MISSING_SESSION.into(),
+            )),
+            Err(error) => {
+                tracing::error!(agent_id = %source.agent_id, %error, "could not check fork source conversation");
+                Err(crate::types::RuntimeError::Other(
+                    "The runtime could not verify the source conversation.".into(),
+                ))
+            }
+        }
+    }
+
     pub(crate) fn removal_would_interrupt_read(&self, agent: &AgentId) -> bool {
         self.session_uses.reading(agent)
     }
@@ -152,10 +181,25 @@ impl RuntimeEngine {
         agent: AgentId,
         scope: Scope,
     ) -> serde_json::Value {
+        if !super::is_safe_filename(&agent.0) {
+            return failed_answer();
+        }
         let deadline = RemovalDeadline(Instant::now() + REMOVAL_TIME_LIMIT);
-        let result = match self.session_uses.remove(&agent) {
-            Some(_removal) => self.try_remove_agent_data(&agent, scope, deadline).await,
-            None => Err(Incomplete::Busy),
+        let Some(removal) = self.session_uses.remove(&agent) else {
+            return busy_answer();
+        };
+        let engine = self.clone();
+        let id = agent.clone();
+        let work = tokio::spawn(async move {
+            let _removal = removal;
+            engine.try_remove_agent_data(&id, scope, deadline).await
+        });
+        let result = match work.await {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::error!(agent_id = %agent, %error, "agent removal task ended abnormally");
+                return failed_answer();
+            }
         };
         let answer = match result {
             Ok(session) => RemoveAgentDataAckResult {
@@ -176,17 +220,55 @@ impl RuntimeEngine {
         deadline: RemovalDeadline,
     ) -> Result<Option<RetainedCheckoutSession>, Incomplete> {
         deadline.check(agent, "stop executions")?;
-        let _stopped_paths = self.stop_agent_for_removal(agent, deadline).await?;
+        let stopped_paths = self.stop_agent_for_removal(agent, deadline).await?;
         deadline.check(agent, "stop services")?;
         self.stop_services_for_removal(agent, deadline).await?;
+        deadline.check(agent, "cancel worktree cleanup")?;
+        self.cancel_cleanup_for_agent(agent)
+            .await
+            .map_err(|error| {
+                tracing::warn!(agent_id = %agent, %error, "worktree cleanup has not stopped");
+                Incomplete::Busy
+            })?;
+
+        deadline.check(agent, "claim checkouts")?;
+        let workspaces = self.claim_removal_workspaces(agent, deadline).await?;
+        deadline.check(agent, "capture final snapshots")?;
+        let _build = match self
+            .signal_tx
+            .snapshots
+            .capture_for_agent_removal(
+                agent,
+                workspaces.checkouts.clone(),
+                stopped_paths,
+                file_executor(),
+                deadline.0,
+            )
+            .await
+        {
+            Ok(permit) => permit,
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                tracing::error!(agent_id = %agent, phase = "capture final snapshots", "agent removal deadline elapsed");
+                return Err(Incomplete::Busy);
+            }
+            Err(error) => {
+                tracing::error!(agent_id = %agent, %error, "agent removal could not join snapshot work");
+                return Err(Incomplete::Blocked(
+                    "The runtime could not finish capturing the agent's snapshots.",
+                ));
+            }
+        };
         deadline.check(agent, "read kept conversation")?;
         let session = if scope == Scope::Checkout {
             self.retained_checkout_session(agent, deadline).await?
         } else {
             None
         };
+        // Keep exit and park facts available until the kept session's locator
+        // has been saved by the move operation.
         deadline.check(agent, "move agent data")?;
-        self.move_agent_data(agent, scope).await?;
+        self.move_agent_data(agent, scope, &workspaces, deadline)
+            .await?;
         deadline.check(agent, "finish move")?;
         Ok(session)
     }
@@ -294,7 +376,7 @@ impl RuntimeEngine {
             .try_claim(
                 super::WorkspaceClaimKeys {
                     agent_id: Some(agent.clone()),
-                    workspace: None,
+                    workspaces: Vec::new(),
                 },
                 WorkspaceClaimKind::AgentOperation,
             )
@@ -314,16 +396,7 @@ impl RuntimeEngine {
         }
 
         deadline.check(agent, "stop Playwright dashboard")?;
-        let dashboard = self
-            .playwright_dashboards
-            .read()
-            .await
-            .get(agent)
-            .map(|dashboard| (dashboard.pgid, dashboard.reaped.clone()));
-        if let Some((pgid, reaped)) = dashboard {
-            reap_service_group(agent, pgid, reaped, deadline).await?;
-            self.playwright_dashboards.write().await.remove(agent);
-        }
+        self.reap_playwright_dashboard(agent, deadline).await?;
 
         deadline.check(agent, "stop Playwright daemons")?;
         if let Some(roots) = &self.cleanup_roots {
@@ -369,6 +442,37 @@ impl RuntimeEngine {
         self.remove_agent_containers(agent, deadline).await
     }
 
+    pub(super) async fn stop_playwright_dashboard_checked(&self, agent: &AgentId) {
+        const DASHBOARD_STOP_LIMIT: Duration = Duration::from_secs(10);
+        let deadline = RemovalDeadline(Instant::now() + DASHBOARD_STOP_LIMIT);
+        let _ = self.reap_playwright_dashboard(agent, deadline).await;
+    }
+
+    async fn reap_playwright_dashboard(
+        &self,
+        agent: &AgentId,
+        deadline: RemovalDeadline,
+    ) -> Result<(), Incomplete> {
+        let dashboard = self
+            .playwright_dashboards
+            .read()
+            .await
+            .get(agent)
+            .map(|dashboard| (dashboard.pgid, dashboard.reaped.clone()));
+        if let Some((pgid, reaped)) = dashboard {
+            reap_service_group(agent, pgid, reaped, deadline).await?;
+            let mut dashboards = self.playwright_dashboards.write().await;
+            if dashboards
+                .get(agent)
+                .is_some_and(|handle| handle.pgid == pgid)
+            {
+                dashboards.remove(agent);
+            }
+        }
+
+        Ok(())
+    }
+
     async fn remove_agent_containers(
         &self,
         agent: &AgentId,
@@ -381,13 +485,17 @@ impl RuntimeEngine {
             Some((docker.socket.clone(), docker.runtime_id.clone()))
         } else if let Some((env, runtime_id)) = self.docker_env.clone().zip(self.runtime_id.clone())
         {
+            let id = agent.clone();
             file_executor()
-                .run(move || env.removal_socket().map(|socket| (socket, runtime_id)))
+                .run(move || {
+                    deadline.check(&id, "find Docker daemon")?;
+                    Ok(env.removal_socket().map(|socket| (socket, runtime_id)))
+                })
                 .await
                 .map_err(|error| {
                     tracing::error!(agent_id = %agent, %error, "Docker socket probe worker failed");
                     Incomplete::Blocked("The runtime could not find the Docker daemon.")
-                })?
+                })??
         } else {
             None
         };
@@ -470,7 +578,109 @@ impl RuntimeEngine {
         result
     }
 
-    async fn move_agent_data(&self, _agent: &AgentId, _scope: Scope) -> Result<(), Incomplete> {
+    async fn claim_removal_workspaces(
+        &self,
+        agent: &AgentId,
+        deadline: RemovalDeadline,
+    ) -> Result<ClaimedWorkspaces, Incomplete> {
+        let mut keys = super::WorkspaceClaimKeys {
+            agent_id: Some(agent.clone()),
+            workspaces: Vec::new(),
+        };
+        let Some(roots) = self.cleanup_roots.clone() else {
+            let lease = self
+                .workspace_claims
+                .try_claim(keys, WorkspaceClaimKind::Removing)
+                .map_err(|_| Incomplete::Busy)?;
+            return Ok(ClaimedWorkspaces {
+                checkouts: Vec::new(),
+                _lease: lease,
+            });
+        };
+        let id = agent.clone();
+        let discover = roots.clone();
+        let io_failed = |error: &dyn std::fmt::Display| {
+            tracing::error!(agent_id = %agent, path = %roots.worktrees.path().display(), %error, "could not enumerate agent checkouts");
+            Incomplete::Blocked("The runtime could not inspect the agent's checkouts.")
+        };
+        let (paths, agents_identity) = file_executor().run(move || {
+            deadline.check(&id, "enumerate checkouts")?;
+            let inspect = || std::io::Result::Ok((worktree_locations(&discover, &id)?, discover.agents.identity()?));
+            inspect().map_err(|error| {
+                tracing::error!(agent_id = %id, path = %discover.worktrees.path().display(), %error, "could not enumerate agent checkouts");
+                Incomplete::Blocked("The runtime could not inspect the agent's checkouts.")
+            })
+        }).await.map_err(|error| io_failed(&error))??;
+        keys.workspaces = paths
+            .iter()
+            .map(|relative_path| super::WorkspaceKey {
+                root_identity: roots.worktrees_identity,
+                relative_path: relative_path.clone(),
+            })
+            .collect();
+        keys.workspaces.push(super::WorkspaceKey {
+            root_identity: agents_identity,
+            relative_path: PathBuf::from(&agent.0).join("scratch"),
+        });
+        deadline.check(agent, "acquire checkout claim")?;
+        let lease = self
+            .claim_agent_checkout_removal(keys, file_executor(), deadline.0)
+            .await
+            .map_err(|error| match error {
+                crate::types::RuntimeError::WorkspaceCleanupInProgress => {
+                    let _ = deadline.check(agent, "acquire checkout claim");
+                    Incomplete::Busy
+                }
+                _ => io_failed(&error),
+            })?;
+        let checkouts = paths
+            .into_iter()
+            .map(|path| roots.worktrees.path().join(path))
+            .collect();
+        Ok(ClaimedWorkspaces {
+            checkouts,
+            _lease: lease,
+        })
+    }
+
+    async fn settle_removal_service_records(
+        &self,
+        agent: &AgentId,
+        deadline: RemovalDeadline,
+    ) -> Result<(), Incomplete> {
+        let records = self
+            .exited_agents
+            .read()
+            .await
+            .iter()
+            .filter(|(key, record)| {
+                &key.agent_id == agent
+                    && record.service_disposition
+                        == crate::ws_client::ExitedAgentDisposition::Pending
+            })
+            .map(|(key, record)| (key.clone(), record.clone()))
+            .collect::<Vec<_>>();
+        for (key, mut record) in records {
+            deadline.check(agent, "settle stopped services")?;
+            record.service_disposition = crate::ws_client::ExitedAgentDisposition::Cleaned;
+            self.persist_exited_agent(&key, record)
+                .await
+                .map_err(|error| {
+                    tracing::error!(agent_id = %agent, %error, "could not settle stopped services");
+                    Incomplete::Blocked("The runtime could not save the agent's service cleanup.")
+                })?;
+        }
+        Ok(())
+    }
+
+    async fn move_agent_data(
+        &self,
+        agent: &AgentId,
+        _scope: Scope,
+        _workspace: &ClaimedWorkspaces,
+        deadline: RemovalDeadline,
+    ) -> Result<(), Incomplete> {
+        self.settle_removal_service_records(agent, deadline).await?;
         #[cfg(not(test))]
         return Err(Incomplete::Blocked(
             "Agent data removal is not available yet.",
@@ -478,6 +688,32 @@ impl RuntimeEngine {
         #[cfg(test)]
         return Ok(());
     }
+}
+
+fn worktree_locations(
+    roots: &super::CleanupRoots,
+    agent: &AgentId,
+) -> std::io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(roots.worktrees.descriptor_path())? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = PathBuf::from(entry.file_name());
+        let bucket = match roots.worktrees.child(&name, false) {
+            Ok(bucket) => bucket,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        match std::fs::symlink_metadata(bucket.descriptor_path().join(&agent.0)) {
+            Ok(_) => paths.push(name.join(&agent.0)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    paths.sort_unstable();
+    Ok(paths)
 }
 
 async fn reap_service_group(
@@ -514,15 +750,19 @@ async fn wait_for_service_exit(
 ) -> Result<(), Incomplete> {
     loop {
         deadline.check(agent, "verify service process exit")?;
+        let id = agent.clone();
         let (alive, observation) = file_executor()
-            .run(move || (running(), running))
+            .run(move || {
+                deadline.check(&id, "verify service process exit")?;
+                Ok((running(), running))
+            })
             .await
             .map_err(|error| {
                 tracing::error!(agent_id = %agent, %error, "service process probe worker failed");
                 Incomplete::Blocked(
                     "The runtime could not confirm that the agent's services stopped.",
                 )
-            })?;
+            })??;
         if !alive {
             return Ok(());
         }
@@ -572,6 +812,54 @@ mod tests {
             serde_json::json!({"done": true})
         );
     }
+
+    #[tokio::test]
+    async fn parked_fork_cannot_reopen_a_given_up_conversation() {
+        use super::super::agent_sessions::{Provider, RemovalRecord, MISSING_SESSION};
+
+        let root = tempfile::tempdir().unwrap();
+        let engine = RuntimeEngine::new().with_repos_dir(Some(root.path().join("repos")));
+        let records = engine.conversation_records().unwrap();
+        let agent = AgentId::new("42");
+        let sources = [
+            (Provider::Claude, "claude-id"),
+            (Provider::Codex, "codex-id"),
+        ];
+        for (provider, id) in sources {
+            records
+                .started(&agent, provider, id, true, None)
+                .await
+                .unwrap();
+        }
+        let fork_source = |id: &str| crate::types::ForkSource {
+            agent_id: agent.clone(),
+            session_id: id.into(),
+            attempt_id: "attempt".into(),
+            capture_id: None,
+            reuse_capture: false,
+        };
+        for (_, id) in sources {
+            engine
+                .check_fork_conversation(&fork_source(id))
+                .await
+                .unwrap();
+        }
+        let mut removal = RemovalRecord::new(&agent);
+        super::super::blocking_phase(move || {
+            records.import_legacy(&[])?;
+            records.give_up_journal(uuid::Uuid::new_v4(), &mut removal)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        for (_, id) in sources {
+            let result = engine.check_fork_conversation(&fork_source(id)).await;
+            assert!(
+                matches!(result, Err(crate::types::RuntimeError::Other(msg)) if msg == MISSING_SESSION)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn removal_stops_live_and_parked_runs_with_a_full_outbox() {
         let root = tempfile::tempdir().unwrap();
@@ -742,5 +1030,163 @@ mod tests {
         reaped.send_replace(true);
         assert_eq!(remove.await.unwrap()["done"], true);
         assert!(!engine.dev_servers.read().await.contains_key(&agent));
+    }
+    #[tokio::test]
+    async fn one_removal_claim_excludes_every_checkout_path() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = RuntimeEngine::new().with_repos_dir(Some(root.path().join("repos")));
+        let worktrees = engine.cleanup_roots.as_ref().unwrap().worktrees.path();
+        let paths = [worktrees.join("first/15"), worktrees.join("second/15")];
+        for path in &paths {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let agent = AgentId::new("15");
+        let deadline = RemovalDeadline(Instant::now() + REMOVAL_TIME_LIMIT);
+        let keys = engine
+            .workspace_claim_keys(None, &paths[1], false)
+            .await
+            .unwrap();
+        let push = engine
+            .workspace_claims
+            .try_claim(keys.clone(), WorkspaceClaimKind::AgentOperation)
+            .unwrap();
+        assert!(matches!(
+            engine.claim_removal_workspaces(&agent, deadline).await,
+            Err(Incomplete::Busy)
+        ));
+        drop(push);
+        let removal = engine
+            .claim_removal_workspaces(&agent, deadline)
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(removal.checkouts, paths);
+        for path in &paths {
+            let keys = engine
+                .workspace_claim_keys(None, path, false)
+                .await
+                .unwrap();
+            assert!(matches!(
+                engine
+                    .workspace_claims
+                    .try_claim(keys, WorkspaceClaimKind::SpawnAdmission),
+                Err(WorkspaceClaimKind::Removing)
+            ));
+        }
+        drop(removal);
+        assert!(engine
+            .workspace_claims
+            .try_claim(keys, WorkspaceClaimKind::AgentOperation)
+            .is_ok());
+    }
+    #[tokio::test]
+    async fn starting_removal_waits_for_files_even_after_terminal_is_stored() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let root = tempfile::tempdir().unwrap();
+        let engine = RuntimeEngine::new().with_repos_dir(Some(root.path().join("repos")));
+        let durable = Arc::new(
+            crate::ws_client::DurableSignalStore::open(root.path(), "01TEST00000000000000000000")
+                .await
+                .unwrap(),
+        );
+        engine
+            .install_durable_signal_store(durable.clone())
+            .await
+            .unwrap();
+        durable.force_count_quota_full().unwrap();
+        let agent = AgentId::new("15");
+        let incarnation = uuid::Uuid::new_v4();
+        let completion = TerminalCompletion::pending();
+        let count = Arc::new(AtomicUsize::new(0));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let files = super::super::filesystem_operation(&count, &notify);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker = tokio::spawn(std::future::pending::<()>());
+        engine.spawning.write().await.insert(
+            agent.clone(),
+            super::super::SpawnReservation {
+                checkout: Default::default(),
+                review: false,
+                cancel: cancel.clone(),
+                keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
+                worktree_relative: None,
+                bare_relative: None,
+                finished: Arc::default(),
+                filesystem_ops: count,
+                filesystem_notify: notify,
+                abort: worker.abort_handle(),
+                record: engine.starting_spawn_record(
+                    &agent,
+                    Some(1),
+                    Some(incarnation),
+                    "test",
+                    None,
+                ),
+                queued_inputs: Vec::new(),
+                completion: completion.clone(),
+            },
+        );
+        let remove = tokio::spawn({
+            let engine = engine.clone();
+            let agent = agent.clone();
+            async move { engine.remove_agent_data(agent, Scope::Agent).await }
+        });
+        completion.removal.cancelled().await;
+        assert!(cancel.load(Ordering::SeqCst));
+        engine
+            .finish_terminal_signal(
+                super::super::TerminalOwner::Spawning,
+                agent.clone(),
+                Some(1),
+                Some(incarnation),
+                crate::types::Signal::AgentExited {
+                    agent_id: agent,
+                    execution_generation: Some(1),
+                    spawn_incarnation_id: Some(incarnation),
+                    exit_code: None,
+                    signal: None,
+                    exit_reason: crate::types::ExitReason::Stopped,
+                },
+                true,
+                completion,
+            )
+            .await;
+        assert!(!remove.is_finished());
+        drop(files);
+        assert_eq!(remove.await.unwrap()["done"], true);
+        worker.abort();
+    }
+    #[tokio::test]
+    async fn checkout_ack_carries_kept_session_without_an_emitted_signal() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = RuntimeEngine::new().with_repos_dir(Some(root.path().join("repos")));
+        let agent = AgentId::new("1");
+        let mut signals = engine.subscribe_signals();
+        engine
+            .conversation_records()
+            .unwrap()
+            .started(
+                &agent,
+                super::super::agent_sessions::Provider::Claude,
+                "kept",
+                true,
+                Some("replaced"),
+            )
+            .await
+            .unwrap();
+        let checkout = engine
+            .remove_agent_data(agent.clone(), Scope::Checkout)
+            .await;
+        assert_eq!(
+            checkout,
+            serde_json::json!({
+                "done": true, "session": {"id": "kept", "resumable": true, "replaces": "replaced"}
+            })
+        );
+        assert!(signals.try_recv().is_err());
+        assert_eq!(
+            engine.remove_agent_data(agent, Scope::Agent).await,
+            serde_json::json!({"done": true})
+        );
     }
 }

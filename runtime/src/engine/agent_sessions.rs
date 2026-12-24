@@ -505,6 +505,10 @@ impl ConversationRecords {
         .map_err(io::Error::other)?
     }
 
+    pub(super) fn is_given_up(&self, id: &str) -> io::Result<bool> {
+        self.with_index(|index, _| Ok(index.given_up(id)))
+    }
+
     pub(super) fn current(&self, agent: &AgentId) -> io::Result<Option<RetainedCheckoutSession>> {
         self.with_index(|index, _| {
             let Some(journal) = index.journals.get(&agent.0) else {

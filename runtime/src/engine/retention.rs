@@ -152,7 +152,7 @@ impl RuntimeEngine {
             RetainedEntry::SessionLocator { .. } if scope == RetainedScope::Locator => {
                 workspace_claims::WorkspaceClaimKeys {
                     agent_id: Some(id.clone()),
-                    workspace: None,
+                    workspaces: Vec::new(),
                 }
             }
             RetainedEntry::Workspace { path, .. } if scope != RetainedScope::Locator => {
