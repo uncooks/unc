@@ -3484,6 +3484,29 @@ export const runtimes = pgTable(
   ],
 );
 
+export const agentDataRemovals = pgTable(
+  "agent_data_removals",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    runtimeId: text("runtime_id")
+      .notNull()
+      .references(() => runtimes.id, { onDelete: "cascade" }),
+    agentId: integer("agent_id").notNull(),
+    scope: text("scope", { enum: ["checkout", "agent"] }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    retryAt: timestamp("retry_at", { withTimezone: true }).notNull().defaultNow(),
+    attemptedAt: timestamp("attempted_at", { withTimezone: true }),
+    lastError: text("last_error"),
+    wanted: boolean("wanted").notNull().default(false),
+  },
+  (t) => [
+    uniqueIndex("agent_data_removals_runtime_agent_idx").on(t.runtimeId, t.agentId),
+    index("agent_data_removals_runtime_retry_idx").on(t.runtimeId, t.retryAt, t.id),
+    check("agent_data_removals_agent_id_check", sql`${t.agentId} > 0`),
+    check("agent_data_removals_scope_check", sql`${t.scope} IN ('checkout', 'agent')`),
+  ],
+);
+
 export const runtimeToolchains = pgTable(
   "runtime_toolchains",
   {
@@ -14243,6 +14266,7 @@ export const fullSchema = {
   validationRounds,
   validations,
   runtimes,
+  agentDataRemovals,
   runtimeAuthorityGates,
   runtimeLaunchKeys,
   runtimeToolchains,

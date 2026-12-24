@@ -20,7 +20,16 @@ import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
-import { agents, projects, tasks, taskEffects, taskStates } from "@/server/db/schema";
+import {
+  agentDataRemovals,
+  agents,
+  projects,
+  schedulerServiceWakeups,
+  tasks,
+  taskEffects,
+  taskStates,
+} from "@/server/db/schema";
+import { removalPending, requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
 import { ulid } from "ulid";
 import type { AgentConfig } from "@/server/db/json-types";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
@@ -149,6 +158,49 @@ async function assignSweepOwner(
 function tally(measuredBytes: number, measured: number, unmeasured: number): ByteTally {
   return { measuredBytes, measured, unmeasured };
 }
+
+describe("agent data removal demand", () => {
+  it("keeps the first request time and replaces the identity only when the scope grows", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { accountId } = await scaffoldTask(db, { withWorker: false });
+      const { runtimeId } = await createTestRuntime(db, { accountId });
+      const checkout = { runtimeId, agentId: 2_147_483_647, scope: "checkout" } as const;
+      const agent = { ...checkout, scope: "agent" } as const;
+      const read = () => db.transaction((tx) => removalPending(tx, runtimeId, checkout.agentId));
+      await db.transaction((tx) => requestAgentDataRemoval(tx, [checkout]));
+      const first = await read();
+      expect(first?.scope).toBe("checkout");
+      expect(
+        await db
+          .select()
+          .from(schedulerServiceWakeups)
+          .where(eq(schedulerServiceWakeups.runtimeId, runtimeId)),
+      ).toHaveLength(1);
+
+      await db
+        .update(agentDataRemovals)
+        .set({ lastError: "busy", wanted: true })
+        .where(eq(agentDataRemovals.runtimeId, runtimeId));
+      await db.transaction((tx) => requestAgentDataRemoval(tx, [checkout]));
+      expect(await read()).toMatchObject({ id: first?.id, lastError: "busy" });
+
+      await db.transaction((tx) => requestAgentDataRemoval(tx, [checkout, agent]));
+      const raised = await read();
+      expect(raised).toMatchObject({
+        scope: "agent",
+        createdAt: first?.createdAt,
+        lastError: null,
+        wanted: true,
+      });
+      expect(raised?.id).not.toBe(first?.id);
+      await db.transaction((tx) => requestAgentDataRemoval(tx, [checkout]));
+      expect(await read()).toEqual(raised);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
 
 beforeEach(() => {
   vi.mocked(runtimeHasCapability).mockReset().mockReturnValue(false);
