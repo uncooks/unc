@@ -72,6 +72,7 @@ export function formatTodoCancelledLine(opts: {
 
 /** Fixed error reasons a fork failure notice can carry. */
 export const FORK_FAILURE_REASONS = {
+  sourceRemovalPending: "cannot fork while the source agent's checkout is being removed",
   /** The source agent's fork request was replaced before it ran. */
   sourceSuperseded: "fork source request was superseded",
   /** The source process stopped while its fork capture was in flight. */

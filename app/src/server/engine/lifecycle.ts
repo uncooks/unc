@@ -1,3 +1,4 @@
+import { FORK_FAILURE_REASONS } from "./messages/worker-state";
 import { assertParkDispatch, prepareParkSiblings, preservesPark } from "./legacy-park";
 import { allocateMcpRevision } from "@/server/runtime/mcp-config-revision";
 import { executionGitRepository } from "@/server/git/verified-repository-owner";
@@ -39,7 +40,10 @@ import {
 import { MCP_STDIO_CAPABILITY, SPAWN_CONTINUE_INPUT_CAPABILITY } from "@/server/runtime/protocol";
 import { readForkBatch } from "./fork-batch";
 import { findTaskPauseStop } from "@/server/runtime/task-pause";
-import { TaskExecutionPausedBeforeDispatchError } from "@/server/runtime/command-errors";
+import {
+  CommandNotDispatchedError,
+  TaskExecutionPausedBeforeDispatchError,
+} from "@/server/runtime/command-errors";
 import {
   readTaskExecutionPaused,
   taskExecutionUnpausedSql,
@@ -172,7 +176,9 @@ import {
   agentDataLaunchDecision,
   isAgentDataRemovalPendingError,
   requestAgentDataRemoval,
+  removalHoldOpen,
   removalPending,
+  REMOVAL_FORK_HOLD_MS,
 } from "./agent-data-removal";
 import {
   and,
@@ -1891,6 +1897,24 @@ const forkDispatchSchema = spawnOwnerSchema.extend({
   claimToken: z.string().nullable(),
   repoExpiries: spawnRepoExpiriesSchema,
 });
+/** The caller retains the source lock. Only an existing fork with a live source
+ * may use the checkout while the bounded removal hold still protects it. */
+async function forkSourceCheckoutAvailable(
+  tx: AppDbOrTx,
+  source: Pick<typeof agents.$inferSelect, "id" | "runtimeId" | "pid" | "stopReason">,
+  attempt?: Pick<typeof forkSpawnAttempts.$inferSelect, "createdAt">,
+): Promise<boolean> {
+  const removal = source.runtimeId && (await removalPending(tx, source.runtimeId, source.id));
+  if (!removal) return true;
+  if (!attempt || source.pid === null || isReversibleIdleRest(source)) return false;
+  return removalHoldOpen(
+    tx,
+    new Date(
+      Math.min(removal.createdAt.getTime(), attempt.createdAt.getTime()) + REMOVAL_FORK_HOLD_MS,
+    ),
+  );
+}
+
 async function assertForkDispatchUnpaused(
   tx: AppDbOrTx,
   args: z.infer<typeof forkDispatchSchema>,
@@ -1906,6 +1930,8 @@ async function assertForkDispatchUnpaused(
       id: agents.id,
       taskId: agents.taskId,
       runtimeId: agents.runtimeId,
+      pid: agents.pid,
+      stopReason: agents.stopReason,
       sessionId: agents.sessionId,
       sessionProvisional: agents.sessionProvisional,
       executionRepo: agents.executionRepo,
@@ -1922,6 +1948,8 @@ async function assertForkDispatchUnpaused(
         source.runtimeId !== args.expectedRuntimeId))
   )
     throw new SessionSupersededError("Fork source session changed before dispatch");
+  if (!args.reuseCapture && source && !(await forkSourceCheckoutAvailable(tx, source, attempt)))
+    throw new CommandNotDispatchedError(FORK_FAILURE_REASONS.sourceRemovalPending);
   if (!args.reuseCapture && hasBoundMainCredential(args.repoExpiries)) {
     const sourceRepo = executionGitRepository(source?.executionRepo ?? null);
     const destination = args.gitRepoOwner;
@@ -2531,13 +2559,18 @@ export async function claimForkAgentSpawn(
   const existing = opts.attempt ?? opts.reissue;
   const reissue = existing?.reissued ? existing : undefined;
   if (!source && !reissue) throw new McpToolError("fork source absent");
-  const [currentSource] = reissue
-    ? [{ sessionId: reissue.sourceSessionId, sessionProvisional: false }]
+  const [lockedSource] = reissue
+    ? []
     : await db
-        .select({ sessionId: agents.sessionId, sessionProvisional: agents.sessionProvisional })
+        .select()
         .from(agents)
-        .where(eq(agents.id, source?.id ?? -1))
-        .limit(1);
+        .where(and(eq(agents.id, source?.id ?? -1), eq(agents.taskId, source?.taskId ?? "")))
+        .for("share");
+  if (lockedSource && !(await forkSourceCheckoutAvailable(db, lockedSource, existing)))
+    throw new McpToolError(FORK_FAILURE_REASONS.sourceRemovalPending);
+  const currentSource = reissue
+    ? { sessionId: reissue.sourceSessionId, sessionProvisional: false }
+    : lockedSource;
   if (
     !currentSource?.sessionId ||
     (!reissue && currentSource.sessionId !== source?.sessionId) ||

@@ -1,3 +1,8 @@
+import {
+  AgentDataRemovalPendingError,
+  isAgentDataRemovalPendingError,
+  removalPending,
+} from "@/server/engine/agent-data-removal";
 import { verifiedGitRepositorySchema } from "@/server/git/verified-repository-owner";
 import { handlePrCloseEffect } from "@/server/engine/results/pr-cleanup";
 import type { ChatFailureNotice, StoredFailureNotice } from "@/server/engine/chat-failure-events";
@@ -1025,6 +1030,8 @@ async function runRuntimeInputPolicy(
           (await readTaskInputExecutionBlocked(tx, { taskId: effect.taskId, agentId: agent.id }))
         )
           throw new TaskExecutionPausedBeforeDispatchError();
+        if (agent && (await removalPending(tx, runtimeId, agent.id)))
+          throw new AgentDataRemovalPendingError(null);
         if (agent && (await dreamWakeBlocksDelivery(tx, agent.taskId, agent.id)))
           throw new CommandNotDispatchedError(
             "runtime_input waiting for memory review or fork capture",
@@ -1249,6 +1256,18 @@ async function handleRuntimeInput(
           outcome: "contention_waiting",
           site: describeLockContention(error, "runtime input dispatch"),
         };
+      if (isAgentDataRemovalPendingError(error)) {
+        if (effect.dispatchedAt !== null)
+          return {
+            outcome: "ambiguous",
+            detail: {
+              kind: "dispatch_outcome_unresolved",
+              summary: "Agent data removal retains prior input dispatch evidence",
+              context: { effectKind: effect.effectKind },
+            },
+          };
+        return { outcome: "waiting", reason: error.message };
+      }
       if (error instanceof RuntimeInputAwaitingProcessError)
         return { outcome: "waiting", reason: error.message };
       if (typeof error === "object" && error !== null && isTaskExecutionPausedError(error)) {

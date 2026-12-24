@@ -1,3 +1,4 @@
+import { AgentDataRemovalPendingError, removalPending } from "./agent-data-removal";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { agents, tasks } from "@/server/db/schema";
@@ -65,6 +66,8 @@ export const sessionExportDispatchPolicy = defineDispatchPolicy(
         current.worktreePath !== expected.worktreePath
       )
         return false;
+      const removal = await removalPending(tx, expected.runtimeId, current.id);
+      if (removal) throw new AgentDataRemovalPendingError(removal.lastError);
       const checkout = sessionExportCheckout(current);
       if (
         checkout === null ||

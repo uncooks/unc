@@ -5,9 +5,11 @@ import { isDeepStrictEqual } from "node:util";
 import { loadAgentManagerAuthority } from "@/server/engine/manager-authority";
 import { loadScratchManagerLinkedRepos } from "@/server/engine/linked-repos";
 import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
-import { terminalTeardownBackfillKey } from "./terminal-teardown-backfill";
-import { isTerminalTeardownBackfillProjectionOrigin } from "@/server/task-state/effects/pre-execution";
-import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
+import {
+  AgentDataRemovalPendingError,
+  agentDataLaunchDecision,
+  removalPending,
+} from "./agent-data-removal";
 import { isSpawnFailureFence } from "@/lib/agent-error-kind";
 import { settlePendingAcceptanceOnAttemptExit } from "@/server/engine/result-accept-outcome-notice";
 import { readTaskExecutionPaused } from "@/server/task-state/pause-policy";
@@ -217,7 +219,7 @@ import {
   type TaskLifecycleCommandResult,
 } from "@/server/task-state/terminal-writers";
 import type { Tx } from "@/server/task-state/tx";
-import { and, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import crypto from "node:crypto";
 import { ulid } from "ulid";
 import {
@@ -1193,248 +1195,102 @@ export async function resumeTaskFromFailed(
   return (await resumeTaskFromFailedWithCoordinator(db, taskId, opts, false)).transition;
 }
 
-/**
- * Reopen a completed task for a specific agent and respawn that agent on a
- * fresh follow-up branch. Preserves `sessionId` so the agent's CLI conversation
- * resumes where it left off (the runtime keys worktrees by agent_id, and
- * cleanupTaskWorktrees leaves sessionId intact).
- *
- * Status flip: only the caller that wins the conditional `WHERE status='completed'`
- * UPDATE emits the UserUpdateTaskStatus event. Callers that arrive after the flip
- * (status already "running") skip the flip+event but still respawn their agent.
- *
- * `cancelled` and `failed` are out of scope — callers should check before calling.
- *
- * Provider conversations are out of scope too, and refused rather than
- * silently mishandled: a conversation must be reopened WITHOUT minting a branch
- * (see {@link reopenConversationalTaskForAgent}, which
- * `maybeReopenCoordinatorForFollowup` routes to). Keeping the two paths disjoint
- * per task also keeps this one's `followupIdx` anchor — a count of
- * `UserUpdateTaskStatus{from:'completed'}` events on the task — well-defined,
- * since the conversational helper emits an identically-shaped event.
- */
+const FOLLOWUP_REMOVAL_PENDING = "followup_removal_pending";
+
+interface FollowupRemovalWait {
+  until: Date;
+  error?: string;
+}
+
+type SuccessfulFollowupDisposition =
+  | { ready: false; removalWait?: FollowupRemovalWait }
+  | { ready: true; reuseRetainedScratch: boolean };
+
+async function followupRemovalWait(
+  db: AppDb | Tx,
+  agent: Pick<typeof agents.$inferSelect, "taskId" | "runtimeId" | "id">,
+  documentRepair: boolean,
+): Promise<FollowupRemovalWait | undefined> {
+  if ("$client" in db) {
+    return db.transaction(async (tx) => {
+      const [task] = await tx
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(eq(tasks.id, agent.taskId))
+        .for(TASK_ROW_LOCK);
+      if (!task) return;
+      const [current] = await tx
+        .select({ runtimeId: agents.runtimeId })
+        .from(agents)
+        .where(and(eq(agents.id, agent.id), eq(agents.taskId, task.id)))
+        .for("update");
+      return current && read(tx, { ...agent, runtimeId: current.runtimeId }, true);
+    });
+  }
+  return read(db, agent, false);
+
+  async function read(tx: Tx, owner: typeof agent, prioritize: boolean) {
+    if (owner.runtimeId === null) return;
+    const decision = await agentDataLaunchDecision(tx, owner.runtimeId, owner.id, { prioritize });
+    if (decision.kind === "wait") return { until: decision.until };
+    if (documentRepair && decision.kind === "failed") {
+      const row = await removalPending(tx, owner.runtimeId, owner.id);
+      if (row) return { until: row.retryAt, error: decision.error };
+    }
+    return undefined;
+  }
+}
+
 async function successfulFollowupDisposition(
-  db: AppDb,
-  closure: { closedEventId: string; cycle: number },
-  task: typeof tasks.$inferSelect,
+  db: AppDb | Tx,
+  closure: { closedEventId: string },
+  taskId: string,
   agent: typeof agents.$inferSelect,
-  recovery: Awaited<ReturnType<typeof readCodeTargetRecoveryClosedOwner>> = null,
-): Promise<{
-  ready: boolean;
-  reuseRetainedScratch: boolean;
-}> {
-  const taskId = task.id;
-  const originKey = `lifecycle:${closure.closedEventId}`;
-  const recoveryCycle = recovery?.closedEventId === closure.closedEventId ? recovery.cycle : null;
-  const [rows, taskAgents, terminationEvents] = await Promise.all([
-    db
-      .select({
-        taskId: taskEffects.taskId,
-        originKey: taskEffects.originKey,
-        originCycle: taskEffects.originCycle,
-        lastError: taskEffects.lastError,
-        target: taskEffects.target,
-        effectKind: taskEffects.effectKind,
-        state: taskEffects.state,
-        runtimeId: taskEffects.runtimeId,
-        executionGeneration: taskEffects.executionGeneration,
-        spawnIncarnationId: taskEffects.spawnIncarnationId,
-        payload: taskEffects.payload,
-      })
-      .from(taskEffects)
-      .where(
-        and(
-          eq(taskEffects.taskId, taskId),
-          or(
-            and(
-              eq(taskEffects.originKey, originKey),
-              inArray(taskEffects.effectKind, ["runtime_stop", "worktree_cleanup"]),
-            ),
-            // Owners past one proposal are cleaned up under the closure's continuation.
-            and(
-              eq(taskEffects.originCycle, closure.cycle),
-              or(
-                and(
-                  eq(taskEffects.originKey, originKey),
-                  eq(taskEffects.effectKind, "db_repair"),
-                  eq(taskEffects.target, taskId),
-                  sql`${taskEffects.payload}->>'repairKey' = ${terminalTeardownBackfillKey(taskId)}`,
-                ),
-                eq(taskEffects.effectKind, "worktree_cleanup"),
-              ),
-            ),
-          ),
-        ),
+  documentRepair = false,
+): Promise<SuccessfulFollowupDisposition> {
+  const removalWait = await followupRemovalWait(db, agent, documentRepair);
+  if (removalWait) return { ready: false, removalWait };
+
+  // Only a kept scratch workspace has a stop to prove independently of removal.
+  if (agent.runtimeId === null || agent.worktreePath === "")
+    return { ready: true, reuseRetainedScratch: false };
+  const [stop] = await db
+    .select({ state: taskEffects.state })
+    .from(taskEffects)
+    .where(
+      and(
+        eq(taskEffects.taskId, taskId),
+        eq(taskEffects.originKey, `lifecycle:${closure.closedEventId}`),
+        eq(taskEffects.effectKind, "runtime_stop"),
+        eq(taskEffects.target, String(agent.id)),
+        eq(taskEffects.runtimeId, agent.runtimeId),
+        eq(taskEffects.executionGeneration, agent.executionGeneration),
+        sql`${taskEffects.spawnIncarnationId} IS NOT DISTINCT FROM ${agent.turnIncarnationId}`,
+        sql`${taskEffects.payload}->'workspaceRetention'->>'worktreePath' = ${agent.worktreePath}`,
       ),
-    db.select().from(agents).where(eq(agents.taskId, taskId)),
-    db
-      .select({ agentId: events.agentId, payload: events.payload })
+    )
+    .limit(1);
+  if (!stop) return { ready: true, reuseRetainedScratch: false };
+  if (stop.state !== "succeeded") return { ready: false };
+  if (agent.turnIncarnationId !== null) {
+    const [exit] = await db
+      .select({ id: events.id })
       .from(events)
       .where(
         and(
           eq(events.taskId, taskId),
-          inArray(events.eventType, ["AgentLifecycleExited", "AgentLifecycleSpawnFailed"]),
+          eq(events.agentId, agent.id),
+          eq(events.eventType, "AgentLifecycleExited"),
+          sql`${events.payload}->>'streamObsoleteReason' IS NULL`,
+          sql`${events.payload}->>'runtimeId' = ${agent.runtimeId}`,
+          sql`${events.payload}->>'executionGeneration' = ${String(agent.executionGeneration)}`,
+          sql`${events.payload}->>'spawnIncarnationId' = ${agent.turnIncarnationId}`,
         ),
-      ),
-  ]);
-  const continuation = rows.find((row) => row.effectKind === "db_repair");
-  if (continuation && continuation.state !== "succeeded") {
-    return { ready: false, reuseRetainedScratch: false };
+      )
+      .limit(1);
+    if (!exit) return { ready: false };
   }
-  const effects = rows.filter(
-    (row) =>
-      row.effectKind !== "db_repair" &&
-      (row.originKey === originKey ||
-        (continuation && isTerminalTeardownBackfillProjectionOrigin(row))),
-  );
-  const effectsByOwner = new Map<string, typeof effects>();
-  const ownersById = new Map(taskAgents.map((owner) => [String(owner.id), owner]));
-  for (const effect of effects) {
-    const ownerEffects = effectsByOwner.get(effect.target) ?? [];
-    ownerEffects.push(effect);
-    effectsByOwner.set(effect.target, ownerEffects);
-  }
-  const resolveRuntimeOwner = (effect: (typeof effects)[number]) => {
-    const effectOwner = ownersById.get(effect.target);
-    const payload =
-      typeof effect.payload === "object" && effect.payload !== null ? effect.payload : null;
-    return {
-      runtimeId:
-        effect.runtimeId ??
-        (payload && "runtimeId" in payload && typeof payload.runtimeId === "string"
-          ? payload.runtimeId
-          : task.runtimeId),
-      executionGeneration:
-        effect.executionGeneration ??
-        (payload &&
-        "executionGeneration" in payload &&
-        typeof payload.executionGeneration === "number"
-          ? payload.executionGeneration
-          : (effectOwner?.executionGeneration ?? null)),
-      spawnIncarnationId:
-        effect.spawnIncarnationId ??
-        (payload &&
-        "spawnIncarnationId" in payload &&
-        typeof payload.spawnIncarnationId === "string"
-          ? payload.spawnIncarnationId
-          : (effectOwner?.turnIncarnationId ?? null)),
-    };
-  };
-  const ownerNeedsDisposition = (owner: typeof agents.$inferSelect) =>
-    owner.runtimeId !== null ||
-    owner.worktreePath.length > 0 ||
-    owner.pid !== null ||
-    (owner.state !== "unknown" && owner.state !== "errored");
-  // A deleted runtime cannot supply a removal receipt. Only the witnessed
-  // code-target recovery can start fresh after this exact owner retires.
-  const settledForFollowup = (effect: (typeof effects)[number]) => {
-    if (effect.state === "succeeded") return true;
-    if (
-      recoveryCycle === null ||
-      effect.originCycle !== recoveryCycle ||
-      effect.effectKind !== "worktree_cleanup" ||
-      effect.state !== "dead" ||
-      effect.lastError !== "source_runtime_deleted"
-    )
-      return false;
-    const owner = ownersById.get(effect.target);
-    const payload = EFFECT_INTENT_SPECS.worktree_cleanup.payloadSchema.safeParse(effect.payload);
-    return (
-      owner?.runtimeId === null &&
-      owner.state === "unknown" &&
-      owner.pid === null &&
-      payload.success &&
-      owner.worktreePath === payload.data.worktreePath &&
-      owner.executionGeneration === payload.data.executionGeneration &&
-      owner.turnIncarnationId === payload.data.spawnIncarnationId
-    );
-  };
-  const everyOwnerCovered = taskAgents.every(
-    (owner) => effectsByOwner.has(String(owner.id)) || !ownerNeedsDisposition(owner),
-  );
-  const everyEffectReady = effects.every((effect) => {
-    if (!settledForFollowup(effect)) return false;
-    if (effect.effectKind !== "runtime_stop") return true;
-    const { runtimeId, executionGeneration, spawnIncarnationId } = resolveRuntimeOwner(effect);
-    if (runtimeId === null || executionGeneration === null || spawnIncarnationId === null) {
-      return true;
-    }
-    return terminationEvents.some(
-      (event) =>
-        event.agentId !== null &&
-        String(event.agentId) === effect.target &&
-        event.payload.type === "AgentLifecycleExited" &&
-        event.payload.streamObsoleteReason === undefined &&
-        event.payload.runtimeId === runtimeId &&
-        event.payload.executionGeneration === executionGeneration &&
-        event.payload.spawnIncarnationId === spawnIncarnationId,
-    );
-  });
-  // Cleanup completion can project the coordinator to unknown before the
-  // runtime reports process exit. The pinned task runtime plus the agent's
-  // generation and incarnation remain the exact identity for that report.
-  const coordinator = taskAgents.find((owner) => owner.wireName === "coordinator");
-  // A refused target checkout launches no process. Its exact applied spawn
-  // failure proves termination without an AgentExited receipt.
-  const coordinatorExitReady =
-    coordinator === undefined || task.runtimeId === null || coordinator.turnIncarnationId === null
-      ? true
-      : terminationEvents.some(
-          (event) =>
-            event.agentId === coordinator.id &&
-            (event.payload.type === "AgentLifecycleExited" ||
-              (task.codeTarget !== null &&
-                coordinator.errorType === "code_target_spawn_refused" &&
-                event.payload.type === "AgentLifecycleSpawnFailed")) &&
-            event.payload.streamObsoleteReason === undefined &&
-            event.payload.runtimeId === task.runtimeId &&
-            event.payload.executionGeneration === coordinator.executionGeneration &&
-            event.payload.spawnIncarnationId === coordinator.turnIncarnationId,
-        );
-  if (effects.length === 0) {
-    return {
-      ready: everyOwnerCovered,
-      reuseRetainedScratch: false,
-    };
-  }
-  // A closure can own more than one terminal effect. Code coordinators, for
-  // example, stop the process and then remove the worktree. Every effect for
-  // this exact owner and closure must settle before a new generation can make
-  // the old cleanup stale.
-  const ready = everyOwnerCovered && everyEffectReady && coordinatorExitReady;
-  const reopenedOwnerEffects = effectsByOwner.get(String(agent.id)) ?? [];
-  const cleanupRequired = reopenedOwnerEffects.some(
-    (effect) => effect.effectKind === "worktree_cleanup",
-  );
-  const retainedStop = reopenedOwnerEffects.find((effect) => {
-    if (effect.effectKind !== "runtime_stop" || effect.state !== "succeeded") return false;
-    const retention =
-      typeof effect.payload === "object" &&
-      effect.payload !== null &&
-      "workspaceRetention" in effect.payload &&
-      typeof effect.payload.workspaceRetention === "object" &&
-      effect.payload.workspaceRetention !== null
-        ? effect.payload.workspaceRetention
-        : null;
-    const retainedPath =
-      retention !== null &&
-      "worktreePath" in retention &&
-      typeof retention.worktreePath === "string"
-        ? retention.worktreePath
-        : null;
-    return (
-      effect.runtimeId === agent.runtimeId &&
-      effect.executionGeneration === agent.executionGeneration &&
-      effect.spawnIncarnationId === agent.turnIncarnationId &&
-      retainedPath === agent.worktreePath
-    );
-  });
-  return {
-    ready,
-    // A cleanup effect means the scratch path is not a retained owner, even if
-    // a preceding stop also recorded retention metadata.
-    reuseRetainedScratch: ready && !cleanupRequired && retainedStop !== undefined,
-  };
+  return { ready: true, reuseRetainedScratch: true };
 }
 
 export interface FollowupPendingInputReservation {
@@ -1634,6 +1490,7 @@ export type CompletedTaskReopenResult =
   | {
       outcome: "blocked_pending_disposition";
       reopened: false;
+      removalWait?: FollowupRemovalWait;
       newBranch?: undefined;
       spawnFailed?: undefined;
     }
@@ -2036,6 +1893,23 @@ async function reopenCompletedTaskForAgentInOutboxBoundary(
     return { outcome: "not_reopenable", reopened: false };
   }
 
+  const disposition = await successfulFollowupDisposition(
+    db,
+    closedWitness,
+    taskId,
+    agent,
+    recordedRepair !== undefined,
+  );
+  if (!disposition.ready) {
+    return (
+      (await readAlreadyOpenFollowupResult(db, taskId, opts.pendingInput, opts)) ?? {
+        outcome: "blocked_pending_disposition",
+        reopened: false,
+        ...(disposition.removalWait ? { removalWait: disposition.removalWait } : {}),
+      }
+    );
+  }
+
   const projectRows = await db
     .select({
       id: projects.id,
@@ -2056,21 +1930,6 @@ async function reopenCompletedTaskForAgentInOutboxBoundary(
       : resolveStoredAgentExecutionTarget(db, agent),
   );
   assertCodeTargetRepository(task, executionTarget);
-  const disposition = await successfulFollowupDisposition(
-    db,
-    closedWitness,
-    task,
-    agent,
-    recoveryClosedOwner,
-  );
-  if (!disposition.ready) {
-    return (
-      (await readAlreadyOpenFollowupResult(db, taskId, opts.pendingInput, opts)) ?? {
-        outcome: "blocked_pending_disposition",
-        reopened: false,
-      }
-    );
-  }
   const reuseRetainedScratch =
     executionTarget.snapshot.kind === "scratch" && disposition.reuseRetainedScratch;
   const startFreshScratch = executionTarget.snapshot.kind === "scratch" && !reuseRetainedScratch;
@@ -2189,6 +2048,7 @@ async function reopenCompletedTaskForAgentInOutboxBoundary(
         }
       : {}),
   };
+  let lockedRemovalWait: FollowupRemovalWait | undefined;
   let liveClaim;
   try {
     liveClaim = await transitionAgentToLiveAtomically(
@@ -2247,6 +2107,21 @@ async function reopenCompletedTaskForAgentInOutboxBoundary(
         ) {
           return declineAgentLiveTransition("task_not_reopenable");
         }
+        const lockedDisposition = await successfulFollowupDisposition(
+          tx,
+          closedWitness,
+          taskId,
+          lockedAgent,
+          recordedRepair !== undefined,
+        );
+        if (!lockedDisposition.ready) {
+          lockedRemovalWait = lockedDisposition.removalWait;
+          return declineAgentLiveTransition(
+            lockedRemovalWait ? FOLLOWUP_REMOVAL_PENDING : "followup_pending_disposition",
+          );
+        }
+        if (lockedDisposition.reuseRetainedScratch !== disposition.reuseRetainedScratch)
+          return declineAgentLiveTransition("followup_pending_disposition");
         if (
           opts.pendingInput !== undefined &&
           !(await followupReservationOwnsCycle(tx, taskId, opts.pendingInput, state.cycle))
@@ -2280,19 +2155,7 @@ async function reopenCompletedTaskForAgentInOutboxBoundary(
               ),
             )
             .limit(1);
-          const [cleanup] = await tx
-            .select({ id: taskEffects.id })
-            .from(taskEffects)
-            .where(
-              and(
-                eq(taskEffects.taskId, taskId),
-                eq(taskEffects.effectKind, "worktree_cleanup"),
-                eq(taskEffects.target, String(agent.id)),
-                inArray(taskEffects.state, ["pending", "leased", "ambiguous"]),
-              ),
-            )
-            .limit(1);
-          if (activePush || cleanup)
+          if (activePush)
             return declineAgentLiveTransition("code_target_reopen_pending_disposition");
         }
         if (
@@ -2554,7 +2417,16 @@ async function reopenCompletedTaskForAgentInOutboxBoundary(
     throw error;
   }
   if (liveClaim.kind !== "committed") {
-    if (liveClaim.declineReason === "code_target_reopen_pending_disposition")
+    if (liveClaim.declineReason === FOLLOWUP_REMOVAL_PENDING && lockedRemovalWait)
+      return {
+        outcome: "blocked_pending_disposition",
+        reopened: false,
+        removalWait: lockedRemovalWait,
+      };
+    if (
+      liveClaim.declineReason === "followup_pending_disposition" ||
+      liveClaim.declineReason === "code_target_reopen_pending_disposition"
+    )
       return { outcome: "blocked_pending_disposition", reopened: false };
     return (
       (await readAlreadyOpenFollowupResult(db, taskId, opts.pendingInput, opts)) ?? {
@@ -2617,6 +2489,7 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
 ): Promise<{
   reopened: boolean;
   respawned: boolean;
+  removalWait?: FollowupRemovalWait;
   spawnFailed?: true;
   documentAttachmentNotices?: readonly DocumentAttachmentNoticeTrigger[];
 }> {
@@ -2732,13 +2605,15 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
   if (successfulClosed && !successfulOwner) {
     return { reopened: false, respawned: false };
   }
-  const disposition = successfulClosed
-    ? successfulOwner
-      ? await successfulFollowupDisposition(db, successfulOwner, task, agent)
-      : { ready: false, reuseRetainedScratch: false }
-    : { ready: false, reuseRetainedScratch: false };
-  if (successfulClosed && !disposition.ready) {
-    return { reopened: false, respawned: false };
+  const disposition = successfulOwner
+    ? await successfulFollowupDisposition(db, successfulOwner, taskId, agent)
+    : null;
+  if (disposition?.ready === false) {
+    return {
+      reopened: false,
+      respawned: false,
+      ...(disposition.removalWait ? { removalWait: disposition.removalWait } : {}),
+    };
   }
   const confirmedSuccessfulHandoff = successfulClosed;
   const closedWitness = successfulOwner
@@ -2750,7 +2625,7 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
   const startFreshScratch =
     confirmedSuccessfulHandoff &&
     executionTarget.snapshot.kind === "scratch" &&
-    !disposition.reuseRetainedScratch;
+    !disposition?.reuseRetainedScratch;
   const followupExecutionGeneration = confirmedSuccessfulHandoff
     ? agent.executionGeneration + 1
     : agent.executionGeneration;
@@ -2797,6 +2672,11 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
             throw new CodeTargetRepositoryMismatchError(
               "Agent execution owner changed before reopen",
             );
+          if (
+            lockedAgent.runtimeId &&
+            (await removalPending(tx, lockedAgent.runtimeId, lockedAgent.id))
+          )
+            throw new AgentDataRemovalPendingError(null);
           await assertLockedReopenRepository(tx, task, lockedAgent, executionTarget, lockedTask);
         },
         taskId,
@@ -2840,6 +2720,7 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
       return !transition.replayed;
     } catch (error) {
       if (
+        error instanceof AgentDataRemovalPendingError ||
         error instanceof StaleTaskStateRevisionError ||
         error instanceof TaskOwnerMutationConflictError
       ) {
@@ -2865,6 +2746,12 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
   //     and an arriving message is not that.
   const liveState = agent.state !== "unknown" && agent.state !== "errored";
   const liveProcess = agent.state === "errored" && agent.pid != null;
+  const pendingRemoval = agent.runtimeId
+    ? await removalPending(db, agent.runtimeId, agent.id)
+    : undefined;
+  if (pendingRemoval && !confirmedSuccessfulHandoff)
+    return { reopened: false, respawned: false, removalWait: { until: pendingRemoval.retryAt } };
+
   if (
     !confirmedSuccessfulHandoff &&
     (liveState || liveProcess) &&
@@ -2930,7 +2817,12 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
   // stopping so the resulting `AgentExited` skips the coordinator→failed
   // cascade; `sessionId` is left intact so the respawn still resumes the
   // transcript.
-  if (agent.pid !== null && agent.runtimeId && isRuntimeConnected(agent.runtimeId)) {
+  if (
+    !pendingRemoval &&
+    agent.pid !== null &&
+    agent.runtimeId &&
+    isRuntimeConnected(agent.runtimeId)
+  ) {
     const stopped = await db.transaction(async (tx) => {
       await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, taskId)).for(TASK_ROW_LOCK);
       await tx
@@ -2948,6 +2840,8 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
         !current ||
         (isSpawnFailureFence(current.errorType) && (opts.source !== "user" || opts.userId === ""))
       )
+        return null;
+      if (current.runtimeId && (await removalPending(tx, current.runtimeId, current.id)))
         return null;
       const rows = await tx
         .update(agents)
@@ -3017,6 +2911,7 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
     opts.pendingInput !== undefined ||
     opts.atomicInput !== undefined ||
     opts.integrationSettlement !== undefined;
+  let lockedRemovalWait: FollowupRemovalWait | undefined;
   const liveClaim = await transitionAgentToLiveAtomically(
     db,
     {
@@ -3030,6 +2925,29 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
       deferCapacityToStartEffect: true,
     },
     async ({ tx, runtime, agent: snapshot }) => {
+      if (successfulOwner) {
+        const lockedDisposition = await successfulFollowupDisposition(
+          tx,
+          successfulOwner,
+          taskId,
+          snapshot,
+        );
+        if (!lockedDisposition.ready) {
+          lockedRemovalWait = lockedDisposition.removalWait;
+          return declineAgentLiveTransition(
+            lockedRemovalWait ? FOLLOWUP_REMOVAL_PENDING : "followup_pending_disposition",
+          );
+        }
+        if (lockedDisposition.reuseRetainedScratch !== disposition?.reuseRetainedScratch)
+          return declineAgentLiveTransition("followup_pending_disposition");
+      }
+      if (!successfulOwner && snapshot.runtimeId) {
+        const removal = await removalPending(tx, snapshot.runtimeId, snapshot.id);
+        if (removal) {
+          lockedRemovalWait = { until: removal.retryAt };
+          return declineAgentLiveTransition(FOLLOWUP_REMOVAL_PENDING);
+        }
+      }
       await assertLockedReopenRepository(tx, task, snapshot, executionTarget);
       let lockedAgent: typeof agents.$inferSelect | undefined = snapshot;
       if (opts.source === "user" && opts.userId !== "") {
@@ -3287,6 +3205,8 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
     },
   );
   if (liveClaim.kind !== "committed") {
+    if (liveClaim.declineReason === FOLLOWUP_REMOVAL_PENDING && lockedRemovalWait)
+      return { reopened: false, respawned: false, removalWait: lockedRemovalWait };
     if (opts.integrationSettlement || opts.reopenParticipants?.length)
       await readAlreadyOpenFollowupResult(db, taskId, undefined, opts);
     return { reopened: false, respawned: false };
@@ -3547,7 +3467,7 @@ export async function maybeReopenCoordinatorForFollowup(
     atomicInput?: AtomicFollowupInput;
   },
 ): Promise<
-  | { outcome: "blocked_pending_disposition" }
+  | { outcome: "blocked_pending_disposition"; removalWait?: FollowupRemovalWait }
   | { outcome: "not_reopenable" }
   | {
       outcome: "reopened" | "already_open";
@@ -3640,17 +3560,14 @@ export async function maybeReopenCoordinatorForFollowup(
         phaseChangedAt: stateBefore.phaseChangedAt,
       }));
     if (!closedOwner) return { outcome: "not_reopenable" };
-    const disposition = await successfulFollowupDisposition(
-      db,
-      closedOwner,
-      task,
-      coord,
-      recoveryClosedOwner,
-    );
+    const disposition = await successfulFollowupDisposition(db, closedOwner, task.id, coord);
     if (!disposition.ready) {
       const racedOwner = await getFollowupCycleOwner(db, task.id, stateBefore.cycle + 1);
       if (racedOwner === null) {
-        return { outcome: "blocked_pending_disposition" };
+        return {
+          outcome: "blocked_pending_disposition",
+          ...(disposition.removalWait ? { removalWait: disposition.removalWait } : {}),
+        };
       }
     }
   }
@@ -3696,6 +3613,8 @@ export async function maybeReopenCoordinatorForFollowup(
           : { documentAttachmentNotices: result.documentAttachmentNotices }),
       };
     }
+    if (result.removalWait)
+      return { outcome: "blocked_pending_disposition", removalWait: result.removalWait };
     const currentState = await readTaskLifecycleState(db, task.id);
     if ((await isDirectExecuteReopen(db, task.id, currentState)) && freshCoord) {
       return {
@@ -3737,7 +3656,10 @@ export async function maybeReopenCoordinatorForFollowup(
         }),
   });
   if (reopenResult.outcome === "blocked_pending_disposition") {
-    return { outcome: "blocked_pending_disposition" };
+    return {
+      outcome: "blocked_pending_disposition",
+      ...(reopenResult.removalWait ? { removalWait: reopenResult.removalWait } : {}),
+    };
   }
   if (reopenResult.outcome === "not_reopenable") {
     return { outcome: "not_reopenable" };

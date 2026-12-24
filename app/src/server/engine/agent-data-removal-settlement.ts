@@ -27,7 +27,12 @@ import { settleRuntimeStopsFromRemoval } from "@/server/task-state/effects/settl
 import { confirmValidatorRecycleStop } from "@/server/task-state/effects/validator-recycle-confirmation";
 import { requestRuntimeSlotWake } from "@/server/task-state/runtime-slot-wake";
 import type { Tx } from "@/server/task-state/tx";
-import { AGENT_DATA_REMOVAL_FAILURE_CODE, requestAgentDataRemoval } from "./agent-data-removal";
+import {
+  AGENT_DATA_REMOVAL_FAILURE_CODE,
+  DOCUMENT_REPAIR_REMOVAL_WAIT,
+  requestAgentDataRemoval,
+} from "./agent-data-removal";
+import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { requestPendingInputDrain } from "./delivery";
 import { armValidatorRestartLoss } from "./manual-agent-replacement";
 import {
@@ -133,7 +138,7 @@ export async function requestTerminalAgentDataRemoval(
 /** Recheck only unsent owners of this agent; preserve independent retry gates. */
 async function wakeAgentDataRemovalWaiters(
   tx: Tx,
-  owner: Pick<Agent, "id" | "taskId" | "executionGeneration">,
+  owner: Pick<Agent, "id" | "taskId" | "executionGeneration" | "wireName">,
   runtimeId: string,
 ) {
   const agentId = String(owner.id);
@@ -178,6 +183,23 @@ async function wakeAgentDataRemovalWaiters(
         inArray(forkSpawnAttempts.state, ["waiting_slot", "reissue_pending"]),
       ),
     );
+  // The recorded repair publishes its dependency under this same agent lock.
+  if (owner.wireName === "coordinator") {
+    // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Task and agent locks retain the pending repair's owner.
+    const repairs = await tx
+      .update(taskEffects)
+      .set({ availableAt: sql`least(${taskEffects.availableAt}, ${dbNow()})` })
+      .where(
+        and(
+          eq(taskEffects.taskId, owner.taskId),
+          eq(taskEffects.effectKind, "result_document_apply"),
+          eq(taskEffects.state, "pending"),
+          sql`starts_with(${taskEffects.lastError}, ${DOCUMENT_REPAIR_REMOVAL_WAIT})`,
+        ),
+      )
+      .returning({ id: taskEffects.id });
+    if (repairs.length) wakeDueWorkJobs(["socket-free-effects"]);
+  }
   await requestDispatch(tx, runtimeId);
   await armTaskDueWork(tx, owner.taskId);
 }

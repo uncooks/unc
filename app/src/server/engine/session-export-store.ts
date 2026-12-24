@@ -29,6 +29,12 @@ export async function getExport(db: AppDb, id: string) {
   const [row] = await db.select().from(sessionExports).where(eq(sessionExports.id, id)).limit(1);
   return row ?? null;
 }
+/** Only a socket policy's proven no-send can discard a pending export. */
+export async function discardUnsentExport(db: AppDb, id: string): Promise<void> {
+  await db
+    .delete(sessionExports)
+    .where(and(eq(sessionExports.id, id), eq(sessionExports.state, "pending")));
+}
 export async function failExport(db: AppDb, id: string): Promise<boolean> {
   const rows = await db
     .update(sessionExports)

@@ -1,4 +1,10 @@
-import { isAgentDataRemovalPendingError, noAgentDataRemovalSql } from "./agent-data-removal";
+import { FORK_FAILURE_REASONS } from "./messages/worker-state";
+import { IDLE_TTL_STOP_REASON, isReversibleIdleRest } from "./idle-agent-rest";
+import {
+  isAgentDataRemovalPendingError,
+  noAgentDataRemovalSql,
+  removalPending,
+} from "./agent-data-removal";
 import {
   readTaskExecutionPaused,
   taskExecutionUnpausedSql,
@@ -253,6 +259,16 @@ function obsoleteForkSourceSql(attempt: SQL): SQL {
   ) IS NOT TRUE`;
 }
 
+/** A retained capture needs no source wake. A blocked wake is cleanup work. */
+function forkSourceLaunchBlockedSql(attempt: SQL) {
+  return sql`NOT ${attempt}.reissued AND EXISTS (
+    SELECT 1 FROM ${agents} source
+    WHERE source.id = ${attempt}.source_agent_id AND source.runtime_id = ${attempt}.runtime_id
+      AND (source.pid IS NULL OR source.stop_reason = ${IDLE_TTL_STOP_REASON})
+      AND NOT ${noAgentDataRemovalSql(sql`source.runtime_id`, sql`source.id`)}
+  )`;
+}
+
 /** A live lease still counts as demand after claim clears the due timestamp. */
 function olderForkCanRunSql(attempt: SQL): SQL {
   return sql`SELECT true FROM fork_spawn_attempts older
@@ -262,6 +278,7 @@ function olderForkCanRunSql(attempt: SQL): SQL {
         (${attempt}.demand_at,coalesce(${attempt}.demand_order_id,${attempt}.attempt_id))
       AND (older.retry_not_before IS NULL OR older.retry_not_before<=now())
       AND ${noAgentDataRemovalSql(sql`older.runtime_id`, sql`older.agent_id`)}
+      AND NOT (${forkSourceLaunchBlockedSql(sql`older`)})
       AND (SELECT true FROM task_states older_state
         WHERE older_state.task_id=older.task_id AND older_state.phase<>'closed'
           AND NOT (older_state.phase='assess' AND older_state.assess_mode='dormant')
@@ -291,6 +308,7 @@ function createForkAdmissionJob(
       }),
       or(
         obsoleteForkSourceSql(sql`fork_spawn_attempts`),
+        forkSourceLaunchBlockedSql(sql`fork_spawn_attempts`),
         // Cleanup must remain claimable when capacity cannot admit a new process.
         sql`(SELECT true FROM agents target
               WHERE target.id=${forkSpawnAttempts.agentId}
@@ -381,6 +399,15 @@ function createForkAdmissionJob(
             target.runtimeId !== owned.runtimeId
           )
             throw new Error("fork spawn was superseded");
+          const [source] = owned.reissued
+            ? []
+            : await tx.select().from(agents).where(eq(agents.id, owned.sourceAgentId));
+          if (
+            source?.runtimeId === owned.runtimeId &&
+            (source.pid === null || isReversibleIdleRest(source)) &&
+            (await removalPending(tx, owned.runtimeId, source.id))
+          )
+            throw new Error(FORK_FAILURE_REASONS.sourceRemovalPending);
           const [taskState] = await tx
             .select()
             .from(taskStates)
@@ -388,9 +415,7 @@ function createForkAdmissionJob(
           if (!taskState || taskState.phase === "closed" || taskState.assessMode === "dormant")
             throw new Error("cannot fork on a closed or dormant task");
           const batch = owned.batchId ? await readForkBatch(tx, owned.batchId) : undefined;
-          const [source] = owned.reissued
-            ? []
-            : await tx.select().from(agents).where(eq(agents.id, owned.sourceAgentId));
+
           if (!owned.reissued) {
             if (
               !source ||

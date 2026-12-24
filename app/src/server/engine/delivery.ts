@@ -1,4 +1,11 @@
 import {
+  AgentDataRemovalPendingError,
+  isAgentDataRemovalPendingError,
+  removalHoldOpen,
+  removalPending,
+} from "./agent-data-removal";
+import { CLOSURE_REVIEW_DREAM_HOLD_MS } from "./closure-review-dream";
+import {
   applyPriorVerdict,
   blockedByEarlierInput,
   checkpointMatches,
@@ -3567,6 +3574,26 @@ async function pendingInputFinalDispatchFence(
       )
     )
       throw new PendingInputPreDispatchStaleError();
+    const removal = await removalPending(tx, witness.runtimeId, agent.id);
+    if (
+      removal &&
+      !(
+        removal.scope === "checkout" &&
+        agent.wireName === "coordinator" &&
+        current.row.kind === "memory_review" &&
+        states.some(
+          (state) =>
+            state.taskId === agent.taskId &&
+            state.phase === "closed" &&
+            state.outcome === "success",
+        ) &&
+        (await removalHoldOpen(
+          tx,
+          new Date(removal.createdAt.getTime() + CLOSURE_REVIEW_DREAM_HOLD_MS),
+        ))
+      )
+    )
+      throw new AgentDataRemovalPendingError(null);
     const effects = await readDeliveryOwnerEffects(tx, agent);
     if (
       !capabilityPermitsRow(await agentInputCapabilityForTask(tx, agent, runtime), claim.row) ||
@@ -4425,6 +4452,7 @@ async function sendPendingInputPrefix(
     }
     if (step.kind === "assess") return "assess";
     const { cause } = step;
+    if (isAgentDataRemovalPendingError(cause)) return finishDrain(sent > 0 ? "sent" : "queue");
     retryableFailure = true;
     // The socket moved to another replica after the check above, before the claim.
     if (cause instanceof RuntimeSocketOnAnotherReplicaError && !deliveryState.claimCommitted) {

@@ -1,5 +1,6 @@
 import {
   isAgentDataRemovalPendingError,
+  removalPending,
   requestAgentDataRemoval,
   type RemovalRequest,
 } from "./agent-data-removal";
@@ -1283,6 +1284,9 @@ async function prepareForks(
   const source = sourceRows[0];
   if (!source) throw new McpToolError("source agent not found");
   if (source.taskId !== session.taskId) throw new McpToolError("source agent not found");
+  if (source.runtimeId && (await removalPending(db, source.runtimeId, source.id)))
+    throw new McpToolError(FORK_FAILURE_REASONS.sourceRemovalPending);
+
   const stoppedSource = isRevivableStoppedAgent(source, { isValidator: false });
   if (
     (!stoppedSource &&

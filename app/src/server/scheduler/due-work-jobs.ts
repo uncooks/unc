@@ -1076,8 +1076,9 @@ export function registerSchedulerDueWorkJobs(
         id: (r) => r.id,
         token: (r) => r.followupRepairClaimToken,
         predicate: isNull(events.followupInputEnqueuedAt),
-        run: async (r) => {
-          const result = await modules.followups.recoverSuccessfulFollowupInput(db, r.id);
+        run: async (r, now) => {
+          const result = await modules.followups.recoverSuccessfulFollowupInput(db, r.id, now);
+          if (typeof result === "object") return result;
           return result === "retryable_pending_disposition" ? { retryable: "no_progress" } : null;
         },
       }),
