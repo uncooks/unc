@@ -925,7 +925,7 @@ impl WsClient {
 
         let mut trash = self
             .engine
-            .start_agent_trash(|_| async { Default::default() });
+            .start_agent_trash(crate::engine::agent_sessions::delete_conversations);
         loop {
             tracing::info!(url = %self.config.url, "connecting to control plane");
 

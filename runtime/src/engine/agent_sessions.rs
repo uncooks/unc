@@ -4,7 +4,7 @@
 pub(crate) mod list;
 pub(super) mod providers;
 
-use providers::{CompleteInventory, Conversation};
+pub(crate) use providers::delete_conversations;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -23,6 +23,45 @@ const TRASH: &str = ".trash";
 const REMOVAL_FILE: &str = "record.json";
 const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_REMOVAL_BYTES: u64 = 16 * 1024 * 1024;
+#[derive(Clone, Debug)]
+pub(in crate::engine) struct Conversation {
+    pub id: String,
+    pub cwd: Option<PathBuf>,
+    pub created_ms: Option<i64>,
+    pub(in crate::engine) parent: Option<String>,
+}
+
+pub(in crate::engine) struct CompleteInventory {
+    provider: Provider,
+    sessions: BTreeMap<String, Conversation>,
+}
+
+impl CompleteInventory {
+    pub(in crate::engine) fn new(provider: Provider) -> Self {
+        Self {
+            provider,
+            sessions: BTreeMap::new(),
+        }
+    }
+
+    pub(in crate::engine) fn insert(&mut self, mut session: Conversation) {
+        if let Some(prior) = self.sessions.get(&session.id) {
+            if self.provider == Provider::Claude && prior.cwd != session.cwd {
+                session.cwd = None;
+            }
+        }
+        self.sessions.insert(session.id.clone(), session);
+    }
+
+    pub(in crate::engine) fn provider(&self) -> Provider {
+        self.provider
+    }
+
+    pub(in crate::engine) fn values(&self) -> impl Iterator<Item = &Conversation> {
+        self.sessions.values()
+    }
+}
+
 pub(super) const MISSING_SESSION: &str = "conversation missing; reset required";
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
