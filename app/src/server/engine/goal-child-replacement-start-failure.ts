@@ -2,7 +2,7 @@ import { childTransitionCompanion, insertChildTransitionCompanion } from "./chil
 import { taskChildRouting } from "./child-routing";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { withTerminalLeaseNotificationTransaction } from "@/server/notifications/notifications";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { formatResultAttemptRef, formatTaskRef } from "@/lib/unc-ref";
 import { EmittedSystemInputs, insertPendingAgentInput } from "@/server/engine/pending-input-insert";
@@ -147,7 +147,7 @@ export async function closeUnconsumedReplacementStartFailure(
     taskId: string;
     agentId: number;
     executionGeneration: number;
-    spawnIncarnationId: string;
+    spawnIncarnationId: string | null;
     error: string;
     commandId: string;
     assignment: ReplacementStartFailureAssignment;
@@ -207,7 +207,9 @@ export async function closeUnconsumedReplacementStartFailure(
           eq(agents.id, input.agentId),
           eq(agents.taskId, task.id),
           eq(agents.executionGeneration, input.executionGeneration),
-          eq(agents.turnIncarnationId, input.spawnIncarnationId),
+          input.spawnIncarnationId === null
+            ? isNull(agents.turnIncarnationId)
+            : eq(agents.turnIncarnationId, input.spawnIncarnationId),
         ),
       )
       .for("update")

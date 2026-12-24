@@ -265,7 +265,7 @@ describe("resetConversation", () => {
     },
   );
 
-  it("settles an unconsumed replacement assignment and removes its ordinary queued rows", async () => {
+  it.each([true, false])("settles a replacement first assignment (run: %s)", async (hasRun) => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { seedReplacementGoalChildFixture } = await import("../helpers/replacement-goal-child");
@@ -274,7 +274,7 @@ describe("resetConversation", () => {
         .update(tasks)
         .set({ runtimeId: replacement.runtimeId })
         .where(eq(tasks.id, replacement.replacementTaskId));
-      const spawnIncarnationId = crypto.randomUUID();
+      const spawnIncarnationId = hasRun ? crypto.randomUUID() : null;
       const [coordinator] = await db
         .update(agents)
         .set({
@@ -314,12 +314,13 @@ describe("resetConversation", () => {
         },
       ]);
 
-      await taskOrchestrationRouter
-        .createCaller(buildCtx(db, replacement.scaffold))
-        .resetConversation({
-          projectId: replacement.scaffold.projectId,
-          taskId: replacement.replacementTaskId,
-        });
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, replacement.scaffold));
+      const input = {
+        projectId: replacement.scaffold.projectId,
+        taskId: replacement.replacementTaskId,
+      };
+      await caller.resetConversation(input);
+      await caller.resetConversation(input);
 
       const [replacementTask] = await db
         .select()
@@ -341,6 +342,30 @@ describe("resetConversation", () => {
           .from(pendingAgentInputs)
           .where(eq(pendingAgentInputs.taskId, replacement.replacementTaskId)),
       ).toHaveLength(0);
+      expect(
+        await db
+          .select()
+          .from(events)
+          .where(
+            and(
+              eq(events.taskId, replacement.replacementTaskId),
+              eq(events.eventType, "TaskFailed"),
+            ),
+          ),
+      ).toHaveLength(1);
+      const notices = await db
+        .select()
+        .from(events)
+        .where(
+          and(eq(events.taskId, replacement.scaffold.taskId), eq(events.eventType, "SystemInput")),
+        );
+      expect(
+        notices.filter(
+          (notice) =>
+            notice.payload.type === "SystemInput" &&
+            notice.payload.kind === "goal_replacement_notice",
+        ),
+      ).toHaveLength(1);
     } finally {
       await destroyTestDatabase(pglite);
     }
