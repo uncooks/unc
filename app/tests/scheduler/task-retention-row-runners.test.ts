@@ -267,9 +267,9 @@ describe("task-owned retention row runners", () => {
     await db.insert(taskRetentionClaims).values({ taskId: s.taskId, token: "stranded-A" });
     await armForTest(db, taskDataRetentionColumns, s.taskId);
     const b = await claimRetention(db, taskDataRetentionColumns, s.taskId);
-    const original = cleanup.cleanupTaskWorktrees;
+    const original = cleanup.deleteAllTaskUploads;
     let checked = false;
-    vi.spyOn(cleanup, "cleanupTaskWorktrees").mockImplementation(async (...args) => {
+    vi.spyOn(cleanup, "deleteAllTaskUploads").mockImplementation(async (...args) => {
       expect((await db.select().from(taskRetentionClaims))[0]?.token).toBe(
         b.taskDataRetentionClaimToken,
       );
@@ -541,7 +541,7 @@ describe("task retention provider receipts", () => {
     "pending-reconciliation",
     "leased-reconciliation",
     "ambiguous-reconciliation",
-  ] as const)("defers %s before invoking filesystem cleanup", async (kind) => {
+  ] as const)("defers %s before invoking upload cleanup", async (kind) => {
     const task = await seedArchivedRetentionTask(db);
     const receiptId = await seedReceipt(
       task,
@@ -574,7 +574,7 @@ describe("task retention provider receipts", () => {
         payload: { mode: "receipt", receiptId },
       });
     }
-    const cleanupSpy = vi.spyOn(cleanup, "cleanupTaskWorktrees");
+    const cleanupSpy = vi.spyOn(cleanup, "deleteAllTaskUploads");
     await armForTest(db, taskDataRetentionColumns, task.taskId);
     const claimed = await claimRetention(db, taskDataRetentionColumns, task.taskId);
     expect(await runTaskDataRetention(db, claimed, now)).toHaveProperty("retryable");
@@ -584,17 +584,17 @@ describe("task retention provider receipts", () => {
       await db.select().from(providerEventReceipts).where(eq(providerEventReceipts.id, receiptId)),
     ).toHaveLength(1);
   });
-  it("rechecks pending repair before a filesystem cleanup chunk", async () => {
+  it("rechecks pending repair before a upload cleanup chunk", async () => {
     const task = await seedArchivedRetentionTask(db);
     const receiptId = await seedReceipt(task);
     let touchedFiles = false;
-    vi.spyOn(cleanup, "cleanupTaskWorktrees").mockImplementation(
-      async (_db, _taskId, _repoUrl, options) => {
+    vi.spyOn(cleanup, "deleteAllTaskUploads").mockImplementation(
+      async (_db, _taskId, beforeCleanup) => {
         await db
           .update(providerEventReceipts)
           .set({ repairDueAt: shifted(1000) })
           .where(eq(providerEventReceipts.id, receiptId));
-        await options?.beforeCleanup?.();
+        await beforeCleanup?.();
         touchedFiles = true;
       },
     );
@@ -612,9 +612,9 @@ describe("task retention provider receipts", () => {
     async (fence) => {
       const task = await seedArchivedRetentionTask(db);
       const receiptId = await seedReceipt(task);
-      vi.spyOn(cleanup, "cleanupTaskWorktrees").mockImplementation(
-        async (_db, _taskId, _repoUrl, options) => {
-          await options?.beforeCleanup?.();
+      vi.spyOn(cleanup, "deleteAllTaskUploads").mockImplementation(
+        async (_db, _taskId, beforeCleanup) => {
+          await beforeCleanup?.();
           if (fence === "expired-lease")
             await db
               .update(tasks)
@@ -686,7 +686,7 @@ describe("task retention provider receipts", () => {
         task,
         publicationId ? { resolution: "matched", resultPublicationId: publicationId } : {},
       );
-      const cleanupSpy = vi.spyOn(cleanup, "cleanupTaskWorktrees");
+      const cleanupSpy = vi.spyOn(cleanup, "deleteAllTaskUploads");
       await armForTest(db, taskDataRetentionColumns, task.taskId);
       const claimed = await claimRetention(db, taskDataRetentionColumns, task.taskId);
       expect(await runTaskDataRetention(db, claimed, now)).toBeNull();
@@ -702,7 +702,7 @@ describe("task retention provider receipts", () => {
   it("backs off repeated retention failures and parks exhaustion for a fresh daily recheck", async () => {
     const task = await seedArchivedRetentionTask(db);
     const cleanupSpy = vi
-      .spyOn(cleanup, "cleanupTaskWorktrees")
+      .spyOn(cleanup, "deleteAllTaskUploads")
       .mockRejectedValue(new Error("retention_failed"));
     const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     await armForTest(db, taskDataRetentionColumns, task.taskId);

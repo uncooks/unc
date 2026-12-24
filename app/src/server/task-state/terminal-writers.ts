@@ -1042,7 +1042,7 @@ async function runGuardedTerminalCommandInTransaction(
       {
         kind: "task_data_purge",
         target: input.taskId,
-        payload: { deleteAllUploads: true, sessionOwners: [] },
+        payload: { deleteAllUploads: true },
       },
     ];
   }

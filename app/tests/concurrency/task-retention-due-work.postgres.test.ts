@@ -263,9 +263,9 @@ describePostgres("task-owned retention concurrency", () => {
     await seed.db.insert(taskAttachments).values([directedCitation(a, b), directedCitation(b, a)]);
     const started = barrier(),
       proceed = barrier();
-    vi.spyOn(worktree, "cleanupTaskWorktrees").mockImplementation(
-      async (_db, _id, _repo, options) => {
-        await options?.beforeCleanup?.();
+    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
+      async (_db, _id, beforeCleanup) => {
+        await beforeCleanup?.();
         started.release();
         await proceed.wait;
       },
@@ -312,13 +312,13 @@ describePostgres("task-owned retention concurrency", () => {
     const writer = await env.session("directed attachment writer");
     const inserted = barrier();
     let cleanupSteps = 0;
-    vi.spyOn(worktree, "cleanupTaskWorktrees").mockImplementation(
-      async (_db, _id, _repo, options) => {
-        await options?.beforeCleanup?.();
+    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
+      async (_db, _id, beforeCleanup) => {
+        await beforeCleanup?.();
         await writer.query("BEGIN");
         await writer.db.insert(taskAttachments).values(directedCitation(holder, source));
         inserted.release();
-        await options?.beforeCleanup?.();
+        await beforeCleanup?.();
         cleanupSteps += 1;
       },
     );
@@ -349,9 +349,9 @@ describePostgres("task-owned retention concurrency", () => {
     const author = await env.session("setup citation editor");
     const started = barrier(),
       proceed = barrier();
-    vi.spyOn(worktree, "cleanupTaskWorktrees").mockImplementation(
-      async (_db, _id, _repo, options) => {
-        await options?.beforeCleanup?.();
+    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
+      async (_db, _id, beforeCleanup) => {
+        await beforeCleanup?.();
         started.release();
         await proceed.wait;
       },
@@ -562,8 +562,8 @@ describePostgres("task-owned retention concurrency", () => {
     const claim = await claimRetention(seed.db, taskDataRetentionColumns, s.taskId);
     const entered = barrier(),
       release = barrier();
-    const original = worktree.cleanupTaskWorktrees;
-    vi.spyOn(worktree, "cleanupTaskWorktrees").mockImplementation(async (...args) => {
+    const original = worktree.deleteAllTaskUploads;
+    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(async (...args) => {
       entered.release();
       await release.wait;
       return original(...args);
@@ -1068,9 +1068,9 @@ describePostgres("task-owned retention concurrency", () => {
         await seed.query(
           `update git_push_requests set credential_fence='{"checkout":{},"recoveredByPushId":null}' where id='late'`,
         );
-      vi.spyOn(worktree, "cleanupTaskWorktrees").mockImplementation(
-        async (_db, _id, _repo, options) => {
-          await options?.beforeCleanup?.();
+      vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
+        async (_db, _id, beforeCleanup) => {
+          await beforeCleanup?.();
         },
       );
       expect(await runTaskDataRetention(seed.db, claim, now)).toMatchObject({
@@ -1096,9 +1096,9 @@ describePostgres("task-owned retention concurrency", () => {
     const claim = await claimRetention(seed.db, taskDataRetentionColumns, s.taskId);
     const cleaner = await env.session("receipt cascade cleaner"),
       holder = await env.session("settled receipt holder");
-    vi.spyOn(worktree, "cleanupTaskWorktrees").mockImplementation(
-      async (_db, _id, _repo, options) => {
-        await options?.beforeCleanup?.();
+    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
+      async (_db, _id, beforeCleanup) => {
+        await beforeCleanup?.();
       },
     );
     await holder.query("BEGIN");
@@ -1149,11 +1149,11 @@ describePostgres("task-owned retention concurrency", () => {
     const entered = barrier(),
       release = barrier();
     let fileCleanups = 0;
-    vi.spyOn(worktree, "cleanupTaskWorktrees").mockImplementation(
-      async (_db, _id, _repo, options) => {
+    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
+      async (_db, _id, beforeCleanup) => {
         entered.release();
         await release.wait;
-        await options?.beforeCleanup?.();
+        await beforeCleanup?.();
         fileCleanups += 1;
       },
     );
@@ -1223,8 +1223,8 @@ describePostgres("task-owned retention concurrency", () => {
       return Reflect.apply(query, this, [config, ...rest]) as Promise<QueryResult>;
     } as typeof query);
     let fileCleanups = 0;
-    vi.spyOn(worktree, "cleanupTaskWorktrees").mockImplementation(
-      async (_db, _id, _repo, options) => {
+    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
+      async (_db, _id, beforeCleanup) => {
         if (fileCleanups === 0) {
           await repair.query("BEGIN");
           await repair.query("SELECT pg_advisory_xact_lock($1)", [pause]);
@@ -1232,14 +1232,14 @@ describePostgres("task-owned retention concurrency", () => {
             "UPDATE provider_event_receipts SET repair_due_at = $2 WHERE id = $1",
             [id, now],
           );
-          const gate = options?.beforeCleanup?.();
+          const gate = beforeCleanup?.();
           try {
             expect(await env.waitUntilBlocked(cleaner, { operation: gate })).toContain(repair.pid);
           } finally {
             await repair.query("COMMIT");
           }
           await gate;
-        } else await options?.beforeCleanup?.();
+        } else await beforeCleanup?.();
         fileCleanups += 1;
       },
     );
@@ -1265,9 +1265,9 @@ describePostgres("task-owned retention concurrency", () => {
       repair = await env.session("final receipt repair");
     const checked = barrier(),
       release = barrier();
-    vi.spyOn(worktree, "cleanupTaskWorktrees").mockImplementation(
-      async (_db, _id, _repo, options) => {
-        await options?.beforeCleanup?.();
+    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
+      async (_db, _id, beforeCleanup) => {
+        await beforeCleanup?.();
         checked.release();
         await release.wait;
       },
@@ -1381,11 +1381,32 @@ describePostgres("task-owned retention concurrency", () => {
   }
   function mockCleanup() {
     return vi
-      .spyOn(worktree, "cleanupTaskWorktrees")
-      .mockImplementation(async (_db, _id, _repo, options) => {
-        await options?.beforeCleanup?.();
+      .spyOn(worktree, "deleteAllTaskUploads")
+      .mockImplementation(async (_db, _id, beforeCleanup) => {
+        await beforeCleanup?.();
       });
   }
+
+  it("commits an offline task's removal while the runtime capacity row is held", async () => {
+    const task = await seedArchivedRetentionTask(seed.db);
+    const { runtimeId } = await createTestRuntime(seed.db, { accountId: task.accountId });
+    await seed.db.update(agents).set({ runtimeId }).where(eq(agents.id, task.coordinator.id));
+    const capacity = await env.session("runtime capacity writer");
+    await capacity.query("BEGIN");
+    try {
+      await capacity.query("SELECT id FROM runtimes WHERE id = $1 FOR NO KEY UPDATE", [runtimeId]);
+      expect((await runMember(task)).outcome).toBeNull();
+      expect(await seed.db.$count(tasks, eq(tasks.id, task.taskId))).toBe(0);
+      expect(
+        await seed.db
+          .select()
+          .from(agentDataRemovals)
+          .where(eq(agentDataRemovals.agentId, task.coordinator.id)),
+      ).toMatchObject([{ runtimeId, scope: "agent", attemptedAt: null }]);
+    } finally {
+      await capacity.query("ROLLBACK");
+    }
+  });
 
   it("deletes an accepted Result's attempts, items, review, validation and publication before its task", async () => {
     const f = await accepted(await seedArchivedRetentionTask(seed.db));
@@ -1718,14 +1739,14 @@ describePostgres("task-owned retention concurrency", () => {
     expect(await seed.db.select().from(tasks)).toEqual([]);
   });
 
-  it("preserves the goal group when a goal child appears during filesystem cleanup", async () => {
+  it("preserves the goal group when a goal child appears during upload cleanup", async () => {
     const goal = await archivedGoal();
     const child = await goalChild(goal, 2);
     const late = await sibling(goal, 3);
     let added = false;
-    vi.spyOn(worktree, "cleanupTaskWorktrees").mockImplementation(
-      async (_db, id, _repo, options) => {
-        await options?.beforeCleanup?.();
+    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
+      async (_db, id, beforeCleanup) => {
+        await beforeCleanup?.();
         if (id === child.taskId && !added) {
           added = true;
           await seed.db
@@ -1833,9 +1854,9 @@ describePostgres("task-owned retention concurrency", () => {
     await seed.db.insert(resultItems).values(edgeValues(a, b, "task"));
     const entered = barrier(),
       release = barrier();
-    vi.spyOn(worktree, "cleanupTaskWorktrees").mockImplementation(
-      async (_db, _id, _repo, options) => {
-        await options?.beforeCleanup?.();
+    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
+      async (_db, _id, beforeCleanup) => {
+        await beforeCleanup?.();
         entered.release();
         await release.wait;
       },
@@ -2231,15 +2252,15 @@ describePostgres("task-owned retention concurrency", () => {
   function steppedCleanup(between: () => Promise<void>, purge?: () => void) {
     let steps = 0,
       fired = false;
-    vi.spyOn(worktree, "cleanupTaskWorktrees").mockImplementation(
-      async (_db, _id, _repo, options) => {
-        await options?.beforeCleanup?.();
+    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
+      async (_db, _id, beforeCleanup) => {
+        await beforeCleanup?.();
         steps += 1;
         if (!fired) {
           fired = true;
           await between();
         }
-        await options?.beforeCleanup?.();
+        await beforeCleanup?.();
         purge?.();
         steps += 1;
       },
@@ -2277,9 +2298,9 @@ describePostgres("task-owned retention concurrency", () => {
       const cleaned = barrier(),
         proceed = barrier();
       let calls = 0;
-      vi.spyOn(worktree, "cleanupTaskWorktrees").mockImplementation(
-        async (_db, _id, _repo, options) => {
-          await options?.beforeCleanup?.();
+      vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
+        async (_db, _id, beforeCleanup) => {
+          await beforeCleanup?.();
           calls += 1;
           if (calls === 2) {
             cleaned.release();
@@ -2319,7 +2340,7 @@ describePostgres("task-owned retention concurrency", () => {
     expect(await seed.db.select().from(taskRetentionClaims)).toEqual([]);
   });
 
-  it("stops the next cleanup send and purge when a push deadline leaves a clean witness", async () => {
+  it("stops the next upload cleanup when a push deadline leaves a clean witness", async () => {
     const { goal, child } = await acceptedGoalGroup();
     const writer = await env.session("push deadline between cleanup steps");
     const purge = vi.fn();
@@ -2393,9 +2414,9 @@ describePostgres("task-owned retention concurrency", () => {
         writer = await env.session("incoming-reference writer");
       const inFlight = barrier();
       let fileCleanups = 0;
-      vi.spyOn(worktree, "cleanupTaskWorktrees").mockImplementation(
-        async (_db, _id, _repo, options) => {
-          await options?.beforeCleanup?.();
+      vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
+        async (_db, _id, beforeCleanup) => {
+          await beforeCleanup?.();
           await writer.query("BEGIN");
           // The FK lock an item insert takes on its referenced task or Result.
           await writer.query(
@@ -2406,7 +2427,7 @@ describePostgres("task-owned retention concurrency", () => {
           );
           await writer.db.insert(resultItems).values(edgeValues(outside, a, kind));
           inFlight.release();
-          await options?.beforeCleanup?.();
+          await beforeCleanup?.();
           fileCleanups += 1;
         },
       );
@@ -2520,8 +2541,8 @@ describePostgres("task-owned retention concurrency", () => {
     });
     let completed = 0;
     let first = true;
-    vi.spyOn(worktree, "cleanupTaskWorktrees").mockImplementation(
-      async (_db, _id, _repo, options) => {
+    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
+      async (_db, _id, beforeCleanup) => {
         if (first) {
           first = false;
           await writer.query("BEGIN");
@@ -2530,7 +2551,7 @@ describePostgres("task-owned retention concurrency", () => {
             [goal.taskId],
           );
         }
-        await options?.beforeCleanup?.();
+        await beforeCleanup?.();
         completed++;
       },
     );
@@ -2596,11 +2617,11 @@ describePostgres("task-owned retention concurrency", () => {
     const prober = await env.session("retention gate EXPLAIN");
     let gateRows = 0;
     let gates = 0;
-    vi.spyOn(worktree, "cleanupTaskWorktrees").mockImplementation(
-      async (_db, _id, _repo, options) => {
+    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
+      async (_db, _id, beforeCleanup) => {
         phase = "cleanup";
         for (let i = 0; i < 3; i++) {
-          await options?.beforeCleanup?.();
+          await beforeCleanup?.();
           if (gates === 0) {
             // Measure actual rows visited, not only the rows returned by the probes.
             const statements = trace.queries.filter(
@@ -2721,10 +2742,10 @@ describePostgres("task-owned retention concurrency", () => {
       },
     );
     let fileCleanups = 0;
-    vi.spyOn(worktree, "cleanupTaskWorktrees").mockImplementation(
-      async (_db, _id, _repo, options) => {
+    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
+      async (_db, _id, beforeCleanup) => {
         await cleanup.wait;
-        await options?.beforeCleanup?.();
+        await beforeCleanup?.();
         fileCleanups++;
       },
     );
@@ -2842,15 +2863,15 @@ describePostgres("task-owned retention concurrency", () => {
     expect(await seed.db.select().from(tasks)).toEqual([]);
   });
 
-  it("rechecks membership after filesystem cleanup and preserves the whole group on growth", async () => {
+  it("rechecks membership after upload cleanup and preserves the whole group on growth", async () => {
     const a = await accepted(await seedArchivedRetentionTask(seed.db)),
       b = await accepted(await sibling(a, 2));
     const outside = await accepted(await sibling(a, 3, 29));
     await seed.db.insert(resultItems).values(edgeValues(a, b, "task"));
     let added = false;
-    vi.spyOn(worktree, "cleanupTaskWorktrees").mockImplementation(
-      async (_db, id, _repo, options) => {
-        await options?.beforeCleanup?.();
+    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
+      async (_db, id, beforeCleanup) => {
+        await beforeCleanup?.();
         if (id === b.taskId && !added) {
           added = true;
           await seed.db.insert(resultItems).values(edgeValues(outside, a, "related_result"));
@@ -2870,14 +2891,14 @@ describePostgres("task-owned retention concurrency", () => {
     const entered = barrier(),
       release = barrier();
     let first = true;
-    vi.spyOn(worktree, "cleanupTaskWorktrees").mockImplementation(
-      async (_db, _id, _repo, options) => {
+    vi.spyOn(worktree, "deleteAllTaskUploads").mockImplementation(
+      async (_db, _id, beforeCleanup) => {
         if (first) {
           first = false;
           entered.release();
           await release.wait;
         }
-        await options?.beforeCleanup?.();
+        await beforeCleanup?.();
       },
     );
     await armForTest(seed.db, taskDataRetentionColumns, a.taskId);
@@ -2973,7 +2994,7 @@ describePostgres("task-owned retention concurrency", () => {
     });
     await armForTest(seed.db, taskDataRetentionColumns, task.taskId);
     const claim = await claimRetention(seed.db, taskDataRetentionColumns, task.taskId);
-    vi.spyOn(worktree, "cleanupTaskWorktrees").mockResolvedValue(undefined);
+    vi.spyOn(worktree, "deleteAllTaskUploads").mockResolvedValue(undefined);
     return { task, slack, source, link, claim };
   }
 

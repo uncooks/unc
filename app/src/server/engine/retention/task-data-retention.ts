@@ -43,11 +43,8 @@ import {
   prepareTaskDocumentsForRetention,
   preDeleteTaskRetentionResults,
 } from "@/server/db/wave1-deletion";
-import {
-  cleanupTaskWorktrees,
-  CleanupAuthorityLostError,
-  WorktreeCleanupPendingError,
-} from "@/server/engine/worktree-cleanup";
+import { deleteAllTaskUploads } from "@/server/engine/worktree-cleanup";
+import { queueDeletedAgentData } from "@/server/engine/deletion-agent-data";
 import { archiveTaskAnalytics } from "@/server/db/analytics-archive";
 import { lockCanvasTasksInTransaction } from "@/server/integrations/slack/canvas-lock";
 import { markCanvasMirrorsForTasksDirty } from "@/server/integrations/slack/canvas-mirror";
@@ -607,25 +604,8 @@ export async function runTaskDataRetention(
         });
       if (!passed) throw new RetentionAuthorityChanged("task retention cleanup proof refused");
     };
-    let cleanupPending = false;
-    for (const member of candidate.members) {
-      try {
-        await cleanupTaskWorktrees(db, member.id, null, {
-          deleteAllUploads: true,
-          purgeSessions: true,
-          beforeCleanup: () => beforeCleanup(member.id),
-          retentionClaim: { ownerTaskId: row.id, token, clock: now },
-        });
-      } catch (error) {
-        if (
-          !(error instanceof WorktreeCleanupPendingError) ||
-          error instanceof CleanupAuthorityLostError
-        )
-          throw error;
-        cleanupPending = true;
-      }
-    }
-    if (cleanupPending) return { retryable: "Runtime cleanup is pending" };
+    for (const member of candidate.members)
+      await deleteAllTaskUploads(db, member.id, () => beforeCleanup(member.id));
     const deleted = await withDbRetry(
       () =>
         withNotificationPublicationTransaction(db, async (tx) => {
@@ -697,6 +677,7 @@ export async function runTaskDataRetention(
           );
           // The cascade below removes agents and events; keep their analytics.
           await archiveTaskAnalytics(tx, checked.taskIds, { validatedTaskIds, now: checked.at });
+          await queueDeletedAgentData(tx, { taskIds: checked.taskIds });
           await tx.delete(tasks).where(inArray(tasks.id, checked.taskIds));
           await removeTaskRetentionCleanupWitness(tx, { ownerId: row.id, token });
           return true;

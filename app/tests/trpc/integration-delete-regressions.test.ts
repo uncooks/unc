@@ -1,4 +1,10 @@
-import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { removalPending, requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import * as runtimeCommands from "@/server/runtime/commands";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
+import { claimDueWakeups, completeWakeup } from "@/server/scheduler/wakeups";
+import { runRuntimeServicePass } from "@/server/scheduler/runtime-service-pass";
+import { lockAccountNotDeleting } from "@/server/db/account-deletion-authority";
 import { seedCoreProviderUpload } from "../helpers/slack";
 import { readAuthConfigRevision } from "@/server/auth/auth-config-revision";
 import { encryptSlackInstallationSecrets } from "@/server/app-secrets";
@@ -26,6 +32,7 @@ import {
   members,
   projectIntegrations,
   projects,
+  runtimes,
   resultAttempts,
   resultAttemptPublications,
   resultInputInvalidationIntents,
@@ -50,7 +57,8 @@ import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers
 import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
 import { readUploadText } from "../helpers/upload-storage";
 import { drainDueJob } from "../helpers/drain-due-job";
-import { cleanupProjectWorktrees } from "@/server/engine/worktree-cleanup";
+import { deleteProjectTaskUploads } from "@/server/engine/upload-detach";
+import { writeUpload } from "@/server/storage/uploads";
 import * as slackClient from "@/server/integrations/slack/client";
 import { insertDocumentFixtures } from "../helpers/document-fixtures";
 import { loadResultAttemptView } from "@/server/engine/results/view";
@@ -614,7 +622,6 @@ describe("integration deletion regressions", () => {
     vi.restoreAllMocks();
   });
 
-  // These tasks have no runtime checkout. A path alone is unresolved cleanup debt.
   async function withoutCheckout(options: Parameters<typeof scaffoldTask>[1]) {
     const s = await scaffoldTask(db, options);
     await db
@@ -675,7 +682,16 @@ describe("integration deletion regressions", () => {
         rationale: "Deletion fixture",
         sourceKind: "backfill",
       });
-      await cleanupProjectWorktrees(db, s.projectId);
+      const ordinary = await writeUpload(db, {
+        projectId: s.projectId,
+        taskId: s.taskId,
+        uploadedBy: s.userId,
+        filename: "ordinary.txt",
+        mimeType: "text/plain",
+        body: Buffer.from("ordinary bytes"),
+      });
+      await db.transaction((tx) => deleteProjectTaskUploads(tx, [s.projectId]));
+      expect(await db.select().from(uploads).where(eq(uploads.id, ordinary))).toEqual([]);
       expect(
         await db.select().from(uploads).where(eq(uploads.id, provider.upload.id)),
       ).toHaveLength(1);
@@ -1245,8 +1261,29 @@ describe("integration deletion regressions", () => {
     expect(ref?.closedAt).toBeInstanceOf(Date);
   });
 
-  it("account deletion refuses an in-flight card before disabling credentials", async () => {
+  it("an accepted account removal runs while an in-flight card blocks deletion", async () => {
     const s = await withoutCheckout({ taskNumber: 712, taskSlug: "delete-account-card-lease" });
+    const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+    await db.update(agents).set({ runtimeId }).where(eq(agents.id, s.coordinator.id));
+    const session = await connectTestRuntime(db, runtimeId);
+    const send = checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(
+      async (...args) => {
+        const ack = await acceptRuntimeCommand(...args);
+        if (args[1].type === "RemoveAgent") return { ...ack, result: { done: true } };
+        if (args[1].type === "ListAgentIds") return { ...ack, result: { ids: [], next: null } };
+        return ack;
+      },
+    );
+    const caller = accountRouter.createCaller(ctxFor(db, s));
+    await db.update(members).set({ role: "member" }).where(eq(members.userId, s.userId));
+    await expect(caller.delete({ accountId: s.accountId })).rejects.toMatchObject({
+      code: "FORBIDDEN",
+    });
+    expect(await removalPending(db, runtimeId, s.coordinator.id)).toBeUndefined();
+    const [notAccepted] = await db.select().from(accounts).where(eq(accounts.id, s.accountId));
+    expect(notAccepted?.deletionStartedAt).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+
     await db.update(members).set({ role: "owner" }).where(eq(members.userId, s.userId));
     await seedWave1DeletionGraph(db, s);
     await leaseOneCoreDispatch(db, s.projectId);
@@ -1260,6 +1297,10 @@ describe("integration deletion regressions", () => {
       accountRouter.createCaller(ctxFor(db, s)).delete({ accountId: s.accountId }),
     ).resolves.toEqual({ status: "deleting" });
 
+    const [accepted] = await db.select().from(accounts).where(eq(accounts.id, s.accountId));
+    expect(accepted?.deletionStartedAt).toBeInstanceOf(Date);
+    expect(await removalPending(db, runtimeId, s.coordinator.id)).toMatchObject({ scope: "agent" });
+
     const [installation] = await db
       .select()
       .from(accountIntegrations)
@@ -1269,6 +1310,50 @@ describe("integration deletion regressions", () => {
     expect(project).toBeDefined();
     expect(await readCanvasDeletionFence(db, s.projectId)).not.toBeNull();
     expect(project?.flags?.providerReportDeletionToken).toBeUndefined();
+
+    const [lease] = await claimDueWakeups(db, {
+      lane: "service",
+      localSessions: [session],
+      limit: 1,
+    });
+    if (!lease) throw new Error("Missing ordinary removal lease");
+    try {
+      await runRuntimeServicePass(lease, { db });
+    } finally {
+      await completeWakeup(db, runtimeId, lease.leaseToken, {
+        lane: "service",
+        nextDueAt: null,
+        failed: false,
+        interrupted: true,
+      });
+    }
+    expect(send.mock.calls.map(([, command]) => command)).toContainEqual({
+      type: "RemoveAgent",
+      agentId: s.coordinator.id,
+    });
+    expect(await removalPending(db, runtimeId, s.coordinator.id)).toBeUndefined();
+    await expect(
+      db.transaction((tx) => lockAccountNotDeleting(tx, s.accountId)),
+    ).rejects.toMatchObject({
+      code: "account_deletion_started",
+    });
+
+    await db
+      .update(integrationOutbox)
+      .set({ providerDispatchStartedAt: null, providerDispatchLeaseUntil: null })
+      .where(eq(integrationOutbox.projectId, s.projectId));
+    await db
+      .update(hardDeletionRequests)
+      .set({ retryNotBefore: null })
+      .where(eq(hardDeletionRequests.id, s.accountId));
+    vi.spyOn(slackClient, "createSlackTeardownRevokeClient").mockReturnValue({
+      authRevoke: async (_options, attempt) => {
+        await attempt?.beforeAttempt?.();
+        return { revoked: true };
+      },
+    });
+    await deleteAccount(s);
+    expect(await db.select().from(accounts).where(eq(accounts.id, s.accountId))).toEqual([]);
   });
 
   it("account owner can explicitly abandon canvases after permanent cleanup failure", async () => {
@@ -1368,25 +1453,69 @@ describe("integration deletion regressions", () => {
   }
 
   it.each(["project", "account"] as const)(
-    "%s deletion retains documents and path-only owners without runtime authority",
+    "%s deletion finishes with an offline runtime and does not invent an owner for a path",
     async (scope) => {
-      const s = await scaffoldTask(db, { withWorker: false });
-      await db.update(members).set({ role: "owner" }).where(eq(members.userId, s.userId));
-      const documentId = await seedDocument(s);
-      const ctx = ctxFor(db, s);
-      const result =
-        scope === "project"
-          ? await projectRouter
-              .createCaller(ctx)
-              .deleteForAccount({ accountId: s.accountId, id: s.projectId })
-          : await accountRouter.createCaller(ctx).delete({ accountId: s.accountId });
-      expect(result).toEqual({ status: "deleting" });
-      expect(await db.select().from(agents).where(eq(agents.taskId, s.taskId))).toMatchObject([
-        { runtimeId: null, worktreePath: "/w1" },
-      ]);
-      expect(await db.select().from(documents).where(eq(documents.id, documentId))).toHaveLength(1);
+      const owned = await scaffoldTask(db, { withWorker: true });
+      const pathOnly = owned.worker;
+      if (!pathOnly) throw new Error("Missing path-only worker");
+      const { runtimeId } = await createTestRuntime(db, { accountId: owned.accountId });
+      await db
+        .update(agents)
+        .set({ runtimeId, state: "working" })
+        .where(eq(agents.id, owned.coordinator.id));
+      const documentId = await seedDocument(owned);
+      await db.update(members).set({ role: "owner" }).where(eq(members.userId, owned.userId));
+
+      if (scope === "project") await deleteProject(owned);
+      else await deleteAccount(owned);
+
+      expect(await db.select().from(agents).where(eq(agents.taskId, owned.taskId))).toEqual([]);
+      expect(await db.select().from(documents).where(eq(documents.id, documentId))).toEqual([]);
+      const removal = await removalPending(db, runtimeId, owned.coordinator.id);
+      expect(await removalPending(db, runtimeId, pathOnly.id)).toBeUndefined();
+      if (scope === "project") {
+        expect(removal).toMatchObject({ scope: "agent", attemptedAt: null });
+        await deleteAccount(owned);
+      }
+      expect(await removalPending(db, runtimeId, owned.coordinator.id)).toBeUndefined();
     },
   );
+
+  it("keeps cross-account removal scope tied to the task, not the runtime", async () => {
+    const doomed = await withoutCheckout({ withWorker: false });
+    const stays = await withoutCheckout({ withWorker: false });
+    const { runtimeId: deletedRuntime } = await createTestRuntime(db, {
+      accountId: doomed.accountId,
+    });
+    const { runtimeId: retainedRuntime } = await createTestRuntime(db, {
+      accountId: stays.accountId,
+    });
+    await db
+      .update(agents)
+      .set({ runtimeId: retainedRuntime })
+      .where(eq(agents.id, doomed.coordinator.id));
+    await db
+      .update(agents)
+      .set({ runtimeId: deletedRuntime })
+      .where(eq(agents.id, stays.coordinator.id));
+    await db.transaction((tx) =>
+      requestAgentDataRemoval(tx, [
+        { agentId: doomed.coordinator.id, runtimeId: retainedRuntime, scope: "checkout" },
+      ]),
+    );
+    await db.update(members).set({ role: "owner" }).where(eq(members.userId, doomed.userId));
+
+    await deleteAccount(doomed);
+
+    expect(await removalPending(db, retainedRuntime, doomed.coordinator.id)).toMatchObject({
+      scope: "agent",
+    });
+    expect(await removalPending(db, retainedRuntime, stays.coordinator.id)).toBeUndefined();
+    expect(await db.select().from(runtimes).where(eq(runtimes.id, deletedRuntime))).toEqual([]);
+    expect(await db.select().from(agents).where(eq(agents.id, doomed.coordinator.id))).toEqual([]);
+    const [stranded] = await db.select().from(agents).where(eq(agents.id, stays.coordinator.id));
+    expect(stranded).toMatchObject({ runtimeId: null });
+  });
 
   it("project deletion drops the documents it owns", async () => {
     const s = await withoutCheckout({ taskNumber: 705, taskSlug: "delete-project-documents" });
