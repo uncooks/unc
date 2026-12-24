@@ -46,31 +46,33 @@ export async function runRuntimeServicePass(
   );
   await refreshRuntimePassNow(context);
   let sweepContinues = false;
+  let sweepDueAt: Date | null = null;
   if (process.env.WORKTREE_SWEEP_DISABLED !== "true") {
-    const [runtime] = await context.db
-      .select({ dueAt: runtimes.worktreeSweepDueAt })
-      .from(runtimes)
-      .where(eq(runtimes.id, context.runtimeId));
-    if (runtime && (!runtime.dueAt || runtime.dueAt <= context.now)) {
+    const readSweepDeadline = async () => {
+      const [runtime] = await context.db
+        .select({ dueAt: runtimes.worktreeSweepDueAt })
+        .from(runtimes)
+        .where(eq(runtimes.id, context.runtimeId));
+      return runtime;
+    };
+    const runtime = await readSweepDeadline();
+    sweepDueAt = runtime?.dueAt ?? null;
+    if (runtime && (!sweepDueAt || sweepDueAt <= context.now)) {
       sweepContinues = await sweepRuntimeAgentData(context.db, {
         authority: context.authority,
         admission,
-        observedDueAt: runtime.dueAt,
+        observedDueAt: sweepDueAt,
         now: () => refreshRuntimePassNow(context),
       });
+      await refreshRuntimePassNow(context);
+      sweepDueAt = (await readSweepDeadline())?.dueAt ?? null;
     }
+    // Readiness advances the sweep deadline and re-arms this lane atomically.
+    // Wakeup completion preserves that newer demand even if this pass skips the sweep.
   }
-  await refreshRuntimePassNow(context);
-  const [runtime] =
-    process.env.WORKTREE_SWEEP_DISABLED !== "true"
-      ? await context.db
-          .select({ dueAt: runtimes.worktreeSweepDueAt })
-          .from(runtimes)
-          .where(eq(runtimes.id, context.runtimeId))
-      : [];
   const nextDueAt = earliestDeadline(
     sweepContinues ? context.now : null,
-    runtime?.dueAt,
+    sweepDueAt,
     await nextAgentDataRemovalDueAt(context.db, context.runtimeId),
   );
   await refreshRuntimePassNow(context);
