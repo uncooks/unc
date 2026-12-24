@@ -4723,6 +4723,76 @@ describePostgres("product SQL budgets", () => {
     ["answer-question", answerQuestionFixture],
   ];
 
+  async function withOrderedStart<T>(
+    f: MutationFixture,
+    spawnFirst: boolean,
+    start: () => Promise<T>,
+  ) {
+    const peer = f.fixture.peer;
+    const responder = must(peer.responders.get("SpawnAgent"), "default SpawnAgent responder");
+    const emitReceipts = must(responder.after, "default Spawned receipts");
+    const emitted = Promise.withResolvers<() => undefined>();
+    const processed = Promise.withResolvers<undefined>();
+    let agentId: string | undefined;
+    let settlement: string | undefined;
+    const priorSignal = afterRuntimeSignal;
+    afterRuntimeSignal = async (signal) => {
+      await priorSignal?.(signal);
+      if (signal.type === "AgentSpawned" && signal.agentId === agentId)
+        processed.resolve(undefined);
+    };
+    peer.responders.set("SpawnAgent", {
+      ...responder,
+      after(command, runtime) {
+        agentId = String(command.agentId);
+        if (spawnFirst) {
+          const identity = {
+            agentId,
+            executionGeneration: command.executionGeneration,
+            spawnIncarnationId: command.spawnIncarnationId,
+            turnEpoch: 0,
+          };
+          runtime.ordered({ type: "AgentSpawned", ...identity, pid: 4242 });
+          emitted.resolve(() => undefined);
+        } else {
+          emitted.resolve(() => {
+            emitReceipts(command, runtime);
+          });
+        }
+      },
+    });
+    const settle = effectSettlement.settleEffectOwnerMutation;
+    const spy = vi
+      .spyOn(effectSettlement, "settleEffectOwnerMutation")
+      .mockImplementation(async (db, effect, mutate) => {
+        if (effect.taskId !== f.taskId || effect.effectKind !== "runtime_spawn")
+          return settle(db, effect, mutate);
+        const emit = await emitted.promise;
+        // The settlement takes the task lock. Wait before it opens its
+        // transaction, not inside its markAmbiguous callback.
+        if (spawnFirst) await processed.promise;
+        const result = await settle(db, effect, mutate);
+        settlement = result.outcome;
+        emit();
+        return result;
+      });
+    try {
+      const result = await start();
+      expect(settlement).toBe(spawnFirst ? "lost_lease" : "applied");
+      expect(await mutationState(f)).toMatchObject(f.expected);
+      const spawn = await h.observer
+        .select({ state: taskEffects.state })
+        .from(taskEffects)
+        .where(and(eq(taskEffects.taskId, f.taskId), eq(taskEffects.effectKind, "runtime_spawn")));
+      expect(spawn).toEqual([{ state: "succeeded" }]);
+      return result;
+    } finally {
+      spy.mockRestore();
+      peer.responders.set("SpawnAgent", responder);
+      afterRuntimeSignal = priorSignal;
+    }
+  }
+
   it.each([false, true])(
     "start-task: unrelated owner scaling stays flat (signal first: %s)",
     async (signalFirst) => {
@@ -4911,8 +4981,9 @@ describePostgres("product SQL budgets", () => {
     async (run) => {
       const f = await startTaskFixture();
       const invoke = await f.request(ulid());
-      const { m } = await mutationRun("start-task", run, f, invoke);
-      expect(await mutationState(f), `start-task/${run}: settled state`).toMatchObject(f.expected);
+      const { m } = await withOrderedStart(f, false, () =>
+        mutationRun("start-task", run, f, invoke),
+      );
       if (run === "warm") {
         const taskIds = f.scope.taskIds;
         const counts = await rowCounts(taskIds);
@@ -4934,6 +5005,38 @@ describePostgres("product SQL budgets", () => {
     300_000,
   );
 
+  it("start-task: Spawned can settle before the accepted ACK's fallback", async () => {
+    const f = await startTaskFixture();
+    const invoke = await f.request(ulid());
+    await withOrderedStart(f, true, async () => {
+      await measure({
+        flow: "start-task",
+        run: "cold",
+        fixture: f.fixture,
+        scope: f.scope,
+        invoke,
+        cut: responseCut,
+        record: false,
+      });
+      const peer = f.fixture.peer;
+      const { command } = must(
+        peer.commands.findLast((entry) => entry.type === "SpawnAgent"),
+        "Start sent SpawnAgent",
+      );
+      // The first assignment opens turn 1; the spawn's turn 0 Idle is stale.
+      peer.ordered({
+        type: "AgentStateChanged",
+        agentId: command.agentId,
+        executionGeneration: command.executionGeneration,
+        spawnIncarnationId: command.spawnIncarnationId,
+        state: { newState: "idle" },
+        turnEpoch: 1,
+      });
+      await h.waitForRuntimeSignals();
+      await h.settle(f.scope.sockets);
+    });
+  }, 300_000);
+
   it.each([
     ["cold", "retained App", ["retained-app"]],
     ["warm", "retained App", ["retained-app"]],
@@ -4943,10 +5046,12 @@ describePostgres("product SQL budgets", () => {
     ["warm", "retained App and enabled unrelated PAT", ["retained-app", "unrelated-pat"]],
   ] as const)(
     "start-task: %s checks the pinned branch once with %s",
-    async (run, competition, competitors) => {
+    async (run, _competition, competitors) => {
       const fixture = await startTaskFixture(0, true, [...competitors]);
-      const { m } = await mutationRun("start-task", run, fixture, await fixture.request(ulid()));
-      expect(await mutationState(fixture), competition).toMatchObject(fixture.expected);
+      const invoke = await fixture.request(ulid());
+      const { m } = await withOrderedStart(fixture, false, () =>
+        mutationRun("start-task", run, fixture, invoke),
+      );
       assertBudgets(m);
     },
     300_000,
