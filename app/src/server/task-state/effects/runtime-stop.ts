@@ -691,6 +691,7 @@ export async function handleRuntimeStopEffect(
             authority,
             wireCommandId(effect.id),
             localStopBefore,
+            undefined,
           );
         }
       } catch (error) {
