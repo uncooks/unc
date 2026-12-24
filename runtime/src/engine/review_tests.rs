@@ -196,9 +196,7 @@ impl Fixture {
             kind,
             StopBeforeCreation | StopBeforeLaunch | DiscardAfterVerification
         ) {
-            while gate.0.entered() == 0 {
-                tokio::task::yield_now().await;
-            }
+            gate.0.wait_for_entries(1).await;
             if kind == DiscardAfterVerification {
                 assert_eq!(
                     self.proof().await.workspace.target_inode,
@@ -214,7 +212,7 @@ impl Fixture {
             let cancel = self.engine.spawning.read().await[&self.id].cancel.clone();
             let (stop, ()) = tokio::join!(self.engine.review_command(self.stop(n)), async {
                 while !cancel.load(Ordering::SeqCst) {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(2)).await;
                 }
                 gate.0.release();
             });
@@ -409,7 +407,7 @@ impl Fixture {
                     break;
                 }
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let lease = self.engine.claim_agent_operation(&self.id).await;
         self.engine.assert_spawn_settled_for_test(&self.id).await;
