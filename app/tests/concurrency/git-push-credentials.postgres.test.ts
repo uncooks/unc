@@ -1,4 +1,6 @@
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import { removalPending, requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
+import { removalHeld } from "@/server/engine/agent-data-removal-dispatch";
 import { ulid } from "ulid";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -29,6 +31,7 @@ import {
 } from "@/server/engine/git-push-requests";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import { gitPushCommand, sendRuntimeCommand } from "@/server/runtime/commands";
+import * as commands from "@/server/runtime/commands";
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 import * as remoteCredentials from "@/server/git/remote-credentials";
 import { resolvedCredentialIdentity } from "@/server/git/credential-identity";
@@ -55,7 +58,11 @@ import {
 import { scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
 import { createTestRuntime, connectTestRuntime } from "../helpers/runtime-fixtures";
 import { sealTestSecret, seedTestUserCredentialFence } from "../helpers/secrets";
-import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
+import {
+  acceptRuntimeCommand,
+  checkedSpyOn,
+  runSendBoundary,
+} from "../helpers/runtime-command-mocks";
 import {
   barrier,
   createPostgresTestEnv,
@@ -67,11 +74,7 @@ import {
   type PostgresTestEnv,
 } from "../helpers/postgres";
 
-vi.mock("@/server/runtime/commands", async (original) => {
-  const actual = await original<typeof import("@/server/runtime/commands")>();
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  return { ...actual, sendRuntimeCommand: checkedRuntimeCommandMock() };
-});
+vi.mock("@/server/runtime/commands", { spy: true });
 
 describePostgres("Git push credential row locking", () => {
   let env: PostgresTestEnv;
@@ -92,18 +95,19 @@ describePostgres("Git push credential row locking", () => {
     second = await env.session("second credential writer");
     holder = await env.session("push row holder");
     setTestDb(seed.db);
-    vi.mocked(sendRuntimeCommand).mockReset();
-    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
-      const { assertRuntimeIoOutsideTransaction } = await import("@/server/db/transaction-scope");
-      assertRuntimeIoOutsideTransaction(args[1].type);
-      await runSendBoundary(args);
-      return {
-        v: RUNTIME_PROTOCOL_VERSION,
-        kind: "commandAck",
-        commandId: args[4] ?? "test",
-        accepted: true,
-      };
-    });
+    checkedSpyOn(commands, "sendRuntimeCommand")
+      .mockReset()
+      .mockImplementation(async (...args) => {
+        const { assertRuntimeIoOutsideTransaction } = await import("@/server/db/transaction-scope");
+        assertRuntimeIoOutsideTransaction(args[1].type);
+        await runSendBoundary(args);
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: args[4] ?? "test",
+          accepted: true,
+        };
+      });
   }, 120_000);
   afterEach(async () => {
     vi.restoreAllMocks();
@@ -358,10 +362,6 @@ describePostgres("Git push credential row locking", () => {
   it.each(["push first", "removal first"] as const)(
     "fences a checkout push against removal: %s",
     async (order) => {
-      // Load the removal graph after Vitest installs the runtime command mock.
-      const { removalPending, requestAgentDataRemoval } =
-        await import("@/server/engine/agent-data-removal");
-      const { removalHeld } = await import("@/server/engine/agent-data-removal-dispatch");
       const f = await fixture(false, true);
       const reached = barrier();
       const release = barrier();

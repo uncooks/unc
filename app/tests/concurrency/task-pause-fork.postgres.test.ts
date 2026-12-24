@@ -16,7 +16,7 @@ import { fixtureCodePin } from "../helpers/fixtures";
 import { jsonValueSchema } from "@/lib/json-value";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { ulid } from "ulid";
-import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { setTestDb, type AppDb } from "@/server/db/client";
 import {
   agentDataRemovals,
@@ -61,6 +61,7 @@ import {
   resetRuntimeConnectionsForTests,
 } from "@/server/runtime/connection";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
+import * as commands from "@/server/runtime/commands";
 import { RUNTIME_PROTOCOL_VERSION, type RuntimeCommandBody } from "@/server/runtime/protocol";
 import { buildMcpSession, updateTaskPolicy } from "../helpers/fixtures";
 import {
@@ -70,7 +71,11 @@ import {
   reportDreamSpawned,
 } from "../helpers/idle-dream-wake";
 import { connectTestRuntime, setRuntimeStateStream } from "../helpers/runtime-fixtures";
-import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
+import {
+  acceptRuntimeCommand,
+  checkedSpyOn,
+  runSendBoundary,
+} from "../helpers/runtime-command-mocks";
 import {
   barrier,
   createPostgresTestEnv,
@@ -80,12 +85,7 @@ import {
   type PostgresTestEnv,
 } from "../helpers/postgres";
 
-vi.mock("@/server/runtime/commands", async (original) => {
-  const actual = await original<typeof import("@/server/runtime/commands")>();
-  const { checkedRuntimeCommandMock, acceptRuntimeCommand: accept } =
-    await import("../helpers/runtime-command-mocks");
-  return { ...actual, sendRuntimeCommand: checkedRuntimeCommandMock(accept) };
-});
+vi.mock("@/server/runtime/commands", { spy: true });
 
 describePostgres("paused accepted fork ownership", () => {
   let env: PostgresTestEnv;
@@ -99,6 +99,11 @@ describePostgres("paused accepted fork ownership", () => {
     worker = await env.session("fork admission and dispatch");
     pauser = await env.session("fork pause command");
   }, 180_000);
+  beforeEach(() => {
+    checkedSpyOn(commands, "sendRuntimeCommand")
+      .mockReset()
+      .mockImplementation(acceptRuntimeCommand);
+  });
   afterEach(async () => {
     await flushBackgroundWork();
     // The admission jobs claim across tasks in this suite's shared database.
@@ -106,8 +111,6 @@ describePostgres("paused accepted fork ownership", () => {
       .delete(forkSpawnAttempts)
       .where(inArray(forkSpawnAttempts.state, ["waiting_slot", "reissue_pending"]));
     sent.length = 0;
-    vi.mocked(sendRuntimeCommand).mockReset();
-    vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
     resetRuntimeConnectionsForTests();
   });
   afterAll(async () => {
