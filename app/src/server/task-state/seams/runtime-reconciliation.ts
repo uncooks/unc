@@ -1,3 +1,4 @@
+import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
 import { DEFAULT_COMMAND_TIMEOUT_MS } from "@/server/runtime/command-timeouts";
 import { settleTransportReceipt, type TransportReceipt } from "@/server/engine/input-transport";
 import { requestAgentDataRemoval, type RemovalRequest } from "@/server/engine/agent-data-removal";
@@ -48,6 +49,7 @@ import type { AppDb } from "@/server/db/client";
 import {
   agents,
   events,
+  forkSpawnAttempts,
   pendingAgentInputs,
   pollGuardrailEpisodes,
   taskEffects,
@@ -928,6 +930,83 @@ export async function reconcileActiveAgents(
           ...(obsoleteReason ? { obsoleteReason } : {}),
         });
       };
+      const reconcileFailedFork = async (
+        agent: AgentRow,
+        observed: TaskGroup["reconciliations"][number]["observed"],
+      ) => {
+        if (agent.forkCleanupAttemptId === null) return;
+        // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Snapshot holds the task and exact agent, and declares the attempt with the reconciliation.
+        const [attempt] = await tx
+          .update(forkSpawnAttempts)
+          .set({
+            state: "failed",
+            captureError: sql`coalesce(${forkSpawnAttempts.captureError}, 'fork context setup did not settle')`,
+            dueAt: null,
+            claimToken: null,
+            claimUntil: null,
+          })
+          .where(
+            and(
+              eq(forkSpawnAttempts.attemptId, agent.forkCleanupAttemptId),
+              eq(forkSpawnAttempts.taskId, agent.taskId),
+              eq(forkSpawnAttempts.agentId, agent.id),
+              eq(forkSpawnAttempts.runtimeId, runtimeId),
+              eq(forkSpawnAttempts.generation, agent.executionGeneration),
+              agent.turnIncarnationId === null
+                ? sql`false`
+                : eq(forkSpawnAttempts.incarnation, agent.turnIncarnationId),
+              inArray(forkSpawnAttempts.state, ["dispatching", "failed"]),
+            ),
+          )
+          .returning({ id: forkSpawnAttempts.attemptId });
+        if (!attempt) {
+          reconcile(agent, observed, undefined, "fork_setup_in_progress");
+          return;
+        }
+        const now = canonicalOwnerMutationDate(observed.at);
+        reconcile(agent, observed, {
+          ownerKind: "agent",
+          ownerId: agent.id,
+          expected: {
+            runtimeId,
+            executionGeneration: agent.executionGeneration,
+            turnIncarnationId: agent.turnIncarnationId,
+            state: agent.state,
+            pid: agent.pid,
+            forkCleanupAttemptId: agent.forkCleanupAttemptId,
+            intentionalStopAt: agent.intentionalStopAt,
+            stopReason: agent.stopReason,
+            errorType: agent.errorType,
+            shutdownRequestedAt: canonicalOwnerMutationDate(agent.shutdownRequestedAt),
+            runtimeObservedState: agent.runtimeObservedState,
+            runtimeObservedAt: canonicalOwnerMutationDate(agent.runtimeObservedAt),
+            runtimeObservedSpawnIncarnationId: agent.runtimeObservedSpawnIncarnationId,
+            runtimeObservedTurnEpoch: agent.runtimeObservedTurnEpoch,
+            stoppedAt: agent.stoppedAt,
+            runningMs: agent.runningMs,
+            runningSince: agent.runningSince,
+          },
+          changes: {
+            runtimeId,
+            executionGeneration: agent.executionGeneration,
+            turnIncarnationId: agent.turnIncarnationId,
+            state: "errored",
+            pid: null,
+            forkCleanupAttemptId: null,
+            intentionalStopAt: now,
+            stopReason: FORK_SETUP_FAILED_STOP_REASON,
+            errorType: "spawn_failed",
+            shutdownRequestedAt: now,
+            runtimeObservedState: observed.state,
+            runtimeObservedAt: now,
+            runtimeObservedSpawnIncarnationId: observed.spawnIncarnationId,
+            runtimeObservedTurnEpoch: observed.turnEpoch,
+            ...projectedAgentTiming(agent, "errored", now),
+          },
+        });
+        removals.push({ runtimeId, agentId: agent.id, scope: "agent" });
+        await declareTaskEntitySources(tx, agent.taskId, ["fork_spawn_attempts"]);
+      };
       const stopAfterCommit = (
         agentId: number,
         generation: number,
@@ -1137,63 +1216,8 @@ export async function reconcileActiveAgents(
           continue;
         }
         if (cur.forkCleanupAttemptId) {
-          if (cur.intentionalStopAt === null) {
-            // The fork attempt never settled (the app lost its waiter, e.g. it
-            // restarted between commit and capture). Record it as a failed
-            // fork in this transaction, so a settlement racing it cannot clear
-            // the marker of a process this snapshot is about to stop.
-            const now = reported.at;
-            const dbState = mapWireStateToDbAgentState(snap.state);
-            const mutation: TaskOwnerMutation = {
-              ownerKind: "agent",
-              ownerId: id,
-              expected: {
-                runtimeId: cur.runtimeId,
-                executionGeneration: cur.executionGeneration,
-                turnIncarnationId: cur.turnIncarnationId,
-                state: cur.state,
-                pid: cur.pid,
-                forkCleanupAttemptId: cur.forkCleanupAttemptId,
-                intentionalStopAt: cur.intentionalStopAt,
-                stopReason: cur.stopReason,
-                shutdownRequestedAt: canonicalOwnerMutationDate(cur.shutdownRequestedAt),
-                runtimeObservedState: cur.runtimeObservedState,
-                runtimeObservedAt: canonicalOwnerMutationDate(cur.runtimeObservedAt),
-                runtimeObservedSpawnIncarnationId: cur.runtimeObservedSpawnIncarnationId,
-                runtimeObservedTurnEpoch: cur.runtimeObservedTurnEpoch,
-                stoppedAt: cur.stoppedAt,
-                runningMs: cur.runningMs,
-                runningSince: cur.runningSince,
-              },
-              changes: {
-                runtimeId: cur.runtimeId,
-                executionGeneration: cur.executionGeneration,
-                turnIncarnationId: cur.turnIncarnationId,
-                state: "errored",
-                pid: null,
-                forkCleanupAttemptId: cur.forkCleanupAttemptId,
-                intentionalStopAt: canonicalOwnerMutationDate(now),
-                stopReason: FORK_SETUP_FAILED_STOP_REASON,
-                shutdownRequestedAt: canonicalOwnerMutationDate(now),
-                runtimeObservedState: dbState,
-                runtimeObservedAt: canonicalOwnerMutationDate(now),
-                runtimeObservedSpawnIncarnationId: snapshotIncarnation,
-                runtimeObservedTurnEpoch: snap.turnEpoch ?? null,
-                ...projectedAgentTiming(cur, "errored", now),
-              },
-            };
-            reconcile(cur, reported, mutation);
-          } else {
-            reconcile(cur, reported, undefined, "fork_cleanup_pending");
-          }
+          await reconcileFailedFork(cur, reported);
           mismatchedSnapshotIds.add(id);
-          stopAfterCommit(
-            id,
-            snapshotGeneration,
-            "failed fork cleanup",
-            false,
-            snapshotIncarnation,
-          );
           continue;
         }
         if (
@@ -1627,60 +1651,14 @@ export async function reconcileActiveAgents(
           continue;
         }
         if (agent.forkCleanupAttemptId) {
-          const now = new Date();
-          const mutation: TaskOwnerMutation = {
-            ownerKind: "agent",
-            ownerId: agent.id,
-            expected: {
-              runtimeId: agent.runtimeId,
-              executionGeneration: agent.executionGeneration,
-              turnIncarnationId: agent.turnIncarnationId,
-              state: agent.state,
-              pid: agent.pid,
-              forkCleanupAttemptId: agent.forkCleanupAttemptId,
-              intentionalStopAt: agent.intentionalStopAt,
-              stopReason: agent.stopReason,
-              shutdownRequestedAt: agent.shutdownRequestedAt,
-              runtimeObservedState: agent.runtimeObservedState,
-              runtimeObservedAt: canonicalOwnerMutationDate(agent.runtimeObservedAt),
-              runtimeObservedSpawnIncarnationId: agent.runtimeObservedSpawnIncarnationId,
-              runtimeObservedTurnEpoch: agent.runtimeObservedTurnEpoch,
-              stoppedAt: agent.stoppedAt,
-              runningMs: agent.runningMs,
-              runningSince: agent.runningSince,
-            },
-            changes: {
-              runtimeId: agent.runtimeId,
-              executionGeneration: agent.executionGeneration,
-              turnIncarnationId: agent.turnIncarnationId,
-              state: "unknown",
-              pid: null,
-              forkCleanupAttemptId: null,
-              // An attempt that never settled (no failure cleanup ran) is a
-              // failed fork: it must not restart as a plain worker.
-              intentionalStopAt: agent.intentionalStopAt ?? now,
-              stopReason:
-                agent.intentionalStopAt === null ? FORK_SETUP_FAILED_STOP_REASON : agent.stopReason,
-              shutdownRequestedAt: null,
-              runtimeObservedState: "unknown",
-              runtimeObservedAt: canonicalOwnerMutationDate(now),
-              runtimeObservedSpawnIncarnationId: agent.turnIncarnationId,
-              runtimeObservedTurnEpoch: null,
-              ...projectedAgentTiming(agent, "unknown", now),
-            },
-          };
-          reconcile(
-            agent,
-            {
-              executionGeneration: agent.executionGeneration,
-              state: "unknown",
-              pid: null,
-              turnEpoch: null,
-              spawnIncarnationId: agent.turnIncarnationId,
-              at: now,
-            },
-            mutation,
-          );
+          await reconcileFailedFork(agent, {
+            executionGeneration: agent.executionGeneration,
+            spawnIncarnationId: agent.turnIncarnationId,
+            state: "unknown",
+            pid: null,
+            turnEpoch: null,
+            at: new Date(),
+          });
           continue;
         }
         if (agent.state === "unknown" || agent.state === "errored") {

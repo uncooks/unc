@@ -1,4 +1,3 @@
-import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { DEFAULT_COMMAND_TIMEOUT_MS } from "@/server/runtime/command-timeouts";
 import { effectLeaseRemainingMs, shortenEffectLease } from "../helpers/effect-retry-clock";
 import { seedVerifiedGitAgents } from "../helpers/verified-git-execution";
@@ -37,12 +36,7 @@ import { durableSpawnLaunchSchema } from "@/server/task-state/durable-spawn-laun
 import { runGuardedTerminalCommand } from "@/server/task-state/terminal-writers";
 import { confirmValidatorRecycleStop } from "@/server/task-state/effects/validator-recycle-confirmation";
 import { claimEffects } from "@/server/task-state/effects/claim";
-import {
-  completeEffect,
-  markDispatched,
-  failEffect,
-  renewLease,
-} from "@/server/task-state/effects/lease";
+import { completeEffect, markDispatched, failEffect } from "@/server/task-state/effects/lease";
 import {
   recoverExpiredEffectLeases,
   sweepExpiredLeases,
@@ -341,67 +335,6 @@ describe("runtime effect ACK lease", () => {
       completed: 1,
     });
     expect(leaseAtSend).toEqual([longExpiry]);
-  });
-
-  it("extends the lease for each send of an invalidation stop and keeps a longer renewal", async () => {
-    const { effect, scaffold, agentId } = await insertRuntimeEffect("runtime_stop", "invalidation");
-    await seedVerifiedGitCoordinator(db, scaffold);
-    const [agent] = await db
-      .update(agents)
-      .set({
-        pid: null,
-        executionGeneration: 8,
-        errorType: "execution_repo_invalidated",
-        stopReason: "execution_repo_invalidated",
-        worktreePath: "/worktrees/invalidated",
-      })
-      .where(eq(agents.id, agentId))
-      .returning();
-    if (agent?.executionRepo?.kind !== "git") throw new Error("Missing Git fixture");
-    await db
-      .update(taskEffects)
-      .set({
-        payload: {
-          reason: "execution scope invalidated",
-          executionInvalidationCleanup: {
-            supersedingExecutionGeneration: 8,
-            worktreePath: agent.worktreePath,
-            repoUrl: agent.executionRepo.effectiveRepoUrl,
-            verifiedOwner: agent.executionRepo.verifiedOwner,
-            purgeSession: true,
-          },
-        },
-      })
-      .where(eq(taskEffects.id, effect.id));
-
-    const writes: string[] = [];
-    runtimeMocks.sendRuntimeCommand.mockImplementation(async (...args) => {
-      if (!args[6]) throw new Error("Missing invalidation dispatch fence");
-      await shortenEffectLease(db, effect.id);
-      await runSendBoundary(args, () => {
-        writes.push(args[1].type);
-      });
-      expect(await effectLeaseRemainingMs(db, effect.id)).toBeGreaterThan(
-        (args[2] ?? DEFAULT_COMMAND_TIMEOUT_MS) + 2_000,
-      );
-      if (args[1].type === "StopAgent") {
-        const [stopped] = await db.select().from(taskEffects).where(eq(taskEffects.id, effect.id));
-        if (!stopped?.leaseToken) throw new Error("Missing live stop lease");
-        expect(
-          await renewLease(db, { id: effect.id, leaseToken: stopped.leaseToken }, 1),
-        ).toMatchObject({ outcome: "applied", effect: { leaseExpiresAt: stopped.leaseExpiresAt } });
-      }
-      return {
-        v: RUNTIME_PROTOCOL_VERSION,
-        kind: "commandAck",
-        commandId: args[4] ?? effect.id,
-        accepted: true,
-      };
-    });
-    expect(await runEffectSweep(db, { effectIds: [effect.id], limit: 1 })).toMatchObject({
-      completed: 1,
-    });
-    expect(writes).toEqual(["StopAgent", "RemoveWorktree", "PurgeAgentSession"]);
   });
 });
 

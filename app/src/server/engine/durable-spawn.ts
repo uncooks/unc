@@ -284,7 +284,6 @@ export async function dispatchDurableSpawnLaunch(
       generation: attempt.executionGeneration,
       spawnIncarnationId: attempt.spawnIncarnationId,
       snapshot: executionTarget.snapshot,
-      worktreePath: agent.worktreePath,
       authority,
     })) === "stale"
   )

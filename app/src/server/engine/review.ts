@@ -3432,7 +3432,6 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
       runtimeId: rt.id,
       generation: claimedAgent.executionGeneration,
       snapshot: executionTarget.snapshot,
-      worktreePath: agent.worktreePath,
     });
     if (verification === "stale") return { reopened: false, respawned: false };
   } catch (err) {

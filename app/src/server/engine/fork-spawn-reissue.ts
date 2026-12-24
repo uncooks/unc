@@ -450,11 +450,27 @@ function createForkAdmissionJob(
               .for(TASK_ROW_LOCK);
             if (await readTaskExecutionPaused(tx, { taskId: row.taskId, agentId: row.agentId }))
               return { value: undefined, sources: [] };
+            const [target] = await tx
+              .select({ id: agents.id })
+              .from(agents)
+              .where(
+                and(
+                  eq(agents.id, row.agentId),
+                  eq(agents.taskId, row.taskId),
+                  eq(agents.runtimeId, row.runtimeId),
+                  eq(agents.executionGeneration, row.generation),
+                  eq(agents.turnIncarnationId, row.incarnation),
+                ),
+              )
+              .for("update");
             const failed = await tx
               .update(forkSpawnAttempts)
               .set({
                 state: "failed",
                 captureError: error instanceof Error ? error.message : String(error),
+                dueAt: null,
+                claimToken: null,
+                claimUntil: null,
               })
               .where(
                 and(
@@ -465,17 +481,6 @@ function createForkAdmissionJob(
               )
               .returning();
             if (failed.length) {
-              const [target] = await tx
-                .select({ id: agents.id })
-                .from(agents)
-                .where(
-                  and(
-                    eq(agents.id, row.agentId),
-                    eq(agents.executionGeneration, row.generation),
-                    eq(agents.turnIncarnationId, row.incarnation),
-                  ),
-                )
-                .for("update");
               if (target) {
                 await markForkSetupFailed(
                   // oxlint-disable-next-line typescript/no-restricted-types -- DB-only cleanup shares the admission task owner transaction.
