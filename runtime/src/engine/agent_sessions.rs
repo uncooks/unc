@@ -1,5 +1,4 @@
 //! Runtime-private conversation ownership and durable removal claims.
-#![allow(dead_code)] // Removal and trash commands consume this module.
 
 pub(super) mod providers;
 
@@ -144,6 +143,18 @@ pub(super) struct RemovalRecord {
     pub pending_search: BTreeSet<Provider>,
     #[serde(default)]
     pub settled_conversations: BTreeSet<String>,
+    #[serde(default)]
+    pub trash: TrashProgress,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct TrashProgress {
+    pub files_done: bool,
+    pub files_retry_ms: Option<i64>,
+    pub retire_retry_ms: Option<i64>,
+    pub search_retry_ms: BTreeMap<Provider, i64>,
+    pub conversation_retry_ms: BTreeMap<String, i64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,7 +210,19 @@ impl RemovalRecord {
             conversations: BTreeMap::new(),
             pending_search: BTreeSet::new(),
             settled_conversations: BTreeSet::new(),
+            trash: TrashProgress::default(),
         }
+    }
+
+    pub(super) fn ready_to_retire(&self) -> bool {
+        self.closed
+            && (self.scope == RemovalScope::Checkout || self.cutoff_seconds.is_some())
+            && self.trash.files_done
+            && self.pending_search.is_empty()
+            && self
+                .conversations
+                .keys()
+                .all(|id| self.settled_conversations.contains(id))
     }
 
     /// Call when closing a full removal. Do not acknowledge the removal until
@@ -830,8 +853,52 @@ impl ConversationRecords {
         }
         self.root
             .write_regular_atomic(&removal_path(id), &serde_json::to_vec(&record)?)?;
+        self.root
+            .child(removal_path(id).parent().unwrap(), false)?
+            .sync_directory()?;
         index.removals.insert(id, record);
         Ok(())
+    }
+
+    /// Retire the durable claims last. An empty UUID directory carries no claims.
+    pub(super) fn retire_removal(&self, id: Uuid) -> io::Result<()> {
+        self.with_index(|index, _| {
+            if !index.removals.get(&id).is_some_and(RemovalRecord::ready_to_retire) {
+                return Err(invalid("removal still has pending work"));
+            }
+            let trash = self.root.child(Path::new(TRASH), false)?;
+            let name = id.to_string();
+            let directory = trash.child(Path::new(&name), false)?;
+            // A crash before publishing an atomic record update can leave
+            // its private temporary file. No other write can be active here.
+            for entry in fs::read_dir(directory.descriptor_path())? {
+                let name = entry?.file_name();
+                if name == REMOVAL_FILE {
+                    continue;
+                }
+                let temporary = name.to_str().and_then(|name| {
+                    let uuid = name.strip_prefix(".unc-")?.strip_suffix(".tmp")?;
+                    Uuid::parse_str(uuid).ok().filter(|id| id.to_string() == uuid)
+                });
+                if temporary.is_none() {
+                    return Err(invalid("unexpected entry in completed removal record"));
+                }
+                let path = Path::new(&name);
+                let metadata = directory.open_regular(path)?.metadata()?;
+                directory.remove_regular_if_identity(path, (metadata.dev(), metadata.ino()))?;
+            }
+            let path = Path::new(REMOVAL_FILE);
+            let meta = directory.open_regular(path)?.metadata()?;
+            directory.remove_regular_if_identity(path, (meta.dev(), meta.ino()))?;
+            directory.sync_directory()?;
+            index.removals.remove(&id);
+            if let Err(error) = rustix::fs::unlinkat(trash.descriptor(), name.as_str(), rustix::fs::AtFlags::REMOVEDIR)
+                .map_err(io::Error::from)
+                .and_then(|_| trash.sync_directory()) {
+                tracing::warn!(removal = %id, %error, "could not finish removing empty trash directory");
+            }
+            Ok(())
+        })
     }
 
     /// Check every live owner and publish the exact list alongside the move
@@ -867,6 +934,15 @@ impl ConversationRecords {
 
     pub(super) fn removal_records(&self) -> io::Result<BTreeMap<Uuid, RemovalRecord>> {
         self.with_index(|index, _| Ok(index.removals.clone()))
+    }
+
+    pub(crate) fn trash_counts(&self) -> Option<(usize, usize)> {
+        let state = self.state.try_lock().ok()?;
+        let records = &state.index.as_ref()?.removals;
+        Some((
+            records.values().filter(|record| !record.closed).count(),
+            records.len(),
+        ))
     }
 
     /// Full and checkout-only removal both depend on imported exit and park evidence.
@@ -965,13 +1041,14 @@ impl ConversationRecords {
                 }
             }
         }
+        let mut failure = None;
         for (agent, mut removals) in pending {
             removals.sort_unstable();
             let rows = candidates
                 .get(agent.as_str())
                 .map_or(&[] as &[&Conversation], Vec::as_slice);
             for (_, id) in removals {
-                self.with_index(|index, _| {
+                let applied = self.with_index(|index, _| {
                     let Some(mut record) = index.removals.get(&id).cloned() else {
                         return Ok(());
                     };
@@ -991,12 +1068,20 @@ impl ConversationRecords {
                         }
                     }
                     record.pending_search.remove(&provider);
+                    record.trash.search_retry_ms.remove(&provider);
                     self.persist_removal(index, id, record)
-                })?;
+                });
+                if let Err(error) = applied {
+                    tracing::warn!(removal = %id, ?provider, %error, "cannot settle provider inventory for removal");
+                    failure.get_or_insert(error);
+                    // The oldest cutoff must get first claim on this agent's
+                    // conversations. Other agents do not depend on it.
+                    break;
+                }
                 after_record(id);
             }
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
     /// Includes every active recorded owner; only unrecorded conversations use
@@ -1009,17 +1094,30 @@ impl ConversationRecords {
         self.with_index(|index, _| {
             let mut agents = BTreeSet::new();
             let mut recorded = BTreeSet::new();
+            let mut closed_claims = BTreeSet::new();
+            for record in index.removals.values() {
+                if record.closed {
+                    closed_claims.extend(record.conversations.keys());
+                } else {
+                    agents.insert(record.agent_id.clone());
+                }
+            }
             for (agent, journal) in &index.journals {
                 if journal.was_released(agent, &index.removals) {
                     continue;
                 }
-                for id in journal.facts.keys().filter(|id| !index.given_up(id)) {
+                for id in journal
+                    .facts
+                    .keys()
+                    .filter(|id| !closed_claims.contains(id))
+                {
                     recorded.insert(id);
                     agents.insert(agent.clone());
                 }
             }
             for conversation in inventories.iter().flat_map(|inventory| inventory.values()) {
-                if !recorded.contains(&conversation.id) && !index.given_up(&conversation.id) {
+                if !recorded.contains(&conversation.id) && !closed_claims.contains(&conversation.id)
+                {
                     if let Some(owner) = conversation
                         .cwd
                         .as_deref()
@@ -1114,6 +1212,7 @@ impl ConversationRecords {
                 return Err(invalid("conversation is not eligible for settlement"));
             }
             record.settled_conversations.insert(id.to_owned());
+            record.trash.conversation_retry_ms.remove(id);
             Ok(())
         })
     }
@@ -1221,6 +1320,7 @@ mod tests {
             let agent = AgentId::new(agent);
             records
                 .update_removal(id, Some(RemovalRecord::new(&agent)), |record| {
+                    record.closed = true;
                     assert_eq!(record.schedule_search(5_999), 6);
                     Ok(())
                 })

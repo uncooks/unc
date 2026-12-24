@@ -802,7 +802,11 @@ impl WsClient {
         self.revocation_interrupt.send_replace(true);
     }
 
-    async fn finish_revoked(&self, worker: &mut SessionWorkerTask) {
+    async fn finish_revoked(
+        &self,
+        worker: &mut SessionWorkerTask,
+        trash: Option<&mut crate::engine::agent_trash::TrashTask>,
+    ) {
         self.engine.freeze_agent_launches();
         self.engine.cancel_repo_preparations();
         self.revoked.send_replace(true);
@@ -811,22 +815,36 @@ impl WsClient {
         let mut interrupt = self.revocation_interrupt.subscribe();
         let mut shutdown = self.shutdown.clone();
         let deadline = tokio::time::Instant::now() + REVOKED_DRAIN_LIMIT;
+        let drain = async {
+            if let Err(error) = (&mut worker.0).await {
+                tracing::warn!(%error, "revoked command worker ended abnormally");
+            }
+            if let Some(trash) = trash {
+                trash.finish().await;
+            }
+        };
         let interrupted = tokio::select! {
             biased;
             _ = interrupt.wait_for(|requested| *requested) => true,
             _ = shutdown.wait_for(|requested| *requested) => true,
             _ = tokio::time::sleep_until(deadline) => true,
-            result = &mut worker.0 => {
-                if let Err(error) = result {
-                    tracing::warn!(%error, "revoked command worker ended abnormally");
-                }
-                false
-            }
+            () = drain => false,
         };
         if interrupted {
-            let remaining = crate::engine::agent_removal::MAX_AGENT_REMOVALS
+            // Admission reserves a slot before enqueuing, so this includes
+            // received removals in the receiver, lane queues, or running.
+            let removals = crate::engine::agent_removal::MAX_AGENT_REMOVALS
                 .saturating_sub(self.removal_slots.available_permits());
-            tracing::warn!(remaining, "revoked access drain interrupted");
+            let counts = self
+                .engine
+                .conversation_records()
+                .and_then(|records| records.trash_counts());
+            tracing::warn!(
+                removals,
+                open_trash = ?counts.map(|(open, _)| open),
+                total_trash = ?counts.map(|(_, total)| total),
+                "revoked access drain interrupted; leaving pending removals and trash"
+            );
         }
     }
 
@@ -928,6 +946,7 @@ impl WsClient {
                 }
             };
 
+        let mut trash = self.engine.start_agent_trash();
         loop {
             tracing::info!(url = %self.config.url, "connecting to control plane");
 
@@ -959,7 +978,7 @@ impl WsClient {
                 Err(e) if e.is::<FetchError>() => {
                     match *e.downcast::<FetchError>().expect("checked admission error") {
                         FetchError::Unauthorized => {
-                            self.finish_revoked(&mut worker).await;
+                            self.finish_revoked(&mut worker, trash.as_mut()).await;
                             return Err(WsClientError::Unauthorized);
                         }
                         error @ (FetchError::Fatal | FetchError::UnexpectedStatus { .. }) => {
@@ -4265,6 +4284,137 @@ mod tests {
             work_rx.try_recv().is_err(),
             "only this completed command's exact replay is cached"
         );
+    }
+
+    #[tokio::test]
+    async fn revoked_access_finishes_running_and_queued_removals_with_full_outbox_without_starting_agent(
+    ) {
+        let workdir = tempfile::tempdir().unwrap();
+        let repos = workdir.path().join("repos");
+        let engine = Arc::new(RuntimeEngine::new().with_repos_dir(Some(repos.clone())));
+        let mut client = stop_test_client(workdir.path(), engine.clone());
+        let (_shutdown, shutdown) = watch::channel(false);
+        client.shutdown = shutdown;
+        let durable = Arc::new(
+            DurableSignalStore::open(workdir.path(), "01TEST00000000000000000000")
+                .await
+                .unwrap(),
+        );
+        engine
+            .install_durable_signal_store(durable.clone())
+            .await
+            .unwrap();
+        engine
+            .conversation_records()
+            .unwrap()
+            .import_legacy(&[])
+            .unwrap();
+        durable.persist(exited("retained")).await.unwrap();
+        durable.force_count_quota_full().unwrap();
+        let removing = AgentId::new("15");
+        let (stop, release_stop) = engine
+            .install_held_stop_agent_for_test(removing, 1, Uuid::new_v4())
+            .await;
+        let launch = Arc::new(crate::blocking::DelayGate::default());
+        let release_launch = crate::blocking::ReleaseGateOnDrop(launch.clone());
+        engine.hold_launch_for_test(launch.clone());
+        let (work_tx, work_rx) = mpsc::channel(SESSION_WORK_CAPACITY);
+        let mut worker =
+            SessionWorkerTask(tokio::spawn(client.clone().run_session_worker(work_rx)));
+        let (ack_tx, _ack_rx) = mpsc::channel(1);
+        let tunnels = Arc::new(std::sync::Mutex::new(TunnelMap::new()));
+        let enqueue = |id: &str, command: serde_json::Value| {
+            let text = serde_json::json!({
+                "v": wire::PROTOCOL_VERSION, "kind": "command",
+                "commandId": id, "command": command
+            })
+            .to_string();
+            client
+                .admit_command(
+                    "account",
+                    &text,
+                    &AccountKeyStore::default(),
+                    &ack_tx,
+                    &tunnels,
+                    &work_tx,
+                )
+                .unwrap();
+        };
+        let spawn_incarnation = Uuid::new_v4();
+        let earlier = AgentId::new("99");
+        enqueue(
+            "previous-launch",
+            serde_json::json!({
+                "type": "SpawnAgent", "taskId": "1", "agentId": "99",
+                "adapterType": "mock", "executionGeneration": 1, "spawnIncarnationId": spawn_incarnation,
+                "projectSlug": "test", "mcpConfig": {"servers": {}, "mcpConfigRevision": 1}, "files": [],
+                "config": {"model": "mock", "env": {}, "sealedEnv": {}, "extraArgs": [],
+                    "guardrailPolicy": {"commandPrefixes": []}, "inactivityIdleSecs": 3600,
+                    "autoCompactTokens": 300000}
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(5), launch.wait_for_entries(1))
+            .await
+            .unwrap();
+        let (_unchanged, mut completed) = engine
+            .guard_spawn_for_test(&earlier, 1, spawn_incarnation)
+            .await;
+        enqueue(
+            "running",
+            serde_json::json!({"type": "RemoveCheckout", "agentId": 15}),
+        );
+        tokio::time::timeout(Duration::from_secs(5), stop)
+            .await
+            .unwrap()
+            .unwrap();
+        enqueue(
+            "unrelated",
+            serde_json::json!({"type": "WorktreeStatus", "agentId": "15"}),
+        );
+        enqueue(
+            "waiting",
+            serde_json::json!({"type": "RemoveCheckout", "agentId": 15}),
+        );
+        let copy = client.clone();
+        let drain = tokio::spawn(async move { copy.finish_revoked(&mut worker, None).await });
+        client
+            .revoked
+            .subscribe()
+            .wait_for(|revoked| *revoked)
+            .await
+            .unwrap();
+        assert!(!drain.is_finished());
+        drop(release_launch);
+        release_stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .unwrap()
+            .unwrap();
+        {
+            let cache = client.completed_commands.lock().unwrap();
+            assert!(!cache.entries.contains_key("unrelated"));
+            for id in ["running", "waiting"] {
+                let entry = cache
+                    .entries
+                    .get(id)
+                    .unwrap_or_else(|| panic!("accepted removal {id} must finish"));
+                assert_eq!(entry.ack.result, Some(serde_json::json!({"done": true})));
+            }
+        }
+        let retained = durable
+            .pending()
+            .await
+            .unwrap()
+            .expect("drain did not await signal ACK");
+        durable
+            .acknowledge(&retained, retained.signal_id)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), completed.wait_for(|done| *done))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(engine.status_note(&earlier).await.is_none());
     }
 
     #[tokio::test]

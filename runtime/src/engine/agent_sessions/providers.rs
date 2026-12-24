@@ -6,6 +6,7 @@ use std::{
     io::{self, BufRead, BufReader},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -18,6 +19,7 @@ use super::{invalid, valid_name, ConversationRecords, Provider};
 use crate::{
     adapter::provider_server::{CodexServer, OpencodeServer, ServerError},
     agent_env::{agent_base_env, ProviderHomes},
+    engine::agent_trash::TrashFiles,
     safe_remove::PinnedRoot,
 };
 
@@ -44,7 +46,7 @@ pub(in crate::engine) struct Conversation {
     pub id: String,
     pub cwd: Option<PathBuf>,
     pub created_ms: Option<i64>,
-    pub(super) parent: Option<String>,
+    pub(in crate::engine) parent: Option<String>,
 }
 
 pub(in crate::engine) struct CompleteInventory {
@@ -60,7 +62,7 @@ impl CompleteInventory {
         }
     }
 
-    pub(super) fn insert(&mut self, mut session: Conversation) {
+    pub(in crate::engine) fn insert(&mut self, mut session: Conversation) {
         if let Some(prior) = self.sessions.get(&session.id) {
             if self.provider == Provider::Claude && prior.cwd != session.cwd {
                 session.cwd = None;
@@ -198,7 +200,7 @@ async fn verify_codex_store(rpc: &mut impl CodexRpc, expected: &Path) -> Result<
 
 pub(in crate::engine) struct CodexInventory {
     server: CodexServer,
-    pub inventory: std::sync::Arc<CompleteInventory>,
+    pub inventory: Arc<CompleteInventory>,
 }
 
 impl CodexInventory {
@@ -222,7 +224,7 @@ impl CodexInventory {
         match initial {
             Ok(inventory) => Ok(Self {
                 server,
-                inventory: std::sync::Arc::new(inventory),
+                inventory: Arc::new(inventory),
             }),
             Err(error) => {
                 server.close().await;
@@ -245,7 +247,7 @@ impl CodexInventory {
             .collect())
     }
 
-    async fn into_inventory(self) -> std::sync::Arc<CompleteInventory> {
+    async fn into_inventory(self) -> Arc<CompleteInventory> {
         self.server.close().await;
         self.inventory
     }
@@ -317,7 +319,7 @@ fn opencode_descendants(
 
 pub(in crate::engine) struct OpencodeInventory {
     server: OpencodeServer,
-    pub inventory: std::sync::Arc<CompleteInventory>,
+    pub inventory: Arc<CompleteInventory>,
 }
 
 impl OpencodeInventory {
@@ -369,7 +371,7 @@ impl OpencodeInventory {
         match initial {
             Ok(inventory) => Ok(Self {
                 server,
-                inventory: std::sync::Arc::new(inventory),
+                inventory: Arc::new(inventory),
             }),
             Err(error) => {
                 server.close().await;
@@ -388,7 +390,7 @@ impl OpencodeInventory {
         opencode_descendants(&self.inventory, id)
     }
 
-    async fn into_inventory(self) -> std::sync::Arc<CompleteInventory> {
+    async fn into_inventory(self) -> Arc<CompleteInventory> {
         self.server.close().await;
         self.inventory
     }
@@ -515,7 +517,7 @@ pub(in crate::engine) struct ClaudeInventory {
     config: Option<PinnedRoot>,
     projects: Option<PinnedRoot>,
     locations: BTreeMap<String, BTreeSet<OsString>>,
-    pub inventory: std::sync::Arc<CompleteInventory>,
+    pub inventory: Arc<CompleteInventory>,
 }
 
 impl ClaudeInventory {
@@ -524,7 +526,7 @@ impl ClaudeInventory {
             config: optional_root(&homes.claude_config)?,
             projects: None,
             locations: BTreeMap::new(),
-            inventory: std::sync::Arc::new(CompleteInventory::new(Provider::Claude)),
+            inventory: Arc::new(CompleteInventory::new(Provider::Claude)),
         };
         let Some(config) = &result.config else {
             return Ok(result);
@@ -553,7 +555,7 @@ impl ClaudeInventory {
                     let Some(file) = open_claude_file(&project, &name)? else {
                         continue;
                     };
-                    std::sync::Arc::get_mut(&mut result.inventory)
+                    Arc::get_mut(&mut result.inventory)
                         .expect("inventory under construction")
                         .insert(claude_conversation(file, id)?);
                     result
@@ -629,8 +631,28 @@ fn redacted_diagnostic(message: &str) -> String {
         .collect()
 }
 
+async fn claim_descendants(
+    files: &TrashFiles,
+    records: &ConversationRecords,
+    provider: Provider,
+    removal: Uuid,
+    repos: &Path,
+    id: &str,
+    descendants: Vec<Conversation>,
+) -> io::Result<Option<Vec<Conversation>>> {
+    let (records, repos, id) = (records.clone(), repos.to_owned(), id.to_owned());
+    files
+        .run(move || {
+            Ok(records
+                .claim_descendants(removal, provider, &id, &descendants, &repos)?
+                .then_some(descendants))
+        })
+        .await?
+}
+
 async fn codex_delete(
     rpc: &mut impl CodexRpc,
+    files: &TrashFiles,
     inventory: &CompleteInventory,
     records: &ConversationRecords,
     removal: Uuid,
@@ -645,9 +667,19 @@ async fn codex_delete(
         .sessions
         .into_values()
         .collect::<Vec<_>>();
-    if !records.claim_descendants(removal, Provider::Codex, id, &descendants, repos)? {
+    let Some(descendants) = claim_descendants(
+        files,
+        records,
+        Provider::Codex,
+        removal,
+        repos,
+        id,
+        descendants,
+    )
+    .await?
+    else {
         return Ok(Deletion::Deferred);
-    }
+    };
     let root_existed = codex_exists(rpc, id).await?;
     if descendants.is_empty() && !root_existed && !inventory.contains(id) {
         return Ok(Deletion::Gone);
@@ -670,11 +702,7 @@ async fn codex_delete(
             code: -32600,
             message,
         }) => {
-            let agent = records
-                .removal(removal)?
-                .map(|record| record.agent_id)
-                .unwrap_or_default();
-            tracing::warn!(agent_id = %agent, conversation_id = id, diagnostic = %redacted_diagnostic(&message),
+            tracing::warn!(%removal, conversation_id = id, diagnostic = %redacted_diagnostic(&message),
                 "Codex refused conversation deletion");
             Ok(Deletion::Deferred)
         }
@@ -699,6 +727,7 @@ impl CodexInventory {
 
     pub(in crate::engine) async fn delete(
         &mut self,
+        files: &TrashFiles,
         records: &ConversationRecords,
         removal: Uuid,
         repos: &Path,
@@ -708,6 +737,7 @@ impl CodexInventory {
             CONVERSATION_REQUEST_TIMEOUT,
             codex_delete(
                 &mut self.server,
+                files,
                 &self.inventory,
                 records,
                 removal,
@@ -777,8 +807,10 @@ async fn opencode_delete_one(rpc: &impl OpencodeRpc, id: &str) -> Result<(), Pro
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn opencode_delete(
     rpc: &impl OpencodeRpc,
+    files: &TrashFiles,
     data_home: &Path,
     records: &ConversationRecords,
     removal: Uuid,
@@ -786,9 +818,19 @@ async fn opencode_delete(
     id: &str,
     descendants: Vec<Conversation>,
 ) -> Result<Deletion, ProviderError> {
-    if !records.claim_descendants(removal, Provider::Opencode, id, &descendants, repos)? {
+    let Some(descendants) = claim_descendants(
+        files,
+        records,
+        Provider::Opencode,
+        removal,
+        repos,
+        id,
+        descendants,
+    )
+    .await?
+    else {
         return Ok(Deletion::Deferred);
-    }
+    };
     if opencode_exists(rpc, id).await? {
         opencode_delete_one(rpc, id).await?;
         for child in &descendants {
@@ -805,6 +847,17 @@ async fn opencode_delete(
             }
         }
     }
+    let (data_home, id) = (data_home.to_owned(), id.to_owned());
+    files
+        .run(move || delete_opencode_diffs(&data_home, &id, descendants))
+        .await?
+}
+
+fn delete_opencode_diffs(
+    data_home: &Path,
+    id: &str,
+    descendants: Vec<Conversation>,
+) -> Result<Deletion, ProviderError> {
     let Some(data) = optional_root(data_home)? else {
         return Ok(Deletion::Gone);
     };
@@ -827,6 +880,7 @@ async fn opencode_delete(
 impl OpencodeInventory {
     pub(in crate::engine) async fn delete(
         &self,
+        files: &TrashFiles,
         homes: &ProviderHomes,
         records: &ConversationRecords,
         removal: Uuid,
@@ -838,6 +892,7 @@ impl OpencodeInventory {
             CONVERSATION_REQUEST_TIMEOUT,
             opencode_delete(
                 &self.server,
+                files,
                 &homes.opencode_data,
                 records,
                 removal,
@@ -995,9 +1050,10 @@ impl ClaudeInventory {
 /// Resolve old untyped claims without guessing between the two UUID
 /// providers. A UUID is absent only when both sources returned a complete
 /// answer (including Codex direct read/ancestor checks).
-pub(in crate::engine) async fn resolve_legacy_provider(
+async fn resolve_legacy_provider(
+    files: &TrashFiles,
     id: &str,
-    claude: Option<&ClaudeInventory>,
+    claude: Option<Arc<ClaudeInventory>>,
     codex: Option<&mut CodexInventory>,
 ) -> Result<Option<Provider>, ProviderError> {
     if opencode_id(id) {
@@ -1007,7 +1063,8 @@ pub(in crate::engine) async fn resolve_legacy_provider(
         return Err(invalid("unrecognized legacy conversation ID").into());
     }
     let claude = claude.ok_or(ProviderError::Incomplete)?;
-    if claude.contains(id)? {
+    let candidate = id.to_owned();
+    if files.run(move || claude.contains(&candidate)).await?? {
         return Ok(Some(Provider::Claude));
     }
     let codex = codex.ok_or(ProviderError::Incomplete)?;
@@ -1018,7 +1075,7 @@ pub(in crate::engine) async fn list_provider_conversations(
     provider: Provider,
     homes: ProviderHomes,
     files: crate::blocking::BlockingExecutor,
-) -> Result<std::sync::Arc<CompleteInventory>, ProviderError> {
+) -> Result<Arc<CompleteInventory>, ProviderError> {
     match provider {
         Provider::Claude => files
             .run(move || ClaudeInventory::open(&homes).map(|store| store.inventory))
@@ -1036,26 +1093,87 @@ pub(in crate::engine) async fn list_provider_conversations(
 /// provider leaves its work pending without preventing the other providers.
 #[derive(Default)]
 pub(in crate::engine) struct DeletionProviders {
-    pub claude: Option<std::sync::Arc<ClaudeInventory>>,
+    pub claude: Option<Arc<ClaudeInventory>>,
     pub codex: Option<CodexInventory>,
     pub opencode: Option<OpencodeInventory>,
 }
 
 impl DeletionProviders {
+    pub(in crate::engine) async fn open(
+        &mut self,
+        provider: Provider,
+        homes: &ProviderHomes,
+        files: &TrashFiles,
+    ) -> Result<(), ProviderError> {
+        match provider {
+            Provider::Claude => {
+                let homes = homes.clone();
+                let store = files
+                    .run(move || ClaudeInventory::open(&homes))
+                    .await
+                    .map_err(io::Error::other)??;
+                self.claude = Some(Arc::new(store));
+            }
+            Provider::Codex => self.codex = Some(CodexInventory::open(homes).await?),
+            Provider::Opencode => self.opencode = Some(OpencodeInventory::open(homes).await?),
+        }
+        Ok(())
+    }
+
+    pub(in crate::engine) fn inventory(
+        &self,
+        provider: Provider,
+    ) -> Option<Arc<CompleteInventory>> {
+        match provider {
+            Provider::Claude => self.claude.as_ref().map(|store| store.inventory.clone()),
+            Provider::Codex => self.codex.as_ref().map(|store| store.inventory.clone()),
+            Provider::Opencode => self.opencode.as_ref().map(|store| store.inventory.clone()),
+        }
+    }
+
+    /// The UUID providers share exact ID syntax. Need Codex only after a
+    /// complete Claude answer cannot find the conversation.
+    pub(in crate::engine) async fn legacy_needs_codex(
+        &self,
+        files: &TrashFiles,
+        id: &str,
+    ) -> Result<bool, ProviderError> {
+        let claude = self.claude.clone().ok_or(ProviderError::Incomplete)?;
+        let id = id.to_owned();
+        Ok(!files
+            .run(move || claude.contains(&id))
+            .await
+            .map_err(io::Error::other)??)
+    }
+
+    pub(in crate::engine) fn legacy_first_provider(id: &str) -> Result<Provider, ProviderError> {
+        if opencode_id(id) {
+            Ok(Provider::Opencode)
+        } else if codex_uuid(id) {
+            Ok(Provider::Claude)
+        } else {
+            Err(invalid("unrecognized legacy conversation ID").into())
+        }
+    }
+
     /// Resolve and persist a legacy provider before a destructive call. Only
     /// confirmed absence settles an exact ID, which remains fenced until its
     /// removal record is retired. Newly claimed descendants also remain in
     /// the record for future verification (including their auxiliary files).
     pub(in crate::engine) async fn delete_claim(
         &mut self,
-        files: &crate::blocking::BlockingExecutor,
+        files: &TrashFiles,
         homes: &ProviderHomes,
         records: &ConversationRecords,
         removal: Uuid,
         repos: &Path,
         id: &str,
     ) -> Result<Deletion, ProviderError> {
-        let record = records.removal(removal)?.ok_or(ProviderError::Incomplete)?;
+        let lookup = records.clone();
+        let record = files
+            .run(move || lookup.removal(removal))
+            .await??
+            .ok_or(ProviderError::Incomplete)?;
         if record.cutoff_seconds.is_none() {
             return Err(ProviderError::Incomplete);
         }
@@ -1068,18 +1186,26 @@ impl DeletionProviders {
         }
         let provider = match known {
             Some(provider) => *provider,
-            None => match resolve_legacy_provider(id, self.claude.as_deref(), self.codex.as_mut())
-                .await?
-            {
-                Some(provider) => {
-                    records.resolve_provider(removal, id, provider)?;
-                    provider
+            None => {
+                match resolve_legacy_provider(files, id, self.claude.clone(), self.codex.as_mut())
+                    .await?
+                {
+                    Some(provider) => {
+                        let (records, id) = (records.clone(), id.to_owned());
+                        files
+                            .run(move || records.resolve_provider(removal, &id, provider))
+                            .await??;
+                        provider
+                    }
+                    None => {
+                        let (records, id) = (records.clone(), id.to_owned());
+                        files
+                            .run(move || records.settle_conversation(removal, &id))
+                            .await??;
+                        return Ok(Deletion::Gone);
+                    }
                 }
-                None => {
-                    records.settle_conversation(removal, id)?;
-                    return Ok(Deletion::Gone);
-                }
-            },
+            }
         };
         let outcome = match provider {
             Provider::Claude => {
@@ -1094,19 +1220,22 @@ impl DeletionProviders {
                 self.codex
                     .as_mut()
                     .ok_or(ProviderError::Incomplete)?
-                    .delete(records, removal, repos, id)
+                    .delete(files, records, removal, repos, id)
                     .await?
             }
             Provider::Opencode => {
                 self.opencode
                     .as_ref()
                     .ok_or(ProviderError::Incomplete)?
-                    .delete(homes, records, removal, repos, id)
+                    .delete(files, homes, records, removal, repos, id)
                     .await?
             }
         };
         if outcome == Deletion::Gone {
-            records.settle_conversation(removal, id)?;
+            let (records, id) = (records.clone(), id.to_owned());
+            files
+                .run(move || records.settle_conversation(removal, &id))
+                .await??;
         }
         Ok(outcome)
     }
@@ -1243,6 +1372,7 @@ mod tests {
             assert_eq!(
                 codex_delete(
                     &mut rpc,
+                    &TrashFiles::start().unwrap(),
                     &CompleteInventory::new(Provider::Codex),
                     &records,
                     removal,
@@ -1302,6 +1432,7 @@ mod tests {
         assert!(matches!(
             codex_delete(
                 &mut rpc,
+                &TrashFiles::start().unwrap(),
                 &original,
                 &records,
                 removal,
@@ -1326,6 +1457,7 @@ mod tests {
         ]);
         assert!(codex_delete(
             &mut rpc,
+            &TrashFiles::start().unwrap(),
             &CompleteInventory::new(Provider::Codex),
             &records,
             removal,
@@ -1352,6 +1484,7 @@ mod tests {
         assert_eq!(
             codex_delete(
                 &mut already_gone,
+                &TrashFiles::start().unwrap(),
                 &CompleteInventory::new(Provider::Codex),
                 &records,
                 removal,
@@ -1378,6 +1511,7 @@ mod tests {
         assert_eq!(
             codex_delete(
                 &mut orphan,
+                &TrashFiles::start().unwrap(),
                 &CompleteInventory::new(Provider::Codex),
                 &records,
                 removal,
@@ -1489,6 +1623,7 @@ mod tests {
         assert!(matches!(
             opencode_delete(
                 &rpc,
+                &TrashFiles::start().unwrap(),
                 dir.path(),
                 &records,
                 removal,
@@ -1538,6 +1673,7 @@ mod tests {
         assert_eq!(
             opencode_delete(
                 &rpc,
+                &TrashFiles::start().unwrap(),
                 dir.path(),
                 &records,
                 removal,
@@ -1915,13 +2051,14 @@ mod tests {
         assert!(codex_exists(&mut codex.server, ROOT).await.unwrap());
         assert!(!wrong.exists());
         let (records, removal) = queued_deletion(dir.path(), None, ROOT);
-        let claude = ClaudeInventory::open(&homes).unwrap();
+        let claude = Arc::new(ClaudeInventory::open(&homes).unwrap());
+        let files = TrashFiles::start().unwrap();
         assert!(matches!(
-            resolve_legacy_provider(ROOT, Some(&claude), None).await,
+            resolve_legacy_provider(&files, ROOT, Some(claude.clone()), None).await,
             Err(ProviderError::Incomplete)
         ));
         assert_eq!(
-            resolve_legacy_provider(ROOT, Some(&claude), Some(&mut codex))
+            resolve_legacy_provider(&files, ROOT, Some(claude), Some(&mut codex))
                 .await
                 .unwrap(),
             Some(Provider::Codex)
@@ -1942,7 +2079,7 @@ mod tests {
             );
             assert_eq!(
                 codex
-                    .delete(&records, removal, Path::new("/repos"), ROOT)
+                    .delete(&files, &records, removal, Path::new("/repos"), ROOT)
                     .await
                     .unwrap(),
                 Deletion::Deferred
@@ -1965,7 +2102,7 @@ mod tests {
         }
         assert_eq!(
             codex
-                .delete(&records, removal, Path::new("/repos"), ROOT)
+                .delete(&files, &records, removal, Path::new("/repos"), ROOT)
                 .await
                 .unwrap(),
             Deletion::Gone
@@ -2016,7 +2153,7 @@ mod tests {
         assert_eq!(
             providers
                 .delete_claim(
-                    &crate::blocking::BlockingExecutor::new(1),
+                    &TrashFiles::start().unwrap(),
                     &homes,
                     &records,
                     removal,

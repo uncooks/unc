@@ -363,6 +363,56 @@ mod tests {
         assert_eq!(second.ids, [1002, 1003, 1004]);
     }
 
+    #[tokio::test]
+    async fn listing_keeps_new_files_and_open_ids_and_does_not_claim_discovered_conversations() {
+        use super::super::agent_sessions::{providers::Conversation, RemovalRecord, RemovalScope};
+        use crate::types::AgentId;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = fixture(dir.path());
+        let roots = engine.cleanup_roots.as_ref().unwrap();
+        let records = engine.conversation_records().unwrap();
+        let agent = AgentId::new("37");
+        let mut old = RemovalRecord::new(&agent);
+        old.closed = true;
+        old.scope = RemovalScope::Agent;
+        old.conversations
+            .insert("old".into(), Some(Provider::Claude));
+        records
+            .update_removal(uuid::Uuid::new_v4(), Some(old), |_| Ok(()))
+            .unwrap();
+        records
+            .update_removal(
+                uuid::Uuid::new_v4(),
+                Some(RemovalRecord::new(&AgentId::new("50"))),
+                |_| Ok(()),
+            )
+            .unwrap();
+        fs::create_dir(roots.runtime_private.path().join("37")).unwrap();
+        let mut provider = CompleteInventory::new(Provider::Claude);
+        for (conversation, agent) in [("old", "99"), ("resume-me", "66")] {
+            provider.insert(Conversation {
+                id: conversation.into(),
+                cwd: Some(roots.worktrees.path().join("repo").join(agent)),
+                created_ms: Some(1),
+                parent: None,
+            });
+        }
+        engine.agent_ids.state.lock().await.providers = [
+            Some(ProviderJob(tokio::spawn(async { Ok(Arc::new(provider)) }))),
+            empty_job(Provider::Codex),
+            empty_job(Provider::Opencode),
+        ];
+        assert_eq!(
+            engine.list_agent_ids_inner(None).await.unwrap().ids,
+            [37, 50, 66]
+        );
+        assert!(!records.is_given_up("resume-me").unwrap());
+        engine
+            .record_conversation_use(&AgentId::new("66"), "claude", "resume-me")
+            .await
+            .unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn timed_out_provider_search_is_not_restarted_or_cancelled() {
         let (ready, wait) = tokio::sync::oneshot::channel();

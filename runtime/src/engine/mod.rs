@@ -2,6 +2,7 @@ mod agent_inventory;
 pub(crate) mod agent_removal;
 pub(crate) mod agent_sessions;
 pub mod agent_supervisor;
+pub(crate) mod agent_trash;
 mod artifact_upload;
 mod branch_prune;
 pub mod exit_status;
@@ -2122,6 +2123,7 @@ pub struct RuntimeEngine {
     warm_repos: repo_preparation::WarmRegistry,
     signal_tx: SignalSender,
     agent_ids: Arc<agent_inventory::AgentIdListing>,
+    trash_wake: Arc<agent_trash::TrashWake>,
     conversation_records: Option<agent_sessions::ConversationRecords>,
     /// Operator HTTP policy shared by provider and OAuth commands.
     upstream_transport:
@@ -3653,6 +3655,7 @@ impl RuntimeEngine {
             signal_tx,
             conversation_records: None,
             agent_ids: Arc::default(),
+            trash_wake: Arc::default(),
             upstream_transport: Arc::new(std::sync::RwLock::new(Default::default())),
             agents: Arc::new(RwLock::new(HashMap::new())),
             spawning: Arc::new(RwLock::new(HashMap::new())),
@@ -8735,14 +8738,20 @@ impl RuntimeEngine {
         command_id: Option<&str>,
     ) -> Result<Option<serde_json::Value>> {
         match cmd {
-            Command::RemoveCheckout { agent_id } => Ok(Some(
-                self.remove_agent_data(agent_id, agent_removal::Scope::Checkout)
-                    .await,
-            )),
-            Command::RemoveAgent { agent_id } => Ok(Some(
-                self.remove_agent_data(agent_id, agent_removal::Scope::Agent)
-                    .await,
-            )),
+            Command::RemoveCheckout { agent_id } => {
+                let result = self
+                    .remove_agent_data(agent_id, agent_removal::Scope::Checkout)
+                    .await;
+                self.wake_agent_trash();
+                Ok(Some(result))
+            }
+            Command::RemoveAgent { agent_id } => {
+                let result = self
+                    .remove_agent_data(agent_id, agent_removal::Scope::Agent)
+                    .await;
+                self.wake_agent_trash();
+                Ok(Some(result))
+            }
             Command::ListAgentIds { after } => self.list_agent_ids(after).await,
             Command::ListRetainedMetadata { page_size, cursor } => {
                 self.retained_metadata_page(page_size, cursor).await

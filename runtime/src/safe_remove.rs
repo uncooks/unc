@@ -899,6 +899,18 @@ pub fn install_foreign_reclaimer(reclaimer: Arc<dyn ForeignReclaimer>) -> bool {
     FOREIGN_RECLAIMER.set(reclaimer).is_ok()
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_FOREIGN_RECLAIMER: std::cell::OnceCell<Arc<dyn ForeignReclaimer>> =
+        const { std::cell::OnceCell::new() };
+}
+
+/// Install only on a test's dedicated temporary worker thread.
+#[cfg(test)]
+pub(crate) fn set_thread_foreign_reclaimer_for_test(reclaimer: Arc<dyn ForeignReclaimer>) {
+    TEST_FOREIGN_RECLAIMER.with(|slot| assert!(slot.set(reclaimer).is_ok()));
+}
+
 /// What [`assisted_with`] needs from a scan: runtime-owned directories it
 /// repaired, and whether one owned by another uid stands in the way.
 type ScanFn<'a> =
@@ -928,6 +940,11 @@ fn assisted(
     expected: Option<(u64, u64)>,
     attempt: impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
+    #[cfg(test)]
+    let test_reclaimer = TEST_FOREIGN_RECLAIMER.with(|slot| slot.get().cloned());
+    let reclaimer = FOREIGN_RECLAIMER.get();
+    #[cfg(test)]
+    let reclaimer = test_reclaimer.as_ref().or(reclaimer);
     assisted_with(
         root,
         relative,
@@ -936,7 +953,7 @@ fn assisted(
         &|root, relative, identity| {
             crate::docker::reclaim::repair_and_scan_if_identity(root, relative, Some(identity))
         },
-        FOREIGN_RECLAIMER.get().map(|reclaimer| reclaimer.as_ref()),
+        reclaimer.map(|reclaimer| reclaimer.as_ref()),
     )
 }
 
