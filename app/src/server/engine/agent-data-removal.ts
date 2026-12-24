@@ -1,7 +1,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import { dbNow } from "@/server/db/sql-clock";
 import { agentDataRemovals, runtimes } from "@/server/db/schema";
-import { requestDispatch } from "@/server/scheduler/wakeups";
+import { requestDispatch } from "@/server/scheduler/dispatch-demand";
 import type { Tx } from "@/server/task-state/tx";
 import { AgentDataRemovalPendingError } from "./agent-data-removal-state";
 
