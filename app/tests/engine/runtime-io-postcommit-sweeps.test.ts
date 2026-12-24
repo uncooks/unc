@@ -15,6 +15,7 @@ import {
   tasks,
 } from "@/server/db/schema";
 import { assertRuntimeIoOutsideTransaction } from "@/server/db/transaction-scope";
+import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { cancelCreatedTask } from "@/server/engine/task-cancel";
 import { ensurePendingInputsDrainableForTask } from "@/server/engine/delivery";
 import { ensureAgentRunningForPendingInput } from "@/server/engine/dormancy-wake";
@@ -152,6 +153,44 @@ describe("fenced runtime sweeps", () => {
       expect(await db.select().from(agentDataRemovals)).toEqual([]);
     },
   );
+
+  it("keeps a queued worker shutdown when task closure cannot reach a runtime", async () => {
+    const { db } = database;
+    const s = await scaffoldTask(db, { taskStatus: "running", withWorker: true });
+    if (!s.worker) throw new Error("worker missing");
+    const agentId = s.worker.id;
+    const queuedAt = new Date();
+    await db
+      .update(agents)
+      .set({
+        runtimeId: null,
+        dreamingQueuedAt: queuedAt,
+        shutdownRequestedAt: null,
+        turnIncarnationId: crypto.randomUUID(),
+        worktreePath: "/tmp/worker-without-runtime",
+      })
+      .where(eq(agents.id, agentId));
+
+    expect(
+      await claimTaskCloseTransition(db, s.taskId, {
+        status: "cancelled",
+        cause: "user",
+        commandId: "cancel-with-queued-worker-shutdown",
+        ingress: "browser",
+      }),
+    ).not.toBeNull();
+
+    const [worker] = await db.select().from(agents).where(eq(agents.id, agentId));
+    expect(worker).toMatchObject({
+      shutdownRequestedAt: queuedAt,
+      dreamingQueuedAt: null,
+      turnIncarnationId: null,
+      worktreePath: "",
+    });
+    expect(
+      await db.select().from(agentDataRemovals).where(eq(agentDataRemovals.agentId, agentId)),
+    ).toEqual([]);
+  });
 
   it("set_task_progress runs its persisted goal_reached_publish effect after commit", async () => {
     const { db } = database;

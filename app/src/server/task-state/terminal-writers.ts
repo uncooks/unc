@@ -883,6 +883,8 @@ async function runGuardedTerminalCommandInTransaction(
       executionRepo: agents.executionRepo,
       errorType: agents.errorType,
       lastErrorProviderCode: agents.lastErrorProviderCode,
+      shutdownRequestedAt: agents.shutdownRequestedAt,
+      dreamingQueuedAt: agents.dreamingQueuedAt,
       hasRetryMarker,
     })
     .from(agents)

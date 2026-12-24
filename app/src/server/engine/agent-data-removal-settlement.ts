@@ -80,7 +80,18 @@ type EndedOwner = Pick<
   | "lastErrorProviderCode"
   | "turnIncarnationId"
   | "runtimeSpawnTerminalIncarnationId"
+  | "shutdownRequestedAt"
+  | "dreamingQueuedAt"
 >;
+
+function retainQueuedShutdownIntent(
+  owner: Pick<Agent, "shutdownRequestedAt" | "dreamingQueuedAt">,
+) {
+  return {
+    shutdownRequestedAt: owner.shutdownRequestedAt ?? owner.dreamingQueuedAt,
+    dreamingQueuedAt: null,
+  };
+}
 
 function removalFailureReset(owner: EndedOwner) {
   return owner.errorType === "spawn_failed" &&
@@ -100,7 +111,7 @@ function removedRunValues(owner: EndedOwner) {
     processUnconfirmedAt: null,
     processUnconfirmedIncarnationId: null,
     dreamingRequestedAt: null,
-    dreamingQueuedAt: null,
+    ...retainQueuedShutdownIntent(owner),
     ...stoppedAtFor(state),
     ...runningTimeFor(state),
   } as const;
@@ -114,25 +125,29 @@ export async function requestTerminalAgentDataRemoval(
   owners: readonly (EndedOwner & Pick<Agent, "id" | "runtimeId" | "executionRepo">)[],
 ) {
   const requests = [];
-  let resetOwner = false;
+  let changedOwner = false;
   for (const owner of owners) {
     if (owner.runtimeId !== null) {
       requests.push({ agentId: owner.id, runtimeId: owner.runtimeId, scope });
-      continue;
+      if (owner.dreamingQueuedAt === null) continue;
     }
-    resetOwner = true;
+    changedOwner = true;
     // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Caller retains the task and agent owner locks.
     await tx
       .update(agents)
-      .set({
-        ...agentDataResetValues(scope, owner.executionRepo),
-        ...removalFailureReset(owner),
-        ...removedRunValues(owner),
-      })
+      .set(
+        owner.runtimeId !== null
+          ? retainQueuedShutdownIntent(owner)
+          : {
+              ...agentDataResetValues(scope, owner.executionRepo),
+              ...removalFailureReset(owner),
+              ...removedRunValues(owner),
+            },
+      )
       .where(and(eq(agents.taskId, taskId), eq(agents.id, owner.id)));
   }
   await requestAgentDataRemoval(tx, requests);
-  if (resetOwner) await declareTaskEntitySources(tx, taskId, ["agents"]);
+  if (changedOwner) await declareTaskEntitySources(tx, taskId, ["agents"]);
 }
 
 /** Recheck only unsent owners of this agent; preserve independent retry gates. */
