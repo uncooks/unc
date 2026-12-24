@@ -2209,7 +2209,7 @@ async function handleRuntimeStartAttempt(
         return { outcome: "lost_lease" };
       }
       if (error instanceof FirstStartSpawnOwnerStaleError) {
-        return settleStaleRuntimeStart(db, effect, attempt, leaseToken, error);
+        return await settleStaleRuntimeStart(db, effect, attempt, leaseToken, error);
       }
       const errorName =
         typeof error === "object" && error !== null && "name" in error ? String(error.name) : "";
