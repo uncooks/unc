@@ -3003,8 +3003,8 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
           ) {
             return declineAgentLiveTransition("task_not_reopenable");
           }
-          const closedOwner = await followupClosedOwnerRef(tx, taskId, closedWitness.eventId);
-          if (!closedOwner) return declineAgentLiveTransition("task_not_reopenable");
+          if (successfulOwner && !(await followupClosedOwnerRef(tx, taskId, closedWitness.eventId)))
+            return declineAgentLiveTransition("task_not_reopenable");
           // Attachment notices and the atomic input precede the reopen command.
           await admitClosedTaskInputsForReopen(tx, taskId);
           await applyPinnedReopenParticipants(tx, opts);
