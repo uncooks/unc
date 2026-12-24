@@ -1,5 +1,5 @@
 import * as rowLocks from "@/server/db/row-lock-busy";
-import { waitFor } from "../helpers/assert";
+import { must, waitFor } from "../helpers/assert";
 import { confirmValidatorRecycleStop } from "@/server/task-state/effects/validator-recycle-confirmation";
 import { maybeRecycleValidator } from "@/server/engine/validator-session-lifecycle";
 import { setRuntimeStateStream } from "../helpers/runtime-fixtures";
@@ -7,6 +7,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import {
+  agentDataRemovals,
   agents,
   projects,
   roles,
@@ -54,6 +55,7 @@ import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 import { seedSubmittedResult } from "../helpers/result-fixtures";
 import { createTestRuntime, connectTestRuntime } from "../helpers/runtime-fixtures";
 import {
+  barrier,
   gateBeforeCommit,
   createPostgresTestEnv,
   describePostgres,
@@ -146,6 +148,106 @@ describePostgres("runtime lifecycle lock order", () => {
       authority: sessionAuthority(runtimeId, connectionId, 1),
     };
   }
+
+  it.each([false, true])(
+    "reconciles an agent reported by its previous runtime (moves back=%s)",
+    async (movesBack) => {
+      const f = await repositoryFixture();
+      setTestDb(seeder.db);
+      const worker = must(f.fixture.worker, "worker");
+      const previous = await createTestRuntime(seeder.db, { accountId: f.fixture.accountId });
+      const holder = await env.session("agent runtime move");
+      const incoming = await env.session("snapshot from previous runtime");
+      await seeder.db
+        .update(agents)
+        .set({ runtimeId: previous.runtimeId })
+        .where(eq(agents.id, worker.id));
+      const ownerLocked = barrier();
+      const settleMove = barrier();
+      const move = movesBack
+        ? holder.db.transaction(async (tx) => {
+            await tx
+              .select({ id: tasks.id })
+              .from(tasks)
+              .where(eq(tasks.id, f.fixture.taskId))
+              .for(TASK_ROW_LOCK);
+            await tx.update(agents).set({ runtimeId: f.runtimeId }).where(eq(agents.id, worker.id));
+            ownerLocked.release();
+            await settleMove.wait;
+          })
+        : undefined;
+      if (move) await ownerLocked.wait;
+      const missingAgentId = 2_147_483_600;
+      const report = reconcileActiveAgents(incoming.db, {
+        runtimeId: f.runtimeId,
+        authority: f.authority,
+        signal: activeAgentsSignal(
+          [
+            {
+              agentId: String(worker.id),
+              state: "idle",
+              pid: 127,
+              worktreePath: "/reported-checkout",
+              executionGeneration: 0,
+              spawnIncarnationId: f.spawnIncarnationId,
+            },
+            {
+              agentId: String(missingAgentId),
+              state: "idle",
+              pid: 128,
+              worktreePath: "/missing-agent",
+              executionGeneration: 0,
+              spawnIncarnationId: crypto.randomUUID(),
+            },
+          ],
+          f.connectionId,
+          { streamEpoch: f.streamEpoch, stateSequenceHighWater: 1 },
+        ),
+      });
+      try {
+        if (move)
+          expect(await env.waitUntilBlocked(incoming, { operation: report })).toContain(holder.pid);
+      } finally {
+        settleMove.release();
+        await move;
+      }
+      expect(await report).toMatchObject({ accepted: true });
+      const [current] = await seeder.db.select().from(agents).where(eq(agents.id, worker.id));
+      expect(current).toMatchObject(
+        movesBack
+          ? { runtimeId: f.runtimeId, worktreePath: "/reported-checkout", pid: 127 }
+          : { runtimeId: previous.runtimeId, worktreePath: "/w2", pid: null },
+      );
+      expect(
+        await seeder.db
+          .select({
+            agentId: agentDataRemovals.agentId,
+            scope: agentDataRemovals.scope,
+          })
+          .from(agentDataRemovals)
+          .where(eq(agentDataRemovals.runtimeId, f.runtimeId))
+          .orderBy(agentDataRemovals.agentId),
+      ).toEqual([
+        ...(movesBack ? [] : [{ agentId: worker.id, scope: "checkout" }]),
+        { agentId: missingAgentId, scope: "agent" },
+      ]);
+      const workerCommands = vi
+        .mocked(sendRuntimeCommand)
+        .mock.calls.map(([, body]) => body)
+        .filter((body) => "agentId" in body && body.agentId === String(worker.id));
+      expect(workerCommands).toEqual(
+        movesBack
+          ? []
+          : [
+              expect.objectContaining({
+                type: "StopAgent",
+                expectedExecutionGeneration: 0,
+                expectedSpawnIncarnationId: f.spawnIncarnationId,
+              }),
+            ],
+      );
+    },
+  );
 
   async function assertRepositorySignalLocksCoordinatorFirst(
     signalFor: (

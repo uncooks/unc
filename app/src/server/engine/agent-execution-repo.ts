@@ -927,7 +927,6 @@ export async function verifySpawnExecutionGeneration(
     generation: number;
     spawnIncarnationId?: string;
     snapshot: AgentExecutionRepo;
-    worktreePath?: string;
     authority?: SessionAuthority;
   },
 ): Promise<"valid" | "stale"> {

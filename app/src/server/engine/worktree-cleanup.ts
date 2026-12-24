@@ -94,7 +94,7 @@ async function assertCleanupScope(
   taskId: string,
   scope: CleanupScope,
 ): Promise<void> {
-  if (scope.deletion && !(await workspaceDispatchAllowed(tx, taskId, undefined, scope.deletion)))
+  if (scope.deletion && !(await workspaceDispatchAllowed(tx, taskId, scope.deletion)))
     throw new CleanupAuthorityLostError();
   const [task] = await tx
     .select({ id: tasks.id })

@@ -786,7 +786,6 @@ describe.skipIf(!postgresUrl)(
             runtimeId: fixture.runtimeId,
             generation: 0,
             snapshot: gitSnapshot(fixture.projectId),
-            worktreePath: "/w",
             authority,
           }).then(
             (result) => {
@@ -860,7 +859,6 @@ describe.skipIf(!postgresUrl)(
             runtimeId: fixture.runtimeId,
             generation: 0,
             snapshot: gitSnapshot(fixture.projectId),
-            worktreePath: "/w",
             authority: sessionAuthority(fixture.runtimeId, fixture.connectionId, 0),
           }),
         ).rejects.toThrow(/superseded|does not match expected session/i);
@@ -900,7 +898,6 @@ describe.skipIf(!postgresUrl)(
           runtimeId: fixture.runtimeId,
           generation: 0,
           snapshot: gitSnapshot(fixture.projectId),
-          worktreePath: "/w",
           authority: sessionAuthority(fixture.runtimeId, fixture.connectionId, 0),
         });
 

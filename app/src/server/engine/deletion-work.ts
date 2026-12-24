@@ -54,7 +54,7 @@ async function linkedOwners(tx: Tx, ids: string[]) {
     .select({ agent: agents })
     .from(agents)
     .innerJoin(tasks, eq(tasks.id, agents.taskId))
-    .where(scope)
+    .where(and(scope, inArray(tasks.id, [...new Set(candidates.map(({ taskId }) => taskId))])))
     .orderBy(agents.id)
     .for("no key update", { of: agents, noWait: true });
   return rows.flatMap(({ agent }) =>
