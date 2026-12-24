@@ -1272,9 +1272,11 @@ export async function armInvalidatedManualAgentSpawnInTransaction(
           ),
         )
         .for("update");
-      if (current?.runtimeId == null) return null;
-      const removal = await agentDataLaunchDecision(tx, current.runtimeId, input.agentId);
-      if (removal.kind !== "clear") return { removal } as const;
+      if (!current) return null;
+      if (current.runtimeId !== null) {
+        const removal = await agentDataLaunchDecision(tx, current.runtimeId, input.agentId);
+        if (removal.kind !== "clear") return { removal } as const;
+      }
       const transition = await mutateTaskPresentationInTransaction(
         tx,
         {
@@ -1791,7 +1793,7 @@ async function checkInvalidatedStart(
     agent.taskId !== task.id ||
     agent.state !== "errored" ||
     agent.pid !== null ||
-    (task.runtimeId !== null && task.runtimeId !== agent.runtimeId) ||
+    (agent.runtimeId !== null && task.runtimeId !== null && task.runtimeId !== agent.runtimeId) ||
     (task.codeTarget && agent.wireName === "coordinator")
   )
     return { outcome: "refused" as const, reason: "Invalidated execution owner changed" };
@@ -1834,8 +1836,7 @@ export async function checkInvalidatedCoordinator(
   };
   if (
     agent.wireName !== "coordinator" ||
-    !agent.runtimeId ||
-    !(await isRuntimeEligibleForTask(tx, agent.runtimeId, task.id)) ||
+    (agent.runtimeId !== null && !(await isRuntimeEligibleForTask(tx, agent.runtimeId, task.id))) ||
     (await readCompetingSpawnOwner(tx, identity)) ||
     (await readLiveClaim(tx, task.id, agentSpawnRepairTarget(identity)))
   )
@@ -2181,7 +2182,7 @@ async function convertLeasedSpawnRequest(
             !binding ||
             effect.effectKind !== "agent_spawn_request" ||
             restartBudget !== "manual_reset" ||
-            currentAgent.runtimeId !== runtimeId ||
+            (currentAgent.runtimeId !== null && currentAgent.runtimeId !== runtimeId) ||
             competitor !== null
           )
             return settleWithoutChild("Invalidated execution owner changed");

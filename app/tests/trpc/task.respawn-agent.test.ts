@@ -37,6 +37,7 @@ import { flushBackgroundWork } from "@/server/engine/background";
 import { releaseApprovedPlan } from "@/server/engine/plan";
 import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
 import {
+  confirmTestAgentDataRemoval,
   connectTestRuntime,
   createTestRuntime,
   setRuntimeStateStream,
@@ -66,6 +67,7 @@ import { TRPCError } from "@trpc/server";
 import type { TestDb } from "../helpers/db";
 import { getAuth } from "@/server/auth/auth";
 import {
+  agentDataRemovals,
   users,
   accounts,
   accountKeys,
@@ -435,6 +437,56 @@ async function setupPendingInvalidation(
 async function acknowledgeInvalidation(db: TestDb, runtimeId: string, agentId: number) {
   const row = must(await removalPending(db, runtimeId, agentId), "invalidation removal");
   await settleAgentDataRemoval(db, row, { done: true });
+}
+
+async function setupUnverifiedRestart(db: TestDb, stored: "missing" | "mismatch") {
+  const { caller, accountId } = await adminCaller(db);
+  const { project, role, task, remote } = await setupVerifiedProject(db, caller, accountId);
+  await installTaskStateFixturePreset(db, { taskId: task.id, preset: "executing" });
+  const { runtimeId } = await createTestRuntime(db, { accountId });
+  await connectTestRuntime(db, runtimeId);
+  await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, task.id));
+  const repo = verifiedGitExecution(project.id, {
+    repoUrl: "https://github.com/o/replaced",
+    verifiedOwner: { ...FIXTURE_GIT_ROUTE.verifiedOwner, repositoryId: "456" },
+  });
+  const [agent] = await db
+    .insert(agents)
+    .values({
+      ...(stored === "mismatch" ? repo : {}),
+      taskId: task.id,
+      runtimeId,
+      roleId: role.id,
+      state: "errored",
+      turnIncarnationId: crypto.randomUUID(),
+      agentConfig: { type: "claude", model: "opus" },
+      worktreePath: "/old-worktree",
+      branchName: "old",
+      wireName: "coordinator",
+      instanceIndex: 1,
+      sessionId: "old-session",
+    })
+    .returning();
+  const owner = must(agent, "stopped agent");
+  await seedAgentLifecycleProjection(db, owner.id);
+  const input = {
+    commandId: crypto.randomUUID(),
+    projectId: project.id,
+    taskId: task.id,
+    agentId: owner.id,
+  };
+  return {
+    accountId,
+    remote,
+    agent: owner,
+    runtimeId,
+    taskId: task.id,
+    start: () => caller.task.respawnAgent(input),
+    current: async () =>
+      must((await db.select().from(agents).where(eq(agents.id, owner.id)))[0], "agent"),
+    removals: () =>
+      db.select().from(agentDataRemovals).where(eq(agentDataRemovals.agentId, owner.id)),
+  };
 }
 
 async function setupCatalogFirstStart(db: TestDb, codeTarget = false) {
@@ -1869,6 +1921,133 @@ describe("task.respawnAgent", () => {
     }
   });
 
+  it.each(["missing", "mismatch"] as const)(
+    "queues one full removal for a manual Restart with a %s execution repository",
+    async (stored) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const f = await setupUnverifiedRestart(db, stored);
+        const pending = {
+          code: "BAD_REQUEST",
+          message: "Agent data removal is pending; try again",
+        };
+        await expect(f.start()).rejects.toMatchObject(pending);
+        const [row] = await f.removals();
+        expect(row).toMatchObject({
+          runtimeId: f.runtimeId,
+          agentId: f.agent.id,
+          scope: "agent",
+          wanted: true,
+        });
+        expect(await f.current()).toMatchObject({
+          errorType: "execution_repo_invalidated",
+          executionGeneration: f.agent.executionGeneration + 1,
+          sessionId: "old-session",
+        });
+        await expect(f.start()).rejects.toMatchObject(pending);
+        expect((await f.removals()).map(({ id }) => id)).toEqual([row?.id]);
+        expect(sendRuntimeCommand).not.toHaveBeenCalled();
+
+        await confirmTestAgentDataRemoval(db, f.runtimeId, f.agent.id, "agent");
+        await expect(f.start()).resolves.toMatchObject({ ok: true });
+        await flushBackgroundWork();
+        expect(await f.removals()).toEqual([]);
+        expect(await f.current()).toMatchObject({
+          errorType: null,
+          executionGeneration: f.agent.executionGeneration + 2,
+          executionRepo: { repoUrl: FIXTURE_GIT_ROUTE.repoUrl },
+          sessionId: null,
+        });
+        const [command] = vi.mocked(sendRuntimeCommand).mock.calls.map(([, body]) => body);
+        expect(command).toMatchObject({
+          type: "SpawnAgent",
+          gitConfig: { repoUrl: FIXTURE_GIT_ROUTE.repoUrl },
+        });
+        expect(command?.type === "SpawnAgent" && command.sessionId).toBeUndefined();
+        await expect(f.start()).resolves.toMatchObject({ commandOutcome: { replayed: true } });
+        expect(sendRuntimeCommand).toHaveBeenCalledOnce();
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it.each(["repository unavailable", "automatic Start"] as const)(
+    "does not invalidate or remove a conversation for %s",
+    async (reason) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const f = await setupUnverifiedRestart(db, "missing");
+        if (reason === "repository unavailable") {
+          await db
+            .update(projectGitRemotes)
+            .set({ state: "retiring", isDefault: false })
+            .where(eq(projectGitRemotes.id, f.remote.id));
+          await expect(f.start()).rejects.toMatchObject({
+            code: "PRECONDITION_FAILED",
+            message: "Task repository or base branch is unavailable",
+          });
+        } else {
+          await respawnAgent(db, f.agent.id);
+          await flushBackgroundWork();
+        }
+        const current = await f.current();
+        expect(current.sessionId).toBe("old-session");
+        expect(current.errorType).not.toBe("execution_repo_invalidated");
+        expect(await f.removals()).toEqual([]);
+        expect(sendRuntimeCommand).not.toHaveBeenCalled();
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it.each(["marked", "missing", "pid without runtime"] as const)(
+    "checks a manual Restart after runtime deletion (%s)",
+    async (scenario) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const f = await setupUnverifiedRestart(db, "missing");
+        if (scenario === "marked") {
+          await db
+            .update(agents)
+            .set({ executionProjectId: f.remote.projectId })
+            .where(eq(agents.id, f.agent.id));
+          await invalidateAgentExecutionTargets(db, { executionProjectId: f.remote.projectId });
+          expect((await f.current()).errorType).toBe("execution_repo_invalidated");
+        }
+        await db.delete(runtimes).where(eq(runtimes.id, f.runtimeId));
+        expect((await f.current()).runtimeId).toBeNull();
+        const { runtimeId } = await createTestRuntime(db, { accountId: f.accountId });
+        await connectTestRuntime(db, runtimeId);
+        await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, f.taskId));
+        if (scenario === "pid without runtime") {
+          await db.update(agents).set({ pid: 42 }).where(eq(agents.id, f.agent.id));
+          await expect(f.start()).rejects.toThrow(
+            "Manual replacement requires an exact process incarnation",
+          );
+          expect(await f.removals()).toEqual([]);
+          expect(sendRuntimeCommand).not.toHaveBeenCalled();
+          return;
+        }
+        await expect(f.start()).resolves.toMatchObject({ ok: true });
+        await flushBackgroundWork();
+        expect(await f.removals()).toEqual([]);
+        expect(await f.current()).toMatchObject({ runtimeId, errorType: null, sessionId: null });
+        expect(
+          vi.mocked(sendRuntimeCommand).mock.calls.map(([id, cmd]) => ({ id, cmd })),
+        ).toMatchObject([
+          {
+            id: runtimeId,
+            cmd: { type: "SpawnAgent", gitConfig: { repoUrl: FIXTURE_GIT_ROUTE.repoUrl } },
+          },
+        ]);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
   it.each([false, true])(
     "refuses an offline invalidated Start without arming it, then admits Start after removal (recorded incarnation=%s)",
     async (hasIncarnation) => {
@@ -2299,6 +2478,35 @@ describe("task.respawnAgent", () => {
       }
     },
   );
+
+  it("restarts the invalidated dormant coordinator without a recorded runtime", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const f = await dormantInvalidation(db, false);
+      await db.delete(runtimes).where(eq(runtimes.id, f.runtimeId));
+      expect(await f.current()).toMatchObject({
+        runtimeId: null,
+        errorType: "execution_repo_invalidated",
+      });
+      const { runtimeId } = await createTestRuntime(db, { accountId: f.project.accountId });
+      await connectTestRuntime(db, runtimeId);
+      await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, f.task.id));
+      await f.start();
+
+      expect(await db.$count(agentDataRemovals, eq(agentDataRemovals.agentId, f.agent.id))).toBe(0);
+      expect(await f.current()).toMatchObject({ runtimeId, errorType: null, sessionId: null });
+      expect(
+        vi.mocked(sendRuntimeCommand).mock.calls.map(([id, cmd]) => ({ id, cmd })),
+      ).toMatchObject([
+        {
+          id: runtimeId,
+          cmd: { type: "SpawnAgent", gitConfig: { repoUrl: FIXTURE_GIT_ROUTE.repoUrl } },
+        },
+      ]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
 
   it.each(["ready", "checkout", "incarnation"] as const)(
     "recovers a pinned invalidated dormant worker Start through scheduler claims: %s",

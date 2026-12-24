@@ -364,6 +364,32 @@ async function canRecoverScratchSnapshot(
   return selection.kind === "scratch";
 }
 
+/** Check the saved checkout without installing a legacy scratch snapshot. */
+export async function readStoredExecutionMismatch(
+  tx: Tx,
+  task: TaskExecutionRepositoryInput,
+  agent: Pick<typeof agents.$inferSelect, "executionRepo">,
+): Promise<ExecutionRepoUnavailableError | TaskRepositoryUnavailable | null> {
+  try {
+    if (agent.executionRepo) await resolveAgentSnapshotTarget(tx, task, agent.executionRepo);
+    else if (
+      !(await canRecoverScratchSnapshot(tx, task, await readExecutionProject(tx, task.projectId)))
+    )
+      throw new ExecutionRepoUnavailableError(
+        "Historical Git execution has no frozen repository identity",
+      );
+    return null;
+    // oxlint-disable-next-line unc/no-swallowed-tx-catch -- Only domain rejections after successful reads are classified as mismatches; driver errors propagate.
+  } catch (error) {
+    if (
+      error instanceof ExecutionRepoUnavailableError ||
+      error instanceof TaskRepositoryUnavailable
+    )
+      return error;
+    throw error;
+  }
+}
+
 /** Load an agent's immutable target and current credentials; never consult role edits. */
 export async function resolveStoredAgentExecutionTarget(
   db: AppDb,

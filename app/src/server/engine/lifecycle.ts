@@ -257,11 +257,14 @@ import type { RuntimeAdapterType } from "@/lib/adapter-types";
 import type { CoverageFence } from "@/lib/connection-label";
 import {
   EXECUTION_REPO_INVALIDATED,
+  ExecutionRepoSupersededError,
   ExecutionRepoUnavailableError,
   buildExecutionSpawnGitConfig,
   failSpawnExecutionGeneration,
   insertSpawnFailureMarkerEvent,
+  invalidateLockedAgentExecutionTargets,
   parkUnsentSpawnExecutionGeneration,
+  readStoredExecutionMismatch,
   resolveNewAgentExecutionTarget,
   resolveStoredAgentExecutionTarget,
   assertSpawnGitExecution,
@@ -278,7 +281,13 @@ import {
   loadZeroResultQueries,
 } from "@/server/engine/memory/dream-metrics";
 import { buildCoordinatorReviewPrompt, buildWorkerReviewPrompt } from "@/server/engine/messages";
-import { readPinnedRepositoryReadiness } from "@/server/git/task-repository";
+import {
+  readPinnedRepositoryReadiness,
+  TaskRepositoryUnavailable,
+} from "@/server/git/task-repository";
+import { lockLifecycleTaskPrefixState } from "@/server/lifecycle/owner-locks";
+import { withNotificationPublicationTransaction } from "@/server/notifications/notifications";
+import { lockActiveEffectLeaseForCommit } from "@/server/task-state/effects/lease";
 import { gitOwnersMatch, type RepoConfig } from "@/server/engine/repo";
 import { runningResultValidationRoundId } from "@/server/engine/result-validation-running";
 import { resultAssessmentSafetyBlocker } from "@/server/engine/results/assessment-safety";
@@ -333,6 +342,7 @@ import {
   dispatchAgentSpawnRepair,
   dispatchInvalidatedManualAgentSpawn,
   dispatchManualAgentSpawn,
+  invalidatedStartTarget,
   publishArmedAgentSpawnRepair,
   withDeferredSpawnDispatch,
 } from "@/server/engine/spawn-repair";
@@ -5098,6 +5108,8 @@ export async function respawnAgent(
     spawnIncarnationId?: string;
     /** Already committed by the declarative effect dispatcher. */
     spawnAttempt?: RuntimeSpawnAttempt;
+    /** Lease that owns the unsent runtime attempt during repository revalidation. */
+    spawnAttemptLeaseToken?: string;
     now?: Date;
     /** Runtime-effect lease marker, committed at the transport send boundary. */
     beforeSpawnDispatch?: BeforeRuntimeDispatch;
@@ -5246,6 +5258,45 @@ export async function respawnAgent(
     return;
   }
 
+  const invalidateUnsentManualStart = async (attempt: RuntimeSpawnAttempt, leaseToken: string) =>
+    withNotificationPublicationTransaction(db, async (tx) => {
+      await opts?.authority?.assertHeld(tx);
+      const owner = await lockLifecycleTaskPrefixState(tx, attempt.taskId);
+      if (!owner?.state || owner.state.phase === "closed") return false;
+      const [currentTask] = await tx.select().from(tasks).where(eq(tasks.id, attempt.taskId));
+      if (currentTask?.errorArchivedAt !== null) return false;
+      const [current] = await tx
+        .select()
+        .from(agents)
+        .where(and(eq(agents.id, attempt.agentId), eq(agents.taskId, attempt.taskId)))
+        .for("update");
+      if (
+        !current ||
+        current.runtimeId !== attempt.runtimeId ||
+        current.executionGeneration !== attempt.executionGeneration ||
+        current.turnIncarnationId !== attempt.spawnIncarnationId ||
+        current.pid !== null ||
+        current.processUnconfirmedAt !== null ||
+        current.runtimeSpawnAcceptedIncarnationId !== null ||
+        current.errorType === EXECUTION_REPO_INVALIDATED ||
+        (current.state !== "unknown" && current.state !== "errored") ||
+        (currentTask.codeTarget && current.wireName === "coordinator") ||
+        (current.executionRepo?.kind === "git" && current.executionRepo.legacyPark) ||
+        (await readTaskExecutionPaused(tx, { taskId: currentTask.id, agentId: current.id }))
+      )
+        return false;
+      if (!(await readStoredExecutionMismatch(tx, currentTask, current))) return false;
+      await invalidatedStartTarget(tx, currentTask, current);
+      const lease = await lockActiveEffectLeaseForCommit(tx, {
+        id: attempt.effectId,
+        leaseToken,
+        attemptState: "claimed",
+      });
+      if (lease.outcome !== "applied" || lease.effect.dispatchedAt !== null) return false;
+      await invalidateLockedAgentExecutionTargets(tx, [current]);
+      return true;
+    });
+
   const loadPreparation = async (reader: AppDb, startingAgent: typeof agents.$inferSelect) => {
     const db = reader;
     const agent = startingAgent;
@@ -5265,14 +5316,28 @@ export async function respawnAgent(
       if (
         task.codeTarget &&
         agent.wireName === "coordinator" &&
-        err instanceof ExecutionRepoUnavailableError
+        (err instanceof ExecutionRepoUnavailableError || err instanceof TaskRepositoryUnavailable)
       )
         throw new CodeTargetRepositoryMismatchError(
           `The code target checkout is unavailable: ${err.message}`,
         );
       if (agent.executionRepo?.kind === "git" && agent.executionRepo.legacyPark) throw err;
-      if (!opts?.manual || !(err instanceof ExecutionRepoUnavailableError)) throw err;
-      if (agent.errorType !== EXECUTION_REPO_INVALIDATED || agent.pid !== null) throw err;
+      if (
+        !opts?.manual ||
+        err instanceof ExecutionRepoSupersededError ||
+        !(err instanceof ExecutionRepoUnavailableError || err instanceof TaskRepositoryUnavailable)
+      )
+        throw err;
+      if (agent.errorType !== EXECUTION_REPO_INVALIDATED) {
+        if (!opts.spawnAttempt || !opts.spawnAttemptLeaseToken) throw err;
+        return {
+          repositoryMismatch: {
+            attempt: opts.spawnAttempt,
+            leaseToken: opts.spawnAttemptLeaseToken,
+          },
+        };
+      }
+      if (agent.pid !== null) throw err;
       const runtimeId = agent.runtimeId;
       if (runtimeId !== null) {
         const removal = await db.transaction((tx) =>
@@ -5408,6 +5473,11 @@ export async function respawnAgent(
       ? await withReadConnection(db, (reader) => loadPreparation(reader, startingAgent))
       : await loadPreparation(db, agent);
   if (preparation === "stale") return "stale";
+  if ("repositoryMismatch" in preparation && preparation.repositoryMismatch) {
+    const { attempt, leaseToken } = preparation.repositoryMismatch;
+    if (!(await invalidateUnsentManualStart(attempt, leaseToken))) return "stale";
+    throw new AgentDataRemovalPendingError(null);
+  }
   const {
     agent: preparedAgent,
     project,

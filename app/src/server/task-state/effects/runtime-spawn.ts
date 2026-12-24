@@ -1952,6 +1952,7 @@ async function handleRuntimeStartAttempt(
           const dispatchOptions: NonNullable<Parameters<typeof respawnAgent>[2]> = {
             authority,
             spawnAttempt: attempt,
+            spawnAttemptLeaseToken: leaseToken,
             codeTargetLaunch: attempt.codeTargetLaunch ?? attempt.launch?.codeTargetLaunch,
             now,
             ...(attempt.restartBudget === "manual_reset" ? { manual: true } : {}),
