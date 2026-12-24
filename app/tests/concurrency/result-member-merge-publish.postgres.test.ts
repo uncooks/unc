@@ -1,3 +1,5 @@
+import { removalPending, requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
+import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
 import { contentionRetryClock } from "@/server/db/retry";
 import { recordResultDocumentRepairOpened } from "@/server/engine/results/document-repair";
 import { seedTerminalPollEvidence } from "../helpers/terminal-poll-evidence";
@@ -674,6 +676,7 @@ describePostgres("member merge publish races", () => {
     "repository conflict",
     "repository locked",
     "lease expired",
+    "removal recorded",
   ] as const)(
     "rechecks a recorded document repair at reopen: %s",
     async (change) => {
@@ -756,7 +759,7 @@ describePostgres("member merge publish races", () => {
           state: "unknown",
           pid: null,
           worktreePath: "",
-          runtimeId: null,
+          runtimeId: change === "removal recorded" ? runtimeId : null,
           turnIncarnationId: null,
           executionRepo,
         })
@@ -813,7 +816,9 @@ describePostgres("member merge publish races", () => {
             ]),
           ).toEqual([{ state: "leased", last_error: null }]);
         } else {
-          await holder.query("SELECT id FROM runtimes WHERE id = $1 FOR UPDATE", [runtimeId]);
+          await holder.query("SELECT id FROM runtimes WHERE id = $1 FOR NO KEY UPDATE", [
+            runtimeId,
+          ]);
           applying = handleResultDocumentApplyEffect(first.db, leased);
           void applying.catch(() => undefined);
           expect(await env.waitUntilBlocked(first, { operation: applying })).toEqual([holder.pid]);
@@ -831,6 +836,18 @@ describePostgres("member merge publish races", () => {
               "UPDATE project_git_remotes SET repository_conflict_revision = gen_random_uuid() WHERE id = $1",
               [task.remoteId],
             );
+          } else if (change === "removal recorded") {
+            await second.db.transaction(async (tx) => {
+              await lockDocumentApplicationTask(tx, task.id);
+              await tx
+                .select({ id: agents.id })
+                .from(agents)
+                .where(eq(agents.id, coordinator.id))
+                .for("update");
+              await requestAgentDataRemoval(tx, [
+                { agentId: coordinator.id, runtimeId, scope: "checkout" },
+              ]);
+            });
           } else {
             await holder.query(
               "UPDATE task_effects SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1",
@@ -889,6 +906,25 @@ describePostgres("member merge publish races", () => {
             ? "recorded repository is not attached"
             : "recorded repository identity cannot be verified",
         );
+      } else if (change === "removal recorded") {
+        expect(application?.state).toBe("pending");
+        expect(application?.last_error).toContain("waits for agent data removal");
+        const removal = await removalPending(seed.db, runtimeId, coordinator.id);
+        if (!removal) throw new Error("recorded removal missing");
+        await settleAgentDataRemoval(second.db, removal, { done: true });
+        const [repair] = await claimEffects(first.db, {
+          kinds: ["result_document_apply"],
+          limit: 1,
+        });
+        if (!repair || repair.id !== effect.id) throw new Error("document repair was not woken");
+        await expect(handleResultDocumentApplyEffect(first.db, repair)).resolves.toEqual({
+          outcome: "settled",
+        });
+        expect(
+          await env.readCommitted("SELECT phase, cycle FROM task_states WHERE task_id = $1", [
+            task.id,
+          ]),
+        ).toEqual([{ phase: "execute", cycle: 2 }]);
       } else {
         expect(application).toEqual({
           state: transient ? "succeeded" : "leased",

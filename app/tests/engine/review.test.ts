@@ -1,3 +1,4 @@
+import { dbNow, dbNowPlus } from "@/server/db/sql-clock";
 import { agentDataRemovals } from "@/server/db/schema";
 import { requestAgentDataRemoval, removalPending } from "@/server/engine/agent-data-removal";
 import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
@@ -2358,7 +2359,7 @@ describe("reopenCompletedTaskForAgent", () => {
         payload: { reason: "successful Code closure", keepWorktree: false },
       });
 
-      await requestCheckoutRemoval(db, s.taskId, owner.id, owner.runtimeId);
+      const removal = await requestCheckoutRemoval(db, s.taskId, owner.id, owner.runtimeId);
       await expect(
         reopenCompletedTaskForAgent(db, s.taskId, owner, {
           userId: s.userId,
@@ -2369,10 +2370,7 @@ describe("reopenCompletedTaskForAgent", () => {
         executionGeneration: owner.executionGeneration,
       });
 
-      await db
-        .update(taskEffects)
-        .set({ state: "succeeded" })
-        .where(eq(taskEffects.effectKind, "worktree_cleanup"));
+      await settleAgentDataRemoval(db, removal, { done: true });
       await expect(
         reopenCompletedTaskForAgent(db, s.taskId, owner, {
           userId: s.userId,
@@ -2480,8 +2478,8 @@ describe("reopenCompletedTaskForAgent", () => {
         .update(agentDataRemovals)
         .set({
           lastError: error,
-          attemptedAt: sql`now()`,
-          retryAt: sql`now() + interval '1 hour'`,
+          attemptedAt: dbNow(),
+          retryAt: dbNowPlus(sql`interval '1 hour'`),
         })
         .where(eq(agentDataRemovals.id, removal.id));
       const text = "Keep this message after Start.";

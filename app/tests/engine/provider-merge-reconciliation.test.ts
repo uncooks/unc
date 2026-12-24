@@ -1,3 +1,4 @@
+import { dbNow, dbNowPlus } from "@/server/db/sql-clock";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { agentDataRemovals } from "@/server/db/schema";
 import { requestAgentDataRemoval, removalPending } from "@/server/engine/agent-data-removal";
@@ -1229,8 +1230,8 @@ async function seedRecordedPostmergeRepair(db: AppDb, removalError?: string) {
       .update(agentDataRemovals)
       .set({
         lastError: removalError,
-        attemptedAt: sql`now()`,
-        retryAt: sql`now() + interval '1 hour'`,
+        attemptedAt: dbNow(),
+        retryAt: dbNowPlus(sql`interval '1 hour'`),
       })
       .where(eq(agentDataRemovals.id, removal.id));
   }
@@ -1306,11 +1307,11 @@ async function seedRecordedPostmergeRepair(db: AppDb, removalError?: string) {
       .where(eq(documentProposals.id, proposal.id)),
   ).toEqual([{ state: "conflicted" }]);
   const [deferred] = await db.select().from(taskEffects).where(eq(taskEffects.id, effect.id));
+  expect(deferred?.lastError).toContain(removalError ?? "waits for agent data removal");
   expect(deferred).toMatchObject({
     state: "pending",
     retryAttempts: 0,
     attempts: effect.attempts - 1,
-    lastError: expect.stringContaining(removalError ?? "waits for agent data removal"),
   });
   expect(
     await db.select().from(taskStates).where(eq(taskStates.taskId, f.seeded.taskId)),
