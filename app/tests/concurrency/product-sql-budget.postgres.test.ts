@@ -1046,8 +1046,9 @@ describePostgres("product SQL budgets", () => {
     // +1 slack: the idle signal's unclaimed-input check races the spawn drain's
     // claim; checking first costs it one no-op drain preflight (`select agents`).
     // +2 statements: transaction-local JIT disable at runtime-lock admission.
+    const warmBudget = must(SQL_BUDGETS.product["start-task"].warm?.toSettled, "warm Start budget");
     expect(integratedWarm.statements, "integrated warm first-start").toBeLessThanOrEqual(
-      282 + extra + actorLockExtra + redRearmExtra,
+      warmBudget.statements + extra + actorLockExtra + redRearmExtra,
     );
     expect(integratedWarm.checkouts, "integrated warm first-start").toBeLessThanOrEqual(66);
     console.info(

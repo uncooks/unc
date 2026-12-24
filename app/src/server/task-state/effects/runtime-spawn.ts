@@ -148,7 +148,7 @@ import {
   agentDataLaunchDecision,
   assertAgentDataRemovalCleared,
   isAgentDataRemovalPendingError,
-  removalPending,
+  noAgentDataRemovalSql,
 } from "@/server/engine/agent-data-removal";
 import {
   isRuntimeAsleep,
@@ -1063,6 +1063,11 @@ async function lockRuntimeStartDispatchOwners(
       .select({
         ...getColumns(taskEffects),
         rolloverId: activeConversationBranchRolloverIdSql(taskEffects.taskId),
+        ...(input.phase === "mark"
+          ? {
+              removalClear: noAgentDataRemovalSql(input.attempt.runtimeId, sql`${agent.id}`),
+            }
+          : {}),
       })
       .from(taskEffects)
       .where(eq(taskEffects.id, input.effect.id))
@@ -1133,7 +1138,10 @@ async function lockRuntimeStartDispatchOwners(
     }
     if (currentEffect.state !== "leased" || currentEffect.leaseToken !== input.leaseToken)
       throw new RuntimeSpawnLeaseLostError();
-    await assertAgentDataRemovalCleared(tx, input.attempt.runtimeId, agent.id);
+    // The mark pass can reset launch flags and restart counters. Its effect read
+    // follows the agent lock; the socket pass needs its own fresh removal check.
+    if (input.phase === "send" || currentEffect.removalClear === false)
+      await assertAgentDataRemovalCleared(tx, input.attempt.runtimeId, agent.id);
     const assertBoundCredentials = async () => {
       await assertSpawnRepositoryCredentials(
         tx,
@@ -1786,6 +1794,7 @@ async function handleRuntimeStartAttempt(
         accountId: projects.accountId,
         connected: runtimeConnectedSql(now),
         eligible: runtimeTaskEligibilitySql(),
+        removalClear: noAgentDataRemovalSql(attempt.runtimeId, sql`${attempt.agentId}`),
         ...(projectPause
           ? {
               unpaused: taskExecutionUnpausedSql({
@@ -1832,7 +1841,7 @@ async function handleRuntimeStartAttempt(
       (preflight?.unpaused === undefined && (await runtimeEffectExecutionPaused(db, effect)))
     )
       return pausedRuntimeStartResult(effect);
-    if (await removalPending(db, attempt.runtimeId, attempt.agentId)) {
+    if (preflight?.removalClear === false) {
       const blocked = await settleRemovalBlockedStart(db, effect, attempt, now);
       if (blocked) return blocked;
     }
