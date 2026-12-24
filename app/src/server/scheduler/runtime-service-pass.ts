@@ -1,13 +1,18 @@
 import type { AppDb } from "@/server/db/client";
 import { withoutJit } from "@/server/db/jit";
 import { runtimes } from "@/server/db/schema";
-import { sweepWorktrees, WORKTREE_SWEEP_INTERVAL_MS } from "@/server/engine/worktree-sweep";
+import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
+import {
+  nextAgentDataRemovalDueAt,
+  sendAgentDataRemovals,
+} from "@/server/engine/agent-data-removal-dispatch";
+import { sweepRuntimeAgentData } from "@/server/engine/agent-data-removal-sweep";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { SERVICE_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
 import { reconcileRuntimeEffectOwner } from "@/server/task-state/effects/routing";
-import { and, eq, gt } from "drizzle-orm";
-import { runtimeAdmissionHooks, withSchedulerAdmission } from "./admission";
+import { eq } from "drizzle-orm";
+import { runtimeAdmissionHooks } from "./admission";
 import { earliestDeadline, refreshRuntimePassNow } from "./runtime-pass";
 import { runtimeEffectDeadlineSql, runtimeEffectPageSql } from "./runtime-probes";
 import { assertWakeupLease, type ClaimedWakeup } from "./wakeups";
@@ -41,7 +46,9 @@ export async function runRuntimeServicePass(
     if (!context.leaseNow) context.now = now;
   });
   const admission = runtimeAdmissionHooks(context);
-  const writer = withSchedulerAdmission(context.db, admission);
+  const removalsProcessed = await sendAgentDataRemovals(context, (row, result) =>
+    settleAgentDataRemoval(context.db, row, result),
+  );
   let after: string | null = null;
   for (;;) {
     await refreshRuntimePassNow(context);
@@ -72,26 +79,18 @@ export async function runRuntimeServicePass(
     after = last.id;
   }
   await refreshRuntimePassNow(context);
+  let sweepContinues = false;
   if (process.env.WORKTREE_SWEEP_DISABLED !== "true") {
     const [runtime] = await context.db
       .select({ dueAt: runtimes.worktreeSweepDueAt })
       .from(runtimes)
       .where(eq(runtimes.id, context.runtimeId));
     if (runtime && (!runtime.dueAt || runtime.dueAt <= context.now)) {
-      await sweepWorktrees(context.db, {
-        runtimeId: context.runtimeId,
-        now: context.now,
+      sweepContinues = await sweepRuntimeAgentData(context.db, {
         authority: context.authority,
         admission,
-      });
-      await writer.transaction(async (tx) => {
-        const dueAt = new Date(
-          (await refreshRuntimePassNow(context)).getTime() + WORKTREE_SWEEP_INTERVAL_MS,
-        );
-        await tx
-          .update(runtimes)
-          .set({ worktreeSweepDueAt: dueAt })
-          .where(eq(runtimes.id, context.runtimeId));
+        observedDueAt: runtime.dueAt,
+        now: () => refreshRuntimePassNow(context),
       });
     }
   }
@@ -105,21 +104,21 @@ export async function runRuntimeServicePass(
       ? await context.db
           .select({ dueAt: runtimes.worktreeSweepDueAt })
           .from(runtimes)
-          .where(
-            and(
-              eq(runtimes.id, context.runtimeId),
-              gt(runtimes.worktreeSweepDueAt, context.passStartedAt),
-            ),
-          )
+          .where(eq(runtimes.id, context.runtimeId))
       : [];
   const nextDueAt = earliestDeadline(
+    sweepContinues ? context.now : null,
     effects.rows[0]?.due ? new Date(effects.rows[0].due) : null,
     runtime?.dueAt,
+    await nextAgentDataRemovalDueAt(context.db, context.runtimeId),
   );
   await refreshRuntimePassNow(context);
   return {
-    more: false,
+    more: sweepContinues,
     nextDueAt: nextDueAt ? new Date(Math.max(nextDueAt.getTime(), context.now.getTime())) : null,
     selfRearm: context.selfRearmed === true || (nextDueAt !== null && nextDueAt <= context.now),
+    ...(sweepContinues || (removalsProcessed && nextDueAt !== null && nextDueAt <= context.now)
+      ? { continuation: true }
+      : {}),
   };
 }

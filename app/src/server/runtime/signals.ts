@@ -1,3 +1,4 @@
+import { sessionStartedValues } from "./session-start";
 import { settleRuntimeStopsFromExit } from "@/server/task-state/effects/settle-runtime-stop-exit";
 import { settleTransportReceipt } from "@/server/engine/input-transport";
 import { LifecycleCorruptionError } from "@/server/lifecycle/reducer";
@@ -8725,68 +8726,13 @@ async function handleRuntimeSignalCore(
                 .limit(1);
               if (!current) return [];
 
-              const nextProvisional = signal.resumable === false;
-              if (current.sessionId === null) {
-                if (signal.replacesSessionId !== undefined) return [];
-                return tx
-                  .update(agents)
-                  .set({
-                    sessionId: signal.sessionId,
-                    sessionProvisional: nextProvisional,
-                    sessionStartedAt: dbNow(),
-                  })
-                  .where(
-                    and(
-                      eq(agents.id, agentId),
-                      eq(agents.runtimeId, runtimeId),
-                      eq(agents.executionGeneration, generation),
-                      eq(agents.turnIncarnationId, spawnIncarnationId),
-                      isNull(agents.sessionId),
-                      eq(agents.sessionProvisional, false),
-                    ),
-                  )
-                  .returning();
-              }
-
-              if (current.sessionId === signal.sessionId) {
-                if (!current.sessionProvisional || nextProvisional) return [];
-                return tx
-                  .update(agents)
-                  .set({ sessionProvisional: false })
-                  .where(
-                    and(
-                      eq(agents.id, agentId),
-                      eq(agents.runtimeId, runtimeId),
-                      eq(agents.executionGeneration, generation),
-                      eq(agents.turnIncarnationId, spawnIncarnationId),
-                      eq(agents.sessionId, signal.sessionId),
-                      eq(agents.sessionProvisional, true),
-                    ),
-                  )
-                  .returning();
-              }
-
-              if (!current.sessionProvisional || signal.replacesSessionId !== current.sessionId) {
-                return [];
-              }
-              return tx
-                .update(agents)
-                .set({
-                  sessionId: signal.sessionId,
-                  sessionProvisional: nextProvisional,
-                  sessionStartedAt: dbNow(),
-                })
-                .where(
-                  and(
-                    eq(agents.id, agentId),
-                    eq(agents.runtimeId, runtimeId),
-                    eq(agents.executionGeneration, generation),
-                    eq(agents.turnIncarnationId, spawnIncarnationId),
-                    eq(agents.sessionId, current.sessionId),
-                    eq(agents.sessionProvisional, true),
-                  ),
-                )
-                .returning();
+              const session = sessionStartedValues(current, {
+                id: signal.sessionId,
+                resumable: signal.resumable !== false,
+                replaces: signal.replacesSessionId,
+              });
+              if (!session) return [];
+              return tx.update(agents).set(session).where(eq(agents.id, agentId)).returning();
             });
             if (updated && updated.length > 0)
               await eventForAgentSignal(
@@ -8815,6 +8761,13 @@ async function handleRuntimeSignalCore(
                     eq(agents.executionGeneration, generation),
                     eq(agents.sessionId, signal.sessionId),
                     eq(agents.sessionProvisional, true),
+                    or(
+                      isNull(agents.runtimeSpawnTerminalIncarnationId),
+                      and(
+                        isNotNull(agents.turnIncarnationId),
+                        sql`${agents.runtimeSpawnTerminalIncarnationId} IS DISTINCT FROM ${signal.spawnIncarnationId ?? null}`,
+                      ),
+                    ),
                   ),
                 ),
             );

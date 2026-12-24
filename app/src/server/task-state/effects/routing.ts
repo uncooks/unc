@@ -492,6 +492,7 @@ async function handleAgentSpawnRequest(
     if (result.outcome === "already_settled") return { outcome: "already_settled" };
     if (result.outcome === "completed_in_handler") return { outcome: "completed_in_handler" };
     if (result.outcome === "fence_rejected") return result;
+    if (result.outcome === "wait_deferred" || result.outcome === "lost_lease") return result;
     if (result.outcome === "waiting") return result;
     if (result.outcome === "retryable") return { outcome: "retryable", error: result.reason };
     return { outcome: "compensated", error: result.reason };
@@ -786,6 +787,9 @@ async function handleDbRepair(
         effect,
       });
       switch (recovered.outcome) {
+        case "wait_deferred":
+        case "lost_lease":
+          return recovered;
         case "already_settled":
           return { outcome: "already_settled" };
         case "retryable":

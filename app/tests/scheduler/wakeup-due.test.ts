@@ -53,9 +53,7 @@ beforeEach(async () => {
   runtimeCommand.mockReset().mockImplementation(async (...args) => {
     const ack = await acceptRuntimeCommandWithProcessEvidence(db, ...args);
     if (args[1].type === "InterruptAgent") return { ...ack, result: { status: "applied" } };
-    return args[1].type === "ListWorktrees"
-      ? { ...ack, result: { entries: [], unparsed: [], nextCursor: null } }
-      : ack;
+    return args[1].type === "ListAgentIds" ? { ...ack, result: { ids: [], next: null } } : ack;
   });
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
 });
@@ -177,7 +175,7 @@ it("sweeps worktrees on the connected runtime's first wake and re-arms exactly s
   const scans = () =>
     vi
       .mocked(sendRuntimeCommand)
-      .mock.calls.filter(([, command]) => command.type === "ListWorktrees")
+      .mock.calls.filter(([, command]) => command.type === "ListAgentIds")
       .map(([id]) => id);
   const row = async () =>
     (

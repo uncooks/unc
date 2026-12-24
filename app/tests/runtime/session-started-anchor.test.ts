@@ -1,3 +1,5 @@
+import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
+import { removalPending, requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
 import { TEST_SPAWN_INCARNATION_ID, testSignalContext } from "../helpers/runtime-signal";
 /**
  * `agents.sessionStartedAt` — when the CURRENT context began.
@@ -146,6 +148,90 @@ describe("SessionStarted → sessionStartedAt", () => {
         first?.sessionStartedAt?.getTime() ?? 0,
       );
       expect(second?.sessionStartedAt?.getTime()).not.toBe(first?.sessionStartedAt?.getTime());
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("uses the checkout-removal ACK before session signals and fences the ended run", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const accountId = crypto.randomUUID();
+      const { runtimeId } = await createTestRuntime(db, { accountId });
+      const { workerAgentId: agentId } = await seedWorkflowWithTwoAgents(db, {
+        workerRuntimeId: runtimeId,
+        coordinatorRuntimeId: runtimeId,
+      });
+      const { handleRuntimeSignal } = await import("@/server/runtime/signals");
+      await db
+        .update(agents)
+        .set({
+          sessionId: null,
+          sessionProvisional: false,
+          pid: 432,
+          state: "working",
+        })
+        .where(eq(agents.id, agentId));
+      await handleRuntimeSignal(
+        sessionStarted(agentId, "provisional", { resumable: false }),
+        fakeCtx(runtimeId),
+      );
+      await db.transaction((tx) =>
+        requestAgentDataRemoval(tx, [{ runtimeId, agentId, scope: "checkout" }]),
+      );
+      const row = await removalPending(db, runtimeId, agentId);
+      if (!row) throw new Error("Missing removal");
+      await settleAgentDataRemoval(db, row, {
+        done: true,
+        session: {
+          id: "ack-session",
+          replaces: "provisional",
+          resumable: false,
+        },
+      });
+      const read = async () => (await db.select().from(agents).where(eq(agents.id, agentId)))[0];
+      const reset = await read();
+      expect(reset).toMatchObject({
+        sessionId: "ack-session",
+        sessionProvisional: true,
+        turnIncarnationId: null,
+        pid: null,
+        runtimeSpawnTerminalIncarnationId: TEST_SPAWN_INCARNATION_ID,
+      });
+      await handleRuntimeSignal(
+        sessionStarted(agentId, "late-session", { replacesSessionId: "ack-session" }),
+        fakeCtx(runtimeId),
+      );
+      await handleRuntimeSignal(
+        {
+          type: "SessionResumable",
+          agentId: String(agentId),
+          executionGeneration: 0,
+          spawnIncarnationId: TEST_SPAWN_INCARNATION_ID,
+          sessionId: "ack-session",
+        },
+        fakeCtx(runtimeId),
+      );
+      await handleRuntimeSignal(
+        {
+          type: "AgentSpawned",
+          agentId: String(agentId),
+          executionGeneration: 0,
+          spawnIncarnationId: TEST_SPAWN_INCARNATION_ID,
+          pid: 433,
+          turnEpoch: 0,
+        },
+        fakeCtx(runtimeId),
+      );
+      expect(await read()).toMatchObject({
+        sessionId: reset?.sessionId,
+        sessionProvisional: reset?.sessionProvisional,
+        sessionStartedAt: reset?.sessionStartedAt,
+        turnIncarnationId: null,
+        pid: null,
+        state: "unknown",
+        runtimeSpawnTerminalIncarnationId: TEST_SPAWN_INCARNATION_ID,
+      });
     } finally {
       await destroyTestDatabase(pglite);
     }

@@ -26,7 +26,11 @@ import { isRuntimeConnected, runtimeHasCapability } from "@/server/runtime/conne
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import * as runtimeCommands from "@/server/runtime/commands";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
-import { cleanAgentWorkspace, cleanWorkspaceIfRetired } from "@/server/engine/workspace-clean";
+import {
+  cleanAgentWorkspace,
+  cleanRetiredRuntimeWorkspaces,
+  cleanWorkspaceIfRetired,
+} from "@/server/engine/workspace-clean";
 import { checkedSpyOn } from "../helpers/runtime-command-mocks";
 
 vi.mock("@/server/runtime/connection", { spy: true });
@@ -100,6 +104,31 @@ async function agentRow(db: Awaited<ReturnType<typeof fixture>>["db"], id: numbe
   if (row === undefined) throw new Error("agent row missing");
   return row;
 }
+
+it("discovers retired workspace owners from the database, without a disk listing", async () => {
+  const { db, s, runtimeId, owner } = await fixture();
+  const opts = {
+    authority: sessionAuthority(runtimeId, "workspace-sweep", 1),
+    admission: {},
+    now: new Date(),
+  };
+  await cleanRetiredRuntimeWorkspaces(db, runtimeId, opts);
+  expect(cleanSends()).toHaveLength(0);
+  await db
+    .update(agents)
+    .set({ shutdownRequestedAt: opts.now })
+    .where(eq(agents.id, s.coordinator.id));
+  await cleanRetiredRuntimeWorkspaces(db, runtimeId, opts);
+  expect(cleanSends()).toHaveLength(1);
+  expect(cleanSends()[0]?.[1]).toMatchObject({
+    type: "CleanWorktree",
+    worktreePath: owner.worktreePath,
+    expectedAgentId: String(owner.agentId),
+    expectedExecutionGeneration: owner.executionGeneration,
+  });
+  await cleanRetiredRuntimeWorkspaces(db, runtimeId, opts);
+  expect(cleanSends()).toHaveLength(1);
+});
 
 describe("cleanAgentWorkspace", () => {
   it("preserves a paused retained workspace without consuming cleanup ownership", async () => {

@@ -776,6 +776,9 @@ export function checkRuntimeServiceSafetySql(
 ): SQL {
   const clock = now !== undefined ? timestamptzArg(now) : sql`now()`;
   return sql`SELECT 1 FROM ${runtimes} WHERE ${runtimes.id} = ${runtimeId} AND CASE
+    WHEN (SELECT id FROM agent_data_removals
+      WHERE runtime_id = ${runtimeId} AND retry_at <= ${clock}
+      ORDER BY retry_at, id LIMIT 1) IS NOT NULL THEN true
     WHEN ${worktreeSweepEnabled ? sql`(${runtimes.worktreeSweepDueAt} IS NULL OR ${runtimes.worktreeSweepDueAt} <= ${clock})` : sql`false`} THEN true
     ELSE ${runtimeEffectDueSql({ runtimeId, now }, SERVICE_EFFECT_KINDS, true)}
   END LIMIT 1`;
@@ -805,15 +808,20 @@ registerRuntimePlanCase(
   () => checkRuntimeSafetySql(safetyPlanRuntimeId),
   safetyPlanColumns,
 );
+const serviceSafetyPlanColumns = [
+  ...safetyPlanColumns,
+  "agent_data_removals.runtime_id",
+  "agent_data_removals.retry_at",
+];
 registerRuntimePlanCase(
   "runtime-pass:service-safety",
   () => checkRuntimeServiceSafetySql(safetyPlanRuntimeId, safetyPlanNow, true),
-  safetyPlanColumns,
+  serviceSafetyPlanColumns,
 );
 registerRuntimePlanCase(
   "runtime-pass:service-safety:no-sweep",
   () => checkRuntimeServiceSafetySql(safetyPlanRuntimeId, safetyPlanNow, false),
-  safetyPlanColumns,
+  serviceSafetyPlanColumns,
 );
 
 /** `"db"` reads PostgreSQL `now()`; `"bound"` binds the caller's clock. */

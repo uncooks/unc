@@ -5,7 +5,7 @@ import { goalPushIdSql } from "@/server/task-state/effects/current-push";
 import { armLifecycleEffects, preallocateEffectIntents } from "@/server/task-state/effects/arm";
 import { drainPendingInputsForRuntime } from "@/server/engine/delivery";
 import { armMemoryConflictMaterialize } from "@/server/engine/memory/conflict-materialization";
-import * as worktreeSweep from "@/server/engine/worktree-sweep";
+import * as worktreeSweep from "@/server/engine/agent-data-removal-sweep";
 import { runRuntimeServicePass } from "@/server/scheduler/runtime-service-pass";
 import { startSchedulerWorker } from "@/server/scheduler/worker";
 import { checkRuntimeSafety, checkRuntimeServiceSafetySql } from "@/server/scheduler/due-work-jobs";
@@ -432,8 +432,7 @@ describe("service lane effect execution", () => {
       .update(runtimes)
       .set({ worktreeSweepDueAt: at(-1) })
       .where(eq(runtimes.id, session.runtimeId));
-    const emptySweep = await worktreeSweep.sweepWorktrees(db, { runtimeId: "missing", now: NOW });
-    const sweep = vi.spyOn(worktreeSweep, "sweepWorktrees").mockResolvedValue(emptySweep);
+    const sweep = vi.spyOn(worktreeSweep, "sweepRuntimeAgentData").mockResolvedValue(false);
     const cleanup = vi
       .spyOn(EFFECT_HANDLERS, "worktree_cleanup")
       .mockResolvedValue({ outcome: "succeeded" });
@@ -465,11 +464,16 @@ describe("service lane effect execution", () => {
       .set({ availableAt: at(5_000) })
       .where(eq(taskEffects.id, id));
     let now = NOW;
-    const emptySweep = await worktreeSweep.sweepWorktrees(db, { runtimeId: "missing", now: NOW });
-    const sweep = vi.spyOn(worktreeSweep, "sweepWorktrees").mockImplementation(() => {
-      now = at(10_000);
-      return Promise.resolve(emptySweep);
-    });
+    const sweep = vi
+      .spyOn(worktreeSweep, "sweepRuntimeAgentData")
+      .mockImplementation(async (root, opts) => {
+        now = at(10_000);
+        await root
+          .update(runtimes)
+          .set({ worktreeSweepDueAt: at(60_000) })
+          .where(eq(runtimes.id, opts.authority.runtimeId));
+        return false;
+      });
     const cleanup = vi
       .spyOn(EFFECT_HANDLERS, "worktree_cleanup")
       .mockResolvedValue({ outcome: "succeeded" });
