@@ -144,6 +144,12 @@ import {
 import { derivedWireCommandId } from "@/server/runtime/derived-command-id";
 import { defineDispatchPolicy } from "@/server/runtime/dispatch-policy";
 import {
+  AgentDataRemovalPendingError,
+  assertAgentDataRemovalCleared,
+  prioritizeAgentDataRemoval,
+  removalPending,
+} from "@/server/engine/agent-data-removal";
+import {
   isRuntimeAsleep,
   isRuntimeConnectedDb,
   runtimeConnectedSql,
@@ -1034,6 +1040,7 @@ async function lockRuntimeStartDispatchOwners(
       .limit(1);
     if (agent === undefined)
       throw new SessionSupersededError("Spawn owner changed before dispatch");
+    await assertAgentDataRemovalCleared(tx, input.attempt.runtimeId, agent.id);
     assertParkedSpawn(agent, expiries);
     await assertParkDispatch(
       tx,
@@ -1709,6 +1716,22 @@ async function handleRuntimeStartAttempt(
       (preflight?.unpaused === undefined && (await runtimeEffectExecutionPaused(db, effect)))
     )
       return pausedRuntimeStartResult(effect);
+    if (await removalPending(db, attempt.runtimeId, attempt.agentId)) {
+      const removal = await db.transaction((tx) =>
+        prioritizeAgentDataRemoval(tx, attempt.runtimeId, attempt.agentId),
+      );
+      if (removal && effect.leaseToken) {
+        const deferred = await deferEffectForRuntime(db, {
+          effect,
+          leaseToken: effect.leaseToken,
+          now,
+          refundAttempt: true,
+          parkUnsent: false,
+          waitUntil: removal.retryAt,
+        });
+        return { outcome: deferred.outcome === "applied" ? "wait_deferred" : "lost_lease" };
+      }
+    }
     const resolvePreparationRefusal = async (
       db: AppDb,
     ): Promise<EffectHandlerResult | undefined> => {
@@ -2011,6 +2034,20 @@ async function handleRuntimeStartAttempt(
         }
       }
     } catch (error) {
+      if (error instanceof AgentDataRemovalPendingError) {
+        const removal = await db.transaction((tx) =>
+          prioritizeAgentDataRemoval(tx, attempt.runtimeId, attempt.agentId),
+        );
+        const deferred = await deferEffectForRuntime(db, {
+          effect: settlementEffect,
+          leaseToken,
+          now,
+          refundAttempt: true,
+          parkUnsent: false,
+          waitUntil: removal?.retryAt,
+        });
+        return { outcome: deferred.outcome === "applied" ? "wait_deferred" : "lost_lease" };
+      }
       if (
         error instanceof Error &&
         !(error instanceof RuntimeSpawnPostAckError) &&
@@ -2555,6 +2592,7 @@ export async function dispatchArmedRuntimeSpawn(
     }
     if (routed.outcome === "lost_lease") return "stale";
     if (routed.outcome === "already_settled") return "settled";
+    if (routed.outcome === "wait_deferred") return "retryable";
     if (routed.outcome === "waiting" || routed.outcome === "capacity_waiting") {
       const mutation = await deferEffectForRuntime(db, {
         effect: claimed,

@@ -167,6 +167,12 @@ import {
 } from "@/server/runtime/session-authority";
 import type { Tx } from "@/server/task-state/tx";
 import {
+  AgentDataRemovalPendingError,
+  assertAgentDataRemovalCleared,
+  prioritizeAgentDataRemoval,
+  removalPending,
+} from "./agent-data-removal";
+import {
   and,
   asc,
   eq,
@@ -2063,6 +2069,12 @@ export async function executeSpawnWorker(
   opts: ExecuteSpawnWorkerOptions,
 ): Promise<CommandAckMessage | void> {
   const attempt = opts.spawnAttempt;
+  if (await removalPending(opts.db, opts.coordinatorRuntimeId, opts.workerAgentId)) {
+    const removal = await opts.db.transaction((tx) =>
+      prioritizeAgentDataRemoval(tx, opts.coordinatorRuntimeId, opts.workerAgentId),
+    );
+    if (removal) throw new AgentDataRemovalPendingError(removal.lastError);
+  }
   const checkHost = (host: {
     taskId: string;
     kind: typeof tasks.$inferSelect.kind;
@@ -2611,6 +2623,8 @@ export async function claimForkAgentSpawn(
     .where(eq(taskStateRows.taskId, task.id));
   if (!forkState || forkState.phase === "closed" || forkState.assessMode === "dormant")
     throw new McpToolError("cannot fork on a closed or dormant task");
+  await db.select({ id: agents.id }).from(agents).where(eq(agents.id, fork.id)).for("update");
+  const removal = await prioritizeAgentDataRemoval(db, rt.id, fork.id);
   const now = await taskStateDbNow(db);
   if (!existing) {
     await db.insert(forkSpawnAttempts).values({
@@ -2651,16 +2665,17 @@ export async function claimForkAgentSpawn(
     .where(eq(forkSpawnAttempts.attemptId, attemptId));
   if (!requirement) return "stale";
   const admitted =
-    opts.preadmitted === true ||
-    (await admitRuntimeSlots(db, {
-      runtime: lockedRuntime,
-      candidate: {
-        demandAt: sql`(SELECT demand_at FROM fork_spawn_attempts WHERE attempt_id=${attemptId})`,
-        demandOrderId: sql`(SELECT coalesce(demand_order_id,attempt_id) FROM fork_spawn_attempts WHERE attempt_id=${attemptId})`,
-      },
-      requiredSlots: requirement.slots,
-      now,
-    }));
+    !removal &&
+    (opts.preadmitted === true ||
+      (await admitRuntimeSlots(db, {
+        runtime: lockedRuntime,
+        candidate: {
+          demandAt: sql`(SELECT demand_at FROM fork_spawn_attempts WHERE attempt_id=${attemptId})`,
+          demandOrderId: sql`(SELECT coalesce(demand_order_id,attempt_id) FROM fork_spawn_attempts WHERE attempt_id=${attemptId})`,
+        },
+        requiredSlots: requirement.slots,
+        now,
+      })));
   if (admitted && requirement.slots === 2) {
     if (!opts.reserveSource) throw new McpToolError("fork source wake owner absent");
     await opts.reserveSource(db, attemptId);
@@ -2775,14 +2790,15 @@ export async function dispatchForkAgentSpawn(
     incarnation: claim.spawnIncarnationId,
   };
   const hint = registerForkContextHint(captureOwner);
-  const contextCaptured = waitForForkContext(db, captureOwner, hint.settled, deadline)
-    .then(
-      (): ForkCaptureOutcome => ({ kind: "captured" }),
-      (error: Error): ForkCaptureOutcome => ({ kind: "failed", error }),
-    )
-    .finally(() => {
-      hint.release();
-    });
+  const waitForCapture = () =>
+    waitForForkContext(db, captureOwner, hint.settled, deadline)
+      .then(
+        (): ForkCaptureOutcome => ({ kind: "captured" }),
+        (error: Error): ForkCaptureOutcome => ({ kind: "failed", error }),
+      )
+      .finally(() => {
+        hint.release();
+      });
 
   try {
     const token = await signMcpJwt(
@@ -2921,13 +2937,68 @@ export async function dispatchForkAgentSpawn(
     });
     if (verification === "stale") {
       await rejectForkContext(db, captureOwner, "fork spawn was superseded");
-      await contextCaptured;
+      hint.release();
       return { claim, outcome: Promise.resolve({ kind: "stale" }) };
     }
-    return { claim, outcome: contextCaptured };
+    return { claim, outcome: waitForCapture() };
   } catch (err) {
+    hint.release();
+    if (err instanceof AgentDataRemovalPendingError) {
+      await commitOptionalTaskCardMutation(
+        db,
+        {
+          taskId: task.id,
+          writerKind: "agent",
+          signals: [{ tag: "agentChanged" }],
+        },
+        async (tx) => {
+          const [owner] = await tx
+            .select({ id: agents.id })
+            .from(agents)
+            .where(
+              and(
+                eq(agents.id, fork.id),
+                eq(agents.runtimeId, rt.id),
+                eq(agents.executionGeneration, fork.executionGeneration),
+                eq(agents.turnIncarnationId, claim.spawnIncarnationId),
+                isNull(agents.pid),
+              ),
+            )
+            .for("update");
+          if (!owner) return { changed: false, value: undefined };
+          const removal = await prioritizeAgentDataRemoval(tx, rt.id, fork.id);
+          const [queued] = await tx
+            .update(forkSpawnAttempts)
+            .set({
+              state: claim.reuseCapture ? "reissue_pending" : "waiting_slot",
+              dueAt: removal?.retryAt ?? dbNow(),
+            })
+            .where(
+              and(
+                eq(forkSpawnAttempts.attemptId, attemptId),
+                eq(forkSpawnAttempts.state, "dispatching"),
+                eq(forkSpawnAttempts.incarnation, claim.spawnIncarnationId),
+              ),
+            )
+            .returning({ id: forkSpawnAttempts.attemptId });
+          if (!queued) return { changed: false, value: undefined };
+          await tx
+            .update(agents)
+            .set({
+              state: "unknown",
+              runningSince: null,
+              stoppedAt: dbNow(),
+              processUnconfirmedAt: null,
+              processUnconfirmedIncarnationId: null,
+            })
+            .where(eq(agents.id, owner.id));
+          await declareTaskEntitySources(tx, task.id, ["agents", "fork_spawn_attempts"]);
+          return { changed: true, value: undefined };
+        },
+      );
+      return { claim, outcome: Promise.resolve({ kind: "stale" }) };
+    }
     await rejectForkContext(db, captureOwner, err instanceof Error ? err.message : String(err));
-    await contextCaptured;
     return {
       claim,
       outcome: Promise.resolve({
@@ -2963,6 +3034,7 @@ export async function settleForkAgentSpawn(
     .where(eq(forkSpawnAttempts.attemptId, attemptId))
     .limit(1);
   if (attempt?.state === "superseded") return "spawned";
+  if (attempt?.state === "waiting_slot" || attempt?.state === "reissue_pending") return "stale";
 
   if (outcome.kind === "stale") {
     return db.transaction(async (tx) => {
@@ -4936,6 +5008,11 @@ export async function dispatchSpawnFenced(
     if (!row || row.executionGeneration !== opts.executionGeneration) {
       throw new SessionSupersededError("Agent execution generation moved before spawn dispatch");
     }
+    await assertAgentDataRemovalCleared(
+      tx,
+      runtimeId ?? opts.authority?.runtimeId ?? row.runtimeId,
+      opts.agentId,
+    );
     if (
       opts.expectedSpawnIncarnationId !== undefined &&
       (row.incarnation !== opts.expectedSpawnIncarnationId ||
@@ -5238,6 +5315,10 @@ export async function respawnAgent(
     // currently installed token here; legacy/test rows without a durable
     // activeConnectionId have no session that can meaningfully own the write.
     if (opts?.authority && opts.authority.runtimeId !== rt.id) return "stale";
+    if (await removalPending(db, rt.id, agent.id)) {
+      const removal = await db.transaction((tx) => prioritizeAgentDataRemoval(tx, rt.id, agent.id));
+      if (removal) throw new AgentDataRemovalPendingError(removal.lastError);
+    }
     const spawnAuthority =
       opts?.authority ?? (rt.activeConnectionId ? authorityForRuntime(rt.id) : null);
     if (rt.activeConnectionId && !spawnAuthority) return "stale";

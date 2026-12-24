@@ -24,7 +24,8 @@ import {
   publishInPublicationBatch,
 } from "@/server/replica/publication-batch";
 import { requestHardDeletion } from "@/server/engine/hard-deletion";
-import { executeSpawnWorker } from "@/server/engine/lifecycle";
+import { dispatchSpawnFenced, executeSpawnWorker } from "@/server/engine/lifecycle";
+import { removalPending, requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
 import { tryAutoRespawn } from "@/server/engine/lifecycle";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 /**
@@ -250,6 +251,85 @@ describePostgres("agent spawn claim uniqueness", () => {
       .where(eq(agents.id, task.worker?.id ?? 0));
     return task;
   }
+
+  it.each(["removal", "spawn"] as const)(
+    "serializes a removal request with the exact spawn fence (%s first)",
+    async (firstOwner) => {
+      const task = await fixture({ repository: false });
+      const worker = task.worker;
+      if (!worker) throw new Error("Missing worker");
+      const runtimeId = `spawn-repair-runtime-${String(taskNumber)}`;
+      const incarnation = crypto.randomUUID();
+      await first.db
+        .update(agents)
+        .set({ runtimeId, turnIncarnationId: incarnation })
+        .where(eq(agents.id, worker.id));
+      const firstLocked = barrier();
+      const release = barrier();
+      const sends: string[] = [];
+      const remove = (session: PostgresSession, pause: boolean) =>
+        session.db.transaction(async (tx) => {
+          await tx
+            .select({ id: tasks.id })
+            .from(tasks)
+            .where(eq(tasks.id, task.taskId))
+            .for("update");
+          await tx
+            .select({ id: agents.id })
+            .from(agents)
+            .where(eq(agents.id, worker.id))
+            .for("update");
+          if (pause) {
+            firstLocked.release();
+            await release.wait;
+          }
+          await requestAgentDataRemoval(tx, [{ runtimeId, agentId: worker.id, scope: "checkout" }]);
+        });
+      const spawn = (session: PostgresSession, pause: boolean) =>
+        dispatchSpawnFenced(
+          session.db,
+          {
+            agentId: worker.id,
+            taskId: task.taskId,
+            executionGeneration: worker.executionGeneration,
+            expectedRuntimeId: runtimeId,
+            expectedSpawnIncarnationId: incarnation,
+            authority: sessionAuthority(runtimeId, "spawn-repair-connection", 1),
+            lockOwners: async () => {
+              if (!pause) return;
+              firstLocked.release();
+              await release.wait;
+            },
+          },
+          () => {
+            sends.push("spawn");
+          },
+        );
+      const winning = firstOwner === "removal" ? remove(first, true) : spawn(first, true);
+      void winning.catch(() => firstLocked.release());
+      await firstLocked.wait;
+      const waiting = firstOwner === "removal" ? spawn(second, false) : remove(second, false);
+      const outcome = waiting.then(
+        () => "committed",
+        (error: Error) => error.name,
+      );
+      try {
+        expect(await env.waitUntilBlocked(second, { operation: waiting })).toContain(first.pid);
+        expect(sends).toEqual([]);
+      } finally {
+        release.release();
+        await winning;
+      }
+      expect(await outcome).toBe(
+        firstOwner === "removal" ? "AgentDataRemovalPendingError" : "committed",
+      );
+      expect(sends).toEqual(firstOwner === "removal" ? [] : ["spawn"]);
+      expect(await removalPending(second.db, runtimeId, worker.id)).toMatchObject({
+        scope: "checkout",
+        agentId: worker.id,
+      });
+    },
+  );
 
   it("reads a sibling park consistently when the sibling commits its wake before history replay", async () => {
     const f = await fixture({ repository: false });

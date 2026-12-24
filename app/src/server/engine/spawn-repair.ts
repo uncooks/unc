@@ -160,6 +160,7 @@ import {
 } from "@/server/engine/dormancy-wake";
 import { hasPendingForkTarget, recordDreamWakeNoSend } from "@/server/engine/dream-wake";
 import { settleIdleRestStopFromExit } from "@/server/engine/idle-agent-park";
+import { prioritizeAgentDataRemoval } from "./agent-data-removal";
 import {
   retireDormantTodoReminders,
   unclaimPendingInputsForIncarnation,
@@ -1637,6 +1638,8 @@ export async function ensureQueuedInputOwner(
 
 export type AgentSpawnRecovery =
   | { outcome: "already_settled"; childEffectId?: string }
+  | { outcome: "wait_deferred" }
+  | { outcome: "lost_lease" }
   /** A fenced request completed its effect in the writing transaction. */
   | { outcome: "completed_in_handler"; childEffectId?: string }
   /** A fenced request's in-transaction recheck rejected it; nothing was written. */
@@ -2072,6 +2075,18 @@ async function convertLeasedSpawnRequest(
           .for("update")
           .limit(1);
         if (!currentAgent) return settleWithoutChild("agent is missing");
+        const removal = await prioritizeAgentDataRemoval(tx, runtimeId, currentAgent.id);
+        if (removal) {
+          const deferred = await deferEffectForRuntime(tx, {
+            effect,
+            leaseToken,
+            refundAttempt: true,
+            waitUntil: removal.retryAt,
+          });
+          return {
+            outcome: deferred.outcome === "applied" ? "wait_deferred" : "lost_lease",
+          } as const;
+        }
         if (restartBudget !== "manual_reset") {
           const refusal = automaticRecoveryRefusal(
             currentAgent,

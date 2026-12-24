@@ -598,6 +598,8 @@ export async function deferEffectForRuntime(
     provisionWaitUntil?: Date | null;
     parkUnsent?: boolean;
     refundRestart?: boolean;
+    refundAttempt?: boolean;
+    waitUntil?: Date;
     contention?: { rearm: RearmEffectOptions };
   },
 ): Promise<FailEffectResult> {
@@ -686,6 +688,9 @@ export async function deferEffectForRuntime(
   const [pending] = await rearmEffect(db, effect.id, {
     availableAt:
       input.contention?.rearm.availableAt ??
+      (input.waitUntil
+        ? new Date(Math.max(now.getTime() + 1000, input.waitUntil.getTime()))
+        : undefined) ??
       (input.provisionWaitUntil !== undefined
         ? new Date(
             Math.max(
@@ -708,7 +713,9 @@ export async function deferEffectForRuntime(
       (input.provisionWaitUntil !== undefined && isLegacyFirstStartProvisionWait(owned))
         ? effectRetryReset
         : {}),
-      ...(input.contention ? { attempts: sql`greatest(0, ${taskEffects.attempts} - 1)` } : {}),
+      ...(input.contention || input.refundAttempt
+        ? { attempts: sql`greatest(0, ${taskEffects.attempts} - 1)` }
+        : {}),
       ...(input.capacityWaiting
         ? {
             capacityWaitingSince: sql`coalesce(${taskEffects.capacityWaitingSince}, ${now}::timestamptz)`,
