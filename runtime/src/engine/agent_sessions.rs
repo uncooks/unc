@@ -1,5 +1,7 @@
 //! Runtime-private conversation ownership and durable removal claims.
 
+#[allow(dead_code)]
+pub(crate) mod list;
 pub(super) mod providers;
 
 use providers::{CompleteInventory, Conversation};
