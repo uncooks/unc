@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import {
   machineTransaction,
   restarting,
+  recordContention,
   restartDeferral,
   lockLiveProjects,
   bindClaim,
@@ -799,6 +800,7 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
         authorityRefused ||
         (scheduled && error instanceof Error && isRuntimeAbsentError(error)))
     ) {
+      recordContention(error);
       const restore = async (tx: Tx) => {
         if (!scheduled) await guard(tx);
         const lost = scheduled && (await readerLost(tx, r));

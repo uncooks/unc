@@ -8,15 +8,21 @@ import {
 } from "@/server/git/remote-credentials";
 import { readTaskRepositoryIdentity } from "@/server/git/task-repository";
 import type { AppDb } from "@/server/db/client";
+import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
+import { lockGitCoverageChange } from "@/server/git/coverage-gates";
+import { setGitPatAccess } from "@/server/git/pat-lifecycle";
+import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { ExecutionRepoUnavailableError } from "@/server/engine/agent-execution-repo";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import {
+  accountIntegrations,
   agents,
   events,
   forkSpawnAttempts,
   projectGitRemotes,
+  projects,
   runtimes,
   spawnCredentialWitnesses,
   taskEffects,
@@ -215,7 +221,12 @@ describePostgres("spawn credential reissue CAS", () => {
       }
     },
   );
-  it("holds the verified repository through dispatch and rejects a same-route replacement", async () => {
+  it.each([
+    ["wake", "repository replaced"],
+    ["first start", "repository replaced"],
+    ["first start", "credential disabled"],
+    ["first start", "project grant removed"],
+  ] as const)("holds the credential of a %s through dispatch: %s", async (launch, change) => {
     const s = await scaffoldVerifiedGitTask(seed.db, {
       coordinatorState: "unknown",
       withWorker: false,
@@ -226,6 +237,8 @@ describePostgres("spawn credential reissue CAS", () => {
     const remoteId = task.remoteId;
     const repository = await readTaskRepositoryIdentity(seed.db, task);
     const credential = await prepareExecutionFetchCredential(seed.db, repository);
+    const { integrationId } = credential.anchor;
+    if (!integrationId) throw new Error("Missing credential integration");
     const expiry = spawnRepoExpiry({
       repoUrl: repository.repoUrl,
       verifiedOwner: repository.verifiedOwner,
@@ -236,8 +249,53 @@ describePostgres("spawn credential reissue CAS", () => {
       remoteCredential: credential.witness,
     });
     const verify = async (tx: Parameters<Parameters<AppDb["transaction"]>[0]>[0]) => {
-      await lockExecutionCredentialCoverage(tx, s.accountId, [credential], () => Promise.resolve());
+      await lockExecutionCredentialCoverage(
+        tx,
+        s.accountId,
+        [credential],
+        () => Promise.resolve(),
+        // Only a first start narrows its locks to the credential's project.
+        launch === "first start" ? [task.projectId] : undefined,
+        { batchSpawnCredentialLocks: true },
+      );
       await assertSpawnRepositoryCredentials(tx, task, agent.executionRepo, [expiry]);
+    };
+    const [saved] = await seed.db
+      .select()
+      .from(accountIntegrations)
+      .where(eq(accountIntegrations.id, integrationId));
+    if (!saved) throw new Error("Missing credential row");
+    const apply = async (db: AppDb) => {
+      if (change === "project grant removed")
+        return void (await setGitPatAccess(db, {
+          accountId: s.accountId,
+          actorUserId: s.userId,
+          integrationId,
+          lifecycleRevision: saved.lifecycleRevision,
+          accessRevision: saved.accessRevision,
+          access: { mode: "selected_projects", projectIds: [] },
+        }));
+      await db.transaction(async (tx) => {
+        if (change === "credential disabled") {
+          await lockAccountDeletionAuthority(tx, s.accountId);
+          await lockGitCoverageChange(tx, s.accountId);
+          await tx
+            .update(accountIntegrations)
+            .set({ disabledAt: new Date(), disabledReason: "revoked" })
+            .where(eq(accountIntegrations.id, integrationId));
+          return;
+        }
+        // Every production writer of a repository pin owns its project first.
+        await tx
+          .select({ id: projects.id })
+          .from(projects)
+          .where(eq(projects.id, task.projectId))
+          .for("no key update");
+        await tx
+          .update(projectGitRemotes)
+          .set({ forgeRepoId: "456" })
+          .where(eq(projectGitRemotes.id, remoteId));
+      });
     };
     const entered = barrier(),
       hold = barrier();
@@ -247,24 +305,17 @@ describePostgres("spawn credential reissue CAS", () => {
       await hold.wait;
     });
     await Promise.race([entered.wait, dispatch]);
-    const replacement = second.db
-      .update(projectGitRemotes)
-      .set({ forgeRepoId: "456" })
-      .where(eq(projectGitRemotes.id, remoteId));
-    const waiting = Promise.resolve(replacement);
+    const waiting = apply(second.db);
     try {
-      expect(await env.waitUntilBlocked(second)).toContain(first.pid);
-      const committed = await env.readCommitted<{ forge_repo_id: string }>(
-        "SELECT forge_repo_id FROM project_git_remotes WHERE id=$1",
-        [remoteId],
-      );
-      expect(committed[0]?.forge_repo_id).toBe("123");
+      expect(await env.waitUntilBlocked(second, { operation: waiting })).toContain(first.pid);
     } finally {
       hold.release();
     }
     await dispatch;
     await waiting;
-    await expect(seed.db.transaction(verify)).rejects.toThrow(ExecutionRepoUnavailableError);
+    await expect(seed.db.transaction(verify)).rejects.toThrow(
+      change === "repository replaced" ? ExecutionRepoUnavailableError : CoverageChangedError,
+    );
   });
 
   it.each(["same owner", "replaced owner"] as const)(

@@ -65,21 +65,3 @@ export async function waitForAcceptedResult(
   expect(result?.attempts.at(-1)?.state).toBe("accepted");
   return result;
 }
-
-export async function holdPeriodicMergeRequestPoll(
-  client: BehavioralRuntime["seeded"]["client"],
-  request: { projectId: string; taskId: string; sha: string; requestId: string },
-) {
-  const held: { id: string | null } = { id: null };
-  await expect
-    .poll(
-      async () => {
-        held.id = await client.e2e.gatePinnedRequest.mutate(request);
-        return held.id;
-      },
-      { timeout: 120_000, message: "Hold the periodic merge request poll" },
-    )
-    .not.toBeNull();
-  if (!held.id) throw new Error("Periodic merge request poll is missing");
-  return held.id;
-}

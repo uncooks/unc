@@ -13,7 +13,6 @@ import { observeBehavioralNotifications } from "./helpers/behavioral-observer";
 import { idleReplies, PLAN_APPROVED } from "./helpers/behavioral-programs";
 import {
   assertScriptedTurns,
-  holdPeriodicMergeRequestPoll,
   observeAgentCommit,
   waitForAcceptedResult,
 } from "./helpers/behavioral-result-evidence";
@@ -115,9 +114,8 @@ test("PUB-05", async ({ page }, testInfo) => {
         await expect(page.getByTestId("sidebar-result-findings")).not.toHaveAccessibleName(
           /^Accepted/,
         );
-        // Keep the periodic poll held so Archive is the first observer of the merge.
-        await holdPeriodicMergeRequestPoll(fixture.seeded.client, {
-          ...state.owner,
+        // Archive must be the first to see the merge, so the periodic poll stays parked.
+        await state.holdRequestPoll({
           sha: observed.sha,
           requestId: String(provider.mergeRequest(1).id),
         });

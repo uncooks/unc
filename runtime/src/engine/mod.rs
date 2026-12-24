@@ -14761,9 +14761,12 @@ async fn perform_spawn_inner(
                             debug_assert!(!adopt_remote_head);
                             // A spawn owns its own workspace claim, never a sibling's.
                             // Displacing another checkout would lose its saved cwd and files.
-                            // Git refuses that itself, but only after the prior checkout is gone.
+                            // Refuse before the prior checkout is gone.
+                            let preserve_branch = is_resume || preserve_existing_branch || local_start_point;
                             if !healthy && prior_workspace.is_some() {
-                                worktree::require_branch_available(&bare_path, &wt_path, &branch)?;
+                                worktree::require_branch_start(
+                                    &bare_path, &wt_path, &branch, preserve_branch,
+                                )?;
                             }
                             // Preservation verifies the destination before any cleanup and
                             // retains the configured parent for branch-status monitoring.
@@ -14808,7 +14811,6 @@ async fn perform_spawn_inner(
                             };
                             // Session resumes and explicit preservation reuse healthy
                             // worktrees, including their uncommitted and untracked files.
-                            let preserve_branch = is_resume || preserve_existing_branch;
                             let reuse = healthy;
                             created_git_worktree = !reuse;
                             if !reuse {
@@ -14822,11 +14824,11 @@ async fn perform_spawn_inner(
                                         &add_pin, &cleanup_roots, &checkout_relative, resolved.marker().bare_identity,
                                         #[cfg(test)] &add_gate,
                                         || worktree::preflight_cross_mount(
-                                            &bare_path, &wt_path, &start_point, Some((&branch, preserve_branch || local_start_point)),
+                                            &bare_path, &wt_path, &start_point, Some((&branch, preserve_branch)),
                                         ),
                                         |dest, selected| worktree::add_branch_at_destination(
                                             &bare_path, &wt_path, &branch, &start_point,
-                                            preserve_branch || local_start_point, true, Some((dest, selected)),
+                                            preserve_branch, Some((dest, selected)),
                                         ),
                                     )?;
                                     pin_fresh_add = launch_only.is_none();

@@ -82,8 +82,10 @@ export async function lockGitCoverageRead(
   tx: Tx,
   accountId: string,
   projectIds?: readonly string[],
+  options?: { account: true },
 ) {
-  const keys = projectIds ? projectIds.map((id) => key(accountId, id)) : [key(accountId)];
+  const keys = (projectIds ?? []).map((id) => key(accountId, id));
+  if (!projectIds || options?.account) keys.unshift(key(accountId));
   const result = await tx.execute<{
     ok: boolean;
   }>(sql`SELECT bool_and(pg_try_advisory_xact_lock_shared(hashtextextended(k,0))) ok

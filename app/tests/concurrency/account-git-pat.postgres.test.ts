@@ -49,6 +49,7 @@ import {
 } from "@/server/engine/results/pr-cleanup";
 import { externalFailureCauses, resultAttempts, taskResults } from "@/server/db/schema";
 import { classifySelfActivity } from "@/server/integrations/routing/self-activity";
+import { flushBackgroundWork } from "@/server/engine/background";
 import { continuePinnedPublication } from "@/server/engine/push";
 import { insertPendingEffect, loadBaselineLifecycleEvent } from "../helpers/postgres-task-state";
 import { withProviderEffectDispatch } from "@/server/task-state/effects/provider-dispatch";
@@ -81,6 +82,7 @@ import {
   SCOPED_GITLAB_CI,
   PINNED_GITLAB_CI,
   PINNED_START_BRANCH_CHECK_CAPABILITY,
+  REPOSITORY_BOUND_PROVISION_CAPABILITIES,
 } from "@/server/runtime/protocol";
 import {
   forgeCiHeadStates as heads,
@@ -122,7 +124,7 @@ import { executeDispatchPolicy, validateDispatchPolicy } from "@/server/runtime/
 import { registerStubRuntimeSocket, runtimeHasCapability } from "@/server/runtime/connection";
 import { seedGitlabBot } from "../helpers/fake-gitlab-bot";
 import { and, eq, sql } from "drizzle-orm";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { gitTokenBinding, sshKeyBinding } from "@/lib/sealed-secret";
 import { setTestDb, type AppDb } from "@/server/db/client";
 import { gitPatConfigSchema, gitPatCoverageSchema } from "@/server/db/json-types";
@@ -192,7 +194,8 @@ import {
 } from "@/server/runtime/protocol";
 import { handleRuntimeSignal } from "@/server/runtime/signals";
 import { lockExternalCauseMutation } from "@/server/external-failure/mutation-fence";
-import { useFakeContentionClock } from "../helpers/contention-clock";
+import { actionCredentials, taskActionsContext } from "../helpers/action-envelope";
+import { withSpentContentionBudget, useFakeContentionClock } from "../helpers/contention-clock";
 import { awaitGateBeforeSettle, makeGate } from "../helpers/db-gate";
 import {
   assertSessionConnectionFree,
@@ -4513,7 +4516,7 @@ describePostgres("account Git PAT authority races", () => {
         retry.arrive();
         return retry.released;
       });
-      const pending = executeMachine(job, item);
+      const pending = withSpentContentionBudget(() => executeMachine(job, item));
       let before: Awaited<ReturnType<typeof f.read>>;
       try {
         await awaitGateBeforeSettle(retry, pending, "unfinished CI release");
@@ -4570,6 +4573,37 @@ describePostgres("account Git PAT authority races", () => {
     },
   );
 
+  it.each(["ci", "delivery"] as const)(
+    "bounded Forge finishes %s in the same run once a colliding lane frees the task",
+    async (lane) => {
+      const f = await pinnedFixture();
+      const id = lane === "ci" ? f.id : await armFixtureRequest(f);
+      await writer.query("update forge_ci_head_states set due_at=to_timestamp(1) where id=$1", [
+        f.id,
+      ]);
+      const job = createForgeMachineJobs(reader.db, machine()).jobs.find(
+        (j) => j.name === "forge-pinned-" + lane,
+      );
+      if (!job) throw Error(lane);
+      const [item] = await job.claim(reader.db, { limit: 1 });
+      expect(item).toMatchObject({ id });
+      if (!item) throw Error("missing item");
+      using pause = vi.spyOn(contentionRetryClock, "sleep").mockImplementation(async () => {
+        await holder.query("rollback");
+      });
+      await holder.query("begin");
+      try {
+        await holder.query("select id from tasks where id=$1 for update", [f.taskId]);
+        expect(await executeMachine(job, item)).toEqual({ next: null });
+      } finally {
+        await holder.query("rollback");
+      }
+      expect(pause).toHaveBeenCalled();
+      expect(f.sends).toEqual([lane === "ci" ? "readCommitChecks" : "getPullRequest"]);
+      expect(await job.claim(reader.db, { limit: 1 })).toEqual([]);
+    },
+  );
+
   it("bounded Forge reoffers a deferred CI read after claim outside both busy windows", async () => {
     const f = await pinnedFixture();
     await writer.query("update forge_ci_head_states set due_at=to_timestamp(5)");
@@ -4600,7 +4634,9 @@ describePostgres("account Git PAT authority races", () => {
         await holder.query("rollback");
       }
     });
-    expect(await executeMachine(job, item)).toEqual({ next: null });
+    expect(await withSpentContentionBudget(() => executeMachine(job, item))).toEqual({
+      next: null,
+    });
     expect(f.sends).toEqual([]);
     expect(await f.read()).toMatchObject({
       claimToken: null,
@@ -4893,7 +4929,7 @@ describePostgres("account Git PAT authority races", () => {
       const [start] = await writer.query<{ at: string }>("select clock_timestamp()::text as at");
       if (!start) throw Error("missing poll start");
       await holder.query("begin");
-      const pending = machineTick("delivery");
+      const pending = withSpentContentionBudget(() => machineTick("delivery"));
       try {
         await awaitGateBeforeSettle(retry, pending, "receipt disposition");
         expect(pause).toHaveBeenCalledOnce();
@@ -13831,6 +13867,53 @@ describePostgres("account Git PAT authority races", () => {
     return sent;
   }
 
+  it.each([
+    ["direct", "repository row held by a webhook"],
+    ["relay", "repository row held by a webhook"],
+    ["direct", "detach"],
+    ["relay", "detach"],
+    ["direct", "repository change"],
+    ["relay", "repository change"],
+  ] as const)("rechecks an ordinary repository read at %s send: %s", async (channel, change) => {
+    const ref = await attachRemote();
+    await create();
+    const { runtimeId } = await createTestRuntime(writer.db, { accountId });
+    await connectTestRuntime(writer.db, runtimeId, {
+      session: registerStubRuntimeSocket(runtimeId, ["repository-bound-branches-v1"]),
+    });
+    expectedBranch = { repoUrl: REPO, branch: "main" };
+    const provider = await createRemoteProvider(reader.db, ref);
+    const held = change === "repository row held by a webhook";
+    const before = vi.fn(async () => {
+      await holder.query("begin");
+      await holder.query("select id from projects where id=$1 for share", [PROJECT]);
+      if (held) {
+        // Stronger than every lock a delivery or a hook upgrade takes.
+        await holder.query("select id from project_git_remotes where id=$1 for update", [
+          ref.remoteId,
+        ]);
+        return;
+      }
+      await holder.query(
+        change === "detach"
+          ? "update project_git_remotes set state='retired', is_default=false where id=$1"
+          : "update project_git_remotes set forge_repo_id='43' where id=$1",
+        [ref.remoteId],
+      );
+      await holder.query("commit");
+    });
+    const sent = interceptRemoteSend(channel, before);
+    try {
+      const read = provider.checkBranch("main");
+      if (held) await expect(read).resolves.toEqual({ exists: true });
+      else await expect(read).rejects.toMatchObject({ name: "CoverageChangedError" });
+    } finally {
+      await holder.query("rollback");
+    }
+    expect(before).toHaveBeenCalledOnce();
+    expect(sent).toHaveBeenCalledTimes(held ? 1 : 0);
+  });
+
   it("checks historical reader at relay send and rejects a revoked viewer", async () => {
     const { open, ref } = await historicalBranch();
     await create();
@@ -14418,6 +14501,212 @@ describePostgres("account Git PAT authority races", () => {
 });
 
 describePostgres("pinned Start signing settlement", () => {
+  /** One task that `task.startTask` can start on the `starter` session. */
+  async function startFixture(source: "pat" | "app") {
+    const env = await createPostgresTestEnv({ label: "start_lock_waits", schema: { kind: "app" } });
+    const holder = await env.session("start-holder");
+    const starter = await env.session("starter");
+    const s = await scaffoldTask(holder.db, {
+      taskStatus: "created",
+      coordinatorState: "unknown",
+      withWorker: false,
+    });
+    await holder.db
+      .update(agents)
+      .set({ lastLifecycleEventId: null })
+      .where(eq(agents.id, s.coordinator.id));
+    await holder.db.delete(events).where(eq(events.lifecycleAgentId, s.coordinator.id));
+    await holder.db.delete(agents).where(eq(agents.id, s.coordinator.id));
+    const remote = must(await defaultProjectRemote(holder.db, s), "fixture remote");
+    if (source === "app") {
+      await holder.db
+        .delete(accountIntegrations)
+        .where(eq(accountIntegrations.accountId, s.accountId));
+      await seedGithubAppInstallationFixture(holder.db, s.userId, {
+        accountId: s.accountId,
+        installationId: 870,
+        targetLogin: "fixture",
+        targetType: "User",
+        repositorySelection: "selected",
+        repositories: [
+          {
+            fullName: new URL(remote.repoUrl).pathname.slice(1),
+            repoId: must(remote.forgeRepoId, "fixture repository identity"),
+          },
+        ],
+        state: "active",
+        pushReady: true,
+      });
+    }
+    const { runtimeId } = await createTestRuntime(holder.db, {
+      accountId: s.accountId,
+      availableAdapters: [{ id: "claude", name: "Claude", models: [{ efforts: [], id: "opus" }] }],
+    });
+    const capabilities = [
+      ...REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+      PINNED_START_BRANCH_CHECK_CAPABILITY,
+    ];
+    await holder.db.update(runtimes).set({ capabilities }).where(eq(runtimes.id, runtimeId));
+    await connectTestRuntime(holder.db, runtimeId, {
+      session: registerStubRuntimeSocket(runtimeId, capabilities),
+    });
+    const [task] = await holder.db.select().from(tasks).where(eq(tasks.id, s.taskId));
+    const branch = must(task?.baseBranch ?? remote.defaultBranch, "base branch");
+    // An earlier check left this branch's row, so the start updates it.
+    await holder.db.insert(projectBranchRules).values({
+      remoteId: remote.id,
+      projectId: s.projectId,
+      repoUrl: remote.repoUrl,
+      gitProvider: remote.gitProvider,
+      branch,
+      checkedAt: new Date(0),
+    });
+    const command = {
+      projectId: s.projectId,
+      taskId: s.taskId,
+      adapterType: "claude" as const,
+      model: "opus",
+      runtimeId,
+      expectedCardChangeSeq: must(task?.cardChangeSeq, "saved card"),
+      ...(await actionCredentials(holder.db, s.taskId, "start_task")),
+    };
+    const caller = taskRouter.createCaller(taskActionsContext(starter.db, s.userId, s.accountId));
+    const sent: string[] = [];
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      const ack = await acceptRuntimeCommand(...args);
+      const [, body] = args;
+      sent.push(body.type === "ProviderOp" ? body.op.type : body.type);
+      return body.type === "ProviderOp" && body.op.type === "checkStartBranch"
+        ? {
+            ...ack,
+            result: {
+              ok: true,
+              value: {
+                signing: { ok: true, value: { requiresSignedCommits: false } },
+                existence: { ok: true, value: { exists: true } },
+              },
+            },
+          }
+        : ack;
+    });
+    return {
+      env,
+      holder,
+      starter,
+      sent,
+      start: () => caller.startTask(command),
+      agents: () => holder.db.$count(agents, eq(agents.taskId, s.taskId)),
+      effects: async () => {
+        const rows = await holder.db
+          .select()
+          .from(taskEffects)
+          .where(eq(taskEffects.taskId, s.taskId));
+        return rows.map((e) => e.effectKind);
+      },
+      hold: async (row: "branch rule" | "account") => {
+        await holder.query("begin");
+        if (row === "account")
+          await holder.query("select id from accounts where id=$1 for update", [s.accountId]);
+        else
+          await holder.query(
+            "select remote_id from project_branch_rules where remote_id=$1 for update",
+            [remote.id],
+          );
+      },
+    };
+  }
+
+  describe("start with a busy row", () => {
+    let f: Awaited<ReturnType<typeof startFixture>>;
+    let clock: ReturnType<typeof useFakeContentionClock>;
+    beforeEach(() => {
+      vi.stubEnv("E2E_DB", "postgres");
+      clock = useFakeContentionClock();
+    });
+    afterEach(async () => {
+      await flushBackgroundWork();
+      clock.restore();
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+      await f.env.destroy();
+    });
+
+    it.each(["branch rule", "account"] as const)(
+      "gives up a wait for the %s row and starts once it is released",
+      async (row) => {
+        f = await startFixture("pat");
+        await f.hold(row);
+        clock.sleep.mockImplementationOnce(async () => {
+          await f.holder.query("rollback");
+        });
+        // Only the start's own lock timeout can end the first wait.
+        await f.start();
+        expect(clock.sleep).toHaveBeenCalledOnce();
+        expect(await f.effects()).toEqual(["runtime_spawn"]);
+      },
+    );
+
+    it.each(["branch rule", "account"] as const)(
+      "asks the user to try again while the %s row stays held",
+      async (row) => {
+        f = await startFixture("pat");
+        await f.starter.query("set lock_timeout='50ms'");
+        await f.hold(row);
+        try {
+          await expect(f.start()).rejects.toMatchObject({
+            code: "CONFLICT",
+            message: "busy, try again",
+          });
+        } finally {
+          await f.holder.query("rollback");
+        }
+        expect(await f.effects()).toEqual([]);
+        expect(await f.agents()).toBe(0);
+        expect(f.sent).not.toContain("SpawnAgent");
+        // The same browser command is still open.
+        await f.start();
+        expect(await f.effects()).toEqual(["runtime_spawn"]);
+      },
+    );
+
+    it("checks the branch again when only the App's second token meets a busy lock", async () => {
+      f = await startFixture("app");
+      let lookups = 0;
+      const mint = vi
+        .spyOn(getForgeTokenMinter(), "mintInstallationToken")
+        .mockImplementation(async (_, options) => {
+          // The signing token comes from the cache. The lookup token must be issued.
+          if (options?.permissions?.contents && ++lookups === 1) {
+            await f.holder.query("begin");
+            await f.holder.query("select id from account_integrations for update");
+            try {
+              await must(
+                options.mintOnMiss,
+                "issue fence",
+              )(() => {
+                throw new Error("The fence passed a busy lock");
+              });
+            } finally {
+              await f.holder.query("rollback");
+            }
+          }
+          return {
+            token: "installation-test",
+            expiresAt: new Date(Date.now() + 3_600_000),
+            permissions: options?.permissions ?? {},
+            repositorySelection: "selected",
+            repositoryIds: options?.repositoryIds ? [...options.repositoryIds] : null,
+          };
+        });
+      await f.start();
+      expect(clock.sleep).toHaveBeenCalledOnce();
+      expect(lookups).toBeGreaterThan(1);
+      expect(mint.mock.calls.length).toBeGreaterThan(lookups);
+      expect(f.sent.filter((type) => type === "checkStartBranch")).toHaveLength(1);
+      expect(await f.effects()).toEqual(["runtime_spawn"]);
+    });
+  });
+
   it.each([
     ["direct", "unrelated"],
     ["relay", "unrelated"],
@@ -14533,7 +14822,7 @@ describePostgres("pinned Start signing settlement", () => {
       );
       if (mode === "unrelated")
         expect(sqlCounts(trace.queries, trace.checkouts)).toMatchObject({
-          statements: 29,
+          statements: 31,
           transactions: 2,
           commits: 2,
           rollbacks: 0,

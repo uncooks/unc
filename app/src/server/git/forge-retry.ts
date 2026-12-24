@@ -1,4 +1,10 @@
-import { restartDeferral, restarting, settleResponse } from "@/server/git/forge-recovery";
+import {
+  recordContention,
+  restartDeferral,
+  restarting,
+  settleResponse,
+  throwIfForgeBatchAborted,
+} from "@/server/git/forge-recovery";
 import {
   forgeFailureDetail,
   providerErrorCause,
@@ -523,8 +529,10 @@ export async function runForgeDueUnit(
           };
         return successes.length ? { ...outcome, externalSuccesses: successes } : outcome;
       } catch (caught) {
+        throwIfForgeBatchAborted();
         const error = caught instanceof Error ? caught : new Error("Forge work failed");
         if (restartDeferral(error)) {
+          recordContention(error);
           const outcome: DueWorkOutcome = {
             next: null,
             preserveRetry: true,

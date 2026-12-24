@@ -137,7 +137,7 @@ export async function ensureSelectedBaseBranchAvailable(
   // One existence read. An existing branch only needs its signing check; a
   // missing one needs this caller's own fresh, committed clear before creation.
   if ((await target.provider.checkBranch(recipe.branch)).exists) {
-    await assertSelectedRemoteBranchRules(db, target, recipe.branch);
+    await assertSelectedRemoteBranchRules(db, target, recipe.branch, { firstStart: true });
     return;
   }
   await settleSelectedMissingBranchPolicy(db, target, recipe.branch);

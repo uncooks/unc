@@ -734,19 +734,25 @@ export async function renewExecutionFetchCredential(
   return retainExecutionFetchCredential(target, anchor, credential, transportUrl);
 }
 
-/** @public Start before any account SHARE or runtime row lock. Acquire the session gate before keys. */
+/**
+ * @public Start before any account SHARE or runtime row lock. Acquire the session gate before keys.
+ * With `projectIds`, hold shared coverage of only those projects instead of the whole account.
+ */
 export async function lockExecutionCredentialCoverage(
   tx: Tx,
   accountId: string,
   credentials: readonly { anchor: { accountId: string } }[],
   assertSessionGate: () => Promise<void>,
-  routedProjects?: readonly string[],
+  projectIds?: readonly string[],
   options?: { batchSpawnCredentialLocks?: true },
 ) {
   if (credentials.some(({ anchor }) => anchor.accountId !== accountId))
     throw new CoverageChangedError();
-  if (routedProjects)
-    return lockProjectCoverage(tx, accountId, routedProjects, { sessionGate: assertSessionGate });
+  if (projectIds)
+    return lockProjectCoverage(tx, accountId, projectIds, {
+      ...options,
+      sessionGate: assertSessionGate,
+    });
   if (credentials.length)
     return lockRemoteCoverage(tx, accountId, { ...options, sessionGate: assertSessionGate });
   await assertSessionGate();

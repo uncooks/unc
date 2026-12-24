@@ -9,7 +9,18 @@ import { hasFirstStartRecoverySuccessor } from "@/server/task-state/effects/firs
 import { firstStartProvisionEffectIdSchema } from "@/lib/task-state/first-start-provision";
 import { TRPCError } from "@trpc/server";
 import { runtimeTaskEligibleSql } from "@/server/runtime/ownership";
-import { withDbRetry, LOCK_TIMEOUT_CONTENTION_RETRY } from "@/server/db/retry";
+import { dbErrorLogText } from "@/server/db/error";
+import { LockContentionBusyError } from "@/server/db/lock-contention-busy";
+import {
+  retryWhileBusy,
+  withDbRetry,
+  LOCK_TIMEOUT_CONTENTION_RETRY,
+  SHARED_CONTENTION_RETRY,
+} from "@/server/db/retry";
+import { limitLockWaits, withLimitedLockWaits } from "@/server/runtime/authority-gate";
+import { withSchedulerAdmission } from "@/server/scheduler/admission-context";
+import type { TerminalPrecondition } from "@/server/task-state/terminal-writers";
+import { isLockContention } from "@/server/task-state/effects/lock-contention";
 import { promptSnapshotFingerprint } from "@/lib/agent-rules";
 import type { JsonValue } from "@/lib/json-value";
 import { hasManagerAuthority } from "@/lib/manager-authority";
@@ -695,6 +706,25 @@ function firstStartDedupeKey(commandId: string): string {
   return `task-first-start:${commandId}`;
 }
 
+/** A user waits longer for a busy lock; a scheduled start keeps its queued request instead. */
+function startContention(ingress: "browser" | "scheduler") {
+  return ingress === "browser" ? LOCK_TIMEOUT_CONTENTION_RETRY : SHARED_CONTENTION_RETRY;
+}
+
+/** Repeat one DB-only step after rollback. Inside a caller's transaction the caller owns the retry. */
+function retryStartContention<T>(
+  db: AppDb,
+  ingress: "browser" | "scheduler",
+  run: () => Promise<T>,
+): Promise<T> {
+  return "$client" in db
+    ? withDbRetry(run, {
+        extraRetryableCodes: new Set(["55P03"]),
+        ...startContention(ingress),
+      })
+    : run();
+}
+
 async function replayFirstStart(
   db: AppDb,
   input: {
@@ -723,8 +753,8 @@ async function replayFirstStart(
   prepared?: Awaited<ReturnType<typeof prepareForgeStart>>,
 ): Promise<CommittedFirstStart | null> {
   if (!input.candidateExists) return null;
-  input.signal?.throwIfAborted();
-  return db.transaction(async (tx) => {
+  const replay = async (tx: Tx): Promise<CommittedFirstStart | null> => {
+    await limitLockWaits(tx);
     const verify = prepared && (await lockForgeStart(tx, input.task.id, prepared.key, prepared));
     const [recorded] = await tx
       .select()
@@ -867,6 +897,10 @@ async function replayFirstStart(
         replayed: true,
       },
     };
+  };
+  return retryStartContention(db, input.ingress, () => {
+    input.signal?.throwIfAborted();
+    return db.transaction(replay);
   });
 }
 
@@ -882,50 +916,53 @@ async function readCommittedFirstStart(db: AppDb, input: Parameters<typeof repla
     const assignment = owner.integrationProvenance?.forgeAssignment;
     if (!key || !assignment) throw missing;
     try {
-      const prepared = await prepareForgeStart(db, owner, input.signal);
+      const prepared = await prepareForgeStart(db, owner, {
+        contention: startContention(input.ingress),
+        signal: input.signal,
+      });
       return await replayFirstStart(db, input, prepared);
     } catch (error) {
       if (!(error instanceof ForgeStartDenied || error instanceof MissingForgeAssignment))
         throw error;
-      await failForgeAssignment(
-        db,
-        owner.id,
-        assignment.pendingId,
-        async (tx, { task, state }) => {
-          if (
-            task.initialAssignmentHandedOffAt ||
-            state.phase === "closed" ||
-            !isDeepStrictEqual(task.integrationProvenance?.forgeStart, key) ||
-            !isDeepStrictEqual(task.integrationProvenance?.forgeAssignment, assignment)
+      const stillMissing: TerminalPrecondition = async (tx, { task, state }) => {
+        if (
+          task.initialAssignmentHandedOffAt ||
+          state.phase === "closed" ||
+          !isDeepStrictEqual(task.integrationProvenance?.forgeStart, key) ||
+          !isDeepStrictEqual(task.integrationProvenance?.forgeAssignment, assignment)
+        )
+          return false;
+        const [agent] = await tx.select().from(agents).where(eq(agents.id, assignment.agentId));
+        if (
+          agent?.taskId !== task.id ||
+          agent.turnIncarnationId !== missing.incarnation ||
+          agent.executionGeneration !== assignment.executionGeneration
+        )
+          return false;
+        const [pending] = await tx
+          .select({ id: pendingAgentInputs.id })
+          .from(pendingAgentInputs)
+          .where(
+            sql`${pendingAgentInputs.id}=${assignment.pendingId} or ${pendingAgentInputs.notificationId}=${assignment.notificationId}`,
           )
-            return false;
-          const [agent] = await tx.select().from(agents).where(eq(agents.id, assignment.agentId));
-          if (
-            agent?.taskId !== task.id ||
-            agent.turnIncarnationId !== missing.incarnation ||
-            agent.executionGeneration !== assignment.executionGeneration
-          )
-            return false;
-          const [pending] = await tx
-            .select({ id: pendingAgentInputs.id })
-            .from(pendingAgentInputs)
-            .where(
-              sql`${pendingAgentInputs.id}=${assignment.pendingId} or ${pendingAgentInputs.notificationId}=${assignment.notificationId}`,
-            )
-            .limit(1);
-          if (pending) return false;
-          await tx
-            .update(tasks)
-            .set({
-              integrationProvenance: {
-                ...task.integrationProvenance,
-                forgeAssignment: { ...assignment, refused: true },
-              },
-            })
-            .where(eq(tasks.id, task.id));
-          return true;
-        },
-        input.signal,
+          .limit(1);
+        if (pending) return false;
+        await tx
+          .update(tasks)
+          .set({
+            integrationProvenance: {
+              ...task.integrationProvenance,
+              forgeAssignment: { ...assignment, refused: true },
+            },
+          })
+          .where(eq(tasks.id, task.id));
+        return true;
+      };
+      await retryStartContention(db, input.ingress, () =>
+        failForgeAssignment(db, owner.id, assignment.pendingId, stillMissing, {
+          limitLockWaits: true,
+          signal: input.signal,
+        }),
       );
       throw new ForgeStartDenied();
     }
@@ -1012,10 +1049,13 @@ async function runFirstStartPostlude(
 export function executeCanonicalFirstStart(
   ...args: Parameters<typeof executeCanonicalFirstStartInOutboxBoundary>
 ): ReturnType<typeof executeCanonicalFirstStartInOutboxBoundary> {
+  const [db, { task, ingress, signal }] = args;
   return withOutboxRetryBoundary(() => executeCanonicalFirstStartInOutboxBoundary(...args)).catch(
     async (error: Error) => {
+      // Aborts stop the scheduled attempt, even if an earlier rollback carried outbox writes.
+      signal?.throwIfAborted();
       if (error instanceof ForgeStartDenied)
-        await retireForgeStart(args[0], args[1].task, args[1].signal);
+        await retryStartContention(db, ingress, () => retireForgeStart(db, task, signal));
       throw error;
     },
   );
@@ -1452,6 +1492,9 @@ async function executeCanonicalFirstStartInOutboxBoundary(
   db: AppDb,
   input: CanonicalFirstStartInput,
 ): Promise<{ agentId: number; spawned: true; replayed: boolean }> {
+  // For the shared code that opens its own transactions: the provider and the legacy backfill.
+  const bounded = withLimitedLockWaits(db, input.signal);
+  const startDb = input.signal ? withSchedulerAdmission(db, { signal: input.signal }) : db;
   // The legacy backfill is a writer, not an advisory read.
   const prepare = async (reader: AppDb, allowLegacyBackfill = false) => {
     input.signal?.throwIfAborted();
@@ -1481,18 +1524,22 @@ async function executeCanonicalFirstStartInOutboxBoundary(
         return {
           prepared,
           boundProvision,
-          branchCheck: { ...taskRepository, prepareProvider: () => selected.provider(db) },
+          branchCheck: { ...taskRepository, prepareProvider: () => selected.provider(bounded) },
         };
       }
       await assertPinnedRepositoryReady(reader, taskRepository);
     }
     return { prepared, boundProvision, branchCheck: null };
   };
-  const { prepared, boundProvision, branchCheck } = await withReadConnection(db, (reader) =>
-    prepare(reader),
+  const { prepared, boundProvision, branchCheck } = await withReadConnection(startDb, (reader) =>
+    prepare(
+      input.signal && reader !== startDb
+        ? withSchedulerAdmission(reader, { signal: input.signal })
+        : reader,
+    ),
   ).catch((error: Error) => {
     if (!(error instanceof FirstStartLegacySnapshotRequired)) throw error;
-    return prepare(db, true);
+    return retryStartContention(db, input.ingress, () => prepare(bounded, true));
   });
   const {
     action,
@@ -1516,15 +1563,28 @@ async function executeCanonicalFirstStartInOutboxBoundary(
   if (branchCheck) {
     input.signal?.throwIfAborted();
     try {
-      const checked = await checkPinnedFirstStartBranch(db, branchCheck, input.runtimeId);
+      // The check only reads from the provider, so all of it can run again.
+      const checked = await retryWhileBusy(
+        () => {
+          input.signal?.throwIfAborted();
+          return checkPinnedFirstStartBranch(startDb, branchCheck, input.runtimeId);
+        },
+        {
+          ...startContention(input.ingress),
+          isBusy: (error) => error instanceof Error && isLockContention(error),
+        },
+      );
       if (!checked.exists) throw new Error(`Branch "${branchCheck.baseBranch}" does not exist`);
     } catch (error) {
       input.signal?.throwIfAborted();
-      throw new TRPCError({
-        code: "PRECONDITION_FAILED",
-        message: error instanceof Error ? error.message : "Repository branch could not be checked",
-        cause: error,
-      });
+      if (error instanceof Error && isLockContention(error))
+        throw new LockContentionBusyError({ cause: error });
+      // A database error message quotes the statement and its values.
+      const message =
+        error instanceof Error && dbErrorLogText(error) === undefined
+          ? error.message
+          : "Repository branch could not be checked";
+      throw new TRPCError({ code: "PRECONDITION_FAILED", message, cause: error });
     }
   }
   input.signal?.throwIfAborted();
@@ -1614,7 +1674,10 @@ async function executeCanonicalFirstStartInOutboxBoundary(
     return runFirstStartPostlude(db, { task: input.task, committed: replay });
   }
   // Prepared inputs are stable; transaction-derived packet/config changes belong to one attempt.
-  const forge = await prepareForgeStart(db, prepared.promptTask, input.signal);
+  const forge = await prepareForgeStart(db, prepared.promptTask, {
+    contention: startContention(input.ingress),
+    signal: input.signal,
+  });
   const admissionState = {
     assignmentPayload,
     firstStartParentBranch,
@@ -1625,6 +1688,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
   const admit = () => {
     input.signal?.throwIfAborted();
     return db.transaction(async (tx) => {
+      await limitLockWaits(tx);
       ({
         assignmentPayload,
         firstStartParentBranch,
@@ -2383,13 +2447,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
       };
     });
   };
-  const committed =
-    "$client" in db
-      ? await withDbRetry(admit, {
-          extraRetryableCodes: new Set(["55P03"]),
-          ...LOCK_TIMEOUT_CONTENTION_RETRY,
-        })
-      : await admit();
+  const committed = await retryStartContention(db, input.ingress, admit);
   if (!committed.transition.replayed)
     input.onCommittedFirstStart?.({
       eventId: committed.transition.eventId,

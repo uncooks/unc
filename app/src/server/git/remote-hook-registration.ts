@@ -17,12 +17,14 @@ import {
 } from "@/server/db/schema";
 import { resolveExternalPublicOrigin } from "@/server/lib/external-origin";
 import { HOOK_CALLBACK_MISMATCH } from "@/server/runtime/protocol";
+import { limitLockWaits } from "@/server/runtime/authority-gate";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { Tx } from "@/server/task-state/tx";
 import { CoverageChangedError } from "./coverage-changed-error";
 import { GitProviderError, WebhookRegistrationChangedError } from "./errors";
 import {
   currentRemoteSelection,
+  lockProjectCoverage,
   lockRemoteCoverage,
   remoteConnections,
   type RemoteRef,
@@ -174,15 +176,31 @@ async function readRemote(db: AppDbOrTx, ref: RemoteRef) {
   return row?.remote ?? null;
 }
 
-/** All writers lock account, project, remote, then demand/attempt/cleanup. */
-async function lockRemote(tx: Tx, ref: RemoteRef, allowDeleting = false) {
+/**
+ * All writers lock account, project, remote, then demand/attempt/cleanup.
+ * An events upgrade runs inside a delivery: it shares the project with starts and other
+ * deliveries, and excludes other upgrades on the remote. Registration locks the project
+ * exclusively, so the two still exclude each other.
+ */
+async function lockRemote(
+  tx: Tx,
+  ref: RemoteRef,
+  options: { allowDeleting?: true; upgrade?: true | "skip_busy" } = {},
+) {
   const [project] = await tx
     .select({ deletion: projects.canvasDeletionStartedAt })
     .from(projects)
     .where(and(eq(projects.id, ref.projectId), eq(projects.accountId, ref.accountId)))
-    .for("no key update");
-  if (!project || (!allowDeleting && project.deletion)) return null;
-  const [row] = await tx.select().from(remotes).where(owner(ref)).for("update");
+    .for(options.upgrade ? "share" : "no key update");
+  if (!project || (!options.allowDeleting && project.deletion)) return null;
+  const [row] = await tx
+    .select()
+    .from(remotes)
+    .where(owner(ref))
+    .for(
+      options.upgrade ? "no key update" : "update",
+      options.upgrade === "skip_busy" ? { skipLocked: true } : undefined,
+    );
   return row ?? null;
 }
 
@@ -416,7 +434,22 @@ function deniedDisabledCandidate(
 
 async function currentPrepared(tx: Tx, prepared: PreparedRemoteHookAdmin, restore?: Restore) {
   await lockRemoteCoverage(tx, prepared.target.accountId);
-  const row = await lockRemote(tx, prepared.target);
+  return checkPrepared(tx, prepared, await lockRemote(tx, prepared.target), restore);
+}
+
+async function lockUpgrade(tx: Tx, { target }: PreparedRemoteHookAdmin, skipBusy?: "skip_busy") {
+  await limitLockWaits(tx);
+  await lockProjectCoverage(tx, target.accountId, [target.projectId]);
+  return lockRemote(tx, target, { upgrade: skipBusy ?? true });
+}
+
+/** Check the locked row and its current credential against what was prepared. */
+async function checkPrepared(
+  tx: Tx,
+  prepared: PreparedRemoteHookAdmin,
+  row: Remote | null,
+  restore?: Restore,
+) {
   if (row?.state !== "attached" || !sameTarget(row, prepared.target))
     throw new CoverageChangedError();
   const { anchor, target: ref, credentialWitness } = prepared;
@@ -800,7 +833,7 @@ export function createRemoteHookRegistration(
     }
     const recovered = await db.transaction(async (tx) => {
       await lockAccountDeletionAuthority(tx, fence.target.accountId);
-      const live = await lockRemote(tx, fence.target, true);
+      const live = await lockRemote(tx, fence.target, { allowDeleting: true });
       const current = await lockAttempt(tx, fence.target, journal.id);
       if (
         !live ||
@@ -910,7 +943,7 @@ export function createRemoteHookRegistration(
       const account = await lockAccountDeletionAuthority(tx, ref.accountId);
       const attachedOwner =
         deniedMarker !== undefined && !account.deletionStartedAt ? await lockRemote(tx, ref) : null;
-      const live = attachedOwner ?? (await lockRemote(tx, ref, true));
+      const live = attachedOwner ?? (await lockRemote(tx, ref, { allowDeleting: true }));
       const denialCurrent =
         attachedOwner?.state === "attached" &&
         sameTarget(attachedOwner, ref) &&
@@ -1062,7 +1095,7 @@ export function createRemoteHookRegistration(
       await db.transaction(async (tx) => {
         // Preserve the returned ID even if the current credential or install changed.
         await lockAccountDeletionAuthority(tx, ref.accountId);
-        await lockRemote(tx, ref, true);
+        await lockRemote(tx, ref, { allowDeleting: true });
         const current = await lockAttempt(tx, ref, journal.id);
         if (current?.attempt.state !== "creating" || current.attempt.webhookId)
           throw new WebhookRegistrationChangedError();
@@ -1233,18 +1266,8 @@ export function createRemoteHookRegistration(
       !row.webhookCutoverIntegrationId &&
       !row.webhookReplacementPendingAt &&
       !!row.webhookSecret;
-    if (!captured || !matches(captured) || (await appDelivery(db, ref))) return;
-
-    const prepared = await dispatch.prepare(db, ref);
-    const reservation = await db.transaction(async (tx) => {
-      const row = await currentPrepared(tx, prepared);
-      if (
-        !matches(row) ||
-        !sameRegistrar(row, prepared.credentialWitness) ||
-        (await appDelivery(tx, ref))
-      )
-        return null;
-      const [prior] = await tx
+    const attempted = async (db: AppDbOrTx) => {
+      const [prior] = await db
         .select({ id: attempts.id })
         .from(attempts)
         .where(
@@ -1262,7 +1285,24 @@ export function createRemoteHookRegistration(
           ),
         )
         .limit(1);
-      if (prior) return null;
+      return prior !== undefined;
+    };
+    if (!captured || !matches(captured) || (await appDelivery(db, ref)) || (await attempted(db)))
+      return;
+
+    const prepared = await dispatch.prepare(db, ref);
+    const reservation = await db.transaction(async (tx) => {
+      // Deliveries and other upgrades keep the remote busy; a later delivery upgrades the hook.
+      const free = await lockUpgrade(tx, prepared, "skip_busy");
+      if (!free) return null;
+      const row = await checkPrepared(tx, prepared, free);
+      if (
+        !matches(row) ||
+        !sameRegistrar(row, prepared.credentialWitness) ||
+        (await appDelivery(tx, ref)) ||
+        (await attempted(tx))
+      )
+        return null;
       // A crashed ready attempt that no longer owns its send window must not look live to dispatch.
       await tx
         .update(attempts)
@@ -1299,7 +1339,7 @@ export function createRemoteHookRegistration(
         },
       });
       await db.transaction(async (tx) => {
-        const live = await currentPrepared(tx, prepared);
+        const live = await checkPrepared(tx, prepared, await lockUpgrade(tx, prepared));
         const current = await lockAttempt(tx, ref, journal.id);
         if (
           !matches(live) ||
@@ -1317,8 +1357,9 @@ export function createRemoteHookRegistration(
     } catch (error) {
       if (!(error instanceof Error)) throw error;
       await db.transaction(async (tx) => {
-        await lockAccountDeletionAuthority(tx, ref.accountId);
-        await lockRemote(tx, ref, true);
+        await limitLockWaits(tx);
+        await lockAccountDeletionAuthority(tx, ref.accountId, "share");
+        await lockRemote(tx, ref, { allowDeleting: true, upgrade: true });
         const current = await lockAttempt(tx, ref, journal.id);
         if (current?.attempt.state !== "ready") return;
         const mismatch = callbackChanged(error);

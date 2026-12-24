@@ -428,6 +428,7 @@ export const LOOP_REASON_LABELS: Record<string, string> = {
   result_document_conflict:
     "The result document changed. Open the latest result before trying again.",
   result_review_conflict: "The review changed before this action finished. Open the latest review.",
+  routing_locks_busy: "The account's connection details were being updated. unc will try again.",
   schedule_generation_stale: "This run belongs to an older version of the schedule.",
   schedule_unauthenticated: "unc couldn't verify that this event came from the schedule.",
   self_activity_push_pending: "Waiting to confirm whether unc produced this push.",

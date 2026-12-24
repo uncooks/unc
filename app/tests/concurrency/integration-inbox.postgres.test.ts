@@ -5,6 +5,7 @@ import { defaultProjectRemote, setDefaultProjectRemote } from "@/server/git/proj
 import { fixtureCredentials, insertFixtureCredential } from "../helpers/fixture-authority";
 import { seedAccount } from "../helpers/secrets";
 import { flushBackgroundWork } from "@/server/engine/background";
+import { lockCanvasTaskInTransaction } from "@/server/integrations/slack/canvas-lock";
 import { SHARED_POLICY_ATTEMPTS, useFakeContentionClock } from "../helpers/contention-clock";
 import { accountIntegrationEntities, projectWakeBots } from "@/server/db/schema";
 import { setProjectWakeBots } from "@/server/integrations/wake-bot-settings";
@@ -31,6 +32,8 @@ import {
   type SlackMessage,
 } from "@/server/integrations/slack/client";
 import { dbNow } from "@/server/db/sql-clock";
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
 import type { DueWorkOutcome } from "@/server/scheduler/due-work";
 import { integrationReceipts } from "@/server/db/schema";
 import { registerFixtureIdentityProvider } from "../helpers/fixture-provider-extensions";
@@ -474,10 +477,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     },
   );
 
-  it("routed auto-start terminal precondition cannot close a concurrently started task", async () => {
-    const { startRoutedTask } = await import("@/server/engine/routed-task-start");
-    const terminal = await import("@/server/engine/close-transition");
-    const f = await fixture();
+  async function queuedStart(f: Awaited<ReturnType<typeof fixture>>) {
     const taskId = randomUUID();
     await createTaskWithLifecycle(seed.db, {
       task: withTaskExecutionPolicy({
@@ -503,6 +503,57 @@ describePostgres("INB-05 integration inbox concurrency", () => {
       .update(runtimes)
       .set({ availableAdapters: [] })
       .where(eq(runtimes.id, f.runtimeId));
+    return taskId;
+  }
+
+  // No session limit here: only the limits that a scheduled start sets itself can end these waits.
+  it.each(["assesses", "closes"] as const)(
+    "a scheduled start gives up a busy lock while it %s its task",
+    async (step) => {
+      const { startRoutedTask } = await import("@/server/engine/routed-task-start");
+      const transition = await import("@/server/engine/close-transition");
+      const f = await fixture();
+      const taskId = await queuedStart(f);
+      const close = transition.claimTaskCloseTransition;
+      const closing = vi.spyOn(transition, "claimTaskCloseTransition");
+      await second.query("begin");
+      const trace = instrumentPostgresPool(first.db.$client);
+      trace.start();
+      try {
+        if (step === "assesses")
+          await second.query("select id from projects where id=$1 for no key update", [
+            f.projectId,
+          ]);
+        else
+          closing.mockImplementationOnce(async (...args) => {
+            // The close takes this lock before any other.
+            await lockCanvasTaskInTransaction(second.db as never, taskId);
+            return close(...args);
+          });
+        expect(await startRoutedTask(first.db, taskId)).toBe("waiting");
+        expect(trace.queries.filter(({ errorCode }) => errorCode === "55P03")).toHaveLength(1);
+        expect(closing).toHaveBeenCalledTimes(step === "assesses" ? 0 : 1);
+        const [live] = await seed.db.select().from(tasks).where(eq(tasks.id, taskId));
+        const [state] = await seed.db
+          .select()
+          .from(taskStates)
+          .where(eq(taskStates.taskId, taskId));
+        expect(live?.autoStartRequestedAt).not.toBeNull();
+        expect(state?.phase).toBe("setup");
+      } finally {
+        closing.mockRestore();
+        trace.restore();
+        await second.query("rollback");
+      }
+      expect(await startRoutedTask(first.db, taskId)).toBe("failed");
+    },
+  );
+
+  it("routed auto-start terminal precondition cannot close a concurrently started task", async () => {
+    const { startRoutedTask } = await import("@/server/engine/routed-task-start");
+    const terminal = await import("@/server/engine/close-transition");
+    const f = await fixture();
+    const taskId = await queuedStart(f);
     const entered = barrier(),
       release = barrier();
     const close = terminal.claimTaskCloseTransition;
@@ -6961,6 +7012,87 @@ describePostgres("INB-05 integration inbox concurrency", () => {
           await Promise.allSettled([settling, ...(enqueueing ? [enqueueing] : [])]);
           await observed;
           await gate.drop();
+        }
+      },
+    );
+
+    it.each(["send", "reconcile"] as const)(
+      "OUT-RootAccount: %s settlement waits for an exclusive account holder without the task lock",
+      async (lane) => {
+        const { f, root } = await rootFixture();
+        const provider = outboundBarrier();
+        const conversation = randomUUID();
+        const receipt = { coordinates: { connectionKey: f.identity.connectionKey, conversation } };
+        // The account's first provider-health row makes the settlement recheck the account key.
+        if (lane === "send") {
+          fixtureOutboundControls.dispatch = async () => {
+            await provider.wait();
+            return {
+              sent: true,
+              providerContacted: true,
+              providerMessageId: conversation,
+              receipt,
+            };
+          };
+        } else {
+          fixtureOutboundControls.dispatch = () => Promise.resolve({ ambiguous: true });
+          const sent = await claimOne(first.db);
+          await sent.job.run(sent.claimed);
+          expect((await outboxRow(root.id)).status).toBe("unconfirmed");
+          await seed.db
+            .update(integrationOutbox)
+            .set({ reconcileDueAt: sql`clock_timestamp()`, reconcileRetryAfter: null })
+            .where(eq(integrationOutbox.id, root.id));
+          fixtureOutboundControls.reconcile = async () => {
+            await provider.wait();
+            return {
+              found: true,
+              providerContacted: true,
+              providerMessageId: conversation,
+              receipt,
+            };
+          };
+        }
+        const job =
+          lane === "send"
+            ? createIntegrationOutboxDispatchJob(first.db)
+            : createIntegrationOutboxReconcileJob(first.db);
+        const [claimed] = await job.claim(first.db, { limit: 1 });
+        if (!claimed) throw new Error("Missing root claim");
+        const settling = job.run(claimed);
+        const observed = Promise.allSettled([settling]);
+        const entered = barrier(),
+          proceed = barrier();
+        let holder: Promise<void> | undefined;
+        try {
+          await provider.reached;
+          // Forge sends hold the account exclusively, then take the same task.
+          holder = second.db.transaction(async (tx) => {
+            await lockAccountDeletionAuthority(tx, f.accountId, "update");
+            entered.release();
+            await proceed.wait;
+            await tx
+              .select({ id: tasks.id })
+              .from(tasks)
+              .where(eq(tasks.id, f.taskId))
+              .for(TASK_ROW_LOCK, { noWait: true });
+          });
+          void Promise.allSettled([holder]);
+          await entered.wait;
+          provider.release();
+          expect(await env.waitUntilBlocked(first, { operation: settling })).toContain(second.pid);
+          proceed.release();
+          await holder;
+          await settling;
+          expect(await outboxRow(root.id)).toMatchObject({
+            status: "sent",
+            providerMessageId: conversation,
+          });
+        } finally {
+          provider.release();
+          proceed.release();
+          await Promise.allSettled([...(holder ? [holder] : []), settling]);
+          await observed;
         }
       },
     );

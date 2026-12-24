@@ -1203,7 +1203,7 @@ export async function resumeTaskFromFailed(
  */
 async function successfulFollowupDisposition(
   db: AppDb,
-  closureEventId: string,
+  closure: { closedEventId: string; cycle: number },
   task: typeof tasks.$inferSelect,
   agent: typeof agents.$inferSelect,
   recovery: Awaited<ReturnType<typeof readCodeTargetRecoveryClosedOwner>> = null,
@@ -1212,8 +1212,8 @@ async function successfulFollowupDisposition(
   reuseRetainedScratch: boolean;
 }> {
   const taskId = task.id;
-  const originKey = `lifecycle:${closureEventId}`;
-  const recoveryCycle = recovery?.closedEventId === closureEventId ? recovery.cycle : null;
+  const originKey = `lifecycle:${closure.closedEventId}`;
+  const recoveryCycle = recovery?.closedEventId === closure.closedEventId ? recovery.cycle : null;
   const [rows, taskAgents, terminationEvents] = await Promise.all([
     db
       .select({
@@ -1238,20 +1238,19 @@ async function successfulFollowupDisposition(
               eq(taskEffects.originKey, originKey),
               inArray(taskEffects.effectKind, ["runtime_stop", "worktree_cleanup"]),
             ),
-            recoveryCycle === null
-              ? undefined
-              : and(
-                  eq(taskEffects.originCycle, recoveryCycle),
-                  or(
-                    and(
-                      eq(taskEffects.originKey, originKey),
-                      eq(taskEffects.effectKind, "db_repair"),
-                      eq(taskEffects.target, taskId),
-                      sql`${taskEffects.payload}->>'repairKey' = ${terminalTeardownBackfillKey(taskId)}`,
-                    ),
-                    eq(taskEffects.effectKind, "worktree_cleanup"),
-                  ),
+            // Owners past one proposal are cleaned up under the closure's continuation.
+            and(
+              eq(taskEffects.originCycle, closure.cycle),
+              or(
+                and(
+                  eq(taskEffects.originKey, originKey),
+                  eq(taskEffects.effectKind, "db_repair"),
+                  eq(taskEffects.target, taskId),
+                  sql`${taskEffects.payload}->>'repairKey' = ${terminalTeardownBackfillKey(taskId)}`,
                 ),
+                eq(taskEffects.effectKind, "worktree_cleanup"),
+              ),
+            ),
           ),
         ),
       ),
@@ -1955,7 +1954,7 @@ async function reopenCompletedTaskForAgentInOutboxBoundary(
   assertCodeTargetRepository(task, executionTarget);
   const disposition = await successfulFollowupDisposition(
     db,
-    closedWitness.closedEventId,
+    closedWitness,
     task,
     agent,
     recoveryClosedOwner,
@@ -2623,7 +2622,7 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
   }
   const disposition = successfulClosed
     ? successfulOwner
-      ? await successfulFollowupDisposition(db, successfulOwner.closedEventId, task, agent)
+      ? await successfulFollowupDisposition(db, successfulOwner, task, agent)
       : { ready: false, reuseRetainedScratch: false }
     : { ready: false, reuseRetainedScratch: false };
   if (successfulClosed && !disposition.ready) {
@@ -3522,28 +3521,17 @@ export async function maybeReopenCoordinatorForFollowup(
     stateBefore?.phase === "closed" &&
     (stateBefore.outcome === "success" || recoveryClosedOwner)
   ) {
-    const [closedLifecycle] = await db
-      .select({ head: taskStates.lastLifecycleEventId })
-      .from(taskStates)
-      .where(eq(taskStates.taskId, task.id))
-      .limit(1);
-    if (!closedLifecycle?.head) return { outcome: "not_reopenable" };
-    const targetOrFiniteClosedSuccess =
-      task.codeTarget !== null ||
-      (!hasConversationRetention(task) && stateBefore.closure?.cause !== "conversation");
     const closedOwner =
       recoveryClosedOwner ??
-      (targetOrFiniteClosedSuccess
-        ? await findSuccessfulFollowupClosedOwner(db, task.id, {
-            cycle: stateBefore.cycle,
-            closureCause: stateBefore.closure?.cause ?? "",
-            phaseChangedAt: stateBefore.phaseChangedAt,
-          })
-        : null);
-    if (targetOrFiniteClosedSuccess && !closedOwner) return { outcome: "not_reopenable" };
+      (await findSuccessfulFollowupClosedOwner(db, task.id, {
+        cycle: stateBefore.cycle,
+        closureCause: stateBefore.closure?.cause ?? "",
+        phaseChangedAt: stateBefore.phaseChangedAt,
+      }));
+    if (!closedOwner) return { outcome: "not_reopenable" };
     const disposition = await successfulFollowupDisposition(
       db,
-      closedOwner?.closedEventId ?? closedLifecycle.head,
+      closedOwner,
       task,
       coord,
       recoveryClosedOwner,

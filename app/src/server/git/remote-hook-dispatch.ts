@@ -66,6 +66,7 @@ import { GitProviderError, WebhookRegistrationChangedError } from "./errors";
 import { assertProviderRuntime, providerError } from "./provider";
 import {
   frozenRemoteHookSelection,
+  lockProjectCoverage,
   lockRemoteCoverage,
   remoteHasAppDelivery,
   requireRemoteSelection,
@@ -158,7 +159,7 @@ async function lockHookAdmission(
   const { target } = fence;
   assertOperation(fence, op);
   const deletionOwned = fence.kind === "cleanup" && fence.deletionRequestId !== null;
-  const account = await lockRemoteCoverage(tx, target.accountId, {
+  const coverage: Parameters<typeof lockRemoteCoverage>[2] = {
     sessionGate: authority
       ? async () => {
           await lockRuntimeAuthorityGates(tx, [authority.runtimeId], "share", { noWait: true });
@@ -167,7 +168,12 @@ async function lockHookAdmission(
         }
       : undefined,
     deletionOwned,
-  });
+  };
+  // An events upgrade runs inside a delivery, so it leaves other work of the account running.
+  const account =
+    fence.kind === "registration" && fence.expectedEventsVersion !== undefined
+      ? await lockProjectCoverage(tx, target.accountId, [target.projectId], coverage)
+      : await lockRemoteCoverage(tx, target.accountId, coverage);
   if (fence.kind === "registration" && fence.settings) {
     try {
       await checkHookActor(tx, target, fence.settings, true);

@@ -1,7 +1,8 @@
-import { restarting, boundWait } from "@/server/git/forge-recovery";
+import { restarting, boundWait, throwIfForgeBatchAborted } from "@/server/git/forge-recovery";
 import { sql } from "drizzle-orm";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { withDbRetry } from "@/server/db/retry";
+import { hasLimitedLockWaits } from "@/server/runtime/authority-gate";
 import { ExternalCauseBusyError } from "./mutation-busy";
 
 /** Account-wide serialization matches coalesce(account_id, ''), including absent keys/savepoints. */
@@ -41,17 +42,21 @@ export async function externalMutationTransaction<T>(
   signal?: AbortSignal,
 ): Promise<T> {
   signal?.throwIfAborted();
-  if (restarting())
+  if (restarting()) {
+    if ("$client" in db) throwIfForgeBatchAborted();
     return db.transaction(async (tx) => {
       await boundWait(tx);
       return run(tx);
     });
+  }
   if (!("$client" in db)) return db.transaction(run);
+  // An owner that limits its lock waits repeats this whole operation itself.
+  const retry = hasLimitedLockWaits(db) ? { maxRetries: 0 } : {};
   try {
     return await withDbRetry(() => {
       signal?.throwIfAborted();
       return db.transaction(run);
-    });
+    }, retry);
   } catch (error) {
     if (!(error instanceof ExternalCauseBusyError) || !recoverDomains) throw error;
   }

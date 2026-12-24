@@ -59,6 +59,7 @@ import { handleGithubAppWebhook } from "@/server/git/github-app/app-webhook";
 import { FAKE_GITHUB_APP_CREDENTIALS, stubFakeGithubAppEnv } from "../helpers/fake-github-app";
 import { loopRouter } from "@/server/trpc/routers/loop";
 import { processStagedForgeDelivery } from "@/server/integrations/routing/processor";
+import * as remoteRouting from "@/server/integrations/forge/remote-routing";
 import { integrationInboxDeliveries } from "@/server/db/schema";
 import { fakeForgeClient } from "../helpers/forge-routing";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
@@ -395,6 +396,63 @@ describePostgres("forge comment command commit order", () => {
       },
     };
   }
+
+  it("keeps a comment whose three quick tries all met a reconnecting runtime's account keys", async () => {
+    const admitted = await admitLateOriginal();
+    const load = () =>
+      seed.db
+        .select()
+        .from(integrationInboxDeliveries)
+        .where(eq(integrationInboxDeliveries.id, admitted.id));
+    const lockRouting = remoteRouting.lockRemoteRouting;
+    const codes: (string | undefined)[] = [];
+    // The runtime commits right after the last try, before the outcome is recorded.
+    const locking = vi
+      .spyOn(remoteRouting, "lockRemoteRouting")
+      .mockImplementation(async (...args) => {
+        if (codes.length === 3) await second.query("rollback");
+        try {
+          return await lockRouting(...args);
+        } catch (error) {
+          codes.push(describeDbError(error)?.code);
+          throw error;
+        }
+      });
+    await second.query("begin");
+    try {
+      expect(
+        await second.query("select id from account_keys where account_id=$1 for update", [
+          fixture.accountId,
+        ]),
+      ).not.toHaveLength(0);
+      await processStagedForgeDelivery(first.db, admitted.id);
+      expect(codes).toEqual(["55P03", "55P03", "55P03"]);
+    } finally {
+      locking.mockRestore();
+      await second.query("rollback");
+    }
+    expect(await load()).toMatchObject([
+      {
+        status: "pending",
+        decision: null,
+        claimToken: null,
+        retryLastError: "deferred:delivery_deferred",
+        routingTrace: [{ step: "deferred", reason: "routing_locks_busy" }],
+      },
+    ]);
+    await seed.query(
+      "update integration_inbox_deliveries set due_at=to_timestamp(1), retry_not_before=null where id=$1",
+      [admitted.id],
+    );
+    await processStagedForgeDelivery(first.db, admitted.id);
+    const [settled] = await load();
+    expect(settled).toMatchObject({ status: "settled", decision: "created" });
+    const [task] = await seed.db
+      .select()
+      .from(tasks)
+      .where(eq(tasks.id, must(settled?.taskId, "created task")));
+    expect(task?.content).toContain("original content");
+  });
 
   it.each([false, true])(
     "staging rechecks committed repository changes after external permission lookup, reconnect=%s",

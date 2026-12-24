@@ -14,11 +14,7 @@ import {
 import { observeBehavioralNotifications } from "./helpers/behavioral-observer";
 import { idleReplies, PLAN_APPROVED } from "./helpers/behavioral-programs";
 import { releaseObservedCommit, required } from "./helpers/behavioral-result-cases";
-import {
-  assertScriptedTurns,
-  holdPeriodicMergeRequestPoll,
-  waitForAcceptedResult,
-} from "./helpers/behavioral-result-evidence";
+import { assertScriptedTurns, waitForAcceptedResult } from "./helpers/behavioral-result-evidence";
 import { openResultReview } from "./helpers/behavioral-review";
 import { behavioralScenario, withBehavioralRuntime } from "./helpers/behavioral-runtime";
 import { behavioralState } from "./helpers/behavioral-state";
@@ -128,7 +124,6 @@ for (const trigger of ["refusal", "base-push"] as const) {
             requestId: String(provider.mergeRequest(1).id),
           };
           const gate = fixture.seeded.client.e2e.gatePinnedRequest;
-          const holdPoll = () => holdPeriodicMergeRequestPoll(fixture.seeded.client, request);
           const deliverAndRecheck = async (
             before: string,
             after: string,
@@ -171,7 +166,7 @@ for (const trigger of ["refusal", "base-push"] as const) {
               );
             return delivery;
           };
-          const initialPoll = trigger === "base-push" ? await holdPoll() : null;
+          const initialPoll = trigger === "base-push" ? await state.holdRequestPoll(request) : null;
           if (trigger === "refusal") {
             // Keep automatic observations clean until the browser command owns the refusal.
             provider.setMergeability(1, {
@@ -325,7 +320,7 @@ for (const trigger of ["refusal", "base-push"] as const) {
             const delivery = await deliverAndRecheck(
               before,
               drifted,
-              await holdPoll(),
+              await state.holdRequestPoll(request),
               trigger === "base-push" ? 2 : 1,
             );
             const notice = await observer.waitForPrompt("coordinator", CONFLICT_NOTICE);

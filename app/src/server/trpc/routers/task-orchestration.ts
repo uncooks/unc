@@ -442,6 +442,7 @@ import {
 import { TaskOwnerMutationConflictError } from "@/server/task-state/owner-mutations";
 import {
   runGuardedTerminalCommand,
+  StaleTerminalProposalPhaseError,
   TerminalPreconditionFailedError,
 } from "@/server/task-state/terminal-writers";
 import {
@@ -2584,6 +2585,7 @@ export const taskOrchestrationRouter = router({
         } catch (error) {
           if (
             error instanceof TerminalPreconditionFailedError ||
+            error instanceof StaleTerminalProposalPhaseError ||
             (error instanceof Error && error.name === "TerminalPreconditionFailedError")
           ) {
             throw new TRPCError({
@@ -5663,6 +5665,7 @@ export const taskOrchestrationRouter = router({
             goalStartWitness,
           });
         } catch (err) {
+          if (err instanceof LockContentionBusyError) throw err;
           if (
             err instanceof TRPCError &&
             (err.code === "FORBIDDEN" ||
@@ -5868,6 +5871,7 @@ export const taskOrchestrationRouter = router({
             });
             return result;
           } catch (err) {
+            if (err instanceof LockContentionBusyError) throw err;
             if (
               err instanceof TRPCError &&
               (err.code === "FORBIDDEN" ||

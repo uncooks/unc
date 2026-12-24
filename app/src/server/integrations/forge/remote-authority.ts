@@ -257,11 +257,15 @@ export async function revalidateForgeRemoteAuthority(
   return row !== null && isForgeRemoteActivated(row, frozen);
 }
 
-/** Acquire all project owners before remote rows, with writer locks from the outset. */
+/**
+ * Acquire all project owners before remote rows, with writer locks from the outset.
+ * `projectOnly` reads the attached remotes without a lock: the project lock already
+ * excludes a detach, and webhook deliveries hold the remote row.
+ */
 export async function lockForgeRemoteTargets(
   tx: Tx,
   refs: readonly RemoteRef[],
-  options: { write?: boolean } = {},
+  options: { write?: boolean; projectOnly?: boolean } = {},
 ): Promise<void> {
   const [first] = refs;
   if (!first) return;
@@ -285,7 +289,7 @@ export async function lockForgeRemoteTargets(
     .orderBy(asc(projects.id))
     .for(mode, { noWait: true });
   if (owners.length !== projectIds.length) throw new CoverageChangedError();
-  const rows = await tx
+  const attached = tx
     .select({ projectId: remotes.projectId, remoteId: remotes.id })
     .from(remotes)
     .where(
@@ -295,8 +299,8 @@ export async function lockForgeRemoteTargets(
         eq(remotes.state, "attached"),
       ),
     )
-    .orderBy(asc(remotes.projectId), asc(remotes.id))
-    .for(mode, { noWait: true });
+    .orderBy(asc(remotes.projectId), asc(remotes.id));
+  const rows = await (options.projectOnly ? attached : attached.for(mode, { noWait: true }));
   if (
     refs.some(
       (ref) =>
@@ -310,12 +314,12 @@ export async function lockForgeRemoteTargets(
 export async function lockForgeRemoteAuthority(
   tx: Tx,
   frozen: ForgeRemoteAuthority,
-  options: AuthorityOptions & { coverageHeld?: boolean } = {},
+  options: AuthorityOptions & { coverageHeld?: boolean; projectOnly?: boolean } = {},
 ): Promise<boolean> {
   const ref = forgeRemoteRef(frozen);
   if (!options.coverageHeld) await lockProjectCoverage(tx, ref.accountId, [ref.projectId]);
   try {
-    await lockForgeRemoteTargets(tx, [ref]);
+    await lockForgeRemoteTargets(tx, [ref], { projectOnly: options.projectOnly });
     return await revalidateForgeRemoteAuthority(tx, frozen, options);
   } catch (error) {
     if (error instanceof CoverageChangedError) return false;

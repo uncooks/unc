@@ -29,6 +29,7 @@ import {
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import {
   createSendWitness,
+  isLockContention,
   withUnsentDispatchContention,
   withUnsentDispatchContentionRetry,
   type SendWitness,
@@ -86,7 +87,11 @@ import {
   type RemoteAnchor,
   originalReplySelection,
 } from "./remote-connection";
-import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
+import {
+  hasLimitedLockWaits,
+  limitLockWaits,
+  lockRuntimeAuthorityGates,
+} from "@/server/runtime/authority-gate";
 import { accountKeys } from "@/server/db/schema";
 import {
   providerOperationSchema,
@@ -453,7 +458,10 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
     if (options.readOnly && credentialOp(op) !== "provider_read")
       throw new GitProviderError("Read-only provider attempt cannot mutate", null, "forbidden");
     const nonWaiting =
-      restarting() || providerEffectOwnsDispatch(this.db) || currentProviderSendBinder()?.nonWaiting
+      restarting() ||
+      providerEffectOwnsDispatch(this.db) ||
+      currentProviderSendBinder()?.nonWaiting ||
+      hasLimitedLockWaits(this.db)
         ? true
         : undefined;
     options.dispatchLease ??= await leaseCurrentEffectProviderAttempt(this.db, budgetMs);
@@ -965,7 +973,9 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         try {
           existenceCredential = await this.resolveOperationCredential(existenceOp, false, reader);
         } catch (error) {
-          if (error instanceof CoverageChangedError) throw error;
+          // Nothing was sent: the start reads both answers again after contention.
+          if (error instanceof CoverageChangedError || isLockContention(error as Error))
+            throw error;
           existenceError = error as Error;
         }
       } else existenceCredential = signingCredential;
@@ -1965,6 +1975,11 @@ const remoteDispatchPolicy = defineDispatchPolicy(
       throw new CoverageChangedError();
     checkRemoteOperation(anchor, op, setupActor, ciRead, !!replyAttempt, confidentialChannel);
     const startBranch = op.type === "checkStartBranch";
+    const repeatedPermissionRead =
+      nonWaiting === true &&
+      (op.type === "getCollaboratorPermission" || op.type === "getMemberAccessLevel");
+    // A socket on another replica runs this policy with that replica's own, unlimited handle.
+    const limitWaits = (startBranch || repeatedPermissionRead) && !hasLimitedLockWaits(db);
     if (
       startBranch !== (startBranchTaskId !== undefined) ||
       (startBranch && (historicalRead || permissionAttempt)) ||
@@ -2007,6 +2022,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
         withLockSite("remote provider dispatch", () =>
           withStartPatFence(db, anchor, staticStart, async (tx, staticPat) => {
             if (restartRead) await boundWait(tx);
+            else if (limitWaits) await limitLockWaits(tx);
             const scoped =
               !deletion && !setupActor && !historicalRead && anchor.remoteId
                 ? anchor.projectId
@@ -2206,7 +2222,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
       dispatch,
       historicalRead && credentialOp(op) === "provider_read" && !restartRead
         ? "nowait_read"
-        : historicalRead || restartRead
+        : historicalRead || restartRead || startBranch
           ? true
           : nonWaiting,
     );
@@ -2383,14 +2399,15 @@ const remoteProvisionDispatchPolicy = defineDispatchPolicy(
       (send) =>
         withLockSite("base branch provision dispatch", () =>
           db.transaction(async (tx) => {
-            await lockRemoteCoverage(tx, anchor.accountId, {
+            await limitLockWaits(tx);
+            const projectId = recipe.projectId;
+            await lockProjectCoverage(tx, anchor.accountId, [projectId], {
               sessionGate: async () => {
                 await lockRuntimeAuthorityGates(tx, [runtime.id], "share", { noWait: true });
                 await authority.assertHeld(tx);
               },
             });
             await assertProviderRuntime(tx, runtime, anchor.accountId);
-            const projectId = recipe.projectId;
             // Project and remote before task and effect, the same prefix as setup saves.
             await finishRemoteFence(tx, anchor, undefined, "read", { branchIndependent: true });
             await assertNormalProviderDispatch(tx, anchor.accountId, projectId);

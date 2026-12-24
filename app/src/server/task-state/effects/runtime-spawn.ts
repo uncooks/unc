@@ -3,6 +3,7 @@ import { checkRetainedAccess } from "@/server/git/remote-connection";
 import { assertParkDispatch, preparePendingPark } from "@/server/engine/legacy-park";
 import { RetiredParkSiblingError } from "@/server/runtime/command-errors";
 import { lockExecutionCredentialCoverage } from "@/server/git/remote-credentials";
+import { limitLockWaits } from "@/server/runtime/authority-gate";
 import {
   spawnCoverageSchema,
   spawnRepoExpiriesSchema,
@@ -893,6 +894,7 @@ async function lockRuntimeStartDispatchOwners(
   assertBoundCredentials: () => Promise<void>;
 }> {
   return withLockSite("runtime start dispatch owners", async () => {
+    if (input.attempt.firstStart) await limitLockWaits(tx);
     const [scope] = await tx
       .select({
         projectId: tasks.projectId,
@@ -917,7 +919,9 @@ async function lockRuntimeStartDispatchOwners(
       async () => {
         await input.authority.assertHeld(tx);
       },
-      route ? credentials.map((c) => c.anchor.projectId) : undefined,
+      route || (input.attempt.firstStart && credentials.length)
+        ? credentials.map((c) => c.anchor.projectId)
+        : undefined,
       expiries.length === 1 && expiries[0]?.remote?.witness.anchor.kind === "pat"
         ? { batchSpawnCredentialLocks: true }
         : undefined,
