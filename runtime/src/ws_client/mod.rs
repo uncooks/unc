@@ -4312,6 +4312,10 @@ mod tests {
             .unwrap();
         durable.persist(exited("retained")).await.unwrap();
         durable.force_count_quota_full().unwrap();
+        let private = repos.join("agents/15");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::write(private.join("output"), "data").unwrap();
+        let mut trash = engine.start_agent_trash().unwrap();
         let removing = AgentId::new("15");
         let (stop, release_stop) = engine
             .install_held_stop_agent_for_test(removing, 1, Uuid::new_v4())
@@ -4377,7 +4381,8 @@ mod tests {
             serde_json::json!({"type": "RemoveCheckout", "agentId": 15}),
         );
         let copy = client.clone();
-        let drain = tokio::spawn(async move { copy.finish_revoked(&mut worker, None).await });
+        let drain =
+            tokio::spawn(async move { copy.finish_revoked(&mut worker, Some(&mut trash)).await });
         client
             .revoked
             .subscribe()
@@ -4402,6 +4407,13 @@ mod tests {
                 assert_eq!(entry.ack.result, Some(serde_json::json!({"done": true})));
             }
         }
+        assert!(!private.exists());
+        assert_eq!(
+            std::fs::read_dir(repos.join("runtime/.trash"))
+                .unwrap()
+                .count(),
+            0
+        );
         let retained = durable
             .pending()
             .await

@@ -1384,7 +1384,7 @@ mod tests {
         let root = PinnedRoot::admit(dir.path(), false).unwrap();
         let owner = AgentId::new("41");
         let other = AgentId::new("42");
-        let records = ConversationRecords::new(root);
+        let records = ConversationRecords::new(root.clone());
         records.import_legacy(&[]).unwrap();
         records
             .before_use(&owner, Provider::Codex, "parent")
@@ -1419,6 +1419,14 @@ mod tests {
         };
         let repo = Path::new("/repos");
         let outside = row("outside", 2_000, "/not-managed");
+        let reopening = ConversationRecords::new(root);
+        assert_eq!(
+            reopening
+                .claim_descendants(id, Provider::Codex, "parent", &[outside.clone()], repo)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
         for blocked in [
             row("new-run", 2_000, "/repos/worktrees/bucket/41"),
             row("newer", 5_000, "/repos/worktrees/bucket/41"),

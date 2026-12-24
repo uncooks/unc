@@ -34,6 +34,7 @@ impl TrashFiles {
         std::thread::Builder::new()
             .name("unc-agent-trash".into())
             .spawn(move || {
+                crate::priority::Tier::Workload.enter();
                 for job in receive {
                     job();
                 }
@@ -116,6 +117,8 @@ impl RuntimeEngine {
 struct Clock {
     epoch_ms: i64,
     start: Instant,
+    #[cfg(test)]
+    fixed_wall: Option<i64>,
 }
 
 impl Clock {
@@ -123,12 +126,19 @@ impl Clock {
         Self {
             epoch_ms: chrono::Utc::now().timestamp_millis(),
             start: Instant::now(),
+            #[cfg(test)]
+            fixed_wall: None,
         }
     }
 
     fn now(&self) -> i64 {
-        self.epoch_ms
-            .saturating_add(i64::try_from(self.start.elapsed().as_millis()).unwrap_or(i64::MAX))
+        let wall = chrono::Utc::now().timestamp_millis();
+        #[cfg(test)]
+        let wall = self.fixed_wall.unwrap_or(wall);
+        let monotonic = self
+            .epoch_ms
+            .saturating_add(i64::try_from(self.start.elapsed().as_millis()).unwrap_or(i64::MAX));
+        wall.max(monotonic)
     }
 
     fn after(&self, delay: Duration) -> i64 {
@@ -282,9 +292,9 @@ impl TrashWorker {
                             if due <= started {
                                 Instant::now() + ERROR_RETRY
                             } else {
-                                self.clock.start
+                                Instant::now()
                                     + Duration::from_millis(
-                                        due.saturating_sub(self.clock.epoch_ms).max(0) as u64,
+                                        due.saturating_sub(self.clock.now()).max(0) as u64,
                                     )
                             }
                         })
@@ -665,6 +675,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remove_agent_moves_then_trash_deletes_and_a_restart_can_use_the_new_session() {
+        use crate::engine::agent_sessions::providers::CompleteInventory;
+        use crate::types::Command;
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = worker(dir.path());
+        let repos = worker.roots.repos.path().to_owned();
+        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.clone()));
+        worker.records = engine.conversation_records().unwrap();
+        worker.records.import_legacy(&[]).unwrap();
+        let agent = AgentId::new("17");
+        worker
+            .records
+            .started(&agent, Provider::Claude, SESSION, true, None)
+            .await
+            .unwrap();
+        let transcript = write_claude_session(&worker);
+        fs::create_dir(worker.roots.agents.path().join("17")).unwrap();
+        fs::write(worker.roots.agents.path().join("17/agent-output"), "data").unwrap();
+
+        let answer = engine
+            .handle_command(Command::RemoveAgent {
+                agent_id: agent.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(answer.unwrap(), serde_json::json!({"done": true}));
+        assert!(!worker.roots.agents.path().join("17").exists());
+        assert!(transcript.exists());
+        let records = worker.snapshot().await.unwrap();
+        assert_eq!(records.len(), 1);
+        let (id, record) = records.first_key_value().unwrap();
+        assert!(record.closed && record.conversations.contains_key(SESSION));
+        assert!(record.moves.iter().all(|movement| {
+            worker
+                .roots
+                .runtime_private
+                .path()
+                .join(&movement.target.path)
+                .exists()
+        }));
+
+        // The fixture only owns a Claude store. Model the other two providers'
+        // successful empty searches without invoking host provider binaries.
+        for provider in [Provider::Codex, Provider::Opencode] {
+            worker
+                .records
+                .settle_searches(
+                    &repos,
+                    &CompleteInventory::new(provider),
+                    &BTreeSet::from([*id]),
+                )
+                .unwrap();
+        }
+        let new_id = "22222222-2222-4222-8222-222222222222";
+        worker
+            .records
+            .started(&agent, Provider::Claude, new_id, true, None)
+            .await
+            .unwrap();
+        let new_transcript = transcript.with_file_name(format!("{new_id}.jsonl"));
+        fs::write(
+            &new_transcript,
+            serde_json::json!({
+                "sessionId": new_id, "cwd": worker.roots.worktrees.path().join("repo/17"),
+                "timestamp": "2023-01-01T00:00:00Z", "type": "user"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert!(worker.pass().await.unwrap().is_empty());
+        assert!(!transcript.exists());
+        assert!(new_transcript.exists());
+        assert_eq!(
+            fs::read_dir(worker.roots.runtime_private.path().join(".trash"))
+                .unwrap()
+                .count(),
+            0
+        );
+        drop((engine, worker));
+        let restarted = RuntimeEngine::new().with_repos_dir(Some(repos));
+        let reopened = restarted.conversation_records().unwrap();
+        assert!(!reopened.is_given_up(SESSION).unwrap());
+        assert_eq!(reopened.current(&agent).unwrap().unwrap().id, new_id);
+    }
+
+    #[tokio::test]
     async fn recovers_after_provider_deletion_before_settlement() {
         let dir = tempfile::tempdir().unwrap();
         let worker = worker(dir.path());
@@ -855,7 +952,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_idle_worker_retries_a_failed_folder_at_its_persisted_hour() {
         let dir = tempfile::tempdir().unwrap();
-        let worker = worker(dir.path());
+        let mut worker = worker(dir.path());
+        worker.clock.fixed_wall = Some(worker.clock.epoch_ms);
         let id = Uuid::new_v4();
         let mut record = RemovalRecord::new(&AgentId::new("17"));
         record.closed = true;

@@ -1296,6 +1296,17 @@ mod tests {
         assert!(!checkout.exists());
         assert!(!records.removal(id).unwrap().unwrap().closed);
         assert!(parked.is_dir());
+        let moved = repos
+            .join("runtime/.trash")
+            .join(id.to_string())
+            .join("move-0");
+        assert!(moved.is_dir());
+        engine.start_agent_trash().unwrap().finish().await;
+        assert!(
+            moved.is_dir(),
+            "the worker must leave open removal files in place"
+        );
+        assert!(!records.removal(id).unwrap().unwrap().closed);
         fs::remove_file(&registration).unwrap();
         fs::rename(parked, &registration).unwrap();
         let second = engine.remove_agent_data(agent, Scope::Checkout).await;
