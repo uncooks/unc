@@ -62,7 +62,6 @@ const PRIVATE_FILE: Mode = Mode::from_raw_mode(0o600);
 
 mod retention;
 mod session;
-pub(crate) use retention::ArchivedCheckoutLocation;
 pub(crate) use session::{ReviewProof, SessionExecution, SessionExecutionKey, SessionRepo};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

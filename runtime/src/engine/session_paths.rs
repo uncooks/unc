@@ -468,7 +468,6 @@ impl RuntimeEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uuid::Uuid;
 
     #[test]
     fn parked_claude_session_requires_the_child_profile() {

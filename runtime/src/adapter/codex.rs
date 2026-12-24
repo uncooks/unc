@@ -2223,13 +2223,7 @@ fn check_codex_readiness(state: &mut CodexState, ctx: &HttpProtocolCtx) {
                     .await
                 {
                     crate::ws_client::CodexCandidateReadiness::Materialized => {
-                        let readiness = async {
-                            sender
-                                .record_session_resumable(&agent_id, &candidate.session_id)
-                                .await?;
-                            sender.promote_codex_candidate(candidate).await
-                        };
-                        match readiness.await {
+                        match sender.promote_codex_candidate(candidate).await {
                             Ok(_) => materialized = true,
                             Err(error) => {
                                 tracing::error!(agent = %agent_id, %error, "codex readiness persistence failed")

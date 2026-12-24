@@ -256,19 +256,6 @@ impl RuntimeEngine {
         executor: &crate::blocking::BlockingExecutor,
         deadline: tokio::time::Instant,
     ) -> Result<Arc<WorkspaceClaimLease>> {
-        Ok(self
-            .admit_workspace_removal(keys, "Agent data removal", true, Some((executor, deadline)))
-            .await?
-            .expect("removal admission installs a lease"))
-    }
-
-    async fn admit_workspace_removal(
-        &self,
-        keys: WorkspaceClaimKeys,
-        operation: &'static str,
-        reserve: bool,
-        bounded: Option<(&crate::blocking::BlockingExecutor, tokio::time::Instant)>,
-    ) -> Result<Option<Arc<WorkspaceClaimLease>>> {
         let roots = self
             .cleanup_roots
             .clone()
@@ -285,12 +272,11 @@ impl RuntimeEngine {
             let probe = snapshot.clone();
             let roots = roots.clone();
             let target = keys.clone();
-            let deadline = bounded.map(|(_, deadline)| deadline);
             let probe = move || {
-                if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+                if tokio::time::Instant::now() >= deadline {
                     return Err(RuntimeError::WorkspaceCleanupInProgress);
                 }
-                for (id, path, state) in probe {
+                for (id, path, _) in probe {
                     if target.agent_id.as_ref() == Some(&id)
                         || path
                             .as_deref()
@@ -299,51 +285,26 @@ impl RuntimeEngine {
                             .flatten()
                             .is_some_and(|key| target.workspaces.contains(&key))
                     {
-                        return Ok(Some((id, state)));
+                        return Ok(true);
                     }
                 }
-                Ok(None)
+                Ok(false)
             };
-            let owner = if let Some((executor, _)) = bounded {
-                executor.run(probe).await.map_err(|error| {
-                    RuntimeError::Other(format!("workspace probe worker failed: {error}"))
-                })??
-            } else {
-                blocking_phase(probe).await?
-            };
+            let owned = executor.run(probe).await.map_err(|error| {
+                RuntimeError::Other(format!("workspace probe worker failed: {error}"))
+            })??;
             let agents = self.agents.read().await;
             let spawning = self.spawning.read().await;
             let deferred = self.deferred_spawns.read().await;
             if snapshot != owner_snapshot(&agents, &spawning, &deferred) {
                 continue;
             }
-            if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            if owned || tokio::time::Instant::now() >= deadline {
                 return Err(RuntimeError::WorkspaceCleanupInProgress);
-            }
-            if let Some((id, state)) = owner {
-                if bounded.is_some() {
-                    return Err(RuntimeError::WorkspaceCleanupInProgress);
-                }
-                return Err(RuntimeError::Other(format!(
-                    "{operation} refused: ownership mismatch: path is used by {state} agent {id}"
-                )));
-            }
-            if !reserve {
-                let state = self.workspace_claims.inner.lock().unwrap();
-                return if state
-                    .claims
-                    .iter()
-                    .any(|(_, _, existing)| keys.conflicts(existing))
-                {
-                    Err(RuntimeError::WorkspaceCleanupInProgress)
-                } else {
-                    Ok(None)
-                };
             }
             return self
                 .workspace_claims
                 .try_claim(keys, WorkspaceClaimKind::Removing)
-                .map(Some)
                 .map_err(|_| RuntimeError::WorkspaceCleanupInProgress);
         }
     }

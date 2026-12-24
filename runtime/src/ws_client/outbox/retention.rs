@@ -74,20 +74,3 @@ impl Sidecars {
         Ok(())
     }
 }
-impl DurableSignalStore {
-    pub(crate) async fn session_locator(&self, id: String) -> io::Result<Option<SessionLocator>> {
-        self.writer
-            .run(move |o| o.exited.sidecars.sessions.get(&id).cloned())
-            .await
-            .map_err(|_| redacted_error("legacy session locator lookup failed"))
-    }
-
-    pub(crate) async fn persist_checkout_removal_locator(
-        &self,
-        _locator: SessionLocator,
-    ) -> io::Result<()> {
-        Err(io::Error::other(
-            "legacy checkout locator writes are disabled",
-        ))
-    }
-}

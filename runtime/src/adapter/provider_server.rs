@@ -221,18 +221,9 @@ impl CodexServer {
     }
 
     pub async fn rpc(&mut self, method: &str, params: Value) -> Result<Value, ServerError> {
-        self.rpc_with_timeout(method, params, REQUEST_TIMEOUT).await
-    }
-
-    pub(crate) async fn rpc_with_timeout(
-        &mut self,
-        method: &str,
-        params: Value,
-        timeout: Duration,
-    ) -> Result<Value, ServerError> {
         let id = self.next_id.to_string();
         self.next_id += 1;
-        tokio::time::timeout(timeout, async {
+        tokio::time::timeout(REQUEST_TIMEOUT, async {
             let request = json!({"id": id, "method": method, "params": params});
             self.socket
                 .send(Message::Text(request.to_string().into()))
@@ -330,22 +321,12 @@ impl OpencodeServer {
         method: reqwest::Method,
         route: &str,
     ) -> Result<reqwest::Response, ServerError> {
-        self.request_with_timeout(method, route, REQUEST_TIMEOUT)
-            .await
-    }
-
-    pub(crate) async fn request_with_timeout(
-        &self,
-        method: reqwest::Method,
-        route: &str,
-        timeout: Duration,
-    ) -> Result<reqwest::Response, ServerError> {
         if !route.starts_with('/') {
             return Err(ServerError::InvalidResponse);
         }
         self.client
             .request(method, format!("http://127.0.0.1:{}{route}", self.port))
-            .timeout(timeout)
+            .timeout(REQUEST_TIMEOUT)
             .send()
             .await
             .map_err(|error| {

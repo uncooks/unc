@@ -717,12 +717,6 @@ struct CleanupExecutionKey {
     spawn_incarnation_id: Option<uuid::Uuid>,
 }
 
-/// Canonical workspace path of an agent's last execution on this runtime.
-#[derive(Clone, Debug)]
-struct WorkspaceIdentity {
-    path: std::path::PathBuf,
-}
-
 /// Outcome of [`perform_spawn`]. Failures are reported in-band by the caller as
 /// `SpawnFailed`; a `Cancelled` outcome means a `StopAgent` arrived before the
 /// process was launched and the partial worktree (if any) was cleaned up.
@@ -1129,7 +1123,6 @@ struct SpawnParams {
     agent_root: crate::safe_remove::PinnedRoot,
     spawning: Arc<RwLock<HashMap<AgentId, SpawnReservation>>>,
     codex_root: Option<crate::safe_remove::PinnedRoot>,
-    workspace_identities: Arc<RwLock<HashMap<AgentId, WorkspaceIdentity>>>,
     repo_locks: Arc<RepoLockMap>,
     /// Runtime instance id for per-agent tracing spans (see `RuntimeEngine`).
     runtime_id: Option<String>,
@@ -1908,7 +1901,6 @@ pub struct RuntimeEngine {
     opencode_auth: Arc<crate::adapter::OpencodeAuthState>,
     /// Canonical cwd used to key adapter transcript stores. Retained after
     /// StopAgent so export/purge never reconstruct it from a stale root name.
-    workspace_identities: Arc<RwLock<HashMap<AgentId, WorkspaceIdentity>>>,
     #[cfg(test)]
     service_phase_gate: Arc<std::sync::Mutex<Option<ServicePhaseGate>>>,
     #[cfg(test)]
@@ -3355,7 +3347,6 @@ impl RuntimeEngine {
             // repos dir there is nowhere for the helper's private store, and
             // the runtime does not advertise `opencode-auth-v1`.
             opencode_auth: crate::adapter::OpencodeAuthState::new(None),
-            workspace_identities: Arc::new(RwLock::new(HashMap::new())),
             #[cfg(test)]
             status_probe_gate: Default::default(),
             #[cfg(test)]
@@ -4198,117 +4189,6 @@ impl RuntimeEngine {
             .with_codex_fork_read(Some(self.begin_fork_read(source).unwrap()))
     }
 
-    async fn recover_workspace_identities(&self, records: &[crate::ws_client::ExitedAgentRecord]) {
-        if records.is_empty() {
-            return;
-        }
-        let Some(roots) = self.cleanup_roots.as_ref() else {
-            return;
-        };
-        let owned_roots = roots.clone();
-        let records: Vec<_> = records
-            .iter()
-            .filter(|r| {
-                r.worktree
-                    .as_ref()
-                    .is_some_and(|w| w.target_device != 0 && w.target_inode != 0)
-            })
-            .cloned()
-            .collect();
-        if records.is_empty() {
-            return;
-        }
-
-        let result = crate::blocking::run_short_blocking(move || {
-            let roots = &owned_roots;
-            let mut winners: HashMap<AgentId, ((u64, u64), crate::ws_client::ExitedAgentRecord)> =
-                HashMap::new();
-            let mut ambiguous: std::collections::HashSet<AgentId> =
-                std::collections::HashSet::new();
-            for record in &records {
-                let Some(worktree) = record.worktree.as_ref() else {
-                    continue;
-                };
-                let root = if record.bare_repo.is_some() {
-                    &roots.worktrees
-                } else {
-                    &roots.agents
-                };
-                if !Self::durable_root_matches(root, worktree) {
-                    tracing::warn!(
-                        agent = %record.agent_id,
-                        "workspace identity recovery skipped: worktrees root identity changed"
-                    );
-                    continue;
-                }
-                let relative = std::path::Path::new(&worktree.relative);
-                match root.directory_identity(relative) {
-                    Ok(Some((device, inode)))
-                        if device == worktree.target_device && inode == worktree.target_inode => {}
-                    Ok(_) => continue,
-                    Err(error) => {
-                        tracing::warn!(
-                            agent = %record.agent_id,
-                            %error,
-                            "workspace identity recovery skipped: worktree identity unreadable"
-                        );
-                        continue;
-                    }
-                }
-                let key = (
-                    record.execution_generation.unwrap_or(0),
-                    record.ordinal.unwrap_or(0),
-                );
-                let agent_id = AgentId::new(record.agent_id.clone());
-                match winners.get(&agent_id) {
-                    Some(&(found, _)) if found > key => {}
-                    Some(&(found, ref existing)) if found == key => {
-                        if existing.spawn_incarnation_id != record.spawn_incarnation_id {
-                            ambiguous.insert(agent_id);
-                        }
-                    }
-                    _ => {
-                        ambiguous.remove(&agent_id);
-                        winners.insert(agent_id, (key, record.clone()));
-                    }
-                }
-            }
-            (winners, ambiguous)
-        })
-        .await;
-        let Ok((winners, ambiguous)) = result else {
-            return;
-        };
-        let mut identities = self.workspace_identities.write().await;
-        for (agent_id, (_, record)) in winners {
-            if ambiguous.contains(&agent_id) {
-                tracing::warn!(
-                    agent = %agent_id,
-                    "workspace identity recovery skipped: two retained executions tie on generation"
-                );
-                continue;
-            }
-            if identities.contains_key(&agent_id) {
-                continue;
-            }
-            let Some(worktree) = record.worktree.as_ref() else {
-                continue;
-            };
-            identities.insert(
-                agent_id,
-                WorkspaceIdentity {
-                    path: (if record.bare_repo.is_some() {
-                        &roots.worktrees
-                    } else {
-                        &roots.agents
-                    })
-                    .path()
-                    .join(&worktree.relative),
-                },
-            );
-        }
-    }
-
     /// Open the durable signal store under `workdir` and install it, as the
     /// runtime's WebSocket client does at startup. A Codex session only
     /// starts once its rollout candidate is durable, so live integration tests
@@ -4356,7 +4236,6 @@ impl RuntimeEngine {
         sweep_exports: bool,
     ) -> std::io::Result<()> {
         let recovered_exited = store.pending_exited_agents().await?;
-        self.recover_workspace_identities(&recovered_exited).await;
         let mut exited = self.exited_agents.write().await;
         for record in recovered_exited {
             exited.insert(
@@ -6843,7 +6722,6 @@ impl RuntimeEngine {
                             .cleanup_roots
                             .as_ref()
                             .map(|roots| roots.codex_home.clone()),
-                        workspace_identities: engine.workspace_identities.clone(),
                         repo_locks: engine.repo_locks.clone(),
                         runtime_id: engine.runtime_id.clone(),
                         adapter_catalog: engine.adapter_catalog.clone(),
@@ -11537,7 +11415,6 @@ async fn perform_spawn_inner(
         agent_root,
         spawning,
         codex_root,
-        workspace_identities,
         repo_locks,
         runtime_id,
         adapter_catalog,
@@ -12430,10 +12307,6 @@ async fn perform_spawn_inner(
             )
             .await?;
         spawn.working_dir = path.clone();
-        workspace_identities
-            .write()
-            .await
-            .insert(agent_id.clone(), WorkspaceIdentity { path: path.clone() });
     }
     // Whether `worktree_path` is a real git worktree. False for a scratch
     // workspace, which must never have git shelled out inside it: `git
@@ -16221,205 +16094,6 @@ esac
         })
         .await
         .expect("only the same-bucket command should wait for cancellation");
-    }
-
-    /// Records the recovery has to choose between. Built here rather than
-    /// retired through the engine because the interesting cases — a tie, a
-    /// record from before directory identities were stamped, a directory that
-    /// has been replaced since — are ones the live retire path cannot produce
-    /// on demand.
-    fn recoverable_exited_record(
-        roots: &CleanupRoots,
-        agent_id: &str,
-        generation: Option<u64>,
-        incarnation: Option<uuid::Uuid>,
-        ordinal: Option<u64>,
-        relative: &str,
-        identity: Option<(u64, u64)>,
-    ) -> crate::ws_client::ExitedAgentRecord {
-        use std::os::unix::fs::MetadataExt;
-        let root = std::fs::metadata(roots.agents.descriptor_path()).unwrap();
-        let (target_device, target_inode) = identity.unwrap_or((0, 0));
-        crate::ws_client::ExitedAgentRecord {
-            version: 2,
-            agent_id: agent_id.to_owned(),
-            execution_generation: generation,
-            spawn_incarnation_id: incarnation,
-            terminal_kind: crate::ws_client::ExitedAgentTerminalKind::AgentExited,
-            phase: crate::ws_client::ExitedAgentPhase::Retained,
-            signal_id: Some(uuid::Uuid::new_v4()),
-            stream_epoch: None,
-            state_sequence: None,
-            ordinal,
-            envelope_json: None,
-            service_disposition: crate::ws_client::ExitedAgentDisposition::Cleaned,
-            worktree_disposition: crate::ws_client::ExitedAgentDisposition::Retained,
-            worktree: Some(crate::ws_client::DurableRelativePath {
-                relative: relative.to_owned(),
-                root_device: root.dev(),
-                root_inode: root.ino(),
-                target_device,
-                target_inode,
-            }),
-            bare_repo: None,
-            runtime_private: None,
-            agent_dir: None,
-            live_session_facts: crate::ws_client::DurableLiveSessionFacts::default(),
-            review_reservation: false,
-            physical_cleanup_complete: false,
-            installed_checkout: false,
-            superseded: Vec::new(),
-        }
-    }
-
-    /// One agent, one generation, two incarnations: a spawn repair mints a new
-    /// incarnation without advancing the generation, so both tombstones are
-    /// legitimate and both are on disk under their own names. `readdir` order
-    /// must not pick the winner — the outbox ordinal, which is the order the
-    /// exits were actually published in, does.
-    #[tokio::test]
-    async fn recovery_picks_the_later_exit_when_two_incarnations_share_a_generation() {
-        use std::os::unix::fs::MetadataExt;
-        let repos = tempfile::tempdir().unwrap();
-        let claude = tempfile::tempdir().unwrap();
-        let codex = tempfile::tempdir().unwrap();
-        let agent_id = AgentId::new("repaired-spawn");
-        // Distinct directories, so the cached path shows which record won.
-        let relative = format!("{}/scratch", agent_id.0);
-        let earlier_relative = format!("{}/earlier", agent_id.0);
-        let wt = repos.path().join("agents").join(&relative);
-        let earlier_wt = repos.path().join("agents").join(&earlier_relative);
-        std::fs::create_dir_all(&wt).unwrap();
-        std::fs::create_dir_all(&earlier_wt).unwrap();
-        let identity = {
-            let meta = std::fs::metadata(&wt).unwrap();
-            (meta.dev(), meta.ino())
-        };
-        let earlier_identity = {
-            let meta = std::fs::metadata(&earlier_wt).unwrap();
-            (meta.dev(), meta.ino())
-        };
-        let engine = engine_with_test_cleanup_roots(repos.path(), claude.path(), codex.path());
-        let roots = engine.cleanup_roots.as_ref().unwrap();
-        let first = uuid::Uuid::new_v4();
-        let second = uuid::Uuid::new_v4();
-        let records = vec![
-            recoverable_exited_record(
-                roots,
-                &agent_id.0,
-                Some(4),
-                Some(second),
-                Some(91),
-                &relative,
-                Some(identity),
-            ),
-            recoverable_exited_record(
-                roots,
-                &agent_id.0,
-                Some(4),
-                Some(first),
-                Some(12),
-                &earlier_relative,
-                Some(earlier_identity),
-            ),
-        ];
-
-        engine.recover_workspace_identities(&records).await;
-
-        let identities = engine.workspace_identities.read().await;
-        assert_eq!(
-            identities.get(&agent_id).map(|found| found.path.clone()),
-            Some(roots.agents.path().join(&relative)),
-            "the later ordinal names the directory"
-        );
-    }
-
-    /// The same collision with nothing to break the tie: install neither.
-    #[tokio::test]
-    async fn recovery_installs_nothing_when_two_tombstones_tie() {
-        use std::os::unix::fs::MetadataExt;
-        let repos = tempfile::tempdir().unwrap();
-        let claude = tempfile::tempdir().unwrap();
-        let codex = tempfile::tempdir().unwrap();
-        let agent_id = AgentId::new("tied-tombstones");
-        let relative = format!("{}/scratch", agent_id.0);
-        let wt = repos.path().join("agents").join(&relative);
-        std::fs::create_dir_all(&wt).unwrap();
-        let identity = {
-            let meta = std::fs::metadata(&wt).unwrap();
-            (meta.dev(), meta.ino())
-        };
-        let engine = engine_with_test_cleanup_roots(repos.path(), claude.path(), codex.path());
-        let roots = engine.cleanup_roots.as_ref().unwrap();
-        let records = vec![
-            recoverable_exited_record(
-                roots,
-                &agent_id.0,
-                Some(4),
-                Some(uuid::Uuid::new_v4()),
-                None,
-                &relative,
-                Some(identity),
-            ),
-            recoverable_exited_record(
-                roots,
-                &agent_id.0,
-                Some(4),
-                Some(uuid::Uuid::new_v4()),
-                None,
-                &relative,
-                Some(identity),
-            ),
-        ];
-
-        engine.recover_workspace_identities(&records).await;
-
-        assert!(engine.workspace_identities.read().await.is_empty());
-    }
-
-    /// A record only proves ownership of the directory it observed. A tree
-    /// removed and recreated at the same relative path is a different inode,
-    /// and a record without a target identity proves no directory ownership —
-    /// neither recovers.
-    #[tokio::test]
-    async fn recovery_refuses_a_replaced_directory_and_an_unidentified_record() {
-        use std::os::unix::fs::MetadataExt;
-        let repos = tempfile::tempdir().unwrap();
-        let claude = tempfile::tempdir().unwrap();
-        let codex = tempfile::tempdir().unwrap();
-        let replaced = AgentId::new("replaced-directory");
-        let legacy = AgentId::new("legacy-record");
-        let engine = engine_with_test_cleanup_roots(repos.path(), claude.path(), codex.path());
-        let roots = engine.cleanup_roots.as_ref().unwrap();
-        let mut records = Vec::new();
-        for agent_id in [&replaced, &legacy] {
-            let relative = format!("{}/scratch", agent_id.0);
-            let wt = repos.path().join("agents").join(&relative);
-            std::fs::create_dir_all(&wt).unwrap();
-            let observed = {
-                let meta = std::fs::metadata(&wt).unwrap();
-                (meta.dev(), meta.ino())
-            };
-            // `replaced`: the record names a directory that is no longer the
-            // one at that path, which is what a later spawn that rebuilt the
-            // tree leaves behind. Stated as an inode rather than staged on
-            // disk, because a filesystem is free to hand the same inode back.
-            // The unidentified record has no target identity.
-            let named = (agent_id == &replaced).then_some((observed.0, observed.1 ^ 1));
-            records.push(recoverable_exited_record(
-                roots,
-                &agent_id.0,
-                Some(3),
-                Some(uuid::Uuid::new_v4()),
-                Some(5),
-                &relative,
-                named,
-            ));
-        }
-
-        engine.recover_workspace_identities(&records).await;
-
-        assert!(engine.workspace_identities.read().await.is_empty());
     }
 
     /// Sets an env var for the duration of a test and restores the prior value

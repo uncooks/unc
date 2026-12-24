@@ -384,21 +384,6 @@ impl SignalSender {
         Ok(())
     }
 
-    pub(crate) async fn record_session_resumable(
-        &self,
-        agent: &AgentId,
-        id: &str,
-    ) -> Result<(), String> {
-        if let Some((lists, provider, _)) = self.conversations.clone() {
-            let (agent, id) = (agent.clone(), id.to_owned());
-            crate::blocking::run_short_blocking(move || lists.resumable(&agent, provider, &id))
-                .await
-                .map_err(|error| error.to_string())?
-                .map_err(|error| error.to_string())?;
-        }
-        Ok(())
-    }
-
     async fn record_session_signal(&self, signal: &Signal) -> Result<(), String> {
         if let Signal::SessionStarted {
             agent_id,
@@ -818,8 +803,6 @@ impl SignalSender {
                 .await
             {
                 crate::ws_client::CodexCandidateReadiness::Materialized => {
-                    self.record_session_resumable(agent_id, &candidate.session_id)
-                        .await?;
                     self.promote_codex_candidate_direct(
                         candidate,
                         crate::types::emission_time_ms(),

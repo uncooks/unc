@@ -111,7 +111,6 @@ impl RuntimeEngine {
                 );
             }
         }
-        self.workspace_identities.write().await.remove(agent);
         Ok(())
     }
 }
