@@ -173,6 +173,8 @@ pub(crate) struct SessionLists {
     sessions: PinnedRoot,
     trash: PinnedRoot,
     index: Mutex<Index>,
+    #[cfg(test)]
+    pub(in crate::engine) fail_handoff_sync: std::sync::atomic::AtomicBool,
 }
 
 impl SessionLists {
@@ -210,6 +212,8 @@ impl SessionLists {
             sessions,
             trash,
             index: Mutex::new(index),
+            #[cfg(test)]
+            fail_handoff_sync: false.into(),
         })
     }
 
@@ -304,7 +308,7 @@ impl SessionLists {
             }))
     }
 
-    /// Move the list last; keep the same batch on a sync error so retry can sync both parents.
+    /// Move the list last into a fresh batch and sync both parents.
     pub(in crate::engine) fn hand_off(&self, agent: &AgentId, batch: Uuid) -> io::Result<()> {
         let from = live(agent)?;
         let to = Location::Trash(batch);
@@ -319,6 +323,13 @@ impl SessionLists {
         } else if index.lists.contains_key(&from) {
             return Err(invalid("indexed conversation list missing from disk"));
         }
+        #[cfg(test)]
+        if self
+            .fail_handoff_sync
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(io::Error::other("injected handoff sync failure"));
+        }
         dir.sync_directory()?;
         self.trash.sync_directory()?;
         self.sessions.sync_directory()
@@ -327,6 +338,10 @@ impl SessionLists {
     /// Drop exact shared entries, returning only entries with no possible in-place owner.
     pub(in crate::engine) fn pending(&self, batch: Uuid) -> io::Result<Vec<Entry>> {
         let mut index = self.index.lock().unwrap();
+        let at = Location::Trash(batch);
+        if !index.lists.contains_key(&at) {
+            return Ok(Vec::new());
+        }
         let unreadable = index
             .lists
             .iter()
@@ -339,7 +354,6 @@ impl SessionLists {
             let restored = read(&self.sessions, Path::new(&agent), false)?;
             index.set(Location::Live(agent), Some(Ok(restored)));
         }
-        let at = Location::Trash(batch);
         if matches!(index.lists.get(&at), Some(Err(_))) {
             let restored = read(&self.batch(batch)?, Path::new(TRASH_LIST), true)?;
             index.set(at.clone(), Some(Ok(restored)));
@@ -633,7 +647,6 @@ mod tests {
         lists.started(&a, P, SESSION, None, false, None).unwrap();
         assert!(lists.check_source(&b, P, SESSION).is_err());
         let old = batch(&lists);
-        lists.hand_off(&a, old).unwrap();
         lists.hand_off(&a, old).unwrap();
         let reopened = SessionLists::load(&runtime).unwrap();
         for agent in [&a, &b] {

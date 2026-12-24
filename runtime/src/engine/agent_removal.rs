@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -28,6 +28,7 @@ struct ClaimedWorkspaces {
     _lease: Arc<super::WorkspaceClaimLease>,
 }
 
+#[derive(Debug)]
 enum Incomplete {
     Busy,
     Blocked(&'static str),
@@ -147,30 +148,6 @@ impl RuntimeEngine {
         })
     }
 
-    /// Revalidate a parked fork without recreating the source agent's journal.
-    pub(super) async fn check_fork_conversation(
-        &self,
-        source: &crate::types::ForkSource,
-    ) -> crate::types::Result<()> {
-        let Some(records) = self.conversation_records() else {
-            return Ok(());
-        };
-        let session = source.session_id.clone();
-        let given_up = super::blocking_phase(move || Ok(records.is_given_up(&session)?)).await;
-        match given_up {
-            Ok(false) => Ok(()),
-            Ok(true) => Err(crate::types::RuntimeError::Other(
-                super::agent_sessions::MISSING_SESSION.into(),
-            )),
-            Err(error) => {
-                tracing::error!(agent_id = %source.agent_id, %error, "could not check fork source conversation");
-                Err(crate::types::RuntimeError::Other(
-                    "The runtime could not verify the source conversation.".into(),
-                ))
-            }
-        }
-    }
-
     pub(crate) fn removal_would_interrupt_read(&self, agent: &AgentId) -> bool {
         self.session_uses.reading(agent)
     }
@@ -219,7 +196,7 @@ impl RuntimeEngine {
         deadline: RemovalDeadline,
     ) -> Result<Option<RetainedCheckoutSession>, Incomplete> {
         deadline.check(agent, "stop executions")?;
-        let stopped_paths = self.stop_agent_for_removal(agent, deadline).await?;
+        self.stop_agent_for_removal(agent, deadline).await?;
         deadline.check(agent, "stop services")?;
         self.stop_services_for_removal(agent, deadline).await?;
         deadline.check(agent, "cancel worktree cleanup")?;
@@ -232,34 +209,17 @@ impl RuntimeEngine {
 
         deadline.check(agent, "claim checkouts")?;
         let workspaces = self.claim_removal_workspaces(agent, deadline).await?;
-        deadline.check(agent, "capture final snapshots")?;
-        let _build = match self
-            .signal_tx
-            .snapshots
-            .capture_for_agent_removal(
-                agent,
-                workspaces.checkouts.clone(),
-                stopped_paths,
-                file_executor(),
-                deadline.0,
-            )
-            .await
-        {
-            Ok(permit) => permit,
-            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-                tracing::error!(agent_id = %agent, phase = "capture final snapshots", "agent removal deadline elapsed");
-                return Err(Incomplete::Busy);
-            }
-            Err(error) => {
-                tracing::error!(agent_id = %agent, %error, "agent removal could not join snapshot work");
-                return Err(Incomplete::Blocked(
-                    "The runtime could not finish capturing the agent's snapshots.",
-                ));
-            }
+        let Some(lists) = self.session_lists() else {
+            return if self.cleanup_roots.is_none() {
+                Ok(None)
+            } else {
+                Err(Incomplete::Blocked(
+                    "The runtime could not open the conversation lists.",
+                ))
+            };
         };
-        deadline.check(agent, "move agent data")?;
         let session = self
-            .move_agent_data(agent, scope, &workspaces, deadline)
+            .move_agent_data(agent, scope, &workspaces, deadline, lists)
             .await?;
         deadline.check(agent, "finish move")?;
         Ok(session)
@@ -269,8 +229,7 @@ impl RuntimeEngine {
         &self,
         agent: &AgentId,
         deadline: RemovalDeadline,
-    ) -> Result<HashSet<PathBuf>, Incomplete> {
-        let mut stopped_paths = HashSet::new();
+    ) -> Result<(), Incomplete> {
         loop {
             let changed = self.workspace_claims.changed.notified();
             tokio::pin!(changed);
@@ -294,9 +253,6 @@ impl RuntimeEngine {
                     .collect();
                 let mut filesystem = None;
                 if let Some(handle) = agents.get(agent) {
-                    if let Some(path) = &handle.worktree_path {
-                        stopped_paths.insert(path.clone());
-                    }
                     completions.push(handle.completion.subscribe());
                     StopTarget::Live(handle).request(Some(STOP_REASON.into()));
                     handle.completion.removal.cancel();
@@ -332,7 +288,7 @@ impl RuntimeEngine {
                 (completions, filesystem, admitting)
             };
             if completions.is_empty() && !admitting {
-                return Ok(stopped_paths);
+                return Ok(());
             }
 
             // These are observations of ownership and file writers; the
@@ -563,31 +519,6 @@ impl RuntimeEngine {
         Ok(())
     }
 
-    async fn retained_checkout_session(
-        &self,
-        agent: &AgentId,
-        deadline: RemovalDeadline,
-    ) -> Result<Option<RetainedCheckoutSession>, Incomplete> {
-        let Some(records) = self.conversation_records() else {
-            return Ok(None);
-        };
-        let id = agent.clone();
-        let result = file_executor()
-            .run(move || {
-                deadline.check(&id, "read kept conversation")?;
-                records.current(&id).map_err(|error| {
-                    tracing::error!(agent_id = %id, %error, "could not read retained conversation");
-                    Incomplete::Blocked("The runtime could not read the kept conversation.")
-                })
-            })
-            .await
-            .map_err(|error| {
-                tracing::error!(agent_id = %agent, %error, "retained conversation reader ended abnormally");
-                Incomplete::Blocked("The runtime could not read the kept conversation.")
-            })?;
-        result
-    }
-
     async fn claim_removal_workspaces(
         &self,
         agent: &AgentId,
@@ -613,14 +544,16 @@ impl RuntimeEngine {
             tracing::error!(agent_id = %agent, path = %roots.worktrees.path().display(), %error, "could not enumerate agent checkouts");
             Incomplete::Blocked("The runtime could not inspect the agent's checkouts.")
         };
-        let (paths, agents_identity) = file_executor().run(move || {
-            deadline.check(&id, "enumerate checkouts")?;
-            let inspect = || std::io::Result::Ok((worktree_locations(&discover, &id)?, discover.agents.identity()?));
-            inspect().map_err(|error| {
-                tracing::error!(agent_id = %id, path = %discover.worktrees.path().display(), %error, "could not enumerate agent checkouts");
-                Incomplete::Blocked("The runtime could not inspect the agent's checkouts.")
+        let paths = file_executor()
+            .run(move || {
+                deadline.check(&id, "enumerate checkouts")?;
+                worktree_locations(&discover, &id).map_err(|error| {
+                    tracing::error!(agent_id = %id, path = %discover.worktrees.path().display(), %error, "could not enumerate agent checkouts");
+                    Incomplete::Blocked("The runtime could not inspect the agent's checkouts.")
+                })
             })
-        }).await.map_err(|error| io_failed(&error))??;
+            .await
+            .map_err(|error| io_failed(&error))??;
         keys.workspaces = paths
             .iter()
             .map(|relative_path| super::WorkspaceKey {
@@ -629,7 +562,7 @@ impl RuntimeEngine {
             })
             .collect();
         keys.workspaces.push(super::WorkspaceKey {
-            root_identity: agents_identity,
+            root_identity: roots.agents.identity().map_err(|error| io_failed(&error))?,
             relative_path: PathBuf::from(&agent.0).join("scratch"),
         });
         deadline.check(agent, "acquire checkout claim")?;
@@ -643,12 +576,8 @@ impl RuntimeEngine {
                 }
                 _ => io_failed(&error),
             })?;
-        let checkouts = paths
-            .into_iter()
-            .map(|path| roots.worktrees.path().join(path))
-            .collect();
         Ok(ClaimedWorkspaces {
-            checkouts,
+            checkouts: paths,
             _lease: lease,
         })
     }
@@ -695,15 +624,14 @@ fn worktree_locations(
             continue;
         }
         let name = PathBuf::from(entry.file_name());
-        let bucket = match roots.worktrees.child(&name, false) {
-            Ok(bucket) => bucket,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+        let Some(bucket) = super::agent_trash::optional(roots.worktrees.child(&name, false))?
+        else {
+            continue;
         };
-        match std::fs::symlink_metadata(bucket.descriptor_path().join(&agent.0)) {
-            Ok(_) => paths.push(name.join(&agent.0)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+        if super::agent_trash::optional(bucket.descriptor_path().join(&agent.0).symlink_metadata())?
+            .is_some()
+        {
+            paths.push(name.join(&agent.0));
         }
     }
     paths.sort_unstable();
@@ -808,49 +736,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parked_fork_cannot_reopen_a_given_up_conversation() {
-        use super::super::agent_sessions::{Provider, RemovalRecord, MISSING_SESSION};
+    async fn parked_fork_requires_the_source_agents_list() {
+        use super::super::agent_sessions::{Provider, MISSING_SESSION};
 
         let root = tempfile::tempdir().unwrap();
         let engine = RuntimeEngine::new().with_repos_dir(Some(root.path().join("repos")));
-        let records = engine.conversation_records().unwrap();
+        let lists = engine.session_lists().unwrap();
         let agent = AgentId::new("42");
-        let sources = [
-            (Provider::Claude, "claude-id"),
-            (Provider::Codex, "codex-id"),
-        ];
-        for (provider, id) in sources {
-            records
-                .started(&agent, provider, id, true, None)
-                .await
+        let another = AgentId::new("43");
+        for (provider, adapter, id) in [
+            (Provider::Claude, "claude", "claude-id"),
+            (Provider::Codex, "codex", "codex-id"),
+        ] {
+            lists
+                .started(&agent, provider, id, None, true, None)
                 .unwrap();
-        }
-        let fork_source = |id: &str| crate::types::ForkSource {
-            agent_id: agent.clone(),
-            session_id: id.into(),
-            attempt_id: "attempt".into(),
-            capture_id: None,
-            reuse_capture: false,
-        };
-        for (_, id) in sources {
+            lists
+                .started(&another, provider, id, None, true, None)
+                .unwrap();
             engine
-                .check_fork_conversation(&fork_source(id))
+                .check_conversation_source(&agent, adapter, id)
                 .await
                 .unwrap();
         }
-        let mut removal = RemovalRecord::new(&agent);
-        super::super::blocking_phase(move || {
-            records.import_legacy(&[])?;
-            records.give_up_journal(uuid::Uuid::new_v4(), &mut removal)?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-        for (_, id) in sources {
-            let result = engine.check_fork_conversation(&fork_source(id)).await;
+        let response = engine.remove_agent_data(agent.clone(), Scope::Agent).await;
+        assert_eq!(response["done"], true, "{response}");
+        for (adapter, id) in [("claude", "claude-id"), ("codex", "codex-id")] {
+            let result = engine.check_conversation_source(&agent, adapter, id).await;
             assert!(
                 matches!(result, Err(crate::types::RuntimeError::Other(msg)) if msg == MISSING_SESSION)
             );
+            engine
+                .check_conversation_source(&another, adapter, id)
+                .await
+                .unwrap();
         }
     }
 
@@ -1098,7 +1017,10 @@ mod tests {
             .await
             .ok()
             .unwrap();
-        assert_eq!(removal.checkouts, paths);
+        assert_eq!(
+            removal.checkouts,
+            [PathBuf::from("first/15"), PathBuf::from("second/15")]
+        );
         for path in &paths {
             let keys = engine
                 .workspace_claim_keys(None, path, false)
@@ -1233,24 +1155,19 @@ mod tests {
     async fn checkout_ack_carries_kept_session_without_an_emitted_signal() {
         let root = tempfile::tempdir().unwrap();
         let engine = RuntimeEngine::new().with_repos_dir(Some(root.path().join("repos")));
-        engine
-            .conversation_records()
-            .unwrap()
-            .import_legacy(&[])
-            .unwrap();
         let agent = AgentId::new("1");
         let mut signals = engine.subscribe_signals();
         engine
-            .conversation_records()
+            .session_lists()
             .unwrap()
             .started(
                 &agent,
                 super::super::agent_sessions::Provider::Claude,
                 "kept",
+                None,
                 true,
                 Some("replaced"),
             )
-            .await
             .unwrap();
         let checkout = engine
             .remove_agent_data(agent.clone(), Scope::Checkout)
