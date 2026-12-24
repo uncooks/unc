@@ -1,7 +1,4 @@
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
-import { removalPending, requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
-import { removalHeld } from "@/server/engine/agent-data-removal-dispatch";
-import { gateBeforeCommit } from "../helpers/postgres";
 import { ulid } from "ulid";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -63,6 +60,7 @@ import {
   barrier,
   createPostgresTestEnv,
   describePostgres,
+  gateBeforeCommit,
   instrumentPostgresPool,
   rolledBackSkip,
   type PostgresSession,
@@ -360,6 +358,10 @@ describePostgres("Git push credential row locking", () => {
   it.each(["push first", "removal first"] as const)(
     "fences a checkout push against removal: %s",
     async (order) => {
+      // Load the removal graph after Vitest installs the runtime command mock.
+      const { removalPending, requestAgentDataRemoval } =
+        await import("@/server/engine/agent-data-removal");
+      const { removalHeld } = await import("@/server/engine/agent-data-removal-dispatch");
       const f = await fixture(false, true);
       const reached = barrier();
       const release = barrier();
