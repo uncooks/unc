@@ -13,6 +13,11 @@ fn test_engine(root: &std::path::Path) -> RuntimeEngine {
     engine.cleanup_roots.as_mut().unwrap().codex_home =
         crate::safe_remove::PinnedRoot::admit(&root.join("codex"), true).unwrap();
     engine
+        .conversation_records()
+        .unwrap()
+        .import_legacy(&[])
+        .unwrap();
+    engine
 }
 
 const TRANSCRIPT: &str = "{\"payload\":{\"id\":\"sess-1\"},\"type\":\"session_meta\"}\n";
@@ -94,11 +99,10 @@ impl Fixture {
         assert_eq!(answer["done"], true, "{answer}");
     }
 
-    fn stop(&self, n: u64, keep_worktree: bool) -> Command {
+    fn stop(&self, n: u64) -> Command {
         Command::StopAgent {
             agent_id: self.id.clone(),
             reason: None,
-            keep_worktree,
             expected_execution_generation: Some(n),
             expected_spawn_incarnation_id: Some(Uuid::from_u128(n.into())),
         }
@@ -189,17 +193,7 @@ impl Fixture {
             state.mark_admitted();
             let engine = self.engine.as_ref().clone().with_toolchains(Some(state));
             engine.review_command(command).await.unwrap();
-            let stopped = engine
-                .review_command(self.stop(n, kind == KeepDuringToolchains))
-                .await;
-            if kind == DiscardDuringToolchains {
-                assert!(stopped.unwrap_err().to_string().contains("owner changed"));
-            } else if kind == LegacyRefusal {
-                let err = stopped.unwrap_err();
-                assert!(err.to_string().contains("lacks checkout proof"), "{err}");
-            } else {
-                stopped.unwrap();
-            }
+            engine.review_command(self.stop(n)).await.unwrap();
         } else {
             self.engine.review_command(command).await.unwrap();
         }
@@ -223,21 +217,13 @@ impl Fixture {
                     .is_none());
             }
             let cancel = self.engine.spawning.read().await[&self.id].cancel.clone();
-            let (stop, ()) = tokio::join!(
-                self.engine
-                    .review_command(self.stop(n, kind != DiscardAfterVerification)),
-                async {
-                    while !cancel.load(Ordering::SeqCst) {
-                        tokio::task::yield_now().await;
-                    }
-                    gate.0.release();
+            let (stop, ()) = tokio::join!(self.engine.review_command(self.stop(n)), async {
+                while !cancel.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
                 }
-            );
-            if kind == DiscardAfterVerification {
-                assert!(stop.unwrap_err().to_string().contains("owner changed"));
-            } else {
-                stop.unwrap();
-            }
+                gate.0.release();
+            });
+            stop.unwrap();
         }
         let outcome = loop {
             let signal = signals.recv().await.unwrap();
@@ -343,17 +329,14 @@ impl Fixture {
                     let installed = self.proof().await;
                     assert!(installed.installed);
                     assert_eq!(installed.execution.key.generation, n);
-                    assert!(recovered.review_command(self.stop(1, false)).await.is_err());
+                    recovered.review_command(self.stop(1)).await.unwrap();
                     assert_eq!(fs::read(path.join("notes")).unwrap(), b"keep");
                     assert_eq!(
                         fs::metadata(path).unwrap().ino(),
                         installed.workspace.target_inode
                     );
                 }
-                self.engine
-                    .review_command(self.stop(n, true))
-                    .await
-                    .unwrap();
+                self.engine.review_command(self.stop(n)).await.unwrap();
             }
             (Signal::SpawnFailed { error, .. }, FetchFailure) => {
                 assert!(error.to_lowercase().contains("fetch"), "{error}")
@@ -435,7 +418,12 @@ impl Fixture {
             )
             .await
             .unwrap();
-        assert_eq!(metadata.execution.unwrap().key.generation, 1);
+        if let Some(archived) = &metadata.archived_checkout {
+            assert!(!self.path.exists());
+            assert_eq!(archived.cwd, self.path.to_str().unwrap());
+        } else {
+            assert_eq!(metadata.execution.unwrap().key.generation, 1);
+        }
         let facts = metadata.facts.unwrap();
         assert_eq!(facts.session_id.as_deref(), Some("sess-1"));
         assert_eq!(
@@ -681,8 +669,7 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
             assert!(proof.installed);
             fs::write(r.path.join("notes"), "keep").unwrap();
             if name == "remove-without-repo" {
-                let remove = r.checkout_removal();
-                engine.review_command(remove).await.unwrap();
+                r.remove_checkout(&engine).await;
                 assert!(!r.path.exists());
                 assert!(store.review_proof(name.into()).await.unwrap().is_none());
                 r.attempt(2, &r.second, Review).await;
@@ -696,7 +683,7 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
             if name == "4712" || name.starts_with("ack-") || name.starts_with("http-") {
                 let hold = ack_gate.lock().await;
                 let outcome = Box::pin(r.run_until_terminal(2, &r.second, kind)).await;
-                engine.review_command(r.stop(2, true)).await.unwrap();
+                engine.review_command(r.stop(2)).await.unwrap();
                 let transcript = matches!(name, "ack-failed" | "ack-candidate");
                 if transcript {
                     Box::pin(r.assert_export(&engine)).await;
@@ -717,7 +704,7 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
                 let installed = r.proof().await;
                 if kind == Review {
                     for _ in 0..2 {
-                        engine.review_command(r.stop(1, true)).await.unwrap();
+                        engine.review_command(r.stop(1)).await.unwrap();
                         assert_eq!(installed, r.proof().await);
                         assert_eq!(installed.workspace, proof.workspace);
                         assert_eq!(fs::read(r.path.join("notes")).unwrap(), b"keep");
@@ -854,7 +841,6 @@ async fn publish_legacy_park(
         Some(1),
         Some(token),
         &exit,
-        true,
         Some(workspace),
         Some(bare),
         Some(
@@ -1486,7 +1472,6 @@ async fn legacy_wake(kind: ParkedWake) {
                     .review_command(Command::StopAgent {
                         agent_id: id.clone(),
                         reason: None,
-                        keep_worktree: true,
                         expected_execution_generation: Some(1),
                         expected_spawn_incarnation_id: Some(predecessor),
                     })
@@ -1628,13 +1613,22 @@ async fn legacy_review_transition(transition: Attempt) {
             .is_some());
         if transition == Attempt::DiscardAfterVerification {
             let hold = ack_gate.lock().await;
-            let outcome = Box::pin(r.run_until_terminal(3, &r.second, transition)).await;
+            Box::pin(r.run_until_terminal(3, &r.second, transition)).await;
             assert_eq!(r.proof().await.execution.key.generation, 1);
             assert_eq!(fs::read(r.path.join("notes")).unwrap(), b"keep");
             r.remove_checkout(&r.engine).await;
             assert!(!r.path.exists());
+            let key = (r.id.0.clone(), Some(3), Some(Uuid::from_u128(3)));
+            let pending = r.store.exited_agent(key.clone()).await.unwrap().unwrap();
+            assert!(!pending.phase.is_acknowledged());
+            assert_eq!(
+                pending.worktree_disposition,
+                ExitedAgentDisposition::Cleaned
+            );
             drop(hold);
-            r.wait_for_ack(3, outcome, false).await;
+            while r.store.exited_agent(key.clone()).await.unwrap().is_some() {
+                tokio::task::yield_now().await;
+            }
             r.attempt(4, &r.second, Attempt::Review).await;
             assert!(r.proof().await.installed);
             assert!(!r.path.join("notes").exists());

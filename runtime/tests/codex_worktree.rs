@@ -296,7 +296,6 @@ async fn codex_worktree_lifecycle() {
     eng.handle_command(Command::StopAgent {
         agent_id: id.clone(),
         reason: Some("test complete".into()),
-        keep_worktree: false,
         expected_execution_generation: Some(identity.generation),
         expected_spawn_incarnation_id: Some(identity.incarnation_id),
     })

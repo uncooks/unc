@@ -92,7 +92,7 @@ pub(crate) use outbox::{
     ArchivedCheckoutLocation, DurableLiveSessionFacts, DurableRelativePath, DurableSignalStore,
     ExitedAgentDisposition, ExitedAgentKey, ExitedAgentPhase, ExitedAgentRecord,
     ExitedAgentTerminalKind, ReviewProof, SessionExecution, SessionExecutionKey, SessionLocator,
-    SessionRepo, SpawnCleanupRecord,
+    SessionRepo,
 };
 
 /// How long `begin_shutdown` waits for a live session to write its draining
@@ -2527,42 +2527,36 @@ impl WsClient {
                     };
                     let engine = self.engine.clone();
                     let root_agent_id = AgentId::new(&agent_id);
-                    let (agent_root, created_agent_root, private_root) =
-                        crate::blocking::run_blocking(move || {
-                            let (root, created) =
-                                engine.pin_agent_root_for_spawn(&root_agent_id)?;
-                            let private = engine.pin_runtime_root_for_proxy(&root_agent_id)?;
-                            Ok::<_, crate::types::RuntimeError>((root, created, private))
-                        })
-                        .await
-                        .map_err(|error| error.to_string())?
-                        .map_err(|error| error.to_string())?;
+                    let (agent_root, private_root) = crate::blocking::run_blocking(move || {
+                        let root = engine.pin_agent_root_for_spawn(&root_agent_id)?;
+                        let private = engine.pin_runtime_root_for_proxy(&root_agent_id)?;
+                        Ok::<_, crate::types::RuntimeError>((root, private))
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.to_string())?;
                     match McpProxy::start(McpProxyConfig {
                         direct,
                         upstream_origin,
                         session_token: token.to_string(),
                         agent_id: AgentId(agent_id.clone()),
-                        materialization: Some(
-                            crate::materialization::MaterializationContext::new(
-                                crate::materialization::Execution {
-                                    agent_id: agent_id.parse().map_err(|_| {
-                                        "materialization requires numeric agent id".to_string()
-                                    })?,
-                                    execution_generation,
-                                    spawn_incarnation_id: spawn_incarnation_id
-                                        .as_deref()
-                                        .map(uuid::Uuid::parse_str)
-                                        .transpose()
-                                        .map_err(|e| format!("invalid spawn incarnation: {e}"))?
-                                        .unwrap_or_else(uuid::Uuid::nil),
-                                },
-                                agent_root.clone(),
-                                private_root.0,
-                            )
-                            .with_created_private_root(private_root.1),
-                        ),
+                        materialization: Some(crate::materialization::MaterializationContext::new(
+                            crate::materialization::Execution {
+                                agent_id: agent_id.parse().map_err(|_| {
+                                    "materialization requires numeric agent id".to_string()
+                                })?,
+                                execution_generation,
+                                spawn_incarnation_id: spawn_incarnation_id
+                                    .as_deref()
+                                    .map(uuid::Uuid::parse_str)
+                                    .transpose()
+                                    .map_err(|e| format!("invalid spawn incarnation: {e}"))?
+                                    .unwrap_or_else(uuid::Uuid::nil),
+                            },
+                            agent_root.clone(),
+                            private_root,
+                        )),
                         agent_root: Some(agent_root),
-                        created_agent_root,
                         repository_flush: Some(repository_flush_hook(
                             Arc::downgrade(&self.engine),
                             AgentId::new(&agent_id),
@@ -3955,6 +3949,11 @@ mod tests {
             .install_durable_signal_store(store.clone())
             .await
             .unwrap();
+        engine
+            .conversation_records()
+            .unwrap()
+            .import_legacy(&[])
+            .unwrap();
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let client = WsClient::new(
             WsClientConfig {
@@ -5163,7 +5162,6 @@ mod tests {
             state_sequence: None,
             ordinal: None,
             envelope_json: None,
-            keep_worktree: true,
             service_disposition: ExitedAgentDisposition::Pending,
             worktree_disposition: ExitedAgentDisposition::Retained,
             worktree: None,

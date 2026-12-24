@@ -497,23 +497,11 @@ impl RuntimeEngine {
         Ok(())
     }
 
-    pub(super) async fn persist_owned_session_before_removal(
-        &self,
-        agent: &AgentId,
-        expected: Option<(u64, uuid::Uuid)>,
-        workspace: &Path,
-    ) -> Result<()> {
-        self.persist_cleanup_session(agent, expected, None, workspace, false)
-            .await
-    }
-
     async fn persist_cleanup_session(
         &self,
         agent: &AgentId,
         expected: Option<(u64, uuid::Uuid)>,
-        expected_generation: Option<u64>,
         workspace: &Path,
-        require_literal_path: bool,
     ) -> Result<()> {
         let Some(store) = self.signal_tx.durable_store() else {
             return Ok(());
@@ -524,14 +512,8 @@ impl RuntimeEngine {
                 .as_deref()
                 .is_some_and(|p| Path::new(p).as_os_str() == workspace.as_os_str());
             match expected {
-                Some(tuple) => {
-                    (e.key.generation, e.key.incarnation) == tuple
-                        && (!require_literal_path || path_matches)
-                }
-                None => {
-                    expected_generation.is_none_or(|generation| e.key.generation == generation)
-                        && path_matches
-                }
+                Some(tuple) => (e.key.generation, e.key.incarnation) == tuple && path_matches,
+                None => path_matches,
             }
         };
         let addresses_same_execution = |e: &SessionExecution| {
@@ -608,7 +590,7 @@ impl RuntimeEngine {
         let expected = prior
             .as_ref()
             .map(|e| (e.key.generation, e.key.incarnation));
-        self.persist_cleanup_session(agent, expected, None, workspace, true)
+        self.persist_cleanup_session(agent, expected, workspace)
             .await?;
         let locator = store
             .session_locator(agent.0.clone())

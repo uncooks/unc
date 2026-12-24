@@ -218,8 +218,7 @@ impl ExitedIndex {
             .flatten()
             .filter_map(|key| self.records.get(key))
             .filter(|r| {
-                r.keep_worktree
-                    && !r.physical_cleanup_complete
+                !r.physical_cleanup_complete
                     && !r.review_reservation
                     && r.bare_repo.as_ref().is_some_and(|b| b.target_inode == 0)
                     && r.worktree.as_ref().is_some_and(|p| p.target_inode != 0)
@@ -245,7 +244,6 @@ impl DurableSignalStore {
                     let Some(mut exit) = o.exited.records.get(key).cloned() else {
                         continue;
                     };
-                    exit.keep_worktree = false;
                     exit.physical_cleanup_complete = true;
                     exit.service_disposition = ExitedAgentDisposition::Cleaned;
                     exit.worktree_disposition = ExitedAgentDisposition::Cleaned;
@@ -492,7 +490,6 @@ impl DurableSignalStore {
                         .cloned()
                         .collect();
                     for mut park in parks {
-                        park.keep_worktree = false;
                         park.worktree_disposition = ExitedAgentDisposition::Cleaned;
                         o.update_exited_agent(park)?;
                     }

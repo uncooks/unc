@@ -186,7 +186,9 @@ impl DurableSignalOutbox {
             .flatten()
             .filter_map(|key| self.exited.records.get(key))
             .any(|older| {
-                older.keep_worktree && older.worktree.is_some() && exit_rank(older) < exit_rank(r)
+                !older.worktree_disposition.worktree_settled()
+                    && older.worktree.is_some()
+                    && exit_rank(older) < exit_rank(r)
             });
         if older_retained || self.exited.sidecars.sessions.contains_key(&r.agent_id) {
             self.preserve_session(r)?;

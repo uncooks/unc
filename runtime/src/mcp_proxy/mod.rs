@@ -62,7 +62,6 @@ pub struct McpProxyConfig {
     /// Launch identity, private staging root, and file-publication retirement gate.
     pub materialization: Option<MaterializationContext>,
     /// Whether this spawn created the agent directory before starting the proxy.
-    pub created_agent_root: bool,
     /// Awaited before a `submit_result` call on `/mcp` is forwarded, so the
     /// control plane has applied the agent's commits when it handles it. A
     /// flush must confirm before forwarding; outage holding bounds the wait.
@@ -77,7 +76,6 @@ impl std::fmt::Debug for McpProxyConfig {
             .field("agent_id", &self.agent_id)
             .field("agent_root", &self.agent_root)
             .field("materialization", &self.materialization)
-            .field("created_agent_root", &self.created_agent_root)
             .field("repository_flush", &self.repository_flush.is_some())
             .finish()
     }
@@ -101,7 +99,6 @@ pub struct McpProxy {
     pub instance: u64,
     pub agent_root: Option<crate::safe_remove::PinnedRoot>,
     pub materialization: Option<MaterializationContext>,
-    pub created_agent_root: bool,
     /// The bearer every request to this proxy must carry.
     agent_token: String,
     direct: Option<Arc<direct::DirectRoutes>>,
@@ -450,7 +447,6 @@ impl McpProxy {
             .map_err(std::io::Error::other)?;
         let agent_root = config.agent_root.clone();
         let materialization = config.materialization.clone();
-        let created_agent_root = config.created_agent_root;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let direct = config
@@ -506,7 +502,6 @@ impl McpProxy {
             instance: NEXT_PROXY_INSTANCE.fetch_add(1, Ordering::Relaxed),
             agent_root,
             materialization,
-            created_agent_root,
             agent_token,
             direct,
             shutdown_tx,
@@ -1642,7 +1637,6 @@ mod tests {
             agent_id: AgentId::new(agent),
             agent_root: None,
             materialization: None,
-            created_agent_root: false,
             repository_flush: None,
         }
     }
@@ -2054,7 +2048,6 @@ mod tests {
             agent_id: AgentId::new("flush"),
             agent_root: None,
             materialization: None,
-            created_agent_root: false,
             repository_flush: Some(gated_flush(entered.clone(), calls.clone(), released)),
         })
         .await
@@ -2099,7 +2092,6 @@ mod tests {
             agent_id: AgentId::new("flush"),
             agent_root: None,
             materialization: None,
-            created_agent_root: false,
             repository_flush: Some(gated_flush(
                 Arc::new(tokio::sync::Notify::new()),
                 calls.clone(),
@@ -2192,7 +2184,6 @@ mod tests {
             agent_id: AgentId::new("1"),
             agent_root: None,
             materialization: None,
-            created_agent_root: false,
             repository_flush: None,
         })
         .await
@@ -2233,7 +2224,6 @@ mod tests {
             agent_id: AgentId::new("1"),
             agent_root: None,
             materialization: None,
-            created_agent_root: false,
             repository_flush: None,
         })
         .await
@@ -2299,7 +2289,6 @@ mod tests {
             agent_id: AgentId::new("1"),
             agent_root: None,
             materialization: None,
-            created_agent_root: false,
             repository_flush: None,
         })
         .await
@@ -2378,7 +2367,6 @@ mod tests {
             agent_id: AgentId::new("1"),
             agent_root: None,
             materialization: None,
-            created_agent_root: false,
             repository_flush: None,
         })
         .await
@@ -2446,7 +2434,6 @@ mod tests {
             agent_id: AgentId::new("1"),
             agent_root: None,
             materialization: None,
-            created_agent_root: false,
             repository_flush: None,
         })
         .await
@@ -2515,7 +2502,6 @@ mod tests {
             agent_id: AgentId::new("1"),
             agent_root: None,
             materialization: None,
-            created_agent_root: false,
             repository_flush: None,
         })
         .await
@@ -2587,7 +2573,6 @@ mod tests {
             agent_id: AgentId::new("1"),
             agent_root: None,
             materialization: None,
-            created_agent_root: false,
             repository_flush: None,
         })
         .await
@@ -2679,7 +2664,6 @@ mod tests {
                 agent_id: AgentId::new("1"),
                 agent_root: None,
                 materialization: None,
-                created_agent_root: false,
                 repository_flush: None,
             })
             .await
@@ -2711,7 +2695,6 @@ mod tests {
             agent_id: AgentId::new("1"),
             agent_root: None,
             materialization: None,
-            created_agent_root: false,
             repository_flush: None,
         })
         .await
@@ -2753,7 +2736,6 @@ mod tests {
             agent_id: AgentId::new("1"),
             agent_root: None,
             materialization: None,
-            created_agent_root: false,
             repository_flush: None,
         })
         .await

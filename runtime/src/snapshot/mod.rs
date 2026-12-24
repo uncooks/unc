@@ -3115,6 +3115,11 @@ mod tests {
     #[tokio::test]
     async fn checkout_removal_captures_retained_identity_before_move() {
         let (_dir, engine, runtime, wt, _incarnation) = retained_owner_fixture();
+        engine
+            .conversation_records()
+            .unwrap()
+            .import_legacy(&[])
+            .unwrap();
         let answer = engine
             .handle_command(crate::types::Command::RemoveCheckout {
                 agent_id: AgentId::new("1"),

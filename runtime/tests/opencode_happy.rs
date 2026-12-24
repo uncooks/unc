@@ -116,7 +116,6 @@ async fn health_and_session_starts() {
     eng.handle_command(Command::StopAgent {
         agent_id: AgentId::new("live-1"),
         reason: None,
-        keep_worktree: false,
         expected_execution_generation: None,
         expected_spawn_incarnation_id: None,
     })
@@ -176,7 +175,6 @@ async fn prompt_roundtrip() {
     eng.handle_command(Command::StopAgent {
         agent_id: AgentId::new("live-2"),
         reason: None,
-        keep_worktree: false,
         expected_execution_generation: None,
         expected_spawn_incarnation_id: None,
     })

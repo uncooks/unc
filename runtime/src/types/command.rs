@@ -224,7 +224,6 @@ pub enum Command {
     StopAgent {
         agent_id: AgentId,
         reason: Option<String>,
-        keep_worktree: bool,
         expected_execution_generation: Option<u64>,
         expected_spawn_incarnation_id: Option<uuid::Uuid>,
     },
@@ -910,14 +909,12 @@ impl Command {
             Command::StopAgent {
                 agent_id,
                 reason,
-                keep_worktree,
                 expected_execution_generation,
                 expected_spawn_incarnation_id,
             } => format!(
-                "StopAgent(agent_id={}, reason={:?}, keep_worktree={}, expected_execution_generation={:?}, expected_spawn_incarnation_id={:?})",
+                "StopAgent(agent_id={}, reason={:?}, expected_execution_generation={:?}, expected_spawn_incarnation_id={:?})",
                 agent_id,
                 reason,
-                keep_worktree,
                 expected_execution_generation,
                 expected_spawn_incarnation_id,
             ),

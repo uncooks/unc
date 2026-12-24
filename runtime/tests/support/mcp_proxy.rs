@@ -11,7 +11,7 @@ pub async fn registered_unc(
     let mut origin = url::Url::parse(upstream).unwrap();
     assert_eq!(origin.path(), "/mcp", "unc fixture endpoint");
     origin.set_path("");
-    let (root, created) = engine.pin_agent_root_for_spawn(agent).unwrap();
+    let root = engine.pin_agent_root_for_spawn(agent).unwrap();
     let proxy = McpProxy::start(McpProxyConfig {
         direct: None,
         upstream_origin: origin.to_string().trim_end_matches('/').into(),
@@ -19,7 +19,6 @@ pub async fn registered_unc(
         agent_id: agent.clone(),
         agent_root: Some(root),
         materialization: None,
-        created_agent_root: created,
         repository_flush: None,
     })
     .await

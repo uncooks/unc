@@ -1256,8 +1256,6 @@ pub enum WireCommand {
         agent_id: String,
         #[serde(default)]
         reason: Option<String>,
-        #[serde(rename = "keepWorktree", default)]
-        keep_worktree: bool,
         #[serde(rename = "expectedExecutionGeneration")]
         expected_execution_generation: u64,
         #[serde(rename = "expectedSpawnIncarnationId")]
@@ -5360,13 +5358,11 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
         WireCommand::StopAgent {
             agent_id,
             reason,
-            keep_worktree,
             expected_execution_generation,
             expected_spawn_incarnation_id,
         } => Ok(Command::StopAgent {
             agent_id: AgentId::new(agent_id),
             reason,
-            keep_worktree,
             expected_execution_generation: Some(expected_execution_generation),
             expected_spawn_incarnation_id: Some(expected_spawn_incarnation_id),
         }),
@@ -6121,6 +6117,25 @@ mod tests {
             .map_err(serde::de::Error::custom)?;
         Ok(command)
     }
+    #[test]
+    fn stop_agent_ignores_legacy_keep_worktree_values() {
+        for keep in [None, Some(true), Some(false)] {
+            let mut command = serde_json::json!({
+                "type": "StopAgent",
+                "agentId": "17",
+                "expectedExecutionGeneration": 7,
+                "expectedSpawnIncarnationId": "00000000-0000-0000-0000-000000000011",
+            });
+            if let Some(keep) = keep {
+                command["keepWorktree"] = keep.into();
+            }
+            assert!(matches!(
+                decode_command(command).unwrap(),
+                WireCommand::StopAgent { agent_id, .. } if agent_id == "17"
+            ));
+        }
+    }
+
     fn decode_message(raw: &str) -> Result<ControlPlaneMessage, serde_json::Error> {
         let mut value: serde_json::Value = serde_json::from_str(raw)?;
         test_kbs::seal_command(&mut value);
@@ -6401,22 +6416,6 @@ mod tests {
             convert(wrong_binding).unwrap_err(),
             "secret_binding_mismatch"
         );
-    }
-
-    #[test]
-    fn repository_inventory_and_removal_require_both_url_and_owner_or_neither() {
-        use serde_json::json;
-        for mut body in [json!({"type":"ListWorktrees", "checkPaths":["/path"]})] {
-            let parse = |value| wire_command_to_command(serde_json::from_value(value).unwrap());
-            assert!(parse(body.clone()).is_ok());
-            body["repoUrl"] = json!("https://www.github.com:443/OWNER/REPO.git");
-            assert!(parse(body.clone()).is_err());
-            body["verifiedOwner"] =
-                json!({"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"});
-            assert!(parse(body.clone()).is_ok());
-            body.as_object_mut().unwrap().remove("repoUrl");
-            assert!(parse(body).is_err());
-        }
     }
 
     #[test]
@@ -7830,13 +7829,11 @@ mod tests {
             Command::StopAgent {
                 agent_id,
                 reason,
-                keep_worktree,
                 expected_spawn_incarnation_id,
                 ..
             } => {
                 assert_eq!(agent_id.0, "7");
                 assert!(reason.is_none());
-                assert!(!keep_worktree);
                 assert_eq!(
                     expected_spawn_incarnation_id,
                     Some(uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap())
@@ -9726,11 +9723,15 @@ mod tests {
     fn list_worktrees_check_paths_are_bounded() {
         let parse = |paths: Vec<String>| {
             let command: WireCommand = serde_json::from_value(serde_json::json!({
-                "type": "ListWorktrees", "pageSize": 1, "checkPaths": paths,
+                "type": "ListWorktrees", "checkPaths": paths,
             }))
             .unwrap();
             wire_command_to_command(command)
         };
+        assert!(serde_json::from_value::<WireCommand>(serde_json::json!({
+            "type": "ListWorktrees", "pageSize": 1
+        }))
+        .is_err());
         assert!(parse(vec![]).is_err());
         assert!(parse(vec!["/path".to_owned(); 129]).is_err());
         assert!(parse(vec![String::new()]).is_err());

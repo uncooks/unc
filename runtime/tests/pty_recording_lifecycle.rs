@@ -45,6 +45,8 @@ async fn spawn_scratch_agent(
         spawn: Box::new(SpawnConfig {
             working_dir: std::path::PathBuf::from("."),
             inactivity_idle_secs: 3600,
+            execution_generation: Some(1),
+            spawn_incarnation_id: Some(uuid::Uuid::nil()),
             ..Default::default()
         }),
         mcp: McpConfig::default(),
@@ -71,6 +73,13 @@ async fn spawn_scratch_agent(
 async fn recording_is_written_outside_the_worktree_and_outlives_the_process() {
     let repos_dir = tempfile::tempdir().unwrap();
     let eng = RuntimeEngine::new().with_repos_dir(Some(repos_dir.path().to_path_buf()));
+    eng.install_durable_signal_store_at(
+        repos_dir.path(),
+        "01TEST00000000000000000000",
+        repos_dir.path().join("codex-home"),
+    )
+    .await
+    .unwrap();
     let mut sig = eng.subscribe_signals();
 
     spawn_scratch_agent(&eng, &mut sig, "1101").await;
@@ -106,9 +115,8 @@ async fn recording_is_written_outside_the_worktree_and_outlives_the_process() {
     eng.handle_command(Command::StopAgent {
         agent_id: AgentId::new("1101"),
         reason: None,
-        keep_worktree: true,
-        expected_execution_generation: None,
-        expected_spawn_incarnation_id: None,
+        expected_execution_generation: Some(1),
+        expected_spawn_incarnation_id: Some(uuid::Uuid::nil()),
     })
     .await
     .expect("stop");
@@ -137,28 +145,4 @@ async fn recording_is_written_outside_the_worktree_and_outlives_the_process() {
         "the artifacts dir (recording included) must be gone with the worktree"
     );
     assert!(!workspace.exists());
-}
-
-/// `StopAgent { keepWorktree: false }` is the other workspace-reclaiming path.
-#[tokio::test]
-async fn stop_without_keep_worktree_also_removes_the_recording() {
-    let repos_dir = tempfile::tempdir().unwrap();
-    let eng = RuntimeEngine::new().with_repos_dir(Some(repos_dir.path().to_path_buf()));
-    let mut sig = eng.subscribe_signals();
-
-    spawn_scratch_agent(&eng, &mut sig, "1102").await;
-    let artifacts = runtime_dir_for(repos_dir.path(), "1102");
-    assert!(pty_recording_path_for(&artifacts).is_file());
-
-    eng.handle_command(Command::StopAgent {
-        agent_id: AgentId::new("1102"),
-        reason: None,
-        keep_worktree: false,
-        expected_execution_generation: None,
-        expected_spawn_incarnation_id: None,
-    })
-    .await
-    .expect("stop");
-
-    assert!(!artifacts.exists(), "artifacts dir must be gone");
 }

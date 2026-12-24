@@ -641,7 +641,6 @@ async fn claude_fork_session_inherits_transcript() {
         eng.handle_command(Command::StopAgent {
             agent_id: fork_id.clone(),
             reason: Some("fork test done".into()),
-            keep_worktree: false,
             expected_execution_generation: None,
             expected_spawn_incarnation_id: None,
         })
@@ -710,7 +709,6 @@ async fn claude_fork_session_inherits_transcript() {
     eng.handle_command(Command::StopAgent {
         agent_id: src_id.clone(),
         reason: Some("test done".into()),
-        keep_worktree: false,
         expected_execution_generation: None,
         expected_spawn_incarnation_id: None,
     })

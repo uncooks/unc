@@ -124,7 +124,6 @@ async fn stop_keeping_workspace(eng: &RuntimeEngine, agent_id: &str) {
     eng.handle_command(Command::StopAgent {
         agent_id: AgentId::new(agent_id),
         reason: None,
-        keep_worktree: true,
         expected_execution_generation: None,
         expected_spawn_incarnation_id: None,
     })

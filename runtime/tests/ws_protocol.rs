@@ -1282,11 +1282,11 @@ async fn ordered_worker_delivers_accepted_result_ack() {
     let _ = mock.recv_signal(T).await; // Handshake
     let _ = mock.recv_signal(T).await; // ActiveAgents
 
+    let missing = repos.path().join("worktrees/store/4242");
     mock.send_command_json(
         serde_json::json!({
             "type": "ListWorktrees",
-            "includeSizes": false,
-            "pageSize": 512,
+            "checkPaths": [missing],
         }),
         "cmd-list",
     );
@@ -1303,10 +1303,7 @@ async fn ordered_worker_delivers_accepted_result_ack() {
         "ListWorktrees ack should carry a result payload"
     );
     let result = ack.result.unwrap();
-    assert_eq!(result["entries"].as_array().unwrap().len(), 0);
-    assert_eq!(result["unparsed"].as_array().unwrap().len(), 0);
-    assert!(result.get("nextCursor").is_some());
-    assert!(result["nextCursor"].is_null());
+    assert_eq!(result, serde_json::json!({"missingPaths": [missing]}));
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(3), client_handle).await;
@@ -1373,7 +1370,7 @@ async fn the_opencode_auth_capability_follows_what_the_host_can_actually_do() {
     assert_eq!(capabilities_of(true, false).await, expected);
     assert_eq!(capabilities_of(false, false).await, BASE_CAPABILITIES);
 
-    let with_repo_capabilities = ["retained_metadata_v1", "prune_branches_v1"];
+    let with_repo_capabilities = ["prune_branches_v1"];
     assert_eq!(
         capabilities_of(false, true).await,
         [with_repo_capabilities.as_slice(), BASE_CAPABILITIES].concat(),
@@ -1446,7 +1443,7 @@ async fn persist_delay_keeps_socket_ack_ping_and_command_live() {
     mock.send_ping(b"persist-held");
     mock.send_command_json(
         serde_json::json!({
-            "type": "ListWorktrees", "includeSizes": false, "pageSize": 512,
+            "type": "ListWorktrees", "checkPaths": ["/missing"],
         }),
         "while-persist-held",
     );
@@ -1635,7 +1632,7 @@ async fn shutdown_drain_not_ready_and_empty_store_complete() {
     client.begin_shutdown().await;
     assert_eq!(client.drain(T).await, DrainOutcome::Complete);
     mock.send_command_json(
-        serde_json::json!({"type": "ListWorktrees"}),
+        serde_json::json!({"type": "ListWorktrees", "checkPaths": ["/missing"]}),
         "shutdown-command",
     );
     assert!(

@@ -170,19 +170,16 @@ pub(crate) enum ExitedAgentTerminalKind {
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum ExitedAgentDisposition {
     Pending,
+    #[serde(alias = "replacement-owned")]
     Cleaned,
     Retained,
-    /// Worktree only: a later execution of the agent holds or recreated the
-    /// recorded path, so this record removed nothing and has no tree left to
-    /// own. Terminal, like `Cleaned`.
-    ReplacementOwned,
 }
 
 impl ExitedAgentDisposition {
     /// Whether the worktree half needs no further work and lets an
     /// acknowledged record with cleaned services be deleted.
     pub(crate) fn worktree_settled(self) -> bool {
-        matches!(self, Self::Cleaned | Self::ReplacementOwned)
+        self == Self::Cleaned
     }
 }
 
@@ -209,7 +206,7 @@ pub(crate) struct DurableLiveSessionFacts {
 /// particular, HTTP adapter addresses never enter this record because they
 /// identify a server that died with the process.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ExitedAgentRecord {
     pub version: u8,
     pub agent_id: String,
@@ -222,8 +219,6 @@ pub(crate) struct ExitedAgentRecord {
     pub state_sequence: Option<u64>,
     pub ordinal: Option<u64>,
     pub envelope_json: Option<String>,
-    /// False dominates every later update for this execution.
-    pub keep_worktree: bool,
     pub service_disposition: ExitedAgentDisposition,
     pub worktree_disposition: ExitedAgentDisposition,
     pub worktree: Option<DurableRelativePath>,
@@ -537,29 +532,9 @@ fn unix_time_ms() -> u64 {
 const EXPORT_LEASE_MS: u64 = 5 * 60 * 1000;
 const MAX_EXPORT_LEASE_HORIZON_MS: u64 = EXPORT_LEASE_MS * 2;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct SpawnCleanupRecord {
-    pub version: u8,
-    pub agent_id: String,
-    pub execution_generation: Option<u64>,
-    pub spawn_incarnation_id: Option<Uuid>,
-    pub worktree_relative: String,
-    pub bare_relative: Option<String>,
-    #[serde(default)]
-    pub recovered_from_corrupt_payload: bool,
-    pub root_device: u64,
-    pub root_inode: u64,
-    pub workspace_device: u64,
-    pub workspace_inode: u64,
-}
-
 const EXPORT_CLEANUP_PREFIX: &str = "metadata.export-cleanup.";
 const EXPORT_CLEANUP_SUFFIX: &str = ".json";
 const MAX_EXPORT_CLEANUP_BYTES: u64 = 512;
-const SPAWN_CLEANUP_PREFIX: &str = "metadata.spawn-cleanup.v1.";
-const SPAWN_CLEANUP_SUFFIX: &str = ".json";
-const MAX_SPAWN_CLEANUP_BYTES: u64 = 4096;
 const EXITED_AGENT_PREFIX: &str = "metadata.exited-agent.v1.";
 const EXITED_AGENT_SUFFIX: &str = ".json";
 const MAX_EXITED_AGENT_BYTES: u64 = 64 * 1024;
@@ -728,116 +703,6 @@ pub(crate) fn read_agent_tasks(
 ) -> std::sync::RwLockReadGuard<'_, HashMap<String, String>> {
     map.read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn spawn_cleanup_name(record: &SpawnCleanupRecord) -> io::Result<String> {
-    if !valid_spawn_cleanup_record(record) {
-        return Err(redacted_error("invalid spawn cleanup identity"));
-    }
-    let generation = record
-        .execution_generation
-        .map_or_else(|| "n".into(), |v| v.to_string());
-    let incarnation = record
-        .spawn_incarnation_id
-        .map_or_else(|| "n".into(), |v| v.simple().to_string());
-    let bare = record
-        .bare_relative
-        .as_deref()
-        .map_or_else(|| "n".into(), hex_encode);
-    let name = format!(
-        "{SPAWN_CLEANUP_PREFIX}{}.{}.{}.{}.{}.{}.{}.{}.{}{SPAWN_CLEANUP_SUFFIX}",
-        hex_encode(&record.agent_id),
-        generation,
-        incarnation,
-        hex_encode(&record.worktree_relative),
-        bare,
-        record.root_device,
-        record.root_inode,
-        record.workspace_device,
-        record.workspace_inode
-    );
-    if name.len() > 240 {
-        return Err(redacted_error(
-            "spawn cleanup identity exceeds filename limit",
-        ));
-    }
-    Ok(name)
-}
-
-fn spawn_cleanup_from_name(name: &str) -> Option<SpawnCleanupRecord> {
-    let body = name
-        .strip_prefix(SPAWN_CLEANUP_PREFIX)?
-        .strip_suffix(SPAWN_CLEANUP_SUFFIX)?;
-    let mut parts = body.split('.');
-    let agent_id = hex_decode(parts.next()?)?;
-    let generation = match parts.next()? {
-        "n" => None,
-        value => Some(value.parse().ok()?),
-    };
-    let incarnation = match parts.next()? {
-        "n" => None,
-        value => Some(Uuid::parse_str(value).ok()?),
-    };
-    let worktree_relative = hex_decode(parts.next()?)?;
-    let bare_relative = match parts.next()? {
-        "n" => None,
-        value => Some(hex_decode(value)?),
-    };
-    let root_device = parts.next()?.parse().ok()?;
-    let root_inode = parts.next()?.parse().ok()?;
-    let workspace_device = parts.next()?.parse().ok()?;
-    let workspace_inode = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    let record = SpawnCleanupRecord {
-        version: 2,
-        agent_id,
-        execution_generation: generation,
-        spawn_incarnation_id: incarnation,
-        worktree_relative,
-        bare_relative,
-        recovered_from_corrupt_payload: true,
-        root_device,
-        root_inode,
-        workspace_device,
-        workspace_inode,
-    };
-    valid_spawn_cleanup_record(&record).then_some(record)
-}
-
-fn valid_spawn_cleanup_record(record: &SpawnCleanupRecord) -> bool {
-    let relative = Path::new(&record.worktree_relative);
-    let relative_valid = !relative.is_absolute()
-        && relative.components().count() == 2
-        && relative
-            .components()
-            .all(|component| matches!(component, std::path::Component::Normal(_)));
-    let bare_valid = record.bare_relative.as_ref().is_none_or(|bare| {
-        let path = Path::new(bare);
-        !path.is_absolute()
-            && path.components().count() == 1
-            && path
-                .components()
-                .all(|component| matches!(component, std::path::Component::Normal(_)))
-    });
-    let mut components = relative.components();
-    let bucket = components.next().and_then(|c| c.as_os_str().to_str());
-    let leaf = components.next().and_then(|c| c.as_os_str().to_str());
-    let identity_valid = match (&record.bare_relative, bucket, leaf) {
-        (None, Some(id), Some("scratch")) => id == record.agent_id,
-        (Some(bare), Some(bucket), Some(id)) => {
-            bare.strip_suffix(".git") == Some(bucket) && id == record.agent_id
-        }
-        _ => false,
-    };
-    record.version == 2
-        && !record.agent_id.is_empty()
-        && relative_valid
-        && bare_valid
-        && identity_valid
-        && ((record.workspace_device == 0 && record.workspace_inode == 0)
-            || (record.workspace_device != 0 && record.workspace_inode != 0))
 }
 
 fn exited_agent_name(record: &ExitedAgentRecord) -> io::Result<String> {
@@ -1418,39 +1283,6 @@ impl DurableSignalStore {
             .map_err(|_| redacted_error("export cleanup phase persistence task failed"))?
     }
 
-    pub(crate) async fn upsert_spawn_cleanup(&self, record: SpawnCleanupRecord) -> io::Result<()> {
-        self.writer
-            .run(move |outbox| outbox.upsert_spawn_cleanup(&record))
-            .await
-            .map_err(|_| redacted_error("spawn cleanup upsert task failed"))?
-    }
-
-    pub(crate) async fn delete_spawn_cleanup(&self, record: SpawnCleanupRecord) -> io::Result<()> {
-        self.writer
-            .run(move |outbox| outbox.delete_spawn_cleanup(&record))
-            .await
-            .map_err(|_| redacted_error("spawn cleanup delete task failed"))?
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn replace_spawn_cleanups(
-        &self,
-        records: Vec<SpawnCleanupRecord>,
-    ) -> io::Result<()> {
-        self.writer
-            .run(move |outbox| outbox.replace_spawn_cleanups(&records))
-            .await
-            .map_err(|_| redacted_error("spawn cleanup persistence task failed"))?
-    }
-
-    pub(crate) async fn pending_spawn_cleanups(&self) -> io::Result<Vec<SpawnCleanupRecord>> {
-        self.writer
-            .run(move |outbox| outbox.pending_spawn_cleanups())
-            .await
-            .map_err(|_| redacted_error("spawn cleanup recovery task failed"))?
-    }
-
-    #[allow(dead_code)]
     pub(crate) async fn prepare_exited_agent(
         &self,
         record: ExitedAgentRecord,
@@ -1463,7 +1295,6 @@ impl DurableSignalStore {
             .map_err(|_| redacted_error("exited agent preparation task failed"))?
     }
 
-    #[allow(dead_code)]
     pub(crate) async fn publish_exited_agent(
         &self,
         record: &ExitedAgentRecord,
@@ -3175,64 +3006,15 @@ impl DurableSignalOutbox {
         Ok(())
     }
 
-    fn admit_discard(&self, record: &ExitedAgentRecord) -> io::Result<()> {
-        if record.bare_repo.is_none() && !record.review_reservation {
-            return Ok(());
-        }
-        match self.exited.sidecars.session_journal.review_for_cleanup(
-            &record.agent_id,
-            record.execution_generation,
-            record.spawn_incarnation_id,
-        )? {
-            Some(proof)
-                if record.worktree.as_ref() != Some(&proof.workspace)
-                    || !record.bare_repo.as_ref().is_some_and(|bare| {
-                        bare == &proof.bare
-                            || (bare.target_inode == 0
-                                && Some(proof.execution.key.generation)
-                                    == record.execution_generation
-                                && Some(proof.execution.key.incarnation)
-                                    == record.spawn_incarnation_id
-                                && bare
-                                    == &DurableRelativePath {
-                                        target_device: 0,
-                                        target_inode: 0,
-                                        ..proof.bare.clone()
-                                    })
-                    }) =>
-            {
-                Err(redacted_error("review checkout cleanup identity changed"))
-            }
-            None if record.review_reservation => {
-                Err(redacted_error("review reservation lacks checkout proof"))
-            }
-            _ => Ok(()),
-        }
-    }
-
-    #[allow(dead_code)]
     fn prepare_exited_agent(
         &mut self,
         mut record: ExitedAgentRecord,
         emission: crate::types::SignalEmission,
     ) -> io::Result<ExitedAgentRecord> {
         let crate::types::SignalEmission { signal, emitted_at } = emission;
-        // Publish the terminal even on refusal. The explicit Stop will
-        // receive the same refusal on conversion without a Pending fence.
-        if !record.keep_worktree && self.admit_discard(&record).is_err() {
-            record.keep_worktree = true;
-            record.worktree_disposition = ExitedAgentDisposition::Retained;
-        }
-        if let Ok(mut existing) = self.exited_record(&record) {
+        if let Ok(existing) = self.exited_record(&record) {
             if existing.terminal_kind != record.terminal_kind {
                 return Err(redacted_error("exited agent terminal identity changed"));
-            }
-            let keep = existing.keep_worktree
-                && (record.keep_worktree || self.admit_discard(&existing).is_err());
-            if existing.keep_worktree != keep {
-                existing.keep_worktree = keep;
-                existing.worktree_disposition = ExitedAgentDisposition::Pending;
-                self.write_exited_agent(&existing)?;
             }
             return Ok(existing);
         }
@@ -3294,7 +3076,6 @@ impl DurableSignalOutbox {
         Ok(record)
     }
 
-    #[allow(dead_code)]
     fn publish_exited_agent(
         &mut self,
         expected: &ExitedAgentRecord,
@@ -3365,27 +3146,12 @@ impl DurableSignalOutbox {
         {
             return Err(redacted_error("exited agent update identity changed"));
         }
-        // A Pending discard fences every subsequent spawn. Check the key
-        // in the same writer turn so a stale Stop cannot strand that fence.
-        if current.keep_worktree
-            && !requested.keep_worktree
-            && requested.worktree_disposition == ExitedAgentDisposition::Pending
-        {
-            self.admit_discard(&current)?;
-        }
         current.physical_cleanup_complete |= requested.physical_cleanup_complete;
-        current.keep_worktree &= requested.keep_worktree;
-        if !current.keep_worktree
-            && current.worktree_disposition == ExitedAgentDisposition::Retained
-        {
-            current.worktree_disposition = ExitedAgentDisposition::Pending;
-        }
         if current.service_disposition == ExitedAgentDisposition::Pending {
             current.service_disposition = requested.service_disposition;
         }
-        if current.worktree_disposition == ExitedAgentDisposition::Pending
-            && (current.keep_worktree
-                || requested.worktree_disposition != ExitedAgentDisposition::Retained)
+        if !current.worktree_disposition.worktree_settled()
+            && requested.worktree_disposition.worktree_settled()
         {
             current.worktree_disposition = requested.worktree_disposition;
         }
@@ -3423,81 +3189,6 @@ impl DurableSignalOutbox {
             self.delete_exited_agent(&current)?;
         }
         Ok(current)
-    }
-
-    fn upsert_spawn_cleanup(&self, record: &SpawnCleanupRecord) -> io::Result<()> {
-        let name = spawn_cleanup_name(record)?;
-        let bytes = redacted_to_vec(record)
-            .map_err(|_| redacted_error("spawn cleanup serialization failed"))?;
-        write_atomic(&self.dir, &name, &bytes, true)?;
-        sync_dir(&self.dir)
-    }
-
-    fn delete_spawn_cleanup(&self, record: &SpawnCleanupRecord) -> io::Result<()> {
-        let name = spawn_cleanup_name(record)?;
-        match unlink_name(&self.dir, &name) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        sync_dir(&self.dir)
-    }
-
-    #[cfg(test)]
-    fn replace_spawn_cleanups(&self, records: &[SpawnCleanupRecord]) -> io::Result<()> {
-        let mut retained = std::collections::HashSet::new();
-        for record in records {
-            let name = spawn_cleanup_name(record)?;
-            let bytes = redacted_to_vec(record)
-                .map_err(|_| redacted_error("spawn cleanup serialization failed"))?;
-            if bytes.len() as u64 > MAX_SPAWN_CLEANUP_BYTES {
-                return Err(redacted_error("spawn cleanup metadata exceeds size limit"));
-            }
-            write_atomic(&self.dir, &name, &bytes, true)?;
-            retained.insert(name);
-        }
-        visit_directory_names(&self.dir, |name| {
-            let Some(name) = name.to_str() else {
-                return Ok(());
-            };
-            if name.starts_with(SPAWN_CLEANUP_PREFIX) && !retained.contains(name) {
-                unlink_name(&self.dir, name)?;
-            }
-            Ok(())
-        })?;
-        sync_dir(&self.dir)
-    }
-
-    fn pending_spawn_cleanups(&self) -> io::Result<Vec<SpawnCleanupRecord>> {
-        let mut records = Vec::new();
-        visit_directory_names(&self.dir, |name| {
-            let Some(name) = name.to_str() else {
-                return Ok(());
-            };
-            let Some(identity) = spawn_cleanup_from_name(name) else {
-                return Ok(());
-            };
-            let payload = read_regular_file(&self.dir, name, MAX_SPAWN_CLEANUP_BYTES)
-                .ok()
-                .and_then(|(bytes, _)| serde_json::from_slice::<SpawnCleanupRecord>(&bytes).ok());
-            let record = payload
-                .filter(|record| {
-                    valid_spawn_cleanup_record(record)
-                        && record.agent_id == identity.agent_id
-                        && record.execution_generation == identity.execution_generation
-                        && record.spawn_incarnation_id == identity.spawn_incarnation_id
-                        && record.worktree_relative == identity.worktree_relative
-                        && record.bare_relative == identity.bare_relative
-                        && record.root_device == identity.root_device
-                        && record.root_inode == identity.root_inode
-                        && record.workspace_device == identity.workspace_device
-                        && record.workspace_inode == identity.workspace_inode
-                })
-                .unwrap_or(identity);
-            records.push(record);
-            Ok(())
-        })?;
-        Ok(records)
     }
 
     fn export_cleanup_name(export_id: &str) -> io::Result<String> {
@@ -3753,6 +3444,7 @@ impl DurableSignalOutbox {
             // signals. Old cleanup instructions are not ownership records.
             if [
                 "metadata.worktree-cleanup.v1.",
+                "metadata.spawn-cleanup.v1.",
                 "metadata.retention.v1.cleanup.",
                 "metadata.session.v1.purge.",
             ]
@@ -3774,49 +3466,6 @@ impl DurableSignalOutbox {
                 return Ok(());
             }
             if matches!(name_str, META_FILE | QUARANTINE_DIR) {
-                return Ok(());
-            }
-            if name_str.starts_with(SPAWN_CLEANUP_PREFIX) {
-                let Some(identity) = spawn_cleanup_from_name(name_str) else {
-                    quarantine_name(
-                        &dir,
-                        &quarantine,
-                        &name,
-                        &mut quarantine_state,
-                        &mut recovery,
-                    )?;
-                    return Ok(());
-                };
-                let valid = read_regular_file(&dir, name_str, MAX_SPAWN_CLEANUP_BYTES)
-                    .ok()
-                    .and_then(|(bytes, _)| {
-                        serde_json::from_slice::<SpawnCleanupRecord>(&bytes).ok()
-                    })
-                    .is_some_and(|record| {
-                        valid_spawn_cleanup_record(&record)
-                            && record.agent_id == identity.agent_id
-                            && record.execution_generation == identity.execution_generation
-                            && record.spawn_incarnation_id == identity.spawn_incarnation_id
-                            && record.worktree_relative == identity.worktree_relative
-                            && record.bare_relative == identity.bare_relative
-                            && record.root_device == identity.root_device
-                            && record.root_inode == identity.root_inode
-                            && record.workspace_device == identity.workspace_device
-                            && record.workspace_inode == identity.workspace_inode
-                    });
-                if !valid {
-                    quarantine_name(
-                        &dir,
-                        &quarantine,
-                        &name,
-                        &mut quarantine_state,
-                        &mut recovery,
-                    )?;
-                    let bytes = redacted_to_vec(&identity).map_err(|_| {
-                        redacted_error("spawn cleanup recovery serialization failed")
-                    })?;
-                    write_atomic(&dir, name_str, &bytes, true)?;
-                }
                 return Ok(());
             }
             if name_str.starts_with(EXITED_AGENT_PREFIX) {
@@ -3842,6 +3491,15 @@ impl DurableSignalOutbox {
                             && record.spawn_incarnation_id == spawn_incarnation_id
                     })
                     .and_then(|mut record| {
+                        let normalize =
+                            record.worktree_disposition == ExitedAgentDisposition::Pending;
+                        if normalize {
+                            record.worktree_disposition = if record.physical_cleanup_complete {
+                                ExitedAgentDisposition::Cleaned
+                            } else {
+                                ExitedAgentDisposition::Retained
+                            };
+                        }
                         let compacted = match record
                             .envelope_json
                             .as_deref()
@@ -3867,7 +3525,7 @@ impl DurableSignalOutbox {
                         if !valid_exited_agent_record(&record) {
                             return None;
                         }
-                        let rewrite = match compacted {
+                        let rewrite = match compacted.or(normalize.then_some(false)) {
                             Some(compacted) => {
                                 let bytes = redacted_to_vec(&record)
                                     .ok()
@@ -5399,7 +5057,6 @@ impl DurableSignalOutbox {
                     && record.phase.is_acknowledged()
                     && record.phase != ExitedAgentPhase::Deleted
                     && record.service_disposition == ExitedAgentDisposition::Cleaned
-                    && record.keep_worktree
                     && record.worktree_disposition == ExitedAgentDisposition::Retained
                     && record.worktree.as_ref() == Some(worktree)
                     // A failed attempt can share the inode, but retention
@@ -6382,6 +6039,125 @@ mod tests {
     const RUNTIME_ID: &str = "01TEST00000000000000000000";
 
     #[tokio::test]
+    async fn upgrades_v36_outbox_without_losing_ownership_or_conversations() {
+        let work = tempfile::tempdir().unwrap();
+        let dir = outbox_path(work.path());
+        fs::create_dir_all(&dir).unwrap();
+        // Produced by the v36 durable writer, including the exit reservation.
+        let original: BTreeMap<String, String> =
+            serde_json::from_str(include_str!("../../tests/fixtures/outbox-v36-upgrade.json"))
+                .unwrap();
+        for (name, payload) in &original {
+            fs::write(dir.join(name), payload).unwrap();
+        }
+        let repos = work.path().join("repos");
+        let engine = crate::engine::RuntimeEngine::new().with_repos_dir(Some(repos.clone()));
+        let store = Arc::new(
+            DurableSignalStore::open_for_runtime(
+                work.path(),
+                RUNTIME_ID,
+                work.path().join(TEST_CODEX_HOME),
+                engine.conversation_records(),
+                crate::blocking::short_executor().clone(),
+                #[cfg(feature = "test-support")]
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+
+        let pending = store.pending_after(None, 8).await.unwrap();
+        assert_eq!(pending.len(), 2);
+        for (ordinal, signal) in pending.iter().enumerate() {
+            let filename = format!("{ordinal:020}.json");
+            let mut expected: serde_json::Value =
+                serde_json::from_str(&original[&filename]).unwrap();
+            expected["v"] = wire::PROTOCOL_VERSION.into();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&signal.json).unwrap(),
+                expected
+            );
+        }
+
+        let key = ("17".into(), Some(7), Some(Uuid::from_u128(17)));
+        let record = store.exited_agent(key).await.unwrap().unwrap();
+        assert_eq!(record.phase, ExitedAgentPhase::PublishedPendingAck);
+        assert_eq!(record.service_disposition, ExitedAgentDisposition::Pending);
+        let checkout = record.worktree.unwrap();
+        assert_eq!(
+            (checkout.relative.as_str(), checkout.target_inode),
+            ("repo/17", 4)
+        );
+        for removed in ["worktree-cleanup", "spawn-cleanup", "session.v1.purge"] {
+            let name = original.keys().find(|name| name.contains(removed)).unwrap();
+            assert!(!dir.join(name).exists(), "{name}");
+        }
+        let name = original
+            .keys()
+            .find(|name| name.contains("exited-agent"))
+            .unwrap();
+        assert!(!fs::read_to_string(dir.join(name))
+            .unwrap()
+            .contains("keepWorktree"));
+
+        let execution = store.session_execution("17".into()).await.unwrap().unwrap();
+        let review = store.review_proof("17".into()).await.unwrap().unwrap();
+        assert_eq!(review.execution, execution);
+        assert!(review.installed);
+        let locator = store.session_locator("17".into()).await.unwrap().unwrap();
+        assert_eq!(locator.session_id.as_deref(), Some("locator-thread"));
+        assert_eq!(locator.execution, Some(execution.clone()));
+        for (agent, thread) in [("17", "locator-thread"), ("18", "pending-thread")] {
+            let journal = fs::read_to_string(repos.join("runtime/.sessions").join(agent)).unwrap();
+            assert!(journal.contains(thread), "{journal}");
+        }
+
+        // Obsolete receipts cannot block a new execution.
+        let mut next = execution.key;
+        next.generation += 1;
+        store.begin_session_execution(next).await.unwrap();
+        engine.install_durable_signal_store(store).await.unwrap();
+        let mut signals = engine.subscribe_signals();
+        engine
+            .handle_command(crate::types::Command::SpawnAgent {
+                task_id: "5".into(),
+                agent_id: AgentId::new("19"),
+                adapter: "mock".into(),
+                spawn: Box::new(crate::types::SpawnConfig {
+                    execution_generation: Some(7),
+                    spawn_incarnation_id: Some(Uuid::from_u128(19)),
+                    ..Default::default()
+                }),
+                mcp: Default::default(),
+                git: None,
+                linked_repos: vec![],
+                initial_prompt: None,
+                session_id: None,
+                session_resume_policy: Default::default(),
+                fork_from: None,
+                project_slug: "upgrade".into(),
+                files: vec![],
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match signals.recv().await.unwrap() {
+                    Signal::AgentSpawned { agent_id, .. } => {
+                        assert_eq!(agent_id.0, "19");
+                        break;
+                    }
+                    Signal::SpawnFailed { error, .. } => panic!("{error}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        engine.stop_all_agents().await;
+    }
+
+    #[tokio::test]
     async fn full_removal_keeps_queued_session_signals_without_reimport_after_trash() {
         use crate::engine::RuntimeEngine;
         let work = tempfile::tempdir().unwrap();
@@ -6979,7 +6755,6 @@ mod tests {
             state_sequence: None,
             ordinal: None,
             envelope_json: None,
-            keep_worktree: true,
             service_disposition: ExitedAgentDisposition::Pending,
             worktree_disposition: ExitedAgentDisposition::Retained,
             worktree: Some(DurableRelativePath {
@@ -7259,33 +7034,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn exited_agent_cleanup_intent_is_false_dominant() {
-        let root = tempfile::tempdir().unwrap();
-        let store = DurableSignalStore::open(root.path(), RUNTIME_ID)
-            .await
-            .unwrap();
-        let incarnation = Uuid::new_v4();
-        let prepared = store
-            .prepare_exited_agent(
-                owned_exited_record("intent", incarnation),
-                exact_exit("intent", incarnation),
-            )
-            .await
-            .unwrap();
-        let mut delete = prepared.clone();
-        delete.keep_worktree = false;
-        delete.worktree_disposition = ExitedAgentDisposition::Pending;
-        let delete = store.update_exited_agent(delete).await.unwrap();
-        assert!(!delete.keep_worktree);
-        let mut stale_keep = delete.clone();
-        stale_keep.keep_worktree = true;
-        stale_keep.worktree_disposition = ExitedAgentDisposition::Retained;
-        let merged = store.update_exited_agent(stale_keep).await.unwrap();
-        assert!(!merged.keep_worktree);
-        assert_eq!(merged.worktree_disposition, ExitedAgentDisposition::Pending);
-    }
-
     #[test]
     fn exited_agent_record_rejects_absolute_recovery_paths() {
         let mut record = owned_exited_record("unsafe", Uuid::new_v4());
@@ -7481,193 +7229,6 @@ mod tests {
             .await
             .unwrap();
         assert!(reopened.pending_export_cleanups().await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn spawn_cleanup_metadata_survives_reopen() {
-        let root = tempfile::tempdir().unwrap();
-        let store = DurableSignalStore::open(root.path(), RUNTIME_ID)
-            .await
-            .unwrap();
-        let incarnation = Uuid::new_v4();
-        store
-            .replace_spawn_cleanups(vec![SpawnCleanupRecord {
-                version: 2,
-                agent_id: "agent-1".into(),
-                execution_generation: Some(9),
-                spawn_incarnation_id: Some(incarnation),
-                worktree_relative: "repo/agent-1".into(),
-                bare_relative: Some("repo.git".into()),
-                recovered_from_corrupt_payload: false,
-                root_device: 1,
-                root_inode: 2,
-                workspace_device: 3,
-                workspace_inode: 4,
-            }])
-            .await
-            .unwrap();
-        drop(store);
-
-        let reopened = DurableSignalStore::open(root.path(), RUNTIME_ID)
-            .await
-            .unwrap();
-        let records = reopened.pending_spawn_cleanups().await.unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].spawn_incarnation_id, Some(incarnation));
-        assert_eq!(
-            (records[0].workspace_device, records[0].workspace_inode),
-            (3, 4)
-        );
-        reopened.replace_spawn_cleanups(Vec::new()).await.unwrap();
-        assert!(reopened.pending_spawn_cleanups().await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn path_invalid_spawn_cleanup_payload_is_quarantined_without_losing_identity() {
-        let root = tempfile::tempdir().unwrap();
-        drop(
-            DurableSignalStore::open(root.path(), RUNTIME_ID)
-                .await
-                .unwrap(),
-        );
-        let identity = SpawnCleanupRecord {
-            version: 2,
-            agent_id: "bad".into(),
-            execution_generation: Some(1),
-            spawn_incarnation_id: None,
-            worktree_relative: "repo/bad".into(),
-            bare_relative: Some("repo.git".into()),
-            recovered_from_corrupt_payload: false,
-            root_device: 1,
-            root_inode: 2,
-            workspace_device: 3,
-            workspace_inode: 4,
-        };
-        let name = spawn_cleanup_name(&identity).unwrap();
-        fs::write(outbox_path(root.path()).join(name), br#"{"version":2,"agentId":"bad","executionGeneration":1,"spawnIncarnationId":null,"worktreeRelative":"../escape","bareRelative":null,"recoveredFromCorruptPayload":false}"#).unwrap();
-        let reopened = DurableSignalStore::open(root.path(), RUNTIME_ID)
-            .await
-            .unwrap();
-        let recovered = reopened.pending_spawn_cleanups().await.unwrap();
-        assert_eq!(recovered.len(), 1);
-        assert_eq!(recovered[0].worktree_relative, "repo/bad");
-        assert!(recovered[0].recovered_from_corrupt_payload);
-        assert_eq!(
-            fs::read_dir(outbox_path(root.path()).join(QUARANTINE_DIR))
-                .unwrap()
-                .count(),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn workspace_identity_mismatch_is_quarantined_and_recovers_filename_identity() {
-        let root = tempfile::tempdir().unwrap();
-        let store = DurableSignalStore::open(root.path(), RUNTIME_ID)
-            .await
-            .unwrap();
-        let identity = SpawnCleanupRecord {
-            version: 2,
-            agent_id: "agent-identity".into(),
-            execution_generation: Some(7),
-            spawn_incarnation_id: Some(Uuid::new_v4()),
-            worktree_relative: "repo/agent-identity".into(),
-            bare_relative: Some("repo.git".into()),
-            recovered_from_corrupt_payload: false,
-            root_device: 11,
-            root_inode: 12,
-            workspace_device: 13,
-            workspace_inode: 14,
-        };
-        store.upsert_spawn_cleanup(identity.clone()).await.unwrap();
-        drop(store);
-
-        let name = spawn_cleanup_name(&identity).unwrap();
-        let mut forged = identity.clone();
-        forged.workspace_device = 91;
-        forged.workspace_inode = 92;
-        fs::write(
-            outbox_path(root.path()).join(&name),
-            serde_json::to_vec(&forged).unwrap(),
-        )
-        .unwrap();
-
-        let reopened = DurableSignalStore::open(root.path(), RUNTIME_ID)
-            .await
-            .unwrap();
-        let recovered = reopened.pending_spawn_cleanups().await.unwrap();
-        assert_eq!(recovered.len(), 1);
-        assert_eq!(recovered[0].workspace_device, 13);
-        assert_eq!(recovered[0].workspace_inode, 14);
-        assert!(recovered[0].recovered_from_corrupt_payload);
-        assert_eq!(
-            fs::read_dir(outbox_path(root.path()).join(QUARANTINE_DIR))
-                .unwrap()
-                .count(),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn spawn_cleanup_delete_cannot_erase_concurrent_upsert() {
-        let root = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            DurableSignalStore::open(root.path(), RUNTIME_ID)
-                .await
-                .unwrap(),
-        );
-        let record = |agent: &str, generation| SpawnCleanupRecord {
-            version: 2,
-            agent_id: agent.into(),
-            execution_generation: Some(generation),
-            spawn_incarnation_id: None,
-            worktree_relative: format!("{agent}/scratch"),
-            bare_relative: None,
-            recovered_from_corrupt_payload: false,
-            root_device: 1,
-            root_inode: 2,
-            workspace_device: 3,
-            workspace_inode: 4,
-        };
-        let a = record("agent-a", 1);
-        let b = record("agent-b", 2);
-        store.upsert_spawn_cleanup(a.clone()).await.unwrap();
-        let (deleted, inserted) = tokio::join!(
-            store.delete_spawn_cleanup(a),
-            store.upsert_spawn_cleanup(b.clone())
-        );
-        deleted.unwrap();
-        inserted.unwrap();
-        drop(store);
-        let reopened = DurableSignalStore::open(root.path(), RUNTIME_ID)
-            .await
-            .unwrap();
-        assert_eq!(reopened.pending_spawn_cleanups().await.unwrap(), vec![b]);
-    }
-
-    #[tokio::test]
-    async fn forged_structurally_invalid_spawn_cleanup_filename_is_quarantined() {
-        let root = tempfile::tempdir().unwrap();
-        drop(
-            DurableSignalStore::open(root.path(), RUNTIME_ID)
-                .await
-                .unwrap(),
-        );
-        let name = format!(
-            "{SPAWN_CLEANUP_PREFIX}agent-a.1.n.{}.n.1.2{SPAWN_CLEANUP_SUFFIX}",
-            hex_encode("different-agent/scratch")
-        );
-        fs::write(outbox_path(root.path()).join(name), b"{truncated").unwrap();
-        let reopened = DurableSignalStore::open(root.path(), RUNTIME_ID)
-            .await
-            .unwrap();
-        assert!(reopened.pending_spawn_cleanups().await.unwrap().is_empty());
-        assert_eq!(
-            fs::read_dir(outbox_path(root.path()).join(QUARANTINE_DIR))
-                .unwrap()
-                .count(),
-            1
-        );
     }
 
     fn historical_heartbeat(version: u8) -> serde_json::Value {
@@ -10629,57 +10190,6 @@ mod tests {
 
     fn execution(record: &ExitedAgentRecord) -> SupersededExecution {
         (record.execution_generation, record.spawn_incarnation_id)
-    }
-
-    #[tokio::test]
-    async fn retained_record_is_compacted_and_accepted_everywhere() {
-        let work = tempfile::tempdir().unwrap();
-        let codex = tempfile::tempdir().unwrap();
-        let store = reopen_store(work.path(), codex.path());
-        let (acked, _) = ack_execution(&store, "compact", 7, 4).await;
-        assert!(acked.envelope_json.is_some());
-        let (retained, _) = retain_execution(&store, "compact-cleaned", 7, 4).await;
-        assert_eq!(retained.phase, ExitedAgentPhase::ServicesCleaned);
-        assert!(retained.envelope_json.is_none());
-        assert!(retained.signal_id.is_some() && retained.ordinal.is_some());
-        assert!(retained.stream_epoch.is_some() && retained.state_sequence.is_some());
-        assert!(retained.live_session_facts.codex_rollout.is_some());
-        assert!(valid_exited_agent_record(&retained));
-
-        // A compacted record without its identity is still rejected.
-        let mut broken = retained.clone();
-        broken.state_sequence = None;
-        assert!(!valid_exited_agent_record(&broken));
-        // So is an unacknowledged one without its envelope.
-        let mut unacked = acked.clone();
-        unacked.phase = ExitedAgentPhase::PublishedPendingAck;
-        unacked.envelope_json = None;
-        assert!(!valid_exited_agent_record(&unacked));
-
-        // An update carrying the old envelope still matches the record.
-        let mut stale = retained.clone();
-        stale.envelope_json = acked.envelope_json.clone();
-        assert_eq!(store.update_exited_agent(stale).await.unwrap(), retained);
-        // The prepare idempotent path returns the compacted record.
-        let incarnation = retained.spawn_incarnation_id.unwrap();
-        let mut owned = owned_exited_record("compact-cleaned", incarnation);
-        owned.keep_worktree = false;
-        let downgraded = store
-            .prepare_exited_agent(owned, exact_exit("compact-cleaned", incarnation))
-            .await
-            .unwrap();
-        assert!(!downgraded.keep_worktree);
-        assert!(downgraded.envelope_json.is_none());
-        drop(store);
-
-        let store = reopen_store(work.path(), codex.path());
-        let reopened = store
-            .exited_agent(exited_agent_key(&retained))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(reopened, downgraded);
-        assert!(store.pending().await.unwrap().is_none());
     }
 
     #[tokio::test]

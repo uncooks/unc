@@ -242,7 +242,6 @@ async fn start_proxy(origin: &str, agent: &str, token: &str) -> McpProxy {
         agent_id: AgentId::new(agent),
         agent_root: None,
         materialization: None,
-        created_agent_root: false,
         repository_flush: None,
     })
     .await
@@ -362,7 +361,6 @@ async fn stop_all(
             .handle_command(Command::StopAgent {
                 agent_id: (*id).clone(),
                 reason: Some("test complete".into()),
-                keep_worktree: false,
                 expected_execution_generation: None,
                 expected_spawn_incarnation_id: None,
             })

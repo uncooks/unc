@@ -1277,18 +1277,6 @@ impl RepoLockMap {
             .await
     }
 
-    pub(crate) fn try_acquire_bucket_now(
-        &self,
-        bucket: &str,
-    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        let mut map = self.inner.try_lock().ok()?;
-        map.entry(bucket.to_owned())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
-            .try_lock_owned()
-            .ok()
-    }
-
     pub(crate) async fn try_acquire_bucket(
         &self,
         bucket: &str,

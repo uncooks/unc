@@ -40,6 +40,16 @@ async fn spawn_scratch_agent(
     agent_id: &str,
     session_id: Option<String>,
 ) -> Signal {
+    spawn_scratch_agent_for(eng, sig, agent_id, session_id, (1, uuid::Uuid::nil())).await
+}
+
+async fn spawn_scratch_agent_for(
+    eng: &RuntimeEngine,
+    sig: &mut tokio::sync::broadcast::Receiver<Signal>,
+    agent_id: &str,
+    session_id: Option<String>,
+    (generation, incarnation): (u64, uuid::Uuid),
+) -> Signal {
     eng.handle_command(Command::SpawnAgent {
         task_id: "1".into(),
         agent_id: AgentId::new(agent_id),
@@ -49,8 +59,8 @@ async fn spawn_scratch_agent(
             // replace with a per-agent path.
             working_dir: std::path::PathBuf::from("."),
             inactivity_idle_secs: 3600,
-            execution_generation: Some(1),
-            spawn_incarnation_id: Some(uuid::Uuid::nil()),
+            execution_generation: Some(generation),
+            spawn_incarnation_id: Some(incarnation),
             ..Default::default()
         }),
         mcp: McpConfig::default(),
@@ -66,11 +76,14 @@ async fn spawn_scratch_agent(
     .await
     .expect("spawn");
 
-    wait_for(sig, Duration::from_secs(10), |s| {
-        matches!(s, Signal::AgentSpawned { .. })
+    match wait_for(sig, Duration::from_secs(10), |s| {
+        matches!(s, Signal::AgentSpawned { .. } | Signal::SpawnFailed { .. })
     })
     .await
-    .expect("expected AgentSpawned")
+    {
+        Some(spawned @ Signal::AgentSpawned { .. }) => spawned,
+        outcome => panic!("expected AgentSpawned, got {outcome:?}"),
+    }
 }
 
 fn spawned_parts(sig: &Signal) -> (u32, Option<std::path::PathBuf>, Option<String>) {
@@ -85,13 +98,20 @@ fn spawned_parts(sig: &Signal) -> (u32, Option<std::path::PathBuf>, Option<Strin
     }
 }
 
-async fn stop(eng: &RuntimeEngine, agent_id: &str, keep_worktree: bool) {
+async fn stop(eng: &RuntimeEngine, agent_id: &str) {
+    stop_execution(eng, agent_id, (1, uuid::Uuid::nil())).await;
+}
+
+async fn stop_execution(
+    eng: &RuntimeEngine,
+    agent_id: &str,
+    (generation, incarnation): (u64, uuid::Uuid),
+) {
     eng.handle_command(Command::StopAgent {
         agent_id: AgentId::new(agent_id),
         reason: None,
-        keep_worktree,
-        expected_execution_generation: Some(1),
-        expected_spawn_incarnation_id: Some(uuid::Uuid::nil()),
+        expected_execution_generation: Some(generation),
+        expected_spawn_incarnation_id: Some(incarnation),
     })
     .await
     .expect("stop");
@@ -136,7 +156,7 @@ async fn scratch_agent_runs_in_its_own_directory() {
     }
     let _ = pid;
 
-    stop(&eng, "701", false).await;
+    stop(&eng, "701").await;
 }
 
 #[tokio::test]
@@ -213,7 +233,7 @@ async fn spawn_provisions_files_and_exports_only_agent_dir_env() {
             .any(|entry| entry.starts_with("UNC_AGENT_TMP_DIR=")
                 || entry.starts_with("UNC_ARTIFACTS_DIR=")));
     }
-    stop(&eng, "711", false).await;
+    stop(&eng, "711").await;
 }
 
 /// Two repo-less agents must never share a cwd — the collision (one shared
@@ -241,11 +261,11 @@ async fn two_scratch_agents_get_separate_directories() {
     assert_eq!(fs::read(path_a.join("settings.json")).unwrap(), b"a");
     assert_eq!(fs::read(path_b.join("settings.json")).unwrap(), b"b");
 
-    stop(&eng, "801", false).await;
-    stop(&eng, "802", false).await;
+    stop(&eng, "801").await;
+    stop(&eng, "802").await;
 }
 
-/// The load-bearing one. Dormancy stops the agent with `keepWorktree: true` and
+/// The load-bearing one. Dormancy stops the agent and
 /// blanks `worktreePath`; the wake path respawns the SAME agent id and re-sends
 /// a spawn with no path of its own. The agent must land back in its old
 /// directory with its files intact — otherwise every dormancy cycle silently
@@ -268,14 +288,22 @@ async fn respawn_reuses_the_same_scratch_workspace_and_its_contents() {
     fs::write(first_path.join("nested/deep/notes.txt"), b"keep me").unwrap();
 
     // Park it, the way the dream/dormancy path does.
-    stop(&eng, "901", true).await;
+    stop(&eng, "901").await;
     assert!(
         first_path.is_dir(),
-        "keepWorktree: true must leave the scratch workspace on disk"
+        "StopAgent must leave the scratch workspace on disk"
     );
 
     // Wake: same agent id, a resume session id, no path supplied.
-    let second = spawn_scratch_agent(&eng, &mut sig, "901", Some("session-abc".to_string())).await;
+    let replacement = (2, uuid::Uuid::new_v4());
+    let second = spawn_scratch_agent_for(
+        &eng,
+        &mut sig,
+        "901",
+        Some("session-abc".into()),
+        replacement,
+    )
+    .await;
     let (_, second_path, _) = spawned_parts(&second);
 
     assert_eq!(
@@ -293,13 +321,20 @@ async fn respawn_reuses_the_same_scratch_workspace_and_its_contents() {
         b"keep me"
     );
 
-    stop(&eng, "901", false).await;
+    stop_execution(&eng, "901", replacement).await;
 }
 
 #[tokio::test]
 async fn checkout_removal_stops_a_live_scratch_agent_and_keeps_other_agents_files() {
     let repos_dir = tempfile::tempdir().unwrap();
     let eng = RuntimeEngine::new().with_repos_dir(Some(repos_dir.path().to_path_buf()));
+    eng.install_durable_signal_store_at(
+        repos_dir.path(),
+        "01TEST00000000000000000000",
+        repos_dir.path().join("codex-home"),
+    )
+    .await
+    .unwrap();
     let mut sig = eng.subscribe_signals();
     let spawned = spawn_scratch_agent(&eng, &mut sig, "1001", None).await;
     let path = spawned_parts(&spawned).1.unwrap();
@@ -371,7 +406,7 @@ async fn scratch_agent_can_present_files_from_agent_dir() {
         }
     }
 
-    stop(&eng, "1101", false).await;
+    stop(&eng, "1101").await;
 }
 
 /// `ActiveAgents` is what the control plane reconciles against after a runtime
@@ -395,7 +430,7 @@ async fn active_agents_snapshot_reports_the_scratch_workspace_path() {
     let snap = unc_runtime::wire::agent_record_to_snapshot(rec);
     assert_eq!(snap.worktree_path.as_deref(), expected.to_str());
 
-    stop(&eng, "1201", false).await;
+    stop(&eng, "1201").await;
 }
 
 /// A repo-less agent has no git anywhere in its cwd, so the runtime must not
@@ -444,15 +479,12 @@ async fn scratch_agent_emits_no_worktree_changed_signals() {
         "a repo-less agent must produce no git-derived signals, got: {leaked:?}"
     );
 
-    stop(&eng, "1301", false).await;
+    stop(&eng, "1301").await;
 }
 
 /// Reuse must survive a RUNTIME restart, not just a respawn within one process:
 /// the directory is found on disk by an engine that has never seen this agent,
-/// with no in-memory state to fall back on. (The mid-spawn cancel decisions —
-/// which directory a cancelled spawn may delete — are covered at unit level in
-/// `engine::reclaim_partial_workspace`; that window cannot be hit
-/// deterministically from here.)
+/// with no in-memory state to fall back on.
 #[tokio::test]
 async fn waking_onto_an_existing_workspace_preserves_it() {
     let repos_dir = tempfile::tempdir().unwrap();
@@ -472,7 +504,7 @@ async fn waking_onto_an_existing_workspace_preserves_it() {
         "a cold engine must adopt the existing workspace, not mint a new one"
     );
     // Park it again, the dormancy shape.
-    stop(&eng, "1701", true).await;
+    stop(&eng, "1701").await;
 
     assert!(existing.is_dir(), "reused workspace must survive");
     assert_eq!(
@@ -577,5 +609,5 @@ async fn scratch_agent_reaches_idle() {
     .await;
     assert!(idle.is_some(), "expected Idle");
 
-    stop(&eng, "1601", false).await;
+    stop(&eng, "1601").await;
 }

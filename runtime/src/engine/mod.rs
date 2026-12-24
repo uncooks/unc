@@ -451,16 +451,6 @@ struct SpawnReservation {
     /// lands before the process is launched (clean) or after the agent is fully
     /// tracked in `agents` (then stopped through the normal supervisor path).
     cancel: Arc<AtomicBool>,
-    /// What the cancelling `StopAgent` asked for. `true` (the default) means a
-    /// cancelled spawn leaves a REUSED scratch workspace alone — cancelling a
-    /// wake is not a request to delete a dormant agent's files. `false` means
-    /// the caller explicitly asked for teardown (task-terminal cleanup), and
-    /// the workspace must go even though this spawn only reused it: the
-    /// control plane blanks `agents.worktreePath` right after, so nothing but
-    /// the retention sweeper would ever find it again.
-    keep_worktree_on_cancel: Arc<AtomicBool>,
-    /// Stable key beneath the admitted worktrees descriptor, retained if
-    /// cancelled-spawn cleanup fails after the spawn task exits.
     worktree_relative: Option<std::path::PathBuf>,
     bare_relative: Option<std::path::PathBuf>,
     finished: Arc<AtomicBool>,
@@ -501,14 +491,8 @@ struct DeferredSpawn {
     /// Input accepted for the new identity before hand-over, in arrival order.
     /// Seeds `SpawnReservation::queued_inputs` at hand-over.
     queued_inputs: Vec<SupervisorMsg>,
-    /// Set by a `StopAgent` for the new identity. Before hand-over a stop
-    /// that keeps the worktree retires the entry with `AgentExited{Stopped}`;
-    /// one that tears it down is carried through the hand-over, where this
-    /// flag becomes the reservation's cooperative cancel.
+    /// Set by StopAgent before hand-over to retire the deferred start.
     cancel: Arc<AtomicBool>,
-    /// Same contract as `SpawnReservation::keep_worktree_on_cancel`, and the
-    /// reservation's flag after hand-over.
-    keep_worktree_on_cancel: Arc<AtomicBool>,
     /// Wakes the waiter after a cancel.
     wake: Arc<tokio::sync::Notify>,
     /// Set by the internal admission when it removes this entry and inserts
@@ -518,10 +502,6 @@ struct DeferredSpawn {
     /// completion at hand-over, so a `StopAgent` waiting on it is released by
     /// whichever owner publishes the terminal.
     completion: TerminalCompletion,
-    /// Workspace key the reservation will hold (same derivation as
-    /// `SpawnReservation::worktree_relative`). Workspace-destroying commands
-    /// treat it as owned, so the spawn never starts on a deleted tree.
-    worktree_relative: Option<std::path::PathBuf>,
     /// Fork source of the start, so a retirement before hand-over releases
     /// the capture prepared for it.
     fork_from: Option<ForkSource>,
@@ -638,7 +618,6 @@ struct DeferredWaiter {
     wake: Arc<tokio::sync::Notify>,
     handed_over: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
-    keep_worktree_on_cancel: Arc<AtomicBool>,
 }
 
 /// The stop a deferred spawn admitted against its predecessor execution.
@@ -655,8 +634,6 @@ const DEFERRED_SPAWN_POLL: Duration = Duration::from_millis(50);
 struct ShutdownSpawnSnapshot {
     execution_generation: Option<u64>,
     spawn_incarnation_id: Option<uuid::Uuid>,
-    worktree_relative: Option<std::path::PathBuf>,
-    bare_relative: Option<std::path::PathBuf>,
     completion: TerminalCompletion,
 }
 
@@ -710,28 +687,15 @@ enum StopTarget<'a> {
 }
 
 impl StopTarget<'_> {
-    fn request(self, reason: Option<String>, keep_worktree: bool) -> bool {
+    fn request(self, reason: Option<String>) -> bool {
         match self {
-            Self::Live(handle) => {
-                if !keep_worktree {
-                    handle.cleanup_required.store(true, Ordering::SeqCst);
-                }
-                handle.tx.send(SupervisorMsg::Stop { reason }).is_err()
-            }
+            Self::Live(handle) => handle.tx.send(SupervisorMsg::Stop { reason }).is_err(),
             Self::Starting(reservation) => {
-                if !keep_worktree {
-                    reservation
-                        .keep_worktree_on_cancel
-                        .store(false, Ordering::SeqCst);
-                }
                 reservation.cancel.store(true, Ordering::SeqCst);
                 reservation.filesystem_notify.notify_waiters();
                 false
             }
             Self::Deferred(entry) => {
-                if !keep_worktree {
-                    entry.keep_worktree_on_cancel.store(false, Ordering::SeqCst);
-                }
                 entry.cancel.store(true, Ordering::SeqCst);
                 entry.wake.notify_one();
                 false
@@ -753,143 +717,10 @@ struct CleanupExecutionKey {
     spawn_incarnation_id: Option<uuid::Uuid>,
 }
 
-/// Who owns an exited record's worktree path; see
-/// `RuntimeEngine::exited_worktree_owner`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ExitedWorktreeOwner {
-    Record,
-    LiveElsewhere,
-    Replacement,
-}
-
-/// What a stop did with an exited execution's durable record.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ExitedConsumeOutcome {
-    /// No record exists for the key.
-    Missing,
-    Consumed,
-    /// The record retired without removing anything: a later execution of
-    /// the agent owns the recorded worktree path.
-    ReplacementOwned,
-}
-
-impl ExitedConsumeOutcome {
-    fn from_record(record: &crate::ws_client::ExitedAgentRecord) -> Self {
-        if record.worktree_disposition == crate::ws_client::ExitedAgentDisposition::ReplacementOwned
-        {
-            Self::ReplacementOwned
-        } else {
-            Self::Consumed
-        }
-    }
-}
-
-/// Successful `StopAgent` outcomes the control plane must tell apart.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum StopAgentOutcome {
-    Stopped,
-    /// See `ExitedConsumeOutcome::ReplacementOwned`. Acked with
-    /// `{"worktree":"replacementOwned"}`.
-    ReplacementOwned,
-}
-
-impl From<ExitedConsumeOutcome> for StopAgentOutcome {
-    fn from(outcome: ExitedConsumeOutcome) -> Self {
-        match outcome {
-            ExitedConsumeOutcome::ReplacementOwned => Self::ReplacementOwned,
-            ExitedConsumeOutcome::Missing | ExitedConsumeOutcome::Consumed => Self::Stopped,
-        }
-    }
-}
-
 /// Canonical workspace path of an agent's last execution on this runtime.
 #[derive(Clone, Debug)]
 struct WorkspaceIdentity {
     path: std::path::PathBuf,
-}
-
-#[derive(Clone, Eq, PartialEq)]
-struct SpawnCleanupTombstone {
-    worktree_relative: std::path::PathBuf,
-    bare_relative: Option<std::path::PathBuf>,
-    root_device: u64,
-    root_inode: u64,
-    workspace_device: u64,
-    workspace_inode: u64,
-}
-
-fn spawn_cleanup_records(
-    tombstones: &HashMap<CleanupExecutionKey, SpawnCleanupTombstone>,
-) -> std::io::Result<Vec<crate::ws_client::SpawnCleanupRecord>> {
-    tombstones
-        .iter()
-        .map(|(key, obligation)| {
-            Ok(crate::ws_client::SpawnCleanupRecord {
-                version: 2,
-                agent_id: key.agent_id.0.clone(),
-                execution_generation: key.execution_generation,
-                spawn_incarnation_id: key.spawn_incarnation_id,
-                worktree_relative: obligation
-                    .worktree_relative
-                    .to_str()
-                    .ok_or_else(|| std::io::Error::other("non-UTF-8 cleanup workspace key"))?
-                    .to_owned(),
-                bare_relative: obligation
-                    .bare_relative
-                    .as_ref()
-                    .map(|path| {
-                        path.to_str()
-                            .map(str::to_owned)
-                            .ok_or_else(|| std::io::Error::other("non-UTF-8 cleanup repo key"))
-                    })
-                    .transpose()?,
-                recovered_from_corrupt_payload: false,
-                root_device: obligation.root_device,
-                root_inode: obligation.root_inode,
-                workspace_device: obligation.workspace_device,
-                workspace_inode: obligation.workspace_inode,
-            })
-        })
-        .collect()
-}
-
-fn spawn_cleanup_tombstone(
-    roots: &CleanupRoots,
-    worktree_relative: std::path::PathBuf,
-    bare_relative: Option<std::path::PathBuf>,
-) -> std::io::Result<SpawnCleanupTombstone> {
-    #[cfg(unix)]
-    {
-        let root = if bare_relative.is_some() {
-            &roots.worktrees
-        } else {
-            &roots.agents
-        };
-        let (root_device, root_inode) = root.identity()?;
-        let (workspace_device, workspace_inode) = root
-            .directory_identity(&worktree_relative)?
-            .unwrap_or((0, 0));
-        Ok(SpawnCleanupTombstone {
-            worktree_relative,
-            bare_relative,
-            root_device,
-            root_inode,
-            workspace_device,
-            workspace_inode,
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = roots;
-        Ok(SpawnCleanupTombstone {
-            worktree_relative,
-            bare_relative,
-            root_device: 0,
-            root_inode: 0,
-            workspace_device: 0,
-            workspace_inode: 0,
-        })
-    }
 }
 
 /// Outcome of [`perform_spawn`]. Failures are reported in-band by the caller as
@@ -1296,8 +1127,6 @@ struct SpawnParams {
     signal_tx: SignalSender,
     agents: Arc<RwLock<HashMap<AgentId, SupervisorHandle>>>,
     agent_root: crate::safe_remove::PinnedRoot,
-    created_agent_root: bool,
-    created_runtime_root: bool,
     spawning: Arc<RwLock<HashMap<AgentId, SpawnReservation>>>,
     codex_root: Option<crate::safe_remove::PinnedRoot>,
     workspace_identities: Arc<RwLock<HashMap<AgentId, WorkspaceIdentity>>>,
@@ -1306,10 +1135,6 @@ struct SpawnParams {
     runtime_id: Option<String>,
     adapter_catalog: Arc<AdapterCatalog>,
     cancel: Arc<AtomicBool>,
-    /// See [`SpawnReservation::keep_worktree_on_cancel`]. Read at the cancel
-    /// checkpoint, so a `StopAgent` that arrives mid-spawn still gets the
-    /// teardown semantics it asked for.
-    keep_worktree_on_cancel: Arc<AtomicBool>,
     filesystem_ops: Arc<AtomicUsize>,
     filesystem_notify: Arc<tokio::sync::Notify>,
     /// This spawn attempt's claim on the agent's MCP proxy, so the supervisor
@@ -1326,107 +1151,6 @@ struct SpawnParams {
     /// Stamped onto the agent process and its dev server.
     docker_host: Option<String>,
     completion: TerminalCompletion,
-}
-
-struct FreshAgentRoots {
-    agent_id: String,
-    repo_locks: Arc<RepoLockMap>,
-    scratch_identity: Option<(u64, u64)>,
-    repo_store: Arc<repo::RepoStore>,
-    agents: crate::safe_remove::PinnedRoot,
-    agent_root: crate::safe_remove::PinnedRoot,
-    runtime_private: crate::safe_remove::PinnedRoot,
-    created_agent: bool,
-    created_scratch: bool,
-    created_runtime: bool,
-    preserve: bool,
-    filesystem_ops: Arc<AtomicUsize>,
-    filesystem_notify: Arc<tokio::sync::Notify>,
-}
-
-impl FreshAgentRoots {
-    fn reclaim(&self) {
-        let relative = std::path::Path::new(&self.agent_id);
-        let result = if self.created_agent {
-            self.agent_root.identity().and_then(|identity| {
-                crate::linked_repos::unlink_agent_subtree(
-                    &self.repo_store,
-                    &self.agents,
-                    &self.repo_locks,
-                    relative,
-                    Some(identity),
-                    None,
-                )
-            })
-        } else if let Some(scratch_identity) =
-            self.scratch_identity.filter(|_| self.created_scratch)
-        {
-            self.agent_root.identity().and_then(|identity| {
-                if self.agents.directory_identity(relative)? != Some(identity) {
-                    return Err(std::io::Error::other(
-                        "agent parent replaced before scratch cleanup",
-                    ));
-                }
-                crate::linked_repos::unlink_agent_subtree(
-                    &self.repo_store,
-                    &self.agents,
-                    &self.repo_locks,
-                    &relative.join("scratch"),
-                    Some(scratch_identity),
-                    None,
-                )
-            })
-        } else {
-            Ok(())
-        };
-        if let Err(error) = result {
-            tracing::warn!(%error, agent = %self.agent_id, "preserving unresolved spawn artifacts");
-            return;
-        }
-        if self.created_runtime {
-            let _ = self.runtime_private.remove_dir_all(relative);
-        }
-    }
-}
-
-impl Drop for FreshAgentRoots {
-    fn drop(&mut self) {
-        if self.preserve {
-            return;
-        }
-        let cleanup = Self {
-            agent_id: self.agent_id.clone(),
-            repo_locks: self.repo_locks.clone(),
-            scratch_identity: self.scratch_identity,
-            repo_store: self.repo_store.clone(),
-            agents: self.agents.clone(),
-            agent_root: self.agent_root.clone(),
-            runtime_private: self.runtime_private.clone(),
-            created_agent: self.created_agent,
-            created_scratch: self.created_scratch,
-            created_runtime: self.created_runtime,
-            preserve: true,
-            filesystem_ops: self.filesystem_ops.clone(),
-            filesystem_notify: self.filesystem_notify.clone(),
-        };
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            self.filesystem_ops.fetch_add(1, Ordering::SeqCst);
-            let operation = FilesystemOpGuard {
-                count: self.filesystem_ops.clone(),
-                notify: self.filesystem_notify.clone(),
-            };
-            runtime.spawn(async move {
-                wait_for_spawn_filesystem(&operation.count, &operation.notify, 1).await;
-                let _ = crate::blocking::run_blocking(move || {
-                    let _operation = operation;
-                    cleanup.reclaim();
-                })
-                .await;
-            });
-        } else {
-            cleanup.reclaim();
-        }
-    }
 }
 
 struct FilesystemOpGuard {
@@ -2131,8 +1855,6 @@ pub struct RuntimeEngine {
     /// `agents -> exited_agents -> spawning -> deferred_spawns`.
     exited_agents: Arc<RwLock<HashMap<CleanupExecutionKey, crate::ws_client::ExitedAgentRecord>>>,
     terminal_completions: Arc<RwLock<HashMap<CleanupExecutionKey, TerminalCompletion>>>,
-    spawn_cleanup_tombstones: Arc<RwLock<HashMap<CleanupExecutionKey, SpawnCleanupTombstone>>>,
-    spawn_cleanup_changed: Arc<tokio::sync::Notify>,
     durable_store: Arc<RwLock<Option<Arc<crate::ws_client::DurableSignalStore>>>>,
     /// Per-agent dev server handles. At most one per agent.
     dev_servers: Arc<RwLock<HashMap<AgentId, crate::dev_server::DevServerHandle>>>,
@@ -2202,8 +1924,6 @@ pub struct RuntimeEngine {
     #[cfg(test)]
     predecessor_stop_gate: AgentDelayGate,
     #[cfg(test)]
-    cleanup_artifact_gate: Arc<std::sync::Mutex<Option<Arc<crate::blocking::DelayGate>>>>,
-    #[cfg(test)]
     spawn_phase_gate: Arc<std::sync::Mutex<Option<SpawnPhaseGate>>>,
     #[cfg(test)]
     pub(crate) fail_next_launch: Arc<AtomicBool>,
@@ -2217,8 +1937,6 @@ pub struct RuntimeEngine {
     prewarm_mock: bool,
     /// Report this directory as foreign-owned from every ownership scan: a
     /// non-root test cannot create a directory owned by another uid.
-    #[cfg(test)]
-    force_foreign_dir: Arc<std::sync::Mutex<Option<crate::docker::reclaim::ForeignDir>>>,
     /// Worktrees with a `CleanWorktree` command running in them, keyed by the
     /// agent that owns the directory. Third rank of the lock order:
     /// `agents → spawning → cleaning`.
@@ -2267,9 +1985,6 @@ struct CleanupRoots {
     isolated_checkout_stage: bool,
     #[cfg(all(test, target_os = "linux"))]
     inject_checkout_exdev: bool,
-    #[cfg(test)]
-    #[cfg(test)]
-    fail_after_unlink: Arc<AtomicBool>,
     signals: Option<SignalSender>,
     repo_locks: Arc<RepoLockMap>,
     repos: crate::safe_remove::PinnedRoot,
@@ -2403,8 +2118,6 @@ impl CleanupRoots {
             isolated_checkout_stage: false,
             #[cfg(all(test, target_os = "linux"))]
             inject_checkout_exdev: false,
-            #[cfg(test)]
-            fail_after_unlink: Arc::default(),
             signals: None,
             worktrees_identity: worktrees.identity()?,
             repos,
@@ -2474,7 +2187,6 @@ async fn owner_using_workspace(
 }
 
 impl RuntimeEngine {
-    #[allow(dead_code)]
     fn durable_relative_path(
         root: &crate::safe_remove::PinnedRoot,
         relative: &std::path::Path,
@@ -2546,7 +2258,6 @@ impl RuntimeEngine {
         execution_generation: Option<u64>,
         spawn_incarnation_id: Option<uuid::Uuid>,
         terminal_signal: &Signal,
-        keep_worktree: bool,
         worktree: Option<crate::ws_client::DurableRelativePath>,
         bare_repo: Option<crate::ws_client::DurableRelativePath>,
         playwright_cache: Option<crate::ws_client::DurableRelativePath>,
@@ -2570,13 +2281,8 @@ impl RuntimeEngine {
             state_sequence: None,
             ordinal: None,
             envelope_json: None,
-            keep_worktree,
             service_disposition: crate::ws_client::ExitedAgentDisposition::Pending,
-            worktree_disposition: if keep_worktree {
-                crate::ws_client::ExitedAgentDisposition::Retained
-            } else {
-                crate::ws_client::ExitedAgentDisposition::Pending
-            },
+            worktree_disposition: crate::ws_client::ExitedAgentDisposition::Retained,
             worktree,
             bare_repo,
             runtime_private: playwright_cache,
@@ -2892,7 +2598,6 @@ impl RuntimeEngine {
         &self,
         key: &CleanupExecutionKey,
         terminal_signal: &Signal,
-        keep_worktree: bool,
         input: RetirementInput,
         proof: AgentClaimProof<'_>,
     ) -> Result<crate::ws_client::ExitedAgentRecord> {
@@ -3004,7 +2709,6 @@ impl RuntimeEngine {
                 execution_generation,
                 spawn_incarnation_id,
                 &terminal_signal,
-                keep_worktree,
                 worktree,
                 bare_repo,
                 playwright_cache,
@@ -3022,7 +2726,6 @@ impl RuntimeEngine {
         owner: TerminalOwner,
         key: &CleanupExecutionKey,
         terminal_signal: &Signal,
-        keep_worktree: bool,
         lease: &Arc<workspace_claims::WorkspaceClaimLease>,
     ) -> Result<Option<crate::ws_client::ExitedAgentRecord>> {
         let (input, review) = {
@@ -3049,7 +2752,6 @@ impl RuntimeEngine {
             self.exited_agent_record_from_input(
                 key,
                 terminal_signal,
-                keep_worktree,
                 input,
                 lease.agent_proof(&key.agent_id),
             ),
@@ -3122,7 +2824,6 @@ impl RuntimeEngine {
         expected_execution_generation: Option<u64>,
         expected_spawn_incarnation_id: Option<uuid::Uuid>,
         terminal_signal: impl Into<crate::types::SignalEmission>,
-        keep_worktree: bool,
     ) -> Result<bool> {
         let lease = self.claim_agent_operation(agent_id).await;
         let crate::types::SignalEmission {
@@ -3200,13 +2901,7 @@ impl RuntimeEngine {
             self.promote_review_on_exit(&store, &key).await?;
         }
         let Some(owned) = self
-            .retirement_record_for_owner(
-                TerminalOwner::Installed,
-                &key,
-                &terminal_signal,
-                keep_worktree,
-                &lease,
-            )
+            .retirement_record_for_owner(TerminalOwner::Installed, &key, &terminal_signal, &lease)
             .await?
         else {
             return Ok(false);
@@ -3290,7 +2985,6 @@ impl RuntimeEngine {
         expected_execution_generation: Option<u64>,
         expected_spawn_incarnation_id: Option<uuid::Uuid>,
         terminal_signal: impl Into<crate::types::SignalEmission>,
-        keep_worktree: bool,
     ) -> Result<bool> {
         let lease = self.claim_agent_operation(agent_id).await;
         let crate::types::SignalEmission {
@@ -3329,8 +3023,11 @@ impl RuntimeEngine {
                 if spawning.get(agent_id).is_some_and(|reservation| {
                     reservation.record.execution_generation == expected_execution_generation
                         && reservation.record.spawn_incarnation_id == expected_spawn_incarnation_id
+                        && reservation.filesystem_ops.load(Ordering::SeqCst) == 0
                 }) {
-                    spawning.remove(agent_id);
+                    if let Some(reservation) = spawning.remove(agent_id) {
+                        reservation.filesystem_notify.notify_waiters();
+                    }
                 }
                 exited.insert(key.clone(), prepared.clone());
             }
@@ -3343,13 +3040,7 @@ impl RuntimeEngine {
         }
 
         let Some(owned) = self
-            .retirement_record_for_owner(
-                TerminalOwner::Spawning,
-                &key,
-                &terminal_signal,
-                keep_worktree,
-                &lease,
-            )
+            .retirement_record_for_owner(TerminalOwner::Spawning, &key, &terminal_signal, &lease)
             .await?
         else {
             return Ok(false);
@@ -3408,7 +3099,11 @@ impl RuntimeEngine {
             {
                 return Ok(false);
             }
-            spawning.remove(agent_id);
+            if reservation.filesystem_ops.load(Ordering::SeqCst) == 0 {
+                if let Some(reservation) = spawning.remove(agent_id) {
+                    reservation.filesystem_notify.notify_waiters();
+                }
+            }
             exited.insert(key.clone(), prepared.clone());
         }
         let published = store
@@ -3426,7 +3121,6 @@ impl RuntimeEngine {
         execution_generation: Option<u64>,
         spawn_incarnation_id: Option<uuid::Uuid>,
         terminal_signal: &Signal,
-        keep_worktree: bool,
     ) -> Result<bool> {
         let lease = self.claim_agent_operation(agent_id).await;
         let key = CleanupExecutionKey {
@@ -3436,7 +3130,7 @@ impl RuntimeEngine {
         };
         loop {
             let record = self
-                .retirement_record_for_owner(owner, &key, terminal_signal, keep_worktree, &lease)
+                .retirement_record_for_owner(owner, &key, terminal_signal, &lease)
                 .await?;
             let mut agents = self.agents.write().await;
             let mut exited = self.exited_agents.write().await;
@@ -3455,7 +3149,7 @@ impl RuntimeEngine {
             if exited.contains_key(&key) {
                 return Ok(true);
             }
-            let Some(record) = record else {
+            let Some(mut record) = record else {
                 continue;
             };
             match owner {
@@ -3463,9 +3157,15 @@ impl RuntimeEngine {
                     agents.remove(agent_id);
                 }
                 TerminalOwner::Spawning => {
-                    spawning.remove(agent_id);
+                    if spawning[agent_id].filesystem_ops.load(Ordering::SeqCst) == 0 {
+                        if let Some(reservation) = spawning.remove(agent_id) {
+                            reservation.filesystem_notify.notify_waiters();
+                        }
+                    }
                 }
             }
+            // Embedded engines have no outbox acknowledgment to await.
+            record.phase = crate::ws_client::ExitedAgentPhase::AckObserved;
             exited.insert(key, record);
             return Ok(true);
         }
@@ -3479,7 +3179,6 @@ impl RuntimeEngine {
         execution_generation: Option<u64>,
         spawn_incarnation_id: Option<uuid::Uuid>,
         terminal_signal: impl Into<crate::types::SignalEmission>,
-        keep_worktree: bool,
         completion: TerminalCompletion,
     ) {
         let crate::types::SignalEmission {
@@ -3500,7 +3199,6 @@ impl RuntimeEngine {
                         execution_generation,
                         spawn_incarnation_id,
                         &terminal_signal,
-                        keep_worktree,
                     )
                     .await
                 {
@@ -3538,7 +3236,6 @@ impl RuntimeEngine {
                             signal: terminal_signal.clone(),
                             emitted_at,
                         },
-                        keep_worktree,
                     )
                     .await
                 }
@@ -3551,7 +3248,6 @@ impl RuntimeEngine {
                             signal: terminal_signal.clone(),
                             emitted_at,
                         },
-                        keep_worktree,
                     )
                     .await
                 }
@@ -3581,10 +3277,7 @@ impl RuntimeEngine {
         execution_generation: u64,
         spawn_incarnation_id: uuid::Uuid,
     ) {
-        let agent_root = self
-            .pin_agent_root_for_spawn(&agent_id)
-            .ok()
-            .map(|(root, _)| root);
+        let agent_root = self.pin_agent_root_for_spawn(&agent_id).ok();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (_status_tx, status_rx) = watch::channel(AgentRecord {
             id: agent_id.clone(),
@@ -3613,7 +3306,6 @@ impl RuntimeEngine {
                 repo_root: None,
                 worktree_path: None,
                 worktree_relative: None,
-                cleanup_required: Arc::new(AtomicBool::new(false)),
                 playwright_cache_dir: None,
                 artifacts_dir: None,
                 agent_root,
@@ -3646,8 +3338,6 @@ impl RuntimeEngine {
             max_agent_file_bytes: Arc::new(std::sync::atomic::AtomicU64::new(1_073_741_824)),
             control_plane_connected: Arc::new(AtomicBool::new(false)),
             toolchains: None,
-            spawn_cleanup_tombstones: Arc::new(RwLock::new(HashMap::new())),
-            spawn_cleanup_changed: Arc::new(tokio::sync::Notify::new()),
             durable_store: Arc::new(RwLock::new(None)),
             dev_servers: Arc::new(RwLock::new(HashMap::new())),
             playwright_dashboards: Arc::new(RwLock::new(HashMap::new())),
@@ -3688,8 +3378,6 @@ impl RuntimeEngine {
             #[cfg(test)]
             service_phase_gate: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
-            cleanup_artifact_gate: Arc::new(std::sync::Mutex::new(None)),
-            #[cfg(test)]
             spawn_phase_gate: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             fail_next_launch: Arc::default(),
@@ -3701,8 +3389,6 @@ impl RuntimeEngine {
             linked_store_lock_blocked: Arc::default(),
             #[cfg(test)]
             prewarm_mock: false,
-            #[cfg(test)]
-            force_foreign_dir: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -3848,167 +3534,6 @@ impl RuntimeEngine {
         self.signal_tx.subscribe()
     }
 
-    async fn consume_spawn_cleanup_tombstone(&self, key: &CleanupExecutionKey) -> Result<bool> {
-        let Some(obligation) = self.spawn_cleanup_tombstones.read().await.get(key).cloned() else {
-            return Ok(false);
-        };
-
-        let live_owns_workspace =
-            self.agents.read().await.values().any(|handle| {
-                handle.worktree_relative.as_ref() == Some(&obligation.worktree_relative)
-            });
-        let spawning_owns_workspace = self.spawning.read().await.values().any(|reservation| {
-            reservation.worktree_relative.as_ref() == Some(&obligation.worktree_relative)
-        });
-        let deferred_owns_workspace =
-            self.deferred_spawns.read().await.values().any(|entry| {
-                entry.worktree_relative.as_ref() == Some(&obligation.worktree_relative)
-            });
-        if live_owns_workspace || spawning_owns_workspace || deferred_owns_workspace {
-            return Err(RuntimeError::Other(format!(
-                "StopAgent {}: retained cleanup is pending while a replacement owns the workspace",
-                key.agent_id
-            )));
-        }
-
-        let roots = self
-            .cleanup_roots
-            .clone()
-            .ok_or_else(|| RuntimeError::Other("cleanup roots were not admitted".into()))?;
-        self.signal_tx
-            .snapshots
-            .capture_final_snapshot(
-                &key.agent_id.0,
-                key.execution_generation,
-                key.spawn_incarnation_id,
-                None,
-            )
-            .await;
-        let probe_root = if obligation.bare_relative.is_some() {
-            roots.worktrees.clone()
-        } else {
-            roots.agents.clone()
-        };
-        let probe = obligation.worktree_relative.clone();
-        let target = blocking_phase(move || {
-            if probe_root.identity()? != (obligation.root_device, obligation.root_inode) {
-                return Err(RuntimeError::Other(
-                    "retained cleanup root identity changed".into(),
-                ));
-            }
-            Ok(probe_root.directory_identity(&probe)?)
-        })
-        .await?;
-        if let Some(identity) = target {
-            if identity != (obligation.workspace_device, obligation.workspace_inode) {
-                return Err(RuntimeError::Other(
-                    "retained cleanup target identity changed".into(),
-                ));
-            }
-            let root = if obligation.bare_relative.is_some() {
-                &roots.worktrees
-            } else {
-                &roots.agents
-            };
-            self.persist_owned_session_before_removal(
-                &key.agent_id,
-                None,
-                &root.path().join(&obligation.worktree_relative),
-            )
-            .await?;
-        }
-        let cleanup_key = key.clone();
-        let cleanup_obligation = obligation.clone();
-        let has_git = obligation.bare_relative.is_some();
-        let repo_guard = if has_git {
-            Some(
-                self.repo_locks
-                    .acquire_normalized(workspace_removal::bucket(&obligation.worktree_relative)?)
-                    .await,
-            )
-        } else {
-            None
-        };
-        let cleanup = move || {
-            let _guard = repo_guard;
-            let key = cleanup_key;
-            let obligation = cleanup_obligation;
-            #[cfg(unix)]
-            {
-                let (device, inode) = (if obligation.bare_relative.is_some() {
-                    &roots.worktrees
-                } else {
-                    &roots.agents
-                })
-                .identity()
-                .map_err(|error| {
-                    RuntimeError::Other(format!(
-                        "StopAgent {}: cleanup root unavailable: {error}",
-                        key.agent_id
-                    ))
-                })?;
-                if device != obligation.root_device || inode != obligation.root_inode {
-                    return Err(RuntimeError::Other(format!(
-                    "StopAgent {}: retained cleanup root identity changed; explicit reconciliation required",
-                    key.agent_id
-                )));
-                }
-            }
-            let identity = (obligation.workspace_device, obligation.workspace_inode);
-            match obligation.bare_relative.as_ref() {
-                Some(bare) => {
-                    let bucket = workspace_removal::bucket(&obligation.worktree_relative)?;
-                    if bare != &std::path::PathBuf::from(format!("{bucket}.git")) {
-                        return Err(RuntimeError::Other(
-                            "retained spawn cleanup bare path changed".into(),
-                        ));
-                    }
-                    workspace_removal::unlink_git_workspace(
-                        &roots,
-                        &obligation.worktree_relative,
-                        Some(identity),
-                        Some(&key),
-                    )?;
-                }
-                None => {
-                    workspace_removal::unlink_agent_subtree(
-                        &roots,
-                        &obligation.worktree_relative,
-                        Some(identity),
-                        None,
-                    )?;
-                }
-            }
-            Ok(())
-        };
-        if has_git {
-            git_blocking_phase(cleanup).await?;
-        } else {
-            blocking_phase(cleanup).await?;
-        }
-        self.remove_agent_roots(&key.agent_id).await?;
-        if let Some(store) = self.durable_store.read().await.clone() {
-            let mut records =
-                spawn_cleanup_records(&HashMap::from([(key.clone(), obligation.clone())]))
-                    .map_err(|error| RuntimeError::Other(error.to_string()))?;
-            let record = records
-                .pop()
-                .ok_or_else(|| RuntimeError::Other("missing cleanup record".into()))?;
-            store.delete_spawn_cleanup(record).await.map_err(|error| {
-                RuntimeError::Other(format!(
-                    "StopAgent {}: retained cleanup metadata update failed: {error}",
-                    key.agent_id
-                ))
-            })?;
-        }
-        let mut tombstones = self.spawn_cleanup_tombstones.write().await;
-        if tombstones.get(key) == Some(&obligation) {
-            tombstones.remove(key);
-        }
-        self.spawn_cleanup_changed.notify_waiters();
-        Ok(true)
-    }
-
     fn durable_root_matches(
         root: &crate::safe_remove::PinnedRoot,
         path: &crate::ws_client::DurableRelativePath,
@@ -4071,24 +3596,13 @@ impl RuntimeEngine {
             let mut exited = self.exited_agents.write().await;
             let mut updated = match exited.get(key).cloned() {
                 Some(mut current) => {
-                    current.keep_worktree &= record.keep_worktree;
-                    if !current.keep_worktree
-                        && current.worktree_disposition
-                            == crate::ws_client::ExitedAgentDisposition::Retained
-                    {
-                        current.worktree_disposition =
-                            crate::ws_client::ExitedAgentDisposition::Pending;
-                    }
                     if current.service_disposition
                         == crate::ws_client::ExitedAgentDisposition::Pending
                     {
                         current.service_disposition = record.service_disposition;
                     }
-                    if current.worktree_disposition
-                        == crate::ws_client::ExitedAgentDisposition::Pending
-                        && (current.keep_worktree
-                            || record.worktree_disposition
-                                != crate::ws_client::ExitedAgentDisposition::Retained)
+                    if !current.worktree_disposition.worktree_settled()
+                        && record.worktree_disposition.worktree_settled()
                     {
                         current.worktree_disposition = record.worktree_disposition;
                     }
@@ -4097,7 +3611,7 @@ impl RuntimeEngine {
                 None => record,
             };
             if updated.service_disposition != crate::ws_client::ExitedAgentDisposition::Pending
-                && updated.worktree_disposition != crate::ws_client::ExitedAgentDisposition::Pending
+                && updated.worktree_disposition.worktree_settled()
             {
                 exited.remove(key);
                 updated.phase = crate::ws_client::ExitedAgentPhase::Deleted;
@@ -4213,363 +3727,6 @@ impl RuntimeEngine {
         self.persist_exited_agent(key, record).await
     }
 
-    async fn clean_exited_agent_worktree(
-        &self,
-        key: &CleanupExecutionKey,
-        mut record: crate::ws_client::ExitedAgentRecord,
-    ) -> Result<crate::ws_client::ExitedAgentRecord> {
-        if record.phase == crate::ws_client::ExitedAgentPhase::Deleted
-            || record.keep_worktree
-            || record.worktree_disposition != crate::ws_client::ExitedAgentDisposition::Pending
-        {
-            return Ok(record);
-        }
-        // The record is durably Pending here, so the spawn barrier admits no
-        // new execution of this agent while the classification is acted on.
-        record.worktree_disposition = match self.exited_worktree_owner(&record).await? {
-            ExitedWorktreeOwner::Replacement => {
-                crate::ws_client::ExitedAgentDisposition::ReplacementOwned
-            }
-            ExitedWorktreeOwner::LiveElsewhere => {
-                self.remove_exited_paths(&key.agent_id, record.clone(), false)
-                    .await?;
-                crate::ws_client::ExitedAgentDisposition::Cleaned
-            }
-            ExitedWorktreeOwner::Record => {
-                self.remove_exited_paths(&key.agent_id, record.clone(), true)
-                    .await?;
-                crate::ws_client::ExitedAgentDisposition::Cleaned
-            }
-        };
-        self.persist_exited_agent(key, record).await
-    }
-
-    /// Who owns an exited record's worktree path now.
-    ///
-    /// `Replacement` when a live or spawning execution of the agent holds the
-    /// recorded relative path, or the directory there is not the recorded
-    /// inode: only executions of this agent create that path, so a different
-    /// directory is a later execution's tree. `LiveElsewhere` when an
-    /// execution of the agent is live or spawning on another path: the old
-    /// tree is still this record's, but the per-agent dirs are in use.
-    async fn exited_worktree_owner(
-        &self,
-        record: &crate::ws_client::ExitedAgentRecord,
-    ) -> Result<ExitedWorktreeOwner> {
-        let path = record.worktree.as_ref();
-        let agent_id = AgentId::new(record.agent_id.clone());
-        let live_elsewhere = {
-            let agents = self.agents.read().await;
-            let _exited = self.exited_agents.read().await;
-            let spawning = self.spawning.read().await;
-            let holds_path = |relative: Option<&std::path::Path>| {
-                path.is_some_and(|p| relative == Some(std::path::Path::new(&p.relative)))
-            };
-            if agents
-                .values()
-                .any(|handle| holds_path(handle.worktree_relative.as_deref()))
-                || spawning
-                    .values()
-                    .any(|reservation| holds_path(reservation.worktree_relative.as_deref()))
-            {
-                return Ok(ExitedWorktreeOwner::Replacement);
-            }
-            agents.contains_key(&agent_id) || spawning.contains_key(&agent_id)
-        };
-        let replaced = match self.cleanup_roots.clone() {
-            Some(roots) => {
-                let record = record.clone();
-                blocking_phase(move || Ok(Self::recorded_worktree_replaced(&roots, &record)))
-                    .await?
-            }
-            None => false,
-        };
-        Ok(if replaced {
-            ExitedWorktreeOwner::Replacement
-        } else if live_elsewhere {
-            ExitedWorktreeOwner::LiveElsewhere
-        } else {
-            ExitedWorktreeOwner::Record
-        })
-    }
-
-    /// Whether the directory at `record`'s worktree path exists with an
-    /// identity other than the recorded nonzero one. A missing directory, a
-    /// 0/0 identity and a changed root all answer false: none of them
-    /// proves a replacement.
-    fn recorded_worktree_replaced(
-        roots: &CleanupRoots,
-        record: &crate::ws_client::ExitedAgentRecord,
-    ) -> bool {
-        let Some(path) = record.worktree.as_ref() else {
-            return false;
-        };
-        if path.target_device == 0 && path.target_inode == 0 {
-            return false;
-        }
-        let root = if record.bare_repo.is_some() {
-            &roots.worktrees
-        } else {
-            &roots.agents
-        };
-        if !Self::durable_root_matches(root, path) {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            matches!(
-                root.directory_identity(std::path::Path::new(&path.relative)),
-                Ok(Some(identity)) if identity != (path.target_device, path.target_inode)
-            )
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
-    }
-
-    /// Remove an exited record's worktree under the record's root identity
-    /// and, with `agent_dirs`, the agent dir and runtime-private dir. Missing
-    /// paths are fine.
-    async fn remove_exited_paths(
-        &self,
-        agent_id: &AgentId,
-        record: crate::ws_client::ExitedAgentRecord,
-        agent_dirs: bool,
-    ) -> Result<()> {
-        self.signal_tx
-            .snapshots
-            .capture_final_snapshot(
-                &agent_id.0,
-                record.execution_generation,
-                record.spawn_incarnation_id,
-                None,
-            )
-            .await;
-        let roots = self
-            .cleanup_roots
-            .clone()
-            .ok_or_else(|| RuntimeError::Other("cleanup roots were not admitted".into()))?;
-        if let Some(path) = record.worktree.as_ref() {
-            let root = if record.bare_repo.is_some() {
-                roots.worktrees.clone()
-            } else {
-                roots.agents.clone()
-            };
-            let path = path.clone();
-            let present = blocking_phase(move || {
-                if !Self::durable_root_matches(&root, &path) {
-                    return Err(RuntimeError::Other(
-                        "worktree cleanup root identity changed".into(),
-                    ));
-                }
-                Ok(root
-                    .directory_identity(std::path::Path::new(&path.relative))?
-                    .is_some())
-            })
-            .await?;
-            if present {
-                self.persist_session_locator_before_removal(&record, None)
-                    .await?;
-            }
-        }
-        let mut targets = Vec::new();
-        if let Some(path) = record.worktree.as_ref() {
-            let root = if record.bare_repo.is_some() {
-                &roots.worktrees
-            } else {
-                &roots.agents
-            };
-            // Without `agent_dirs` a replacement of this agent is live
-            // elsewhere and still uses the agent dir: reclaim stays inside the
-            // old scratch tree and never touches the replacement's data.
-            let boundary = reclaim_boundary(
-                record.bare_repo.is_none() && agent_dirs,
-                std::path::Path::new(&path.relative),
-            );
-            targets.push((root.clone(), boundary));
-        }
-        let agent_dir = std::path::PathBuf::from(&agent_id.0);
-        if agent_dirs
-            && !targets.iter().any(|(root, relative)| {
-                root.path() == roots.agents.path() && *relative == agent_dir
-            })
-        {
-            targets.push((roots.agents.clone(), agent_dir));
-        }
-        let cleanup_record = record;
-        let cleanup_agent = agent_id.0.clone();
-        let cleanup_key = CleanupExecutionKey {
-            agent_id: agent_id.clone(),
-            execution_generation: cleanup_record.execution_generation,
-            spawn_incarnation_id: cleanup_record.spawn_incarnation_id,
-        };
-        let git_bucket = cleanup_record
-            .worktree
-            .as_ref()
-            .filter(|_| cleanup_record.bare_repo.is_some())
-            .map(|w| {
-                workspace_removal::bucket(std::path::Path::new(&w.relative)).map(str::to_owned)
-            })
-            .transpose()?;
-        let cleanup_git_bucket = git_bucket.clone();
-        let cleanup = move || {
-            let record = &cleanup_record;
-            let path = record.worktree.as_ref();
-            if let Some(path) = path {
-                let root = if record.bare_repo.is_some() {
-                    &roots.worktrees
-                } else {
-                    &roots.agents
-                };
-                if !Self::durable_root_matches(root, path) {
-                    return Err(RuntimeError::Other(
-                        "worktree cleanup root identity changed".into(),
-                    ));
-                }
-                let relative = std::path::Path::new(&path.relative);
-                if record.bare_repo.is_some() {
-                    workspace_removal::unlink_exited_workspace(
-                        &roots,
-                        relative,
-                        Some((path.target_device, path.target_inode)),
-                        &cleanup_key,
-                    )?;
-                } else {
-                    workspace_removal::unlink_agent_subtree(
-                        &roots,
-                        relative,
-                        Some((path.target_device, path.target_inode)),
-                        None,
-                    )?;
-                }
-            }
-            if !agent_dirs {
-                return Ok(());
-            }
-            for (root, path) in [
-                (&roots.agents, record.agent_dir.as_ref()),
-                (&roots.runtime_private, record.runtime_private.as_ref()),
-            ] {
-                if let Some(path) = path {
-                    if !Self::durable_root_matches(root, path) || path.relative != cleanup_agent {
-                        return Err(RuntimeError::Other(
-                            "agent cleanup root identity changed".into(),
-                        ));
-                    }
-                    if root.path() == roots.agents.path() {
-                        workspace_removal::unlink_agent_subtree(
-                            &roots,
-                            std::path::Path::new(&path.relative),
-                            ((path.target_device, path.target_inode) != (0, 0))
-                                .then_some((path.target_device, path.target_inode)),
-                            cleanup_git_bucket.as_deref(),
-                        )?;
-                        continue;
-                    }
-                    root.remove_dir_all(std::path::Path::new(&path.relative))
-                        .or_else(|error| {
-                            (error.kind() == std::io::ErrorKind::NotFound)
-                                .then_some(())
-                                .ok_or(error)
-                        })?;
-                }
-            }
-            Ok(())
-        };
-        self.with_foreign_reclaim(&agent_id.0, &targets, || {
-            let cleanup = cleanup.clone();
-            let git_bucket = git_bucket.as_deref();
-            async move {
-                if let Some(bucket) = git_bucket {
-                    let guard = self.repo_locks.acquire_normalized(bucket).await;
-                    git_blocking_phase(move || {
-                        let _guard = guard;
-                        cleanup()
-                    })
-                    .await
-                } else {
-                    blocking_phase(cleanup).await
-                }
-            }
-        })
-        .await
-    }
-
-    /// Refuse to remove `record`'s paths while a live or spawning execution
-    /// owns its worktree path, or with `any_execution`, while any execution of
-    /// its agent is live or spawning.
-    async fn refuse_while_replacement_owns(
-        &self,
-        record: &crate::ws_client::ExitedAgentRecord,
-        any_execution: bool,
-    ) -> Result<()> {
-        let path = record.worktree.as_ref();
-        let agents = self.agents.read().await;
-        let _exited = self.exited_agents.read().await;
-        let spawning = self.spawning.read().await;
-        let agent_id = AgentId::new(record.agent_id.clone());
-        let replacement_owns = (any_execution
-            && (agents.contains_key(&agent_id) || spawning.contains_key(&agent_id)))
-            || agents.values().any(|handle| {
-                path.is_some_and(|p| {
-                    handle.worktree_relative.as_deref() == Some(std::path::Path::new(&p.relative))
-                })
-            })
-            || spawning.values().any(|reservation| {
-                path.is_some_and(|p| {
-                    reservation.worktree_relative.as_deref()
-                        == Some(std::path::Path::new(&p.relative))
-                })
-            });
-        if replacement_owns {
-            return Err(RuntimeError::Other(format!(
-                "exited worktree cleanup refused while replacement owns {}",
-                path.map_or("<none>", |p| p.relative.as_str())
-            )));
-        }
-        Ok(())
-    }
-
-    /// Stop for an execution whose record a newer record of the agent
-    /// superseded. Services were cleaned before superseding, so only the
-    /// paths are left: with `keep_worktree` nothing is touched, otherwise the
-    /// tree, agent dir and runtime-private dir go, using the successor's
-    /// stored paths. The successor record itself is left as it is.
-    async fn stop_superseded_execution(
-        &self,
-        requested: &CleanupExecutionKey,
-        mut successor: crate::ws_client::ExitedAgentRecord,
-        keep_worktree: bool,
-    ) -> Result<()> {
-        if keep_worktree {
-            return Ok(());
-        }
-        if let Some(store) = self.signal_tx.durable_store() {
-            if let Some(proof) = store
-                .review_for_cleanup(
-                    successor.agent_id.clone(),
-                    requested.execution_generation,
-                    requested.spawn_incarnation_id,
-                )
-                .await?
-            {
-                if successor.worktree.as_ref() != Some(&proof.workspace)
-                    || successor.bare_repo.as_ref() != Some(&proof.bare)
-                {
-                    return Err(review::mismatch());
-                }
-                successor.execution_generation = requested.execution_generation;
-                successor.spawn_incarnation_id = requested.spawn_incarnation_id;
-            } else if successor.review_reservation {
-                return Err(review::mismatch());
-            }
-        }
-        self.refuse_while_replacement_owns(&successor, true).await?;
-        let agent_id = AgentId::new(successor.agent_id.clone());
-        self.remove_exited_paths(&agent_id, successor, true).await
-    }
-
     /// Clean the services of one acknowledged exit and forget the records it
     /// superseded.
     pub(crate) async fn cleanup_exited_agent_services(
@@ -4584,6 +3741,7 @@ impl RuntimeEngine {
             execution_generation,
             spawn_incarnation_id,
         };
+        self.wait_for_retired_spawn_writers(&key).await;
         self.run_agent_operation(key.agent_id.clone(), move |engine, lease| async move {
             if !superseded.is_empty() {
                 let mut exited = engine.exited_agents.write().await;
@@ -4606,41 +3764,51 @@ impl RuntimeEngine {
         .await?
     }
 
-    async fn consume_exited_agent(
-        &self,
-        key: &CleanupExecutionKey,
-        keep_worktree: bool,
-    ) -> Result<ExitedConsumeOutcome> {
-        let Some(mut record) = self.reload_exited_agent(key).await? else {
-            return Ok(ExitedConsumeOutcome::Missing);
-        };
-        if !keep_worktree && record.keep_worktree {
-            let empty = self.empty_review_reservation(&record).await?;
-            if !empty {
-                self.admit_retained_git_cleanup(&record).await?;
-            }
-            record.keep_worktree = false;
-            // Classify before the write: a replacement-owned tree goes straight
-            // to its terminal disposition, so no Pending record that only a
-            // retry could clear ever reaches disk.
-            record.worktree_disposition = if empty {
-                crate::ws_client::ExitedAgentDisposition::Cleaned
-            } else if self.exited_worktree_owner(&record).await? == ExitedWorktreeOwner::Replacement
-            {
-                crate::ws_client::ExitedAgentDisposition::ReplacementOwned
-            } else {
-                crate::ws_client::ExitedAgentDisposition::Pending
-            };
-            record = self.persist_exited_agent(key, record).await?;
-            if record.phase == crate::ws_client::ExitedAgentPhase::Deleted {
-                // Services were already clean and the write retired the record;
-                // there is nothing left to persist against.
-                return Ok(ExitedConsumeOutcome::from_record(&record));
-            }
+    async fn settle_exited_agent(&self, key: &CleanupExecutionKey) -> Result<()> {
+        tokio::time::timeout(
+            STOP_AGENT_COMPLETION_TIMEOUT,
+            self.wait_for_retired_spawn_writers(key),
+        )
+        .await
+        .map_err(|_| {
+            RuntimeError::Other(format!(
+                "{}: spawn still owns filesystem work",
+                key.agent_id
+            ))
+        })?;
+        if let Some(record) = self.reload_exited_agent(key).await? {
+            self.clean_exited_agent_services(key, record).await?;
         }
-        record = self.clean_exited_agent_services(key, record).await?;
-        let record = self.clean_exited_agent_worktree(key, record).await?;
-        Ok(ExitedConsumeOutcome::from_record(&record))
+        Ok(())
+    }
+
+    async fn wait_for_retired_spawn_writers(&self, key: &CleanupExecutionKey) {
+        let matches = |reservation: &SpawnReservation| {
+            reservation.record.execution_generation == key.execution_generation
+                && reservation.record.spawn_incarnation_id == key.spawn_incarnation_id
+        };
+        let notify = {
+            let spawning = self.spawning.read().await;
+            let Some(reservation) = spawning.get(&key.agent_id).filter(|r| matches(r)) else {
+                return;
+            };
+            reservation.filesystem_notify.clone()
+        };
+        loop {
+            let released = notify.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            if !self
+                .spawning
+                .read()
+                .await
+                .get(&key.agent_id)
+                .is_some_and(matches)
+            {
+                return;
+            }
+            released.await;
+        }
     }
 
     /// Admit a live, prelaunch or deferred stop under the execution's map
@@ -4653,14 +3821,12 @@ impl RuntimeEngine {
         &self,
         agent_id: &AgentId,
         reason: Option<String>,
-        keep_worktree: bool,
         expected_execution_generation: Option<u64>,
         expected_spawn_incarnation_id: Option<uuid::Uuid>,
     ) -> Result<(CleanupExecutionKey, watch::Receiver<bool>, bool)> {
         self.request_execution_stop_inner(
             agent_id,
             reason,
-            keep_worktree,
             expected_execution_generation,
             expected_spawn_incarnation_id,
             None,
@@ -4673,7 +3839,6 @@ impl RuntimeEngine {
         &self,
         agent_id: &AgentId,
         reason: Option<String>,
-        keep_worktree: bool,
         expected_execution_generation: Option<u64>,
         expected_spawn_incarnation_id: Option<uuid::Uuid>,
         admission: Option<AgentClaimProof<'_>>,
@@ -4718,8 +3883,7 @@ impl RuntimeEngine {
                     Some(error) => refusal = Some(error),
                     None => {
                         let receiver = handle.completion.subscribe();
-                        let disconnected =
-                            StopTarget::Live(handle).request(reason.clone(), keep_worktree);
+                        let disconnected = StopTarget::Live(handle).request(reason.clone());
                         return Ok((
                             key(actual_generation, actual_incarnation),
                             receiver,
@@ -4738,7 +3902,7 @@ impl RuntimeEngine {
                     }
                     None => {
                         let receiver = reservation.completion.subscribe();
-                        StopTarget::Starting(reservation).request(reason.clone(), keep_worktree);
+                        StopTarget::Starting(reservation).request(reason.clone());
                         return Ok((key(actual_generation, actual_incarnation), receiver, false));
                     }
                 }
@@ -4753,7 +3917,7 @@ impl RuntimeEngine {
                     }
                     None => {
                         let receiver = entry.completion.subscribe();
-                        StopTarget::Deferred(entry).request(reason.clone(), keep_worktree);
+                        StopTarget::Deferred(entry).request(reason.clone());
                         return Ok((key(actual_generation, actual_incarnation), receiver, false));
                     }
                 }
@@ -4781,10 +3945,9 @@ impl RuntimeEngine {
         &self,
         agent_id: AgentId,
         reason: Option<String>,
-        keep_worktree: bool,
         expected_execution_generation: Option<u64>,
         expected_spawn_incarnation_id: Option<uuid::Uuid>,
-    ) -> Result<StopAgentOutcome> {
+    ) -> Result<()> {
         let requested_key = CleanupExecutionKey {
             agent_id: agent_id.clone(),
             execution_generation: expected_execution_generation,
@@ -4797,7 +3960,6 @@ impl RuntimeEngine {
             .request_execution_stop(
                 &agent_id,
                 reason,
-                keep_worktree,
                 expected_execution_generation,
                 expected_spawn_incarnation_id,
             )
@@ -4846,27 +4008,19 @@ impl RuntimeEngine {
                             })?;
                         }
                     }
-                    return Ok(self
-                        .consume_exited_agent(&requested_key, keep_worktree)
-                        .await?
-                        .into());
-                }
-                if !keep_worktree && self.consume_spawn_cleanup_tombstone(&requested_key).await? {
-                    return Ok(StopAgentOutcome::Stopped);
+                    return self.settle_exited_agent(&requested_key).await;
                 }
                 if let Some(store) = self.durable_store.read().await.clone() {
-                    let successor = store
+                    if store
                         .superseding_exited_agent((
                             agent_id.0.clone(),
                             expected_execution_generation,
                             expected_spawn_incarnation_id,
                         ))
-                        .await
-                        .map_err(|error| RuntimeError::Other(error.to_string()))?;
-                    if let Some(successor) = successor {
-                        self.stop_superseded_execution(&requested_key, successor, keep_worktree)
-                            .await?;
-                        return Ok(StopAgentOutcome::Stopped);
+                        .await?
+                        .is_some()
+                    {
+                        return Ok(());
                     }
                 }
 
@@ -4882,7 +4036,7 @@ impl RuntimeEngine {
         // retire it directly. Durable runtimes keep ownership for recovery.
         if live_stop_disconnected && self.durable_store.read().await.is_none() {
             self.cleanup_disconnected_live_owner(&actual_key).await?;
-            return Ok(StopAgentOutcome::Stopped);
+            return Ok(());
         }
 
         tokio::time::timeout(
@@ -4895,173 +4049,7 @@ impl RuntimeEngine {
             RuntimeError::Other(format!("StopAgent {agent_id}: terminal completion closed"))
         })?;
 
-        Ok(self
-            .consume_exited_agent(&actual_key, keep_worktree)
-            .await?
-            .into())
-    }
-
-    async fn remove_agent_roots(&self, agent_id: &AgentId) -> Result<()> {
-        let roots = self
-            .cleanup_roots
-            .clone()
-            .ok_or_else(|| RuntimeError::Other("cleanup roots were not admitted".into()))?;
-        let id = agent_id.0.clone();
-        let targets = vec![(roots.agents.clone(), std::path::PathBuf::from(&id))];
-        #[cfg(test)]
-        let gate = self.cleanup_artifact_gate.lock().unwrap().clone();
-        let cleanup = move || {
-            #[cfg(test)]
-            if let Some(gate) = gate.as_ref() {
-                gate.wait();
-            }
-            let relative = std::path::Path::new(&id);
-            workspace_removal::unlink_agent_subtree(&roots, relative, None, None)?;
-            roots
-                .runtime_private
-                .remove_dir_all(relative)
-                .or_else(|error| {
-                    (error.kind() == std::io::ErrorKind::NotFound)
-                        .then_some(())
-                        .ok_or(error)
-                })?;
-            Ok(())
-        };
-        self.with_foreign_reclaim(&agent_id.0, &targets, || blocking_phase(cleanup.clone()))
-            .await
-    }
-
-    /// Run a removal of an agent's own trees, and when it fails because a
-    /// container left directories the runtime cannot remove, unblock them and
-    /// run it once more.
-    ///
-    /// `targets` are the agent trees a container may have bind-mounted (its
-    /// agent dir and its worktree; see `docker::policy`). The removal itself
-    /// already restores `u+rwx` on runtime-owned directories it can open
-    /// (`safe_remove`); runtime-owned directories it cannot even open, such
-    /// as `0000`, are repaired here in-process. A directory owned
-    /// by another uid is handed back through the runtime's own docker daemon
-    /// (`docker::reclaim`). When that is impossible — no owned daemon, or the
-    /// helper failed — the result is [`RuntimeError::CleanupPermissionDenied`]
-    /// naming the directory's owner and mode, which the control plane settles
-    /// rather than retries. Any other failure is returned unchanged.
-    async fn with_foreign_reclaim<T, Fut>(
-        &self,
-        agent_id: &str,
-        targets: &[(crate::safe_remove::PinnedRoot, std::path::PathBuf)],
-        mut attempt: impl FnMut() -> Fut,
-    ) -> Result<T>
-    where
-        Fut: std::future::Future<Output = Result<T>>,
-    {
-        let error = match attempt().await {
-            Ok(value) => return Ok(value),
-            Err(error) => error,
-        };
-        match self.unblock_agent_trees(agent_id, targets).await {
-            Ok(false) => Err(error),
-            Err(blocked) => Err(RuntimeError::CleanupPermissionDenied(format!(
-                "{error}; {blocked}"
-            ))),
-            Ok(true) => match attempt().await {
-                Ok(value) => Ok(value),
-                Err(retry) => match self.first_foreign_dir(targets).await {
-                    Some(blocked) => Err(RuntimeError::CleanupPermissionDenied(format!(
-                        "{retry}; {blocked}"
-                    ))),
-                    None => Err(retry),
-                },
-            },
-        }
-    }
-
-    /// Repair and reclaim `targets`. `Ok(true)` when anything changed, so the
-    /// removal is worth repeating; `Err` names the directory still standing in
-    /// the way and why it could not be reclaimed. A scan that itself fails is
-    /// reported as no change and leaves the original error to the caller.
-    async fn unblock_agent_trees(
-        &self,
-        agent_id: &str,
-        targets: &[(crate::safe_remove::PinnedRoot, std::path::PathBuf)],
-    ) -> std::result::Result<bool, String> {
-        let mut changed = false;
-        for (root, relative) in targets {
-            let Some(scan) = self.scan_tree(root, relative).await else {
-                continue;
-            };
-            changed |= scan.repaired > 0;
-            let Some(foreign) = scan.foreign else {
-                continue;
-            };
-            let blocked = describe_foreign(root, &foreign);
-            let Some(docker) = self.docker.as_ref().filter(|docker| docker.owned) else {
-                return Err(format!(
-                    "{blocked}; no docker daemon owned by this runtime to reclaim it"
-                ));
-            };
-            let reclaimer = crate::docker::reclaim::Reclaimer::for_current_process()
-                .map_err(|error| format!("{blocked}; reclaim unavailable: {error}"))?;
-            crate::docker::reclaim::reclaim(docker, &reclaimer, root, relative, agent_id)
-                .await
-                .map_err(|error| format!("{blocked}; reclaim failed: {error}"))?;
-            tracing::info!(
-                agent = agent_id,
-                "reclaimed container-owned directories: {blocked}"
-            );
-            let after = self.scan_tree(root, relative).await;
-            if let Some(still) = after.and_then(|scan| scan.foreign) {
-                return Err(format!("{} after reclaim", describe_foreign(root, &still)));
-            }
-            changed = true;
-        }
-        Ok(changed)
-    }
-
-    /// The first directory in `targets` owned by another uid, described.
-    async fn first_foreign_dir(
-        &self,
-        targets: &[(crate::safe_remove::PinnedRoot, std::path::PathBuf)],
-    ) -> Option<String> {
-        for (root, relative) in targets {
-            if let Some(foreign) = self
-                .scan_tree(root, relative)
-                .await
-                .and_then(|scan| scan.foreign)
-            {
-                return Some(describe_foreign(root, &foreign));
-            }
-        }
-        None
-    }
-
-    async fn scan_tree(
-        &self,
-        root: &crate::safe_remove::PinnedRoot,
-        relative: &std::path::Path,
-    ) -> Option<crate::docker::reclaim::Scan> {
-        #[cfg(test)]
-        if let Some(foreign) = self.force_foreign_dir.lock().unwrap().clone() {
-            return Some(crate::docker::reclaim::Scan {
-                repaired: 0,
-                foreign: Some(foreign),
-            });
-        }
-        let (root, relative) = (root.clone(), relative.to_path_buf());
-        match crate::blocking::run_blocking(move || {
-            crate::docker::reclaim::repair_and_scan(&root, &relative)
-        })
-        .await
-        {
-            Ok(Ok(scan)) => Some(scan),
-            Ok(Err(error)) => {
-                tracing::warn!("cleanup ownership scan failed: {error}");
-                None
-            }
-            Err(error) => {
-                tracing::warn!("cleanup ownership scan panicked: {error}");
-                None
-            }
-        }
+        self.settle_exited_agent(&actual_key).await
     }
 
     async fn cleanup_disconnected_live_owner(&self, key: &CleanupExecutionKey) -> Result<()> {
@@ -5080,7 +4068,7 @@ impl RuntimeEngine {
         lease: &Arc<workspace_claims::WorkspaceClaimLease>,
     ) -> Result<()> {
         lease.agent_proof(&key.agent_id).assert_agent(&key.agent_id);
-        let (repo_root, worktree_path, worktree_relative, cleanup_required, playwright_cache_dir) = {
+        let (worktree_path, playwright_cache_dir) = {
             let agents = self.agents.read().await;
             let _exited = self.exited_agents.read().await;
             let spawning = self.spawning.read().await;
@@ -5102,10 +4090,7 @@ impl RuntimeEngine {
                 )));
             }
             (
-                handle.repo_root.clone(),
                 handle.worktree_path.clone(),
-                handle.worktree_relative.clone(),
-                handle.cleanup_required.load(Ordering::SeqCst),
                 handle.playwright_cache_dir.clone(),
             )
         };
@@ -5145,88 +4130,6 @@ impl RuntimeEngine {
                 worktree_path.as_deref(),
             )
             .await;
-
-        if cleanup_required {
-            if let Some(worktree_path) = worktree_path {
-                self.persist_owned_session_before_removal(
-                    &key.agent_id,
-                    key.execution_generation.zip(key.spawn_incarnation_id),
-                    &worktree_path,
-                )
-                .await?;
-                let roots = self.cleanup_roots.as_ref().ok_or_else(|| {
-                    RuntimeError::Other(format!(
-                        "StopAgent {}: no pinned cleanup root",
-                        key.agent_id
-                    ))
-                })?;
-                let relative = worktree_relative.ok_or_else(|| {
-                    RuntimeError::Other(format!(
-                        "StopAgent {}: live owner has no descriptor-relative workspace key",
-                        key.agent_id
-                    ))
-                })?;
-                if relative.components().count() != 2 {
-                    return Err(RuntimeError::Other(format!(
-                        "StopAgent {}: malformed worktree path",
-                        key.agent_id
-                    )));
-                }
-                let pinned_root = if repo_root.is_some() {
-                    roots.worktrees.clone()
-                } else {
-                    roots.agents.clone()
-                };
-                let targets = vec![(
-                    pinned_root.clone(),
-                    reclaim_boundary(repo_root.is_none(), &relative),
-                )];
-                let roots = roots.clone();
-                let key_for_cleanup = key.clone();
-                let bucket = repo_root
-                    .as_ref()
-                    .map(|_| workspace_removal::bucket(&relative).map(str::to_owned))
-                    .transpose()?;
-                if let (Some(bare), Some(bucket)) = (repo_root.as_ref(), bucket.as_deref()) {
-                    if *bare != roots.repos.path().join(format!("{bucket}.git")) {
-                        return Err(RuntimeError::Other(
-                            "live worktree bare path changed".into(),
-                        ));
-                    }
-                }
-                let cleanup = move || {
-                    if repo_root.is_some() {
-                        workspace_removal::unlink_git_workspace(
-                            &roots,
-                            &relative,
-                            None,
-                            Some(&key_for_cleanup),
-                        )?;
-                    } else {
-                        workspace_removal::unlink_agent_subtree(&roots, &relative, None, None)?;
-                    }
-                    Ok(())
-                };
-                self.with_foreign_reclaim(&key.agent_id.0, &targets, || {
-                    let cleanup = cleanup.clone();
-                    let bucket = bucket.as_deref();
-                    async move {
-                        let guard = match bucket {
-                            Some(bucket) => Some(self.repo_locks.acquire_normalized(bucket).await),
-                            None => None,
-                        };
-                        git_blocking_phase(move || {
-                            let _guard = guard;
-                            cleanup()
-                        })
-                        .await
-                    }
-                })
-                .await?;
-                debug_assert!(!tokio::fs::try_exists(&worktree_path).await.unwrap_or(false));
-            }
-            self.remove_agent_roots(&key.agent_id).await?;
-        }
 
         let mut agents = self.agents.write().await;
         let exact = agents.get(&key.agent_id).is_some_and(|handle| {
@@ -5541,59 +4444,6 @@ impl RuntimeEngine {
         }
     }
 
-    /// Startup repair for records a stop marked for worktree removal after a
-    /// later execution recreated the path. Each one is set `ReplacementOwned`
-    /// so it no longer holds the spawn barrier. The store deletes it now when
-    /// its exit is acknowledged and its services are clean, otherwise when the
-    /// exit ACK's teardown persists it. Its envelope is untouched. A failed
-    /// update keeps the record as loaded.
-    async fn retire_replaced_exited_worktrees(
-        &self,
-        store: &crate::ws_client::DurableSignalStore,
-        records: Vec<crate::ws_client::ExitedAgentRecord>,
-    ) -> Vec<crate::ws_client::ExitedAgentRecord> {
-        let Some(roots) = self.cleanup_roots.clone() else {
-            return records;
-        };
-        let mut kept = Vec::with_capacity(records.len());
-        for record in records {
-            let candidate = !record.keep_worktree
-                && record.worktree_disposition == crate::ws_client::ExitedAgentDisposition::Pending
-                && !matches!(
-                    record.phase,
-                    crate::ws_client::ExitedAgentPhase::Owned
-                        | crate::ws_client::ExitedAgentPhase::Prepared
-                );
-            let replaced = candidate && {
-                let roots = roots.clone();
-                let probe = record.clone();
-                blocking_phase(move || Ok(Self::recorded_worktree_replaced(&roots, &probe)))
-                    .await
-                    .unwrap_or(false)
-            };
-            if !replaced {
-                kept.push(record);
-                continue;
-            }
-            let mut requested = record.clone();
-            requested.worktree_disposition =
-                crate::ws_client::ExitedAgentDisposition::ReplacementOwned;
-            match store.update_exited_agent(requested).await {
-                Ok(updated) if updated.phase == crate::ws_client::ExitedAgentPhase::Deleted => {}
-                Ok(updated) => kept.push(updated),
-                Err(error) => {
-                    tracing::warn!(
-                        agent_id = %record.agent_id,
-                        %error,
-                        "exited record with a replaced worktree could not be retired"
-                    );
-                    kept.push(record);
-                }
-            }
-        }
-        kept
-    }
-
     /// Open the durable signal store under `workdir` and install it, as the
     /// runtime's WebSocket client does at startup. A Codex session only
     /// starts once its rollout candidate is durable, so live integration tests
@@ -5607,8 +4457,14 @@ impl RuntimeEngine {
         codex_home: std::path::PathBuf,
     ) -> std::io::Result<()> {
         let store = Arc::new(
-            crate::ws_client::DurableSignalStore::open_with_codex_home(
-                workdir, runtime_id, codex_home,
+            crate::ws_client::DurableSignalStore::open_for_runtime(
+                workdir,
+                runtime_id,
+                codex_home,
+                self.conversation_records(),
+                crate::blocking::short_executor().clone(),
+                #[cfg(feature = "test-support")]
+                None,
             )
             .await?,
         );
@@ -5634,9 +4490,7 @@ impl RuntimeEngine {
         store: Arc<crate::ws_client::DurableSignalStore>,
         sweep_exports: bool,
     ) -> std::io::Result<()> {
-        let recovered_exited = self
-            .retire_replaced_exited_worktrees(&store, store.pending_exited_agents().await?)
-            .await;
+        let recovered_exited = store.pending_exited_agents().await?;
         self.recover_workspace_identities(&recovered_exited).await;
         let mut exited = self.exited_agents.write().await;
         for record in recovered_exited {
@@ -5650,26 +4504,6 @@ impl RuntimeEngine {
             );
         }
         drop(exited);
-        let recovered = store.pending_spawn_cleanups().await?;
-        let mut tombstones = self.spawn_cleanup_tombstones.write().await;
-        for record in recovered {
-            tombstones.insert(
-                CleanupExecutionKey {
-                    agent_id: AgentId::new(record.agent_id),
-                    execution_generation: record.execution_generation,
-                    spawn_incarnation_id: record.spawn_incarnation_id,
-                },
-                SpawnCleanupTombstone {
-                    worktree_relative: std::path::PathBuf::from(record.worktree_relative),
-                    bare_relative: record.bare_relative.map(std::path::PathBuf::from),
-                    root_device: record.root_device,
-                    root_inode: record.root_inode,
-                    workspace_device: record.workspace_device,
-                    workspace_inode: record.workspace_inode,
-                },
-            );
-        }
-        drop(tombstones);
         *self.durable_store.write().await = Some(store.clone());
         store.abandon_export_producers_on_boot()?;
         if sweep_exports {
@@ -5762,7 +4596,6 @@ impl RuntimeEngine {
                 repo_root: None,
                 worktree_path: None,
                 worktree_relative: None,
-                cleanup_required: Arc::new(AtomicBool::new(false)),
                 playwright_cache_dir: Some(playwright_cache_dir),
                 artifacts_dir: Some(artifacts_dir),
                 agent_root: None,
@@ -5823,7 +4656,6 @@ impl RuntimeEngine {
                 repo_root: None,
                 worktree_path: None,
                 worktree_relative: None,
-                cleanup_required: Arc::new(AtomicBool::new(false)),
                 playwright_cache_dir: None,
                 artifacts_dir: None,
                 agent_root: None,
@@ -5905,7 +4737,6 @@ impl RuntimeEngine {
                         signal: None,
                         exit_reason: crate::types::ExitReason::Stopped,
                     },
-                    true,
                     supervisor_completion,
                 )
                 .await;
@@ -5921,7 +4752,6 @@ impl RuntimeEngine {
                 repo_root: None,
                 worktree_path: None,
                 worktree_relative: None,
-                cleanup_required: Arc::new(AtomicBool::new(false)),
                 playwright_cache_dir: None,
                 artifacts_dir: None,
                 agent_root: None,
@@ -6029,7 +4859,6 @@ impl RuntimeEngine {
                 repo_root: None,
                 worktree_path: Some(worktree_path),
                 worktree_relative: None,
-                cleanup_required: Arc::new(AtomicBool::new(false)),
                 playwright_cache_dir: None,
                 artifacts_dir: None,
                 agent_root: None,
@@ -6579,7 +5408,7 @@ impl RuntimeEngine {
     pub fn pin_agent_root_for_spawn(
         &self,
         agent_id: &AgentId,
-    ) -> Result<(crate::safe_remove::PinnedRoot, bool)> {
+    ) -> Result<crate::safe_remove::PinnedRoot> {
         if !is_safe_filename(&agent_id.0) {
             return Err(RuntimeError::Other("invalid agent id".into()));
         }
@@ -6588,19 +5417,18 @@ impl RuntimeEngine {
             .as_ref()
             .ok_or_else(|| RuntimeError::Other("--repos-dir required for agent files".into()))?;
         let relative = std::path::Path::new(&agent_id.0);
-        let created = !roots.agents.is_directory(relative)?;
-        Ok((roots.agents.child(relative, true)?, created))
+        Ok(roots.agents.child(relative, true)?)
     }
 
     #[cfg(test)]
     fn pin_agent_root(&self, agent_id: &AgentId) -> Result<crate::safe_remove::PinnedRoot> {
-        Ok(self.pin_agent_root_for_spawn(agent_id)?.0)
+        self.pin_agent_root_for_spawn(agent_id)
     }
 
     pub fn pin_runtime_root_for_proxy(
         &self,
         agent_id: &AgentId,
-    ) -> Result<(crate::safe_remove::PinnedRoot, bool)> {
+    ) -> Result<crate::safe_remove::PinnedRoot> {
         if !is_safe_filename(&agent_id.0) {
             return Err(RuntimeError::Other("invalid agent id".into()));
         }
@@ -6609,8 +5437,7 @@ impl RuntimeEngine {
             .as_ref()
             .ok_or_else(|| RuntimeError::Other("--repos-dir required for agent files".into()))?;
         let relative = std::path::Path::new(&agent_id.0);
-        let created = !roots.runtime_private.is_directory(relative)?;
-        Ok((roots.runtime_private.child(relative, true)?, created))
+        Ok(roots.runtime_private.child(relative, true)?)
     }
 
     /// Register an MCP proxy for `agent_id`. Called by `WsClient` when a
@@ -6912,8 +5739,7 @@ impl RuntimeEngine {
 
     /// Whether no exit record of `agent_id` holds back a new execution: none
     /// is still being published (`Owned` / `Prepared`), none has service
-    /// cleanup pending, and none has a non-retained worktree awaiting
-    /// cleanup. A settled exit that retains its worktree does not block.
+    /// cleanup pending. A settled exit that retains its worktree does not block.
     fn spawn_barrier_open_in(
         exited: &HashMap<CleanupExecutionKey, crate::ws_client::ExitedAgentRecord>,
         agent_id: &AgentId,
@@ -6925,10 +5751,7 @@ impl RuntimeEngine {
                     crate::ws_client::ExitedAgentPhase::Owned
                         | crate::ws_client::ExitedAgentPhase::Prepared
                 ) || record.service_disposition
-                    == crate::ws_client::ExitedAgentDisposition::Pending
-                    || (!record.keep_worktree
-                        && record.worktree_disposition
-                            == crate::ws_client::ExitedAgentDisposition::Pending))
+                    == crate::ws_client::ExitedAgentDisposition::Pending)
         })
     }
 
@@ -7090,7 +5913,6 @@ impl RuntimeEngine {
         starting: AgentRecord,
         replay: Command,
         repo_selection: Option<SpawnRepoSelection>,
-        worktree_relative: Option<std::path::PathBuf>,
         admission: &WorkspaceClaimLease,
     ) -> Result<SpawnDedupe> {
         let agent_id = starting.id.clone();
@@ -7161,18 +5983,15 @@ impl RuntimeEngine {
             let wake = Arc::new(tokio::sync::Notify::new());
             let handed_over = Arc::new(AtomicBool::new(false));
             let cancel = Arc::new(AtomicBool::new(false));
-            let keep_worktree_on_cancel = Arc::new(AtomicBool::new(true));
             deferred.insert(
                 agent_id.clone(),
                 DeferredSpawn {
                     record: starting.clone(),
                     queued_inputs: Vec::new(),
                     cancel: cancel.clone(),
-                    keep_worktree_on_cancel: keep_worktree_on_cancel.clone(),
                     wake: wake.clone(),
                     handed_over: handed_over.clone(),
                     completion: TerminalCompletion::pending(),
-                    worktree_relative: worktree_relative.clone(),
                     fork_from: fork_from.clone(),
                 },
             );
@@ -7190,7 +6009,6 @@ impl RuntimeEngine {
                 wake,
                 handed_over,
                 cancel,
-                keep_worktree_on_cancel,
             });
             break (live.or(reserved), superseded, stop_tx);
         };
@@ -7234,7 +6052,6 @@ impl RuntimeEngine {
                 .request_execution_stop_inner(
                     &agent_id,
                     Some("replaced".into()),
-                    true,
                     predecessor_generation,
                     predecessor_incarnation,
                     Some(admission.agent_proof(&agent_id)),
@@ -7278,7 +6095,7 @@ impl RuntimeEngine {
 
     /// Settle the predecessor this deferred spawn stopped, the way
     /// `StopAgent` settles a stop it admitted: once its terminal is
-    /// published, consume its exit record with the worktree kept. A
+    /// published, shut down services for that execution. A
     /// disconnected supervisor without a durable store is retired directly.
     /// Returns `true` once nothing more is owed to the predecessor.
     async fn settle_predecessor_stop(&self, stop: &mut PredecessorStop) -> bool {
@@ -7305,7 +6122,7 @@ impl RuntimeEngine {
         if !published {
             return false;
         }
-        match self.consume_exited_agent(&stop.key, true).await {
+        match self.settle_exited_agent(&stop.key).await {
             Ok(_) => true,
             Err(error) => {
                 tracing::warn!(agent = %stop.key.agent_id, %error, "deferred spawn: predecessor exit cleanup failed; retrying");
@@ -7319,11 +6136,7 @@ impl RuntimeEngine {
     /// admission; every wait is bounded by one `SPAWN_TIMEOUT` deadline. A
     /// replay that finds the agent owned again keeps waiting.
     ///
-    /// A cancel that keeps the worktree retires the entry right away. A
-    /// cancel that asked for teardown keeps waiting and hands over with the
-    /// cancel set, so the reservation's cooperative cancel reports the exit
-    /// and the stop's cleanup removes the workspace — the same outcome as a
-    /// stop that lands after hand-over.
+    /// A cancel retires the deferred entry without launching it.
     ///
     /// Whoever removes a `DeferredSpawn` from the map reports its terminal:
     /// this waiter on cancel, timeout or failed admission; a superseding
@@ -7341,7 +6154,6 @@ impl RuntimeEngine {
             wake,
             handed_over,
             cancel,
-            keep_worktree_on_cancel,
         } = waiter;
         let deadline = tokio::time::Instant::now() + SPAWN_TIMEOUT;
         let fork_attempt = match &replay {
@@ -7374,7 +6186,7 @@ impl RuntimeEngine {
                 // Superseded or drained by shutdown; the remover reported it.
                 return;
             }
-            if cancel.load(Ordering::SeqCst) && keep_worktree_on_cancel.load(Ordering::SeqCst) {
+            if cancel.load(Ordering::SeqCst) {
                 self.retire_deferred_spawn(
                     &agent_id,
                     generation,
@@ -7813,8 +6625,7 @@ impl RuntimeEngine {
                         Some(path.clone()),
                     );
                     match engine
-                        .dedupe_or_defer_spawn(starting, replay, repo_selection.clone(),
-                            worktree_relative.clone(), &admission_proof)
+                        .dedupe_or_defer_spawn(starting, replay, repo_selection.clone(), &admission_proof)
                         .await?
                     {
                         SpawnDedupe::Answered => return Ok(SpawnAdmitted::Accepted),
@@ -7943,7 +6754,6 @@ impl RuntimeEngine {
                     {
                         Some((
                             entry.cancel.clone(),
-                            entry.keep_worktree_on_cancel.clone(),
                             entry.completion.clone(),
                         ))
                     }
@@ -7959,14 +6769,8 @@ impl RuntimeEngine {
                 drop(exited_w);
                 drop(agents_w);
 
-                let (cancel, keep_worktree_on_cancel, completion) = inherited.unwrap_or_else(|| {
-                    (
-                        Arc::new(AtomicBool::new(false)),
-                        // Default `true`: an abort with no stated disposition (spawn
-                        // failure, runtime shutdown) must not delete an agent's files.
-                        Arc::new(AtomicBool::new(true)),
-                        TerminalCompletion::pending(),
-                    )
+                let (cancel, completion) = inherited.unwrap_or_else(|| {
+                    (Arc::new(AtomicBool::new(false)), TerminalCompletion::pending())
                 });
                 let finished = Arc::new(AtomicBool::new(false));
                 let filesystem_ops = Arc::new(AtomicUsize::new(0));
@@ -7992,49 +6796,28 @@ impl RuntimeEngine {
                 // registered under the same agent id.
                 let proxy_claim =
                     McpProxyClaim::capture(engine.mcp_proxies.clone(), agent_id.clone()).await;
-                let proxy_roots = {
+                let proxy_root = {
                     let proxies = engine.mcp_proxies.read().await;
-                    proxies
-                        .get(&agent_id)
-                        .map(|proxy| {
-                            proxy
-                                .agent_root
-                                .clone()
-                                .ok_or_else(|| {
-                                    RuntimeError::Other("agent file root unavailable".into())
-                                })
-                                .map(|root| {
-                                    (
-                                        root,
-                                        proxy.created_agent_root,
-                                        proxy
-                                            .materialization
-                                            .as_ref()
-                                            .is_some_and(|context| context.created_private_root),
-                                    )
-                                })
+                    proxies.get(&agent_id).map(|p| {
+                        p.agent_root.clone().ok_or_else(|| {
+                            RuntimeError::Other("agent file root unavailable".into())
                         })
-                        .transpose()?
+                    }).transpose()?
                 };
-                let (agent_root, created_agent_root, created_runtime_root) = match proxy_roots {
-                    Some(roots) => roots,
+                let agent_root = match proxy_root {
+                    Some(root) => root,
                     None => {
                         let engine = engine.clone();
                         let id = agent_id.clone();
-                        let (root, created) = blocking_phase(move || {
+                        blocking_phase(move || {
                             #[cfg(test)]
-                            {
-                                let gate = engine.spawn_setup_gate.lock().unwrap().clone();
-                                if let Some((wanted, gate)) = gate {
-                                    if wanted == id {
-                                        gate.wait();
-                                    }
+                            if let Some((wanted, gate)) = engine.spawn_setup_gate.lock().unwrap().clone() {
+                                if wanted == id {
+                                    gate.wait();
                                 }
                             }
                             engine.pin_agent_root_for_spawn(&id)
-                        })
-                        .await?;
-                        (root, created, false)
+                        }).await?
                     }
                 };
                 // The docker proxy is started here rather than inside the spawn
@@ -8125,27 +6908,6 @@ impl RuntimeEngine {
                     drop(agents_w);
                     proxy_claim.shutdown().await;
                     let _prune = docker_claim.shutdown_and_reap().await;
-                    if let Some(roots) = engine.cleanup_roots.clone() {
-                        let root = agent_root.clone();
-                        let id = agent_id.clone();
-                        let cleanup_result = blocking_phase(move || {
-                            if created_agent_root {
-                                workspace_removal::unlink_agent_subtree(
-                                    &roots, std::path::Path::new(&id.0), Some(root.identity()?), None,
-                                )?;
-                            }
-                            if created_runtime_root {
-                                roots
-                                    .runtime_private
-                                    .remove_dir_all(std::path::Path::new(&id.0))?;
-                            }
-                            Ok(())
-                        })
-                        .await;
-                        if let Err(error) = cleanup_result {
-                            tracing::warn!(agent = %agent_id, %error, "spawn admission unwind could not reclaim created roots");
-                        }
-                    }
                     // Deferred removal/supersession owns capture disposition; a
                     // successor can deliberately retain the same capture.
                     if source == AdmissionSource::External && !shutting_down {
@@ -8178,7 +6940,6 @@ impl RuntimeEngine {
                     let agent_id = agent_id.clone();
                     let phase = phase.clone();
                     let cancel = cancel.clone();
-                    let keep_worktree_on_cancel = keep_worktree_on_cancel.clone();
                     let filesystem_ops = filesystem_ops.clone();
                     let filesystem_notify = filesystem_notify.clone();
                     let proxy_claim = proxy_claim.clone();
@@ -8212,8 +6973,6 @@ impl RuntimeEngine {
                         signal_tx: engine.signal_tx.with_removal_capacity(completion.removal.clone()),
                         agents: engine.agents.clone(),
                         agent_root,
-                        created_agent_root,
-                        created_runtime_root,
                         spawning: engine.spawning.clone(),
                         codex_root: engine
                             .cleanup_roots
@@ -8224,7 +6983,6 @@ impl RuntimeEngine {
                         runtime_id: engine.runtime_id.clone(),
                         adapter_catalog: engine.adapter_catalog.clone(),
                         cancel,
-                        keep_worktree_on_cancel,
                         filesystem_ops,
                         filesystem_notify,
                         proxy_claim,
@@ -8238,7 +6996,11 @@ impl RuntimeEngine {
                 let id_for_task = agent_id.clone();
                 let fork_attempt_for_task = fork_attempt_id.clone();
                 let proxy_claim_for_capture_failure = proxy_claim.clone();
-                let finished_for_task = finished.clone();
+                let docker_claim_for_capture_failure = docker_claim.clone();
+                let finished_for_task = SpawnTaskFinished {
+                    finished: finished.clone(),
+                    notify: filesystem_notify.clone(),
+                };
                 let filesystem_notify_for_task = filesystem_notify.clone();
                 let terminal_engine = engine.clone();
                 let toolchains = engine.toolchains.clone();
@@ -8251,13 +7013,13 @@ impl RuntimeEngine {
                 let capture_cancel = cancel.clone();
                 let terminal_completion = completion.clone();
                 let capture_signal_tx = engine.signal_tx.with_removal_capacity(completion.removal.clone());
-                let terminal_keep_worktree = keep_worktree_on_cancel.clone();
                 // The reservation is published before this gate opens. For a
                 // Claude fork, durable ForkContextCaptured persistence opens
                 // it; therefore neither reconnect nor outbox backpressure can
                 // leave an unreported spawn racing ahead of capture.
                 let (spawn_start_tx, spawn_start_rx) = tokio::sync::oneshot::channel();
                 let join = tokio::spawn(async move {
+                    let finished = finished_for_task;
                     if spawn_start_rx.await.is_err() {
                         return;
                     }
@@ -8409,12 +7171,10 @@ impl RuntimeEngine {
                             execution_generation,
                             spawn_incarnation_id_for_task,
                             terminal.0,
-                            terminal_keep_worktree.load(Ordering::SeqCst),
                             terminal_completion,
                         )
                         .await;
-                    finished_for_task.store(true, Ordering::SeqCst);
-                    filesystem_notify_for_task.notify_waiters();
+                    drop(finished);
                     if let (Some(attempt_id), Some(error)) =
                         (fork_attempt_for_task.as_ref(), terminal.1)
                     {
@@ -8450,7 +7210,6 @@ impl RuntimeEngine {
                         checkout: checkout_pin,
                         review: is_review,
                         cancel,
-                        keep_worktree_on_cancel,
                         worktree_relative: reserved_worktree_relative,
                         bare_relative: reserved_bare_relative,
                         finished,
@@ -8472,19 +7231,9 @@ impl RuntimeEngine {
                 );
                 drop(setup_lifetime);
                 drop(exited_w);
-                spawn_cancelled_cleanup_continuation(
-                    engine.clone(),
-                    engine.spawning.clone(),
-                    engine.spawn_cleanup_tombstones.clone(),
-                    engine.spawn_cleanup_changed.clone(),
-                    engine.durable_store.clone(),
-                    engine.signal_tx.snapshots.clone(),
-                    engine.cleanup_roots.clone(),
-                    engine.repo_locks.clone(),
-                    agent_id.clone(),
-                    execution_generation,
-                    spawn_incarnation_id_for_task,
-                    filesystem_notify,
+                release_finished_spawn(
+                    engine.spawning.clone(), agent_id.clone(),
+                    execution_generation, spawn_incarnation_id_for_task, filesystem_notify,
                 );
                 // Durable signal admission may wait for an outbox ACK. Never
                 // retain engine state guards while awaiting that capacity.
@@ -8514,6 +7263,7 @@ impl RuntimeEngine {
                                 spawn_incarnation_id: spawn_incarnation_id_for_task,
                             });
                         proxy_claim_for_capture_failure.shutdown().await;
+                        let _prune = docker_claim_for_capture_failure.shutdown_and_reap().await;
                         return Err(RuntimeError::Other(format!(
                             "failed to persist ForkContextCaptured: {error}"
                         )));
@@ -8685,25 +7435,17 @@ impl RuntimeEngine {
             Command::StopAgent {
                 agent_id,
                 reason,
-                keep_worktree,
                 expected_execution_generation,
                 expected_spawn_incarnation_id,
             } => {
-                let outcome = self
-                    .stop_agent_replacement_safe(
-                        agent_id,
-                        reason,
-                        keep_worktree,
-                        expected_execution_generation,
-                        expected_spawn_incarnation_id,
-                    )
-                    .await?;
-                Ok(match outcome {
-                    StopAgentOutcome::Stopped => None,
-                    StopAgentOutcome::ReplacementOwned => {
-                        Some(serde_json::json!({ "worktree": "replacementOwned" }))
-                    }
-                })
+                self.stop_agent_replacement_safe(
+                    agent_id,
+                    reason,
+                    expected_execution_generation,
+                    expected_spawn_incarnation_id,
+                )
+                .await?;
+                Ok(None)
             }
             Command::CleanWorktree {
                 worktree_path,
@@ -10453,7 +9195,7 @@ impl RuntimeEngine {
                     return Err(too_large());
                 }
                 if size > MAX_PRESENT_FILE_BYTES {
-                    let staging_root = self.pin_runtime_root_for_proxy(&agent_id)?.0;
+                    let staging_root = self.pin_runtime_root_for_proxy(&agent_id)?;
                     let sender = self.signal_tx.clone();
                     self.signal_tx.artifact_uploads.register(
                         agent_id.clone(),
@@ -11044,8 +9786,7 @@ impl RuntimeEngine {
             let record = exited
                 .get(&key)
                 .filter(|record| {
-                    record.keep_worktree
-                        && !record.worktree_disposition.worktree_settled()
+                    !record.worktree_disposition.worktree_settled()
                         && record.terminal_kind
                             == crate::ws_client::ExitedAgentTerminalKind::AgentExited
                 })
@@ -11262,20 +10003,11 @@ impl RuntimeEngine {
         agents.get(agent_id).map(|h| h.status_rx.borrow().clone())
     }
 
-    /// Stop every running agent and wait for all supervisor tasks to finish.
-    ///
-    /// Sends `SupervisorMsg::Stop` to each supervisor, then waits up to seventy-five
-    /// seconds for their terminal completion barriers. Each supervisor stays
-    /// installed until its terminal record reaches durable publication.
-    ///
-    /// Called on SIGTERM / SIGINT before `shutdown_tx.send(true)`.
     /// Retire one in-flight spawn that terminal shutdown cancelled, through
     /// the same exact-owner terminal path a failed spawn uses. With a durable
     /// store the `SpawnFailed` lands in the outbox, so the drain delivers it or
-    /// the next process replays it. `keep_worktree` leaves the partial
-    /// workspace to the cleanup tombstone persisted beside it. A spawn that
-    /// retired itself first, or became a live agent, owns its own terminal and
-    /// gets nothing extra.
+    /// the next process replays it. A spawn that already retired itself or
+    /// became a live agent owns its own terminal.
     async fn retire_shutdown_cancelled_spawn(
         &self,
         agent_id: &AgentId,
@@ -11305,7 +10037,6 @@ impl RuntimeEngine {
                         snapshot.execution_generation,
                         snapshot.spawn_incarnation_id,
                         signal.clone(),
-                        true,
                     )
                     .await
                 } else {
@@ -11315,7 +10046,6 @@ impl RuntimeEngine {
                         snapshot.execution_generation,
                         snapshot.spawn_incarnation_id,
                         &signal,
-                        true,
                     )
                     .await
                 };
@@ -11369,6 +10099,7 @@ impl RuntimeEngine {
             .then_some(launch)
     }
 
+    /// Stop every execution and wait for its terminal publication.
     pub async fn stop_all_agents(&self) {
         use std::sync::atomic::Ordering;
         {
@@ -11478,8 +10209,6 @@ impl RuntimeEngine {
                         ShutdownSpawnSnapshot {
                             execution_generation: r.record.execution_generation,
                             spawn_incarnation_id: r.record.spawn_incarnation_id,
-                            worktree_relative: r.worktree_relative.clone(),
-                            bare_relative: r.bare_relative.clone(),
                             completion: r.completion.clone(),
                         },
                     )
@@ -11498,52 +10227,17 @@ impl RuntimeEngine {
             self.retire_shutdown_cancelled_spawn(id, snapshot).await;
         }
         {
-            // A retirement that failed or timed out leaves its reservation;
-            // the aborted task can no longer own it.
+            // Keep any detached writers visible until they finish, even
+            // when the async owner has already been aborted.
             let mut spawning = self.spawning.write().await;
             for (id, snapshot) in &reservations {
                 if spawning.get(id).is_some_and(|r| {
                     r.record.execution_generation == snapshot.execution_generation
                         && r.record.spawn_incarnation_id == snapshot.spawn_incarnation_id
+                        && r.filesystem_ops.load(Ordering::SeqCst) == 0
                 }) {
-                    spawning.remove(id);
-                }
-            }
-        }
-        if !reservations.is_empty() {
-            let records = {
-                let mut tombstones = self.spawn_cleanup_tombstones.write().await;
-                for (agent_id, reservation) in &reservations {
-                    if let (Some(roots), Some(worktree_relative)) = (
-                        self.cleanup_roots.as_ref(),
-                        reservation.worktree_relative.clone(),
-                    ) {
-                        let roots = roots.clone();
-                        let bare_relative = reservation.bare_relative.clone();
-                        let Ok(tombstone) = blocking_phase(move || {
-                            spawn_cleanup_tombstone(&roots, worktree_relative, bare_relative)
-                                .map_err(|error| RuntimeError::Other(error.to_string()))
-                        })
-                        .await
-                        else {
-                            continue;
-                        };
-                        tombstones.insert(
-                            CleanupExecutionKey {
-                                agent_id: agent_id.clone(),
-                                execution_generation: reservation.execution_generation,
-                                spawn_incarnation_id: reservation.spawn_incarnation_id,
-                            },
-                            tombstone,
-                        );
-                    }
-                }
-                spawn_cleanup_records(&tombstones)
-            };
-            if let (Some(store), Ok(records)) = (self.durable_store.read().await.clone(), records) {
-                for record in records {
-                    if let Err(error) = store.upsert_spawn_cleanup(record).await {
-                        tracing::error!(%error, "shutdown: failed to persist spawn cleanup tombstone");
+                    if let Some(reservation) = spawning.remove(id) {
+                        reservation.filesystem_notify.notify_waiters();
                     }
                 }
             }
@@ -12082,49 +10776,6 @@ async fn supervise_with_panic_guard<F>(
     }
 }
 
-/// Undo the working tree a cancelled spawn had already put on disk.
-///
-/// Called only from the cancel checkpoint, i.e. before the agent process is
-/// launched, so nothing has run in the directory yet.
-///
-/// Both kinds follow one rule: remove the workspace when THIS spawn created it,
-/// or when the cancelling `StopAgent` asked for teardown (`keep_worktree:
-/// false`, i.e. `keep_reused_workspace: false`). Otherwise keep it.
-///
-/// - **Git worktree** (`repo_root: Some`) — a checkout this spawn cut is free to
-///   remove: nothing has run in it, and the branch can produce it again. One it
-///   only *reused* is not. A resume that finds a healthy tree on its branch
-///   keeps it in place, uncommitted and untracked work and all, so
-///   deleting it on cancel destroys work no branch can give back.
-/// - **Scratch workspace** (`repo_root: None`) — a reused workspace is a dormant
-///   agent's own directory and its only copy, and cancelling a *wake* is not a
-///   request to delete its files.
-/// - Nothing at all when there is no working tree (no `--repos-dir`).
-///
-/// The teardown override matters because the control plane blanks
-/// `agents.worktreePath` immediately after that command, so a workspace skipped
-/// here is invisible to everything but the retention sweeper.
-///
-/// Best-effort: a failure here leaks a directory that the retention sweeper
-/// still finds (both kinds live under the enumerated worktrees root), so it is
-/// logged rather than propagated into the spawn outcome.
-#[cfg(test)]
-fn reclaim_partial_workspace(
-    repo_root: Option<&std::path::Path>,
-    worktree_path: Option<&std::path::Path>,
-    created_workspace: bool,
-    keep_reused_workspace: bool,
-) -> std::result::Result<(), crate::types::WorktreeCliError> {
-    if !created_workspace && keep_reused_workspace {
-        return Ok(());
-    }
-    match (repo_root, worktree_path) {
-        (Some(root), Some(wt)) => worktree::reclaim_worktree(root, wt),
-        (None, Some(wt)) => worktree::unlink_worktree_dir(wt),
-        _ => Ok(()),
-    }
-}
-
 async fn remove_playwright_cache_dir(cache_dir: &std::path::Path) {
     let Some(name) = cache_dir.file_name() else {
         return;
@@ -12422,41 +11073,23 @@ async fn setup_linked_repos(
     Ok(())
 }
 
-/// The slow part of an agent spawn, run asynchronously after the `SpawnAgent`
-/// ack: bare clone + fetch, worktree creation, adapter configuration, and
-/// process launch. The cooperative `cancel` flag is checked at each checkpoint
-/// *before* the process is launched, so a `StopAgent` arriving mid-clone aborts
-/// cleanly (returning [`SpawnOutcome::Cancelled`]) without orphaning a process.
-/// On success the live `SupervisorHandle` is installed via [`install_spawned`].
-// One `Arc` handle per shared table this continuation must outlive the
-// spawn to reach; a params struct would carry the identical set.
-#[allow(clippy::too_many_arguments)]
-fn spawn_cancelled_cleanup_continuation(
-    engine: RuntimeEngine,
+/// Release only this reservation, after both the task and detached filesystem
+/// writers are finished. A timeout may publish a terminal before the last
+/// blocking writer releases its counter.
+fn release_finished_spawn(
     spawning: Arc<RwLock<HashMap<AgentId, SpawnReservation>>>,
-    tombstones: Arc<RwLock<HashMap<CleanupExecutionKey, SpawnCleanupTombstone>>>,
-    cleanup_changed: Arc<tokio::sync::Notify>,
-    durable_store: Arc<RwLock<Option<Arc<crate::ws_client::DurableSignalStore>>>>,
-    snapshots: Arc<crate::snapshot::SnapshotRuntime>,
-    roots: Option<CleanupRoots>,
-    repo_locks: Arc<RepoLockMap>,
     agent_id: AgentId,
     generation: Option<u64>,
     incarnation: Option<uuid::Uuid>,
     notify: Arc<tokio::sync::Notify>,
 ) {
-    enum ReservationDisposition {
-        Wait,
-        Release,
-        Cleanup(std::path::PathBuf, Option<std::path::PathBuf>),
-    }
-
     tokio::spawn(async move {
         loop {
             let notified = notify.notified();
             tokio::pin!(notified);
-            let disposition = {
-                let reservations = spawning.read().await;
+            notified.as_mut().enable();
+            {
+                let mut reservations = spawning.write().await;
                 let Some(reservation) = reservations.get(&agent_id) else {
                     return;
                 };
@@ -12465,207 +11098,30 @@ fn spawn_cancelled_cleanup_continuation(
                 {
                     return;
                 }
-                if !reservation.finished.load(Ordering::SeqCst)
-                    || reservation.filesystem_ops.load(Ordering::SeqCst) != 0
+                if *reservation.completion.state.borrow()
+                    && reservation.finished.load(Ordering::SeqCst)
+                    && reservation.filesystem_ops.load(Ordering::SeqCst) == 0
                 {
-                    ReservationDisposition::Wait
-                } else if !reservation.cancel.load(Ordering::SeqCst)
-                    || reservation.keep_worktree_on_cancel.load(Ordering::SeqCst)
-                {
-                    ReservationDisposition::Release
-                } else if reservation.cancel.load(Ordering::SeqCst) {
-                    match reservation.worktree_relative.clone() {
-                        Some(relative) => ReservationDisposition::Cleanup(
-                            relative,
-                            reservation.bare_relative.clone(),
-                        ),
-                        None => ReservationDisposition::Wait,
-                    }
-                } else {
-                    ReservationDisposition::Wait
-                }
-            };
-            let (relative, bare) = match disposition {
-                ReservationDisposition::Wait => {
-                    tokio::select! {
-                        _ = notified.as_mut() => {}
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
-                    }
-                    continue;
-                }
-                ReservationDisposition::Release => {
-                    let mut reservations = spawning.write().await;
-                    let tombstone_input = reservations.get(&agent_id).and_then(|reservation| {
-                        (reservation.record.execution_generation == generation
-                            && reservation.record.spawn_incarnation_id == incarnation
-                            && reservation.finished.load(Ordering::SeqCst)
-                            && reservation.filesystem_ops.load(Ordering::SeqCst) == 0
-                            && (!reservation.cancel.load(Ordering::SeqCst)
-                                || reservation.keep_worktree_on_cancel.load(Ordering::SeqCst)))
-                        .then(|| {
-                            let roots = roots.as_ref()?;
-                            let relative = reservation.worktree_relative.clone()?;
-                            Some((roots.clone(), relative, reservation.bare_relative.clone()))
-                        })
-                        .flatten()
-                    });
-                    let tombstone = match tombstone_input {
-                        Some((roots, relative, bare)) => blocking_phase(move || {
-                            spawn_cleanup_tombstone(&roots, relative, bare)
-                                .map_err(|error| RuntimeError::Other(error.to_string()))
-                        })
-                        .await
-                        .ok(),
-                        None => None,
-                    };
-                    let key = CleanupExecutionKey {
-                        agent_id: agent_id.clone(),
-                        execution_generation: generation,
-                        spawn_incarnation_id: incarnation,
-                    };
-                    let record = tombstone
-                        .as_ref()
-                        .map(|tombstone| {
-                            spawn_cleanup_records(&HashMap::from([(
-                                key.clone(),
-                                tombstone.clone(),
-                            )]))
-                            .and_then(|mut records| {
-                                records
-                                    .pop()
-                                    .ok_or_else(|| std::io::Error::other("missing cleanup record"))
-                            })
-                        })
-                        .transpose();
-                    if let Some(tombstone) = tombstone {
-                        tombstones.write().await.insert(key.clone(), tombstone);
-                    }
-                    let persisted = match (durable_store.read().await.clone(), record) {
-                        (Some(store), Ok(Some(record))) => store.upsert_spawn_cleanup(record).await,
-                        (_, Ok(None)) | (None, Ok(Some(_))) => Ok(()),
-                        (_, Err(error)) => Err(error),
-                    };
-                    if let Err(error) = persisted {
-                        tracing::warn!(agent = %agent_id, %error, "spawn cleanup tombstone persistence failed; reservation retained");
-                        tombstones.write().await.remove(&key);
-                        drop(reservations);
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        continue;
-                    }
-                    if reservations.get(&agent_id).is_some_and(|reservation| {
-                        reservation.record.execution_generation == generation
-                            && reservation.record.spawn_incarnation_id == incarnation
-                    }) {
-                        reservations.remove(&agent_id);
-                    }
-                    cleanup_changed.notify_waiters();
+                    reservations.remove(&agent_id);
+                    notify.notify_waiters();
                     return;
                 }
-                ReservationDisposition::Cleanup(relative, bare) => (relative, bare),
-            };
-            let Some(roots) = roots.as_ref() else { return };
-            let worktrees = if bare.is_some() {
-                roots.worktrees.clone()
-            } else {
-                roots.agents.clone()
-            };
-            snapshots
-                .capture_final_snapshot(&agent_id.0, generation, incarnation, None)
-                .await;
-            let roots = roots.clone();
-            let key = CleanupExecutionKey {
-                agent_id: agent_id.clone(),
-                execution_generation: generation,
-                spawn_incarnation_id: incarnation,
-            };
-            let guard = if bare.is_some() {
-                let bucket = match workspace_removal::bucket(&relative) {
-                    Ok(bucket) => bucket,
-                    Err(error) => {
-                        tracing::warn!(%error, "invalid cancelled spawn cleanup bucket");
-                        return;
-                    }
-                };
-                Some(repo_locks.acquire_normalized(bucket).await)
-            } else {
-                None
-            };
-            let probe_root = worktrees.clone();
-            let probe_relative = relative.clone();
-            let probe =
-                blocking_phase(move || Ok(probe_root.directory_identity(&probe_relative)?)).await;
-            let target = match probe {
-                Ok(target) => target,
-                Err(error) => {
-                    tracing::warn!(agent = %agent_id, %error, "cancelled workspace identity unavailable");
-                    drop(guard);
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    continue;
-                }
-            };
-            if target.is_some() {
-                let cwd = worktrees.path().join(&relative);
-                // The cancelled reservation can still own a parked predecessor's
-                // workspace. Preserve that literal launch cwd when it exists;
-                // do not synthesize a session from the reservation's generation.
-                if let Err(error) = engine
-                    .persist_owned_session_before_removal(&agent_id, None, &cwd)
-                    .await
-                {
-                    tracing::warn!(agent = %agent_id, %error, "cancelled workspace retained without a session locator");
-                    drop(guard);
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    continue;
-                }
             }
-            let result = git_blocking_phase(move || {
-                let _guard = guard;
-                if worktrees.directory_identity(&relative)? != target {
-                    return Err(RuntimeError::Other(
-                        "cancelled workspace identity changed".into(),
-                    ));
-                }
-                let rel_agent = std::path::Path::new(&key.agent_id.0);
-                let held_bucket = if let Some(bare) = bare {
-                    let bucket = workspace_removal::bucket(&relative)?;
-                    if bare != std::path::PathBuf::from(format!("{bucket}.git")) {
-                        return Err(RuntimeError::Other(
-                            "cancelled spawn bare path changed".into(),
-                        ));
-                    }
-                    workspace_removal::unlink_git_workspace(&roots, &relative, target, Some(&key))?;
-                    Some(bucket)
-                } else {
-                    workspace_removal::unlink_agent_subtree(&roots, &relative, target, None)?;
-                    None
-                };
-                workspace_removal::unlink_agent_subtree(&roots, rel_agent, None, held_bucket)?;
-                if let Some((device, inode)) =
-                    roots.runtime_private.directory_identity(rel_agent)?
-                {
-                    roots
-                        .runtime_private
-                        .remove_dir_all_if_identity(rel_agent, device, inode)?;
-                }
-                Ok(())
-            })
-            .await;
-            if result.is_ok() {
-                let mut reservations = spawning.write().await;
-                if reservations.get(&agent_id).is_some_and(|reservation| {
-                    reservation.record.execution_generation == generation
-                        && reservation.record.spawn_incarnation_id == incarnation
-                }) {
-                    reservations.remove(&agent_id);
-                }
-                cleanup_changed.notify_waiters();
-                return;
-            } else {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-            notify.notify_one();
+            notified.await;
         }
     });
+}
+
+struct SpawnTaskFinished {
+    finished: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for SpawnTaskFinished {
+    fn drop(&mut self) {
+        self.finished.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
 }
 
 /// Aborting the async owner stops further phases of its active git job.
@@ -13154,31 +11610,6 @@ async fn run_git_push_job(
         .map_err(RuntimeError::from)
 }
 
-/// The directory to reclaim for a cleanup of `relative`. Below the agents
-/// root, the agent's own dir (`<agent>` of `<agent>/scratch`) is itself a
-/// container bind source, so a container can take it over and lock the
-/// runtime out of everything beneath it. Reclaim starts there. Below the
-/// worktrees root, `<bucket>/<agent>` is reachable through the runtime-owned
-/// bucket and is its own boundary.
-fn reclaim_boundary(under_agents: bool, relative: &std::path::Path) -> std::path::PathBuf {
-    match (under_agents, relative.components().next()) {
-        (true, Some(agent)) => std::path::PathBuf::from(agent.as_os_str()),
-        _ => relative.to_path_buf(),
-    }
-}
-
-/// `<absolute path> is uid U gid G mode MMMM` for an operator to act on.
-fn describe_foreign(
-    root: &crate::safe_remove::PinnedRoot,
-    foreign: &crate::docker::reclaim::ForeignDir,
-) -> String {
-    crate::docker::reclaim::ForeignDir {
-        relative: root.path().join(&foreign.relative),
-        ..foreign.clone()
-    }
-    .to_string()
-}
-
 async fn blocking_phase<T, F>(phase: F) -> Result<T>
 where
     T: Send + 'static,
@@ -13262,8 +11693,8 @@ async fn perform_spawn(params: SpawnParams, launched: &AtomicBool) -> Result<Spa
         incarnation,
     )
     .await;
-    // An auth rejection allows an immediate retry. Finish reclaiming the
-    // failed attempt's fresh runtime directories before releasing that retry.
+    // A parked checkout can be retried after any in-flight filesystem work
+    // for the current attempt has finished.
     if let Some((ops, notify)) =
         park_cleanup.filter(|_| result.is_err() && !launched.load(Ordering::SeqCst))
     {
@@ -13309,8 +11740,6 @@ async fn perform_spawn_inner(
         signal_tx,
         agents,
         agent_root,
-        created_agent_root,
-        created_runtime_root,
         spawning,
         codex_root,
         workspace_identities,
@@ -13318,7 +11747,6 @@ async fn perform_spawn_inner(
         runtime_id,
         adapter_catalog,
         cancel,
-        keep_worktree_on_cancel,
         filesystem_ops,
         filesystem_notify,
         proxy_claim,
@@ -13381,46 +11809,24 @@ async fn perform_spawn_inner(
     let setup_agent_root = agent_root.clone();
     let root_agent_id = agent_id.0.clone();
     let root_files = files.clone();
-    let root_ops = filesystem_ops.clone();
-    let root_notify = filesystem_notify.clone();
-    let (mut fresh_roots, runtime_root, scratch_root, created_scratch) =
-        blocking_phase(move || {
-            let _root_phase_op = _agent_root_op;
-            let agent_relative = std::path::Path::new(&root_agent_id);
-            let created_agent = created_agent_root;
-            let created_runtime =
-                created_runtime_root || !roots.runtime_private.is_directory(agent_relative)?;
-            let created_scratch =
-                !setup_agent_root.is_directory(std::path::Path::new("scratch"))?;
-            let mut fresh_roots = FreshAgentRoots {
-                agent_id: root_agent_id.clone(),
-                repo_locks: roots.repo_locks.clone(),
-                scratch_identity: None,
-                repo_store: roots.repo_store.clone(),
-                agents: roots.agents.clone(),
-                agent_root: setup_agent_root.clone(),
-                runtime_private: roots.runtime_private.clone(),
-                created_agent,
-                created_scratch,
-                created_runtime,
-                preserve: false,
-                filesystem_ops: root_ops,
-                filesystem_notify: root_notify,
-            };
-            let runtime_root = roots.runtime_private.child(agent_relative, true)?;
-            let scratch_root = setup_agent_root.child(std::path::Path::new("scratch"), true)?;
-            fresh_roots.scratch_identity = Some(scratch_root.identity()?);
-            for file in &root_files {
-                crate::agent_paths::write_agent_file_atomic(
-                    &setup_agent_root,
-                    &file.path,
-                    file.content.as_bytes(),
-                )
-                .map_err(|e| RuntimeError::Other(format!("SpawnAgent file {}: {e}", file.path)))?;
-            }
-            Ok((fresh_roots, runtime_root, scratch_root, created_scratch))
-        })
-        .await?;
+    let (runtime_root, scratch_root) = blocking_phase(move || {
+        let _operation = _agent_root_op;
+        let agent_relative = std::path::Path::new(&root_agent_id);
+        let runtime_root = roots.runtime_private.child(agent_relative, true)?;
+        let scratch_root = setup_agent_root.child(std::path::Path::new("scratch"), true)?;
+        for file in &root_files {
+            crate::agent_paths::write_agent_file_atomic(
+                &setup_agent_root,
+                &file.path,
+                file.content.as_bytes(),
+            )
+            .map_err(|error| {
+                RuntimeError::Other(format!("SpawnAgent file {}: {error}", file.path))
+            })?;
+        }
+        Ok((runtime_root, scratch_root))
+    })
+    .await?;
     let agent_dir = agent_root.path().to_path_buf();
     let runtime_dir = runtime_root.path().to_path_buf();
     let scratch_workspace = scratch_root.path().to_path_buf();
@@ -13452,12 +11858,10 @@ async fn perform_spawn_inner(
     // Set when *this* spawn created the scratch workspace (as opposed to
     // reusing a woken agent's existing one) — the cancel path below may only
     // remove a directory it made itself.
-    let mut created_scratch_workspace = false;
     // The same question for a git worktree. A resume that finds a healthy tree
     // on its branch reuses it IN PLACE, including uncommitted and untracked
     // work. A cancel that removes the reused tree would
     // delete work no branch can give back.
-    let mut created_git_worktree = false;
     let mut checked_out_head_sha = None;
     let (mut repo_root, mut worktree_path, worktree_name, parent_branch) = if let Some(gc) = git {
         let selection = repo_selection.expect("validated Git spawn has a store reservation");
@@ -13755,14 +12159,11 @@ async fn perform_spawn_inner(
                 )?;
                 let resolved =
                     stores.initialize(&selection.layout, &selection.binding, |staged| {
-                        let clone = transport.clone_into(
+                        transport.clone_into(
                             staged,
                             crate::git_transport::SPAWN_NETWORK_RETRY,
                             Some(&preparation),
-                        );
-                        if clone.is_err() {
-                        }
-                        clone
+                        )
                     })?;
                 let bare_path = resolved.bare().descriptor_path();
                 if prior_store
@@ -14138,7 +12539,6 @@ async fn perform_spawn_inner(
                 );
                 Ok(Some((
                     checkout,
-                    created_git_worktree,
                     checked_out_head,
                     warnings,
                     checkout_root,
@@ -14156,11 +12556,9 @@ async fn perform_spawn_inner(
             };
         tracing::info!(agent = %agent_id, elapsed_ms = preparation_started.elapsed().as_millis() as u64,
             "spawn repository preparation completed");
-        let Some((checkout, created, checked_head, warnings, checkout_root, marker)) = result
-        else {
+        let Some((checkout, checked_head, warnings, checkout_root, marker)) = result else {
             return Ok(SpawnOutcome::Cancelled);
         };
-        created_git_worktree = created;
         checked_out_head_sha = checked_head;
         workspace_root = Some(checkout_root);
         store_marker = Some(marker);
@@ -14181,7 +12579,6 @@ async fn perform_spawn_inner(
     } else {
         // The private scratch directory is stable across wakes and is also the
         // cwd used by repo-less provider transcript stores.
-        created_scratch_workspace = created_scratch;
         spawn.working_dir = scratch_workspace.clone();
         SpawnPhase::LinkedRepos.set(&phase);
         let linked_spawn = LinkedSpawn {
@@ -14273,93 +12670,7 @@ async fn perform_spawn_inner(
     let playwright_extra_env =
         crate::playwright::playwright_env_vars(&playwright_cache, &scratch_workspace, &agent_id.0);
 
-    // Cancelled after the worktree was created but before launching the
-    // process — remove the worktree we just made and bail.
-    //
-    // Only a workspace created by this spawn can be reclaimed here. A reused
-    // workspace may contain files from an earlier run. The root guard handles
-    // fresh agent and runtime directories when this spawn returns.
     if cancel.load(Ordering::SeqCst) {
-        // A durable prelaunch exit owns this checkout. Keep and discard
-        // share the same proof; only exited cleanup may consume it.
-        if checkout_pin.lock().unwrap().is_some() {
-            return Ok(SpawnOutcome::Cancelled);
-        }
-        // Recursive delete + `git worktree` subprocesses: off the async
-        // runtime, same as every other teardown path.
-        let keep_reused_workspace = keep_worktree_on_cancel.load(Ordering::SeqCst);
-        let created_workspace = if git_backed {
-            created_git_worktree && review_target.is_none()
-        } else {
-            created_scratch_workspace
-        };
-        if created_workspace || !keep_reused_workspace {
-            signal_tx
-                .snapshots
-                .capture_final_snapshot(
-                    &agent_id.0,
-                    execution_generation,
-                    spawn.spawn_incarnation_id,
-                    worktree_path.as_deref(),
-                )
-                .await;
-        }
-        if created_workspace || !keep_reused_workspace {
-            if let Some(wt) = worktree_path.clone() {
-                if !created_workspace {
-                    engine
-                        .persist_owned_session_before_removal(&agent_id, None, &wt)
-                        .await?;
-                }
-                let roots = engine.cleanup_roots.clone().ok_or_else(|| {
-                    RuntimeError::Other("cancelled spawn cleanup requires admitted roots".into())
-                })?;
-                let key = CleanupExecutionKey {
-                    agent_id: agent_id.clone(),
-                    execution_generation,
-                    spawn_incarnation_id: spawn.spawn_incarnation_id,
-                };
-                let root = if git_backed {
-                    &roots.worktrees
-                } else {
-                    &roots.agents
-                };
-                let relative = wt
-                    .strip_prefix(root.path())
-                    .map_err(|_| {
-                        RuntimeError::Other(
-                            "cancelled spawn workspace escaped admitted root".into(),
-                        )
-                    })?
-                    .to_path_buf();
-                let guard = if git_backed {
-                    Some(
-                        repo_locks
-                            .acquire_normalized(workspace_removal::bucket(&relative)?)
-                            .await,
-                    )
-                } else {
-                    None
-                };
-                let operation = filesystem_operation(&filesystem_ops, &filesystem_notify);
-                git_blocking_phase(move || {
-                    let _operation = operation;
-                    let _guard = guard;
-                    if git_backed {
-                        workspace_removal::unlink_git_workspace(
-                            &roots,
-                            &relative,
-                            None,
-                            Some(&key),
-                        )?;
-                    } else {
-                        workspace_removal::unlink_agent_subtree(&roots, &relative, None, None)?;
-                    }
-                    Ok(())
-                })
-                .await?;
-            }
-        }
         return Ok(SpawnOutcome::Cancelled);
     }
 
@@ -14744,7 +13055,7 @@ async fn perform_spawn_inner(
     };
     let mut signal_tx = signal_tx;
     signal_tx.review_start = review_start.clone();
-    let outcome = match adapter.spawn_mode() {
+    match adapter.spawn_mode() {
         SpawnMode::Pty => {
             // Record the whole PTY session to the per-agent artifacts dir.
             // NOT inside the worktree: the agent's own `git status` would show
@@ -14823,8 +13134,6 @@ async fn perform_spawn_inner(
             let completion_agent_id = agent_id.clone();
             let completion_for_task = completion.clone();
             let completion_incarnation = spawn.spawn_incarnation_id;
-            let cleanup_required = Arc::new(AtomicBool::new(false));
-            let cleanup_required_for_task = cleanup_required.clone();
             // Per-agent span: every supervisor log (state, git monitor,
             // playwright, branch status, errors) inherits these fields.
             let agent_span = tracing::info_span!(
@@ -14871,7 +13180,6 @@ async fn perform_spawn_inner(
             )
             .instrument(agent_span);
             let start = review_start.clone();
-            let keep = keep_worktree_on_cancel.clone();
             let stop_requested = cancel.clone();
             let join = tokio::spawn(async move {
                 supervisor.await;
@@ -14908,11 +13216,6 @@ async fn perform_spawn_inner(
                         execution_generation,
                         completion_incarnation,
                         terminal_signal,
-                        if installed {
-                            !cleanup_required_for_task.load(Ordering::SeqCst)
-                        } else {
-                            keep.load(Ordering::SeqCst)
-                        },
                         completion_for_task,
                     )
                     .await;
@@ -14934,7 +13237,6 @@ async fn perform_spawn_inner(
                     repo_root,
                     worktree_path,
                     worktree_relative: worktree_relative.clone(),
-                    cleanup_required,
                     join,
                     playwright_cache_dir,
                     artifacts_dir,
@@ -15078,8 +13380,6 @@ async fn perform_spawn_inner(
             let completion_agent_id = agent_id.clone();
             let completion_for_task = completion.clone();
             let completion_incarnation = spawn.spawn_incarnation_id;
-            let cleanup_required = Arc::new(AtomicBool::new(false));
-            let cleanup_required_for_task = cleanup_required.clone();
             // Per-agent span: every supervisor log inherits these fields.
             let agent_span = tracing::info_span!(
                 "agent",
@@ -15137,7 +13437,6 @@ async fn perform_spawn_inner(
             )
             .instrument(agent_span);
             let start = review_start.clone();
-            let keep = keep_worktree_on_cancel.clone();
             let join = tokio::spawn(async move {
                 supervisor.await;
                 let installed = match start {
@@ -15159,11 +13458,6 @@ async fn perform_spawn_inner(
                         execution_generation,
                         completion_incarnation,
                         terminal_signal,
-                        if installed {
-                            !cleanup_required_for_task.load(Ordering::SeqCst)
-                        } else {
-                            keep.load(Ordering::SeqCst)
-                        },
                         completion_for_task,
                     )
                     .await;
@@ -15185,7 +13479,6 @@ async fn perform_spawn_inner(
                     repo_root,
                     worktree_path,
                     worktree_relative,
-                    cleanup_required,
                     join,
                     playwright_cache_dir,
                     artifacts_dir,
@@ -15200,11 +13493,7 @@ async fn perform_spawn_inner(
             )
             .await
         }
-    };
-    if matches!(outcome, Ok(SpawnOutcome::Spawned)) {
-        fresh_roots.preserve = true;
     }
-    outcome
 }
 
 impl Default for RuntimeEngine {
@@ -15232,11 +13521,9 @@ mod tests {
             record: engine.starting_spawn_record(id, Some(2), Some(incarnation), "mock", None),
             queued_inputs: Vec::new(),
             cancel: Arc::new(AtomicBool::new(false)),
-            keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
             wake: Arc::new(tokio::sync::Notify::new()),
             handed_over: Arc::new(AtomicBool::new(false)),
             completion: TerminalCompletion::pending(),
-            worktree_relative: Some(std::path::PathBuf::from(&id.0).join("scratch")),
             fork_from: None,
         }
     }
@@ -15314,7 +13601,6 @@ mod tests {
                 Some(1),
                 Some(incarnation),
                 &signal,
-                true,
             )
             .await
             .unwrap();
@@ -15500,7 +13786,6 @@ mod tests {
             Some(1),
             Some(incarnation),
             &signal,
-            true,
         ));
         assert!(
             futures_util::poll!(retirement.as_mut()).is_pending(),
@@ -15773,7 +14058,7 @@ mod tests {
                     };
                     if durable {
                         engine
-                            .retire_exact_spawn(&id, Some(1), Some(incarnation), signal, true)
+                            .retire_exact_spawn(&id, Some(1), Some(incarnation), signal)
                             .await
                     } else {
                         engine
@@ -15783,7 +14068,6 @@ mod tests {
                                 Some(1),
                                 Some(incarnation),
                                 &signal,
-                                true,
                             )
                             .await
                     }
@@ -15862,7 +14146,6 @@ mod tests {
                         Some(1),
                         Some(incarnation),
                         &signal,
-                        true,
                     )
                     .await
             }
@@ -15944,11 +14227,11 @@ mod tests {
                 if durable {
                     if spawning {
                         engine
-                            .retire_exact_spawn(&id, Some(1), Some(incarnation), signal, true)
+                            .retire_exact_spawn(&id, Some(1), Some(incarnation), signal)
                             .await
                     } else {
                         engine
-                            .retire_exact_agent(&id, Some(1), Some(incarnation), signal, true)
+                            .retire_exact_agent(&id, Some(1), Some(incarnation), signal)
                             .await
                     }
                 } else {
@@ -15963,7 +14246,6 @@ mod tests {
                             Some(1),
                             Some(incarnation),
                             &signal,
-                            true,
                         )
                         .await
                 }
@@ -16155,11 +14437,9 @@ mod tests {
                 record: engine.starting_spawn_record(&id, Some(2), Some(incarnation), "mock", None),
                 queued_inputs: Vec::new(),
                 cancel: Arc::new(AtomicBool::new(false)),
-                keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
                 wake: Arc::new(tokio::sync::Notify::new()),
                 handed_over: handed_over.clone(),
                 completion: TerminalCompletion::pending(),
-                worktree_relative: Some(std::path::PathBuf::from(&id.0).join("scratch")),
                 fork_from: None,
             },
         );
@@ -17180,7 +15460,6 @@ esac
                     Some(7),
                     Some(incarnation),
                     terminal,
-                    true,
                     completion,
                 )
                 .await;
@@ -17635,119 +15914,6 @@ esac
     // Cancelled-spawn workspace reclaim
     // ---------------------------------------------------------------------------
 
-    /// The data-loss case: a cancelled spawn must never delete a scratch
-    /// workspace it only *reused*. That directory is a dormant agent's own —
-    /// cancelling a wake (a stop racing the spawn, which the collab park/wake
-    /// cycle does routinely) is not a request to throw its files away.
-    #[test]
-    fn reclaim_partial_workspace_keeps_a_reused_scratch_workspace() {
-        let repos = tempfile::tempdir().unwrap();
-        let (wt, reused) = crate::repo::ensure_scratch_workspace(repos.path(), "42").unwrap();
-        assert!(!reused);
-        std::fs::write(wt.join("draft.md"), b"hard-won").unwrap();
-
-        // Second spawn finds it — `created_scratch_workspace` is false.
-        let (_, reused) = crate::repo::ensure_scratch_workspace(repos.path(), "42").unwrap();
-        assert!(reused);
-        reclaim_partial_workspace(None, Some(&wt), false, true).unwrap();
-
-        assert!(wt.is_dir(), "a reused workspace must survive cancellation");
-        assert_eq!(std::fs::read(wt.join("draft.md")).unwrap(), b"hard-won");
-    }
-
-    /// The complement: a workspace this spawn created holds nothing (the agent
-    /// process is launched after the cancel checkpoint), so it is removed
-    /// rather than left for the sweeper.
-    #[test]
-    fn reclaim_partial_workspace_removes_a_freshly_created_one() {
-        let repos = tempfile::tempdir().unwrap();
-        let (wt, reused) = crate::repo::ensure_scratch_workspace(repos.path(), "42").unwrap();
-        assert!(!reused);
-
-        reclaim_partial_workspace(None, Some(&wt), true, true).unwrap();
-        assert!(!wt.exists(), "a workspace we created must not be leaked");
-        // Idempotent: an already-gone directory is not an error.
-        reclaim_partial_workspace(None, Some(&wt), true, true).unwrap();
-    }
-
-    /// The reuse veto is overridden when the cancelling `StopAgent` explicitly
-    /// asked for teardown (`keepWorktree: false` — task-terminal cleanup). The
-    /// control plane blanks `agents.worktreePath` right after that command, so
-    /// a workspace kept here would be invisible to everything except the
-    /// 7-day retention sweeper, while the same command against a git-backed
-    /// agent reclaims immediately.
-    #[test]
-    fn reclaim_partial_workspace_honours_an_explicit_teardown_request() {
-        let repos = tempfile::tempdir().unwrap();
-        let (wt, _) = crate::repo::ensure_scratch_workspace(repos.path(), "42").unwrap();
-        std::fs::write(wt.join("draft.md"), b"stale").unwrap();
-
-        // Reused (created_scratch_workspace: false), but keep_reused_scratch
-        // is false — the caller said `keepWorktree: false`.
-        reclaim_partial_workspace(None, Some(&wt), false, false).unwrap();
-        assert!(
-            !wt.exists(),
-            "an explicit teardown must not be downgraded to keep"
-        );
-    }
-
-    /// A git worktree this spawn cut is reclaimed: nothing has run in it, and
-    /// the branch can produce it again.
-    #[test]
-    fn reclaim_partial_workspace_cleans_a_git_worktree_it_created() {
-        let repos = tempfile::tempdir().unwrap();
-        let bare = repos.path().join("repo.git");
-        std::fs::create_dir_all(&bare).unwrap();
-        let wt = crate::repo::worktree_dir_for(repos.path(), "https://h/o/r", "42");
-        std::fs::create_dir_all(&wt).unwrap();
-        std::fs::write(wt.join("file.txt"), b"x").unwrap();
-
-        reclaim_partial_workspace(Some(&bare), Some(&wt), true, true).unwrap();
-        assert!(!wt.exists());
-    }
-
-    /// Like a scratch workspace, a reused git worktree can hold the only copy
-    /// of an agent's files. A resume that finds a healthy tree on its branch
-    /// reuses it IN PLACE, uncommitted and
-    /// untracked work included. "Re-cuttable from the branch" is
-    /// true of the checkout and false of that work, so a `StopAgent` that asked
-    /// to keep the worktree must not have it deleted underneath.
-    #[test]
-    fn reclaim_partial_workspace_keeps_a_reused_git_worktree() {
-        let repos = tempfile::tempdir().unwrap();
-        let bare = repos.path().join("repo.git");
-        std::fs::create_dir_all(&bare).unwrap();
-        let wt = crate::repo::worktree_dir_for(repos.path(), "https://h/o/r", "42");
-        std::fs::create_dir_all(&wt).unwrap();
-        std::fs::write(wt.join("uncommitted.rs"), b"hours of it").unwrap();
-
-        reclaim_partial_workspace(Some(&bare), Some(&wt), false, true).unwrap();
-
-        assert!(wt.is_dir(), "a reused worktree must survive cancellation");
-        assert_eq!(
-            std::fs::read(wt.join("uncommitted.rs")).unwrap(),
-            b"hours of it"
-        );
-
-        // An explicit teardown still overrides the reuse veto, exactly as it
-        // does for a scratch workspace.
-        reclaim_partial_workspace(Some(&bare), Some(&wt), false, false).unwrap();
-        assert!(!wt.exists());
-    }
-
-    /// No working tree at all (no `--repos-dir`) is a no-op.
-    #[test]
-    fn reclaim_partial_workspace_without_a_worktree_is_a_noop() {
-        reclaim_partial_workspace(None, None, true, true).unwrap();
-        reclaim_partial_workspace(
-            Some(std::path::Path::new("/nonexistent")),
-            None,
-            false,
-            true,
-        )
-        .unwrap();
-    }
-
     // ---------------------------------------------------------------------------
     // Per-agent artifact dirs
     // ---------------------------------------------------------------------------
@@ -18165,31 +16331,6 @@ esac
         .expect("only the same-bucket command should wait for cancellation");
     }
 
-    async fn durable_cleanup_engine(
-        repos: &std::path::Path,
-        disk: &std::path::Path,
-    ) -> RuntimeEngine {
-        let config = repos.join(".adapter-config");
-        let engine =
-            engine_with_test_cleanup_roots(repos, &config.join("claude"), &config.join("codex"));
-        let store = Arc::new(
-            crate::ws_client::DurableSignalStore::open(disk, "01TEST00000000000000000000")
-                .await
-                .unwrap(),
-        );
-        engine.install_durable_signal_store(store).await.unwrap();
-        engine
-    }
-
-    #[test]
-    fn only_cleanup_permission_denials_carry_an_error_code() {
-        assert_eq!(
-            RuntimeError::CleanupPermissionDenied("x".into()).error_code(),
-            Some("cleanup_permission_denied")
-        );
-        assert_eq!(RuntimeError::Other("x".into()).error_code(), None);
-    }
-
     /// Records the recovery has to choose between. Built here rather than
     /// retired through the engine because the interesting cases — a tie, a
     /// record from before directory identities were stamped, a directory that
@@ -18219,7 +16360,6 @@ esac
             state_sequence: None,
             ordinal,
             envelope_json: None,
-            keep_worktree: true,
             service_disposition: crate::ws_client::ExitedAgentDisposition::Cleaned,
             worktree_disposition: crate::ws_client::ExitedAgentDisposition::Retained,
             worktree: Some(crate::ws_client::DurableRelativePath {
@@ -18593,7 +16733,6 @@ esac
             repo_root,
             worktree_path,
             worktree_relative,
-            cleanup_required: Arc::new(AtomicBool::new(false)),
             playwright_cache_dir: None,
             artifacts_dir: None,
             agent_root: None,
@@ -18678,7 +16817,6 @@ esac
                     signal: None,
                     exit_reason: ExitReason::Clean,
                 },
-                true,
             )
             .await
             .unwrap());
@@ -18728,7 +16866,6 @@ esac
                     signal: None,
                     exit_reason: ExitReason::Error,
                 },
-                true,
             )
             .await
             .unwrap());
@@ -18773,7 +16910,6 @@ esac
                 state_sequence: Some(8),
                 ordinal: Some(3),
                 envelope_json: Some("{}".into()),
-                keep_worktree: true,
                 service_disposition: crate::ws_client::ExitedAgentDisposition::Cleaned,
                 worktree_disposition: crate::ws_client::ExitedAgentDisposition::Retained,
                 worktree: None,
@@ -18863,7 +16999,6 @@ esac
                     signal: None,
                     exit_reason: ExitReason::Error,
                 },
-                true,
             )
             .await
             .unwrap();
@@ -18891,7 +17026,6 @@ esac
             .handle_command(Command::StopAgent {
                 agent_id: agent_id.clone(),
                 reason: Some("late stop".into()),
-                keep_worktree: true,
                 expected_execution_generation: Some(4),
                 expected_spawn_incarnation_id: Some(old_incarnation),
             })
@@ -18951,7 +17085,6 @@ esac
                         signal: Some("panic".into()),
                         exit_reason: ExitReason::Error,
                     },
-                    true,
                 )
                 .await
                 .unwrap();
@@ -18987,95 +17120,6 @@ esac
         assert_eq!(
             reopened.pending().await.unwrap().unwrap().signal_id,
             signal_id
-        );
-    }
-
-    #[tokio::test]
-    async fn exited_cleanup_failure_is_retained_across_runtime_restart() {
-        let disk = tempfile::tempdir().unwrap();
-        let repos_a = tempfile::tempdir().unwrap();
-        let claude_a = tempfile::tempdir().unwrap();
-        let codex_a = tempfile::tempdir().unwrap();
-        let agent_id = AgentId::new("cleanup-restart");
-        let incarnation = uuid::Uuid::new_v4();
-        let worktree = repos_a
-            .path()
-            .join("agents")
-            .join(agent_id.0.as_str())
-            .join("scratch");
-        std::fs::create_dir_all(&worktree).unwrap();
-        {
-            let engine =
-                engine_with_test_cleanup_roots(repos_a.path(), claude_a.path(), codex_a.path());
-            let store = Arc::new(
-                crate::ws_client::DurableSignalStore::open(
-                    disk.path(),
-                    "01TEST00000000000000000000",
-                )
-                .await
-                .unwrap(),
-            );
-            engine.install_durable_signal_store(store).await.unwrap();
-            engine.agents.write().await.insert(
-                agent_id.clone(),
-                fake_supervisor_handle_for_identity(
-                    &agent_id,
-                    None,
-                    Some(worktree.clone()),
-                    Some(5),
-                    Some(incarnation),
-                ),
-            );
-            engine
-                .retire_exact_agent(
-                    &agent_id,
-                    Some(5),
-                    Some(incarnation),
-                    Signal::AgentExited {
-                        agent_id: agent_id.clone(),
-                        execution_generation: Some(5),
-                        spawn_incarnation_id: Some(incarnation),
-                        exit_code: Some(1),
-                        signal: None,
-                        exit_reason: ExitReason::Error,
-                    },
-                    false,
-                )
-                .await
-                .unwrap();
-        }
-
-        let repos_b = tempfile::tempdir().unwrap();
-        let claude_b = tempfile::tempdir().unwrap();
-        let codex_b = tempfile::tempdir().unwrap();
-        let engine =
-            engine_with_test_cleanup_roots(repos_b.path(), claude_b.path(), codex_b.path());
-        let reopened = Arc::new(
-            crate::ws_client::DurableSignalStore::open(disk.path(), "01TEST00000000000000000000")
-                .await
-                .unwrap(),
-        );
-        engine
-            .install_durable_signal_store(reopened.clone())
-            .await
-            .unwrap();
-        let error = engine
-            .handle_command(Command::StopAgent {
-                agent_id: agent_id.clone(),
-                reason: None,
-                keep_worktree: false,
-                expected_execution_generation: Some(5),
-                expected_spawn_incarnation_id: Some(incarnation),
-            })
-            .await
-            .expect_err("a different pinned root must refuse cleanup");
-        assert!(error.to_string().contains("root identity changed"));
-        assert!(worktree.exists());
-        let retained = reopened.pending_exited_agents().await.unwrap();
-        assert_eq!(retained.len(), 1);
-        assert_eq!(
-            retained[0].worktree_disposition,
-            crate::ws_client::ExitedAgentDisposition::Pending
         );
     }
 
@@ -19285,7 +17329,16 @@ esac
         let open_store = || {
             crate::ws_client::DurableSignalStore::open(disk.path(), "01TEST00000000000000000000")
         };
-        let engine = engine_with_test_cleanup_roots(&repos, &claude, &codex);
+        let mut engine = engine_with_test_cleanup_roots(&repos, &claude, &codex);
+        let runtime_root = engine
+            .cleanup_roots
+            .as_ref()
+            .unwrap()
+            .runtime_private
+            .clone();
+        let conversations = agent_sessions::ConversationRecords::new(runtime_root);
+        conversations.import_legacy(&[]).unwrap();
+        engine.conversation_records = Some(conversations);
         engine
             .install_durable_signal_store(Arc::new(open_store().await.unwrap()))
             .await
@@ -19342,16 +17395,17 @@ esac
                     signal: None,
                     exit_reason: ExitReason::Clean,
                 },
-                true,
             )
             .await
             .unwrap();
-        engine
+        let result = engine
             .handle_command(Command::RemoveCheckout {
                 agent_id: agent.clone(),
             })
             .await
+            .unwrap()
             .unwrap();
+        assert_eq!(result["done"], true, "{result}");
         assert!(!cwd.exists());
         drop(engine);
 
@@ -19377,7 +17431,7 @@ esac
                 repo_url: Some("https://www.github.com/ORG/EXPORT.git".into()),
                 verified_owner: owner,
                 worktree_path,
-                export_id: "cleaned".into(),
+                export_id: uuid::Uuid::new_v4().to_string(),
                 events_url: format!("{server}/events"),
                 upload_url: format!("{server}/upload"),
                 manifest: "{}".into(),
@@ -19440,10 +17494,14 @@ esac
             )
             .await
             .unwrap();
-        assert!(engine
+        engine
             .handle_command(command(Some(owner), Some("sess-1"), None))
             .await
-            .is_err());
+            .unwrap();
+        events.add_permits(1);
+        let zip = read_export_test_zip(&mut uploaded).await;
+        assert!(zip["transcript/claude/sess-1.jsonl"].contains("original"));
+        assert!(!zip.contains_key("pty/session.cast"));
     }
 
     #[tokio::test]
@@ -19571,7 +17629,6 @@ esac
                     signal: None,
                     exit_reason: ExitReason::Clean,
                 },
-                true,
             )
             .await
             .unwrap();
@@ -19608,7 +17665,7 @@ esac
         let checkout = scratch.join("linked");
 
         // A parked checkout belongs to an existing scratch directory, so
-        // keep_worktree retains it when Stop wins.
+        // Stop retains it.
         if !matches!(stage, LinkedStoreStage::Prepare) {
             roots.agents.child(&scratch_relative, true).unwrap();
             roots
@@ -19688,7 +17745,6 @@ esac
             engine.handle_command(Command::StopAgent {
                 agent_id: id.clone(),
                 reason: None,
-                keep_worktree: true,
                 expected_execution_generation: Some(1),
                 expected_spawn_incarnation_id: Some(incarnation),
             }),
@@ -19795,15 +17851,13 @@ esac
         async fn retire(
             &self,
             generation: u64,
-            keep_worktree: bool,
         ) -> (uuid::Uuid, Vec<crate::ws_client::ExitedAgentKey>) {
-            self.retire_at(generation, keep_worktree, None, self.worktree.clone())
+            self.retire_at(generation, None, self.worktree.clone())
                 .await
         }
         async fn retire_with_session(
             &self,
             generation: u64,
-            keep_worktree: bool,
         ) -> (uuid::Uuid, Vec<crate::ws_client::ExitedAgentKey>) {
             let incarnation = uuid::Uuid::new_v4();
             test_session_witness(
@@ -19814,31 +17868,23 @@ esac
                 &self.worktree,
             )
             .await;
-            self.retire_execution(
-                generation,
-                keep_worktree,
-                None,
-                self.worktree.clone(),
-                incarnation,
-            )
-            .await
+            self.retire_execution(generation, None, self.worktree.clone(), incarnation)
+                .await
         }
 
         async fn retire_at(
             &self,
             generation: u64,
-            keep_worktree: bool,
             bare: Option<std::path::PathBuf>,
             path: std::path::PathBuf,
         ) -> (uuid::Uuid, Vec<crate::ws_client::ExitedAgentKey>) {
-            self.retire_execution(generation, keep_worktree, bare, path, uuid::Uuid::new_v4())
+            self.retire_execution(generation, bare, path, uuid::Uuid::new_v4())
                 .await
         }
 
         async fn retire_execution(
             &self,
             generation: u64,
-            keep_worktree: bool,
             bare: Option<std::path::PathBuf>,
             path: std::path::PathBuf,
             incarnation: uuid::Uuid,
@@ -19867,7 +17913,6 @@ esac
                         signal: None,
                         exit_reason: ExitReason::Stopped,
                     },
-                    keep_worktree,
                 )
                 .await
                 .unwrap());
@@ -19906,39 +17951,16 @@ esac
             (incarnation, superseded)
         }
 
-        async fn stop(
-            &self,
-            generation: u64,
-            incarnation: uuid::Uuid,
-            keep_worktree: bool,
-        ) -> Result<()> {
+        async fn stop(&self, generation: u64, incarnation: uuid::Uuid) -> Result<()> {
             self.engine
                 .handle_command(Command::StopAgent {
                     agent_id: self.agent_id.clone(),
                     reason: None,
-                    keep_worktree,
                     expected_execution_generation: Some(generation),
                     expected_spawn_incarnation_id: Some(incarnation),
                 })
                 .await
                 .map(|_| ())
-        }
-
-        async fn stop_result(
-            &self,
-            generation: u64,
-            incarnation: uuid::Uuid,
-            keep_worktree: bool,
-        ) -> Result<Option<serde_json::Value>> {
-            self.engine
-                .handle_command(Command::StopAgent {
-                    agent_id: self.agent_id.clone(),
-                    reason: None,
-                    keep_worktree,
-                    expected_execution_generation: Some(generation),
-                    expected_spawn_incarnation_id: Some(incarnation),
-                })
-                .await
         }
 
         fn agent_dir(&self) -> std::path::PathBuf {
@@ -19948,128 +17970,12 @@ esac
                 .join(self.agent_id.0.as_str())
         }
 
-        fn runtime_dir(&self) -> std::path::PathBuf {
-            self.repos
-                .path()
-                .join("runtime")
-                .join(self.agent_id.0.as_str())
-        }
-
-        /// Put a new directory, holding a `replacement` file, at the
-        /// worktree path. The old one is removed only after the new one
-        /// exists, so the inode differs.
-        fn recreate_tree(&self) {
-            let recreated = self.worktree.with_file_name("scratch.new");
-            std::fs::create_dir(&recreated).unwrap();
-            std::fs::write(recreated.join("replacement"), b"must survive").unwrap();
-            std::fs::remove_dir_all(&self.worktree).unwrap();
-            std::fs::rename(&recreated, &self.worktree).unwrap();
-        }
-
-        fn assert_replacement_tree_intact(&self) {
-            assert_eq!(
-                std::fs::read(self.worktree.join("replacement")).unwrap(),
-                b"must survive"
-            );
-            assert!(self.agent_dir().is_dir());
-        }
-
-        /// Set `keep_worktree=false` and worktree `Pending` on the durable
-        /// exited record.
-        async fn wedge(&self, generation: u64, incarnation: uuid::Uuid) {
-            let mut record = self
-                .store
-                .exited_agent(self.store_key(generation, incarnation))
-                .await
-                .unwrap()
-                .unwrap();
-            record.keep_worktree = false;
-            record.worktree_disposition = crate::ws_client::ExitedAgentDisposition::Pending;
-            let wedged = self.store.update_exited_agent(record).await.unwrap();
-            assert_eq!(
-                wedged.worktree_disposition,
-                crate::ws_client::ExitedAgentDisposition::Pending
-            );
-        }
-
-        /// Restart: a fresh engine and store over the same directories.
-        async fn reopen(self) -> Self {
-            let Self {
-                _disk,
-                repos,
-                _claude,
-                _codex,
-                engine,
-                store,
-                agent_id,
-                worktree,
-            } = self;
-            drop(engine);
-            drop(store);
-            let engine =
-                engine_with_test_cleanup_roots(repos.path(), _claude.path(), _codex.path());
-            let store = Arc::new(
-                crate::ws_client::DurableSignalStore::open(
-                    _disk.path(),
-                    "01TEST00000000000000000000",
-                )
-                .await
-                .unwrap(),
-            );
-            engine
-                .install_durable_signal_store(store.clone())
-                .await
-                .unwrap();
-            Self {
-                _disk,
-                repos,
-                _claude,
-                _codex,
-                engine,
-                store,
-                agent_id,
-                worktree,
-            }
-        }
-
-        /// The spawn barrier admits a new execution; it is stopped again
-        /// with its tree kept.
-        async fn assert_spawn_admitted(&self, generation: u64) {
-            let mut signals = self.engine.subscribe_signals();
-            let incarnation = uuid::Uuid::new_v4();
-            self.engine
-                .handle_command(Command::SpawnAgent {
-                    task_id: "1".into(),
-                    agent_id: self.agent_id.clone(),
-                    adapter: "mock".into(),
-                    spawn: Box::new(SpawnConfig {
-                        execution_generation: Some(generation),
-                        spawn_incarnation_id: Some(incarnation),
-                        ..Default::default()
-                    }),
-                    mcp: McpConfig::default(),
-                    git: None,
-                    linked_repos: vec![],
-                    initial_prompt: None,
-                    session_id: None,
-                    session_resume_policy: crate::types::SessionResumePolicy::Required,
-                    fork_from: None,
-                    project_slug: "unc".to_string(),
-                    files: Vec::new(),
-                })
-                .await
-                .expect("the spawn barrier must admit the agent");
-            wait_for_replacement_spawn(&self.agent_id, &mut signals).await;
-            self.stop(generation, incarnation, true).await.unwrap();
-        }
-
         fn spawning_reservation(&self, generation: u64) -> SpawnReservation {
             let join = tokio::spawn(std::future::pending::<()>());
             SpawnReservation {
                 checkout: Default::default(),
                 review: false,
                 cancel: Arc::new(AtomicBool::new(false)),
-                keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
                 worktree_relative: Some(
                     std::path::Path::new(self.agent_id.0.as_str()).join("scratch"),
                 ),
@@ -20100,11 +18006,11 @@ esac
     }
 
     #[tokio::test]
-    async fn superseded_key_stop_removes_paths_and_leaves_successor_intact() {
+    async fn superseded_key_stop_keeps_paths_and_leaves_successor_intact() {
         let fixture = SupersedeFixture::new("superseded-stop").await;
-        let (old, superseded) = fixture.retire_with_session(2, true).await;
+        let (old, superseded) = fixture.retire_with_session(2).await;
         assert!(superseded.is_empty());
-        let (successor, superseded) = fixture.retire_with_session(3, true).await;
+        let (successor, superseded) = fixture.retire_with_session(3).await;
         assert_eq!(superseded, vec![fixture.store_key(2, old)]);
         // The ACK teardown forgot the superseded record.
         assert!(!fixture
@@ -20121,14 +18027,12 @@ esac
             .unwrap();
         assert!(successor_record.envelope_json.is_none());
 
-        // keep_worktree=true touches nothing.
-        fixture.stop(2, old, true).await.unwrap();
-        assert!(fixture.worktree.exists());
-        // keep_worktree=false removes the tree and agent dir via the
-        // successor's paths.
-        fixture.stop(2, old, false).await.unwrap();
-        assert!(!fixture.worktree.exists());
-        assert!(!fixture.agent_dir().exists());
+        assert!(fixture.agent_dir().exists());
+        for (generation, incarnation) in [(2, old), (2, old), (3, successor)] {
+            fixture.stop(generation, incarnation).await.unwrap();
+            assert!(fixture.worktree.exists());
+            assert!(fixture.agent_dir().exists());
+        }
         assert_eq!(
             fixture
                 .store
@@ -20137,39 +18041,13 @@ esac
                 .unwrap(),
             Some(successor_record)
         );
-        // A repeated old-key Stop still resolves.
-        fixture.stop(2, old, false).await.unwrap();
-
-        // The successor's own Stop tolerates the missing tree and deletes it.
-        fixture.stop(3, successor, false).await.unwrap();
-        assert!(fixture
-            .store
-            .exited_agent(fixture.store_key(3, successor))
-            .await
-            .unwrap()
-            .is_none());
-        assert!(!fixture
-            .engine
-            .exited_agents
-            .read()
-            .await
-            .contains_key(&fixture.key(3, successor)));
-        // Cleaned-and-deleted keys, and with them their superseded sets, are
-        // unknown again.
-        for (generation, incarnation) in [(3, successor), (2, old)] {
-            let error = fixture
-                .stop(generation, incarnation, false)
-                .await
-                .unwrap_err();
-            assert!(error.to_string().contains("unknown agent"), "got: {error}");
-        }
     }
 
     #[tokio::test]
     async fn store_miss_drops_a_published_exit_from_the_engine_map() {
         let fixture = SupersedeFixture::new("store-miss").await;
-        let (old, _) = fixture.retire(2, true).await;
-        let (_, superseded) = fixture.retire(3, true).await;
+        let (old, _) = fixture.retire(2).await;
+        let (_, superseded) = fixture.retire(3).await;
         assert_eq!(superseded.len(), 1);
         // A teardown that never ran leaves the map entry; reload drops it.
         let record = fixture
@@ -20222,368 +18100,11 @@ esac
         );
     }
 
-    const REPLACEMENT_OWNED: &str = r#"{"worktree":"replacementOwned"}"#;
-
-    fn replacement_owned() -> Option<serde_json::Value> {
-        Some(serde_json::from_str(REPLACEMENT_OWNED).unwrap())
-    }
-
-    #[tokio::test]
-    async fn old_stop_on_recreated_tree_retires_record_as_replacement_owned() {
-        let fixture = SupersedeFixture::new("recreated-tree").await;
-        let (old, _) = fixture.retire(2, true).await;
-        fixture.recreate_tree();
-        let (successor, superseded) = fixture.retire(3, true).await;
-        // A recreated tree has a new inode, so ACK superseding skips it.
-        assert!(superseded.is_empty());
-        let old_record = fixture
-            .store
-            .exited_agent(fixture.store_key(2, old))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            old_record.service_disposition,
-            crate::ws_client::ExitedAgentDisposition::Cleaned
-        );
-        assert!(old_record.phase.is_acknowledged());
-
-        // Services are clean and the exit is acknowledged, so the first write
-        // retires the record; the stop still acks the replacement outcome.
-        assert_eq!(
-            fixture.stop_result(2, old, false).await.unwrap(),
-            replacement_owned()
-        );
-        fixture.assert_replacement_tree_intact();
-        assert!(fixture
-            .store
-            .exited_agent(fixture.store_key(2, old))
-            .await
-            .unwrap()
-            .is_none());
-        assert!(!fixture
-            .engine
-            .exited_agents
-            .read()
-            .await
-            .contains_key(&fixture.key(2, old)));
-
-        fixture.stop(3, successor, true).await.unwrap();
-        fixture.assert_replacement_tree_intact();
-        fixture.assert_spawn_admitted(4).await;
-    }
-
-    #[tokio::test]
-    async fn old_stop_with_matching_tree_removes_it_without_a_result() {
-        let fixture = SupersedeFixture::new("matching-tree").await;
-        let (old, _) = fixture.retire_with_session(2, true).await;
-        assert_eq!(fixture.stop_result(2, old, false).await.unwrap(), None);
-        assert!(!fixture.worktree.exists());
-        assert!(!fixture.agent_dir().exists());
-        assert!(fixture
-            .store
-            .exited_agent(fixture.store_key(2, old))
-            .await
-            .unwrap()
-            .is_none());
-    }
-
-    #[tokio::test]
-    async fn old_stop_under_a_live_or_spawning_replacement_on_its_path_removes_nothing() {
-        let fixture = SupersedeFixture::new("replacement-holds-path").await;
-        std::fs::write(fixture.worktree.join("replacement"), b"must survive").unwrap();
-
-        // Live replacement on the same path; the tree is the same inode.
-        let (old, _) = fixture.retire(2, true).await;
-        fixture.engine.agents.write().await.insert(
-            fixture.agent_id.clone(),
-            fake_supervisor_handle_for_identity(
-                &fixture.agent_id,
-                None,
-                Some(fixture.worktree.clone()),
-                Some(3),
-                Some(uuid::Uuid::new_v4()),
-            ),
-        );
-        assert_eq!(
-            fixture.stop_result(2, old, false).await.unwrap(),
-            replacement_owned()
-        );
-        fixture.assert_replacement_tree_intact();
-        assert!(fixture
-            .store
-            .exited_agent(fixture.store_key(2, old))
-            .await
-            .unwrap()
-            .is_none());
-        fixture
-            .engine
-            .agents
-            .write()
-            .await
-            .remove(&fixture.agent_id);
-
-        // Spawning replacement on the same path.
-        let (older, _) = fixture.retire(4, true).await;
-        let reservation = fixture.spawning_reservation(5);
-        let abort = reservation.abort.clone();
-        fixture
-            .engine
-            .spawning
-            .write()
-            .await
-            .insert(fixture.agent_id.clone(), reservation);
-        assert_eq!(
-            fixture.stop_result(4, older, false).await.unwrap(),
-            replacement_owned()
-        );
-        fixture.assert_replacement_tree_intact();
-        assert!(fixture
-            .store
-            .exited_agent(fixture.store_key(4, older))
-            .await
-            .unwrap()
-            .is_none());
-        let spawning = fixture.engine.spawning.read().await;
-        assert!(!spawning
-            .get(&fixture.agent_id)
-            .unwrap()
-            .cancel
-            .load(Ordering::SeqCst));
-        drop(spawning);
-        abort.abort();
-    }
-
-    #[tokio::test]
-    async fn old_stop_under_a_live_replacement_elsewhere_keeps_agent_dirs() {
-        let fixture = SupersedeFixture::new("replacement-elsewhere").await;
-        let (old, _) = fixture.retire_with_session(2, true).await;
-        std::fs::create_dir_all(fixture.runtime_dir()).unwrap();
-        std::fs::write(fixture.agent_dir().join("live-file"), b"live").unwrap();
-        let elsewhere = fixture
-            .repos
-            .path()
-            .join("worktrees")
-            .join("other-repo")
-            .join(fixture.agent_id.0.as_str());
-        std::fs::create_dir_all(&elsewhere).unwrap();
-        fixture.engine.agents.write().await.insert(
-            fixture.agent_id.clone(),
-            fake_supervisor_handle_for_identity(
-                &fixture.agent_id,
-                Some(fixture.repos.path().join("repos").join("other-repo")),
-                Some(elsewhere.clone()),
-                Some(3),
-                Some(uuid::Uuid::new_v4()),
-            ),
-        );
-
-        assert_eq!(fixture.stop_result(2, old, false).await.unwrap(), None);
-        assert!(!fixture.worktree.exists(), "the old tree is this record's");
-        assert_eq!(
-            std::fs::read(fixture.agent_dir().join("live-file")).unwrap(),
-            b"live"
-        );
-        assert!(fixture.runtime_dir().is_dir());
-        assert!(elsewhere.is_dir());
-        assert!(fixture
-            .store
-            .exited_agent(fixture.store_key(2, old))
-            .await
-            .unwrap()
-            .is_none());
-        fixture
-            .engine
-            .agents
-            .write()
-            .await
-            .remove(&fixture.agent_id);
-    }
-
-    #[tokio::test]
-    async fn old_blocked_scratch_under_a_live_replacement_leaves_its_agent_dir_alone() {
-        use std::os::unix::fs::PermissionsExt;
-        if rustix::process::geteuid().is_root() {
-            return;
-        }
-        let fixture = SupersedeFixture::new("replacement-blocked").await;
-        let (old, _) = fixture.retire_with_session(2, true).await;
-        let locked = fixture.worktree.join("locked");
-        std::fs::create_dir_all(&locked).unwrap();
-        std::fs::write(locked.join("file"), b"old").unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-        // The replacement's database dir, outside scratch and closed to the
-        // runtime's uid as a container leaves it.
-        let pg = fixture.agent_dir().join("pg");
-        std::fs::create_dir_all(&pg).unwrap();
-        std::fs::set_permissions(&pg, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let elsewhere = fixture
-            .repos
-            .path()
-            .join("worktrees")
-            .join("other-repo")
-            .join(fixture.agent_id.0.as_str());
-        std::fs::create_dir_all(&elsewhere).unwrap();
-        fixture.engine.agents.write().await.insert(
-            fixture.agent_id.clone(),
-            fake_supervisor_handle_for_identity(
-                &fixture.agent_id,
-                Some(fixture.repos.path().join("repos").join("other-repo")),
-                Some(elsewhere.clone()),
-                Some(3),
-                Some(uuid::Uuid::new_v4()),
-            ),
-        );
-
-        let result = fixture.stop_result(2, old, false).await;
-        let pg_mode = std::fs::metadata(&pg).unwrap().permissions().mode() & 0o7777;
-        std::fs::set_permissions(&pg, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(result.unwrap(), None);
-        assert!(
-            !fixture.worktree.exists(),
-            "the old tree is repaired and removed"
-        );
-        assert_eq!(pg_mode, 0o000, "the replacement's dir is not touched");
-        fixture
-            .engine
-            .agents
-            .write()
-            .await
-            .remove(&fixture.agent_id);
-    }
-
-    #[tokio::test]
-    async fn startup_retires_an_acknowledged_record_wedged_on_a_recreated_tree() {
-        let fixture = SupersedeFixture::new("wedged-acked").await;
-        let (old, _) = fixture.retire(2, true).await;
-        fixture.recreate_tree();
-        fixture.wedge(2, old).await;
-        let fixture = fixture.reopen().await;
-
-        assert!(fixture
-            .store
-            .exited_agent(fixture.store_key(2, old))
-            .await
-            .unwrap()
-            .is_none());
-        assert!(!fixture
-            .engine
-            .exited_agents
-            .read()
-            .await
-            .contains_key(&fixture.key(2, old)));
-        fixture.assert_replacement_tree_intact();
-        fixture.assert_spawn_admitted(3).await;
-        fixture.assert_replacement_tree_intact();
-    }
-
-    #[tokio::test]
-    async fn startup_marks_an_unacknowledged_wedged_record_and_retires_it_at_ack() {
-        let fixture = SupersedeFixture::new("wedged-unacked").await;
-        let incarnation = uuid::Uuid::new_v4();
-        fixture.engine.agents.write().await.insert(
-            fixture.agent_id.clone(),
-            fake_supervisor_handle_for_identity(
-                &fixture.agent_id,
-                None,
-                Some(fixture.worktree.clone()),
-                Some(2),
-                Some(incarnation),
-            ),
-        );
-        assert!(fixture
-            .engine
-            .retire_exact_agent(
-                &fixture.agent_id,
-                Some(2),
-                Some(incarnation),
-                Signal::AgentExited {
-                    agent_id: fixture.agent_id.clone(),
-                    execution_generation: Some(2),
-                    spawn_incarnation_id: Some(incarnation),
-                    exit_code: Some(0),
-                    signal: None,
-                    exit_reason: ExitReason::Stopped,
-                },
-                true,
-            )
-            .await
-            .unwrap());
-        // A keep-worktree stop cleans services before the exit is ACKed.
-        fixture.stop(2, incarnation, true).await.unwrap();
-        fixture.recreate_tree();
-        fixture.wedge(2, incarnation).await;
-        let wedged = fixture
-            .store
-            .exited_agent(fixture.store_key(2, incarnation))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            wedged.phase,
-            crate::ws_client::ExitedAgentPhase::PublishedPendingAck
-        );
-        assert_eq!(
-            wedged.service_disposition,
-            crate::ws_client::ExitedAgentDisposition::Cleaned
-        );
-
-        let fixture = fixture.reopen().await;
-        let marked = fixture
-            .store
-            .exited_agent(fixture.store_key(2, incarnation))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            marked.worktree_disposition,
-            crate::ws_client::ExitedAgentDisposition::ReplacementOwned
-        );
-        assert_eq!(
-            marked.phase,
-            crate::ws_client::ExitedAgentPhase::PublishedPendingAck
-        );
-        assert_eq!(marked.envelope_json, wedged.envelope_json);
-        assert!(marked.envelope_json.is_some());
-        fixture.assert_spawn_admitted(3).await;
-        fixture.assert_replacement_tree_intact();
-
-        let window = fixture.store.pending_after(None, 64).await.unwrap();
-        fixture
-            .store
-            .acknowledge_batch(
-                window
-                    .iter()
-                    .map(|pending| (pending.signal_id, pending.ordinal))
-                    .collect(),
-                |_| {},
-            )
-            .await
-            .unwrap();
-        assert!(fixture
-            .engine
-            .cleanup_exited_agent_services(
-                &fixture.agent_id,
-                Some(2),
-                Some(incarnation),
-                Vec::new()
-            )
-            .await
-            .unwrap());
-        assert!(fixture
-            .store
-            .exited_agent(fixture.store_key(2, incarnation))
-            .await
-            .unwrap()
-            .is_none());
-        fixture.assert_replacement_tree_intact();
-    }
-
     #[tokio::test]
     async fn superseded_key_stop_under_a_live_or_spawning_replacement() {
         let fixture = SupersedeFixture::new("superseded-live").await;
-        let (old, _) = fixture.retire(2, true).await;
-        let (_, superseded) = fixture.retire(3, true).await;
+        let (old, _) = fixture.retire(2).await;
+        let (_, superseded) = fixture.retire(3).await;
         assert_eq!(superseded.len(), 1);
 
         let live_incarnation = uuid::Uuid::new_v4();
@@ -20597,14 +18118,7 @@ esac
                 Some(live_incarnation),
             ),
         );
-        fixture.stop(2, old, true).await.unwrap();
-        let error = fixture.stop(2, old, false).await.unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("exited worktree cleanup refused while replacement owns"),
-            "got: {error}"
-        );
+        fixture.stop(2, old).await.unwrap();
         assert!(fixture.worktree.exists());
         assert_eq!(
             fixture
@@ -20634,14 +18148,7 @@ esac
             .write()
             .await
             .insert(fixture.agent_id.clone(), reservation);
-        fixture.stop(2, old, true).await.unwrap();
-        let error = fixture.stop(2, old, false).await.unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("exited worktree cleanup refused while replacement owns"),
-            "got: {error}"
-        );
+        fixture.stop(2, old).await.unwrap();
         assert!(fixture.worktree.exists());
         let spawning = fixture.engine.spawning.read().await;
         let kept = spawning.get(&fixture.agent_id).unwrap();
@@ -20655,120 +18162,15 @@ esac
         let fixture = SupersedeFixture::new("superseded-cap").await;
         let mut executions = Vec::new();
         for generation in 1..=(crate::ws_client::MAX_SUPERSEDED_KEYS as u64 + 2) {
-            executions.push((generation, fixture.retire(generation, true).await.0));
+            executions.push((generation, fixture.retire(generation).await.0));
         }
         let (generation, evicted) = executions[0];
-        let error = fixture.stop(generation, evicted, false).await.unwrap_err();
+        let error = fixture.stop(generation, evicted).await.unwrap_err();
         assert!(error.to_string().contains("unknown agent"), "got: {error}");
         assert!(fixture.worktree.exists());
         let (generation, kept) = executions[1];
-        fixture.stop(generation, kept, true).await.unwrap();
+        fixture.stop(generation, kept).await.unwrap();
         assert_eq!(fixture.engine.exited_agents.read().await.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn exited_worktree_cleanup_leaves_replacement_owned_path() {
-        let disk = tempfile::tempdir().unwrap();
-        let repos = tempfile::tempdir().unwrap();
-        let claude = tempfile::tempdir().unwrap();
-        let codex = tempfile::tempdir().unwrap();
-        let engine = engine_with_test_cleanup_roots(repos.path(), claude.path(), codex.path());
-        let store = Arc::new(
-            crate::ws_client::DurableSignalStore::open(disk.path(), "01TEST00000000000000000000")
-                .await
-                .unwrap(),
-        );
-        engine
-            .install_durable_signal_store(store.clone())
-            .await
-            .unwrap();
-        let agent_id = AgentId::new("workspace-replacement");
-        let old_incarnation = uuid::Uuid::new_v4();
-        let replacement_incarnation = uuid::Uuid::new_v4();
-        let worktree = repos
-            .path()
-            .join("agents")
-            .join(agent_id.0.as_str())
-            .join("scratch");
-        std::fs::create_dir_all(&worktree).unwrap();
-        engine.agents.write().await.insert(
-            agent_id.clone(),
-            fake_supervisor_handle_for_identity(
-                &agent_id,
-                None,
-                Some(worktree.clone()),
-                Some(2),
-                Some(old_incarnation),
-            ),
-        );
-        engine
-            .retire_exact_agent(
-                &agent_id,
-                Some(2),
-                Some(old_incarnation),
-                Signal::AgentExited {
-                    agent_id: agent_id.clone(),
-                    execution_generation: Some(2),
-                    spawn_incarnation_id: Some(old_incarnation),
-                    exit_code: Some(1),
-                    signal: None,
-                    exit_reason: ExitReason::Error,
-                },
-                false,
-            )
-            .await
-            .unwrap();
-        let pending = store.pending().await.unwrap().unwrap();
-        store
-            .acknowledge(&pending, pending.signal_id)
-            .await
-            .unwrap();
-        engine
-            .cleanup_exited_agent_services(&agent_id, Some(2), Some(old_incarnation), Vec::new())
-            .await
-            .unwrap();
-        engine.agents.write().await.insert(
-            agent_id.clone(),
-            fake_supervisor_handle_for_identity(
-                &agent_id,
-                None,
-                Some(worktree.clone()),
-                Some(2),
-                Some(replacement_incarnation),
-            ),
-        );
-        let result = engine
-            .handle_command(Command::StopAgent {
-                agent_id: agent_id.clone(),
-                reason: None,
-                keep_worktree: false,
-                expected_execution_generation: Some(2),
-                expected_spawn_incarnation_id: Some(old_incarnation),
-            })
-            .await
-            .expect("old cleanup retires its record without touching the replacement");
-        assert_eq!(
-            result,
-            Some(serde_json::json!({ "worktree": "replacementOwned" }))
-        );
-        assert!(worktree.exists());
-        assert!(store
-            .exited_agent((agent_id.0.clone(), Some(2), Some(old_incarnation)))
-            .await
-            .unwrap()
-            .is_none());
-        assert_eq!(
-            engine
-                .agents
-                .read()
-                .await
-                .get(&agent_id)
-                .unwrap()
-                .status_rx
-                .borrow()
-                .spawn_incarnation_id,
-            Some(replacement_incarnation)
-        );
     }
 
     #[tokio::test]
@@ -21051,54 +18453,6 @@ esac
                 );
             }
             other => panic!("expected AgentArtifact, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn cancelled_spawn_does_not_delete_replacement_agent_root() {
-        for symlink in [true, false] {
-            let repos = tempfile::tempdir().unwrap();
-            let agents =
-                crate::safe_remove::PinnedRoot::admit(&repos.path().join("agents"), true).unwrap();
-            let runtime_private =
-                crate::safe_remove::PinnedRoot::admit(&repos.path().join("runtime"), true).unwrap();
-            let root = agents.child(std::path::Path::new("1"), true).unwrap();
-            let replacement = repos.path().join("private");
-            std::fs::create_dir(&replacement).unwrap();
-            std::fs::write(replacement.join("keep"), b"private").unwrap();
-            let cleanup = FreshAgentRoots {
-                agent_id: "1".into(),
-                repo_locks: Arc::new(RepoLockMap::new()),
-                scratch_identity: None,
-                repo_store: Arc::new(
-                    repo::RepoStore::open(
-                        crate::safe_remove::PinnedRoot::admit(repos.path(), false).unwrap(),
-                    )
-                    .unwrap(),
-                ),
-                agents: agents.clone(),
-                agent_root: root.clone(),
-                runtime_private,
-                created_agent: true,
-                created_scratch: true,
-                created_runtime: false,
-                preserve: false,
-                filesystem_ops: Arc::new(AtomicUsize::new(0)),
-                filesystem_notify: Arc::new(tokio::sync::Notify::new()),
-            };
-            std::fs::rename(root.path(), agents.path().join("old")).unwrap();
-            if symlink {
-                std::os::unix::fs::symlink(&replacement, root.path()).unwrap();
-            } else {
-                std::fs::rename(&replacement, root.path()).unwrap();
-            }
-            drop(cleanup);
-            let kept = if symlink {
-                replacement.join("keep")
-            } else {
-                root.path().join("keep")
-            };
-            assert_eq!(std::fs::read(kept).unwrap(), b"private");
         }
     }
 
@@ -21740,7 +19094,6 @@ esac
             .handle_command(Command::StopAgent {
                 agent_id: agent_id.clone(),
                 reason: Some("stale incarnation".into()),
-                keep_worktree: false,
                 expected_execution_generation: Some(7),
                 expected_spawn_incarnation_id: Some(armed_incarnation),
             })
@@ -21756,7 +19109,6 @@ esac
         let armed_incarnation = uuid::Uuid::new_v4();
         let replacement_incarnation = uuid::Uuid::new_v4();
         let cancel = Arc::new(AtomicBool::new(false));
-        let keep_worktree_on_cancel = Arc::new(AtomicBool::new(true));
         let join = tokio::spawn(std::future::pending::<()>());
         let abort = join.abort_handle();
         let engine = RuntimeEngine::new();
@@ -21766,7 +19118,6 @@ esac
                 checkout: Default::default(),
                 review: false,
                 cancel: cancel.clone(),
-                keep_worktree_on_cancel,
                 worktree_relative: None,
                 bare_relative: None,
                 finished: Arc::new(AtomicBool::new(false)),
@@ -21797,7 +19148,6 @@ esac
             .handle_command(Command::StopAgent {
                 agent_id: agent_id.clone(),
                 reason: Some("stale spawning incarnation".into()),
-                keep_worktree: false,
                 expected_execution_generation: Some(7),
                 expected_spawn_incarnation_id: Some(armed_incarnation),
             })
@@ -21831,7 +19181,6 @@ esac
             checkout: Default::default(),
             review: false,
             cancel,
-            keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
             worktree_relative: None,
             bare_relative: None,
             finished: Arc::new(AtomicBool::new(false)),
@@ -21890,7 +19239,6 @@ esac
             repo_root: None,
             worktree_path: None,
             worktree_relative: None,
-            cleanup_required: Arc::new(AtomicBool::new(false)),
             playwright_cache_dir: None,
             artifacts_dir: None,
             agent_root: None,
@@ -22560,7 +19908,6 @@ esac
                     .handle_command(Command::StopAgent {
                         agent_id: id,
                         reason: None,
-                        keep_worktree: true,
                         expected_execution_generation: Some(2),
                         expected_spawn_incarnation_id: Some(incarnation),
                     })
@@ -22741,7 +20088,6 @@ esac
             engine.handle_command(Command::StopAgent {
                 agent_id: stop.clone(),
                 reason: Some("test stop".into()),
-                keep_worktree: true,
                 expected_execution_generation: Some(1),
                 expected_spawn_incarnation_id: Some(stop_incarnation),
             }).await.unwrap();
@@ -22883,7 +20229,7 @@ esac
     }
 
     #[tokio::test]
-    async fn replacing_a_keep_worktree_predecessor_with_a_retained_exit_record_resumes() {
+    async fn replacing_a_stopped_predecessor_with_a_retained_exit_record_resumes() {
         let disk = tempfile::tempdir().unwrap();
         let engine = RuntimeEngine::new().with_repos_dir(Some(disk.path().join("repos")));
         let store = Arc::new(
@@ -22927,7 +20273,6 @@ esac
             })
             .cloned()
             .expect("the predecessor's exit record is retained");
-        assert!(retained.keep_worktree);
         assert_eq!(
             retained.worktree_disposition,
             crate::ws_client::ExitedAgentDisposition::Retained
@@ -22968,7 +20313,6 @@ esac
             engine.handle_command(Command::StopAgent {
                 agent_id: agent_id.clone(),
                 reason: None,
-                keep_worktree: true,
                 expected_execution_generation: Some(2),
                 expected_spawn_incarnation_id: Some(successor),
             }),
@@ -23023,11 +20367,10 @@ esac
         generation: u64,
         incarnation: uuid::Uuid,
     ) -> McpProxy {
-        let (root, created) = engine.pin_agent_root_for_spawn(agent_id).unwrap();
+        let root = engine.pin_agent_root_for_spawn(agent_id).unwrap();
         let mut config = crate::mcp_proxy::catalog::tests::config(origin);
         config.agent_id = agent_id.clone();
         config.agent_root = Some(root.clone());
-        config.created_agent_root = created;
         config.materialization = Some(crate::materialization::MaterializationContext::new(
             crate::materialization::Execution {
                 agent_id: 0,
@@ -23035,7 +20378,7 @@ esac
                 spawn_incarnation_id: incarnation,
             },
             root,
-            engine.pin_runtime_root_for_proxy(agent_id).unwrap().0,
+            engine.pin_runtime_root_for_proxy(agent_id).unwrap(),
         ));
         McpProxy::start(config).await.unwrap()
     }
@@ -23057,7 +20400,6 @@ esac
             state_sequence: None,
             ordinal: None,
             envelope_json: None,
-            keep_worktree: true,
             service_disposition: crate::ws_client::ExitedAgentDisposition::Pending,
             worktree_disposition: crate::ws_client::ExitedAgentDisposition::Retained,
             worktree: None,
@@ -23158,83 +20500,6 @@ esac
             .await
             .unwrap();
         assert_eq!(engine.mcp_proxy_port(&agent_id).await, None);
-    }
-
-    #[tokio::test]
-    async fn stop_without_keep_before_hand_over_removes_the_kept_workspace_after_the_predecessor_retires(
-    ) {
-        let repos = tempfile::tempdir().unwrap();
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let mut signals = engine.subscribe_signals();
-        let agent_id = AgentId::new("spawn-deferred-teardown");
-        let predecessor = uuid::Uuid::new_v4();
-        let successor = uuid::Uuid::new_v4();
-        let (handle, mut rx) = handle_for_test(&agent_id, Some((1, predecessor)));
-        let predecessor_completion = handle.completion.clone();
-        engine.agents.write().await.insert(agent_id.clone(), handle);
-        let scratch = repo::scratch_workspace_dir_for(repos.path(), &agent_id.0);
-        std::fs::create_dir_all(&scratch).unwrap();
-        std::fs::write(scratch.join("kept.txt"), "kept").unwrap();
-
-        engine
-            .handle_command(mock_spawn_command(&agent_id, 2, successor))
-            .await
-            .unwrap();
-        assert!(matches!(rx.try_recv().unwrap(), SupervisorMsg::Stop { .. }));
-        let stop = {
-            let engine = engine.clone();
-            let agent_id = agent_id.clone();
-            tokio::spawn(async move {
-                engine
-                    .handle_command(Command::StopAgent {
-                        agent_id,
-                        reason: None,
-                        keep_worktree: false,
-                        expected_execution_generation: Some(2),
-                        expected_spawn_incarnation_id: Some(successor),
-                    })
-                    .await
-            })
-        };
-        // The teardown waits for the predecessor, which still uses the
-        // workspace.
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(!stop.is_finished());
-        assert!(scratch.join("kept.txt").exists());
-        assert!(engine.deferred_spawns.read().await.contains_key(&agent_id));
-
-        engine.agents.write().await.remove(&agent_id);
-        predecessor_completion.publish();
-        tokio::time::timeout(Duration::from_secs(30), stop)
-            .await
-            .expect("StopAgent completes once the predecessor retired")
-            .unwrap()
-            .expect("StopAgent on a deferred spawn is accepted");
-        let exited = wait_for_signal(&mut signals, |signal| {
-            matches!(
-                signal,
-                Signal::AgentExited { .. } | Signal::AgentSpawned { .. }
-            )
-        })
-        .await;
-        assert!(matches!(
-            exited,
-            Signal::AgentExited {
-                spawn_incarnation_id: Some(found),
-                exit_reason: ExitReason::Stopped,
-                ..
-            } if found == successor
-        ));
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while scratch.exists() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the kept workspace is removed, as after the hand-over");
-        assert!(engine.deferred_spawns.read().await.is_empty());
-        assert!(engine.agents.read().await.is_empty());
-        engine.stop_all_agents().await;
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -23710,145 +20975,16 @@ esac
     }
 
     #[tokio::test]
-    async fn cancelled_spawn_cleanup_intent_is_false_dominant() {
-        let disk = tempfile::tempdir().unwrap();
-        let agent_id = AgentId::new("monotonic-spawn-cancel");
-        let incarnation = uuid::Uuid::new_v4();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let keep = Arc::new(AtomicBool::new(true));
-        let join = tokio::spawn(std::future::pending::<()>());
-        let engine = Arc::new(RuntimeEngine::new().with_repos_dir(Some(disk.path().to_path_buf())));
-        let store = Arc::new(
-            crate::ws_client::DurableSignalStore::open(disk.path(), "01TEST00000000000000000000")
-                .await
-                .unwrap(),
-        );
-        engine
-            .install_durable_signal_store(store.clone())
-            .await
-            .unwrap();
-        let completion = TerminalCompletion::pending();
-        engine.spawning.write().await.insert(
-            agent_id.clone(),
-            SpawnReservation {
-                checkout: Default::default(),
-                review: false,
-                cancel: cancel.clone(),
-                keep_worktree_on_cancel: keep.clone(),
-                worktree_relative: None,
-                bare_relative: None,
-                finished: Arc::new(AtomicBool::new(false)),
-                filesystem_ops: Arc::new(AtomicUsize::new(0)),
-                filesystem_notify: Arc::new(tokio::sync::Notify::new()),
-                abort: join.abort_handle(),
-                record: AgentRecord {
-                    id: agent_id.clone(),
-                    execution_generation: Some(4),
-                    spawn_incarnation_id: Some(incarnation),
-                    turn_epoch: None,
-                    last_turn_epoch: 0,
-                    pending_delivery_ids: Vec::new(),
-                    delivery_dispositions: Vec::new(),
-                    adapter: "test".into(),
-                    state: AgentState::Starting,
-                    pid: None,
-                    worktree_name: None,
-                    worktree_path: None,
-                    last_activity: SystemTime::now(),
-                },
-                queued_inputs: Vec::new(),
-                completion: completion.clone(),
-            },
-        );
-        let key = CleanupExecutionKey {
-            agent_id: agent_id.clone(),
-            execution_generation: Some(4),
-            spawn_incarnation_id: Some(incarnation),
-        };
-        engine
-            .terminal_completions
-            .write()
-            .await
-            .insert(key, completion.clone());
-
-        let first = tokio::spawn({
-            let engine = engine.clone();
-            let agent_id = agent_id.clone();
-            async move {
-                engine
-                    .handle_command(Command::StopAgent {
-                        agent_id,
-                        reason: None,
-                        keep_worktree: false,
-                        expected_execution_generation: Some(4),
-                        expected_spawn_incarnation_id: Some(incarnation),
-                    })
-                    .await
-            }
-        });
-        while !cancel.load(Ordering::SeqCst) {
-            tokio::task::yield_now().await;
-        }
-        let second = tokio::spawn({
-            let engine = engine.clone();
-            let agent_id = agent_id.clone();
-            async move {
-                engine
-                    .handle_command(Command::StopAgent {
-                        agent_id,
-                        reason: None,
-                        keep_worktree: true,
-                        expected_execution_generation: Some(4),
-                        expected_spawn_incarnation_id: Some(incarnation),
-                    })
-                    .await
-            }
-        });
-        tokio::task::yield_now().await;
-        engine
-            .finish_terminal_signal(
-                TerminalOwner::Spawning,
-                agent_id.clone(),
-                Some(4),
-                Some(incarnation),
-                Signal::AgentExited {
-                    agent_id: agent_id.clone(),
-                    execution_generation: Some(4),
-                    spawn_incarnation_id: Some(incarnation),
-                    exit_code: None,
-                    signal: None,
-                    exit_reason: ExitReason::Stopped,
-                },
-                keep.load(Ordering::SeqCst),
-                completion,
-            )
-            .await;
-        first.await.unwrap().unwrap();
-        second.await.unwrap().unwrap();
-        assert!(cancel.load(Ordering::SeqCst));
-        assert!(
-            !keep.load(Ordering::SeqCst),
-            "later keep cannot waive cleanup"
-        );
-        join.abort();
-    }
-
-    #[tokio::test]
     async fn live_stop_waits_for_publication_but_not_terminal_ack() {
-        assert_live_stop_publication_barrier(true, false).await;
+        assert_live_stop_publication_barrier(false).await;
     }
 
     #[tokio::test]
     async fn live_stop_reaches_supervisor_while_durable_writer_is_paused() {
-        assert_live_stop_publication_barrier(true, true).await;
+        assert_live_stop_publication_barrier(true).await;
     }
 
-    #[tokio::test]
-    async fn live_stop_with_cleanup_reaches_supervisor_while_durable_writer_is_paused() {
-        assert_live_stop_publication_barrier(false, true).await;
-    }
-
-    async fn assert_live_stop_publication_barrier(keep_worktree: bool, pause_writer: bool) {
+    async fn assert_live_stop_publication_barrier(pause_writer: bool) {
         let disk = tempfile::tempdir().unwrap();
         let engine = Arc::new(RuntimeEngine::new().with_repos_dir(Some(disk.path().join("repos"))));
         let store = Arc::new(
@@ -23903,7 +21039,6 @@ esac
                         spawn_incarnation_id: Some(incarnation),
                         error: "installed readiness failed".into(),
                     },
-                    true,
                     completion_for_task,
                 )
                 .await;
@@ -23919,7 +21054,6 @@ esac
                 repo_root: None,
                 worktree_path: None,
                 worktree_relative: None,
-                cleanup_required: Arc::new(AtomicBool::new(false)),
                 playwright_cache_dir: None,
                 artifacts_dir: None,
                 agent_root: None,
@@ -23963,7 +21097,6 @@ esac
                     .handle_command(Command::StopAgent {
                         agent_id,
                         reason: Some("replace".into()),
-                        keep_worktree,
                         expected_execution_generation: Some(1),
                         expected_spawn_incarnation_id: Some(incarnation),
                     })
@@ -23974,12 +21107,6 @@ esac
             .await
             .expect("live Stop must reach supervisor before durable writer resumes")
             .unwrap();
-        assert_eq!(
-            engine.agents.read().await[&agent_id]
-                .cleanup_required
-                .load(Ordering::SeqCst),
-            !keep_worktree,
-        );
         writer_gate.release();
         if let Some(paused) = paused_writer {
             paused.await.unwrap();
@@ -24054,7 +21181,6 @@ esac
         let agent_id = AgentId::new("prelaunch-stop-barrier");
         let incarnation = uuid::Uuid::new_v4();
         let cancel = Arc::new(AtomicBool::new(false));
-        let keep = Arc::new(AtomicBool::new(true));
         let completion = TerminalCompletion::pending();
         let join = tokio::spawn(std::future::pending::<()>());
         engine.spawning.write().await.insert(
@@ -24063,7 +21189,6 @@ esac
                 checkout: Default::default(),
                 review: false,
                 cancel: cancel.clone(),
-                keep_worktree_on_cancel: keep.clone(),
                 worktree_relative: None,
                 bare_relative: None,
                 finished: Arc::new(AtomicBool::new(false)),
@@ -24105,7 +21230,6 @@ esac
                     .handle_command(Command::StopAgent {
                         agent_id,
                         reason: None,
-                        keep_worktree: false,
                         expected_execution_generation: Some(3),
                         expected_spawn_incarnation_id: Some(incarnation),
                     })
@@ -24115,7 +21239,6 @@ esac
         while !cancel.load(Ordering::SeqCst) {
             tokio::task::yield_now().await;
         }
-        assert!(!keep.load(Ordering::SeqCst));
         assert!(!stop.is_finished(), "prelaunch StopAgent returned eagerly");
         tokio::time::timeout(
             Duration::from_secs(2),
@@ -24132,7 +21255,6 @@ esac
                     signal: None,
                     exit_reason: ExitReason::Stopped,
                 },
-                false,
                 completion,
             ),
         )
@@ -24232,7 +21354,6 @@ esac
                     .handle_command(Command::StopAgent {
                         agent_id,
                         reason: Some("cancel install".into()),
-                        keep_worktree: true,
                         expected_execution_generation: Some(5),
                         expected_spawn_incarnation_id: Some(incarnation),
                     })
@@ -24277,7 +21398,6 @@ esac
                     signal: None,
                     exit_reason: ExitReason::Stopped,
                 },
-                true,
                 completion,
             )
             .await;
@@ -24321,15 +21441,13 @@ esac
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn cancelled_spawn_after_branch_add() {
-        interrupted_checkout(false, CheckoutStop::Discard).await;
-        interrupted_checkout(false, CheckoutStop::KeepThenDiscard).await;
+        interrupted_checkout(false, CheckoutStop::Retain).await;
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn cancelled_spawn_after_detached_add() {
-        interrupted_checkout(true, CheckoutStop::Discard).await;
-        interrupted_checkout(true, CheckoutStop::KeepThenDiscard).await;
+        interrupted_checkout(true, CheckoutStop::Retain).await;
     }
 
     #[cfg(target_os = "linux")]
@@ -24871,7 +21989,6 @@ esac
             .handle_command(Command::StopAgent {
                 agent_id: agent.clone(),
                 reason: None,
-                keep_worktree: true,
                 expected_execution_generation: Some(0),
                 expected_spawn_incarnation_id: Some(failed),
             })
@@ -24994,17 +22111,12 @@ esac
         MissingParent,
         ReplaceAfterAdd,
         QualifiedRemove,
-        Discard,
-        KeepThenDiscard,
+        Retain,
         ReplaceBeforeRetirement,
     }
 
     #[cfg(target_os = "linux")]
     async fn interrupted_checkout(detached: bool, stop_mode: CheckoutStop) {
-        let keep = matches!(
-            stop_mode,
-            CheckoutStop::KeepThenDiscard | CheckoutStop::QualifiedRemove
-        );
         let replace = matches!(stop_mode, CheckoutStop::ReplaceBeforeRetirement);
         let _executors = crate::blocking::isolate_test_executors(4, 4);
         let (origin, _) = init_expected_parent_repo();
@@ -25041,6 +22153,11 @@ esac
             roots.inject_checkout_exdev = conflict;
             None
         };
+        engine
+            .conversation_records()
+            .unwrap()
+            .import_legacy(&[])
+            .unwrap();
         let engine = Arc::new(engine);
         let store = Arc::new(
             crate::ws_client::DurableSignalStore::open(disk.path(), "01TEST00000000000000000000")
@@ -25117,7 +22234,7 @@ esac
             }
         }
         let mut signals = engine.subscribe_signals();
-        engine.handle_command(cmd).await.unwrap();
+        engine.handle_command(cmd.clone()).await.unwrap();
         if !early {
             tokio::time::timeout(Duration::from_secs(10), gate.wait_for_entries(1))
                 .await
@@ -25143,10 +22260,9 @@ esac
             engine.stop_all_agents().await;
             return;
         }
-        let command = |keep_worktree| Command::StopAgent {
+        let command = || Command::StopAgent {
             agent_id: agent.clone(),
             reason: None,
-            keep_worktree,
             expected_execution_generation: Some(0),
             expected_spawn_incarnation_id: Some(incarnation),
         };
@@ -25204,10 +22320,7 @@ esac
                 assert!(!engine.agents.read().await.contains_key(&agent));
                 assert_eq!(exit.worktree.unwrap().target_inode, 0);
                 assert!(!exit.physical_cleanup_complete);
-                engine
-                    .handle_command(command(false))
-                    .await
-                    .expect_err("blocked path cannot be acknowledged as cleaned");
+                engine.handle_command(command()).await.unwrap();
                 if let Some(occupant) = occupant {
                     assert_eq!(
                         crate::safe_remove::PinnedRoot::admit(&path, false)
@@ -25253,14 +22366,7 @@ esac
                     exit.worktree.unwrap().target_inode,
                     original.identity().unwrap().1
                 );
-                assert_eq!(
-                    engine
-                        .handle_command(command(false))
-                        .await
-                        .unwrap_err()
-                        .to_string(),
-                    review::mismatch().to_string()
-                );
+                assert_eq!(engine.handle_command(command()).await.unwrap(), None);
                 assert_eq!(
                     crate::safe_remove::PinnedRoot::admit(&path, false)
                         .unwrap()
@@ -25273,16 +22379,7 @@ esac
             }
             assert!(!path.exists());
             assert_eq!(exit.worktree.unwrap().target_inode, 0);
-            assert_eq!(engine.handle_command(command(false)).await.unwrap(), None);
-            let exit = store
-                .exited_agent((agent.0.clone(), Some(0), Some(incarnation)))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                exit.worktree_disposition,
-                crate::ws_client::ExitedAgentDisposition::Cleaned
-            );
+            assert_eq!(engine.handle_command(command()).await.unwrap(), None);
             return;
         }
         if before_add || at_git {
@@ -25301,7 +22398,7 @@ esac
         let cancel = engine.spawning.read().await[&agent].cancel.clone();
         let stop = tokio::spawn({
             let engine = engine.clone();
-            let cmd = command(keep);
+            let cmd = command();
             async move { engine.handle_command(cmd).await }
         });
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -25348,10 +22445,7 @@ esac
             .unwrap()
             .unwrap();
         if cross_mount || unconfined {
-            assert!(reply
-                .unwrap_err()
-                .to_string()
-                .contains("session cwd cannot be proven"));
+            assert_eq!(reply.unwrap(), None);
             assert!(path.join("file.txt").exists());
             assert!(store
                 .session_locator(agent.0.clone())
@@ -25362,7 +22456,7 @@ esac
         }
         let reply = reply.unwrap();
         if before_add || at_git {
-            assert_eq!(reply, replacement_owned());
+            assert_eq!(reply, None);
             assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
             assert_eq!(
                 path.with_extension("original").join(".git").exists(),
@@ -25375,40 +22469,12 @@ esac
             return;
         }
         if replace || matches!(stop_mode, CheckoutStop::ReplaceAfterAdd) {
-            assert_eq!(reply, replacement_owned());
+            assert_eq!(reply, None);
             assert_eq!(std::fs::read(path.join("other")).unwrap(), b"foreign");
             return;
         }
         assert_eq!(reply, None);
-        if keep {
-            assert!(path.join("file.txt").exists());
-            let saved = store
-                .session_execution(agent.0.clone())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(saved.key.incarnation, incarnation);
-            assert_eq!(saved.cwd.as_deref(), path.to_str());
-            if matches!(stop_mode, CheckoutStop::QualifiedRemove) {
-                let answer = engine.handle_command(remove()).await.unwrap().unwrap();
-                assert_eq!(answer["done"], true, "{answer}");
-                assert!(!path.exists());
-                return;
-            }
-            assert_eq!(engine.handle_command(command(false)).await.unwrap(), None);
-        }
-        assert!(!path.exists());
-        let locator = store
-            .session_locator(agent.0.clone())
-            .await
-            .unwrap()
-            .unwrap();
-        let saved = locator.execution.unwrap();
-        assert_eq!(saved.key.incarnation, incarnation);
-        assert_eq!(saved.key.generation, 0);
-        assert_eq!(saved.key.task_id, "1");
-        assert_eq!(saved.cwd.as_deref(), path.to_str());
-        assert_eq!(saved.repo.unwrap().owner, *binding.owner());
+        assert!(path.join("file.txt").exists());
         let exit = store
             .exited_agent((agent.0.clone(), Some(0), Some(incarnation)))
             .await
@@ -25416,314 +22482,50 @@ esac
             .unwrap();
         assert_eq!(
             exit.worktree_disposition,
-            crate::ws_client::ExitedAgentDisposition::Cleaned
+            crate::ws_client::ExitedAgentDisposition::Retained
         );
-        assert!(exit.physical_cleanup_complete);
         assert!(!exit.installed_checkout);
+        if matches!(stop_mode, CheckoutStop::QualifiedRemove) {
+            let answer = engine.handle_command(remove()).await.unwrap().unwrap();
+            assert_eq!(answer["done"], true, "{answer}");
+            assert!(!path.exists());
+        }
         while let Ok(signal) = signals.try_recv() {
             assert!(!matches!(signal, Signal::AgentSpawned { .. }));
         }
-    }
-
-    #[tokio::test]
-    async fn cancelled_spawn_cleanup_owner_survives_task_exit_for_retry() {
-        interrupted_scratch(CwdEvidence::Exact).await;
-    }
-
-    #[tokio::test]
-    async fn cancelled_spawn_requires_matching_session_evidence() {
-        interrupted_scratch(CwdEvidence::Missing).await;
-        interrupted_scratch(CwdEvidence::DifferentIncarnation).await;
-    }
-
-    enum CwdEvidence {
-        Exact,
-        Missing,
-        DifferentIncarnation,
-    }
-
-    async fn interrupted_scratch(evidence: CwdEvidence) {
-        let repos = tempfile::tempdir().unwrap();
-        let engine =
-            Arc::new(RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf())));
-        let store = Arc::new(
-            crate::ws_client::DurableSignalStore::open(repos.path(), "01TEST00000000000000000000")
-                .await
-                .unwrap(),
-        );
-        engine
-            .install_durable_signal_store(store.clone())
-            .await
-            .unwrap();
-        let agent_id = AgentId::new("cancelled-spawn-retry");
-        let incarnation = uuid::Uuid::new_v4();
-        let relative = std::path::PathBuf::from(agent_id.0.as_str()).join("scratch");
-        let workspace = repos.path().join("agents").join(&relative);
-        let join = tokio::spawn(std::future::pending::<()>());
-        let notify = Arc::new(tokio::sync::Notify::new());
-        let cancel = Arc::new(AtomicBool::new(false));
-        let completion = TerminalCompletion::pending();
-        engine.spawning.write().await.insert(
-            agent_id.clone(),
-            SpawnReservation {
-                checkout: Default::default(),
-                review: false,
-                cancel: cancel.clone(),
-                keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
-                worktree_relative: Some(relative),
-                bare_relative: None,
-                finished: Arc::new(AtomicBool::new(false)),
-                filesystem_ops: Arc::new(AtomicUsize::new(0)),
-                filesystem_notify: notify.clone(),
-                abort: join.abort_handle(),
-                record: AgentRecord {
-                    id: agent_id.clone(),
-                    execution_generation: Some(2),
-                    spawn_incarnation_id: Some(incarnation),
-                    turn_epoch: None,
-                    last_turn_epoch: 0,
-                    pending_delivery_ids: Vec::new(),
-                    delivery_dispositions: Vec::new(),
-                    adapter: "test".into(),
-                    state: AgentState::Starting,
-                    pid: None,
-                    worktree_name: None,
-                    worktree_path: Some(workspace.clone()),
-                    last_activity: SystemTime::now(),
-                },
-                queued_inputs: Vec::new(),
-                completion: completion.clone(),
-            },
-        );
-        engine.terminal_completions.write().await.insert(
-            CleanupExecutionKey {
-                agent_id: agent_id.clone(),
-                execution_generation: Some(2),
-                spawn_incarnation_id: Some(incarnation),
-            },
-            completion.clone(),
-        );
-        if matches!(evidence, CwdEvidence::DifferentIncarnation) {
-            test_session_witness(&engine, &agent_id, 2, uuid::Uuid::new_v4(), &workspace).await;
-        }
-        engine
-            .begin_session_attempt(&agent_id, "1", Some(2), Some(incarnation))
-            .await
-            .unwrap();
-        let stop = tokio::spawn({
-            let engine = engine.clone();
-            let agent_id = agent_id.clone();
-            async move {
-                engine
-                    .handle_command(Command::StopAgent {
-                        agent_id,
-                        reason: None,
-                        keep_worktree: false,
-                        expected_execution_generation: Some(2),
-                        expected_spawn_incarnation_id: Some(incarnation),
-                    })
-                    .await
+        if matches!(stop_mode, CheckoutStop::Retain) {
+            let Command::SpawnAgent { spawn, .. } = &mut cmd else {
+                unreachable!()
+            };
+            spawn.execution_generation = Some(1);
+            spawn.spawn_incarnation_id = Some(uuid::Uuid::new_v4());
+            engine.handle_command(cmd).await.unwrap();
+            wait_for_replacement_spawn(&agent, &mut signals).await;
+            let checkout = git2::Repository::open(&path).unwrap();
+            assert_eq!(checkout.head_detached().unwrap(), detached);
+            if !detached {
+                assert_eq!(
+                    checkout.head().unwrap().shorthand().unwrap(),
+                    "goal/replacement"
+                );
             }
-        });
-        while !cancel.load(Ordering::SeqCst) {
-            tokio::task::yield_now().await;
-        }
-        assert!(!stop.is_finished());
-        std::fs::create_dir_all(&workspace).unwrap();
-        std::fs::write(workspace.join("contents"), b"keep until proven").unwrap();
-        if matches!(evidence, CwdEvidence::Exact) {
-            engine
-                .record_session_cwd(&agent_id, "1", Some(2), Some(incarnation), None, &workspace)
+            drop(checkout);
+            let result = engine
+                .handle_command(Command::RemoveAgent {
+                    agent_id: agent.clone(),
+                })
                 .await
+                .unwrap()
                 .unwrap();
+            assert_eq!(result["done"], true, "{result}");
+            assert!(!path.exists());
+            for root in ["agents", "runtime"] {
+                assert!(!repos.path().join(root).join(&agent.0).exists());
+            }
         }
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            engine.finish_terminal_signal(
-                TerminalOwner::Spawning,
-                agent_id.clone(),
-                Some(2),
-                Some(incarnation),
-                Signal::AgentExited {
-                    agent_id: agent_id.clone(),
-                    execution_generation: Some(2),
-                    spawn_incarnation_id: Some(incarnation),
-                    exit_code: None,
-                    signal: None,
-                    exit_reason: ExitReason::Stopped,
-                },
-                false,
-                completion,
-            ),
-        )
-        .await
-        .expect("cancelled spawn retirement timed out");
-        let reply = tokio::time::timeout(Duration::from_secs(2), stop)
-            .await
-            .expect("cancelled spawn StopAgent remained blocked")
-            .unwrap();
-        join.abort();
-        let locator = store.session_locator(agent_id.0.clone()).await.unwrap();
-        if !matches!(evidence, CwdEvidence::Exact) {
-            assert!(reply
-                .unwrap_err()
-                .to_string()
-                .contains("session cwd cannot be proven"));
-            assert!(locator.is_none());
-            assert_eq!(
-                std::fs::read(workspace.join("contents")).unwrap(),
-                b"keep until proven"
-            );
-            return;
-        }
-        assert_eq!(reply.unwrap(), None);
-        let saved = locator.unwrap().execution.unwrap();
-        assert_eq!(saved.key.incarnation, incarnation);
-        assert_eq!(saved.key.generation, 2);
-        assert_eq!(saved.cwd.as_deref(), workspace.to_str());
-        assert!(!workspace.exists());
-        assert!(!engine.spawning.read().await.contains_key(&agent_id));
-        let next = uuid::Uuid::new_v4();
-        let mut signals = engine.subscribe_signals();
-        engine
-            .handle_command(mock_spawn_command(&agent_id, 3, next))
-            .await
-            .unwrap();
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            collect_until(&mut signals, |signal| {
-                matches!(signal, Signal::AgentSpawned {
-                agent_id: id,
-                execution_generation: Some(3),
-                spawn_incarnation_id: Some(token),
-                ..
-            } if id == &agent_id && *token == next)
-            }),
-        )
-        .await
-        .expect("replacement must launch, not merely queue");
-        engine.stop_all_agents().await;
     }
 
-    async fn install_finished_retained_spawn(
-        engine: &RuntimeEngine,
-        agent_id: &AgentId,
-        cancel: bool,
-        incarnation: Option<uuid::Uuid>,
-    ) -> (
-        Arc<AtomicUsize>,
-        Arc<tokio::sync::Notify>,
-        std::path::PathBuf,
-    ) {
-        let relative = std::path::PathBuf::from(agent_id.0.as_str()).join("scratch");
-        let workspace = engine
-            .repos_dir
-            .as_ref()
-            .unwrap()
-            .join("agents")
-            .join(&relative);
-        let join = tokio::spawn(async {});
-        let filesystem_ops = Arc::new(AtomicUsize::new(1));
-        let notify = Arc::new(tokio::sync::Notify::new());
-        engine.spawning.write().await.insert(
-            agent_id.clone(),
-            SpawnReservation {
-                checkout: Default::default(),
-                review: false,
-                cancel: Arc::new(AtomicBool::new(cancel)),
-                keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
-                worktree_relative: Some(relative),
-                bare_relative: None,
-                finished: Arc::new(AtomicBool::new(true)),
-                filesystem_ops: filesystem_ops.clone(),
-                filesystem_notify: notify.clone(),
-                abort: join.abort_handle(),
-                record: AgentRecord {
-                    id: agent_id.clone(),
-                    execution_generation: Some(7),
-                    spawn_incarnation_id: incarnation,
-                    turn_epoch: None,
-                    last_turn_epoch: 0,
-                    pending_delivery_ids: Vec::new(),
-                    delivery_dispositions: Vec::new(),
-                    adapter: "test".into(),
-                    state: AgentState::Starting,
-                    pid: None,
-                    worktree_name: None,
-                    worktree_path: Some(workspace.clone()),
-                    last_activity: SystemTime::now(),
-                },
-                queued_inputs: Vec::new(),
-                completion: TerminalCompletion::pending(),
-            },
-        );
-        spawn_cancelled_cleanup_continuation(
-            engine.clone(),
-            engine.spawning.clone(),
-            engine.spawn_cleanup_tombstones.clone(),
-            engine.spawn_cleanup_changed.clone(),
-            engine.durable_store.clone(),
-            engine.signal_tx.snapshots.clone(),
-            engine.cleanup_roots.clone(),
-            engine.repo_locks.clone(),
-            agent_id.clone(),
-            Some(7),
-            incarnation,
-            notify.clone(),
-        );
-        (filesystem_ops, notify, workspace)
-    }
-
-    #[tokio::test]
-    async fn cancellation_continuation_fences_until_original_cwd_is_preserved() {
-        let disk = tempfile::tempdir().unwrap();
-        let repos = tempfile::tempdir().unwrap();
-        let engine = durable_cleanup_engine(repos.path(), disk.path()).await;
-        let agent = AgentId::new("cancelled-parked");
-        let (ops, notice, workspace) =
-            install_finished_retained_spawn(&engine, &agent, true, None).await;
-        std::fs::create_dir_all(&workspace).unwrap();
-        std::fs::write(workspace.join("preserve"), b"parked data").unwrap();
-        engine
-            .spawning
-            .read()
-            .await
-            .get(&agent)
-            .unwrap()
-            .keep_worktree_on_cancel
-            .store(false, Ordering::SeqCst);
-        ops.store(0, Ordering::SeqCst);
-        notice.notify_waiters();
-        let released = cleanup_change_barrier(engine.spawn_cleanup_changed.clone()).await;
-        let mut released = std::pin::pin!(released);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut released)
-                .await
-                .is_err()
-        );
-        assert!(workspace.join("preserve").exists());
-        test_session_witness(&engine, &agent, 6, uuid::Uuid::new_v4(), &workspace).await;
-        notice.notify_waiters();
-        tokio::time::timeout(Duration::from_secs(5), &mut released)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!workspace.exists());
-        let locator = engine
-            .signal_tx
-            .durable_store()
-            .unwrap()
-            .session_locator(agent.0.clone())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            locator.execution.and_then(|e| e.cwd).as_deref(),
-            workspace.to_str()
-        );
-    }
-
-    async fn wait_for_replacement_spawn(
+    pub(super) async fn wait_for_replacement_spawn(
         agent_id: &AgentId,
         signals: &mut broadcast::Receiver<Signal>,
     ) {
@@ -25744,526 +22546,91 @@ esac
         }
     }
 
-    async fn cleanup_change_barrier(
-        notify: Arc<tokio::sync::Notify>,
-    ) -> tokio::task::JoinHandle<()> {
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let waiter = tokio::spawn(async move {
-            let notified = notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let _ = ready_tx.send(());
-            notified.await;
+    #[tokio::test]
+    async fn linked_checkout_survives_failed_launch_and_is_removed_by_id() {
+        let (origin, _) = init_expected_parent_repo();
+        let disk = tempfile::tempdir().unwrap();
+        let repos = disk.path().join("repos");
+        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.clone()));
+        engine
+            .install_durable_signal_store_at(
+                disk.path(),
+                "01TEST00000000000000000000",
+                disk.path().join("codex-home"),
+            )
+            .await
+            .unwrap();
+        let agent = AgentId::new("19");
+        let agent_root = repos.join("agents").join(&agent.0);
+        let private_root = repos.join("runtime").join(&agent.0);
+        let incarnation = uuid::Uuid::new_v4();
+        let mut command = mock_spawn_command(&agent, 1, incarnation);
+        let Command::SpawnAgent { linked_repos, .. } = &mut command else {
+            unreachable!()
+        };
+        linked_repos.push(LinkedRepo {
+            dir_name: "linked".into(),
+            repo_url: origin.path().to_str().unwrap().into(),
+            verified_owner: spawn_test_owner("local"),
+            git_token: Default::default(),
+            auth_scheme: None,
+            default_branch: "goal/source".into(),
         });
-        ready_rx.await.unwrap();
-        waiter
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn timed_out_spawn_failed_can_be_terminally_cleaned_from_tombstone() {
-        let repos = tempfile::tempdir().unwrap();
-        let durable_root = tempfile::tempdir().unwrap();
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let store = Arc::new(
-            crate::ws_client::DurableSignalStore::open(
-                durable_root.path(),
-                "01TEST00000000000000000000",
-            )
-            .await
-            .unwrap(),
-        );
-        engine
-            .install_durable_signal_store(store.clone())
-            .await
-            .unwrap();
-        let agent_id = AgentId::new("timeout-terminal-cleanup");
-        let incarnation = uuid::Uuid::new_v4();
-        let repo_url = "https://example.invalid/owner/timeout-repo.git";
-        let source = tempfile::tempdir().unwrap();
-        let original = git2::Repository::init(source.path()).unwrap();
-        {
-            let tree = original
-                .find_tree(original.treebuilder(None).unwrap().write().unwrap())
-                .unwrap();
-            let signature = git2::Signature::now("test", "test@example.invalid").unwrap();
-            original
-                .commit(
-                    Some("refs/heads/main"),
-                    &signature,
-                    &signature,
-                    "initial",
-                    &tree,
-                    &[],
-                )
-                .unwrap();
-            original.set_head("refs/heads/main").unwrap();
-        }
-        let selected = initialize_command_test_store(&engine, repo_url, source.path());
-        let workspace = selected.worktree_path(&agent_id).unwrap();
-        std::fs::create_dir_all(workspace.parent().unwrap()).unwrap();
-        worktree::worktree_add_branch(
-            &selected.layout.bare_path(),
-            &workspace,
-            "parked",
-            "HEAD",
-            false,
-            false,
-        )
-        .unwrap();
-        std::fs::write(workspace.join("late.txt"), b"parked data").unwrap();
-        engine
-            .begin_session_attempt(&agent_id, "1", Some(11), Some(incarnation))
-            .await
-            .unwrap();
-        engine
-            .record_session_cwd(
-                &agent_id,
-                "1",
-                Some(11),
-                Some(incarnation),
-                Some(crate::ws_client::SessionRepo {
-                    endpoint_key: selected.binding.endpoint_key().into(),
-                    owner: selected.binding.owner().clone(),
-                }),
-                &workspace,
-            )
-            .await
-            .unwrap();
-
-        let repo_guard = engine
-            .repo_locks
-            .acquire_normalized(selected.layout.bucket())
-            .await;
         let mut signals = engine.subscribe_signals();
-        let spawn = SpawnConfig {
-            execution_generation: Some(11),
-            spawn_incarnation_id: Some(incarnation),
-            ..Default::default()
-        };
-        engine
-            .handle_command(Command::SpawnAgent {
-                task_id: "1".into(),
-                agent_id: agent_id.clone(),
-                adapter: "mock".into(),
-                spawn: Box::new(spawn),
-                mcp: McpConfig::default(),
-                git: Some(GitConfig {
-                    repo_url: repo_url.into(),
-                    verified_owner: test_command_owner(repo_url),
-                    git_token: Default::default(),
-                    auth_scheme: None,
-                    worktree: WorktreeKind::Detached {
-                        parent_branch: "main".into(),
-                    },
-                    user_name: None,
-                    user_email: None,
-                }),
-                linked_repos: vec![],
-                initial_prompt: None,
-                session_id: None,
-                session_resume_policy: crate::types::SessionResumePolicy::Required,
-                fork_from: None,
-                project_slug: "unc".to_string(),
-                files: Vec::new(),
-            })
-            .await
-            .unwrap();
-        tokio::task::yield_now().await;
-        tokio::time::advance(SPAWN_TIMEOUT + Duration::from_secs(1)).await;
-        loop {
-            if matches!(signals.recv().await.unwrap(), Signal::SpawnFailed { agent_id: ref failed, execution_generation: Some(11), spawn_incarnation_id: Some(found), .. } if failed == &agent_id && found == incarnation)
-            {
-                break;
+        engine.fail_next_launch.store(true, Ordering::SeqCst);
+        engine.handle_command(command.clone()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                match signals.recv().await.unwrap() {
+                    Signal::SpawnFailed {
+                        agent_id, error, ..
+                    } => {
+                        assert_eq!(agent_id, agent);
+                        assert_eq!(error, "injected adapter launch failure");
+                        break;
+                    }
+                    Signal::AgentSpawned { .. } => panic!("injected launch unexpectedly succeeded"),
+                    _ => {}
+                }
             }
-        }
-        drop(repo_guard);
-        // Filesystem workers finish against wall-clock time after the timeout assertion.
-        tokio::time::resume();
-        let key = CleanupExecutionKey {
-            agent_id: agent_id.clone(),
-            execution_generation: Some(11),
-            spawn_incarnation_id: Some(incarnation),
-        };
-        assert!(!engine.agents.read().await.contains_key(&agent_id));
-        assert!(!engine.spawning.read().await.contains_key(&agent_id));
-        let original_pending = store.pending().await.unwrap().unwrap();
-        let original_record = store.pending_exited_agents().await.unwrap().pop().unwrap();
-        assert_eq!(
-            original_record.terminal_kind,
-            crate::ws_client::ExitedAgentTerminalKind::SpawnFailed
-        );
-        assert_eq!(
-            original_record.phase,
-            crate::ws_client::ExitedAgentPhase::PublishedPendingAck
-        );
-        drop(engine);
-        drop(store);
-
-        let reopened = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let reopened_store = Arc::new(
-            crate::ws_client::DurableSignalStore::open(
-                durable_root.path(),
-                "01TEST00000000000000000000",
-            )
-            .await
-            .unwrap(),
-        );
-        reopened
-            .install_durable_signal_store(reopened_store.clone())
-            .await
-            .unwrap();
-        assert!(reopened.exited_agents.read().await.contains_key(&key));
-        let replay = reopened_store.pending().await.unwrap().unwrap();
-        assert_eq!(replay.signal_id, original_pending.signal_id);
-        assert_eq!(replay.ordinal, original_pending.ordinal);
-        assert_eq!(replay.json, original_pending.json);
-
-        reopened
-            .handle_command(Command::StopAgent {
-                agent_id: agent_id.clone(),
-                reason: Some("terminal cleanup".into()),
-                keep_worktree: false,
-                expected_execution_generation: Some(11),
-                expected_spawn_incarnation_id: Some(incarnation),
-            })
-            .await
-            .expect("recovered timed-out execution must remain terminally cleanable");
-        assert!(!workspace.exists());
-
-        let mut replacement_signals = reopened.subscribe_signals();
-        let replacement_incarnation = uuid::Uuid::new_v4();
-        reopened
-            .handle_command(Command::SpawnAgent {
-                task_id: "1".into(),
-                agent_id: agent_id.clone(),
-                adapter: "mock".into(),
-                spawn: Box::new(SpawnConfig {
-                    execution_generation: Some(12),
-                    spawn_incarnation_id: Some(replacement_incarnation),
-                    ..Default::default()
-                }),
-                mcp: McpConfig::default(),
-                git: None,
-                linked_repos: vec![],
-                initial_prompt: None,
-                session_id: None,
-                session_resume_policy: crate::types::SessionResumePolicy::Required,
-                fork_from: None,
-                project_slug: "unc".to_string(),
-                files: Vec::new(),
-            })
-            .await
-            .expect("terminal cleanup must release replacement admission");
-        wait_for_replacement_spawn(&agent_id, &mut replacement_signals).await;
-        reopened
-            .handle_command(Command::StopAgent {
-                agent_id,
-                reason: None,
-                keep_worktree: true,
-                expected_execution_generation: Some(12),
-                expected_spawn_incarnation_id: Some(replacement_incarnation),
-            })
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn delayed_cleanup_refuses_reused_workspace_inode() {
-        let repos = tempfile::tempdir().unwrap();
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let agent_id = AgentId::new("reused-workspace-agent");
-        let old_incarnation = uuid::Uuid::new_v4();
-        let relative = std::path::PathBuf::from("reused-workspace-agent/scratch");
-        let workspace = repos.path().join("agents").join(&relative);
-        std::fs::create_dir_all(&workspace).unwrap();
-        std::fs::write(workspace.join("old"), b"old").unwrap();
-        let roots = engine.cleanup_roots.as_ref().unwrap();
-        let tombstone = spawn_cleanup_tombstone(roots, relative.clone(), None).unwrap();
-        let old_identity = (tombstone.workspace_device, tombstone.workspace_inode);
-        let key = CleanupExecutionKey {
-            agent_id: agent_id.clone(),
-            execution_generation: Some(4),
-            spawn_incarnation_id: Some(old_incarnation),
-        };
-        engine
-            .spawn_cleanup_tombstones
-            .write()
-            .await
-            .insert(key.clone(), tombstone);
-
-        let retired_workspace = workspace.with_file_name("reused-workspace-agent.old");
-        std::fs::rename(&workspace, &retired_workspace).unwrap();
-        std::fs::create_dir_all(&workspace).unwrap();
-        std::fs::write(workspace.join("replacement"), b"must survive").unwrap();
-        assert_ne!(
-            roots.agents.directory_identity(&relative).unwrap().unwrap(),
-            old_identity
-        );
-
-        let error = engine
-            .handle_command(Command::StopAgent {
-                agent_id,
-                reason: Some("late terminal cleanup".into()),
-                keep_worktree: false,
-                expected_execution_generation: Some(4),
-                expected_spawn_incarnation_id: Some(old_incarnation),
-            })
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("identity changed"), "{error}");
-        assert_eq!(
-            std::fs::read(workspace.join("replacement")).unwrap(),
-            b"must survive"
-        );
-        assert!(engine
-            .spawn_cleanup_tombstones
-            .read()
-            .await
-            .contains_key(&key));
-    }
-
-    #[tokio::test]
-    async fn corrupt_payload_workspace_identity_cannot_delete_replacement_after_reopen() {
-        let repos = tempfile::tempdir().unwrap();
-        let durable_root = tempfile::tempdir().unwrap();
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let agent_id = AgentId::new("corrupt-identity-agent");
-        let incarnation = uuid::Uuid::new_v4();
-        let relative = std::path::PathBuf::from("corrupt-identity-agent/scratch");
-        let workspace = repos.path().join("agents").join(&relative);
-        std::fs::create_dir_all(&workspace).unwrap();
-        std::fs::write(workspace.join("old"), b"old").unwrap();
-        let tombstone = spawn_cleanup_tombstone(
-            engine.cleanup_roots.as_ref().unwrap(),
-            relative.clone(),
-            None,
-        )
+        })
+        .await
         .unwrap();
-        let key = CleanupExecutionKey {
-            agent_id: agent_id.clone(),
-            execution_generation: Some(8),
-            spawn_incarnation_id: Some(incarnation),
-        };
-        let mut records =
-            spawn_cleanup_records(&HashMap::from([(key.clone(), tombstone.clone())])).unwrap();
-        let store = Arc::new(
-            crate::ws_client::DurableSignalStore::open(
-                durable_root.path(),
-                "01TEST00000000000000000000",
-            )
-            .await
-            .unwrap(),
-        );
-        store
-            .upsert_spawn_cleanup(records[0].clone())
-            .await
-            .unwrap();
-
-        let retired = workspace.with_file_name("corrupt-identity-agent.old");
-        std::fs::rename(&workspace, &retired).unwrap();
-        std::fs::create_dir_all(&workspace).unwrap();
-        std::fs::write(workspace.join("replacement"), b"must survive").unwrap();
-        let replacement_identity = engine
-            .cleanup_roots
-            .as_ref()
-            .unwrap()
-            .agents
-            .directory_identity(&relative)
-            .unwrap()
-            .unwrap();
-
-        records[0].workspace_device = replacement_identity.0;
-        records[0].workspace_inode = replacement_identity.1;
-        let metadata_dir = durable_root
-            .path()
-            .join(".unc")
-            .join("runtime-signal-outbox-v6")
-            .join("01TEST00000000000000000000");
-        let tombstone_file = std::fs::read_dir(&metadata_dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("metadata.spawn-cleanup.v1."))
-            })
-            .unwrap();
-        std::fs::write(&tombstone_file, serde_json::to_vec(&records[0]).unwrap()).unwrap();
-        drop(store);
-
-        let reopened = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let reopened_store = Arc::new(
-            crate::ws_client::DurableSignalStore::open(
-                durable_root.path(),
-                "01TEST00000000000000000000",
-            )
-            .await
-            .unwrap(),
-        );
-        reopened
-            .install_durable_signal_store(reopened_store)
-            .await
-            .unwrap();
-        let recovered = reopened
-            .spawn_cleanup_tombstones
-            .read()
-            .await
-            .get(&key)
-            .cloned()
-            .unwrap();
-        assert_eq!(recovered.workspace_device, tombstone.workspace_device);
-        assert_eq!(recovered.workspace_inode, tombstone.workspace_inode);
-
-        let error = reopened
-            .handle_command(Command::StopAgent {
-                agent_id,
-                reason: Some("terminal cleanup".into()),
-                keep_worktree: false,
-                expected_execution_generation: Some(8),
-                expected_spawn_incarnation_id: Some(incarnation),
-            })
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("identity changed"), "{error}");
-        assert_eq!(
-            std::fs::read(workspace.join("replacement")).unwrap(),
-            b"must survive"
-        );
-    }
-
-    #[tokio::test]
-    async fn timed_out_spawn_releases_finished_retained_reservation() {
-        let repos = tempfile::tempdir().unwrap();
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let agent_id = AgentId::new("timeout-retain-release");
-        let (filesystem_ops, notify, workspace) =
-            install_finished_retained_spawn(&engine, &agent_id, false, None).await;
-        std::fs::create_dir_all(&workspace).unwrap();
-        let released = cleanup_change_barrier(engine.spawn_cleanup_changed.clone()).await;
-        filesystem_ops.store(0, Ordering::SeqCst);
-        notify.notify_waiters();
-        released.await.unwrap();
-        assert!(!engine.spawning.read().await.contains_key(&agent_id));
-        assert!(workspace.is_dir(), "retained workspace must not be deleted");
-        let mut signals = engine.subscribe_signals();
-        engine
-            .handle_command(Command::SpawnAgent {
-                task_id: "1".into(),
-                agent_id: agent_id.clone(),
-                adapter: "mock".into(),
-                spawn: Box::new(SpawnConfig::default()),
-                mcp: McpConfig::default(),
-                git: None,
-                linked_repos: vec![],
-                initial_prompt: None,
-                session_id: None,
-                session_resume_policy: crate::types::SessionResumePolicy::Required,
-                fork_from: None,
-                project_slug: "unc".to_string(),
-                files: Vec::new(),
-            })
-            .await
-            .expect("replacement spawn must claim the released identity");
-        wait_for_replacement_spawn(&agent_id, &mut signals).await;
-        let old_cleanup = engine
-            .handle_command(Command::StopAgent {
-                agent_id: agent_id.clone(),
-                reason: Some("stale terminal cleanup".into()),
-                keep_worktree: false,
-                expected_execution_generation: Some(7),
-                expected_spawn_incarnation_id: None,
-            })
-            .await;
-        assert!(
-            old_cleanup.is_err(),
-            "replacement workspace must postpone old cleanup"
-        );
-        assert!(workspace.is_dir());
-        assert!(engine.agents.read().await.contains_key(&agent_id));
+        assert!(private_root.is_dir());
+        let checkout = agent_root.join("scratch/linked");
+        assert!(checkout.join(".git").exists());
+        std::fs::write(agent_root.join("retained"), b"keep").unwrap();
+        // Wait for the failed execution's service teardown before retrying.
         engine
             .handle_command(Command::StopAgent {
-                agent_id: agent_id.clone(),
+                agent_id: agent.clone(),
                 reason: None,
-                keep_worktree: true,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-            })
-            .await
-            .unwrap();
-        engine
-            .handle_command(Command::StopAgent {
-                agent_id: agent_id.clone(),
-                reason: Some("old execution cleanup after replacement".into()),
-                keep_worktree: false,
-                expected_execution_generation: Some(7),
-                expected_spawn_incarnation_id: None,
-            })
-            .await
-            .unwrap();
-        assert!(!workspace.exists());
-    }
-
-    #[tokio::test]
-    async fn stop_all_agents_persists_inflight_spawn_cleanup_ownership() {
-        let repos = tempfile::tempdir().unwrap();
-        let durable_root = tempfile::tempdir().unwrap();
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let store = Arc::new(
-            crate::ws_client::DurableSignalStore::open(
-                durable_root.path(),
-                "01TEST00000000000000000000",
-            )
-            .await
-            .unwrap(),
-        );
-        engine.install_durable_signal_store(store).await.unwrap();
-        let agent_id = AgentId::new("shutdown-retained-spawn");
-        let incarnation = uuid::Uuid::new_v4();
-        let (_filesystem_ops, _notify, workspace) =
-            install_finished_retained_spawn(&engine, &agent_id, false, Some(incarnation)).await;
-        std::fs::create_dir_all(&workspace).unwrap();
-        test_session_witness(&engine, &agent_id, 7, incarnation, &workspace).await;
-        engine.stop_all_agents().await;
-        drop(engine);
-
-        let reopened = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let reopened_store = Arc::new(
-            crate::ws_client::DurableSignalStore::open(
-                durable_root.path(),
-                "01TEST00000000000000000000",
-            )
-            .await
-            .unwrap(),
-        );
-        reopened
-            .install_durable_signal_store(reopened_store)
-            .await
-            .unwrap();
-        let key = CleanupExecutionKey {
-            agent_id: agent_id.clone(),
-            execution_generation: Some(7),
-            spawn_incarnation_id: Some(incarnation),
-        };
-        assert!(reopened
-            .spawn_cleanup_tombstones
-            .read()
-            .await
-            .contains_key(&key));
-        reopened
-            .handle_command(Command::StopAgent {
-                agent_id,
-                reason: Some("terminal cleanup after restart".into()),
-                keep_worktree: false,
-                expected_execution_generation: Some(7),
+                expected_execution_generation: Some(1),
                 expected_spawn_incarnation_id: Some(incarnation),
             })
             .await
             .unwrap();
-        assert!(!workspace.exists());
+        let Command::SpawnAgent { spawn, .. } = &mut command else {
+            unreachable!()
+        };
+        spawn.execution_generation = Some(2);
+        spawn.spawn_incarnation_id = Some(uuid::Uuid::new_v4());
+        engine.handle_command(command).await.unwrap();
+        wait_for_replacement_spawn(&agent, &mut signals).await;
+        assert!(checkout.join(".git").exists());
+        assert_eq!(std::fs::read(agent_root.join("retained")).unwrap(), b"keep");
+        let result = engine
+            .handle_command(Command::RemoveAgent { agent_id: agent })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["done"], true, "{result}");
+        assert!(!agent_root.exists());
+        assert!(!private_root.exists());
     }
 
     #[tokio::test]
-    async fn stop_all_agents_reports_cancelled_spawn_durably_and_keeps_its_tombstone() {
+    async fn stop_all_agents_reports_cancelled_spawn_durably_and_keeps_workspace() {
         let repos = tempfile::tempdir().unwrap();
         let durable_root = tempfile::tempdir().unwrap();
         let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
@@ -26291,7 +22658,6 @@ esac
                 checkout: Default::default(),
                 review: false,
                 cancel: Arc::new(AtomicBool::new(false)),
-                keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
                 worktree_relative: Some(relative),
                 bare_relative: None,
                 finished: Arc::new(AtomicBool::new(false)),
@@ -26356,171 +22722,7 @@ esac
             .install_durable_signal_store(reopened_store)
             .await
             .unwrap();
-        assert!(reopened.spawn_cleanup_tombstones.read().await.contains_key(
-            &CleanupExecutionKey {
-                agent_id,
-                execution_generation: Some(7),
-                spawn_incarnation_id: Some(incarnation),
-            }
-        ));
-        assert!(
-            workspace.exists(),
-            "the partial workspace waits for its tombstone"
-        );
-    }
-
-    #[tokio::test]
-    async fn path_invalid_cleanup_payload_cannot_authorize_outside_deletion() {
-        let repos = tempfile::tempdir().unwrap();
-        let durable_root = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let marker = outside.path().join("must-survive");
-        std::fs::write(&marker, b"safe").unwrap();
-        let safe_workspace = repos
-            .path()
-            .join("agents")
-            .join("corrupt-path-agent")
-            .join("scratch");
-        std::fs::create_dir_all(&safe_workspace).unwrap();
-        use std::os::unix::fs::MetadataExt;
-        let root_metadata = std::fs::metadata(repos.path().join("agents")).unwrap();
-        let workspace_metadata = std::fs::metadata(&safe_workspace).unwrap();
-        let store = crate::ws_client::DurableSignalStore::open(
-            durable_root.path(),
-            "01TEST00000000000000000000",
-        )
-        .await
-        .unwrap();
-        store
-            .replace_spawn_cleanups(vec![crate::ws_client::SpawnCleanupRecord {
-                version: 2,
-                agent_id: "corrupt-path-agent".into(),
-                execution_generation: Some(3),
-                spawn_incarnation_id: None,
-                worktree_relative: "corrupt-path-agent/scratch".into(),
-                bare_relative: None,
-                recovered_from_corrupt_payload: false,
-                root_device: root_metadata.dev(),
-                root_inode: root_metadata.ino(),
-                workspace_device: workspace_metadata.dev(),
-                workspace_inode: workspace_metadata.ino(),
-            }])
-            .await
-            .unwrap();
-        drop(store);
-        let metadata_dir = durable_root
-            .path()
-            .join(".unc/runtime-signal-outbox-v6/01TEST00000000000000000000");
-        let metadata = std::fs::read_dir(&metadata_dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| {
-                path.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("metadata.spawn-cleanup.v1.")
-            })
-            .unwrap();
-        std::fs::write(&metadata, format!(r#"{{"version":1,"agentId":"corrupt-path-agent","executionGeneration":3,"spawnIncarnationId":null,"worktreeRelative":"{}","bareRelative":null,"recoveredFromCorruptPayload":false}}"#, outside.path().display())).unwrap();
-
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let reopened = Arc::new(
-            crate::ws_client::DurableSignalStore::open(
-                durable_root.path(),
-                "01TEST00000000000000000000",
-            )
-            .await
-            .unwrap(),
-        );
-        engine.install_durable_signal_store(reopened).await.unwrap();
-        let mut signals = engine.subscribe_signals();
-        let error = engine
-            .handle_command(Command::StopAgent {
-                agent_id: AgentId::new("corrupt-path-agent"),
-                reason: Some("terminal safe recovery".into()),
-                keep_worktree: false,
-                expected_execution_generation: Some(3),
-                expected_spawn_incarnation_id: None,
-            })
-            .await
-            .expect_err("corrupt cleanup does not prove a session cwd");
-        assert!(
-            error.to_string().contains("session cwd cannot be proven"),
-            "{error}"
-        );
-        assert_eq!(
-            std::fs::metadata(&safe_workspace).unwrap().ino(),
-            workspace_metadata.ino()
-        );
-        assert_eq!(std::fs::read(&marker).unwrap(), b"safe");
-        assert!(matches!(
-            signals.try_recv(),
-            Err(broadcast::error::TryRecvError::Empty)
-        ));
-    }
-
-    #[tokio::test]
-    async fn restarted_cleanup_refuses_replacement_root_inode() {
-        let parent = tempfile::tempdir().unwrap();
-        let repos_path = parent.path().join("repos");
-        std::fs::create_dir_all(&repos_path).unwrap();
-        let durable_root = tempfile::tempdir().unwrap();
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos_path.clone()));
-        let store = Arc::new(
-            crate::ws_client::DurableSignalStore::open(
-                durable_root.path(),
-                "01TEST00000000000000000000",
-            )
-            .await
-            .unwrap(),
-        );
-        engine.install_durable_signal_store(store).await.unwrap();
-        let agent_id = AgentId::new("root-replacement-agent");
-        let (filesystem_ops, notify, old_workspace) =
-            install_finished_retained_spawn(&engine, &agent_id, false, None).await;
-        std::fs::create_dir_all(&old_workspace).unwrap();
-        let released = cleanup_change_barrier(engine.spawn_cleanup_changed.clone()).await;
-        filesystem_ops.store(0, Ordering::SeqCst);
-        notify.notify_waiters();
-        released.await.unwrap();
-        drop(engine);
-
-        let old_root = parent.path().join("repos-old");
-        std::fs::rename(&repos_path, &old_root).unwrap();
-        let replacement_workspace = repos_path.join("agents/root-replacement-agent/scratch");
-        std::fs::create_dir_all(&replacement_workspace).unwrap();
-        let marker = replacement_workspace.join("replacement-marker");
-        std::fs::write(&marker, b"new root").unwrap();
-        let reopened = RuntimeEngine::new().with_repos_dir(Some(repos_path));
-        let reopened_store = Arc::new(
-            crate::ws_client::DurableSignalStore::open(
-                durable_root.path(),
-                "01TEST00000000000000000000",
-            )
-            .await
-            .unwrap(),
-        );
-        reopened
-            .install_durable_signal_store(reopened_store)
-            .await
-            .unwrap();
-        let result = reopened
-            .handle_command(Command::StopAgent {
-                agent_id,
-                reason: Some("old root cleanup".into()),
-                keep_worktree: false,
-                expected_execution_generation: Some(7),
-                expected_spawn_incarnation_id: None,
-            })
-            .await;
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("root identity changed"));
-        assert!(marker.is_file());
-        assert!(old_root
-            .join("agents/root-replacement-agent/scratch")
-            .is_dir());
+        assert!(workspace.exists());
     }
 
     #[tokio::test]
@@ -26550,99 +22752,6 @@ esac
             .unwrap();
         assert!(!staging.exists());
         assert!(store.pending_export_cleanups().await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn keep_worktree_stop_releases_finished_reservation_after_operation() {
-        let repos = tempfile::tempdir().unwrap();
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let agent_id = AgentId::new("stop-retain-release");
-        let (filesystem_ops, notify, workspace) =
-            install_finished_retained_spawn(&engine, &agent_id, false, None).await;
-        let (completion, finished, cancel) = {
-            let spawning = engine.spawning.read().await;
-            let reservation = &spawning[&agent_id];
-            (
-                reservation.completion.clone(),
-                reservation.finished.clone(),
-                reservation.cancel.clone(),
-            )
-        };
-        finished.store(false, Ordering::SeqCst);
-        std::fs::create_dir_all(&workspace).unwrap();
-        let stop = tokio::spawn({
-            let engine = engine.clone();
-            let agent_id = agent_id.clone();
-            async move {
-                engine
-                    .handle_command(Command::StopAgent {
-                        agent_id,
-                        reason: None,
-                        keep_worktree: true,
-                        expected_execution_generation: Some(7),
-                        expected_spawn_incarnation_id: None,
-                    })
-                    .await
-            }
-        });
-        while !cancel.load(Ordering::SeqCst) {
-            tokio::task::yield_now().await;
-        }
-        assert!(!stop.is_finished());
-        assert!(engine.spawning.read().await.contains_key(&agent_id));
-        filesystem_ops.store(0, Ordering::SeqCst);
-        notify.notify_waiters();
-        engine
-            .finish_terminal_signal(
-                TerminalOwner::Spawning,
-                agent_id.clone(),
-                Some(7),
-                None,
-                Signal::AgentExited {
-                    agent_id: agent_id.clone(),
-                    execution_generation: Some(7),
-                    spawn_incarnation_id: None,
-                    exit_code: None,
-                    signal: None,
-                    exit_reason: ExitReason::Stopped,
-                },
-                true,
-                completion,
-            )
-            .await;
-        stop.await.unwrap().unwrap();
-        assert!(!engine.spawning.read().await.contains_key(&agent_id));
-        assert!(workspace.is_dir(), "retained workspace must not be deleted");
-        let mut signals = engine.subscribe_signals();
-        engine
-            .handle_command(Command::SpawnAgent {
-                task_id: "1".into(),
-                agent_id: agent_id.clone(),
-                adapter: "mock".into(),
-                spawn: Box::new(SpawnConfig::default()),
-                mcp: McpConfig::default(),
-                git: None,
-                linked_repos: vec![],
-                initial_prompt: None,
-                session_id: None,
-                session_resume_policy: crate::types::SessionResumePolicy::Required,
-                fork_from: None,
-                project_slug: "unc".to_string(),
-                files: Vec::new(),
-            })
-            .await
-            .expect("replacement spawn must claim the released identity");
-        wait_for_replacement_spawn(&agent_id, &mut signals).await;
-        engine
-            .handle_command(Command::StopAgent {
-                agent_id: agent_id.clone(),
-                reason: None,
-                keep_worktree: true,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-            })
-            .await
-            .unwrap();
     }
 
     #[tokio::test]
@@ -26831,7 +22940,6 @@ esac
                 repo_root: None,
                 worktree_path: None,
                 worktree_relative: None,
-                cleanup_required: Arc::new(AtomicBool::new(false)),
                 playwright_cache_dir: None,
                 artifacts_dir: None,
                 agent_root: None,
@@ -28020,74 +24128,7 @@ esac
     }
 
     #[tokio::test]
-    async fn stop_agent_rejects_worktree_path_outside_worktrees_root() {
-        let repos = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(repos.path().join("worktrees")).unwrap();
-
-        let outside = tempfile::tempdir().unwrap();
-        let victim = outside.path().join("precious");
-        std::fs::create_dir_all(&victim).unwrap();
-        std::fs::write(victim.join("data.txt"), b"do not delete").unwrap();
-
-        let agent_id = AgentId("agent-outside".to_string());
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let (mut handle, retry_worktree) =
-            install_disconnected_git_stop_fixture(&engine, &agent_id, None, None);
-        let retry_relative = handle.worktree_relative.take();
-        handle.worktree_path = Some(victim.clone());
-        engine.agents.write().await.insert(agent_id.clone(), handle);
-
-        let err = engine
-            .handle_command(Command::StopAgent {
-                agent_id: agent_id.clone(),
-                reason: None,
-                keep_worktree: false,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-            })
-            .await
-            .expect_err("worktree path outside the worktrees root must be rejected");
-
-        assert!(
-            err.to_string().contains("descriptor-relative"),
-            "rejection should explain the containment failure, got: {err}"
-        );
-        assert!(
-            victim.join("data.txt").exists(),
-            "nothing outside the worktrees root may be touched"
-        );
-        assert!(
-            engine.agents.read().await.contains_key(&agent_id),
-            "failed cleanup must retain the exact live owner for retry"
-        );
-
-        // Repair the cleanup target and repeat the exact command identity.
-        // The supervisor has already consumed Stop, so this specifically
-        // proves the retained ownership record makes filesystem recovery
-        // independent of process liveness.
-        assert!(retry_worktree.join(".git").is_file());
-        {
-            let mut agents = engine.agents.write().await;
-            let handle = agents.get_mut(&agent_id).unwrap();
-            handle.worktree_path = Some(retry_worktree.clone());
-            handle.worktree_relative = retry_relative;
-        }
-        engine
-            .handle_command(Command::StopAgent {
-                agent_id: agent_id.clone(),
-                reason: None,
-                keep_worktree: true,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-            })
-            .await
-            .expect("keepWorktree downgrade cannot waive an armed cleanup");
-        assert!(!retry_worktree.exists());
-        assert!(!engine.agents.read().await.contains_key(&agent_id));
-    }
-
-    #[tokio::test]
-    async fn stop_agent_captures_final_snapshot_before_reclaiming_disconnected_owner() {
+    async fn stop_agent_captures_final_snapshot_for_disconnected_owner() {
         let disk = tempfile::tempdir().unwrap();
         let repos = disk.path().join("repos");
         let engine = RuntimeEngine::new().with_repos_dir(Some(repos));
@@ -28152,13 +24193,15 @@ esac
             .handle_command(Command::StopAgent {
                 agent_id,
                 reason: None,
-                keep_worktree: false,
                 expected_execution_generation: Some(7),
                 expected_spawn_incarnation_id: Some(incarnation),
             })
             .await
             .unwrap();
-        assert!(!wt.exists());
+        assert_eq!(
+            std::fs::read_to_string(wt.join("a")).unwrap(),
+            "final on stop\n"
+        );
         let archives: Vec<_> = std::fs::read_dir(disk.path().join(".unc/snapshots/queue"))
             .unwrap()
             .map(|e| e.unwrap().path())
@@ -28176,22 +24219,12 @@ esac
             std::io::Read::read_to_string(&mut zip.by_name(name).unwrap(), &mut body).unwrap();
             assert_eq!(body, "final on stop\n");
         }
-        // Without a separate removal, the build loop's next
-        // reconcile retires the context of the deleted worktree.
-        engine.signal_tx.snapshots.reconcile();
-        for dir in ["contexts", "seq"] {
-            let left: Vec<_> = std::fs::read_dir(disk.path().join(".unc/snapshots").join(dir))
-                .unwrap()
-                .map(|e| e.unwrap().file_name())
-                .collect();
-            assert!(left.is_empty(), "{dir}: {left:?}");
-        }
     }
 
     /// The guard must not false-positive on a legitimate worktree: a live
-    /// agent stopping normally still gets its worktree reclaimed.
+    /// agent stopping normally retains its worktree.
     #[tokio::test]
-    async fn stop_agent_reclaims_worktree_within_root() {
+    async fn stop_agent_retains_worktree_within_root() {
         let repos = tempfile::tempdir().unwrap();
         let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
         let agent_id = AgentId::new("agent-inside");
@@ -28203,59 +24236,13 @@ esac
             .handle_command(Command::StopAgent {
                 agent_id: agent_id.clone(),
                 reason: None,
-                keep_worktree: false,
                 expected_execution_generation: None,
                 expected_spawn_incarnation_id: None,
             })
             .await;
 
-        assert!(
-            result.is_ok(),
-            "in-bounds worktree cleanup should ack ok: {result:?}"
-        );
-        assert!(!wt.exists(), "worktree must be reclaimed on stop");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn stop_cleanup_uses_relative_owner_key_after_root_rename() {
-        let parent = tempfile::tempdir().unwrap();
-        let admitted = parent.path().join("repos");
-        std::fs::create_dir_all(&admitted).unwrap();
-        let engine = RuntimeEngine::new().with_repos_dir(Some(admitted.clone()));
-        let moved = parent.path().join("repos-moved");
-        std::fs::rename(&admitted, &moved).unwrap();
-        std::fs::create_dir_all(&admitted).unwrap();
-
-        let agent_id = AgentId::new("renamed-root-agent");
-        let owned = moved
-            .join("agents")
-            .join(agent_id.0.as_str())
-            .join("scratch");
-        let decoy = admitted
-            .join("agents")
-            .join(agent_id.0.as_str())
-            .join("scratch");
-        std::fs::create_dir_all(&owned).unwrap();
-        std::fs::create_dir_all(&decoy).unwrap();
-        std::fs::write(decoy.join("keep"), b"decoy").unwrap();
-        engine.agents.write().await.insert(
-            agent_id.clone(),
-            fake_supervisor_handle(&agent_id, None, Some(owned.clone())),
-        );
-
-        engine
-            .handle_command(Command::StopAgent {
-                agent_id,
-                reason: None,
-                keep_worktree: false,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-            })
-            .await
-            .unwrap();
-        assert!(!owned.exists());
-        assert!(decoy.join("keep").exists());
+        assert!(result.is_ok(), "stop should ack ok: {result:?}");
+        assert!(wt.join("src").is_dir());
     }
 
     #[tokio::test]
@@ -28318,7 +24305,7 @@ esac
             })
             .await
             .expect_err("must reject without --repos-dir");
-        assert!(err.to_string().contains("--repos-dir required"));
+        assert!(err.to_string().contains("requires admitted repos root"));
     }
 }
 
@@ -28628,7 +24615,6 @@ mod cleanup_root_tests {
                 .handle_command(Command::StopAgent {
                     agent_id: agent_id.clone(),
                     reason: None,
-                    keep_worktree: true,
                     expected_execution_generation: Some(1),
                     expected_spawn_incarnation_id: Some(incarnation),
                 })
@@ -30564,11 +26550,10 @@ mod mcp_prewarm_tests {
         engine.prewarm_mock = opt_in;
         let (app, origin, task) = AppStub::start().await;
         let id = AgentId::new("prewarm-engine");
-        let (root, created) = engine.pin_agent_root_for_spawn(&id).unwrap();
+        let root = engine.pin_agent_root_for_spawn(&id).unwrap();
         let mut config = crate::mcp_proxy::catalog::tests::config(&origin);
         config.agent_id = id.clone();
         config.agent_root = Some(root);
-        config.created_agent_root = created;
         let proxy = McpProxy::start(config).await.unwrap();
         let url = format!("http://127.0.0.1:{}/mcp", proxy.port);
         engine.register_mcp_proxy(id.clone(), proxy).await;
@@ -30699,7 +26684,6 @@ mod mcp_prewarm_tests {
             .handle_command(Command::StopAgent {
                 agent_id: AgentId::new("prewarm-engine"),
                 reason: None,
-                keep_worktree: true,
                 expected_execution_generation: Some(7),
                 expected_spawn_incarnation_id: Some(uuid::Uuid::nil()),
             })

@@ -733,7 +733,6 @@ pub(crate) mod tests {
             agent_id: crate::types::AgentId::new("catalog-agent"),
             agent_root: None,
             materialization: None,
-            created_agent_root: false,
             repository_flush: None,
         }
     }
