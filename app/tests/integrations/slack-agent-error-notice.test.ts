@@ -87,7 +87,7 @@ vi.mock("@/server/runtime/connection", async () => {
 
 import { authorityForRuntime, resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
 import { invalidateAgentExecutionTargets } from "@/server/engine/agent-execution-repo";
-import * as events from "@/server/engine/events";
+import * as uiHub from "@/server/ui/hub";
 import {
   SYSTEM_INPUT_LOOP_THRESHOLD,
   tryIncrementAndMaybeError,
@@ -941,16 +941,7 @@ describe("agent-error Slack notice — the writers that bypass the kernel", () =
     }
   });
 
-  /**
-   * The notice has to commit WITH the row it describes.
-   *
-   * Everything after that commit can throw — this test throws from
-   * `publishInsertedTaskEvent`, which sits between the transition and the arm —
-   * and the retry that follows is no help at all: the row is already `errored`,
-   * the command replays, `transition.replayed` is true, and the arming branch
-   * is skipped. Arming after the commit therefore loses the sentence for good,
-   * and it loses it silently, which is the failure nobody files a bug about.
-   */
+  /** The attention notice commits with the invalidation, independently of UI fanout. */
   it("keeps the sentence when the publish after the transition throws", async () => {
     const f = await fixture();
     try {
@@ -970,12 +961,14 @@ describe("agent-error Slack notice — the writers that bypass the kernel", () =
         })
         .where(eq(agents.id, f.s.coordinator.id));
 
-      vi.spyOn(events, "publishInsertedTaskEvent").mockRejectedValueOnce(new Error("publish died"));
+      const publish = vi
+        .spyOn(uiHub, "publishUiTaskEvent")
+        .mockRejectedValueOnce(new Error("publish died"));
       await expect(
         invalidateAgentExecutionTargets(f.db, { executionProjectId: f.s.projectId }),
-      ).rejects.toThrow("publish died");
+      ).resolves.toBeUndefined();
+      expect(publish).toHaveBeenCalled();
 
-      // The row really did flip, so the retry below will replay.
       const [agent] = await f.db
         .select({ errorType: agents.errorType })
         .from(agents)
