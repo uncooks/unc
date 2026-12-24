@@ -1,3 +1,4 @@
+import { removalPending } from "./agent-data-removal";
 import { isSpawnFailureFence } from "@/lib/agent-error-kind";
 import { withUnsentDispatchContention } from "@/server/task-state/effects/lock-contention";
 import {
@@ -543,6 +544,14 @@ async function waitForDreamWake(
  */
 export const DREAM_WAKE_LEASE_SECONDS = 120;
 
+async function sourceWakeBlockedByRemoval(tx: Tx, source: typeof agents.$inferSelect) {
+  return (
+    source.runtimeId !== null &&
+    (source.pid === null || isReversibleIdleRest(source)) &&
+    (await removalPending(tx, source.runtimeId, source.id)) !== undefined
+  );
+}
+
 export async function recoverDreamWake(
   db: AppDb,
   effect: TaskEffectRow,
@@ -559,6 +568,30 @@ export async function recoverDreamWake(
     .from(agents)
     .where(and(eq(agents.id, demand.agentId), eq(agents.taskId, effect.taskId)))
     .limit(1);
+  if (
+    demand.mode === "fork_source" &&
+    agent &&
+    (agent.pid === null || isReversibleIdleRest(agent))
+  ) {
+    const blocked = await db.transaction(async (tx) => {
+      await tx
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(eq(tasks.id, effect.taskId))
+        .for(TASK_ROW_LOCK);
+      const [source] = await tx
+        .select()
+        .from(agents)
+        .where(and(eq(agents.id, agent.id), eq(agents.taskId, effect.taskId)))
+        .for("update");
+      return source && (await sourceWakeBlockedByRemoval(tx, source));
+    });
+    if (blocked) {
+      const error = FORK_FAILURE_REASONS.sourceRemovalPending;
+      await failRestedForkBatch(db, effect, demand, error);
+      return { outcome: "compensated", error };
+    }
+  }
   if (!agent || !(await witnessValid(db, agent, demand, { settleSpawnFailure: true }))) {
     if (demand.mode === "fork_source")
       await failRestedForkBatch(db, effect, demand, FORK_FAILURE_REASONS.sourceSuperseded);
@@ -751,6 +784,12 @@ export async function recoverDreamWake(
           return null;
         if (demand.mode === "dormancy" && (await taskHasRetryMarker(tx, effect.taskId)))
           return null;
+        if (
+          demand.mode === "fork_source" &&
+          locked &&
+          (await sourceWakeBlockedByRemoval(tx, locked))
+        )
+          return "source_removal" as const;
         const handoff =
           locked && isReversibleIdleRest(locked)
             ? await handOffReversibleStopForStart(tx, locked.id)
@@ -900,6 +939,11 @@ export async function recoverDreamWake(
         return child?.id ?? null;
       }),
     );
+    if (armed === "source_removal") {
+      const error = FORK_FAILURE_REASONS.sourceRemovalPending;
+      await failRestedForkBatch(db, effect, demand, error);
+      return { outcome: "compensated", error };
+    }
     if (armed) break;
   }
   if (armed) {

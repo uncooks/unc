@@ -1,3 +1,13 @@
+import { resolveTaskState } from "@/server/task-state/resolve";
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import { removalPending, requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
+import { reopenCompletedTaskForAgent } from "@/server/engine/review";
+import {
+  sessionExportCheckout,
+  sessionExportDispatchPolicy,
+} from "@/server/engine/session-export-dispatch";
+import { authorityForRuntime } from "@/server/runtime/connection";
+import type { AppDb } from "@/server/db/client";
 import {
   armOriginKeyEffects,
   preallocateEffectIntents,
@@ -14,6 +24,7 @@ import { setTestDb } from "@/server/db/client";
 import { flushBackgroundWork } from "@/server/engine/background";
 import {
   agents,
+  agentDataRemovals,
   pendingAgentInputs,
   projects,
   runtimes,
@@ -531,6 +542,7 @@ describePostgres("pending input conditional claims", () => {
       runtime: LiveRuntimeSession;
       agentIds: [number, number];
       taskId: string;
+      userId: string;
       insertRow: (agentId: number, payload: string, createdAt?: Date) => Promise<string>;
     }) => Promise<void>,
     setup: "running" | "review" | "dormant" = "running",
@@ -589,6 +601,7 @@ describePostgres("pending input conditional claims", () => {
         runtime,
         agentIds,
         taskId: scaffold.taskId,
+        userId: scaffold.userId,
         insertRow,
       });
       // Requests made inside a pass and framed ACKs run detached; let them
@@ -606,6 +619,296 @@ describePostgres("pending input conditional claims", () => {
 
   const sentTexts = (runtime: LiveRuntimeSession) =>
     runtime.commands.flatMap((command) => (command.type === "SendInput" ? [command.text] : []));
+
+  function requestRemoval(
+    db: AppDb,
+    taskId: string,
+    agentId: number,
+    runtimeId: string,
+    scope: "checkout" | "agent" = "checkout",
+  ) {
+    return db.transaction(async (tx) => {
+      await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, taskId)).for(TASK_ROW_LOCK);
+      await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)).for("update");
+      await requestAgentDataRemoval(tx, [{ agentId, runtimeId, scope }]);
+    });
+  }
+
+  it.each(["message first", "removal first"] as const)(
+    "arbitrates a new message against removal: %s",
+    async (order) => {
+      await withLiveAgents(
+        order,
+        undefined,
+        async ({ db, runtime, runtimeId, agentIds, taskId, insertRow }) => {
+          const [agentId] = agentIds;
+          const rowId = await insertRow(agentId, order);
+          const sender = await caseSession("message sender");
+          const writer = await caseSession("removal writer");
+          const sendReached = barrier();
+          const releaseSend = barrier();
+          const send = dispatchPendingInputsForAgent(sender.db, agentId, {
+            ...(order === "message first"
+              ? {
+                  dispatchFence: async (dispatch: () => void) => {
+                    sendReached.release();
+                    await releaseSend.wait;
+                    dispatch();
+                  },
+                }
+              : {
+                  onClaimCommitted: async () => {
+                    sendReached.release();
+                    await releaseSend.wait;
+                  },
+                }),
+          });
+          const sendSettled = Promise.allSettled([send]);
+          let removalSettled: Promise<PromiseSettledResult<void>[]> | undefined;
+          const writerGate = gateBeforeCommit(writer);
+          try {
+            await Promise.race([
+              sendReached.wait,
+              send.then(() => {
+                throw new Error("message finished before its fence");
+              }),
+            ]);
+            const removal = requestRemoval(
+              order === "message first" ? writer.db : writerGate.db,
+              taskId,
+              agentId,
+              runtimeId,
+            );
+            removalSettled = Promise.allSettled([removal]);
+            if (order === "message first") {
+              await env.waitUntilBlocked(writer, { operation: removal });
+              expect(await removalPending(db, runtimeId, agentId)).toBeUndefined();
+            } else {
+              await writerGate.entered;
+              releaseSend.release();
+              await env.waitUntilBlocked(sender, { operation: send });
+            }
+          } finally {
+            releaseSend.release();
+            writerGate.release();
+            await Promise.all([sendSettled, removalSettled]);
+          }
+          expect((await removalSettled)[0]).toMatchObject({ status: "fulfilled" });
+          await socketCheckpoint(runtime.ws);
+          expect(await send).toBe(order === "message first" ? "sent" : "queue");
+          expect(sentTexts(runtime)).toEqual(order === "message first" ? [order] : []);
+          if (order === "removal first")
+            expect(
+              (
+                await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.id, rowId))
+              )[0],
+            ).toMatchObject({ dispatchClaimedAt: null, deliveryAttemptId: null, payload: order });
+        },
+      );
+    },
+  );
+
+  it.each(["export first", "removal first"] as const)(
+    "arbitrates a session export against removal: %s",
+    async (order) => {
+      await withLiveAgents(order, undefined, async ({ db, runtimeId, agentIds, taskId }) => {
+        const [agentId] = agentIds;
+        const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId));
+        if (!task) throw new Error("export task missing");
+        const [agent] = await db
+          .update(agents)
+          .set({
+            executionProjectId: task.projectId,
+            executionRepo: { kind: "scratch", projectId: task.projectId, readOnly: false },
+          })
+          .where(eq(agents.id, agentId))
+          .returning();
+        const authority = authorityForRuntime(runtimeId);
+        if (!agent || !authority) throw new Error("export owner missing");
+        const checkout = sessionExportCheckout(agent);
+        if (!checkout) throw new Error("export repository missing");
+        const sender = await caseSession("export sender");
+        const writer = await caseSession("export removal writer");
+        const gate = gateBeforeCommit(order === "export first" ? sender : writer);
+        const dispatched = vi.fn();
+        const send = () =>
+          Promise.resolve(
+            sessionExportDispatchPolicy.fence(
+              { db: order === "export first" ? gate.db : sender.db, authority },
+              {
+                ...checkout,
+                agentId,
+                taskId,
+                projectId: task.projectId,
+                runtimeId,
+                sessionId: agent.sessionId,
+                adapter: agent.agentConfig.type,
+                executionGeneration: agent.executionGeneration,
+                spawnIncarnationId: agent.turnIncarnationId,
+                worktreePath: agent.worktreePath,
+              },
+            )(dispatched),
+          );
+        const first =
+          order === "export first" ? send() : requestRemoval(gate.db, taskId, agentId, runtimeId);
+        const firstSettled = Promise.allSettled([first]);
+        let secondSettled: Promise<PromiseSettledResult<void>[]> | undefined;
+        try {
+          await Promise.race([
+            gate.entered,
+            first.then(() => {
+              throw new Error("first operation skipped its commit gate");
+            }),
+          ]);
+          const second =
+            order === "export first"
+              ? requestRemoval(writer.db, taskId, agentId, runtimeId)
+              : send();
+          secondSettled = Promise.allSettled([second]);
+          await env.waitUntilBlocked(order === "export first" ? writer : sender, {
+            operation: second,
+          });
+          expect(await removalPending(db, runtimeId, agentId)).toBeUndefined();
+          expect(dispatched).toHaveBeenCalledTimes(order === "export first" ? 1 : 0);
+        } finally {
+          gate.release();
+          await Promise.all([firstSettled, secondSettled]);
+        }
+        expect((await firstSettled)[0]).toMatchObject({ status: "fulfilled" });
+        expect((await secondSettled)[0]).toMatchObject(
+          order === "export first"
+            ? { status: "fulfilled" }
+            : {
+                status: "rejected",
+                reason: { name: "AgentDataRemovalPendingError" },
+              },
+        );
+        expect(dispatched).toHaveBeenCalledTimes(order === "export first" ? 1 : 0);
+      });
+    },
+  );
+
+  it.each(["checkout", "expired checkout", "agent"] as const)(
+    "delivers the closing review dream only inside a checkout removal hold: %s",
+    async (mode) => {
+      await withLiveAgents(
+        mode,
+        undefined,
+        async ({ db, runtime, runtimeId, agentIds, taskId, userId }) => {
+          const [agentId] = agentIds;
+          const state = await resolveTaskState(db, taskId);
+          if (!state) throw new Error("task state missing");
+          await claimTaskCloseTransition(db, taskId, {
+            status: "completed",
+            cause: "user",
+            commandId: ulid(),
+            ingress: "browser",
+            expectedRevision: state.revision,
+            eagerDevNotification: false,
+          });
+          await requestRemoval(
+            db,
+            taskId,
+            agentId,
+            runtimeId,
+            mode === "agent" ? "agent" : "checkout",
+          );
+          if (mode === "expired checkout")
+            await db
+              .update(agentDataRemovals)
+              .set({ createdAt: new Date(0) })
+              .where(
+                and(
+                  eq(agentDataRemovals.runtimeId, runtimeId),
+                  eq(agentDataRemovals.agentId, agentId),
+                ),
+              );
+          await db
+            .update(agents)
+            .set({ dreamingRequestedAt: new Date() })
+            .where(eq(agents.id, agentId));
+          const dream = "closing review dream";
+          await db.insert(pendingAgentInputs).values({
+            id: ulid(),
+            taskId,
+            targetAgentId: agentId,
+            kind: "memory_review",
+            payload: dream,
+          });
+          await dispatchPendingInputsForAgent(db, agentId);
+          await socketCheckpoint(runtime.ws);
+          expect(sentTexts(runtime)).toEqual(mode === "checkout" ? [dream] : []);
+          if (mode === "checkout") {
+            const [coordinator] = await db.select().from(agents).where(eq(agents.id, agentId));
+            if (!coordinator) throw new Error("coordinator missing");
+            await expect(
+              reopenCompletedTaskForAgent(db, taskId, coordinator, { userId, source: "user" }),
+            ).resolves.toMatchObject({ outcome: "blocked_pending_disposition", reopened: false });
+            expect(await resolveTaskState(db, taskId)).toMatchObject({
+              phase: "closed",
+              cycle: state.cycle,
+            });
+          }
+        },
+      );
+    },
+  );
+
+  it("defers durable input if a removal lands after its dispatch marker", async () => {
+    await withLiveAgents(
+      "marked input removal",
+      undefined,
+      async ({ db, runtime, runtimeId, agentIds, taskId }) => {
+        const [agentId] = agentIds;
+        const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+        const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, taskId));
+        if (!agent?.turnIncarnationId || !state) throw new Error("input owner missing");
+        const [effect] = await db.transaction((tx) =>
+          armOriginKeyEffects(
+            tx,
+            {
+              taskId,
+              originCycle: state.cycle,
+              originKey: stableTaskEffectOriginKey("removal_input_test", ulid()),
+            },
+            preallocateEffectIntents([
+              {
+                kind: "runtime_input",
+                target: String(agentId),
+                runtimeOwner: {
+                  agentId: String(agentId),
+                  runtimeId,
+                  executionGeneration: agent.executionGeneration,
+                  spawnIncarnationId: agent.turnIncarnationId ?? undefined,
+                },
+                payload: { input: "durable input waits for removal" },
+              },
+            ]),
+          ),
+        );
+        if (!effect) throw new Error("input effect missing");
+        const writer = await caseSession("durable input removal writer");
+        const sender = await caseSession("durable input sender");
+        const result = await runEffectSweep(sender.db, {
+          effectIds: [effect.id],
+          localSessions: localReadySessions(),
+          afterRuntimeDispatchMarked: async () => {
+            expect(
+              (await db.select().from(taskEffects).where(eq(taskEffects.id, effect.id)))[0]
+                ?.dispatchedAt,
+            ).not.toBeNull();
+            await requestRemoval(writer.db, taskId, agentId, runtimeId);
+          },
+        });
+        expect(result).toMatchObject({ claimed: 1, failed: 0, completed: 0 });
+        await socketCheckpoint(runtime.ws);
+        expect(sentTexts(runtime)).toEqual([]);
+        expect(
+          (await db.select().from(taskEffects).where(eq(taskEffects.id, effect.id)))[0],
+        ).toMatchObject({ state: "pending", dispatchedAt: null, retryAttempts: 0 });
+      },
+    );
+  });
 
   /** Count concurrently running passes per agent through the lane hooks. */
   function trackPasses() {
