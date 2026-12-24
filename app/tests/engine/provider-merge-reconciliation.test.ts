@@ -1,3 +1,4 @@
+import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
 import type { Tx } from "@/server/task-state/tx";
 import { handleRepositoryLineageProbe } from "@/server/engine/results/repository-lineage-probe";
 import { insertChildAdmission } from "@/server/engine/child-admissions";
@@ -101,6 +102,7 @@ import {
   taskEffects,
   taskResults,
   taskStates,
+  projectGitRemotes,
   tasks,
   userNotifications,
   validationFindings,
@@ -10063,6 +10065,114 @@ describe("a provider merge settles the open Result of the cycle it closes", () =
       await destroyTestDatabase(pglite);
     }
   });
+
+  it.each([
+    { condition: "matching pin", reason: null },
+    { condition: "mismatched checkout URL", reason: "checkout URL does not match" },
+    { condition: "missing pin", reason: "no recorded repository" },
+    { condition: "retired pin", reason: "recorded repository is not attached" },
+    { condition: "conflicted pin", reason: "recorded repository identity cannot be verified" },
+    { condition: "invalidated", reason: "checkout is unavailable or invalidated" },
+  ])(
+    "repairs only a verified repository after merge: $condition",
+    async ({ condition, reason }) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const { f, effect, mergePullRequest } = await seedRecordedPostmergeRepair(db);
+        const executionRepo = {
+          kind: "git",
+          projectId: f.seeded.projectId,
+          repoUrl:
+            condition === "mismatched checkout URL"
+              ? "https://github.com/o/elsewhere"
+              : FIXTURE_GIT_ROUTE.repoUrl,
+          gitProvider: "github",
+          defaultBranch: "main",
+          readOnly: false,
+        } as const;
+        await db
+          .update(agents)
+          .set({
+            executionRepo,
+            ...(condition === "invalidated" ? { errorType: "execution_repo_invalidated" } : {}),
+          })
+          .where(eq(agents.id, f.seeded.coordinator.id));
+        if (condition === "missing pin")
+          await db.update(tasks).set({ remoteId: null }).where(eq(tasks.id, f.seeded.taskId));
+        if (condition === "retired pin" || condition === "conflicted pin") {
+          const remote = must(
+            await defaultProjectRemote(db, f.seeded),
+            "Missing recorded repository",
+          );
+          if (condition === "conflicted pin") {
+            await db
+              .update(projectGitRemotes)
+              .set({
+                repositoryConflictRevision: crypto.randomUUID(),
+              })
+              .where(eq(projectGitRemotes.id, remote.id));
+          } else {
+            await db.transaction(async (tx) => {
+              await retireProjectRemote(tx, remote, "retiring");
+              await retireProjectRemote(tx, remote, "retired");
+            });
+          }
+        }
+        await db
+          .update(taskEffects)
+          .set({
+            state: "pending",
+            leaseToken: null,
+            leaseExpiresAt: null,
+          })
+          .where(eq(taskEffects.id, effect.id));
+        const [leased] = await claimEffects(db, { effectIds: [effect.id], limit: 1 });
+        if (!leased) throw new Error("Repair lease missing");
+        await expect(handleResultDocumentApplyEffect(db, leased)).resolves.toEqual({
+          outcome: reason === null ? "settled" : "retry_scheduled",
+        });
+        const [agent] = await db
+          .select()
+          .from(agents)
+          .where(eq(agents.id, f.seeded.coordinator.id));
+        const [state] = await db
+          .select()
+          .from(taskStates)
+          .where(eq(taskStates.taskId, f.seeded.taskId));
+        const [application] = await db
+          .select()
+          .from(taskEffects)
+          .where(eq(taskEffects.id, effect.id));
+        if (!application) throw new Error("Repair effect missing");
+        if (reason === null) {
+          expect(state).toMatchObject({ phase: "execute", cycle: 2 });
+          expect(application.state).toBe("succeeded");
+          expect(agent?.executionRepo).toEqual({
+            ...executionRepo,
+            effectiveRepoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+            verifiedOwner: { ...FIXTURE_GIT_ROUTE.verifiedOwner, repositoryId: "7" },
+          });
+        } else {
+          expect(state).toMatchObject({ phase: "closed", cycle: 1 });
+          expect(agent?.executionRepo).toEqual(executionRepo);
+          expect(application).toMatchObject({
+            state: "pending",
+            leaseToken: null,
+            retryGaveUpAt: null,
+          });
+          expect(application.lastError).toContain(reason);
+          expect(application.lastError).toContain("Start a new task");
+          expect(application.availableAt.getTime() - application.updatedAt.getTime()).toBe(
+            86_400_000,
+          );
+          await expect(claimEffects(db, { effectIds: [effect.id], limit: 1 })).resolves.toEqual([]);
+        }
+        expect(mergePullRequest).toHaveBeenCalledOnce();
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 
   it("compensates a leased post-merge repair whose Result a follow-up reopen cancelled", async () => {
     const { db, pglite } = await createTestDatabase();
