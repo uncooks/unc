@@ -1,3 +1,4 @@
+import { agentDataRemovals } from "@/server/db/schema";
 import { fixtureCodePin } from "../helpers/fixtures";
 import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
 import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
@@ -4526,11 +4527,11 @@ describe("accept_result", () => {
         goalTaskId: s.taskId,
         withCoordinator: true,
       });
-      // A live worker the child's coordinator spawned — the exact thing that
-      // leaked before: complete_goal_child bypassed cleanupTaskWorktrees, so this
-      // agent stayed `working` on the runtime forever.
+      const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+      await db.update(agents).set({ runtimeId }).where(eq(agents.taskId, childId2));
       await db.insert(agents).values({
         taskId: childId2,
+        runtimeId,
         roleId: s.coordinatorRoleId,
         state: "working",
         agentConfig: { type: "claude", model: "sonnet" },
@@ -4558,16 +4559,30 @@ describe("accept_result", () => {
       expect(await readTaskStatus(db, child2?.id)).toBe("completed");
       const childAgents = await db.select().from(agents).where(eq(agents.taskId, childId2));
       expect(childAgents.length).toBeGreaterThan(0);
-      const cleanupEffects = await db
-        .select({ state: taskEffects.state, target: taskEffects.target })
-        .from(taskEffects)
-        .where(
-          and(eq(taskEffects.taskId, childId2), eq(taskEffects.effectKind, "worktree_cleanup")),
-        );
-      expect(cleanupEffects).toHaveLength(childAgents.length);
-      expect(cleanupEffects.every((effect) => effect.state === "pending")).toBe(true);
-      expect(cleanupEffects.map((effect) => effect.target).sort()).toEqual(
-        childAgents.map((agent) => String(agent.id)).sort(),
+      const removals = await db
+        .select({
+          agentId: agentDataRemovals.agentId,
+          runtimeId: agentDataRemovals.runtimeId,
+          scope: agentDataRemovals.scope,
+        })
+        .from(agentDataRemovals)
+        .innerJoin(agents, eq(agents.id, agentDataRemovals.agentId))
+        .where(eq(agents.taskId, childId2))
+        .orderBy(agents.id);
+      expect(removals).toEqual(
+        childAgents
+          .flatMap((agent) =>
+            agent.runtimeId === null
+              ? []
+              : [
+                  {
+                    agentId: agent.id,
+                    runtimeId: agent.runtimeId,
+                    scope: "checkout",
+                  },
+                ],
+          )
+          .sort((a, b) => a.agentId - b.agentId),
       );
     } finally {
       await destroyTestDatabase(pglite);

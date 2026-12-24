@@ -131,7 +131,7 @@ export type ClaimTaskCloseTransitionInput = CloseTransitionOptions &
  * so this only buys latency — and it is what makes the tail observable under
  * test, where the periodic sweep stands down.
  */
-export async function dispatchPendingTeardownBackfill(db: AppDb, taskId: string): Promise<void> {
+async function dispatchPendingTeardownBackfill(db: AppDb, taskId: string): Promise<void> {
   const armed = await db
     .select({ id: taskEffects.id })
     .from(taskEffects)
@@ -455,9 +455,9 @@ async function closeTaskWithLifecycleAttempt(
     if (commitPublication && commitPublicationPending) await commitPublication(db);
     await replacementNotices.publish(db);
     await recycleTerminalizedGoalValidatorsForTask(db, taskId);
-    // A close whose owner set outgrew one proposal armed a continuation for the
-    // rest; give it the same eager first attempt the cascade gets.
-    await dispatchTerminalTeardownBackfillOnRoot(db, taskId);
+    if (input.status === "failed" && !input.reclaimWorktreesOnFailure) {
+      await dispatchTerminalTeardownBackfillOnRoot(db, taskId);
+    }
   }
 
   // Goal teardown is a leased outbox effect because every child terminal edge
@@ -493,6 +493,6 @@ async function runCloseTransitionOnRoot<T, TRecovered>(
 
 async function dispatchTerminalTeardownBackfillOnRoot(root: AppDb, taskId: string): Promise<void> {
   await dispatchPendingTeardownBackfill(root, taskId).catch((error: Error) => {
-    console.warn(`[terminal] cleanup backfill dispatch for ${taskId}:`, error);
+    console.warn(`[terminal] stop backfill dispatch for ${taskId}:`, error);
   });
 }

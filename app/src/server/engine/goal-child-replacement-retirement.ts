@@ -3,16 +3,13 @@ import { goalReplacementInputIsCurrent } from "./goal-replacement-inputs";
 import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import { reportPublicFailure } from "@/server/public-error";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
-import { and, eq, ne, sql } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
-import { agents, resultAttempts, taskEffects, taskStates, tasks } from "@/server/db/schema";
+import { agents, resultAttempts, taskStates, tasks } from "@/server/db/schema";
 import { getCoordinatorAgentForTask } from "@/server/engine/coordinator";
 import { formatReplacementRetirementNotice } from "@/server/engine/messages";
 import { deliverOrQueueToAgent, McpToolError } from "@/server/engine/delivery";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
-import { terminalTeardownBackfillKey } from "@/server/engine/terminal-teardown-backfill";
-import { CLEANUP_PERMISSION_DENIED_PREFIX } from "@/server/engine/worktree-cleanup";
-import { TerminalCleanupOwnerUnrecoverableError } from "@/server/task-state/terminal-writers";
 import type { TaskOwnerMutation } from "@/server/task-state/owner-mutations";
 import type { TaskEffectRow } from "@/server/task-state/effects/claim";
 import type { Tx } from "@/server/task-state/tx";
@@ -20,26 +17,8 @@ import type { Tx } from "@/server/task-state/tx";
 const RETIREMENT_STOP_REASON = "goal_child_replacement_retire";
 
 type RetirementUnrecoverableCode =
-  | "source_runtime_deleted"
-  | "source_agent_record_missing"
-  | "source_cleanup_owner_changed"
-  | "source_cleanup_permission_denied"
   | "source_retirement_state_changed"
   | "replacement_retirement_assignment_unconsumed";
-
-function cleanupFailureCode(value: string | null): RetirementUnrecoverableCode {
-  if (value?.startsWith(CLEANUP_PERMISSION_DENIED_PREFIX)) {
-    return "source_cleanup_permission_denied";
-  }
-  switch (value) {
-    case "source_runtime_deleted":
-    case "source_agent_record_missing":
-    case "source_cleanup_owner_changed":
-      return value;
-    default:
-      return "source_cleanup_owner_changed";
-  }
-}
 
 async function notifyGoalie(
   db: AppDb,
@@ -204,15 +183,6 @@ export async function handleGoalChildReplacementRetire(
   try {
     await initiateRetirement(context.db, effect, source.task);
   } catch (error) {
-    if (error instanceof TerminalCleanupOwnerUnrecoverableError) {
-      return unrecoverable(context.db, {
-        effectId: effect.id,
-        replacementTaskId: effect.taskId,
-        sourceTaskId: source.task.id,
-        goalTaskId: source.task.goalTaskId,
-        code: error.code,
-      });
-    }
     if (
       error instanceof Error &&
       error.message === "replacement retirement lacks consumed assignment authority"
@@ -231,7 +201,7 @@ export async function handleGoalChildReplacementRetire(
     };
   }
 
-  const settlement = await context.db.transaction(async (tx) => {
+  const archived = await context.db.transaction(async (tx) => {
     const [lockedSource] = await tx
       .select({ errorArchivedAt: tasks.errorArchivedAt })
       .from(tasks)
@@ -239,45 +209,19 @@ export async function handleGoalChildReplacementRetire(
       .for(TASK_ROW_LOCK)
       .limit(1);
     const [closed] = await tx
-      .select({ phase: taskStates.phase, outcome: taskStates.outcome, cycle: taskStates.cycle })
+      .select({ phase: taskStates.phase, outcome: taskStates.outcome })
       .from(taskStates)
       .where(eq(taskStates.taskId, source.task.id))
       .for("update")
       .limit(1);
-    if (
-      !lockedSource ||
-      closed?.phase !== "closed" ||
-      closed.outcome !== "error" ||
-      lockedSource.errorArchivedAt === null
-    ) {
-      return { kind: "invalid" as const };
-    }
-    const [continuation] = await tx
-      .select({ state: taskEffects.state, lastError: taskEffects.lastError })
-      .from(taskEffects)
-      .where(
-        and(
-          eq(taskEffects.taskId, source.task.id),
-          eq(taskEffects.originCycle, closed.cycle),
-          eq(taskEffects.effectKind, "db_repair"),
-          eq(taskEffects.target, source.task.id),
-          sql`${taskEffects.payload}->>'repairKey' = ${terminalTeardownBackfillKey(source.task.id)}`,
-        ),
-      )
-      .limit(1);
-    const cleanup = await tx
-      .select({ state: taskEffects.state, lastError: taskEffects.lastError })
-      .from(taskEffects)
-      .where(
-        and(
-          eq(taskEffects.taskId, source.task.id),
-          eq(taskEffects.originCycle, closed.cycle),
-          eq(taskEffects.effectKind, "worktree_cleanup"),
-        ),
-      );
-    return { kind: "settlement" as const, continuation, cleanup };
+    return (
+      lockedSource !== undefined &&
+      closed?.phase === "closed" &&
+      closed.outcome === "error" &&
+      lockedSource.errorArchivedAt !== null
+    );
   });
-  if (settlement.kind === "invalid") {
+  if (!archived) {
     return unrecoverable(context.db, {
       effectId: effect.id,
       replacementTaskId: effect.taskId,
@@ -285,33 +229,6 @@ export async function handleGoalChildReplacementRetire(
       goalTaskId: source.task.goalTaskId,
       code: "source_retirement_state_changed",
     });
-  }
-  const { continuation, cleanup } = settlement;
-  if (continuation?.state === "dead") {
-    return unrecoverable(context.db, {
-      effectId: effect.id,
-      replacementTaskId: effect.taskId,
-      sourceTaskId: source.task.id,
-      goalTaskId: source.task.goalTaskId,
-      code: cleanupFailureCode(continuation.lastError),
-    });
-  }
-  if (continuation && continuation.state !== "succeeded") {
-    return { outcome: "retryable" as const, error: "replacement retirement cleanup is pending" };
-  }
-
-  const failed = cleanup.find((item) => item.state === "dead");
-  if (failed) {
-    return unrecoverable(context.db, {
-      effectId: effect.id,
-      replacementTaskId: effect.taskId,
-      sourceTaskId: source.task.id,
-      goalTaskId: source.task.goalTaskId,
-      code: cleanupFailureCode(failed.lastError),
-    });
-  }
-  if (cleanup.some((item) => item.state !== "succeeded")) {
-    return { outcome: "retryable" as const, error: "replacement retirement cleanup is pending" };
   }
   return { outcome: "succeeded" as const };
 }

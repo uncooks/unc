@@ -1,31 +1,9 @@
-import { executionGitRepository } from "@/server/git/verified-repository-owner";
+// Arm the terminal process stops that exceed one transition’s effect budget.
 import type { ReportedProcessIdentity } from "@/server/runtime/runtime-processing-failure-contract";
-// Durable owner for the terminal teardown intents one transition cannot carry.
-//
-// A close mints one intent per agent row on the task, and agent rows are
-// append-only: nothing deletes one, and a stopped or retired worker keeps its
-// runtime and worktree path, so it stays an owner for the life of the task. A
-// task that has run a few hundred workers therefore proposes a few hundred
-// intents, and the proposal grammar refuses more than MAX_EFFECT_INTENTS —
-// which made EVERY close of such a task throw `expected at most 128 effect
-// intents`, with no way through.
-//
-// Both closure shapes fan out per owner and both are bounded here:
-//   - success/cancel arms `worktree_cleanup`, which reclaims the tree;
-//   - error arms `runtime_stop`, which stops the process and touches nothing
-//     the agent left behind.
-//
-// So the closing transaction arms what fits and one of these, and this arms the
-// rest in chunks. Each attempt covers the owners that still have no intent for
-// the closure's cycle and returns `retryable` while more remain, so the effect
-// outbox drives it to completion with the ordinary backoff. Per-agent targets,
-// payload fences and independent retry are exactly what the closing transaction
-// would have armed; only the moment of arming moves.
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
-import { and, eq, or, sql } from "drizzle-orm";
-import { alias } from "drizzle-orm/pg-core";
+import { and, eq, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
-import { agents, resultAttempts, taskEffects, tasks } from "@/server/db/schema";
+import { agents, taskEffects, tasks } from "@/server/db/schema";
 import type { TaskEffectIntent } from "@/server/task-state/effects/intents";
 import { mutateTaskPresentationInTransaction } from "@/server/task-state/presentation-mutation";
 import { readTaskLifecycleState } from "@/server/engine/task-lifecycle-state";
@@ -114,31 +92,13 @@ export async function backfillTerminalTeardownEffects(
         reason: "task advanced past the closure that armed this",
       } as const;
     }
-    const failedClosure = state.outcome === "error";
-    const replacement = alias(tasks, "teardown_replacement");
-    const [replacementRetirement] = failedClosure
-      ? await tx
-          .select({ replacementTaskId: replacement.id })
-          .from(replacement)
-          .innerJoin(
-            resultAttempts,
-            and(
-              eq(resultAttempts.id, replacement.replacementSourceAttemptId),
-              eq(resultAttempts.taskId, input.taskId),
-            ),
-          )
-          .where(sql`${replacement.initialAssignmentHandedOffAt} IS NOT NULL`)
-          .limit(1)
-      : [];
-    const reclaimFailedWorktrees = replacementRetirement !== undefined;
+    if (state.outcome !== "error") return { outcome: "complete" } as const;
 
     const owners = await tx
       .select({
         id: agents.id,
         state: agents.state,
         pid: agents.pid,
-        worktreePath: agents.worktreePath,
-        executionRepo: agents.executionRepo,
         runtimeId: agents.runtimeId,
         executionGeneration: agents.executionGeneration,
         spawnIncarnationId: agents.turnIncarnationId,
@@ -148,22 +108,6 @@ export async function backfillTerminalTeardownEffects(
       .orderBy(agents.id)
       .for("update");
 
-    // On a non-error closure a retained scratch coordinator is stopped instead
-    // of cleaned, and that stop is always armed by the close itself, so reading
-    // it as covering here is what keeps this from re-arming it forever.
-    const coverageShape =
-      failedClosure && !reclaimFailedWorktrees
-        ? and(
-            eq(taskEffects.effectKind, "runtime_stop"),
-            sql`${taskEffects.payload}->>'reason' = ${TERMINAL_STOP_REASON}`,
-          )
-        : or(
-            eq(taskEffects.effectKind, "worktree_cleanup"),
-            and(
-              eq(taskEffects.effectKind, "runtime_stop"),
-              sql`${taskEffects.payload}->'workspaceRetention' IS NOT NULL`,
-            ),
-          );
     const covered = new Set(
       (
         await tx
@@ -173,48 +117,28 @@ export async function backfillTerminalTeardownEffects(
             and(
               eq(taskEffects.taskId, input.taskId),
               eq(taskEffects.originCycle, state.cycle),
-              coverageShape,
+              eq(taskEffects.effectKind, "runtime_stop"),
+              sql`${taskEffects.payload}->>'reason' = ${TERMINAL_STOP_REASON}`,
             ),
           )
       ).map((row) => row.target),
     );
 
-    // The closure's own owner predicate, read from the rows as they stand now.
-    // The pre-execution fence compares each payload against the live row anyway,
-    // so a fresh read is the only correct source for these fields.
-    const uncovered = owners.filter(
+    const eligible = owners.filter(
       (owner) =>
         !covered.has(String(owner.id)) &&
-        (owner.runtimeId !== null ||
-          owner.worktreePath !== "" ||
-          owner.pid !== null ||
-          (owner.state !== "unknown" && owner.state !== "errored")),
+        owner.runtimeId !== null &&
+        owner.spawnIncarnationId !== null &&
+        (!(owner.state === "unknown" && owner.pid === null) ||
+          input.exactStops?.some(
+            (reported) =>
+              reported.agentId === owner.id &&
+              reported.runtimeId === owner.runtimeId &&
+              reported.executionGeneration === owner.executionGeneration &&
+              reported.spawnIncarnationId === owner.spawnIncarnationId,
+          )),
     );
-    // A failed close stops live processes and nothing else: an owner with no
-    // runtime or no spawn incarnation has no process to stop, and the kernel
-    // refuses a stop without an exact incarnation.
-    const eligible =
-      failedClosure && !reclaimFailedWorktrees
-        ? uncovered.filter(
-            (owner) =>
-              owner.runtimeId !== null &&
-              owner.spawnIncarnationId !== null &&
-              (!(owner.state === "unknown" && owner.pid === null) ||
-                input.exactStops?.some(
-                  (reported) =>
-                    reported.agentId === owner.id &&
-                    reported.runtimeId === owner.runtimeId &&
-                    reported.executionGeneration === owner.executionGeneration &&
-                    reported.spawnIncarnationId === owner.spawnIncarnationId,
-                )),
-          )
-        : uncovered;
-    if (eligible.length === 0) {
-      return { outcome: "complete" } as const;
-    }
-    if (reclaimFailedWorktrees && eligible.some((owner) => owner.runtimeId === null)) {
-      return { outcome: "refused", reason: "source_runtime_deleted" } as const;
-    }
+    if (eligible.length === 0) return { outcome: "complete" } as const;
 
     const exactIds = new Set(input.exactStops?.map((reported) => reported.agentId) ?? []);
     const chunk = [...eligible]
@@ -222,25 +146,8 @@ export async function backfillTerminalTeardownEffects(
       .slice(0, BACKFILL_CHUNK);
     const effects: TaskEffectIntent[] = chunk.map((owner) => {
       const { runtimeId, spawnIncarnationId } = owner;
-      if (
-        !failedClosure ||
-        reclaimFailedWorktrees ||
-        runtimeId === null ||
-        spawnIncarnationId === null
-      ) {
-        const repository = executionGitRepository(owner.executionRepo);
-        return {
-          kind: "worktree_cleanup",
-          target: String(owner.id),
-          payload: {
-            worktreePath: owner.worktreePath,
-            runtimeId: owner.runtimeId,
-            executionGeneration: owner.executionGeneration,
-            spawnIncarnationId: owner.spawnIncarnationId,
-            ...(repository === null ? {} : { repository }),
-          },
-        };
-      }
+      if (runtimeId === null || spawnIncarnationId === null)
+        throw new Error("terminal stop owner has no runtime identity");
       return {
         kind: "runtime_stop",
         target: String(owner.id),

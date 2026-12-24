@@ -57,7 +57,6 @@ import {
   runtimes,
   taskEffects,
   taskStates,
-  tasks,
   projects,
   events,
 } from "@/server/db/schema";
@@ -261,8 +260,8 @@ describePostgres("agent spawn claim uniqueness", () => {
     return task;
   }
 
-  it.each(["removal", "spawn"] as const)(
-    "serializes a removal request with the exact spawn fence (%s first)",
+  it.each(["close", "spawn"] as const)(
+    "serializes task close with the exact spawn fence (%s first)",
     async (firstOwner) => {
       const task = await fixture({ repository: false });
       const worker = task.worker;
@@ -276,23 +275,19 @@ describePostgres("agent spawn claim uniqueness", () => {
       const firstLocked = barrier();
       const release = barrier();
       const sends: string[] = [];
-      const remove = (session: PostgresSession, pause: boolean) =>
-        session.db.transaction(async (tx) => {
-          await tx
-            .select({ id: tasks.id })
-            .from(tasks)
-            .where(eq(tasks.id, task.taskId))
-            .for("update");
-          await tx
-            .select({ id: agents.id })
-            .from(agents)
-            .where(eq(agents.id, worker.id))
-            .for("update");
-          if (pause) {
-            firstLocked.release();
-            await release.wait;
-          }
-          await requestAgentDataRemoval(tx, [{ runtimeId, agentId: worker.id, scope: "checkout" }]);
+      const close = (session: PostgresSession, pause: boolean) =>
+        claimTaskCloseTransition(session.db, task.taskId, {
+          status: "cancelled",
+          cause: "user",
+          commandId: `close-racing-spawn:${task.taskId}`,
+          ingress: "browser",
+          precondition: async () => {
+            if (pause) {
+              firstLocked.release();
+              await release.wait;
+            }
+            return true;
+          },
         });
       const spawn = (session: PostgresSession, pause: boolean) =>
         dispatchSpawnFenced(
@@ -314,12 +309,12 @@ describePostgres("agent spawn claim uniqueness", () => {
             sends.push("spawn");
           },
         );
-      const winning = firstOwner === "removal" ? remove(first, true) : spawn(first, true);
+      const winning = firstOwner === "close" ? close(first, true) : spawn(first, true);
       void winning.catch(() => {
         firstLocked.release();
       });
       await firstLocked.wait;
-      const waiting = firstOwner === "removal" ? spawn(second, false) : remove(second, false);
+      const waiting = firstOwner === "close" ? spawn(second, false) : close(second, false);
       const outcome = waiting.then(
         () => "committed",
         (error: Error) => error.name,
@@ -332,9 +327,9 @@ describePostgres("agent spawn claim uniqueness", () => {
         await winning;
       }
       expect(await outcome).toBe(
-        firstOwner === "removal" ? "AgentDataRemovalPendingError" : "committed",
+        firstOwner === "close" ? "AgentDataRemovalPendingError" : "committed",
       );
-      expect(sends).toEqual(firstOwner === "removal" ? [] : ["spawn"]);
+      expect(sends).toEqual(firstOwner === "close" ? [] : ["spawn"]);
       expect(await removalPending(second.db, runtimeId, worker.id)).toMatchObject({
         scope: "checkout",
         agentId: worker.id,

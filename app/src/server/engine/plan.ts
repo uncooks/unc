@@ -973,35 +973,12 @@ export async function mcpStopAgent(
       source: "agent",
       fence: stopFence,
     });
-    // A retire that could not stop what it buried must not read as an
-    // unqualified success. It happens on a repository-invalidated row, whose
-    // surviving process belongs to an execution generation the row no longer
-    // records, so the stop targets a dead incarnation and the runtime rejects
-    // it (`engine/agent-retire.ts`). The row IS retired and its todos ARE
-    // released — that half is real and the coordinator should carry on — but
-    // the process may still be running, and saying so here is the only way the
-    // caller learns it.
-    //
-    // ONLY that case carries the extra fields. Ordinary retirement answers
-    // exactly what it always did: an unaccepted stop there means the runtime is
-    // absent or has no such agent — nothing survived, so `stopped: false` would
-    // be a false alarm on the common path, and a signal that fires when nothing
-    // is wrong is one nobody reads when it matters.
-    //
-    // A FENCED retire taken while the runtime was down answers the plain shape
-    // too, and that is not an omission. No stop was attempted, so there is no
-    // refused teardown to report; retire did exactly what it claims here — row
-    // buried, todos released — and the teardown retry on reconnect is still
-    // ahead of it (`retireAgent` logs that as pending cleanup). Saying
-    // `stopped: false` would report a teardown failure that never occurred, on
-    // the commonest fenced path of all.
-    if (outcome.liveProcessResidue) {
+    if (outcome.pendingRuntimeCleanup) {
       return {
         ok: true,
         retired: true,
         stopped: false,
-        warning:
-          "retired and todos released, but the stop was not accepted: this worker's execution repository was invalidated and its surviving process (if any) could not be reached — it may still be running until its runtime reconnects",
+        warning: "Worker retired and todos released; runtime data removal is pending.",
       };
     }
     return { ok: true, retired: true };

@@ -3,6 +3,7 @@ import { deliverOrQueueToAgent } from "@/server/engine/delivery";
 import { ensureAgentRunningForPendingInput } from "@/server/engine/dormancy-wake";
 import { goalReplacementInputIsCurrent } from "@/server/engine/goal-replacement-inputs";
 import {
+  agentDataRemovals,
   agents,
   events,
   pendingAgentInputs,
@@ -589,48 +590,73 @@ describe("replacement goal-child retirement", () => {
     }
   });
 
-  it("refuses a deleted source runtime inside the close and arms no null-runtime cleanup", async () => {
-    const f = await seedRetirement();
-    try {
-      await f.db
-        .update(tasks)
-        .set({ runtimeId: null })
-        .where(eq(tasks.id, f.replacement.sourceTaskId));
-      await f.db.update(agents).set({ runtimeId: null }).where(eq(agents.id, f.sourceAgentId));
-      await runEffectSweep(f.db, { effectIds: [f.retireEffectId], limit: 1 });
-      expect(
-        (await f.db.select().from(taskEffects).where(eq(taskEffects.id, f.retireEffectId)))[0],
-      ).toMatchObject({ state: "dead", lastError: "source_runtime_deleted" });
-      expect(
-        await f.db
-          .select()
-          .from(taskEffects)
-          .where(
-            and(
-              eq(taskEffects.taskId, f.replacement.sourceTaskId),
-              eq(taskEffects.effectKind, "worktree_cleanup"),
-              sql`${taskEffects.payload}->>'runtimeId' IS NULL`,
+  it.each([false, true])(
+    "archives the source with a lost runtime (another owner is reachable: %s)",
+    async (hasReachableOwner) => {
+      const f = await seedRetirement();
+      try {
+        const sourceTaskId = f.replacement.sourceTaskId;
+        await f.db.update(tasks).set({ runtimeId: null }).where(eq(tasks.id, sourceTaskId));
+        await f.db.update(agents).set({ runtimeId: null }).where(eq(agents.id, f.sourceAgentId));
+        const [reachable] = hasReachableOwner
+          ? await f.db
+              .insert(agents)
+              .values({
+                taskId: sourceTaskId,
+                runtimeId: f.replacement.runtimeId,
+                roleId: f.replacement.scaffold.workerRoleId,
+                state: "unknown",
+                worktreePath: "",
+                branchName: "worker",
+                wireName: "worker",
+                instanceIndex: 2,
+                agentConfig: { type: "claude", model: "sonnet" },
+              })
+              .returning({ id: agents.id })
+          : [];
+        expect(
+          await runEffectSweep(f.db, { effectIds: [f.retireEffectId], limit: 1 }),
+        ).toMatchObject({ completed: 1 });
+        expect(
+          (await f.db.select().from(taskEffects).where(eq(taskEffects.id, f.retireEffectId)))[0],
+        ).toMatchObject({ state: "succeeded" });
+        expect(
+          (await f.db.select().from(tasks).where(eq(tasks.id, sourceTaskId)))[0]?.errorArchivedAt,
+        ).toBeInstanceOf(Date);
+        expect(
+          (await f.db.select().from(taskStates).where(eq(taskStates.taskId, sourceTaskId)))[0],
+        ).toMatchObject({ phase: "closed", outcome: "error" });
+        expect(
+          (await f.db.select().from(agents).where(eq(agents.id, f.sourceAgentId)))[0],
+        ).toMatchObject({
+          state: "unknown",
+          pid: null,
+          worktreePath: "",
+          turnIncarnationId: null,
+          runtimeSpawnTerminalIncarnationId: f.sourceIncarnation,
+        });
+        const rows = await f.db.select().from(agentDataRemovals);
+        if (reachable) {
+          expect(rows).toMatchObject([
+            { agentId: reachable.id, runtimeId: f.replacement.runtimeId, scope: "checkout" },
+          ]);
+        } else {
+          expect(rows).toEqual([]);
+        }
+        expect(await effectsFor(f, "worktree_cleanup")).toEqual([]);
+        expect(
+          await f.db
+            .select()
+            .from(pendingAgentInputs)
+            .where(
+              sql`${pendingAgentInputs.notificationId} LIKE 'replacement-retirement-unrecoverable:%'`,
             ),
-          ),
-      ).toHaveLength(0);
-      const [source] = await f.db
-        .select()
-        .from(tasks)
-        .where(eq(tasks.id, f.replacement.sourceTaskId));
-      const [owner] = await f.db.select().from(agents).where(eq(agents.id, f.sourceAgentId));
-      expect(source?.errorArchivedAt).toBeNull();
-      expect(owner?.worktreePath).toBe("/tmp/frozen-source");
-      const notices = await f.db
-        .select()
-        .from(pendingAgentInputs)
-        .where(
-          sql`${pendingAgentInputs.notificationId} LIKE 'replacement-retirement-unrecoverable:%'`,
-        );
-      expect(notices).toHaveLength(1);
-    } finally {
-      await destroyTestDatabase(f.pglite);
-    }
-  });
+        ).toEqual([]);
+      } finally {
+        await destroyTestDatabase(f.pglite);
+      }
+    },
+  );
 
   it("refuses retirement by name when assignment consumption is absent", async () => {
     const f = await seedRetirement();
