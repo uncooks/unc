@@ -2,7 +2,7 @@ import {
   AgentDataRemovalPendingError,
   isAgentDataRemovalPendingError,
   removalPending,
-} from "@/server/engine/agent-data-removal";
+} from "@/server/engine/agent-data-removal-state";
 import { verifiedGitRepositorySchema } from "@/server/git/verified-repository-owner";
 import { handlePrCloseEffect } from "@/server/engine/results/pr-cleanup";
 import type { ChatFailureNotice, StoredFailureNotice } from "@/server/engine/chat-failure-events";
@@ -1029,6 +1029,8 @@ async function runRuntimeInputPolicy(
           (await readTaskInputExecutionBlocked(tx, { taskId: effect.taskId, agentId: agent.id }))
         )
           throw new TaskExecutionPausedBeforeDispatchError();
+        const fence = await recheckEffectExecution(tx, effect);
+        if (fence.outcome === "rejected") throw new RuntimeInputOwnerStaleError(fence.field);
         if (agent && (await removalPending(tx, runtimeId, agent.id)))
           throw new AgentDataRemovalPendingError(null);
         if (agent && (await dreamWakeBlocksDelivery(tx, agent.taskId, agent.id)))
@@ -1042,8 +1044,6 @@ async function runRuntimeInputPolicy(
           throw new CommandNotDispatchedError("Agent input waits for its manual replacement");
         if (agent && isReversibleIdleRest(agent))
           throw new CommandNotDispatchedError("Agent input waits for its idle-rest replacement");
-        const fence = await recheckEffectExecution(tx, effect);
-        if (fence.outcome === "rejected") throw new RuntimeInputOwnerStaleError(fence.field);
         // A launched-but-uncommitted process would act on input while its row
         // still names the previous incarnation. Terminal evidence for the
         // incarnation stamps it, ending the wait.

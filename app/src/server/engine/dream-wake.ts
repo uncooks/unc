@@ -1,4 +1,4 @@
-import { removalPending } from "./agent-data-removal";
+import { removalPending } from "./agent-data-removal-state";
 import { isSpawnFailureFence } from "@/lib/agent-error-kind";
 import { withUnsentDispatchContention } from "@/server/task-state/effects/lock-contention";
 import {
