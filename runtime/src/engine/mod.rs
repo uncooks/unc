@@ -3702,36 +3702,28 @@ impl RuntimeEngine {
             &key.agent_id,
         )
         .await;
-        if let Some(path) = record.runtime_private.as_ref() {
-            let roots = self
-                .cleanup_roots
-                .as_ref()
-                .ok_or_else(|| RuntimeError::Other("cleanup roots were not admitted".into()))?;
-            let runtime_root = roots.runtime_private.clone();
-            let cleanup_path = path.clone();
-            let root_matches = blocking_phase(move || {
-                Ok(Self::durable_root_matches(&runtime_root, &cleanup_path))
-            })
-            .await?;
-            if !root_matches || path.relative != key.agent_id.0 {
-                return Err(RuntimeError::Other(
-                    "runtime cleanup root identity changed".into(),
-                ));
+        if let Some(roots) = self
+            .cleanup_roots
+            .as_ref()
+            .filter(|_| is_safe_filename(&key.agent_id.0))
+        {
+            let cache = roots
+                .runtime_private
+                .descriptor_path()
+                .join(&key.agent_id.0)
+                .join("playwright-cache");
+            if let Err(error) = self
+                .teardown_playwright_dirs_claimed(
+                    &key.agent_id,
+                    key.execution_generation,
+                    key.spawn_incarnation_id,
+                    Some(cache),
+                    lease.agent_proof(&key.agent_id),
+                )
+                .await
+            {
+                tracing::warn!(agent_id = %key.agent_id, %error, "playwright cache remains for agent removal");
             }
-            self.teardown_playwright_dirs_claimed(
-                &key.agent_id,
-                key.execution_generation,
-                key.spawn_incarnation_id,
-                Some(
-                    roots
-                        .runtime_private
-                        .descriptor_path()
-                        .join(&path.relative)
-                        .join("playwright-cache"),
-                ),
-                lease.agent_proof(&key.agent_id),
-            )
-            .await?;
         }
         record.service_disposition = crate::ws_client::ExitedAgentDisposition::Cleaned;
         self.persist_exited_agent(key, record).await
@@ -6555,9 +6547,12 @@ impl RuntimeEngine {
                         let id = agent_id.clone();
                         blocking_phase(move || {
                             #[cfg(test)]
-                            if let Some((wanted, gate)) = engine.spawn_setup_gate.lock().unwrap().clone() {
-                                if wanted == id {
-                                    gate.wait();
+                            {
+                                let setup_gate = engine.spawn_setup_gate.lock().unwrap().clone();
+                                if let Some((wanted, gate)) = setup_gate {
+                                    if wanted == id {
+                                        gate.wait();
+                                    }
                                 }
                             }
                             engine.pin_agent_root_for_spawn(&id)
@@ -13258,7 +13253,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn guard_holds_playwright_exited_cleanup_reloads_queued_record() {
         let _executors = crate::blocking::isolate_test_executors(4, 4);
-        let (_disk, engine, id, incarnation, wt) = service_test_engine();
+        let (disk, engine, id, incarnation, wt) = service_test_engine();
         install_service_owner(&engine, &id, incarnation, &wt).await;
         let signal = Signal::AgentExited {
             agent_id: id.clone(),
@@ -13307,15 +13302,98 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(first.phase, crate::ws_client::ExitedAgentPhase::Deleted);
-        assert_eq!(second.phase, crate::ws_client::ExitedAgentPhase::Deleted);
+        for report in [first, second] {
+            assert_eq!(
+                report.phase,
+                crate::ws_client::ExitedAgentPhase::AckObserved
+            );
+            assert_eq!(
+                report.service_disposition,
+                crate::ws_client::ExitedAgentDisposition::Cleaned
+            );
+        }
         assert_eq!(
             gate.entered(),
             1,
             "queued stale record must not repeat shared cache deletion"
         );
-        assert!(!engine.exited_agents.read().await.contains_key(&key));
+        assert!(engine.exited_agents.read().await.contains_key(&key));
+        let private = disk.path().join("runtime").join(&id.0);
+        assert!(private.is_dir());
+        assert!(!private.join("playwright-cache").exists());
+        assert!(wt.is_dir());
+        assert_retained_files_removed(&engine, id, &private).await;
+        assert!(!wt.exists());
         engine.stop_all_agents().await;
+    }
+
+    #[tokio::test]
+    async fn stop_agent_cleans_cache_under_restored_runtime_root() {
+        let (disk, engine, id, incarnation, wt) = service_test_engine();
+        install_service_owner(&engine, &id, incarnation, &wt).await;
+        let signal = Signal::AgentExited {
+            agent_id: id.clone(),
+            execution_generation: Some(1),
+            spawn_incarnation_id: Some(incarnation),
+            exit_code: Some(0),
+            signal: None,
+            exit_reason: ExitReason::Clean,
+        };
+        assert!(engine
+            .retire_exact_in_memory(
+                TerminalOwner::Installed,
+                &id,
+                Some(1),
+                Some(incarnation),
+                &signal,
+            )
+            .await
+            .unwrap());
+        let key = CleanupExecutionKey {
+            agent_id: id.clone(),
+            execution_generation: Some(1),
+            spawn_incarnation_id: Some(incarnation),
+        };
+        {
+            let mut exited = engine.exited_agents.write().await;
+            let record = exited.get_mut(&key).unwrap();
+            assert_eq!(
+                record.service_disposition,
+                crate::ws_client::ExitedAgentDisposition::Pending
+            );
+            record.runtime_private.as_mut().unwrap().root_inode ^= 1;
+        }
+        let private = disk.path().join("runtime").join(&id.0);
+        let cache = private.join("playwright-cache");
+        std::fs::write(cache.join("restored"), b"cache").unwrap();
+        std::fs::write(private.join("artifact"), b"keep").unwrap();
+        for _ in 0..2 {
+            Box::pin(engine.handle_command(Command::StopAgent {
+                agent_id: id.clone(),
+                reason: None,
+                expected_execution_generation: Some(1),
+                expected_spawn_incarnation_id: Some(incarnation),
+            }))
+            .await
+            .unwrap();
+            assert!(!cache.exists());
+            assert!(private.join("artifact").is_file());
+            assert!(wt.is_dir());
+        }
+    }
+
+    async fn assert_retained_files_removed(
+        engine: &RuntimeEngine,
+        id: AgentId,
+        folder: &std::path::Path,
+    ) {
+        assert!(folder.is_dir());
+        let result = Box::pin(engine.handle_command(Command::RemoveAgent { agent_id: id }))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["done"], true, "{result}");
+        assert!(!folder.exists());
     }
 
     fn service_test_engine() -> (
@@ -19365,7 +19443,7 @@ esac
         assert!(!engine.agents.read().await.contains_key(&id));
         assert!(!engine.mcp_proxies.read().await.contains_key(&id));
         assert!(!engine.docker_proxies.read().await.contains_key(&id));
-        assert!(!repos.path().join("agents").join(&id.0).exists());
+        let retained = repos.path().join("agents").join(&id.0);
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let signal = signals.recv().await.unwrap();
@@ -19373,6 +19451,7 @@ esac
                 if matches!(signal, Signal::SpawnFailed { agent_id, error_class: Some(ErrorClass::ShutdownCancelled), .. } if agent_id == id) { break; }
             }
         }).await.unwrap();
+        assert_retained_files_removed(&engine, id, &retained).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -19482,8 +19561,9 @@ esac
         assert!(deferred[&id].matches(Some(2), Some(successor)));
         assert!(Arc::ptr_eq(&deferred[&id].cancel, &successor_cancel));
         drop(deferred);
-        assert!(!repos.path().join("agents").join(&id.0).exists());
+        let retained = repos.path().join("agents").join(&id.0);
         engine.deferred_spawns.write().await.clear();
+        assert_retained_files_removed(&engine, id, &retained).await;
         engine.stop_all_agents().await;
     }
 

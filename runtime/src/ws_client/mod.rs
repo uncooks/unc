@@ -5803,6 +5803,18 @@ mod tests {
             })
         );
         std::fs::write(&transcript, &snapshot).unwrap();
+        engine
+            .session_lists()
+            .unwrap()
+            .started(
+                &AgentId::new("901"),
+                crate::engine::agent_sessions::Provider::Claude,
+                &source_session,
+                Some(&source_worktree),
+                true,
+                None,
+            )
+            .unwrap();
 
         let launch = Arc::new(crate::blocking::DelayGate::default());
         let release = crate::blocking::ReleaseGateOnDrop(launch.clone());
