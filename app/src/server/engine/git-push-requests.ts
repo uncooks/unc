@@ -1749,7 +1749,8 @@ async function driveGitPushInner(
   if (pin && !pinnedIdentity) throw new CoverageChangedError();
   let repairedWriter = false;
   if (pin && row.ownerEffectId && !row.command) {
-    // A retry is still the same writer's operation, including the grant behind a linked probe.
+    // A retry keeps the failed push's actor, checkout, connection and credential identity.
+    // The project's credential may also follow a linked writer.
     const [prior] = await db
       .select()
       .from(gitPushRequests)
