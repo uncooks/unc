@@ -1,21 +1,12 @@
+import { removalPending } from "@/server/engine/agent-data-removal";
 import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { eq } from "drizzle-orm";
-import { drainDueJob, drainRetentionJobs } from "../helpers/drain-due-job";
+import { drainRetentionJobs } from "../helpers/drain-due-job";
 import { once } from "node:events";
 import { ulid } from "ulid";
 import WebSocket from "ws";
 import { describe, expect, it } from "vitest";
-import {
-  accounts,
-  agents,
-  members,
-  tasks,
-  taskStates,
-  userNotifications,
-} from "@/server/db/schema";
-import * as commands from "@/server/runtime/commands";
-import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
-import { RUNTIME_PROTOCOL_VERSION, type RuntimeCommandBody } from "@/server/runtime/protocol";
+import { accounts, agents, members, tasks, taskStates } from "@/server/db/schema";
 import { getAuth } from "@/server/auth/auth";
 import { resolvePublicOrigin } from "@/server/lib/public-origin";
 import { parseUserSignalJson, type UserSignal } from "@/lib/user-event-wire";
@@ -30,9 +21,7 @@ import {
   signUpAndCreateOrganization,
   type ScaffoldResult,
 } from "../helpers/fixtures";
-import { checkedSpyOn, runSendBoundary } from "../helpers/runtime-command-mocks";
-import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
-import { FIXTURE_GIT_ROUTE, seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
+import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { raiseTestNotification } from "../helpers/notifications";
 import { startUserWsTestServer } from "../helpers/user-ws-server";
 
@@ -101,96 +90,28 @@ async function flushSockets(db: TestDb, accountId: string, clients: ReturnType<t
   await Promise.all(waits);
 }
 
-async function retainAfterCleanup(
-  db: TestDb,
-  f: ScaffoldResult,
-  notificationId: string,
-  clients: ReturnType<typeof inbox>[],
-) {
-  const agentId = String(f.coordinator.id);
+async function retainWithOfflineRuntime(db: TestDb, f: ScaffoldResult) {
+  const agentId = f.coordinator.id;
   const { runtimeId } = await createTestRuntime(db, { accountId: f.accountId });
-  const owner = {
-    runtimeId,
-    executionGeneration: 2,
-    turnIncarnationId: crypto.randomUUID(),
-    worktreePath: `/repos/worktrees/github.com-o-r/${agentId}`,
-    sessionId: `session-${agentId}`,
-  };
-  await seedVerifiedGitCoordinator(db, f);
-  await db.update(agents).set(owner).where(eq(agents.id, f.coordinator.id));
+  await db
+    .update(agents)
+    .set({
+      runtimeId,
+      executionGeneration: 2,
+      turnIncarnationId: crypto.randomUUID(),
+      worktreePath: `/repos/worktrees/github.com-o-r/${String(agentId)}`,
+      sessionId: `session-${String(agentId)}`,
+    })
+    .where(eq(agents.id, agentId));
   await db
     .update(taskStates)
     .set({ finishedAt: new Date(Date.now() - 40 * 86400_000) })
     .where(eq(taskStates.taskId, f.taskId));
 
-  async function expectPending(now?: Date) {
-    const batch = await drainDueJob(db, "task-data-retention", now);
-    expect(batch.errors.map((error) => error.message)).toEqual(["Runtime cleanup is pending"]);
-    const [task] = await db
-      .select({ retry: tasks.taskDataRetentionRetryNotBefore })
-      .from(tasks)
-      .where(eq(tasks.id, f.taskId));
-    expect(await db.select().from(agents).where(eq(agents.id, f.coordinator.id))).toMatchObject([
-      { ...owner, executionRepo: FIXTURE_GIT_ROUTE },
-    ]);
-    expect(
-      await db.select().from(userNotifications).where(eq(userNotifications.id, notificationId)),
-    ).toMatchObject([{ state: "pending", taskId: f.taskId, userId: f.userId }]);
-    await flushSockets(db, f.accountId, clients);
-    expect(clients.map((client) => notificationFrames(client.frames).length)).toEqual([1, 1, 2]);
-    return must(task?.retry, "missing retention retry");
-  }
-
-  const address = {
-    expectedExecutionGeneration: owner.executionGeneration,
-    expectedSpawnIncarnationId: owner.turnIncarnationId,
-    worktreePath: owner.worktreePath,
-  };
-  const send = checkedSpyOn(commands, "sendRuntimeCommand");
-  try {
-    const reconnectAt = await expectPending();
-    expect(send).not.toHaveBeenCalled();
-
-    await connectTestRuntime(db, runtimeId);
-    const dispatched: { runtimeId: string; command: RuntimeCommandBody; commandId: string }[] = [];
-    let purgeRejected = false;
-    send.mockImplementation(async (...args) => {
-      const [destination, command, , , id, , fence] = args;
-      const commandId = must(id, "missing cleanup command id");
-      if (!fence) throw new Error("unfenced cleanup command");
-      const before = dispatched.length;
-      await runSendBoundary(args, () => {
-        dispatched.push({ runtimeId: destination, command, commandId });
-      });
-      if (dispatched.length !== before + 1) throw new Error("expected one fenced cleanup send");
-      if (command.type === "PurgeAgentSession" && !purgeRejected) {
-        purgeRejected = true;
-        throw new commands.CommandAckRejectedError(commandId, "purge rejected");
-      }
-      return { v: RUNTIME_PROTOCOL_VERSION, kind: "commandAck", commandId, accepted: true };
-    });
-    const retryAt = await expectPending(reconnectAt);
-    expect(purgeRejected).toBe(true);
-    const refused = dispatched.splice(0);
-    expect(refused.map(({ runtimeId, command }) => [runtimeId, command])).toEqual([
-      [
-        runtimeId,
-        { type: "RemoveWorktree", expectedAgentId: agentId, ...address, ...FIXTURE_GIT_ROUTE },
-      ],
-      [
-        runtimeId,
-        { type: "PurgeAgentSession", taskId: f.taskId, agentId, ...address, ...FIXTURE_GIT_ROUTE },
-      ],
-    ]);
-    expect(new Set(refused.map((entry) => entry.commandId)).size).toBe(2);
-
-    expect((await drainRetentionJobs(db, retryAt)).tasksDeleted).toBe(1);
-    expect(dispatched).toEqual(refused);
-    expect(await db.select().from(tasks).where(eq(tasks.id, f.taskId))).toEqual([]);
-  } finally {
-    send.mockRestore();
-    resetRuntimeConnectionsForTests();
-  }
+  expect((await drainRetentionJobs(db)).tasksDeleted).toBe(1);
+  expect(await db.select().from(tasks).where(eq(tasks.id, f.taskId))).toEqual([]);
+  expect(await db.select().from(agents).where(eq(agents.id, agentId))).toEqual([]);
+  expect(await removalPending(db, runtimeId, agentId)).toMatchObject({ scope: "agent" });
 }
 
 describe("notification snapshots over /ws/user", () => {
@@ -341,7 +262,7 @@ describe("notification snapshots over /ws/user", () => {
           }
           const other = must(received[2], "stranger inbox missing");
           expect(notificationFrames(other.frames).flatMap((frame) => frame.cards)).toEqual([]);
-          await retainAfterCleanup(db, f, n.id, received);
+          await retainWithOfflineRuntime(db, f);
         }
         for (const client of received.slice(0, 2)) {
           await client.wait((frames) => notificationFrames(frames).length === 2);

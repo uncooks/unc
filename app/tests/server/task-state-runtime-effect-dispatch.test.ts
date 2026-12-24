@@ -1,3 +1,4 @@
+import { removalPending } from "@/server/engine/agent-data-removal";
 import { DEFAULT_COMMAND_TIMEOUT_MS } from "@/server/runtime/command-timeouts";
 import { effectLeaseRemainingMs, shortenEffectLease } from "../helpers/effect-retry-clock";
 import { seedVerifiedGitAgents } from "../helpers/verified-git-execution";
@@ -46,7 +47,7 @@ import { setTestDb } from "@/server/db/client";
 import { closeRuntimeSession, handleRuntimeSignal } from "@/server/runtime/signals";
 import { activeAgentsSignal, testSignalContext } from "../helpers/runtime-signal";
 import { reconcileActiveAgents } from "@/server/task-state/seams/runtime-reconciliation";
-import { setRuntimeStateStream } from "../helpers/runtime-fixtures";
+import { confirmTestAgentDataRemoval, setRuntimeStateStream } from "../helpers/runtime-fixtures";
 import { requestHardDeletion } from "@/server/engine/hard-deletion";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
@@ -1532,28 +1533,16 @@ describe("runtime process effect dispatch", () => {
           executionGeneration: 7,
           turnIncarnationId: effect.spawnIncarnationId,
         });
-        const cleanup = (
-          await db.select().from(taskEffects).where(eq(taskEffects.taskId, scaffold.taskId))
-        ).find((row) => row.effectKind === "worktree_cleanup" && row.target === String(worker.id));
-        if (!cleanup) throw new Error("terminal cleanup missing");
-        expect(await runEffectSweep(db, { effectIds: [cleanup.id], limit: 1 })).toMatchObject({
-          completed: 1,
-          ambiguous: 0,
+        expect(await removalPending(db, authority.runtimeId, worker.id)).toMatchObject({
+          scope: "checkout",
         });
-        expect(
-          runtimeMocks.sendRuntimeCommand.mock.calls.some(
-            ([, command]) =>
-              command.type === "StopAgent" &&
-              command.agentId === String(worker.id) &&
-              command.keepWorktree === false,
-          ),
-        ).toBe(true);
+        const sentBeforeRemoval = runtimeMocks.sendRuntimeCommand.mock.calls.length;
+        await confirmTestAgentDataRemoval(db, authority.runtimeId, worker.id);
+        expect(runtimeMocks.sendRuntimeCommand).toHaveBeenCalledTimes(sentBeforeRemoval);
+        expect(await removalPending(db, authority.runtimeId, worker.id)).toBeUndefined();
         expect(
           (await db.select().from(taskEffects).where(eq(taskEffects.id, effect.id)))[0]?.state,
         ).toBe("succeeded");
-        expect(
-          (await db.select().from(taskEffects).where(eq(taskEffects.id, cleanup.id)))[0],
-        ).toMatchObject({ state: "succeeded", lastError: null });
         expect((await db.select().from(agents).where(eq(agents.id, worker.id)))[0]).toMatchObject({
           executionGeneration: 7,
           worktreePath: "",

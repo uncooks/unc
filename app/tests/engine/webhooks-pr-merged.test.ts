@@ -5,7 +5,6 @@ import {
   codeOwnershipRecords,
   events,
   providerEventReceipts,
-  runtimes,
   taskCardChanges,
   taskEffects,
   taskStates,
@@ -21,7 +20,12 @@ import {
   registerStubRuntimeSocket,
   resetRuntimeConnectionsForTests,
 } from "@/server/runtime/connection";
-import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
+import { removalPending } from "@/server/engine/agent-data-removal";
+import { sendAgentDataRemovals } from "@/server/engine/agent-data-removal-dispatch";
+import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
+import { claimDueWakeups } from "@/server/scheduler/wakeups";
+import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
+import { runSendBoundary } from "../helpers/runtime-command-mocks";
 import * as terminalLease from "@/server/task-state/terminal-lease";
 import { and, eq, inArray } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -305,7 +309,7 @@ describe("provider terminal settlement against a pinned request", () => {
     },
   );
 
-  it("runs the merge ingress cleanup effect and removes its exact worktree", async () => {
+  it("queues checkout removal at merge ingress and clears the path on confirmation", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { taskStatus: "running", withWorker: false });
@@ -313,15 +317,7 @@ describe("provider terminal settlement against a pinned request", () => {
         accountId: s.accountId,
       });
       const authority = registerStubRuntimeSocket(runtimeId);
-      await db
-        .update(runtimes)
-        .set({
-          status: "connected",
-          activeConnectionId: authority.connectionId,
-          activeConnectionSeq: authority.activeConnectionSeq,
-        })
-        .where(eq(runtimes.id, runtimeId));
-      await connectTestRuntime(db, runtimeId);
+      const session = await connectTestRuntime(db, runtimeId, { session: authority });
       const spawnIncarnationId = crypto.randomUUID();
       await db
         .update(agents)
@@ -337,46 +333,59 @@ describe("provider terminal settlement against a pinned request", () => {
 
       await applyTerminalPoll(db, s.taskId, terminalPayload("merged", 43, "delivery-cleanup-43"));
 
-      const [cleanup] = await db
-        .select()
-        .from(taskEffects)
-        .where(
-          and(
-            eq(taskEffects.taskId, s.taskId),
-            eq(taskEffects.effectKind, "worktree_cleanup"),
-            eq(taskEffects.target, String(s.coordinator.id)),
-          ),
-        )
-        .limit(1);
-      expect(cleanup).toMatchObject({ state: "pending" });
-
-      await expect(
-        runEffectSweep(db, { effectIds: [cleanup?.id ?? ""], limit: 1 }),
-      ).resolves.toMatchObject({ completed: 1 });
-
-      const remove = vi
-        .mocked(sendRuntimeCommand)
-        .mock.calls.map(([, command]) => command)
-        .find((command) => command.type === "RemoveWorktree");
-      expect(remove).toMatchObject({
-        type: "RemoveWorktree",
-        worktreePath: "/provider-merge-worktree",
+      expect(await removalPending(db, runtimeId, s.coordinator.id)).toMatchObject({
+        scope: "checkout",
       });
+      expect(
+        (
+          await db
+            .select({ path: agents.worktreePath })
+            .from(agents)
+            .where(eq(agents.id, s.coordinator.id))
+        )[0]?.path,
+      ).toBe("/provider-merge-worktree");
+      const now = new Date();
+      const [lease] = await claimDueWakeups(db, {
+        lane: "service",
+        now,
+        limit: 1,
+        localSessions: [session],
+      });
+      if (!lease) throw new Error("Missing removal service lease");
+      await vi.mocked(sendRuntimeCommand).withImplementation(
+        async (...args) => {
+          await runSendBoundary(args);
+          return {
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId: args[4] ?? "missing",
+            accepted: true,
+            result: { done: true },
+          };
+        },
+        async () => {
+          await sendAgentDataRemovals(
+            { db, runtimeId, authority, leaseToken: lease.leaseToken, leaseNow: () => now },
+            (row, result) => settleAgentDataRemoval(db, row, result),
+          );
+        },
+      );
+      expect(vi.mocked(sendRuntimeCommand)).toHaveBeenLastCalledWith(
+        runtimeId,
+        { type: "RemoveCheckout", agentId: s.coordinator.id },
+        90_000,
+        authority,
+        undefined,
+        undefined,
+        expect.any(Function),
+      );
       const [owner] = await db
         .select({ worktreePath: agents.worktreePath })
         .from(agents)
         .where(eq(agents.id, s.coordinator.id))
         .limit(1);
       expect(owner?.worktreePath).toBe("");
-      expect(
-        (
-          await db
-            .select({ state: taskEffects.state })
-            .from(taskEffects)
-            .where(eq(taskEffects.id, cleanup?.id ?? ""))
-            .limit(1)
-        )[0]?.state,
-      ).toBe("succeeded");
+      expect(await removalPending(db, runtimeId, s.coordinator.id)).toBeUndefined();
     } finally {
       await destroyTestDatabase(pglite);
     }
