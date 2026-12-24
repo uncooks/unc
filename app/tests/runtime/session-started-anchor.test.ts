@@ -223,7 +223,15 @@ describe("SessionStarted → sessionStartedAt", () => {
         },
         fakeCtx(runtimeId),
       );
-      expect(await read()).toEqual(reset);
+      expect(await read()).toMatchObject({
+        sessionId: reset?.sessionId,
+        sessionProvisional: reset?.sessionProvisional,
+        sessionStartedAt: reset?.sessionStartedAt,
+        turnIncarnationId: null,
+        pid: null,
+        state: "unknown",
+        runtimeSpawnTerminalIncarnationId: TEST_SPAWN_INCARNATION_ID,
+      });
     } finally {
       await destroyTestDatabase(pglite);
     }

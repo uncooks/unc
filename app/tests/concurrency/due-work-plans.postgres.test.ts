@@ -125,7 +125,7 @@ const HOT_STATEMENT_BASELINES = new Map<string, readonly [sqlBytes: number, plan
   ["runtime-pass:safety", [20_918, 6_979]],
   ["runtime-pass:safety:db-clock", [20_845, 7_119]],
   ["runtime-pass:slot-release", [31_021, 9_889]],
-  ["runtime-pass:slot-wake", [15_082, 7_443]],
+  ["runtime-pass:slot-wake", [17_802, 7_443]],
   ["runtime-safety-check:claim", [3_599, 336]],
   ["slack-binding-teardown:claim", [5_120, 431]],
   ["slack-canvas-sync-drain:claim", [4_231, 296]],
@@ -2251,6 +2251,52 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
     },
     120_000,
   );
+
+  it("bounds service removal safety with unrelated and delayed backlogs", async () => {
+    if (!observer) throw new Error("missing plan observer");
+    const probes = requiredFixtureCases(cases, [
+      "runtime-pass:service-safety",
+      "runtime-pass:service-safety:no-sweep",
+    ]);
+    if (!probes) return;
+    await seedPlanRuntimes();
+    await observer.query("BEGIN");
+    try {
+      await observer.query("UPDATE runtimes SET worktree_sweep_due_at='2100-01-01' WHERE id=$1", [
+        PLAN_RUNTIME,
+      ]);
+      await observer.query(
+        `INSERT INTO agent_data_removals (runtime_id,agent_id,scope,retry_at)
+         SELECT CASE WHEN n < 20001 THEN $1 ELSE $2 END, n, 'agent',
+           CASE WHEN n < 20001 THEN timestamptz '2100-01-01' ELSE timestamptz '2020-01-01' END
+         FROM generate_series(1,40000) n`,
+        [PLAN_RUNTIME, OTHER_RUNTIME],
+      );
+      await observer.query("ANALYZE agent_data_removals");
+      for (const probe of probes) {
+        const idle = await analyzeCase(probe, true);
+        expect(idle["Actual Rows"]).toBe(0);
+        expectWorkBound(idle, ["agent_data_removals"]);
+      }
+      await observer.query(
+        "INSERT INTO agent_data_removals (runtime_id,agent_id,scope,retry_at) VALUES ($1,40001,'agent','2020-01-01')",
+        [PLAN_RUNTIME],
+      );
+      for (const probe of probes) {
+        const active = await analyzeCase(probe, true);
+        expect(active["Actual Rows"]).toBe(1);
+        expectWorkBound(active, ["agent_data_removals"]);
+        expect(
+          nodes(active).some(
+            (node) => node["Index Name"] === "agent_data_removals_runtime_retry_idx",
+          ),
+        ).toBe(true);
+      }
+    } finally {
+      await observer.query("ROLLBACK");
+      await observer.query("VACUUM (ANALYZE) agent_data_removals");
+    }
+  });
 
   it("bounds slot-release over 20,000 foreign idle agents and 20,000 foreign active tasks", async () => {
     if (!observer) throw new Error("missing plan observer");

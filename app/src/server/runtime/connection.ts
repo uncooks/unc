@@ -495,6 +495,25 @@ function installedSocketForConnection(
   return ws && connectionIdBySocket.get(ws) === connectionId ? ws : undefined;
 }
 
+const agentIdSweepBySocket = new WeakMap<WebSocket, { after: number | null }>();
+
+/** One inventory cursor belongs to one exact local runtime connection. */
+export function runtimeAgentIdSweepCursor(authority: SessionAuthority) {
+  const ws = installedSocketForConnection(authority.runtimeId, authority.connectionId);
+  if (
+    !ws ||
+    isSocketInvalidated(ws) ||
+    authorityBySocket.get(ws)?.activeConnectionSeq !== authority.activeConnectionSeq
+  )
+    return;
+  let cursor = agentIdSweepBySocket.get(ws);
+  if (!cursor) {
+    cursor = { after: null };
+    agentIdSweepBySocket.set(ws, cursor);
+  }
+  return cursor;
+}
+
 function isSocketOpen(ws: WebSocket): boolean {
   return ws.readyState === WebSocket.OPEN;
 }

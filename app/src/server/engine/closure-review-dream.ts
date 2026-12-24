@@ -116,7 +116,9 @@ export async function holdClosureReviewDream(
   if (!(await coordinatorReviewDreamOwed(db, input.taskId, coordinator.id))) return false;
   if (coordinator.dreamingRequestedAt === null) {
     if (agentState === "idle") {
-      await initiateCoordinatorDreaming(db, coordinator).catch((error) => {
+      await initiateCoordinatorDreaming(db, coordinator, {
+        notAfter: new Date(input.createdAt.getTime() + CLOSURE_REVIEW_DREAM_HOLD_MS),
+      }).catch((error) => {
         console.warn(`[closure-review-dream] start dream, task ${input.taskId}:`, error);
       });
     }

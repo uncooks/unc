@@ -4261,6 +4261,7 @@ export async function armRestedCoordinatorReviewWakeInTransaction(
 export async function initiateCoordinatorDreaming(
   db: AppDb,
   agent: typeof agents.$inferSelect,
+  opts?: { notAfter: Date },
 ): Promise<void> {
   await retractUndeliveredGoalieDreams(db, agent.taskId);
   if (agent.dreamingRequestedAt) return;
@@ -4516,6 +4517,7 @@ export async function initiateCoordinatorDreaming(
         and(
           eq(agents.id, agent.id),
           eq(agents.state, "idle"),
+          opts ? sql`clock_timestamp() < ${opts.notAfter.toISOString()}::timestamptz` : undefined,
           isNotNull(agents.pid),
           isNull(agents.intentionalStopAt),
           isNull(agents.dreamingRequestedAt),
