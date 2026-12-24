@@ -867,11 +867,17 @@ export async function handleRuntimeStopEffect(
           };
         }
       }
-      if (runtimeAbsent && "conversationRolloverId" in payload) {
+      if (
+        runtimeAbsent &&
+        ("conversationRolloverId" in payload || "workspaceRetention" in payload)
+      ) {
         const settled = await authority.runFenced(db, (tx) =>
           completeEffect(tx, { id: effect.id, leaseToken }, undefined, {
             kind: "runtime_stop",
-            value: { conversationStopConfirmed: true },
+            value:
+              "conversationRolloverId" in payload
+                ? { conversationStopConfirmed: true }
+                : { processAbsent: true },
           }),
         );
         return !settled || settled.outcome === "lost_lease"

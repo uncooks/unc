@@ -1,6 +1,7 @@
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
 import { NORMAL_RUNTIME_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
+import { exactStoppedProcessEvidence } from "@/server/task-state/effects/stop-journal";
 import { agentOwnTaskUnpausedSql, readTaskExecutionPaused } from "@/server/task-state/pause-policy";
 import { hasPendingDreamWake } from "./dream-wake";
 import { runtimeAgentIdleIntervalSql } from "./idle-agent-timeout";
@@ -545,55 +546,6 @@ type IdleRestOwner = Pick<
 >;
 
 /**
- * Process-death evidence for the exact incarnation an idle-rest stop targeted:
- * its exit, a covered exit replay for an absent owner, or a runtime snapshot
- * reconciliation after the stop that reports it absent. A stop ACK or a socket
- * close is not evidence: the process may still be running.
- */
-export async function idleRestExitEvidence(
-  tx: AppDb | Tx,
-  agent: IdleRestOwner,
-  stop: typeof taskEffects.$inferSelect,
-): Promise<boolean> {
-  const [absence] = await tx
-    .select({ id: events.id })
-    .from(events)
-    .where(
-      and(
-        eq(events.lifecycleAgentId, agent.id),
-        eq(events.lifecycleTaskId, agent.taskId),
-        sql`${events.payload}->>'runtimeId' = ${stop.runtimeId}`,
-        sql`(${events.payload}->>'executionGeneration')::integer = ${stop.executionGeneration}`,
-        sql`${events.payload}->>'spawnIncarnationId' = ${stop.spawnIncarnationId}`,
-        or(
-          and(
-            eq(events.eventType, "AgentLifecycleExited"),
-            or(
-              sql`${events.payload}->>'streamObsoleteReason' IS NULL`,
-              // A covered terminal fact remains evidence for an absent exact owner.
-              agent.state === "unknown" && agent.pid === null
-                ? sql`${events.payload}->>'streamObsoleteReason' = 'sequence_superseded'`
-                : undefined,
-            ),
-          ),
-          and(
-            eq(events.eventType, "AgentLifecycleReconciled"),
-            eq(events.source, "runtime"),
-            sql`${events.payload}->>'streamObsoleteReason' IS NULL`,
-            gte(events.createdAt, stop.createdAt),
-            sql`${events.payload}->>'state' = 'unknown'`,
-            sql`${events.payload}->>'runtimeObservedState' = 'unknown'`,
-            sql`${events.payload}->>'pid' IS NULL`,
-            sql`${events.payload}->>'turnEpoch' IS NULL`,
-          ),
-        ),
-      ),
-    )
-    .limit(1);
-  return absence !== undefined;
-}
-
-/**
  * An idle-rested worker that no longer holds Result assessment: its exact
  * idle-rest stop has process-death evidence, and its memory review is spent
  * with no dream queued or in flight. Consuming a new input clears the review
@@ -616,7 +568,7 @@ export async function isReviewedRestedWorker(
     return false;
   }
   const stop = await exactIdleRestStop(tx, agent);
-  return stop !== undefined && (await idleRestExitEvidence(tx, agent, stop));
+  return stop !== undefined && (await exactStoppedProcessEvidence(tx, agent, stop));
 }
 
 const REVIEWED_WORKER_REST_REPAIR_PREFIX = "reviewed_worker_rest:";
@@ -707,7 +659,7 @@ export async function settleIdleRestStopFromExit(
   if (!isReversibleIdleRest(agent)) return true;
   const stop = await exactIdleRestStop(tx, agent);
   if (!stop) return false;
-  if (!(await idleRestExitEvidence(tx, agent, stop))) return false;
+  if (!(await exactStoppedProcessEvidence(tx, agent, stop))) return false;
   await reserveReviewedWorkerRestFollowup(tx, agent.id, stop);
   // Process death proves that unconsumed claims for this incarnation can be retried.
   const unclaimed = await unclaimPendingInputsForIncarnation(
