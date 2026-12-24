@@ -82,6 +82,7 @@ struct Header {
     epoch: Uuid,
 }
 
+#[derive(Clone)]
 struct Journal {
     epoch: Uuid,
     /// Length through the last complete row. A failed append can leave a tail.
@@ -168,6 +169,7 @@ impl Index {
 struct State {
     index: Option<Index>,
     legacy_ready: bool,
+    logged_bad_paths: BTreeSet<std::path::PathBuf>,
 }
 
 /// The lock serializes short ownership checks and the writes that commit them.
@@ -176,6 +178,13 @@ struct State {
 pub(crate) struct ConversationRecords {
     root: PinnedRoot,
     state: Arc<Mutex<State>>,
+}
+
+impl std::fmt::Debug for ConversationRecords {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConversationRecords")
+            .finish_non_exhaustive()
+    }
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -215,7 +224,7 @@ fn complete_len(bytes: &[u8]) -> usize {
     bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)
 }
 
-fn read_journal(root: &PinnedRoot, agent: &str) -> io::Result<Journal> {
+fn read_journal(root: &PinnedRoot, agent: &str) -> io::Result<(Journal, bool)> {
     let bytes = read_bounded(root, Path::new(agent), MAX_JOURNAL_BYTES)?;
     let length = complete_len(&bytes);
     let mut lines = bytes[..length].split_inclusive(|&byte| byte == b'\n');
@@ -233,12 +242,14 @@ fn read_journal(root: &PinnedRoot, agent: &str) -> io::Result<Journal> {
         facts: BTreeMap::new(),
         current: None,
     };
+    let mut skipped_rows = false;
     for line in lines {
-        let event: Event = serde_json::from_slice(line)?;
-        validate_facts(agent, &event.facts)?;
-        journal.apply(event);
+        match serde_json::from_slice::<Event>(line) {
+            Ok(event) if validate_facts(agent, &event.facts).is_ok() => journal.apply(event),
+            _ => skipped_rows = true,
+        }
     }
-    Ok(journal)
+    Ok((journal, skipped_rows))
 }
 
 fn removal_path(id: Uuid) -> std::path::PathBuf {
@@ -252,6 +263,7 @@ impl ConversationRecords {
             state: Arc::new(Mutex::new(State {
                 index: None,
                 legacy_ready: false,
+                logged_bad_paths: BTreeSet::new(),
             })),
         }
     }
@@ -260,7 +272,12 @@ impl ConversationRecords {
         self.root.child(Path::new(JOURNALS), true)
     }
 
-    fn load(&self) -> io::Result<Index> {
+    fn load(&self, logged: &mut BTreeSet<std::path::PathBuf>) -> io::Result<Index> {
+        let mut bad = |path: std::path::PathBuf, reason: &str| {
+            if logged.insert(path.clone()) {
+                tracing::error!(path = %path.display(), reason, "invalid conversation ownership file");
+            }
+        };
         let mut index = Index::default();
         let sessions = self.journal_root()?;
         for entry in fs::read_dir(sessions.descriptor_path())? {
@@ -268,35 +285,64 @@ impl ConversationRecords {
             if name.as_encoded_bytes().starts_with(b".unc-") {
                 continue;
             }
-            let name = name
-                .to_str()
-                .filter(|name| valid_name(name))
-                .ok_or_else(|| invalid("invalid conversation journal name"))?;
-            index
-                .journals
-                .insert(name.into(), read_journal(&sessions, name)?);
+            let path = sessions.path().join(&name);
+            let Some(agent) = name.to_str().filter(|name| valid_name(name)) else {
+                bad(path, "unexpected journal name");
+                continue;
+            };
+            match read_journal(&sessions, agent) {
+                Ok((journal, skipped)) => {
+                    if skipped {
+                        bad(path, "skipped malformed journal rows");
+                    }
+                    index.journals.insert(agent.into(), journal);
+                }
+                Err(error) => {
+                    // Renaming the directory entry does not follow a symlink.
+                    // Keep the damaged journal for diagnosis, outside the index.
+                    let directory = sessions.descriptor_path();
+                    let moved = fs::rename(
+                        directory.join(&name),
+                        directory.join(format!(".unc-invalid-{}", Uuid::new_v4())),
+                    )
+                    .and_then(|_| sessions.sync_directory());
+                    let reason = match moved {
+                        Ok(()) => format!("set aside unreadable journal: {error}"),
+                        Err(moved) => {
+                            format!("cannot set aside unreadable journal: {error}; {moved}")
+                        }
+                    };
+                    bad(path, &reason);
+                }
+            }
         }
         let trash = self.root.child(Path::new(TRASH), true)?;
         self.root.sync_directory()?;
         for entry in fs::read_dir(trash.descriptor_path())? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let id = name
-                .to_str()
-                .and_then(|name| Uuid::parse_str(name).ok())
-                .ok_or_else(|| invalid("invalid removal record directory"))?;
-            let bytes = match read_bounded(&self.root, &removal_path(id), MAX_REMOVAL_BYTES) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
+            let name = entry?.file_name();
+            let path = trash.path().join(&name);
+            let Some(id) = name.to_str().and_then(|name| {
+                Uuid::parse_str(name)
+                    .ok()
+                    .filter(|id| id.to_string() == name)
+            }) else {
+                bad(path, "unexpected removal directory name");
+                continue;
             };
-            let record: RemovalRecord = serde_json::from_slice(&bytes)?;
-            if !valid_name(&record.agent_id)
-                || record.conversations.keys().any(|id| !valid_name(id))
-            {
-                return Err(invalid("invalid removal record identity"));
+            let record =
+                read_bounded(&self.root, &removal_path(id), MAX_REMOVAL_BYTES).and_then(|bytes| {
+                    serde_json::from_slice::<RemovalRecord>(&bytes).map_err(Into::into)
+                });
+            match record {
+                Ok(record)
+                    if valid_name(&record.agent_id)
+                        && record.conversations.keys().all(|id| valid_name(id)) =>
+                {
+                    index.removals.insert(id, record);
+                }
+                Ok(_) => bad(path, "invalid removal identity"),
+                Err(error) => bad(path, &error.to_string()),
             }
-            index.removals.insert(id, record);
         }
         Ok(index)
     }
@@ -310,7 +356,7 @@ impl ConversationRecords {
             .lock()
             .map_err(|_| invalid("conversation journal lock poisoned"))?;
         if state.index.is_none() {
-            state.index = Some(self.load()?);
+            state.index = Some(self.load(&mut state.logged_bad_paths)?);
         }
         let ready = state.legacy_ready;
         let result = operation(state.index.as_mut().expect("index loaded"), ready);
@@ -339,20 +385,39 @@ impl ConversationRecords {
                 Err(io::Error::new(io::ErrorKind::NotFound, MISSING_SESSION))
             };
         }
-        let root = self.journal_root()?;
-        if let Some(journal) = index.journals.get_mut(agent) {
-            if journal.was_released(agent, &index.removals) {
-                // A failed move can leave the journal in place. It cannot
-                // become the journal of a new run while that record is open.
-                return if legacy || existing_only {
-                    Ok(())
-                } else {
-                    Err(io::Error::new(io::ErrorKind::NotFound, MISSING_SESSION))
-                };
-            }
+        self.append_events(index, agent, [event], existing_only)
+    }
+
+    fn append_events(
+        &self,
+        index: &mut Index,
+        agent: &str,
+        events: impl IntoIterator<Item = Event>,
+        existing_only: bool,
+    ) -> io::Result<()> {
+        let original = index.journals.get(agent);
+        let mut journal = original.cloned().unwrap_or_else(|| Journal {
+            epoch: Uuid::new_v4(),
+            length: 0,
+            facts: BTreeMap::new(),
+            current: None,
+        });
+        let mut rows = Vec::new();
+        if original.is_none() {
+            serde_json::to_writer(
+                &mut rows,
+                &Header {
+                    version: 1,
+                    epoch: journal.epoch,
+                },
+            )?;
+            rows.push(b'\n');
+        }
+        let header_length = rows.len();
+        for event in events {
             let old = journal.facts.get(&event.facts.id);
             if existing_only && old.is_none() {
-                return Ok(());
+                continue;
             }
             let new_facts = old.is_none_or(|facts| {
                 (event.facts.provider.is_some() && facts.provider != event.facts.provider)
@@ -364,76 +429,107 @@ impl ConversationRecords {
                     rank > *prior || (rank == *prior && id != &event.facts.id)
                 })
             });
-            if !new_facts && !new_current {
-                return Ok(());
+            if new_facts || new_current {
+                serde_json::to_writer(&mut rows, &event)?;
+                rows.push(b'\n');
+                journal.apply(event);
             }
-            let mut line = serde_json::to_vec(&event)?;
-            line.push(b'\n');
-            if journal.length + line.len() as u64 > MAX_JOURNAL_BYTES {
-                return Err(invalid("conversation journal is full"));
-            }
+        }
+        if rows.len() == header_length {
+            return Ok(());
+        }
+        let root = self.journal_root()?;
+        if journal.length + rows.len() as u64 > MAX_JOURNAL_BYTES {
+            return Err(invalid("conversation journal is full"));
+        }
+        if let Some(original) = original {
             let mut file = OpenOptions::new()
                 .append(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
                 .open(root.descriptor_path().join(agent))?;
             let metadata = file.metadata()?;
-            if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() < journal.length {
+            if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() < original.length {
                 return Err(invalid("invalid conversation journal file"));
             }
-            if metadata.len() > journal.length {
-                file.set_len(journal.length)?;
+            if metadata.len() > original.length {
+                file.set_len(original.length)?;
             }
-            file.write_all(&line)?;
+            file.write_all(&rows)?;
             file.sync_all()?;
-            journal.length += line.len() as u64;
-            journal.apply(event);
-        } else if !existing_only {
-            let epoch = Uuid::new_v4();
-            let mut initial = serde_json::to_vec(&Header { version: 1, epoch })?;
-            initial.push(b'\n');
-            serde_json::to_writer(&mut initial, &event)?;
-            initial.push(b'\n');
-            root.write_regular_atomic(Path::new(agent), &initial)?;
-            let mut journal = Journal {
-                epoch,
-                length: initial.len() as u64,
-                facts: BTreeMap::new(),
-                current: None,
-            };
-            journal.apply(event);
-            index.journals.insert(agent.into(), journal);
+        } else {
+            root.write_regular_atomic(Path::new(agent), &rows)?;
+        }
+        journal.length += rows.len() as u64;
+        index.journals.insert(agent.into(), journal);
+        Ok(())
+    }
+
+    /// The caller orders imports by agent, generation and ordinal.
+    pub(crate) fn import_legacy(&self, claims: &[LegacyClaim]) -> io::Result<()> {
+        self.import_legacy_chunk(claims, true)
+    }
+
+    pub(crate) fn import_legacy_chunk(
+        &self,
+        claims: &[LegacyClaim],
+        complete: bool,
+    ) -> io::Result<()> {
+        self.with_index(|index, _| {
+            for group in claims.chunk_by(|a, b| a.agent_id == b.agent_id) {
+                let agent = &group[0].agent_id;
+                if index.journals.get(agent)
+                    .is_some_and(|journal| journal.was_released(agent, &index.removals))
+                {
+                    continue;
+                }
+                let events: Vec<_> = group.iter().filter_map(|claim| {
+                    let facts = Facts {
+                        id: claim.id.clone(),
+                        provider: claim.provider,
+                        resumable: claim.resumable,
+                        replaces: claim.replaces.clone(),
+                    };
+                    if validate_facts(agent, &facts).is_err() {
+                        tracing::error!(agent_id = %agent, "skipping malformed legacy conversation claim");
+                        return None;
+                    }
+                    (!index.given_up(&facts.id)).then_some(Event {
+                        facts,
+                        current: claim.current.then_some(Current::Legacy(claim.generation, claim.ordinal)),
+                    })
+                }).collect();
+                self.append_events(index, agent, events, false)?;
+            }
+            Ok(())
+        })?;
+        if complete {
+            self.state
+                .lock()
+                .map_err(|_| invalid("conversation journal lock poisoned"))?
+                .legacy_ready = true;
         }
         Ok(())
     }
 
-    pub(crate) fn import_legacy(&self, claims: &[LegacyClaim]) -> io::Result<()> {
+    /// Record a readiness fact for an existing conversation, never an owner.
+    pub(crate) fn codex_resumable(&self, agent: &str, id: &str) -> io::Result<()> {
         self.with_index(|index, _| {
-            for claim in claims {
-                self.append(
-                    index,
-                    &claim.agent_id,
-                    Event {
-                        facts: Facts {
-                            id: claim.id.clone(),
-                            provider: claim.provider,
-                            resumable: claim.resumable,
-                            replaces: claim.replaces.clone(),
-                        },
-                        current: claim
-                            .current
-                            .then_some(Current::Legacy(claim.generation, claim.ordinal)),
+            self.append(
+                index,
+                agent,
+                Event {
+                    facts: Facts {
+                        id: id.into(),
+                        provider: Some(Provider::Codex),
+                        resumable: true,
+                        replaces: None,
                     },
-                    false,
-                    true,
-                )?;
-            }
-            Ok(())
-        })?;
-        self.state
-            .lock()
-            .map_err(|_| invalid("conversation journal lock poisoned"))?
-            .legacy_ready = true;
-        Ok(())
+                    current: None,
+                },
+                true,
+                false,
+            )
+        })
     }
 
     pub(super) async fn before_use(

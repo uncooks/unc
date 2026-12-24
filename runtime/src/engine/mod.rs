@@ -10868,6 +10868,10 @@ impl RuntimeEngine {
                         }
                         (None, exited.execution, exited.facts, exited.unpaired_facts)
                     };
+                if let Some(id) = session_id.as_deref() {
+                    self.record_conversation_use(&agent_id, &adapter, id)
+                        .await?;
+                }
                 let matches_session = facts
                     .as_ref()
                     .and_then(|facts| facts.session_id.as_ref())
@@ -10990,10 +10994,6 @@ impl RuntimeEngine {
                     Ok((artifacts_root, claude_project_root))
                 })
                 .await?;
-                if let Some(id) = session_id.as_deref() {
-                    self.record_conversation_use(&agent_id, &adapter, id)
-                        .await?;
-                }
                 let job = session_export::ExportJob {
                     agent_id,
                     adapter,
