@@ -1206,11 +1206,15 @@ type SuccessfulFollowupDisposition =
   | { ready: false; removalWait?: FollowupRemovalWait }
   | { ready: true; reuseRetainedScratch: boolean };
 
-async function followupRemovalWait(
+type FollowupRemovalDecision =
+  | Exclude<Awaited<ReturnType<typeof agentDataLaunchDecision>>, { kind: "wait" }>
+  | { kind: "wait"; removalWait: FollowupRemovalWait };
+
+async function followupRemovalDecision(
   db: AppDb | Tx,
   agent: Pick<typeof agents.$inferSelect, "taskId" | "runtimeId" | "id">,
-  documentRepair: boolean,
-): Promise<FollowupRemovalWait | undefined> {
+  documentRepair = false,
+): Promise<FollowupRemovalDecision> {
   if ("$client" in db) {
     return db.transaction(async (tx) => {
       const [task] = await tx
@@ -1218,26 +1222,32 @@ async function followupRemovalWait(
         .from(tasks)
         .where(eq(tasks.id, agent.taskId))
         .for(TASK_ROW_LOCK);
-      if (!task) return;
+      if (!task) return { kind: "clear" };
       const [current] = await tx
         .select({ runtimeId: agents.runtimeId })
         .from(agents)
         .where(and(eq(agents.id, agent.id), eq(agents.taskId, task.id)))
         .for("update");
-      return current && read(tx, { ...agent, runtimeId: current.runtimeId }, true);
+      return current
+        ? read(tx, { ...agent, runtimeId: current.runtimeId }, true)
+        : { kind: "clear" };
     });
   }
   return read(db, agent, false);
 
-  async function read(tx: Tx, owner: typeof agent, prioritize: boolean) {
-    if (owner.runtimeId === null) return;
+  async function read(
+    tx: Tx,
+    owner: typeof agent,
+    prioritize: boolean,
+  ): Promise<FollowupRemovalDecision> {
+    if (owner.runtimeId === null) return { kind: "clear" };
     const decision = await agentDataLaunchDecision(tx, owner.runtimeId, owner.id, { prioritize });
-    if (decision.kind === "wait") return { until: decision.until };
+    if (decision.kind === "wait") return { kind: "wait", removalWait: { until: decision.until } };
     if (documentRepair && decision.kind === "failed") {
       const row = await removalPending(tx, owner.runtimeId, owner.id);
-      if (row) return { until: row.retryAt, error: decision.error };
+      if (row) return { kind: "wait", removalWait: { until: row.retryAt, error: decision.error } };
     }
-    return undefined;
+    return decision;
   }
 }
 
@@ -1248,8 +1258,8 @@ async function successfulFollowupDisposition(
   agent: typeof agents.$inferSelect,
   documentRepair = false,
 ): Promise<SuccessfulFollowupDisposition> {
-  const removalWait = await followupRemovalWait(db, agent, documentRepair);
-  if (removalWait) return { ready: false, removalWait };
+  const removal = await followupRemovalDecision(db, agent, documentRepair);
+  if (removal.kind === "wait") return { ready: false, removalWait: removal.removalWait };
 
   // Only a kept scratch workspace has a stop to prove independently of removal.
   if (agent.runtimeId === null || agent.worktreePath === "")
@@ -2746,14 +2756,14 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
   //     and an arriving message is not that.
   const liveState = agent.state !== "unknown" && agent.state !== "errored";
   const liveProcess = agent.state === "errored" && agent.pid != null;
-  const pendingRemoval = agent.runtimeId
-    ? await removalPending(db, agent.runtimeId, agent.id)
-    : undefined;
-  if (pendingRemoval && !confirmedSuccessfulHandoff)
-    return { reopened: false, respawned: false, removalWait: { until: pendingRemoval.retryAt } };
+  const removalDecision = confirmedSuccessfulHandoff
+    ? null
+    : await followupRemovalDecision(db, agent);
+  if (removalDecision?.kind === "wait")
+    return { reopened: false, respawned: false, removalWait: removalDecision.removalWait };
 
   if (
-    !confirmedSuccessfulHandoff &&
+    removalDecision?.kind === "clear" &&
     (liveState || liveProcess) &&
     agent.runtimeId &&
     (await isRuntimeConnectedDb(db, agent.runtimeId))
@@ -2818,10 +2828,11 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
   // cascade; `sessionId` is left intact so the respawn still resumes the
   // transcript.
   if (
-    !pendingRemoval &&
+    removalDecision?.kind !== "failed" &&
     agent.pid !== null &&
     agent.runtimeId &&
-    isRuntimeConnected(agent.runtimeId)
+    isRuntimeConnected(agent.runtimeId) &&
+    (!confirmedSuccessfulHandoff || !(await removalPending(db, agent.runtimeId, agent.id)))
   ) {
     const stopped = await db.transaction(async (tx) => {
       await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, taskId)).for(TASK_ROW_LOCK);
@@ -2941,10 +2952,10 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
         if (lockedDisposition.reuseRetainedScratch !== disposition?.reuseRetainedScratch)
           return declineAgentLiveTransition("followup_pending_disposition");
       }
-      if (!successfulOwner && snapshot.runtimeId) {
-        const removal = await removalPending(tx, snapshot.runtimeId, snapshot.id);
-        if (removal) {
-          lockedRemovalWait = { until: removal.retryAt };
+      if (!successfulOwner) {
+        const decision = await followupRemovalDecision(tx, snapshot);
+        if (decision.kind === "wait") {
+          lockedRemovalWait = decision.removalWait;
           return declineAgentLiveTransition(FOLLOWUP_REMOVAL_PENDING);
         }
       }
