@@ -34,7 +34,7 @@ pub(crate) fn is_provider_store_var(key: &str) -> bool {
 }
 
 impl ProviderHomes {
-    fn from_env(
+    pub(crate) fn from_env(
         lookup: impl Fn(&str) -> Option<String>,
         cwd: &Path,
         fallback_home: PathBuf,

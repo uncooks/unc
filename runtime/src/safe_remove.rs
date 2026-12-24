@@ -447,6 +447,23 @@ impl PinnedRoot {
     }
 
     pub fn remove_regular(&self, relative: &Path) -> io::Result<()> {
+        self.remove_regular_checked(relative, None)
+    }
+
+    /// Use the identity of the regular file read by the caller.
+    pub(crate) fn remove_regular_if_identity(
+        &self,
+        relative: &Path,
+        expected: (u64, u64),
+    ) -> io::Result<()> {
+        self.remove_regular_checked(relative, Some(expected))
+    }
+
+    fn remove_regular_checked(
+        &self,
+        relative: &Path,
+        expected: Option<(u64, u64)>,
+    ) -> io::Result<()> {
         let mut names = relative_components(relative, false)?;
         let leaf = names
             .pop()
@@ -460,6 +477,12 @@ impl PinnedRoot {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "entry is not a regular file",
+            ));
+        }
+        if expected.is_some_and(|identity| stat.st_nlink != 1 || identity != file_identity(&stat)) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "cleanup file identity changed",
             ));
         }
         fs::unlinkat(&*parent.fd, &leaf, AtFlags::empty()).map_err(os_error)

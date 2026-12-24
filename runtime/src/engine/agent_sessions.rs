@@ -87,7 +87,6 @@ struct Header {
     epoch: Uuid,
 }
 
-#[derive(Clone)]
 struct Journal {
     epoch: Uuid,
     /// Length through the last complete row. A failed append can leave a tail.
@@ -532,15 +531,18 @@ impl ConversationRecords {
         existing_only: bool,
     ) -> io::Result<()> {
         index.check_readable(agent)?;
-        let original = index.journals.get(agent);
-        let mut journal = original.cloned().unwrap_or_else(|| Journal {
-            epoch: Uuid::new_v4(),
-            length: 0,
-            facts: BTreeMap::new(),
-            current: None,
+        let create = !index.journals.contains_key(agent);
+        let mut new_journal = None;
+        let journal = index.journals.get_mut(agent).unwrap_or_else(|| {
+            new_journal.insert(Journal {
+                epoch: Uuid::new_v4(),
+                length: 0,
+                facts: BTreeMap::new(),
+                current: None,
+            })
         });
         let mut rows = Vec::new();
-        if original.is_none() {
+        if create {
             serde_json::to_writer(
                 &mut rows,
                 &Header {
@@ -579,17 +581,17 @@ impl ConversationRecords {
         if journal.length + rows.len() as u64 > MAX_JOURNAL_BYTES {
             return Err(invalid("conversation journal is full"));
         }
-        if let Some(original) = original {
+        if !create {
             let mut file = OpenOptions::new()
                 .append(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
                 .open(root.descriptor_path().join(agent))?;
             let metadata = file.metadata()?;
-            if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() < original.length {
+            if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() < journal.length {
                 return Err(invalid("invalid conversation journal file"));
             }
-            if metadata.len() > original.length {
-                file.set_len(original.length)?;
+            if metadata.len() > journal.length {
+                file.set_len(journal.length)?;
             }
             file.write_all(&rows)?;
             file.sync_all()?;
@@ -597,7 +599,9 @@ impl ConversationRecords {
             root.write_regular_atomic(Path::new(agent), &rows)?;
         }
         journal.length += rows.len() as u64;
-        index.journals.insert(agent.into(), journal);
+        if let Some(new_journal) = new_journal {
+            index.journals.insert(agent.into(), new_journal);
+        }
         Ok(())
     }
 
@@ -762,10 +766,12 @@ impl ConversationRecords {
         id: Uuid,
         record: RemovalRecord,
     ) -> io::Result<()> {
-        self.root
-            .child(Path::new(TRASH).join(id.to_string()).as_path(), true)?;
-        // Persist the directory entry before making the record authoritative.
-        self.root.child(Path::new(TRASH), false)?.sync_directory()?;
+        if !index.removals.contains_key(&id) {
+            self.root
+                .child(Path::new(TRASH).join(id.to_string()).as_path(), true)?;
+            // Make a new directory entry durable before publishing its record.
+            self.root.child(Path::new(TRASH), false)?.sync_directory()?;
+        }
         self.root
             .write_regular_atomic(&removal_path(id), &serde_json::to_vec(&record)?)?;
         index.removals.insert(id, record);
@@ -833,15 +839,25 @@ impl ConversationRecords {
         inventory: &CompleteInventory,
         eligible: &BTreeSet<Uuid>,
     ) -> io::Result<()> {
-        self.with_index(|index, ready| {
+        self.settle_searches_with(repos, inventory, eligible, |_| {})
+    }
+
+    fn settle_searches_with(
+        &self,
+        repos: &Path,
+        inventory: &CompleteInventory,
+        eligible: &BTreeSet<Uuid>,
+        mut after_record: impl FnMut(Uuid),
+    ) -> io::Result<()> {
+        let provider = inventory.provider();
+        let pending = self.with_index(|index, ready| {
             if !ready {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "conversation recovery is incomplete",
                 ));
             }
-            let provider = inventory.provider();
-            let mut pending = BTreeMap::<&str, Vec<(i64, Uuid)>>::new();
+            let mut pending = BTreeMap::<String, Vec<(i64, Uuid)>>::new();
             for id in eligible {
                 if let Some(record) = index.removals.get(id) {
                     if let Some(cutoff) = record
@@ -849,48 +865,58 @@ impl ConversationRecords {
                         .filter(|_| record.pending_search.contains(&provider))
                     {
                         pending
-                            .entry(&record.agent_id)
+                            .entry(record.agent_id.clone())
                             .or_default()
                             .push((cutoff, *id));
                     }
                 }
             }
-            for removals in pending.values_mut() {
-                removals.sort_unstable();
-            }
-            let mut claims = BTreeMap::<Uuid, Vec<String>>::new();
-            for conversation in inventory.values() {
-                let Some(agent) = conversation
-                    .cwd
-                    .as_deref()
-                    .and_then(|cwd| folder_owner(repos, cwd).ok().flatten())
-                else {
-                    continue;
-                };
-                if index.given_up(&conversation.id)
-                    || index.recorded_for_other(&conversation.id, None)
-                {
-                    continue;
-                }
-                if let Some((_, id)) = pending.get(agent).and_then(|eligible| {
-                    eligible
-                        .iter()
-                        .find(|(cutoff, _)| before_cutoff(conversation, *cutoff))
-                }) {
-                    claims.entry(*id).or_default().push(conversation.id.clone());
+            Ok(pending)
+        })?;
+        let mut candidates = BTreeMap::<&str, Vec<&Conversation>>::new();
+        for conversation in inventory.values() {
+            if let Some(agent) = conversation
+                .cwd
+                .as_deref()
+                .and_then(|cwd| folder_owner(repos, cwd).ok().flatten())
+            {
+                if pending.contains_key(agent) {
+                    candidates.entry(agent).or_default().push(conversation);
                 }
             }
-            let settled: Vec<_> = pending.values().flatten().map(|(_, id)| *id).collect();
-            for id in settled {
-                let mut record = index.removals[&id].clone();
-                for conversation in claims.remove(&id).unwrap_or_default() {
-                    record.conversations.insert(conversation, Some(provider));
-                }
-                record.pending_search.remove(&provider);
-                self.persist_removal(index, id, record)?;
+        }
+        for (agent, mut removals) in pending {
+            removals.sort_unstable();
+            let rows = candidates
+                .get(agent.as_str())
+                .map_or(&[] as &[&Conversation], Vec::as_slice);
+            for (_, id) in removals {
+                self.with_index(|index, _| {
+                    let Some(mut record) = index.removals.get(&id).cloned() else {
+                        return Ok(());
+                    };
+                    let Some(cutoff) = record.cutoff_seconds.filter(|_| {
+                        record.agent_id == agent && record.pending_search.contains(&provider)
+                    }) else {
+                        return Ok(());
+                    };
+                    for conversation in rows {
+                        if before_cutoff(conversation, cutoff)
+                            && !index.given_up(&conversation.id)
+                            && !index.recorded_for_other(&conversation.id, None)
+                        {
+                            record
+                                .conversations
+                                .insert(conversation.id.clone(), Some(provider));
+                        }
+                    }
+                    record.pending_search.remove(&provider);
+                    self.persist_removal(index, id, record)
+                })?;
+                after_record(id);
             }
-            Ok(())
-        })
+        }
+        Ok(())
     }
 
     /// Includes every active recorded owner; only unrecorded conversations use
@@ -961,7 +987,7 @@ impl ConversationRecords {
                     return Ok(false);
                 }
                 let folder = child.cwd.as_deref().map(|cwd| folder_owner(repos, cwd));
-                if !matches!(folder, Some(Ok(None)))
+                if !matches!(folder, None | Some(Ok(None)))
                     && !matches!(folder, Some(Ok(Some(owner))) if owner == record.agent_id)
                 {
                     return Ok(false);
@@ -975,6 +1001,40 @@ impl ConversationRecords {
                 self.persist_removal(index, removal, record)?;
             }
             Ok(true)
+        })
+    }
+
+    pub(super) fn resolve_provider(
+        &self,
+        removal: Uuid,
+        id: &str,
+        provider: Provider,
+    ) -> io::Result<()> {
+        self.update_removal(removal, None, |record| {
+            if record.cutoff_seconds.is_none() {
+                return Err(invalid("cannot resolve a conversation in an open removal"));
+            }
+            match record.conversations.get_mut(id) {
+                Some(known @ None) => *known = Some(provider),
+                Some(Some(known)) if *known == provider => {}
+                _ => {
+                    return Err(invalid(
+                        "conversation does not belong to this provider and removal",
+                    ))
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Keep a settled ID fenced until the entire removal record is retired.
+    pub(super) fn settle_conversation(&self, removal: Uuid, id: &str) -> io::Result<()> {
+        self.update_removal(removal, None, |record| {
+            if record.cutoff_seconds.is_none() || !record.conversations.contains_key(id) {
+                return Err(invalid("conversation is not eligible for settlement"));
+            }
+            record.settled_conversations.insert(id.to_owned());
+            Ok(())
         })
     }
 
@@ -996,6 +1056,77 @@ impl ConversationRecords {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_releases_the_ownership_lock_between_removal_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = PinnedRoot::admit(dir.path(), false).unwrap();
+        let records = ConversationRecords::new(root);
+        records.import_legacy(&[]).unwrap();
+        let one = Uuid::new_v4();
+        let two = Uuid::new_v4();
+        let repos = Path::new("/repos");
+        let mut inventory = CompleteInventory::new(Provider::Codex);
+        for (agent, id) in [("41", one), ("42", two)] {
+            records
+                .update_removal(
+                    id,
+                    Some(RemovalRecord::new(&AgentId::new(agent))),
+                    |record| {
+                        record.schedule_search(5_999);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            inventory.insert(Conversation {
+                id: format!("session-{agent}"),
+                cwd: Some(format!("/repos/agents/{agent}/scratch").into()),
+                created_ms: Some(5_000),
+                parent: None,
+            });
+        }
+        let mut ran = false;
+        records
+            .settle_searches_with(repos, &inventory, &BTreeSet::from([one, two]), |id| {
+                if id == one {
+                    assert!(records.state.try_lock().is_ok());
+                    records
+                        .with_index(|index, _| {
+                            records.append(
+                                index,
+                                "42",
+                                Event {
+                                    facts: Facts {
+                                        id: "session-42".into(),
+                                        provider: Some(Provider::Codex),
+                                        resumable: false,
+                                        replaces: None,
+                                    },
+                                    current: Some(Current::Started),
+                                },
+                                false,
+                                false,
+                            )
+                        })
+                        .unwrap();
+                    ran = true;
+                }
+            })
+            .unwrap();
+        assert!(ran);
+        assert!(records
+            .removal(one)
+            .unwrap()
+            .unwrap()
+            .conversations
+            .contains_key("session-41"));
+        assert!(records
+            .removal(two)
+            .unwrap()
+            .unwrap()
+            .conversations
+            .is_empty());
+    }
 
     #[test]
     fn search_claims_old_unrecorded_cwds_for_multiple_removals_after_restart() {
@@ -1031,7 +1162,7 @@ mod tests {
             claims("not-scratch", 4_000, "/repos/agents/42/logs"),
             claims("traversal", 4_000, "/repos/worktrees/repo/41/../42"),
         ] {
-            inventory.insert(row).unwrap();
+            inventory.insert(row);
         }
         let reopened = ConversationRecords::new(root);
         reopened.import_legacy(&[]).unwrap();
@@ -1122,15 +1253,9 @@ mod tests {
             .claim_descendants(id, Provider::Codex, "parent", &[outside], repo)
             .unwrap());
         let mut inventory = CompleteInventory::new(Provider::Codex);
-        inventory
-            .insert(row("recorded-fork", 1_000, "/repos/worktrees/bucket/41"))
-            .unwrap();
-        inventory
-            .insert(row("new-run", 2_000, "/repos/worktrees/bucket/41"))
-            .unwrap();
-        inventory
-            .insert(row("unrecorded-fork", 2_000, "/repos/worktrees/bucket/41"))
-            .unwrap();
+        inventory.insert(row("recorded-fork", 1_000, "/repos/worktrees/bucket/41"));
+        inventory.insert(row("new-run", 2_000, "/repos/worktrees/bucket/41"));
+        inventory.insert(row("unrecorded-fork", 2_000, "/repos/worktrees/bucket/41"));
         records
             .settle_searches(repo, &inventory, &BTreeSet::from([id]))
             .unwrap();

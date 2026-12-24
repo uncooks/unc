@@ -357,6 +357,32 @@ impl OpencodeServer {
             })
     }
 
+    #[cfg(test)]
+    pub(crate) async fn create_session_fixture(
+        &self,
+        parent: Option<&str>,
+    ) -> Result<String, ServerError> {
+        let payload = parent.map_or_else(|| json!({}), |id| json!({"parentID": id}));
+        let response = self
+            .client
+            .post(format!("http://127.0.0.1:{}/session", self.port))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|_| ServerError::Transport)?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(ServerError::InvalidResponse);
+        }
+        let result: Value = response
+            .json()
+            .await
+            .map_err(|_| ServerError::InvalidResponse)?;
+        result["id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(ServerError::InvalidResponse)
+    }
+
     pub async fn close(self) {
         self.process.close().await;
     }
