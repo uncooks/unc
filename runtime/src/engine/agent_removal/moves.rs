@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -759,38 +759,34 @@ impl MoveDisk {
         deadline: RemovalDeadline,
     ) -> io::Result<Vec<RemovalRegistration>> {
         let mut found = Vec::new();
-        for entry in fs::read_dir(self.roots.repos.descriptor_path())? {
-            check_time(deadline)?;
-            let entry = entry?;
+        scan_store_entries(&self.roots.repos, agent, deadline, |entry| {
             let os_name = entry.file_name();
             let Some(bucket) = os_name
                 .to_str()
                 .and_then(|s| s.strip_suffix(".git"))
                 .filter(|s| super::super::is_safe_filename(s))
             else {
-                continue;
+                return Ok(());
             };
             if !entry.file_type()?.is_dir() {
-                continue;
+                return Ok(());
             }
             let Some(bare) = self.roots.repo_store.bare(bucket)? else {
-                continue;
+                return Ok(());
             };
             let Some(registrations) = optional(bare.child(Path::new("worktrees"), false))? else {
-                continue;
+                return Ok(());
             };
-            for entry in fs::read_dir(registrations.descriptor_path())? {
-                check_time(deadline)?;
-                let entry = entry?;
+            scan_store_entries(&registrations, agent, deadline, |entry| {
                 if !entry.file_type()?.is_dir() {
-                    continue;
+                    return Ok(());
                 }
                 let name = PathBuf::from(entry.file_name());
                 let Some(dir) = optional(registrations.child(&name, false))? else {
-                    continue;
+                    return Ok(());
                 };
                 let Some(checkout) = registration_checkout(&dir)? else {
-                    continue;
+                    return Ok(());
                 };
                 if self.owns_checkout(agent, &checkout) {
                     found.push(RemovalRegistration {
@@ -800,8 +796,9 @@ impl MoveDisk {
                         identity: dir.identity()?,
                     });
                 }
-            }
-        }
+                Ok(())
+            })
+        })?;
         Ok(found)
     }
 
@@ -860,27 +857,23 @@ impl MoveDisk {
             return Ok(Vec::new());
         };
         let mut found = Vec::new();
-        for project in fs::read_dir(snapshots.descriptor_path())? {
-            check_time(deadline)?;
-            let project = project?;
+        scan_store_entries(&snapshots, agent, deadline, |project| {
             if !project.file_type()?.is_dir() {
-                continue;
+                return Ok(());
             }
             let name = PathBuf::from(project.file_name());
             let Some(project) = optional(snapshots.child(&name, false))? else {
-                continue;
+                return Ok(());
             };
-            for store in fs::read_dir(project.descriptor_path())? {
-                check_time(deadline)?;
-                let store = store?;
+            scan_store_entries(&project, agent, deadline, |store| {
                 if !store.file_type()?.is_dir() {
-                    continue;
+                    return Ok(());
                 }
                 let leaf = PathBuf::from(store.file_name());
                 let Some(store) = optional(project.child(&leaf, false))? else {
-                    continue;
+                    return Ok(());
                 };
-                if let Some(checkout) = snapshot_worktree(&store, deadline)? {
+                if let Some(checkout) = snapshot_worktree(&store, agent, deadline)? {
                     let managed = checkout.starts_with(self.roots.worktrees.path())
                         && self.owns_checkout(agent, &checkout);
                     let scratch = self.roots.agents.path().join(agent).join("scratch");
@@ -891,10 +884,34 @@ impl MoveDisk {
                         found.push(Path::new("snapshot").join(&name).join(leaf));
                     }
                 }
-            }
-        }
+                Ok(())
+            })
+        })?;
         Ok(found)
     }
+}
+
+/// Discovery needs positive evidence. An invalid entry cannot authorize a
+/// move or unregister, and does not invalidate evidence from other stores.
+fn scan_store_entries(
+    root: &PinnedRoot,
+    agent: &str,
+    deadline: RemovalDeadline,
+    mut inspect: impl FnMut(fs::DirEntry) -> io::Result<()>,
+) -> io::Result<()> {
+    check_time(deadline)?;
+    for entry in fs::read_dir(root.descriptor_path())? {
+        check_time(deadline)?;
+        let (path, result) = match entry {
+            Ok(entry) => (root.path().join(entry.file_name()), inspect(entry)),
+            Err(error) => (root.path().to_path_buf(), Err(error)),
+        };
+        if let Err(error) = result {
+            check_time(deadline)?;
+            tracing::warn!(agent_id = agent, path = %path.display(), %error, "skipping unreadable entry during removal discovery");
+        }
+    }
+    check_time(deadline)
 }
 
 fn parent_and_name(path: &Path) -> io::Result<(&Path, &OsStr)> {
@@ -945,16 +962,32 @@ fn registration_checkout(dir: &PinnedRoot) -> io::Result<Option<PathBuf>> {
     Ok(path.parent().map(lexical_path))
 }
 
-fn snapshot_worktree(store: &PinnedRoot, deadline: RemovalDeadline) -> io::Result<Option<PathBuf>> {
-    let Some(config) = optional(store.open_regular(Path::new("config")))? else {
+fn snapshot_worktree(
+    store: &PinnedRoot,
+    agent: &str,
+    deadline: RemovalDeadline,
+) -> io::Result<Option<PathBuf>> {
+    let Some(mut config) = optional(store.open_regular(Path::new("config")))? else {
         return Ok(None);
     };
-    if config.metadata()?.len() > MAX_SNAPSHOT_CONFIG_BYTES {
+    let mut bytes = Vec::new();
+    (&mut config)
+        .take(MAX_SNAPSHOT_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SNAPSHOT_CONFIG_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "OpenCode snapshot config is too large",
         ));
     }
+    // Managed worktree paths include the literal agent id.
+    if !bytes
+        .windows(agent.len())
+        .any(|part| part == agent.as_bytes())
+    {
+        return Ok(None);
+    }
+    config.rewind()?;
     check_time(deadline)?;
     let output = run_with_deadline(
         Command::new("git")
@@ -1268,6 +1301,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn removal_skips_unreadable_foreign_repositories_and_overlong_backlinks() {
+        use std::os::unix::fs::symlink;
+
+        let (dir, engine) = fixture();
+        let repos = dir.path().join("repos");
+        let bare = repos.join("one.git");
+        let agent = AgentId::new("123");
+        let checkout = repos.join("worktrees/one/123");
+        let registration = staged_registration(&bare, &checkout, "feature");
+        let unknown = bare.join("worktrees/unknown");
+        fs::create_dir(&unknown).unwrap();
+        let oversized = vec![b'x'; MAX_BACKLINK_BYTES as usize + 1];
+        fs::write(unknown.join("gitdir"), &oversized).unwrap();
+
+        let foreign = repos.join("foreign.git");
+        let foreign_data = dir.path().join("foreign-registrations");
+        fs::create_dir(&foreign).unwrap();
+        fs::create_dir(&foreign_data).unwrap();
+        fs::write(foreign_data.join("keep"), "foreign").unwrap();
+        // The scan refuses to follow an unpinned worktrees folder.
+        symlink(&foreign_data, foreign.join("worktrees")).unwrap();
+
+        let result = engine.remove_agent_data(agent, Scope::Checkout).await;
+        assert_eq!(result, serde_json::json!({"done": true}));
+        assert!(!checkout.exists() && !registration.exists());
+        assert_eq!(fs::read(unknown.join("gitdir")).unwrap(), oversized);
+        assert_eq!(
+            fs::read_link(foreign.join("worktrees")).unwrap(),
+            foreign_data
+        );
+        assert_eq!(
+            fs::read_to_string(foreign_data.join("keep")).unwrap(),
+            "foreign"
+        );
+    }
+
+    #[tokio::test]
     async fn unregister_failure_keeps_the_open_removal_and_retry_finishes_it() {
         use std::os::unix::fs::symlink;
         let (dir, engine) = fixture();
@@ -1455,6 +1525,8 @@ mod tests {
         let unrelated = roots.worktrees.path().join("bucket/123-similar");
         let old = opencode.join("snapshot/project/old");
         let other = opencode.join("snapshot/project/other");
+        let broken = opencode.join("snapshot/project/broken");
+        let unrelated_broken = opencode.join("snapshot/project/unrelated-broken");
         for (store, worktree) in [(&old, checkout), (&other, unrelated)] {
             fs::create_dir_all(store).unwrap();
             fs::write(
@@ -1463,6 +1535,19 @@ mod tests {
             )
             .unwrap();
         }
+        fs::create_dir(&broken).unwrap();
+        fs::create_dir(&unrelated_broken).unwrap();
+        // A substring match is not ownership evidence, nor is a broken config.
+        let broken_config = "[core\nworktree = /other/1234\n";
+        let unrelated_config = "[core\nworktree = /other/789\n";
+        fs::write(broken.join("config"), broken_config).unwrap();
+        fs::write(unrelated_broken.join("config"), unrelated_config).unwrap();
+        let broken_store = PinnedRoot::admit(&broken, false).unwrap();
+        let unrelated_store = PinnedRoot::admit(&unrelated_broken, false).unwrap();
+        assert!(snapshot_worktree(&broken_store, "123", deadline()).is_err());
+        assert!(snapshot_worktree(&unrelated_store, "123", deadline())
+            .unwrap()
+            .is_none());
         let disk = MoveDisk::open(roots, Scope::Agent, &opencode).unwrap();
         let id = Uuid::new_v4();
         let mut record = RemovalRecord::new(&AgentId::new("123"));
@@ -1472,6 +1557,14 @@ mod tests {
         assert_eq!(record.moves.len(), 1);
         disk.apply(id, &record, &[], deadline()).unwrap();
         assert!(!old.exists() && other.is_dir());
+        assert_eq!(
+            fs::read_to_string(broken.join("config")).unwrap(),
+            broken_config
+        );
+        assert_eq!(
+            fs::read_to_string(unrelated_broken.join("config")).unwrap(),
+            unrelated_config
+        );
         fs::create_dir(&old).unwrap();
         assert!(old.is_dir());
         assert!(opencode
