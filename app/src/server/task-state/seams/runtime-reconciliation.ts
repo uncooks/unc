@@ -955,7 +955,7 @@ export async function reconcileActiveAgents(
               agent.turnIncarnationId === null
                 ? sql`false`
                 : eq(forkSpawnAttempts.incarnation, agent.turnIncarnationId),
-              inArray(forkSpawnAttempts.state, ["dispatching", "failed"]),
+              inArray(forkSpawnAttempts.state, ["dispatching", "captured", "failed"]),
             ),
           )
           .returning({ id: forkSpawnAttempts.attemptId });
