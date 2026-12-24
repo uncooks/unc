@@ -36,7 +36,6 @@ import {
   validateGitCredentialEnvelope,
   type GitCredentialIssueInput,
   type ResolvedGitCredential,
-  type GitActor,
 } from "./credentials";
 import { GitProviderError, ProjectRepositoryMismatchError } from "./errors";
 import {
@@ -155,7 +154,7 @@ export async function prepareRemoteHookAdmin(
 const branchIndependent = { branchIndependent: true } as const;
 
 export async function pinnedPushProbeCredential(db: AppDb, anchor: RemoteAnchor) {
-  return issue(db, anchor, { op: "provider_read", actor: null }, branchIndependent);
+  return issue(db, anchor, { op: "provider_read" }, branchIndependent);
 }
 
 async function issue(
@@ -314,14 +313,13 @@ function provider(
           ? issue(db, anchor, {
               op: "push",
               operation: "push",
-              actor: null,
               fresh: true,
               mintFence,
             })
           : issue(
               reader ?? db,
               anchor,
-              { op, operation, fresh, actor: null, targetKind, mintFence },
+              { op, operation, fresh, targetKind, mintFence },
               deletion
                 ? { branchIndependent: true, deletion: true }
                 : publication ||
@@ -555,7 +553,7 @@ export async function prepareRemoteCredential(
     credential: await issue(
       db,
       anchor,
-      { op: operation, actor: null },
+      { op: operation },
       operation === "push" ? branchIndependent : undefined,
     ),
   };
@@ -570,7 +568,7 @@ export async function renewRemoteCredential(
   if (credential.principal !== "github_app" || anchor.kind !== "github_app")
     throw new CoverageChangedError();
   const options = operation === "push" ? branchIndependent : undefined;
-  const renewed = await issue(db, anchor, { op: operation, fresh: true, actor: null }, options);
+  const renewed = await issue(db, anchor, { op: operation, fresh: true }, options);
   await currentRemoteSelection(db, anchor, options);
   return { anchor, operation, credential: renewed };
 }
@@ -661,12 +659,11 @@ function retainExecutionFetchCredential(
 export async function prepareExecutionFetchCredential(
   db: AppDb,
   target: PinnedExecutionRepository,
-  actor: GitActor = null,
   transportUrl = target.repoUrl,
 ) {
   const { anchor } = await requireRemoteSelection(db, target.ref);
   assertExecutionAnchor(target, anchor, transportUrl);
-  const credential = await issue(db, anchor, { op: "fetch", actor }, branchIndependent);
+  const credential = await issue(db, anchor, { op: "fetch" }, branchIndependent);
   return retainExecutionFetchCredential(target, anchor, credential, transportUrl);
 }
 
@@ -679,12 +676,7 @@ export async function renewExecutionFetchCredential(
   const transportUrl = witness.transportUrl;
   assertExecutionAnchor(target, anchor, transportUrl);
   if (anchor.kind !== "github_app") throw new CoverageChangedError();
-  const credential = await issue(
-    db,
-    anchor,
-    { op: "fetch", actor: null, fresh: true },
-    branchIndependent,
-  );
+  const credential = await issue(db, anchor, { op: "fetch", fresh: true }, branchIndependent);
   return retainExecutionFetchCredential(target, anchor, credential, transportUrl);
 }
 

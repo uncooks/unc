@@ -3271,7 +3271,6 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
             agent: claimedAgent,
             hostProject: project,
             runtimeId: rt.id,
-            actor: { userId: task.createdBy },
             prepareCredentials: true,
           })) ?? [])
         : [];
@@ -3292,7 +3291,6 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
         ? await buildExecutionSpawnGitConfig(db, executionTarget, {
             worktree: (repo) => codeTargetWorktree(codeTargetLaunch, taskBaseBranch(task, repo)),
             user: taskUser,
-            actor: { userId: task.createdBy },
             wireName: agent.wireName,
           })
         : executionTarget.snapshot.kind === "git"
@@ -3308,7 +3306,6 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
                       preserveExistingBranch: false,
                     },
               user: taskUser,
-              actor: { userId: task.createdBy },
               wireName: agent.wireName,
             })
           : null,

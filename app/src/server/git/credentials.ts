@@ -38,7 +38,6 @@ export interface GitCredentialIssueInput {
   mintOnMiss?: import("./github-app/client").InstallationTokenOptions["mintOnMiss"];
   targetKind?: "issue" | "pr";
   op: GitCredentialOp;
-  actor: GitActor;
   operation?: GitCredentialOperation;
   fresh?: boolean;
   requirePush?: boolean;

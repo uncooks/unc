@@ -117,7 +117,7 @@ export async function handleRepoFetchDue(
     verifiedOwner.repositoryId,
   ]);
   await withRepoFetchThrottle(key, FETCH_INTERVAL_MS, async () => {
-    const credential = await prepareExecutionFetchCredential(db, owner.pinned, null, repoUrl);
+    const credential = await prepareExecutionFetchCredential(db, owner.pinned, repoUrl);
     const ownership = { runtimeId, hint, projectId, remoteId, repository: owner.repository };
     const lockOwners = repoFetchOwnerPolicy.bind(ownership);
     // The socket retains the physical fetch until ACK or disconnect. Only the

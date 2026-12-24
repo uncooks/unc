@@ -492,7 +492,7 @@ describePostgres("agent spawn claim uniqueness", () => {
       await first.query("UPDATE members SET role='owner' WHERE id=$1", [task.membershipId]);
     return task;
   }
-  async function workerGit(task: ScaffoldResult, agentId: number) {
+  async function workerGit(agentId: number) {
     const { resolveStoredAgentExecutionTarget, buildExecutionSpawnGitConfig } =
       await import("@/server/engine/agent-execution-repo");
     const [agent] = await first.db.select().from(agents).where(eq(agents.id, agentId));
@@ -515,7 +515,6 @@ describePostgres("agent spawn claim uniqueness", () => {
           branch: agent.branchName,
         }),
         user: undefined,
-        actor: { userId: task.userId },
         wireName: agent.wireName,
       },
     );
@@ -576,7 +575,7 @@ describePostgres("agent spawn claim uniqueness", () => {
         const dispatch = childId
           ? dispatchRuntimeSpawnEffectById(first.db, childId)
           : executeSpawnWorker({
-              ...(await workerGit(task, agentId)),
+              ...(await workerGit(agentId)),
               db: first.db,
               coordinatorRuntimeId: `spawn-repair-runtime-${taskNumber}`,
               workerAgentId: agentId,
@@ -684,7 +683,7 @@ describePostgres("agent spawn claim uniqueness", () => {
         const dispatch = childId
           ? dispatchRuntimeSpawnEffectById(heldDb, childId)
           : executeSpawnWorker({
-              ...(await workerGit(task, agentId)),
+              ...(await workerGit(agentId)),
               db: heldDb,
               coordinatorRuntimeId: `spawn-repair-runtime-${taskNumber}`,
               workerAgentId: agentId,
