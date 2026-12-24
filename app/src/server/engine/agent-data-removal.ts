@@ -2,16 +2,18 @@ import { and, eq, sql } from "drizzle-orm";
 import { dbNow } from "@/server/db/sql-clock";
 import { agentDataRemovals, runtimes } from "@/server/db/schema";
 import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";
-import { SessionSupersededError, type AppDbOrTx } from "@/server/runtime/session-authority";
+import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { requestDispatch } from "@/server/scheduler/wakeups";
 import type { Tx } from "@/server/task-state/tx";
 
 type RemovalRow = typeof agentDataRemovals.$inferSelect;
 type RemovalRequest = Pick<RemovalRow, "agentId" | "runtimeId" | "scope">;
 const REMOVAL_PRIORITY_INTERVAL_SECONDS = 60;
-const REMOVAL_WAIT_MESSAGE = "Agent data removal is pending; try again";
+export const AGENT_DATA_REMOVAL_FAILURE_CODE = "agent_data_removal_failed";
+export const REMOVAL_WAIT_MESSAGE = "Agent data removal is pending; try again";
 
-export class AgentDataRemovalPendingError extends SessionSupersededError {
+export class AgentDataRemovalPendingError extends CommandNotDispatchedError {
   constructor(lastError: string | null) {
     super(lastError ?? REMOVAL_WAIT_MESSAGE);
     this.name = "AgentDataRemovalPendingError";
@@ -68,29 +70,36 @@ export function noAgentDataRemovalSql(
       AND ${agentDataRemovals.agentId} = ${agentId})`;
 }
 
-/** Call with the agent lock retained through the socket send. */
-export async function assertAgentDataRemovalCleared(
-  tx: Tx,
-  runtimeId: string | null,
-  agentId: number,
-) {
-  const row = runtimeId === null ? undefined : await removalPending(tx, runtimeId, agentId);
-  if (row) throw new AgentDataRemovalPendingError(row.lastError);
+// oxlint-disable-next-line typescript/no-restricted-types -- Accepts a caught exception from local or relayed dispatch.
+export function isAgentDataRemovalPendingError(error: unknown): error is Error {
+  return (
+    error instanceof AgentDataRemovalPendingError ||
+    (error instanceof Error && error.name === "AgentDataRemovalPendingError")
+  );
 }
 
-/** Prioritize a waiting start without postponing a removal that is already due. */
-export async function prioritizeAgentDataRemoval(
+type LaunchDecision =
+  | { kind: "clear" }
+  | { kind: "wait"; until: Date }
+  | { kind: "failed"; error: string };
+
+/** Classify under one database clock. The send guard only reads, since it rolls back on refusal. */
+export async function agentDataLaunchDecision(
   tx: Tx,
   runtimeId: string,
   agentId: number,
-): Promise<RemovalRow | undefined> {
-  const [row] = await tx
-    .select()
+  { prioritize = true }: { prioritize?: boolean } = {},
+): Promise<LaunchDecision> {
+  const eligible = sql<boolean>`(${agentDataRemovals.attemptedAt} IS NULL OR ${agentDataRemovals.attemptedAt} <= ${dbNow()} - make_interval(secs => ${REMOVAL_PRIORITY_INTERVAL_SECONDS}::integer))`;
+  const query = tx
+    .select({ row: agentDataRemovals, eligible })
     .from(agentDataRemovals)
-    .where(and(eq(agentDataRemovals.runtimeId, runtimeId), eq(agentDataRemovals.agentId, agentId)))
-    .for("update");
-  if (!row) return;
-  const eligible = sql`(${agentDataRemovals.attemptedAt} IS NULL OR ${agentDataRemovals.attemptedAt} <= ${dbNow()} - make_interval(secs => ${REMOVAL_PRIORITY_INTERVAL_SECONDS}::integer))`;
+    .where(and(eq(agentDataRemovals.runtimeId, runtimeId), eq(agentDataRemovals.agentId, agentId)));
+  const [current] = await (prioritize ? query.for("update") : query);
+  if (!current) return { kind: "clear" };
+  const { row } = current;
+  if (row.lastError !== null && !current.eligible) return { kind: "failed", error: row.lastError };
+  if (!prioritize) return { kind: "wait", until: row.retryAt };
   const [updated] = await tx
     .update(agentDataRemovals)
     .set({
@@ -105,5 +114,17 @@ export async function prioritizeAgentDataRemoval(
     )
     .returning();
   if (updated) await requestDispatch(tx, runtimeId, { lane: "service", dueAt: updated.retryAt });
-  return updated ?? row;
+  return { kind: "wait", until: (updated ?? row).retryAt };
+}
+
+/** Call with the agent lock retained through the socket send. */
+export async function assertAgentDataRemovalCleared(
+  tx: Tx,
+  runtimeId: string | null,
+  agentId: number,
+) {
+  if (runtimeId === null) return;
+  const decision = await agentDataLaunchDecision(tx, runtimeId, agentId, { prioritize: false });
+  if (decision.kind !== "clear")
+    throw new AgentDataRemovalPendingError(decision.kind === "failed" ? decision.error : null);
 }

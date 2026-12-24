@@ -24,6 +24,7 @@ import { SessionSupersededError } from "@/server/runtime/session-authority";
 import type { RuntimeStageContext } from "@/server/scheduler/types";
 import { assertWakeupLease, WakeupLeaseLostError } from "@/server/scheduler/wakeups";
 import { sanitizeEffectDiagnostic } from "@/server/task-state/effects/sanitize";
+import { wakeFailedAgentDataRemoval } from "./agent-data-removal-settlement";
 import { holdClosureReviewDream } from "./closure-review-dream";
 
 type RemovalRow = typeof agentDataRemovals.$inferSelect;
@@ -167,7 +168,7 @@ async function rescheduleRemoval(
       .from(agentDataRemovals)
       .where(eq(agentDataRemovals.id, row.id))
       .for("update");
-    if (!current) return true;
+    if (!current) return "gone";
     const now = await assertWakeupLease(tx, pass.runtimeId, pass.leaseToken, {
       lane: "service",
       now: pass.leaseNow?.(),
@@ -179,9 +180,10 @@ async function rescheduleRemoval(
         lastError,
       })
       .where(eq(agentDataRemovals.id, row.id));
-    return true;
+    return "rescheduled";
   });
-  if (persisted !== true) throw new SessionSupersededError();
+  if (persisted === undefined) throw new SessionSupersededError();
+  return persisted === "rescheduled";
 }
 
 async function sendRemoval(
@@ -234,10 +236,10 @@ async function sendRemoval(
     await onDone(row, result);
     return;
   }
-  const problem = sanitizeEffectDiagnostic(result.error?.trim() ?? REMOVAL_FAILURE).slice(
-    0,
-    REMOVAL_ERROR_LIMIT,
-  );
+  const reported = result.error?.trim();
+  const problem = sanitizeEffectDiagnostic(
+    reported === "" ? REMOVAL_FAILURE : (reported ?? REMOVAL_FAILURE),
+  ).slice(0, REMOVAL_ERROR_LIMIT);
   if (result.retrySoon) {
     console.warn("[agent-data-removal] runtime will retry", {
       runtimeId: row.runtimeId,
@@ -246,12 +248,13 @@ async function sendRemoval(
       error: problem,
     });
   }
-  await rescheduleRemoval(
+  const updated = await rescheduleRemoval(
     pass,
     row,
     result.retrySoon ? REMOVAL_RETRY_SOON_MS : REMOVAL_FAILURE_RETRY_MS,
     result.retrySoon ? null : problem,
   );
+  if (updated && !result.retrySoon) await wakeFailedAgentDataRemoval(pass.db, row);
 }
 
 export async function sendAgentDataRemovals(

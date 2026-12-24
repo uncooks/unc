@@ -21,7 +21,10 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import {
+  accounts,
   agentDataRemovals,
+  forkSpawnAttempts,
+  gitPushRequests,
   agents,
   projects,
   schedulerServiceWakeups,
@@ -29,7 +32,11 @@ import {
   taskEffects,
   taskStates,
 } from "@/server/db/schema";
-import { removalPending, requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
+import {
+  agentDataLaunchDecision,
+  removalPending,
+  requestAgentDataRemoval,
+} from "@/server/engine/agent-data-removal";
 import { ulid } from "ulid";
 import type { AgentConfig } from "@/server/db/json-types";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
@@ -37,7 +44,8 @@ import type { TestDb } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { runSendBoundary } from "../helpers/runtime-command-mocks";
-import { sendAgentDataRemovals } from "@/server/engine/agent-data-removal-dispatch";
+import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
+import { removalHeld, sendAgentDataRemovals } from "@/server/engine/agent-data-removal-dispatch";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import {
   PRUNE_BRANCHES_CAPABILITY,
@@ -237,6 +245,238 @@ describe("agent data removal demand", () => {
       }
     },
   );
+  it.each(["checkout", "agent"] as const)(
+    "releases only the exact row and resets an ended provisional session (%s)",
+    async (scope) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const task = await scaffoldTask(db, { withWorker: false });
+        const { runtimeId } = await createTestRuntime(db, { accountId: task.accountId });
+        const agentId = task.coordinator.id;
+        const incarnation = randomUUID();
+        await db
+          .update(agents)
+          .set({
+            runtimeId,
+            state: "working",
+            pid: 321,
+            turnIncarnationId: incarnation,
+            worktreePath: "/checkout",
+            devServerId: "dev",
+            sessionId: "provisional",
+            sessionProvisional: true,
+            sessionStartedAt: new Date(),
+          })
+          .where(eq(agents.id, agentId));
+        const request = async (target: typeof scope) =>
+          db.transaction((tx) =>
+            requestAgentDataRemoval(tx, [{ agentId, runtimeId, scope: target }]),
+          );
+        await request("checkout");
+        const checkout = await removalPending(db, runtimeId, agentId);
+        if (!checkout) throw new Error("Missing checkout removal");
+        if (scope === "agent") {
+          await request("agent");
+          await settleAgentDataRemoval(db, checkout, { done: true });
+          expect(await removalPending(db, runtimeId, agentId)).toMatchObject({ scope });
+          expect((await db.select().from(agents).where(eq(agents.id, agentId)))[0]?.pid).toBe(321);
+        }
+        const requested = await removalPending(db, runtimeId, agentId);
+        if (!requested) throw new Error("Missing removal");
+        await settleAgentDataRemoval(db, requested, {
+          done: true,
+          session: { id: "final", replaces: "provisional", resumable: true },
+        });
+        expect(await removalPending(db, runtimeId, agentId)).toBeUndefined();
+        const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+        expect(agent).toMatchObject({
+          state: "unknown",
+          pid: null,
+          worktreePath: "",
+          devServerId: null,
+          turnIncarnationId: null,
+          runtimeSpawnTerminalIncarnationId: incarnation,
+          sessionId: scope === "agent" ? null : "final",
+          sessionProvisional: false,
+        });
+        await db
+          .update(agents)
+          .set({ turnIncarnationId: randomUUID(), pid: 322 })
+          .where(eq(agents.id, agentId));
+        await settleAgentDataRemoval(db, requested, { done: true });
+        expect((await db.select().from(agents).where(eq(agents.id, agentId)))[0]?.pid).toBe(322);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it("does not reset an agent that moved to another runtime", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const task = await scaffoldTask(db, { withWorker: false });
+      const { runtimeId } = await createTestRuntime(db, { accountId: task.accountId });
+      const { runtimeId: moved } = await createTestRuntime(db, { accountId: task.accountId });
+      const agentId = task.coordinator.id;
+      const incarnation = randomUUID();
+      await db.transaction((tx) =>
+        requestAgentDataRemoval(tx, [{ agentId, runtimeId, scope: "agent" }]),
+      );
+      const row = await removalPending(db, runtimeId, agentId);
+      if (!row) throw new Error("Missing removal");
+      await db
+        .update(agents)
+        .set({
+          runtimeId: moved,
+          state: "working",
+          pid: 11,
+          turnIncarnationId: incarnation,
+          worktreePath: "/new-checkout",
+          sessionId: "new-session",
+        })
+        .where(eq(agents.id, agentId));
+      await settleAgentDataRemoval(db, row, { done: true });
+      expect(await removalPending(db, runtimeId, agentId)).toBeUndefined();
+      expect((await db.select().from(agents).where(eq(agents.id, agentId)))[0]).toMatchObject({
+        runtimeId: moved,
+        pid: 11,
+        turnIncarnationId: incarnation,
+        worktreePath: "/new-checkout",
+        sessionId: "new-session",
+      });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("holds only recent source forks and pushes sent to the exact checkout", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const fixture = await scaffoldTask(db, { withWorker: true });
+      const { runtimeId } = await createTestRuntime(db, { accountId: fixture.accountId });
+      const agentId = fixture.coordinator.id;
+      const worker = fixture.worker;
+      if (!worker) throw new Error("Missing fork target");
+      const incarnation = randomUUID();
+      const path = "/exact-checkout";
+      await db
+        .update(agents)
+        .set({ runtimeId, turnIncarnationId: incarnation, worktreePath: path })
+        .where(eq(agents.id, agentId));
+      await db.transaction((tx) =>
+        requestAgentDataRemoval(tx, [{ agentId, runtimeId, scope: "agent" }]),
+      );
+      const row = await removalPending(db, runtimeId, agentId);
+      if (!row) throw new Error("Missing removal");
+      const createdAt = row.createdAt;
+      const at = (delta: number) => new Date(createdAt.getTime() + delta);
+      const attemptId = randomUUID();
+      await db.insert(forkSpawnAttempts).values({
+        attemptId,
+        rootAttemptId: attemptId,
+        demandOrderId: attemptId,
+        taskId: fixture.taskId,
+        agentId: worker.id,
+        runtimeId,
+        generation: 0,
+        incarnation: randomUUID(),
+        runtimeCommandId: randomUUID(),
+        sourceAgentId: agentId,
+        sourceSessionId: "source",
+        state: "waiting_slot",
+        createdAt,
+        repoExpiries: [],
+      });
+      const quarterHour = 15 * 60_000;
+      expect(await removalHeld(db, row, at(quarterHour - 1))).toBe(true);
+      expect(await removalHeld(db, row, at(quarterHour))).toBe(false);
+      await db
+        .update(forkSpawnAttempts)
+        .set({ state: "captured" })
+        .where(eq(forkSpawnAttempts.attemptId, attemptId));
+      const pushId = ulid();
+      await db.insert(gitPushRequests).values({
+        id: pushId,
+        taskId: fixture.taskId,
+        projectId: fixture.projectId,
+        runtimeId,
+        coordinatorAgentId: agentId,
+        repoUrl: "https://github.com/example/repo",
+        gitProvider: "github",
+        defaultBranch: "main",
+        branch: "work",
+        origin: "manual",
+        timeoutSeconds: 30,
+        deadlineAt: at(30_000),
+        createdAt,
+      });
+      await db.execute(
+        sql`UPDATE git_push_requests SET credential_fence = ${JSON.stringify({
+          checkout: {
+            worktreePath: path,
+            expectedExecutionGeneration: 0,
+            expectedSpawnIncarnationId: incarnation,
+          },
+        })}::jsonb WHERE id = ${pushId}`,
+      );
+      expect(await removalHeld(db, row, at(1))).toBe(false);
+      await db
+        .update(gitPushRequests)
+        .set({ sendAttempts: 1 })
+        .where(eq(gitPushRequests.id, pushId));
+      expect(await removalHeld(db, row, at(29_999))).toBe(true);
+      expect(await removalHeld(db, row, at(30_000))).toBe(false);
+      await db
+        .update(agents)
+        .set({ worktreePath: "/another-checkout" })
+        .where(eq(agents.id, agentId));
+      expect(await removalHeld(db, row, at(100))).toBe(false);
+      await db.update(agents).set({ worktreePath: path }).where(eq(agents.id, agentId));
+      await db
+        .update(accounts)
+        .set({ deletionStartedAt: at(100) })
+        .where(eq(accounts.id, fixture.accountId));
+      expect(await removalHeld(db, row, at(100))).toBe(false);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("prioritizes an old failed removal for one fresh attempt rather than refusing the start", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const fixture = await scaffoldTask(db, { withWorker: false });
+      const { runtimeId } = await createTestRuntime(db, { accountId: fixture.accountId });
+      const agentId = fixture.coordinator.id;
+      const owner = eq(agentDataRemovals.agentId, agentId);
+      const decide = () => db.transaction((tx) => agentDataLaunchDecision(tx, runtimeId, agentId));
+      expect(await decide()).toEqual({ kind: "clear" });
+      await db.transaction((tx) =>
+        requestAgentDataRemoval(tx, [{ agentId, runtimeId, scope: "checkout" }]),
+      );
+      const oneHourLater = new Date(Date.now() + 60 * 60_000);
+      await db
+        .update(agentDataRemovals)
+        .set({
+          attemptedAt: sql`date_trunc('milliseconds', now())`,
+          retryAt: oneHourLater,
+          lastError: "permission denied",
+        })
+        .where(owner);
+      expect(await decide()).toEqual({ kind: "failed", error: "permission denied" });
+      await db
+        .update(agentDataRemovals)
+        .set({ attemptedAt: sql`date_trunc('milliseconds', now() - interval '61 seconds')` })
+        .where(owner);
+      expect(await decide()).toMatchObject({ kind: "wait" });
+      const prioritized = await removalPending(db, runtimeId, agentId);
+      expect(prioritized?.wanted).toBe(true);
+      expect(prioritized?.retryAt.getTime()).toBeLessThan(oneHourLater.getTime());
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("keeps the first request time and replaces the identity only when the scope grows", async () => {
     const { db, pglite } = await createTestDatabase();
     try {

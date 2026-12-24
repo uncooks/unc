@@ -58,11 +58,16 @@ export async function holdTeardownForClosureReviewDream(
     return null;
   const agentId = Number(effect.target);
   if (!Number.isSafeInteger(agentId) || agentId <= 0) return null;
+  const [current] = await db
+    .select({ createdAt: taskEffects.createdAt })
+    .from(taskEffects)
+    .where(eq(taskEffects.id, effect.id));
   if (
+    !current ||
     !(await holdClosureReviewDream(db, {
       agentId,
       taskId: effect.taskId,
-      createdAt: effect.createdAt,
+      createdAt: current.createdAt,
     }))
   )
     return null;

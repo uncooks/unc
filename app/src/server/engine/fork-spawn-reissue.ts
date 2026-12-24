@@ -1,3 +1,4 @@
+import { isAgentDataRemovalPendingError, noAgentDataRemovalSql } from "./agent-data-removal";
 import {
   readTaskExecutionPaused,
   taskExecutionUnpausedSql,
@@ -34,9 +35,24 @@ import {
   releaseDueRow,
   defineDueClaim,
   type DueWorkJob,
+  type DueWorkOutcome,
 } from "@/server/scheduler/due-work";
 import { lockRuntimeCapacity } from "@/server/task-state/runtime-capacity";
 import type { Tx } from "@/server/task-state/tx";
+
+function preserveForkDueAt(attemptId: string): DueWorkOutcome {
+  return {
+    next: null,
+    fenceExternal: async (tx) => {
+      const [current] = await tx
+        .select({ dueAt: forkSpawnAttempts.dueAt })
+        .from(forkSpawnAttempts)
+        .where(eq(forkSpawnAttempts.attemptId, attemptId))
+        .for("update");
+      return { next: current?.dueAt ?? null, preserveRetry: true };
+    },
+  };
+}
 
 export async function expiredForkAttempt(
   db: AppDbOrTx,
@@ -245,6 +261,7 @@ function olderForkCanRunSql(attempt: SQL): SQL {
       AND (older.demand_at,coalesce(older.demand_order_id,older.attempt_id)) <
         (${attempt}.demand_at,coalesce(${attempt}.demand_order_id,${attempt}.attempt_id))
       AND (older.retry_not_before IS NULL OR older.retry_not_before<=now())
+      AND ${noAgentDataRemovalSql(sql`older.runtime_id`, sql`older.agent_id`)}
       AND (SELECT true FROM task_states older_state
         WHERE older_state.task_id=older.task_id AND older_state.phase<>'closed'
           AND NOT (older_state.phase='assess' AND older_state.assess_mode='dormant')
@@ -300,7 +317,12 @@ function createForkAdmissionJob(
       claim.planCases().map((item) => ({
         ...item,
         // Older feasible demand is a range on the same runtime's order key.
-        selectiveOn: [...(item.selectiveOn ?? []), "fork_spawn_attempts.demand_at"],
+        selectiveOn: [
+          ...(item.selectiveOn ?? []),
+          "fork_spawn_attempts.demand_at",
+          "agent_data_removals.runtime_id",
+          "agent_data_removals.agent_id",
+        ],
       })),
     name,
     concurrency: 2,
@@ -455,8 +477,13 @@ function createForkAdmissionJob(
                 )
                 .for("update");
               if (target) {
-                // oxlint-disable-next-line typescript/no-restricted-types -- DB-only cleanup shares the admission task owner transaction.
-                await markForkSetupFailed(tx as unknown as AppDb, row.taskId, row.agentId);
+                await markForkSetupFailed(
+                  // oxlint-disable-next-line typescript/no-restricted-types -- DB-only cleanup shares the admission task owner transaction.
+                  tx as unknown as AppDb,
+                  row.taskId,
+                  row.agentId,
+                  isAgentDataRemovalPendingError(error) ? error.message : undefined,
+                );
               }
               await declareTaskEntitySources(tx, row.taskId, ["fork_spawn_attempts", "agents"]);
             }
@@ -478,7 +505,7 @@ function createForkAdmissionJob(
         return { next: null };
       }
       if (claim === "stale") return { next: null };
-      if (claim.waitingForSlot) return { next: new Date(Date.now() + 30_000) };
+      if (claim.waitingForSlot) return preserveForkDueAt(row.attemptId);
       const [source] = await db
         .select({ pid: agents.pid })
         .from(agents)
@@ -494,8 +521,8 @@ function createForkAdmissionJob(
         if (owner?.batch.wakeEffectId) dispatchDreamWakeAfterCommit(db, owner.batch.wakeEffectId);
         return { next: null };
       }
-      await settleForkAgentSpawn(db, await dispatchForkAgentSpawn(db, claim));
-      return { next: null };
+      const settled = await settleForkAgentSpawn(db, await dispatchForkAgentSpawn(db, claim));
+      return settled === "queued" ? preserveForkDueAt(row.attemptId) : { next: null };
     },
     complete: async (row, outcome) => {
       await completeDueRow(db, {

@@ -1,5 +1,5 @@
 import { FIRST_START_PROVISION_UNVERIFIED } from "@/lib/agent-error-copy";
-import { AgentDataRemovalPendingError, prioritizeAgentDataRemoval } from "./agent-data-removal";
+import { agentDataLaunchDecision, REMOVAL_WAIT_MESSAGE } from "./agent-data-removal";
 import {
   armFirstStartPrerequisiteRetry,
   readRefusedFirstStartRecovery,
@@ -481,9 +481,9 @@ export async function requestBrowserAgentRespawn(
       .where(and(eq(agents.id, input.agentId), eq(agents.taskId, input.taskId)));
     const runtimeId = task.runtimeId ?? placement?.runtimeId;
     if (runtimeId) {
-      const removal = await prioritizeAgentDataRemoval(tx, runtimeId, input.agentId);
-      if (removal)
-        return { removalWait: new AgentDataRemovalPendingError(removal.lastError).message };
+      const decision = await agentDataLaunchDecision(tx, runtimeId, input.agentId);
+      if (decision.kind !== "clear")
+        return { removalWait: decision.kind === "failed" ? decision.error : REMOVAL_WAIT_MESSAGE };
     }
     if (state.phase === "closed" && state.outcome === "error") {
       const revival = await reviveFailedTaskInTransaction(tx, task, {

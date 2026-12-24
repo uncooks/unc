@@ -160,7 +160,7 @@ import {
 } from "@/server/engine/dormancy-wake";
 import { hasPendingForkTarget, recordDreamWakeNoSend } from "@/server/engine/dream-wake";
 import { settleIdleRestStopFromExit } from "@/server/engine/idle-agent-park";
-import { prioritizeAgentDataRemoval } from "./agent-data-removal";
+import { AGENT_DATA_REMOVAL_FAILURE_CODE, agentDataLaunchDecision } from "./agent-data-removal";
 import {
   retireDormantTodoReminders,
   unclaimPendingInputsForIncarnation,
@@ -2075,13 +2075,56 @@ async function convertLeasedSpawnRequest(
           .for("update")
           .limit(1);
         if (!currentAgent) return settleWithoutChild("agent is missing");
-        const removal = await prioritizeAgentDataRemoval(tx, runtimeId, currentAgent.id);
-        if (removal) {
+        const removal = await agentDataLaunchDecision(tx, runtimeId, currentAgent.id);
+        if (removal.kind === "failed") {
+          if (currentAgent.pid === null && currentAgent.errorType !== EXECUTION_REPO_INVALIDATED) {
+            const boundary = productionTaskEntityMutationBoundary(db);
+            const commit = await boundary.mutateInTransaction(tx, task.id, async (ownerTx) => {
+              await ownerTx
+                .update(agents)
+                .set({
+                  state: "errored",
+                  ...spawnFailureMarkerFields({
+                    errorType: "spawn_failed",
+                    message: removal.error,
+                  }),
+                  lastErrorProviderCode: AGENT_DATA_REMOVAL_FAILURE_CODE,
+                })
+                .where(eq(agents.id, currentAgent.id));
+              return { value: undefined, sources: ["agents"] };
+            });
+            boundary.publishAfterCommit(
+              tx,
+              commit,
+              [task.id],
+              `removal-blocked-start:${effect.id}`,
+              async (root, settlement) =>
+                publishCommittedTaskMutation(root, {
+                  taskId: task.id,
+                  projectId: task.projectId,
+                  signals: [{ tag: "agentChanged" }],
+                  settlement,
+                }),
+            );
+          }
+          await tx
+            .update(taskEffects)
+            .set({ attempts: sql`greatest(0, ${taskEffects.attempts} - 1)` })
+            .where(
+              and(
+                eq(taskEffects.id, effect.id),
+                eq(taskEffects.state, "leased"),
+                eq(taskEffects.leaseToken, leaseToken),
+              ),
+            );
+          return settleWithoutChild(removal.error);
+        }
+        if (removal.kind === "wait") {
           const deferred = await deferEffectForRuntime(tx, {
             effect,
             leaseToken,
             refundAttempt: true,
-            waitUntil: removal.retryAt,
+            waitUntil: removal.until,
           });
           return {
             outcome: deferred.outcome === "applied" ? "wait_deferred" : "lost_lease",

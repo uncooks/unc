@@ -1,3 +1,5 @@
+import { removalHeld } from "@/server/engine/agent-data-removal-dispatch";
+import { removalPending, requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -256,6 +258,28 @@ describe("member accept before the coordinator review dream", () => {
       const [dreamed] = await db.select().from(agents).where(eq(agents.id, fixture.coordinator.id));
       expect(dreamed?.lastDreamCompletedAt).toBeInstanceOf(Date);
       expect(await holdTeardownForClosureReviewDream(db, teardown)).toBeNull();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("holds checkout removal for a live closure review dream, but not a full purge", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const fixture = await seedDreamReview(db);
+      await initiateCoordinatorDreaming(db, fixture.coordinator);
+      await memberAccept(db, fixture);
+      const agentId = fixture.coordinator.id;
+      const runtimeId = fixture.runtimeId;
+      await db.transaction((tx) =>
+        requestAgentDataRemoval(tx, [{ agentId, runtimeId, scope: "checkout" }]),
+      );
+      const row = await removalPending(db, runtimeId, agentId);
+      if (!row) throw new Error("Missing checkout removal");
+      expect(await removalHeld(db, row, row.createdAt)).toBe(true);
+      expect(await removalHeld(db, { ...row, scope: "agent" }, row.createdAt)).toBe(false);
+      const expired = new Date(row.createdAt.getTime() + CLOSURE_REVIEW_DREAM_HOLD_MS);
+      expect(await removalHeld(db, row, expired)).toBe(false);
     } finally {
       await destroyTestDatabase(pglite);
     }

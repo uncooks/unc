@@ -1,6 +1,7 @@
 import type { AppDb } from "@/server/db/client";
 import { withoutJit } from "@/server/db/jit";
 import { runtimes } from "@/server/db/schema";
+import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
 import {
   nextAgentDataRemovalDueAt,
   sendAgentDataRemovals,
@@ -46,9 +47,9 @@ export async function runRuntimeServicePass(
   });
   const admission = runtimeAdmissionHooks(context);
   const writer = withSchedulerAdmission(context.db, admission);
-  const removalsProcessed = await sendAgentDataRemovals(context, async () => {
-    /* Keep the row until its owner is settled. */
-  });
+  const removalsProcessed = await sendAgentDataRemovals(context, (row, result) =>
+    settleAgentDataRemoval(context.db, row, result),
+  );
   let after: string | null = null;
   for (;;) {
     await refreshRuntimePassNow(context);

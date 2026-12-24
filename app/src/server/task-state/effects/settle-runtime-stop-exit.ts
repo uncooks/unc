@@ -38,7 +38,13 @@ export async function settleLockedStopFromExit(
     .from(taskEffects)
     .where(and(eq(taskEffects.id, effect.id), stoppedRuntimeEvidenceSql("exit", exitId)));
   if (!proved) return false;
+  return settleProvedStop(tx, effect);
+}
 
+async function settleProvedStop(
+  tx: Tx,
+  effect: TaskEffectRow,
+): Promise<"settled" | "stamped" | false> {
   if (
     typeof effect.payload === "object" &&
     effect.payload !== null &&
@@ -76,6 +82,42 @@ export async function settleLockedStopFromExit(
   }
   await requestDispatch(tx, effect.runtimeId);
   return "settled";
+}
+
+/** A confirmed removal is exact absence under the runtime, task and agent locks. */
+export async function settleRuntimeStopsFromRemoval(
+  tx: Tx,
+  owner: {
+    taskId: string;
+    agentId: number;
+    runtimeId: string;
+    executionGeneration: number;
+    spawnIncarnationId: string;
+  },
+): Promise<void> {
+  const rows = await tx
+    .select()
+    .from(taskEffects)
+    .where(
+      and(
+        eq(taskEffects.taskId, owner.taskId),
+        eq(taskEffects.effectKind, "runtime_stop"),
+        inArray(taskEffects.state, ["leased", "ambiguous"]),
+        eq(taskEffects.attemptState, "dispatched"),
+        eq(taskEffects.agentId, String(owner.agentId)),
+        eq(taskEffects.runtimeId, owner.runtimeId),
+        eq(taskEffects.executionGeneration, owner.executionGeneration),
+        eq(taskEffects.spawnIncarnationId, owner.spawnIncarnationId),
+        isUnexcludedStopSql(),
+      ),
+    )
+    .orderBy(asc(taskEffects.id))
+    .for("update");
+  let settled = false;
+  for (const effect of rows) {
+    if ((await settleProvedStop(tx, effect)) === "settled") settled = true;
+  }
+  if (settled) await armTaskDueWork(tx, owner.taskId, { skipIfArmed: true });
 }
 
 /**

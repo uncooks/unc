@@ -1,3 +1,4 @@
+import { isAgentDataRemovalPendingError } from "./agent-data-removal";
 import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { dispatchValidatorRestartLoss } from "./manual-agent-replacement";
 import {
@@ -1165,6 +1166,15 @@ export async function mcpForkAgent(
         });
         continue;
       }
+      if (settled === "queued") {
+        forkWorkDeferred = true;
+        forks.push({
+          agent_id: wireName,
+          status: "waiting",
+          error: "waiting for agent data removal",
+        });
+        continue;
+      }
       if (settled === "stale") throw new McpToolError("fork spawn was superseded; retry");
       forks.push({ agent_id: wireName, status: "spawned" });
     } catch (err) {
@@ -1575,8 +1585,12 @@ async function prepareForks(
       ) {
         throw err;
       }
-      await markForkSetupFailed(db, session.taskId, forkId);
-      batch.failures.push({ wireName: meta.wireName, error: describeErrorForAgent(asError(err)) });
+      const removalError = isAgentDataRemovalPendingError(err) ? err.message : undefined;
+      await markForkSetupFailed(db, session.taskId, forkId, removalError);
+      batch.failures.push({
+        wireName: meta.wireName,
+        error: removalError ?? describeErrorForAgent(asError(err)),
+      });
       recordFailure(meta.wireName, session.taskId, asError(err));
     }
   }
@@ -1727,7 +1741,12 @@ export async function dispatchDeferredForkBatch(
           { wireName: target.wireName, error: reportPublicFailure(error, "plan") },
         ]),
       );
-      await markForkSetupFailed(db, effect.taskId, target.agentId);
+      await markForkSetupFailed(
+        db,
+        effect.taskId,
+        target.agentId,
+        isAgentDataRemovalPendingError(error) ? error.message : undefined,
+      );
     }
   }
   const inFlight: ForkAgentSpawnInFlight[] = [];
@@ -2096,6 +2115,7 @@ export async function markForkSetupFailed(
   db: AppDb,
   taskId: string,
   forkId: number,
+  removalError?: string,
 ): Promise<void> {
   await commitOptionalTaskCardMutation(
     db,
@@ -2126,6 +2146,9 @@ export async function markForkSetupFailed(
           intentionalStopAt: new Date(),
           ...clearResourceUsageOnProcessChange({ pid: null }),
           stopReason: FORK_SETUP_FAILED_STOP_REASON,
+          ...(removalError === undefined
+            ? {}
+            : { errorType: "spawn_failed", lastErrorMessage: removalError }),
           ...stoppedAtFor("errored"),
         })
         .where(and(eq(agents.id, forkId), eq(agents.state, "unknown")))

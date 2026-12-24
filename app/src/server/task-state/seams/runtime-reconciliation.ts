@@ -1287,7 +1287,10 @@ export async function reconcileActiveAgents(
           continue;
         }
 
-        if (cur.turnIncarnationId !== snapshotIncarnation) {
+        if (
+          cur.turnIncarnationId !== snapshotIncarnation ||
+          (snapshotIncarnation === null && cur.runtimeSpawnTerminalIncarnationId !== null)
+        ) {
           mismatchedSnapshotIds.add(id);
           stopAfterCommit(
             id,
