@@ -1393,10 +1393,8 @@ function mailboxJob(db: AppDb, lane: RoutingDeliveryLane): DueWorkJob<MailboxEnt
           if (error instanceof RoutingRemovalDeferred)
             return {
               next: null,
-              preserveRetry: true,
               fenceExternal: async (tx) => ({
                 next: await lockedFollowupRemovalRetryAt(tx, error.taskId, false),
-                preserveRetry: true,
               }),
             };
           const report =

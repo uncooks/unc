@@ -18,7 +18,7 @@ export type SuccessfulFollowupRepairResult =
   | "already_converged"
   | "retryable_pending_disposition"
   | "refused"
-  | { next: Date; preserveRetry: true };
+  | { next: Date };
 
 type FollowupSource = Extract<(typeof events.$inferSelect)["payload"], { type: "UserChat" }>;
 
@@ -104,7 +104,6 @@ export async function recoverSuccessfulFollowupInput(
     if (reopened.removalWait)
       return {
         next: nextRemovalRecheckAt(await dueWorkTime(db, now), reopened.removalWait.until),
-        preserveRetry: true,
       };
     return "retryable_pending_disposition";
   }

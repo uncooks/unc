@@ -71,6 +71,7 @@ import {
   type HumanTextAttachments,
 } from "@/server/engine/human-text-attachments";
 import { RoutingIdentityChanged, RoutingRemovalDeferred } from "./settlement-errors";
+import { setInboxRetentionOwner, waitsForRemoval } from "./delivery-owner";
 import { routeIdentityHold, expireStagedIdentities, expireLeasedHold } from "./identity-holds";
 import {
   effectiveInbox,
@@ -679,7 +680,11 @@ function effectiveFailureOwner(context: RoutingStageContext, delivery: InboxDeli
     : context.latestFailureOwner;
 }
 
-async function lockDeliveryWithFailureRecipients(tx: Tx, context: RoutingStageContext) {
+async function lockDeliveryWithFailureRecipients(
+  tx: Tx,
+  context: RoutingStageContext,
+  waitTaskId?: string,
+) {
   await lockRemoteRouting(tx, context.inbox);
   const [candidate] = await tx
     .select()
@@ -688,11 +693,11 @@ async function lockDeliveryWithFailureRecipients(tx: Tx, context: RoutingStageCo
   if (!candidate) throw new RoutingRetry("lost_lease");
   const locked = await lockFailureRecipientCandidates(tx, [
     ...(candidate.inputRearmedAt ? [await owedTaskId(tx, candidate.id)] : []),
-    effectiveFailureOwner(context, candidate),
+    waitTaskId ?? effectiveFailureOwner(context, candidate),
     await readReceiptTaskId(tx, candidate.receiptId),
   ]);
   const live = await lockRoutingDelivery(tx, context.delivery, { allowMissingReceipt: true });
-  const owner = effectiveFailureOwner(context, live);
+  const owner = waitTaskId ?? effectiveFailureOwner(context, live);
   const owners = locked.verify([
     ...(live.inputRearmedAt ? [await owedTaskId(tx, live.id)] : []),
     owner,
@@ -988,20 +993,32 @@ async function processClaimedIntegrationDeliveryInternal(
         throw error;
       if (error instanceof RoutingDeferred) {
         await db.transaction(async (tx) => {
-          const { live, owner } = await lockDeliveryWithFailureRecipients(tx, context);
+          const waitTask = error instanceof RoutingRemovalDeferred ? error.taskId : undefined;
+          const { live, owner } = await lockDeliveryWithFailureRecipients(tx, context, waitTask);
+          if (waitTask || waitsForRemoval(live))
+            await setInboxRetentionOwner(
+              tx,
+              live.inboxId,
+              (waitTask ? owner : null) ?? live.taskId,
+            );
           await tx
             .update(integrationInboxDeliveries)
             .set({
               destinationProjectId: delivery.destinationProjectId,
               failureOwnerTaskId: owner,
+              ...(waitTask
+                ? {
+                    retryAttempts: 0,
+                    retryFirstFailedAt: null,
+                    retryNotBefore: null,
+                    retryLastError: null,
+                  }
+                : {}),
               routingTrace: [
                 ...live.routingTrace.slice(-63),
                 {
                   step: "deferred",
-                  reason:
-                    error instanceof RoutingRemovalDeferred
-                      ? FOLLOWUP_REMOVAL_WAIT_CODE
-                      : error.reason,
+                  reason: waitTask ? FOLLOWUP_REMOVAL_WAIT_CODE : error.reason,
                 },
               ],
             })
@@ -1177,17 +1194,9 @@ async function runIntegrationDeliveryAttempt(
     if (error instanceof RoutingRemovalDeferred)
       return {
         next: null,
-        preserveRetry: true,
-        fenceExternal: async (tx) => {
-          const [owner] = await tx
-            .select({ id: integrationInboxDeliveries.failureOwnerTaskId })
-            .from(integrationInboxDeliveries)
-            .where(eq(integrationInboxDeliveries.id, row.id));
-          return {
-            next: await lockedFollowupRemovalRetryAt(tx, error.taskId, owner?.id === error.taskId),
-            preserveRetry: true,
-          };
-        },
+        fenceExternal: async (tx) => ({
+          next: await lockedFollowupRemovalRetryAt(tx, error.taskId, true),
+        }),
       };
     if (
       error instanceof RoutingDeferred &&
@@ -1749,6 +1758,7 @@ async function settleExhaustedRoutingDelivery(
           ? `deferred_exhausted:${deferredReason}`
           : "dead_letter"
         : "receipt_expired";
+      if (waitsForRemoval(row)) await setInboxRetentionOwner(tx, row.inboxId, row.taskId);
       await tx
         .update(integrationInboxDeliveries)
         .set({

@@ -2487,7 +2487,9 @@ export async function transitionRecordedResultDocumentRepair(
       const [rearmed] = await rearmEffect(tx, effect.id, {
         availableAt: row ? nextRemovalRecheckAt(now, row.retryAt) : now,
         predicate: eq(taskEffects.leaseToken, leaseToken),
+        clearRetryGate: true,
         changes: {
+          ...effectRetryReset,
           attempts: sql`greatest(0, ${taskEffects.attempts} - 1)`,
           lastError: row
             ? row.lastError
