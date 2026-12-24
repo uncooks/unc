@@ -54,6 +54,8 @@ import { getCoordinatorAgentForTask } from "./coordinator";
 import { HandoffReturnDeferred, validateHandoffReturnEvidence } from "./handoff-return-evidence";
 import type { AuthenticatedHandoffReturn } from "./handoff-return-contract";
 import type { IntegrationReopenOptions } from "@/server/integrations/routing/reopen-contract";
+import { FOLLOWUP_REMOVAL_WAIT_CODE } from "./agent-data-removal-state";
+import { lockedFollowupRemovalRetryAt } from "./agent-data-removal";
 
 type Handoff = typeof taskHandoffs.$inferSelect;
 const RETURN_REPAIR_MS = 30_000;
@@ -929,9 +931,30 @@ export async function dispatchHandoffReturn(db: AppDb, id: string): Promise<void
         await enqueueReturn(tx, row, owner);
       },
     };
-    if (hasConversationRetention(reopen.task))
-      await reopenConversationalTaskForAgent(db, reopen.task.id, reopen.agent, options);
-    else await reopenCompletedTaskForAgent(db, reopen.task.id, reopen.agent, options);
+    const result = hasConversationRetention(reopen.task)
+      ? await reopenConversationalTaskForAgent(db, reopen.task.id, reopen.agent, options)
+      : await reopenCompletedTaskForAgent(db, reopen.task.id, reopen.agent, options);
+    if ("removalWait" in result && result.removalWait) {
+      await db.transaction(async (tx) => {
+        const next = await lockedFollowupRemovalRetryAt(tx, reopen.task.id, true);
+        await tx
+          .update(taskHandoffs)
+          .set({
+            coordinatorClaimToken: null,
+            coordinatorClaimUntil: null,
+            coordinatorAttempts: sql`greatest(0, ${taskHandoffs.coordinatorAttempts} - 1)`,
+            coordinatorLastError: FOLLOWUP_REMOVAL_WAIT_CODE,
+            coordinatorNextAttemptAt: next,
+          })
+          .where(
+            and(
+              eq(taskHandoffs.id, evidence.handoffId),
+              eq(taskHandoffs.coordinatorClaimToken, evidence.claimToken),
+            ),
+          );
+      });
+      return;
+    }
     // A successful callback consumes the claim. Cleanup/runtime deferral retains the obligation.
     await deferReturn(db, evidence, "reopen_deferred");
   } catch (error) {

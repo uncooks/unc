@@ -1,4 +1,3 @@
-import type { SchedulerWakeupLane } from "./wakeups";
 import { runtimes, tasks } from "@/server/db/schema";
 import { wakeDueWorkColumns } from "./due-work-poke";
 import { browserCommandCheckpoint } from "@/server/task-state/browser-command-context";
@@ -62,11 +61,17 @@ import {
   flushDocumentSyncDrains,
   type DocumentSyncCollection,
 } from "@/server/integrations/slack/due-work/document-sync-collection";
-import { asc, inArray, sql, type SQL } from "drizzle-orm";
+import { asc, inArray, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { dbNow } from "@/server/db/sql-clock";
 import type { AppDbOrTx, SessionAuthority } from "@/server/runtime/session-authority";
-import { writeDispatchBatch } from "./wakeups";
+import {
+  dispatchCollectionKey,
+  dispatchKey,
+  writeDispatchBatch,
+  type DispatchDemand,
+  type SchedulerWakeupLane,
+} from "./dispatch-demand";
 
 /**
  * Each root transaction collects demand and flushes ascending lane batches
@@ -74,16 +79,6 @@ import { writeDispatchBatch } from "./wakeups";
  * Lease assertions include their own row in that batch and seal the collector.
  * Plain database requests write immediately. Collection is keyed by handle.
  */
-export interface DispatchDemand {
-  lane?: SchedulerWakeupLane;
-  runtimeId: string;
-  seq: number;
-  dueAt: SQL;
-  /** The producer asked to run the runtime at or before its own clock. */
-  immediate: boolean;
-  createdAt: SQL;
-  updatedAt: SQL;
-}
 interface DispatchCollection {
   cards: CardCursorCollection;
   demands: Map<string, DispatchDemand>;
@@ -104,32 +99,8 @@ interface DispatchCollection {
   /** Commit-time facts seeding this commit's publication memo (`seedPublicationMemo`). */
   memoSeeds: Map<string, PublicationMemoValue>;
 }
-const dispatchCollectionKey = Symbol.for("unc.scheduler.dispatch-collection.state");
 function collectionFor(handle: object): DispatchCollection | undefined {
   return Reflect.get(handle, dispatchCollectionKey) as DispatchCollection | undefined;
-}
-
-export function collectDispatch(tx: AppDbOrTx, demands: readonly DispatchDemand[]): boolean {
-  assertCardRegistrationOpen(tx);
-  const collection = collectionFor(tx);
-  if (!collection) return false;
-  if (collection.sealed) throw new Error("Dispatch requested after final wakeup lock");
-  for (const demand of demands) {
-    const previous = collection.demands.get(dispatchKey(demand.runtimeId, demand.lane));
-    collection.demands.set(
-      dispatchKey(demand.runtimeId, demand.lane),
-      previous
-        ? {
-            ...demand,
-            seq: previous.seq + demand.seq,
-            dueAt: sql`least(${previous.dueAt}, ${demand.dueAt})`,
-            immediate: previous.immediate || demand.immediate,
-            createdAt: previous.createdAt,
-          }
-        : demand,
-    );
-  }
-  return true;
 }
 
 /**
@@ -338,9 +309,6 @@ export async function withPostcommitPublicationAuthority<T>(
     collection.publicationAuthority = previous;
   }
 }
-
-const dispatchKey = (runtimeId: string, lane: SchedulerWakeupLane = "normal") =>
-  `${runtimeId}:${lane}`;
 
 export async function flushDispatch(
   tx: AppDbOrTx,

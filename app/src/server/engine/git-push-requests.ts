@@ -1,4 +1,4 @@
-import { removalPending } from "./agent-data-removal";
+import { removalPending } from "./agent-data-removal-state";
 import { AUTO_PUSH_RETRY_LIMIT, retryPushId } from "./persisted-push";
 import { agentLifecycleEventPayloadSchema } from "@/lib/lifecycle-events";
 import { DORMANCY_PARK_STOP_REASON, IDLE_TTL_STOP_REASON } from "./idle-agent-rest";

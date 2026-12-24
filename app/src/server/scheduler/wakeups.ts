@@ -1,20 +1,16 @@
 import { WakeupLeaseLostError } from "./wakeup-lease-lost-error";
 export { WakeupLeaseLostError } from "./wakeup-lease-lost-error";
-import {
-  collectDispatch,
-  flushDispatch,
-  hasDispatchCollection,
-  type DispatchDemand,
-} from "./dispatch-collection";
-import { and, eq, isNull, lt, lte, ne, or, sql, type SQL } from "drizzle-orm";
+import { flushDispatch, hasDispatchCollection } from "./dispatch-collection";
+import { clockSql, wakeupTable, type SchedulerWakeupLane } from "./dispatch-demand";
+export { requestDispatch, wakeupTable, type SchedulerWakeupLane } from "./dispatch-demand";
+import { and, eq, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { AppDb } from "@/server/db/client";
 import { withReadConnection } from "@/server/db/read-connection";
-import { runtimes, schedulerWakeups, schedulerServiceWakeups } from "@/server/db/schema";
+import { runtimes, schedulerWakeups } from "@/server/db/schema";
 import { sanitizeEffectDiagnostic } from "@/server/task-state/effects/sanitize";
 import { retryAfterFailure } from "@/server/retry-policy";
 import { dueWorkTime } from "./due-work-time";
-import { dbNow } from "@/server/db/sql-clock";
 import { runtimeConnectedSql } from "@/server/runtime/presence";
 import { sessionAuthority, type AppDbOrTx } from "@/server/runtime/session-authority";
 import type { LocalReadySession } from "@/server/runtime/connection";
@@ -24,10 +20,6 @@ export const WAKEUP_RENEW_INTERVAL_MS = 20_000;
 export const SELF_REARM_ERROR = "runtime pass re-armed itself";
 /** The retry policy reaches its 300 s cap on this attempt. */
 const SELF_REARM_CAP_ATTEMPTS = 10;
-export type SchedulerWakeupLane = "normal" | "service";
-export const wakeupTable = (lane: SchedulerWakeupLane) =>
-  lane === "service" ? schedulerServiceWakeups : schedulerWakeups;
-
 export type SchedulerWakeup = typeof schedulerWakeups.$inferSelect;
 export interface ClaimedWakeup extends SchedulerWakeup {
   lane: SchedulerWakeupLane;
@@ -37,108 +29,6 @@ export interface ClaimedWakeup extends SchedulerWakeup {
   claimedSeq: number;
   claimedConnectionId: string;
   claimedConnectionSeq: number;
-}
-
-const clockSql = (now?: Date): SQL => (now ? sql`${now}::timestamptz` : dbNow());
-
-/** Call with the producer's transaction; all wakeup row locks use ascending ids. */
-export async function requestDispatch(
-  tx: AppDbOrTx,
-  runtimeIds: string | null | undefined | readonly (string | null | undefined)[],
-  options: { lane?: SchedulerWakeupLane; dueAt?: Date; now?: Date } = {},
-): Promise<void> {
-  const ids = [
-    ...new Set(
-      (typeof runtimeIds === "string" || runtimeIds == null ? [runtimeIds] : runtimeIds).filter(
-        (id): id is string => id != null,
-      ),
-    ),
-  ].sort();
-  const now = clockSql(options.now);
-  const due = options.dueAt ? sql`${options.dueAt}::timestamptz` : now;
-  const immediate = !options.dueAt || options.dueAt <= (options.now ?? new Date());
-  const demands = ids.map((runtimeId) => ({
-    runtimeId,
-    lane: options.lane ?? "normal",
-    seq: 1,
-    dueAt: due,
-    immediate,
-    createdAt: now,
-    updatedAt: now,
-  }));
-  if (!collectDispatch(tx, demands)) await writeDispatchBatch(tx, demands);
-}
-
-/** Missing rows and conflict updates acquire locks in runtime-id, then lane order. */
-export async function writeDispatchBatch(
-  tx: AppDbOrTx,
-  demands: readonly DispatchDemand[],
-  options: { existingRuntimeOnly?: boolean } = {},
-): Promise<void> {
-  // A sole lease identity is locked by the assertion immediately after this flush.
-  if (demands.length === 1 && demands[0]?.seq === 0) return;
-  const sorted = [...demands].sort((a, b) =>
-    a.runtimeId < b.runtimeId
-      ? -1
-      : a.runtimeId > b.runtimeId
-        ? 1
-        : (a.lane ?? "normal") === (b.lane ?? "normal")
-          ? 0
-          : (a.lane ?? "normal") === "normal"
-            ? -1
-            : 1,
-  );
-  // Only adjacent same-lane identities can share an INSERT without crossing
-  // another lane's row in the global runtime-id, then lane lock order.
-  const groups: DispatchDemand[][] = [];
-  for (const demand of sorted) {
-    const last = groups.at(-1);
-    if (last && (last[0]?.lane ?? "normal") === (demand.lane ?? "normal")) last.push(demand);
-    else groups.push([demand]);
-  }
-  for (const group of groups)
-    await writeLaneDispatchBatch(tx, group, group[0]?.lane ?? "normal", options);
-}
-
-async function writeLaneDispatchBatch(
-  tx: AppDbOrTx,
-  demands: readonly DispatchDemand[],
-  lane: SchedulerWakeupLane,
-  options: { existingRuntimeOnly?: boolean },
-): Promise<void> {
-  if (demands.every((demand) => demand.seq === 0)) {
-    const table = wakeupTable(lane);
-    for (const demand of demands)
-      await tx
-        .select({ runtimeId: table.runtimeId })
-        .from(table)
-        .where(eq(table.runtimeId, demand.runtimeId))
-        .for("share");
-    return;
-  }
-  const schedulerWakeups = wakeupTable(lane);
-  // Runtime deletion cascades its wakeups in the same owner transaction.
-  const existing = options.existingRuntimeOnly
-    ? sql`INNER JOIN ${runtimes} ON ${runtimes.id} = demand.runtime_id`
-    : sql``;
-  await tx.execute(sql`insert into ${schedulerWakeups} (runtime_id, seq, due_at, created_at, updated_at)
-    SELECT demand.runtime_id, demand.seq, demand.due_at, demand.created_at, demand.updated_at
-    FROM (VALUES ${sql.join(
-      demands.map(
-        (demand) =>
-          sql`(${demand.runtimeId}::text, ${demand.seq}::integer, ${demand.dueAt}, ${demand.createdAt}, ${demand.updatedAt})`,
-      ),
-      sql`, `,
-    )})
-      AS demand(runtime_id, seq, due_at, created_at, updated_at)
-    ${existing}
-    ORDER BY demand.runtime_id
-    ON CONFLICT (runtime_id) DO UPDATE SET
-      seq = ${schedulerWakeups.seq} + excluded.seq,
-      due_at = CASE WHEN least(${schedulerWakeups.dueAt}, excluded.due_at) IS NULL THEN NULL ELSE greatest(least(${schedulerWakeups.dueAt}, excluded.due_at), ${schedulerWakeups.retryNotBefore}) END,
-      updated_at = excluded.updated_at
-    WHERE excluded.seq > 0
-  `);
 }
 
 /** Register a capacity/presence dependency without creating dispatch demand. */

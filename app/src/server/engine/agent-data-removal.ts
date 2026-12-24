@@ -1,43 +1,28 @@
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { and, eq, sql } from "drizzle-orm";
 import { dbNow } from "@/server/db/sql-clock";
-import { agentDataRemovals, runtimes } from "@/server/db/schema";
-import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";
-import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
-import type { AppDbOrTx } from "@/server/runtime/session-authority";
-import { requestDispatch } from "@/server/scheduler/wakeups";
+import { agentDataRemovals, agents, runtimes, tasks } from "@/server/db/schema";
+import { requestDispatch } from "@/server/scheduler/dispatch-demand";
 import type { Tx } from "@/server/task-state/tx";
+import { AgentDataRemovalPendingError, nextRemovalRecheckAt } from "./agent-data-removal-state";
+
+export {
+  AGENT_DATA_REMOVAL_FAILURE_CODE,
+  AgentDataRemovalPendingError,
+  DOCUMENT_REPAIR_REMOVAL_WAIT,
+  isAgentDataRemovalPendingError,
+  nextRemovalRecheckAt,
+  noAgentDataRemovalSql,
+  removalHoldOpen,
+  removalPending,
+  REMOVAL_FORK_HOLD_MS,
+  REMOVAL_WAIT_MESSAGE,
+} from "./agent-data-removal-state";
 
 type RemovalRow = typeof agentDataRemovals.$inferSelect;
 export type RemovalRequest = Pick<RemovalRow, "agentId" | "runtimeId" | "scope">;
 const REMOVAL_PRIORITY_INTERVAL_SECONDS = 60;
-export const REMOVAL_FORK_HOLD_MS = 15 * 60_000;
-
-export const AGENT_DATA_REMOVAL_FAILURE_CODE = "agent_data_removal_failed";
-export const REMOVAL_WAIT_MESSAGE = "Agent data removal is pending; try again";
-export const DOCUMENT_REPAIR_REMOVAL_WAIT =
-  "Post-merge document repair waits for agent data removal";
-const REMOVAL_RECHECK_MIN_MS = 60_000;
-
-export function nextRemovalRecheckAt(now: Date, until: Date): Date {
-  return new Date(Math.max(now.getTime() + REMOVAL_RECHECK_MIN_MS, until.getTime()));
-}
-
-/** Check at the socket boundary, including time spent waiting for owner locks. */
-export async function removalHoldOpen(db: AppDbOrTx, expiresAt: Date): Promise<boolean> {
-  const { rows } = await db.execute<{ open: boolean }>(
-    sql`SELECT ${expiresAt}::timestamptz > clock_timestamp() AS open`,
-  );
-  return rows[0]?.open === true;
-}
-
-export class AgentDataRemovalPendingError extends CommandNotDispatchedError {
-  constructor(lastError: string | null) {
-    super(lastError ?? REMOVAL_WAIT_MESSAGE);
-    this.name = "AgentDataRemovalPendingError";
-  }
-}
-registerRuntimePolicyError("AgentDataRemovalPendingError", AgentDataRemovalPendingError.prototype);
-
 /** Call under the affected agent locks; an absent agent has no row to lock. */
 export async function requestAgentDataRemoval(
   tx: Tx,
@@ -63,37 +48,6 @@ export async function requestAgentDataRemoval(
     tx,
     rows.map((row) => row.runtime_id),
     { lane: "service" },
-  );
-}
-
-export async function removalPending(
-  tx: AppDbOrTx,
-  runtimeId: string,
-  agentId: number,
-): Promise<RemovalRow | undefined> {
-  const [row] = await tx
-    .select()
-    .from(agentDataRemovals)
-    .where(and(eq(agentDataRemovals.runtimeId, runtimeId), eq(agentDataRemovals.agentId, agentId)));
-  return row;
-}
-
-export function noAgentDataRemovalSql(
-  runtimeId: string | ReturnType<typeof sql>,
-  agentId: ReturnType<typeof sql>,
-) {
-  return sql`NOT EXISTS (SELECT 1 FROM ${agentDataRemovals}
-    WHERE ${agentDataRemovals.runtimeId} = ${runtimeId}
-      AND ${agentDataRemovals.agentId} = ${agentId})`;
-}
-
-export function isAgentDataRemovalPendingError(
-  // oxlint-disable-next-line typescript/no-restricted-types -- Accepts a caught exception from local or relayed dispatch.
-  error: unknown,
-): error is AgentDataRemovalPendingError {
-  return (
-    error instanceof AgentDataRemovalPendingError ||
-    (error instanceof Error && error.name === "AgentDataRemovalPendingError")
   );
 }
 
@@ -146,4 +100,31 @@ export async function assertAgentDataRemovalCleared(
   const decision = await agentDataLaunchDecision(tx, runtimeId, agentId, { prioritize: false });
   if (decision.kind !== "clear")
     throw new AgentDataRemovalPendingError(decision.kind === "failed" ? decision.error : null);
+}
+
+/** Lock the same owner as removal settlement through release of a waiter claim. */
+export async function lockedFollowupRemovalRetryAt(
+  tx: Tx,
+  taskId: string,
+  hasExactWake: boolean,
+): Promise<Date> {
+  const [task] = await tx
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(eq(tasks.id, taskId))
+    .for(TASK_ROW_LOCK);
+  const [agent] = task
+    ? await tx
+        .select({ id: agents.id, runtimeId: agents.runtimeId })
+        .from(agents)
+        .where(and(eq(agents.taskId, task.id), eq(agents.wireName, "coordinator")))
+        .for("share")
+    : [];
+  const now = await dueWorkTime(tx);
+  if (!agent?.runtimeId) return now;
+  const decision = await agentDataLaunchDecision(tx, agent.runtimeId, agent.id, {
+    prioritize: false,
+  });
+  if (decision.kind !== "wait") return now;
+  return nextRemovalRecheckAt(now, hasExactWake ? decision.until : now);
 }

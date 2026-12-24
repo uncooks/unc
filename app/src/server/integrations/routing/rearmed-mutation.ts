@@ -1,3 +1,4 @@
+import { RoutingRemovalDeferred } from "./settlement-errors";
 import {
   checkMailPosition,
   prepareMailAuthority,
@@ -401,11 +402,14 @@ export async function routeRearmedIntegrationInput(
       const opts = { ...options, source: "system" as const, userId: userId ?? task.createdBy };
       if (hasConversationRetention(task)) {
         const reopened = await reopenConversationalTaskForAgent(db, task.id, agent, opts);
+        if (reopened.removalWait) throw new RoutingRemovalDeferred(task.id);
         blocked = !reopened.reopened && !reopened.respawned;
-      } else
-        blocked =
-          (await reopenCompletedTaskForAgent(db, task.id, agent, opts)).outcome ===
-          "blocked_pending_disposition";
+      } else {
+        const reopened = await reopenCompletedTaskForAgent(db, task.id, agent, opts);
+        if (reopened.outcome === "blocked_pending_disposition" && reopened.removalWait)
+          throw new RoutingRemovalDeferred(task.id);
+        blocked = reopened.outcome === "blocked_pending_disposition";
+      }
     } catch (error) {
       if (error instanceof Error && isRuntimeOfflineError(error))
         throw new RoutingDeferred("runtime_offline");
@@ -483,9 +487,14 @@ async function routeParkedForgeInput(db: AppDb, context: RoutingStageContext) {
     userId: entry.sender.userId ?? task.createdBy,
   };
   try {
-    if (hasConversationRetention(task))
-      await reopenConversationalTaskForAgent(db, taskId, agent, opts);
-    else await reopenCompletedTaskForAgent(db, taskId, agent, opts);
+    if (hasConversationRetention(task)) {
+      const reopened = await reopenConversationalTaskForAgent(db, taskId, agent, opts);
+      if (reopened.removalWait) throw new RoutingRemovalDeferred(taskId);
+    } else {
+      const reopened = await reopenCompletedTaskForAgent(db, taskId, agent, opts);
+      if (reopened.outcome === "blocked_pending_disposition" && reopened.removalWait)
+        throw new RoutingRemovalDeferred(taskId);
+    }
   } catch (error) {
     if (error instanceof Error && isRuntimeOfflineError(error))
       throw new RoutingDeferred("runtime_offline");

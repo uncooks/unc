@@ -1,3 +1,4 @@
+import { lockedFollowupRemovalRetryAt } from "@/server/engine/agent-data-removal";
 import { lockProjectCoverage, checkRetainedAccess } from "@/server/git/remote-connection";
 import { AccountDeletionStartedError } from "@/server/db/account-deletion-authority";
 import {
@@ -116,7 +117,12 @@ import { integrationMailboxColumns } from "@/server/scheduler/due-work-columns";
 import { authorizeRoutingActor, prepareRoutingWitness, withEffectiveActor } from "./eligibility";
 import { subjectRoutingBasis } from "./subject-basis";
 import { logRoutingDiagnostic } from "./diagnostics";
-import { RoutingDeferred, RoutingRefusal, RoutingRetry } from "./settlement-errors";
+import {
+  RoutingDeferred,
+  RoutingRefusal,
+  RoutingRemovalDeferred,
+  RoutingRetry,
+} from "./settlement-errors";
 import { lockIntegrationSubject } from "./subject-lock";
 import {
   getIntegrationProvider,
@@ -1384,6 +1390,15 @@ function mailboxJob(db: AppDb, lane: RoutingDeliveryLane): DueWorkJob<MailboxEnt
             lane,
           );
         } catch (error) {
+          if (error instanceof RoutingRemovalDeferred)
+            return {
+              next: null,
+              preserveRetry: true,
+              fenceExternal: async (tx) => ({
+                next: await lockedFollowupRemovalRetryAt(tx, error.taskId, false),
+                preserveRetry: true,
+              }),
+            };
           const report =
             error instanceof RoutingDeferred ? routingExternalReport(error.external) : undefined;
           const wait = forgeRuntimeWaitCode(report);
