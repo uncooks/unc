@@ -71,6 +71,7 @@ import {
   RUNTIME_PROTOCOL_VERSION,
   WORKSPACE_CLEAN_TIMEOUT_SECS,
   controlPlaneToRuntimeMessageSchema,
+  type CommandAckMessage,
   type ControlPlaneToRuntimeMessage,
   HOST_RUNTIME_CAPABILITIES,
   TOOLCHAINS_CAPABILITY,
@@ -160,6 +161,10 @@ describe("runtime command dispatch", () => {
 
       const secret = "sentinel-must-not-leak-from-verification-ack";
       const otherDiagnostic = "legacy-probe-ack-error";
+      const verificationDiagnostics = {
+        errorClass: "worktree_git_failed",
+        errorCode: "workspace_cleanup_in_progress",
+      } satisfies Pick<CommandAckMessage, "errorClass" | "errorCode">;
       let commands = 0;
       const gitlabProof = {
         gitProvider: "gitlab",
@@ -186,8 +191,7 @@ describe("runtime command dispatch", () => {
             error: verification ? secret : otherDiagnostic,
             ...(verification
               ? {
-                  errorClass: "worktree_git_failed",
-                  errorCode: "cleanup_permission_denied",
+                  ...verificationDiagnostics,
                   result:
                     mode === "typed"
                       ? { ok: true, value: { denied: "public_write_unverified" } }
