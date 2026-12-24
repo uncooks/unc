@@ -1,3 +1,5 @@
+import { seedSecret } from "../helpers/secrets";
+import { PROVIDER_HOME_ENV_NAMES } from "@/server/runtime/provider-home-env";
 import superjson from "superjson";
 import { runtimeEnvBinding } from "@/lib/sealed-secret";
 import { describe, expect, it, vi } from "vitest";
@@ -65,6 +67,37 @@ describe("runtime sealed environment", () => {
       for (const [name, value] of entries) expect(stored[name]).toEqual(value.envelope);
       for (const key of names) await caller.deleteEnvVar({ runtimeId: runtime.id, key });
       expect(await listEnvelopes(db, "runtime", runtime.id)).toEqual({});
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("rejects provider storage names on writes and lets owners remove existing settings", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false });
+      const caller = callerFor(db, s);
+      const { id: runtimeId } = await caller.create({
+        name: "provider storage",
+        accountId: s.accountId,
+      });
+      for (const name of PROVIDER_HOME_ENV_NAMES) {
+        const value = await seedSecret(db, {
+          accountId: s.accountId,
+          scope: "runtime",
+          scopeId: runtimeId,
+          name,
+          plaintext: "synthetic-directory",
+        });
+        await expect(caller.setEnvVar({ runtimeId, key: name, value })).rejects.toMatchObject({
+          code: "BAD_REQUEST",
+          message: `Set ${name} on the runtime container instead.`,
+        });
+        await expect(caller.deleteEnvVar({ runtimeId, key: name })).resolves.toEqual({
+          deleted: true,
+        });
+      }
+      expect(await listEnvelopes(db, "runtime", runtimeId)).toEqual({});
     } finally {
       await destroyTestDatabase(pglite);
     }
