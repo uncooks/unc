@@ -3967,9 +3967,14 @@ describe("fenced integration reopen", () => {
       retryLastError: null,
       retryGaveUpAt: null,
       claimToken: null,
-      failureOwnerTaskId: null,
+      failureOwnerTaskId: s.taskId,
+      taskId: null,
     };
     expect(deferred).toMatchObject(pending);
+    const { projectLoopEvents } = await import("@/server/integrations/routing/event-projection");
+    expect(await projectLoopEvents(db, [deferred])).toMatchObject([
+      { taskId: null, failureOwnerTaskId: null },
+    ]);
     const recheckAt = must(deferred.dueAt, "removal recheck").getTime();
     expect(recheckAt).toBeGreaterThanOrEqual(before.getTime() + 60_000);
     expect(recheckAt).toBeLessThanOrEqual(after.getTime() + 60_000);
@@ -3991,10 +3996,11 @@ describe("fenced integration reopen", () => {
     expect(await db.select().from(pendingAgentInputs)).toHaveLength(0);
 
     await confirmTestAgentDataRemoval(db, routingRuntimeId, s.coordinator.id);
-    // This scalar delivery has no indexed failure owner; it resumes at the stored poll.
     const ready = must(await delivery(id), "pending scalar reply after confirmation");
-    expect(ready.dueAt).toEqual(waiting.dueAt);
-    const [reply] = await job.claim(db, { limit: 1, now: must(ready.dueAt, "scheduled poll") });
+    expect(must(ready.dueAt, "woken reply").getTime()).toBeLessThan(
+      must(waiting.dueAt, "scheduled poll").getTime(),
+    );
+    const [reply] = await job.claim(db, { limit: 1 });
     expect(reply?.id).toBe(id);
     await routingScheduler.executeDueWorkItem(job, must(reply, "scheduled reply"));
     expect(await delivery(id)).toMatchObject({
@@ -4011,7 +4017,7 @@ describe("fenced integration reopen", () => {
     await processIntegrationDelivery(db, id);
     expect(await inputs()).toHaveLength(1);
   });
-  it("settles a prior failed delivery that exhausts while waiting for removal", async () => {
+  it("ends the prior failure episode and survives more than 24 hours waiting for removal", async () => {
     await closedOwner("claim", { removalPending: true });
     const admitted = await admit(occurrence());
     const id = must(admitted.deliveryId, "delivery");
@@ -4047,10 +4053,10 @@ describe("fenced integration reopen", () => {
     const waiting = must(await delivery(id), "removal wait");
     expect(waiting).toMatchObject({
       status: "pending",
-      retryAttempts: failed.retryAttempts,
-      retryFirstFailedAt: failed.retryFirstFailedAt,
-      retryNotBefore: failed.retryNotBefore,
-      retryLastError: failed.retryLastError,
+      retryAttempts: 0,
+      retryFirstFailedAt: null,
+      retryNotBefore: null,
+      retryLastError: null,
       retryGaveUpAt: null,
     });
     expect(waiting.routingTrace.at(-1)).toMatchObject({
@@ -4059,35 +4065,199 @@ describe("fenced integration reopen", () => {
     });
     expect(await db.select().from(pendingAgentInputs)).toHaveLength(0);
 
-    const deadline = new Date(recoveredAt.getTime() + RETRY_GIVE_UP_MS);
-    expect(await createIntegrationDeliveryJob(db).claim(db, { limit: 1, now: deadline })).toEqual(
-      [],
-    );
-    const reason = `deferred_exhausted:${FOLLOWUP_REMOVAL_WAIT_CODE}`;
-    const result = await delivery(id);
-    expect(result).toMatchObject({
-      status: "settled",
-      decision: "refused",
-      reason,
-      retryGaveUpAt: deadline,
+    const unassigned = await admit(occurrence());
+    const now = new Date(recoveredAt.getTime() + RETRY_GIVE_UP_MS + 1);
+    await runTasklessExpiry(db, { now, tables: ["integration_inbox", "integration_receipts"] });
+    expect(await delivery(unassigned.deliveryId)).toBeUndefined();
+    const [late] = await job.claim(db, { limit: 1, now });
+    expect(late?.id).toBe(id);
+    await routingScheduler.executeDueWorkItem(job, must(late, "late claim"));
+    expect(await delivery(id)).toMatchObject({
+      status: "pending",
+      retryFirstFailedAt: null,
+      retryGaveUpAt: null,
     });
     expect(
-      (
-        await db
-          .select()
-          .from(integrationReceipts)
-          .where(eq(integrationReceipts.id, admitted.receiptId))
-      )[0],
-    ).toMatchObject({
-      decision: "refused",
-      reason,
-    });
+      await db
+        .select()
+        .from(integrationInbox)
+        .where(eq(integrationInbox.id, admitted.inboxId ?? "")),
+    ).toMatchObject([{ taskId: s.taskId }]);
+    expect(
+      await db
+        .select()
+        .from(integrationReceipts)
+        .where(eq(integrationReceipts.id, admitted.receiptId)),
+    ).toMatchObject([{ decision: null, taskId: null }]);
 
     await connectTestRuntime(db, routingRuntimeId, { session });
     await confirmTestAgentDataRemoval(db, routingRuntimeId, s.coordinator.id);
+    const [postRemovalClaim] = await job.claim(db, { limit: 1, now });
+    expect(postRemovalClaim?.id).toBe(id);
+    const freshFailure = new Date(must(postRemovalClaim?.claimUntil, "new lease").getTime() + 1);
+    expect(await job.claim(db, { limit: 1, now: freshFailure })).toEqual([]);
+    const freshEpisode = must(await delivery(id), "new failure episode");
+    expect(freshEpisode).toMatchObject({
+      retryAttempts: 1,
+      retryFirstFailedAt: freshFailure,
+      retryGaveUpAt: null,
+    });
+    const [ready] = await job.claim(db, { limit: 1, now: must(freshEpisode.dueAt, "fresh retry") });
+    await routingScheduler.executeDueWorkItem(job, must(ready, "fresh retry claim"));
+    expect(await delivery(id)).toMatchObject({
+      status: "settled",
+      decision: "followup",
+      taskId: s.taskId,
+      failureOwnerTaskId: null,
+    });
+    const inputs = () =>
+      db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.integrationDeliveryId, id));
+    expect(await inputs()).toHaveLength(1);
     await processIntegrationDelivery(db, id);
-    expect(await delivery(id)).toMatchObject({ status: "settled", decision: "refused", reason });
-    expect(await db.select().from(pendingAgentInputs)).toHaveLength(0);
+    expect(await inputs()).toHaveLength(1);
+  });
+  it.each(["deleted", "refused"] as const)(
+    "releases the removal wait when the task is %s",
+    async (outcome) => {
+      await closedOwner("claim", { removalPending: true });
+      const admitted = await admit(occurrence());
+      const id = must(admitted.deliveryId, "delivery");
+      await processIntegrationDelivery(db, id);
+      expect(await delivery(id)).toMatchObject({ taskId: null, failureOwnerTaskId: s.taskId });
+      if (outcome === "deleted") {
+        await db.delete(tasks).where(eq(tasks.id, s.taskId));
+      } else {
+        // Revoke the binding after the wait; the retained association grants no access.
+        const authority = vi
+          .spyOn(getAuthorityKind("fixture_api_key"), "lockForDestination")
+          .mockResolvedValue({ refused: "destination_access_revoked" });
+        try {
+          await confirmTestAgentDataRemoval(db, routingRuntimeId, s.coordinator.id);
+          await processIntegrationDelivery(db, id);
+          expect(await delivery(id)).toMatchObject({
+            status: "settled",
+            decision: "refused",
+            taskId: null,
+          });
+        } finally {
+          authority.mockRestore();
+        }
+        const now = new Date((await dueWorkTime(db)).getTime() + RETRY_GIVE_UP_MS + 1);
+        await runTasklessExpiry(db, { now, tables: ["integration_inbox"] });
+      }
+      expect(await delivery(id)).toBeUndefined();
+      expect(
+        await db
+          .select()
+          .from(integrationInbox)
+          .where(eq(integrationInbox.id, admitted.inboxId ?? "")),
+      ).toEqual([]);
+    },
+  );
+  it("promotes a removal-blocked group member when its unowned root expires", async () => {
+    await closedOwner("claim", { removalPending: true });
+    const [channel] = await db
+      .insert(taskChannels)
+      .values({
+        taskId: s.taskId,
+        provider: "fixture-channel",
+        kind: "thread",
+        logicalKey: "removal-group",
+        coordinates: { connectionKey: apiKeyId, conversation: "removal-group" },
+        loopRevisionId: revisionId,
+      })
+      .returning();
+    const channelId = must(channel, "group channel").id;
+    await db
+      .update(taskSubscriptions)
+      .set({ channelId })
+      .where(eq(taskSubscriptions.taskId, s.taskId));
+    const original = occurrence({ conversationKey: "removal-group" });
+    const root = await admit(original);
+    const member = await admit(occurrence({ conversationKey: "removal-group" }));
+    const rootId = must(root.deliveryId, "group root");
+    const memberId = must(member.deliveryId, "group member");
+    const now = await dueWorkTime(db);
+    const group = {
+      status: "awaiting_decision" as const,
+      decisionKey: rootId,
+      decisionGeneration: 1,
+    };
+    const policy = DEFAULT_DECISION_GROUP_POLICY;
+    await db
+      .update(integrationInboxDeliveries)
+      .set({
+        ...group,
+        decisionSequence: 1,
+        reason: "deleted_before_decision",
+        decisionDueAt: now,
+        decisionReserved: true,
+        decisionRetryAttempts: 1,
+        decisionRetryFirstFailedAt: now,
+        decisionRetryLastError: "lease_expired",
+        decisionPolicy: policy,
+        decisionState: {
+          ...initialDecisionGroup(policy),
+          phase: "selected",
+          nextSequence: 3,
+          outcome: { kind: "existing", taskId: s.taskId, channelId },
+          actor: original.envelope.actor,
+        },
+      })
+      .where(eq(integrationInboxDeliveries.id, rootId));
+    await db
+      .update(integrationInboxDeliveries)
+      .set({
+        ...group,
+        decisionSequence: 2,
+        decisionGroupId: rootId,
+      })
+      .where(eq(integrationInboxDeliveries.id, memberId));
+
+    const eventType = must(getIntegrationProvider("fixture").eventTypes.fresh, "fixture event");
+    eventType.decisionGroup = {
+      key: () => rootId,
+      policy,
+      candidates: () => Promise.resolve([]),
+      authorizeSelection: () => Promise.resolve({ ok: true }),
+    };
+    try {
+      const job = createDecisionGroupJob(db);
+      const [claimed] = await job.claim(db, { limit: 1 });
+      expect(claimed?.id).toBe(rootId);
+      await routingScheduler.executeDueWorkItem(job, must(claimed, "group claim"));
+      expect(await delivery(rootId)).toMatchObject({
+        decisionRetryAttempts: 0,
+        decisionRetryFirstFailedAt: null,
+        decisionRetryLastError: null,
+      });
+      expect(await delivery(memberId)).toMatchObject({
+        taskId: null,
+        claimToken: null,
+        routingTrace: [expect.objectContaining({ reason: FOLLOWUP_REMOVAL_WAIT_CODE })],
+      });
+      const later = new Date(now.getTime() + RETRY_GIVE_UP_MS + 60_000);
+      await runTasklessExpiry(db, { now: later, tables: ["integration_inbox"] });
+      expect(await delivery(rootId)).toBeUndefined();
+      expect(await delivery(memberId)).toMatchObject({
+        decisionGroupId: null,
+        decisionState: { phase: "selected", drainedThrough: 1 },
+      });
+      await confirmTestAgentDataRemoval(db, routingRuntimeId, s.coordinator.id);
+      const [promoted] = await job.claim(db, { limit: 1, now: later });
+      expect(promoted?.id).toBe(memberId);
+      await routingScheduler.executeDueWorkItem(job, must(promoted, "promoted claim"));
+      expect(await delivery(memberId)).toMatchObject({ status: "settled", decision: "followup" });
+      await processIntegrationDelivery(db, memberId);
+      expect(
+        await db
+          .select()
+          .from(pendingAgentInputs)
+          .where(eq(pendingAgentInputs.integrationDeliveryId, memberId)),
+      ).toHaveLength(1);
+    } finally {
+      delete eventType.decisionGroup;
+    }
   });
   it("compares admission to the exact close and cycle event times", async () => {
     const closed = await closedOwner("claim");

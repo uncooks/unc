@@ -1,4 +1,6 @@
 import { FOLLOWUP_REMOVAL_WAIT_CODE } from "@/server/engine/agent-data-removal-state";
+import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
+import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { repositoryDeletionProcedures } from "../helpers/repository-procedures";
 import { hasRuntimeDueWork } from "@/server/runtime/idle";
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
@@ -4853,6 +4855,16 @@ describePostgres("remote webhook transport", () => {
         const text = "@unc implement this follow-up";
         const payload = prComment(702, text);
         expect((await signedDirect(b, "resolver-follow", payload)).status).toBe(200);
+        const [incoming] = (await deliveries()).filter((d) => !d.decision);
+        const startedAt = await dueWorkTime(first.db);
+        await first.db
+          .update(integrationInboxDeliveries)
+          .set({
+            retryFirstFailedAt: startedAt,
+            retryAttempts: 1,
+            retryLastError: "lease_expired",
+          })
+          .where(eq(integrationInboxDeliveries.id, must(incoming, "staged follow-up").id));
         await deferredPostCommitWork.run([], () => processPending());
         const deferred = must(
           (await deliveries()).find((d) => !d.decision),
@@ -4872,14 +4884,32 @@ describePostgres("remote webhook transport", () => {
         expect(await first.db.$count(taskInputMailbox)).toBe(0);
         expect(await first.db.$count(pendingAgentInputs)).toBe(0);
 
+        const { createStagedForgeDeliveryJob } =
+          await import("@/server/integrations/routing/processor");
+        const job = createStagedForgeDeliveryJob(first.db);
+        const later = new Date(startedAt.getTime() + RETRY_GIVE_UP_MS + 1);
+        await runTasklessExpiry(first.db, { now: later, tables: ["integration_inbox"] });
+        const [waiting] = await job.claim(first.db, { limit: 1, now: later });
+        expect(waiting?.id).toBe(deferred.id);
+        await executeMachine(job, must(waiting, "late staged claim"));
+        const polled = must(
+          (await deliveries()).find((d) => d.id === deferred.id),
+          "staged wait",
+        );
+        expect(polled).toMatchObject({
+          status: "pending",
+          retryFirstFailedAt: null,
+          retryGaveUpAt: null,
+          taskId: null,
+        });
         await finishClose(taskId);
         const ready = must(
           (await deliveries()).find((d) => d.id === deferred.id),
           "ready reply",
         );
-        const { createStagedForgeDeliveryJob } =
-          await import("@/server/integrations/routing/processor");
-        const job = createStagedForgeDeliveryJob(first.db);
+        expect(must(ready.dueAt, "wake").getTime()).toBeLessThan(
+          must(polled.dueAt, "poll").getTime(),
+        );
         const [claim] = await job.claim(first.db, {
           limit: 1,
           now: must(ready.dueAt, "scheduled recheck"),

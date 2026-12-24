@@ -4092,6 +4092,28 @@ describePostgres("INB-05 integration inbox concurrency", () => {
       ),
     ).toEqual([]);
 
+    const now = new Date(started.at.getTime() + 25 * 60 * 60_000);
+    const job = createIntegrationDeliveryJob(second.db);
+    await withExpiryRowLock(
+      "SELECT id FROM integration_inbox_deliveries WHERE id = $1 FOR UPDATE",
+      a.deliveryId,
+      async () => {
+        const competing = await job.claim(second.db, { limit: 1, now });
+        expect(competing.some(({ id }) => id === a.deliveryId)).toBe(false);
+        for (const claim of competing)
+          for (const release of job.release?.(claim) ?? []) await second.db.transaction(release);
+        const { runTasklessExpiry } = await import("@/server/scheduler/taskless-expiry");
+        await runTasklessExpiry(second.db, { now, tables: ["integration_inbox"] });
+        expect(
+          await env.readCommitted(
+            `SELECT i.task_id AS retained_by, d.task_id, d.failure_owner_task_id
+           FROM integration_inbox_deliveries d JOIN integration_inbox i ON i.id = d.inbox_id
+           WHERE d.id = $1`,
+            [a.deliveryId],
+          ),
+        ).toEqual([{ retained_by: f.taskId, task_id: null, failure_owner_task_id: f.taskId }]);
+      },
+    );
     await finishDisposition(f);
     expect(await removalPending(seed.db, f.runtimeId, f.coordinator.id)).toBeUndefined();
     const [scheduled] = await env.readCommitted<{ due_at: Date | null }>(
@@ -4100,8 +4122,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     );
     if (!scheduled?.due_at || !deferred?.due_at)
       throw new Error("Missing removal recheck deadline");
-    expect(scheduled.due_at.getTime()).toBeLessThanOrEqual(deferred.due_at.getTime());
-    const job = createIntegrationDeliveryJob(second.db);
+    expect(scheduled.due_at.getTime()).toBeLessThan(deferred.due_at.getTime());
     const claimed = await job.claim(second.db, { limit: 32, now: scheduled.due_at });
     const delivery = claimed.find(({ id }) => id === a.deliveryId);
     try {

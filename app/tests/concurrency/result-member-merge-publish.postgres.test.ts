@@ -774,6 +774,13 @@ describePostgres("member merge publish races", () => {
           ],
         })
         .where(eq(runtimes.id, runtimeId));
+      if (change === "removal recorded")
+        await seed.query(
+          `UPDATE task_effects SET retry_attempts = 1, retry_last_error = 'lease_expired',
+            retry_first_failed_at = now() - interval '1 hour', retry_not_before = now()
+           WHERE id = $1`,
+          [effect.id],
+        );
       const [leased] = await claimEffects(first.db, { effectIds: [effect.id], limit: 1 });
       if (!leased) throw new Error("Repair lease missing");
 
@@ -905,6 +912,25 @@ describePostgres("member merge publish races", () => {
       } else if (change === "removal recorded") {
         expect(application?.state).toBe("pending");
         expect(application?.last_error).toContain("waits for agent data removal");
+        const [clock] = await env.readCommitted<{ later: Date }>(
+          "SELECT date_trunc('milliseconds', clock_timestamp()) + interval '25 hours' AS later",
+        );
+        if (!clock) throw new Error("Missing database clock");
+        const [stillWaiting] = await claimEffects(first.db, {
+          effectIds: [effect.id],
+          limit: 1,
+          now: clock.later,
+        });
+        if (!stillWaiting) throw new Error("Document repair must survive the old retry deadline");
+        expect(stillWaiting).toMatchObject({
+          retryAttempts: 0,
+          retryFirstFailedAt: null,
+          retryNotBefore: null,
+          retryLastError: null,
+        });
+        await expect(handleResultDocumentApplyEffect(first.db, stillWaiting)).resolves.toEqual({
+          outcome: "retry_scheduled",
+        });
         const removal = await removalPending(seed.db, runtimeId, coordinator.id);
         if (!removal) throw new Error("recorded removal missing");
         await settleAgentDataRemoval(second.db, removal, { done: true });
