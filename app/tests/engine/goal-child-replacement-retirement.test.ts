@@ -7,7 +7,6 @@ import {
   agents,
   events,
   pendingAgentInputs,
-  runtimes,
   taskCardChanges,
   taskEffects,
   taskStates,
@@ -15,14 +14,12 @@ import {
 } from "@/server/db/schema";
 import { retireAgent } from "@/server/engine/agent-retire";
 import { settleInitialAssignmentConsumptionWithWriter } from "@/server/engine/pending-input-outbox";
-import { reopenCompletedTaskForAgent } from "@/server/engine/review";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
-import { terminalTeardownBackfillKey } from "@/server/engine/terminal-teardown-backfill";
-import { cleanupTaskWorktreeEffect } from "@/server/engine/worktree-cleanup";
-import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
-import { CommandAckRejectedError } from "@/server/runtime/commands";
+import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
+import { handleGoalChildReplacementRetire } from "@/server/engine/goal-child-replacement-retirement";
+import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
+import { leaseEffects } from "@/server/task-state/effects/claim";
 import { isRuntimeConnected, resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
-import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { runEffectSweep as runEffectStage } from "@/server/task-state/effects/dispatcher";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -34,9 +31,6 @@ import {
   seedReplacementGoalChildFixture,
   type ReplacementGoalChildFixture,
 } from "../helpers/replacement-goal-child";
-import { runSendBoundary } from "../helpers/runtime-command-mocks";
-
-const runtimeState = { connected: true };
 
 vi.mock("@/server/runtime/connection", { spy: true });
 
@@ -45,17 +39,9 @@ vi.mock("@/server/runtime/commands", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
   return {
     ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(
-      async (...args: Parameters<typeof actual.sendRuntimeCommand>) => {
-        await runSendBoundary(args);
-        return {
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck",
-          commandId: String(args[4]),
-          accepted: true,
-        } as const;
-      },
-    ),
+    sendRuntimeCommand: checkedRuntimeCommandMock(async () => {
+      throw new Error("Retirement must not dispatch a runtime command");
+    }),
   };
 });
 
@@ -73,19 +59,8 @@ interface RetirementFixture {
 }
 
 beforeEach(() => {
-  runtimeState.connected = true;
-  vi.mocked(isRuntimeConnected).mockImplementation(() => runtimeState.connected);
-  vi.mocked(sendRuntimeCommand)
-    .mockReset()
-    .mockImplementation(async (...args) => {
-      await runSendBoundary(args);
-      return {
-        v: RUNTIME_PROTOCOL_VERSION,
-        kind: "commandAck",
-        commandId: String(args[4]),
-        accepted: true,
-      };
-    });
+  vi.clearAllMocks();
+  vi.mocked(isRuntimeConnected).mockReturnValue(true);
   resetRuntimeConnectionsForTests();
 });
 
@@ -155,43 +130,26 @@ async function seedRetirement(options: { live?: boolean; consume?: boolean } = {
   } satisfies RetirementFixture;
 }
 
-async function effectsFor(f: RetirementFixture, kind: "worktree_cleanup" | "db_repair") {
-  return f.db
-    .select()
-    .from(taskEffects)
-    .where(
-      and(
-        eq(taskEffects.taskId, f.replacement.sourceTaskId),
-        eq(taskEffects.effectKind, kind),
-        kind === "db_repair"
-          ? sql`${taskEffects.payload}->>'repairKey' = ${terminalTeardownBackfillKey(f.replacement.sourceTaskId)}`
-          : undefined,
-      ),
-    )
-    .orderBy(taskEffects.id);
+async function sourceEffects(f: RetirementFixture) {
+  return f.db.select().from(taskEffects).where(eq(taskEffects.taskId, f.replacement.sourceTaskId));
+}
+
+async function removals(f: RetirementFixture) {
+  return f.db.select().from(agentDataRemovals).orderBy(agentDataRemovals.agentId);
 }
 
 async function makeDue(db: TestDb, ids: readonly string[]) {
-  if (ids.length === 0) return;
   await db
     .update(taskEffects)
     .set({ availableAt: new Date(0) })
     .where(inArray(taskEffects.id, [...ids]));
 }
 
-async function finishRetirement(f: RetirementFixture) {
-  const cleanup = await effectsFor(f, "worktree_cleanup");
-  await makeDue(
-    f.db,
-    cleanup.map((effect) => effect.id),
-  );
-  await runEffectSweep(f.db, {
-    effectIds: cleanup.map((effect) => effect.id),
-    limit: cleanup.length,
-  });
-  await makeDue(f.db, [f.retireEffectId]);
+function retireSource(f: RetirementFixture) {
   return runEffectSweep(f.db, { effectIds: [f.retireEffectId], limit: 1 });
 }
+
+const cleanupKinds = new Set(["worktree_cleanup", "agent_session_purge", "runtime_stop"]);
 
 describe("replacement goal-child retirement", () => {
   it("settles an unconsumed replacement assignment when its coordinator is retired", async () => {
@@ -244,189 +202,88 @@ describe("replacement goal-child retirement", () => {
     }
   });
 
-  it("runs as a consumption-owned causal chain and replays without duplicate facts", async () => {
+  it("runs a consumption-owned retirement while offline and replays without duplicate facts", async () => {
     const f = await seedRetirement();
     try {
-      const [sourceBefore] = await f.db
-        .select()
-        .from(tasks)
-        .where(eq(tasks.id, f.replacement.sourceTaskId));
-      expect(sourceBefore?.errorArchivedAt).toBeNull();
-      expect(f.retireEffectId).not.toBe("");
+      vi.mocked(isRuntimeConnected).mockReturnValue(false);
+      const source = () =>
+        f.db.select().from(tasks).where(eq(tasks.id, f.replacement.sourceTaskId));
+      expect((await source())[0]?.errorArchivedAt).toBeNull();
 
-      expect(await runEffectSweep(f.db, { effectIds: [f.retireEffectId], limit: 1 })).toMatchObject(
-        { claimed: 1, failed: 1 },
-      );
-      const [sourceClosed] = await f.db
-        .select()
-        .from(tasks)
-        .where(eq(tasks.id, f.replacement.sourceTaskId));
-      const [retireWaiting] = await f.db
-        .select()
-        .from(taskEffects)
-        .where(eq(taskEffects.id, f.retireEffectId));
-      expect(sourceClosed?.errorArchivedAt).toBeInstanceOf(Date);
-      expect(retireWaiting).toMatchObject({
-        state: "pending",
-        lastError: "replacement retirement cleanup is pending",
-      });
-      expect(await effectsFor(f, "worktree_cleanup")).toHaveLength(1);
-
-      expect(await finishRetirement(f)).toMatchObject({ completed: 1 });
-      const lifecycleCount = await f.db
-        .select({ count: sql<number>`count(*)::int` })
-        .from(events)
-        .where(
-          and(eq(events.taskId, f.replacement.sourceTaskId), eq(events.eventType, "TaskFailed")),
-        );
-      const cardCount = await f.db
-        .select({ count: sql<number>`count(*)::int` })
-        .from(taskCardChanges)
-        .where(eq(taskCardChanges.taskId, f.replacement.sourceTaskId));
-      await makeDue(f.db, [f.retireEffectId]);
-      expect(await runEffectSweep(f.db, { effectIds: [f.retireEffectId], limit: 1 })).toMatchObject(
-        { claimed: 0 },
-      );
-      expect(await effectsFor(f, "worktree_cleanup")).toHaveLength(1);
-      expect(lifecycleCount[0]?.count).toBe(1);
+      expect(await retireSource(f)).toMatchObject({ claimed: 1, completed: 1, failed: 0 });
+      expect((await source())[0]?.errorArchivedAt).toBeInstanceOf(Date);
+      const rows = await removals(f);
+      expect(rows).toMatchObject([
+        {
+          agentId: f.sourceAgentId,
+          runtimeId: f.replacement.runtimeId,
+          scope: "checkout",
+          attemptedAt: null,
+        },
+      ]);
       expect(
-        (
-          await f.db
-            .select({ count: sql<number>`count(*)::int` })
-            .from(taskCardChanges)
-            .where(eq(taskCardChanges.taskId, f.replacement.sourceTaskId))
-        )[0]?.count,
-      ).toBe(cardCount[0]?.count);
+        (await sourceEffects(f)).filter((effect) => cleanupKinds.has(effect.effectKind)),
+      ).toEqual([]);
+      const lifecycleFacts = () =>
+        f.db
+          .select()
+          .from(events)
+          .where(
+            and(eq(events.taskId, f.replacement.sourceTaskId), eq(events.eventType, "TaskFailed")),
+          );
+      const cards = () =>
+        f.db.$count(taskCardChanges, eq(taskCardChanges.taskId, f.replacement.sourceTaskId));
+      const cardCount = await cards();
+      await makeDue(f.db, [f.retireEffectId]);
+      expect(await retireSource(f)).toMatchObject({ claimed: 0 });
+      expect(await lifecycleFacts()).toHaveLength(1);
+      expect(await cards()).toBe(cardCount);
+      expect(await removals(f)).toEqual(rows);
+      expect(sendRuntimeCommand).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(f.pglite);
     }
   });
 
-  it("converges when cleanup commits before its effect settles", async () => {
-    const f = await seedRetirement({ live: false });
+  it("replays when archive and removal commit before the retirement effect settles", async () => {
+    const f = await seedRetirement();
     try {
-      await runEffectSweep(f.db, { effectIds: [f.retireEffectId], limit: 1 });
-      const [cleanup] = await effectsFor(f, "worktree_cleanup");
-      if (!cleanup) throw new Error("retirement did not arm cleanup");
-      const payload = cleanup.payload as {
-        worktreePath: string;
-        runtimeId: string | null;
-        executionGeneration: number;
-        spawnIncarnationId: string | null;
-        purgeSessions?: boolean;
-        deleteAllUploads?: boolean;
-      };
+      const now = await effectRetryClock(f.db, { effectIds: [f.retireEffectId] });
+      const [claimed] = await leaseEffects(f.db, { effectIds: [f.retireEffectId], limit: 1, now });
+      if (!claimed) throw new Error("Missing retirement lease");
 
-      await expect(
-        cleanupTaskWorktreeEffect(f.db, {
-          effectId: cleanup.id,
-          taskId: cleanup.taskId,
-          agentId: Number(cleanup.target),
-          worktreePath: payload.worktreePath,
-          runtimeId: payload.runtimeId,
-          executionGeneration: payload.executionGeneration,
-          spawnIncarnationId: payload.spawnIncarnationId,
-          purgeSessions: payload.purgeSessions,
-          deleteAllUploads: payload.deleteAllUploads,
-        }),
-      ).resolves.toEqual({ outcome: "removed" });
-      expect(
-        (await f.db.select().from(taskEffects).where(eq(taskEffects.id, cleanup.id)))[0]?.state,
-      ).toBe("pending");
-
-      await makeDue(f.db, [cleanup.id]);
-      expect(await runEffectSweep(f.db, { effectIds: [cleanup.id], limit: 1 })).toMatchObject({
-        completed: 1,
-        failed: 0,
+      expect(await handleGoalChildReplacementRetire(claimed, { db: f.db })).toEqual({
+        outcome: "succeeded",
       });
+      const pending = await removals(f);
+      expect(pending).toMatchObject([
+        {
+          agentId: f.sourceAgentId,
+          runtimeId: f.replacement.runtimeId,
+          scope: "checkout",
+          attemptedAt: null,
+        },
+      ]);
       expect(
-        (await f.db.select().from(taskEffects).where(eq(taskEffects.id, cleanup.id)))[0],
-      ).toMatchObject({ state: "succeeded", lastError: null });
+        await f.db.select().from(taskEffects).where(eq(taskEffects.id, claimed.id)),
+      ).toMatchObject([{ state: "leased" }]);
 
-      await makeDue(f.db, [f.retireEffectId]);
-      expect(await runEffectSweep(f.db, { effectIds: [f.retireEffectId], limit: 1 })).toMatchObject(
-        { completed: 1 },
-      );
+      expect(await runEffectSweep(f.db, { claimedEffects: [claimed], now })).toMatchObject({
+        completed: 1,
+      });
+      expect(await removals(f)).toEqual(pending);
+      expect(
+        await f.db.$count(
+          events,
+          and(eq(events.taskId, f.replacement.sourceTaskId), eq(events.eventType, "TaskFailed")),
+        ),
+      ).toBe(1);
     } finally {
       await destroyTestDatabase(f.pglite);
     }
   });
 
-  it.each([
-    ["a disconnected owner", "disconnected"],
-    ["a rejected live StopAgent", "stop"],
-    ["a rejected down RemoveWorktree", "remove"],
-  ] as const)(
-    "retains the exact cleanup owner after %s and completes on retry",
-    async (_name, mode) => {
-      const f = await seedRetirement({ live: mode !== "remove" });
-      try {
-        await runEffectSweep(f.db, { effectIds: [f.retireEffectId], limit: 1 });
-        const [cleanup] = await effectsFor(f, "worktree_cleanup");
-        if (!cleanup) throw new Error("retirement did not arm cleanup");
-        if (mode === "disconnected") runtimeState.connected = false;
-        else {
-          vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
-            await runSendBoundary(args);
-            if (
-              (mode === "stop" && args[1].type === "StopAgent") ||
-              (mode === "remove" && args[1].type === "RemoveWorktree")
-            ) {
-              throw new CommandAckRejectedError(String(args[4]), `${args[1].type} rejected`);
-            }
-            return {
-              v: RUNTIME_PROTOCOL_VERSION,
-              kind: "commandAck",
-              commandId: String(args[4]),
-              accepted: true,
-            };
-          });
-        }
-        await makeDue(f.db, [cleanup.id]);
-        expect(await runEffectSweep(f.db, { effectIds: [cleanup.id], limit: 1 })).toMatchObject({
-          claimed: 1,
-          failed: 1,
-        });
-        const [failedCleanup] = await f.db
-          .select()
-          .from(taskEffects)
-          .where(eq(taskEffects.id, cleanup.id));
-        const [owner] = await f.db.select().from(agents).where(eq(agents.id, f.sourceAgentId));
-        const [retire] = await f.db
-          .select()
-          .from(taskEffects)
-          .where(eq(taskEffects.id, f.retireEffectId));
-        expect(failedCleanup).toMatchObject({ state: "pending" });
-        expect(failedCleanup?.lastError).toEqual(expect.any(String));
-        expect(owner?.worktreePath).toBe("/tmp/frozen-source");
-        expect(retire?.state).not.toBe("succeeded");
-
-        runtimeState.connected = true;
-        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
-          await runSendBoundary(args);
-          return {
-            v: RUNTIME_PROTOCOL_VERSION,
-            kind: "commandAck",
-            commandId: String(args[4]),
-            accepted: true,
-          };
-        });
-        await makeDue(f.db, [cleanup.id]);
-        await runEffectSweep(f.db, { effectIds: [cleanup.id], limit: 1 });
-        await makeDue(f.db, [f.retireEffectId]);
-        expect(
-          await runEffectSweep(f.db, { effectIds: [f.retireEffectId], limit: 1 }),
-        ).toMatchObject({ completed: 1 });
-        expect(
-          (await f.db.select().from(agents).where(eq(agents.id, f.sourceAgentId)))[0]?.worktreePath,
-        ).toBe("");
-      } finally {
-        await destroyTestDatabase(f.pglite);
-      }
-    },
-  );
-
-  it("waits for every cleanup owner and replays without duplicating partial work", async () => {
+  it("records every source owner, including a pathless worker, without waiting", async () => {
     const f = await seedRetirement({ live: false });
     try {
       const secondIncarnation = crypto.randomUUID();
@@ -441,150 +298,26 @@ describe("replacement goal-child retirement", () => {
           pid: null,
           turnIncarnationId: secondIncarnation,
           agentConfig: { type: "claude", model: "sonnet" },
-          worktreePath: "/tmp/frozen-source-worker",
+          worktreePath: "",
           branchName: "unc/frozen-source/worker",
           wireName: "worker",
           instanceIndex: 2,
         })
         .returning();
       if (!second) throw new Error("second retirement owner is missing");
-      await runEffectSweep(f.db, { effectIds: [f.retireEffectId], limit: 1 });
-      const cleanup = await effectsFor(f, "worktree_cleanup");
-      expect(cleanup).toHaveLength(2);
-      let rejectSecond = true;
-      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
-        await runSendBoundary(args);
-        if (
-          rejectSecond &&
-          args[1].type === "RemoveWorktree" &&
-          args[1].expectedAgentId === String(second.id)
-        ) {
-          throw new CommandAckRejectedError(String(args[4]), "second owner rejected");
-        }
-        return {
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck",
-          commandId: String(args[4]),
-          accepted: true,
-        };
-      });
-      await makeDue(
-        f.db,
-        cleanup.map((effect) => effect.id),
+      expect(await retireSource(f)).toMatchObject({ completed: 1 });
+      expect(await removals(f)).toMatchObject(
+        [f.sourceAgentId, second.id].map((agentId) => ({
+          agentId,
+          runtimeId: f.replacement.runtimeId,
+          scope: "checkout",
+          attemptedAt: null,
+        })),
       );
-      await runEffectSweep(f.db, { effectIds: cleanup.map((effect) => effect.id), limit: 2 });
-      const owners = await f.db
-        .select({ id: agents.id, worktreePath: agents.worktreePath })
-        .from(agents)
-        .where(inArray(agents.id, [f.sourceAgentId, second.id]))
-        .orderBy(agents.id);
-      expect(owners).toEqual([
-        { id: f.sourceAgentId, worktreePath: "" },
-        { id: second.id, worktreePath: "/tmp/frozen-source-worker" },
-      ]);
-      await makeDue(f.db, [f.retireEffectId]);
-      await runEffectSweep(f.db, { effectIds: [f.retireEffectId], limit: 1 });
       expect(
-        (await f.db.select().from(taskEffects).where(eq(taskEffects.id, f.retireEffectId)))[0]
-          ?.state,
-      ).toBe("pending");
-
-      rejectSecond = false;
-      const tail = cleanup.find((effect) => effect.target === String(second.id));
-      if (!tail) throw new Error("second cleanup intent is missing");
-      await makeDue(f.db, [tail.id]);
-      await runEffectSweep(f.db, { effectIds: [tail.id], limit: 1 });
-      await makeDue(f.db, [f.retireEffectId]);
-      expect(await runEffectSweep(f.db, { effectIds: [f.retireEffectId], limit: 1 })).toMatchObject(
-        { completed: 1 },
-      );
-      expect(await effectsFor(f, "worktree_cleanup")).toHaveLength(2);
-    } finally {
-      await destroyTestDatabase(f.pglite);
-    }
-  });
-
-  it.each([false, true])(
-    "settles deleted-runtime cleanup, member-managed=%s",
-    async (userManaged) => {
-      const f = await seedRetirement({ live: false });
-      try {
-        await updateTaskPolicy(f.db, f.replacement.sourceTaskId, { userManaged });
-        await updateTaskPolicy(f.db, f.replacement.replacementTaskId, { userManaged });
-        await runEffectSweep(f.db, { effectIds: [f.retireEffectId], limit: 1 });
-        const [cleanup] = await effectsFor(f, "worktree_cleanup");
-        if (!cleanup) throw new Error("retirement did not arm cleanup");
-        await f.db.update(agents).set({ runtimeId: null }).where(eq(agents.id, f.sourceAgentId));
-        await makeDue(f.db, [cleanup.id]);
-        await runEffectSweep(f.db, { effectIds: [cleanup.id], limit: 1 });
-        expect(
-          (await f.db.select().from(taskEffects).where(eq(taskEffects.id, cleanup.id)))[0],
-        ).toMatchObject({ state: "dead", lastError: "source_runtime_deleted" });
-        expect(
-          (await f.db.select().from(agents).where(eq(agents.id, f.sourceAgentId)))[0]?.worktreePath,
-        ).toBe("/tmp/frozen-source");
-
-        await makeDue(f.db, [f.retireEffectId]);
-        await runEffectSweep(f.db, { effectIds: [f.retireEffectId], limit: 1 });
-        expect(
-          (await f.db.select().from(taskEffects).where(eq(taskEffects.id, f.retireEffectId)))[0],
-        ).toMatchObject({ state: "dead", lastError: "source_runtime_deleted" });
-        const notices = await f.db
-          .select()
-          .from(pendingAgentInputs)
-          .where(
-            sql`${pendingAgentInputs.notificationId} LIKE 'replacement-retirement-unrecoverable:%'`,
-          );
-        expect(notices).toHaveLength(userManaged ? 0 : 1);
-      } finally {
-        await destroyTestDatabase(f.pglite);
-      }
-    },
-  );
-
-  it("names a permanently denied cleanup instead of retrying the retirement", async () => {
-    const f = await seedRetirement({ live: false });
-    try {
-      await runEffectSweep(f.db, { effectIds: [f.retireEffectId], limit: 1 });
-      const [cleanup] = await effectsFor(f, "worktree_cleanup");
-      if (!cleanup) throw new Error("retirement did not arm cleanup");
-      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
-        await runSendBoundary(args);
-        if (args[1].type === "RemoveWorktree") {
-          throw new CommandAckRejectedError(
-            String(args[4]),
-            'rmdir "data" denied: containing directory is uid 999 gid 999 mode 0700',
-            "cleanup_permission_denied",
-          );
-        }
-        return {
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck",
-          commandId: String(args[4]),
-          accepted: true,
-        };
-      });
-      await makeDue(f.db, [cleanup.id]);
-      await runEffectSweep(f.db, { effectIds: [cleanup.id], limit: 1 });
-      const [failed] = await f.db.select().from(taskEffects).where(eq(taskEffects.id, cleanup.id));
-      expect(failed?.state).toBe("dead");
-      expect(failed?.lastError).toMatch(/^cleanup_permission_denied: /);
-
-      await makeDue(f.db, [f.retireEffectId]);
-      await runEffectSweep(f.db, { effectIds: [f.retireEffectId], limit: 1 });
-      expect(
-        (await f.db.select().from(taskEffects).where(eq(taskEffects.id, f.retireEffectId)))[0],
-      ).toMatchObject({ state: "dead", lastError: "source_cleanup_permission_denied" });
-      const notices = await f.db
-        .select({ payload: events.payload })
-        .from(events)
-        .where(eq(events.eventType, "ChildTaskTransition"));
-      expect(notices.map((entry) => entry.payload)).toContainEqual({
-        type: "ChildTaskTransition",
-        childTaskId: f.replacement.sourceTaskId,
-        relatedTaskId: f.replacement.replacementTaskId,
-        transition: "retirement_failed",
-      });
+        (await sourceEffects(f)).filter((effect) => cleanupKinds.has(effect.effectKind)),
+      ).toEqual([]);
+      expect(sendRuntimeCommand).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(f.pglite);
     }
@@ -643,7 +376,9 @@ describe("replacement goal-child retirement", () => {
         } else {
           expect(rows).toEqual([]);
         }
-        expect(await effectsFor(f, "worktree_cleanup")).toEqual([]);
+        expect(
+          (await sourceEffects(f)).filter((effect) => cleanupKinds.has(effect.effectKind)),
+        ).toEqual([]);
         expect(
           await f.db
             .select()
@@ -681,142 +416,69 @@ describe("replacement goal-child retirement", () => {
       });
       expect(source?.errorArchivedAt).toBeNull();
       expect(owner?.worktreePath).toBe("/tmp/frozen-source");
-      expect(await effectsFor(f, "worktree_cleanup")).toHaveLength(0);
+      expect(await removals(f)).toEqual([]);
     } finally {
       await destroyTestDatabase(f.pglite);
     }
   });
 
-  it("waits for the source cycle's cleanup rather than accepting an earlier cycle", async () => {
+  it("records a fresh removal when retiring a source that completed and reopened", async () => {
     const f = await seedRetirement({ live: false });
     try {
-      const [openState] = await f.db
-        .select()
-        .from(taskStates)
-        .where(eq(taskStates.taskId, f.replacement.sourceTaskId));
-      if (!openState) throw new Error("source state is missing");
-      await claimTaskCloseTransition(f.db, f.replacement.sourceTaskId, {
+      const taskId = f.replacement.sourceTaskId;
+      await claimTaskCloseTransition(f.db, taskId, {
         status: "completed",
         cause: "user",
-        commandId: `test:source-cycle-one-close:${ulid()}`,
+        commandId: "source-success",
         ingress: "browser",
-        expectedRevision: openState.lifecycleVersion,
         eagerDevNotification: false,
       });
-      await f.db
-        .update(taskEffects)
-        .set({ state: "succeeded", lastError: null })
-        .where(
-          and(
-            eq(taskEffects.taskId, f.replacement.sourceTaskId),
-            eq(taskEffects.effectKind, "worktree_cleanup"),
-          ),
-        );
-      const [closedProjection] = await f.db
-        .select({ eventId: taskStates.lastLifecycleEventId })
-        .from(taskStates)
-        .where(eq(taskStates.taskId, f.replacement.sourceTaskId));
-      const [exitingOwner] = await f.db.select().from(agents).where(eq(agents.id, f.sourceAgentId));
-      if (!closedProjection?.eventId || !exitingOwner) {
-        throw new Error("closed source lifecycle owner is missing");
-      }
-      await f.db.transaction((tx) =>
-        appendAndProjectAgentLifecycle(tx, {
-          taskId: f.replacement.sourceTaskId,
-          agentId: f.sourceAgentId,
-          dedupeKey: `test:source-cycle-one-exit:${closedProjection.eventId}`,
-          previousLifecycleEventId: exitingOwner.lastLifecycleEventId,
-          source: "runtime",
-          payload: {
-            type: "AgentLifecycleExited",
-            agentId: f.sourceAgentId,
-            runtimeId: f.replacement.runtimeId,
-            executionGeneration: exitingOwner.executionGeneration,
-            spawnIncarnationId: f.sourceIncarnation,
-            exitCode: 0,
-            signal: null,
-            reason: "stopped",
-          },
-        }),
-      );
-      await f.db
-        .update(runtimes)
-        .set({
-          availableAdapters: [
-            {
-              id: "claude",
-              name: "Claude",
-              models: [
-                { efforts: [], id: "opus" },
-                { efforts: [], id: "sonnet" },
-              ],
-            },
-          ],
-        })
-        .where(eq(runtimes.id, f.replacement.runtimeId));
-      const [closedOwner] = await f.db.select().from(agents).where(eq(agents.id, f.sourceAgentId));
-      if (!closedOwner) throw new Error("closed source owner is missing");
-      const reopened = await reopenCompletedTaskForAgent(
-        f.db,
-        f.replacement.sourceTaskId,
-        closedOwner,
-        { userId: f.replacement.scaffold.userId, source: "user" },
-      );
-      if (!reopened.reopened) throw new Error(`source did not reopen: ${JSON.stringify(reopened)}`);
-      const [reopenedOwner] = await f.db
-        .select()
-        .from(agents)
-        .where(eq(agents.id, f.sourceAgentId));
-      if (!reopenedOwner?.turnIncarnationId) throw new Error("reopened source owner is incomplete");
+      const [removed] = await removals(f);
+      if (!removed) throw new Error("Missing removal from the successful close");
+      await settleAgentDataRemoval(f.db, removed, { done: true });
+      expect(await removals(f)).toEqual([]);
+      const [closed] = await f.db.select().from(taskStates).where(eq(taskStates.taskId, taskId));
+      if (!closed) throw new Error("Missing source state");
+      expect(
+        await f.db.transaction((tx) =>
+          appendAndProjectTaskLifecycle(tx, {
+            taskId,
+            dedupeKey: "source-reopen",
+            previousLifecycleEventId: closed.lastLifecycleEventId,
+            source: "user",
+            payload: { type: "TaskReopened", previousCycle: closed.cycle, cycle: closed.cycle + 1 },
+          }),
+        ),
+      ).toMatchObject({ applied: true });
       await f.db
         .update(agents)
-        .set({ state: "unknown", pid: null, worktreePath: "/tmp/frozen-source" })
+        .set({
+          turnIncarnationId: crypto.randomUUID(),
+          worktreePath: "/new-checkout",
+        })
         .where(eq(agents.id, f.sourceAgentId));
-      await runEffectSweep(f.db, { effectIds: [f.retireEffectId], limit: 1 });
-      const [retiredState] = await f.db
-        .select()
-        .from(taskStates)
-        .where(eq(taskStates.taskId, f.replacement.sourceTaskId));
-      const [retiredSource] = await f.db
-        .select()
-        .from(tasks)
-        .where(eq(tasks.id, f.replacement.sourceTaskId));
-      const [retiredOwner] = await f.db.select().from(agents).where(eq(agents.id, f.sourceAgentId));
-      expect(retiredState).toMatchObject({ cycle: 2, phase: "closed", outcome: "error" });
-      expect(retiredSource?.errorArchivedAt).toBeInstanceOf(Date);
-      expect(retiredOwner).toMatchObject({ stopReason: "goal_child_replacement_retire" });
-      expect(retiredOwner?.intentionalStopAt).toBeInstanceOf(Date);
-      const currentCleanup = (await effectsFor(f, "worktree_cleanup")).filter(
-        (effect) => effect.originCycle === 2,
-      );
-      if (currentCleanup.length === 0) {
-        const [diagnosticRetire] = await f.db
-          .select()
-          .from(taskEffects)
-          .where(eq(taskEffects.id, f.retireEffectId));
-        const [diagnosticState] = await f.db
-          .select()
-          .from(taskStates)
-          .where(eq(taskStates.taskId, f.replacement.sourceTaskId));
-        throw new Error(
-          `missing cycle two cleanup: ${JSON.stringify({ diagnosticRetire, diagnosticState })}`,
-        );
-      }
-      expect(currentCleanup).toHaveLength(1);
-      const [retire] = await f.db
-        .select()
-        .from(taskEffects)
-        .where(eq(taskEffects.id, f.retireEffectId));
-      expect(retire).toMatchObject({
-        state: "pending",
-        lastError: "replacement retirement cleanup is pending",
+
+      expect(await retireSource(f)).toMatchObject({ completed: 1 });
+      expect(
+        await f.db.select().from(taskStates).where(eq(taskStates.taskId, taskId)),
+      ).toMatchObject([{ cycle: closed.cycle + 1, phase: "closed", outcome: "error" }]);
+      expect(
+        (await f.db.select().from(tasks).where(eq(tasks.id, taskId)))[0]?.errorArchivedAt,
+      ).toBeInstanceOf(Date);
+      const [next] = await removals(f);
+      expect(next).toMatchObject({
+        agentId: f.sourceAgentId,
+        runtimeId: f.replacement.runtimeId,
+        scope: "checkout",
+        attemptedAt: null,
       });
+      expect(next?.id).not.toBe(removed.id);
     } finally {
       await destroyTestDatabase(f.pglite);
     }
   });
 
-  it("backfills over-budget retirement owners as cleanup and waits for a rejected tail", async () => {
+  it("records over-budget retirement owners in the closing sweep", async () => {
     const f = await seedRetirement({ live: false });
     try {
       const owners = Array.from({ length: 128 }, (_, index) => ({
@@ -833,81 +495,26 @@ describe("replacement goal-child retirement", () => {
         wireName: `worker_${String(index)}`,
         instanceIndex: index + 2,
       }));
-      await f.db.insert(agents).values(owners);
-      await runEffectSweep(f.db, { effectIds: [f.retireEffectId], limit: 1 });
-      const cleanup = await effectsFor(f, "worktree_cleanup");
-      const [continuation] = await effectsFor(f, "db_repair");
-      expect(cleanup).toHaveLength(129);
-      expect(continuation).toMatchObject({ state: "succeeded" });
-      expect(
-        await f.db
-          .select()
-          .from(taskEffects)
-          .where(
-            and(
-              eq(taskEffects.taskId, f.replacement.sourceTaskId),
-              eq(taskEffects.originCycle, cleanup[0]?.originCycle ?? -1),
-              eq(taskEffects.effectKind, "runtime_stop"),
-            ),
-          ),
-      ).toHaveLength(0);
-
-      const tail = cleanup.at(-1);
-      if (!tail) throw new Error("cleanup tail is missing");
-      let rejectTail = true;
-      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
-        await runSendBoundary(args);
-        if (
-          rejectTail &&
-          args[1].type === "RemoveWorktree" &&
-          args[1].expectedAgentId === tail.target
-        ) {
-          throw new CommandAckRejectedError(String(args[4]), "tail RemoveWorktree rejected");
-        }
-        return {
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck",
-          commandId: String(args[4]),
-          accepted: true,
-        };
-      });
-      await makeDue(
-        f.db,
-        cleanup.map((effect) => effect.id),
+      const workers = await f.db.insert(agents).values(owners).returning({ id: agents.id });
+      expect(await retireSource(f)).toMatchObject({ completed: 1 });
+      expect(await removals(f)).toMatchObject(
+        [f.sourceAgentId, ...workers.map(({ id }) => id)].map((agentId) => ({
+          agentId,
+          runtimeId: f.replacement.runtimeId,
+          scope: "checkout",
+          attemptedAt: null,
+        })),
       );
-      await runEffectSweep(f.db, { effectIds: cleanup.map((effect) => effect.id), limit: 200 });
       expect(
-        (await f.db.select().from(taskEffects).where(eq(taskEffects.id, tail.id)))[0],
-      ).toMatchObject({
-        state: "pending",
-        lastError: "Internal server error",
-      });
-      expect(
-        (
-          await f.db
-            .select()
-            .from(agents)
-            .where(eq(agents.id, Number(tail.target)))
-        )[0]?.worktreePath,
-      ).not.toBe("");
-      await makeDue(f.db, [f.retireEffectId]);
-      await runEffectSweep(f.db, { effectIds: [f.retireEffectId], limit: 1 });
-      expect(
-        (await f.db.select().from(taskEffects).where(eq(taskEffects.id, f.retireEffectId)))[0]
-          ?.state,
-      ).toBe("pending");
-
-      rejectTail = false;
-      await makeDue(f.db, [tail.id]);
-      await runEffectSweep(f.db, { effectIds: [tail.id], limit: 1 });
-      await makeDue(f.db, [f.retireEffectId]);
-      expect(await runEffectSweep(f.db, { effectIds: [f.retireEffectId], limit: 1 })).toMatchObject(
-        { completed: 1 },
-      );
+        (await sourceEffects(f)).filter(
+          (effect) => cleanupKinds.has(effect.effectKind) || effect.effectKind === "db_repair",
+        ),
+      ).toEqual([]);
+      expect(sendRuntimeCommand).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(f.pglite);
     }
-  }, 120_000);
+  });
 });
 
 async function runEffectSweep(

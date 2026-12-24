@@ -1,3 +1,5 @@
+import { invalidateAgentExecutionTargets } from "@/server/engine/agent-execution-repo";
+import { markForkSetupFailed } from "@/server/engine/plan";
 import { removalHeld } from "@/server/engine/agent-data-removal-dispatch";
 import { removalPending, requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
 import { ulid } from "ulid";
@@ -622,8 +624,48 @@ describe("agent data removal events and holds", () => {
     }
   });
 
-  it.todo("event: repository change invalidates an agent");
-  it.todo("event: a fork fails permanently");
+  it.each([
+    { event: "repository change invalidates an agent", trigger: "invalidate" },
+    { event: "a fork fails permanently", trigger: "failed_fork" },
+  ] as const)("event: $event", async ({ trigger }) => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const fixture = await scaffoldTask(db, {
+        withWorker: true,
+        taskStatus: "running",
+        workerState: "unknown",
+      });
+      const { runtimeId } = await createTestRuntime(db, { accountId: fixture.accountId });
+      if (!fixture.worker) throw new Error("Missing worker");
+      const agentId = fixture.worker.id;
+      await db.update(agents).set({ runtimeId }).where(eq(agents.taskId, fixture.taskId));
+      if (trigger === "invalidate") {
+        await db
+          .update(agents)
+          .set({
+            executionProjectId: fixture.projectId,
+            executionRepo: {
+              kind: "git",
+              projectId: fixture.projectId,
+              repoUrl: "https://github.com/o/r",
+              defaultBranch: "main",
+              gitProvider: "github",
+              readOnly: false,
+            },
+          })
+          .where(eq(agents.id, agentId));
+        await invalidateAgentExecutionTargets(db, { executionProjectId: fixture.projectId });
+      } else {
+        await markForkSetupFailed(db, fixture.taskId, agentId);
+      }
+      expect(await db.select().from(agentDataRemovals)).toMatchObject([
+        { agentId, runtimeId, scope: "agent" },
+      ]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it.todo("event: task is deleted");
   it.todo("event: project is deleted");
   it.todo("event: account is deleted");
@@ -752,6 +794,4 @@ describe("agent data removal events and holds", () => {
       }
     },
   );
-
-  it.todo("hold: a session export has started on the runtime");
 });
