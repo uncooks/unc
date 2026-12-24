@@ -1,5 +1,6 @@
 // Covers DORM-01.
 import { expect, test } from "@playwright/test";
+import { expectRemovedPaths, settleAgentDataRemovals } from "./helpers/behavioral-dormancy";
 import {
   awaitsRelease,
   commits,
@@ -225,6 +226,9 @@ test("DORM-01 Delivered task goes quiet", async ({ page }, info) => {
           expect(await readAgentPrompts(fixture.fakeAgentDir)).toEqual(prompts);
         });
         const beforeClosure = await readAgentPrompts(fixture.fakeAgentDir);
+        const worktrees = (await state.agents()).agents
+          .map((agent) => agent.worktreePath)
+          .filter(Boolean);
         await test.step("DORM-01-Memory-Applied-On-Accept", async () => {
           await acceptAndMergeResult(page);
           await waitForAcceptedResult(fixture);
@@ -254,21 +258,8 @@ test("DORM-01 Delivered task goes quiet", async ({ page }, info) => {
           ]);
         });
         await test.step("DORM-01-Quiet-After-Closure", async () => {
-          await expect
-            .poll(
-              async () => {
-                const effects = await fixture.seeded.client.e2e.dispatchTaskEffects.mutate({
-                  ...state.owner,
-                  kinds: ["runtime_stop", "worktree_cleanup"],
-                });
-                return (
-                  effects.some((effect) => effect.kind === "worktree_cleanup") &&
-                  effects.every((effect) => effect.state === "succeeded")
-                );
-              },
-              { timeout: 40_000 },
-            )
-            .toBe(true);
+          await settleAgentDataRemovals(fixture);
+          await expectRemovedPaths(worktrees);
           await expect
             .poll(async () => (await state.agents()).agents.every((agent) => agent.pid === null), {
               timeout: 40_000,
