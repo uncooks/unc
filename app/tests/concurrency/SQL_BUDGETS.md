@@ -173,16 +173,16 @@ Each job drains one item/batch to quiet, including its final empty poll. Run is 
 
 | job                                                               | C1c batch                  | final batch   | C1c total                  | final total   |
 | ----------------------------------------------------------------- | -------------------------- | ------------- | -------------------------- | ------------- |
-| retentionGroup1                                                   | 250 / 12 · 17              | 149 / 4 · 5   | 254 / 13 · 18              | 153 / 5 · 6   |
-| retentionGroup10                                                  | 3706 / 84 · 125            | 222 / 4 · 5   | 3710 / 85 · 126            | 226 / 5 · 6   |
-| retentionGroup50                                                  | extended fixture: see note | 542 / 4 · 5   | extended fixture: see note | 546 / 5 · 6   |
+| retentionGroup1                                                   | 250 / 12 · 17              | 150 / 4 · 5   | 254 / 13 · 18              | 154 / 5 · 6   |
+| retentionGroup10                                                  | 3706 / 84 · 125            | 223 / 4 · 5   | 3710 / 85 · 126            | 227 / 5 · 6   |
+| retentionGroup50                                                  | extended fixture: see note | 543 / 4 · 5   | extended fixture: see note | 547 / 5 · 6   |
 | memoryGraphRefresh                                                | 53 / 6 · 15                | 27 / 4 · 10   | 60 / 7 · 17                | 34 / 5 · 12   |
 | memoryGraphRefreshBatch32                                         | extended fixture: see note | 224 / 53 · 60 | extended fixture: see note | 231 / 54 · 62 |
 | effectRuntimeAgentExit                                            | 36 / 4 · 19                | 16 / 1 · 3    | 38 / 4 · 21                | 17 / 1 · 4    |
 | agent_spawn_request (pending_input: queued input, no live socket) | 71 / 4 · 20                | 30 / 1 · 3    | 73 / 4 · 22                | 31 / 1 · 4    |
 | effectGoalResultReview                                            | 128 / 7 · 76               | 82 / 6 · 11   | 130 / 7 · 78               | 83 / 6 · 12   |
 
-The graph32 fixture is 512 memories × 8 chunks in 16 clusters with one memory re-chunked in each of 8 clusters. Its per-statement reference writer measures 1,175/131 batch, 1,182/132 total; the refresh with writer-only dirty rows and a project scan for short chunks measures 224/53/60 batch, 231/54/62 total. Its two fresh-read batches add eight statements. Budget limits retain two statements of lease-renewal headroom. Its 8 dirty memories / 64 dirty chunks / 1,255 short chunks / 1,527 expanded sources / 48 batches are distinct from the one-dirty-memory fixture. The extended retention50 baseline is 66,070 statements; original C1c captures only 1/10 groups. The retention fixtures require one component inspection and one set-based protected-upload delete, both in the transaction that deletes the task records. Their observed deletion transaction durations were 69, 81 and 592 ms for 1, 10 and 50 tasks respectively; these are measurements, not timeout budgets.
+The graph32 fixture is 512 memories × 8 chunks in 16 clusters with one memory re-chunked in each of 8 clusters. Its per-statement reference writer measures 1,175/131 batch, 1,182/132 total; the refresh with writer-only dirty rows and a project scan for short chunks measures 224/53/60 batch, 231/54/62 total. Its two fresh-read batches add eight statements. Budget limits retain two statements of lease-renewal headroom. Its 8 dirty memories / 64 dirty chunks / 1,255 short chunks / 1,527 expanded sources / 48 batches are distinct from the one-dirty-memory fixture. The extended retention50 baseline is 66,070 statements; original C1c captures only 1/10 groups. The retention fixtures require one component inspection and one set-based protected-upload delete, both in the transaction that deletes the task records. Their observed deletion transaction durations were 71, 82 and 147 ms for 1, 10 and 50 tasks respectively; these are measurements, not timeout budgets.
 
 ## N 100 workload, measurement boundaries and modes
 

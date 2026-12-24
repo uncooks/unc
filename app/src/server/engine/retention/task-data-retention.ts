@@ -32,6 +32,7 @@ import {
   tasks,
   accounts,
   agents,
+  artifacts,
   taskStates,
   projects,
   taskAttachments,
@@ -183,6 +184,8 @@ async function lockRetentionDependents(tx: Tx, taskIds: string[]): Promise<void>
     tx.select({ id }).from(table).where(scope).orderBy(id).for("update", { noWait: true });
   const task = (column: AnyPgColumn) => inArray(column, taskIds);
   await lock(agents, agents.id, task(agents.taskId));
+  // An incoming Result item can take KEY SHARE on an artifact before its task.
+  await lock(artifacts, artifacts.id, task(artifacts.taskId));
   await lockTaskRetentionResultLinks(tx, taskIds);
   // An existing link or blocker can become active without taking its FK's lock.
   // Fence all matching rows, regardless of state.
