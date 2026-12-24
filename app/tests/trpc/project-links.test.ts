@@ -1,3 +1,5 @@
+import { removalPending } from "@/server/engine/agent-data-removal";
+import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { defaultProjectRemote } from "@/server/git/project-remotes";
 import { seedTestGitPat } from "../helpers/secrets";
 /* eslint-disable @typescript-eslint/no-restricted-types */
@@ -405,21 +407,25 @@ describe("project link permission grants", () => {
     ).toContain(edited.id);
   });
 
-  it("keeps the target while its linked worker's checkout cannot be cleaned", async () => {
+  it("deletes the linked target while its offline worker's removal remains pending", async () => {
     const target = await makeRepoTarget(`pending-${ulid().toLowerCase()}`);
     const host = await scopedWorkerFor(target.id, "pending");
     const worker = must(host.worker, "host worker");
-    await db.update(agents).set({ worktreePath: "/w2" }).where(eq(agents.id, worker.id));
+    const { runtimeId } = await createTestRuntime(db, { accountId });
+    await db.update(agents).set({ runtimeId, worktreePath: "/w2" }).where(eq(agents.id, worker.id));
     await ownerCaller.project.addLink({ projectId: host.projectId, targetProjectId: target.id });
     await expect(
       ownerCaller.project.deleteForAccount({ accountId, id: target.id }),
     ).resolves.toEqual({
-      status: "deleting",
+      status: "deleted",
     });
-    expect(await db.select().from(projects).where(eq(projects.id, target.id))).toHaveLength(1);
+    expect(await db.select().from(projects).where(eq(projects.id, target.id))).toHaveLength(0);
+    expect(await db.select().from(projects).where(eq(projects.id, host.projectId))).toHaveLength(1);
     expect((await db.select().from(agents).where(eq(agents.id, worker.id)))[0]).toMatchObject({
       state: "errored",
+      errorType: "execution_repo_invalidated",
     });
+    expect(await removalPending(db, runtimeId, worker.id)).toMatchObject({ scope: "agent" });
   });
 
   it("removes the target's memory history without deleting its host project", async () => {

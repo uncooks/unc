@@ -1,3 +1,9 @@
+import {
+  authorityForRuntime,
+  registerStubRuntimeSocket,
+  resetRuntimeConnectionsForTests,
+} from "@/server/runtime/connection";
+import { connectTestRuntime } from "../helpers/runtime-fixtures";
 import * as canvasLocks from "@/server/integrations/slack/canvas-lock";
 import { provisionTestAccountKeys, seedAccount, seedRuntimeEnv } from "../helpers/secrets";
 import { listProjection } from "@/server/kbs/secrets-store";
@@ -37,15 +43,6 @@ vi.mock("@/server/engine/user-signals", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/server/engine/user-signals")>()),
   publishRuntimeChangedToAccounts: publishRuntimeChangedMock,
 }));
-const invalidateRuntimeSocketMock = vi.hoisted(() =>
-  vi.fn<typeof import("@/server/runtime/connection").invalidateRuntimeSocketAuthority>(),
-);
-vi.mock("@/server/runtime/connection", async (importOriginal) => {
-  const original = await importOriginal<typeof import("@/server/runtime/connection")>();
-  invalidateRuntimeSocketMock.mockImplementation(original.invalidateRuntimeSocketAuthority);
-  return { ...original, invalidateRuntimeSocketAuthority: invalidateRuntimeSocketMock };
-});
-
 /** Insert a user + credential row directly (the public sign-up endpoint is closed). */
 async function seedSecondUser(
   db: Awaited<ReturnType<typeof createTestDatabase>>["db"],
@@ -746,30 +743,30 @@ describe("member router", () => {
           createdAt: new Date(),
         },
       ]);
-      const pinned = async (accountId: string, seq: number) => {
+      const pinned = async (accountId: string, reconnect: boolean) => {
         const id = crypto.randomUUID();
-        const connectionId = crypto.randomUUID();
         await db.insert(runtimes).values({
           id,
-          accountId: accountId,
+          accountId,
           assigneeUserId: targetUserId,
           name: `runtime ${accountId}`,
           apiKeyHash: "0".repeat(64),
-          status: "connected",
-          activeConnectionId: connectionId,
-          activeConnectionSeq: seq,
+          status: "disconnected",
         });
+        if (reconnect) registerStubRuntimeSocket(id);
+        const authority = registerStubRuntimeSocket(id);
+        await connectTestRuntime(db, id, { session: authority });
         await seedRuntimeEnv(db, { accountId, runtimeId: id, env: { TOKEN: `token-${id}` } });
-        return { id, connectionId, seq };
+        expect(authorityForRuntime(id)).toEqual(authority);
+        return { id, authority };
       };
-      const ra = await pinned(organizationId, 4);
-      const rb = await pinned(otherAccountId, 9);
+      const ra = await pinned(organizationId, true);
+      const rb = await pinned(otherAccountId, false);
       const rbSecretsBefore = await listProjection(db, "runtime", rb.id);
       expect(rbSecretsBefore).not.toEqual([]);
       const ctx = await createTRPCContext(headers);
       ctx.db = db;
       publishRuntimeChangedMock.mockReset();
-      invalidateRuntimeSocketMock.mockClear();
 
       await appRouter.createCaller(ctx).member.remove({ accountId: organizationId, memberId });
 
@@ -788,14 +785,14 @@ describe("member router", () => {
       expect(await listProjection(db, "runtime", ra.id)).toEqual([]);
       expect(await state(rb.id)).toEqual({
         status: "connected",
-        activeConnectionId: rb.connectionId,
-        activeConnectionSeq: rb.seq,
+        activeConnectionId: rb.authority.connectionId,
+        activeConnectionSeq: rb.authority.activeConnectionSeq,
       });
       expect(await listProjection(db, "runtime", rb.id)).toEqual(rbSecretsBefore);
-      expect(invalidateRuntimeSocketMock.mock.calls).toEqual([
-        [ra.id, ra.connectionId, ra.seq, "runtime removed"],
-      ]);
+      expect(authorityForRuntime(ra.id)).toBeNull();
+      expect(authorityForRuntime(rb.id)).toEqual(rb.authority);
     } finally {
+      resetRuntimeConnectionsForTests();
       await destroyTestDatabase(pglite);
     }
   });

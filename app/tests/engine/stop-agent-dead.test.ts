@@ -1,3 +1,5 @@
+import { removalPending } from "@/server/engine/agent-data-removal";
+import { invalidateAgentExecutionTargets } from "@/server/engine/agent-execution-repo";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 /**
  * `stop_agent` against a worker that can never come back (`mcpStopAgent`).
@@ -15,7 +17,7 @@ import { ulid } from "ulid";
 import { agents, todos, runtimes, pendingAgentInputs } from "@/server/db/schema";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask, buildMcpSession, createValidatorTopology } from "../helpers/fixtures";
-import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { confirmTestAgentDataRemoval, createTestRuntime } from "../helpers/runtime-fixtures";
 import { seedIdleDreamTask, dreamAgent } from "../helpers/idle-dream-wake";
 import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { currentRuntimeConnectionMock } from "../helpers/runtime-connection-mocks";
@@ -101,73 +103,73 @@ describe("stop_agent on a dead worker", () => {
     }
   });
 
-  /**
-   * `stop_agent` on a repository-invalidated worker: the row's generation was
-   * bumped past the surviving process's, so the fenced StopAgent is rejected
-   * and nothing is torn down. The retire is still correct and its todos are
-   * still released — but the tool must say the stop did not happen, or the
-   * coordinator reads a leaked process as a clean shutdown.
-   */
-  it("does not report an unqualified success when a fenced retire could not stop the process", async () => {
-    const { db, pglite } = await createTestDatabase();
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
-    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    try {
-      const s = await scaffoldTask(db, { coordinatorState: "working", workerState: "errored" });
-      const worker = s.worker;
-      if (!worker) throw new Error("scaffold: expected worker");
-      const { runtimeId } = await createTestRuntime(db, {
-        accountId: s.accountId,
-      });
-      await db
-        .update(agents)
-        .set({
-          runtimeId,
-          pid: null,
+  it.each([true, false])(
+    "reports pending removal and releases assignments on an invalidated worker (connected=%s)",
+    async (connected) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const s = await scaffoldTask(db, { coordinatorState: "working", workerState: "errored" });
+        const worker = s.worker;
+        if (!worker) throw new Error("scaffold: expected worker");
+        const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+        connectedMock.mockReturnValue(connected);
+        await db
+          .update(agents)
+          .set({
+            runtimeId,
+            executionProjectId: s.projectId,
+            executionGeneration: 5,
+            turnIncarnationId: TEST_EXECUTION_IDENTITY.spawnIncarnationId,
+            worktreePath: "/worker-checkout",
+          })
+          .where(eq(agents.id, worker.id));
+        const todoId = ulid();
+        await db.insert(todos).values({
+          id: todoId,
+          taskId: s.taskId,
+          seq: 1,
+          content: "finish the assignment",
+          kind: "assignment",
+          targetType: "agent",
+          targetAgentId: worker.id,
+          createdByAgentId: s.coordinator.id,
+        });
+        await invalidateAgentExecutionTargets(db, {
+          executionProjectId: s.projectId,
+          hostProjectId: s.projectId,
+        });
+        const pending = await removalPending(db, runtimeId, worker.id);
+        expect(pending).toMatchObject({ scope: "agent" });
+
+        const stop = () => mcpStopAgent(db, buildMcpSession(s, "coordinator"), worker.wireName);
+        expect(await stop()).toEqual({
+          ok: true,
+          retired: true,
+          stopped: false,
+          warning: "Worker retired and todos released; runtime data removal is pending.",
+        });
+        expect(runtimeCommand).not.toHaveBeenCalled();
+        expect(await removalPending(db, runtimeId, worker.id)).toEqual(pending);
+        expect((await db.select().from(agents).where(eq(agents.id, worker.id)))[0]).toMatchObject({
+          state: "errored",
           errorType: "execution_repo_invalidated",
           stopReason: "execution_repo_invalidated",
-          intentionalStopAt: new Date("2026-08-01T00:00:00Z"),
           executionGeneration: 6,
-          turnIncarnationId: TEST_EXECUTION_IDENTITY.spawnIncarnationId,
-        })
-        .where(eq(agents.id, worker.id));
-      // The runtime's answer to a stop fenced at a generation it has replaced.
-      vi.mocked(sendRuntimeCommand).mockRejectedValue(
-        new CommandAckRejectedError("cmd", "execution generation mismatch"),
-      );
+          worktreePath: "/worker-checkout",
+        });
+        const [todo] = await db.select().from(todos).where(eq(todos.id, todoId));
+        expect(todo?.completed).toBe(true);
+        expect(todo?.resolution).toContain("cancelled:");
 
-      const res = await mcpStopAgent(db, buildMcpSession(s, "coordinator"), worker.wireName);
+        await confirmTestAgentDataRemoval(db, runtimeId, worker.id, "agent");
+        expect(await stop()).toEqual({ ok: true, retired: true });
+        expect(runtimeCommand).not.toHaveBeenCalled();
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 
-      expect(res.retired).toBe(true);
-      expect(res.stopped).toBe(false);
-      expect(res.warning).toContain("may still be running");
-      expect(
-        error.mock.calls
-          .flat()
-          .map((a) => String(a))
-          .join(" "),
-      ).toContain("LIVE PROCESS RESIDUE");
-    } finally {
-      vi.mocked(sendRuntimeCommand).mockResolvedValue({
-        v: RUNTIME_PROTOCOL_VERSION,
-        kind: "commandAck",
-        commandId: "test",
-        accepted: true,
-      });
-      warn.mockRestore();
-      error.mockRestore();
-      await destroyTestDatabase(pglite);
-    }
-  });
-
-  /**
-   * The false-alarm guard for the case above. An UNFENCED row's generation IS
-   * the live incarnation's, so a rejected stop means the runtime has no such
-   * agent: nothing survived, nothing leaked. The tool must answer the plain
-   * pre-existing shape — no `stopped`, no `warning`, no residue log — because a
-   * warning that fires on every routine retire is one nobody reads when a real
-   * process is left running.
-   */
   it("answers the plain shape when an unfenced retire's stop is rejected", async () => {
     const { db, pglite } = await createTestDatabase();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -216,84 +218,6 @@ describe("stop_agent on a dead worker", () => {
         commandId: "test",
         accepted: true,
       });
-      warn.mockRestore();
-      error.mockRestore();
-      await destroyTestDatabase(pglite);
-    }
-  });
-
-  /**
-   * The third fenced outcome, and the reason the other two must not be one
-   * flag: the runtime is simply DOWN, so no StopAgent was ever sent. Nothing
-   * was refused, nothing is known to have leaked, and the reconnect teardown
-   * retry is still ahead of it. The tool answers the plain pre-existing shape —
-   * retire genuinely did what it claims — and the residue alarm stays silent,
-   * or it fires on every fenced retire taken while a runtime is dormant, which
-   * is the commonest fenced path there is. What we DO keep is a quieter
-   * `console.warn` naming the mechanism, so a runtime that never reconnects
-   * still leaves a trace.
-   */
-  it("answers the plain shape and warns pending cleanup when a fenced retire finds no runtime", async () => {
-    const { db, pglite } = await createTestDatabase();
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
-    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    try {
-      const s = await scaffoldTask(db, { coordinatorState: "working", workerState: "errored" });
-      const worker = s.worker;
-      if (!worker) throw new Error("scaffold: expected worker");
-      const { runtimeId } = await createTestRuntime(db, {
-        accountId: s.accountId,
-      });
-      await db
-        .update(agents)
-        .set({
-          runtimeId,
-          pid: null,
-          errorType: "execution_repo_invalidated",
-          stopReason: "execution_repo_invalidated",
-          intentionalStopAt: new Date("2026-08-01T00:00:00Z"),
-          executionGeneration: 6,
-          turnIncarnationId: TEST_EXECUTION_IDENTITY.spawnIncarnationId,
-          worktreePath: "/dormant-runtime-worktree",
-        })
-        .where(eq(agents.id, worker.id));
-      connectedMock.mockReturnValue(false);
-      // The command mock is module-level and accumulates across tests.
-      vi.mocked(sendRuntimeCommand).mockClear();
-
-      const res = await mcpStopAgent(db, buildMcpSession(s, "coordinator"), worker.wireName);
-
-      expect(res).toEqual({ ok: true, retired: true });
-      // The contract was narrowed for exactly this case: no teardown was
-      // attempted, so there is no teardown outcome to report.
-      expect(Object.hasOwn(res, "stopped")).toBe(false);
-      expect(Object.hasOwn(res, "warning")).toBe(false);
-      // No stop went out at all — the residue alarm would be describing a
-      // refusal that never happened.
-      expect(vi.mocked(sendRuntimeCommand)).not.toHaveBeenCalled();
-      expect(
-        error.mock.calls
-          .flat()
-          .map((a) => String(a))
-          .join(" "),
-      ).not.toContain("LIVE PROCESS RESIDUE");
-
-      const warned = warn.mock.calls
-        .flat()
-        .map((a) => String(a))
-        .join(" ");
-      expect(warned).toContain("pending cleanup on reconnect");
-      expect(warned).toContain(worker.wireName);
-      expect(warned).toContain(runtimeId);
-      expect(warned).toContain("/dormant-runtime-worktree");
-      // States the mechanism, promises nothing.
-      expect(warned).toContain("not guaranteed");
-      expect(warned).not.toContain("will be cleaned up");
-
-      const [after] = await db.select().from(agents).where(eq(agents.id, worker.id));
-      expect(after?.state).toBe("errored");
-      expect(after?.errorType).toBe("execution_repo_invalidated");
-    } finally {
       warn.mockRestore();
       error.mockRestore();
       await destroyTestDatabase(pglite);
