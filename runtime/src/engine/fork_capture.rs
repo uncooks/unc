@@ -379,7 +379,7 @@ impl RuntimeEngine {
         let layout = stores.provisional(&binding)?;
         let source = source.clone();
         let destination = destination.clone();
-        self.record_conversation_use(&source.agent_id, adapter, &source.session_id)
+        self.check_conversation_source(&source.agent_id, adapter, &source.session_id)
             .await?;
         let live = if source.reuse_capture {
             None

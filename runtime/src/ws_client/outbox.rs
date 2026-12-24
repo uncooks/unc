@@ -38,13 +38,11 @@ fn redacted_to_string<T: Serialize + ?Sized>(record: &T) -> serde_json::Result<S
 
 const OUTBOX_ROOT: &str = "runtime-signal-outbox-v6";
 const META_FILE: &str = "meta.json";
-const INVALID_CONVERSATION_COPY_PREFIX: &str = ".unc-invalid-conversation-copy-";
-const CONVERSATION_COPY_PREFIX: &str = "metadata.conversation-copy.v1.";
-const MAX_CONVERSATION_COPY_BYTES: u64 = 64 * 1024 * 1024;
-
 use crate::engine::agent_sessions::{
-    ConversationRecords, LegacyClaim, Provider as ConversationProvider,
+    list::SessionLists, LegacyClaim, Provider as ConversationProvider,
 };
+
+type SessionRecovery = (Arc<SessionLists>, PathBuf);
 
 const ENTRY_SUFFIX: &str = ".json";
 const QUARANTINE_DIR: &str = "quarantine";
@@ -1440,7 +1438,7 @@ impl DurableSignalStore {
         executor: crate::blocking::BlockingExecutor,
         #[cfg(feature = "test-support")] guard: Option<Arc<dyn Send + Sync>>,
     ) -> io::Result<Self> {
-        Self::open_for_runtime(
+        Self::open_with_session_lists(
             workdir,
             runtime_id,
             codex_home,
@@ -1452,11 +1450,11 @@ impl DurableSignalStore {
         .await
     }
 
-    pub(crate) async fn open_for_runtime(
+    pub(crate) async fn open_with_session_lists(
         workdir: &Path,
         runtime_id: &str,
         codex_home: PathBuf,
-        records: Option<ConversationRecords>,
+        records: Option<SessionRecovery>,
         executor: crate::blocking::BlockingExecutor,
         #[cfg(feature = "test-support")] guard: Option<Arc<dyn Send + Sync>>,
     ) -> io::Result<Self> {
@@ -1474,21 +1472,32 @@ impl DurableSignalStore {
         .await
     }
 
-    pub(crate) async fn retry_conversation_import(
-        &self,
-        records: ConversationRecords,
-    ) -> io::Result<()> {
-        self.writer
-            .run(move |outbox| outbox.import_conversations(&records, Vec::new(), false))
-            .await
-            .map_err(|_| redacted_error("conversation recovery task failed"))?
+    #[cfg(test)]
+    pub(crate) async fn open_for_runtime(
+        workdir: &Path,
+        runtime_id: &str,
+        codex_home: PathBuf,
+        _records: Option<crate::engine::agent_sessions::ConversationRecords>,
+        executor: crate::blocking::BlockingExecutor,
+        #[cfg(feature = "test-support")] guard: Option<Arc<dyn Send + Sync>>,
+    ) -> io::Result<Self> {
+        Self::open_with_session_lists(
+            workdir,
+            runtime_id,
+            codex_home,
+            None,
+            executor,
+            #[cfg(feature = "test-support")]
+            guard,
+        )
+        .await
     }
 
     async fn open_with_recovery_gate(
         workdir: &Path,
         runtime_id: &str,
         codex_home: PathBuf,
-        records: Option<ConversationRecords>,
+        records: Option<SessionRecovery>,
         executor: crate::blocking::BlockingExecutor,
         #[cfg(feature = "test-support")] guard: Option<Arc<dyn Send + Sync>>,
         #[cfg(test)] recovery_gate: Option<Arc<crate::blocking::DelayGate>>,
@@ -2062,8 +2071,7 @@ pub(super) struct DurableSignalOutbox {
     /// Every Codex candidate and marker on disk, maintained the same way.
     codex: Box<CodexIndex>,
     codex_home: OwnedFd,
-    /// Conversation records and staged recovery copies.
-    conversations: Box<ConversationState>,
+    conversations: SessionListsHandle,
     agent_tasks: AgentTasks,
     #[cfg(test)]
     fail_after_codex_candidate_fsync: bool,
@@ -2079,13 +2087,15 @@ pub(super) struct DurableSignalOutbox {
     pending_lookup_probe: Box<PendingLookupProbe>,
 }
 
-#[derive(Debug)]
-struct ConversationState {
-    records: Option<ConversationRecords>,
-    copies: BTreeSet<String>,
-    logged_bad_copies: BTreeSet<String>,
-    #[cfg(test)]
-    fail_copy_read: bool,
+#[derive(Default)]
+struct SessionListsHandle(Option<Arc<SessionLists>>);
+
+impl std::fmt::Debug for SessionListsHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SessionListsHandle")
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(test)]
@@ -2681,8 +2691,12 @@ impl DurableSignalOutbox {
                 &expected.session_id,
             )?
             .ok_or_else(|| redacted_error("codex session candidate is missing"))?;
-        if let Some(records) = &self.conversations.records {
-            records.codex_resumable(&candidate.agent_id, &candidate.session_id)?;
+        if let Some(lists) = &self.conversations.0 {
+            lists.resumable(
+                &crate::types::AgentId::new(&candidate.agent_id),
+                ConversationProvider::Codex,
+                &candidate.session_id,
+            )?;
         }
         if candidate.materialized {
             return Ok((false, None));
@@ -3375,7 +3389,7 @@ impl DurableSignalOutbox {
         workdir: &Path,
         runtime_id: &str,
         codex_home: PathBuf,
-        conversations: Option<&ConversationRecords>,
+        conversations: Option<&SessionRecovery>,
         #[cfg(test)] recovery_gate: Option<Arc<crate::blocking::DelayGate>>,
     ) -> io::Result<Self> {
         validate_runtime_id(runtime_id)?;
@@ -3435,7 +3449,6 @@ impl DurableSignalOutbox {
         let mut telemetry_unlinked = false;
         let mut exited_records = Vec::new();
         let mut conversation_claims = Vec::new();
-        let mut conversation_copies = BTreeSet::new();
         let mut sidecars = retention::Sidecars::default();
         let mut agent_tasks = HashMap::new();
         let mut obsolete_metadata = Vec::new();
@@ -3467,13 +3480,6 @@ impl DurableSignalOutbox {
                 return Ok(());
             }
             if sidecars.load(&dir, name_str)? {
-                return Ok(());
-            }
-            if name_str.starts_with(INVALID_CONVERSATION_COPY_PREFIX) {
-                return Ok(());
-            }
-            if name_str.starts_with(CONVERSATION_COPY_PREFIX) && name_str.ends_with(".json") {
-                conversation_copies.insert(name_str.to_owned());
                 return Ok(());
             }
             if matches!(name_str, META_FILE | QUARANTINE_DIR) {
@@ -3665,7 +3671,7 @@ impl DurableSignalOutbox {
                 Ok(ReadEnvelope(json, envelope, bytes)) => {
                     if conversations.is_some() && !meta.legacy_conversations_captured {
                         if let Some(claim) = legacy_signal_claim(&envelope.signal, ordinal) {
-                            conversation_claims.push(claim);
+                            conversation_claims.push((claim, None));
                         }
                     }
                     entry_count = entry_count.saturating_add(1);
@@ -3773,13 +3779,7 @@ impl DurableSignalOutbox {
             exited,
             codex: Box::default(),
             codex_home,
-            conversations: Box::new(ConversationState {
-                records: conversations.cloned(),
-                copies: conversation_copies,
-                logged_bad_copies: BTreeSet::new(),
-                #[cfg(test)]
-                fail_copy_read: false,
-            }),
+            conversations: SessionListsHandle(conversations.map(|(lists, _)| lists.clone())),
             agent_tasks: Arc::new(RwLock::new(agent_tasks)),
             #[cfg(test)]
             fail_after_codex_candidate_fsync: false,
@@ -3816,19 +3816,15 @@ impl DurableSignalOutbox {
             }
         }
         outbox.load_codex_index()?;
-        if let Some(records) = conversations {
-            let capture = !outbox.meta.legacy_conversations_captured;
-            if capture {
-                outbox.collect_conversations(&exited_records, &mut conversation_claims);
-            }
-            outbox.import_conversations(records, conversation_claims, true)?;
-            if capture {
-                // Every source is now in the journal or in a synced retry copy.
-                // Do not mine pending delivery envelopes again after a removal
-                // gives up the conversations they describe.
-                outbox.meta.legacy_conversations_captured = true;
-                outbox.persist_meta()?;
-            }
+        if let Some((lists, repos)) =
+            conversations.filter(|_| !outbox.meta.legacy_conversations_captured)
+        {
+            outbox.collect_conversations(repos, &exited_records, &mut conversation_claims);
+            lists.import_legacy(
+                &mut outbox.meta.legacy_conversations_captured,
+                conversation_claims,
+            );
+            outbox.persist_meta()?;
         }
         // An ACKed record keeps its ordinal after its entry is gone. A later
         // append must never reuse it: repair would unlink the new entry as
@@ -3868,204 +3864,103 @@ impl DurableSignalOutbox {
         Ok(outbox)
     }
 
-    fn collect_conversations(&self, exits: &[ExitedAgentRecord], claims: &mut Vec<LegacyClaim>) {
+    fn collect_conversations(
+        &self,
+        repos: &Path,
+        exits: &[ExitedAgentRecord],
+        claims: &mut Vec<(LegacyClaim, Option<PathBuf>)>,
+    ) {
+        let checkout = |git: bool, path: &DurableRelativePath| {
+            repos
+                .join(if git { "worktrees" } else { "agents" })
+                .join(&path.relative)
+        };
         claims.extend(self.exited.sidecars.sessions.values().filter_map(|record| {
-            Some(LegacyClaim {
-                agent_id: record.agent_id.clone(),
-                id: record.session_id.clone()?,
-                provider: None,
-                generation: record.generation,
-                ordinal: record.ordinal,
-                resumable: true,
-                replaces: None,
-                current: true,
-            })
+            let folder = record
+                .archived_checkout
+                .as_ref()
+                .map(|location| PathBuf::from(&location.cwd))
+                .or_else(|| record.execution.as_ref()?.cwd.as_deref().map(PathBuf::from))
+                .or_else(|| record.cwd.as_ref().map(|path| checkout(record.git, path)));
+            Some((
+                LegacyClaim {
+                    agent_id: record.agent_id.clone(),
+                    id: record.session_id.clone()?,
+                    provider: None,
+                    generation: record.generation,
+                    ordinal: record.ordinal,
+                    resumable: true,
+                    replaces: None,
+                    current: true,
+                },
+                folder,
+            ))
         }));
         claims.extend(exits.iter().filter_map(|record| {
-            Some(LegacyClaim {
-                agent_id: record.agent_id.clone(),
-                id: record.live_session_facts.session_id.clone()?,
-                provider: None,
-                generation: record.execution_generation.unwrap_or_default(),
-                ordinal: record.ordinal.unwrap_or_default(),
-                resumable: false,
-                replaces: None,
-                current: record.terminal_kind == ExitedAgentTerminalKind::AgentExited,
-            })
+            let folder = self
+                .exited
+                .sidecars
+                .session_journal
+                .execution(&record.agent_id)
+                .filter(|execution| {
+                    Some(execution.key.generation) == record.execution_generation
+                        && Some(execution.key.incarnation) == record.spawn_incarnation_id
+                })
+                .and_then(|execution| execution.cwd.as_deref().map(PathBuf::from))
+                .or_else(|| {
+                    record
+                        .worktree
+                        .as_ref()
+                        .map(|path| checkout(record.bare_repo.is_some(), path))
+                });
+            Some((
+                LegacyClaim {
+                    agent_id: record.agent_id.clone(),
+                    id: record.live_session_facts.session_id.clone()?,
+                    provider: record
+                        .live_session_facts
+                        .codex_rollout
+                        .as_ref()
+                        .map(|_| ConversationProvider::Codex),
+                    generation: record.execution_generation.unwrap_or_default(),
+                    ordinal: record.ordinal.unwrap_or_default(),
+                    resumable: false,
+                    replaces: None,
+                    current: record.terminal_kind == ExitedAgentTerminalKind::AgentExited,
+                },
+                folder,
+            ))
         }));
-        claims.extend(self.codex.candidates.values().map(|record| LegacyClaim {
-            agent_id: record.agent_id.clone(),
-            id: record.session_id.clone(),
-            provider: Some(ConversationProvider::Codex),
-            generation: record.execution_generation,
-            ordinal: record.ordinal,
-            resumable: record.materialized,
-            replaces: record.replaces_session_id.clone(),
-            current: true,
-        }));
-        claims.extend(self.codex.markers.values().map(|record| LegacyClaim {
-            agent_id: record.agent_id.clone(),
-            id: record.session_id.clone(),
-            provider: Some(ConversationProvider::Codex),
-            generation: record.execution_generation,
-            ordinal: record.ordinal,
-            resumable: true,
-            replaces: None,
-            current: false,
-        }));
-    }
-
-    fn import_conversations(
-        &mut self,
-        records: &ConversationRecords,
-        mut claims: Vec<LegacyClaim>,
-        during_recovery: bool,
-    ) -> io::Result<()> {
-        let fresh = during_recovery.then(|| claims.clone());
-        let mut staged = Vec::new();
-        let mut retry = None;
-        let mut invalid_copies = Vec::new();
-        for name in &self.conversations.copies {
-            match self.read_conversation_copy(name) {
-                Ok(pending) => {
-                    claims.extend(pending);
-                    staged.push(name.clone());
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => staged.push(name.clone()),
-                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                    invalid_copies.push(name.clone());
-                    if self.conversations.logged_bad_copies.insert(name.clone()) {
-                        tracing::error!(file = %name, %error, "set aside invalid conversation recovery claims");
-                    }
-                }
-                Err(error) => {
-                    if self.conversations.logged_bad_copies.insert(name.clone()) {
-                        tracing::error!(file = %name, %error, "cannot read staged conversation recovery claims");
-                    }
-                    retry = Some(error);
-                }
-            }
-        }
-        for name in invalid_copies {
-            let target = format!("{INVALID_CONVERSATION_COPY_PREFIX}{}", Uuid::new_v4());
-            match unix_fs::renameat(&self.dir, name.as_str(), &self.dir, target.as_str())
-                .map_err(os_error)
-                .and_then(|_| sync_dir(&self.dir))
-            {
-                Ok(()) => {
-                    self.conversations.copies.remove(&name);
-                }
-                Err(error) => retry = Some(error),
-            }
-        }
-        claims.sort_by(|a, b| {
+        claims.extend(self.codex.candidates.values().map(|record| {
             (
-                &a.agent_id,
-                a.generation,
-                a.ordinal,
-                &a.id,
-                a.provider,
-                a.current,
-                a.resumable,
-                &a.replaces,
+                LegacyClaim {
+                    agent_id: record.agent_id.clone(),
+                    id: record.session_id.clone(),
+                    provider: Some(ConversationProvider::Codex),
+                    generation: record.execution_generation,
+                    ordinal: record.ordinal,
+                    resumable: record.materialized,
+                    replaces: record.replaces_session_id.clone(),
+                    current: true,
+                },
+                None,
             )
-                .cmp(&(
-                    &b.agent_id,
-                    b.generation,
-                    b.ordinal,
-                    &b.id,
-                    b.provider,
-                    b.current,
-                    b.resumable,
-                    &b.replaces,
-                ))
-        });
-        claims.dedup_by(|a, b| a == b);
-        match records.import_legacy_chunk(&claims, retry.is_none()) {
-            Ok(()) => {
-                if !staged.is_empty() {
-                    for name in staged {
-                        match unlink_name(&self.dir, &name) {
-                            Ok(()) => {}
-                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                            Err(error) => return Err(error),
-                        }
-                        self.conversations.copies.remove(&name);
-                    }
-                    sync_dir(&self.dir)?;
-                }
-            }
-            Err(error) => match fresh {
-                Some(fresh) => {
-                    // Repair can retire the source records. Preserve fresh facts
-                    // in bounded segments before allowing recovery to proceed.
-                    self.stage_conversations(&fresh)?;
-                    tracing::warn!(%error, "conversation recovery pending");
-                }
-                None => return Err(error),
-            },
-        }
-        if let Some(error) = retry {
-            if !during_recovery {
-                return Err(error);
-            }
-        }
-        Ok(())
-    }
-
-    fn read_conversation_copy(&self, name: &str) -> io::Result<Vec<LegacyClaim>> {
-        #[cfg(test)]
-        if self.conversations.fail_copy_read {
-            return Err(io::Error::from_raw_os_error(libc::EMFILE));
-        }
-        let stat = unix_fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(os_error)?;
-        if !FileType::from_raw_mode(stat.st_mode).is_file()
-            || stat.st_nlink != 1
-            || stat.st_size < 0
-            || stat.st_size as u64 > MAX_CONVERSATION_COPY_BYTES
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid staged conversation file",
-            ));
-        }
-        let (bytes, _) = read_regular_file(&self.dir, name, MAX_CONVERSATION_COPY_BYTES)?;
-        serde_json::from_slice(&bytes).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid staged conversation claims",
+        }));
+        claims.extend(self.codex.markers.values().map(|record| {
+            (
+                LegacyClaim {
+                    agent_id: record.agent_id.clone(),
+                    id: record.session_id.clone(),
+                    provider: Some(ConversationProvider::Codex),
+                    generation: record.execution_generation,
+                    ordinal: record.ordinal,
+                    resumable: true,
+                    replaces: None,
+                    current: false,
+                },
+                None,
             )
-        })
-    }
-
-    fn stage_conversations(&mut self, claims: &[LegacyClaim]) -> io::Result<()> {
-        let mut segment = vec![b'['];
-        for claim in claims {
-            let bytes = serde_json::to_vec(claim)?;
-            if segment.len() as u64 + bytes.len() as u64 + 2 > MAX_CONVERSATION_COPY_BYTES
-                && segment.len() > 1
-            {
-                self.write_conversation_copy(&mut segment)?;
-            }
-            if segment.len() > 1 {
-                segment.push(b',');
-            }
-            segment.extend(bytes);
-        }
-        if segment.len() > 1 {
-            self.write_conversation_copy(&mut segment)?;
-        }
-        Ok(())
-    }
-
-    fn write_conversation_copy(&mut self, segment: &mut Vec<u8>) -> io::Result<()> {
-        segment.push(b']');
-        let name = format!("{CONVERSATION_COPY_PREFIX}{}.json", Uuid::new_v4());
-        write_atomic(&self.dir, &name, segment, false)?;
-        sync_dir(&self.dir)?;
-        self.conversations.copies.insert(name);
-        segment.truncate(1);
-        Ok(())
+        }));
     }
 
     fn register_agent_task(&mut self, agent_id: String, task_id: String) -> io::Result<()> {
@@ -6065,11 +5960,11 @@ mod tests {
         let repos = work.path().join("repos");
         let engine = crate::engine::RuntimeEngine::new().with_repos_dir(Some(repos.clone()));
         let store = Arc::new(
-            DurableSignalStore::open_for_runtime(
+            DurableSignalStore::open_with_session_lists(
                 work.path(),
                 RUNTIME_ID,
                 work.path().join(TEST_CODEX_HOME),
-                engine.conversation_records(),
+                engine.session_list_recovery(),
                 crate::blocking::short_executor().clone(),
                 #[cfg(feature = "test-support")]
                 None,
@@ -6170,7 +6065,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_removal_keeps_queued_session_signals_without_reimport_after_trash() {
+    async fn capture_bit_prevents_reimport_without_dropping_queued_signals() {
         use crate::engine::RuntimeEngine;
         let work = tempfile::tempdir().unwrap();
         let repos = work.path().join("repos");
@@ -6201,11 +6096,11 @@ mod tests {
 
         let engine = RuntimeEngine::new().with_repos_dir(Some(repos.clone()));
         let store = Arc::new(
-            DurableSignalStore::open_for_runtime(
+            DurableSignalStore::open_with_session_lists(
                 work.path(),
                 RUNTIME_ID,
                 codex.clone(),
-                engine.conversation_records(),
+                engine.session_list_recovery(),
                 crate::blocking::short_executor().clone(),
                 #[cfg(feature = "test-support")]
                 None,
@@ -6220,30 +6115,15 @@ mod tests {
             .unwrap();
         let journal = repos.join("runtime/.sessions/41");
         assert!(fs::read_to_string(&journal).unwrap().contains("old-thread"));
-        let result = engine
-            .handle_command(crate::types::Command::RemoveAgent { agent_id })
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(result, serde_json::json!({"done": true}));
-        assert!(store
-            .codex_candidate("41".into(), 1, "old-thread".into())
-            .await
-            .unwrap()
-            .is_none());
-        assert!(!journal.exists());
+        fs::remove_file(&journal).unwrap();
         drop((engine, store));
 
-        let trash = repos.join("runtime/.trash");
-        for entry in fs::read_dir(trash).unwrap() {
-            fs::remove_dir_all(entry.unwrap().path()).unwrap();
-        }
         let engine = RuntimeEngine::new().with_repos_dir(Some(repos));
-        let store = DurableSignalStore::open_for_runtime(
+        let store = DurableSignalStore::open_with_session_lists(
             work.path(),
             RUNTIME_ID,
             codex,
-            engine.conversation_records(),
+            engine.session_list_recovery(),
             crate::blocking::short_executor().clone(),
             #[cfg(feature = "test-support")]
             None,
@@ -6267,11 +6147,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unreadable_legacy_conversation_does_not_block_replay() {
+        let work = tempfile::tempdir().unwrap();
+        let runtime = work.path().join("runtime");
+        let root = crate::safe_remove::PinnedRoot::admit(&runtime, true).unwrap();
+        fs::create_dir(runtime.join(".sessions")).unwrap();
+        fs::write(runtime.join(".sessions/41"), b"broken list").unwrap();
+        let lists = (
+            Arc::new(SessionLists::load(&root).unwrap()),
+            work.path().to_owned(),
+        );
+        let seed = DurableSignalStore::open(work.path(), RUNTIME_ID)
+            .await
+            .unwrap();
+        seed.persist(codex_started("41", 1, "undelivered"))
+            .await
+            .unwrap();
+        let signal_id = seed.pending().await.unwrap().unwrap().signal_id;
+        drop(seed);
+
+        let mut outbox = DurableSignalOutbox::open_with_recovery_gate(
+            work.path(),
+            RUNTIME_ID,
+            work.path().join(TEST_CODEX_HOME),
+            Some(&lists),
+            None,
+        )
+        .unwrap();
+        assert_eq!(outbox.pending().unwrap().unwrap().signal_id, signal_id);
+        assert!(outbox.meta.legacy_conversations_captured);
+        assert_eq!(
+            fs::read(runtime.join(".sessions/41")).unwrap(),
+            b"broken list"
+        );
+    }
+
+    #[tokio::test]
     async fn legacy_conversation_recovery_is_idempotent_before_the_capture_marker() {
         let work = tempfile::tempdir().unwrap();
         let runtime = work.path().join("runtime");
         let open_records = || {
-            ConversationRecords::new(crate::safe_remove::PinnedRoot::admit(&runtime, true).unwrap())
+            (
+                Arc::new(
+                    SessionLists::load(
+                        &crate::safe_remove::PinnedRoot::admit(&runtime, true).unwrap(),
+                    )
+                    .unwrap(),
+                ),
+                work.path().to_owned(),
+            )
         };
         let seed = DurableSignalStore::open(work.path(), RUNTIME_ID)
             .await
@@ -6280,7 +6204,7 @@ mod tests {
             .await
             .unwrap();
         drop(seed);
-        let open = |records: &ConversationRecords| {
+        let open = |records: &SessionRecovery| {
             DurableSignalOutbox::open_with_recovery_gate(
                 work.path(),
                 RUNTIME_ID,
@@ -6304,83 +6228,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn removal_waits_for_staged_legacy_retry_after_the_capture_marker() {
-        use crate::engine::RuntimeEngine;
-        use crate::types::Command;
-        let work = tempfile::tempdir().unwrap();
-        let repos = work.path().join("repos");
-        let codex = work.path().join(TEST_CODEX_HOME);
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.clone()));
-        let blocked = repos.join("runtime/.sessions");
-        fs::write(&blocked, "cannot open journal directory").unwrap();
-        let seed = DurableSignalStore::open(work.path(), RUNTIME_ID)
-            .await
-            .unwrap();
-        seed.persist(codex_started("41", 1, "staged-thread"))
-            .await
-            .unwrap();
-        drop(seed);
-        let store = Arc::new(
-            DurableSignalStore::open_for_runtime(
-                work.path(),
-                RUNTIME_ID,
-                codex.clone(),
-                engine.conversation_records(),
-                crate::blocking::short_executor().clone(),
-                #[cfg(feature = "test-support")]
-                None,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(store.lock().unwrap().meta.legacy_conversations_captured);
-        assert_eq!(store.lock().unwrap().conversations.copies.len(), 1);
-        engine
-            .install_durable_signal_store(store.clone())
-            .await
-            .unwrap();
-        let remove = Command::RemoveCheckout {
-            agent_id: AgentId::new("41"),
-        };
-        let busy = engine
-            .handle_command(remove.clone())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(busy, serde_json::json!({"done": false, "retrySoon": true}));
-        drop((engine, store));
-        fs::remove_file(&blocked).unwrap();
-
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos));
-        let store = Arc::new(
-            DurableSignalStore::open_for_runtime(
-                work.path(),
-                RUNTIME_ID,
-                codex,
-                engine.conversation_records(),
-                crate::blocking::short_executor().clone(),
-                #[cfg(feature = "test-support")]
-                None,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(store.lock().unwrap().conversations.copies.is_empty());
-        assert!(fs::read_to_string(blocked.join("41"))
-            .unwrap()
-            .contains("staged-thread"));
-        engine.install_durable_signal_store(store).await.unwrap();
-        let result = engine.handle_command(remove).await.unwrap().unwrap();
-        assert_eq!(result["done"], true);
-        assert_eq!(result["session"]["id"], "staged-thread");
-    }
-
-    #[tokio::test]
-    async fn legacy_conversation_recovery_copies_every_source_before_outbox_repair() {
+    async fn legacy_conversation_recovery_imports_every_source_before_outbox_repair() {
         let work = tempfile::tempdir().unwrap();
         let runtime = work.path().join("runtime");
-        let records = ConversationRecords::new(
-            crate::safe_remove::PinnedRoot::admit(&runtime, true).unwrap(),
+        let records = (
+            Arc::new(
+                SessionLists::load(&crate::safe_remove::PinnedRoot::admit(&runtime, true).unwrap())
+                    .unwrap(),
+            ),
+            work.path().to_owned(),
         );
         let codex = work.path().join(TEST_CODEX_HOME);
         let mut outbox = DurableSignalOutbox::open(work.path(), RUNTIME_ID).unwrap();
@@ -6492,106 +6348,6 @@ mod tests {
         let store = store_for(outbox);
         assert!(store.promote_codex_candidate(candidate).await.unwrap());
         assert!(journal("44").contains("\"resumable\":true"));
-    }
-
-    #[test]
-    fn legacy_conversations_survive_failed_copy_and_retry_with_or_without_restart() {
-        for restart in [false, true] {
-            let work = tempfile::tempdir().unwrap();
-            let runtime = work.path().join("runtime");
-            fs::create_dir(&runtime).unwrap();
-            let blocked = runtime.join(".sessions");
-            fs::write(&blocked, b"not a directory").unwrap();
-            let open_records = || {
-                ConversationRecords::new(
-                    crate::safe_remove::PinnedRoot::admit(&runtime, false).unwrap(),
-                )
-            };
-            let mut outbox = DurableSignalOutbox::open(work.path(), RUNTIME_ID).unwrap();
-            let claim = LegacyClaim {
-                agent_id: "41".into(),
-                id: "survives-repair".into(),
-                provider: Some(ConversationProvider::Codex),
-                generation: 1,
-                ordinal: 4,
-                resumable: true,
-                replaces: None,
-                current: true,
-            };
-            let mut records = open_records();
-            outbox
-                .import_conversations(&records, vec![claim], true)
-                .unwrap();
-            assert_eq!(outbox.conversations.copies.len(), 1);
-            fs::remove_file(&blocked).unwrap();
-            if restart {
-                drop(outbox);
-                records = open_records();
-                outbox = DurableSignalOutbox::open_with_recovery_gate(
-                    work.path(),
-                    RUNTIME_ID,
-                    work.path().join(TEST_CODEX_HOME),
-                    Some(&records),
-                    None,
-                )
-                .unwrap();
-            } else {
-                outbox
-                    .import_conversations(&records, Vec::new(), false)
-                    .unwrap();
-            }
-            assert!(outbox.conversations.copies.is_empty());
-            assert!(fs::read_to_string(blocked.join("41"))
-                .unwrap()
-                .contains("survives-repair"));
-        }
-    }
-
-    #[test]
-    fn unreadable_legacy_copy_does_not_prevent_outbox_open() {
-        let work = tempfile::tempdir().unwrap();
-        let root = crate::safe_remove::PinnedRoot::admit(work.path(), false).unwrap();
-        let records = ConversationRecords::new(root);
-        let name = format!("{CONVERSATION_COPY_PREFIX}fixture.json");
-        let outbox = DurableSignalOutbox::open(work.path(), RUNTIME_ID).unwrap();
-        write_atomic(&outbox.dir, &name, b"not json", false).unwrap();
-        drop(outbox);
-        let mut outbox = DurableSignalOutbox::open_with_recovery_gate(
-            work.path(),
-            RUNTIME_ID,
-            work.path().join(TEST_CODEX_HOME),
-            Some(&records),
-            None,
-        )
-        .unwrap();
-        assert!(outbox.conversations.copies.is_empty());
-        assert!(outbox.conversations.logged_bad_copies.contains(&name));
-
-        outbox
-            .stage_conversations(&[LegacyClaim {
-                agent_id: "41".into(),
-                id: "kept-after-retry".into(),
-                provider: None,
-                generation: 1,
-                ordinal: 1,
-                resumable: true,
-                replaces: None,
-                current: true,
-            }])
-            .unwrap();
-        outbox.conversations.fail_copy_read = true;
-        assert!(outbox
-            .import_conversations(&records, Vec::new(), false)
-            .is_err());
-        assert_eq!(outbox.conversations.copies.len(), 1);
-        outbox.conversations.fail_copy_read = false;
-        outbox
-            .import_conversations(&records, Vec::new(), false)
-            .unwrap();
-        assert!(outbox.conversations.copies.is_empty());
-        assert!(fs::read_to_string(work.path().join(".sessions/41"))
-            .unwrap()
-            .contains("kept-after-retry"));
     }
 
     #[tokio::test]

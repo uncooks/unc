@@ -408,7 +408,12 @@ mod tests {
         );
         assert!(!records.is_given_up("resume-me").unwrap());
         engine
-            .record_conversation_use(&AgentId::new("66"), "claude", "resume-me")
+            .record_conversation_use(
+                &AgentId::new("66"),
+                "claude",
+                "resume-me",
+                roots.worktrees.path(),
+            )
             .await
             .unwrap();
     }

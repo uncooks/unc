@@ -878,15 +878,14 @@ impl WsClient {
         #[cfg(not(test))]
         let codex_home = self.config.codex_home.clone();
 
-        let records = self.engine.conversation_records();
         let executor = crate::blocking::short_executor().clone();
         #[cfg(feature = "test-support")]
         let executor = self.boot_executor.clone().unwrap_or(executor);
-        let recovered = DurableSignalStore::open_for_runtime(
+        let recovered = DurableSignalStore::open_with_session_lists(
             &self.config.workdir,
             &self.config.runtime_id,
             codex_home,
-            records.clone(),
+            self.engine.session_list_recovery(),
             executor,
             #[cfg(feature = "test-support")]
             self.boot_guard.clone(),
@@ -906,16 +905,6 @@ impl WsClient {
                 return Err(WsClientError::OutboxOpen(error));
             }
         };
-        let _conversation_recovery = records.map(|records| {
-            const CONVERSATION_RETRY: Duration = Duration::from_secs(60);
-            let durable = durable.clone();
-            SessionWorkerTask(tokio::spawn(async move {
-                while let Err(error) = durable.retry_conversation_import(records.clone()).await {
-                    tracing::warn!(%error, "conversation recovery pending");
-                    tokio::time::sleep(CONVERSATION_RETRY).await;
-                }
-            }))
-        });
         if let Err(error) = self
             .engine
             .install_durable_signal_store_deferred_cleanup(durable.clone())
