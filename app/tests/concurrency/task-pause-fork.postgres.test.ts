@@ -272,9 +272,11 @@ describePostgres("paused accepted fork ownership", () => {
     ).toEqual([]);
   });
 
-  it.each([true, false])(
-    "preserves a captured fork while its settlement waits (process reported=%s)",
-    async (reported) => {
+  it.each(["reported", "absent with retry scheduled", "absent and eligible to resume"])(
+    "preserves a captured fork while its settlement waits (%s)",
+    async (snapshot) => {
+      const reported = snapshot === "reported";
+      const resumes = snapshot === "absent and eligible to resume";
       const f = await fixture(0);
       await seed.db.update(runtimes).set({ maxAgents: null }).where(eq(runtimes.id, f.runtimeId));
       await seed.db.update(tasks).set({ runtimeId: null }).where(eq(tasks.id, f.taskId));
@@ -315,6 +317,15 @@ describePostgres("paused accepted fork ownership", () => {
         const owner = must(observed.fork, "captured fork");
         const prior = await dreamAgent(seed.db, owner.agentId);
         expect(prior).toMatchObject({ forkCleanupAttemptId: owner.attemptId, pid: null });
+        if (snapshot === "absent with retry scheduled") {
+          await seed.db
+            .update(agents)
+            .set({
+              retryNotBefore: new Date("2031-01-01T00:00:00.000Z"),
+              retryReason: "network",
+            })
+            .where(eq(agents.id, owner.agentId));
+        }
         expect(
           await reconcileActiveAgents(pauser.db, {
             runtimeId: f.runtimeId,
@@ -336,14 +347,28 @@ describePostgres("paused accepted fork ownership", () => {
             ),
           }),
         ).toMatchObject({ accepted: true });
-        expect(await dreamAgent(seed.db, owner.agentId)).toMatchObject({
+        const current = await dreamAgent(seed.db, owner.agentId);
+        expect(current).toMatchObject({
           forkCleanupAttemptId: null,
+          sessionId: prior.sessionId,
           executionGeneration: prior.executionGeneration,
-          turnIncarnationId: prior.turnIncarnationId,
           intentionalStopAt: null,
           state: reported ? "working" : "unknown",
           pid: reported ? 4321 : null,
         });
+        if (resumes) {
+          expect(current.turnIncarnationId).not.toBe(prior.turnIncarnationId);
+          const sends = vi
+            .mocked(sendRuntimeCommand)
+            .mock.calls.map(([, body]) => body)
+            .filter((body) => body.type === "SpawnAgent" && body.agentId === String(owner.agentId));
+          expect(sends).toMatchObject([
+            { forkFrom: { attemptId: owner.attemptId } },
+            { spawnIncarnationId: current.turnIncarnationId, sessionId: prior.sessionId },
+          ]);
+        } else {
+          expect(current.turnIncarnationId).toBe(prior.turnIncarnationId);
+        }
         expect(
           await seed.db
             .select()
@@ -359,6 +384,12 @@ describePostgres("paused accepted fork ownership", () => {
       } finally {
         acknowledge.release();
         await launching;
+      }
+      if (resumes) {
+        expect((await launching).forks).toMatchObject([
+          { status: "failed", error: "fork spawn was superseded; retry" },
+        ]);
+        return;
       }
       expect((await launching).forks).toMatchObject([{ status: "spawned" }]);
       expect(
