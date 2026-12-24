@@ -3804,6 +3804,7 @@ impl DurableSignalOutbox {
         Self::open_with_codex_home(workdir, runtime_id, workdir.join(TEST_CODEX_HOME))
     }
 
+    #[cfg(test)]
     fn open_with_codex_home(
         workdir: &Path,
         runtime_id: &str,
