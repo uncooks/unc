@@ -209,10 +209,23 @@ impl Fixture {
                     .unwrap()
                     .is_none());
             }
-            let cancel = self.engine.spawning.read().await[&self.id].cancel.clone();
+            let (cancel, changed) = {
+                let spawning = self.engine.spawning.read().await;
+                let reservation = &spawning[&self.id];
+                (
+                    reservation.cancel.clone(),
+                    reservation.filesystem_notify.clone(),
+                )
+            };
             let (stop, ()) = tokio::join!(self.engine.review_command(self.stop(n)), async {
-                while !cancel.load(Ordering::SeqCst) {
-                    tokio::time::sleep(Duration::from_millis(2)).await;
+                loop {
+                    let notified = changed.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if cancel.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    notified.await;
                 }
                 gate.0.release();
             });
@@ -407,7 +420,7 @@ impl Fixture {
                     break;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
         let lease = self.engine.claim_agent_operation(&self.id).await;
         self.engine.assert_spawn_settled_for_test(&self.id).await;
