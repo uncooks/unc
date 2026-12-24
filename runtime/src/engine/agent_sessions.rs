@@ -1155,7 +1155,13 @@ impl ConversationRecords {
             let Some(cutoff) = record.cutoff_seconds else {
                 return Ok(false);
             };
-            if !ready || record.conversations.get(id) != Some(&Some(provider)) {
+            if !ready {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "conversation recovery is incomplete",
+                ));
+            }
+            if record.conversations.get(id) != Some(&Some(provider)) {
                 return Ok(false);
             }
             let mut new = false;
