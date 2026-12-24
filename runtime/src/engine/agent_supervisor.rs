@@ -1890,6 +1890,7 @@ async fn drain_and_emit(
                     let claimed = claim_position(delivery_queue, start_prompt.as_deref())
                         .and_then(|at| delivery_queue.get(at));
                     let claimed_written_at = claimed.map(|entry| entry.queued_at);
+                    detector.note_logged_turn_input(claimed_written_at);
                     if claimed.is_some_and(|entry| entry.needs_turn_slot(turn_epochs, status_tx)) {
                         turn_epochs.note_top_level_input(status_tx);
                     }
@@ -2086,7 +2087,7 @@ async fn drain_and_emit(
                 }
                 // A quota cap or a credential failure, per the provider's own
                 // session log.
-                crate::adapter::TailerEntry::ErrorBanner { error } => {
+                crate::adapter::TailerEntry::ErrorBanner { error, logged_at } => {
                     // The log names the reset time; a modal does not. Whatever
                     // the dialog handler is holding of the same kind, this says
                     // it better.
@@ -2103,7 +2104,12 @@ async fn drain_and_emit(
                     // Published during warm-up like every tailer entry: the
                     // tailer opened the log at the boundary of what already
                     // existed, so this cannot be a replay.
-                    let state = detector.note_operational_error(error);
+                    let logged_at = logged_at.and_then(|at| {
+                        Instant::now().checked_sub(SystemTime::now().duration_since(at).ok()?)
+                    });
+                    let Some(state) = detector.note_logged_error(error, logged_at) else {
+                        continue;
+                    };
                     emit_state(
                         signal_tx,
                         agent_id,
@@ -2141,6 +2147,9 @@ async fn drain_and_emit(
                         .find(|entry| same_delivery_text(&entry.text, &text));
                     let matched_tagged = matched_entry.is_some_and(|entry| entry.id.is_some());
                     let matched_written_at = matched_entry.map(|entry| entry.queued_at);
+                    if matched_written_at.is_some() {
+                        detector.note_logged_turn_input(matched_written_at);
+                    }
                     if let (true, Some(written_at)) = (matched_tagged, matched_written_at) {
                         let confirmed_state = detector.note_delivery_confirmed(written_at);
                         publish_snapshot_state(status_tx, last_emitted, confirmed_state);
@@ -3218,9 +3227,9 @@ impl Default for StallPolicy {
 /// reading idle, its prompt visible behind a human-gated error banner, or a
 /// credential failure its own signed-out chrome confirms. The last two matter
 /// because such a banner holds the parser out of Idle on purpose (see
-/// `ClaudeScreenParser::is_idle`): a resumed session repaints a stale one above
-/// a composer that already accepts input, and a CLI parked on a live one at its
-/// prompt is not a stalled startup either.
+/// `ClaudeScreenParser::is_idle`): a CLI parked on a live one at its prompt is
+/// not a stalled startup, and neither is a resumed one that repaints an old
+/// banner when there is no session log to tell the two apart.
 fn cli_reached_prompt(detector: &StateDetector) -> bool {
     matches!(detector.state(), AgentState::Idle)
         || detector.screen_reads_idle()
@@ -3232,7 +3241,9 @@ fn cli_reached_prompt(detector: &StateDetector) -> bool {
 /// error line in it re-classifies as `Errored`. Such a state is withheld from
 /// every publication (signal and status snapshot) until the live screen proves
 /// it current (`error_is_live`): an error painted after this incarnation's
-/// first write, or a signed-out footer.
+/// first write, or a signed-out footer. Where the detector requires proof for
+/// human-gated banners it never enters such a state from a replayed one, so
+/// this withholds only quota and retryable errors there.
 fn withholds_replayed_error(
     resume_warming: bool,
     state: &AgentState,
@@ -3242,11 +3253,15 @@ fn withholds_replayed_error(
 }
 
 /// Whether the CLI has settled at its prompt: debounced Idle, or parked there
-/// on a credential failure its live signed-out chrome confirms, which will not
-/// read Idle until /login. Either ends resume warm-up (the screen is known to
-/// be current) and startup dialog navigation.
+/// on a failure that will not read Idle until a person acts and is known to be
+/// current: a credential failure the live signed-out chrome confirms, or a
+/// human-gated one the session log or the footer proved. Any of these ends
+/// resume warm-up (the screen is known to be current) and startup dialog
+/// navigation.
 fn settled_at_prompt(detector: &StateDetector) -> bool {
-    matches!(detector.state(), AgentState::Idle) || detector.auth_failure_is_live()
+    matches!(detector.state(), AgentState::Idle)
+        || detector.auth_failure_is_live()
+        || detector.human_gate_is_proven()
 }
 
 fn should_report_startup_stall(
@@ -3903,7 +3918,7 @@ async fn run_supervisor_with_git(
     if probe.is_none() {
         announce().await;
     }
-    let mut detector = StateDetector::with_defaults(adapter.screen_parser()).with_reset_zone(
+    let detector = StateDetector::with_defaults(adapter.screen_parser()).with_reset_zone(
         crate::adapter::claude_reset_parse::ResetZone::from_tz_env(session.child_tz()),
     );
     let tailer_adapter = adapter.clone();
@@ -3921,6 +3936,11 @@ async fn run_supervisor_with_git(
             tailer,
         )) as Box<dyn crate::adapter::SessionTailer>
     });
+    let mut detector = detector.with_banner_proof(
+        resume_session_id.is_some()
+            && session_tailer.is_some()
+            && adapter.session_log_reports_human_gated_errors(),
+    );
     let mut last_emitted = PublishedState::default();
     let mut turn_epochs = TurnEpochState::default();
     // Ordering queue for delivery-attempt correlation, decoupled entirely from
@@ -4378,6 +4398,9 @@ async fn run_supervisor_with_git(
                     // The Enter that submitted it already allocated the epoch.
                     heartbeat_pending = false;
                     detector.note_input_sent();
+                    if let Some(entry) = delivery_queue.back() {
+                        detector.note_write_accepted(entry.queued_at);
+                    }
                     last_activity = Instant::now();
                     last_activity_wall = SystemTime::now();
                     // Submitted text may wait in the CLI's native queue; its
@@ -7812,6 +7835,7 @@ mod tests {
                 provider_code: Some(crate::adapter::claude::CLAUDE_QUOTA_LIVE_CODE.into()),
                 message: Some("You've hit your limit".into()),
             },
+            logged_at: None,
         }]);
         h.drain(false).await;
         assert!(h.emitted_states().is_empty());
@@ -8142,6 +8166,7 @@ mod tests {
                 provider_code: None,
                 message: Some("Not logged in · Please run /login".into()),
             },
+            logged_at: None,
         }]);
         h.drain(true).await;
         let (frames, _) = frames_and_sent(&mut h);
@@ -8213,6 +8238,141 @@ mod tests {
         );
         assert!(super::cli_reached_prompt(&fresh));
         assert!(!fresh.auth_failure_is_live());
+    }
+
+    /// A resumed session: `a` then `b` written, both owed.
+    fn resumed_with_two_writes() -> (ToolActivityHarness, Instant, Instant) {
+        let mut h = ToolActivityHarness::new(Vec::new());
+        h.detector = crate::detector::StateDetector::new(
+            Box::new(crate::adapter::claude::ClaudeScreenParser),
+            Duration::from_millis(50),
+        )
+        .with_banner_proof(true);
+        h.detector.on_bytes(b"x\r\n");
+        let a = Instant::now() - Duration::from_secs(60);
+        let b = a + Duration::from_secs(20);
+        h.owe("d1", "first", "event-1");
+        h.owe("d2", "second", "event-2");
+        h.queue[0].queued_at = a;
+        h.queue[1].queued_at = b;
+        (h, a, b)
+    }
+
+    fn logged_auth_failure(at: Instant) -> crate::adapter::TailerEntry {
+        crate::adapter::TailerEntry::ErrorBanner {
+            error: AgentError {
+                kind: AgentErrorKind::AuthFailure,
+                provider_code: None,
+                message: Some("Not logged in \u{b7} Please run /login".into()),
+            },
+            logged_at: Some(SystemTime::now() - at.elapsed()),
+        }
+    }
+
+    fn logged_start(text: &str) -> [crate::adapter::TailerEntry; 2] {
+        use crate::adapter::{TailerEntry, TurnBoundary};
+        [
+            TailerEntry::TurnStartPrompt { text: text.into() },
+            TailerEntry::TurnBoundary(TurnBoundary::Start),
+        ]
+    }
+
+    /// `second` was queued behind the running `first`, whose failure is
+    /// logged after that write. It is still the first turn's answer.
+    #[tokio::test]
+    async fn a_queued_retry_does_not_inherit_the_previous_turns_logged_error() {
+        for split in [false, true] {
+            let (mut h, _, b) = resumed_with_two_writes();
+            let mut log: Vec<_> = logged_start("first").into();
+            log.push(logged_auth_failure(b + Duration::from_secs(5)));
+            if split {
+                h.script(log);
+                h.drain(false).await;
+                assert!(is_auth_failure(&h.detector.state()));
+                log = Vec::new();
+            }
+            log.extend(logged_start("second"));
+            h.script(log);
+            h.drain(false).await;
+            let (frames, _) = frames_and_sent(&mut h);
+            assert_eq!(
+                frames.iter().filter(|(s, _)| is_auth_failure(s)).count(),
+                1,
+                "{frames:?}"
+            );
+            assert!(
+                matches!(h.detector.state(), AgentState::Working(_)),
+                "{split} {frames:?}"
+            );
+            assert!(
+                frames
+                    .iter()
+                    .any(|(s, id)| matches!(s, AgentState::Working(_))
+                        && id.as_deref() == Some("d2")),
+                "{split} {frames:?}"
+            );
+        }
+    }
+
+    /// The screen confirmed `second` before the log delivered the older
+    /// failure of `first`.
+    #[tokio::test]
+    async fn a_late_logged_error_does_not_reopen_after_a_confirmed_retry() {
+        let (mut h, a, b) = resumed_with_two_writes();
+        h.detector.note_delivery_confirmed(b);
+        let mut log: Vec<_> = logged_start("first").into();
+        log.push(logged_auth_failure(a + Duration::from_secs(5)));
+        h.script(log);
+        h.drain(false).await;
+        h.script(logged_start("second").into());
+        h.drain(false).await;
+        let (frames, _) = frames_and_sent(&mut h);
+        assert!(
+            !frames.iter().any(|(s, _)| is_auth_failure(s)),
+            "{frames:?}"
+        );
+        assert!(matches!(h.detector.state(), AgentState::Working(_)));
+    }
+
+    /// A new session publishes every error its log reports.
+    #[tokio::test]
+    async fn a_new_session_publishes_a_late_logged_error() {
+        let (mut h, a, b) = resumed_with_two_writes();
+        h.detector = crate::detector::StateDetector::new(
+            Box::new(crate::adapter::claude::ClaudeScreenParser),
+            Duration::from_millis(50),
+        );
+        h.detector.note_delivery_confirmed(b);
+        h.script(vec![logged_auth_failure(a + Duration::from_secs(5))]);
+        h.drain(false).await;
+        assert!(is_auth_failure(&h.detector.state()));
+        assert!(!h.detector.error_answers_input(a));
+    }
+
+    /// The prompt's own confirmation keeps the error the log reported for it,
+    /// also after an undated copy of the same line.
+    #[tokio::test]
+    async fn a_logged_error_survives_its_own_confirmation() {
+        let (mut h, a, b) = resumed_with_two_writes();
+        h.queue.pop_back();
+        let mut log: Vec<_> = logged_start("first").into();
+        log.push(logged_auth_failure(a + Duration::from_secs(1)));
+        let crate::adapter::TailerEntry::ErrorBanner { error, .. } = logged_auth_failure(a) else {
+            unreachable!()
+        };
+        log.push(crate::adapter::TailerEntry::ErrorBanner {
+            error,
+            logged_at: None,
+        });
+        h.script(log);
+        h.drain(true).await;
+        assert!(is_auth_failure(&h.detector.note_delivery_confirmed(a)));
+        assert!(h.detector.error_is_live());
+        assert!(super::settled_at_prompt(&h.detector));
+        assert!(matches!(
+            h.detector.note_delivery_confirmed(b),
+            AgentState::Working(_)
+        ));
     }
 
     /// During resume warm-up an error repainted before this incarnation wrote

@@ -137,6 +137,17 @@ pub struct StateDetector {
     /// runtime-provisional error from [`Self::note_operational_error`]. Read
     /// only while the state is `Errored`: every exit and re-entry overwrites it.
     provider_error_at: Option<Instant>,
+    /// A resumed session repaints human-gated banners from its transcript, so
+    /// on screen they are history until the session log or the signed-out
+    /// footer proves one current.
+    banners_need_proof: bool,
+    /// Write time of the input that opened, or was last taken into, the turn
+    /// the session log is in. An error the log reports answers that input.
+    logged_turn_input_at: Option<Instant>,
+    /// Latest write proven to have entered the CLI.
+    last_confirmed_write: Option<Instant>,
+    /// The last read showed a live auth banner together with the footer.
+    footer_proved_auth: bool,
     /// A PTY line that classified as `Unknown`, held until it has stayed on
     /// screen unchanged for [`DELTA_SETTLE`]. A read can end mid-repaint
     /// (`● API Error: Conn`), and the half-drawn line names nothing the
@@ -194,6 +205,10 @@ impl StateDetector {
             ask_user_candidate: None,
             ask_user_absent_since: None,
             provider_error_at: None,
+            banners_need_proof: false,
+            logged_turn_input_at: None,
+            last_confirmed_write: None,
+            footer_proved_auth: false,
             error_candidate: None,
             recovery_hold: None,
             first_delivery_write: None,
@@ -202,6 +217,13 @@ impl StateDetector {
 
     pub fn with_defaults(parser: Box<dyn ScreenParser>) -> Self {
         Self::new(parser, DEFAULT_IDLE)
+    }
+
+    /// Require proof for human-gated banners: the session is resumed and its
+    /// log is tailed.
+    pub fn with_banner_proof(mut self, required: bool) -> Self {
+        self.banners_need_proof = required;
+        self
     }
 
     /// Read zone-less quota reset times (Claude's auto-continue notice) in
@@ -247,7 +269,7 @@ impl StateDetector {
     /// Any decision that means "the agent is quiescent NOW" has to consult
     /// this as well as the state.
     pub fn screen_reads_idle(&self) -> bool {
-        self.parser.is_idle(&self.screen_contents())
+        self.reads_idle(&self.screen_contents())
     }
 
     /// The live screen shows the CLI's prompt with nothing running, even if a
@@ -318,7 +340,7 @@ impl StateDetector {
         // identical error is only visible as an appended line.
         let error_appended = appended_lines(&self.prev_content, &content)
             .iter()
-            .any(|line| self.parser.classify_error(line).is_some());
+            .any(|line| self.classify_current_error(line).is_some());
         let prev_content = std::mem::replace(&mut self.prev_content, content.clone());
 
         // Only consider this "output" if visible content actually changed.
@@ -598,7 +620,7 @@ impl StateDetector {
         }
 
         for line in &new_lines {
-            if let Some(err) = self.parser.classify_error(line) {
+            if let Some(err) = self.classify_current_error(line) {
                 let err = self.quota_reset_freeze.stabilize(line, err);
                 // The `⎿` error line must not be reported while the agent has
                 // legitimate updates after it. The CLI keeps error lines (a
@@ -658,7 +680,7 @@ impl StateDetector {
                     // prompt — the same `is_idle` check `on_tick` settles on).
                     // Input-driven turns are handled separately by
                     // `note_input_sent`, so this never strands a real wakeup.
-                    if !genuinely_new_response && self.parser.is_idle(&screen) {
+                    if !genuinely_new_response && self.reads_idle(&screen) {
                         continue;
                     }
                     self.state = AgentState::Working(self.resume_activity());
@@ -735,7 +757,7 @@ impl StateDetector {
             if let Some((line, err)) = appended_lines(&prev_content, &content)
                 .into_iter()
                 .rev()
-                .find_map(|line| Some((line, self.parser.classify_error(line)?)))
+                .find_map(|line| Some((line, self.classify_current_error(line)?)))
             {
                 let err = self.quota_reset_freeze.stabilize(line, err);
                 if err.kind == AgentErrorKind::Unknown {
@@ -762,6 +784,15 @@ impl StateDetector {
             && !self.parser.error_banner_is_stale(&content)
         {
             self.provider_error_at = Some(now);
+        }
+
+        // On its first appearance only: a repaint must not undo a delivery
+        // confirmed since. A screen that settles still signed out is `on_tick`'s.
+        let proof = self.footer_proof(&screen, &content);
+        if !std::mem::replace(&mut self.footer_proved_auth, proof.is_some()) {
+            if let Some(state) = proof.and_then(|error| self.enter_footer_proof(error, now)) {
+                transitions.push(state);
+            }
         }
 
         // Track the first line of the latest response block as the preview
@@ -806,6 +837,58 @@ impl StateDetector {
         }
 
         transitions
+    }
+
+    /// `line` as an error of this process. A human-gated banner in a resumed
+    /// session is transcript text here; its proof arrives separately.
+    fn classify_current_error(&self, line: &str) -> Option<AgentError> {
+        self.parser
+            .classify_error(line)
+            .filter(|error| !(self.banners_need_proof && error.kind.awaits_human()))
+    }
+
+    /// Whether `Errored` was entered on proof that a human-gated failure is
+    /// current. Only the session log and the footer enter it.
+    pub fn human_gate_is_proven(&self) -> bool {
+        self.banners_need_proof
+            && matches!(&self.state, AgentState::Errored(error) if error.kind.awaits_human())
+    }
+
+    /// The parser's idle reading. An unproven banner does not hold it.
+    fn reads_idle(&self, screen: &str) -> bool {
+        if self.banners_need_proof && !self.human_gate_is_proven() {
+            self.parser.is_idle_past_error_hold(screen)
+        } else {
+            self.parser.is_idle(screen)
+        }
+    }
+
+    /// The auth failure the live signed-out footer proves: the newest error on
+    /// screen is a credential banner with no recovery below it.
+    fn footer_proof(&self, screen: &str, content: &str) -> Option<AgentError> {
+        if !self.banners_need_proof || !self.parser.live_auth_footer(screen) {
+            return None;
+        }
+        content
+            .lines()
+            .rev()
+            .find_map(|line| self.parser.classify_error(line))
+            .filter(|error| error.kind == AgentErrorKind::AuthFailure)
+            .filter(|_| !self.parser.error_banner_is_stale(content))
+    }
+
+    /// Enter `Errored` on footer proof observed at `now`. The time orders it
+    /// against writes: confirming an earlier one keeps it, a later one clears it.
+    fn enter_footer_proof(&mut self, error: AgentError, now: Instant) -> Option<AgentState> {
+        let next = AgentState::Errored(error);
+        if self.state.same_reportable_state(&next) {
+            return None;
+        }
+        self.current_activity = None;
+        self.current_activity_line = None;
+        self.state = next;
+        self.provider_error_at = Some(now);
+        Some(self.state.clone())
     }
 
     /// Hold an `Unknown` error line as the pending candidate. The same line
@@ -982,7 +1065,7 @@ impl StateDetector {
             }
         }
 
-        if self.parser.is_idle(&screen)
+        if self.reads_idle(&screen)
             && matches!(self.state, AgentState::Working(_) | AgentState::Errored(_))
         {
             // A recovery nudge that only led back to the prompt under a live
@@ -1000,6 +1083,11 @@ impl StateDetector {
                     self.state = AgentState::Errored(error.clone());
                     out.push(self.state.clone());
                 }
+                return out;
+            }
+            // The prompt is back, but the CLI still says it is signed out.
+            if let Some(error) = self.footer_proof(&screen, &content) {
+                out.extend(self.enter_footer_proof(error, now));
                 return out;
             }
             self.current_activity = None;
@@ -1174,10 +1262,11 @@ impl StateDetector {
     }
 
     /// Whether the current `Errored` state is live rather than possibly a
-    /// resume replay: the provider reported it after this incarnation's first
-    /// write, or it is a credential failure the live chrome confirms.
+    /// resume replay: the session log or the footer proved it, the provider
+    /// reported it after this incarnation's first write, or it is a credential
+    /// failure the live chrome confirms.
     pub fn error_is_live(&self) -> bool {
-        self.live_error_after_write() || self.auth_failure_is_live()
+        self.human_gate_is_proven() || self.live_error_after_write() || self.auth_failure_is_live()
     }
 
     /// Record positive evidence that a delivery written at `submitted_at`
@@ -1187,6 +1276,7 @@ impl StateDetector {
     /// stays.
     pub fn note_delivery_confirmed(&mut self, submitted_at: Instant) -> AgentState {
         self.last_output = Some(Instant::now());
+        self.note_write_accepted(submitted_at);
         if self.error_answers_input(submitted_at) {
             return self.state.clone();
         }
@@ -1196,6 +1286,45 @@ impl StateDetector {
             self.state = AgentState::Working(None);
         }
         self.state.clone()
+    }
+
+    /// Record that input written at `submitted_at` entered the CLI.
+    pub fn note_write_accepted(&mut self, submitted_at: Instant) {
+        self.last_confirmed_write = self.last_confirmed_write.max(Some(submitted_at));
+    }
+
+    /// Record that the session log opened a turn with, or took into the
+    /// running turn, the input written at `written_at`. `None` for a turn this
+    /// runtime did not write.
+    pub fn note_logged_turn_input(&mut self, written_at: Option<Instant>) {
+        self.logged_turn_input_at = written_at;
+    }
+
+    /// Record an error from the provider's session log.
+    ///
+    /// In a resumed session it answers the input of the turn the log is in,
+    /// and one logged before an input that has since entered the CLI is
+    /// superseded: it changes nothing and returns `None`.
+    pub fn note_logged_error(
+        &mut self,
+        error: AgentError,
+        logged_at: Option<Instant>,
+    ) -> Option<AgentState> {
+        if !self.banners_need_proof {
+            return Some(self.note_operational_error(error));
+        }
+        if logged_at.is_some_and(|at| self.last_confirmed_write.is_some_and(|w| at < w)) {
+            return None;
+        }
+        // A repeat of the current error with no known input keeps its time.
+        let known = self
+            .state
+            .same_reportable_state(&AgentState::Errored(error.clone()))
+            .then_some(self.provider_error_at)
+            .flatten();
+        let state = self.note_operational_error(error);
+        self.provider_error_at = self.logged_turn_input_at.or(known);
+        Some(state)
     }
 
     /// Record what the provider's session log says is running: the still-open
@@ -1723,6 +1852,117 @@ mod tests {
         );
         assert!(d.live_error_after_write());
         assert!(d.error_answers_input(written));
+    }
+
+    fn resumed_detector() -> StateDetector {
+        StateDetector::new(Box::new(ClaudeScreenParser), Duration::from_millis(50))
+            .with_banner_proof(true)
+    }
+
+    /// A replayed banner is transcript text: the session starts and settles
+    /// Idle, and nothing that merely repaints it raises an error.
+    #[test]
+    fn a_resumed_banner_without_proof_never_holds_or_raises() {
+        let mut d = resumed_detector();
+        let t0 = Instant::now();
+        let wide = format!("\u{276f} Continue fixing the failing tests\r\n{AUTH_BANNER}");
+        let wrapped = format!("\u{276f} Continue fixing\r\n  the failing tests\r\n{AUTH_BANNER}");
+        let torn = format!("\u{276f} Continue fixing\r\n{AUTH_BANNER}");
+        assert_eq!(
+            d.on_bytes_at(&claude_screen(&[AUTH_BANNER], false), t0),
+            vec![AgentState::Working(None)]
+        );
+        d.on_bytes_at(&claude_screen(&[wide.as_str()], false), t0);
+        assert_eq!(
+            d.on_tick(t0 + Duration::from_secs(1)),
+            vec![AgentState::Idle]
+        );
+        assert!(d.screen_reads_idle());
+        d.note_delivery_written(t0 + Duration::from_secs(2));
+        d.note_input_sent();
+        let twice = format!("{wide}\r\n{torn}");
+        for (n, history) in [&wrapped, &torn, &wide, &twice, &wrapped]
+            .into_iter()
+            .enumerate()
+        {
+            d.resize(if n % 2 == 0 { 20 } else { 40 }, 80);
+            let out = d.on_bytes_at(
+                &claude_screen(&[history.as_str()], false),
+                t0 + Duration::from_secs(3 + n as u64),
+            );
+            assert!(
+                !out.iter().any(|s| matches!(s, AgentState::Errored(_))),
+                "{n}: {out:?}"
+            );
+        }
+        assert!(!d.error_is_live());
+    }
+
+    /// The footer proves the banner when it appears, once: a retry confirmed
+    /// after it is not undone by the next repaint.
+    #[test]
+    fn a_late_footer_proves_a_resumed_banner_once() {
+        let mut d = resumed_detector();
+        let t0 = Instant::now();
+        d.on_bytes_at(&claude_screen(&[AUTH_BANNER], false), t0);
+        d.on_tick(t0 + Duration::from_secs(1));
+        assert_eq!(d.state(), AgentState::Idle);
+        let out = d.on_bytes_at(
+            &claude_screen(&[AUTH_BANNER], true),
+            t0 + Duration::from_secs(9),
+        );
+        assert!(
+            matches!(&out[..], [AgentState::Errored(e)] if e.kind == AgentErrorKind::AuthFailure),
+            "{out:?}"
+        );
+        assert!(d.error_is_live() && !d.screen_reads_idle());
+        assert!(d.on_tick(t0 + Duration::from_secs(20)).is_empty());
+        d.note_delivery_confirmed(t0 + Duration::from_secs(21));
+        assert!(d
+            .on_bytes_at(
+                &claude_screen(&[AUTH_BANNER], true),
+                t0 + Duration::from_secs(22)
+            )
+            .is_empty());
+        assert!(matches!(d.state(), AgentState::Working(_)));
+        // Still signed out when the screen settles, with no log: it is back, once.
+        let settled = t0 + Duration::from_secs(60);
+        let out = d.on_tick(settled);
+        assert!(
+            matches!(&out[..], [AgentState::Errored(e)] if e.kind == AgentErrorKind::AuthFailure),
+            "{out:?}"
+        );
+        assert!(d.on_tick(settled + Duration::from_secs(5)).is_empty());
+        // Signed in: the footer is gone and the next prompt settles Idle.
+        d.on_bytes_at(
+            &claude_screen(&[AUTH_BANNER], false),
+            settled + Duration::from_secs(6),
+        );
+        d.note_delivery_confirmed(settled + Duration::from_secs(7));
+        assert_eq!(
+            d.on_tick(settled + Duration::from_secs(20)),
+            vec![AgentState::Idle]
+        );
+    }
+
+    /// No session log: the repaint that empties the composer also brings the
+    /// footer. Confirming that same prompt keeps the failure.
+    #[test]
+    fn footer_proof_survives_the_confirmation_of_its_own_prompt() {
+        let mut d = resumed_detector();
+        let t0 = Instant::now();
+        d.on_bytes_at(&claude_screen(&[AUTH_BANNER], false), t0);
+        let written = t0 + Duration::from_secs(1);
+        d.note_delivery_written(written);
+        d.on_bytes_at(
+            &claude_screen(&[AUTH_BANNER, "\u{276f} continue", AUTH_BANNER], true),
+            t0 + Duration::from_secs(2),
+        );
+        assert!(is_auth_failure(&d.note_delivery_confirmed(written)));
+        assert!(matches!(
+            d.note_delivery_confirmed(t0 + Duration::from_secs(3)),
+            AgentState::Working(_)
+        ));
     }
 
     /// The live signed-out footer makes a replayed credential banner current;

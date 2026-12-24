@@ -911,6 +911,55 @@ fn replay_api_error_500_fixtures() {
     );
 }
 
+/// Replay the `claude_api_error_notice` recordings: Claude 2.1.358 draws a
+/// provider failure behind its `∷` notice marker. Each one is an error of its
+/// kind, never a preview, and a failure that waits for a person stays.
+#[test]
+fn replay_api_error_notice_fixtures() {
+    use unc_runtime::types::AgentErrorKind;
+
+    for (status, kind) in [
+        ("500", AgentErrorKind::Network),
+        ("529", AgentErrorKind::Overloaded),
+        ("402", AgentErrorKind::InsufficientCredits),
+    ] {
+        let cast = fs::read_to_string(
+            fixture_path("claude_api_error_notice").join(format!("{status}.cast")),
+        )
+        .unwrap();
+        let mut detector = StateDetector::with_size(
+            50,
+            250,
+            ClaudeAdapter.screen_parser(),
+            Duration::from_secs(2),
+        );
+        let t0 = Instant::now();
+        let (mut errors, mut previews) = (Vec::new(), Vec::new());
+        let mut last = t0;
+        for line in cast.lines().skip(1) {
+            let (at, event, data): (f64, String, String) = serde_json::from_str(line).unwrap();
+            last = t0 + Duration::from_secs_f64(at);
+            if event == "o" {
+                errors.extend(detector.on_bytes_at(data.as_bytes(), last));
+                previews.extend(adopted(&mut detector));
+            }
+        }
+        errors.retain(|state| matches!(state, AgentState::Errored(_)));
+        assert!(
+            matches!(&errors[..], [AgentState::Errored(error)] if error.kind == kind),
+            "{status}: {errors:?}"
+        );
+        assert_eq!(previews, Vec::<String>::new(), "{status}");
+        detector.on_tick(last + Duration::from_secs(60));
+        assert_eq!(
+            matches!(detector.state(), AgentState::Errored(_)),
+            kind.awaits_human(),
+            "{status}: {:?}",
+            detector.state()
+        );
+    }
+}
+
 /// Replay the `claude_api_error_connection_closed` fixture (a user-provided PTY
 /// capture). Claude Code dropped its connection mid-turn and rendered
 /// `● API Error: Connection closed mid-response. The response above may be
@@ -2339,6 +2388,45 @@ fn replay_claude_resume_not_logged_in_proves_auth_failure_by_its_footer() {
             .all(|preview| !preview.contains("Not logged in")),
         "{previews:?}"
     );
+}
+
+/// The same recording as the supervisor reads it when the session log is
+/// tailed: the replayed banner is transcript text, so the session settles Idle
+/// with nobody typing, and the footer that comes ten seconds later raises the
+/// failure once.
+#[test]
+fn replay_claude_resume_not_logged_in_is_idle_until_its_footer() {
+    use unc_runtime::types::AgentErrorKind;
+
+    let cast = fs::read_to_string(fixture_path("claude_resume_not_logged_in").join("session.cast"))
+        .unwrap();
+    let idle_threshold = Duration::from_secs(2);
+    let mut detector =
+        StateDetector::with_size(50, 250, ClaudeAdapter.screen_parser(), idle_threshold)
+            .with_banner_proof(true);
+    let t0 = Instant::now();
+    let mut states = Vec::new();
+    let mut last = t0;
+    for line in cast.lines().skip(1) {
+        let (at, _, data): (f64, String, String) = serde_json::from_str(line).unwrap();
+        let now = t0 + Duration::from_secs_f64(at);
+        // The production tick runs between reads; the quiet gaps settle here.
+        if now.duration_since(last) > idle_threshold {
+            states.extend(detector.on_tick(last + idle_threshold));
+        }
+        states.extend(detector.on_bytes_at(data.as_bytes(), now));
+        last = now;
+    }
+    states.extend(detector.on_tick(last + Duration::from_secs(60)));
+    assert!(
+        matches!(
+            &states[..],
+            [AgentState::Working(None), AgentState::Idle, AgentState::Errored(error)]
+                if error.kind == AgentErrorKind::AuthFailure
+        ),
+        "{states:?}"
+    );
+    assert!(detector.error_is_live() && detector.auth_failure_is_live());
 }
 
 /// A login-expiry response holds AuthFailure through the production inactivity
