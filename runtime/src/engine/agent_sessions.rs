@@ -274,6 +274,25 @@ fn removal_path(id: Uuid) -> std::path::PathBuf {
     Path::new(TRASH).join(id.to_string()).join(REMOVAL_FILE)
 }
 
+fn read_removal(root: &PinnedRoot, id: Uuid) -> io::Result<RemovalRecord> {
+    let path = removal_path(id);
+    let meta = fs::symlink_metadata(root.descriptor_path().join(&path))?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(invalid("invalid removal record file"));
+    }
+    let bytes = read_bounded(root, &path, MAX_REMOVAL_BYTES).map_err(|error| {
+        if matches!(
+            error.raw_os_error(),
+            Some(libc::ENOTDIR) | Some(libc::ELOOP)
+        ) {
+            invalid("invalid removal record directory")
+        } else {
+            error
+        }
+    })?;
+    serde_json::from_slice(&bytes).map_err(|_| invalid("malformed removal record"))
+}
+
 impl ConversationRecords {
     pub(crate) fn new(root: PinnedRoot) -> Self {
         Self {
@@ -291,13 +310,14 @@ impl ConversationRecords {
     }
 
     fn load(&self, logged: &mut BTreeSet<std::path::PathBuf>) -> io::Result<Index> {
-        self.load_with(logged, read_journal)
+        self.load_with(logged, read_journal, read_removal)
     }
 
     fn load_with(
         &self,
         logged: &mut BTreeSet<std::path::PathBuf>,
         read: impl Fn(&PinnedRoot, &str) -> io::Result<(Journal, bool)>,
+        read_record: impl Fn(&PinnedRoot, Uuid) -> io::Result<RemovalRecord>,
     ) -> io::Result<Index> {
         let mut bad = |path: std::path::PathBuf, reason: &str| {
             if logged.insert(path.clone()) {
@@ -356,8 +376,13 @@ impl ConversationRecords {
         let trash = self.root.child(Path::new(TRASH), true)?;
         self.root.sync_directory()?;
         for entry in fs::read_dir(trash.descriptor_path())? {
-            let name = entry?.file_name();
+            let entry = entry?;
+            let name = entry.file_name();
             let path = trash.path().join(&name);
+            if !entry.file_type()?.is_dir() {
+                bad(path, "invalid removal record directory");
+                continue;
+            }
             let Some(id) = name.to_str().and_then(|name| {
                 Uuid::parse_str(name)
                     .ok()
@@ -366,10 +391,7 @@ impl ConversationRecords {
                 bad(path, "unexpected removal directory name");
                 continue;
             };
-            let record =
-                read_bounded(&self.root, &removal_path(id), MAX_REMOVAL_BYTES).and_then(|bytes| {
-                    serde_json::from_slice::<RemovalRecord>(&bytes).map_err(Into::into)
-                });
+            let record = read_record(&self.root, id);
             match record {
                 Ok(record)
                     if valid_name(&record.agent_id)
@@ -379,7 +401,15 @@ impl ConversationRecords {
                 }
                 Ok(_) => bad(path, "invalid removal identity"),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => bad(path, &error.to_string()),
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    bad(path, &error.to_string())
+                }
+                Err(error) => {
+                    // With an unreadable manifest there is no way to recover
+                    // the exact given-up IDs or the released journal epoch.
+                    bad(path, &error.to_string());
+                    return Err(error);
+                }
             }
         }
         Ok(index)
@@ -393,7 +423,12 @@ impl ConversationRecords {
             .state
             .lock()
             .map_err(|_| invalid("conversation journal lock poisoned"))?;
-        if state.index.is_none() {
+        if state
+            .index
+            .as_ref()
+            .is_none_or(|index| !index.unreadable.is_empty())
+        {
+            state.index = None;
             state.index = Some(self.load(&mut state.logged_bad_paths)?);
         }
         let ready = state.legacy_ready;
@@ -514,6 +549,7 @@ impl ConversationRecords {
         complete: bool,
     ) -> io::Result<()> {
         self.with_index(|index, _| {
+            let mut first_error = None;
             for group in claims.chunk_by(|a, b| a.agent_id == b.agent_id) {
                 let agent = &group[0].agent_id;
                 if index.journal_released(agent) {
@@ -535,9 +571,11 @@ impl ConversationRecords {
                         current: claim.current.then_some(Current::Legacy(claim.generation, claim.ordinal)),
                     })
                 }).collect();
-                self.append_events(index, agent, events, false)?;
+                if let Err(error) = self.append_events(index, agent, events, false) {
+                    first_error.get_or_insert(error);
+                }
             }
-            Ok(())
+            first_error.map_or(Ok(()), Err)
         })?;
         if complete {
             self.state
@@ -731,20 +769,107 @@ mod tests {
         let original = fs::read(&file).unwrap();
 
         let reopened = ConversationRecords::new(root);
-        let index = reopened
-            .load_with(&mut BTreeSet::new(), |sessions, id| {
-                if id == "41" {
-                    return Err(io::Error::from_raw_os_error(libc::EMFILE));
-                }
-                read_journal(sessions, id)
-            })
+        let mut index = reopened
+            .load_with(
+                &mut BTreeSet::new(),
+                |sessions, id| {
+                    if id == "41" {
+                        return Err(io::Error::from_raw_os_error(libc::EMFILE));
+                    }
+                    read_journal(sessions, id)
+                },
+                read_removal,
+            )
             .unwrap();
-        reopened.state.lock().unwrap().index = Some(index);
+        let event = Event {
+            facts: Facts {
+                id: "other".into(),
+                provider: Some(Provider::Claude),
+                resumable: false,
+                replaces: None,
+            },
+            current: None,
+        };
         assert!(reopened
-            .before_use(&agent, Provider::Claude, "other")
-            .await
+            .append(&mut index, "41", event, false, false)
             .is_err());
         assert_eq!(fs::read(&file).unwrap(), original);
+        reopened.state.lock().unwrap().index = Some(index);
+        reopened
+            .before_use(&agent, Provider::Claude, "other")
+            .await
+            .unwrap();
         assert_eq!(reopened.current(&agent).unwrap().unwrap().id, "original");
+    }
+
+    #[tokio::test]
+    async fn transient_removal_read_error_never_reopens_a_released_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = PinnedRoot::admit(dir.path(), false).unwrap();
+        let records = ConversationRecords::new(root.clone());
+        records.import_legacy(&[]).unwrap();
+        let agent = AgentId::new("41");
+        records
+            .before_use(&agent, Provider::Codex, "given-up")
+            .await
+            .unwrap();
+        let id = Uuid::new_v4();
+        records
+            .give_up_journal(id, &mut RemovalRecord::new(&agent))
+            .unwrap();
+
+        let reopened = ConversationRecords::new(root);
+        assert!(reopened
+            .load_with(&mut BTreeSet::new(), read_journal, |_, _| Err(
+                io::Error::from_raw_os_error(libc::EMFILE)
+            ))
+            .is_err());
+        assert!(reopened.state.lock().unwrap().index.is_none());
+        assert_eq!(
+            reopened
+                .before_use(&agent, Provider::Codex, "new")
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_import_keeps_processing_agents_after_one_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = PinnedRoot::admit(dir.path(), false).unwrap();
+        let records = ConversationRecords::new(root);
+        records
+            .before_use(&AgentId::new("41"), Provider::Codex, "original")
+            .await
+            .unwrap();
+        records
+            .state
+            .lock()
+            .unwrap()
+            .index
+            .as_mut()
+            .unwrap()
+            .journals
+            .get_mut("41")
+            .unwrap()
+            .length = MAX_JOURNAL_BYTES;
+        let claim = |agent: &str| LegacyClaim {
+            agent_id: agent.into(),
+            id: format!("legacy-{agent}"),
+            provider: None,
+            generation: 1,
+            ordinal: 1,
+            resumable: true,
+            replaces: None,
+            current: true,
+        };
+        assert!(records.import_legacy(&[claim("41"), claim("42")]).is_err());
+        assert_eq!(
+            records.current(&AgentId::new("42")).unwrap().unwrap().id,
+            "legacy-42"
+        );
+        assert!(!records.state.lock().unwrap().legacy_ready);
     }
 }
