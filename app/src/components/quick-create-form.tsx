@@ -4,7 +4,7 @@ import { Plus } from "lucide-react";
 
 import { useCreateManagerTask, type ManagerStart } from "@/hooks/use-create-manager-task";
 import { runtimePresenceLabel, runtimePresencePlaceable } from "@/lib/status-tone";
-import { useTaskNavigate } from "@/components/task-link";
+import { useOpenCreatedTask } from "@/hooks/use-open-created-task";
 import { useCallback, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { RuntimeSelect, type RuntimeRow } from "@/components/runtime-select";
 import { AgentPicker } from "@/components/agent-picker";
@@ -14,7 +14,6 @@ import { BriefcaseBusiness, Code2, FileText, MessageSquareText } from "lucide-re
 import { toast } from "sonner";
 import { useAsyncWrite } from "@/hooks/use-async-control";
 import { trpc } from "@/components/providers";
-import { useEntityUrls } from "@/contexts/tenant-host";
 import { useDraftStorage } from "@/hooks/use-draft-storage";
 import { useFileDrop } from "@/hooks/use-file-drop";
 import { useNoteTaskSeen } from "@/hooks/use-mark-task-seen";
@@ -198,8 +197,7 @@ export function QuickCreateForm({
    */
   managerOnly?: boolean;
 }) {
-  const navigateToTask = useTaskNavigate();
-  const { taskPath } = useEntityUrls();
+  const openCreatedTask = useOpenCreatedTask(projectId);
   const briefEditorRef = useRef<MilkdownComposerHandle | null>(null);
   const briefInsertRef = useRef<InsertRef | null>(null);
   const utils = trpc.useUtils();
@@ -426,8 +424,7 @@ export function QuickCreateForm({
         rotateDraftId();
         reset();
         if (andGo) {
-          // The loaded project names its own path, so every host lands on the task.
-          navigateToTask(taskPath(project.accountSlug, project.slug, task.number));
+          openCreatedTask(task);
           onNavigate?.();
         } else {
           // Plain Create closes the popover and navigates nowhere, so without
@@ -463,8 +460,7 @@ export function QuickCreateForm({
       savedIntent,
       rotateDraftId,
       reset,
-      navigateToTask,
-      taskPath,
+      openCreatedTask,
       onNavigate,
       onCreated,
       onClose,

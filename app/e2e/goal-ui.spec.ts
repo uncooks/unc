@@ -1090,6 +1090,35 @@ test.describe("Goals B5 — goal UI", () => {
     expect((await client.task.get.query({ projectId: id, id: created.id }))?.brief).toBe(
       "preserved through refresh",
     );
+
+    // Create & open from another project reaches the task under the new address
+    // while the popover still shows the project as it was before the rename.
+    await gotoResolved(page, projectBaseURL() + "/api/go/project/" + projectId);
+    await suppressToastPointerEvents(page);
+    await openQuickCreate(page, id);
+    await code.click();
+    await editor.fill("opened after a rename");
+    const createAndOpen = page.getByRole("button", { name: "Create & open", exact: true });
+    await expect(createAndOpen).toBeEnabled();
+    const renamedRead = await holdProjectReads();
+    try {
+      const slug = "renamed-" + uniqueSuffix();
+      await client.project.update.mutate({ id, slug });
+      await renamedRead.arrived;
+      await expect(page.getByTestId(`sidebar-project-link-${id}`)).toHaveAttribute(
+        "href",
+        new RegExp(`/${slug}$`),
+      );
+      await createAndOpen.click();
+      await page.waitForURL(new RegExp(`/${slug}/${String(created.number + 1)}$`), {
+        timeout: UI_TIMEOUT,
+      });
+    } finally {
+      await renamedRead.release();
+    }
+    await expect(page.locator('[contenteditable="true"]').first()).toContainText(
+      "opened after a rename",
+    );
   });
 
   test("collab setup: one Subtasks row per project, each restricting only its own workflows", async ({

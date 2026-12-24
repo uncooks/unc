@@ -1904,8 +1904,7 @@ function TaskRightSidebar() {
     { projectId: projectId ?? "" },
     { enabled: Boolean(projectId) },
   );
-  // Project row for the goal amend-base placeholder (`defaultBranch`); the
-  // snapshot's `project` slice only carries gitProvider/repoUrl.
+  // The account an SSH key is sealed for.
   const { data: projectRow } = trpc.project.get.useQuery(
     { id: projectId ?? "" },
     { enabled: Boolean(projectId) },

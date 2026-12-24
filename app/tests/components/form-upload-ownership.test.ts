@@ -8,6 +8,7 @@ import {
   workflowChoiceApplicable,
 } from "@/lib/task-identity-options";
 import { Children, isValidElement, type ReactElement, type ReactNode } from "react";
+import { QueryClient } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { DocumentDiffCommentDraft } from "@/lib/document-diff-client";
 import {
@@ -32,8 +33,9 @@ const mocks = vi.hoisted(() => ({
   ownershipKeys: [] as string[],
   ids: [] as string[],
   effects: [] as { effect: () => (() => void) | undefined; deps?: readonly object[] }[],
-  mutateAsync: vi.fn((_input: object): Promise<{ ok: boolean; taskId?: string; number?: number }> =>
-    Promise.resolve({ ok: true }),
+  mutateAsync: vi.fn(
+    (_input: object): Promise<{ ok: boolean; id?: string; taskId?: string; number?: number }> =>
+      Promise.resolve({ ok: true }),
   ),
   clearDraft: vi.fn(),
   toastSuccess: vi.fn(),
@@ -45,7 +47,7 @@ const mocks = vi.hoisted(() => ({
   quickProjectRead: {} as object,
   /** The real Manager creation hook, for a test that drives its commands. */
   realManagerHook: false,
-  slugs: new Map<string, { accountSlug: string; projectSlug: string }>(),
+  queryClient: null as QueryClient | null,
   navigate: vi.fn(),
   quickWorkflows: [] as {
     id: string;
@@ -160,9 +162,9 @@ vi.mock("@/components/task-link", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/components/task-link")>()),
   useTaskNavigate: () => mocks.navigate,
 }));
-vi.mock("@/contexts/project-slugs", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/contexts/project-slugs")>()),
-  useProjectSlugs: () => mocks.slugs,
+vi.mock("@tanstack/react-query", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@tanstack/react-query")>()),
+  useQueryClient: () => mocks.queryClient,
 }));
 vi.mock("@/contexts/settings-modal", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/contexts/settings-modal")>()),
@@ -261,6 +263,7 @@ vi.mock("@/components/providers", () => {
             ...mocks.quickProjectRead,
           }),
         },
+        list: { _def: () => ({ path: ["project", "list"] }) },
         managerHome: { useQuery: () => ({ data: mocks.managerHome }) },
       },
       runtime: { listForProject: { useQuery: () => ({ data: mocks.runtimeList }) } },
@@ -376,7 +379,7 @@ beforeEach(() => {
   mocks.quickWorkflows = [{ ...STANDARD_WORKFLOW }];
   mocks.quickProjectRead = {};
   mocks.realManagerHook = false;
-  mocks.slugs.clear();
+  mocks.queryClient = new QueryClient();
   mocks.ownershipKeys = [];
   mocks.ownershipFor = null;
   mocks.ids = [];
@@ -958,10 +961,13 @@ describe("quick create on a project whose connection is not ready", () => {
 
   describe("while the project is read again", () => {
     const READING = { isFetching: true, isPaused: false, isError: false };
+    const DIRECTORY = [["project", "list"], { type: "query" }];
+    const setDirectory = (slug: string) =>
+      mocks.queryClient?.setQueryData(DIRECTORY, [{ id: "project", accountSlug: "acme", slug }]);
 
     it.each(["Create", "Create & open"])("%s creates the Code task", async (action) => {
       mocks.quickProjectRead = READING;
-      mocks.mutateAsync.mockResolvedValue({ ok: true, number: 7 });
+      mocks.mutateAsync.mockResolvedValue({ ok: true, id: "created", number: 7 });
       const tree = form(true);
       expect(() => findByTestId(tree, "quick-create-code-blocked")).toThrow();
       expect(() => findByTestId(tree, "quick-create-project-error")).toThrow();
@@ -975,13 +981,49 @@ describe("quick create on a project whose connection is not ready", () => {
       expect(mocks.navigate).toHaveBeenCalledTimes(action === "Create" ? 0 : 1);
     });
 
+    it.each([
+      ["renamed before the click", "/acme/renamed/7", () => undefined],
+      ["renamed while the request is out", "/acme/again/7", () => setDirectory("again")],
+      [
+        "with the directory out of date",
+        "/api/go/task/created",
+        () => mocks.queryClient?.invalidateQueries({ queryKey: DIRECTORY }),
+      ],
+      [
+        "with the directory being read",
+        "/api/go/task/created",
+        () => {
+          void mocks.queryClient?.query({
+            queryKey: DIRECTORY,
+            queryFn: () => new Promise(() => undefined),
+          });
+        },
+      ],
+      [
+        "missing from the directory",
+        "/api/go/task/created",
+        () => mocks.queryClient?.setQueryData(DIRECTORY, []),
+      ],
+    ])("Create & open reaches the task of a project %s", async (_case, href, duringCreate) => {
+      mocks.quickProjectRead = READING;
+      const tree = form(true);
+      setDirectory("renamed");
+      mocks.mutateAsync.mockImplementation(() => {
+        void duringCreate();
+        return Promise.resolve({ ok: true, id: "created", number: 7 });
+      });
+      buttons(tree)[1]?.onClick?.({});
+      await flushMicrotasks();
+      expect(mocks.navigate).toHaveBeenCalledExactlyOnceWith(href);
+    });
+
     it.each([false, true])(
       "Manager Send creates, starts and opens the task, with a project directory: %s",
       async (directory) => {
         mocks.realManagerHook = true;
         mocks.quickProjectRead = READING;
         mocks.quickProject = { id: "project", repoUrl: null, accountSlug: "old", slug: "old" };
-        if (directory) mocks.slugs.set("project", { accountSlug: "acme", projectSlug: "app" });
+        if (directory) setDirectory("app");
         mocks.drafts = { "unc.quickCreateDraft.project.manager": "Plan the release" };
         mocks.runtimeList = [
           {

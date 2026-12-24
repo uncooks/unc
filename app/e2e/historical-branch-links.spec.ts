@@ -2350,7 +2350,7 @@ for (const mobile of [false, true]) {
       seed = await seedUser(request, mobile ? "sm" : "sd");
     });
 
-    test("[real router] the key is sealed for the task's remote host, with no setup read between click and push", async ({
+    test("[real router] the key is sealed for the task's remote host, and the page never reads the task setup", async ({
       page,
     }) => {
       const s = await scenario(page, seed);
@@ -2425,9 +2425,11 @@ for (const mobile of [false, true]) {
         const before = sent.length;
         await dialog.getByRole("button", { name: "Push", exact: true }).click();
         await expect.poll(() => gate.calls.length).toBe(1);
-        const between = sent.slice(before, sent.indexOf("task.gitPushWithSshKey", before));
-        expect(between).not.toContain("task.repositorySetup");
-        expect(between).toContain("account.publicKey");
+        expect(sent.slice(before, sent.indexOf("task.gitPushWithSshKey", before))).toContain(
+          "account.publicKey",
+        );
+        expect(sent).toContain("task.taskMetaSlice");
+        expect(sent).not.toContain("task.repositorySetup");
         const envelope = gate.calls[0]?.input.sshPrivateKey;
         expect(envelope).toMatchObject({
           bind: { purpose: "ssh-key", target: "ssh://gitlab.com", label: "" },

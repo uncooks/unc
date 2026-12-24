@@ -1814,7 +1814,7 @@ const taskCrudRouter = router({
         projectId: z.string().min(1),
         taskId: z.string().min(1),
         requestId: z.uuid().optional(),
-        // Empty string clears the override (falls back to project.defaultBranch).
+        // Blank takes the default branch of the task's repository.
         baseBranch: z.string().max(256),
       }),
     )

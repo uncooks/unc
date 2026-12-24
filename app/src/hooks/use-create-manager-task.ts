@@ -2,10 +2,8 @@
 
 import { useRef } from "react";
 import { trpc } from "@/components/providers";
-import { useTaskNavigate } from "@/components/task-link";
-import { useProjectSlugs } from "@/contexts/project-slugs";
 import { commandFailure } from "@/lib/command-outbox";
-import { useEntityUrls } from "@/contexts/tenant-host";
+import { useOpenCreatedTask } from "@/hooks/use-open-created-task";
 import type { AgentConfig } from "@/server/db/json-types";
 
 /** What Go needs: the runtime to start on and the coordinator's adapter/model/effort. */
@@ -53,9 +51,7 @@ export function useCreateManagerTask(projectId: string) {
   const createMutation = trpc.task.createManager.useMutation();
   const startMutation = trpc.task.startTask.useMutation();
   const utils = trpc.useUtils();
-  const { taskPath } = useEntityUrls();
-  const navigate = useTaskNavigate();
-  const slugs = useProjectSlugs().get(projectId);
+  const openCreatedTask = useOpenCreatedTask(projectId);
   const create = async (
     brief: string,
     options: CreateManagerOptions = {},
@@ -99,13 +95,7 @@ export function useCreateManagerTask(projectId: string) {
         startError = { message: failure.message, refused: failure.refused };
       }
     }
-    // Without the project directory, the redirect finds the task's page by its id.
-    if (open)
-      navigate(
-        slugs
-          ? taskPath(slugs.accountSlug, slugs.projectSlug, created.number)
-          : `/api/go/task/${created.taskId}`,
-      );
+    if (open) openCreatedTask({ id: created.taskId, number: created.number });
     return { taskId: created.taskId, number: created.number, startError };
   };
   return { create, isPending: createMutation.isPending || startMutation.isPending };
