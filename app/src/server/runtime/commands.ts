@@ -35,9 +35,7 @@ import {
   MCP_STDIO_CAPABILITY,
   OPENCODE_AUTH_CAPABILITY,
   TOOLCHAINS_CAPABILITY,
-  LIST_WORKTREES_MAX_PAGE_SIZE,
   PRUNE_BRANCHES_CAPABILITY,
-  RETAINED_METADATA_CAPABILITY,
   SPAWN_CONTINUE_INPUT_CAPABILITY,
   pinnedPushCapability,
   providerOperationCapability,
@@ -133,9 +131,6 @@ export async function sendRuntimeCommand(
         (command.type === "UpdateMcpServers" &&
           Object.values(command.servers).some((server) => "transport" in server))
           ? MCP_STDIO_CAPABILITY
-          : undefined,
-        command.type === "ListRetainedMetadata" || command.type === "ReconcileRetainedMetadata"
-          ? RETAINED_METADATA_CAPABILITY
           : undefined,
         command.type === "PruneBranches" ? PRUNE_BRANCHES_CAPABILITY : undefined,
         command.type === "SpawnAgent" && command.continueInput !== undefined
@@ -539,7 +534,6 @@ export function fetchRepoCommand(
 export function stopAgentCommand(
   agentId: string,
   reason: string | undefined,
-  keepWorktree: boolean | undefined,
   expectedExecutionGeneration: number,
   expectedSpawnIncarnationId: string,
 ): RuntimeCommandBody {
@@ -547,7 +541,6 @@ export function stopAgentCommand(
     type: "StopAgent",
     agentId,
     reason,
-    keepWorktree,
     expectedExecutionGeneration,
     expectedSpawnIncarnationId,
   };
@@ -563,32 +556,6 @@ export function removeAgentCommand(agentId: number): RuntimeCommandBody {
 
 export function listAgentIdsCommand(after: number | null): RuntimeCommandBody {
   return { type: "ListAgentIds", after };
-}
-
-/**
- * Remove an opaque runtime-reported path. A qualified request must include the
- * verified owner and effective endpoint together. The runtime verifies the
- * physical store and the workspace before deleting or pruning anything.
- */
-export function removeWorktreeCommand(
-  repository: { repoUrl: string; verifiedOwner: VerifiedRepositoryOwner } | undefined,
-  worktreePath: string,
-  expectedOwner: {
-    agentId: string;
-    executionGeneration: number;
-    spawnIncarnationId: string | null;
-  },
-): RuntimeCommandBody {
-  return {
-    type: "RemoveWorktree",
-    ...repository,
-    worktreePath,
-    expectedAgentId: expectedOwner.agentId,
-    expectedExecutionGeneration: expectedOwner.executionGeneration,
-    ...(expectedOwner.spawnIncarnationId === null
-      ? {}
-      : { expectedSpawnIncarnationId: expectedOwner.spawnIncarnationId }),
-  };
 }
 
 /**
@@ -621,63 +588,9 @@ export function cleanWorktreeCommand(input: {
   };
 }
 
-/**
- * Identity-free deletion reserved for the retention sweep after it has proven
- * there is no surviving agent row. Row-derived cleanup must use
- * {@link removeWorktreeCommand} with an exact owner snapshot.
- */
-export function removeOrphanWorktreeCommand(worktreePath: string): RuntimeCommandBody {
-  return { type: "RemoveWorktree", worktreePath };
-}
-
-export function listRetainedMetadataCommand(cursor?: string): RuntimeCommandBody {
-  return {
-    type: "ListRetainedMetadata",
-    pageSize: 128,
-    ...(cursor === undefined ? {} : { cursor }),
-  };
-}
-export function reconcileRetainedMetadataCommand(
-  entry: import("./protocol").RetainedEntry,
-  scope: "workspace" | "agent" | "locator",
-): RuntimeCommandBody {
-  return { type: "ReconcileRetainedMetadata", entry, scope };
-}
-
-/**
- * Read-only enumeration of the worktree directories a runtime holds on disk.
- * Omit `repoUrl` to enumerate every repo — that is what the retention sweeper
- * does, because the orphans it exists to reclaim have no surviving `agents` row
- * to name a repo with. Parse the ack's `result` with `listWorktreesResultSchema`.
- *
- * Protocol v7 pages this result. The builder always emits `pageSize` and
- * defaults it to 512. Feed each opaque `nextCursor` back unchanged until the
- * runtime returns null; do not infer completion from a short page.
- *
- * `includeSizes` defaults to false and should stay that way for anything on a
- * default timeout: sizing recurses the whole tree, benchmarked at 155s against a
- * 30s `DEFAULT_COMMAND_TIMEOUT_MS`. Pass true only alongside a `timeoutMs`
- * override of ~300s on `sendRuntimeCommand`.
- */
-export function listWorktreesCommand(
-  opts: (
-    | { repoUrl?: never; verifiedOwner?: never }
-    | { repoUrl: string; verifiedOwner: VerifiedRepositoryOwner }
-  ) & {
-    includeSizes?: boolean;
-    pageSize?: number;
-    cursor?: string;
-    checkPaths?: string[];
-  } = {},
-): RuntimeCommandBody {
-  return {
-    type: "ListWorktrees",
-    ...(opts.repoUrl !== undefined && { repoUrl: opts.repoUrl, verifiedOwner: opts.verifiedOwner }),
-    ...(opts.includeSizes !== undefined && { includeSizes: opts.includeSizes }),
-    pageSize: opts.pageSize ?? LIST_WORKTREES_MAX_PAGE_SIZE,
-    ...(opts.cursor !== undefined && { cursor: opts.cursor }),
-    ...(opts.checkPaths !== undefined && { checkPaths: opts.checkPaths }),
-  };
+/** Check whether the runtime is missing any of the requested paths. */
+export function listWorktreesCommand(checkPaths: string[]): RuntimeCommandBody {
+  return { type: "ListWorktrees", checkPaths };
 }
 
 /**
@@ -699,31 +612,6 @@ export function pruneBranchesCommand(
   return {
     type: "PruneBranches",
     repos: repos.map((repo) => ({ repoUrl: repo.repoUrl, keepBranches: [...repo.keepBranches] })),
-  };
-}
-
-/**
- * Retire the exact execution's persisted session and artifacts. The path is
- * an opaque hint; the runtime uses durable evidence, not a prospective cwd.
- */
-export function purgeAgentSessionCommand(input: {
-  agentId: string;
-  taskId: string;
-  executionGeneration: number;
-  spawnIncarnationId: string;
-  worktreePath?: string;
-  repoUrl?: string | null;
-  verifiedOwner?: VerifiedRepositoryOwner;
-}): RuntimeCommandBody {
-  return {
-    type: "PurgeAgentSession",
-    agentId: input.agentId,
-    taskId: input.taskId,
-    expectedExecutionGeneration: input.executionGeneration,
-    expectedSpawnIncarnationId: input.spawnIncarnationId,
-    ...(input.worktreePath ? { worktreePath: input.worktreePath } : {}),
-    ...(input.repoUrl ? { repoUrl: input.repoUrl } : {}),
-    ...(input.verifiedOwner ? { verifiedOwner: input.verifiedOwner } : {}),
   };
 }
 

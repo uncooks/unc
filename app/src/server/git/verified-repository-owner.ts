@@ -100,31 +100,6 @@ export function sameVerifiedGitRepository(
   );
 }
 
-/**
- * Null leaves proof to the runtime (scratch or historical rows without an
- * attestation). Undefined is conflicting/partial evidence, never authority to
- * retry without qualification.
- */
-export function executionCleanupRepository(
-  snapshot: AgentExecutionRepo | null,
-): VerifiedGitRepository | null | undefined {
-  if (
-    snapshot?.kind !== "git" ||
-    (snapshot.verifiedOwner === undefined && snapshot.effectiveRepoUrl === undefined)
-  )
-    return null;
-  return executionGitRepository(snapshot) ?? undefined;
-}
-
-export function sameCleanupRepository(
-  expected: VerifiedGitRepository | null,
-  actual: VerifiedGitRepository | null | undefined,
-): boolean {
-  return expected === null
-    ? actual === null
-    : actual != null && sameVerifiedGitRepository(expected, actual);
-}
-
 const localHead = z.string().regex(/^[0-9a-f]{40}$/);
 const localBranch = z.strictObject({
   branch: z.string().min(1).max(512),

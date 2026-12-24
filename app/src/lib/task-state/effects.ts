@@ -617,22 +617,6 @@ export const RESIDUAL_AMBIGUITY_NOTE = {
   livePidQuota: "a live-PID quota/auth error stays NONTERMINAL — the process is still there",
 } as const;
 
-/**
- * Cleanup ordering and its identity fences.
- *
- * The failure this prevents: a task closes, cleanup is armed, the user reopens
- * the task into a new cycle, and the delayed cleanup then deletes the worktree
- * of the RUNNING new generation. Rechecking the originating transition,
- * revision and cycle immediately before dispatch is what makes that impossible.
- */
-export const CLEANUP_ORDERING = {
-  recheckBeforeDispatch:
-    "cleanup effects recheck their originating transition, revision and cycle immediately before dispatch",
-  order: "stop precedes RemoveWorktree, session cleanup and upload cleanup",
-  identityRequired:
-    "delayed identity-free cleanup cannot touch a reopened or new-generation task — an effect with no owner identity is refused, not best-effort applied",
-} as const;
-
 // ---------------------------------------------------------------------------
 // Composite auto-resume eligibility
 // ---------------------------------------------------------------------------

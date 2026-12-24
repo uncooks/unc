@@ -5736,7 +5736,6 @@ async function handleRuntimeSignalCore(
                   stopAgentCommand(
                     String(agentId),
                     "automatic start requires user recovery",
-                    true,
                     signalGeneration,
                     signal.spawnIncarnationId,
                   ),
@@ -5945,7 +5944,6 @@ async function handleRuntimeSignalCore(
                       agentRow[0].errorType === "nudge_loop"
                         ? "system-input loop budget exceeded"
                         : "automatic start requires user recovery",
-                      true,
                       signalGeneration,
                       signal.spawnIncarnationId,
                     ),
@@ -6134,7 +6132,6 @@ async function handleRuntimeSignalCore(
                       stopAgentCommand(
                         String(agentId),
                         "shutdown after dreaming",
-                        true,
                         signalGeneration,
                         incarnation,
                       ),
@@ -6967,7 +6964,6 @@ async function handleRuntimeSignalCore(
                     stopAgentCommand(
                       String(agentId),
                       stopReason,
-                      true,
                       signalGeneration,
                       signal.spawnIncarnationId,
                     ),
@@ -7764,7 +7760,6 @@ async function handleRuntimeSignalCore(
                     stopAgentCommand(
                       String(hbAgentId),
                       "shutdown timeout",
-                      true,
                       signal.executionGeneration ?? 0,
                       row[0].turnIncarnationId,
                     ),
