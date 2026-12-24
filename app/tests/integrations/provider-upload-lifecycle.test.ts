@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { integrationDeliveryAttachments, uploads, artifacts } from "@/server/db/schema";
 import { uploadRouter } from "@/server/trpc/routers/upload";
-import { deleteAllTaskUploads } from "@/server/engine/worktree-cleanup";
+import { deleteTaskUploads } from "@/server/engine/upload-detach";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
 import { seedCoreProviderUpload } from "../helpers/slack";
@@ -41,8 +41,8 @@ describe("core provider-owned upload lifecycle", () => {
       await expect(caller.delete({ id: provider.upload.id })).rejects.toMatchObject({
         code: "CONFLICT",
       });
-      await deleteAllTaskUploads(db, s.taskId);
-      await deleteAllTaskUploads(db, s.taskId);
+      await db.transaction((tx) => deleteTaskUploads(tx, [s.taskId]));
+      await db.transaction((tx) => deleteTaskUploads(tx, [s.taskId]));
       await reclaimStoredFiles(db);
       expect(
         await db.select().from(uploads).where(eq(uploads.id, provider.upload.id)),

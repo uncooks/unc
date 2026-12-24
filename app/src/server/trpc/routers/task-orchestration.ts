@@ -394,6 +394,7 @@ import {
   validateDirectHumanTaskRefsInTransaction,
 } from "@/server/engine/document-ref-ingress";
 import {
+  AttachmentDestinationNotFoundError,
   lockTaskRefAttachmentAuthorityInTransaction,
   lockTaskRefAttachmentOwnersInTransaction,
 } from "@/server/engine/task-ref-attachments";
@@ -1662,12 +1663,10 @@ async function sendTaskChat(ctx: TaskChatContext, input: TaskChatInput): Promise
         const factsInput = {
           taskId: input.taskId,
           userId: ctx.session.user.id,
-          checkAttachmentClaim: (directDocuments?.documents.length ?? 0) > 0,
+          checkAttachmentHost: (directDocuments?.documents.length ?? 0) > 0,
         };
         let observed = await readTaskOwnerFacts(tx, owners, factsInput);
         if (observed.facts.attachmentHostChanged) throw new NormalWorkPreparationChangedError();
-        if (observed.facts.attachmentClaimed)
-          throw new McpToolError("Attachment destination is being retained; retry");
         if (
           !peopleOnly &&
           observed.state?.phase === "closed" &&
@@ -1968,6 +1967,10 @@ async function sendTaskChat(ctx: TaskChatContext, input: TaskChatInput): Promise
       const committed = await channelAttachmentBoundary(() =>
         retryWhileBusy(() => withLifecyclePolicyRetry(ctx.db, () => ctx.db.transaction(commit)), {
           isBusy: (error) => error instanceof NormalWorkPreparationChangedError,
+        }).catch((error: Error) => {
+          if (error instanceof AttachmentDestinationNotFoundError)
+            throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
+          throw error;
         }),
       );
       const { emitted, attachmentNotices, mentions, routeMentions } = committed;

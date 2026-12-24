@@ -352,11 +352,6 @@ describePostgres("transactional task pause and resume", () => {
     );
     await seed.query("BEGIN");
     try {
-      // Keep the plan warmed on the small table throughout the burst.
-      await seed.query("LOCK TABLE task_retention_guards IN SHARE UPDATE EXCLUSIVE MODE");
-      await seed.query("ANALYZE task_retention_guards");
-      await seed.query("SET LOCAL plan_cache_mode = force_generic_plan");
-      await seed.query("SELECT task_retention_invalidate(ARRAY[$1::text])", [f.taskId]);
       await seed.query(
         `INSERT INTO tasks (id, slug, project_id, number, workflow_id, title, content, execution_policy, created_by)
         SELECT 'pause-history-' || n, 'ph-' || n, $1, 1000 + n, $2, 'history', 'history', $3::jsonb, $4
@@ -368,13 +363,6 @@ describePostgres("transactional task pause and resume", () => {
           f.userId,
         ],
       );
-      const guard = planRoot(
-        await seed.query<ExplainRow>(
-          "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT task_retention_invalidate(ARRAY[$1::text])",
-          [f.taskId],
-        ),
-      );
-      expect(guard["Shared Hit Blocks"] + guard["Shared Read Blocks"]).toBeLessThan(128);
       await seed.query("COMMIT");
     } catch (error) {
       await seed.query("ROLLBACK");

@@ -1,16 +1,12 @@
 import { unresolvedRemoteSendSql } from "@/server/integrations/outbound/forge-lane";
-/* oxlint-disable unc/no-owner-write-outside-task-boundary */
 import { pinnedWritePendingSql } from "@/server/engine/results/pinned-pr-key";
-import { inArray, sql, type SQL } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import {
   integrationOutbox,
   providerEventReceipts,
   resultMemberMergeCommands,
   taskEffects,
-  tasks,
 } from "@/server/db/schema";
-import type { Tx } from "@/server/task-state/tx";
-import { RetentionLeaseExpiredError } from "@/server/scheduler/retention-lease";
 
 export const timestampAt = (at?: Date): SQL =>
   at ? sql`${at}::timestamptz` : sql`clock_timestamp()`;
@@ -69,83 +65,4 @@ export function pendingTaskRequestSql(taskIds: string[]) {
       and (p.dispatch_guard->>'kind'='forge_assignment' or p.dispatch_guard->>'staged'='true'))
     or exists(select from task_input_mailbox m where m.task_id in (${idList(taskIds)})
       and m.drained_at is null and m.presentation->'obligation' is not null))`;
-}
-
-/**
- * Revalidate one operation at READ COMMITTED. The lock order is initiating
- * lease, current member claim, witness. The witness represents all other
- * members and dependencies; their writes dirty it transactionally.
- *
- * A caller must abort the batch on false or lock contention. These locks are
- * released before the cleanup operation, and no new proof is enrolled here.
- */
-export async function renewThroughCleanupGate(
-  tx: Tx,
-  input: {
-    ownerId: string;
-    memberId: string;
-    taskIds: string[];
-    token: string;
-    leaseMs: number;
-    now?: Date;
-  },
-): Promise<boolean> {
-  const { ownerId, memberId, token } = input;
-  const at = timestampAt(input.now);
-  // The materialized CTE locks the initiating lease before the lateral probe locks the member claim.
-  const ownership = await tx.execute<{ live: boolean; member_id: string | null }>(sql`
-    WITH owner_lease AS MATERIALIZED (
-      SELECT id, coalesce(task_data_retention_claim_until > ${at}, false) AS live
-      FROM ${tasks} WHERE id = ${ownerId} AND task_data_retention_claim_token = ${token}
-      FOR NO KEY UPDATE
-    )
-    SELECT lease.live, member.task_id AS member_id
-    FROM owner_lease lease
-    LEFT JOIN LATERAL (
-      SELECT c.task_id FROM task_retention_claims c
-      WHERE lease.live AND c.task_id = ${memberId}
-        AND c.token = ${token}
-        AND coalesce(c.lease_owner_task_id, c.task_id) = lease.id
-      FOR SHARE NOWAIT
-    ) member ON true
-  `);
-  const authority = ownership.rows[0];
-  if (!authority) return false;
-  if (!authority.live) throw new RetentionLeaseExpiredError("task-data-retention");
-  if (authority.member_id === null) return false;
-
-  const witness = await tx.execute<{ owner_id: string }>(sql`
-    SELECT owner_id FROM task_retention_cleanup_witnesses
-    WHERE owner_id = ${ownerId} AND token = ${token}
-    FOR SHARE NOWAIT
-  `);
-  if (!witness.rows.length) return false;
-
-  // A fresh snapshot under the three locks, including a fresh lease clock.
-  // UPDATE only the initiating scheduler lease, not the proof's expiry.
-  const gate = await tx.execute<{ id: string | null; live: boolean }>(sql`
-    WITH fence AS MATERIALIZED (
-      SELECT ${at} AS checked_at
-    ), renewed AS (
-      UPDATE tasks t SET task_data_retention_claim_until = greatest(
-        t.task_data_retention_claim_until, fence.checked_at + make_interval(secs => ${input.leaseMs / 1000})
-      )
-      FROM fence, task_retention_cleanup_witnesses w
-      WHERE t.id = ${ownerId}
-        AND t.task_data_retention_claim_until > fence.checked_at
-        AND w.owner_id = ${ownerId} AND w.token = ${token}
-        AND NOT w.dirty AND w.expires_at > fence.checked_at
-        AND NOT ${pendingTaskRequestSql(input.taskIds)}
-        AND NOT EXISTS (
-          SELECT 1 FROM ${integrationOutbox}
-          WHERE ${inArray(integrationOutbox.taskId, input.taskIds)} AND ${unresolvedRemoteSendSql}
-        )
-      RETURNING t.id
-    )
-    SELECT renewed.id, tasks.task_data_retention_claim_until > fence.checked_at AS live
-    FROM tasks CROSS JOIN fence LEFT JOIN renewed ON renewed.id = tasks.id
-    WHERE tasks.id = ${ownerId}
-  `);
-  if (!gate.rows[0]?.live) throw new RetentionLeaseExpiredError("task-data-retention");
-  return gate.rows[0].id !== null;
 }

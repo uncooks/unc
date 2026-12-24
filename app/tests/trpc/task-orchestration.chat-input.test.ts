@@ -27,7 +27,6 @@ import {
   taskAttachments,
   taskDormantEpisodeOwners,
   taskEffects,
-  taskRetentionClaims,
   tasks,
   taskStates,
   todos,
@@ -3608,52 +3607,6 @@ it.each(["answer", "dismiss"] as const)(
 );
 
 describe("composer task citations", () => {
-  it("refuses a library document citation while the chat task has a live group retention claim", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const s = await scaffoldTask(db, { withWorker: false });
-      const leaseOwner = await scaffoldTask(db, {
-        accountId: s.accountId,
-        userId: s.userId,
-        withWorker: false,
-      });
-      const cited = await citableDocument(db, s);
-      const token = ulid();
-      await db
-        .update(tasks)
-        .set({
-          taskDataRetentionClaimToken: token,
-          taskDataRetentionClaimUntil: sql`clock_timestamp() + interval '10 minutes'`,
-        })
-        .where(eq(tasks.id, leaseOwner.taskId));
-      await db
-        .insert(taskRetentionClaims)
-        .values({ taskId: s.taskId, leaseOwnerTaskId: leaseOwner.taskId, token });
-
-      const input = {
-        projectId: s.projectId,
-        taskId: s.taskId,
-        commandId: ulid(),
-        text: `Read ${cited.wire}.`,
-      };
-      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
-      await expect(caller.sendCoordinatorInput(input)).rejects.toThrow("being retained");
-      expect(await attachedDocumentIds(db, s.taskId)).toEqual([]);
-      expect(
-        await db
-          .select({ id: events.id })
-          .from(events)
-          .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "UserChat"))),
-      ).toEqual([]);
-
-      await db.delete(taskRetentionClaims).where(eq(taskRetentionClaims.taskId, s.taskId));
-      await expect(caller.sendCoordinatorInput(input)).resolves.toMatchObject({ ok: true });
-      expect(await attachedDocumentIds(db, s.taskId)).toEqual([cited.id]);
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
-
   it.each(["coordinator", "worker", "people", "reopen"] as const)(
     "pins only accessible authored refs for %s chat and does not backfill on replay",
     async (surface) => {

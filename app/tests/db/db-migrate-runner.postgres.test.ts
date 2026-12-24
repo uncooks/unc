@@ -311,12 +311,20 @@ describePostgres("migration runner", () => {
       "unc_dirty_remote_loop_seeds",
       "unc_dirty_slack_loop_seeds",
     ]);
-    const { rows: triggers } = await client.query<{ tgname: string; definition: string }>(`
-      select tgname, pg_get_triggerdef(oid) as definition from pg_trigger where tgrelid='public.projects'::regclass
-        and tgname in ('unc_loop_seed_input_changed', 'task_retention_project_policy')`);
-    expect(triggers.map(({ tgname }) => tgname)).toEqual(["task_retention_project_policy"]);
-    expect(triggers[0]?.definition).toContain("task_data_retention_days");
-    expect(triggers[0]?.definition).not.toContain("repo_url");
+    const { rows: triggers } = await client.query<{ tgname: string }>(
+      `select tgname from pg_trigger where tgname like 'task_retention_%'
+        or tgname like 'a_task_retention_%'
+        or (tgrelid = 'public.projects'::regclass and tgname = 'unc_loop_seed_input_changed')`,
+    );
+    expect(triggers).toEqual([]);
+    const { rows: retentionFunctions } = await client.query(
+      `select proname from pg_proc where proname like 'task_retention_%'`,
+    );
+    expect(retentionFunctions).toEqual([]);
+    const { rows: retentionTables } = await client.query(
+      `select tablename from pg_tables where schemaname = 'public' and tablename like 'task_retention_%'`,
+    );
+    expect(retentionTables).toEqual([{ tablename: "task_retention_blocked_witnesses" }]);
     const { rows: keptIndexes } = await client.query<{ relname: string; valid: boolean }>(`
       select c.relname, i.indisvalid as valid from pg_class c join pg_index i on i.indexrelid=c.oid
        where c.relname in ('integration_inbox_deliveries_hold_expiry_idx','task_input_mailbox_repair_idx')

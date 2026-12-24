@@ -1,4 +1,6 @@
 import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import { goalOwnedDescendantsSql } from "@/server/engine/goal-ownership";
 import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
@@ -101,7 +103,10 @@ export async function publishDocumentTaskChanges(
       .select({ id: tasks.id })
       .from(tasks)
       .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
-      .where(inArray(tasks.id, [...candidateTaskIds]));
+      .where(inArray(tasks.id, [...candidateTaskIds]))
+      .orderBy(...parentFirstTaskOrder)
+      // Retention can delete a candidate after its document write commits.
+      .for(TASK_ROW_LOCK, { of: tasks });
     affectedTaskIds = existingTasks.map((row) => row.id).sort();
     if (affectedTaskIds.length === 0) return { value: null, installs: [] };
 
