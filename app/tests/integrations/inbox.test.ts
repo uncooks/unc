@@ -1,3 +1,7 @@
+import { FOLLOWUP_REMOVAL_WAIT_CODE } from "@/server/engine/agent-data-removal-state";
+import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
+import { dueWorkTime } from "@/server/scheduler/due-work-time";
+import { must } from "../helpers/assert";
 import { confirmTestAgentDataRemoval } from "../helpers/runtime-fixtures";
 import { barrier } from "../helpers/postgres";
 import { TickWatchdogExpiredError } from "@/server/lib/tick-watchdog";
@@ -127,7 +131,11 @@ import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers
 import { scaffoldTask, updateTaskPolicy, type ScaffoldResult } from "../helpers/fixtures";
 import { scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
 import { installTestCodeTarget } from "../helpers/code-target";
-import { registerStubRuntimeSocket } from "@/server/runtime/connection";
+import {
+  authorityForRuntime,
+  markRuntimeUnready,
+  registerStubRuntimeSocket,
+} from "@/server/runtime/connection";
 import { HOST_RUNTIME_CAPABILITIES } from "@/server/runtime/protocol";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import {
@@ -3943,33 +3951,53 @@ describe("fenced integration reopen", () => {
   it("defers while checkout removal is pending and delivers after confirmation", async () => {
     await closedOwner("claim", { removalPending: true });
     const admitted = await admit(occurrence());
-    await processIntegrationDelivery(db, admitted.deliveryId ?? "");
-    const deferred = await delivery(admitted.deliveryId);
-    expect(deferred).toMatchObject({
+    const id = must(admitted.deliveryId, "delivery");
+    const before = await dueWorkTime(db);
+    await processIntegrationDelivery(db, id);
+    const deferred = must(await delivery(id), "deferred delivery");
+    const after = await dueWorkTime(db);
+    const pending = {
       status: "pending",
       decision: null,
       reason: null,
-      retryAttempts: 1,
-      retryLastError: "deferred:blocked_pending_disposition",
+      settledAt: null,
+      retryAttempts: 0,
+      retryFirstFailedAt: null,
+      retryNotBefore: null,
+      retryLastError: null,
       retryGaveUpAt: null,
       claimToken: null,
-    });
-    expect(deferred?.dueAt?.getTime()).toBeGreaterThan(Date.now());
-    expect(deferred?.routingTrace.at(-1)).toMatchObject({
+      failureOwnerTaskId: null,
+    };
+    expect(deferred).toMatchObject(pending);
+    const recheckAt = must(deferred.dueAt, "removal recheck").getTime();
+    expect(recheckAt).toBeGreaterThanOrEqual(before.getTime() + 60_000);
+    expect(recheckAt).toBeLessThanOrEqual(after.getTime() + 60_000);
+    expect(deferred.routingTrace.at(-1)).toMatchObject({
       step: "deferred",
-      reason: "blocked_pending_disposition",
+      reason: FOLLOWUP_REMOVAL_WAIT_CODE,
     });
     expect(await db.select().from(pendingAgentInputs)).toHaveLength(0);
+
+    const job = createIntegrationDeliveryJob(db);
+    const [later] = await job.claim(db, {
+      limit: 1,
+      now: new Date(recheckAt + RETRY_GIVE_UP_MS),
+    });
+    expect(later?.id).toBe(id);
+    await routingScheduler.executeDueWorkItem(job, must(later, "late removal recheck"));
+    const waiting = must(await delivery(id), "still waiting for removal");
+    expect(waiting).toMatchObject(pending);
+    expect(await db.select().from(pendingAgentInputs)).toHaveLength(0);
+
     await confirmTestAgentDataRemoval(db, routingRuntimeId, s.coordinator.id);
-    await db
-      .update(integrationInboxDeliveries)
-      .set({
-        dueAt: new Date(0),
-        retryNotBefore: new Date(0),
-      })
-      .where(eq(integrationInboxDeliveries.id, admitted.deliveryId ?? ""));
-    await processIntegrationDelivery(db, admitted.deliveryId ?? "");
-    expect(await delivery(admitted.deliveryId)).toMatchObject({
+    // This scalar delivery has no indexed failure owner; it resumes at the stored poll.
+    const ready = must(await delivery(id), "pending scalar reply after confirmation");
+    expect(ready.dueAt).toEqual(waiting.dueAt);
+    const [reply] = await job.claim(db, { limit: 1, now: must(ready.dueAt, "scheduled poll") });
+    expect(reply?.id).toBe(id);
+    await routingScheduler.executeDueWorkItem(job, must(reply, "scheduled reply"));
+    expect(await delivery(id)).toMatchObject({
       status: "settled",
       decision: "followup",
       taskId: s.taskId,
@@ -3977,32 +4005,72 @@ describe("fenced integration reopen", () => {
     expect(
       (await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId)))[0],
     ).toMatchObject({ phase: "execute", cycle: 2 });
-    expect(
-      (await db.select().from(pendingAgentInputs)).filter(
-        (row) => row.integrationDeliveryId === admitted.deliveryId,
-      ),
-    ).toHaveLength(1);
+    const inputs = () =>
+      db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.integrationDeliveryId, id));
+    expect(await inputs()).toHaveLength(1);
+    await processIntegrationDelivery(db, id);
+    expect(await inputs()).toHaveLength(1);
   });
-  it("settles an exhausted delivery with its durable removal deferral reason", async () => {
+  it("settles a prior failed delivery that exhausts while waiting for removal", async () => {
     await closedOwner("claim", { removalPending: true });
     const admitted = await admit(occurrence());
-    await processIntegrationDelivery(db, admitted.deliveryId ?? "");
+    const id = must(admitted.deliveryId, "delivery");
+    const job = createIntegrationDeliveryJob(db);
+    const [abandoned] = await job.claim(db, { limit: 1 });
+    expect(abandoned?.id).toBe(id);
+    const leaseExpiry = must(abandoned?.claimUntil, "abandoned lease deadline");
+    const recoveredAt = new Date(leaseExpiry.getTime() + 1);
+    expect(await job.claim(db, { limit: 1, now: recoveredAt })).toEqual([]);
+    const failed = must(await delivery(id), "failed lease recovery");
+    expect(failed).toMatchObject({
+      status: "pending",
+      retryAttempts: 1,
+      retryFirstFailedAt: recoveredAt,
+      retryLastError: "lease_expired",
+      claimToken: null,
+    });
+
+    const session = must(authorityForRuntime(routingRuntimeId), "runtime session");
+    markRuntimeUnready(routingRuntimeId, session.connectionId, session.activeConnectionSeq);
     await db
-      .update(integrationInboxDeliveries)
+      .update(runtimes)
       .set({
-        retryFirstFailedAt: new Date(Date.now() - 25 * 60 * 60 * 1000),
-        dueAt: new Date(0),
-        retryNotBefore: new Date(0),
+        status: "disconnected",
+        activeConnectionId: null,
+        activeConnectionSeq: null,
+        connectionLeaseAt: null,
       })
-      .where(eq(integrationInboxDeliveries.id, admitted.deliveryId ?? ""));
-    expect(await createIntegrationDeliveryJob(db).claim(db, { limit: 1 })).toEqual([]);
-    const result = await delivery(admitted.deliveryId);
+      .where(eq(runtimes.id, routingRuntimeId));
+    const [retry] = await job.claim(db, { limit: 1, now: must(failed.dueAt, "scheduled retry") });
+    expect(retry?.id).toBe(id);
+    await routingScheduler.executeDueWorkItem(job, must(retry, "retry before exhaustion"));
+    const waiting = must(await delivery(id), "removal wait");
+    expect(waiting).toMatchObject({
+      status: "pending",
+      retryAttempts: failed.retryAttempts,
+      retryFirstFailedAt: failed.retryFirstFailedAt,
+      retryNotBefore: failed.retryNotBefore,
+      retryLastError: failed.retryLastError,
+      retryGaveUpAt: null,
+    });
+    expect(waiting.routingTrace.at(-1)).toMatchObject({
+      step: "deferred",
+      reason: FOLLOWUP_REMOVAL_WAIT_CODE,
+    });
+    expect(await db.select().from(pendingAgentInputs)).toHaveLength(0);
+
+    const deadline = new Date(recoveredAt.getTime() + RETRY_GIVE_UP_MS);
+    expect(await createIntegrationDeliveryJob(db).claim(db, { limit: 1, now: deadline })).toEqual(
+      [],
+    );
+    const reason = `deferred_exhausted:${FOLLOWUP_REMOVAL_WAIT_CODE}`;
+    const result = await delivery(id);
     expect(result).toMatchObject({
       status: "settled",
       decision: "refused",
-      reason: "deferred_exhausted:blocked_pending_disposition",
+      reason,
+      retryGaveUpAt: deadline,
     });
-    expect(result?.retryGaveUpAt).toBeInstanceOf(Date);
     expect(
       (
         await db
@@ -4012,8 +4080,14 @@ describe("fenced integration reopen", () => {
       )[0],
     ).toMatchObject({
       decision: "refused",
-      reason: "deferred_exhausted:blocked_pending_disposition",
+      reason,
     });
+
+    await connectTestRuntime(db, routingRuntimeId, { session });
+    await confirmTestAgentDataRemoval(db, routingRuntimeId, s.coordinator.id);
+    await processIntegrationDelivery(db, id);
+    expect(await delivery(id)).toMatchObject({ status: "settled", decision: "refused", reason });
+    expect(await db.select().from(pendingAgentInputs)).toHaveLength(0);
   });
   it("compares admission to the exact close and cycle event times", async () => {
     const closed = await closedOwner("claim");
