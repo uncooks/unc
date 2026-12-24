@@ -8638,7 +8638,7 @@ impl RuntimeEngine {
             Command::ConfigureToolchains {
                 toolchains,
                 repo_retention_days,
-                ..
+                retention_complete,
             } => {
                 let state = self.toolchains().ok_or_else(|| {
                     RuntimeError::Other("toolchain configuration unavailable".into())
@@ -8652,6 +8652,7 @@ impl RuntimeEngine {
                         roots.repos.clone(),
                         toolchains,
                         repo_retention_days,
+                        retention_complete,
                     )
                     .await
                     .map_err(RuntimeError::Other)?;

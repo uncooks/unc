@@ -1161,6 +1161,58 @@ fn codex_marker_name(agent_id: &str, generation: u64, session_id: &str) -> Strin
     )
 }
 
+#[cfg(test)]
+fn v36_fixture() -> serde_json::Value {
+    serde_json::from_str(include_str!(
+        "../../tests/fixtures/persisted_signals_v36.json"
+    ))
+    .unwrap()
+}
+
+#[cfg(test)]
+pub(super) fn seed_v36_outbox(
+    workdir: &Path,
+    runtime_id: &str,
+    codex_home: &Path,
+) -> Vec<serde_json::Value> {
+    let fixture = v36_fixture();
+    let outbox = workdir.join(".unc").join(OUTBOX_ROOT).join(runtime_id);
+    fs::create_dir_all(&outbox).unwrap();
+    fs::write(outbox.join(META_FILE), fixture["meta"].to_string()).unwrap();
+
+    let mut expected = fixture["entries"].as_array().unwrap().clone();
+    for frame in &expected {
+        assert_eq!(frame["v"], 36);
+        let ordinal = frame["ordinal"].as_u64().unwrap();
+        fs::write(outbox.join(entry_name(ordinal)), frame.to_string()).unwrap();
+    }
+
+    let readiness = codex_home.join(".unc").join(CODEX_METADATA_DIR);
+    fs::create_dir_all(&readiness).unwrap();
+    for candidate in fixture["codexCandidates"].as_array().unwrap() {
+        let name = codex_candidate_name(
+            candidate["agentId"].as_str().unwrap(),
+            candidate["executionGeneration"].as_u64().unwrap(),
+            candidate["sessionId"].as_str().unwrap(),
+        );
+        fs::write(readiness.join(name), candidate.to_string()).unwrap();
+        let embedded = candidate["envelopeJson"].as_str().unwrap();
+        let frame: serde_json::Value = serde_json::from_str(embedded).unwrap();
+        assert_eq!(frame["v"], 36);
+        let ordinal = frame["ordinal"].as_u64().unwrap();
+        if candidate["phase"] == "prepared" {
+            assert!(!outbox.join(entry_name(ordinal)).exists());
+            expected.push(frame);
+        } else {
+            assert_eq!(
+                fs::read_to_string(outbox.join(entry_name(ordinal))).unwrap(),
+                embedded
+            );
+        }
+    }
+    expected
+}
+
 fn valid_codex_relative(path: &str) -> bool {
     let path = Path::new(path);
     !path.is_absolute()
@@ -8318,12 +8370,9 @@ mod tests {
 
     #[test]
     fn previous_protocol_fixture_lifts_without_changing_signal_or_delivery_metadata() {
-        let fixtures: Vec<serde_json::Value> = serde_json::from_str(include_str!(
-            "../../tests/fixtures/persisted_signals_v35.json"
-        ))
-        .unwrap();
-        for mut previous in fixtures {
-            assert_eq!(previous["v"], 35);
+        let fixture = v36_fixture();
+        for mut previous in fixture["entries"].as_array().unwrap().iter().cloned() {
+            assert_eq!(previous["v"], 36);
             let (lifted, envelope) = decode_persisted_envelope(&previous.to_string()).unwrap();
             assert!(lifted);
             wire::validate_signal_envelope(&envelope).unwrap();

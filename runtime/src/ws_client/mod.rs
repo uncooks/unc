@@ -3362,60 +3362,13 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn startup_with_previous_codex_candidate_reaches_current_handshake() {
+    async fn startup_replays_every_protocol_36_outbox_record() {
         const RUNTIME_ID: &str = "01TEST00000000000000000000";
         let workdir = tempfile::tempdir().unwrap();
         let codex_home = tempfile::tempdir().unwrap();
-        let seeded = DurableSignalStore::open_with_codex_home(
-            workdir.path(),
-            RUNTIME_ID,
-            codex_home.path().to_path_buf(),
-        )
-        .await
-        .unwrap();
-        seeded
-            .publish_codex_candidate(
-                Signal::SessionStarted {
-                    agent_id: AgentId::new("startup-previous"),
-                    execution_generation: Some(8),
-                    spawn_incarnation_id: Some(Uuid::new_v4()),
-                    session_id: "startup-previous-session".into(),
-                    resumable: false,
-                    replaces_session_id: None,
-                },
-                "sessions/startup-previous.jsonl".into(),
-            )
-            .await
-            .unwrap();
-        drop(seeded);
-
-        let readiness_dir = codex_home.path().join(".unc/session-readiness-v1");
-        let candidate_path = std::fs::read_dir(&readiness_dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| {
-                path.file_name()
-                    .and_then(std::ffi::OsStr::to_str)
-                    .is_some_and(|name| name.starts_with("candidate."))
-            })
-            .unwrap();
-        let mut candidate: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&candidate_path).unwrap()).unwrap();
-        let mut envelope: serde_json::Value =
-            serde_json::from_str(candidate["envelopeJson"].as_str().unwrap()).unwrap();
-        envelope["v"] = (wire::PROTOCOL_VERSION - 1).into();
-        // The candidate and its FIFO entry retain the same previous-version frame.
-        let entry_path = workdir
-            .path()
-            .join(".unc/runtime-signal-outbox-v6")
-            .join(RUNTIME_ID)
-            .join(format!(
-                "{:020}.json",
-                candidate["ordinal"].as_u64().unwrap()
-            ));
-        std::fs::write(entry_path, envelope.to_string()).unwrap();
-        candidate["envelopeJson"] = serde_json::Value::String(envelope.to_string());
-        std::fs::write(&candidate_path, serde_json::to_vec(&candidate).unwrap()).unwrap();
+        let expected = outbox::seed_v36_outbox(workdir.path(), RUNTIME_ID, codex_home.path());
+        assert_eq!(expected.len(), 5);
+        let readiness = codex_home.path().join(".unc/session-readiness-v1");
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let broker = test_kbs::FakeKbs::default();
@@ -3450,6 +3403,38 @@ mod tests {
                     GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY,
                     "branch-rule-credentials-v1"
                 ])
+            );
+            let tungstenite::Message::Text(text) = socket.next().await.unwrap().unwrap() else {
+                panic!("expected active agents text frame");
+            };
+            let active: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(active["signal"]["type"], "ActiveAgents");
+
+            let mut pending = expected
+                .into_iter()
+                .map(|mut frame| {
+                    frame["v"] = wire::PROTOCOL_VERSION.into();
+                    (frame["signalId"].as_str().unwrap().to_owned(), frame)
+                })
+                .collect::<HashMap<_, _>>();
+            while !pending.is_empty() {
+                let tungstenite::Message::Text(text) = socket.next().await.unwrap().unwrap() else {
+                    panic!("expected durable signal");
+                };
+                let received: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let id = received["signalId"].as_str().unwrap();
+                let original = pending.remove(id).expect("each fixture is replayed once");
+                assert_eq!(received, original);
+            }
+            socket
+                .send(tungstenite::Message::Ping(
+                    b"outbox-complete".as_slice().into(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                socket.next().await.unwrap().unwrap(),
+                tungstenite::Message::Pong(b"outbox-complete".as_slice().into())
             );
             shutdown_tx.send_replace(true);
             socket
@@ -3488,11 +3473,26 @@ mod tests {
             .expect("client startup failed");
         server.await.unwrap();
 
-        let candidate: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(candidate_path).unwrap()).unwrap();
-        let envelope: serde_json::Value =
-            serde_json::from_str(candidate["envelopeJson"].as_str().unwrap()).unwrap();
-        assert_eq!(envelope["v"], crate::wire::PROTOCOL_VERSION);
+        let mut candidate_count = 0;
+        for entry in std::fs::read_dir(readiness).unwrap() {
+            let path = entry.unwrap().path();
+            if !path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("candidate.")
+            {
+                continue;
+            }
+            let candidate: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            let envelope: serde_json::Value =
+                serde_json::from_str(candidate["envelopeJson"].as_str().unwrap()).unwrap();
+            assert_eq!(envelope["v"], wire::PROTOCOL_VERSION);
+            assert_eq!(candidate["phase"], "published-pending-ack");
+            candidate_count += 1;
+        }
+        assert_eq!(candidate_count, 2);
     }
 
     /// A proxied entry carries the proxy's own bearer and never the control

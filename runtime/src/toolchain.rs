@@ -26,6 +26,8 @@ use tokio::{sync::watch, task::JoinHandle};
 mod installed;
 mod state;
 
+#[cfg(test)]
+pub(crate) use state::ConfigureToolchainsAckResult;
 pub(crate) use state::{DeletionLease, DeletionPass, GcDecision, RetentionMap};
 pub use state::{ToolchainState, ToolchainsInstallOutcome};
 
