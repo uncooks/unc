@@ -3933,11 +3933,6 @@ mod tests {
             .install_durable_signal_store(store.clone())
             .await
             .unwrap();
-        engine
-            .conversation_records()
-            .unwrap()
-            .import_legacy(&[])
-            .unwrap();
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let client = WsClient::new(
             WsClientConfig {
@@ -4240,11 +4235,6 @@ mod tests {
         engine
             .install_durable_signal_store(durable.clone())
             .await
-            .unwrap();
-        engine
-            .conversation_records()
-            .unwrap()
-            .import_legacy(&[])
             .unwrap();
         durable.persist(exited("retained")).await.unwrap();
         durable.force_count_quota_full().unwrap();

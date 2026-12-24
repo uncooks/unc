@@ -1839,7 +1839,6 @@ pub struct RuntimeEngine {
     signal_tx: SignalSender,
     agent_ids: Arc<agent_inventory::AgentIdListing>,
     trash_wake: Arc<agent_trash::TrashWake>,
-    conversation_records: Option<agent_sessions::ConversationRecords>,
     session_lists: Option<Arc<agent_sessions::list::SessionLists>>,
     /// Operator HTTP policy shared by provider and OAuth commands.
     upstream_transport:
@@ -3317,7 +3316,6 @@ impl RuntimeEngine {
             runtime_executable: std::env::current_exe().ok(),
             warm_repos: Default::default(),
             signal_tx,
-            conversation_records: None,
             session_lists: None,
             agent_ids: Arc::default(),
             trash_wake: Arc::default(),
@@ -3427,16 +3425,9 @@ impl RuntimeEngine {
             self.session_lists = Some(Arc::new(agent_sessions::list::SessionLists::load(
                 &roots.runtime_private,
             )?));
-            self.conversation_records = Some(agent_sessions::ConversationRecords::new(
-                roots.runtime_private.clone(),
-            ));
             self.cleanup_roots = Some(roots);
         }
         Ok(self)
-    }
-
-    pub(crate) fn conversation_records(&self) -> Option<agent_sessions::ConversationRecords> {
-        self.conversation_records.clone()
     }
 
     pub(crate) fn session_lists(&self) -> Option<Arc<agent_sessions::list::SessionLists>> {
@@ -16041,11 +16032,6 @@ esac
         let agent_id = AgentId::new("77");
         let (engine, wt) = clean_worktree_fixture(&repos, &agent_id.0);
         engine
-            .conversation_records()
-            .unwrap()
-            .import_legacy(&[])
-            .unwrap();
-        engine
             .handle_command(clean_command(&wt, &agent_id.0, "exec sleep 30", 30))
             .await
             .unwrap();
@@ -22113,11 +22099,6 @@ esac
             roots.inject_checkout_exdev = conflict;
             None
         };
-        engine
-            .conversation_records()
-            .unwrap()
-            .import_legacy(&[])
-            .unwrap();
         let engine = Arc::new(engine);
         let store = Arc::new(
             crate::ws_client::DurableSignalStore::open(disk.path(), "01TEST00000000000000000000")
@@ -24719,11 +24700,6 @@ mod cleanup_root_tests {
         async fn removal_stops_a_launch_during_its_first_clone() {
             let _executors = crate::blocking::isolate_test_executors(4, 4);
             let (engine, _repos, forge) = unwarmed_fixture().await;
-            engine
-                .conversation_records()
-                .unwrap()
-                .import_legacy(&[])
-                .unwrap();
             let url = forge.url("team/repo");
             let hold = crate::blocking::ReleaseGateOnDrop(forge.hold_gate.clone());
             forge.set_faults([Fault::Hold]);
@@ -25505,11 +25481,6 @@ mod cleanup_root_tests {
         async fn removal_does_not_touch_the_checkout_while_a_push_hook_runs() {
             let _executors = crate::blocking::isolate_test_executors(4, 4);
             let (engine, _repos, _forge, job, _bare, wt, _head) = renewal_fixture().await;
-            engine
-                .conversation_records()
-                .unwrap()
-                .import_legacy(&[])
-                .unwrap();
             let fifo = wt.join("hook-release");
             let fifo_name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
             // SAFETY: the C string is a valid NUL-terminated path in the test worktree.

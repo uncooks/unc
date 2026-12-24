@@ -13,11 +13,6 @@ fn test_engine(root: &std::path::Path) -> RuntimeEngine {
     engine.cleanup_roots.as_mut().unwrap().codex_home =
         crate::safe_remove::PinnedRoot::admit(&root.join("codex"), true).unwrap();
     engine
-        .conversation_records()
-        .unwrap()
-        .import_legacy(&[])
-        .unwrap();
-    engine
 }
 
 const TRANSCRIPT: &str = "{\"payload\":{\"id\":\"sess-1\"},\"type\":\"session_meta\"}\n";
@@ -1101,15 +1096,6 @@ async fn checkout_removal_allows_a_normal_launch_after_a_legacy_review_park() {
         true
     );
     assert!(!checkout.exists());
-    assert_eq!(
-        engine
-            .conversation_records()
-            .unwrap()
-            .removal_records()
-            .unwrap()
-            .len(),
-        2
-    );
 }
 
 #[tokio::test]

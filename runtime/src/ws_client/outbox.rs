@@ -1472,27 +1472,6 @@ impl DurableSignalStore {
         .await
     }
 
-    #[cfg(test)]
-    pub(crate) async fn open_for_runtime(
-        workdir: &Path,
-        runtime_id: &str,
-        codex_home: PathBuf,
-        _records: Option<crate::engine::agent_sessions::ConversationRecords>,
-        executor: crate::blocking::BlockingExecutor,
-        #[cfg(feature = "test-support")] guard: Option<Arc<dyn Send + Sync>>,
-    ) -> io::Result<Self> {
-        Self::open_with_session_lists(
-            workdir,
-            runtime_id,
-            codex_home,
-            None,
-            executor,
-            #[cfg(feature = "test-support")]
-            guard,
-        )
-        .await
-    }
-
     async fn open_with_recovery_gate(
         workdir: &Path,
         runtime_id: &str,

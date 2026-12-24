@@ -14,7 +14,11 @@ use crate::types::AgentId;
 use crate::wire::{RemoveAgentDataAckResult, RetainedCheckoutSession};
 
 mod moves;
-pub(super) use super::agent_sessions::RemovalScope as Scope;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scope {
+    Checkout,
+    Agent,
+}
 
 pub(crate) const MAX_AGENT_REMOVALS: usize = 8;
 const REMOVAL_TIME_LIMIT: Duration = Duration::from_secs(60);
@@ -777,11 +781,6 @@ mod tests {
     async fn removal_stops_live_and_parked_runs_with_a_full_outbox() {
         let root = tempfile::tempdir().unwrap();
         let engine = RuntimeEngine::new().with_repos_dir(Some(root.path().join("repos")));
-        engine
-            .conversation_records()
-            .unwrap()
-            .import_legacy(&[])
-            .unwrap();
         let durable = Arc::new(
             crate::ws_client::DurableSignalStore::open(root.path(), "01TEST00000000000000000000")
                 .await
@@ -987,11 +986,6 @@ mod tests {
     async fn one_removal_claim_excludes_every_checkout_path() {
         let root = tempfile::tempdir().unwrap();
         let engine = RuntimeEngine::new().with_repos_dir(Some(root.path().join("repos")));
-        engine
-            .conversation_records()
-            .unwrap()
-            .import_legacy(&[])
-            .unwrap();
         let worktrees = engine.cleanup_roots.as_ref().unwrap().worktrees.path();
         let paths = [worktrees.join("first/15"), worktrees.join("second/15")];
         for path in &paths {
@@ -1049,11 +1043,6 @@ mod tests {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let root = tempfile::tempdir().unwrap();
         let engine = RuntimeEngine::new().with_repos_dir(Some(root.path().join("repos")));
-        engine
-            .conversation_records()
-            .unwrap()
-            .import_legacy(&[])
-            .unwrap();
         let durable = Arc::new(
             crate::ws_client::DurableSignalStore::open(root.path(), "01TEST00000000000000000000")
                 .await
