@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
-use tokio_tungstenite::tungstenite::Message;
 
 use unc_runtime::adapter::{AdapterCatalog, AdapterInfo};
 use unc_runtime::types::ModelEntry;
@@ -734,21 +733,6 @@ async fn discover_adapters(
     out
 }
 
-struct ProbeGroup(i32);
-impl Drop for ProbeGroup {
-    fn drop(&mut self) {
-        kill_pgroup(self.0);
-    }
-}
-struct ProbeReaders(Vec<tokio::task::AbortHandle>);
-impl Drop for ProbeReaders {
-    fn drop(&mut self) {
-        for task in &self.0 {
-            task.abort();
-        }
-    }
-}
-
 fn hardcoded_codex_models() -> Vec<ModelEntry> {
     unc_runtime::adapter::codex_models::fallback_catalog()
 }
@@ -771,198 +755,40 @@ async fn discover_opencode_models() -> Option<Vec<ModelEntry>> {
 }
 
 async fn discover_opencode_models_inner() -> Option<Vec<ModelEntry>> {
-    use std::process::Stdio;
-    use std::time::Duration;
-    use tokio::io::{AsyncBufReadExt, BufReader};
-
-    // Boot discovery reads agent-writable CLI config, so it runs in the
-    // runtime-tool sandbox.
-    let mut cmd = unc_runtime::sandbox::tokio_tool_command("opencode");
-    unc_runtime::priority::Tier::Harness.apply_tokio(&mut cmd);
-    cmd.args(["serve", "--port", "0", "--hostname", "127.0.0.1"])
-        .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    // Own pgroup so we can group-kill the Node launcher + Bun worker pair.
-    unsafe {
-        cmd.pre_exec(|| {
-            nix::unistd::setsid()
-                .map(|_| ())
-                .map_err(std::io::Error::other)
-        });
+    use unc_runtime::adapter::provider_server::OpencodeServer;
+    let server = match OpencodeServer::start().await {
+        Ok(server) => server,
+        Err(error) if error.binary_missing() => {
+            tracing::info!("opencode not on PATH; skipping model discovery");
+            return None;
+        }
+        Err(error) => {
+            tracing::warn!(%error, "opencode discovery: provider server failed");
+            return None;
+        }
+    };
+    let entries = async {
+        let response = server
+            .request(reqwest::Method::GET, "/provider")
+            .await
+            .ok()?;
+        response
+            .error_for_status()
+            .ok()?
+            .json::<serde_json::Value>()
+            .await
+            .ok()
     }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            // ENOENT here is the expected "opencode not installed" path —
-            // info-level. Anything else (EACCES, ENOMEM, …) is a real
-            // environment problem operators need to see.
-            let installed = e.kind() != std::io::ErrorKind::NotFound;
-            if installed {
-                tracing::warn!(err = %e, kind = ?e.kind(), "opencode discovery: spawn failed");
-            } else {
-                tracing::info!("opencode not on PATH; skipping model discovery");
-            }
-            // EACCES, ENOMEM and friends mean the binary is there and the
-            // environment is broken. The helper may well still run, so the
-            // capability stays on and its own failure is reported to the user
-            // instead of hiding the feature.
-            return None;
-        }
-    };
-    let pgid = match child.id() {
-        Some(p) => p as i32,
-        None => {
-            tracing::warn!("opencode discovery: spawned child has no PID; skipping");
-            let _ = child.kill().await;
-            // The binary ran, so the auth helper can run too; only the
-            // model list is lost.
-            return None;
-        }
-    };
-
-    // Parse listen URL from stdout (`opencode server listening on
-    // http://127.0.0.1:PORT`). 15s budget.
-    let _group = ProbeGroup(pgid);
-    let Some(stdout) = child.stdout.take() else {
-        tracing::warn!("opencode discovery: child stdout pipe missing");
-        // The binary ran, so the auth helper can run too; only the
-        // model list is lost.
-        return None;
-    };
-    let mut lines = BufReader::new(stdout).lines();
-    let re = regex::Regex::new(r"opencode server listening on (http://[\d.]+:\d+)").unwrap();
-    let url = tokio::select! {
-        u = async {
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Some(cap) = re.captures(&line) {
-                    if let Some(m) = cap.get(1) {
-                        return Some(m.as_str().to_string());
-                    }
-                }
-            }
-            None
-        } => u,
-        _ = tokio::time::sleep(Duration::from_secs(15)) => None,
-    };
-    let Some(url) = url else {
-        tracing::warn!("opencode discovery: no listen URL within 15s");
-        // The binary ran, so the auth helper can run too; only the
-        // model list is lost.
-        return None;
-    };
-
-    // GET /provider with a tight timeout.
-    let client = match reqwest::Client::builder()
-        .connect_timeout(unc_runtime::http_timeouts::HTTP_CONNECT_TIMEOUT)
-        .timeout(unc_runtime::http_timeouts::HTTP_CONNECT_TIMEOUT)
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(err = %e, "opencode discovery: reqwest client build failed");
-            // The binary ran, so the auth helper can run too; only the
-            // model list is lost.
-            return None;
-        }
-    };
-    let provider_url = format!("{}/provider", url.trim_end_matches('/'));
-    let resp = client.get(&provider_url).send().await;
-    let entries: Option<serde_json::Value> = match resp {
-        Ok(r) => {
-            let status = r.status();
-            if !status.is_success() {
-                tracing::warn!(
-                    url = %provider_url,
-                    status = %status,
-                    "opencode discovery: /provider returned non-2xx"
-                );
-                None
-            } else {
-                match r.json::<serde_json::Value>().await {
-                    Ok(v) => Some(v),
-                    Err(e) => {
-                        tracing::warn!(
-                            url = %provider_url,
-                            err = %e,
-                            "opencode discovery: /provider JSON parse failed"
-                        );
-                        None
-                    }
-                }
-            }
-        }
-        Err(e) => {
-            tracing::warn!(
-                url = %provider_url,
-                err = %e,
-                "opencode discovery: GET /provider failed"
-            );
-            None
-        }
-    };
-
-    // Response shape: { all: [{ id, models: { modelID: { id, limit: { context,
-    // output } } } }], connected: [providerID, ...] }. The parse is shared
-    // with the credential-change refresh in `adapter::opencode_auth`, so a
-    // handshake and a refresh can never disagree about the shape of an entry.
+    .await;
+    server.close().await;
     entries
-        .filter(|v| {
-            v.get("all").is_some_and(|all| all.is_array())
-                && v.get("connected")
+        .filter(|value| {
+            value.get("all").is_some_and(|all| all.is_array())
+                && value
+                    .get("connected")
                     .is_some_and(|connected| connected.is_array())
         })
-        .map(|v| unc_runtime::adapter::models_from_provider_response(&v))
-}
-
-fn kill_pgroup(pgid: i32) {
-    use nix::sys::signal::{kill, Signal};
-    use nix::unistd::Pid;
-    let _ = kill(Pid::from_raw(-pgid), Signal::SIGKILL);
-}
-
-/// Half of a `codex app-server` WebSocket connection, split for reading —
-/// same concrete type the `codex` adapter uses internally
-/// (`adapter::codex::WsStream`), redeclared here since that alias isn't
-/// exported.
-type DiscoverWsStream = futures_util::stream::SplitStream<
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
->;
-
-/// Block on incoming frames until a response (`id` + `result`/`error`) for
-/// `expected_id` arrives, or `budget` elapses. Returns `None` on timeout,
-/// stream close, malformed frame, or an RPC-level `error` field — all
-/// treated as discovery failure by the caller.
-async fn await_rpc_result(
-    stream: &mut DiscoverWsStream,
-    expected_id: &str,
-    budget: Duration,
-) -> Option<serde_json::Value> {
-    use futures_util::StreamExt;
-
-    let recv_loop = async {
-        loop {
-            let frame = stream.next().await?;
-            let msg = frame.ok()?;
-            let text = match msg {
-                Message::Text(t) => t.to_string(),
-                Message::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
-                Message::Close(_) => return None,
-                _ => continue,
-            };
-            let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-            if v.get("id").and_then(|i| i.as_str()) != Some(expected_id) {
-                continue;
-            }
-            if v.get("error").is_some() {
-                return None;
-            }
-            return Some(v.get("result").cloned().unwrap_or(serde_json::Value::Null));
-        }
-    };
-    tokio::time::timeout(budget, recv_loop).await.ok().flatten()
+        .map(|value| unc_runtime::adapter::models_from_provider_response(&value))
 }
 
 const CODEX_DISCOVERY_ATTEMPTS: u32 = 3;
@@ -1018,159 +844,34 @@ async fn discover_codex_models_inner() -> Option<Vec<ModelEntry>> {
 /// `context_length`/`output_limit` stay `None`: `model/list` doesn't supply
 /// context/output caps.
 async fn discover_codex_models_once() -> Result<Vec<ModelEntry>, CodexProbeFailure> {
-    use futures_util::{SinkExt, StreamExt};
-    use std::process::Stdio;
-    use tokio::io::{AsyncBufReadExt, BufReader};
-    use tokio::sync::mpsc;
-
-    let mut cmd = unc_runtime::sandbox::tokio_tool_command("codex");
-    unc_runtime::priority::Tier::Harness.apply_tokio(&mut cmd);
-    cmd.args(["app-server", "--listen", "ws://127.0.0.1:0"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    // Own pgroup so we can group-kill the whole tree, mirroring
-    // discover_opencode_models.
-    unsafe {
-        cmd.pre_exec(|| {
-            nix::unistd::setsid()
-                .map(|_| ())
-                .map_err(std::io::Error::other)
-        });
-    }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                tracing::info!("codex not on PATH; falling back to hardcoded model list");
-                return Err(CodexProbeFailure::NotInstalled);
-            }
-            tracing::warn!(err = %e, kind = ?e.kind(), "codex discovery: spawn failed");
+    use unc_runtime::adapter::provider_server::CodexServer;
+    const MODEL_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+    let mut server = match CodexServer::start().await {
+        Ok(server) => server,
+        Err(error) if error.binary_missing() => {
+            tracing::info!("codex not on PATH; falling back to hardcoded model list");
+            return Err(CodexProbeFailure::NotInstalled);
+        }
+        Err(error) => {
+            tracing::warn!(%error, "codex discovery: provider server failed");
             return Err(CodexProbeFailure::Failed);
         }
     };
-    let pgid = match child.id() {
-        Some(p) => p as i32,
-        None => {
-            tracing::warn!("codex discovery: spawned child has no PID");
-            let _ = child.kill().await;
-            return Err(CodexProbeFailure::Failed);
-        }
-    };
-
-    let _group = ProbeGroup(pgid);
-    let Some(stdout) = child.stdout.take() else {
-        tracing::warn!("codex discovery: child stdout pipe missing");
-        return Err(CodexProbeFailure::Failed);
-    };
-    let Some(stderr) = child.stderr.take() else {
-        tracing::warn!("codex discovery: child stderr pipe missing");
-        return Err(CodexProbeFailure::Failed);
-    };
-
-    // Same banner pattern as the codex adapter's `SpawnMode::Http`
-    // (`adapter/codex.rs`): "readyz: http://127.0.0.1:PORT/readyz". Scan
-    // both stdout and stderr — owo_colors drops ANSI on piped stderr, which
-    // is the stream some codex versions print the banner to.
-    let re = regex::Regex::new(r"readyz: (http://[\d.]+:\d+)/readyz").expect("valid regex");
-    let (url_tx, mut url_rx) = mpsc::unbounded_channel::<String>();
-    let re_out = re.clone();
-    let tx_out = url_tx.clone();
-    let stdout_task = tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Some(cap) = re_out.captures(&line) {
-                if let Some(m) = cap.get(1) {
-                    let _ = tx_out.send(m.as_str().to_string());
-                }
-            }
-        }
-    });
-    let stderr_task = tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Some(cap) = re.captures(&line) {
-                if let Some(m) = cap.get(1) {
-                    let _ = url_tx.send(m.as_str().to_string());
-                }
-            }
-        }
-    });
-
-    let _readers = ProbeReaders(vec![stdout_task.abort_handle(), stderr_task.abort_handle()]);
-    let base_url = tokio::select! {
-        u = url_rx.recv() => u,
-        _ = tokio::time::sleep(Duration::from_secs(15)) => None,
-    };
-    stdout_task.abort();
-    stderr_task.abort();
-    let Some(base_url) = base_url else {
-        tracing::warn!("codex discovery: no listen URL within 15s");
-        return Err(CodexProbeFailure::Failed);
-    };
-
-    let ws_url = base_url.replacen("http://", "ws://", 1);
-    let connect = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio_tungstenite::connect_async(&ws_url),
-    )
-    .await;
-    let (ws_stream, _resp) = match connect {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(e)) => {
-            tracing::warn!(err = %e, url = %ws_url, "codex discovery: WS connect failed");
-            return Err(CodexProbeFailure::Failed);
-        }
-        Err(_) => {
-            tracing::warn!(url = %ws_url, "codex discovery: WS connect timed out");
-            return Err(CodexProbeFailure::Failed);
-        }
-    };
-    let (mut ws_tx, mut ws_rx) = ws_stream.split();
-
-    // 1. initialize — required preface, same shape the codex adapter sends.
-    let init_req = serde_json::json!({
-        "id": "init",
-        "method": "initialize",
-        "params": {
-            "clientInfo": { "name": "unc-runtime", "version": env!("CARGO_PKG_VERSION") },
-            "capabilities": { "experimentalApi": true },
-        },
-    });
-    const DISCOVERY_RPC_TIMEOUT: Duration = Duration::from_secs(10);
-    if let Err(e) = unc_runtime::ws_timeouts::bounded(
-        "codex discovery initialize send",
-        DISCOVERY_RPC_TIMEOUT,
-        ws_tx.send(Message::Text(init_req.to_string().into())),
+    let result = tokio::time::timeout(
+        MODEL_LIST_TIMEOUT,
+        unc_runtime::adapter::codex_models::discover_pages(&mut server, |server, cursor| {
+            Box::pin(async move {
+                server
+                    .rpc("model/list", serde_json::json!({"cursor": cursor}))
+                    .await
+                    .ok()
+            })
+        }),
     )
     .await
-    {
-        tracing::warn!(err = %e, "codex discovery: initialize send failed");
-        return Err(CodexProbeFailure::Failed);
-    }
-    if await_rpc_result(&mut ws_rx, "init", Duration::from_secs(10))
-        .await
-        .is_none()
-    {
-        tracing::warn!("codex discovery: initialize failed/timed out");
-        return Err(CodexProbeFailure::Failed);
-    }
-
-    let socket = tokio::sync::Mutex::new((ws_tx, ws_rx));
-    // Bound every page by the same model/list deadline.
-    let result = tokio::time::timeout(Duration::from_secs(10),
-        unc_runtime::adapter::codex_models::discover_pages(|cursor| {
-            let socket = &socket;
-            async move {
-                let mut socket = socket.lock().await;
-                let (ws_tx, ws_rx) = &mut *socket;
-                let request = serde_json::json!({"id":"models", "method":"model/list", "params":{"cursor":cursor}});
-                ws_tx.send(Message::Text(request.to_string().into())).await.ok()?;
-                await_rpc_result(ws_rx, "models", Duration::from_secs(10)).await
-            }
-        })
-    ).await.ok().flatten();
+    .ok()
+    .flatten();
+    server.close().await;
     result.ok_or(CodexProbeFailure::Failed)
 }
 
