@@ -1,5 +1,3 @@
-import type { UserCredentialFence } from "@/lib/connection-label";
-import { userCredentialFence } from "@/server/git/user-credential-fence";
 import { and, eq } from "drizzle-orm";
 import { decryptAppSecret, encryptAppSecret } from "@/server/app-secrets";
 import { credentialAccountTokenRef } from "@/server/app-secrets/credential-accounts";
@@ -31,27 +29,17 @@ export class ForgeLinkNeedsReauthError extends Error {
 export interface ForgeUserAccessTokenOptions {
   /** Milliseconds. Zero by default. */
   minRemaining?: number;
-  /** A proven rejected credential requires a refresh before it can be selected again. */
-  fresh?: boolean;
-  /** The rejected token version. A newer committed access token satisfies the refresh. */
-  replaces?: UserCredentialFence;
   minter?: ForgeTokenMinter;
   now?: () => number;
 }
 
 /** Refresh tokens can be single-use. Keep the read, HTTP exchange and write under one row lock. */
-export async function getForgeUserToken(
+export async function getForgeUserAccessToken(
   db: AppDbOrTx,
   userId: string,
   providerId: ForgeOAuthProvider,
   options: ForgeUserAccessTokenOptions = {},
-): Promise<{
-  accessToken: string;
-  expiresAt: Date | null;
-  linkId: string;
-  forgeUserId: string;
-  userFence: UserCredentialFence;
-}> {
+): Promise<string> {
   const minRemaining = options.minRemaining ?? 0;
   if (!Number.isSafeInteger(minRemaining) || minRemaining < 0)
     throw new Error("Invalid forge token lifetime requirement");
@@ -72,31 +60,16 @@ export async function getForgeUserToken(
     if (row.oauthClientId !== null && row.oauthClientId !== client.clientId)
       throw new ForgeLinkNeedsReauthError();
     const now = (options.now ?? Date.now)();
-    const fence = userCredentialFence(row);
-    if (options.fresh && !options.replaces?.tokenVersion) throw new ForgeLinkNeedsReauthError();
-    if (options.replaces && options.replaces.linkId !== row.id)
-      throw new ForgeLinkNeedsReauthError();
-    const replaced =
-      options.replaces !== undefined && options.replaces.tokenVersion !== fence.tokenVersion;
     // A link without a recorded issuer proves the configured client by refreshing.
     if (
       row.oauthClientId === client.clientId &&
       row.accessToken !== null &&
-      (row.accessTokenExpiresAt === null ||
-        row.accessTokenExpiresAt.getTime() > now + (replaced ? 0 : minRemaining)) &&
-      (replaced || !options.replaces)
-    ) {
-      return {
-        accessToken: decryptAppSecret(
-          credentialAccountTokenRef("access_token_ciphertext", row),
-          row.accessToken,
-        ),
-        expiresAt: row.accessTokenExpiresAt,
-        linkId: row.id,
-        forgeUserId: row.accountId,
-        userFence: fence,
-      };
-    }
+      (row.accessTokenExpiresAt === null || row.accessTokenExpiresAt.getTime() > now + minRemaining)
+    )
+      return decryptAppSecret(
+        credentialAccountTokenRef("access_token_ciphertext", row),
+        row.accessToken,
+      );
     if (
       row.refreshToken === null ||
       (row.refreshTokenExpiresAt !== null && row.refreshTokenExpiresAt.getTime() <= now)
@@ -139,21 +112,6 @@ export async function getForgeUserToken(
       .where(eq(credentialAccounts.id, row.id))
       .returning();
     if (!updated) throw new ForgeLinkMissingError();
-    return {
-      accessToken: token.accessToken,
-      expiresAt: token.accessTokenExpiresAt ?? row.accessTokenExpiresAt,
-      linkId: row.id,
-      forgeUserId: row.accountId,
-      userFence: userCredentialFence(updated),
-    };
+    return token.accessToken;
   });
-}
-
-export async function getForgeUserAccessToken(
-  db: AppDbOrTx,
-  userId: string,
-  providerId: ForgeOAuthProvider,
-  options: ForgeUserAccessTokenOptions = {},
-): Promise<string> {
-  return (await getForgeUserToken(db, userId, providerId, options)).accessToken;
 }

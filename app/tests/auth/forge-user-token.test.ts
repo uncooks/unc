@@ -1,4 +1,3 @@
-import { userCredentialFence } from "@/server/git/user-credential-fence";
 import { and, eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -370,43 +369,11 @@ function oauthForm(body: RequestInit["body"]): URLSearchParams {
   return body;
 }
 
-it("refreshes through an outer transaction and returns the locked identity and expiry", async () => {
+it("refreshes through an outer transaction", async () => {
   await link("gitlab:instance");
-  const { getForgeUserToken } = await import("@/server/auth/forge-user-token");
   const token = await db.transaction((tx) =>
-    getForgeUserToken(tx, USER, "gitlab:instance", { minter, now: () => NOW }),
+    getForgeUserAccessToken(tx, USER, "gitlab:instance", { minter, now: () => NOW }),
   );
-  expect(token).toMatchObject({ accessToken: "new-access", expiresAt: new Date(NOW + 3600_000) });
+  expect(token).toBe("new-access");
   expect(fetch).toHaveBeenCalledTimes(1);
-});
-
-it("refreshes a rejected credential on fresh re-resolution and retains user identity", async () => {
-  await link("github", { accessTokenExpiresAt: new Date(NOW + 3600_000) });
-  const replaces = userCredentialFence(await row());
-  await db.update(credentialAccounts).set({ scope: "changed-metadata" });
-  const options = { minter, now: () => NOW, fresh: true, replaces };
-  expect(await getForgeUserAccessToken(db, USER, "github", options)).toBe("new-access");
-  expect(await getForgeUserAccessToken(db, USER, "github", options)).toBe("new-access");
-  expect(fetch).toHaveBeenCalledTimes(1);
-});
-
-it("requires reauthentication for a rejected token without a refresh credential", async () => {
-  await link("github", { accessTokenExpiresAt: null, refreshToken: null });
-  await expect(
-    getForgeUserAccessToken(db, USER, "github", {
-      minter,
-      now: () => NOW,
-      fresh: true,
-      replaces: userCredentialFence(await row()),
-    }),
-  ).rejects.toBeInstanceOf(ForgeLinkNeedsReauthError);
-  expect(fetch).not.toHaveBeenCalled();
-});
-
-it("refuses forced refresh without the rejected version", async () => {
-  await link("github");
-  await expect(
-    getForgeUserAccessToken(db, USER, "github", { minter, fresh: true }),
-  ).rejects.toBeInstanceOf(ForgeLinkNeedsReauthError);
-  expect(fetch).not.toHaveBeenCalled();
 });

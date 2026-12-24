@@ -41,7 +41,6 @@ export interface GitCredentialIssueInput {
   actor: GitActor;
   operation?: GitCredentialOperation;
   fresh?: boolean;
-  rejectedUserCredential?: UserCredentialFence;
   requirePush?: boolean;
 }
 export type GitActor = { userId: string } | null;

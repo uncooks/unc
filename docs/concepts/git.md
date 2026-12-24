@@ -14,6 +14,8 @@ A project can have one repository, or [none](/concepts/projects#with-or-without-
 - **[GitLab bot](/integrations/gitlab-bot).** For a GitLab repository the bot covers. No token needed.
 - **Personal access token.** Used when no App or bot covers the repository. The form lists the permissions it needs. Also grant GitHub's **Email addresses (Read)** or GitLab's `read_user`, so unc can show which account the token pushes as.
 
+A push made with a token always uses this connection. unc never pushes with a member's linked GitHub or GitLab account. A push with your own SSH key uses that key.
+
 **Repository & Git** in project settings shows which one the project uses under **Connection**. There you also set the **Repository URL** and the **Default branch** that new tasks branch from.
 
 To receive pushes, pipelines, and review comments, the repository needs a webhook. A GitHub App delivers events on its own. Otherwise, click **Register** under **Webhook**.

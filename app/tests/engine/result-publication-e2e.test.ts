@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
-import { encryptAppSecret } from "@/server/app-secrets";
-import { credentialAccountTokenRef } from "@/server/app-secrets/credential-accounts";
+import { GithubAppTokenRefusedError } from "@/server/git/errors";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import { requireRemoteSelection } from "@/server/git/remote-connection";
 import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";
@@ -437,9 +436,9 @@ describe("exact Result publication outbox", () => {
   ) {
     return vi
       .spyOn(remoteCredentials, "prepareRemoteCredential")
-      .mockImplementation(async (db, ref, op, actor) => {
+      .mockImplementation(async (db, ref, op) => {
         if (op !== "push" || ref.remoteId !== seeded.remote.remoteId)
-          return prepareCredential(db, ref, op, actor);
+          return prepareCredential(db, ref, op);
         const prepared = await prepareCredential(db, ref, op);
         return { ...prepared, credential: await issue(prepared.credential) };
       });
@@ -3902,45 +3901,6 @@ describe("exact Result publication outbox", () => {
     }
   });
 
-  it("publishes past an exhausted push cause on a project credential the linked creator never pushes with", async () => {
-    const { db, pglite, seeded, headSha } = await fixture(2346);
-    try {
-      await attachRuntime(db, seeded);
-      await submit(db, seeded, "phantom-push-cause");
-      const original = (await prepareCredential(db, seeded.remote, "push")).credential;
-      const linkedWriter = await fixtureLinkedCredential(db, seeded);
-      mockPushIssuance(seeded, () => Promise.resolve(linkedWriter));
-      const key = must(resolvedCredentialIdentity(original), "project credential key").key;
-      expect(key).not.toMatch(/^user:/);
-      const phantomId = await reservePushCause(
-        db,
-        seeded,
-        key,
-        new Date(Date.now() - 25 * 3600000),
-        0,
-      );
-      const [phantom] = await db
-        .select()
-        .from(externalFailureCauses)
-        .where(eq(externalFailureCauses.id, phantomId));
-      const push = cachedPush(headSha);
-      const provider = providerForHead(headSha);
-      await runPublication(db, seeded.taskId);
-      expect(await effect(db, seeded.taskId)).toMatchObject({ state: "succeeded" });
-      expect(push.executions()).toBe(1);
-      expect(provider.createPullRequest).toHaveBeenCalledOnce();
-      expect(
-        await db
-          .select()
-          .from(externalFailureCauses)
-          .where(eq(externalFailureCauses.id, phantomId)),
-      ).toEqual([phantom]);
-      expect(await db.select().from(externalFailureBlockedWork)).toEqual([]);
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
-
   it("keeps an expired push-marked publication retryable and claimable on an empty ledger", async () => {
     const { db, pglite, seeded, headSha } = await fixture(2347);
     try {
@@ -4053,7 +4013,7 @@ describe("exact Result publication outbox", () => {
     }
 
     it.each(["linked before the push", "linked after the push"] as const)(
-      "fences push attribution to the selected writer (%s)",
+      "attributes a push to the project credential (%s)",
       async (when) => {
         const { db, pglite, seeded, headSha } = await fixture(2349);
         try {
@@ -4064,18 +4024,9 @@ describe("exact Result publication outbox", () => {
           const sent = pushRuntime();
           providerForHead(headSha);
           await runPublication(db, seeded.taskId);
-          if (when === "linked before the push") {
-            expect(sent).not.toContain("GitPush");
-            expect(await pushCauses(db)).toEqual([]);
-            expect(await pushRow(db, seeded.taskId)).toMatchObject({
-              state: "failed",
-              credentialIdentity: null,
-              sendAttempts: 0,
-            });
-            return;
-          }
+          expect(sent).toEqual(["GitPush"]);
+          if (when === "linked after the push") await linkCreator(db, seeded.userId);
           expect((await pushRow(db, seeded.taskId)).credentialIdentity).toEqual(automation);
-          await linkCreator(db, seeded.userId);
           await failPush((await pushRow(db, seeded.taskId)).id);
           await runPublication(db, seeded.taskId);
           expect(await pushCauses(db)).toEqual([
@@ -7089,108 +7040,93 @@ describe("exact Result publication outbox", () => {
     },
   );
 
-  it("requires explicit Retry and a fresh push after a linked writer is rejected", async () => {
-    const { db, pglite, seeded, headSha } = await fixture(2377);
-    try {
-      await attachRuntime(db, seeded);
-      const result = await submit(db, seeded, "expired-publication-token");
-      const first = await fixtureLinkedCredential(db, seeded);
-      let current = first;
-      mockPushIssuance(seeded, () => Promise.resolve(current));
-      const provider = providerForHead(headSha);
-      mockRuntime(async (...args) => {
-        if (args[1].type !== "GitPush") throw new Error(`Unexpected ${args[1].type}`);
-        const id = must(args[4], "push id");
-        await runSendBoundary(args);
-        await reportPushOutcome(db, id, {
-          state: "failed",
-          error: "forge rejected token",
-          errorClass: "auth_rejected",
+  it.each(["linked writer rejected", "refused before it was sent"] as const)(
+    "publishes a linked creator's failed Result with the project credential on Retry (%s)",
+    async (failure) => {
+      const { db, pglite, seeded, headSha } = await fixture(2377);
+      try {
+        await attachRuntime(db, seeded);
+        const result = await submit(db, seeded, "failed-linked-publication");
+        const linked = await fixtureLinkedCredential(db, seeded);
+        const sentLinked = failure === "linked writer rejected";
+        const issuance = mockPushIssuance(seeded, () =>
+          sentLinked ? Promise.resolve(linked) : Promise.reject(new GithubAppTokenRefusedError()),
+        );
+        const provider = providerForHead(headSha);
+        mockRuntime(async (...args) => {
+          if (args[1].type !== "GitPush") throw new Error(`Unexpected ${args[1].type}`);
+          const id = must(args[4], "push id");
+          await runSendBoundary(args);
+          await reportPushOutcome(db, id, {
+            state: "failed",
+            error: "forge rejected token",
+            errorClass: "auth_rejected",
+          });
+          return {
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId: id,
+            accepted: true,
+            result: { pushId: id, started: true },
+          };
         });
-        return {
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck",
-          commandId: id,
-          accepted: true,
-          result: { pushId: id, started: true },
-        };
-      });
-      await runPublication(db, seeded.taskId);
-      const [old] = await db.select().from(gitPushRequests);
-      expect(old).toMatchObject({
-        origin: "publication",
-        state: "failed",
-        errorClass: "credential_rejected",
-        credentialPrincipal: "user:link",
-        command: { gitToken: first.envelope },
-        credentialReissueOf: null,
-      });
-      const rotatedToken = "rotated-linked-writer";
-      const { envelope } = await sealTestSecret(
-        db,
-        seeded.accountId,
-        rotatedToken,
-        first.envelope.bind,
-      );
-      const [rotated] = await db
-        .update(credentialAccounts)
-        .set({
-          accessToken: encryptAppSecret(
-            credentialAccountTokenRef("access_token_ciphertext", {
-              userId: seeded.userId,
-              providerId: "github",
-              accountId: "42",
-            }),
-            rotatedToken,
-          ),
-        })
-        .where(eq(credentialAccounts.id, "link"))
-        .returning();
-      current = {
-        ...first,
-        envelope,
-        userFence: userCredentialFence(must(rotated, "reauthorized link")),
-      };
-      reportPush(headSha);
-      await runPublication(db, seeded.taskId);
-      expect(await db.select().from(gitPushRequests)).toEqual([old]);
-      expect(provider.createPullRequest).not.toHaveBeenCalled();
-      const retry = {
-        taskId: seeded.taskId,
-        projectId: seeded.projectId,
-        resultId: result.resultId,
-        attemptId: result.attemptId,
-        actorUserId: seeded.userId,
-      };
-      expect(await retryResultPublication(db, retry)).toMatchObject({
-        status: "queued",
-        replayed: false,
-      });
-      expect(await retryResultPublication(db, retry)).toMatchObject({
-        status: "queued",
-        replayed: true,
-      });
-      await runPublication(db, seeded.taskId);
-      const rows = await db.select().from(gitPushRequests);
-      expect(rows).toHaveLength(2);
-      expect(rows.find(({ id }) => id !== old?.id)).toMatchObject({
-        state: "succeeded",
-        credentialPrincipal: "user:link",
-        credentialReissueOf: null,
-        command: { gitToken: envelope },
-        headSha,
-      });
-      expect(provider.createPullRequest).toHaveBeenCalledOnce();
-      expect(
-        await loadResultPublicationView(db, {
+        await runPublication(db, seeded.taskId);
+        const [old] = await db.select().from(gitPushRequests);
+        expect(old).toMatchObject({
+          origin: "publication",
+          state: "failed",
+          errorClass: "credential_rejected",
+          sendAttempts: sentLinked ? 1 : 0,
+          ...(sentLinked
+            ? { credentialPrincipal: "user:link", command: { gitToken: linked.envelope } }
+            : { credentialIdentity: null, command: null }),
+        });
+        issuance.mockRestore();
+        const project = (await prepareCredential(db, seeded.remote, "push")).credential;
+        const push = cachedPush(headSha);
+        await runPublication(db, seeded.taskId);
+        expect(await db.select().from(gitPushRequests)).toEqual([old]);
+        expect(provider.createPullRequest).not.toHaveBeenCalled();
+        const retry = {
           taskId: seeded.taskId,
+          projectId: seeded.projectId,
+          resultId: result.resultId,
           attemptId: result.attemptId,
-        }),
-      ).toMatchObject({ state: "designated", designation: { submittedHeadSha: headSha } });
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
+          actorUserId: seeded.userId,
+        };
+        expect(await retryResultPublication(db, retry)).toMatchObject({
+          status: "queued",
+          replayed: false,
+        });
+        expect(await retryResultPublication(db, retry)).toMatchObject({
+          status: "queued",
+          replayed: true,
+        });
+        await runPublication(db, seeded.taskId);
+        const rows = await db.select().from(gitPushRequests);
+        expect(rows).toHaveLength(2);
+        expect(rows.find(({ id }) => id !== old?.id)).toMatchObject({
+          state: "succeeded",
+          sendAttempts: 1,
+          credentialPrincipal: "pat",
+          credentialUserFence: null,
+          credentialReissueOf: null,
+          command: { gitToken: project.envelope },
+          headSha,
+        });
+        expect(push.executions()).toBe(1);
+        expect(provider.createPullRequest).toHaveBeenCalledOnce();
+        expect(
+          await loadResultPublicationView(db, {
+            taskId: seeded.taskId,
+            attemptId: result.attemptId,
+          }),
+        ).toMatchObject({ state: "designated", designation: { submittedHeadSha: headSha } });
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 
   it.each([
     { refusal: "permission_denied", repair: "browser retry" },

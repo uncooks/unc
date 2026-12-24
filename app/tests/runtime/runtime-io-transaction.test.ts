@@ -353,6 +353,8 @@ it("replays a linked-user push credential after commit through production send a
     });
     if (!started.started) throw new Error(started.reason);
     const { pushId } = started;
+    const { freezeLinkedPush } = await import("../helpers/secrets");
+    await freezeLinkedPush(db, pushId, "guard-link");
     const owner = await driveGitPush(db, pushId, { credential: { kind: "token" } });
     expect(owner, owner?.failureCause ?? owner?.error ?? "missing push request").toMatchObject({
       state: "awaiting_result",
@@ -375,7 +377,7 @@ it("replays a linked-user push credential after commit through production send a
     expect(renewals).toHaveLength(2);
     expect(renewals[0]).toEqual(renewals[1]);
     expect(renewals[0]?.gitToken).toEqual(envelope);
-    expect(JSON.stringify(renewals)).not.toContain("guard-user-token");
+    expect(JSON.stringify(renewals)).not.toContain("synthetic-linked-token");
     expect(
       (await db.select().from(gitPushRequests).where(eq(gitPushRequests.id, pushId)))[0]
         ?.credentialPrincipal,
