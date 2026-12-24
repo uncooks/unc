@@ -4507,7 +4507,6 @@ mod tests {
             serde_json::json!({
                 "type": "StopAgent",
                 "agentId": "stopping-b",
-                "keepWorktree": true,
                 "expectedExecutionGeneration": 3,
                 "expectedSpawnIncarnationId": incarnation,
             }),
@@ -4582,7 +4581,6 @@ mod tests {
                 "command": {
                     "type": "StopAgent",
                     "agentId": Self::AGENT,
-                    "keepWorktree": true,
                     "expectedExecutionGeneration": 3,
                     "expectedSpawnIncarnationId": incarnation,
                 },

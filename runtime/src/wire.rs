@@ -6117,25 +6117,6 @@ mod tests {
             .map_err(serde::de::Error::custom)?;
         Ok(command)
     }
-    #[test]
-    fn stop_agent_ignores_legacy_keep_worktree_values() {
-        for keep in [None, Some(true), Some(false)] {
-            let mut command = serde_json::json!({
-                "type": "StopAgent",
-                "agentId": "17",
-                "expectedExecutionGeneration": 7,
-                "expectedSpawnIncarnationId": "00000000-0000-0000-0000-000000000011",
-            });
-            if let Some(keep) = keep {
-                command["keepWorktree"] = keep.into();
-            }
-            assert!(matches!(
-                decode_command(command).unwrap(),
-                WireCommand::StopAgent { agent_id, .. } if agent_id == "17"
-            ));
-        }
-    }
-
     fn decode_message(raw: &str) -> Result<ControlPlaneMessage, serde_json::Error> {
         let mut value: serde_json::Value = serde_json::from_str(raw)?;
         test_kbs::seal_command(&mut value);
