@@ -1,3 +1,12 @@
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import {
+  removalPending,
+  requestAgentDataRemoval,
+  REMOVAL_FORK_HOLD_MS,
+} from "@/server/engine/agent-data-removal";
+import { removalHeld } from "@/server/engine/agent-data-removal-dispatch";
+import { claimTaskCloseTransition } from "@/server/engine/close-transition";
+import { resolveTaskState } from "@/server/task-state/resolve";
 import { fixtureCodePin } from "../helpers/fixtures";
 import { jsonValueSchema } from "@/lib/json-value";
 import { and, eq, sql } from "drizzle-orm";
@@ -166,6 +175,112 @@ describePostgres("paused accepted fork ownership", () => {
     if (!item) throw new Error("missing leased fork admission");
     return { job, item };
   }
+  function requestSourceRemoval(db: AppDb, f: Fixture) {
+    return db.transaction(async (tx) => {
+      await tx
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(eq(tasks.id, f.taskId))
+        .for(TASK_ROW_LOCK);
+      await tx
+        .select({ id: agents.id })
+        .from(agents)
+        .where(eq(agents.id, f.sourceId))
+        .for("update");
+      await requestAgentDataRemoval(tx, [
+        { agentId: f.sourceId, runtimeId: f.runtimeId, scope: "checkout" },
+      ]);
+    });
+  }
+
+  it("refuses a new fork when removal commits first", async () => {
+    const f = await fixture(0);
+    const gate = gateBeforeCommit(pauser);
+    const marking = requestSourceRemoval(gate.db, f);
+    const markSettled = Promise.allSettled([marking]);
+    let fork: ReturnType<typeof mcpForkAgent> | undefined;
+    let forkSettled:
+      | Promise<PromiseSettledResult<Awaited<ReturnType<typeof mcpForkAgent>>>[]>
+      | undefined;
+    try {
+      await gate.entered;
+      fork = mcpForkAgent(
+        worker.db,
+        buildMcpSession(f, "coordinator", { requirePlanApproval: false }),
+        {
+          source_agent_id: f.worker?.wireName ?? "missing",
+          n: 1,
+          assignments: ["copy session"],
+        },
+      );
+      forkSettled = Promise.allSettled([fork]);
+      await env.waitUntilBlocked(worker, { operation: fork });
+    } finally {
+      gate.release();
+      await Promise.all([markSettled, forkSettled]);
+    }
+    await expect(fork).rejects.toThrow("checkout is being removed");
+    expect(
+      await seed.db.select().from(forkSpawnAttempts).where(eq(forkSpawnAttempts.taskId, f.taskId)),
+    ).toEqual([]);
+  });
+
+  it.each([false, true])(
+    "settles a fork queued before removal (source needs a start: %s)",
+    async (rested) => {
+      const f = await fixture(1, rested);
+      await requestSourceRemoval(pauser.db, f);
+      const row = await removalPending(seed.db, f.runtimeId, f.sourceId);
+      if (!row) throw new Error("source removal missing");
+      expect(await removalHeld(seed.db, row)).toBe(true);
+      const { job, item } = await ready(f);
+      const outcome = await job.run(item);
+      const [attempt] = await seed.db
+        .select()
+        .from(forkSpawnAttempts)
+        .where(eq(forkSpawnAttempts.attemptId, item.attemptId));
+      expect(outcome).toMatchObject({ next: null });
+      expect(attempt).toMatchObject(
+        rested
+          ? {
+              state: "failed",
+              captureError: "cannot fork while the source agent's checkout is being removed",
+            }
+          : { state: "captured" },
+      );
+      expect(sent.filter((command) => command.type === "SpawnAgent")).toHaveLength(rested ? 0 : 1);
+      expect(await removalHeld(seed.db, row)).toBe(false);
+    },
+  );
+
+  it.each(["waiting_slot", "dispatching"] as const)(
+    "holds only a possibly sent fork when closing: %s",
+    async (forkState) => {
+      const f = await fixture(1);
+      const current = await resolveTaskState(seed.db, f.taskId);
+      if (!current) throw new Error("fork task missing");
+      await seed.db
+        .update(forkSpawnAttempts)
+        .set({ state: forkState })
+        .where(eq(forkSpawnAttempts.taskId, f.taskId));
+      await claimTaskCloseTransition(seed.db, f.taskId, {
+        status: "completed",
+        cause: "user",
+        commandId: ulid(),
+        ingress: "browser",
+        expectedRevision: current.revision,
+        eagerDevNotification: false,
+      });
+      await requestSourceRemoval(pauser.db, f);
+      const row = await removalPending(seed.db, f.runtimeId, f.sourceId);
+      if (!row) throw new Error("source removal missing");
+      expect(await removalHeld(seed.db, row)).toBe(forkState === "dispatching");
+      expect(
+        await removalHeld(seed.db, row, new Date(row.createdAt.getTime() + REMOVAL_FORK_HOLD_MS)),
+      ).toBe(false);
+    },
+  );
+
   async function usage(f: Fixture) {
     return (
       await seed.db.execute<{ used: number }>(

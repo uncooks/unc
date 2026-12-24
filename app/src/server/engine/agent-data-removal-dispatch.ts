@@ -1,3 +1,4 @@
+import { REMOVAL_FORK_HOLD_MS } from "./agent-data-removal";
 import { and, asc, desc, eq, isNull, lte, min, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDb } from "@/server/db/client";
@@ -9,6 +10,7 @@ import {
   gitPushRequests,
   projects,
   taskEffects,
+  taskStates,
   tasks,
 } from "@/server/db/schema";
 import { dbNow } from "@/server/db/sql-clock";
@@ -40,7 +42,6 @@ const REMOVAL_SEND_WIDTH = 2;
 const REMOVAL_HELD_RETRY_MS = 10_000;
 const REMOVAL_RETRY_SOON_MS = 60_000;
 const REMOVAL_FAILURE_RETRY_MS = 60 * 60_000;
-const REMOVAL_FORK_HOLD_MS = 15 * 60_000;
 const REMOVAL_ERROR_LIMIT = 1024;
 const REMOVAL_FAILURE = "Runtime could not remove agent data";
 const clockSql = (now?: Date) => (now ? sql`${now}::timestamptz` : dbNow());
@@ -57,7 +58,10 @@ export async function removalHeld(db: AppDb, row: RemovalRow, now?: Date): Promi
           WHERE ${forkSpawnAttempts.taskId} = ${agents.taskId}
             AND ${forkSpawnAttempts.sourceAgentId} = ${agents.id}
             AND ${forkSpawnAttempts.runtimeId} = ${row.runtimeId}
-            AND ${forkSpawnAttempts.state} IN ('waiting_slot', 'dispatching', 'reissue_pending')
+            AND (${forkSpawnAttempts.state} = 'dispatching'
+              OR (${forkSpawnAttempts.state} IN ('waiting_slot', 'reissue_pending')
+                AND EXISTS (SELECT 1 FROM ${taskStates} WHERE ${taskStates.taskId} = ${agents.taskId}
+                  AND ${taskStates.phase} <> 'closed')))
             AND ${forkSpawnAttempts.createdAt} + make_interval(secs => ${REMOVAL_FORK_HOLD_MS / 1000}) > ${clock})
       ) OR EXISTS (
         SELECT 1 FROM ${gitPushRequests}
@@ -71,6 +75,7 @@ export async function removalHeld(db: AppDb, row: RemovalRow, now?: Date): Promi
           AND ${gitPushRequests.runtimeId} = ${row.runtimeId}
           AND ${gitPushRequests.state} IN ('dispatching', 'awaiting_result', 'running')
           AND ${gitPushRequests.sendAttempts} > 0
+          AND ${gitPushRequests.dispatchInstanceId} IS NOT NULL
           AND ${gitPushRequests.deadlineAt} > ${clock}
           AND checkout.owner->>'worktreePath' = ${agents.worktreePath}
           AND checkout.owner->>'expectedExecutionGeneration' = ${agents.executionGeneration}::text

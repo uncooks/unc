@@ -424,6 +424,11 @@ describe("agent data removal demand", () => {
         .update(gitPushRequests)
         .set({ sendAttempts: 1 })
         .where(eq(gitPushRequests.id, pushId));
+      expect(await removalHeld(db, row, at(1))).toBe(false);
+      await db
+        .update(gitPushRequests)
+        .set({ dispatchInstanceId: randomUUID() })
+        .where(eq(gitPushRequests.id, pushId));
       expect(await removalHeld(db, row, at(29_999))).toBe(true);
       expect(await removalHeld(db, row, at(30_000))).toBe(false);
       await db

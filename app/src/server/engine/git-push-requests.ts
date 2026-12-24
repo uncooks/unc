@@ -1,3 +1,4 @@
+import { removalPending } from "./agent-data-removal";
 import { AUTO_PUSH_RETRY_LIMIT, retryPushId } from "./persisted-push";
 import { agentLifecycleEventPayloadSchema } from "@/lib/lifecycle-events";
 import { DORMANCY_PARK_STOP_REASON, IDLE_TTL_STOP_REASON } from "./idle-agent-rest";
@@ -699,6 +700,7 @@ async function checkoutOwnerMatches(
     nonWaiting?: true;
     admission?: SshAdmission;
     reportSignedPolicy?: true;
+    requireAvailableCheckout?: true;
   } = {},
 ): Promise<boolean> {
   const frozen = options.tokenCheckout ?? (await frozenSshExecution(db, row));
@@ -721,6 +723,8 @@ async function checkoutOwnerMatches(
     (task.codeTarget !== null && task.codeTargetEpoch !== row.codeTargetEpoch)
   )
     return false;
+  if (options.requireAvailableCheckout && (await removalPending(db, row.runtimeId, coordinator.id)))
+    throw new GitPushFenceError("Agent data removal is pending for this checkout");
   const current = options.resultPublication
     ? await publicationCheckout(db, task, coordinator)
     : sshExecutionFor(task, coordinator);
@@ -847,6 +851,8 @@ export const GIT_PUSH_OBSOLETE_REASON = "push obsolete: repository or coordinato
 export const GIT_PUSH_IGNORED_REASON =
   "push result ignored: repository or coordinator changed during the push";
 export const GIT_PUSH_DEADLINE_REASON = publicFailureReason("runtime_no_report");
+export const PUSH_CHECKOUT_REMOVAL_PENDING = "coordinator-checkout-removal-pending";
+
 const RUNTIME_REDACTION_FULL_REASON = "runtime redaction registry is full";
 
 /** Reasons that are a precondition not yet met, not a failure worth a chat row. */
@@ -863,6 +869,7 @@ export const BENIGN_PUSH_REASONS: ReadonlySet<string> = new Set([
   "coordinator-no-branch",
   "coordinator-no-worktree",
   "coordinator-worktree-pending",
+  PUSH_CHECKOUT_REMOVAL_PENDING,
 ]);
 
 /** A push whose owner (repository or coordinator) moved before the socket send. */
@@ -1031,7 +1038,13 @@ function unresolvedPinnedWait(
 export async function insertGitPushRequest(
   tx: Tx,
   input: GitPushRequestInsert,
-): Promise<"inserted" | "exists" | "push-in-progress" | CodeTargetPushRefusal> {
+): Promise<
+  | "inserted"
+  | "exists"
+  | "push-in-progress"
+  | CodeTargetPushRefusal
+  | typeof PUSH_CHECKOUT_REMOVAL_PENDING
+> {
   const [task] = await tx
     .select()
     .from(tasks)
@@ -1047,6 +1060,8 @@ export async function insertGitPushRequest(
     .where(and(eq(agents.id, input.coordinator.id), eq(agents.wireName, "coordinator")))
     .for("share")
     .limit(1);
+  if (sshAgent?.taskId === task.id && (await removalPending(tx, input.runtimeId, sshAgent.id)))
+    return PUSH_CHECKOUT_REMOVAL_PENDING;
   const ssh = !sshAgent
     ? null
     : input.origin === "publication"
@@ -1157,6 +1172,7 @@ export async function gitPushOwnerMatches(
     sshCheckoutOnly?: true;
     sentExecution?: SshPushExecution;
     nonWaiting?: true;
+    requireAvailableCheckout?: true;
     transport?: string;
   },
 ): Promise<boolean> {
@@ -4839,6 +4855,7 @@ async function lockGitPushStartOwner(
     !(await gitPushOwnerMatches(tx, locked, true, {
       sentExecution: sshExecution ?? undefined,
       nonWaiting,
+      requireAvailableCheckout: true,
     }))
   )
     throw new GitPushFenceError(GIT_PUSH_OBSOLETE_REASON);

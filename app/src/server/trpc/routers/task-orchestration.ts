@@ -1,3 +1,4 @@
+import { isAgentDataRemovalPendingError, removalPending } from "@/server/engine/agent-data-removal";
 import { remoteWebUrl } from "../task-repository-read";
 import { effectiveGitRepoUrl, pullRequestBelongsToRepository } from "@/server/git/repo-url";
 import { createRemoteProvider } from "@/server/git/remote-credentials";
@@ -327,6 +328,7 @@ import { registerSessionExport, rejectSessionExport } from "@/server/runtime/ses
 import {
   registerExport,
   waitForExport,
+  discardUnsentExport,
   failExport,
   getDownloadableExport,
 } from "@/server/engine/session-export-store";
@@ -5403,13 +5405,35 @@ export const taskOrchestrationRouter = router({
         exportedAt: new Date().toISOString(),
       };
 
+      const removalResponse = (row: Awaited<ReturnType<typeof removalPending>>) => {
+        if (row?.scope === "agent")
+          return buildEventsOnlyExport(ctx.db, meta, manifestBase, [
+            "This agent's conversation is being removed — this export contains the event feed only.",
+          ]);
+        if (row?.lastError)
+          return buildEventsOnlyExport(ctx.db, meta, manifestBase, [
+            `The runtime could not remove this agent's checkout: ${row.lastError}. This export contains the event feed only.`,
+          ]);
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message:
+            "Download the session again after this agent's files are removed. This usually takes a few seconds.",
+        });
+      };
+      const runtimeId =
+        agent.runtimeId && isRuntimeConnected(agent.runtimeId) ? agent.runtimeId : null;
+      if (runtimeId) {
+        const removal = await removalPending(ctx.db, runtimeId, agent.id);
+        if (removal) return removalResponse(removal);
+      }
+
       const checkout = sessionExportCheckout(agent);
       if (!checkout)
         return buildEventsOnlyExport(ctx.db, meta, manifestBase, [
           "The agent's original checkout cannot be verified — this export contains the event feed only.",
         ]);
 
-      if (agent.runtimeId && isRuntimeConnected(agent.runtimeId)) {
+      if (runtimeId) {
         const { eventsUrl, uploadUrl } = await runtimeSessionExportUrls(exportId);
         await registerExport(ctx.db, meta);
         const completion = registerSessionExport(meta);
@@ -5417,7 +5441,6 @@ export const taskOrchestrationRouter = router({
         // handled below, so keep an early failure from surfacing as an
         // unhandled rejection.
         completion.catch(() => undefined);
-        const runtimeId = agent.runtimeId;
         try {
           const authority = authorityForRuntime(runtimeId);
           if (!authority) throw new SessionSupersededError();
@@ -5465,6 +5488,11 @@ export const taskOrchestrationRouter = router({
           rejectSessionExport(exportId, "durable export completed");
           return { url: `/api/session-export/${exportId}/download`, filename };
         } catch (err) {
+          if (isAgentDataRemovalPendingError(err)) {
+            rejectSessionExport(exportId, "Agent data removal prevented the export");
+            await discardUnsentExport(ctx.db, exportId);
+            return removalResponse(await removalPending(ctx.db, runtimeId, agent.id));
+          }
           await failExport(ctx.db, exportId);
           rejectSessionExport(exportId, "superseded by events-only fallback");
           if (await getDownloadableExport(ctx.db, exportId))
