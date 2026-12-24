@@ -1,5 +1,4 @@
 import { agentDataRemovals } from "@/server/db/schema";
-import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { updateTaskPolicy } from "../helpers/fixtures";
 /**
  * Coverage for `resetConversation`, a task-orchestration.ts agent-lifecycle
@@ -74,8 +73,7 @@ import {
   EXECUTION_REPO_INVALIDATED,
 } from "@/server/engine/agent-execution-repo";
 import { executeStopAgent } from "@/server/engine/lifecycle";
-import { sendRuntimeCommand } from "@/server/runtime/commands";
-import { getConnectedRuntimeIds, isRuntimeConnected } from "@/server/runtime/connection";
+import { isRuntimeConnected } from "@/server/runtime/connection";
 
 beforeEach(() => {
   process.env.VITEST = "true";

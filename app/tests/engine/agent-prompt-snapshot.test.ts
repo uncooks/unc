@@ -1,5 +1,3 @@
-import * as runtimeCommands from "@/server/runtime/commands";
-import { checkedSpyOn, acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
 import { createTestRuntime, connectTestRuntime } from "../helpers/runtime-fixtures";
 import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
 import { attachFixtureRepository } from "../helpers/fixtures";
@@ -32,7 +30,8 @@ import {
   loadAgentAudience,
 } from "@/server/engine/agent-rule-prompts";
 import { buildCoordinatorInitialPrompt } from "@/server/engine/lifecycle";
-import { cleanupTaskWorktreeEffect } from "@/server/engine/worktree-cleanup";
+import { removalPending, requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
+import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
 import { createTestDatabase, destroyTestDatabase, observeTestDatabase } from "../helpers/db";
 import { hostExecutionTarget, scaffoldTask, scopedExecutionTarget } from "../helpers/fixtures";
 import type { TestDb } from "../helpers/db";
@@ -499,9 +498,6 @@ describe("agent prompt snapshots", () => {
     const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
     await connectTestRuntime(db, runtimeId);
     const incarnation = crypto.randomUUID();
-    const send = checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(
-      acceptRuntimeCommand,
-    );
     await db
       .update(agents)
       .set({
@@ -518,20 +514,12 @@ describe("agent prompt snapshots", () => {
       })
       .where(eq(agents.id, s.coordinator.id));
 
-    try {
-      await cleanupTaskWorktreeEffect(db, {
-        taskId: s.taskId,
-        agentId: s.coordinator.id,
-        effectId: ulid(),
-        worktreePath: "/w1",
-        runtimeId,
-        spawnIncarnationId: incarnation,
-        executionGeneration: 0,
-        purgeSessions: true,
-      });
-    } finally {
-      send.mockRestore();
-    }
+    await db.transaction((tx) =>
+      requestAgentDataRemoval(tx, [{ agentId: s.coordinator.id, runtimeId, scope: "agent" }]),
+    );
+    const removal = await removalPending(db, runtimeId, s.coordinator.id);
+    if (!removal) throw new Error("Missing agent data removal");
+    await settleAgentDataRemoval(db, removal, { done: true });
     const row = (await db.select().from(agents).where(eq(agents.id, s.coordinator.id)).limit(1))[0];
     expect(row?.sessionId).toBeNull();
     expect(row?.sessionProvisional).toBe(false);

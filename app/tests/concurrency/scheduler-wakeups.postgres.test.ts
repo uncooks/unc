@@ -9,13 +9,11 @@ import {
   type SchedulerWorkerOptions,
 } from "@/server/scheduler/worker";
 import { armMemoryConflictMaterialize } from "@/server/engine/memory/conflict-materialization";
-import { armLifecycleEffects, preallocateEffectIntents } from "@/server/task-state/effects/arm";
 import { EFFECT_HANDLERS } from "@/server/task-state/effects/routing";
 import { runRuntimeServicePass } from "@/server/scheduler/runtime-service-pass";
 import {
   agents,
   pendingAgentInputs,
-  taskStates,
   runtimes,
   schedulerServiceWakeups,
   schedulerWakeups,
@@ -41,7 +39,7 @@ import {
 import { DORMANCY_IDLE_TTL_MS } from "@/server/task-state/dormancy-policy";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import * as preExecution from "@/server/task-state/effects/pre-execution";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { ulid } from "ulid";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";

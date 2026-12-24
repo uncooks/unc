@@ -355,7 +355,7 @@ describe("runtime WebSocket protocol", () => {
       );
       await sendRuntimeCommand(
         runtimeId,
-        stopAgentCommand("1", "terminal cleanup", false, 0, "00000000-0000-4000-8000-000000000007"),
+        stopAgentCommand("1", "terminal stop", 0, "00000000-0000-4000-8000-000000000007"),
         5000,
       );
       expect(received[0]).toMatchObject({ expectedExecutionGeneration: 0 });
@@ -892,7 +892,6 @@ describe("runtime WebSocket protocol", () => {
         expect.objectContaining({
           type: "StopAgent",
           agentId: String(workerAgentId),
-          keepWorktree: true,
           expectedExecutionGeneration: 1,
           expectedSpawnIncarnationId: staleIncarnation,
         }),
@@ -2586,7 +2585,6 @@ describe("ActiveAgents isolation refuses un-attributable failures", () => {
           command?: {
             type?: string;
             agentId?: string;
-            keepWorktree?: boolean;
             expectedExecutionGeneration?: number;
             expectedSpawnIncarnationId?: string;
           };
@@ -2648,7 +2646,6 @@ describe("ActiveAgents isolation refuses un-attributable failures", () => {
             expect(stops[0]).toMatchObject({
               type: "StopAgent",
               agentId: String(id),
-              keepWorktree: true,
               expectedExecutionGeneration: 0,
               expectedSpawnIncarnationId: TEST_SPAWN_INCARNATION_ID,
             });

@@ -4,7 +4,7 @@ import { integrationInboxDeliveries, taskInputMailbox } from "@/server/db/schema
 import { flushBackgroundWork } from "@/server/engine/background";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { createHmac } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
@@ -18,7 +18,6 @@ import {
   pendingAgentInputs,
   projects,
   runtimes,
-  taskEffects,
   taskStates,
   tasks,
 } from "@/server/db/schema";
@@ -32,7 +31,6 @@ import {
   appendAndProjectTaskLifecycle,
 } from "@/server/lifecycle/projector";
 import { resolveTaskState } from "@/server/task-state/resolve";
-import { armLifecycleEffects, preallocateEffectIntents } from "@/server/task-state/effects/arm";
 import { scaffoldTask, seedFixtureRemoteHook, type ScaffoldResult } from "../helpers/fixtures";
 import { defaultProjectRemote } from "@/server/git/project-remotes";
 import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";

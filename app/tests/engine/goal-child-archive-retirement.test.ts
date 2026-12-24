@@ -180,7 +180,7 @@ describe("archive-retirement removal requests", () => {
           attemptedAt: null,
         })),
       );
-      expect((await f.childEffects()).filter((e) => e.effectKind === "db_repair")).toEqual([]);
+      expect((await f.childEffects()).filter((e) => e.effectKind === "runtime_stop")).toEqual([]);
       expect(sendRuntimeCommand).not.toHaveBeenCalled();
     },
   );

@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
-import { ulid } from "ulid";
 import { OutboxError } from "@/server/integrations/outbound/errors";
 import {
   agentDataRemovals,
@@ -9,13 +8,10 @@ import {
   runtimes,
   taskEffects,
   tasks,
-  taskStates,
   type AgentExecutionRepo,
 } from "@/server/db/schema";
 import { invalidateAgentExecutionTargets } from "@/server/engine/agent-execution-repo";
-import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
-import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
-import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/commands";
+import { sendRuntimeCommand } from "@/server/runtime/commands";
 import {
   isRuntimeConnected,
   authorityForRuntime,
@@ -25,7 +21,6 @@ import {
 import type { RuntimeSignalContext } from "@/server/runtime/connection";
 import type { RuntimeSignal } from "@/server/runtime/protocol";
 import { handleRuntimeSignal } from "@/server/runtime/signals";
-import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
 import {

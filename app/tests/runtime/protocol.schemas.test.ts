@@ -661,7 +661,7 @@ describe("ListWorktrees path checks", () => {
     for (const checkPaths of [[], [""], ["x".repeat(4097)], Array(129).fill(path)]) {
       expect(runtimeCommandBodySchema.safeParse({ ...command, checkPaths }).success).toBe(false);
     }
-    const bounded = listWorktreesCommand(Array(128).fill("x".repeat(4096)));
+    const bounded = listWorktreesCommand(Array.from({ length: 128 }, () => "x".repeat(4096)));
     expect(runtimeCommandBodySchema.safeParse(bounded).success).toBe(true);
   });
 

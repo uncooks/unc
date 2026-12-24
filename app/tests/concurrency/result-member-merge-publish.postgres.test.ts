@@ -20,7 +20,7 @@ import { memoryKinds, memoryStages } from "@/server/db/schema";
 import { stageApplyHooks } from "@/server/engine/memory/stage-apply";
 import { seedSharedMemory, seedMemoryHeads, stagedWrite } from "../helpers/memory-stage-postgres";
 /* eslint-disable @typescript-eslint/no-restricted-types -- settled race results and hook promises stay untyped at the test boundary */
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import {

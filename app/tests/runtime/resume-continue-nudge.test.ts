@@ -276,7 +276,7 @@ describe("handleRuntimeSocketClosed — RuntimeDisconnected event scoping", () =
     try {
       const { runtimeId, coordinatorAgentId, workerAgentId } = await setupConnectedRuntime(db);
       // Coordinator is live (working); worker is already parked `unknown`
-      // (as a terminal task's agents would be after cleanupTaskWorktrees).
+      // (as a terminal task's agents are after removal settlement).
       await db.update(agents).set({ state: "working" }).where(eq(agents.id, coordinatorAgentId));
       await db
         .update(agents)

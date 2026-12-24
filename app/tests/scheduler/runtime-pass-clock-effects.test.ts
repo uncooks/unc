@@ -2,15 +2,9 @@ import { taskEffectKindEnum, type TaskEffectKind } from "@/lib/task-state/effect
 import { effectRoutingSql } from "@/server/task-state/effects/lanes";
 import { effectiveEffectDueSql } from "@/server/task-state/effects/eligibility";
 import { goalPushIdSql } from "@/server/task-state/effects/current-push";
-import { armLifecycleEffects, preallocateEffectIntents } from "@/server/task-state/effects/arm";
 import { drainPendingInputsForRuntime } from "@/server/engine/delivery";
 import { armMemoryConflictMaterialize } from "@/server/engine/memory/conflict-materialization";
-import * as worktreeSweep from "@/server/engine/agent-data-removal-sweep";
-import { runRuntimeServicePass } from "@/server/scheduler/runtime-service-pass";
-import { startSchedulerWorker } from "@/server/scheduler/worker";
-import { checkRuntimeSafety, checkRuntimeServiceSafetySql } from "@/server/scheduler/due-work-jobs";
 import { EFFECT_HANDLERS } from "@/server/task-state/effects/routing";
-import { barrier } from "../helpers/postgres";
 import { must } from "../helpers/assert";
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -24,10 +18,8 @@ import {
   tasks,
   taskResults,
   taskEffects,
-  taskStates,
   pendingAgentInputs,
   schedulerWakeups,
-  schedulerServiceWakeups,
 } from "@/server/db/schema";
 import { claimEffects, EFFECT_LEASE_TTL_SECONDS } from "@/server/task-state/effects/claim";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";

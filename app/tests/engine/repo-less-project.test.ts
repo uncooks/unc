@@ -170,7 +170,7 @@ import { isRuntimeConnected, registerStubRuntimeSocket } from "@/server/runtime/
 import { projectRouter, setupAccountProject } from "@/server/trpc/routers/project";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
-import { defaultProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
+import { defaultProjectRemote } from "@/server/git/project-remotes";
 import { attachFixtureRepository } from "../helpers/fixtures";
 
 import { UNC_SEED_MEMORIES } from "@/server/engine/prompts/unc";
