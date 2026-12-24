@@ -6,6 +6,8 @@ import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { setTestDb } from "@/server/db/client";
+import { removalPending } from "@/server/engine/agent-data-removal";
+import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
 import {
   agents,
   artifacts,
@@ -241,6 +243,8 @@ describePostgres("provider merge settles the open Result against a change reques
   }
 
   async function expectFollowupSubmits(fixture: Fixture) {
+    const removal = await removalPending(seed.db, fixture.runtimeId, fixture.seeded.coordinator.id);
+    if (removal) await settleAgentDataRemoval(seed.db, removal, { done: true });
     await seed.db
       .update(taskEffects)
       .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
