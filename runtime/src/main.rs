@@ -185,6 +185,12 @@ async fn runtime_main() {
                 unc_runtime::telemetry::stderr(format_args!("{error}\n"));
                 unc_runtime::telemetry::exit(1);
             }
+            if let Err(error) = unc_runtime::agent_env::configure_provider_homes() {
+                unc_runtime::telemetry::stderr(format_args!(
+                    "cannot configure provider stores: {error}\n"
+                ));
+                unc_runtime::telemetry::exit(1);
+            }
 
             let mcp_url_parsed = mcp_url.map(|u| {
                 url::Url::parse(&u).unwrap_or_else(|e| {

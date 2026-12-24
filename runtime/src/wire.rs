@@ -4986,6 +4986,12 @@ impl WireCommand {
                 for entry in mcp_config.servers.values_mut() {
                     entry.open_secrets(keys)?;
                 }
+                config
+                    .env
+                    .retain(|key, _| !crate::agent_env::is_provider_store_var(key));
+                config
+                    .sealed_env
+                    .retain(|key, _| !crate::agent_env::is_provider_store_var(key));
                 open_map(&mut config.sealed_env, keys)?;
                 let opened = opened_map(std::mem::take(&mut config.sealed_env))?;
                 for (key, value) in opened {
@@ -5003,6 +5009,7 @@ impl WireCommand {
                 }
             }
             Self::OpencodeAuth { op, env } => {
+                env.retain(|key, _| !crate::agent_env::is_provider_store_var(key));
                 open_map(env, keys)?;
                 match op {
                     WireOpencodeAuthOp::SetApiKey { key, metadata, .. } => {

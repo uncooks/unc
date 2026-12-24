@@ -25,12 +25,9 @@
 //! with the copy at 0600, removed on teardown, and swept at startup by boot
 //! id and pid.
 //!
-//! The helper is keyed by a fingerprint of the env map it started with, not a
-//! bare singleton. `runtime.updateEnv` can change `XDG_DATA_HOME`, `HOME` or
-//! a provider variable while it is up, and then `auth_file(env)` names a
-//! different store than the running server reads: a freshly written key would
-//! read back as disconnected. A request under a different fingerprint
-//! replaces the helper.
+//! The helper is keyed by the environment it starts with. A request under a
+//! different fingerprint replaces it so provider listing and credential
+//! operations see the same provider configuration.
 
 use crate::kbs::{SecretMap, SecretString};
 #[cfg(test)]
@@ -516,6 +513,7 @@ pub(crate) async fn spawn_helper(
         .envs(env)
         .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
         .env("XDG_DATA_HOME", private_data_home)
+        .env("OPENCODE_DB", "opencode.db")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null());

@@ -1,9 +1,154 @@
 //! Host environment inherited by agent and authentication subprocesses.
 
 use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 static PASSTHROUGH: OnceLock<Vec<String>> = OnceLock::new();
+static PROVIDER_HOMES: OnceLock<ProviderHomes> = OnceLock::new();
+
+/// Directory and database choices shared by provider processes on this runtime.
+#[derive(Clone, Debug)]
+pub struct ProviderHomes {
+    pub home: PathBuf,
+    pub claude_config: PathBuf,
+    pub codex_home: PathBuf,
+    pub codex_sqlite: PathBuf,
+    pub opencode_data: PathBuf,
+    pub opencode_db: PathBuf,
+    explicit_claude_config: bool,
+}
+
+/// Store selectors belong to the runtime container, not the environment editor.
+pub(crate) fn is_provider_store_var(key: &str) -> bool {
+    matches!(
+        key,
+        "HOME"
+            | "CODEX_HOME"
+            | "CLAUDE_CONFIG_DIR"
+            | "CODEX_SQLITE_HOME"
+            | "XDG_DATA_HOME"
+            | "OPENCODE_DB"
+            | "OPENCODE_DISABLE_CHANNEL_DB"
+    )
+}
+
+impl ProviderHomes {
+    fn from_env(
+        lookup: impl Fn(&str) -> Option<String>,
+        cwd: &Path,
+        fallback_home: PathBuf,
+    ) -> Self {
+        let value = |key| lookup(key).filter(|text| !text.is_empty());
+        let absolute = |path: PathBuf| cwd.join(path);
+        let home = absolute(value("HOME").map(PathBuf::from).unwrap_or(fallback_home));
+        let claude_config = value("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+        let explicit_claude_config = claude_config.is_some();
+        let claude_config = claude_config
+            .map(absolute)
+            .unwrap_or_else(|| home.join(".claude"));
+        let codex_home = value("CODEX_HOME")
+            .map(PathBuf::from)
+            .map(absolute)
+            .unwrap_or_else(|| home.join(".codex"));
+        let codex_sqlite = value("CODEX_SQLITE_HOME")
+            .map(PathBuf::from)
+            .map(absolute)
+            .unwrap_or_else(|| codex_home.clone());
+        let opencode_data = value("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| home.join(".local/share"));
+        let opencode_db = opencode_data.join("opencode").join(
+            value("OPENCODE_DB")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("opencode.db")),
+        );
+        Self {
+            home,
+            claude_config,
+            codex_home,
+            codex_sqlite,
+            opencode_data,
+            opencode_db,
+            explicit_claude_config,
+        }
+    }
+
+    fn capture() -> std::io::Result<Self> {
+        let cwd = std::env::current_dir()?;
+        let fallback_home = nix::unistd::User::from_uid(nix::unistd::Uid::current())
+            .ok()
+            .flatten()
+            .map(|user| user.dir)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        for key in [
+            "HOME",
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "CODEX_SQLITE_HOME",
+            "XDG_DATA_HOME",
+            "OPENCODE_DB",
+        ] {
+            if matches!(std::env::var(key), Err(std::env::VarError::NotUnicode(_))) {
+                return Err(std::io::Error::other(format!(
+                    "{key} must name a UTF-8 path"
+                )));
+            }
+        }
+        if std::env::var("OPENCODE_DB").as_deref() == Ok(":memory:") {
+            return Err(std::io::Error::other(
+                "OPENCODE_DB must name a persistent database",
+            ));
+        }
+        Ok(Self::from_env(
+            |key| std::env::var(key).ok(),
+            &cwd,
+            fallback_home,
+        ))
+    }
+
+    pub(crate) fn claude_config_env(&self) -> Option<String> {
+        (self.explicit_claude_config || !cfg!(target_os = "macos"))
+            .then(|| self.claude_config.display().to_string())
+    }
+
+    pub(crate) fn opencode_env(&self) -> [(String, String); 2] {
+        [
+            (
+                "XDG_DATA_HOME".into(),
+                self.opencode_data.display().to_string(),
+            ),
+            ("OPENCODE_DB".into(), self.opencode_db.display().to_string()),
+        ]
+    }
+
+    pub(crate) fn codex_sqlite_arg(&self) -> String {
+        let value = serde_json::to_string(&self.codex_sqlite).expect("Codex SQLite path is UTF-8");
+        format!("sqlite_home={value}")
+    }
+}
+
+/// Capture the container's provider paths before the runtime starts children.
+pub fn configure_provider_homes() -> std::io::Result<()> {
+    PROVIDER_HOMES
+        .set(ProviderHomes::capture()?)
+        .map_err(|_| std::io::Error::other("provider stores already initialized"))
+}
+
+pub(crate) fn configured_provider_homes() -> Option<&'static ProviderHomes> {
+    PROVIDER_HOMES.get()
+}
+
+pub(crate) fn provider_homes() -> std::borrow::Cow<'static, ProviderHomes> {
+    configured_provider_homes()
+        .map(std::borrow::Cow::Borrowed)
+        .unwrap_or_else(|| {
+            std::borrow::Cow::Owned(
+                ProviderHomes::capture().expect("provider paths must be configured"),
+            )
+        })
+}
 
 /// Parse one explicit host variable name for CLI flags and environment lists.
 pub fn parse_passthrough_name(name: &str) -> Result<String, String> {
@@ -40,7 +185,21 @@ pub(crate) fn configured_passthrough() -> &'static [String] {
 pub fn agent_base_env(passthrough: &[String]) -> Vec<(OsString, OsString)> {
     let mut names = configured_passthrough().to_vec();
     names.extend_from_slice(passthrough);
-    select_env(std::env::vars_os(), &names)
+    let mut env = select_env(std::env::vars_os(), &names);
+    if let Some(homes) = configured_provider_homes() {
+        env.retain(|(name, _)| {
+            name != "OPENCODE_DISABLE_CHANNEL_DB"
+                && name != "HOME"
+                && name != "CODEX_HOME"
+                && name != "CLAUDE_CONFIG_DIR"
+        });
+        env.push(("HOME".into(), homes.home.as_os_str().into()));
+        env.push(("CODEX_HOME".into(), homes.codex_home.as_os_str().into()));
+        if let Some(claude) = homes.claude_config_env() {
+            env.push(("CLAUDE_CONFIG_DIR".into(), claude.into()));
+        }
+    }
+    env
 }
 
 pub(crate) const PREFIXES: &[&str] = &["LC_", "XDG_"];
@@ -185,6 +344,43 @@ mod tests {
             .iter()
             .map(|(name, value)| (OsString::from(name), OsString::from(value)))
             .collect()
+    }
+
+    #[test]
+    fn provider_homes_share_container_paths_and_anchor_relative_overrides() {
+        let paths = ProviderHomes::from_env(
+            |key| match key {
+                "HOME" => Some("/fixture/home".into()),
+                "CODEX_HOME" => Some("/fixture/codex".into()),
+                "CLAUDE_CONFIG_DIR" => Some("/fixture/claude".into()),
+                "CODEX_SQLITE_HOME" => Some("codex db".into()),
+                "XDG_DATA_HOME" => Some("/fixture/data".into()),
+                "OPENCODE_DB" => Some("choice.db".into()),
+                _ => None,
+            },
+            Path::new("/fixture/workdir"),
+            "/unused".into(),
+        );
+        assert_eq!(paths.codex_home, Path::new("/fixture/codex"));
+        assert_eq!(
+            paths.codex_sqlite_arg(),
+            r#"sqlite_home="/fixture/workdir/codex db""#
+        );
+        assert_eq!(
+            paths.claude_config_env().as_deref(),
+            Some("/fixture/claude")
+        );
+        assert_eq!(
+            paths.opencode_db,
+            Path::new("/fixture/data/opencode/choice.db")
+        );
+
+        let defaults = ProviderHomes::from_env(|_| None, Path::new("/"), "/fixture/home".into());
+        assert_eq!(defaults.codex_sqlite, defaults.codex_home);
+        assert_eq!(
+            defaults.opencode_db,
+            Path::new("/fixture/home/.local/share/opencode/opencode.db")
+        );
     }
 
     #[test]

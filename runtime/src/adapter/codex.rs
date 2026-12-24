@@ -14,9 +14,8 @@
 //! `sandbox: "danger-full-access"`, see `thread_start_params`), matching the
 //! claude adapter's `bypassPermissions`.
 //!
-//! `CODEX_HOME` is **not** overridden — Codex's thread state in
-//! `~/.codex/state.sqlite` persists naturally across respawns, and
-//! per-agent MCP isolation comes from `-c mcp_servers.NAME.url=…` flags.
+//! Codex shares one runtime-owned home and SQLite store across respawns.
+//! Per-agent MCP isolation comes from `-c mcp_servers.NAME.url=…` flags.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -140,19 +139,9 @@ const DELTA_WINDOW: Duration = Duration::from_millis(250);
 /// limit while leaving room for the action prefix (for example, `Testing ·`).
 const COMMAND_ACTIVITY_PREVIEW_CHARS: usize = 180;
 
-/// Codex's persistent data root. Keep this aligned with the CLI's own
-/// `CODEX_HOME` / `$HOME/.codex` resolution.
-///
-/// This is the live agent store. Only the binary entry point resolves it —
-/// everything downstream takes the home it is given, so a test can never reach
-/// the records a running runtime depends on.
+/// The Codex store shared by this runtime's agents, login and helper.
 pub fn codex_home() -> std::path::PathBuf {
-    std::env::var_os("CODEX_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".codex"))
-        })
-        .unwrap_or_else(|| std::path::PathBuf::from(".codex"))
+    crate::agent_env::provider_homes().codex_home.clone()
 }
 
 /// Minimum spacing between `TokenUsage` emissions (matches opencode's throttle).
@@ -299,6 +288,8 @@ impl Adapter for CodexAdapter {
         args.push("ws://127.0.0.1:0".to_string());
         args.extend(config.extra_args.clone());
         args.extend(config.harness_settings.args.clone());
+        args.push("-c".into());
+        args.push(crate::agent_env::provider_homes().codex_sqlite_arg());
 
         ("codex".to_string(), args)
     }
